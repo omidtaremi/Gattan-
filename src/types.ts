@@ -847,6 +847,8 @@ export interface ProcurementOrderItem {
   productId?: string;
   supplierId?: string; // تامین‌کننده اختصاصی این ردیف کالا
   qtyProposed: number;
+  orderUnit?: string; // واحد سفارش انتخاب‌شده توسط کاربر (کیلو / کارتن / شل / سطل / بسته)
+  orderWeightKg?: number; // کیلو سفارش واردشده توسط کاربر (اختیاری)
   estimatedCostPerUnit: number;
   totalEstimatedCost: number;
   lastPurchasePrice?: number;
