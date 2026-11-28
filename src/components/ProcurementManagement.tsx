@@ -75,11 +75,12 @@ import {
   ChevronDown
 } from 'lucide-react';
 
-const ORDER_UNIT_OPTIONS = ['کیلو', 'کارتن', 'شل', 'سطل', 'بسته'] as const;
+const ORDER_UNIT_OPTIONS = ['کیلو', 'گونی', 'کارتن', 'شل', 'سطل', 'بسته'] as const;
 
 function resolveDefaultOrderUnit(catalogUnit?: string, packageType?: string): string {
   const combined = `${catalogUnit || ''} ${packageType || ''}`.trim();
   if (catalogUnit && (catalogUnit.includes('کیلو') || catalogUnit.toLowerCase().includes('kg'))) return 'کیلو';
+  if (combined.includes('گونی') || combined.includes('کیسه')) return 'گونی';
   if (combined.includes('کارتن')) return 'کارتن';
   if (combined.includes('شل')) return 'شل';
   if (combined.includes('سطل')) return 'سطل';
@@ -88,25 +89,15 @@ function resolveDefaultOrderUnit(catalogUnit?: string, packageType?: string): st
 }
 
 function computeRowOrderTotal(
-  qtyProposed: number,
+  _qtyProposed: number,
   orderWeightKg: number | undefined,
   unitCost: number,
-  catalogUnit?: string
+  _catalogUnit?: string
 ): number {
   const safeCost = Number.isFinite(unitCost) && unitCost > 0 ? unitCost : 0;
-  const safeQty = Number.isFinite(qtyProposed) && qtyProposed > 0 ? qtyProposed : 0;
   const safeKg =
     orderWeightKg !== undefined && Number.isFinite(orderWeightKg) && orderWeightKg > 0 ? orderWeightKg : 0;
-  const isCatalogKg = Boolean(
-    catalogUnit && (catalogUnit.includes('کیلو') || catalogUnit.toLowerCase().includes('kg'))
-  );
-  if (safeKg > 0 && (safeQty === 0 || isCatalogKg)) {
-    return Math.round(safeKg * safeCost);
-  }
-  if (safeQty > 0) {
-    return Math.round(safeQty * safeCost);
-  }
-  return 0;
+  return safeKg > 0 && safeCost > 0 ? Math.round(safeKg * safeCost) : 0;
 }
 
 interface ProcurementManagementProps {
@@ -311,12 +302,16 @@ export default function ProcurementManagement({
     name: string;
     code: string;
     catalogUnit: string;
+    qtyPerPackage: number;
+    weightPerPackage: number;
+    packageType: string;
   } | null>(null);
   const [entryQtyStr, setEntryQtyStr] = useState('');
   const [entryOrderUnit, setEntryOrderUnit] = useState<string>('کیلو');
   const [entryWeightKgStr, setEntryWeightKgStr] = useState('');
   const [entrySupplierId, setEntrySupplierId] = useState('');
   const [entryRowNotes, setEntryRowNotes] = useState('');
+  const [basketFilterQuery, setBasketFilterQuery] = useState('');
 
   const itemSearchInputRef = useRef<HTMLInputElement | null>(null);
   const itemComboContainerRef = useRef<HTMLDivElement | null>(null);
@@ -633,6 +628,8 @@ export default function ProcurementManagement({
         code: item.code || '',
         accountId: item.accountId || '',
         catalogUnit: item.unit || 'واحد',
+        qtyPerPackage: item.qtyPerPackage || 0,
+        weightPerPackage: item.weightPerPackage || 0,
         packageType: item.packageType || ''
       }));
     const prodEntries = purchasedProducts.map(prod => ({
@@ -642,6 +639,8 @@ export default function ProcurementManagement({
       code: prod.code || '',
       accountId: prod.accountId || '',
       catalogUnit: prod.unit || 'واحد',
+      qtyPerPackage: prod.qtyPerPackage || 0,
+      weightPerPackage: prod.weightPerPackage || 0,
       packageType: prod.packageType || ''
     }));
     return [...rawEntries, ...prodEntries];
@@ -748,6 +747,7 @@ export default function ProcurementManagement({
     setRequestedBy(currentUserName);
     setNotes('');
     setBasketItems([]);
+    setBasketFilterQuery('');
     resetEntryFields();
   }, [currentUserName, resetEntryFields]);
 
@@ -928,13 +928,25 @@ export default function ProcurementManagement({
 
   // Select an item from Step 2 searchable combobox
   const handleSelectComboboxItem = useCallback(
-    (entry: { id: string; isProduct: boolean; name: string; code: string; catalogUnit: string; packageType?: string }) => {
+    (entry: {
+      id: string;
+      isProduct: boolean;
+      name: string;
+      code: string;
+      catalogUnit: string;
+      qtyPerPackage?: number;
+      weightPerPackage?: number;
+      packageType?: string;
+    }) => {
       setEntrySelectedItem({
         id: entry.id,
         isProduct: entry.isProduct,
         name: entry.name,
         code: entry.code,
-        catalogUnit: entry.catalogUnit
+        catalogUnit: entry.catalogUnit,
+        qtyPerPackage: entry.qtyPerPackage || 0,
+        weightPerPackage: entry.weightPerPackage || 0,
+        packageType: entry.packageType || ''
       });
       setEntryItemQuery(entry.name);
       setEntryDropdownOpen(false);
@@ -1131,6 +1143,25 @@ export default function ProcurementManagement({
     });
   }, [basketItems, productMap, rawItemMap, getSuggestedSuppliersForItem, activeSuppliers, getLastPurchaseInfo]);
 
+  const filteredBasketRows = useMemo(() => {
+    const q = basketFilterQuery.trim();
+    if (!q) return enrichedBasketRows;
+    return enrichedBasketRows.filter(r => {
+      const supName = r.row.supplierId ? supplierMap[r.row.supplierId]?.name || '' : 'بدون تامین‌کننده';
+      return (
+        matchPersianString(r.name, q) ||
+        matchPersianString(r.code, q) ||
+        matchPersianString(supName, q) ||
+        matchPersianString(r.row.rowNotes || '', q)
+      );
+    });
+  }, [enrichedBasketRows, basketFilterQuery, supplierMap]);
+
+  const activeEditingOrder = useMemo(
+    () => (editingOrderId ? (db.procurementOrders || []).find(o => o.id === editingOrderId) || null : null),
+    [db.procurementOrders, editingOrderId]
+  );
+
   const draftTotals = useMemo(() => {
     const totalBill = enrichedBasketRows.reduce((acc, r) => acc + (r.row.totalEstimatedCost || 0), 0);
     const totalWeightKg =
@@ -1158,6 +1189,7 @@ export default function ProcurementManagement({
     setExpectedDate(order.expectedDeliveryDate || addDaysToJalaliSimple(order.orderDate || todayJalali, 6));
     setRequestedBy(order.requestedBy || currentUserName);
     setNotes(order.notes || '');
+    setBasketFilterQuery('');
     setBasketItems(
       (order.items || []).map(it => ({
         ...it,
@@ -1936,7 +1968,7 @@ export default function ProcurementManagement({
           supplierId: matchedSup?.id || priceInfo.supplierId || undefined,
           qtyProposed: qty,
           estimatedCostPerUnit: priceInfo.price,
-          totalEstimatedCost: priceInfo.price * qty,
+          totalEstimatedCost: computeRowOrderTotal(qty, undefined, priceInfo.price),
           lastPurchasePrice: priceInfo.price,
           lastPurchasePriceSource: priceInfo.source,
           lastPurchaseDate: priceInfo.date,
@@ -2064,26 +2096,32 @@ export default function ProcurementManagement({
 
       {/* ==================== TAB 1: CREATE / EDIT MULTI-ITEM WEEKLY ORDER ==================== */}
       {activeTab === 'create' && (
-        <div className="space-y-4">
+        <div className="space-y-6">
           {/* STEP 1: ORDER HEADER METADATA (HIDDEN AFTER CLICKING "افزودن") */}
           {createStep === 'header' && (
             <form
               onSubmit={handleProceedToItemsStep}
-              className="bg-slate-950 border border-slate-800 rounded-2xl p-4 sm:p-6 space-y-5"
+              className="space-y-6"
             >
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-800 pb-3.5">
-                <h3 className="text-sm font-black text-white flex items-center gap-2">
-                  <Calendar className="h-4 w-4 text-rose-400 shrink-0" />
-                  <span>۱. مشخصات سربرگ درخواست هفتگی</span>
-                </h3>
-                <span className="text-[11px] text-slate-400">
-                  پس از تایید سربرگ، بخش ثبت سریع کالاها باز می‌شود
-                </span>
+              <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-2 pb-4 border-b border-slate-200 dark:border-slate-800">
+                <div>
+                  <h3 className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white tracking-tight">
+                    ۱. مشخصات سربرگ درخواست هفتگی
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                    مشخصات کلی درخواست را تنظیم کنید تا وارد صفحه ثبت و ویرایش ردیف‌های کالا شوید.
+                  </p>
+                </div>
+                {editingOrderId && (
+                  <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                    سند شماره {editingOrderId.slice(-6)}
+                  </span>
+                )}
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                 <div>
-                  <label htmlFor="order-title-inp" className="block text-[11px] font-bold text-slate-300 mb-1.5">
+                  <label htmlFor="order-title-inp" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
                     عنوان درخواست / هفته *
                   </label>
                   <input
@@ -2093,7 +2131,7 @@ export default function ProcurementManagement({
                     value={orderTitle}
                     onChange={e => setOrderTitle(e.target.value)}
                     placeholder="مثال: سفارش هفته اول خرداد"
-                    className="w-full min-h-[44px] px-3 py-2.5 rounded-xl border border-slate-700 bg-slate-900 text-xs font-bold text-white placeholder-slate-500 focus:outline-none focus:border-rose-500"
+                    className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-bold text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none focus:border-rose-500 focus-visible:ring-2 focus-visible:ring-rose-500/25 transition-colors"
                   />
                 </div>
 
@@ -2116,7 +2154,7 @@ export default function ProcurementManagement({
                 </div>
 
                 <div>
-                  <label htmlFor="order-requester-inp" className="block text-[11px] font-bold text-slate-300 mb-1.5">
+                  <label htmlFor="order-requester-inp" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
                     درخواست‌کننده (پرسنل / سرپرست)
                   </label>
                   <input
@@ -2126,7 +2164,7 @@ export default function ProcurementManagement({
                     value={requestedBy}
                     onChange={e => setRequestedBy(e.target.value)}
                     placeholder="نام پرسنل درخواست‌کننده..."
-                    className="w-full min-h-[44px] px-3 py-2.5 rounded-xl border border-slate-700 bg-slate-900 text-xs font-bold text-white placeholder-slate-500 focus:outline-none focus:border-rose-500"
+                    className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-bold text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none focus:border-rose-500 focus-visible:ring-2 focus-visible:ring-rose-500/25 transition-colors"
                   />
                   <datalist id="procurement-personnel-list">
                     {personnelNames.map(name => (
@@ -2136,7 +2174,7 @@ export default function ProcurementManagement({
                 </div>
 
                 <div className="sm:col-span-2 lg:col-span-4">
-                  <label htmlFor="sec-order-notes" className="block text-[11px] font-bold text-slate-300 mb-1.5">
+                  <label htmlFor="sec-order-notes" className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
                     توضیحات کلی سفارش (اختیاری)
                   </label>
                   <input
@@ -2145,12 +2183,12 @@ export default function ProcurementManagement({
                     value={notes}
                     onChange={e => setNotes(e.target.value)}
                     placeholder="مثال: تحویل اقلام لبنی صبح سه‌شنبه باشد..."
-                    className="w-full min-h-[44px] px-3 py-2.5 rounded-xl border border-slate-700 bg-slate-900 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-rose-500"
+                    className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none focus:border-rose-500 focus-visible:ring-2 focus-visible:ring-rose-500/25 transition-colors"
                   />
                 </div>
               </div>
 
-              <div className="flex flex-col-reverse sm:flex-row sm:items-center justify-end gap-2.5 pt-2 border-t border-slate-800/80">
+              <div className="flex flex-col-reverse sm:flex-row sm:items-center justify-end gap-2.5 pt-4 border-t border-slate-200 dark:border-slate-800">
                 {editingOrderId && (
                   <button
                     type="button"
@@ -2158,14 +2196,14 @@ export default function ProcurementManagement({
                       setCreateStep('items');
                       focusItemSearchInput(false);
                     }}
-                    className="min-h-[44px] px-4 py-2.5 rounded-xl border border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-800 text-xs font-bold cursor-pointer"
+                    className="min-h-[44px] px-5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-bold cursor-pointer whitespace-nowrap transition-colors"
                   >
                     بازگشت به جدول کالاها
                   </button>
                 )}
                 <button
                   type="submit"
-                  className="w-full sm:w-auto min-h-[44px] px-6 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-extrabold flex items-center justify-center gap-2 shadow-sm cursor-pointer transition-colors"
+                  className="w-full sm:w-auto min-h-[44px] px-7 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-extrabold flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap transition-colors"
                 >
                   <Plus className="h-4 w-4 shrink-0" />
                   <span>{editingOrderId ? 'ذخیره سربرگ و ادامه' : 'افزودن'}</span>
@@ -2174,89 +2212,90 @@ export default function ProcurementManagement({
             </form>
           )}
 
-          {/* STEP 2 + ORDER TABLE (SHOWN AFTER CLICKING "افزودن" IN STEP 1) */}
+          {/* STEP 2 + ORDER LEDGER (SHOWN AFTER CLICKING "افزودن" IN STEP 1 OR IN EDIT MODE) */}
           {createStep === 'items' && (
             <>
-              {/* Compact 1-Line Header Summary Bar */}
-              <div className="bg-slate-950 border border-slate-800 rounded-2xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <div className="min-w-0 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs">
-                  <span className="font-black text-white truncate max-w-full">{orderTitle}</span>
-                  <span className="text-slate-600" aria-hidden="true">·</span>
-                  <span className="text-slate-400 font-mono text-[11px]">
-                    ثبت: {toPersianDigits(orderDate)}
-                  </span>
-                  <span className="text-slate-600" aria-hidden="true">·</span>
-                  <span className="text-slate-400 font-mono text-[11px]">
-                    مهلت: {toPersianDigits(expectedDate)}
-                  </span>
-                  {requestedBy.trim() && (
-                    <>
-                      <span className="text-slate-600" aria-hidden="true">·</span>
-                      <span className="text-slate-300 text-[11px]">{requestedBy}</span>
-                    </>
-                  )}
-                  {editingOrderId && (
-                    <>
-                      <span className="text-slate-600" aria-hidden="true">·</span>
-                      <span className="text-emerald-400 font-bold text-[11px]">
-                        ذخیره خودکار فعال (#{editingOrderId.slice(-6)})
+              {/* Clean Editorial Document Header Bar */}
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 pb-4 border-b border-slate-200 dark:border-slate-800">
+                <div className="min-w-0 space-y-1">
+                  <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1">
+                    <h3 className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white tracking-tight truncate max-w-full">
+                      {orderTitle}
+                    </h3>
+                    {editingOrderId && (
+                      <span className="text-[11px] font-mono text-emerald-700 dark:text-emerald-400 font-semibold whitespace-nowrap">
+                        ذخیره خودکار · #{editingOrderId.slice(-6)}
                       </span>
-                    </>
-                  )}
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11.5px] text-slate-500 dark:text-slate-400">
+                    <span className="font-mono tabular-nums">ثبت {toPersianDigits(orderDate)}</span>
+                    <span className="text-slate-300 dark:text-slate-700" aria-hidden="true">·</span>
+                    <span className="font-mono tabular-nums">مهلت {toPersianDigits(expectedDate)}</span>
+                    {requestedBy.trim() && (
+                      <>
+                        <span className="text-slate-300 dark:text-slate-700" aria-hidden="true">·</span>
+                        <span className="text-slate-700 dark:text-slate-300">{requestedBy}</span>
+                      </>
+                    )}
+                    {notes.trim() && (
+                      <>
+                        <span className="text-slate-300 dark:text-slate-700" aria-hidden="true">·</span>
+                        <span className="text-slate-500 dark:text-slate-400 truncate max-w-xs">{notes}</span>
+                      </>
+                    )}
+                  </div>
                 </div>
 
-                <div className="flex items-center gap-2 shrink-0">
+                <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                  {activeEditingOrder && (
+                    <button
+                      type="button"
+                      onClick={() => printOrderProposalSheet(activeEditingOrder)}
+                      className="min-h-[38px] px-3.5 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors"
+                    >
+                      <Printer className="h-3.5 w-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
+                      <span>چاپ سفارش</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => setCreateStep('header')}
-                    className="min-h-[38px] px-3 py-1.5 rounded-xl border border-slate-700 bg-slate-900 hover:bg-slate-800 text-slate-200 text-[11px] font-bold flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                    className="min-h-[38px] px-3.5 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-semibold flex items-center gap-1.5 cursor-pointer whitespace-nowrap transition-colors"
                   >
-                    <Pencil className="h-3.5 w-3.5 text-slate-400" />
+                    <Pencil className="h-3.5 w-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
                     <span>ویرایش سربرگ</span>
                   </button>
                   <button
                     type="button"
                     onClick={resetOrderForm}
-                    className="min-h-[38px] px-3 py-1.5 rounded-xl border border-slate-700 bg-slate-900 hover:bg-slate-800 text-slate-300 text-[11px] font-bold cursor-pointer whitespace-nowrap"
+                    className="min-h-[38px] px-3.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 bg-transparent hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 text-xs font-semibold cursor-pointer whitespace-nowrap transition-colors"
                   >
                     درخواست جدید
                   </button>
                 </div>
               </div>
 
-              {/* STEP 2: SINGLE-ITEM FAST ENTRY FORM */}
+              {/* STEP 2: FOCAL SINGLE-ITEM FAST ENTRY WORKBENCH */}
               <form
                 onSubmit={handleAddEntryItem}
-                className="bg-slate-950 border border-slate-800 rounded-2xl p-4 sm:p-5 space-y-4"
+                className="bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 sm:p-5 space-y-4"
               >
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
-                  <h3 className="text-xs sm:text-sm font-black text-white flex items-center gap-2">
-                    <Layers className="h-4 w-4 text-rose-400 shrink-0" />
-                    <span>۲. افزودن کالاها به ردیف‌های سفارش</span>
-                  </h3>
-                  {entrySelectedItem ? (
-                    <div className="text-[11px] text-slate-300 flex items-center gap-2">
-                      <span>
-                        واحد کالا: <strong className="text-sky-300 font-bold">{entrySelectedItem.catalogUnit}</strong>
-                      </span>
-                      {entrySelectedItem.code && (
-                        <>
-                          <span className="text-slate-600" aria-hidden="true">·</span>
-                          <span className="font-mono text-slate-400">کد {entrySelectedItem.code}</span>
-                        </>
-                      )}
-                    </div>
-                  ) : (
-                    <span className="text-[11px] text-slate-400">
-                      کالا را جستجو و انتخاب کنید
+                <div className="flex flex-wrap items-baseline justify-between gap-2">
+                  <h4 className="text-xs sm:text-sm font-extrabold text-slate-900 dark:text-white tracking-tight">
+                    ۲. افزودن کالا به ردیف‌های سفارش
+                  </h4>
+                  {!entrySelectedItem && (
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                      با انتخاب کالا و زدن Enter ردیف بلافاصله ذخیره می‌شود
                     </span>
                   )}
                 </div>
 
                 {/* Row 1: Searchable Item Combobox */}
                 <div ref={itemComboContainerRef} className="relative">
-                  <label htmlFor="entry-item-search" className="block text-[11px] font-bold text-slate-300 mb-1.5">
-                    جستجو و انتخاب نام کالا *
+                  <label htmlFor="entry-item-search" className="block text-[11.5px] font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+                    جستجوی نام کالا *
                   </label>
                   <div className="relative">
                     <span className="absolute inset-y-0 right-0 pr-3.5 flex items-center pointer-events-none">
@@ -2302,10 +2341,10 @@ export default function ProcurementManagement({
                         }
                       }}
                       placeholder="نام کالا، کد کالا یا کد حسابداری را تایپ کنید..."
-                      className={`w-full min-h-[46px] pl-16 pr-10 py-2.5 rounded-xl border text-xs sm:text-sm font-bold bg-slate-900 text-white placeholder-slate-500 focus:outline-none transition-colors ${
+                      className={`w-full min-h-[46px] pl-16 pr-10 py-2.5 rounded-xl border text-xs sm:text-sm font-bold bg-white dark:bg-slate-900 text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none focus-visible:ring-2 transition-colors ${
                         entrySelectedItem
-                          ? 'border-emerald-500/60 focus:border-emerald-400'
-                          : 'border-slate-700 focus:border-rose-500'
+                          ? 'border-emerald-500 dark:border-emerald-500/70 focus:border-emerald-500 focus-visible:ring-emerald-500/20'
+                          : 'border-slate-300 dark:border-slate-700 focus:border-rose-500 focus-visible:ring-rose-500/25'
                       }`}
                     />
                     <div className="absolute inset-y-0 left-0 pl-2 flex items-center gap-0.5">
@@ -2319,7 +2358,7 @@ export default function ProcurementManagement({
                             setEntryHighlightIdx(0);
                             itemSearchInputRef.current?.focus();
                           }}
-                          className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
+                          className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
                           aria-label="پاک کردن جستجوی کالا"
                         >
                           <X className="h-4 w-4" />
@@ -2328,7 +2367,7 @@ export default function ProcurementManagement({
                       <button
                         type="button"
                         onClick={() => setEntryDropdownOpen(o => !o)}
-                        className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
+                        className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
                         aria-label="نمایش لیست کالاها"
                       >
                         <ChevronDown className={`h-4 w-4 transition-transform ${entryDropdownOpen ? 'rotate-180' : ''}`} />
@@ -2337,9 +2376,9 @@ export default function ProcurementManagement({
                   </div>
 
                   {entryDropdownOpen && (
-                    <div className="absolute z-40 mt-1.5 w-full max-h-72 overflow-y-auto rounded-xl border border-slate-700 bg-slate-900 shadow-2xl divide-y divide-slate-800/80">
+                    <div className="absolute z-40 mt-1.5 w-full max-h-72 overflow-y-auto rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-2xl divide-y divide-slate-200 dark:divide-slate-800">
                       {filteredComboboxItems.length === 0 ? (
-                        <div className="p-4 text-center text-xs text-slate-400">
+                        <div className="p-4 text-center text-xs text-slate-500 dark:text-slate-400">
                           کالایی با این عبارت یافت نشد.
                         </div>
                       ) : (
@@ -2347,6 +2386,7 @@ export default function ProcurementManagement({
                           const isHighlighted = idx === entryHighlightIdx;
                           const isSelected =
                             entrySelectedItem?.id === catItem.id && entrySelectedItem?.isProduct === catItem.isProduct;
+                          const previewPrice = getLastPurchaseInfo(catItem.id, catItem.isProduct);
                           return (
                             <button
                               key={`${catItem.isProduct ? 'p' : 'r'}-${catItem.id}`}
@@ -2356,24 +2396,33 @@ export default function ProcurementManagement({
                                 handleSelectComboboxItem(catItem);
                               }}
                               onMouseEnter={() => setEntryHighlightIdx(idx)}
-                              className={`w-full text-right px-3.5 py-3 transition-colors cursor-pointer flex items-start justify-between gap-3 ${
+                              className={`w-full text-right px-3.5 py-2.5 transition-colors cursor-pointer flex items-start justify-between gap-3 ${
                                 isSelected
-                                  ? 'bg-emerald-500/15 text-emerald-200'
+                                  ? 'bg-emerald-50 dark:bg-emerald-500/15 text-emerald-900 dark:text-emerald-200'
                                   : isHighlighted
-                                  ? 'bg-slate-800 text-white'
-                                  : 'text-slate-200 hover:bg-slate-800/70'
+                                  ? 'bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-white'
+                                  : 'text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800/70'
                               }`}
                             >
                               <div className="min-w-0 flex-1">
                                 <div className="text-xs sm:text-[13px] font-bold leading-relaxed whitespace-normal break-words">
                                   {catItem.name}
                                 </div>
-                                <div className="text-[10.5px] text-slate-400 mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                                <div className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5">
                                   {catItem.code && <span className="font-mono">{catItem.code}</span>}
                                   <span>{catItem.isProduct ? 'محصول آماده' : 'ماده اولیه'}</span>
-                                  <span>· واحد کالا: <strong className="text-slate-200">{catItem.catalogUnit}</strong></span>
+                                  <span>· واحد کالا: <strong className="text-slate-700 dark:text-slate-200">{catItem.catalogUnit}</strong></span>
+                                  {catItem.packageType && (
+                                    <span>· بسته‌بندی: <strong className="text-slate-700 dark:text-slate-200">{catItem.packageType}</strong></span>
+                                  )}
                                 </div>
                               </div>
+                              {previewPrice.price > 0 && (
+                                <div className="shrink-0 text-left font-mono text-[11px] font-semibold text-emerald-700 dark:text-emerald-400 tabular-nums pt-0.5">
+                                  {toPersianDigits(formatWithCommas(previewPrice.price))}
+                                  <span className="block text-[9.5px] font-sans font-normal text-slate-500">ریال</span>
+                                </div>
+                              )}
                             </button>
                           );
                         })
@@ -2382,10 +2431,42 @@ export default function ProcurementManagement({
                   )}
                 </div>
 
+                {/* Selected Item Read-Only Packaging & Catalog Metadata Strip */}
+                {entrySelectedItem && (
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs">
+                    <div className="min-w-0">
+                      <span className="block text-[10.5px] text-slate-500 dark:text-slate-400">واحد کالا</span>
+                      <span className="font-bold text-sky-700 dark:text-sky-300 mt-0.5 block truncate">
+                        {entrySelectedItem.catalogUnit}
+                      </span>
+                    </div>
+                    <div className="min-w-0">
+                      <span className="block text-[10.5px] text-slate-500 dark:text-slate-400">نوع بسته‌بندی</span>
+                      <span className="font-bold text-slate-900 dark:text-slate-100 mt-0.5 block truncate">
+                        {entrySelectedItem.packageType || '—'}
+                      </span>
+                    </div>
+                    <div className="min-w-0">
+                      <span className="block text-[10.5px] text-slate-500 dark:text-slate-400">تعداد در بسته</span>
+                      <span className="font-mono font-bold text-slate-900 dark:text-slate-100 tabular-nums mt-0.5 block">
+                        {entrySelectedItem.qtyPerPackage > 0 ? toPersianDigits(entrySelectedItem.qtyPerPackage) : '—'}
+                      </span>
+                    </div>
+                    <div className="min-w-0">
+                      <span className="block text-[10.5px] text-slate-500 dark:text-slate-400">وزن بسته</span>
+                      <span className="font-mono font-bold text-slate-900 dark:text-slate-100 tabular-nums mt-0.5 block">
+                        {entrySelectedItem.weightPerPackage > 0
+                          ? `${toPersianDigits(entrySelectedItem.weightPerPackage)} کیلو`
+                          : '—'}
+                      </span>
+                    </div>
+                  </div>
+                )}
+
                 {/* Row 2: Quantity, Order Unit, Order Weight (kg), Last Price (RO), Order Total (RO) */}
-                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
-                  <div>
-                    <label htmlFor="entry-qty-inp" className="block text-[11px] font-bold text-slate-300 mb-1.5">
+                <div className="grid grid-cols-2 sm:grid-cols-6 lg:grid-cols-12 gap-3">
+                  <div className="col-span-1 sm:col-span-2 lg:col-span-2">
+                    <label htmlFor="entry-qty-inp" className="block text-[11.5px] font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
                       مقدار سفارش
                     </label>
                     <input
@@ -2399,12 +2480,12 @@ export default function ProcurementManagement({
                       value={entryQtyStr}
                       onChange={e => setEntryQtyStr(e.target.value)}
                       placeholder="اختیاری"
-                      className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-700 bg-slate-900 font-mono font-bold text-center text-sm text-white placeholder-slate-500 focus:outline-none focus:border-rose-500"
+                      className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono font-bold text-center text-sm text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none focus:border-rose-500 focus-visible:ring-2 focus-visible:ring-rose-500/25 tabular-nums transition-colors"
                     />
                   </div>
 
-                  <div>
-                    <label htmlFor="entry-unit-sel" className="block text-[11px] font-bold text-slate-300 mb-1.5">
+                  <div className="col-span-1 sm:col-span-2 lg:col-span-2">
+                    <label htmlFor="entry-unit-sel" className="block text-[11.5px] font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
                       واحد سفارش
                     </label>
                     <select
@@ -2412,7 +2493,7 @@ export default function ProcurementManagement({
                       value={entryOrderUnit}
                       onChange={e => setEntryOrderUnit(e.target.value)}
                       onKeyDown={handleFastEnterSubmit}
-                      className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-700 bg-slate-900 text-xs font-bold text-white focus:outline-none focus:border-rose-500"
+                      className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-bold text-slate-900 dark:text-white focus:outline-none focus:border-rose-500 focus-visible:ring-2 focus-visible:ring-rose-500/25 transition-colors"
                     >
                       {ORDER_UNIT_OPTIONS.map(u => (
                         <option key={u} value={u}>
@@ -2422,8 +2503,8 @@ export default function ProcurementManagement({
                     </select>
                   </div>
 
-                  <div>
-                    <label htmlFor="entry-kg-inp" className="block text-[11px] font-bold text-slate-300 mb-1.5">
+                  <div className="col-span-1 sm:col-span-2 lg:col-span-2">
+                    <label htmlFor="entry-kg-inp" className="block text-[11.5px] font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
                       کیلو سفارش
                     </label>
                     <input
@@ -2436,45 +2517,48 @@ export default function ProcurementManagement({
                       value={entryWeightKgStr}
                       onChange={e => setEntryWeightKgStr(e.target.value)}
                       placeholder="اختیاری"
-                      className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-700 bg-slate-900 font-mono font-bold text-center text-sm text-white placeholder-slate-500 focus:outline-none focus:border-rose-500"
+                      className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono font-bold text-center text-sm text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none focus:border-rose-500 focus-visible:ring-2 focus-visible:ring-rose-500/25 tabular-nums transition-colors"
                     />
                   </div>
 
-                  <div className="col-span-1">
-                    <span className="block text-[11px] font-bold text-slate-400 mb-1.5">
-                      فی آخرین قیمت (ریال)
+                  <div className="col-span-1 sm:col-span-3 lg:col-span-3">
+                    <span className="block text-[11.5px] font-semibold text-slate-500 dark:text-slate-400 mb-1.5">
+                      فی آخرین قیمت
                     </span>
-                    <div className="min-h-[44px] px-3 py-2 rounded-xl border border-slate-800 bg-slate-900/60 flex flex-col justify-center">
-                      <span className="font-mono font-bold text-xs text-emerald-400 tabular-nums">
-                        {entrySelectedItem ? toPersianDigits(formatWithCommas(entryLastPriceInfo.price)) : '—'}
-                      </span>
-                      {entrySelectedItem && (
-                        <span className="text-[9.5px] text-slate-500 leading-tight truncate">
-                          {entryLastPriceInfo.source === 'invoice'
-                            ? `فاکتور ${toPersianDigits(entryLastPriceInfo.date || '')}`
-                            : 'قیمت کاتالوگ'}
+                    <div className="min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <span className="font-mono font-bold text-xs sm:text-[13px] text-emerald-700 dark:text-emerald-400 tabular-nums block">
+                          {entrySelectedItem ? toPersianDigits(formatWithCommas(entryLastPriceInfo.price)) : '—'}
                         </span>
-                      )}
+                        {entrySelectedItem && (
+                          <span className="text-[9.5px] text-slate-500 dark:text-slate-400 leading-none block mt-0.5 truncate">
+                            {entryLastPriceInfo.source === 'invoice'
+                              ? `فاکتور ${toPersianDigits(entryLastPriceInfo.date || '')}`
+                              : 'کاتالوگ'}
+                          </span>
+                        )}
+                      </div>
+                      <span className="text-[10px] text-slate-500 shrink-0">ریال</span>
                     </div>
                   </div>
 
-                  <div className="col-span-2 sm:col-span-2 lg:col-span-2">
-                    <span className="block text-[11px] font-bold text-slate-400 mb-1.5">
-                      مبلغ سفارش (ریال)
+                  <div className="col-span-2 sm:col-span-3 lg:col-span-3">
+                    <span className="block text-[11.5px] font-semibold text-slate-500 dark:text-slate-400 mb-1.5">
+                      مبلغ سفارش (کیلو × فی)
                     </span>
-                    <div className="min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-800 bg-slate-900/60 flex items-center justify-between gap-2">
-                      <span className="font-mono font-black text-sm text-white tabular-nums">
+                    <div className="min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-2">
+                      <span className="font-mono font-extrabold text-sm text-slate-900 dark:text-white tabular-nums">
                         {entrySelectedItem ? toPersianDigits(formatWithCommas(entryComputedTotal)) : '—'}
                       </span>
-                      <span className="text-[10.5px] text-slate-500">ریال</span>
+                      <span className="text-[10.5px] text-slate-500 shrink-0">ریال</span>
                     </div>
                   </div>
                 </div>
 
-                {/* Row 3: Supplier Combobox, Notes, Add Button */}
+                {/* Row 3: Supplier Combobox, Notes, Primary Add Button */}
                 <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
                   <div className="sm:col-span-5 lg:col-span-4">
-                    <label className="block text-[11px] font-bold text-slate-300 mb-1.5">
+                    <label className="block text-[11.5px] font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
                       تامین‌کننده
                     </label>
                     <SearchableSelect
@@ -2488,8 +2572,8 @@ export default function ProcurementManagement({
                     />
                   </div>
 
-                  <div className="sm:col-span-7 lg:col-span-5">
-                    <label htmlFor="entry-notes-inp" className="block text-[11px] font-bold text-slate-300 mb-1.5">
+                  <div className="sm:col-span-7 lg:col-span-6">
+                    <label htmlFor="entry-notes-inp" className="block text-[11.5px] font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
                       توضیحات
                     </label>
                     <input
@@ -2500,82 +2584,124 @@ export default function ProcurementManagement({
                       value={entryRowNotes}
                       onChange={e => setEntryRowNotes(e.target.value)}
                       placeholder="برند، کیفیت، تاریخ مصرف یا نکته خرید..."
-                      className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-700 bg-slate-900 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-rose-500"
+                      className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none focus:border-rose-500 focus-visible:ring-2 focus-visible:ring-rose-500/25 transition-colors"
                     />
                   </div>
 
-                  <div className="sm:col-span-12 lg:col-span-3">
+                  <div className="sm:col-span-12 lg:col-span-2">
                     <button
                       type="submit"
-                      className="w-full min-h-[44px] px-5 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs sm:text-sm font-extrabold flex items-center justify-center gap-2 shadow-sm cursor-pointer transition-colors"
+                      className="w-full min-h-[44px] px-5 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs sm:text-sm font-extrabold flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap transition-colors"
                     >
                       <Plus className="h-4 w-4 shrink-0" />
                       <span>افزودن</span>
-                      <span className="hidden sm:inline text-[10px] font-mono text-rose-200/80">(Enter)</span>
                     </button>
                   </div>
                 </div>
               </form>
 
-              {/* ORDER ROWS TABLE (DESKTOP) + CARDS (MOBILE) — AUTO-SAVED */}
-              <div className="bg-slate-950 border border-slate-800 rounded-2xl p-4 sm:p-5 space-y-4">
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-800 pb-3">
-                  <h3 className="text-xs sm:text-sm font-black text-white flex items-center gap-2">
-                    <Package className="h-4 w-4 text-rose-400 shrink-0" />
-                    <span>جدول سفارشات ({toPersianDigits(enrichedBasketRows.length)} ردیف)</span>
-                  </h3>
+              {/* ORDER ROWS LEDGER — FLAT, CLEAN, INLINE-EDITABLE, AUTO-SAVED */}
+              <div className="space-y-3 pt-1">
+                <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+                    <h4 className="text-xs sm:text-sm font-extrabold text-slate-900 dark:text-white tracking-tight">
+                      جدول سفارشات
+                    </h4>
+                    <span className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                      {toPersianDigits(enrichedBasketRows.length)} ردیف
+                    </span>
+                    {enrichedBasketRows.length > 0 && (
+                      <>
+                        <span className="text-slate-300 dark:text-slate-700" aria-hidden="true">·</span>
+                        <span className="text-xs text-slate-500 dark:text-slate-400">
+                          تامین‌کننده:{' '}
+                          <strong className="font-mono text-slate-800 dark:text-slate-200 tabular-nums">
+                            {toPersianDigits(draftTotals.distinctSuppliers)}
+                          </strong>
+                        </span>
+                        {draftTotals.totalWeightKg > 0 && (
+                          <>
+                            <span className="text-slate-300 dark:text-slate-700" aria-hidden="true">·</span>
+                            <span className="text-xs text-slate-500 dark:text-slate-400">
+                              جمع کیلو:{' '}
+                              <strong className="font-mono text-slate-800 dark:text-slate-200 tabular-nums">
+                                {toPersianDigits(draftTotals.totalWeightKg)}
+                              </strong>
+                            </span>
+                          </>
+                        )}
+                        <span className="text-slate-300 dark:text-slate-700" aria-hidden="true">·</span>
+                        <span className="text-xs text-slate-500 dark:text-slate-400">
+                          جمع کل:{' '}
+                          <strong className="font-mono text-emerald-700 dark:text-emerald-400 tabular-nums">
+                            {toPersianDigits(formatWithCommas(draftTotals.totalBill))} ریال
+                          </strong>
+                        </span>
+                      </>
+                    )}
+                  </div>
 
-                  {enrichedBasketRows.length > 0 && (
-                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-400 font-bold">
-                      <span>
-                        تامین‌کننده: <strong className="font-mono text-white">{toPersianDigits(draftTotals.distinctSuppliers)}</strong>
+                  {enrichedBasketRows.length >= 4 && (
+                    <div className="relative w-full md:w-64 shrink-0">
+                      <span className="absolute inset-y-0 right-0 pr-3 flex items-center pointer-events-none">
+                        <Search className="h-3.5 w-3.5 text-slate-400 dark:text-slate-500" />
                       </span>
-                      <span className="text-slate-600" aria-hidden="true">·</span>
-                      <span>
-                        جمع کیلو: <strong className="font-mono text-white">{toPersianDigits(draftTotals.totalWeightKg)}</strong>
-                      </span>
-                      <span className="text-slate-600" aria-hidden="true">·</span>
-                      <span>
-                        مبلغ کل:{' '}
-                        <strong className="font-mono text-emerald-400">
-                          {toPersianDigits(formatWithCommas(draftTotals.totalBill))} ریال
-                        </strong>
-                      </span>
+                      <input
+                        type="text"
+                        value={basketFilterQuery}
+                        onChange={e => setBasketFilterQuery(e.target.value)}
+                        placeholder="فیلتر سریع در ردیف‌های جدول..."
+                        className="w-full min-h-[36px] pl-8 pr-8 py-1.5 rounded-xl border border-slate-300 dark:border-slate-800 bg-white dark:bg-slate-950 text-xs text-slate-800 dark:text-slate-200 placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none focus:border-slate-400 dark:focus:border-slate-600"
+                      />
+                      {basketFilterQuery && (
+                        <button
+                          type="button"
+                          onClick={() => setBasketFilterQuery('')}
+                          className="absolute inset-y-0 left-0 pl-2.5 flex items-center text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                          aria-label="پاک کردن فیلتر جدول"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>
 
                 {enrichedBasketRows.length === 0 ? (
-                  <div className="py-10 px-4 text-center rounded-xl border border-dashed border-slate-800 bg-slate-900/40 space-y-1.5">
-                    <ShoppingCart className="h-8 w-8 mx-auto text-slate-600" />
-                    <div className="text-xs font-bold text-slate-300">
-                      هنوز کالایی به جدول سفارشات اضافه نشده است
+                  <div className="py-12 px-4 text-center rounded-2xl border border-dashed border-slate-300 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/40 space-y-1.5">
+                    <ShoppingCart className="h-7 w-7 mx-auto text-slate-400 dark:text-slate-600" />
+                    <div className="text-xs sm:text-sm font-bold text-slate-700 dark:text-slate-300">
+                      هنوز کالایی در این سفارش ثبت نشده است
                     </div>
-                    <p className="text-[11px] text-slate-500">
-                      از فرم بالا کالا را جستجو کنید و با زدن دکمه «افزودن»، ردیف‌ها بلافاصله ثبت و ذخیره می‌شوند.
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      از کادر بالا کالا را جستجو کنید و با زدن «افزودن» یا کلید Enter ردیف‌ها به‌صورت خودکار ثبت می‌شوند.
                     </p>
+                  </div>
+                ) : filteredBasketRows.length === 0 ? (
+                  <div className="py-8 px-4 text-center rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/40 text-xs text-slate-500 dark:text-slate-400">
+                    ردیفی مطابق عبارت «{basketFilterQuery}» در این سفارش یافت نشد.
                   </div>
                 ) : (
                   <>
-                    {/* Desktop Table */}
-                    <div className="hidden lg:block overflow-x-auto rounded-xl border border-slate-800 bg-slate-900">
-                      <table className="w-full text-right border-collapse min-w-[1020px]">
+                    {/* Desktop High-Density Enterprise Ledger Table */}
+                    <div className="hidden lg:block overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950">
+                      <table className="w-full text-right border-collapse min-w-[1040px]">
                         <thead>
-                          <tr className="bg-slate-950 text-slate-300 text-[11px] font-extrabold border-b border-slate-800">
-                            <th className="p-3 text-center w-[3%]">#</th>
-                            <th className="p-3 w-[19%]">نام کالا</th>
-                            <th className="p-3 text-center w-[8%]">مقدار سفارش</th>
-                            <th className="p-3 text-center w-[9%]">واحد سفارش</th>
-                            <th className="p-3 text-center w-[8%]">کیلو سفارش</th>
-                            <th className="p-3 text-left w-[11%]">فی آخرین قیمت</th>
-                            <th className="p-3 text-left w-[11%]">مبلغ سفارش</th>
-                            <th className="p-3 w-[15%]">تامین‌کننده</th>
-                            <th className="p-3 w-[13%]">توضیحات</th>
-                            <th className="p-3 text-center w-[3%]">حذف</th>
+                          <tr className="bg-slate-50 dark:bg-slate-900 text-slate-600 dark:text-slate-400 text-[11px] font-bold border-b border-slate-200 dark:border-slate-800">
+                            <th className="py-3 px-2.5 text-center w-[3%]">#</th>
+                            <th className="py-3 px-3 w-[20%]">نام کالا</th>
+                            <th className="py-3 px-2 text-center w-[8%]">مقدار</th>
+                            <th className="py-3 px-2 text-center w-[9%]">واحد</th>
+                            <th className="py-3 px-2 text-center w-[8%]">کیلو</th>
+                            <th className="py-3 px-3 text-left w-[11%]">فی آخرین قیمت</th>
+                            <th className="py-3 px-3 text-left w-[11%]">مبلغ سفارش</th>
+                            <th className="py-3 px-2 w-[15%]">تامین‌کننده</th>
+                            <th className="py-3 px-2 w-[12%]">توضیحات</th>
+                            <th className="py-3 px-2 text-center w-[3%]">حذف</th>
                           </tr>
                         </thead>
-                        <tbody className="divide-y divide-slate-800 text-xs">
-                          {enrichedBasketRows.map((entry, idx) => {
+                        <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-xs">
+                          {filteredBasketRows.map((entry, idx) => {
                             const hasAssignedSuppliers = entry.suggestedSuppliers.length > 0;
                             const savedSupplierFallback =
                               hasAssignedSuppliers &&
@@ -2585,23 +2711,23 @@ export default function ProcurementManagement({
                                 : undefined;
 
                             return (
-                              <tr key={entry.lineId} className="hover:bg-slate-800/40 transition-colors">
-                                <td className="p-2.5 text-center font-mono text-slate-500">
+                              <tr key={entry.lineId} className="group hover:bg-slate-50 dark:hover:bg-slate-900/60 transition-colors">
+                                <td className="py-2.5 px-2.5 text-center font-mono text-[11px] text-slate-500 tabular-nums">
                                   {toPersianDigits(idx + 1)}
                                 </td>
 
-                                <td className="p-2.5">
-                                  <div className="font-bold text-white leading-snug whitespace-normal break-words">
+                                <td className="py-2.5 px-3">
+                                  <div className="font-bold text-slate-900 dark:text-slate-100 leading-snug whitespace-normal break-words">
                                     {entry.name}
                                   </div>
-                                  <div className="text-[10.5px] text-slate-400 mt-0.5 flex flex-wrap items-center gap-x-1.5">
+                                  <div className="text-[10.5px] text-slate-500 mt-0.5 flex flex-wrap items-center gap-x-1.5">
                                     <span className="font-mono">{entry.code}</span>
                                     <span aria-hidden="true">·</span>
                                     <span>واحد کالا: {entry.unit}</span>
                                     {entry.row.carriedOverFromTitle && (
                                       <>
                                         <span aria-hidden="true">·</span>
-                                        <span className="text-amber-400 font-bold">
+                                        <span className="text-amber-700 dark:text-amber-400 font-semibold">
                                           انتقالی از {entry.row.carriedOverFromTitle}
                                         </span>
                                       </>
@@ -2609,7 +2735,7 @@ export default function ProcurementManagement({
                                   </div>
                                 </td>
 
-                                <td className="p-2">
+                                <td className="py-2 px-1.5">
                                   <input
                                     type="text"
                                     inputMode="decimal"
@@ -2617,28 +2743,30 @@ export default function ProcurementManagement({
                                     value={entry.row.qtyProposed > 0 ? String(entry.row.qtyProposed) : ''}
                                     onChange={e => updateBasketRowQty(entry.lineId, e.target.value)}
                                     placeholder="—"
-                                    className="w-full px-2 py-1.5 rounded-lg border border-slate-700 bg-slate-950 font-mono font-bold text-center text-xs text-white focus:outline-none focus:border-rose-500"
+                                    className="w-full min-h-[34px] px-2 py-1 rounded-lg border border-transparent hover:border-slate-300 dark:hover:border-slate-700 focus:border-rose-500 bg-transparent focus:bg-white dark:focus:bg-slate-900 font-mono font-bold text-center text-xs text-slate-900 dark:text-white tabular-nums focus:outline-none transition-colors"
                                   />
                                 </td>
 
-                                <td className="p-2">
+                                <td className="py-2 px-1.5">
                                   <select
                                     value={entry.orderUnit}
                                     onChange={e => updateBasketRowUnit(entry.lineId, e.target.value)}
-                                    className="w-full px-2 py-1.5 rounded-lg border border-slate-700 bg-slate-950 text-[11px] font-bold text-white focus:outline-none focus:border-rose-500"
+                                    className="w-full min-h-[34px] px-2 py-1 rounded-lg border border-transparent hover:border-slate-300 dark:hover:border-slate-700 focus:border-rose-500 bg-transparent focus:bg-white dark:focus:bg-slate-900 text-xs font-semibold text-slate-900 dark:text-slate-100 focus:outline-none cursor-pointer transition-colors"
                                   >
                                     {ORDER_UNIT_OPTIONS.map(u => (
-                                      <option key={u} value={u}>
+                                      <option key={u} value={u} className="bg-white dark:bg-slate-900 text-slate-900 dark:text-white">
                                         {u}
                                       </option>
                                     ))}
                                     {!ORDER_UNIT_OPTIONS.includes(entry.orderUnit as any) && (
-                                      <option value={entry.orderUnit}>{entry.orderUnit}</option>
+                                      <option value={entry.orderUnit} className="bg-white dark:bg-slate-900 text-slate-900 dark:text-white">
+                                        {entry.orderUnit}
+                                      </option>
                                     )}
                                   </select>
                                 </td>
 
-                                <td className="p-2">
+                                <td className="py-2 px-1.5">
                                   <input
                                     type="text"
                                     inputMode="decimal"
@@ -2646,12 +2774,12 @@ export default function ProcurementManagement({
                                     value={entry.orderWeightKg !== undefined && entry.orderWeightKg > 0 ? String(entry.orderWeightKg) : ''}
                                     onChange={e => updateBasketRowWeight(entry.lineId, e.target.value)}
                                     placeholder="—"
-                                    className="w-full px-2 py-1.5 rounded-lg border border-slate-700 bg-slate-950 font-mono font-bold text-center text-xs text-white focus:outline-none focus:border-rose-500"
+                                    className="w-full min-h-[34px] px-2 py-1 rounded-lg border border-transparent hover:border-slate-300 dark:hover:border-slate-700 focus:border-rose-500 bg-transparent focus:bg-white dark:focus:bg-slate-900 font-mono font-bold text-center text-xs text-slate-900 dark:text-white tabular-nums focus:outline-none transition-colors"
                                   />
                                 </td>
 
-                                <td className="p-2.5 text-left font-mono">
-                                  <div className="font-bold text-emerald-400 tabular-nums">
+                                <td className="py-2.5 px-3 text-left font-mono">
+                                  <div className="font-semibold text-emerald-700 dark:text-emerald-400 tabular-nums">
                                     {toPersianDigits(formatWithCommas(entry.liveLastPrice.price))}
                                   </div>
                                   <div className="text-[9.5px] font-sans text-slate-500">
@@ -2661,53 +2789,56 @@ export default function ProcurementManagement({
                                   </div>
                                 </td>
 
-                                <td className="p-2.5 text-left font-mono font-black text-white tabular-nums">
+                                <td className="py-2.5 px-3 text-left font-mono font-extrabold text-slate-900 dark:text-white tabular-nums">
                                   {toPersianDigits(formatWithCommas(entry.row.totalEstimatedCost))}
                                 </td>
 
-                                <td className="p-2">
+                                <td className="py-2 px-1.5">
                                   <select
                                     value={entry.row.supplierId || ''}
                                     onChange={e => updateBasketRowSupplier(entry.lineId, e.target.value)}
-                                    className="w-full px-2 py-1.5 rounded-lg border border-slate-700 bg-slate-950 text-[11px] font-bold text-white focus:outline-none focus:border-rose-500"
+                                    className="w-full min-h-[34px] px-2 py-1 rounded-lg border border-transparent hover:border-slate-300 dark:hover:border-slate-700 focus:border-rose-500 bg-transparent focus:bg-white dark:focus:bg-slate-900 text-[11.5px] font-semibold text-slate-800 dark:text-slate-200 focus:outline-none cursor-pointer transition-colors"
                                   >
-                                    <option value="">بدون تامین‌کننده</option>
+                                    <option value="" className="bg-white dark:bg-slate-900 text-slate-900 dark:text-white">بدون تامین‌کننده</option>
                                     {savedSupplierFallback && (
-                                      <option value={savedSupplierFallback.id}>{savedSupplierFallback.name}</option>
+                                      <option value={savedSupplierFallback.id} className="bg-white dark:bg-slate-900 text-slate-900 dark:text-white">
+                                        {savedSupplierFallback.name}
+                                      </option>
                                     )}
                                     {hasAssignedSuppliers && (
-                                      <optgroup label="تامین‌کنندگان کالا">
+                                      <optgroup label="تامین‌کنندگان کالا" className="bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300">
                                         {entry.suggestedSuppliers.map(s => (
-                                          <option key={s.id} value={s.id}>{s.name}</option>
+                                          <option key={s.id} value={s.id} className="bg-white dark:bg-slate-900 text-slate-900 dark:text-white">{s.name}</option>
                                         ))}
                                       </optgroup>
                                     )}
                                     {entry.otherSuppliers.length > 0 && (
-                                      <optgroup label="سایر تامین‌کنندگان">
+                                      <optgroup label="سایر تامین‌کنندگان" className="bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300">
                                         {entry.otherSuppliers.map(s => (
-                                          <option key={s.id} value={s.id}>{s.name}</option>
+                                          <option key={s.id} value={s.id} className="bg-white dark:bg-slate-900 text-slate-900 dark:text-white">{s.name}</option>
                                         ))}
                                       </optgroup>
                                     )}
                                   </select>
                                 </td>
 
-                                <td className="p-2">
+                                <td className="py-2 px-1.5">
                                   <input
                                     type="text"
                                     value={entry.row.rowNotes || ''}
                                     onChange={e => updateBasketRowNotes(entry.lineId, e.target.value)}
                                     placeholder="توضیح..."
-                                    className="w-full px-2 py-1.5 rounded-lg border border-slate-700 bg-slate-950 text-[11px] text-white placeholder-slate-500 focus:outline-none focus:border-rose-500"
+                                    className="w-full min-h-[34px] px-2 py-1 rounded-lg border border-transparent hover:border-slate-300 dark:hover:border-slate-700 focus:border-rose-500 bg-transparent focus:bg-white dark:focus:bg-slate-900 text-[11.5px] text-slate-800 dark:text-slate-200 placeholder-slate-400 dark:placeholder-slate-600 focus:outline-none transition-colors"
                                   />
                                 </td>
 
-                                <td className="p-2 text-center">
+                                <td className="py-2 px-1.5 text-center">
                                   <button
                                     type="button"
                                     onClick={() => removeBasketRow(entry.lineId)}
-                                    className="p-1.5 rounded-lg text-slate-400 hover:text-rose-400 hover:bg-rose-500/10 cursor-pointer"
+                                    className="p-1.5 rounded-lg text-slate-400 dark:text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/10 cursor-pointer transition-colors"
                                     title="حذف ردیف"
+                                    aria-label="حذف ردیف"
                                   >
                                     <Trash2 className="h-4 w-4" />
                                   </button>
@@ -2716,12 +2847,28 @@ export default function ProcurementManagement({
                             );
                           })}
                         </tbody>
+                        <tfoot>
+                          <tr className="bg-slate-50 dark:bg-slate-900 border-t border-slate-200 dark:border-slate-800 text-xs">
+                            <td colSpan={4} className="py-3 px-3 text-slate-600 dark:text-slate-400 font-semibold">
+                              جمع کل ({toPersianDigits(draftTotals.rowCount)} ردیف)
+                            </td>
+                            <td className="py-3 px-2 text-center font-mono font-bold text-slate-800 dark:text-slate-200 tabular-nums">
+                              {draftTotals.totalWeightKg > 0 ? `${toPersianDigits(draftTotals.totalWeightKg)} kg` : '—'}
+                            </td>
+                            <td className="py-3 px-3" />
+                            <td className="py-3 px-3 text-left font-mono font-black text-emerald-700 dark:text-emerald-400 tabular-nums whitespace-nowrap">
+                              {toPersianDigits(formatWithCommas(draftTotals.totalBill))}{' '}
+                              <span className="font-sans text-[10px] font-normal text-slate-500 dark:text-slate-400">ریال</span>
+                            </td>
+                            <td colSpan={3} className="py-3 px-3" />
+                          </tr>
+                        </tfoot>
                       </table>
                     </div>
 
-                    {/* Mobile Cards */}
-                    <div className="lg:hidden space-y-3">
-                      {enrichedBasketRows.map((entry, idx) => {
+                    {/* Mobile Clean Hairline-Divided Sheet */}
+                    <div className="lg:hidden rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 divide-y divide-slate-200 dark:divide-slate-800 overflow-hidden">
+                      {filteredBasketRows.map((entry, idx) => {
                         const hasAssignedSuppliers = entry.suggestedSuppliers.length > 0;
                         const savedSupplierFallback =
                           hasAssignedSuppliers &&
@@ -2731,17 +2878,16 @@ export default function ProcurementManagement({
                             : undefined;
 
                         return (
-                          <div
-                            key={entry.lineId}
-                            className="p-3.5 rounded-2xl border border-slate-800 bg-slate-900 space-y-3"
-                          >
+                          <div key={entry.lineId} className="p-3.5 sm:p-4 space-y-3">
                             <div className="flex items-start justify-between gap-2">
                               <div className="min-w-0 flex-1">
-                                <div className="text-xs font-black text-white leading-snug whitespace-normal break-words">
-                                  <span className="font-mono text-slate-500 ml-1.5">{toPersianDigits(idx + 1)}.</span>
+                                <div className="text-[13px] font-extrabold text-slate-900 dark:text-white leading-snug whitespace-normal break-words">
+                                  <span className="font-mono text-slate-400 dark:text-slate-500 ml-1.5 text-xs tabular-nums">
+                                    {toPersianDigits(idx + 1)}.
+                                  </span>
                                   {entry.name}
                                 </div>
-                                <div className="text-[10.5px] text-slate-400 mt-0.5 flex flex-wrap items-center gap-x-1.5">
+                                <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 flex flex-wrap items-center gap-x-1.5">
                                   <span className="font-mono">{entry.code}</span>
                                   <span aria-hidden="true">·</span>
                                   <span>واحد کالا: {entry.unit}</span>
@@ -2750,7 +2896,7 @@ export default function ProcurementManagement({
                               <button
                                 type="button"
                                 onClick={() => removeBasketRow(entry.lineId)}
-                                className="p-2 rounded-xl text-slate-400 hover:text-rose-400 hover:bg-rose-500/10 shrink-0 cursor-pointer"
+                                className="p-2 rounded-xl text-slate-400 dark:text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/10 shrink-0 cursor-pointer transition-colors"
                                 aria-label="حذف ردیف"
                               >
                                 <Trash2 className="h-4 w-4" />
@@ -2759,7 +2905,7 @@ export default function ProcurementManagement({
 
                             <div className="grid grid-cols-3 gap-2">
                               <div>
-                                <label className="block text-[10px] font-bold text-slate-400 mb-1">مقدار سفارش</label>
+                                <label className="block text-[10.5px] font-semibold text-slate-500 dark:text-slate-400 mb-1">مقدار</label>
                                 <input
                                   type="text"
                                   inputMode="decimal"
@@ -2767,16 +2913,16 @@ export default function ProcurementManagement({
                                   value={entry.row.qtyProposed > 0 ? String(entry.row.qtyProposed) : ''}
                                   onChange={e => updateBasketRowQty(entry.lineId, e.target.value)}
                                   placeholder="—"
-                                  className="w-full min-h-[40px] px-2 py-1.5 rounded-xl border border-slate-700 bg-slate-950 font-mono font-bold text-center text-xs text-white focus:outline-none focus:border-rose-500"
+                                  className="w-full min-h-[42px] px-2 py-1.5 rounded-xl border border-slate-300 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 font-mono font-bold text-center text-xs text-slate-900 dark:text-white tabular-nums focus:outline-none focus:border-rose-500"
                                 />
                               </div>
 
                               <div>
-                                <label className="block text-[10px] font-bold text-slate-400 mb-1">واحد سفارش</label>
+                                <label className="block text-[10.5px] font-semibold text-slate-500 dark:text-slate-400 mb-1">واحد</label>
                                 <select
                                   value={entry.orderUnit}
                                   onChange={e => updateBasketRowUnit(entry.lineId, e.target.value)}
-                                  className="w-full min-h-[40px] px-2 py-1.5 rounded-xl border border-slate-700 bg-slate-950 text-xs font-bold text-white focus:outline-none focus:border-rose-500"
+                                  className="w-full min-h-[42px] px-2 py-1.5 rounded-xl border border-slate-300 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 text-xs font-bold text-slate-900 dark:text-white focus:outline-none focus:border-rose-500"
                                 >
                                   {ORDER_UNIT_OPTIONS.map(u => (
                                     <option key={u} value={u}>
@@ -2790,7 +2936,7 @@ export default function ProcurementManagement({
                               </div>
 
                               <div>
-                                <label className="block text-[10px] font-bold text-slate-400 mb-1">کیلو سفارش</label>
+                                <label className="block text-[10.5px] font-semibold text-slate-500 dark:text-slate-400 mb-1">کیلو</label>
                                 <input
                                   type="text"
                                   inputMode="decimal"
@@ -2798,18 +2944,18 @@ export default function ProcurementManagement({
                                   value={entry.orderWeightKg !== undefined && entry.orderWeightKg > 0 ? String(entry.orderWeightKg) : ''}
                                   onChange={e => updateBasketRowWeight(entry.lineId, e.target.value)}
                                   placeholder="—"
-                                  className="w-full min-h-[40px] px-2 py-1.5 rounded-xl border border-slate-700 bg-slate-950 font-mono font-bold text-center text-xs text-white focus:outline-none focus:border-rose-500"
+                                  className="w-full min-h-[42px] px-2 py-1.5 rounded-xl border border-slate-300 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 font-mono font-bold text-center text-xs text-slate-900 dark:text-white tabular-nums focus:outline-none focus:border-rose-500"
                                 />
                               </div>
                             </div>
 
                             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                               <div>
-                                <label className="block text-[10px] font-bold text-slate-400 mb-1">تامین‌کننده</label>
+                                <label className="block text-[10.5px] font-semibold text-slate-500 dark:text-slate-400 mb-1">تامین‌کننده</label>
                                 <select
                                   value={entry.row.supplierId || ''}
                                   onChange={e => updateBasketRowSupplier(entry.lineId, e.target.value)}
-                                  className="w-full min-h-[40px] px-2.5 py-1.5 rounded-xl border border-slate-700 bg-slate-950 text-xs font-bold text-white focus:outline-none focus:border-rose-500"
+                                  className="w-full min-h-[42px] px-2.5 py-1.5 rounded-xl border border-slate-300 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 text-xs font-semibold text-slate-900 dark:text-white focus:outline-none focus:border-rose-500"
                                 >
                                   <option value="">بدون تامین‌کننده</option>
                                   {savedSupplierFallback && (
@@ -2833,27 +2979,27 @@ export default function ProcurementManagement({
                               </div>
 
                               <div>
-                                <label className="block text-[10px] font-bold text-slate-400 mb-1">توضیحات</label>
+                                <label className="block text-[10.5px] font-semibold text-slate-500 dark:text-slate-400 mb-1">توضیحات</label>
                                 <input
                                   type="text"
                                   value={entry.row.rowNotes || ''}
                                   onChange={e => updateBasketRowNotes(entry.lineId, e.target.value)}
                                   placeholder="توضیح..."
-                                  className="w-full min-h-[40px] px-2.5 py-1.5 rounded-xl border border-slate-700 bg-slate-950 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-rose-500"
+                                  className="w-full min-h-[42px] px-2.5 py-1.5 rounded-xl border border-slate-300 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 text-xs text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none focus:border-rose-500"
                                 />
                               </div>
                             </div>
 
-                            <div className="flex items-center justify-between pt-2 border-t border-slate-800 text-[11px]">
-                              <span className="text-slate-400">
+                            <div className="flex items-center justify-between pt-2 border-t border-slate-200 dark:border-slate-800 text-[11.5px]">
+                              <span className="text-slate-500 dark:text-slate-400">
                                 فی آخرین قیمت:{' '}
-                                <strong className="font-mono text-emerald-400">
+                                <strong className="font-mono text-emerald-700 dark:text-emerald-400 tabular-nums">
                                   {toPersianDigits(formatWithCommas(entry.liveLastPrice.price))}
                                 </strong>
                               </span>
-                              <span className="text-slate-300">
+                              <span className="text-slate-600 dark:text-slate-300">
                                 مبلغ:{' '}
-                                <strong className="font-mono text-white">
+                                <strong className="font-mono text-slate-900 dark:text-white tabular-nums">
                                   {toPersianDigits(formatWithCommas(entry.row.totalEstimatedCost))} ریال
                                 </strong>
                               </span>
