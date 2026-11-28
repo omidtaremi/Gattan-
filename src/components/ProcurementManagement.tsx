@@ -166,6 +166,7 @@ interface ReceiptModalState {
   itemName: string;
   unit: string;
   qtyProposed: number;
+  orderQtyLabel: string;
   supplierName: string;
   packagingSummary: string;
   receivedQty: string;
@@ -193,6 +194,25 @@ function resolveLineStatus(it: ProcurementOrderItem): ProcurementItemStatus {
   return it.isReceived ? 'received' : 'pending';
 }
 
+function resolveOrderRowSupplierId(order: ProcurementOrder, it: ProcurementOrderItem): string {
+  if (it.supplierId) return it.supplierId;
+  // Only fall back to order.supplierId for legacy single-supplier orders where no item has its own supplierId
+  const hasPerRowSuppliers = (order.items || []).some(line => Boolean(line.supplierId));
+  return hasPerRowSuppliers ? '' : (order.supplierId || '');
+}
+
+function formatCatalogPackagingSummary(
+  packageType?: string,
+  qtyPerPackage?: number,
+  weightPerPackage?: number
+): string {
+  const parts: string[] = [];
+  if (packageType) parts.push(packageType);
+  if (qtyPerPackage && qtyPerPackage > 0) parts.push(`${toPersianDigits(qtyPerPackage)} در بسته`);
+  if (weightPerPackage && weightPerPackage > 0) parts.push(`وزن بسته ${toPersianDigits(weightPerPackage)} کیلو`);
+  return parts.join(' · ');
+}
+
 function computeOrderStatus(items: ProcurementOrderItem[]): string {
   if (!items || items.length === 0) return 'ثبت شده';
   const statuses = items.map(resolveLineStatus);
@@ -208,23 +228,6 @@ let procLineSeq = 0;
 function generateLineId(): string {
   procLineSeq += 1;
   return `line-${Date.now()}-${procLineSeq}`;
-}
-
-function calcEstimatedRowWeightKg(
-  qty: number,
-  unit: string,
-  qtyPerPackage: number,
-  weightPerPackage: number
-): number {
-  if (!qty || qty <= 0) return 0;
-  if (unit === 'کیلویی' || unit === 'کیلوگرم' || unit === 'kg') {
-    return Math.round(qty * 100) / 100;
-  }
-  if (weightPerPackage > 0) {
-    const perPack = qtyPerPackage > 0 ? qtyPerPackage : 1;
-    return Math.round((qty / perPack) * weightPerPackage * 100) / 100;
-  }
-  return 0;
 }
 
 function addDaysToJalaliSimple(dateStr: string, days: number): string {
@@ -603,7 +606,17 @@ export default function ProcurementManagement({
       });
   }, [db.procurementOrders, activePeriodId]);
 
-  const latestOrderId = ordersHistory.length > 0 ? ordersHistory[0].id : null;
+  const latestOrderId = useMemo(() => {
+    if (ordersHistory.length === 0) return null;
+    const activeCandidates = ordersHistory.filter(o => o.isActive !== false);
+    if (activeCandidates.length > 0) {
+      const sortedActive = [...activeCandidates].sort((a, b) =>
+        String(b.createdAt || b.id).localeCompare(String(a.createdAt || a.id))
+      );
+      return sortedActive[0].id;
+    }
+    return ordersHistory[0].id;
+  }, [ordersHistory]);
 
   const orderActiveMap = useMemo(() => {
     const map: Record<string, { isActive: boolean; reason?: 'new_order' | 'deadline_passed' }> = {};
@@ -793,8 +806,9 @@ export default function ProcurementManagement({
         };
       });
 
+      const allRowsHaveSupplier = sanitizedItems.length > 0 && sanitizedItems.every(i => Boolean(i.supplierId));
       const uniqueSupIds = Array.from(new Set(sanitizedItems.map(i => i.supplierId).filter(Boolean))) as string[];
-      const orderSupplierFallback = uniqueSupIds.length === 1 ? uniqueSupIds[0] : undefined;
+      const orderSupplierFallback = allRowsHaveSupplier && uniqueSupIds.length === 1 ? uniqueSupIds[0] : undefined;
       const totalBill = sanitizedItems.reduce((sum, it) => sum + it.totalEstimatedCost, 0);
       const computedStatus = computeOrderStatus(sanitizedItems);
       const nowIso = new Date().toISOString();
@@ -892,6 +906,7 @@ export default function ProcurementManagement({
         procurementOrders: [...updatedExistingOrders, nextOrder]
       });
       setEditingOrderId(newOrderId);
+      setReportOrderFilter('ACTIVE');
       return newOrderId;
     },
     [
@@ -1191,12 +1206,20 @@ export default function ProcurementManagement({
     setNotes(order.notes || '');
     setBasketFilterQuery('');
     setBasketItems(
-      (order.items || []).map(it => ({
-        ...it,
-        lineId: it.lineId || generateLineId(),
-        supplierId: it.supplierId || order.supplierId || undefined,
-        itemStatus: resolveLineStatus(it)
-      }))
+      (order.items || []).map(it => {
+        const isProduct = !!it.productId;
+        const itemId = isProduct ? it.productId! : it.rawMaterialId!;
+        const refObj = isProduct ? productMap[itemId] : rawItemMap[itemId];
+        const rowSupId = resolveOrderRowSupplierId(order, it);
+        const unitCost = it.estimatedCostPerUnit || it.lastPurchasePrice || 0;
+        return {
+          ...it,
+          lineId: it.lineId || generateLineId(),
+          supplierId: rowSupId || undefined,
+          totalEstimatedCost: computeRowOrderTotal(it.qtyProposed, it.orderWeightKg, unitCost, refObj?.unit),
+          itemStatus: resolveLineStatus(it)
+        };
+      })
     );
     resetEntryFields();
     setCreateStep('items');
@@ -1234,13 +1257,19 @@ export default function ProcurementManagement({
         const isProduct = !!it.productId;
         const itemId = isProduct ? it.productId! : it.rawMaterialId!;
         const refObj = isProduct ? productMap[itemId] : rawItemMap[itemId];
-        const rowSupId = it.supplierId || order.supplierId || '';
+        const rowSupId = resolveOrderRowSupplierId(order, it);
         const sup = rowSupId ? supplierMap[rowSupId] : undefined;
         const unit = refObj?.unit || 'واحد';
-        const qtyPerPackage = refObj?.qtyPerPackage || 1;
+        const qtyPerPackage = refObj?.qtyPerPackage || 0;
         const weightPerPackage = refObj?.weightPerPackage || 0;
-        const packageType = refObj?.packageType || 'کارتن';
+        const packageType = refObj?.packageType || '';
         const fallbackPriceInfo = getLastPurchaseInfo(itemId, isProduct, rowSupId || undefined);
+        const unitCost = it.estimatedCostPerUnit || it.lastPurchasePrice || fallbackPriceInfo.price || 0;
+        const rowWeightKg =
+          it.orderWeightKg !== undefined && Number.isFinite(it.orderWeightKg) && it.orderWeightKg > 0
+            ? it.orderWeightKg
+            : undefined;
+        const rowTotalCost = computeRowOrderTotal(it.qtyProposed, rowWeightKg, unitCost, unit);
 
         reportList.push({
           orderId: order.id,
@@ -1259,11 +1288,11 @@ export default function ProcurementManagement({
           name: refObj?.name || 'کالای نامشخص',
           code: refObj?.code || '-',
           unit,
-          orderUnit: it.orderUnit || unit,
-          orderWeightKg: it.orderWeightKg,
-          qtyProposed: it.qtyProposed,
-          estimatedCostPerUnit: it.estimatedCostPerUnit,
-          totalEstimatedCost: it.totalEstimatedCost,
+          orderUnit: it.orderUnit || resolveDefaultOrderUnit(unit, packageType),
+          orderWeightKg: rowWeightKg,
+          qtyProposed: Number.isFinite(it.qtyProposed) && it.qtyProposed > 0 ? it.qtyProposed : 0,
+          estimatedCostPerUnit: unitCost,
+          totalEstimatedCost: rowTotalCost,
           lastPurchasePrice: it.lastPurchasePrice ?? fallbackPriceInfo.price,
           lastPurchasePriceSource: it.lastPurchasePriceSource || fallbackPriceInfo.source,
           lastPurchaseDate: it.lastPurchaseDate || fallbackPriceInfo.date,
@@ -1285,10 +1314,7 @@ export default function ProcurementManagement({
           qtyPerPackage,
           weightPerPackage,
           packageType,
-          estimatedWeightKg:
-            it.orderWeightKg !== undefined
-              ? it.orderWeightKg
-              : calcEstimatedRowWeightKg(it.qtyProposed, unit, qtyPerPackage, weightPerPackage),
+          estimatedWeightKg: rowWeightKg || 0,
           rawLine: it
         });
       });
@@ -1494,15 +1520,23 @@ export default function ProcurementManagement({
       return;
     }
 
+    const useKgAsTarget = row.qtyProposed <= 0 && Boolean(row.orderWeightKg && row.orderWeightKg > 0);
+    const targetQty = useKgAsTarget ? (row.orderWeightKg || 0) : row.qtyProposed;
+    const targetUnit = useKgAsTarget ? 'کیلو' : row.orderUnit;
+    const orderQtyParts: string[] = [];
+    if (row.qtyProposed > 0) orderQtyParts.push(`${toPersianDigits(row.qtyProposed)} ${row.orderUnit}`);
+    if (row.orderWeightKg && row.orderWeightKg > 0) orderQtyParts.push(`${toPersianDigits(row.orderWeightKg)} کیلو`);
+
     setReceiptModal({
       orderId: row.orderId,
       itemIndex: row.itemIndex,
       itemName: row.name,
-      unit: row.unit,
-      qtyProposed: row.qtyProposed,
+      unit: targetUnit,
+      qtyProposed: targetQty,
+      orderQtyLabel: orderQtyParts.length > 0 ? orderQtyParts.join(' · ') : 'ثبت نشده',
       supplierName: row.supplierName,
-      packagingSummary: `${toPersianDigits(row.qtyPerPackage)} ${row.packageType}${row.weightPerPackage > 0 ? ` · هر بسته ${toPersianDigits(row.weightPerPackage)} کیلو` : ''}`,
-      receivedQty: String(row.receivedQty ?? row.qtyProposed),
+      packagingSummary: formatCatalogPackagingSummary(row.packageType, row.qtyPerPackage, row.weightPerPackage),
+      receivedQty: String(row.receivedQty ?? (targetQty > 0 ? targetQty : '')),
       receivedBy: row.receivedBy || currentUserName || '',
       receivedAt: row.receivedAt || todayJalali,
       receiptNotes: row.receiptNotes || '',
@@ -1648,14 +1682,14 @@ export default function ProcurementManagement({
       'نام کالا',
       'تامین‌کننده ردیف',
       'تلفن تامین‌کننده',
-      'میزان سفارش',
-      'واحد',
+      'مقدار سفارش',
+      'واحد سفارش',
+      'کیلو سفارش',
+      'واحد کالا',
       'بسته‌بندی',
-      'وزن هر بسته (kg)',
-      'وزن کل برآوردی (kg)',
-      'آخرین قیمت خرید (ریال)',
-      'قیمت برآوردی واحد (ریال)',
-      'جمع برآوردی (ریال)',
+      'فی آخرین قیمت (ریال)',
+      'مبلغ سفارش (ریال)',
+      'توضیحات',
       'وضعیت',
       'مقدار واقعی تحویل',
       'نام تحویل‌گیرنده',
@@ -1677,14 +1711,14 @@ export default function ProcurementManagement({
       x.name,
       x.supplierName,
       x.supplierPhone,
-      String(x.qtyProposed || ''),
+      x.qtyProposed > 0 ? String(x.qtyProposed) : '',
       x.orderUnit,
-      `${x.qtyPerPackage} ${x.packageType}`,
-      String(x.weightPerPackage),
-      String(x.orderWeightKg ?? x.estimatedWeightKg ?? ''),
-      String(x.lastPurchasePrice),
+      x.orderWeightKg && x.orderWeightKg > 0 ? String(x.orderWeightKg) : '',
+      x.unit,
+      formatCatalogPackagingSummary(x.packageType, x.qtyPerPackage, x.weightPerPackage),
       String(x.estimatedCostPerUnit),
       String(x.totalEstimatedCost),
+      x.rawLine.rowNotes || '',
       statusLabelMap[x.itemStatus],
       x.receivedQty !== undefined ? String(x.receivedQty) : '',
       x.receivedBy || '',
@@ -1699,48 +1733,53 @@ export default function ProcurementManagement({
   };
 
   const printOrderProposalSheet = (order: ProcurementOrder) => {
+    let computedOrderTotal = 0;
+    let computedOrderWeight = 0;
+
     const rowsHtml = (order.items || [])
       .map((it, idx) => {
         const isProduct = !!it.productId;
         const itemId = isProduct ? it.productId! : it.rawMaterialId!;
         const refObj = isProduct ? productMap[itemId] : rawItemMap[itemId];
-        const supId = it.supplierId || order.supplierId || '';
+        const supId = resolveOrderRowSupplierId(order, it);
         const sup = supId ? supplierMap[supId] : undefined;
         const unit = refObj?.unit || 'واحد';
-        const weight = refObj?.weightPerPackage || 0;
-        const pkg = `${refObj?.qtyPerPackage || 1} ${refObj?.packageType || 'کارتن'}`;
+        const pkgSummary = formatCatalogPackagingSummary(refObj?.packageType, refObj?.qtyPerPackage, refObj?.weightPerPackage);
         const status = resolveLineStatus(it);
         const statusText =
           status === 'received'
-            ? `تحویل: ${toPersianDigits(it.receivedQty ?? it.qtyProposed)} (${it.receivedBy || '-'})`
+            ? `تحویل: ${toPersianDigits(it.receivedQty ?? (it.qtyProposed > 0 ? it.qtyProposed : it.orderWeightKg || 0))} (${it.receivedBy || '-'})`
             : status === 'purchased'
             ? 'خریداری شده'
             : status === 'carried_over'
             ? 'منتقل به سفارش بعدی'
             : 'در انتظار خرید';
 
-        const displayUnit = it.orderUnit || unit;
+        const displayUnit = it.orderUnit || resolveDefaultOrderUnit(unit, refObj?.packageType);
         const qtyDisplay = it.qtyProposed > 0 ? `${toPersianDigits(it.qtyProposed)} ${displayUnit}` : '—';
-        const kgDisplay = it.orderWeightKg && it.orderWeightKg > 0 ? `${toPersianDigits(it.orderWeightKg)} کیلو` : '';
+        const kgVal = it.orderWeightKg && it.orderWeightKg > 0 ? it.orderWeightKg : undefined;
+        const kgDisplay = kgVal ? `${toPersianDigits(kgVal)} کیلو` : '—';
+        const unitCost = it.estimatedCostPerUnit || it.lastPurchasePrice || 0;
+        const rowTotal = computeRowOrderTotal(it.qtyProposed, kgVal, unitCost, unit);
+        computedOrderTotal += rowTotal;
+        if (kgVal) computedOrderWeight = Math.round((computedOrderWeight + kgVal) * 100) / 100;
 
         return `
           <tr>
             <td style="padding: 8px; border: 1px solid #cbd5e1; text-align: center;">${toPersianDigits(idx + 1)}</td>
             <td style="padding: 8px; border: 1px solid #cbd5e1;">
               <strong>${refObj?.name || 'کالای نامشخص'}</strong>
-              <div style="font-size: 9.5px; color: #475569; margin-top: 2px;">کد: ${refObj?.code || '-'} · واحد کالا: ${unit}</div>
+              <div style="font-size: 9.5px; color: #475569; margin-top: 2px;">کد: ${refObj?.code || '-'} · واحد کالا: ${unit}${pkgSummary ? ` · ${pkgSummary}` : ''}</div>
               ${it.rowNotes ? `<div style="font-size: 9.5px; color: #334155; margin-top: 2px;">توضیح: ${it.rowNotes}</div>` : ''}
             </td>
             <td style="padding: 8px; border: 1px solid #cbd5e1;">
               <strong>${sup?.name || 'بدون تامین‌کننده'}</strong>
               ${sup?.phone ? `<div style="font-size: 9.5px; color: #475569;">${toPersianDigits(sup.phone)}</div>` : ''}
             </td>
-            <td style="padding: 8px; border: 1px solid #cbd5e1; text-align: center;">
-              ${kgDisplay || (weight > 0 ? `${toPersianDigits(pkg)} (${toPersianDigits(weight)} kg)` : toPersianDigits(pkg))}
-            </td>
             <td style="padding: 8px; border: 1px solid #cbd5e1; text-align: center; font-weight: bold;">${qtyDisplay}</td>
-            <td style="padding: 8px; border: 1px solid #cbd5e1; text-align: left; font-family: monospace;">${toPersianDigits(formatWithCommas(it.estimatedCostPerUnit))}</td>
-            <td style="padding: 8px; border: 1px solid #cbd5e1; text-align: left; font-family: monospace; font-weight: bold;">${toPersianDigits(formatWithCommas(it.totalEstimatedCost))}</td>
+            <td style="padding: 8px; border: 1px solid #cbd5e1; text-align: center; font-weight: bold;">${kgDisplay}</td>
+            <td style="padding: 8px; border: 1px solid #cbd5e1; text-align: left; font-family: monospace;">${toPersianDigits(formatWithCommas(unitCost))}</td>
+            <td style="padding: 8px; border: 1px solid #cbd5e1; text-align: left; font-family: monospace; font-weight: bold;">${toPersianDigits(formatWithCommas(rowTotal))}</td>
             <td style="padding: 8px; border: 1px solid #cbd5e1; text-align: center; font-size: 10px;">${statusText}</td>
           </tr>
         `;
@@ -1765,20 +1804,22 @@ export default function ProcurementManagement({
           <thead>
             <tr style="background: #f1f5f9;">
               <th style="padding: 8px; border: 1px solid #cbd5e1; width: 4%;">#</th>
-              <th style="padding: 8px; border: 1px solid #cbd5e1; width: 22%;">شرح کالا</th>
+              <th style="padding: 8px; border: 1px solid #cbd5e1; width: 24%;">شرح کالا</th>
               <th style="padding: 8px; border: 1px solid #cbd5e1; width: 17%;">تامین‌کننده</th>
-              <th style="padding: 8px; border: 1px solid #cbd5e1; width: 14%;">بسته‌بندی / وزن</th>
-              <th style="padding: 8px; border: 1px solid #cbd5e1; width: 10%;">میزان سفارش</th>
-              <th style="padding: 8px; border: 1px solid #cbd5e1; width: 11%;">قیمت واحد (ریال)</th>
-              <th style="padding: 8px; border: 1px solid #cbd5e1; width: 11%;">جمع (ریال)</th>
+              <th style="padding: 8px; border: 1px solid #cbd5e1; width: 11%;">مقدار و واحد</th>
+              <th style="padding: 8px; border: 1px solid #cbd5e1; width: 10%;">کیلو سفارش</th>
+              <th style="padding: 8px; border: 1px solid #cbd5e1; width: 11%;">فی آخرین قیمت</th>
+              <th style="padding: 8px; border: 1px solid #cbd5e1; width: 12%;">مبلغ سفارش</th>
               <th style="padding: 8px; border: 1px solid #cbd5e1; width: 11%;">وضعیت / تحویل</th>
             </tr>
           </thead>
           <tbody>
             ${rowsHtml}
             <tr style="background: #f8fafc; font-weight: bold;">
-              <td colspan="6" style="padding: 10px; border: 1px solid #cbd5e1; text-align: left;">جمع کل برآوردی سفارش:</td>
-              <td colspan="2" style="padding: 10px; border: 1px solid #cbd5e1; text-align: left; font-family: monospace;">${toPersianDigits(formatWithCommas(order.totalBill))} ریال</td>
+              <td colspan="4" style="padding: 10px; border: 1px solid #cbd5e1; text-align: left;">جمع کل سفارش:</td>
+              <td style="padding: 10px; border: 1px solid #cbd5e1; text-align: center; font-family: monospace;">${computedOrderWeight > 0 ? `${toPersianDigits(computedOrderWeight)} کیلو` : '—'}</td>
+              <td style="padding: 10px; border: 1px solid #cbd5e1;"></td>
+              <td colspan="2" style="padding: 10px; border: 1px solid #cbd5e1; text-align: left; font-family: monospace;">${toPersianDigits(formatWithCommas(computedOrderTotal))} ریال</td>
             </tr>
           </tbody>
         </table>
@@ -1830,16 +1871,17 @@ export default function ProcurementManagement({
               <th style="padding: 8px; border: 1px solid #cbd5e1;">درخواست / تاریخ</th>
               <th style="padding: 8px; border: 1px solid #cbd5e1;">نام کالا</th>
               <th style="padding: 8px; border: 1px solid #cbd5e1;">تامین‌کننده و تماس</th>
-              <th style="padding: 8px; border: 1px solid #cbd5e1;">بسته‌بندی / وزن</th>
-              <th style="padding: 8px; border: 1px solid #cbd5e1;">سفارش</th>
-              <th style="padding: 8px; border: 1px solid #cbd5e1;">آخرین قیمت</th>
+              <th style="padding: 8px; border: 1px solid #cbd5e1;">مقدار و واحد</th>
+              <th style="padding: 8px; border: 1px solid #cbd5e1;">کیلو سفارش</th>
+              <th style="padding: 8px; border: 1px solid #cbd5e1;">فی / مبلغ سفارش</th>
               <th style="padding: 8px; border: 1px solid #cbd5e1;">وضعیت و تایید تحویل</th>
             </tr>
           </thead>
           <tbody>
             ${filteredReportRows
-              .map(
-                row => `
+              .map(row => {
+                const pkgSummary = formatCatalogPackagingSummary(row.packageType, row.qtyPerPackage, row.weightPerPackage);
+                return `
               <tr>
                 <td style="padding: 7px; border: 1px solid #cbd5e1;">
                   <strong>${row.orderTitle}</strong>
@@ -1847,32 +1889,34 @@ export default function ProcurementManagement({
                 </td>
                 <td style="padding: 7px; border: 1px solid #cbd5e1;">
                   <strong>${row.name}</strong>
-                  <div style="font-size: 9.5px; color: #475569;">کد: ${row.code}</div>
+                  <div style="font-size: 9.5px; color: #475569;">کد: ${row.code} · واحد کالا: ${row.unit}${pkgSummary ? ` · ${pkgSummary}` : ''}</div>
+                  ${row.rawLine.rowNotes ? `<div style="font-size: 9.5px; color: #334155; margin-top: 2px;">توضیح: ${row.rawLine.rowNotes}</div>` : ''}
                 </td>
                 <td style="padding: 7px; border: 1px solid #cbd5e1;">
                   <strong>${row.supplierName}</strong>
-                  <div style="font-size: 9.5px; color: #475569;">${toPersianDigits(row.supplierPhone)}</div>
-                </td>
-                <td style="padding: 7px; border: 1px solid #cbd5e1; text-align: center;">
-                  ${row.orderWeightKg && row.orderWeightKg > 0 ? `${toPersianDigits(row.orderWeightKg)} کیلو` : `${toPersianDigits(row.qtyPerPackage)} ${row.packageType}`}
+                  ${row.supplierPhone !== 'ثبت نشده' ? `<div style="font-size: 9.5px; color: #475569;">${toPersianDigits(row.supplierPhone)}</div>` : ''}
                 </td>
                 <td style="padding: 7px; border: 1px solid #cbd5e1; text-align: center; font-weight: bold;">
                   ${row.qtyProposed > 0 ? `${toPersianDigits(row.qtyProposed)} ${row.orderUnit}` : '—'}
                 </td>
+                <td style="padding: 7px; border: 1px solid #cbd5e1; text-align: center; font-weight: bold;">
+                  ${row.orderWeightKg && row.orderWeightKg > 0 ? `${toPersianDigits(row.orderWeightKg)} کیلو` : '—'}
+                </td>
                 <td style="padding: 7px; border: 1px solid #cbd5e1; text-align: left; font-family: monospace;">
-                  ${toPersianDigits(formatWithCommas(row.lastPurchasePrice))}
+                  <div>${toPersianDigits(formatWithCommas(row.estimatedCostPerUnit))}</div>
+                  <div style="font-weight: bold; color: #047857;">کل: ${toPersianDigits(formatWithCommas(row.totalEstimatedCost))}</div>
                 </td>
                 <td style="padding: 7px; border: 1px solid #cbd5e1; text-align: center;">
                   <strong>${statusTextMap[row.itemStatus]}</strong>
                   ${
                     row.itemStatus === 'received'
-                      ? `<div style="font-size: 9.5px; color: #166534;">تحویل: ${toPersianDigits(row.receivedQty ?? row.qtyProposed)} · ${row.receivedBy || '-'} (${toPersianDigits(row.receivedAt || '')})</div>`
+                      ? `<div style="font-size: 9.5px; color: #166534;">تحویل: ${toPersianDigits(row.receivedQty ?? (row.qtyProposed > 0 ? row.qtyProposed : row.orderWeightKg || 0))} · ${row.receivedBy || '-'} (${toPersianDigits(row.receivedAt || '')})</div>`
                       : ''
                   }
                 </td>
               </tr>
-            `
-              )
+            `;
+              })
               .join('')}
           </tbody>
         </table>
@@ -3221,21 +3265,24 @@ export default function ProcurementManagement({
                     <table className="w-full text-right border-collapse min-w-[1040px]">
                       <thead>
                         <tr className="bg-slate-100 dark:bg-slate-950 text-slate-700 dark:text-slate-300 text-[11px] font-extrabold border-b border-slate-200 dark:border-slate-800">
-                          <th className="p-3 w-[14%]">سفارش / تاریخ</th>
-                          <th className="p-3 w-[18%]">کالا و مشخصات</th>
-                          <th className="p-3 w-[17%]">تامین‌کننده</th>
-                          <th className="p-3 text-center w-[12%]">بسته‌بندی و وزن</th>
-                          <th className="p-3 text-center w-[9%]">میزان سفارش</th>
-                          <th className="p-3 text-left w-[12%]">آخرین قیمت / برآورد</th>
+                          <th className="p-3 w-[13%]">سفارش / تاریخ</th>
+                          <th className="p-3 w-[20%]">کالا و مشخصات</th>
+                          <th className="p-3 w-[16%]">تامین‌کننده</th>
+                          <th className="p-3 text-center w-[10%]">مقدار و واحد</th>
+                          <th className="p-3 text-center w-[9%]">کیلو سفارش</th>
+                          <th className="p-3 text-left w-[14%]">فی / مبلغ سفارش</th>
                           <th className="p-3 text-center w-[18%]">چرخه خرید و تایید دریافت</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-xs">
                         {filteredReportRows.map(row => {
+                          const targetQty = row.qtyProposed > 0 ? row.qtyProposed : (row.orderWeightKg || 0);
                           const hasDiscrepancy =
                             row.itemStatus === 'received' &&
                             row.receivedQty !== undefined &&
-                            row.receivedQty !== row.qtyProposed;
+                            targetQty > 0 &&
+                            row.receivedQty !== targetQty;
+                          const pkgSummary = formatCatalogPackagingSummary(row.packageType, row.qtyPerPackage, row.weightPerPackage);
 
                           return (
                             <tr key={`${row.orderId}-${row.lineId}`} className="hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors">
@@ -3250,13 +3297,15 @@ export default function ProcurementManagement({
                               </td>
 
                               <td className="p-3">
-                                <div className="font-black text-slate-900 dark:text-white">{row.name}</div>
-                                <div className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-0.5">
-                                  <span className="font-mono">{row.code}</span> · {row.isProduct ? 'محصول آماده' : 'ماده اولیه'}
+                                <div className="font-black text-slate-900 dark:text-white leading-snug whitespace-normal break-words">{row.name}</div>
+                                <div className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-0.5 flex flex-wrap items-center gap-x-1.5">
+                                  <span className="font-mono">{row.code}</span>
+                                  <span>· واحد کالا: {row.unit}</span>
+                                  {pkgSummary && <span>· {pkgSummary}</span>}
                                 </div>
                                 {row.rawLine.rowNotes && (
-                                  <div className="text-[10px] text-slate-600 dark:text-slate-400 mt-1 italic">
-                                    نکته: {row.rawLine.rowNotes}
+                                  <div className="text-[10.5px] text-slate-600 dark:text-slate-300 mt-1">
+                                    توضیح: {row.rawLine.rowNotes}
                                   </div>
                                 )}
                               </td>
@@ -3271,42 +3320,34 @@ export default function ProcurementManagement({
                                 )}
                               </td>
 
-                              <td className="p-3 text-center">
-                                {row.orderWeightKg && row.orderWeightKg > 0 ? (
-                                  <div className="font-mono font-bold text-sky-700 dark:text-sky-400 text-[11.5px]">
-                                    {toPersianDigits(row.orderWeightKg)} <span className="font-sans text-[10px]">کیلو</span>
-                                  </div>
-                                ) : (
-                                  <>
-                                    <div className="font-bold text-slate-800 dark:text-slate-200 text-[11px]">
-                                      {toPersianDigits(row.qtyPerPackage)} {row.packageType}
-                                    </div>
-                                    <div className="text-[10.5px] font-mono text-slate-500 dark:text-slate-400 mt-0.5">
-                                      {row.weightPerPackage > 0 ? `بسته ${toPersianDigits(row.weightPerPackage)} kg` : '-'}
-                                      {row.estimatedWeightKg > 0 ? ` · کل ${toPersianDigits(row.estimatedWeightKg)} kg` : ''}
-                                    </div>
-                                  </>
-                                )}
-                              </td>
-
-                              <td className="p-3 text-center font-mono font-black text-slate-900 dark:text-white">
+                              <td className="p-3 text-center font-mono font-black text-slate-900 dark:text-white tabular-nums">
                                 {row.qtyProposed > 0 ? (
                                   <>
                                     {toPersianDigits(row.qtyProposed)}{' '}
-                                    <span className="font-sans font-bold text-[10.5px] text-slate-500">{row.orderUnit}</span>
+                                    <span className="font-sans font-bold text-[10.5px] text-slate-500 dark:text-slate-400">{row.orderUnit}</span>
                                   </>
                                 ) : (
-                                  <span className="text-slate-500">—</span>
+                                  <span className="text-slate-400 dark:text-slate-500">—</span>
                                 )}
                               </td>
 
-                              <td className="p-3 text-left font-mono">
+                              <td className="p-3 text-center font-mono font-bold tabular-nums">
+                                {row.orderWeightKg && row.orderWeightKg > 0 ? (
+                                  <span className="text-sky-700 dark:text-sky-400">
+                                    {toPersianDigits(row.orderWeightKg)} <span className="font-sans text-[10px]">کیلو</span>
+                                  </span>
+                                ) : (
+                                  <span className="text-slate-400 dark:text-slate-500">—</span>
+                                )}
+                              </td>
+
+                              <td className="p-3 text-left font-mono tabular-nums">
                                 <div className="font-bold text-slate-900 dark:text-white">
                                   {toPersianDigits(formatWithCommas(row.estimatedCostPerUnit))}
                                   <span className="text-[9.5px] font-sans font-normal text-slate-500 mr-1">ریال</span>
                                 </div>
                                 <div className="text-[10.5px] text-emerald-700 dark:text-emerald-400 font-bold mt-0.5">
-                                  کل: {toPersianDigits(formatWithCommas(row.totalEstimatedCost))}
+                                  مبلغ: {toPersianDigits(formatWithCommas(row.totalEstimatedCost))}
                                 </div>
                               </td>
 
@@ -3381,12 +3422,14 @@ export default function ProcurementManagement({
                                   </div>
                                 )}
 
-                                {row.itemStatus === 'received' && (
+                                {row.itemStatus === 'received' && (() => {
+                                  const displayUnit = row.qtyProposed > 0 ? row.orderUnit : (row.orderWeightKg && row.orderWeightKg > 0 ? 'کیلو' : row.unit);
+                                  return (
                                   <div className="text-center space-y-1">
                                     <div className="text-[11px] font-extrabold text-emerald-700 dark:text-emerald-400 flex items-center justify-center gap-1">
                                       <Check className="h-3.5 w-3.5 shrink-0" />
                                       <span>
-                                        تحویل: {toPersianDigits(row.receivedQty ?? row.qtyProposed)} {row.unit}
+                                        تحویل: {toPersianDigits(row.receivedQty ?? targetQty)} {displayUnit}
                                       </span>
                                     </div>
                                     <div className="text-[10px] text-slate-600 dark:text-slate-400">
@@ -3395,7 +3438,7 @@ export default function ProcurementManagement({
                                     </div>
                                     {hasDiscrepancy && (
                                       <div className="text-[10px] font-bold text-rose-700 dark:text-rose-400">
-                                        اختلاف با سفارش: {toPersianDigits((row.receivedQty || 0) - row.qtyProposed)} {row.unit}
+                                        اختلاف با سفارش: {toPersianDigits((row.receivedQty || 0) - targetQty)} {displayUnit}
                                       </div>
                                     )}
                                     {row.isOrderActive && (
@@ -3408,7 +3451,8 @@ export default function ProcurementManagement({
                                       </button>
                                     )}
                                   </div>
-                                )}
+                                  );
+                                })()}
                               </td>
                             </tr>
                           );
@@ -3419,20 +3463,22 @@ export default function ProcurementManagement({
 
                   {/* Mobile Report Cards */}
                   <div className="lg:hidden space-y-3">
-                    {filteredReportRows.map(row => (
+                    {filteredReportRows.map(row => {
+                      const pkgSummary = formatCatalogPackagingSummary(row.packageType, row.qtyPerPackage, row.weightPerPackage);
+                      return (
                       <div
                         key={`${row.orderId}-${row.lineId}`}
                         className="p-3.5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 space-y-2.5"
                       >
                         <div className="flex items-start justify-between gap-2">
-                          <div>
-                            <div className="text-xs font-black text-slate-900 dark:text-white">{row.name}</div>
+                          <div className="min-w-0">
+                            <div className="text-xs font-black text-slate-900 dark:text-white leading-snug whitespace-normal break-words">{row.name}</div>
                             <div className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-0.5">
                               {row.orderTitle} · {toPersianDigits(row.orderDate)}
                               {!row.isOrderActive && <span className="text-amber-700 dark:text-amber-400 font-bold mr-1">· غیرفعال</span>}
                             </div>
                           </div>
-                          <span className="font-mono font-black text-xs text-slate-900 dark:text-white shrink-0">
+                          <span className="font-mono font-black text-xs text-slate-900 dark:text-white shrink-0 tabular-nums">
                             {row.qtyProposed > 0 ? `${toPersianDigits(row.qtyProposed)} ${row.orderUnit}` : ''}
                             {row.orderWeightKg && row.orderWeightKg > 0
                               ? `${row.qtyProposed > 0 ? ' · ' : ''}${toPersianDigits(row.orderWeightKg)} کیلو`
@@ -3450,13 +3496,30 @@ export default function ProcurementManagement({
                           <span className="text-slate-500">
                             · واحد کالا: {row.unit}
                           </span>
+                          {pkgSummary && (
+                            <span className="text-slate-500">· {pkgSummary}</span>
+                          )}
                         </div>
 
-                        <div className="flex items-center justify-between text-[11px] font-mono pt-1 border-t border-slate-200 dark:border-slate-800">
-                          <span className="text-slate-500 font-sans">برآورد کل:</span>
-                          <strong className="text-emerald-700 dark:text-emerald-400">
-                            {toPersianDigits(formatWithCommas(row.totalEstimatedCost))} ریال
-                          </strong>
+                        {row.rawLine.rowNotes && (
+                          <div className="text-[11px] text-slate-600 dark:text-slate-300">
+                            توضیح: {row.rawLine.rowNotes}
+                          </div>
+                        )}
+
+                        <div className="flex items-center justify-between text-[11px] font-mono pt-1.5 border-t border-slate-200 dark:border-slate-800 tabular-nums">
+                          <span className="text-slate-500 dark:text-slate-400">
+                            فی:{' '}
+                            <strong className="text-slate-800 dark:text-slate-200">
+                              {toPersianDigits(formatWithCommas(row.estimatedCostPerUnit))}
+                            </strong>
+                          </span>
+                          <span className="text-slate-500 dark:text-slate-400">
+                            مبلغ:{' '}
+                            <strong className="text-emerald-700 dark:text-emerald-400">
+                              {toPersianDigits(formatWithCommas(row.totalEstimatedCost))} ریال
+                            </strong>
+                          </span>
                         </div>
 
                         {row.itemStatus === 'pending' && (
@@ -3517,7 +3580,8 @@ export default function ProcurementManagement({
                         {row.itemStatus === 'received' && (
                           <div className="flex items-center justify-between pt-1 text-[11px] text-emerald-700 dark:text-emerald-400 font-bold">
                             <span>
-                              تحویل: {toPersianDigits(row.receivedQty ?? row.qtyProposed)} {row.unit} · {row.receivedBy || '-'}
+                              تحویل: {toPersianDigits(row.receivedQty ?? (row.qtyProposed > 0 ? row.qtyProposed : row.orderWeightKg || 0))}{' '}
+                              {row.qtyProposed > 0 ? row.orderUnit : (row.orderWeightKg && row.orderWeightKg > 0 ? 'کیلو' : row.unit)} · {row.receivedBy || '-'}
                             </span>
                             {row.isOrderActive && (
                               <button
@@ -3531,7 +3595,8 @@ export default function ProcurementManagement({
                           </div>
                         )}
                       </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </>
               )}
@@ -3591,24 +3656,43 @@ export default function ProcurementManagement({
                     </div>
 
                     <div className="divide-y divide-slate-200 dark:divide-slate-800">
-                      {group.rows.map(row => (
+                      {group.rows.map(row => {
+                        const pkgSummary = formatCatalogPackagingSummary(row.packageType, row.qtyPerPackage, row.weightPerPackage);
+                        return (
                         <div
                           key={`${row.orderId}-${row.lineId}`}
                           className="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-slate-50/70 dark:bg-slate-950"
                         >
-                          <div className="space-y-0.5">
-                            <div className="text-xs font-black text-slate-900 dark:text-white">
-                              {row.name}
-                              <span className="font-mono font-bold text-rose-700 dark:text-rose-400 mr-2">
-                                {row.qtyProposed > 0 ? `${toPersianDigits(row.qtyProposed)} ${row.orderUnit}` : ''}
-                                {row.orderWeightKg && row.orderWeightKg > 0
-                                  ? `${row.qtyProposed > 0 ? ' · ' : ''}${toPersianDigits(row.orderWeightKg)} کیلو`
-                                  : ''}
+                          <div className="space-y-1 min-w-0">
+                            <div className="text-xs font-black text-slate-900 dark:text-white flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                              <span className="leading-snug whitespace-normal break-words">{row.name}</span>
+                              {row.qtyProposed > 0 && (
+                                <span className="font-mono font-bold text-rose-700 dark:text-rose-400 tabular-nums">
+                                  {toPersianDigits(row.qtyProposed)} {row.orderUnit}
+                                </span>
+                              )}
+                              {row.orderWeightKg && row.orderWeightKg > 0 && (
+                                <span className="font-mono font-bold text-sky-700 dark:text-sky-400 tabular-nums">
+                                  {toPersianDigits(row.orderWeightKg)} کیلو
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[10.5px] text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                              <span>{row.orderTitle} ({toPersianDigits(row.orderDate)})</span>
+                              <span>· واحد کالا: {row.unit}</span>
+                              {pkgSummary && <span>· {pkgSummary}</span>}
+                              <span className="font-mono tabular-nums">
+                                · فی: {toPersianDigits(formatWithCommas(row.estimatedCostPerUnit))}
+                              </span>
+                              <span className="font-mono font-bold text-emerald-700 dark:text-emerald-400 tabular-nums">
+                                · مبلغ: {toPersianDigits(formatWithCommas(row.totalEstimatedCost))} ریال
                               </span>
                             </div>
-                            <div className="text-[10.5px] text-slate-500 dark:text-slate-400">
-                              {row.orderTitle} ({toPersianDigits(row.orderDate)}) · واحد کالا: {row.unit} · آخرین قیمت {toPersianDigits(formatWithCommas(row.lastPurchasePrice))} ریال
-                            </div>
+                            {row.rawLine.rowNotes && (
+                              <div className="text-[10.5px] text-slate-600 dark:text-slate-300">
+                                توضیح: {row.rawLine.rowNotes}
+                              </div>
+                            )}
                           </div>
 
                           <div className="flex items-center gap-2 shrink-0">
@@ -3651,12 +3735,14 @@ export default function ProcurementManagement({
                             )}
                             {row.itemStatus === 'received' && (
                               <span className="text-[11px] font-bold text-emerald-700 dark:text-emerald-400">
-                                ✓ تحویل {toPersianDigits(row.receivedQty ?? row.qtyProposed)} ({row.receivedBy})
+                                ✓ تحویل {toPersianDigits(row.receivedQty ?? (row.qtyProposed > 0 ? row.qtyProposed : row.orderWeightKg || 0))}{' '}
+                                {row.qtyProposed > 0 ? row.orderUnit : (row.orderWeightKg && row.orderWeightKg > 0 ? 'کیلو' : row.unit)} ({row.receivedBy})
                               </span>
                             )}
                           </div>
                         </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   </div>
                 ))
@@ -3749,10 +3835,10 @@ export default function ProcurementManagement({
             </div>
           ) : (
             <div className="border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden bg-white dark:bg-slate-900 overflow-x-auto">
-              <table className="w-full text-right border-collapse min-w-[820px]">
+              <table className="w-full text-right border-collapse min-w-[900px]">
                 <thead>
                   <tr className="bg-slate-100 dark:bg-slate-950 text-slate-700 dark:text-slate-300 text-[11px] font-extrabold border-b border-slate-200 dark:border-slate-800">
-                    <th className="p-3 text-center w-[5%]">
+                    <th className="p-3 text-center w-[4%]">
                       <input
                         type="checkbox"
                         checked={allDisplayedBacklogSelected}
@@ -3761,19 +3847,20 @@ export default function ProcurementManagement({
                         aria-label="انتخاب همه اقلام جامانده"
                       />
                     </th>
-                    <th className="p-3 w-[18%]">سفارش مبدا / تاریخ</th>
-                    <th className="p-3 w-[20%]">نام کالا</th>
-                    <th className="p-3 w-[17%]">تامین‌کننده</th>
-                    <th className="p-3 text-center w-[13%]">بسته‌بندی و وزن</th>
-                    <th className="p-3 text-center w-[10%]">مقدار سفارش</th>
-                    <th className="p-3 text-left w-[10%]">آخرین قیمت</th>
-                    <th className="p-3 text-center w-[12%]">اقدام سریع</th>
+                    <th className="p-3 w-[16%]">سفارش مبدا / تاریخ</th>
+                    <th className="p-3 w-[22%]">نام کالا</th>
+                    <th className="p-3 w-[16%]">تامین‌کننده</th>
+                    <th className="p-3 text-center w-[10%]">مقدار و واحد</th>
+                    <th className="p-3 text-center w-[9%]">کیلو سفارش</th>
+                    <th className="p-3 text-left w-[12%]">فی / مبلغ سفارش</th>
+                    <th className="p-3 text-center w-[11%]">اقدام سریع</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-xs">
                   {displayedBacklogRows.map(row => {
                     const rowKey = `${row.orderId}::${row.lineId}`;
                     const checked = !!selectedBacklogKeys[rowKey];
+                    const pkgSummary = formatCatalogPackagingSummary(row.packageType, row.qtyPerPackage, row.weightPerPackage);
                     return (
                       <tr
                         key={rowKey}
@@ -3801,8 +3888,17 @@ export default function ProcurementManagement({
                           </div>
                         </td>
                         <td className="p-3">
-                          <div className="font-black text-slate-900 dark:text-white">{row.name}</div>
-                          <div className="text-[10.5px] text-slate-500 font-mono">{row.code}</div>
+                          <div className="font-black text-slate-900 dark:text-white leading-snug whitespace-normal break-words">{row.name}</div>
+                          <div className="text-[10.5px] text-slate-500 flex flex-wrap items-center gap-x-1.5 mt-0.5">
+                            <span className="font-mono">{row.code}</span>
+                            <span>· واحد کالا: {row.unit}</span>
+                            {pkgSummary && <span>· {pkgSummary}</span>}
+                          </div>
+                          {row.rawLine.rowNotes && (
+                            <div className="text-[10.5px] text-slate-600 dark:text-slate-300 mt-1">
+                              توضیح: {row.rawLine.rowNotes}
+                            </div>
+                          )}
                         </td>
                         <td className="p-3">
                           <div className="font-bold text-slate-800 dark:text-slate-200">{row.supplierName}</div>
@@ -3810,19 +3906,32 @@ export default function ProcurementManagement({
                             <div className="text-[10.5px] font-mono text-slate-500">{toPersianDigits(row.supplierPhone)}</div>
                           )}
                         </td>
-                        <td className="p-3 text-center text-[11px] text-slate-700 dark:text-slate-300">
-                          {toPersianDigits(row.qtyPerPackage)} {row.packageType}
-                          {row.weightPerPackage > 0 && (
-                            <span className="block font-mono text-[10px] text-slate-500">
-                              {toPersianDigits(row.weightPerPackage)} kg
-                            </span>
+                        <td className="p-3 text-center font-mono font-black text-slate-900 dark:text-white tabular-nums">
+                          {row.qtyProposed > 0 ? (
+                            <>
+                              {toPersianDigits(row.qtyProposed)}{' '}
+                              <span className="font-sans text-[10.5px] font-bold text-slate-500 dark:text-slate-400">{row.orderUnit}</span>
+                            </>
+                          ) : (
+                            <span className="text-slate-400 dark:text-slate-500">—</span>
                           )}
                         </td>
-                        <td className="p-3 text-center font-mono font-black text-slate-900 dark:text-white">
-                          {toPersianDigits(row.qtyProposed)} <span className="font-sans text-[10.5px] text-slate-500">{row.unit}</span>
+                        <td className="p-3 text-center font-mono font-bold tabular-nums">
+                          {row.orderWeightKg && row.orderWeightKg > 0 ? (
+                            <span className="text-sky-700 dark:text-sky-400">
+                              {toPersianDigits(row.orderWeightKg)} <span className="font-sans text-[10px]">کیلو</span>
+                            </span>
+                          ) : (
+                            <span className="text-slate-400 dark:text-slate-500">—</span>
+                          )}
                         </td>
-                        <td className="p-3 text-left font-mono font-bold text-emerald-700 dark:text-emerald-400">
-                          {toPersianDigits(formatWithCommas(row.lastPurchasePrice))}
+                        <td className="p-3 text-left font-mono tabular-nums">
+                          <div className="font-bold text-slate-900 dark:text-white">
+                            {toPersianDigits(formatWithCommas(row.estimatedCostPerUnit))}
+                          </div>
+                          <div className="text-[10.5px] font-bold text-emerald-700 dark:text-emerald-400 mt-0.5">
+                            مبلغ: {toPersianDigits(formatWithCommas(row.totalEstimatedCost))}
+                          </div>
                         </td>
                         <td className="p-3 text-center">
                           <button
@@ -3882,11 +3991,20 @@ export default function ProcurementManagement({
                 const involvedSupplierNames = Array.from(
                   new Set(
                     lines.map(it => {
-                      const sid = it.supplierId || order.supplierId;
-                      return sid && supplierMap[sid] ? supplierMap[sid].name : 'سفارش آزاد';
+                      const sid = resolveOrderRowSupplierId(order, it);
+                      return sid && supplierMap[sid] ? supplierMap[sid].name : 'بدون تامین‌کننده';
                     })
                   )
                 );
+                const computedOrderBill = lines.reduce((sum, it) => {
+                  const isProduct = !!it.productId;
+                  const refObj = isProduct ? productMap[it.productId!] : rawItemMap[it.rawMaterialId || ''];
+                  const unitCost = it.estimatedCostPerUnit || it.lastPurchasePrice || 0;
+                  return sum + computeRowOrderTotal(it.qtyProposed, it.orderWeightKg, unitCost, refObj?.unit);
+                }, 0);
+                const computedOrderWeightKg =
+                  Math.round(lines.reduce((sum, it) => sum + (it.orderWeightKg && it.orderWeightKg > 0 ? it.orderWeightKg : 0), 0) * 100) /
+                  100;
 
                 return (
                   <div
@@ -3993,9 +4111,16 @@ export default function ProcurementManagement({
                           <span className="text-amber-700 dark:text-amber-400">در انتظار: {toPersianDigits(pendingCnt)}</span>
                           {carriedCnt > 0 && <span className="text-slate-500">منتقل‌شده: {toPersianDigits(carriedCnt)}</span>}
                         </div>
-                        <span className="font-mono font-black text-slate-900 dark:text-white">
-                          جمع کل: {toPersianDigits(formatWithCommas(order.totalBill))} ریال
-                        </span>
+                        <div className="flex flex-wrap items-center gap-3 font-mono font-black text-slate-900 dark:text-white tabular-nums">
+                          {computedOrderWeightKg > 0 && (
+                            <span className="text-sky-700 dark:text-sky-400">
+                              جمع کیلو: {toPersianDigits(computedOrderWeightKg)}
+                            </span>
+                          )}
+                          <span>
+                            جمع کل: {toPersianDigits(formatWithCommas(computedOrderBill))} ریال
+                          </span>
+                        </div>
                       </div>
                       <div className="h-2 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
                         <div
@@ -4007,45 +4132,79 @@ export default function ProcurementManagement({
 
                     {/* Compact Items Table */}
                     <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
-                      <table className="w-full text-right border-collapse min-w-[680px] text-[11.5px]">
+                      <table className="w-full text-right border-collapse min-w-[780px] text-[11.5px]">
                         <thead>
                           <tr className="bg-slate-100/80 dark:bg-slate-950 text-slate-600 dark:text-slate-400 text-[10.5px] font-bold border-b border-slate-200 dark:border-slate-800">
-                            <th className="p-2.5">کالا</th>
-                            <th className="p-2.5">تامین‌کننده</th>
-                            <th className="p-2.5 text-center">بسته‌بندی / وزن</th>
-                            <th className="p-2.5 text-center">میزان سفارش</th>
-                            <th className="p-2.5 text-left">جمع ردیف</th>
-                            <th className="p-2.5 text-center">وضعیت و تحویل</th>
+                            <th className="p-2.5 w-[24%]">کالا</th>
+                            <th className="p-2.5 w-[16%]">تامین‌کننده</th>
+                            <th className="p-2.5 text-center w-[11%]">مقدار و واحد</th>
+                            <th className="p-2.5 text-center w-[10%]">کیلو سفارش</th>
+                            <th className="p-2.5 text-left w-[12%]">فی آخرین قیمت</th>
+                            <th className="p-2.5 text-left w-[13%]">مبلغ سفارش</th>
+                            <th className="p-2.5 text-center w-[14%]">وضعیت و تحویل</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                           {lines.map((it, idx) => {
                             const isProduct = !!it.productId;
                             const refObj = isProduct ? productMap[it.productId!] : rawItemMap[it.rawMaterialId || ''];
-                            const sup = supplierMap[it.supplierId || order.supplierId || ''];
+                            const rowSupId = resolveOrderRowSupplierId(order, it);
+                            const sup = rowSupId ? supplierMap[rowSupId] : undefined;
                             const st = resolveLineStatus(it);
+                            const unit = refObj?.unit || 'واحد';
+                            const displayUnit = it.orderUnit || resolveDefaultOrderUnit(unit, refObj?.packageType);
+                            const kgVal = it.orderWeightKg && it.orderWeightKg > 0 ? it.orderWeightKg : undefined;
+                            const unitCost = it.estimatedCostPerUnit || it.lastPurchasePrice || 0;
+                            const rowTotal = computeRowOrderTotal(it.qtyProposed, kgVal, unitCost, unit);
+                            const pkgSummary = formatCatalogPackagingSummary(refObj?.packageType, refObj?.qtyPerPackage, refObj?.weightPerPackage);
                             return (
                               <tr key={it.lineId || idx}>
-                                <td className="p-2.5 font-bold text-slate-900 dark:text-white">
-                                  {refObj?.name || 'کالای نامشخص'}
+                                <td className="p-2.5">
+                                  <div className="font-bold text-slate-900 dark:text-white leading-snug whitespace-normal break-words">
+                                    {refObj?.name || 'کالای نامشخص'}
+                                  </div>
+                                  <div className="text-[10px] text-slate-500 mt-0.5 flex flex-wrap items-center gap-x-1.5">
+                                    <span>واحد کالا: {unit}</span>
+                                    {pkgSummary && <span>· {pkgSummary}</span>}
+                                  </div>
+                                  {it.rowNotes && (
+                                    <div className="text-[10px] text-slate-600 dark:text-slate-300 mt-0.5">
+                                      توضیح: {it.rowNotes}
+                                    </div>
+                                  )}
                                 </td>
-                                <td className="p-2.5 text-slate-700 dark:text-slate-300">
-                                  {sup?.name || 'سفارش آزاد'}
+                                <td className="p-2.5 text-slate-700 dark:text-slate-300 font-semibold">
+                                  {sup?.name || 'بدون تامین‌کننده'}
                                 </td>
-                                <td className="p-2.5 text-center text-slate-600 dark:text-slate-400">
-                                  {toPersianDigits(refObj?.qtyPerPackage || 1)} {refObj?.packageType || 'کارتن'}
-                                  {(refObj?.weightPerPackage || 0) > 0 ? ` · ${toPersianDigits(refObj?.weightPerPackage)} kg` : ''}
+                                <td className="p-2.5 text-center font-mono font-bold text-slate-900 dark:text-white tabular-nums">
+                                  {it.qtyProposed > 0 ? (
+                                    <>
+                                      {toPersianDigits(it.qtyProposed)}{' '}
+                                      <span className="font-sans text-[10.5px] font-semibold text-slate-500 dark:text-slate-400">{displayUnit}</span>
+                                    </>
+                                  ) : (
+                                    <span className="text-slate-400 dark:text-slate-500">—</span>
+                                  )}
                                 </td>
-                                <td className="p-2.5 text-center font-mono font-bold text-slate-900 dark:text-white">
-                                  {toPersianDigits(it.qtyProposed)} {refObj?.unit || ''}
+                                <td className="p-2.5 text-center font-mono font-bold tabular-nums">
+                                  {kgVal ? (
+                                    <span className="text-sky-700 dark:text-sky-400">
+                                      {toPersianDigits(kgVal)} <span className="font-sans text-[10px]">کیلو</span>
+                                    </span>
+                                  ) : (
+                                    <span className="text-slate-400 dark:text-slate-500">—</span>
+                                  )}
                                 </td>
-                                <td className="p-2.5 text-left font-mono font-bold text-slate-800 dark:text-slate-200">
-                                  {toPersianDigits(formatWithCommas(it.totalEstimatedCost))} ریال
+                                <td className="p-2.5 text-left font-mono text-slate-700 dark:text-slate-300 tabular-nums">
+                                  {toPersianDigits(formatWithCommas(unitCost))}
+                                </td>
+                                <td className="p-2.5 text-left font-mono font-bold text-emerald-700 dark:text-emerald-400 tabular-nums">
+                                  {toPersianDigits(formatWithCommas(rowTotal))} ریال
                                 </td>
                                 <td className="p-2.5 text-center font-bold">
                                   {st === 'received' && (
                                     <span className="text-emerald-700 dark:text-emerald-400">
-                                      تحویل {toPersianDigits(it.receivedQty ?? it.qtyProposed)} ({it.receivedBy || '-'})
+                                      تحویل {toPersianDigits(it.receivedQty ?? (it.qtyProposed > 0 ? it.qtyProposed : kgVal || 0))} ({it.receivedBy || '-'})
                                     </span>
                                   )}
                                   {st === 'purchased' && (
@@ -4104,10 +4263,10 @@ export default function ProcurementManagement({
               </button>
             </div>
 
-            <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs flex items-center justify-between">
+            <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs flex items-center justify-between gap-2">
               <span className="text-slate-600 dark:text-slate-400">مقدار درخواستی سفارش:</span>
-              <strong className="font-mono font-black text-slate-900 dark:text-white">
-                {toPersianDigits(receiptModal.qtyProposed)} {receiptModal.unit}
+              <strong className="font-mono font-black text-slate-900 dark:text-white tabular-nums">
+                {receiptModal.orderQtyLabel}
               </strong>
             </div>
 
