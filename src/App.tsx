@@ -43,6 +43,8 @@ import DatabaseServerPanel from './components/DatabaseServerPanel';
 import DatabaseBackupModal from './components/DatabaseBackupModal';
 import PublicDigitalMenu from './components/PublicDigitalMenu';
 import DigitalMenuAdmin from './components/DigitalMenuAdmin';
+import PublicOnlineStore from './components/PublicOnlineStore';
+import OnlineStoreAdmin from './components/OnlineStoreAdmin';
 import { performDatabaseBackup } from './services/backupService';
 import { testSqlServerConnection, pushToSqlServer, pullFromSqlServer, downloadSqlServerDDLScript } from './services/sqlServerService';
 import { exportDatabaseToExcel, importExcelToDatabase, exportDibalDataToExcel, importDibalDataFromExcel } from './utils/excelService';
@@ -99,7 +101,7 @@ import {
   Database, RefreshCw, LogOut, ChevronDown, CheckCircle, AlertTriangle, 
   Settings, FolderKanban, ShieldAlert, Wifi, WifiOff, FileJson, Upload, LayoutDashboard,
   Boxes, Users2, LineChart, Banknote, FileCheck, Landmark, GraduationCap, Coins, Download, Cloud, Check,
-  Trash2, Calendar, Scale, Users, Server, HardDrive, Link, Copy, MoreVertical, X, Sun, Moon, QrCode, Building2
+  Trash2, Calendar, Scale, Users, Server, HardDrive, Link, Copy, MoreVertical, X, Sun, Moon, QrCode, Building2, ShoppingBag
 } from 'lucide-react';
 import {
   toPersianDigits,
@@ -120,6 +122,38 @@ function extractPublicMenuBranchParam(pathname: string, search = ''): string | u
   if (normalized.startsWith('/menu/')) {
     const seg = normalized.slice('/menu/'.length).split('/')[0];
     if (seg) {
+      try {
+        return decodeURIComponent(seg).trim() || undefined;
+      } catch {
+        return seg.trim() || undefined;
+      }
+    }
+  }
+  try {
+    const params = new URLSearchParams(search);
+    const qBranch = (params.get('branch') || '').trim();
+    if (qBranch) return qBranch;
+  } catch {
+    // ignore
+  }
+  return undefined;
+}
+
+function isPublicShopPath(pathname: string): boolean {
+  const normalized = pathname.replace(/\/+$/, '') || '/';
+  return normalized === '/shop' || normalized.startsWith('/shop/');
+}
+
+function isPublicShopTrackPath(pathname: string): boolean {
+  const normalized = pathname.replace(/\/+$/, '') || '/';
+  return normalized === '/shop/track';
+}
+
+function extractPublicShopBranchParam(pathname: string, search = ''): string | undefined {
+  const normalized = pathname.replace(/\/+$/, '') || '/';
+  if (normalized.startsWith('/shop/') && normalized !== '/shop/track') {
+    const seg = normalized.slice('/shop/'.length).split('/')[0];
+    if (seg && seg !== 'track') {
       try {
         return decodeURIComponent(seg).trim() || undefined;
       } catch {
@@ -158,6 +192,16 @@ export default function App() {
     return <PublicDigitalMenu branchParam={extractPublicMenuBranchParam(pathname, searchStr)} />;
   }
 
+  if (isPublicShopPath(pathname)) {
+    return (
+      <PublicOnlineStore
+        branchParam={extractPublicShopBranchParam(pathname, searchStr)}
+        initialView={isPublicShopTrackPath(pathname) ? 'track' : 'shop'}
+        searchStr={searchStr}
+      />
+    );
+  }
+
   return (
     <ToastProvider>
       <ErpApplication
@@ -169,16 +213,31 @@ export default function App() {
             setSearchStr('');
           }
         }}
+        onOpenPublicShop={(branchSlug?: string) => {
+          if (typeof window !== 'undefined') {
+            const targetPath = branchSlug ? `/shop/${encodeURIComponent(branchSlug)}` : '/shop';
+            window.history.pushState({}, '', targetPath);
+            setPathname(targetPath);
+            setSearchStr('');
+          }
+        }}
       />
     </ToastProvider>
   );
 }
 
-function ErpApplication({ onOpenPublicMenu }: { onOpenPublicMenu: (branchSlug?: string) => void }) {
+function ErpApplication({
+  onOpenPublicMenu,
+  onOpenPublicShop,
+}: {
+  onOpenPublicMenu: (branchSlug?: string) => void;
+  onOpenPublicShop: (branchSlug?: string) => void;
+}) {
   const { isDark, toggleTheme } = useTheme();
   const feedback = useErpFeedback();
   const [db, setDb] = useState<AppDatabase | null>(null);
   const [currentUser, setCurrentUser] = useState<User | null>(null);
+  const [onlineStoreRefreshTick, setOnlineStoreRefreshTick] = useState(0);
 
   // Multi-Branch States
   const [branches, setBranches] = useState<BranchStatusItem[]>(() => getLocalBranches());
@@ -1516,6 +1575,15 @@ function ErpApplication({ onOpenPublicMenu }: { onOpenPublicMenu: (branchSlug?: 
             }
           }
         }).catch(() => {});
+      } else if (evt.type === 'online_order_created' || evt.type === 'online_order_updated') {
+        setOnlineStoreRefreshTick((t) => t + 1);
+        if (evt.type === 'online_order_created' && canAccessTab(currentUser, 'online_store')) {
+          feedback.info(
+            evt.orderCode
+              ? `سفارش آنلاین جدید ثبت شد (کد: ${evt.orderCode})`
+              : 'سفارش آنلاین جدید در فروشگاه ثبت شد.'
+          );
+        }
       }
     };
 
@@ -2034,6 +2102,7 @@ function ErpApplication({ onOpenPublicMenu }: { onOpenPublicMenu: (branchSlug?: 
     { id: 'expenses', label: 'هزینه‌ها و مخارج سربار', shortLabel: 'هزینه‌ها و سربار', icon: <Landmark className="h-4.5 w-4.5 shrink-0" /> },
     { id: 'dibal_scale', label: 'مدیریت ترازوی دیبال (Dibal M-525)', shortLabel: 'ترازوی دیبال', icon: <Scale className="h-4.5 w-4.5 shrink-0" /> },
     { id: 'digital_menu', label: 'منوی دیجیتال کافه (QR)', shortLabel: 'منوی دیجیتال', icon: <QrCode className="h-4.5 w-4.5 text-emerald-400 shrink-0" /> },
+    { id: 'online_store', label: 'فروشگاه آنلاین و سفارش‌ها', shortLabel: 'فروشگاه آنلاین', icon: <ShoppingBag className="h-4.5 w-4.5 text-amber-400 shrink-0" /> },
     { id: 'cloud_sync', label: 'دیتابیس، کاربران و PostgreSQL', shortLabel: 'دیتابیس و کاربران', icon: <Server className="h-4.5 w-4.5 text-emerald-400 shrink-0" /> },
   ];
 
@@ -2803,6 +2872,18 @@ function ErpApplication({ onOpenPublicMenu }: { onOpenPublicMenu: (branchSlug?: 
               onOpenPublicPreview={() =>
                 onOpenPublicMenu(activeBranch && !activeBranch.isDefault ? activeBranch.slug : undefined)
               }
+            />
+          )}
+
+          {/* Online Storefront & Orders Management View */}
+          {activeTab === 'online_store' && db && (
+            <OnlineStoreAdmin
+              db={db}
+              activePeriodId={activePeriodId}
+              activeBranchId={activeBranchId}
+              activeBranchSlug={activeBranch && !activeBranch.isDefault ? activeBranch.slug : undefined}
+              onOpenPublicShop={onOpenPublicShop}
+              refreshTrigger={onlineStoreRefreshTick}
             />
           )}
 

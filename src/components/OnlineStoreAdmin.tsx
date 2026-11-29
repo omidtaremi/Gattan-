@@ -1,0 +1,1487 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * ERP Module: Online Storefront Management (فروشگاه آنلاین و سفارش‌ها)
+ * Sub-tabs (RBAC-aware):
+ *  - orders: Live orders inbox, courier dispatch, POS-on-delivery confirmation, thermal print & production link
+ *  - inventory: Per-branch daily sales cap & online sellable stock on top of existing ERP products
+ *  - delivery: Branch store settings, working hours, delivery zones & fees, time slots
+ *  - payments: Iranian gateway configs (Zarinpal v4 / IDPay v1.1) & payment transactions ledger
+ */
+
+import React, { useEffect, useMemo, useState, useCallback } from 'react';
+import {
+  ShoppingBag,
+  Truck,
+  Package,
+  CreditCard,
+  RefreshCw,
+  Printer,
+  CheckCircle2,
+  XCircle,
+  ExternalLink,
+  Copy,
+  Check,
+  Search,
+  Plus,
+  Trash2,
+  Save,
+  RotateCcw,
+  ChefHat,
+  ShieldCheck,
+  AlertTriangle,
+  Clock,
+  Store,
+  X,
+} from 'lucide-react';
+import type { AppDatabase } from '../types';
+import { formatMoneyFa, toFaDigits } from '../shared/currency';
+import {
+  ALLOWED_ORDER_TRANSITIONS,
+  DELIVERY_STATUS_LABELS,
+  ORDER_STATUS_LABELS,
+  PAYMENT_METHOD_LABELS,
+  PAYMENT_STATUS_LABELS,
+  type DeliveryZoneConfig,
+  type OnlineBranchSettings,
+  type OnlineOrderRecord,
+  type OnlineOrderStatus,
+  type OnlinePaymentTxRecord,
+  type OnlineProductInventoryRecord,
+  type PaymentGatewayProvider,
+  type PaymentGatewayPublicConfig,
+} from '../shared/onlineStore';
+import {
+  assignOnlineDeliveryApi,
+  confirmPosPaymentApi,
+  enqueueOnlineOrderPrintApi,
+  fetchOnlineInventory,
+  fetchOnlineOrderDetailAdmin,
+  fetchOnlineOrdersAdmin,
+  fetchOnlineStoreSettings,
+  fetchPaymentGatewaysAdmin,
+  linkOrderToProductionApi,
+  resetDailyInventoryApi,
+  saveOnlineProductInventory,
+  saveOnlineStoreSettings,
+  savePaymentGatewayAdmin,
+  updateOnlineOrderStatusApi,
+} from '../services/onlineStoreService';
+import { resolveLiveErpPriceRials } from '../shared/digitalMenu';
+import { ModuleHeader, ModulePrimaryTabs, UnifiedToolbar, ErpButton } from './ui/UnifiedErpUi';
+import { useErpFeedback } from './ui/ToastContext';
+
+interface OnlineStoreAdminProps {
+  db: AppDatabase;
+  activePeriodId: string;
+  activeBranchId: string;
+  activeBranchSlug?: string;
+  onOpenPublicShop?: (branchSlug?: string) => void;
+  refreshTrigger?: number;
+}
+
+type AdminSubTab = 'orders' | 'inventory' | 'delivery' | 'payments';
+
+const STATUS_BADGE_CLASS: Record<OnlineOrderStatus, string> = {
+  pending_payment: 'bg-amber-100 text-amber-900 dark:bg-amber-900/30 dark:text-amber-300',
+  new: 'bg-sky-100 text-sky-900 dark:bg-sky-900/30 dark:text-sky-300',
+  confirmed: 'bg-indigo-100 text-indigo-900 dark:bg-indigo-900/30 dark:text-indigo-300',
+  preparing: 'bg-violet-100 text-violet-900 dark:bg-violet-900/30 dark:text-violet-300',
+  ready: 'bg-teal-100 text-teal-900 dark:bg-teal-900/30 dark:text-teal-300',
+  out_for_delivery: 'bg-orange-100 text-orange-900 dark:bg-orange-900/30 dark:text-orange-300',
+  delivered: 'bg-emerald-100 text-emerald-900 dark:bg-emerald-900/30 dark:text-emerald-300',
+  completed: 'bg-emerald-100 text-emerald-900 dark:bg-emerald-900/30 dark:text-emerald-300',
+  cancelled: 'bg-rose-100 text-rose-900 dark:bg-rose-900/30 dark:text-rose-300',
+};
+
+export default function OnlineStoreAdmin({
+  db,
+  activePeriodId,
+  activeBranchId,
+  activeBranchSlug,
+  onOpenPublicShop,
+  refreshTrigger = 0,
+}: OnlineStoreAdminProps) {
+  const toast = useErpFeedback();
+  const [activeTab, setActiveTab] = useState<AdminSubTab>('orders');
+  const [loading, setLoading] = useState(false);
+
+  // Orders state
+  const [orders, setOrders] = useState<OnlineOrderRecord[]>([]);
+  const [statusFilter, setStatusFilter] = useState('all');
+  const [paymentFilter, setPaymentFilter] = useState('all');
+  const [orderSearch, setOrderSearch] = useState('');
+  const [selectedOrder, setSelectedOrder] = useState<OnlineOrderRecord | null>(null);
+  const [actionBusy, setActionBusy] = useState(false);
+
+  // Courier form inside detail modal
+  const [courierName, setCourierName] = useState('');
+  const [courierPhone, setCourierPhone] = useState('');
+  const [courierNote, setCourierNote] = useState('');
+
+  // POS confirmation form inside detail modal
+  const [posModalOpen, setPosModalOpen] = useState(false);
+  const [posChannel, setPosChannel] = useState<'pos' | 'cash'>('pos');
+  const [posTerminalId, setPosTerminalId] = useState('');
+  const [posRrn, setPosRrn] = useState('');
+  const [posNote, setPosNote] = useState('');
+
+  // Settings state
+  const [settings, setSettings] = useState<OnlineBranchSettings | null>(null);
+  const [savingSettings, setSavingSettings] = useState(false);
+  const [copiedShopLink, setCopiedShopLink] = useState(false);
+
+  // Inventory state
+  const [inventoryMap, setInventoryMap] = useState<Record<string, OnlineProductInventoryRecord>>({});
+  const [invSearch, setInvSearch] = useState('');
+  const [savingProdId, setSavingProdId] = useState<string | null>(null);
+
+  // Payments / Gateways state
+  const [gateways, setGateways] = useState<PaymentGatewayPublicConfig[]>([]);
+  const [transactions, setTransactions] = useState<OnlinePaymentTxRecord[]>([]);
+  const [gwForms, setGwForms] = useState<
+    Record<
+      PaymentGatewayProvider,
+      { enabled: boolean; sandbox: boolean; secret: string; callbackBaseUrl: string; currency: 'IRR' | 'IRT' }
+    >
+  >({
+    zarinpal: { enabled: false, sandbox: true, secret: '', callbackBaseUrl: '', currency: 'IRR' },
+    idpay: { enabled: false, sandbox: true, secret: '', callbackBaseUrl: '', currency: 'IRR' },
+  });
+  const [savingGw, setSavingGw] = useState<PaymentGatewayProvider | null>(null);
+
+  const loadAll = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [ordRes, setRes, invRes, gwRes] = await Promise.all([
+        fetchOnlineOrdersAdmin({ status: statusFilter, paymentStatus: paymentFilter, search: orderSearch }),
+        fetchOnlineStoreSettings(),
+        fetchOnlineInventory(),
+        fetchPaymentGatewaysAdmin(),
+      ]);
+      setOrders(ordRes.orders || []);
+      setSettings(setRes.settings);
+      const map: Record<string, OnlineProductInventoryRecord> = {};
+      for (const item of invRes.items || []) map[item.productId] = item;
+      setInventoryMap(map);
+      setGateways(gwRes.gateways || []);
+      setTransactions(gwRes.transactions || []);
+      setGwForms((prev) => {
+        const next = { ...prev };
+        for (const g of gwRes.gateways || []) {
+          next[g.provider] = {
+            enabled: g.enabled,
+            sandbox: g.sandbox,
+            secret: '',
+            callbackBaseUrl: g.callbackBaseUrl || '',
+            currency: g.currency || 'IRR',
+          };
+        }
+        return next;
+      });
+    } catch (err: any) {
+      toast.error(err?.message || 'خطا در بارگذاری اطلاعات فروشگاه آنلاین');
+    } finally {
+      setLoading(false);
+    }
+  }, [statusFilter, paymentFilter, orderSearch, activeBranchId]);
+
+  useEffect(() => {
+    loadAll();
+  }, [loadAll, refreshTrigger]);
+
+  // Active ERP products & Digital Menu opt-in products (Single Source of Truth)
+  const erpProducts = useMemo(() => {
+    const dmProducts = db.digitalMenu?.products || {};
+    return (db.products || [])
+      .filter((p) => p && !p.isWip && (!activePeriodId || p.periodId === activePeriodId))
+      .map((p) => ({
+        product: p,
+        inDigitalMenu: Boolean(dmProducts[p.id]?.visible),
+        livePriceRial: resolveLiveErpPriceRials(p),
+        inv: inventoryMap[p.id] || {
+          branchId: activeBranchId,
+          productId: p.id,
+          onlineEnabled: true,
+          trackInventory: false,
+          dailyCap: 0,
+          availableQty: 0,
+          reservedQty: 0,
+          prepMinutes: settings?.defaultPrepMinutes || 20,
+          maxPerOrder: 20,
+          isCustomOrder: false,
+          options: [],
+        },
+      }))
+      .filter((row) => {
+        if (!invSearch.trim()) return true;
+        const q = invSearch.trim().toLowerCase();
+        return (
+          row.product.name.toLowerCase().includes(q) ||
+          String(row.product.code || '').toLowerCase().includes(q)
+        );
+      })
+      .sort((a, b) => Number(b.inDigitalMenu) - Number(a.inDigitalMenu));
+  }, [db.products, db.digitalMenu, activePeriodId, inventoryMap, activeBranchId, settings?.defaultPrepMinutes, invSearch]);
+
+  const activePosTerminals = useMemo(() => {
+    return (db.posTerminals || []).filter((t) => t && t.isActive !== false);
+  }, [db.posTerminals]);
+
+  // Order KPIs
+  const orderStats = useMemo(() => {
+    const newCount = orders.filter((o) => o.orderStatus === 'new' || o.orderStatus === 'pending_payment').length;
+    const prepCount = orders.filter((o) => o.orderStatus === 'confirmed' || o.orderStatus === 'preparing' || o.orderStatus === 'ready').length;
+    const deliveryCount = orders.filter((o) => o.orderStatus === 'out_for_delivery').length;
+    const paidRevenueRial = orders
+      .filter((o) => o.orderStatus !== 'cancelled' && o.paymentStatus === 'paid')
+      .reduce((s, o) => s + o.totalRial, 0);
+    return { newCount, prepCount, deliveryCount, paidRevenueRial };
+  }, [orders]);
+
+  const currencyMode = settings?.currencyMode || 'toman';
+
+  const openOrderDetail = async (order: OnlineOrderRecord) => {
+    setSelectedOrder(order);
+    setCourierName(order.delivery?.courierName || '');
+    setCourierPhone(order.delivery?.courierPhone || '');
+    setCourierNote(order.delivery?.deliveryNote || '');
+    setPosModalOpen(false);
+    setPosRrn('');
+    setPosNote('');
+    if (activePosTerminals[0]) setPosTerminalId(activePosTerminals[0].id);
+    try {
+      const full = await fetchOnlineOrderDetailAdmin(order.id);
+      setSelectedOrder(full.order);
+    } catch {
+      // keep summary
+    }
+  };
+
+  const handleStatusChange = async (orderId: string, nextStatus: OnlineOrderStatus) => {
+    setActionBusy(true);
+    try {
+      const res = await updateOnlineOrderStatusApi(orderId, nextStatus);
+      setSelectedOrder(res.order);
+      setOrders((prev) => prev.map((o) => (o.id === orderId ? res.order : o)));
+      toast.success(`وضعیت سفارش به «${ORDER_STATUS_LABELS[nextStatus]}» تغییر یافت.`);
+    } catch (err: any) {
+      toast.error(err?.message || 'خطا در تغییر وضعیت');
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleAssignCourier = async (markOutForDelivery: boolean) => {
+    if (!selectedOrder) return;
+    setActionBusy(true);
+    try {
+      const res = await assignOnlineDeliveryApi(selectedOrder.id, {
+        courierName,
+        courierPhone,
+        deliveryNote: courierNote,
+        markOutForDelivery,
+      });
+      setSelectedOrder(res.order);
+      setOrders((prev) => prev.map((o) => (o.id === selectedOrder.id ? res.order : o)));
+      toast.success(markOutForDelivery ? 'پیک تخصیص یافت و سفارش ارسال شد.' : 'اطلاعات پیک ذخیره شد.');
+    } catch (err: any) {
+      toast.error(err?.message || 'خطا در تخصیص پیک');
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleConfirmPosPayment = async () => {
+    if (!selectedOrder) return;
+    setActionBusy(true);
+    try {
+      const term = activePosTerminals.find((t) => t.id === posTerminalId);
+      const res = await confirmPosPaymentApi(selectedOrder.id, {
+        posTerminalId: posChannel === 'pos' ? term?.id : undefined,
+        posTerminalName: posChannel === 'pos' ? `${term?.pspName || ''} ${term?.model || ''}`.trim() : undefined,
+        posRrn: posChannel === 'pos' ? posRrn : undefined,
+        paymentChannel: posChannel,
+        note: posNote || undefined,
+      });
+      setSelectedOrder(res.order);
+      setOrders((prev) => prev.map((o) => (o.id === selectedOrder.id ? res.order : o)));
+      setPosModalOpen(false);
+      toast.success('پرداخت با موفقیت تأیید و سند خزانه‌داری مرتبط ثبت شد.');
+    } catch (err: any) {
+      toast.error(err?.message || 'خطا در تأیید پرداخت');
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handlePrintOrder = async (orderId: string, kind: 'receipt' | 'workshop') => {
+    try {
+      await enqueueOnlineOrderPrintApi(orderId, kind);
+      toast.success(
+        kind === 'workshop'
+          ? 'تیکت آماده‌سازی به صف چاپ صندوق ارسال شد.'
+          : 'رسید مشتری به صف چاپ صندوق ارسال شد.'
+      );
+    } catch (err: any) {
+      toast.error(err?.message || 'خطا در ارسال به صف چاپ');
+    }
+  };
+
+  const handleLinkProduction = async (orderId: string) => {
+    setActionBusy(true);
+    try {
+      const res = await linkOrderToProductionApi(orderId);
+      setSelectedOrder(res.order);
+      setOrders((prev) => prev.map((o) => (o.id === orderId ? res.order : o)));
+      toast.success('سفارش با موفقیت به کارگاه تولید (ثبت سفارش تولید) ارجاع شد.');
+    } catch (err: any) {
+      toast.error(err?.message || 'خطا در ارجاع به تولید');
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleSaveInventoryRow = async (
+    productId: string,
+    patch: Partial<OnlineProductInventoryRecord>
+  ) => {
+    const current = inventoryMap[productId] || {
+      branchId: activeBranchId,
+      productId,
+      onlineEnabled: true,
+      trackInventory: false,
+      dailyCap: 0,
+      availableQty: 0,
+      reservedQty: 0,
+      prepMinutes: settings?.defaultPrepMinutes || 20,
+      maxPerOrder: 20,
+      isCustomOrder: false,
+      options: [],
+    };
+    const merged = { ...current, ...patch };
+    setInventoryMap((prev) => ({ ...prev, [productId]: merged }));
+    setSavingProdId(productId);
+    try {
+      const res = await saveOnlineProductInventory(productId, merged);
+      setInventoryMap((prev) => ({ ...prev, [productId]: res.item }));
+      toast.success('تنظیمات موجودی آنلاین محصول ذخیره شد.');
+    } catch (err: any) {
+      toast.error(err?.message || 'خطا در ذخیره موجودی محصول');
+    } finally {
+      setSavingProdId(null);
+    }
+  };
+
+  const handleResetDailyCap = async () => {
+    try {
+      const res = await resetDailyInventoryApi();
+      toast.success(`سقف فروش روزانه برای ${toFaDigits(res.updatedCount)} محصول بازنشانی شد.`);
+      loadAll();
+    } catch (err: any) {
+      toast.error(err?.message || 'خطا در بازنشانی سقف روزانه');
+    }
+  };
+
+  const handleSaveSettings = async () => {
+    if (!settings) return;
+    setSavingSettings(true);
+    try {
+      const res = await saveOnlineStoreSettings(settings);
+      setSettings(res.settings);
+      toast.success('تنظیمات شعبه و محدوده‌های پیک ذخیره شد.');
+    } catch (err: any) {
+      toast.error(err?.message || 'خطا در ذخیره تنظیمات');
+    } finally {
+      setSavingSettings(false);
+    }
+  };
+
+  const handleSaveGateway = async (provider: PaymentGatewayProvider) => {
+    const form = gwForms[provider];
+    setSavingGw(provider);
+    try {
+      const res = await savePaymentGatewayAdmin({
+        provider,
+        enabled: form.enabled,
+        sandbox: form.sandbox,
+        merchantId: provider === 'zarinpal' && form.secret.trim() ? form.secret.trim() : undefined,
+        apiKey: provider === 'idpay' && form.secret.trim() ? form.secret.trim() : undefined,
+        callbackBaseUrl: form.callbackBaseUrl,
+        currency: form.currency,
+      });
+      setGateways(res.gateways);
+      setGwForms((prev) => ({
+        ...prev,
+        [provider]: { ...prev[provider], secret: '' },
+      }));
+      toast.success(`تنظیمات درگاه ${provider === 'zarinpal' ? 'زرین‌پال' : 'آیدی‌پی'} ذخیره شد.`);
+    } catch (err: any) {
+      toast.error(err?.message || 'خطا در ذخیره تنظیمات درگاه');
+    } finally {
+      setSavingGw(null);
+    }
+  };
+
+  const publicShopUrl =
+    typeof window !== 'undefined'
+      ? `${window.location.origin}${activeBranchSlug ? `/shop/${encodeURIComponent(activeBranchSlug)}` : '/shop'}`
+      : '/shop';
+
+  return (
+    <div className="space-y-4">
+      <ModuleHeader
+        title="فروشگاه آنلاین و مدیریت سفارش‌ها"
+        subtitle="مدیریت یکپارچه سفارش‌های وب‌سایت، موجودی روزانه آنلاین شعبه، پیک، کارت‌خوان در محل و درگاه‌های پرداخت ایران"
+        icon={ShoppingBag}
+        actions={
+          <div className="flex flex-wrap items-center gap-2">
+            <ErpButton
+              variant="secondary"
+              size="sm"
+              onClick={() => {
+                navigator.clipboard?.writeText(publicShopUrl).catch(() => {});
+                setCopiedShopLink(true);
+                setTimeout(() => setCopiedShopLink(false), 2000);
+                toast.success('لینک فروشگاه آنلاین کپی شد.');
+              }}
+            >
+              {copiedShopLink ? <Check className="w-4 h-4 text-emerald-600" /> : <Copy className="w-4 h-4" />}
+              <span>کپی لینک فروشگاه</span>
+            </ErpButton>
+            <ErpButton
+              variant="primary"
+              size="sm"
+              onClick={() => {
+                if (onOpenPublicShop) onOpenPublicShop(activeBranchSlug);
+                else if (typeof window !== 'undefined') window.location.href = publicShopUrl;
+              }}
+            >
+              <ExternalLink className="w-4 h-4" />
+              <span>مشاهده فروشگاه (/shop)</span>
+            </ErpButton>
+          </div>
+        }
+      />
+
+      <ModulePrimaryTabs
+        activeTab={activeTab}
+        onChange={(id) => setActiveTab(id as AdminSubTab)}
+        tabs={[
+          { id: 'orders', label: 'سفارش‌های آنلاین و پیک', icon: ShoppingBag, count: orderStats.newCount || undefined },
+          { id: 'inventory', label: 'موجودی و سقف فروش روزانه', icon: Package },
+          { id: 'delivery', label: 'تنظیمات شعبه و محدوده پیک', icon: Truck },
+          { id: 'payments', label: 'درگاه‌های پرداخت و تراکنش‌ها', icon: CreditCard },
+        ]}
+      />
+
+      {/* ===================== TAB 1: ORDERS ===================== */}
+      {activeTab === 'orders' && (
+        <div className="space-y-4">
+          {/* KPI Row */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            <div className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl p-4">
+              <div className="text-xs text-zinc-500">سفارش‌های جدید / منتظر</div>
+              <div className="text-2xl font-bold text-sky-600 mt-1 tabular-nums">
+                {toFaDigits(orderStats.newCount)}
+              </div>
+            </div>
+            <div className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl p-4">
+              <div className="text-xs text-zinc-500">در حال آماده‌سازی</div>
+              <div className="text-2xl font-bold text-violet-600 mt-1 tabular-nums">
+                {toFaDigits(orderStats.prepCount)}
+              </div>
+            </div>
+            <div className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl p-4">
+              <div className="text-xs text-zinc-500">در مسیر ارسال (پیک)</div>
+              <div className="text-2xl font-bold text-orange-600 mt-1 tabular-nums">
+                {toFaDigits(orderStats.deliveryCount)}
+              </div>
+            </div>
+            <div className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl p-4">
+              <div className="text-xs text-zinc-500">فروش آنلاین تسویه‌شده</div>
+              <div className="text-lg font-bold text-emerald-600 mt-1 tabular-nums">
+                {formatMoneyFa(orderStats.paidRevenueRial, currencyMode)}
+              </div>
+            </div>
+          </div>
+
+          <UnifiedToolbar
+            searchValue={orderSearch}
+            onSearchChange={setOrderSearch}
+            searchPlaceholder="جستجو با کد سفارش، نام مشتری یا موبایل..."
+            hasActiveFilters={statusFilter !== 'all' || paymentFilter !== 'all' || Boolean(orderSearch)}
+            onClearFilters={() => {
+              setOrderSearch('');
+              setStatusFilter('all');
+              setPaymentFilter('all');
+            }}
+            filters={
+              <>
+                <select
+                  value={statusFilter}
+                  onChange={(e) => setStatusFilter(e.target.value)}
+                  className="px-3 py-2 text-xs rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950"
+                >
+                  <option value="all">همه وضعیت‌های سفارش</option>
+                  {Object.entries(ORDER_STATUS_LABELS).map(([k, v]) => (
+                    <option key={k} value={k}>
+                      {v}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={paymentFilter}
+                  onChange={(e) => setPaymentFilter(e.target.value)}
+                  className="px-3 py-2 text-xs rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950"
+                >
+                  <option value="all">همه وضعیت‌های پرداخت</option>
+                  {Object.entries(PAYMENT_STATUS_LABELS).map(([k, v]) => (
+                    <option key={k} value={k}>
+                      {v}
+                    </option>
+                  ))}
+                </select>
+              </>
+            }
+            onRefresh={loadAll}
+          />
+
+          <div className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead className="bg-zinc-50 dark:bg-zinc-800/70 text-zinc-600 dark:text-zinc-400 border-b border-zinc-200 dark:border-zinc-800">
+                  <tr>
+                    <th className="py-3 px-3 text-right">کد سفارش</th>
+                    <th className="py-3 px-3 text-right">مشتری</th>
+                    <th className="py-3 px-3 text-right">تحویل / زمان</th>
+                    <th className="py-3 px-3 text-right">پرداخت</th>
+                    <th className="py-3 px-3 text-right">مبلغ کل</th>
+                    <th className="py-3 px-3 text-right">وضعیت</th>
+                    <th className="py-3 px-3 text-center">عملیات</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800">
+                  {orders.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="py-12 text-center text-zinc-400">
+                        هنوز سفارش آنلاینی با این فیلتر ثبت نشده است.
+                      </td>
+                    </tr>
+                  ) : (
+                    orders.map((ord) => (
+                      <tr
+                        key={ord.id}
+                        className="hover:bg-zinc-50 dark:hover:bg-zinc-800/40 cursor-pointer"
+                        onClick={() => openOrderDetail(ord)}
+                      >
+                        <td className="py-3 px-3 font-mono font-bold" dir="ltr">
+                          {ord.publicOrderCode}
+                        </td>
+                        <td className="py-3 px-3">
+                          <div className="font-semibold">{ord.customerName}</div>
+                          <div className="text-[11px] text-zinc-500" dir="ltr">
+                            {ord.customerMobile}
+                          </div>
+                        </td>
+                        <td className="py-3 px-3">
+                          <div className="flex items-center gap-1">
+                            {ord.fulfillmentType === 'delivery' ? (
+                              <Truck className="w-3.5 h-3.5 text-amber-600" />
+                            ) : (
+                              <Store className="w-3.5 h-3.5 text-teal-600" />
+                            )}
+                            <span>{ord.fulfillmentType === 'delivery' ? 'پیک' : 'حضوری'}</span>
+                          </div>
+                          {ord.requestedSlot && <div className="text-[11px] text-zinc-500">{ord.requestedSlot}</div>}
+                        </td>
+                        <td className="py-3 px-3">
+                          <div>{PAYMENT_METHOD_LABELS[ord.paymentMethod]}</div>
+                          <div
+                            className={`text-[11px] font-semibold ${
+                              ord.paymentStatus === 'paid'
+                                ? 'text-emerald-600'
+                                : ord.paymentStatus === 'failed'
+                                ? 'text-rose-600'
+                                : 'text-amber-600'
+                            }`}
+                          >
+                            {PAYMENT_STATUS_LABELS[ord.paymentStatus]}
+                          </div>
+                        </td>
+                        <td className="py-3 px-3 font-bold tabular-nums">
+                          {formatMoneyFa(ord.totalRial, currencyMode)}
+                        </td>
+                        <td className="py-3 px-3">
+                          <span className={`px-2 py-1 rounded-md text-[11px] font-bold ${STATUS_BADGE_CLASS[ord.orderStatus]}`}>
+                            {ORDER_STATUS_LABELS[ord.orderStatus]}
+                          </span>
+                        </td>
+                        <td className="py-3 px-3 text-center" onClick={(e) => e.stopPropagation()}>
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => openOrderDetail(ord)}
+                              className="px-2.5 py-1 rounded bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 text-[11px] font-medium cursor-pointer"
+                            >
+                              مدیریت
+                            </button>
+                            <button
+                              type="button"
+                              title="چاپ فیش مشتری"
+                              onClick={() => handlePrintOrder(ord.id, 'receipt')}
+                              className="p-1.5 rounded hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                            >
+                              <Printer className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ===================== TAB 2: INVENTORY ===================== */}
+      {activeTab === 'inventory' && (
+        <div className="space-y-4">
+          <UnifiedToolbar
+            searchValue={invSearch}
+            onSearchChange={setInvSearch}
+            searchPlaceholder="جستجو در محصولات ERP (متصل به منوی دیجیتال)..."
+            extraSecondaryActions={
+              <ErpButton variant="secondary" size="sm" onClick={handleResetDailyCap}>
+                <RotateCcw className="w-4 h-4" />
+                <span>بازنشانی موجودی امروز به سقف روزانه</span>
+              </ErpButton>
+            }
+          />
+
+          <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200">
+            <strong>منبع واحد کاتالوگ:</strong> محصولات قابل مشاهده در فروشگاه آنلاین مستقیماً از محصولات فعال‌شده در «منوی دیجیتال کافه» و قیمت زنده ERP خوانده می‌شوند. در این جدول می‌توانید فروش آنلاین، سقف روزانه و موجودی لحظه‌ای هر محصول را در این شعبه کنترل کنید.
+          </div>
+
+          <div className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead className="bg-zinc-50 dark:bg-zinc-800/70 border-b border-zinc-200 dark:border-zinc-800">
+                  <tr>
+                    <th className="py-2.5 px-3 text-right">محصول</th>
+                    <th className="py-2.5 px-3 text-right">قیمت زنده ERP</th>
+                    <th className="py-2.5 px-3 text-center">فروش آنلاین</th>
+                    <th className="py-2.5 px-3 text-center">کنترل موجودی</th>
+                    <th className="py-2.5 px-3 text-center">سقف روزانه</th>
+                    <th className="py-2.5 px-3 text-center">موجودی فعلی</th>
+                    <th className="py-2.5 px-3 text-center">کیک سفارشی</th>
+                    <th className="py-2.5 px-3 text-center">ذخیره</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800">
+                  {erpProducts.map(({ product, inDigitalMenu, livePriceRial, inv }) => (
+                    <tr key={product.id}>
+                      <td className="py-2.5 px-3">
+                        <div className="font-semibold">{product.name}</div>
+                        <div className="text-[11px] text-zinc-500">
+                          {inDigitalMenu ? 'فعال در منوی دیجیتال' : 'خارج از منوی دیجیتال'} • کد {product.code || '-'}
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-3 tabular-nums font-medium">
+                        {formatMoneyFa(livePriceRial, currencyMode)}
+                      </td>
+                      <td className="py-2.5 px-3 text-center">
+                        <input
+                          type="checkbox"
+                          checked={inv.onlineEnabled}
+                          onChange={(e) =>
+                            setInventoryMap((prev) => ({
+                              ...prev,
+                              [product.id]: { ...inv, onlineEnabled: e.target.checked },
+                            }))
+                          }
+                        />
+                      </td>
+                      <td className="py-2.5 px-3 text-center">
+                        <input
+                          type="checkbox"
+                          checked={inv.trackInventory}
+                          onChange={(e) =>
+                            setInventoryMap((prev) => ({
+                              ...prev,
+                              [product.id]: { ...inv, trackInventory: e.target.checked },
+                            }))
+                          }
+                        />
+                      </td>
+                      <td className="py-2.5 px-3 text-center">
+                        <input
+                          type="number"
+                          min={0}
+                          disabled={!inv.trackInventory}
+                          value={inv.dailyCap}
+                          onChange={(e) =>
+                            setInventoryMap((prev) => ({
+                              ...prev,
+                              [product.id]: { ...inv, dailyCap: Number(e.target.value || 0) },
+                            }))
+                          }
+                          className="w-20 px-2 py-1 text-center rounded border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 disabled:opacity-40"
+                        />
+                      </td>
+                      <td className="py-2.5 px-3 text-center">
+                        <input
+                          type="number"
+                          min={0}
+                          disabled={!inv.trackInventory}
+                          value={inv.availableQty}
+                          onChange={(e) =>
+                            setInventoryMap((prev) => ({
+                              ...prev,
+                              [product.id]: { ...inv, availableQty: Number(e.target.value || 0) },
+                            }))
+                          }
+                          className="w-20 px-2 py-1 text-center rounded border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 disabled:opacity-40"
+                        />
+                      </td>
+                      <td className="py-2.5 px-3 text-center">
+                        <input
+                          type="checkbox"
+                          checked={inv.isCustomOrder}
+                          onChange={(e) =>
+                            setInventoryMap((prev) => ({
+                              ...prev,
+                              [product.id]: { ...inv, isCustomOrder: e.target.checked },
+                            }))
+                          }
+                        />
+                      </td>
+                      <td className="py-2.5 px-3 text-center">
+                        <ErpButton
+                          variant="primary"
+                          size="sm"
+                          disabled={savingProdId === product.id}
+                          onClick={() => handleSaveInventoryRow(product.id, inv)}
+                        >
+                          <Save className="w-3.5 h-3.5" />
+                        </ErpButton>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ===================== TAB 3: BRANCH & DELIVERY SETTINGS ===================== */}
+      {activeTab === 'delivery' && settings && (
+        <div className="space-y-4">
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl p-5 space-y-4">
+              <h3 className="font-bold text-sm">تنظیمات عمومی سفارش‌گیری شعبه</h3>
+
+              <div className="grid grid-cols-2 gap-3 text-xs">
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={settings.enabled}
+                    onChange={(e) => setSettings({ ...settings, enabled: e.target.checked })}
+                  />
+                  <span>فروشگاه آنلاین فعال است</span>
+                </label>
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={settings.acceptingOrders}
+                    onChange={(e) => setSettings({ ...settings, acceptingOrders: e.target.checked })}
+                  />
+                  <span>پذیرش سفارش جدید باز است</span>
+                </label>
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={settings.allowDelivery}
+                    onChange={(e) => setSettings({ ...settings, allowDelivery: e.target.checked })}
+                  />
+                  <span>ارسال با پیک</span>
+                </label>
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={settings.allowPickup}
+                    onChange={(e) => setSettings({ ...settings, allowPickup: e.target.checked })}
+                  />
+                  <span>تحویل حضوری در شعبه</span>
+                </label>
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={settings.allowPosOnDelivery}
+                    onChange={(e) => setSettings({ ...settings, allowPosOnDelivery: e.target.checked })}
+                  />
+                  <span>پرداخت با کارت‌خوان در محل</span>
+                </label>
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={settings.allowCashPickup}
+                    onChange={(e) => setSettings({ ...settings, allowCashPickup: e.target.checked })}
+                  />
+                  <span>پرداخت حضوری در صندوق شعبه</span>
+                </label>
+                <label className="flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={settings.allowOnlineGateway}
+                    onChange={(e) => setSettings({ ...settings, allowOnlineGateway: e.target.checked })}
+                  />
+                  <span>پرداخت آنلاین (درگاه بانکی)</span>
+                </label>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3 text-xs">
+                <div>
+                  <label className="block mb-1 text-zinc-500">ساعت شروع سفارش‌گیری</label>
+                  <input
+                    type="time"
+                    value={settings.openHour}
+                    onChange={(e) => setSettings({ ...settings, openHour: e.target.value })}
+                    className="w-full px-3 py-2 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800"
+                  />
+                </div>
+                <div>
+                  <label className="block mb-1 text-zinc-500">ساعت پایان سفارش‌گیری</label>
+                  <input
+                    type="time"
+                    value={settings.closeHour}
+                    onChange={(e) => setSettings({ ...settings, closeHour: e.target.value })}
+                    className="w-full px-3 py-2 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800"
+                  />
+                </div>
+                <div>
+                  <label className="block mb-1 text-zinc-500">حداقل سبد خرید (ریال)</label>
+                  <input
+                    type="number"
+                    value={settings.minOrderRial}
+                    onChange={(e) => setSettings({ ...settings, minOrderRial: Number(e.target.value || 0) })}
+                    className="w-full px-3 py-2 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800"
+                  />
+                  <div className="text-[10px] text-zinc-400 mt-0.5">
+                    معادل: {formatMoneyFa(settings.minOrderRial, 'toman')}
+                  </div>
+                </div>
+                <div>
+                  <label className="block mb-1 text-zinc-500">هزینه بسته‌بندی (ریال)</label>
+                  <input
+                    type="number"
+                    value={settings.packagingFeeRial}
+                    onChange={(e) => setSettings({ ...settings, packagingFeeRial: Number(e.target.value || 0) })}
+                    className="w-full px-3 py-2 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800"
+                  />
+                </div>
+                <div>
+                  <label className="block mb-1 text-zinc-500">نمایش واحد پول در فروشگاه</label>
+                  <select
+                    value={settings.currencyMode}
+                    onChange={(e) =>
+                      setSettings({ ...settings, currencyMode: e.target.value === 'rial' ? 'rial' : 'toman' })
+                    }
+                    className="w-full px-3 py-2 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800"
+                  >
+                    <option value="toman">تومان (ذخیره سرور: ریال)</option>
+                    <option value="rial">ریال</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block mb-1 text-zinc-500">تلفن پشتیبانی شعبه</label>
+                  <input
+                    type="text"
+                    dir="ltr"
+                    value={settings.supportPhone}
+                    onChange={(e) => setSettings({ ...settings, supportPhone: e.target.value })}
+                    className="w-full px-3 py-2 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800"
+                  />
+                </div>
+              </div>
+
+              <div className="text-xs">
+                <label className="block mb-1 text-zinc-500">آدرس تحویل حضوری شعبه</label>
+                <input
+                  type="text"
+                  value={settings.pickupAddressFa}
+                  onChange={(e) => setSettings({ ...settings, pickupAddressFa: e.target.value })}
+                  className="w-full px-3 py-2 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800"
+                />
+              </div>
+
+              <div className="text-xs">
+                <label className="block mb-1 text-zinc-500">پیام اطلاع‌رسانی بالای فروشگاه</label>
+                <textarea
+                  rows={2}
+                  value={settings.storeNoticeFa}
+                  onChange={(e) => setSettings({ ...settings, storeNoticeFa: e.target.value })}
+                  className="w-full px-3 py-2 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800"
+                />
+              </div>
+            </div>
+
+            {/* Delivery Zones */}
+            <div className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl p-5 space-y-4">
+              <div className="flex items-center justify-between">
+                <h3 className="font-bold text-sm">محدوده‌ها و تعرفه ارسال با پیک</h3>
+                <ErpButton
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => {
+                    const nextZone: DeliveryZoneConfig = {
+                      id: `zone-${Date.now()}`,
+                      name: 'محدوده جدید',
+                      feeRial: 450_000,
+                      freeAboveRial: 0,
+                      estimatedMinutes: 40,
+                      isActive: true,
+                    };
+                    setSettings({ ...settings, deliveryZones: [...settings.deliveryZones, nextZone] });
+                  }}
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>افزودن محدوده</span>
+                </ErpButton>
+              </div>
+
+              <div className="space-y-3">
+                {settings.deliveryZones.map((z, idx) => (
+                  <div
+                    key={z.id}
+                    className="p-3 rounded-lg border border-zinc-200 dark:border-zinc-700 space-y-2 text-xs"
+                  >
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        value={z.name}
+                        onChange={(e) => {
+                          const next = [...settings.deliveryZones];
+                          next[idx] = { ...z, name: e.target.value };
+                          setSettings({ ...settings, deliveryZones: next });
+                        }}
+                        className="flex-1 px-2.5 py-1.5 rounded border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 font-medium"
+                      />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setSettings({
+                            ...settings,
+                            deliveryZones: settings.deliveryZones.filter((_, i) => i !== idx),
+                          })
+                        }
+                        className="p-1.5 text-rose-600 hover:bg-rose-50 rounded cursor-pointer"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-3 gap-2">
+                      <div>
+                        <label className="text-[10px] text-zinc-500">هزینه پیک (ریال)</label>
+                        <input
+                          type="number"
+                          value={z.feeRial}
+                          onChange={(e) => {
+                            const next = [...settings.deliveryZones];
+                            next[idx] = { ...z, feeRial: Number(e.target.value || 0) };
+                            setSettings({ ...settings, deliveryZones: next });
+                          }}
+                          className="w-full px-2 py-1 rounded border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[10px] text-zinc-500">رایگان بالای (ریال)</label>
+                        <input
+                          type="number"
+                          value={z.freeAboveRial}
+                          onChange={(e) => {
+                            const next = [...settings.deliveryZones];
+                            next[idx] = { ...z, freeAboveRial: Number(e.target.value || 0) };
+                            setSettings({ ...settings, deliveryZones: next });
+                          }}
+                          className="w-full px-2 py-1 rounded border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[10px] text-zinc-500">زمان تخمینی (دقیقه)</label>
+                        <input
+                          type="number"
+                          value={z.estimatedMinutes}
+                          onChange={(e) => {
+                            const next = [...settings.deliveryZones];
+                            next[idx] = { ...z, estimatedMinutes: Number(e.target.value || 30) };
+                            setSettings({ ...settings, deliveryZones: next });
+                          }}
+                          className="w-full px-2 py-1 rounded border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="pt-2">
+                <ErpButton variant="primary" onClick={handleSaveSettings} disabled={savingSettings}>
+                  <Save className="w-4 h-4" />
+                  <span>{savingSettings ? 'در حال ذخیره...' : 'ذخیره تنظیمات فروشگاه و پیک'}</span>
+                </ErpButton>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ===================== TAB 4: IRANIAN PAYMENT GATEWAYS & TRANSACTIONS ===================== */}
+      {activeTab === 'payments' && (
+        <div className="space-y-4">
+          <div className="p-3.5 rounded-xl bg-sky-50 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-800 text-xs text-sky-900 dark:text-sky-200 flex items-start gap-2">
+            <ShieldCheck className="w-4 h-4 shrink-0 mt-0.5" />
+            <div>
+              <strong>امنیت کلیدهای درگاه پرداخت:</strong> کلیدهای زرین‌پال و آیدی‌پی صرفاً در سرور نگهداری می‌شوند و هرگز به مرورگر برگردانده نمی‌شوند. در محیط عملیاتی اوبونتو توصیه می‌شود کلیدها را در فایل <code dir="ltr">.env</code> قرار دهید. تا زمان ثبت کلید واقعی، درگاه به‌صورت ایمن غیرفعال می‌ماند.
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            {gateways.map((gw) => {
+              const form = gwForms[gw.provider];
+              return (
+                <div
+                  key={gw.provider}
+                  className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl p-5 space-y-4 text-xs"
+                >
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <h3 className="font-bold text-sm">{gw.labelFa}</h3>
+                      <div className="text-[11px] text-zinc-500 mt-0.5">
+                        {gw.hasCredentials
+                          ? `کلید ثبت‌شده: ${gw.merchantIdMasked} ${gw.configuredViaEnv ? '(از .env)' : '(دیتابیس سرور)'}`
+                          : 'کلید درگاه هنوز پیکربندی نشده است'}
+                      </div>
+                    </div>
+                    <span
+                      className={`px-2.5 py-1 rounded-md text-[11px] font-bold ${
+                        gw.enabled && gw.hasCredentials
+                          ? 'bg-emerald-100 text-emerald-800'
+                          : 'bg-zinc-100 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400'
+                      }`}
+                    >
+                      {gw.enabled && gw.hasCredentials ? 'فعال' : 'غیرفعال'}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-5">
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={form.enabled}
+                        onChange={(e) =>
+                          setGwForms((prev) => ({
+                            ...prev,
+                            [gw.provider]: { ...form, enabled: e.target.checked },
+                          }))
+                        }
+                      />
+                      <span>فعال‌سازی در فروشگاه</span>
+                    </label>
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={form.sandbox}
+                        onChange={(e) =>
+                          setGwForms((prev) => ({
+                            ...prev,
+                            [gw.provider]: { ...form, sandbox: e.target.checked },
+                          }))
+                        }
+                      />
+                      <span>حالت آزمایشی (Sandbox)</span>
+                    </label>
+                  </div>
+
+                  <div>
+                    <label className="block mb-1 text-zinc-500">
+                      {gw.provider === 'zarinpal' ? 'Merchant ID جدید (اختیاری)' : 'API Key جدید (اختیاری)'}
+                    </label>
+                    <input
+                      type="password"
+                      dir="ltr"
+                      value={form.secret}
+                      disabled={gw.configuredViaEnv}
+                      onChange={(e) =>
+                        setGwForms((prev) => ({
+                          ...prev,
+                          [gw.provider]: { ...form, secret: e.target.value },
+                        }))
+                      }
+                      placeholder={
+                        gw.configuredViaEnv
+                          ? 'تنظیم‌شده از طریق متغیر محیطی .env'
+                          : 'برای تغییر کلید، مقدار جدید را وارد کنید'
+                      }
+                      className="w-full px-3 py-2 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 disabled:opacity-50"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block mb-1 text-zinc-500">آدرس عمومی دامنه جهت بازگشت درگاه (HTTPS)</label>
+                    <input
+                      type="url"
+                      dir="ltr"
+                      value={form.callbackBaseUrl}
+                      onChange={(e) =>
+                        setGwForms((prev) => ({
+                          ...prev,
+                          [gw.provider]: { ...form, callbackBaseUrl: e.target.value },
+                        }))
+                      }
+                      placeholder="https://shop.gatan.ir"
+                      className="w-full px-3 py-2 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800"
+                    />
+                  </div>
+
+                  <ErpButton
+                    variant="primary"
+                    size="sm"
+                    disabled={savingGw === gw.provider}
+                    onClick={() => handleSaveGateway(gw.provider)}
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    <span>ذخیره تنظیمات {gw.provider === 'zarinpal' ? 'زرین‌پال' : 'آیدی‌پی'}</span>
+                  </ErpButton>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Payment Ledger */}
+          <div className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl overflow-hidden">
+            <div className="px-4 py-3 border-b border-zinc-200 dark:border-zinc-800 font-bold text-xs">
+              گزارش تراکنش‌های پرداخت آنلاین و کارت‌خوان در محل
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead className="bg-zinc-50 dark:bg-zinc-800/70">
+                  <tr>
+                    <th className="py-2.5 px-3 text-right">تاریخ</th>
+                    <th className="py-2.5 px-3 text-right">روش پرداخت</th>
+                    <th className="py-2.5 px-3 text-right">مبلغ</th>
+                    <th className="py-2.5 px-3 text-right">وضعیت</th>
+                    <th className="py-2.5 px-3 text-right">کد پیگیری / RRN</th>
+                    <th className="py-2.5 px-3 text-right">تأییدکننده / خزانه</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800">
+                  {transactions.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="py-8 text-center text-zinc-400">
+                        تراکنشی ثبت نشده است.
+                      </td>
+                    </tr>
+                  ) : (
+                    transactions.map((tx) => (
+                      <tr key={tx.id}>
+                        <td className="py-2.5 px-3">{new Date(tx.createdAt).toLocaleString('fa-IR')}</td>
+                        <td className="py-2.5 px-3">{PAYMENT_METHOD_LABELS[tx.method]}</td>
+                        <td className="py-2.5 px-3 font-bold tabular-nums">
+                          {formatMoneyFa(tx.amountRial, currencyMode)}
+                        </td>
+                        <td className="py-2.5 px-3">
+                          <span
+                            className={`px-2 py-0.5 rounded text-[11px] font-bold ${
+                              tx.status === 'verified'
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : tx.status === 'failed'
+                                ? 'bg-rose-100 text-rose-800'
+                                : 'bg-amber-100 text-amber-800'
+                            }`}
+                          >
+                            {tx.status === 'verified' ? 'تأییدشده' : tx.status === 'failed' ? 'ناموفق' : tx.status}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-3 font-mono" dir="ltr">
+                          {tx.refId || tx.posRrn || tx.authority || '-'}
+                        </td>
+                        <td className="py-2.5 px-3">
+                          <div>{tx.confirmedBy || (tx.gatewayProvider ? `درگاه ${tx.gatewayProvider}` : '-')}</div>
+                          {tx.treasuryReceiptId && (
+                            <div className="text-[10px] text-emerald-600">سند خزانه ثبت شد</div>
+                          )}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ===================== ORDER DETAIL & OPERATIONS MODAL ===================== */}
+      {selectedOrder && (
+        <div
+          className="fixed inset-0 z-50 bg-black/55 backdrop-blur-xs flex items-center justify-center p-3 sm:p-5"
+          onClick={() => setSelectedOrder(null)}
+        >
+          <div
+            className="bg-white dark:bg-zinc-900 w-full max-w-3xl max-h-[90vh] overflow-y-auto rounded-2xl border border-zinc-200 dark:border-zinc-800 shadow-2xl p-5 space-y-5 text-xs"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3 border-b border-zinc-200 dark:border-zinc-800 pb-3">
+              <div>
+                <div className="flex items-center gap-2">
+                  <span className="font-mono text-base font-bold" dir="ltr">
+                    {selectedOrder.publicOrderCode}
+                  </span>
+                  <span className={`px-2 py-0.5 rounded text-[11px] font-bold ${STATUS_BADGE_CLASS[selectedOrder.orderStatus]}`}>
+                    {ORDER_STATUS_LABELS[selectedOrder.orderStatus]}
+                  </span>
+                </div>
+                <div className="text-zinc-500 mt-1">
+                  {selectedOrder.customerName} • <span dir="ltr">{selectedOrder.customerMobile}</span> • ثبت:{' '}
+                  {new Date(selectedOrder.createdAt).toLocaleString('fa-IR')}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedOrder(null)}
+                className="p-1.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Quick Action Bar: Print & Production Link */}
+            <div className="flex flex-wrap items-center gap-2">
+              <ErpButton
+                variant="secondary"
+                size="sm"
+                onClick={() => handlePrintOrder(selectedOrder.id, 'receipt')}
+              >
+                <Printer className="w-3.5 h-3.5" />
+                <span>چاپ رسید مشتری</span>
+              </ErpButton>
+              <ErpButton
+                variant="secondary"
+                size="sm"
+                onClick={() => handlePrintOrder(selectedOrder.id, 'workshop')}
+              >
+                <Printer className="w-3.5 h-3.5" />
+                <span>چاپ تیکت آماده‌سازی</span>
+              </ErpButton>
+              {!selectedOrder.linkedProductionOrderId ? (
+                <ErpButton
+                  variant="secondary"
+                  size="sm"
+                  disabled={actionBusy}
+                  onClick={() => handleLinkProduction(selectedOrder.id)}
+                >
+                  <ChefHat className="w-3.5 h-3.5" />
+                  <span>ارجاع به کارگاه تولید (کیک/سفارشی)</span>
+                </ErpButton>
+              ) : (
+                <span className="px-2.5 py-1 rounded bg-emerald-50 text-emerald-800 text-[11px] font-medium">
+                  متصل به سفارش تولید کارگاه
+                </span>
+              )}
+              {selectedOrder.paymentStatus !== 'paid' && selectedOrder.orderStatus !== 'cancelled' && (
+                <ErpButton variant="primary" size="sm" onClick={() => setPosModalOpen((v) => !v)}>
+                  <CreditCard className="w-3.5 h-3.5" />
+                  <span>تأیید پرداخت کارت‌خوان / حضوری</span>
+                </ErpButton>
+              )}
+            </div>
+
+            {/* POS Payment Confirmation Inline Panel */}
+            {posModalOpen && (
+              <div className="p-4 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 space-y-3">
+                <div className="font-bold text-emerald-900 dark:text-emerald-200">
+                  تأیید رسمی پرداخت و ثبت سند خزانه‌داری
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <select
+                    value={posChannel}
+                    onChange={(e) => setPosChannel(e.target.value === 'cash' ? 'cash' : 'pos')}
+                    className="px-2.5 py-2 rounded-lg border border-emerald-300 bg-white dark:bg-zinc-900"
+                  >
+                    <option value="pos">کارت‌خوان (POS)</option>
+                    <option value="cash">نقدی / صندوق شعبه</option>
+                  </select>
+                  {posChannel === 'pos' && (
+                    <>
+                      <select
+                        value={posTerminalId}
+                        onChange={(e) => setPosTerminalId(e.target.value)}
+                        className="px-2.5 py-2 rounded-lg border border-emerald-300 bg-white dark:bg-zinc-900"
+                      >
+                        <option value="">انتخاب دستگاه کارت‌خوان...</option>
+                        {activePosTerminals.map((t) => (
+                          <option key={t.id} value={t.id}>
+                            {t.pspName} — {t.model} ({t.terminalId})
+                          </option>
+                        ))}
+                      </select>
+                      <input
+                        type="text"
+                        dir="ltr"
+                        value={posRrn}
+                        onChange={(e) => setPosRrn(e.target.value)}
+                        placeholder="شماره پیگیری / RRN *"
+                        className="px-2.5 py-2 rounded-lg border border-emerald-300 bg-white dark:bg-zinc-900"
+                      />
+                    </>
+                  )}
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={posNote}
+                    onChange={(e) => setPosNote(e.target.value)}
+                    placeholder="توضیح تکمیلی (اختیاری)"
+                    className="flex-1 px-2.5 py-1.5 rounded-lg border border-emerald-300 bg-white dark:bg-zinc-900"
+                  />
+                  <ErpButton variant="primary" size="sm" disabled={actionBusy} onClick={handleConfirmPosPayment}>
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    <span>ثبت تأیید پرداخت</span>
+                  </ErpButton>
+                </div>
+              </div>
+            )}
+
+            {/* Status Transitions */}
+            {(ALLOWED_ORDER_TRANSITIONS[selectedOrder.orderStatus] || []).length > 0 && (
+              <div className="p-3.5 rounded-xl bg-zinc-50 dark:bg-zinc-800/60 border border-zinc-200 dark:border-zinc-700 space-y-2">
+                <div className="font-bold">تغییر وضعیت سفارش:</div>
+                <div className="flex flex-wrap gap-2">
+                  {ALLOWED_ORDER_TRANSITIONS[selectedOrder.orderStatus].map((nextSt) => (
+                    <ErpButton
+                      key={nextSt}
+                      variant={nextSt === 'cancelled' ? 'danger' : 'secondary'}
+                      size="sm"
+                      disabled={actionBusy}
+                      onClick={() => handleStatusChange(selectedOrder.id, nextSt)}
+                    >
+                      {nextSt === 'cancelled' ? <XCircle className="w-3.5 h-3.5" /> : <Clock className="w-3.5 h-3.5" />}
+                      <span>{ORDER_STATUS_LABELS[nextSt]}</span>
+                    </ErpButton>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Delivery & Courier Assignment */}
+            {selectedOrder.fulfillmentType === 'delivery' && (
+              <div className="p-3.5 rounded-xl border border-zinc-200 dark:border-zinc-800 space-y-2.5">
+                <div className="font-bold flex items-center justify-between">
+                  <span className="flex items-center gap-1.5">
+                    <Truck className="w-4 h-4 text-amber-600" />
+                    <span>ارسال با پیک — {DELIVERY_STATUS_LABELS[selectedOrder.deliveryStatus]}</span>
+                  </span>
+                  {selectedOrder.deliveryZoneName && (
+                    <span className="text-zinc-500">{selectedOrder.deliveryZoneName}</span>
+                  )}
+                </div>
+                <div className="text-zinc-600 dark:text-zinc-400">
+                  آدرس: {selectedOrder.deliveryAddress}
+                  {selectedOrder.deliveryNotes ? ` (${selectedOrder.deliveryNotes})` : ''}
+                </div>
+                {selectedOrder.orderStatus !== 'cancelled' && selectedOrder.orderStatus !== 'completed' && (
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1">
+                    <input
+                      type="text"
+                      value={courierName}
+                      onChange={(e) => setCourierName(e.target.value)}
+                      placeholder="نام پیک *"
+                      className="px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800"
+                    />
+                    <input
+                      type="tel"
+                      dir="ltr"
+                      value={courierPhone}
+                      onChange={(e) => setCourierPhone(e.target.value)}
+                      placeholder="موبایل پیک"
+                      className="px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800"
+                    />
+                    <div className="flex gap-1.5">
+                      <ErpButton
+                        variant="secondary"
+                        size="sm"
+                        disabled={actionBusy}
+                        onClick={() => handleAssignCourier(false)}
+                      >
+                        تخصیص پیک
+                      </ErpButton>
+                      <ErpButton
+                        variant="primary"
+                        size="sm"
+                        disabled={actionBusy}
+                        onClick={() => handleAssignCourier(true)}
+                      >
+                        ارسال شد
+                      </ErpButton>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Items & Totals */}
+            <div className="border border-zinc-200 dark:border-zinc-800 rounded-xl overflow-hidden">
+              <table className="w-full text-xs">
+                <thead className="bg-zinc-50 dark:bg-zinc-800/60">
+                  <tr>
+                    <th className="py-2 px-3 text-right">محصول</th>
+                    <th className="py-2 px-3 text-center">تعداد</th>
+                    <th className="py-2 px-3 text-left">مبلغ ردیف</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800">
+                  {selectedOrder.items.map((it) => (
+                    <tr key={it.id}>
+                      <td className="py-2 px-3">
+                        <div className="font-semibold">{it.productName}</div>
+                        {it.selectedOptions.length > 0 && (
+                          <div className="text-[11px] text-zinc-500">
+                            {it.selectedOptions.map((o) => `${o.groupTitle}: ${o.choiceLabel}`).join(' • ')}
+                          </div>
+                        )}
+                        {it.itemNote && <div className="text-[11px] text-amber-700">توضیح: {it.itemNote}</div>}
+                      </td>
+                      <td className="py-2 px-3 text-center tabular-nums">{toFaDigits(it.quantity)}</td>
+                      <td className="py-2 px-3 text-left font-semibold tabular-nums">
+                        {formatMoneyFa(it.lineTotalRial, currencyMode)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              <div className="p-3 bg-zinc-50 dark:bg-zinc-800/40 border-t border-zinc-200 dark:border-zinc-800 flex flex-wrap justify-between gap-2 font-bold">
+                <span>
+                  پرداخت: {PAYMENT_METHOD_LABELS[selectedOrder.paymentMethod]} (
+                  {PAYMENT_STATUS_LABELS[selectedOrder.paymentStatus]})
+                </span>
+                <span className="tabular-nums">جمع کل: {formatMoneyFa(selectedOrder.totalRial, currencyMode)}</span>
+              </div>
+            </div>
+
+            {selectedOrder.orderStatus === 'pending_payment' && (
+              <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>این سفارش در انتظار تکمیل پرداخت درگاه آنلاین است و تا زمان تأیید وریفای بانکی پرداخت‌شده محسوب نمی‌شود.</span>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

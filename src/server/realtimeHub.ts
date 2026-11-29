@@ -13,11 +13,12 @@ import type { Response } from 'express';
 import { DEFAULT_BRANCH_ID } from '../shared/branches.ts';
 
 export interface DbRealtimeEvent {
-  type: 'db_update' | 'db_full_reload' | 'roles_update';
+  type: 'db_update' | 'db_full_reload' | 'roles_update' | 'online_order_created' | 'online_order_updated';
   branchId: string;
   keys: string[];
   versions?: Record<string, number>;
   actorUsername?: string;
+  orderCode?: string;
   timestamp: string;
 }
 

@@ -74,6 +74,7 @@ import {
   clearFinishedPrintJobs,
   buildTestPrintHtml,
 } from './src/server/printQueue.ts';
+import { mountOnlineStoreRoutes } from './src/server/onlineStoreRoutes.ts';
 
 interface AuthenticatedRequest extends Request {
   authUser?: PgUserPublic;
@@ -230,7 +231,8 @@ async function requirePrintQueueAccess(
       !isAdminUser(user) &&
       !canAccessTab(user, 'customers') &&
       !canAccessTab(user, 'production_planning') &&
-      !canAccessTab(user, 'sales')
+      !canAccessTab(user, 'sales') &&
+      !canAccessTab(user, 'online_store')
     ) {
       res.status(403).json({ ok: false, error: 'شما مجوز ارسال به صف چاپ صندوق را ندارید.' });
       return;
@@ -1300,6 +1302,13 @@ async function startServer() {
     }
   });
 
+  // 4e. Online Storefront, Orders, Iranian Payment Gateways, Unified CRM & SMS Panel
+  mountOnlineStoreRoutes(app, {
+    requireAuth,
+    requireBranchAccess,
+    extractBranchId,
+  });
+
   // Unknown API endpoints return JSON 404
   app.use('/api', (_req: Request, res: Response) => {
     res.status(404).json({ ok: false, error: 'مسیر API یافت نشد.' });
@@ -1310,11 +1319,84 @@ async function startServer() {
   // 5. Vite Middleware (Dev) or Static Dist (Production)
   const isProd = process.env.NODE_ENV === 'production' || process.env.APP_ENV === 'production';
   if (!isProd) {
+    // In Vite 6 middlewareMode with HMR disabled, Vite still injects /@vite/client which tries
+    // to connect to ws://host:24678 and fails behind reverse proxies. Serve the exact client
+    // helper exports (updateStyle, removeStyle, createHotContext, injectQuery, ErrorOverlay)
+    // without opening any WebSocket.
+    app.get('/@vite/client', (_req: Request, res: Response) => {
+      res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.send(`
+const sheetsMap = new Map();
+if ("document" in globalThis) {
+  document.querySelectorAll("style[data-vite-dev-id]").forEach((el) => {
+    sheetsMap.set(el.getAttribute("data-vite-dev-id"), el);
+  });
+}
+const cspNonce = "document" in globalThis
+  ? document.querySelector("meta[property=csp-nonce]")?.nonce
+  : undefined;
+let lastInsertedStyle;
+function updateStyle(id, content) {
+  let style = sheetsMap.get(id);
+  if (!style) {
+    style = document.createElement("style");
+    style.setAttribute("type", "text/css");
+    style.setAttribute("data-vite-dev-id", id);
+    style.textContent = content;
+    if (cspNonce) style.setAttribute("nonce", cspNonce);
+    if (!lastInsertedStyle) {
+      document.head.appendChild(style);
+      setTimeout(() => { lastInsertedStyle = undefined; }, 0);
+    } else {
+      lastInsertedStyle.insertAdjacentElement("afterend", style);
+    }
+    lastInsertedStyle = style;
+  } else {
+    style.textContent = content;
+  }
+  sheetsMap.set(id, style);
+}
+function removeStyle(id) {
+  const style = sheetsMap.get(id);
+  if (style) {
+    document.head.removeChild(style);
+    sheetsMap.delete(id);
+  }
+}
+const hotDataMap = new Map();
+function createHotContext(ownerPath) {
+  if (!hotDataMap.has(ownerPath)) hotDataMap.set(ownerPath, {});
+  return {
+    get data() { return hotDataMap.get(ownerPath); },
+    accept() {},
+    acceptExports() {},
+    dispose() {},
+    prune() {},
+    decline() {},
+    invalidate() {},
+    on() {},
+    off() {},
+    send() {},
+  };
+}
+function injectQuery(url, queryToInject) {
+  if (url[0] !== "." && url[0] !== "/") return url;
+  const pathname = url.replace(/[?#].*$/, "");
+  const { search, hash } = new URL(url, "http://vite.dev");
+  return pathname + "?" + queryToInject + (search ? "&" + search.slice(1) : "") + (hash || "");
+}
+class ErrorOverlay extends (typeof HTMLElement !== "undefined" ? HTMLElement : Object) {}
+export { ErrorOverlay, createHotContext, injectQuery, removeStyle, updateStyle };
+`);
+    });
+
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
-        hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
+        hmr: false,
+        ws: false,
       },
       appType: 'spa',
     });

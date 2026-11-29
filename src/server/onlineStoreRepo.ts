@@ -1,0 +1,4279 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Relational PostgreSQL Repository & Domain Engine for:
+ *  - Online Storefront Catalog (reusing ERP products + Digital Menu metadata)
+ *  - Atomic Per-Branch Daily Inventory & Stock Reservation (SELECT ... FOR UPDATE)
+ *  - Online Orders, Delivery/Courier, Iranian Payment Gateways & POS-on-Delivery
+ *  - Unified CRM Analytics (In-store Sales + Production Orders + Online Orders)
+ *  - Transactional & Consent-Gated Promotional SMS Engine
+ */
+
+import crypto from 'node:crypto';
+import type { Pool, PoolClient } from 'pg';
+import {
+  getPgPoolAsync,
+  isPostgresModeActive,
+  loadCollectionsFromPg,
+  resolveBranchRecord,
+  syncCollectionsDeltaToPg,
+  type PgUserPublic,
+} from './pgDb.ts';
+import {
+  buildPublicDigitalMenuPayload,
+  type DigitalMenuConfig,
+  type ErpCategoryLike,
+  type ErpPeriodLike,
+  type ErpProductLike,
+} from '../shared/digitalMenu.ts';
+import { DEFAULT_BRANCH_ID } from '../shared/branches.ts';
+import { formatMoneyFa, rialToToman, toSafeIntegerRial, type CurrencyDisplayMode } from '../shared/currency.ts';
+import {
+  DEFAULT_ONLINE_BRANCH_SETTINGS,
+  DEFAULT_SMS_TEMPLATES,
+  ORDER_STATUS_LABELS,
+  PAYMENT_METHOD_LABELS,
+  PAYMENT_STATUS_LABELS,
+  canTransitionOrderStatus,
+  isValidIranianMobile,
+  isWithinStoreHours,
+  maskSecret,
+  normalizeIranianMobile,
+  type CrmAnalyticsSummary,
+  type CrmCustomerExtension,
+  type CrmFollowupRecord,
+  type CrmRfmSegment,
+  type DeliveryZoneConfig,
+  type FulfillmentType,
+  type OnlineBranchSettings,
+  type OnlineDeliveryRecord,
+  type OnlineOrderEventRecord,
+  type OnlineOrderItemRecord,
+  type OnlineOrderRecord,
+  type OnlineOrderStatus,
+  type OnlinePaymentMethod,
+  type OnlinePaymentStatus,
+  type OnlinePaymentTxRecord,
+  type OnlineProductInventoryRecord,
+  type PaymentGatewayProvider,
+  type PaymentGatewayPublicConfig,
+  type ProductOptionGroup,
+  type PublicShopCatalogPayload,
+  type PublicShopProduct,
+  type SmsCampaignRecord,
+  type SmsCategory,
+  type SmsLogRecord,
+  type SmsProviderType,
+  type SmsPublicConfig,
+  type SmsTemplateRecord,
+  type UnifiedCrmCustomerProfile,
+} from '../shared/onlineStore.ts';
+import {
+  hasGatewayCredentials,
+  initiateGatewayPayment,
+  verifyGatewayPayment,
+  type ResolvedGatewayCredentials,
+} from './paymentGateways.ts';
+import {
+  hasSmsCredentials,
+  renderSmsTemplate,
+  sendSmsViaProvider,
+  type ResolvedSmsCredentials,
+} from './smsProviders.ts';
+
+const isProductionEnv =
+  process.env.NODE_ENV === 'production' || process.env.APP_ENV === 'production';
+
+const ensuredBranchSchemas = new Set<string>();
+
+// ---------------------------------------------------------------------------
+// Additive Idempotent DDL (Runs safely once per branch PostgreSQL pool)
+// ---------------------------------------------------------------------------
+
+const ONLINE_STORE_DDL = `
+CREATE TABLE IF NOT EXISTS online_branch_settings (
+  branch_id TEXT PRIMARY KEY,
+  enabled BOOLEAN NOT NULL DEFAULT TRUE,
+  accepting_orders BOOLEAN NOT NULL DEFAULT TRUE,
+  allow_delivery BOOLEAN NOT NULL DEFAULT TRUE,
+  allow_pickup BOOLEAN NOT NULL DEFAULT TRUE,
+  allow_pos_on_delivery BOOLEAN NOT NULL DEFAULT TRUE,
+  allow_cash_pickup BOOLEAN NOT NULL DEFAULT TRUE,
+  allow_online_gateway BOOLEAN NOT NULL DEFAULT TRUE,
+  currency_mode TEXT NOT NULL DEFAULT 'toman',
+  min_order_rial BIGINT NOT NULL DEFAULT 500000,
+  packaging_fee_rial BIGINT NOT NULL DEFAULT 0,
+  default_prep_minutes INTEGER NOT NULL DEFAULT 30,
+  reservation_timeout_minutes INTEGER NOT NULL DEFAULT 20,
+  open_hour TEXT NOT NULL DEFAULT '08:00',
+  close_hour TEXT NOT NULL DEFAULT '22:30',
+  closed_message_fa TEXT NOT NULL DEFAULT '',
+  store_notice_fa TEXT NOT NULL DEFAULT '',
+  support_phone TEXT NOT NULL DEFAULT '',
+  pickup_address_fa TEXT NOT NULL DEFAULT '',
+  delivery_zones_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  time_slots_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  updated_by TEXT,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS online_product_inventory (
+  branch_id TEXT NOT NULL,
+  product_id TEXT NOT NULL,
+  online_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+  track_inventory BOOLEAN NOT NULL DEFAULT FALSE,
+  daily_cap INTEGER NOT NULL DEFAULT 0,
+  available_qty INTEGER NOT NULL DEFAULT 0,
+  reserved_qty INTEGER NOT NULL DEFAULT 0,
+  prep_minutes INTEGER NOT NULL DEFAULT 20,
+  max_per_order INTEGER NOT NULL DEFAULT 20,
+  is_custom_order BOOLEAN NOT NULL DEFAULT FALSE,
+  options_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  last_reset_date TEXT,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (branch_id, product_id)
+);
+
+CREATE TABLE IF NOT EXISTS online_orders (
+  id TEXT PRIMARY KEY,
+  branch_id TEXT NOT NULL,
+  public_order_code TEXT NOT NULL UNIQUE,
+  tracking_token_hash TEXT NOT NULL,
+  idempotency_key TEXT UNIQUE,
+  order_type TEXT NOT NULL DEFAULT 'retail',
+  order_status TEXT NOT NULL DEFAULT 'new',
+  payment_method TEXT NOT NULL,
+  payment_status TEXT NOT NULL DEFAULT 'unpaid',
+  fulfillment_type TEXT NOT NULL DEFAULT 'delivery',
+  delivery_status TEXT NOT NULL DEFAULT 'pending_assign',
+  customer_id TEXT,
+  customer_name TEXT NOT NULL,
+  customer_mobile TEXT NOT NULL,
+  delivery_zone_id TEXT,
+  delivery_zone_name TEXT,
+  delivery_address TEXT,
+  delivery_notes TEXT,
+  requested_slot TEXT,
+  subtotal_rial BIGINT NOT NULL DEFAULT 0,
+  delivery_fee_rial BIGINT NOT NULL DEFAULT 0,
+  packaging_fee_rial BIGINT NOT NULL DEFAULT 0,
+  discount_rial BIGINT NOT NULL DEFAULT 0,
+  total_rial BIGINT NOT NULL DEFAULT 0,
+  stock_reserved BOOLEAN NOT NULL DEFAULT FALSE,
+  reservation_expires_at TIMESTAMPTZ,
+  linked_production_order_id TEXT,
+  staff_notes TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_online_orders_branch_created
+  ON online_orders (branch_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_online_orders_branch_status
+  ON online_orders (branch_id, order_status, payment_status);
+CREATE INDEX IF NOT EXISTS idx_online_orders_mobile
+  ON online_orders (branch_id, customer_mobile);
+
+CREATE TABLE IF NOT EXISTS online_order_items (
+  id TEXT PRIMARY KEY,
+  order_id TEXT NOT NULL REFERENCES online_orders(id) ON DELETE CASCADE,
+  product_id TEXT NOT NULL,
+  product_code TEXT NOT NULL DEFAULT '',
+  product_name TEXT NOT NULL,
+  unit TEXT NOT NULL DEFAULT 'عدد',
+  quantity INTEGER NOT NULL,
+  unit_price_rial BIGINT NOT NULL,
+  options_delta_rial BIGINT NOT NULL DEFAULT 0,
+  line_total_rial BIGINT NOT NULL,
+  selected_options_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  item_note TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_online_order_items_order
+  ON online_order_items (order_id);
+
+CREATE TABLE IF NOT EXISTS online_order_events (
+  id TEXT PRIMARY KEY,
+  order_id TEXT NOT NULL REFERENCES online_orders(id) ON DELETE CASCADE,
+  event_type TEXT NOT NULL,
+  from_status TEXT,
+  to_status TEXT,
+  actor_type TEXT NOT NULL DEFAULT 'system',
+  actor_name TEXT NOT NULL DEFAULT 'system',
+  note TEXT,
+  metadata_json JSONB,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_online_order_events_order
+  ON online_order_events (order_id, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS online_payment_transactions (
+  id TEXT PRIMARY KEY,
+  order_id TEXT NOT NULL REFERENCES online_orders(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL,
+  method TEXT NOT NULL,
+  gateway_provider TEXT,
+  amount_rial BIGINT NOT NULL,
+  gateway_currency TEXT NOT NULL DEFAULT 'IRR',
+  status TEXT NOT NULL DEFAULT 'initiated',
+  authority TEXT,
+  ref_id TEXT,
+  card_pan_masked TEXT,
+  pos_terminal_id TEXT,
+  pos_terminal_name TEXT,
+  pos_rrn TEXT,
+  treasury_receipt_id TEXT,
+  confirmed_by TEXT,
+  failure_reason TEXT,
+  idempotency_key TEXT UNIQUE,
+  raw_verify_json JSONB,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_online_payment_tx_order
+  ON online_payment_transactions (order_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_online_payment_tx_authority
+  ON online_payment_transactions (authority) WHERE authority IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS online_deliveries (
+  order_id TEXT PRIMARY KEY REFERENCES online_orders(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL,
+  courier_name TEXT NOT NULL DEFAULT '',
+  courier_phone TEXT NOT NULL DEFAULT '',
+  zone_id TEXT,
+  zone_name TEXT NOT NULL DEFAULT '',
+  fee_rial BIGINT NOT NULL DEFAULT 0,
+  assigned_at TIMESTAMPTZ,
+  dispatched_at TIMESTAMPTZ,
+  delivered_at TIMESTAMPTZ,
+  delivery_note TEXT
+);
+
+CREATE TABLE IF NOT EXISTS payment_gateway_configs (
+  branch_id TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  enabled BOOLEAN NOT NULL DEFAULT FALSE,
+  sandbox BOOLEAN NOT NULL DEFAULT TRUE,
+  merchant_id TEXT NOT NULL DEFAULT '',
+  api_key TEXT NOT NULL DEFAULT '',
+  callback_base_url TEXT NOT NULL DEFAULT '',
+  currency TEXT NOT NULL DEFAULT 'IRR',
+  updated_by TEXT,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (branch_id, provider)
+);
+
+CREATE TABLE IF NOT EXISTS crm_customer_extensions (
+  branch_id TEXT NOT NULL,
+  mobile TEXT NOT NULL,
+  customer_id TEXT,
+  saved_addresses_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  tags_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  marketing_sms_opt_in BOOLEAN NOT NULL DEFAULT FALSE,
+  marketing_consent_at TIMESTAMPTZ,
+  marketing_consent_source TEXT,
+  acquisition_channel TEXT NOT NULL DEFAULT 'in_store',
+  birthday_jalali TEXT,
+  notes TEXT,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (branch_id, mobile)
+);
+
+CREATE TABLE IF NOT EXISTS crm_followups (
+  id TEXT PRIMARY KEY,
+  branch_id TEXT NOT NULL,
+  customer_mobile TEXT NOT NULL,
+  customer_name TEXT,
+  order_id TEXT,
+  type TEXT NOT NULL DEFAULT 'followup',
+  status TEXT NOT NULL DEFAULT 'open',
+  summary TEXT NOT NULL,
+  resolution_note TEXT,
+  assigned_to TEXT,
+  created_by TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  resolved_at TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS idx_crm_followups_branch_mobile
+  ON crm_followups (branch_id, customer_mobile, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS sms_configs (
+  branch_id TEXT PRIMARY KEY,
+  provider TEXT NOT NULL DEFAULT 'none',
+  enabled BOOLEAN NOT NULL DEFAULT FALSE,
+  transactional_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+  promotional_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+  api_key TEXT NOT NULL DEFAULT '',
+  sender_line TEXT NOT NULL DEFAULT '',
+  username TEXT NOT NULL DEFAULT '',
+  password TEXT NOT NULL DEFAULT '',
+  max_batch_size INTEGER NOT NULL DEFAULT 100,
+  updated_by TEXT,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS sms_templates (
+  id TEXT PRIMARY KEY,
+  branch_id TEXT NOT NULL,
+  event_key TEXT NOT NULL,
+  title_fa TEXT NOT NULL,
+  body_template TEXT NOT NULL,
+  provider_template_name TEXT,
+  enabled BOOLEAN NOT NULL DEFAULT TRUE,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (branch_id, event_key)
+);
+
+CREATE TABLE IF NOT EXISTS sms_campaigns (
+  id TEXT PRIMARY KEY,
+  branch_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  segment TEXT NOT NULL,
+  message_body TEXT NOT NULL,
+  target_count INTEGER NOT NULL DEFAULT 0,
+  sent_count INTEGER NOT NULL DEFAULT 0,
+  failed_count INTEGER NOT NULL DEFAULT 0,
+  skipped_count INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'unconfigured',
+  created_by TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS sms_logs (
+  id TEXT PRIMARY KEY,
+  branch_id TEXT NOT NULL,
+  category TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  recipient_mobile TEXT NOT NULL,
+  recipient_name TEXT,
+  order_id TEXT,
+  campaign_id TEXT,
+  message_body TEXT NOT NULL,
+  status TEXT NOT NULL,
+  provider_message_id TEXT,
+  error_message TEXT,
+  actor_name TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_sms_logs_branch_created
+  ON sms_logs (branch_id, created_at DESC);
+`;
+
+async function getReadyPool(branchId?: string): Promise<{ pool: Pool | null; branchId: string }> {
+  const safeBranch = String(branchId || DEFAULT_BRANCH_ID).trim() || DEFAULT_BRANCH_ID;
+  if (!isPostgresModeActive()) {
+    if (isProductionEnv) {
+      throw new Error('پایگاه داده PostgreSQL در محیط عملیاتی متصل نیست.');
+    }
+    return { pool: null, branchId: safeBranch };
+  }
+  const branchPool = await getPgPoolAsync(safeBranch);
+  if (!branchPool) {
+    throw new Error('اتصال به پایگاه داده شعبه برقرار نشد.');
+  }
+  if (!ensuredBranchSchemas.has(safeBranch)) {
+    await branchPool.query(ONLINE_STORE_DDL);
+    ensuredBranchSchemas.add(safeBranch);
+  }
+  return { pool: branchPool, branchId: safeBranch };
+}
+
+// ---------------------------------------------------------------------------
+// Local Non-Production Preview Memory Store (ONLY used when PG is not configured in dev)
+// ---------------------------------------------------------------------------
+
+interface LocalBranchStore {
+  settings: OnlineBranchSettings;
+  inventory: Map<string, OnlineProductInventoryRecord>;
+  orders: Map<string, OnlineOrderRecord & { trackingTokenHash: string; idempotencyKey?: string }>;
+  deliveries: Map<string, OnlineDeliveryRecord>;
+  payments: Map<string, OnlinePaymentTxRecord & { idempotencyKey?: string }>;
+  gateways: Map<PaymentGatewayProvider, {
+    enabled: boolean;
+    sandbox: boolean;
+    merchantId: string;
+    apiKey: string;
+    callbackBaseUrl: string;
+    currency: 'IRR' | 'IRT';
+    updatedAt: string;
+  }>;
+  crmExtensions: Map<string, CrmCustomerExtension>;
+  crmFollowups: CrmFollowupRecord[];
+  smsConfig: {
+    provider: SmsProviderType;
+    enabled: boolean;
+    transactionalEnabled: boolean;
+    promotionalEnabled: boolean;
+    apiKey: string;
+    senderLine: string;
+    username: string;
+    password: string;
+    maxBatchSize: number;
+    updatedAt: string;
+  };
+  smsTemplates: Map<string, SmsTemplateRecord>;
+  smsCampaigns: SmsCampaignRecord[];
+  smsLogs: SmsLogRecord[];
+}
+
+const localStoreByBranch = new Map<string, LocalBranchStore>();
+
+function getLocalStore(branchId: string): LocalBranchStore {
+  const existing = localStoreByBranch.get(branchId);
+  if (existing) return existing;
+  const templates = new Map<string, SmsTemplateRecord>();
+  for (const tpl of DEFAULT_SMS_TEMPLATES) {
+    templates.set(tpl.eventKey, {
+      id: `smstpl-${branchId}-${tpl.eventKey}`,
+      branchId,
+      ...tpl,
+      updatedAt: new Date().toISOString(),
+    });
+  }
+  const fresh: LocalBranchStore = {
+    settings: { branchId, ...DEFAULT_ONLINE_BRANCH_SETTINGS, deliveryZones: DEFAULT_ONLINE_BRANCH_SETTINGS.deliveryZones.map((z) => ({ ...z })), timeSlots: [...DEFAULT_ONLINE_BRANCH_SETTINGS.timeSlots] },
+    inventory: new Map(),
+    orders: new Map(),
+    deliveries: new Map(),
+    payments: new Map(),
+    gateways: new Map(),
+    crmExtensions: new Map(),
+    crmFollowups: [],
+    smsConfig: {
+      provider: 'none',
+      enabled: false,
+      transactionalEnabled: true,
+      promotionalEnabled: false,
+      apiKey: '',
+      senderLine: '',
+      username: '',
+      password: '',
+      maxBatchSize: 100,
+      updatedAt: new Date().toISOString(),
+    },
+    smsTemplates: templates,
+    smsCampaigns: [],
+    smsLogs: [],
+  };
+  localStoreByBranch.set(branchId, fresh);
+  return fresh;
+}
+
+// ---------------------------------------------------------------------------
+// Security & Code Generation Helpers
+// ---------------------------------------------------------------------------
+
+const ORDER_CODE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+
+function generatePublicOrderCode(): string {
+  const bytes = crypto.randomBytes(6);
+  let code = '';
+  for (let i = 0; i < 6; i++) {
+    code += ORDER_CODE_ALPHABET[bytes[i] % ORDER_CODE_ALPHABET.length];
+  }
+  return `GTN-${code}`;
+}
+
+function generateTrackingToken(): string {
+  return crypto.randomBytes(18).toString('base64url');
+}
+
+function hashTrackingToken(token: string): string {
+  return crypto.createHash('sha256').update(String(token || '').trim()).digest('hex');
+}
+
+function safeTimingEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function escapeHtml(val: unknown): string {
+  return String(val ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+export async function writeOnlineAuditLog(
+  branchId: string,
+  user: PgUserPublic | null | undefined,
+  action: string,
+  details: Record<string, unknown>,
+  ipAddress?: string
+): Promise<void> {
+  try {
+    const { pool } = await getReadyPool(branchId);
+    if (!pool) return;
+    await pool.query(
+      `INSERT INTO app_audit_logs (user_id, username, action, collection_key, record_count, details, ip_address)
+       VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7)`,
+      [
+        user?.id || null,
+        user?.username || 'public_storefront',
+        action,
+        'online_store',
+        1,
+        JSON.stringify(details || {}),
+        ipAddress || null,
+      ]
+    );
+  } catch {
+    // Non-blocking audit write
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Branch Storefront Settings
+// ---------------------------------------------------------------------------
+
+function mapSettingsRow(branchId: string, row: any): OnlineBranchSettings {
+  if (!row) {
+    return {
+      branchId,
+      ...DEFAULT_ONLINE_BRANCH_SETTINGS,
+      deliveryZones: DEFAULT_ONLINE_BRANCH_SETTINGS.deliveryZones.map((z) => ({ ...z })),
+      timeSlots: [...DEFAULT_ONLINE_BRANCH_SETTINGS.timeSlots],
+    };
+  }
+  const zones: DeliveryZoneConfig[] = Array.isArray(row.delivery_zones_json) && row.delivery_zones_json.length > 0
+    ? row.delivery_zones_json
+    : DEFAULT_ONLINE_BRANCH_SETTINGS.deliveryZones;
+  const slots: string[] = Array.isArray(row.time_slots_json) && row.time_slots_json.length > 0
+    ? row.time_slots_json
+    : DEFAULT_ONLINE_BRANCH_SETTINGS.timeSlots;
+
+  return {
+    branchId,
+    enabled: Boolean(row.enabled),
+    acceptingOrders: Boolean(row.accepting_orders),
+    allowDelivery: Boolean(row.allow_delivery),
+    allowPickup: Boolean(row.allow_pickup),
+    allowPosOnDelivery: Boolean(row.allow_pos_on_delivery),
+    allowCashPickup: Boolean(row.allow_cash_pickup),
+    allowOnlineGateway: Boolean(row.allow_online_gateway),
+    currencyMode: row.currency_mode === 'rial' ? 'rial' : 'toman',
+    minOrderRial: Number(row.min_order_rial || 0),
+    packagingFeeRial: Number(row.packaging_fee_rial || 0),
+    defaultPrepMinutes: Number(row.default_prep_minutes || 30),
+    reservationTimeoutMinutes: Number(row.reservation_timeout_minutes || 20),
+    openHour: String(row.open_hour || '08:00'),
+    closeHour: String(row.close_hour || '22:30'),
+    closedMessageFa: String(row.closed_message_fa || DEFAULT_ONLINE_BRANCH_SETTINGS.closedMessageFa),
+    storeNoticeFa: String(row.store_notice_fa || DEFAULT_ONLINE_BRANCH_SETTINGS.storeNoticeFa),
+    supportPhone: String(row.support_phone || ''),
+    pickupAddressFa: String(row.pickup_address_fa || ''),
+    deliveryZones: zones,
+    timeSlots: slots,
+    updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : undefined,
+  };
+}
+
+export async function getBranchStoreSettings(branchId?: string): Promise<OnlineBranchSettings> {
+  const { pool, branchId: safeBranch } = await getReadyPool(branchId);
+  if (!pool) {
+    return getLocalStore(safeBranch).settings;
+  }
+  const res = await pool.query(
+    `SELECT * FROM online_branch_settings WHERE branch_id = $1 LIMIT 1`,
+    [safeBranch]
+  );
+  return mapSettingsRow(safeBranch, res.rows[0]);
+}
+
+export async function saveBranchStoreSettings(
+  branchId: string,
+  input: Partial<OnlineBranchSettings>,
+  actorUsername: string
+): Promise<OnlineBranchSettings> {
+  const { pool, branchId: safeBranch } = await getReadyPool(branchId);
+  const current = await getBranchStoreSettings(safeBranch);
+
+  const sanitizedZones: DeliveryZoneConfig[] = Array.isArray(input.deliveryZones)
+    ? input.deliveryZones
+        .filter((z) => z && typeof z.name === 'string' && z.name.trim())
+        .map((z, idx) => ({
+          id: String(z.id || `zone-${idx + 1}`).trim().slice(0, 64),
+          name: String(z.name).trim().slice(0, 120),
+          feeRial: toSafeIntegerRial(z.feeRial),
+          freeAboveRial: toSafeIntegerRial(z.freeAboveRial),
+          estimatedMinutes: Math.max(5, Math.min(240, Math.round(Number(z.estimatedMinutes || 35)))),
+          isActive: z.isActive !== false,
+        }))
+    : current.deliveryZones;
+
+  const sanitizedSlots: string[] = Array.isArray(input.timeSlots)
+    ? input.timeSlots.map((s) => String(s || '').trim().slice(0, 80)).filter(Boolean)
+    : current.timeSlots;
+
+  const next: OnlineBranchSettings = {
+    branchId: safeBranch,
+    enabled: input.enabled !== undefined ? Boolean(input.enabled) : current.enabled,
+    acceptingOrders: input.acceptingOrders !== undefined ? Boolean(input.acceptingOrders) : current.acceptingOrders,
+    allowDelivery: input.allowDelivery !== undefined ? Boolean(input.allowDelivery) : current.allowDelivery,
+    allowPickup: input.allowPickup !== undefined ? Boolean(input.allowPickup) : current.allowPickup,
+    allowPosOnDelivery: input.allowPosOnDelivery !== undefined ? Boolean(input.allowPosOnDelivery) : current.allowPosOnDelivery,
+    allowCashPickup: input.allowCashPickup !== undefined ? Boolean(input.allowCashPickup) : current.allowCashPickup,
+    allowOnlineGateway: input.allowOnlineGateway !== undefined ? Boolean(input.allowOnlineGateway) : current.allowOnlineGateway,
+    currencyMode: input.currencyMode === 'rial' ? 'rial' : input.currencyMode === 'toman' ? 'toman' : current.currencyMode,
+    minOrderRial: input.minOrderRial !== undefined ? toSafeIntegerRial(input.minOrderRial) : current.minOrderRial,
+    packagingFeeRial: input.packagingFeeRial !== undefined ? toSafeIntegerRial(input.packagingFeeRial) : current.packagingFeeRial,
+    defaultPrepMinutes: input.defaultPrepMinutes !== undefined ? Math.max(5, Math.min(480, Math.round(Number(input.defaultPrepMinutes)))) : current.defaultPrepMinutes,
+    reservationTimeoutMinutes: input.reservationTimeoutMinutes !== undefined ? Math.max(5, Math.min(120, Math.round(Number(input.reservationTimeoutMinutes)))) : current.reservationTimeoutMinutes,
+    openHour: typeof input.openHour === 'string' && /^\d{2}:\d{2}$/.test(input.openHour.trim()) ? input.openHour.trim() : current.openHour,
+    closeHour: typeof input.closeHour === 'string' && /^\d{2}:\d{2}$/.test(input.closeHour.trim()) ? input.closeHour.trim() : current.closeHour,
+    closedMessageFa: typeof input.closedMessageFa === 'string' ? input.closedMessageFa.trim().slice(0, 300) : current.closedMessageFa,
+    storeNoticeFa: typeof input.storeNoticeFa === 'string' ? input.storeNoticeFa.trim().slice(0, 300) : current.storeNoticeFa,
+    supportPhone: typeof input.supportPhone === 'string' ? input.supportPhone.trim().slice(0, 40) : current.supportPhone,
+    pickupAddressFa: typeof input.pickupAddressFa === 'string' ? input.pickupAddressFa.trim().slice(0, 300) : current.pickupAddressFa,
+    deliveryZones: sanitizedZones,
+    timeSlots: sanitizedSlots.length > 0 ? sanitizedSlots : DEFAULT_ONLINE_BRANCH_SETTINGS.timeSlots,
+    updatedAt: new Date().toISOString(),
+  };
+
+  if (!pool) {
+    getLocalStore(safeBranch).settings = next;
+    return next;
+  }
+
+  await pool.query(
+    `INSERT INTO online_branch_settings (
+       branch_id, enabled, accepting_orders, allow_delivery, allow_pickup,
+       allow_pos_on_delivery, allow_cash_pickup, allow_online_gateway,
+       currency_mode, min_order_rial, packaging_fee_rial,
+       default_prep_minutes, reservation_timeout_minutes, open_hour, close_hour,
+       closed_message_fa, store_notice_fa, support_phone, pickup_address_fa,
+       delivery_zones_json, time_slots_json, updated_by, updated_at
+     ) VALUES (
+       $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20::jsonb,$21::jsonb,$22,NOW()
+     )
+     ON CONFLICT (branch_id) DO UPDATE SET
+       enabled = EXCLUDED.enabled,
+       accepting_orders = EXCLUDED.accepting_orders,
+       allow_delivery = EXCLUDED.allow_delivery,
+       allow_pickup = EXCLUDED.allow_pickup,
+       allow_pos_on_delivery = EXCLUDED.allow_pos_on_delivery,
+       allow_cash_pickup = EXCLUDED.allow_cash_pickup,
+       allow_online_gateway = EXCLUDED.allow_online_gateway,
+       currency_mode = EXCLUDED.currency_mode,
+       min_order_rial = EXCLUDED.min_order_rial,
+       packaging_fee_rial = EXCLUDED.packaging_fee_rial,
+       default_prep_minutes = EXCLUDED.default_prep_minutes,
+       reservation_timeout_minutes = EXCLUDED.reservation_timeout_minutes,
+       open_hour = EXCLUDED.open_hour,
+       close_hour = EXCLUDED.close_hour,
+       closed_message_fa = EXCLUDED.closed_message_fa,
+       store_notice_fa = EXCLUDED.store_notice_fa,
+       support_phone = EXCLUDED.support_phone,
+       pickup_address_fa = EXCLUDED.pickup_address_fa,
+       delivery_zones_json = EXCLUDED.delivery_zones_json,
+       time_slots_json = EXCLUDED.time_slots_json,
+       updated_by = EXCLUDED.updated_by,
+       updated_at = NOW()`,
+    [
+      safeBranch,
+      next.enabled,
+      next.acceptingOrders,
+      next.allowDelivery,
+      next.allowPickup,
+      next.allowPosOnDelivery,
+      next.allowCashPickup,
+      next.allowOnlineGateway,
+      next.currencyMode,
+      next.minOrderRial,
+      next.packagingFeeRial,
+      next.defaultPrepMinutes,
+      next.reservationTimeoutMinutes,
+      next.openHour,
+      next.closeHour,
+      next.closedMessageFa,
+      next.storeNoticeFa,
+      next.supportPhone,
+      next.pickupAddressFa,
+      JSON.stringify(next.deliveryZones),
+      JSON.stringify(next.timeSlots),
+      actorUsername,
+    ]
+  );
+
+  return next;
+}
+
+// ---------------------------------------------------------------------------
+// 2. Per-Branch Online Product Inventory & Daily Cap
+// ---------------------------------------------------------------------------
+
+function mapInventoryRow(row: any): OnlineProductInventoryRecord {
+  return {
+    branchId: String(row.branch_id),
+    productId: String(row.product_id),
+    onlineEnabled: Boolean(row.online_enabled),
+    trackInventory: Boolean(row.track_inventory),
+    dailyCap: Math.max(0, Number(row.daily_cap || 0)),
+    availableQty: Math.max(0, Number(row.available_qty || 0)),
+    reservedQty: Math.max(0, Number(row.reserved_qty || 0)),
+    prepMinutes: Math.max(5, Number(row.prep_minutes || 20)),
+    maxPerOrder: Math.max(1, Number(row.max_per_order || 20)),
+    isCustomOrder: Boolean(row.is_custom_order),
+    options: Array.isArray(row.options_json) ? row.options_json : [],
+    lastResetDate: row.last_reset_date || undefined,
+    updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : undefined,
+  };
+}
+
+export async function listOnlineProductInventory(branchId?: string): Promise<OnlineProductInventoryRecord[]> {
+  const { pool, branchId: safeBranch } = await getReadyPool(branchId);
+  if (!pool) {
+    return Array.from(getLocalStore(safeBranch).inventory.values());
+  }
+  const res = await pool.query(
+    `SELECT * FROM online_product_inventory WHERE branch_id = $1`,
+    [safeBranch]
+  );
+  return res.rows.map(mapInventoryRow);
+}
+
+export async function upsertOnlineProductInventory(
+  branchId: string,
+  input: Partial<OnlineProductInventoryRecord> & { productId: string }
+): Promise<OnlineProductInventoryRecord> {
+  const { pool, branchId: safeBranch } = await getReadyPool(branchId);
+  const productId = String(input.productId || '').trim();
+  if (!productId) throw new Error('شناسه محصول نامعتبر است.');
+
+  const sanitizedOptions: ProductOptionGroup[] = Array.isArray(input.options)
+    ? input.options
+        .filter((g) => g && typeof g.title === 'string' && g.title.trim())
+        .map((g, gi) => ({
+          id: String(g.id || `optgrp-${gi + 1}`).trim().slice(0, 64),
+          title: String(g.title).trim().slice(0, 80),
+          required: Boolean(g.required),
+          choices: Array.isArray(g.choices)
+            ? g.choices
+                .filter((c) => c && typeof c.label === 'string' && c.label.trim())
+                .map((c, ci) => ({
+                  id: String(c.id || `opt-${ci + 1}`).trim().slice(0, 64),
+                  label: String(c.label).trim().slice(0, 80),
+                  priceDeltaRial: toSafeIntegerRial(c.priceDeltaRial),
+                }))
+            : [],
+        }))
+    : [];
+
+  const dailyCap = Math.max(0, Math.round(Number(input.dailyCap || 0)));
+  const availableQty = Math.max(0, Math.round(Number(input.availableQty ?? dailyCap)));
+
+  const rec: OnlineProductInventoryRecord = {
+    branchId: safeBranch,
+    productId,
+    onlineEnabled: input.onlineEnabled !== false,
+    trackInventory: Boolean(input.trackInventory),
+    dailyCap,
+    availableQty,
+    reservedQty: Math.max(0, Math.round(Number(input.reservedQty || 0))),
+    prepMinutes: Math.max(5, Math.min(480, Math.round(Number(input.prepMinutes || 20)))),
+    maxPerOrder: Math.max(1, Math.min(200, Math.round(Number(input.maxPerOrder || 20)))),
+    isCustomOrder: Boolean(input.isCustomOrder),
+    options: sanitizedOptions,
+    lastResetDate: input.lastResetDate || new Date().toISOString().slice(0, 10),
+    updatedAt: new Date().toISOString(),
+  };
+
+  if (!pool) {
+    const existing = getLocalStore(safeBranch).inventory.get(productId);
+    rec.reservedQty = existing ? existing.reservedQty : 0;
+    getLocalStore(safeBranch).inventory.set(productId, rec);
+    return rec;
+  }
+
+  const res = await pool.query(
+    `INSERT INTO online_product_inventory (
+       branch_id, product_id, online_enabled, track_inventory, daily_cap,
+       available_qty, reserved_qty, prep_minutes, max_per_order,
+       is_custom_order, options_json, last_reset_date, updated_at
+     ) VALUES ($1,$2,$3,$4,$5,$6,0,$7,$8,$9,$10::jsonb,$11,NOW())
+     ON CONFLICT (branch_id, product_id) DO UPDATE SET
+       online_enabled = EXCLUDED.online_enabled,
+       track_inventory = EXCLUDED.track_inventory,
+       daily_cap = EXCLUDED.daily_cap,
+       available_qty = EXCLUDED.available_qty,
+       prep_minutes = EXCLUDED.prep_minutes,
+       max_per_order = EXCLUDED.max_per_order,
+       is_custom_order = EXCLUDED.is_custom_order,
+       options_json = EXCLUDED.options_json,
+       last_reset_date = EXCLUDED.last_reset_date,
+       updated_at = NOW()
+     RETURNING *`,
+    [
+      safeBranch,
+      productId,
+      rec.onlineEnabled,
+      rec.trackInventory,
+      rec.dailyCap,
+      rec.availableQty,
+      rec.prepMinutes,
+      rec.maxPerOrder,
+      rec.isCustomOrder,
+      JSON.stringify(rec.options),
+      rec.lastResetDate,
+    ]
+  );
+  return mapInventoryRow(res.rows[0]);
+}
+
+export async function resetDailyOnlineInventory(branchId: string): Promise<{ updatedCount: number }> {
+  const { pool, branchId: safeBranch } = await getReadyPool(branchId);
+  const todayIso = new Date().toISOString().slice(0, 10);
+
+  if (!pool) {
+    let count = 0;
+    for (const rec of getLocalStore(safeBranch).inventory.values()) {
+      if (rec.trackInventory && rec.dailyCap > 0) {
+        rec.availableQty = rec.dailyCap;
+        rec.lastResetDate = todayIso;
+        rec.updatedAt = new Date().toISOString();
+        count++;
+      }
+    }
+    return { updatedCount: count };
+  }
+
+  const res = await pool.query(
+    `UPDATE online_product_inventory
+     SET available_qty = daily_cap, last_reset_date = $2, updated_at = NOW()
+     WHERE branch_id = $1 AND track_inventory = TRUE AND daily_cap > 0`,
+    [safeBranch, todayIso]
+  );
+  return { updatedCount: res.rowCount || 0 };
+}
+
+/**
+ * Releases expired pending-payment stock reservations automatically.
+ */
+export async function releaseExpiredReservations(branchId: string): Promise<number> {
+  const { pool, branchId: safeBranch } = await getReadyPool(branchId);
+  if (!pool) {
+    const store = getLocalStore(safeBranch);
+    const now = Date.now();
+    let released = 0;
+    for (const order of store.orders.values()) {
+      if (
+        order.orderStatus === 'pending_payment' &&
+        order.stockReserved &&
+        order.reservationExpiresAt &&
+        new Date(order.reservationExpiresAt).getTime() < now
+      ) {
+        for (const item of order.items) {
+          const inv = store.inventory.get(item.productId);
+          if (inv && inv.trackInventory) {
+            inv.availableQty += item.quantity;
+            inv.reservedQty = Math.max(0, inv.reservedQty - item.quantity);
+          }
+        }
+        order.stockReserved = false;
+        order.orderStatus = 'cancelled';
+        order.paymentStatus = 'failed';
+        order.updatedAt = new Date().toISOString();
+        released++;
+      }
+    }
+    return released;
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const expired = await client.query(
+      `SELECT id FROM online_orders
+       WHERE branch_id = $1
+         AND order_status = 'pending_payment'
+         AND stock_reserved = TRUE
+         AND reservation_expires_at IS NOT NULL
+         AND reservation_expires_at < NOW()
+       FOR UPDATE SKIP LOCKED`,
+      [safeBranch]
+    );
+
+    for (const row of expired.rows) {
+      await releaseOrderStockInTx(client, safeBranch, row.id);
+      await client.query(
+        `UPDATE online_orders
+         SET order_status = 'cancelled', payment_status = 'failed', stock_reserved = FALSE, updated_at = NOW()
+         WHERE id = $1`,
+        [row.id]
+      );
+      await insertOrderEventTx(
+        client,
+        row.id,
+        'reservation_expired',
+        'pending_payment',
+        'cancelled',
+        'system',
+        'سیستم',
+        'مهلت پرداخت آنلاین به پایان رسید و موجودی آزاد شد.'
+      );
+    }
+
+    await client.query('COMMIT');
+    return expired.rows.length;
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+async function releaseOrderStockInTx(client: PoolClient, branchId: string, orderId: string): Promise<void> {
+  const itemsRes = await client.query(
+    `SELECT product_id, quantity FROM online_order_items WHERE order_id = $1`,
+    [orderId]
+  );
+  for (const it of itemsRes.rows) {
+    await client.query(
+      `UPDATE online_product_inventory
+       SET available_qty = available_qty + $3,
+           reserved_qty = GREATEST(0, reserved_qty - $3),
+           updated_at = NOW()
+       WHERE branch_id = $1 AND product_id = $2 AND track_inventory = TRUE`,
+      [branchId, it.product_id, Number(it.quantity || 0)]
+    );
+  }
+}
+
+async function insertOrderEventTx(
+  client: PoolClient,
+  orderId: string,
+  eventType: string,
+  fromStatus: string | null,
+  toStatus: string | null,
+  actorType: 'customer' | 'staff' | 'system' | 'gateway',
+  actorName: string,
+  note?: string,
+  metadata?: Record<string, unknown>
+): Promise<void> {
+  await client.query(
+    `INSERT INTO online_order_events (
+       id, order_id, event_type, from_status, to_status, actor_type, actor_name, note, metadata_json
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb)`,
+    [
+      `oevt-${crypto.randomUUID()}`,
+      orderId,
+      eventType,
+      fromStatus,
+      toStatus,
+      actorType,
+      actorName,
+      note || null,
+      metadata ? JSON.stringify(metadata) : null,
+    ]
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 3. Payment Gateway Configs (Server-side secrets, masked public output)
+// ---------------------------------------------------------------------------
+
+export async function resolveGatewayCredentials(
+  branchId: string,
+  provider: PaymentGatewayProvider
+): Promise<ResolvedGatewayCredentials> {
+  const { pool, branchId: safeBranch } = await getReadyPool(branchId);
+  const envPublicUrl = String(process.env.ONLINE_STORE_PUBLIC_URL || process.env.APP_URL || '').trim().replace(/\/+$/, '');
+
+  let dbRow: any = null;
+  if (pool) {
+    const res = await pool.query(
+      `SELECT * FROM payment_gateway_configs WHERE branch_id = $1 AND provider = $2 LIMIT 1`,
+      [safeBranch, provider]
+    );
+    dbRow = res.rows[0] || null;
+  } else {
+    dbRow = getLocalStore(safeBranch).gateways.get(provider) || null;
+  }
+
+  if (provider === 'zarinpal') {
+    const envMerchant = String(process.env.ZARINPAL_MERCHANT_ID || '').trim();
+    const envSandbox = String(process.env.ZARINPAL_SANDBOX || 'true').toLowerCase() !== 'false';
+    const configuredViaEnv = Boolean(envMerchant);
+    const merchantId = configuredViaEnv ? envMerchant : String(dbRow?.merchant_id ?? dbRow?.merchantId ?? '').trim();
+    return {
+      provider: 'zarinpal',
+      enabled: dbRow ? Boolean(dbRow.enabled) : configuredViaEnv,
+      sandbox: dbRow ? Boolean(dbRow.sandbox) : envSandbox,
+      merchantId,
+      apiKey: '',
+      callbackBaseUrl: String(dbRow?.callback_base_url ?? dbRow?.callbackBaseUrl ?? envPublicUrl).trim().replace(/\/+$/, ''),
+      currency: (dbRow?.currency === 'IRT' ? 'IRT' : 'IRR') as 'IRR' | 'IRT',
+      configuredViaEnv,
+    };
+  }
+
+  const envApiKey = String(process.env.IDPAY_API_KEY || '').trim();
+  const envSandbox = String(process.env.IDPAY_SANDBOX || 'true').toLowerCase() !== 'false';
+  const configuredViaEnv = Boolean(envApiKey);
+  const apiKey = configuredViaEnv ? envApiKey : String(dbRow?.api_key ?? dbRow?.apiKey ?? '').trim();
+
+  return {
+    provider: 'idpay',
+    enabled: dbRow ? Boolean(dbRow.enabled) : configuredViaEnv,
+    sandbox: dbRow ? Boolean(dbRow.sandbox) : envSandbox,
+    merchantId: '',
+    apiKey,
+    callbackBaseUrl: String(dbRow?.callback_base_url ?? dbRow?.callbackBaseUrl ?? envPublicUrl).trim().replace(/\/+$/, ''),
+    currency: 'IRR',
+    configuredViaEnv,
+  };
+}
+
+export async function getPaymentGatewayPublicConfigs(branchId: string): Promise<PaymentGatewayPublicConfig[]> {
+  const providers: PaymentGatewayProvider[] = ['zarinpal', 'idpay'];
+  const out: PaymentGatewayPublicConfig[] = [];
+  for (const p of providers) {
+    const creds = await resolveGatewayCredentials(branchId, p);
+    const secretVal = p === 'zarinpal' ? creds.merchantId : creds.apiKey;
+    out.push({
+      provider: p,
+      labelFa: p === 'zarinpal' ? 'زرین‌پال (Zarinpal v4)' : 'آیدی‌پی (IDPay v1.1)',
+      enabled: creds.enabled && hasGatewayCredentials(creds),
+      sandbox: creds.sandbox,
+      configuredViaEnv: creds.configuredViaEnv,
+      hasCredentials: hasGatewayCredentials(creds),
+      merchantIdMasked: maskSecret(secretVal),
+      callbackBaseUrl: creds.callbackBaseUrl,
+      currency: creds.currency,
+    });
+  }
+  return out;
+}
+
+export async function savePaymentGatewayConfig(
+  branchId: string,
+  input: {
+    provider: PaymentGatewayProvider;
+    enabled: boolean;
+    sandbox: boolean;
+    merchantId?: string;
+    apiKey?: string;
+    callbackBaseUrl?: string;
+    currency?: 'IRR' | 'IRT';
+  },
+  actorUsername: string
+): Promise<PaymentGatewayPublicConfig[]> {
+  const { pool, branchId: safeBranch } = await getReadyPool(branchId);
+  const existing = await resolveGatewayCredentials(safeBranch, input.provider);
+
+  const nextMerchantId =
+    typeof input.merchantId === 'string' && input.merchantId.trim()
+      ? input.merchantId.trim()
+      : existing.merchantId;
+  const nextApiKey =
+    typeof input.apiKey === 'string' && input.apiKey.trim()
+      ? input.apiKey.trim()
+      : existing.apiKey;
+  const nextCallback =
+    typeof input.callbackBaseUrl === 'string'
+      ? input.callbackBaseUrl.trim().replace(/\/+$/, '')
+      : existing.callbackBaseUrl;
+  const nextCurrency = input.provider === 'idpay' ? 'IRR' : input.currency === 'IRT' ? 'IRT' : 'IRR';
+
+  if (!pool) {
+    getLocalStore(safeBranch).gateways.set(input.provider, {
+      enabled: Boolean(input.enabled),
+      sandbox: Boolean(input.sandbox),
+      merchantId: nextMerchantId,
+      apiKey: nextApiKey,
+      callbackBaseUrl: nextCallback,
+      currency: nextCurrency,
+      updatedAt: new Date().toISOString(),
+    });
+    return getPaymentGatewayPublicConfigs(safeBranch);
+  }
+
+  await pool.query(
+    `INSERT INTO payment_gateway_configs (
+       branch_id, provider, enabled, sandbox, merchant_id, api_key, callback_base_url, currency, updated_by, updated_at
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,NOW())
+     ON CONFLICT (branch_id, provider) DO UPDATE SET
+       enabled = EXCLUDED.enabled,
+       sandbox = EXCLUDED.sandbox,
+       merchant_id = EXCLUDED.merchant_id,
+       api_key = EXCLUDED.api_key,
+       callback_base_url = EXCLUDED.callback_base_url,
+       currency = EXCLUDED.currency,
+       updated_by = EXCLUDED.updated_by,
+       updated_at = NOW()`,
+    [
+      safeBranch,
+      input.provider,
+      Boolean(input.enabled),
+      Boolean(input.sandbox),
+      nextMerchantId,
+      nextApiKey,
+      nextCallback,
+      nextCurrency,
+      actorUsername,
+    ]
+  );
+
+  return getPaymentGatewayPublicConfigs(safeBranch);
+}
+
+// ---------------------------------------------------------------------------
+// 4. Public Storefront Catalog (Single Source of Truth: ERP products + digitalMenu + online inventory)
+// ---------------------------------------------------------------------------
+
+export async function buildPublicShopCatalog(
+  branchIdOrSlug?: string,
+  fallbackErpData?: {
+    periods?: ErpPeriodLike[];
+    productCategories?: ErpCategoryLike[];
+    products?: ErpProductLike[];
+    digitalMenu?: DigitalMenuConfig | null;
+  }
+): Promise<PublicShopCatalogPayload> {
+  const branch = isPostgresModeActive()
+    ? await resolveBranchRecord(branchIdOrSlug)
+    : {
+        id: branchIdOrSlug || DEFAULT_BRANCH_ID,
+        name: 'شعبه مرکزی گاتان',
+        slug: 'main',
+      };
+
+  const safeBranch = branch.id;
+  await releaseExpiredReservations(safeBranch).catch(() => {});
+
+  const settings = await getBranchStoreSettings(safeBranch);
+  const inventoryList = await listOnlineProductInventory(safeBranch);
+  const invMap = new Map(inventoryList.map((i) => [i.productId, i]));
+  const gatewayConfigs = await getPaymentGatewayPublicConfigs(safeBranch);
+
+  let periods: ErpPeriodLike[] = fallbackErpData?.periods || [];
+  let productCategories: ErpCategoryLike[] = fallbackErpData?.productCategories || [];
+  let products: ErpProductLike[] = fallbackErpData?.products || [];
+  let digitalMenu: DigitalMenuConfig | null = fallbackErpData?.digitalMenu || null;
+
+  if (isPostgresModeActive()) {
+    const loaded = await loadCollectionsFromPg(
+      {
+        id: 'system-online-store',
+        username: 'online_store',
+        fullName: 'فروشگاه آنلاین گاتان',
+        role: 'مدیر ارشد',
+        permissions: ['*'],
+        allowedBranches: ['*'],
+      },
+      ['periods', 'productCategories', 'products', 'digitalMenu'],
+      safeBranch
+    );
+    periods = (loaded.collections.periods as ErpPeriodLike[]) || [];
+    productCategories = (loaded.collections.productCategories as ErpCategoryLike[]) || [];
+    products = (loaded.collections.products as ErpProductLike[]) || [];
+    digitalMenu = (loaded.collections.digitalMenu as DigitalMenuConfig) || null;
+  }
+
+  const menuPayload = buildPublicDigitalMenuPayload({
+    periods,
+    productCategories,
+    products,
+    digitalMenu,
+  });
+
+  const shopProducts: PublicShopProduct[] = [];
+  for (const mp of menuPayload.products) {
+    const inv = invMap.get(mp.id);
+    if (inv && !inv.onlineEnabled) continue;
+    // Skip items with zero price so customers cannot order unpriced items
+    if (mp.priceRials <= 0) continue;
+
+    const trackInventory = Boolean(inv?.trackInventory);
+    const remainingQty = trackInventory ? Math.max(0, Number(inv?.availableQty || 0)) : null;
+    const isAvailable = mp.isAvailable && (!trackInventory || (remainingQty !== null && remainingQty > 0));
+
+    shopProducts.push({
+      id: mp.id,
+      categoryId: mp.categoryId,
+      code: mp.code,
+      nameFa: mp.nameFa,
+      nameEn: mp.nameEn,
+      descriptionFa: mp.descriptionFa,
+      descriptionEn: mp.descriptionEn,
+      imageUrl: mp.imageUrl,
+      priceRial: mp.priceRials,
+      unit: mp.unit,
+      weightGrams: mp.weightGrams,
+      featured: mp.featured,
+      isAvailable,
+      trackInventory,
+      remainingQty,
+      prepMinutes: inv?.prepMinutes || settings.defaultPrepMinutes,
+      maxPerOrder: inv?.maxPerOrder || 20,
+      isCustomOrder: Boolean(inv?.isCustomOrder),
+      allergens: mp.allergens,
+      dietaryLabels: mp.dietaryLabels,
+      options: inv?.options || [],
+      displayOrder: mp.displayOrder,
+    });
+  }
+
+  const countByCat = new Map<string, number>();
+  for (const p of shopProducts) {
+    countByCat.set(p.categoryId, (countByCat.get(p.categoryId) || 0) + 1);
+  }
+
+  const categories = menuPayload.categories
+    .filter((c) => (countByCat.get(c.id) || 0) > 0)
+    .map((c) => ({
+      id: c.id,
+      nameFa: c.nameFa,
+      nameEn: c.nameEn,
+      descriptionFa: c.descriptionFa,
+      productCount: countByCat.get(c.id) || 0,
+    }));
+
+  const availablePaymentMethods: PublicShopCatalogPayload['availablePaymentMethods'] = [];
+
+  if (settings.allowOnlineGateway) {
+    for (const gw of gatewayConfigs) {
+      if (gw.enabled && gw.hasCredentials) {
+        availablePaymentMethods.push({
+          method: gw.provider,
+          provider: gw.provider,
+          label: gw.provider === 'zarinpal' ? 'پرداخت آنلاین (زرین‌پال)' : 'پرداخت آنلاین (آیدی‌پی)',
+          description: 'پرداخت امن با کلیه کارت‌های عضو شتاب',
+          enabled: true,
+        });
+      }
+    }
+  }
+
+  if (settings.allowPosOnDelivery) {
+    availablePaymentMethods.push({
+      method: 'pos_on_delivery',
+      label: 'پرداخت با کارت‌خوان هنگام تحویل',
+      description: 'تسویه با دستگاه کارت‌خوان سیار پیک یا صندوق شعبه هنگام تحویل سفارش',
+      enabled: true,
+    });
+  }
+
+  if (settings.allowCashPickup) {
+    availablePaymentMethods.push({
+      method: 'cash_pickup',
+      label: 'پرداخت حضوری در شعبه',
+      description: 'مناسب تحویل حضوری — تسویه در صندوق شعبه هنگام دریافت سفارش',
+      enabled: true,
+    });
+  }
+
+  const withinHours = isWithinStoreHours(settings.openHour, settings.closeHour);
+
+  return {
+    branchId: safeBranch,
+    branchName: branch.name,
+    branchSlug: branch.slug,
+    storeEnabled: settings.enabled,
+    acceptingOrders: settings.enabled && settings.acceptingOrders && withinHours,
+    isWithinHours: withinHours,
+    settings,
+    appearance: {
+      cafeNameFa: menuPayload.appearance.cafeNameFa,
+      cafeNameEn: menuPayload.appearance.cafeNameEn,
+      taglineFa: menuPayload.appearance.taglineFa,
+      logoUrl: menuPayload.appearance.logoUrl,
+      coverImageUrl: menuPayload.appearance.coverImageUrl,
+      backgroundColor: menuPayload.appearance.backgroundColor,
+      primaryColor: menuPayload.appearance.primaryColor,
+      secondaryColor: menuPayload.appearance.secondaryColor,
+      addressFa: settings.pickupAddressFa || menuPayload.appearance.addressFa,
+      hoursFa: menuPayload.appearance.hoursFa,
+      phoneDisplay: settings.supportPhone || menuPayload.appearance.phoneDisplay,
+      instagramHandle: menuPayload.appearance.instagramHandle,
+    },
+    availablePaymentMethods,
+    categories,
+    products: shopProducts,
+    generatedAt: new Date().toISOString(),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 5. ERP Customer Sync Helper (Zero Duplicate Customer Directory)
+// ---------------------------------------------------------------------------
+
+async function upsertCanonicalErpCustomer(
+  branchId: string,
+  params: { name: string; mobile: string; address?: string }
+): Promise<string | undefined> {
+  if (!isPostgresModeActive()) return undefined;
+  try {
+    const systemActor = {
+      id: 'system-online-store',
+      username: 'online_store',
+      fullName: 'فروشگاه آنلاین گاتان',
+      name: 'فروشگاه آنلاین گاتان',
+      role: 'مدیر ارشد',
+      permissions: ['*'],
+      allowedBranches: ['*'],
+      is2FA: false,
+      isActive: true,
+    };
+    const loaded = await loadCollectionsFromPg(systemActor, ['periods', 'customers'], branchId);
+    const periods = Array.isArray(loaded.collections.periods) ? (loaded.collections.periods as any[]) : [];
+    const customers = Array.isArray(loaded.collections.customers) ? (loaded.collections.customers as any[]) : [];
+    const activePeriod = periods.find((p) => p && p.isActive !== false) || periods[0];
+    const activePeriodId = String(activePeriod?.id || 'period-1');
+
+    const normMobile = normalizeIranianMobile(params.mobile);
+    const matched = customers.find(
+      (c) => c && normalizeIranianMobile(c.phone) === normMobile
+    );
+    if (matched) {
+      return String(matched.id);
+    }
+
+    const numericCodes = customers
+      .map((c) => parseInt(String(c?.code || '').replace(/\D/g, ''), 10))
+      .filter((n) => Number.isFinite(n) && n > 0);
+    const nextCode = `C-${(numericCodes.length > 0 ? Math.max(...numericCodes) : 1000) + 1}`;
+    const newId = `cust-onl-${crypto.randomUUID().slice(0, 8)}`;
+
+    const newCustomer = {
+      id: newId,
+      periodId: activePeriodId,
+      code: nextCode,
+      name: params.name.trim(),
+      type: 'حقیقی',
+      phone: normMobile,
+      address: (params.address || '').trim(),
+      creditLimit: 0,
+      discountPercent: 0,
+      isActive: true,
+      status: 'active',
+      notes: 'ثبت‌شده به‌صورت خودکار از فروشگاه آنلاین گاتان',
+      createdAt: new Date().toISOString(),
+    };
+
+    await syncCollectionsDeltaToPg(
+      systemActor,
+      {},
+      loaded.versions,
+      undefined,
+      {
+        customers: {
+          upserts: [{ id: newId, data: newCustomer }],
+          deletes: [],
+        },
+      },
+      branchId
+    );
+
+    return newId;
+  } catch {
+    return undefined;
+  }
+}
+
+async function createLinkedTreasuryReceipt(
+  branchId: string,
+  order: OnlineOrderRecord,
+  params: {
+    paymentMethod: 'pos' | 'bank_transfer' | 'cash';
+    posTerminalId?: string;
+    posTrackingNo?: string;
+    bankTransferRef?: string;
+    registeredBy: string;
+  }
+): Promise<string | undefined> {
+  if (!isPostgresModeActive()) return undefined;
+  try {
+    const systemActor = {
+      id: 'system-online-store',
+      username: params.registeredBy || 'online_store',
+      fullName: params.registeredBy || 'فروشگاه آنلاین گاتان',
+      name: params.registeredBy || 'فروشگاه آنلاین گاتان',
+      role: 'مدیر ارشد',
+      permissions: ['*'],
+      allowedBranches: ['*'],
+      is2FA: false,
+      isActive: true,
+    };
+    const loaded = await loadCollectionsFromPg(systemActor, ['periods', 'posTerminals', 'treasuryReceipts'], branchId);
+    const periods = Array.isArray(loaded.collections.periods) ? (loaded.collections.periods as any[]) : [];
+    const posTerminals = Array.isArray(loaded.collections.posTerminals) ? (loaded.collections.posTerminals as any[]) : [];
+    const activePeriod = periods.find((p) => p && p.isActive !== false) || periods[0];
+    const activePeriodId = String(activePeriod?.id || 'period-1');
+
+    const matchedTerminal = params.posTerminalId
+      ? posTerminals.find((t) => t && t.id === params.posTerminalId)
+      : undefined;
+
+    const now = new Date();
+    const tehranParts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Tehran',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).format(now);
+
+    const jalaliDate = new Intl.DateTimeFormat('fa-IR-u-ca-persian', {
+      timeZone: 'Asia/Tehran',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    })
+      .format(now)
+      .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)));
+
+    const receiptId = `trec-onl-${crypto.randomUUID().slice(0, 8)}`;
+    const receiptNo = `ONL-${order.publicOrderCode.replace(/^GTN-/, '')}`;
+
+    const receiptRecord = {
+      id: receiptId,
+      periodId: activePeriodId,
+      receiptNo,
+      date: jalaliDate,
+      time: tehranParts,
+      counterpartyType: 'customer',
+      counterpartyId: order.customerId || undefined,
+      counterpartyName: order.customerName,
+      paymentMethod: params.paymentMethod,
+      amount: order.totalRial,
+      posTerminalId: matchedTerminal?.id || params.posTerminalId || undefined,
+      posTrackingNo: params.posTrackingNo || undefined,
+      bankAccountId: matchedTerminal?.bankAccountId || undefined,
+      bankTransferRef: params.bankTransferRef || undefined,
+      linkedInvoiceNo: order.publicOrderCode,
+      category: 'فروش آنلاین',
+      description: `دریافت وجه سفارش آنلاین ${order.publicOrderCode} (${PAYMENT_METHOD_LABELS[order.paymentMethod]})`,
+      registeredBy: params.registeredBy,
+      status: 'confirmed',
+      createdAt: now.toISOString(),
+    };
+
+    await syncCollectionsDeltaToPg(
+      systemActor,
+      {},
+      loaded.versions,
+      undefined,
+      {
+        treasuryReceipts: {
+          upserts: [{ id: receiptId, data: receiptRecord }],
+          deletes: [],
+        },
+      },
+      branchId
+    );
+
+    return receiptId;
+  } catch {
+    return undefined;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Create Online Order (Server-side Pricing + Atomic Stock Reservation)
+// ---------------------------------------------------------------------------
+
+export interface CreateOnlineOrderInput {
+  branchIdOrSlug?: string;
+  idempotencyKey?: string;
+  customerName: string;
+  customerMobile: string;
+  fulfillmentType: FulfillmentType;
+  paymentMethod: OnlinePaymentMethod;
+  deliveryZoneId?: string;
+  deliveryAddress?: string;
+  deliveryNotes?: string;
+  requestedSlot?: string;
+  marketingSmsOptIn?: boolean;
+  items: Array<{
+    productId: string;
+    quantity: number;
+    selectedOptionIds?: Array<{ groupId: string; choiceId: string }>;
+    itemNote?: string;
+  }>;
+  fallbackErpData?: {
+    periods?: ErpPeriodLike[];
+    productCategories?: ErpCategoryLike[];
+    products?: ErpProductLike[];
+    digitalMenu?: DigitalMenuConfig | null;
+  };
+  publicOriginUrl?: string;
+}
+
+export interface CreateOnlineOrderResult {
+  order: OnlineOrderRecord;
+  trackingToken: string;
+  trackingUrl: string;
+  paymentRedirectUrl?: string;
+  paymentError?: string;
+  replayedIdempotency?: boolean;
+}
+
+export async function createOnlineOrder(
+  input: CreateOnlineOrderInput
+): Promise<CreateOnlineOrderResult> {
+  const catalog = await buildPublicShopCatalog(input.branchIdOrSlug, input.fallbackErpData);
+  const safeBranch = catalog.branchId;
+  const settings = catalog.settings;
+
+  if (!settings.enabled || !settings.acceptingOrders) {
+    throw new Error('سفارش‌گیری آنلاین این شعبه در حال حاضر غیرفعال است.');
+  }
+  if (!catalog.isWithinHours) {
+    throw new Error(settings.closedMessageFa || 'در حال حاضر خارج از ساعات سفارش‌گیری آنلاین هستیم.');
+  }
+
+  const customerName = String(input.customerName || '').trim().slice(0, 120);
+  const customerMobile = normalizeIranianMobile(input.customerMobile);
+  if (customerName.length < 2) {
+    throw new Error('لطفاً نام و نام خانوادگی خود را به‌درستی وارد کنید.');
+  }
+  if (!isValidIranianMobile(customerMobile)) {
+    throw new Error('شماره موبایل معتبر نیست (مثال: 09123456789).');
+  }
+
+  const fulfillmentType: FulfillmentType = input.fulfillmentType === 'pickup' ? 'pickup' : 'delivery';
+  if (fulfillmentType === 'delivery' && !settings.allowDelivery) {
+    throw new Error('ارسال با پیک برای این شعبه فعال نیست.');
+  }
+  if (fulfillmentType === 'pickup' && !settings.allowPickup) {
+    throw new Error('تحویل حضوری برای این شعبه فعال نیست.');
+  }
+
+  const deliveryAddress = String(input.deliveryAddress || '').trim().slice(0, 400);
+  if (fulfillmentType === 'delivery' && deliveryAddress.length < 8) {
+    throw new Error('لطفاً آدرس کامل تحویل را وارد کنید.');
+  }
+
+  // Validate payment method availability
+  const allowedMethod = catalog.availablePaymentMethods.find(
+    (m) => m.method === input.paymentMethod && m.enabled
+  );
+  if (!allowedMethod) {
+    throw new Error('روش پرداخت انتخاب‌شده برای این شعبه فعال یا پیکربندی نشده است.');
+  }
+  if (input.paymentMethod === 'cash_pickup' && fulfillmentType !== 'pickup') {
+    throw new Error('پرداخت حضوری در شعبه فقط برای تحویل حضوری مجاز است.');
+  }
+
+  if (!Array.isArray(input.items) || input.items.length === 0) {
+    throw new Error('سبد خرید خالی است.');
+  }
+  if (input.items.length > 50) {
+    throw new Error('تعداد ردیف‌های سفارش بیش از حد مجاز است.');
+  }
+
+  // Server-side authoritative pricing & validation against live catalog
+  const productMap = new Map(catalog.products.map((p) => [p.id, p]));
+  const builtItems: Array<Omit<OnlineOrderItemRecord, 'id' | 'orderId'>> = [];
+  let subtotalRial = 0;
+  let hasCustomCake = false;
+
+  for (const rawItem of input.items) {
+    const prod = productMap.get(String(rawItem.productId || ''));
+    if (!prod) {
+      throw new Error('یکی از محصولات سبد خرید در کاتالوگ فعال این شعبه یافت نشد.');
+    }
+    if (!prod.isAvailable) {
+      throw new Error(`محصول «${prod.nameFa}» در حال حاضر ناموجود است.`);
+    }
+    const qty = Math.round(Number(rawItem.quantity || 0));
+    if (!Number.isFinite(qty) || qty < 1 || qty > prod.maxPerOrder) {
+      throw new Error(`تعداد مجاز برای «${prod.nameFa}» بین ۱ تا ${prod.maxPerOrder} است.`);
+    }
+
+    let optionsDeltaRial = 0;
+    const selectedOptions: Array<{ groupTitle: string; choiceLabel: string; priceDeltaRial: number }> = [];
+    const chosenByGroup = new Map<string, string>();
+    for (const sel of rawItem.selectedOptionIds || []) {
+      if (sel?.groupId && sel?.choiceId) {
+        chosenByGroup.set(sel.groupId, sel.choiceId);
+      }
+    }
+
+    for (const grp of prod.options) {
+      const choiceId = chosenByGroup.get(grp.id);
+      if (!choiceId) {
+        if (grp.required) {
+          throw new Error(`لطفاً گزینه «${grp.title}» را برای «${prod.nameFa}» انتخاب کنید.`);
+        }
+        continue;
+      }
+      const choice = grp.choices.find((c) => c.id === choiceId);
+      if (choice) {
+        optionsDeltaRial += toSafeIntegerRial(choice.priceDeltaRial);
+        selectedOptions.push({
+          groupTitle: grp.title,
+          choiceLabel: choice.label,
+          priceDeltaRial: toSafeIntegerRial(choice.priceDeltaRial),
+        });
+      }
+    }
+
+    const unitPriceRial = toSafeIntegerRial(prod.priceRial);
+    const lineTotalRial = (unitPriceRial + optionsDeltaRial) * qty;
+    subtotalRial += lineTotalRial;
+    if (prod.isCustomOrder) hasCustomCake = true;
+
+    builtItems.push({
+      productId: prod.id,
+      productCode: prod.code,
+      productName: prod.nameFa,
+      unit: prod.unit,
+      quantity: qty,
+      unitPriceRial,
+      optionsDeltaRial,
+      lineTotalRial,
+      selectedOptions,
+      itemNote: String(rawItem.itemNote || '').trim().slice(0, 200),
+    });
+  }
+
+  if (settings.minOrderRial > 0 && subtotalRial < settings.minOrderRial) {
+    throw new Error(
+      `حداقل مبلغ سفارش ${formatMoneyFa(settings.minOrderRial, settings.currencyMode)} است.`
+    );
+  }
+
+  // Delivery zone & fee lookup strictly from server settings
+  let deliveryZoneId: string | undefined;
+  let deliveryZoneName = '';
+  let deliveryFeeRial = 0;
+
+  if (fulfillmentType === 'delivery') {
+    const activeZones = settings.deliveryZones.filter((z) => z.isActive);
+    const matchedZone =
+      activeZones.find((z) => z.id === input.deliveryZoneId) || activeZones[0];
+    if (matchedZone) {
+      deliveryZoneId = matchedZone.id;
+      deliveryZoneName = matchedZone.name;
+      deliveryFeeRial =
+        matchedZone.freeAboveRial > 0 && subtotalRial >= matchedZone.freeAboveRial
+          ? 0
+          : toSafeIntegerRial(matchedZone.feeRial);
+    }
+  }
+
+  const packagingFeeRial = toSafeIntegerRial(settings.packagingFeeRial);
+  const totalRial = subtotalRial + deliveryFeeRial + packagingFeeRial;
+
+  const isGatewayMethod = input.paymentMethod === 'zarinpal' || input.paymentMethod === 'idpay';
+  const initialOrderStatus: OnlineOrderStatus = isGatewayMethod ? 'pending_payment' : 'new';
+  const initialPaymentStatus: OnlinePaymentStatus = isGatewayMethod
+    ? 'pending_gateway'
+    : input.paymentMethod === 'pos_on_delivery'
+    ? 'pending_pos_on_delivery'
+    : 'unpaid';
+
+  const orderId = `onl-${crypto.randomUUID()}`;
+  const publicOrderCode = generatePublicOrderCode();
+  const trackingToken = generateTrackingToken();
+  const trackingTokenHash = hashTrackingToken(trackingToken);
+  const idempotencyKey =
+    typeof input.idempotencyKey === 'string' && input.idempotencyKey.trim().length >= 8
+      ? input.idempotencyKey.trim().slice(0, 120)
+      : undefined;
+
+  const reservationExpiresAt = isGatewayMethod
+    ? new Date(Date.now() + settings.reservationTimeoutMinutes * 60_000).toISOString()
+    : undefined;
+
+  const customerId = await upsertCanonicalErpCustomer(safeBranch, {
+    name: customerName,
+    mobile: customerMobile,
+    address: deliveryAddress,
+  });
+
+  const { pool } = await getReadyPool(safeBranch);
+  const nowIso = new Date().toISOString();
+
+  let createdOrder: OnlineOrderRecord;
+
+  if (!pool) {
+    // Non-production dev preview path
+    const store = getLocalStore(safeBranch);
+    if (idempotencyKey) {
+      for (const existing of store.orders.values()) {
+        if (existing.idempotencyKey === idempotencyKey) {
+          const baseOrigin = (input.publicOriginUrl || '').replace(/\/+$/, '');
+          return {
+            order: existing,
+            trackingToken: '',
+            trackingUrl: `${baseOrigin}/shop/track?code=${encodeURIComponent(existing.publicOrderCode)}`,
+            replayedIdempotency: true,
+          };
+        }
+      }
+    }
+
+    // Reserve tracked inventory atomically
+    for (const bi of builtItems) {
+      const inv = store.inventory.get(bi.productId);
+      if (inv && inv.trackInventory) {
+        if (inv.availableQty < bi.quantity) {
+          throw new Error(`موجودی آنلاین «${bi.productName}» کافی نیست (باقی‌مانده: ${inv.availableQty}).`);
+        }
+      }
+    }
+    for (const bi of builtItems) {
+      const inv = store.inventory.get(bi.productId);
+      if (inv && inv.trackInventory) {
+        inv.availableQty -= bi.quantity;
+        inv.reservedQty += bi.quantity;
+      }
+    }
+
+    const orderItems: OnlineOrderItemRecord[] = builtItems.map((bi, idx) => ({
+      id: `onli-${orderId}-${idx + 1}`,
+      orderId,
+      ...bi,
+    }));
+
+    createdOrder = {
+      id: orderId,
+      branchId: safeBranch,
+      publicOrderCode,
+      orderType: hasCustomCake ? 'custom_cake' : 'retail',
+      orderStatus: initialOrderStatus,
+      paymentMethod: input.paymentMethod,
+      paymentStatus: initialPaymentStatus,
+      fulfillmentType,
+      deliveryStatus: fulfillmentType === 'delivery' ? 'pending_assign' : 'not_applicable',
+      customerId,
+      customerName,
+      customerMobile,
+      deliveryZoneId,
+      deliveryZoneName,
+      deliveryAddress: fulfillmentType === 'delivery' ? deliveryAddress : '',
+      deliveryNotes: String(input.deliveryNotes || '').trim().slice(0, 300),
+      requestedSlot: String(input.requestedSlot || '').trim().slice(0, 80),
+      subtotalRial,
+      deliveryFeeRial,
+      packagingFeeRial,
+      discountRial: 0,
+      totalRial,
+      stockReserved: true,
+      reservationExpiresAt,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+      items: orderItems,
+      events: [
+        {
+          id: `oevt-${crypto.randomUUID()}`,
+          orderId,
+          eventType: 'order_created',
+          toStatus: initialOrderStatus,
+          actorType: 'customer',
+          actorName: customerName,
+          note: `ثبت سفارش آنلاین (${PAYMENT_METHOD_LABELS[input.paymentMethod]})`,
+          createdAt: nowIso,
+        },
+      ],
+      delivery:
+        fulfillmentType === 'delivery'
+          ? {
+              orderId,
+              branchId: safeBranch,
+              courierName: '',
+              courierPhone: '',
+              zoneId: deliveryZoneId,
+              zoneName: deliveryZoneName,
+              feeRial: deliveryFeeRial,
+            }
+          : null,
+      payments: [],
+    };
+
+    store.orders.set(orderId, { ...createdOrder, trackingTokenHash, idempotencyKey });
+    if (createdOrder.delivery) {
+      store.deliveries.set(orderId, createdOrder.delivery);
+    }
+
+    // Update CRM extension
+    const prevExt = store.crmExtensions.get(customerMobile);
+    const savedAddresses = prevExt ? [...prevExt.savedAddresses] : [];
+    if (deliveryAddress && !savedAddresses.some((a) => a.address === deliveryAddress)) {
+      savedAddresses.unshift({
+        id: `addr-${Date.now()}`,
+        label: deliveryZoneName || 'آدرس تحویل',
+        address: deliveryAddress,
+        zoneId: deliveryZoneId,
+      });
+    }
+    store.crmExtensions.set(customerMobile, {
+      branchId: safeBranch,
+      mobile: customerMobile,
+      customerId: customerId || prevExt?.customerId,
+      savedAddresses: savedAddresses.slice(0, 5),
+      tags: prevExt?.tags || [],
+      marketingSmsOptIn:
+        input.marketingSmsOptIn !== undefined
+          ? Boolean(input.marketingSmsOptIn)
+          : Boolean(prevExt?.marketingSmsOptIn),
+      marketingConsentAt:
+        input.marketingSmsOptIn !== undefined ? nowIso : prevExt?.marketingConsentAt,
+      marketingConsentSource:
+        input.marketingSmsOptIn !== undefined ? 'online_checkout' : prevExt?.marketingConsentSource,
+      acquisitionChannel: prevExt?.acquisitionChannel || 'online_shop',
+      birthdayJalali: prevExt?.birthdayJalali,
+      notes: prevExt?.notes,
+      updatedAt: nowIso,
+    });
+  } else {
+    // Full ACID PostgreSQL Transaction
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+
+      if (idempotencyKey) {
+        const dup = await client.query(
+          `SELECT id, public_order_code FROM online_orders WHERE idempotency_key = $1 LIMIT 1`,
+          [idempotencyKey]
+        );
+        if (dup.rows[0]) {
+          await client.query('COMMIT');
+          const existingOrder = await getOnlineOrderDetail(safeBranch, dup.rows[0].id);
+          if (existingOrder) {
+            const baseOrigin = (input.publicOriginUrl || '').replace(/\/+$/, '');
+            return {
+              order: existingOrder,
+              trackingToken: '',
+              trackingUrl: `${baseOrigin}/shop/track?code=${encodeURIComponent(existingOrder.publicOrderCode)}`,
+              replayedIdempotency: true,
+            };
+          }
+        }
+      }
+
+      // Lock & decrement tracked online inventory atomically
+      const qtyByProduct = new Map<string, { name: string; qty: number }>();
+      for (const bi of builtItems) {
+        const prev = qtyByProduct.get(bi.productId);
+        qtyByProduct.set(bi.productId, {
+          name: bi.productName,
+          qty: (prev?.qty || 0) + bi.quantity,
+        });
+      }
+
+      for (const [productId, reqInfo] of qtyByProduct.entries()) {
+        const invRes = await client.query(
+          `SELECT track_inventory, available_qty, online_enabled
+           FROM online_product_inventory
+           WHERE branch_id = $1 AND product_id = $2
+           FOR UPDATE`,
+          [safeBranch, productId]
+        );
+        const invRow = invRes.rows[0];
+        if (invRow) {
+          if (!invRow.online_enabled) {
+            throw new Error(`فروش آنلاین محصول «${reqInfo.name}» متوقف شده است.`);
+          }
+          if (invRow.track_inventory) {
+            const avail = Number(invRow.available_qty || 0);
+            if (avail < reqInfo.qty) {
+              throw new Error(`موجودی آنلاین «${reqInfo.name}» کافی نیست (باقی‌مانده: ${avail}).`);
+            }
+            await client.query(
+              `UPDATE online_product_inventory
+               SET available_qty = available_qty - $3,
+                   reserved_qty = reserved_qty + $3,
+                   updated_at = NOW()
+               WHERE branch_id = $1 AND product_id = $2`,
+              [safeBranch, productId, reqInfo.qty]
+            );
+          }
+        }
+      }
+
+      await client.query(
+        `INSERT INTO online_orders (
+           id, branch_id, public_order_code, tracking_token_hash, idempotency_key,
+           order_type, order_status, payment_method, payment_status,
+           fulfillment_type, delivery_status, customer_id, customer_name, customer_mobile,
+           delivery_zone_id, delivery_zone_name, delivery_address, delivery_notes, requested_slot,
+           subtotal_rial, delivery_fee_rial, packaging_fee_rial, discount_rial, total_rial,
+           stock_reserved, reservation_expires_at
+         ) VALUES (
+           $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,0,$23,TRUE,$24
+         )`,
+        [
+          orderId,
+          safeBranch,
+          publicOrderCode,
+          trackingTokenHash,
+          idempotencyKey || null,
+          hasCustomCake ? 'custom_cake' : 'retail',
+          initialOrderStatus,
+          input.paymentMethod,
+          initialPaymentStatus,
+          fulfillmentType,
+          fulfillmentType === 'delivery' ? 'pending_assign' : 'not_applicable',
+          customerId || null,
+          customerName,
+          customerMobile,
+          deliveryZoneId || null,
+          deliveryZoneName || null,
+          fulfillmentType === 'delivery' ? deliveryAddress : null,
+          String(input.deliveryNotes || '').trim().slice(0, 300) || null,
+          String(input.requestedSlot || '').trim().slice(0, 80) || null,
+          subtotalRial,
+          deliveryFeeRial,
+          packagingFeeRial,
+          totalRial,
+          reservationExpiresAt || null,
+        ]
+      );
+
+      for (let i = 0; i < builtItems.length; i++) {
+        const bi = builtItems[i];
+        await client.query(
+          `INSERT INTO online_order_items (
+             id, order_id, product_id, product_code, product_name, unit, quantity,
+             unit_price_rial, options_delta_rial, line_total_rial, selected_options_json, item_note
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12)`,
+          [
+            `onli-${orderId}-${i + 1}`,
+            orderId,
+            bi.productId,
+            bi.productCode,
+            bi.productName,
+            bi.unit,
+            bi.quantity,
+            bi.unitPriceRial,
+            bi.optionsDeltaRial,
+            bi.lineTotalRial,
+            JSON.stringify(bi.selectedOptions),
+            bi.itemNote,
+          ]
+        );
+      }
+
+      if (fulfillmentType === 'delivery') {
+        await client.query(
+          `INSERT INTO online_deliveries (order_id, branch_id, zone_id, zone_name, fee_rial)
+           VALUES ($1,$2,$3,$4,$5)`,
+          [orderId, safeBranch, deliveryZoneId || null, deliveryZoneName, deliveryFeeRial]
+        );
+      }
+
+      await insertOrderEventTx(
+        client,
+        orderId,
+        'order_created',
+        null,
+        initialOrderStatus,
+        'customer',
+        customerName,
+        `ثبت سفارش آنلاین (${PAYMENT_METHOD_LABELS[input.paymentMethod]})`
+      );
+
+      // Upsert CRM customer extension (with explicit consent audit)
+      const prevExtRes = await client.query(
+        `SELECT saved_addresses_json, marketing_sms_opt_in, marketing_consent_at, marketing_consent_source
+         FROM crm_customer_extensions WHERE branch_id = $1 AND mobile = $2`,
+        [safeBranch, customerMobile]
+      );
+      const prevExt = prevExtRes.rows[0];
+      const savedAddrs: any[] = Array.isArray(prevExt?.saved_addresses_json) ? [...prevExt.saved_addresses_json] : [];
+      if (deliveryAddress && !savedAddrs.some((a) => a?.address === deliveryAddress)) {
+        savedAddrs.unshift({
+          id: `addr-${Date.now()}`,
+          label: deliveryZoneName || 'آدرس تحویل',
+          address: deliveryAddress,
+          zoneId: deliveryZoneId,
+        });
+      }
+      const nextOptIn =
+        input.marketingSmsOptIn !== undefined
+          ? Boolean(input.marketingSmsOptIn)
+          : Boolean(prevExt?.marketing_sms_opt_in);
+      const nextConsentAt =
+        input.marketingSmsOptIn !== undefined ? nowIso : prevExt?.marketing_consent_at || null;
+      const nextConsentSource =
+        input.marketingSmsOptIn !== undefined
+          ? 'online_checkout'
+          : prevExt?.marketing_consent_source || null;
+
+      await client.query(
+        `INSERT INTO crm_customer_extensions (
+           branch_id, mobile, customer_id, saved_addresses_json,
+           marketing_sms_opt_in, marketing_consent_at, marketing_consent_source, acquisition_channel, updated_at
+         ) VALUES ($1,$2,$3,$4::jsonb,$5,$6,$7,'online_shop',NOW())
+         ON CONFLICT (branch_id, mobile) DO UPDATE SET
+           customer_id = COALESCE(EXCLUDED.customer_id, crm_customer_extensions.customer_id),
+           saved_addresses_json = EXCLUDED.saved_addresses_json,
+           marketing_sms_opt_in = EXCLUDED.marketing_sms_opt_in,
+           marketing_consent_at = EXCLUDED.marketing_consent_at,
+           marketing_consent_source = EXCLUDED.marketing_consent_source,
+           updated_at = NOW()`,
+        [
+          safeBranch,
+          customerMobile,
+          customerId || null,
+          JSON.stringify(savedAddrs.slice(0, 5)),
+          nextOptIn,
+          nextConsentAt,
+          nextConsentSource,
+        ]
+      );
+
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+
+    const loadedOrder = await getOnlineOrderDetail(safeBranch, orderId);
+    if (!loadedOrder) throw new Error('خطا در بازیابی سفارش ثبت‌شده');
+    createdOrder = loadedOrder;
+  }
+
+  const baseOrigin = (input.publicOriginUrl || process.env.ONLINE_STORE_PUBLIC_URL || '').replace(/\/+$/, '');
+  const trackingUrl = `${baseOrigin}/shop/track?code=${encodeURIComponent(publicOrderCode)}&token=${encodeURIComponent(trackingToken)}`;
+
+  // If online gateway selected, initiate real Iranian gateway session immediately
+  let paymentRedirectUrl: string | undefined;
+  let paymentError: string | undefined;
+
+  if (isGatewayMethod) {
+    const provider = input.paymentMethod as PaymentGatewayProvider;
+    const initRes = await initiateOrderGatewayPayment(safeBranch, createdOrder.id, provider, baseOrigin, trackingToken);
+    if (initRes.ok && initRes.paymentUrl) {
+      paymentRedirectUrl = initRes.paymentUrl;
+    } else {
+      paymentError = initRes.error || 'خطا در اتصال به درگاه پرداخت آنلاین';
+    }
+  } else {
+    // Trigger transactional SMS for non-gateway orders immediately (non-blocking)
+    triggerOrderTransactionalSms(safeBranch, createdOrder, 'order_created', trackingUrl).catch(() => {});
+  }
+
+  return {
+    order: createdOrder,
+    trackingToken,
+    trackingUrl,
+    paymentRedirectUrl,
+    paymentError,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 7. Payment Gateway Initiate & Server-to-Server Callback Verification
+// ---------------------------------------------------------------------------
+
+export async function initiateOrderGatewayPayment(
+  branchId: string,
+  orderId: string,
+  provider: PaymentGatewayProvider,
+  publicOriginUrl: string,
+  trackingToken?: string
+): Promise<{ ok: boolean; paymentUrl?: string; txId?: string; error?: string }> {
+  const order = await getOnlineOrderDetail(branchId, orderId);
+  if (!order) return { ok: false, error: 'سفارش یافت نشد.' };
+  if (order.paymentStatus === 'paid') return { ok: false, error: 'این سفارش قبلاً پرداخت شده است.' };
+  if (order.orderStatus === 'cancelled') return { ok: false, error: 'این سفارش لغو شده است.' };
+
+  const creds = await resolveGatewayCredentials(branchId, provider);
+  const origin = (creds.callbackBaseUrl || publicOriginUrl || process.env.ONLINE_STORE_PUBLIC_URL || '').replace(/\/+$/, '');
+  if (!origin) {
+    return { ok: false, error: 'آدرس عمومی بازگشت درگاه (ONLINE_STORE_PUBLIC_URL) تنظیم نشده است.' };
+  }
+
+  const txId = `ptx-${crypto.randomUUID()}`;
+  const callbackUrl = `${origin}/api/shop/payments/callback/${provider}?branch=${encodeURIComponent(branchId)}&tx=${encodeURIComponent(txId)}${trackingToken ? `&token=${encodeURIComponent(trackingToken)}` : ''}`;
+
+  const gwRes = await initiateGatewayPayment(creds, {
+    orderId: order.id,
+    publicOrderCode: order.publicOrderCode,
+    amountRial: order.totalRial,
+    description: `سفارش آنلاین گاتان - کد ${order.publicOrderCode}`,
+    callbackUrl,
+    customerName: order.customerName,
+    customerMobile: order.customerMobile,
+  });
+
+  const { pool, branchId: safeBranch } = await getReadyPool(branchId);
+  const nowIso = new Date().toISOString();
+
+  if (!pool) {
+    getLocalStore(safeBranch).payments.set(txId, {
+      id: txId,
+      orderId: order.id,
+      branchId: safeBranch,
+      method: provider,
+      gatewayProvider: provider,
+      amountRial: order.totalRial,
+      gatewayCurrency: gwRes.gatewayCurrency,
+      status: gwRes.ok ? 'pending' : 'failed',
+      authority: gwRes.authority,
+      failureReason: gwRes.error,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    });
+  } else {
+    await pool.query(
+      `INSERT INTO online_payment_transactions (
+         id, order_id, branch_id, method, gateway_provider, amount_rial, gateway_currency,
+         status, authority, failure_reason, raw_verify_json
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb)`,
+      [
+        txId,
+        order.id,
+        safeBranch,
+        provider,
+        provider,
+        order.totalRial,
+        gwRes.gatewayCurrency,
+        gwRes.ok ? 'pending' : 'failed',
+        gwRes.authority || null,
+        gwRes.error || null,
+        gwRes.raw ? JSON.stringify(gwRes.raw) : null,
+      ]
+    );
+  }
+
+  if (!gwRes.ok) {
+    return { ok: false, txId, error: gwRes.error };
+  }
+
+  return { ok: true, txId, paymentUrl: gwRes.paymentUrl };
+}
+
+export async function handleGatewayCallback(params: {
+  branchId: string;
+  provider: PaymentGatewayProvider;
+  txId: string;
+  authority?: string;
+  gatewayStatus?: string;
+}): Promise<{ ok: boolean; orderCode?: string; refId?: string; message: string }> {
+  const { pool, branchId: safeBranch } = await getReadyPool(params.branchId);
+
+  let txRow: OnlinePaymentTxRecord | null = null;
+  if (!pool) {
+    txRow = getLocalStore(safeBranch).payments.get(params.txId) || null;
+  } else {
+    const res = await pool.query(
+      `SELECT * FROM online_payment_transactions WHERE id = $1 AND branch_id = $2 LIMIT 1`,
+      [params.txId, safeBranch]
+    );
+    if (res.rows[0]) {
+      txRow = mapPaymentRow(res.rows[0]);
+    }
+  }
+
+  if (!txRow) {
+    return { ok: false, message: 'تراکنش پرداخت یافت نشد.' };
+  }
+
+  const order = await getOnlineOrderDetail(safeBranch, txRow.orderId);
+  if (!order) {
+    return { ok: false, message: 'سفارش مرتبط با تراکنش یافت نشد.' };
+  }
+
+  if (txRow.status === 'verified' || order.paymentStatus === 'paid') {
+    return {
+      ok: true,
+      orderCode: order.publicOrderCode,
+      refId: txRow.refId,
+      message: 'پرداخت این سفارش قبلاً با موفقیت تأیید شده است.',
+    };
+  }
+
+  const authority = String(params.authority || txRow.authority || '').trim();
+  const isCancelledByUser =
+    (params.provider === 'zarinpal' && String(params.gatewayStatus || '').toUpperCase() !== 'OK') ||
+    (params.provider === 'idpay' && Number(params.gatewayStatus || 0) !== 10);
+
+  if (isCancelledByUser || !authority) {
+    await markGatewayTxFailed(safeBranch, txRow.id, order.id, 'پرداخت توسط کاربر لغو شد یا ناموفق بود.');
+    return {
+      ok: false,
+      orderCode: order.publicOrderCode,
+      message: 'پرداخت در درگاه بانکی تکمیل نشد.',
+    };
+  }
+
+  const creds = await resolveGatewayCredentials(safeBranch, params.provider);
+  const verifyRes = await verifyGatewayPayment(creds, {
+    orderId: order.id,
+    publicOrderCode: order.publicOrderCode,
+    amountRial: txRow.amountRial,
+    authority,
+  });
+
+  if (!verifyRes.ok || !verifyRes.verified) {
+    await markGatewayTxFailed(
+      safeBranch,
+      txRow.id,
+      order.id,
+      verifyRes.error || 'تأیید تراکنش در درگاه ناموفق بود.'
+    );
+    return {
+      ok: false,
+      orderCode: order.publicOrderCode,
+      message: verifyRes.error || 'تأیید تراکنش در درگاه بانکی ناموفق بود.',
+    };
+  }
+
+  // Verified server-to-server -> update tx + order + create linked TreasuryReceipt
+  const treasuryReceiptId = await createLinkedTreasuryReceipt(safeBranch, order, {
+    paymentMethod: 'bank_transfer',
+    bankTransferRef: verifyRes.refId || authority,
+    registeredBy: `gateway:${params.provider}`,
+  });
+
+  const nowIso = new Date().toISOString();
+  if (!pool) {
+    const store = getLocalStore(safeBranch);
+    const localTx = store.payments.get(txRow.id);
+    if (localTx) {
+      localTx.status = 'verified';
+      localTx.refId = verifyRes.refId;
+      localTx.cardPanMasked = verifyRes.cardPanMasked;
+      localTx.treasuryReceiptId = treasuryReceiptId;
+      localTx.updatedAt = nowIso;
+    }
+    const localOrder = store.orders.get(order.id);
+    if (localOrder) {
+      localOrder.paymentStatus = 'paid';
+      if (localOrder.orderStatus === 'pending_payment') {
+        localOrder.orderStatus = 'new';
+      }
+      localOrder.reservationExpiresAt = undefined;
+      localOrder.updatedAt = nowIso;
+      localOrder.events = [
+        ...(localOrder.events || []),
+        {
+          id: `oevt-${crypto.randomUUID()}`,
+          orderId: order.id,
+          eventType: 'payment_verified',
+          fromStatus: 'pending_payment',
+          toStatus: localOrder.orderStatus,
+          actorType: 'gateway',
+          actorName: params.provider,
+          note: `تأیید پرداخت آنلاین - کد مرجع: ${verifyRes.refId || '-'}`,
+          createdAt: nowIso,
+        },
+      ];
+    }
+  } else {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(
+        `UPDATE online_payment_transactions
+         SET status = 'verified',
+             ref_id = $2,
+             card_pan_masked = $3,
+             treasury_receipt_id = $4,
+             raw_verify_json = $5::jsonb,
+             updated_at = NOW()
+         WHERE id = $1`,
+        [
+          txRow.id,
+          verifyRes.refId || null,
+          verifyRes.cardPanMasked || null,
+          treasuryReceiptId || null,
+          verifyRes.raw ? JSON.stringify(verifyRes.raw) : null,
+        ]
+      );
+      await client.query(
+        `UPDATE online_orders
+         SET payment_status = 'paid',
+             order_status = CASE WHEN order_status = 'pending_payment' THEN 'new' ELSE order_status END,
+             reservation_expires_at = NULL,
+             updated_at = NOW()
+         WHERE id = $1`,
+        [order.id]
+      );
+      await insertOrderEventTx(
+        client,
+        order.id,
+        'payment_verified',
+        order.orderStatus,
+        order.orderStatus === 'pending_payment' ? 'new' : order.orderStatus,
+        'gateway',
+        params.provider,
+        `تأیید پرداخت آنلاین - کد پیگیری بانکی: ${verifyRes.refId || '-'}`,
+        { refId: verifyRes.refId, treasuryReceiptId }
+      );
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  const updatedOrder = (await getOnlineOrderDetail(safeBranch, order.id)) || order;
+  triggerOrderTransactionalSms(safeBranch, updatedOrder, 'payment_verified', '').catch(() => {});
+
+  return {
+    ok: true,
+    orderCode: order.publicOrderCode,
+    refId: verifyRes.refId,
+    message: 'پرداخت با موفقیت تأیید و سفارش شما ثبت شد.',
+  };
+}
+
+async function markGatewayTxFailed(
+  branchId: string,
+  txId: string,
+  orderId: string,
+  reason: string
+): Promise<void> {
+  const { pool, branchId: safeBranch } = await getReadyPool(branchId);
+  if (!pool) {
+    const store = getLocalStore(safeBranch);
+    const tx = store.payments.get(txId);
+    if (tx) {
+      tx.status = 'failed';
+      tx.failureReason = reason;
+      tx.updatedAt = new Date().toISOString();
+    }
+    return;
+  }
+  await pool.query(
+    `UPDATE online_payment_transactions
+     SET status = 'failed', failure_reason = $2, updated_at = NOW()
+     WHERE id = $1`,
+    [txId, reason]
+  );
+  const client = await pool.connect();
+  try {
+    await insertOrderEventTx(client, orderId, 'payment_failed', null, null, 'gateway', 'درگاه پرداخت', reason);
+  } finally {
+    client.release();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Query, Track, Manage Online Orders, Delivery & POS Confirmation
+// ---------------------------------------------------------------------------
+
+function mapPaymentRow(r: any): OnlinePaymentTxRecord {
+  return {
+    id: String(r.id),
+    orderId: String(r.order_id),
+    branchId: String(r.branch_id),
+    method: r.method,
+    gatewayProvider: r.gateway_provider || null,
+    amountRial: Number(r.amount_rial || 0),
+    gatewayCurrency: r.gateway_currency === 'IRT' ? 'IRT' : 'IRR',
+    status: r.status,
+    authority: r.authority || undefined,
+    refId: r.ref_id || undefined,
+    cardPanMasked: r.card_pan_masked || undefined,
+    posTerminalId: r.pos_terminal_id || undefined,
+    posTerminalName: r.pos_terminal_name || undefined,
+    posRrn: r.pos_rrn || undefined,
+    treasuryReceiptId: r.treasury_receipt_id || undefined,
+    confirmedBy: r.confirmed_by || undefined,
+    failureReason: r.failure_reason || undefined,
+    createdAt: r.created_at ? new Date(r.created_at).toISOString() : new Date().toISOString(),
+    updatedAt: r.updated_at ? new Date(r.updated_at).toISOString() : new Date().toISOString(),
+  };
+}
+
+function mapOrderRow(
+  r: any,
+  items: OnlineOrderItemRecord[],
+  events?: OnlineOrderEventRecord[],
+  delivery?: OnlineDeliveryRecord | null,
+  payments?: OnlinePaymentTxRecord[]
+): OnlineOrderRecord {
+  return {
+    id: String(r.id),
+    branchId: String(r.branch_id),
+    publicOrderCode: String(r.public_order_code),
+    orderType: r.order_type === 'custom_cake' ? 'custom_cake' : 'retail',
+    orderStatus: r.order_status,
+    paymentMethod: r.payment_method,
+    paymentStatus: r.payment_status,
+    fulfillmentType: r.fulfillment_type === 'pickup' ? 'pickup' : 'delivery',
+    deliveryStatus: r.delivery_status,
+    customerId: r.customer_id || undefined,
+    customerName: String(r.customer_name),
+    customerMobile: String(r.customer_mobile),
+    deliveryZoneId: r.delivery_zone_id || undefined,
+    deliveryZoneName: r.delivery_zone_name || undefined,
+    deliveryAddress: r.delivery_address || undefined,
+    deliveryNotes: r.delivery_notes || undefined,
+    requestedSlot: r.requested_slot || undefined,
+    subtotalRial: Number(r.subtotal_rial || 0),
+    deliveryFeeRial: Number(r.delivery_fee_rial || 0),
+    packagingFeeRial: Number(r.packaging_fee_rial || 0),
+    discountRial: Number(r.discount_rial || 0),
+    totalRial: Number(r.total_rial || 0),
+    stockReserved: Boolean(r.stock_reserved),
+    reservationExpiresAt: r.reservation_expires_at ? new Date(r.reservation_expires_at).toISOString() : undefined,
+    linkedProductionOrderId: r.linked_production_order_id || undefined,
+    staffNotes: r.staff_notes || undefined,
+    createdAt: r.created_at ? new Date(r.created_at).toISOString() : new Date().toISOString(),
+    updatedAt: r.updated_at ? new Date(r.updated_at).toISOString() : new Date().toISOString(),
+    items,
+    events,
+    delivery,
+    payments,
+  };
+}
+
+export async function getOnlineOrderDetail(
+  branchId: string,
+  orderId: string
+): Promise<OnlineOrderRecord | null> {
+  const { pool, branchId: safeBranch } = await getReadyPool(branchId);
+  if (!pool) {
+    const store = getLocalStore(safeBranch);
+    const o = store.orders.get(orderId);
+    if (!o) return null;
+    const payments = Array.from(store.payments.values()).filter((p) => p.orderId === o.id);
+    const { trackingTokenHash: _h, idempotencyKey: _i, ...pub } = o;
+    return {
+      ...pub,
+      delivery: store.deliveries.get(o.id) || o.delivery || null,
+      payments,
+    };
+  }
+
+  const orderRes = await pool.query(
+    `SELECT * FROM online_orders WHERE id = $1 AND branch_id = $2 LIMIT 1`,
+    [orderId, safeBranch]
+  );
+  if (!orderRes.rows[0]) return null;
+
+  const [itemsRes, eventsRes, delivRes, payRes] = await Promise.all([
+    pool.query(`SELECT * FROM online_order_items WHERE order_id = $1`, [orderId]),
+    pool.query(`SELECT * FROM online_order_events WHERE order_id = $1 ORDER BY created_at ASC`, [orderId]),
+    pool.query(`SELECT * FROM online_deliveries WHERE order_id = $1 LIMIT 1`, [orderId]),
+    pool.query(`SELECT * FROM online_payment_transactions WHERE order_id = $1 ORDER BY created_at DESC`, [orderId]),
+  ]);
+
+  const items: OnlineOrderItemRecord[] = itemsRes.rows.map((it) => ({
+    id: String(it.id),
+    orderId: String(it.order_id),
+    productId: String(it.product_id),
+    productCode: String(it.product_code || ''),
+    productName: String(it.product_name),
+    unit: String(it.unit || 'عدد'),
+    quantity: Number(it.quantity || 1),
+    unitPriceRial: Number(it.unit_price_rial || 0),
+    optionsDeltaRial: Number(it.options_delta_rial || 0),
+    lineTotalRial: Number(it.line_total_rial || 0),
+    selectedOptions: Array.isArray(it.selected_options_json) ? it.selected_options_json : [],
+    itemNote: String(it.item_note || ''),
+  }));
+
+  const events: OnlineOrderEventRecord[] = eventsRes.rows.map((ev) => ({
+    id: String(ev.id),
+    orderId: String(ev.order_id),
+    eventType: String(ev.event_type),
+    fromStatus: ev.from_status || undefined,
+    toStatus: ev.to_status || undefined,
+    actorType: ev.actor_type,
+    actorName: String(ev.actor_name),
+    note: ev.note || undefined,
+    createdAt: new Date(ev.created_at).toISOString(),
+  }));
+
+  const d = delivRes.rows[0];
+  const delivery: OnlineDeliveryRecord | null = d
+    ? {
+        orderId: String(d.order_id),
+        branchId: String(d.branch_id),
+        courierName: String(d.courier_name || ''),
+        courierPhone: String(d.courier_phone || ''),
+        zoneId: d.zone_id || undefined,
+        zoneName: String(d.zone_name || ''),
+        feeRial: Number(d.fee_rial || 0),
+        assignedAt: d.assigned_at ? new Date(d.assigned_at).toISOString() : undefined,
+        dispatchedAt: d.dispatched_at ? new Date(d.dispatched_at).toISOString() : undefined,
+        deliveredAt: d.delivered_at ? new Date(d.delivered_at).toISOString() : undefined,
+        deliveryNote: d.delivery_note || undefined,
+      }
+    : null;
+
+  return mapOrderRow(
+    orderRes.rows[0],
+    items,
+    events,
+    delivery,
+    payRes.rows.map(mapPaymentRow)
+  );
+}
+
+export async function trackPublicOnlineOrder(params: {
+  branchIdOrSlug?: string;
+  code: string;
+  token?: string;
+  mobileLast4?: string;
+}): Promise<Omit<OnlineOrderRecord, 'staffNotes' | 'customerMobile'> & { customerMobileMasked: string } | null> {
+  const safeCode = String(params.code || '').trim().toUpperCase();
+  if (!safeCode) return null;
+
+  const branch = isPostgresModeActive()
+    ? await resolveBranchRecord(params.branchIdOrSlug)
+    : { id: params.branchIdOrSlug || DEFAULT_BRANCH_ID };
+  const { pool, branchId: safeBranch } = await getReadyPool(branch.id);
+
+  let order: OnlineOrderRecord | null = null;
+  let storedTokenHash = '';
+
+  if (!pool) {
+    const store = getLocalStore(safeBranch);
+    for (const o of store.orders.values()) {
+      if (o.publicOrderCode.toUpperCase() === safeCode) {
+        storedTokenHash = o.trackingTokenHash;
+        order = await getOnlineOrderDetail(safeBranch, o.id);
+        break;
+      }
+    }
+  } else {
+    const res = await pool.query(
+      `SELECT id, tracking_token_hash FROM online_orders WHERE UPPER(public_order_code) = $1 LIMIT 1`,
+      [safeCode]
+    );
+    if (res.rows[0]) {
+      storedTokenHash = String(res.rows[0].tracking_token_hash || '');
+      order = await getOnlineOrderDetail(safeBranch, res.rows[0].id);
+    }
+  }
+
+  if (!order) return null;
+
+  // Require EITHER valid tracking token OR exact last 4 digits of customer mobile
+  let authorized = false;
+  if (params.token && storedTokenHash) {
+    const candidateHash = hashTrackingToken(params.token);
+    if (safeTimingEqual(candidateHash, storedTokenHash)) {
+      authorized = true;
+    }
+  }
+  if (!authorized && params.mobileLast4) {
+    const cleanLast4 = String(params.mobileLast4)
+      .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+      .replace(/\D/g, '')
+      .slice(-4);
+    if (cleanLast4.length === 4 && order.customerMobile.endsWith(cleanLast4)) {
+      authorized = true;
+    }
+  }
+
+  if (!authorized) return null;
+
+  const { staffNotes: _s, customerMobile, ...safePublic } = order;
+  return {
+    ...safePublic,
+    customerMobileMasked:
+      customerMobile.length >= 7
+        ? `${customerMobile.slice(0, 4)}•••${customerMobile.slice(-4)}`
+        : '••••',
+  };
+}
+
+export async function listOnlineOrders(
+  branchId: string,
+  filters?: { status?: string; paymentStatus?: string; search?: string; limit?: number }
+): Promise<OnlineOrderRecord[]> {
+  const { pool, branchId: safeBranch } = await getReadyPool(branchId);
+  await releaseExpiredReservations(safeBranch).catch(() => {});
+
+  const limit = Math.max(1, Math.min(200, Number(filters?.limit || 100)));
+  const search = String(filters?.search || '').trim().toLowerCase();
+
+  if (!pool) {
+    const store = getLocalStore(safeBranch);
+    let list = Array.from(store.orders.values()).map((o) => {
+      const { trackingTokenHash: _h, idempotencyKey: _i, ...pub } = o;
+      return {
+        ...pub,
+        delivery: store.deliveries.get(o.id) || o.delivery || null,
+        payments: Array.from(store.payments.values()).filter((p) => p.orderId === o.id),
+      };
+    });
+    if (filters?.status && filters.status !== 'all') {
+      list = list.filter((o) => o.orderStatus === filters.status);
+    }
+    if (filters?.paymentStatus && filters.paymentStatus !== 'all') {
+      list = list.filter((o) => o.paymentStatus === filters.paymentStatus);
+    }
+    if (search) {
+      list = list.filter(
+        (o) =>
+          o.publicOrderCode.toLowerCase().includes(search) ||
+          o.customerName.toLowerCase().includes(search) ||
+          o.customerMobile.includes(search)
+      );
+    }
+    return list.sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, limit);
+  }
+
+  const conditions: string[] = ['branch_id = $1'];
+  const values: any[] = [safeBranch];
+
+  if (filters?.status && filters.status !== 'all') {
+    values.push(filters.status);
+    conditions.push(`order_status = $${values.length}`);
+  }
+  if (filters?.paymentStatus && filters.paymentStatus !== 'all') {
+    values.push(filters.paymentStatus);
+    conditions.push(`payment_status = $${values.length}`);
+  }
+  if (search) {
+    values.push(`%${search}%`);
+    conditions.push(
+      `(LOWER(public_order_code) LIKE $${values.length} OR LOWER(customer_name) LIKE $${values.length} OR customer_mobile LIKE $${values.length})`
+    );
+  }
+
+  values.push(limit);
+  const ordersRes = await pool.query(
+    `SELECT * FROM online_orders WHERE ${conditions.join(' AND ')} ORDER BY created_at DESC LIMIT $${values.length}`,
+    values
+  );
+
+  if (ordersRes.rows.length === 0) return [];
+  const orderIds = ordersRes.rows.map((r) => r.id);
+
+  const [itemsRes, delivRes, payRes] = await Promise.all([
+    pool.query(`SELECT * FROM online_order_items WHERE order_id = ANY($1::text[])`, [orderIds]),
+    pool.query(`SELECT * FROM online_deliveries WHERE order_id = ANY($1::text[])`, [orderIds]),
+    pool.query(`SELECT * FROM online_payment_transactions WHERE order_id = ANY($1::text[]) ORDER BY created_at DESC`, [orderIds]),
+  ]);
+
+  const itemsByOrder = new Map<string, OnlineOrderItemRecord[]>();
+  for (const it of itemsRes.rows) {
+    const arr = itemsByOrder.get(it.order_id) || [];
+    arr.push({
+      id: String(it.id),
+      orderId: String(it.order_id),
+      productId: String(it.product_id),
+      productCode: String(it.product_code || ''),
+      productName: String(it.product_name),
+      unit: String(it.unit || 'عدد'),
+      quantity: Number(it.quantity || 1),
+      unitPriceRial: Number(it.unit_price_rial || 0),
+      optionsDeltaRial: Number(it.options_delta_rial || 0),
+      lineTotalRial: Number(it.line_total_rial || 0),
+      selectedOptions: Array.isArray(it.selected_options_json) ? it.selected_options_json : [],
+      itemNote: String(it.item_note || ''),
+    });
+    itemsByOrder.set(it.order_id, arr);
+  }
+
+  const delivByOrder = new Map<string, OnlineDeliveryRecord>();
+  for (const d of delivRes.rows) {
+    delivByOrder.set(d.order_id, {
+      orderId: String(d.order_id),
+      branchId: String(d.branch_id),
+      courierName: String(d.courier_name || ''),
+      courierPhone: String(d.courier_phone || ''),
+      zoneId: d.zone_id || undefined,
+      zoneName: String(d.zone_name || ''),
+      feeRial: Number(d.fee_rial || 0),
+      assignedAt: d.assigned_at ? new Date(d.assigned_at).toISOString() : undefined,
+      dispatchedAt: d.dispatched_at ? new Date(d.dispatched_at).toISOString() : undefined,
+      deliveredAt: d.delivered_at ? new Date(d.delivered_at).toISOString() : undefined,
+      deliveryNote: d.delivery_note || undefined,
+    });
+  }
+
+  const payByOrder = new Map<string, OnlinePaymentTxRecord[]>();
+  for (const p of payRes.rows) {
+    const arr = payByOrder.get(p.order_id) || [];
+    arr.push(mapPaymentRow(p));
+    payByOrder.set(p.order_id, arr);
+  }
+
+  return ordersRes.rows.map((r) =>
+    mapOrderRow(
+      r,
+      itemsByOrder.get(r.id) || [],
+      undefined,
+      delivByOrder.get(r.id) || null,
+      payByOrder.get(r.id) || []
+    )
+  );
+}
+
+export async function listPaymentTransactions(branchId: string, limit = 100): Promise<OnlinePaymentTxRecord[]> {
+  const { pool, branchId: safeBranch } = await getReadyPool(branchId);
+  if (!pool) {
+    return Array.from(getLocalStore(safeBranch).payments.values())
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .slice(0, limit);
+  }
+  const res = await pool.query(
+    `SELECT * FROM online_payment_transactions WHERE branch_id = $1 ORDER BY created_at DESC LIMIT $2`,
+    [safeBranch, limit]
+  );
+  return res.rows.map(mapPaymentRow);
+}
+
+export async function updateOnlineOrderStatus(
+  branchId: string,
+  orderId: string,
+  nextStatus: OnlineOrderStatus,
+  actorName: string,
+  note?: string
+): Promise<OnlineOrderRecord> {
+  const existing = await getOnlineOrderDetail(branchId, orderId);
+  if (!existing) throw new Error('سفارش یافت نشد.');
+  if (!canTransitionOrderStatus(existing.orderStatus, nextStatus)) {
+    throw new Error(
+      `تغییر وضعیت از «${ORDER_STATUS_LABELS[existing.orderStatus]}» به «${ORDER_STATUS_LABELS[nextStatus]}» مجاز نیست.`
+    );
+  }
+
+  const { pool, branchId: safeBranch } = await getReadyPool(branchId);
+  const nowIso = new Date().toISOString();
+
+  let nextDeliveryStatus = existing.deliveryStatus;
+  if (existing.fulfillmentType === 'delivery') {
+    if (nextStatus === 'out_for_delivery') nextDeliveryStatus = 'picked_up';
+    if (nextStatus === 'delivered' || nextStatus === 'completed') nextDeliveryStatus = 'delivered';
+    if (nextStatus === 'cancelled') nextDeliveryStatus = 'failed';
+  }
+
+  if (!pool) {
+    const store = getLocalStore(safeBranch);
+    const o = store.orders.get(orderId);
+    if (!o) throw new Error('سفارش یافت نشد.');
+    if (nextStatus === 'cancelled' && o.stockReserved) {
+      for (const it of o.items) {
+        const inv = store.inventory.get(it.productId);
+        if (inv && inv.trackInventory) {
+          inv.availableQty += it.quantity;
+          inv.reservedQty = Math.max(0, inv.reservedQty - it.quantity);
+        }
+      }
+      o.stockReserved = false;
+    }
+    const prev = o.orderStatus;
+    o.orderStatus = nextStatus;
+    o.deliveryStatus = nextDeliveryStatus;
+    o.updatedAt = nowIso;
+    o.events = [
+      ...(o.events || []),
+      {
+        id: `oevt-${crypto.randomUUID()}`,
+        orderId,
+        eventType: 'status_changed',
+        fromStatus: prev,
+        toStatus: nextStatus,
+        actorType: 'staff',
+        actorName,
+        note,
+        createdAt: nowIso,
+      },
+    ];
+    const deliv = store.deliveries.get(orderId);
+    if (deliv) {
+      if (nextStatus === 'out_for_delivery') deliv.dispatchedAt = nowIso;
+      if (nextStatus === 'delivered' || nextStatus === 'completed') deliv.deliveredAt = nowIso;
+    }
+  } else {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      if (nextStatus === 'cancelled' && existing.stockReserved) {
+        await releaseOrderStockInTx(client, safeBranch, orderId);
+      }
+      await client.query(
+        `UPDATE online_orders
+         SET order_status = $2,
+             delivery_status = $3,
+             stock_reserved = CASE WHEN $2 = 'cancelled' THEN FALSE ELSE stock_reserved END,
+             updated_at = NOW()
+         WHERE id = $1`,
+        [orderId, nextStatus, nextDeliveryStatus]
+      );
+      if (nextStatus === 'out_for_delivery') {
+        await client.query(
+          `UPDATE online_deliveries SET dispatched_at = COALESCE(dispatched_at, NOW()) WHERE order_id = $1`,
+          [orderId]
+        );
+      }
+      if (nextStatus === 'delivered' || nextStatus === 'completed') {
+        await client.query(
+          `UPDATE online_deliveries SET delivered_at = COALESCE(delivered_at, NOW()) WHERE order_id = $1`,
+          [orderId]
+        );
+      }
+      await insertOrderEventTx(
+        client,
+        orderId,
+        'status_changed',
+        existing.orderStatus,
+        nextStatus,
+        'staff',
+        actorName,
+        note
+      );
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  const updated = (await getOnlineOrderDetail(safeBranch, orderId))!;
+
+  // Trigger matching transactional SMS automatically (non-blocking)
+  const eventMap: Partial<Record<OnlineOrderStatus, SmsTemplateRecord['eventKey']>> = {
+    confirmed: 'order_confirmed',
+    preparing: 'order_preparing',
+    ready: updated.fulfillmentType === 'pickup' ? 'order_ready_pickup' : undefined,
+    out_for_delivery: 'order_out_for_delivery',
+    delivered: 'order_delivered',
+    cancelled: 'order_cancelled',
+  };
+  const smsEvent = eventMap[nextStatus];
+  if (smsEvent) {
+    triggerOrderTransactionalSms(safeBranch, updated, smsEvent, '').catch(() => {});
+  }
+
+  return updated;
+}
+
+export async function assignOnlineOrderDelivery(
+  branchId: string,
+  orderId: string,
+  input: { courierName: string; courierPhone?: string; deliveryNote?: string; markOutForDelivery?: boolean },
+  actorName: string
+): Promise<OnlineOrderRecord> {
+  const existing = await getOnlineOrderDetail(branchId, orderId);
+  if (!existing) throw new Error('سفارش یافت نشد.');
+  if (existing.fulfillmentType !== 'delivery') {
+    throw new Error('این سفارش از نوع تحویل حضوری است و نیازی به تخصیص پیک ندارد.');
+  }
+
+  const courierName = String(input.courierName || '').trim().slice(0, 100);
+  const courierPhone = normalizeIranianMobile(input.courierPhone || '');
+  if (!courierName) throw new Error('نام پیک را وارد کنید.');
+
+  const { pool, branchId: safeBranch } = await getReadyPool(branchId);
+  const nowIso = new Date().toISOString();
+
+  if (!pool) {
+    const store = getLocalStore(safeBranch);
+    const deliv = store.deliveries.get(orderId) || {
+      orderId,
+      branchId: safeBranch,
+      courierName: '',
+      courierPhone: '',
+      zoneName: existing.deliveryZoneName || '',
+      feeRial: existing.deliveryFeeRial,
+    };
+    deliv.courierName = courierName;
+    deliv.courierPhone = courierPhone;
+    deliv.deliveryNote = String(input.deliveryNote || '').trim().slice(0, 250);
+    deliv.assignedAt = nowIso;
+    if (input.markOutForDelivery) deliv.dispatchedAt = nowIso;
+    store.deliveries.set(orderId, deliv);
+
+    const o = store.orders.get(orderId);
+    if (o) {
+      o.deliveryStatus = input.markOutForDelivery ? 'picked_up' : 'assigned';
+      if (input.markOutForDelivery && canTransitionOrderStatus(o.orderStatus, 'out_for_delivery')) {
+        o.orderStatus = 'out_for_delivery';
+      }
+      o.updatedAt = nowIso;
+    }
+  } else {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(
+        `INSERT INTO online_deliveries (order_id, branch_id, courier_name, courier_phone, zone_id, zone_name, fee_rial, assigned_at, dispatched_at, delivery_note)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,NOW(),$8,$9)
+         ON CONFLICT (order_id) DO UPDATE SET
+           courier_name = EXCLUDED.courier_name,
+           courier_phone = EXCLUDED.courier_phone,
+           assigned_at = COALESCE(online_deliveries.assigned_at, NOW()),
+           dispatched_at = COALESCE(EXCLUDED.dispatched_at, online_deliveries.dispatched_at),
+           delivery_note = EXCLUDED.delivery_note`,
+        [
+          orderId,
+          safeBranch,
+          courierName,
+          courierPhone,
+          existing.deliveryZoneId || null,
+          existing.deliveryZoneName || '',
+          existing.deliveryFeeRial,
+          input.markOutForDelivery ? nowIso : null,
+          String(input.deliveryNote || '').trim().slice(0, 250) || null,
+        ]
+      );
+
+      await client.query(
+        `UPDATE online_orders
+         SET delivery_status = $2,
+             order_status = CASE WHEN $3 AND order_status IN ('confirmed','preparing','ready') THEN 'out_for_delivery' ELSE order_status END,
+             updated_at = NOW()
+         WHERE id = $1`,
+        [orderId, input.markOutForDelivery ? 'picked_up' : 'assigned', Boolean(input.markOutForDelivery)]
+      );
+
+      await insertOrderEventTx(
+        client,
+        orderId,
+        'courier_assigned',
+        existing.orderStatus,
+        input.markOutForDelivery ? 'out_for_delivery' : existing.orderStatus,
+        'staff',
+        actorName,
+        `تخصیص پیک: ${courierName}${courierPhone ? ` (${courierPhone})` : ''}`
+      );
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  const updated = (await getOnlineOrderDetail(safeBranch, orderId))!;
+  if (input.markOutForDelivery) {
+    triggerOrderTransactionalSms(safeBranch, updated, 'order_out_for_delivery', '').catch(() => {});
+  }
+  return updated;
+}
+
+export async function confirmPosOrInPersonPayment(
+  branchId: string,
+  orderId: string,
+  input: {
+    posTerminalId?: string;
+    posTerminalName?: string;
+    posRrn?: string;
+    paymentChannel: 'pos' | 'cash';
+    note?: string;
+  },
+  actorName: string
+): Promise<OnlineOrderRecord> {
+  const existing = await getOnlineOrderDetail(branchId, orderId);
+  if (!existing) throw new Error('سفارش یافت نشد.');
+  if (existing.paymentStatus === 'paid') {
+    throw new Error('پرداخت این سفارش قبلاً تأیید شده است.');
+  }
+  if (existing.orderStatus === 'cancelled') {
+    throw new Error('امکان ثبت پرداخت برای سفارش لغوشده وجود ندارد.');
+  }
+  if (input.paymentChannel === 'pos' && !String(input.posRrn || '').trim()) {
+    throw new Error('لطفاً شماره پیگیری / مرجع تراکنش کارت‌خوان (RRN) را وارد کنید.');
+  }
+
+  const treasuryReceiptId = await createLinkedTreasuryReceipt(branchId, existing, {
+    paymentMethod: input.paymentChannel === 'pos' ? 'pos' : 'cash',
+    posTerminalId: input.posTerminalId,
+    posTrackingNo: input.posRrn?.trim(),
+    registeredBy: actorName,
+  });
+
+  const { pool, branchId: safeBranch } = await getReadyPool(branchId);
+  const txId = `ptx-pos-${crypto.randomUUID()}`;
+  const nowIso = new Date().toISOString();
+
+  if (!pool) {
+    const store = getLocalStore(safeBranch);
+    store.payments.set(txId, {
+      id: txId,
+      orderId,
+      branchId: safeBranch,
+      method: input.paymentChannel === 'pos' ? 'pos_on_delivery' : 'cash_pickup',
+      gatewayProvider: null,
+      amountRial: existing.totalRial,
+      gatewayCurrency: 'IRR',
+      status: 'verified',
+      posTerminalId: input.posTerminalId,
+      posTerminalName: input.posTerminalName,
+      posRrn: input.posRrn?.trim(),
+      treasuryReceiptId,
+      confirmedBy: actorName,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    });
+    const o = store.orders.get(orderId);
+    if (o) {
+      o.paymentStatus = 'paid';
+      o.updatedAt = nowIso;
+      o.events = [
+        ...(o.events || []),
+        {
+          id: `oevt-${crypto.randomUUID()}`,
+          orderId,
+          eventType: 'pos_payment_confirmed',
+          actorType: 'staff',
+          actorName,
+          note:
+            input.paymentChannel === 'pos'
+              ? `تأیید پرداخت کارت‌خوان (مرجع: ${input.posRrn}) توسط ${actorName}`
+              : `تأیید پرداخت نقدی/حضوری توسط ${actorName}`,
+          createdAt: nowIso,
+        },
+      ];
+    }
+  } else {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(
+        `INSERT INTO online_payment_transactions (
+           id, order_id, branch_id, method, gateway_provider, amount_rial, gateway_currency,
+           status, pos_terminal_id, pos_terminal_name, pos_rrn, treasury_receipt_id, confirmed_by
+         ) VALUES ($1,$2,$3,$4,NULL,$5,'IRR','verified',$6,$7,$8,$9,$10)`,
+        [
+          txId,
+          orderId,
+          safeBranch,
+          input.paymentChannel === 'pos' ? 'pos_on_delivery' : 'cash_pickup',
+          existing.totalRial,
+          input.posTerminalId || null,
+          input.posTerminalName || null,
+          input.posRrn?.trim() || null,
+          treasuryReceiptId || null,
+          actorName,
+        ]
+      );
+      await client.query(
+        `UPDATE online_orders SET payment_status = 'paid', updated_at = NOW() WHERE id = $1`,
+        [orderId]
+      );
+      await insertOrderEventTx(
+        client,
+        orderId,
+        'pos_payment_confirmed',
+        existing.paymentStatus,
+        'paid',
+        'staff',
+        actorName,
+        input.note ||
+          (input.paymentChannel === 'pos'
+            ? `تأیید کارت‌خوان - مرجع: ${input.posRrn} ${input.posTerminalName ? `(${input.posTerminalName})` : ''}`
+            : 'تأیید پرداخت حضوری در صندوق'),
+        { posTerminalId: input.posTerminalId, posRrn: input.posRrn, treasuryReceiptId }
+      );
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  const updated = (await getOnlineOrderDetail(safeBranch, orderId))!;
+  triggerOrderTransactionalSms(safeBranch, updated, 'payment_verified', '').catch(() => {});
+  return updated;
+}
+
+export async function linkOnlineOrderToProductionOrder(
+  branchId: string,
+  orderId: string,
+  actorName: string
+): Promise<{ order: OnlineOrderRecord; productionOrderId: string }> {
+  const existing = await getOnlineOrderDetail(branchId, orderId);
+  if (!existing) throw new Error('سفارش یافت نشد.');
+  if (existing.linkedProductionOrderId) {
+    return { order: existing, productionOrderId: existing.linkedProductionOrderId };
+  }
+
+  const productionOrderId = `cpo-onl-${crypto.randomUUID().slice(0, 8)}`;
+
+  if (isPostgresModeActive()) {
+    const systemActor = {
+      id: 'system-online-store',
+      username: actorName,
+      fullName: actorName,
+      name: actorName,
+      role: 'مدیر ارشد',
+      permissions: ['*'],
+      allowedBranches: ['*'],
+      is2FA: false,
+      isActive: true,
+    };
+    const loaded = await loadCollectionsFromPg(systemActor, ['periods', 'customerProductionOrders'], branchId);
+    const periods = Array.isArray(loaded.collections.periods) ? (loaded.collections.periods as any[]) : [];
+    const activePeriod = periods.find((p) => p && p.isActive !== false) || periods[0];
+    const activePeriodId = String(activePeriod?.id || 'period-1');
+
+    const now = new Date();
+    const jalaliDate = new Intl.DateTimeFormat('fa-IR-u-ca-persian', {
+      timeZone: 'Asia/Tehran',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    })
+      .format(now)
+      .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)));
+
+    const cpoRecord = {
+      id: productionOrderId,
+      periodId: activePeriodId,
+      orderNumber: existing.publicOrderCode,
+      orderDate: jalaliDate,
+      deliveryDate: jalaliDate,
+      deliveryTime: existing.requestedSlot || '',
+      customerId: existing.customerId || '',
+      customerName: existing.customerName,
+      customerPhone: existing.customerMobile,
+      deliveryType: existing.fulfillmentType,
+      deliveryAddress: existing.deliveryAddress || '',
+      totalAmount: existing.totalRial,
+      prepaymentAmount: existing.paymentStatus === 'paid' ? existing.totalRial : 0,
+      remainingAmount: existing.paymentStatus === 'paid' ? 0 : existing.totalRial,
+      status: 'confirmed',
+      notes: `ارجاع‌شده از سفارش آنلاین ${existing.publicOrderCode}${existing.deliveryNotes ? ` - ${existing.deliveryNotes}` : ''}`,
+      registeredBy: actorName,
+      createdAt: now.toISOString(),
+      items: existing.items.map((it, idx) => ({
+        id: `cpoi-${idx + 1}`,
+        productId: it.productId,
+        productName: it.productName,
+        quantity: it.quantity,
+        unit: it.unit,
+        unitPrice: it.unitPriceRial,
+        totalPrice: it.lineTotalRial,
+        itemStatus: 'pending',
+        notes: [
+          ...it.selectedOptions.map((o) => `${o.groupTitle}: ${o.choiceLabel}`),
+          it.itemNote,
+        ]
+          .filter(Boolean)
+          .join(' | '),
+      })),
+    };
+
+    await syncCollectionsDeltaToPg(
+      systemActor,
+      {},
+      loaded.versions,
+      undefined,
+      {
+        customerProductionOrders: {
+          upserts: [{ id: productionOrderId, data: cpoRecord }],
+          deletes: [],
+        },
+      },
+      branchId
+    );
+  }
+
+  const { pool, branchId: safeBranch } = await getReadyPool(branchId);
+  if (!pool) {
+    const o = getLocalStore(safeBranch).orders.get(orderId);
+    if (o) o.linkedProductionOrderId = productionOrderId;
+  } else {
+    await pool.query(
+      `UPDATE online_orders SET linked_production_order_id = $2, updated_at = NOW() WHERE id = $1`,
+      [orderId, productionOrderId]
+    );
+  }
+
+  const updated = (await getOnlineOrderDetail(safeBranch, orderId))!;
+  return { order: updated, productionOrderId };
+}
+
+// ---------------------------------------------------------------------------
+// 9. Thermal Receipt & Workshop Ticket Builders (reusing existing app_print_jobs)
+// ---------------------------------------------------------------------------
+
+export function buildOnlineOrderReceiptHtml(
+  order: OnlineOrderRecord,
+  branchName: string,
+  currencyMode: CurrencyDisplayMode = 'toman'
+): string {
+  const rowsHtml = order.items
+    .map((it) => {
+      const opts = it.selectedOptions.length
+        ? `<div style="font-size:10px;color:#444;">${it.selectedOptions
+            .map((o) => `${escapeHtml(o.groupTitle)}: ${escapeHtml(o.choiceLabel)}`)
+            .join(' • ')}</div>`
+        : '';
+      const note = it.itemNote
+        ? `<div style="font-size:10px;color:#333;">توضیح: ${escapeHtml(it.itemNote)}</div>`
+        : '';
+      return `
+        <tr>
+          <td style="padding:4px 0;border-bottom:1px dashed #999;">
+            <strong>${escapeHtml(it.productName)}</strong>${opts}${note}
+          </td>
+          <td style="padding:4px 4px;text-align:center;border-bottom:1px dashed #999;">${it.quantity}</td>
+          <td style="padding:4px 0;text-align:left;border-bottom:1px dashed #999;white-space:nowrap;">
+            ${escapeHtml(formatMoneyFa(it.lineTotalRial, currencyMode, false))}
+          </td>
+        </tr>`;
+    })
+    .join('');
+
+  return `<!doctype html>
+<html lang="fa" dir="rtl">
+<head><meta charset="utf-8" />
+<style>
+  body { font-family: Tahoma, sans-serif; font-size: 12px; color: #000; margin: 0; padding: 6px; }
+  h2 { margin: 0 0 4px; font-size: 15px; text-align: center; }
+  .sub { text-align: center; font-size: 11px; margin-bottom: 8px; }
+  .box { border-top: 1px solid #000; border-bottom: 1px solid #000; padding: 6px 0; margin: 6px 0; }
+  table { width: 100%; border-collapse: collapse; font-size: 11px; }
+  .sum-row { display: flex; justify-content: space-between; margin: 3px 0; }
+  .total { font-size: 14px; font-weight: bold; border-top: 1px solid #000; padding-top: 5px; margin-top: 5px; }
+</style>
+</head>
+<body>
+  <h2>${escapeHtml(branchName || 'نان و شیرینی گاتان')}</h2>
+  <div class="sub">رسید سفارش آنلاین • کد: <strong>${escapeHtml(order.publicOrderCode)}</strong></div>
+  <div class="box">
+    <div>مشتری: <strong>${escapeHtml(order.customerName)}</strong></div>
+    <div>موبایل: ${escapeHtml(order.customerMobile)}</div>
+    <div>تحویل: ${order.fulfillmentType === 'delivery' ? 'ارسال با پیک' : 'تحویل حضوری'} ${order.requestedSlot ? `(${escapeHtml(order.requestedSlot)})` : ''}</div>
+    ${order.deliveryAddress ? `<div>آدرس: ${escapeHtml(order.deliveryAddress)}</div>` : ''}
+    <div>پرداخت: ${escapeHtml(PAYMENT_METHOD_LABELS[order.paymentMethod])} — <strong>${escapeHtml(PAYMENT_STATUS_LABELS[order.paymentStatus])}</strong></div>
+  </div>
+  <table>
+    <thead>
+      <tr style="border-bottom:1px solid #000;">
+        <th style="text-align:right;padding-bottom:4px;">محصول</th>
+        <th style="text-align:center;padding-bottom:4px;">تعداد</th>
+        <th style="text-align:left;padding-bottom:4px;">مبلغ (${currencyMode === 'toman' ? 'تومان' : 'ریال'})</th>
+      </tr>
+    </thead>
+    <tbody>${rowsHtml}</tbody>
+  </table>
+  <div style="margin-top:8px;">
+    <div class="sum-row"><span>جمع اقلام:</span><span>${escapeHtml(formatMoneyFa(order.subtotalRial, currencyMode))}</span></div>
+    ${order.deliveryFeeRial > 0 ? `<div class="sum-row"><span>هزینه ارسال پیک:</span><span>${escapeHtml(formatMoneyFa(order.deliveryFeeRial, currencyMode))}</span></div>` : ''}
+    ${order.packagingFeeRial > 0 ? `<div class="sum-row"><span>بسته‌بندی:</span><span>${escapeHtml(formatMoneyFa(order.packagingFeeRial, currencyMode))}</span></div>` : ''}
+    <div class="sum-row total"><span>مبلغ کل:</span><span>${escapeHtml(formatMoneyFa(order.totalRial, currencyMode))}</span></div>
+  </div>
+  ${order.deliveryNotes ? `<div style="margin-top:8px;font-size:11px;border-top:1px dashed #000;padding-top:4px;">یادداشت: ${escapeHtml(order.deliveryNotes)}</div>` : ''}
+</body>
+</html>`;
+}
+
+export function buildOnlineOrderWorkshopHtml(order: OnlineOrderRecord, branchName: string): string {
+  const itemsHtml = order.items
+    .map(
+      (it) => `
+      <div style="padding:6px 0;border-bottom:1px dashed #000;">
+        <div style="font-size:14px;font-weight:bold;">${it.quantity} × ${escapeHtml(it.productName)}</div>
+        ${
+          it.selectedOptions.length
+            ? `<div style="font-size:11px;margin-top:2px;">${it.selectedOptions
+                .map((o) => `• ${escapeHtml(o.groupTitle)}: ${escapeHtml(o.choiceLabel)}`)
+                .join('<br/>')}</div>`
+            : ''
+        }
+        ${it.itemNote ? `<div style="font-size:11px;font-weight:bold;margin-top:2px;">توضیح: ${escapeHtml(it.itemNote)}</div>` : ''}
+      </div>`
+    )
+    .join('');
+
+  return `<!doctype html>
+<html lang="fa" dir="rtl">
+<head><meta charset="utf-8" />
+<style>body{font-family:Tahoma,sans-serif;font-size:12px;margin:0;padding:6px;color:#000;}</style>
+</head>
+<body>
+  <div style="text-align:center;border-bottom:2px solid #000;padding-bottom:6px;margin-bottom:6px;">
+    <div style="font-size:15px;font-weight:bold;">تیکت آماده‌سازی سفارش آنلاین</div>
+    <div style="font-size:18px;font-weight:bold;margin-top:2px;">${escapeHtml(order.publicOrderCode)}</div>
+    <div style="font-size:11px;">${escapeHtml(branchName)} • ${order.fulfillmentType === 'delivery' ? 'پیک' : 'حضوری'} ${order.requestedSlot ? `• ${escapeHtml(order.requestedSlot)}` : ''}</div>
+  </div>
+  <div>مشتری: <strong>${escapeHtml(order.customerName)}</strong> (${escapeHtml(order.customerMobile)})</div>
+  ${order.deliveryNotes ? `<div style="margin:4px 0;padding:4px;border:1px solid #000;font-weight:bold;">توضیح سفارش: ${escapeHtml(order.deliveryNotes)}</div>` : ''}
+  <div style="margin-top:6px;">${itemsHtml}</div>
+</body>
+</html>`;
+}
+
+// ---------------------------------------------------------------------------
+// 10. Unified CRM Analytics & Follow-ups (Combines ERP customers + sales + online_orders)
+// ---------------------------------------------------------------------------
+
+function classifyRfmSegment(totalOrders: number, totalSpentRial: number, daysSinceLast: number | null): CrmRfmSegment {
+  if (totalOrders === 0) return 'inactive';
+  if (daysSinceLast !== null && daysSinceLast > 60) return 'at_risk';
+  if (totalOrders >= 5 || totalSpentRial >= 30_000_000) return 'vip';
+  if (totalOrders >= 2) return 'loyal';
+  return 'new';
+}
+
+export async function getUnifiedCrmData(
+  branchId: string,
+  fallbackErpData?: {
+    customers?: any[];
+    salesTransactions?: any[];
+    customerProductionOrders?: any[];
+  }
+): Promise<{
+  summary: CrmAnalyticsSummary;
+  profiles: UnifiedCrmCustomerProfile[];
+  followups: CrmFollowupRecord[];
+}> {
+  const { pool, branchId: safeBranch } = await getReadyPool(branchId);
+
+  let erpCustomers: any[] = fallbackErpData?.customers || [];
+  let erpSalesTx: any[] = fallbackErpData?.salesTransactions || [];
+  let erpProdOrders: any[] = fallbackErpData?.customerProductionOrders || [];
+
+  if (isPostgresModeActive()) {
+    const loaded = await loadCollectionsFromPg(
+      {
+        id: 'system-online-store',
+        username: 'online_store',
+        fullName: 'فروشگاه آنلاین گاتان',
+        role: 'مدیر ارشد',
+        permissions: ['*'],
+        allowedBranches: ['*'],
+      },
+      ['customers', 'salesTransactions', 'customerProductionOrders'],
+      safeBranch
+    );
+    erpCustomers = (loaded.collections.customers as any[]) || [];
+    erpSalesTx = (loaded.collections.salesTransactions as any[]) || [];
+    erpProdOrders = (loaded.collections.customerProductionOrders as any[]) || [];
+  }
+
+  const onlineOrders = await listOnlineOrders(safeBranch, { limit: 200 });
+  const extMap = new Map<string, CrmCustomerExtension>();
+  let followups: CrmFollowupRecord[] = [];
+
+  if (!pool) {
+    const store = getLocalStore(safeBranch);
+    for (const [m, ext] of store.crmExtensions.entries()) extMap.set(m, ext);
+    followups = [...store.crmFollowups].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  } else {
+    const [extRes, fuRes] = await Promise.all([
+      pool.query(`SELECT * FROM crm_customer_extensions WHERE branch_id = $1`, [safeBranch]),
+      pool.query(`SELECT * FROM crm_followups WHERE branch_id = $1 ORDER BY created_at DESC LIMIT 200`, [safeBranch]),
+    ]);
+    for (const r of extRes.rows) {
+      extMap.set(String(r.mobile), {
+        branchId: safeBranch,
+        mobile: String(r.mobile),
+        customerId: r.customer_id || undefined,
+        savedAddresses: Array.isArray(r.saved_addresses_json) ? r.saved_addresses_json : [],
+        tags: Array.isArray(r.tags_json) ? r.tags_json : [],
+        marketingSmsOptIn: Boolean(r.marketing_sms_opt_in),
+        marketingConsentAt: r.marketing_consent_at ? new Date(r.marketing_consent_at).toISOString() : undefined,
+        marketingConsentSource: r.marketing_consent_source || undefined,
+        acquisitionChannel: r.acquisition_channel || 'in_store',
+        birthdayJalali: r.birthday_jalali || undefined,
+        notes: r.notes || undefined,
+        updatedAt: r.updated_at ? new Date(r.updated_at).toISOString() : undefined,
+      });
+    }
+    followups = fuRes.rows.map((r) => ({
+      id: String(r.id),
+      branchId: safeBranch,
+      customerMobile: String(r.customer_mobile),
+      customerName: r.customer_name || undefined,
+      orderId: r.order_id || undefined,
+      type: r.type,
+      status: r.status,
+      summary: String(r.summary),
+      resolutionNote: r.resolution_note || undefined,
+      assignedTo: r.assigned_to || undefined,
+      createdBy: String(r.created_by),
+      createdAt: new Date(r.created_at).toISOString(),
+      resolvedAt: r.resolved_at ? new Date(r.resolved_at).toISOString() : undefined,
+    }));
+  }
+
+  // Merge all customers into a single unified map keyed by normalized mobile (or customerId if no mobile)
+  const profileMap = new Map<string, UnifiedCrmCustomerProfile>();
+
+  const getOrCreate = (key: string, init: { mobile: string; name: string; customerId?: string; code?: string; type?: string; address?: string }) => {
+    const existing = profileMap.get(key);
+    if (existing) {
+      if (!existing.customerId && init.customerId) existing.customerId = init.customerId;
+      if (!existing.code && init.code) existing.code = init.code;
+      if (!existing.address && init.address) existing.address = init.address;
+      return existing;
+    }
+    const ext = extMap.get(init.mobile) || {
+      branchId: safeBranch,
+      mobile: init.mobile,
+      customerId: init.customerId,
+      savedAddresses: [],
+      tags: [],
+      marketingSmsOptIn: false,
+      acquisitionChannel: 'in_store' as const,
+    };
+    const fresh: UnifiedCrmCustomerProfile = {
+      key,
+      mobile: init.mobile,
+      customerId: init.customerId,
+      code: init.code,
+      name: init.name || 'مشتری بدون نام',
+      type: init.type,
+      address: init.address,
+      onlineOrdersCount: 0,
+      onlineSpentRial: 0,
+      productionOrdersCount: 0,
+      productionSpentRial: 0,
+      inStoreSalesCount: 0,
+      inStoreSpentRial: 0,
+      totalOrdersCount: 0,
+      totalSpentRial: 0,
+      avgOrderValueRial: 0,
+      lastOrderAt: undefined,
+      daysSinceLastOrder: null,
+      rfmSegment: 'inactive',
+      extension: ext,
+      openFollowupsCount: 0,
+    };
+    profileMap.set(key, fresh);
+    return fresh;
+  };
+
+  const customerIdToKey = new Map<string, string>();
+  for (const c of erpCustomers) {
+    if (!c) continue;
+    const norm = normalizeIranianMobile(c.phone || c.tel || '');
+    const key = norm || `cid:${c.id}`;
+    if (c.id) customerIdToKey.set(String(c.id), key);
+    getOrCreate(key, {
+      mobile: norm,
+      name: String(c.name || ''),
+      customerId: c.id ? String(c.id) : undefined,
+      code: c.code ? String(c.code) : undefined,
+      type: c.type ? String(c.type) : undefined,
+      address: c.address ? String(c.address) : undefined,
+    });
+  }
+
+  // Aggregate online orders (excluding cancelled)
+  for (const o of onlineOrders) {
+    if (o.orderStatus === 'cancelled') continue;
+    const norm = normalizeIranianMobile(o.customerMobile);
+    const key = norm || (o.customerId ? customerIdToKey.get(o.customerId) || `cid:${o.customerId}` : `ord:${o.id}`);
+    const prof = getOrCreate(key, {
+      mobile: norm,
+      name: o.customerName,
+      customerId: o.customerId,
+      address: o.deliveryAddress,
+    });
+    prof.onlineOrdersCount += 1;
+    prof.onlineSpentRial += o.totalRial;
+    if (!prof.lastOrderAt || o.createdAt > prof.lastOrderAt) {
+      prof.lastOrderAt = o.createdAt;
+    }
+  }
+
+  // Aggregate custom production orders
+  for (const po of erpProdOrders) {
+    if (!po || po.status === 'cancelled') continue;
+    const norm = normalizeIranianMobile(po.customerPhone || '');
+    const key = norm || (po.customerId ? customerIdToKey.get(String(po.customerId)) || `cid:${po.customerId}` : '');
+    if (!key) continue;
+    const prof = getOrCreate(key, {
+      mobile: norm,
+      name: String(po.customerName || ''),
+      customerId: po.customerId ? String(po.customerId) : undefined,
+      address: po.deliveryAddress ? String(po.deliveryAddress) : undefined,
+    });
+    prof.productionOrdersCount += 1;
+    prof.productionSpentRial += toSafeIntegerRial(po.totalAmount);
+    if (po.createdAt && (!prof.lastOrderAt || po.createdAt > prof.lastOrderAt)) {
+      prof.lastOrderAt = po.createdAt;
+    }
+  }
+
+  // Aggregate in-store sales transactions linked to customerId
+  for (const st of erpSalesTx) {
+    if (!st || !st.customerId) continue;
+    const key = customerIdToKey.get(String(st.customerId));
+    if (!key) continue;
+    const prof = profileMap.get(key);
+    if (!prof) continue;
+    prof.inStoreSalesCount += 1;
+    prof.inStoreSpentRial += toSafeIntegerRial(st.totalAmount || st.netAmount);
+    if (st.createdAt && (!prof.lastOrderAt || st.createdAt > prof.lastOrderAt)) {
+      prof.lastOrderAt = st.createdAt;
+    }
+  }
+
+  const openFuByMobile = new Map<string, number>();
+  for (const fu of followups) {
+    if (fu.status !== 'resolved') {
+      openFuByMobile.set(fu.customerMobile, (openFuByMobile.get(fu.customerMobile) || 0) + 1);
+    }
+  }
+
+  const nowMs = Date.now();
+  const segmentCounts: Record<CrmRfmSegment, number> = {
+    vip: 0,
+    loyal: 0,
+    new: 0,
+    at_risk: 0,
+    inactive: 0,
+  };
+  const channelCounts: Record<string, number> = {};
+
+  let onlineBuyersCount = 0;
+  let repeatBuyersCount = 0;
+  let marketingOptInCount = 0;
+  let totalOnlineRevenueRial = 0;
+  let totalCombinedRevenueRial = 0;
+  let totalOnlineOrdersForAvg = 0;
+
+  const profiles = Array.from(profileMap.values()).map((p) => {
+    p.totalOrdersCount = p.onlineOrdersCount + p.productionOrdersCount + p.inStoreSalesCount;
+    p.totalSpentRial = p.onlineSpentRial + p.productionSpentRial + p.inStoreSpentRial;
+    p.avgOrderValueRial = p.totalOrdersCount > 0 ? Math.round(p.totalSpentRial / p.totalOrdersCount) : 0;
+    p.daysSinceLastOrder = p.lastOrderAt
+      ? Math.max(0, Math.floor((nowMs - new Date(p.lastOrderAt).getTime()) / 86_400_000))
+      : null;
+    p.rfmSegment = classifyRfmSegment(p.totalOrdersCount, p.totalSpentRial, p.daysSinceLastOrder);
+    p.openFollowupsCount = p.mobile ? openFuByMobile.get(p.mobile) || 0 : 0;
+
+    segmentCounts[p.rfmSegment] += 1;
+    const ch = p.extension.acquisitionChannel || 'in_store';
+    channelCounts[ch] = (channelCounts[ch] || 0) + 1;
+    if (p.onlineOrdersCount > 0) {
+      onlineBuyersCount += 1;
+      totalOnlineOrdersForAvg += p.onlineOrdersCount;
+    }
+    if (p.totalOrdersCount >= 2) repeatBuyersCount += 1;
+    if (p.extension.marketingSmsOptIn && isValidIranianMobile(p.mobile)) marketingOptInCount += 1;
+    totalOnlineRevenueRial += p.onlineSpentRial;
+    totalCombinedRevenueRial += p.totalSpentRial;
+    return p;
+  });
+
+  profiles.sort((a, b) => b.totalSpentRial - a.totalSpentRial || b.totalOrdersCount - a.totalOrdersCount);
+
+  const buyersCount = profiles.filter((p) => p.totalOrdersCount > 0).length;
+  const summary: CrmAnalyticsSummary = {
+    totalCustomers: profiles.length,
+    onlineBuyersCount,
+    repeatBuyersCount,
+    repeatRatePercent: buyersCount > 0 ? Math.round((repeatBuyersCount / buyersCount) * 100) : 0,
+    marketingOptInCount,
+    totalOnlineRevenueRial,
+    totalCombinedRevenueRial,
+    averageOnlineBasketRial:
+      totalOnlineOrdersForAvg > 0 ? Math.round(totalOnlineRevenueRial / totalOnlineOrdersForAvg) : 0,
+    segmentCounts,
+    channelCounts,
+    openComplaintsCount: followups.filter((f) => f.type === 'complaint' && f.status !== 'resolved').length,
+  };
+
+  return { summary, profiles, followups };
+}
+
+export async function updateCrmCustomerExtension(
+  branchId: string,
+  mobileRaw: string,
+  input: Partial<CrmCustomerExtension>,
+  actorName: string
+): Promise<CrmCustomerExtension> {
+  const mobile = normalizeIranianMobile(mobileRaw);
+  if (!isValidIranianMobile(mobile)) {
+    throw new Error('شماره موبایل مشتری معتبر نیست.');
+  }
+  const { pool, branchId: safeBranch } = await getReadyPool(branchId);
+  const nowIso = new Date().toISOString();
+
+  const cleanTags = Array.isArray(input.tags)
+    ? Array.from(new Set(input.tags.map((t) => String(t || '').trim().slice(0, 40)).filter(Boolean))).slice(0, 15)
+    : undefined;
+
+  if (!pool) {
+    const store = getLocalStore(safeBranch);
+    const prev = store.crmExtensions.get(mobile) || {
+      branchId: safeBranch,
+      mobile,
+      savedAddresses: [],
+      tags: [],
+      marketingSmsOptIn: false,
+      acquisitionChannel: 'in_store' as const,
+    };
+    const next: CrmCustomerExtension = {
+      ...prev,
+      customerId: input.customerId ?? prev.customerId,
+      savedAddresses: Array.isArray(input.savedAddresses) ? input.savedAddresses : prev.savedAddresses,
+      tags: cleanTags ?? prev.tags,
+      marketingSmsOptIn:
+        input.marketingSmsOptIn !== undefined ? Boolean(input.marketingSmsOptIn) : prev.marketingSmsOptIn,
+      marketingConsentAt:
+        input.marketingSmsOptIn !== undefined ? nowIso : prev.marketingConsentAt,
+      marketingConsentSource:
+        input.marketingSmsOptIn !== undefined ? `staff:${actorName}` : prev.marketingConsentSource,
+      acquisitionChannel: input.acquisitionChannel || prev.acquisitionChannel,
+      birthdayJalali: input.birthdayJalali !== undefined ? String(input.birthdayJalali).trim().slice(0, 20) : prev.birthdayJalali,
+      notes: input.notes !== undefined ? String(input.notes).trim().slice(0, 600) : prev.notes,
+      updatedAt: nowIso,
+    };
+    store.crmExtensions.set(mobile, next);
+    return next;
+  }
+
+  const prevRes = await pool.query(
+    `SELECT * FROM crm_customer_extensions WHERE branch_id = $1 AND mobile = $2`,
+    [safeBranch, mobile]
+  );
+  const prev = prevRes.rows[0];
+  const nextTags = cleanTags ?? (Array.isArray(prev?.tags_json) ? prev.tags_json : []);
+  const nextAddrs = Array.isArray(input.savedAddresses)
+    ? input.savedAddresses
+    : Array.isArray(prev?.saved_addresses_json)
+    ? prev.saved_addresses_json
+    : [];
+  const nextOptIn =
+    input.marketingSmsOptIn !== undefined
+      ? Boolean(input.marketingSmsOptIn)
+      : Boolean(prev?.marketing_sms_opt_in);
+  const nextConsentAt =
+    input.marketingSmsOptIn !== undefined ? nowIso : prev?.marketing_consent_at || null;
+  const nextConsentSource =
+    input.marketingSmsOptIn !== undefined ? `staff:${actorName}` : prev?.marketing_consent_source || null;
+  const nextChannel = input.acquisitionChannel || prev?.acquisition_channel || 'in_store';
+  const nextBirthday =
+    input.birthdayJalali !== undefined ? String(input.birthdayJalali).trim().slice(0, 20) : prev?.birthday_jalali || null;
+  const nextNotes =
+    input.notes !== undefined ? String(input.notes).trim().slice(0, 600) : prev?.notes || null;
+
+  await pool.query(
+    `INSERT INTO crm_customer_extensions (
+       branch_id, mobile, customer_id, saved_addresses_json, tags_json,
+       marketing_sms_opt_in, marketing_consent_at, marketing_consent_source,
+       acquisition_channel, birthday_jalali, notes, updated_at
+     ) VALUES ($1,$2,$3,$4::jsonb,$5::jsonb,$6,$7,$8,$9,$10,$11,NOW())
+     ON CONFLICT (branch_id, mobile) DO UPDATE SET
+       customer_id = COALESCE(EXCLUDED.customer_id, crm_customer_extensions.customer_id),
+       saved_addresses_json = EXCLUDED.saved_addresses_json,
+       tags_json = EXCLUDED.tags_json,
+       marketing_sms_opt_in = EXCLUDED.marketing_sms_opt_in,
+       marketing_consent_at = EXCLUDED.marketing_consent_at,
+       marketing_consent_source = EXCLUDED.marketing_consent_source,
+       acquisition_channel = EXCLUDED.acquisition_channel,
+       birthday_jalali = EXCLUDED.birthday_jalali,
+       notes = EXCLUDED.notes,
+       updated_at = NOW()`,
+    [
+      safeBranch,
+      mobile,
+      input.customerId || prev?.customer_id || null,
+      JSON.stringify(nextAddrs),
+      JSON.stringify(nextTags),
+      nextOptIn,
+      nextConsentAt,
+      nextConsentSource,
+      nextChannel,
+      nextBirthday,
+      nextNotes,
+    ]
+  );
+
+  return {
+    branchId: safeBranch,
+    mobile,
+    customerId: input.customerId || prev?.customer_id || undefined,
+    savedAddresses: nextAddrs,
+    tags: nextTags,
+    marketingSmsOptIn: nextOptIn,
+    marketingConsentAt: nextConsentAt ? new Date(nextConsentAt).toISOString() : undefined,
+    marketingConsentSource: nextConsentSource || undefined,
+    acquisitionChannel: nextChannel,
+    birthdayJalali: nextBirthday || undefined,
+    notes: nextNotes || undefined,
+    updatedAt: nowIso,
+  };
+}
+
+export async function createCrmFollowup(
+  branchId: string,
+  input: {
+    customerMobile: string;
+    customerName?: string;
+    orderId?: string;
+    type: 'complaint' | 'followup' | 'vip_note';
+    summary: string;
+    assignedTo?: string;
+  },
+  actorName: string
+): Promise<CrmFollowupRecord> {
+  const mobile = normalizeIranianMobile(input.customerMobile);
+  const summary = String(input.summary || '').trim().slice(0, 500);
+  if (!summary) throw new Error('متن پیگیری یا شکایت را وارد کنید.');
+
+  const { pool, branchId: safeBranch } = await getReadyPool(branchId);
+  const rec: CrmFollowupRecord = {
+    id: `crmfu-${crypto.randomUUID()}`,
+    branchId: safeBranch,
+    customerMobile: mobile,
+    customerName: String(input.customerName || '').trim().slice(0, 120) || undefined,
+    orderId: input.orderId || undefined,
+    type: input.type || 'followup',
+    status: 'open',
+    summary,
+    assignedTo: String(input.assignedTo || '').trim().slice(0, 80) || undefined,
+    createdBy: actorName,
+    createdAt: new Date().toISOString(),
+  };
+
+  if (!pool) {
+    getLocalStore(safeBranch).crmFollowups.unshift(rec);
+    return rec;
+  }
+
+  await pool.query(
+    `INSERT INTO crm_followups (id, branch_id, customer_mobile, customer_name, order_id, type, status, summary, assigned_to, created_by)
+     VALUES ($1,$2,$3,$4,$5,$6,'open',$7,$8,$9)`,
+    [
+      rec.id,
+      safeBranch,
+      rec.customerMobile,
+      rec.customerName || null,
+      rec.orderId || null,
+      rec.type,
+      rec.summary,
+      rec.assignedTo || null,
+      actorName,
+    ]
+  );
+  return rec;
+}
+
+export async function resolveCrmFollowup(
+  branchId: string,
+  followupId: string,
+  status: 'open' | 'in_progress' | 'resolved',
+  resolutionNote?: string
+): Promise<void> {
+  const { pool, branchId: safeBranch } = await getReadyPool(branchId);
+  if (!pool) {
+    const f = getLocalStore(safeBranch).crmFollowups.find((x) => x.id === followupId);
+    if (f) {
+      f.status = status;
+      if (resolutionNote !== undefined) f.resolutionNote = resolutionNote.trim().slice(0, 500);
+      if (status === 'resolved') f.resolvedAt = new Date().toISOString();
+    }
+    return;
+  }
+  await pool.query(
+    `UPDATE crm_followups
+     SET status = $3,
+         resolution_note = COALESCE($4, resolution_note),
+         resolved_at = CASE WHEN $3 = 'resolved' THEN NOW() ELSE resolved_at END
+     WHERE id = $1 AND branch_id = $2`,
+    [followupId, safeBranch, status, resolutionNote !== undefined ? resolutionNote.trim().slice(0, 500) : null]
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 11. SMS Configuration, Templates, Transactional Sends & Consent-Gated Campaigns
+// ---------------------------------------------------------------------------
+
+export async function resolveSmsCredentials(branchId: string): Promise<ResolvedSmsCredentials> {
+  const { pool, branchId: safeBranch } = await getReadyPool(branchId);
+
+  let row: any = null;
+  if (pool) {
+    const res = await pool.query(`SELECT * FROM sms_configs WHERE branch_id = $1 LIMIT 1`, [safeBranch]);
+    row = res.rows[0] || null;
+  } else {
+    row = getLocalStore(safeBranch).smsConfig;
+  }
+
+  const envKaveKey = String(process.env.KAVENEGAR_API_KEY || '').trim();
+  const envKaveSender = String(process.env.KAVENEGAR_SENDER || '').trim();
+  const envMeliUser = String(process.env.MELIPAYAMAK_USERNAME || '').trim();
+  const envMeliPass = String(process.env.MELIPAYAMAK_PASSWORD || '').trim();
+  const envMeliSender = String(process.env.MELIPAYAMAK_SENDER || '').trim();
+
+  const dbProvider = (row?.provider || 'none') as SmsProviderType;
+  let provider: SmsProviderType = dbProvider;
+  if (provider === 'none') {
+    if (envKaveKey) provider = 'kavenegar';
+    else if (envMeliUser && envMeliPass) provider = 'melipayamak';
+  }
+
+  const configuredViaEnv =
+    (provider === 'kavenegar' && Boolean(envKaveKey)) ||
+    (provider === 'melipayamak' && Boolean(envMeliUser && envMeliPass));
+
+  const apiKey =
+    provider === 'kavenegar' && envKaveKey
+      ? envKaveKey
+      : String(row?.api_key ?? row?.apiKey ?? '').trim();
+  const username =
+    provider === 'melipayamak' && envMeliUser
+      ? envMeliUser
+      : String(row?.username ?? '').trim();
+  const password =
+    provider === 'melipayamak' && envMeliPass
+      ? envMeliPass
+      : String(row?.password ?? '').trim();
+  const senderLine =
+    (provider === 'kavenegar' && envKaveSender) ||
+    (provider === 'melipayamak' && envMeliSender) ||
+    String(row?.sender_line ?? row?.senderLine ?? '').trim();
+
+  return {
+    provider,
+    enabled: row ? Boolean(row.enabled) : configuredViaEnv,
+    transactionalEnabled: row ? Boolean(row.transactional_enabled ?? row.transactionalEnabled ?? true) : true,
+    promotionalEnabled: row ? Boolean(row.promotional_enabled ?? row.promotionalEnabled ?? false) : false,
+    apiKey,
+    senderLine,
+    username,
+    password,
+    maxBatchSize: Math.max(10, Math.min(500, Number(row?.max_batch_size ?? row?.maxBatchSize ?? 100))),
+    configuredViaEnv,
+  };
+}
+
+export async function getSmsPublicConfig(branchId: string): Promise<SmsPublicConfig> {
+  const creds = await resolveSmsCredentials(branchId);
+  return {
+    provider: creds.provider,
+    enabled: creds.enabled && hasSmsCredentials(creds),
+    transactionalEnabled: creds.transactionalEnabled,
+    promotionalEnabled: creds.promotionalEnabled,
+    configuredViaEnv: creds.configuredViaEnv,
+    hasApiKey: hasSmsCredentials(creds),
+    apiKeyMasked: maskSecret(creds.provider === 'kavenegar' ? creds.apiKey : creds.password),
+    senderLine: creds.senderLine,
+    username: creds.username || undefined,
+    maxBatchSize: creds.maxBatchSize,
+  };
+}
+
+export async function saveSmsConfig(
+  branchId: string,
+  input: {
+    provider: SmsProviderType;
+    enabled: boolean;
+    transactionalEnabled: boolean;
+    promotionalEnabled: boolean;
+    apiKey?: string;
+    senderLine?: string;
+    username?: string;
+    password?: string;
+    maxBatchSize?: number;
+  },
+  actorUsername: string
+): Promise<SmsPublicConfig> {
+  const { pool, branchId: safeBranch } = await getReadyPool(branchId);
+  const existing = await resolveSmsCredentials(safeBranch);
+
+  const nextApiKey =
+    typeof input.apiKey === 'string' && input.apiKey.trim() ? input.apiKey.trim() : existing.apiKey;
+  const nextPassword =
+    typeof input.password === 'string' && input.password.trim() ? input.password.trim() : existing.password;
+  const nextUsername =
+    typeof input.username === 'string' ? input.username.trim() : existing.username;
+  const nextSender =
+    typeof input.senderLine === 'string' ? input.senderLine.trim() : existing.senderLine;
+  const maxBatch = Math.max(10, Math.min(500, Math.round(Number(input.maxBatchSize || existing.maxBatchSize || 100))));
+
+  if (!pool) {
+    getLocalStore(safeBranch).smsConfig = {
+      provider: input.provider,
+      enabled: Boolean(input.enabled),
+      transactionalEnabled: Boolean(input.transactionalEnabled),
+      promotionalEnabled: Boolean(input.promotionalEnabled),
+      apiKey: nextApiKey,
+      senderLine: nextSender,
+      username: nextUsername,
+      password: nextPassword,
+      maxBatchSize: maxBatch,
+      updatedAt: new Date().toISOString(),
+    };
+    return getSmsPublicConfig(safeBranch);
+  }
+
+  await pool.query(
+    `INSERT INTO sms_configs (
+       branch_id, provider, enabled, transactional_enabled, promotional_enabled,
+       api_key, sender_line, username, password, max_batch_size, updated_by, updated_at
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NOW())
+     ON CONFLICT (branch_id) DO UPDATE SET
+       provider = EXCLUDED.provider,
+       enabled = EXCLUDED.enabled,
+       transactional_enabled = EXCLUDED.transactional_enabled,
+       promotional_enabled = EXCLUDED.promotional_enabled,
+       api_key = EXCLUDED.api_key,
+       sender_line = EXCLUDED.sender_line,
+       username = EXCLUDED.username,
+       password = EXCLUDED.password,
+       max_batch_size = EXCLUDED.max_batch_size,
+       updated_by = EXCLUDED.updated_by,
+       updated_at = NOW()`,
+    [
+      safeBranch,
+      input.provider,
+      Boolean(input.enabled),
+      Boolean(input.transactionalEnabled),
+      Boolean(input.promotionalEnabled),
+      nextApiKey,
+      nextSender,
+      nextUsername,
+      nextPassword,
+      maxBatch,
+      actorUsername,
+    ]
+  );
+
+  return getSmsPublicConfig(safeBranch);
+}
+
+export async function listSmsTemplates(branchId: string): Promise<SmsTemplateRecord[]> {
+  const { pool, branchId: safeBranch } = await getReadyPool(branchId);
+  if (!pool) {
+    return Array.from(getLocalStore(safeBranch).smsTemplates.values());
+  }
+
+  const res = await pool.query(`SELECT * FROM sms_templates WHERE branch_id = $1`, [safeBranch]);
+  const byEvent = new Map<string, SmsTemplateRecord>();
+  for (const r of res.rows) {
+    byEvent.set(String(r.event_key), {
+      id: String(r.id),
+      branchId: safeBranch,
+      eventKey: r.event_key,
+      titleFa: String(r.title_fa),
+      bodyTemplate: String(r.body_template),
+      providerTemplateName: r.provider_template_name || undefined,
+      enabled: Boolean(r.enabled),
+      updatedAt: r.updated_at ? new Date(r.updated_at).toISOString() : undefined,
+    });
+  }
+
+  return DEFAULT_SMS_TEMPLATES.map((def) => {
+    return (
+      byEvent.get(def.eventKey) || {
+        id: `smstpl-${safeBranch}-${def.eventKey}`,
+        branchId: safeBranch,
+        ...def,
+      }
+    );
+  });
+}
+
+export async function saveSmsTemplate(
+  branchId: string,
+  input: {
+    eventKey: SmsTemplateRecord['eventKey'];
+    titleFa?: string;
+    bodyTemplate: string;
+    providerTemplateName?: string;
+    enabled: boolean;
+  }
+): Promise<SmsTemplateRecord[]> {
+  const def = DEFAULT_SMS_TEMPLATES.find((d) => d.eventKey === input.eventKey);
+  if (!def) throw new Error('کلید الگوی پیامک معتبر نیست.');
+
+  const { pool, branchId: safeBranch } = await getReadyPool(branchId);
+  const id = `smstpl-${safeBranch}-${input.eventKey}`;
+  const titleFa = String(input.titleFa || def.titleFa).trim().slice(0, 120);
+  const bodyTemplate = String(input.bodyTemplate || '').trim().slice(0, 500);
+
+  if (!pool) {
+    getLocalStore(safeBranch).smsTemplates.set(input.eventKey, {
+      id,
+      branchId: safeBranch,
+      eventKey: input.eventKey,
+      titleFa,
+      bodyTemplate,
+      providerTemplateName: input.providerTemplateName?.trim() || undefined,
+      enabled: Boolean(input.enabled),
+      updatedAt: new Date().toISOString(),
+    });
+    return listSmsTemplates(safeBranch);
+  }
+
+  await pool.query(
+    `INSERT INTO sms_templates (id, branch_id, event_key, title_fa, body_template, provider_template_name, enabled, updated_at)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,NOW())
+     ON CONFLICT (branch_id, event_key) DO UPDATE SET
+       title_fa = EXCLUDED.title_fa,
+       body_template = EXCLUDED.body_template,
+       provider_template_name = EXCLUDED.provider_template_name,
+       enabled = EXCLUDED.enabled,
+       updated_at = NOW()`,
+    [id, safeBranch, input.eventKey, titleFa, bodyTemplate, input.providerTemplateName?.trim() || null, Boolean(input.enabled)]
+  );
+  return listSmsTemplates(safeBranch);
+}
+
+async function appendSmsLog(branchId: string, entry: Omit<SmsLogRecord, 'id' | 'branchId' | 'createdAt'>): Promise<SmsLogRecord> {
+  const { pool, branchId: safeBranch } = await getReadyPool(branchId);
+  const rec: SmsLogRecord = {
+    id: `smslog-${crypto.randomUUID()}`,
+    branchId: safeBranch,
+    ...entry,
+    createdAt: new Date().toISOString(),
+  };
+
+  if (!pool) {
+    getLocalStore(safeBranch).smsLogs.unshift(rec);
+    return rec;
+  }
+
+  await pool.query(
+    `INSERT INTO sms_logs (
+       id, branch_id, category, provider, recipient_mobile, recipient_name,
+       order_id, campaign_id, message_body, status, provider_message_id, error_message, actor_name
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+    [
+      rec.id,
+      safeBranch,
+      rec.category,
+      rec.provider,
+      rec.recipientMobile,
+      rec.recipientName || null,
+      rec.orderId || null,
+      rec.campaignId || null,
+      rec.messageBody,
+      rec.status,
+      rec.providerMessageId || null,
+      rec.errorMessage || null,
+      rec.actorName || null,
+    ]
+  );
+  return rec;
+}
+
+export async function triggerOrderTransactionalSms(
+  branchId: string,
+  order: OnlineOrderRecord,
+  eventKey: SmsTemplateRecord['eventKey'],
+  trackingUrl: string
+): Promise<SmsLogRecord | null> {
+  const templates = await listSmsTemplates(branchId);
+  const tpl = templates.find((t) => t.eventKey === eventKey);
+  if (!tpl || !tpl.enabled) return null;
+
+  const creds = await resolveSmsCredentials(branchId);
+  if (!creds.transactionalEnabled) return null;
+
+  const body = renderSmsTemplate(tpl.bodyTemplate, {
+    customerName: order.customerName,
+    orderCode: order.publicOrderCode,
+    totalToman: rialToToman(order.totalRial).toLocaleString('en-US'),
+    totalRial: order.totalRial.toLocaleString('en-US'),
+    trackingUrl: trackingUrl || `/shop/track?code=${order.publicOrderCode}`,
+  });
+
+  const sendRes = await sendSmsViaProvider(creds, order.customerMobile, body);
+  return appendSmsLog(branchId, {
+    category: 'transactional',
+    provider: creds.provider,
+    recipientMobile: order.customerMobile,
+    recipientName: order.customerName,
+    orderId: order.id,
+    messageBody: body,
+    status: sendRes.status,
+    providerMessageId: sendRes.providerMessageId,
+    errorMessage: sendRes.error,
+    actorName: 'system',
+  });
+}
+
+export async function sendTestSmsMessage(
+  branchId: string,
+  mobileRaw: string,
+  messageBody: string,
+  actorName: string
+): Promise<SmsLogRecord> {
+  const creds = await resolveSmsCredentials(branchId);
+  const mobile = normalizeIranianMobile(mobileRaw);
+  const sendRes = await sendSmsViaProvider(creds, mobile, messageBody);
+  return appendSmsLog(branchId, {
+    category: 'test',
+    provider: creds.provider,
+    recipientMobile: mobile,
+    messageBody,
+    status: sendRes.status,
+    providerMessageId: sendRes.providerMessageId,
+    errorMessage: sendRes.error,
+    actorName,
+  });
+}
+
+export async function runPromotionalSmsCampaign(
+  branchId: string,
+  input: {
+    title: string;
+    segment: SmsCampaignRecord['segment'];
+    messageBody: string;
+  },
+  actorName: string,
+  fallbackErpData?: { customers?: any[]; salesTransactions?: any[]; customerProductionOrders?: any[] }
+): Promise<SmsCampaignRecord> {
+  const title = String(input.title || '').trim().slice(0, 120);
+  const messageBody = String(input.messageBody || '').trim().slice(0, 500);
+  if (!title || !messageBody) {
+    throw new Error('عنوان کمپین و متن پیامک الزامی است.');
+  }
+
+  const creds = await resolveSmsCredentials(branchId);
+  if (!creds.promotionalEnabled) {
+    throw new Error('ارسال پیامک تبلیغاتی در تنظیمات پنل پیامک غیرفعال است.');
+  }
+
+  const crm = await getUnifiedCrmData(branchId, fallbackErpData);
+  const optedIn = crm.profiles.filter(
+    (p) => p.extension.marketingSmsOptIn && isValidIranianMobile(p.mobile)
+  );
+
+  const filtered = optedIn.filter((p) => {
+    if (input.segment === 'all_opted_in') return true;
+    if (input.segment === 'vip') return p.rfmSegment === 'vip';
+    if (input.segment === 'loyal') return p.rfmSegment === 'loyal' || p.rfmSegment === 'vip';
+    if (input.segment === 'at_risk') return p.rfmSegment === 'at_risk';
+    if (input.segment === 'recent_online') return p.onlineOrdersCount > 0;
+    return true;
+  });
+
+  const batch = filtered.slice(0, creds.maxBatchSize);
+  const campaignId = `smscmp-${crypto.randomUUID()}`;
+
+  let sentCount = 0;
+  let failedCount = 0;
+  let skippedCount = 0;
+
+  for (const recipient of batch) {
+    const personalized = renderSmsTemplate(messageBody, {
+      customerName: recipient.name,
+    });
+    const res = await sendSmsViaProvider(creds, recipient.mobile, personalized);
+    if (res.status === 'sent') sentCount++;
+    else if (res.status === 'skipped_unconfigured') skippedCount++;
+    else failedCount++;
+
+    await appendSmsLog(branchId, {
+      category: 'promotional',
+      provider: creds.provider,
+      recipientMobile: recipient.mobile,
+      recipientName: recipient.name,
+      campaignId,
+      messageBody: personalized,
+      status: res.status,
+      providerMessageId: res.providerMessageId,
+      errorMessage: res.error,
+      actorName,
+    });
+  }
+
+  const status: SmsCampaignRecord['status'] =
+    !creds.enabled || !hasSmsCredentials(creds)
+      ? 'unconfigured'
+      : sentCount > 0 && failedCount === 0
+      ? 'completed'
+      : sentCount > 0
+      ? 'partial'
+      : 'failed';
+
+  const campaign: SmsCampaignRecord = {
+    id: campaignId,
+    branchId,
+    title,
+    segment: input.segment,
+    messageBody,
+    targetCount: batch.length,
+    sentCount,
+    failedCount,
+    skippedCount,
+    status,
+    createdBy: actorName,
+    createdAt: new Date().toISOString(),
+  };
+
+  const { pool, branchId: safeBranch } = await getReadyPool(branchId);
+  if (!pool) {
+    getLocalStore(safeBranch).smsCampaigns.unshift(campaign);
+  } else {
+    await pool.query(
+      `INSERT INTO sms_campaigns (
+         id, branch_id, title, segment, message_body, target_count, sent_count, failed_count, skipped_count, status, created_by
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+      [
+        campaign.id,
+        safeBranch,
+        campaign.title,
+        campaign.segment,
+        campaign.messageBody,
+        campaign.targetCount,
+        campaign.sentCount,
+        campaign.failedCount,
+        campaign.skippedCount,
+        campaign.status,
+        actorName,
+      ]
+    );
+  }
+
+  return campaign;
+}
+
+export async function listSmsLogsAndCampaigns(
+  branchId: string,
+  limit = 100
+): Promise<{ logs: SmsLogRecord[]; campaigns: SmsCampaignRecord[] }> {
+  const { pool, branchId: safeBranch } = await getReadyPool(branchId);
+  if (!pool) {
+    const store = getLocalStore(safeBranch);
+    return {
+      logs: store.smsLogs.slice(0, limit),
+      campaigns: store.smsCampaigns.slice(0, 50),
+    };
+  }
+
+  const [logsRes, campRes] = await Promise.all([
+    pool.query(`SELECT * FROM sms_logs WHERE branch_id = $1 ORDER BY created_at DESC LIMIT $2`, [safeBranch, limit]),
+    pool.query(`SELECT * FROM sms_campaigns WHERE branch_id = $1 ORDER BY created_at DESC LIMIT 50`, [safeBranch]),
+  ]);
+
+  return {
+    logs: logsRes.rows.map((r) => ({
+      id: String(r.id),
+      branchId: safeBranch,
+      category: r.category as SmsCategory,
+      provider: r.provider as SmsProviderType,
+      recipientMobile: String(r.recipient_mobile),
+      recipientName: r.recipient_name || undefined,
+      orderId: r.order_id || undefined,
+      campaignId: r.campaign_id || undefined,
+      messageBody: String(r.message_body),
+      status: r.status,
+      providerMessageId: r.provider_message_id || undefined,
+      errorMessage: r.error_message || undefined,
+      actorName: r.actor_name || undefined,
+      createdAt: new Date(r.created_at).toISOString(),
+    })),
+    campaigns: campRes.rows.map((r) => ({
+      id: String(r.id),
+      branchId: safeBranch,
+      title: String(r.title),
+      segment: r.segment,
+      messageBody: String(r.message_body),
+      targetCount: Number(r.target_count || 0),
+      sentCount: Number(r.sent_count || 0),
+      failedCount: Number(r.failed_count || 0),
+      skippedCount: Number(r.skipped_count || 0),
+      status: r.status,
+      createdBy: String(r.created_by),
+      createdAt: new Date(r.created_at).toISOString(),
+    })),
+  };
+}

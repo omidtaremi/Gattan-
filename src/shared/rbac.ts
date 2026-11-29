@@ -16,6 +16,7 @@ export type SystemTabId =
   | 'expenses'
   | 'dibal_scale'
   | 'digital_menu'
+  | 'online_store'
   | 'cloud_sync';
 
 export interface SystemSubTabDefinition {
@@ -53,6 +54,8 @@ export const SYSTEM_TABS: SystemTabDefinition[] = [
       { id: 'orders', label: 'ثبت سفارش تولید' },
       { id: 'list', label: 'مشتریان' },
       { id: 'categories', label: 'گروه‌های مشتریان' },
+      { id: 'crm', label: 'CRM و گزارش مشتریان' },
+      { id: 'sms', label: 'پنل مدیریت پیامک' },
     ],
   },
   {
@@ -156,6 +159,16 @@ export const SYSTEM_TABS: SystemTabDefinition[] = [
       { id: 'translations', label: 'ترجمه‌های دوزبانه' },
       { id: 'appearance', label: 'ظاهر و برندینگ' },
       { id: 'qr', label: 'کد QR کافه' },
+    ],
+  },
+  {
+    id: 'online_store',
+    label: 'فروشگاه آنلاین و سفارش‌ها',
+    subTabs: [
+      { id: 'orders', label: 'مدیریت سفارش‌های آنلاین و پیک' },
+      { id: 'inventory', label: 'موجودی و سقف فروش روزانه آنلاین' },
+      { id: 'delivery', label: 'تنظیمات شعبه، ساعات و محدوده پیک' },
+      { id: 'payments', label: 'درگاه‌های پرداخت و تراکنش‌ها' },
     ],
   },
   {
@@ -452,8 +465,8 @@ export const COLLECTION_WRITE_PERMISSIONS: Record<string, string[]> = {
   suppliers: ['suppliers', 'procurement', 'items', 'treasury'],
 
   // Customers
-  customerCategories: ['customers', 'sales', 'treasury'],
-  customers: ['customers', 'sales', 'treasury'],
+  customerCategories: ['customers', 'sales', 'treasury', 'online_store'],
+  customers: ['customers', 'sales', 'treasury', 'online_store'],
 
   // Sales & Barcode
   salesPeriods: ['sales', 'cogs'],
@@ -474,11 +487,11 @@ export const COLLECTION_WRITE_PERMISSIONS: Record<string, string[]> = {
   dailyProductionSegments: ['production_planning', 'cogs'],
   productionPlanningSettings: ['production_planning'],
   productionPlanningOrders: ['production_planning'],
-  customerProductionOrders: ['customers', 'production_planning', 'sales'],
-  customerOrderPurposes: ['customers', 'production_planning', 'sales'],
+  customerProductionOrders: ['customers', 'production_planning', 'sales', 'online_store'],
+  customerOrderPurposes: ['customers', 'production_planning', 'sales', 'online_store'],
 
   // Public Digital Menu (QR)
-  digitalMenu: ['digital_menu', 'sales', 'cogs'],
+  digitalMenu: ['digital_menu', 'sales', 'cogs', 'online_store'],
 
   // Procurement
   procurementOrders: ['procurement', 'items'],
@@ -486,11 +499,11 @@ export const COLLECTION_WRITE_PERMISSIONS: Record<string, string[]> = {
   // Treasury
   bankAccounts: ['treasury', 'payroll'],
   cashDrawers: ['treasury', 'sales'],
-  posTerminals: ['treasury', 'sales'],
+  posTerminals: ['treasury', 'sales', 'online_store'],
   cashiers: ['treasury', 'sales'],
   chequeBooks: ['treasury'],
   chequeLeaves: ['treasury'],
-  treasuryReceipts: ['treasury'],
+  treasuryReceipts: ['treasury', 'online_store'],
   treasuryPayments: ['treasury'],
   barterTransactions: ['treasury'],
   counterpartySettlements: ['treasury'],
@@ -550,3 +563,40 @@ export function canWriteCollection(user: AuthUserLike | null | undefined, collec
   if (allowedTabs.includes('*')) return false;
   return allowedTabs.some((tab) => canAccessTab(user, tab as SystemTabId));
 }
+
+export function canAccessSubTabOrModule(
+  user: AuthUserLike | null | undefined,
+  tabId: SystemTabId,
+  subTabId: string
+): boolean {
+  if (!user) return false;
+  if (isAdminUser(user)) return true;
+  const perms = normalizePermissions(user.permissions);
+  if (perms.includes(tabId)) return true;
+  return perms.includes(`${tabId}:${subTabId}`);
+}
+
+export function canConfirmOnlinePayment(user: AuthUserLike | null | undefined): boolean {
+  return (
+    canAccessSubTabOrModule(user, 'online_store', 'payments') ||
+    canAccessSubTabOrModule(user, 'online_store', 'orders') ||
+    canAccessTab(user, 'treasury')
+  );
+}
+
+export function canManageOnlineStoreSettings(user: AuthUserLike | null | undefined): boolean {
+  return (
+    isAdminUser(user) ||
+    canAccessSubTabOrModule(user, 'online_store', 'delivery') ||
+    canAccessSubTabOrModule(user, 'online_store', 'payments')
+  );
+}
+
+export function canManageSmsAndCampaigns(user: AuthUserLike | null | undefined): boolean {
+  return isAdminUser(user) || canAccessSubTabOrModule(user, 'customers', 'sms');
+}
+
+export function canExportCrmData(user: AuthUserLike | null | undefined): boolean {
+  return isAdminUser(user) || canAccessSubTabOrModule(user, 'customers', 'crm');
+}
+

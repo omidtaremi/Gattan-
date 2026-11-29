@@ -379,3 +379,284 @@ SELECT
 FROM app_collections c
 WHERE c.collection_key = 'digitalMenu';
 
+-- ============================================================================
+-- 8. فروشگاه آنلاین، سفارش‌ها، موجودی اتمیک، پرداخت ایران، پیک، CRM و پیامک
+-- (Migration افزایشی و کاملاً سازگار با ساختار app_collections، SSE و tombstone)
+-- تمامی مبالغ مالی با واحد canonical ریال (BIGINT) نگهداری می‌شوند.
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS online_branch_settings (
+  branch_id TEXT PRIMARY KEY,
+  enabled BOOLEAN NOT NULL DEFAULT TRUE,
+  accepting_orders BOOLEAN NOT NULL DEFAULT TRUE,
+  allow_delivery BOOLEAN NOT NULL DEFAULT TRUE,
+  allow_pickup BOOLEAN NOT NULL DEFAULT TRUE,
+  allow_pos_on_delivery BOOLEAN NOT NULL DEFAULT TRUE,
+  allow_cash_pickup BOOLEAN NOT NULL DEFAULT TRUE,
+  allow_online_gateway BOOLEAN NOT NULL DEFAULT TRUE,
+  currency_mode TEXT NOT NULL DEFAULT 'toman',
+  min_order_rial BIGINT NOT NULL DEFAULT 500000,
+  packaging_fee_rial BIGINT NOT NULL DEFAULT 0,
+  default_prep_minutes INTEGER NOT NULL DEFAULT 30,
+  reservation_timeout_minutes INTEGER NOT NULL DEFAULT 20,
+  open_hour TEXT NOT NULL DEFAULT '08:00',
+  close_hour TEXT NOT NULL DEFAULT '22:30',
+  closed_message_fa TEXT NOT NULL DEFAULT '',
+  store_notice_fa TEXT NOT NULL DEFAULT '',
+  support_phone TEXT NOT NULL DEFAULT '',
+  pickup_address_fa TEXT NOT NULL DEFAULT '',
+  delivery_zones_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  time_slots_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  updated_by TEXT,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS online_product_inventory (
+  branch_id TEXT NOT NULL,
+  product_id TEXT NOT NULL,
+  online_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+  track_inventory BOOLEAN NOT NULL DEFAULT FALSE,
+  daily_cap INTEGER NOT NULL DEFAULT 0,
+  available_qty INTEGER NOT NULL DEFAULT 0,
+  reserved_qty INTEGER NOT NULL DEFAULT 0,
+  prep_minutes INTEGER NOT NULL DEFAULT 20,
+  max_per_order INTEGER NOT NULL DEFAULT 20,
+  is_custom_order BOOLEAN NOT NULL DEFAULT FALSE,
+  options_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  last_reset_date TEXT,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (branch_id, product_id)
+);
+
+CREATE TABLE IF NOT EXISTS online_orders (
+  id TEXT PRIMARY KEY,
+  branch_id TEXT NOT NULL,
+  public_order_code TEXT NOT NULL UNIQUE,
+  tracking_token_hash TEXT NOT NULL,
+  idempotency_key TEXT UNIQUE,
+  order_type TEXT NOT NULL DEFAULT 'retail',
+  order_status TEXT NOT NULL DEFAULT 'new',
+  payment_method TEXT NOT NULL,
+  payment_status TEXT NOT NULL DEFAULT 'unpaid',
+  fulfillment_type TEXT NOT NULL DEFAULT 'delivery',
+  delivery_status TEXT NOT NULL DEFAULT 'pending_assign',
+  customer_id TEXT,
+  customer_name TEXT NOT NULL,
+  customer_mobile TEXT NOT NULL,
+  delivery_zone_id TEXT,
+  delivery_zone_name TEXT,
+  delivery_address TEXT,
+  delivery_notes TEXT,
+  requested_slot TEXT,
+  subtotal_rial BIGINT NOT NULL DEFAULT 0,
+  delivery_fee_rial BIGINT NOT NULL DEFAULT 0,
+  packaging_fee_rial BIGINT NOT NULL DEFAULT 0,
+  discount_rial BIGINT NOT NULL DEFAULT 0,
+  total_rial BIGINT NOT NULL DEFAULT 0,
+  stock_reserved BOOLEAN NOT NULL DEFAULT FALSE,
+  reservation_expires_at TIMESTAMPTZ,
+  linked_production_order_id TEXT,
+  staff_notes TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_online_orders_branch_created
+  ON online_orders (branch_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_online_orders_branch_status
+  ON online_orders (branch_id, order_status, payment_status);
+
+CREATE INDEX IF NOT EXISTS idx_online_orders_mobile
+  ON online_orders (branch_id, customer_mobile);
+
+CREATE TABLE IF NOT EXISTS online_order_items (
+  id TEXT PRIMARY KEY,
+  order_id TEXT NOT NULL REFERENCES online_orders(id) ON DELETE CASCADE,
+  product_id TEXT NOT NULL,
+  product_code TEXT NOT NULL DEFAULT '',
+  product_name TEXT NOT NULL,
+  unit TEXT NOT NULL DEFAULT 'عدد',
+  quantity INTEGER NOT NULL,
+  unit_price_rial BIGINT NOT NULL,
+  options_delta_rial BIGINT NOT NULL DEFAULT 0,
+  line_total_rial BIGINT NOT NULL,
+  selected_options_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  item_note TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_online_order_items_order
+  ON online_order_items (order_id);
+
+CREATE TABLE IF NOT EXISTS online_order_events (
+  id TEXT PRIMARY KEY,
+  order_id TEXT NOT NULL REFERENCES online_orders(id) ON DELETE CASCADE,
+  event_type TEXT NOT NULL,
+  from_status TEXT,
+  to_status TEXT,
+  actor_type TEXT NOT NULL DEFAULT 'system',
+  actor_name TEXT NOT NULL DEFAULT 'system',
+  note TEXT,
+  metadata_json JSONB,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_online_order_events_order
+  ON online_order_events (order_id, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS online_payment_transactions (
+  id TEXT PRIMARY KEY,
+  order_id TEXT NOT NULL REFERENCES online_orders(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL,
+  method TEXT NOT NULL,
+  gateway_provider TEXT,
+  amount_rial BIGINT NOT NULL,
+  gateway_currency TEXT NOT NULL DEFAULT 'IRR',
+  status TEXT NOT NULL DEFAULT 'initiated',
+  authority TEXT,
+  ref_id TEXT,
+  card_pan_masked TEXT,
+  pos_terminal_id TEXT,
+  pos_terminal_name TEXT,
+  pos_rrn TEXT,
+  treasury_receipt_id TEXT,
+  confirmed_by TEXT,
+  failure_reason TEXT,
+  idempotency_key TEXT UNIQUE,
+  raw_verify_json JSONB,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_online_payment_tx_order
+  ON online_payment_transactions (order_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_online_payment_tx_authority
+  ON online_payment_transactions (authority) WHERE authority IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS online_deliveries (
+  order_id TEXT PRIMARY KEY REFERENCES online_orders(id) ON DELETE CASCADE,
+  branch_id TEXT NOT NULL,
+  courier_name TEXT NOT NULL DEFAULT '',
+  courier_phone TEXT NOT NULL DEFAULT '',
+  zone_id TEXT,
+  zone_name TEXT NOT NULL DEFAULT '',
+  fee_rial BIGINT NOT NULL DEFAULT 0,
+  assigned_at TIMESTAMPTZ,
+  dispatched_at TIMESTAMPTZ,
+  delivered_at TIMESTAMPTZ,
+  delivery_note TEXT
+);
+
+CREATE TABLE IF NOT EXISTS payment_gateway_configs (
+  branch_id TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  enabled BOOLEAN NOT NULL DEFAULT FALSE,
+  sandbox BOOLEAN NOT NULL DEFAULT TRUE,
+  merchant_id TEXT NOT NULL DEFAULT '',
+  api_key TEXT NOT NULL DEFAULT '',
+  callback_base_url TEXT NOT NULL DEFAULT '',
+  currency TEXT NOT NULL DEFAULT 'IRR',
+  updated_by TEXT,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (branch_id, provider)
+);
+
+CREATE TABLE IF NOT EXISTS crm_customer_extensions (
+  branch_id TEXT NOT NULL,
+  mobile TEXT NOT NULL,
+  customer_id TEXT,
+  saved_addresses_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  tags_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  marketing_sms_opt_in BOOLEAN NOT NULL DEFAULT FALSE,
+  marketing_consent_at TIMESTAMPTZ,
+  marketing_consent_source TEXT,
+  acquisition_channel TEXT NOT NULL DEFAULT 'in_store',
+  birthday_jalali TEXT,
+  notes TEXT,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (branch_id, mobile)
+);
+
+CREATE TABLE IF NOT EXISTS crm_followups (
+  id TEXT PRIMARY KEY,
+  branch_id TEXT NOT NULL,
+  customer_mobile TEXT NOT NULL,
+  customer_name TEXT,
+  order_id TEXT,
+  type TEXT NOT NULL DEFAULT 'followup',
+  status TEXT NOT NULL DEFAULT 'open',
+  summary TEXT NOT NULL,
+  resolution_note TEXT,
+  assigned_to TEXT,
+  created_by TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  resolved_at TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS idx_crm_followups_branch_mobile
+  ON crm_followups (branch_id, customer_mobile, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS sms_configs (
+  branch_id TEXT PRIMARY KEY,
+  provider TEXT NOT NULL DEFAULT 'none',
+  enabled BOOLEAN NOT NULL DEFAULT FALSE,
+  transactional_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+  promotional_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+  api_key TEXT NOT NULL DEFAULT '',
+  sender_line TEXT NOT NULL DEFAULT '',
+  username TEXT NOT NULL DEFAULT '',
+  password TEXT NOT NULL DEFAULT '',
+  max_batch_size INTEGER NOT NULL DEFAULT 100,
+  updated_by TEXT,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS sms_templates (
+  id TEXT PRIMARY KEY,
+  branch_id TEXT NOT NULL,
+  event_key TEXT NOT NULL,
+  title_fa TEXT NOT NULL,
+  body_template TEXT NOT NULL,
+  provider_template_name TEXT,
+  enabled BOOLEAN NOT NULL DEFAULT TRUE,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (branch_id, event_key)
+);
+
+CREATE TABLE IF NOT EXISTS sms_campaigns (
+  id TEXT PRIMARY KEY,
+  branch_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  segment TEXT NOT NULL,
+  message_body TEXT NOT NULL,
+  target_count INTEGER NOT NULL DEFAULT 0,
+  sent_count INTEGER NOT NULL DEFAULT 0,
+  failed_count INTEGER NOT NULL DEFAULT 0,
+  skipped_count INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'unconfigured',
+  created_by TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS sms_logs (
+  id TEXT PRIMARY KEY,
+  branch_id TEXT NOT NULL,
+  category TEXT NOT NULL,
+  provider TEXT NOT NULL,
+  recipient_mobile TEXT NOT NULL,
+  recipient_name TEXT,
+  order_id TEXT,
+  campaign_id TEXT,
+  message_body TEXT NOT NULL,
+  status TEXT NOT NULL,
+  provider_message_id TEXT,
+  error_message TEXT,
+  actor_name TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_sms_logs_branch_created
+  ON sms_logs (branch_id, created_at DESC);
+
+

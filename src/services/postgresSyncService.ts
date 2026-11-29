@@ -415,11 +415,12 @@ export interface CollectionRecordDelta {
 }
 
 export interface DbRealtimeEventMessage {
-  type: 'connected' | 'db_update' | 'db_full_reload' | 'roles_update';
+  type: 'connected' | 'db_update' | 'db_full_reload' | 'roles_update' | 'online_order_created' | 'online_order_updated';
   branchId?: string;
   keys?: string[];
   versions?: Record<string, number>;
   actorUsername?: string;
+  orderCode?: string;
   timestamp?: string;
 }
 

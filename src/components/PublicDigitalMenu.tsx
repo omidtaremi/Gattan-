@@ -915,8 +915,15 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
             </span>
           </div>
 
-          {/* Quiet Interactive Utilities: Search Toggle + Clean Typographic FA / EN */}
-          <div className="flex items-center gap-4 shrink-0">
+          {/* Quiet Interactive Utilities: Online Store Link + Search Toggle + Clean Typographic FA / EN */}
+          <div className="flex items-center gap-3 sm:gap-4 shrink-0">
+            <a
+              href={branchParam ? `/shop/${encodeURIComponent(branchParam)}` : '/shop'}
+              className="px-3 py-1.5 rounded-lg text-xs font-bold transition-opacity hover:opacity-85 whitespace-nowrap"
+              style={{ backgroundColor: theme.ink, color: theme.buttonText }}
+            >
+              {lang === 'en' ? 'Order Online' : 'سفارش آنلاین'}
+            </a>
             <button
               type="button"
               onClick={() => {

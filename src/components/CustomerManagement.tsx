@@ -9,13 +9,16 @@ import {
   Users, Plus, Search, Edit2, Trash2, CheckCircle, XCircle, FileSpreadsheet, 
   Printer, Save, Phone, MapPin, CreditCard, Banknote, ListPlus, X, AlertTriangle, 
   Download, Building2, UserCheck, ShieldAlert, Tag, Percent, Calendar, FileText,
-  Clock, Hash, Mail, ArrowUpDown, ChevronDown, Check, Eye, Layers, Store, Briefcase, RefreshCw, Upload, ChefHat
+  Clock, Hash, Mail, ArrowUpDown, ChevronDown, Check, Eye, Layers, Store, Briefcase, RefreshCw, Upload, ChefHat,
+  TrendingUp, MessageSquareText
 } from 'lucide-react';
 import { 
   toPersianDigits, formatWithCommas, parseNumber, downloadCSV, printElement, matchPersianString 
 } from '../utils/persianUtils';
 import { decodeFileBuffer, parseCSVText } from '../utils/csvUtils';
 import CustomerProductionOrders from './CustomerProductionOrders';
+import CrmAnalyticsPanel from './CrmAnalyticsPanel';
+import SmsManagementPanel from './SmsManagementPanel';
 import { nextSimpleId } from '../utils/simpleId';
 import { ModuleHeader, ModulePrimaryTabs, UnifiedToolbar, ErpButton, ERP_BUTTON_LABELS } from './ui/UnifiedErpUi';
 import CopyFromPeriodModal from './ui/CopyFromPeriodModal';
@@ -32,7 +35,7 @@ interface CustomerManagementProps {
 export default function CustomerManagement({ db, onUpdateDb, activePeriodId, currentUserName = '' }: CustomerManagementProps) {
   const { toast } = useErpFeedback();
   // Navigation Sub-tab — defaults directly to Customer Production Orders ('orders')
-  const [activeSubTab, setActiveSubTab] = useState<'orders' | 'list' | 'form' | 'categories'>('orders');
+  const [activeSubTab, setActiveSubTab] = useState<'orders' | 'list' | 'form' | 'categories' | 'crm' | 'sms'>('orders');
   const [copySection, setCopySection] = useState<CopySectionKey | null>(null);
 
   const activeCustomerOrdersCount = useMemo(() => {
@@ -696,6 +699,8 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
             { id: 'orders', label: 'ثبت سفارش تولید', icon: <ChefHat className="h-4 w-4" />, count: activeCustomerOrdersCount },
             { id: 'list', label: 'مشتریان', icon: <Users className="h-4 w-4" />, count: customers.length },
             { id: 'categories', label: 'گروه‌های مشتریان', icon: <Layers className="h-4 w-4" />, count: categories.length },
+            { id: 'crm', label: 'CRM و گزارش مشتریان', icon: <TrendingUp className="h-4 w-4" /> },
+            { id: 'sms', label: 'پنل مدیریت پیامک', icon: <MessageSquareText className="h-4 w-4" /> },
           ]}
         />
       </div>
@@ -710,6 +715,20 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
           activePeriodId={activePeriodId}
           currentUserName={currentUserName}
         />
+      )}
+
+      {/* ========================================================================= */}
+      {/* 0b. UNIFIED CRM & CUSTOMER ANALYTICS VIEW                                 */}
+      {/* ========================================================================= */}
+      {activeSubTab === 'crm' && (
+        <CrmAnalyticsPanel db={db} activePeriodId={activePeriodId} />
+      )}
+
+      {/* ========================================================================= */}
+      {/* 0c. SMS MANAGEMENT & CAMPAIGNS VIEW                                       */}
+      {/* ========================================================================= */}
+      {activeSubTab === 'sms' && (
+        <SmsManagementPanel db={db} activePeriodId={activePeriodId} />
       )}
 
       {/* ========================================================================= */}
