@@ -863,6 +863,9 @@ export default function OnlineStoreAdmin({
                     className="w-full px-3 py-2 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800"
                   />
                 </div>
+                <div className="col-span-2 text-[11px] text-zinc-400 -mt-1">
+                  برای پذیرش سفارش در تمام ساعات شبانه‌روز، هر دو فیلد ساعت را برابر (مثلاً 00:00) قرار دهید.
+                </div>
                 <div>
                   <label className="block mb-1 text-zinc-500">حداقل سبد خرید (ریال)</label>
                   <input

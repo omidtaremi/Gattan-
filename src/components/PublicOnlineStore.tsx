@@ -515,6 +515,12 @@ export default function PublicOnlineStore({
       setCheckoutError('سبد خرید شما خالی است.');
       return;
     }
+    if (catalog.settings.minOrderRial > 0 && cartSummary.subtotalRial < catalog.settings.minOrderRial) {
+      setCheckoutError(
+        `حداقل مبلغ سفارش ${formatMoneyFa(catalog.settings.minOrderRial, currencyMode)} است.`
+      );
+      return;
+    }
     if (customerName.trim().length < 2) {
       setCheckoutError('لطفاً نام و نام خانوادگی خود را وارد کنید.');
       return;
@@ -1024,7 +1030,15 @@ export default function PublicOnlineStore({
                     {catalog.settings.allowDelivery && (
                       <button
                         type="button"
-                        onClick={() => setFulfillmentType('delivery')}
+                        onClick={() => {
+                          setFulfillmentType('delivery');
+                          if (paymentMethod === 'cash_pickup') {
+                            const nextDeliveryMethod = catalog.availablePaymentMethods.find(
+                              (m) => m.enabled && m.method !== 'cash_pickup'
+                            );
+                            if (nextDeliveryMethod) setPaymentMethod(nextDeliveryMethod.method);
+                          }
+                        }}
                         className={`p-3.5 rounded-xl border text-right transition-all cursor-pointer ${
                           fulfillmentType === 'delivery'
                             ? 'border-amber-800 bg-amber-50/70'
@@ -1300,7 +1314,11 @@ export default function PublicOnlineStore({
                     <span className="inline-flex items-center gap-1">
                       <Clock className="w-3.5 h-3.5 text-amber-300" />
                       {catalog.acceptingOrders ? (
-                        <span>سفارش‌گیری فعال ({toFaDigits(catalog.settings.openHour)} تا {toFaDigits(catalog.settings.closeHour)})</span>
+                        <span>
+                          {catalog.settings.openHour === catalog.settings.closeHour
+                            ? 'سفارش‌گیری آنلاین فعال'
+                            : `سفارش‌گیری فعال (${toFaDigits(catalog.settings.openHour)} تا ${toFaDigits(catalog.settings.closeHour)})`}
+                        </span>
                       ) : (
                         <span className="text-amber-300 font-bold">سفارش‌گیری موقتاً بسته است</span>
                       )}
@@ -1790,6 +1808,11 @@ export default function PublicOnlineStore({
                   <span>جمع اقلام</span>
                   <span className="tabular-nums">{formatMoneyFa(cartSummary.subtotalRial, currencyMode)}</span>
                 </div>
+                {catalog && !catalog.acceptingOrders && (
+                  <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 text-[11px] leading-relaxed">
+                    {catalog.settings.closedMessageFa || 'سفارش‌گیری آنلاین این شعبه در حال حاضر غیرفعال است.'}
+                  </div>
+                )}
                 {catalog && catalog.settings.minOrderRial > 0 && cartSummary.subtotalRial < catalog.settings.minOrderRial && (
                   <p className="text-[11px] text-amber-800">
                     حداقل مبلغ سفارش {formatMoneyFa(catalog.settings.minOrderRial, currencyMode)} است.
@@ -1799,13 +1822,19 @@ export default function PublicOnlineStore({
                   type="button"
                   disabled={!catalog?.acceptingOrders}
                   onClick={() => {
+                    setCheckoutError(null);
                     setCartOpen(false);
                     setView('checkout');
+                    if (typeof window !== 'undefined') {
+                      window.scrollTo({ top: 0, behavior: 'smooth' });
+                    }
                   }}
-                  className="w-full py-3.5 rounded-xl text-sm font-bold cursor-pointer disabled:opacity-50"
+                  className="w-full py-3.5 rounded-xl text-sm font-bold cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                   style={{ backgroundColor: primaryInk, color: '#FAF6EF' }}
                 >
-                  ادامه و تکمیل سفارش
+                  {catalog && !catalog.acceptingOrders
+                    ? 'سفارش‌گیری در حال حاضر بسته است'
+                    : 'ادامه و تکمیل سفارش'}
                 </button>
               </div>
             )}
