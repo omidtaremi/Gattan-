@@ -1,11 +1,15 @@
 /**
  * @license
  * SPDX-License-Identifier: Apache-2.0
+ *
+ * Public Digital Café Menu (/menu, /menu/:branchSlug)
+ * Editorial luxury boulangerie & patisserie experience with bespoke studio photography,
+ * spring-driven category glides, scroll parallax hero, and bilingual FA/EN typography.
  */
 
 import React, { useEffect, useMemo, useState, useCallback, useRef } from 'react';
-import { Search, X, RefreshCw } from 'lucide-react';
-import defaultCafeCover from '../assets/images/gatan_cafe_menu_cover_1795330536825.jpg';
+import { motion, AnimatePresence, MotionConfig, useScroll, useTransform } from 'motion/react';
+import { Search, X, RefreshCw, ArrowUpLeft, ArrowUpRight, ShoppingBag } from 'lucide-react';
 import {
   ALLERGEN_OPTIONS,
   DIETARY_OPTIONS,
@@ -19,17 +23,28 @@ import { fetchPublicDigitalMenu } from '../services/postgresSyncService';
 import { getLocalBranches, loadDatabaseAsync } from '../db';
 import { DEFAULT_BRANCH_ID } from '../shared/branches';
 import { toPersianDigits } from '../utils/persianUtils';
+import {
+  GATAN_STUDIO_ASSETS,
+  GATAN_CRAFT_PILLARS,
+  GatanWheatEmblem,
+  deriveEditorialTheme,
+  resolveCategoryStudioArtwork,
+} from './PublicEditorialVisuals';
 
 const LANG_STORAGE_KEY = 'gatan_public_menu_lang';
+
+const EASE_EDITORIAL = [0.16, 1, 0.3, 1] as const;
 
 const UI_COPY = {
   fa: {
     allCategories: 'همه',
-    searchPlaceholder: 'جستجو در منو...',
+    searchPlaceholder: 'جستجو در منو، نام نان، شیرینی یا نوشیدنی...',
     searchAria: 'جستجو در منو',
     clearSearch: 'پاک کردن جستجو',
     featuredTitle: 'پیشنهاد سرآشپز',
     featuredSubtitle: 'منتخب روزانه گاتان',
+    craftSubtitle: 'داستان پخت و کافه',
+    craftTitle: 'هنر پخت تازه و طعم اصیل',
     unavailableLabel: 'موقتاً ناموجود',
     featuredLabel: 'پیشنهاد ویژه',
     currencyToman: 'تومان',
@@ -52,14 +67,21 @@ const UI_COPY = {
     retry: 'تلاش مجدد',
     loadingText: 'در حال آماده‌سازی منو...',
     perUnitPrefix: 'هر',
+    orderOnline: 'سفارش آنلاین',
+    orderOnlineFromDetail: 'سفارش آنلاین از فروشگاه گاتان',
+    viewDetails: 'جزئیات',
+    itemsCountSuffix: 'محصول',
+    exploreMenu: 'مشاهده منو',
   },
   en: {
     allCategories: 'All',
-    searchPlaceholder: 'Search the menu...',
+    searchPlaceholder: 'Search breads, pastries, or specialty coffee...',
     searchAria: 'Search menu',
     clearSearch: 'Clear search',
     featuredTitle: "Chef's Selection",
     featuredSubtitle: 'Daily artisanal highlights',
+    craftSubtitle: 'Our Craft',
+    craftTitle: 'Baked Fresh Every Morning',
     unavailableLabel: 'Unavailable',
     featuredLabel: 'Signature',
     currencyToman: 'Toman',
@@ -82,120 +104,13 @@ const UI_COPY = {
     retry: 'Try again',
     loadingText: 'Preparing the menu...',
     perUnitPrefix: 'per',
+    orderOnline: 'Order Online',
+    orderOnlineFromDetail: 'Order online from Gatan Shop',
+    viewDetails: 'Details',
+    itemsCountSuffix: 'items',
+    exploreMenu: 'Explore Menu',
   },
 } as const;
-
-interface RgbColor {
-  r: number;
-  g: number;
-  b: number;
-}
-
-function parseHexColor(hex: string, fallback: RgbColor): RgbColor {
-  const cleaned = String(hex || '').trim().replace(/^#/, '');
-  if (!/^[0-9a-fA-F]{6}$/.test(cleaned)) return fallback;
-  return {
-    r: parseInt(cleaned.slice(0, 2), 16),
-    g: parseInt(cleaned.slice(2, 4), 16),
-    b: parseInt(cleaned.slice(4, 6), 16),
-  };
-}
-
-function rgbToHex({ r, g, b }: RgbColor): string {
-  const clamp = (n: number) => Math.max(0, Math.min(255, Math.round(n)));
-  return (
-    '#' +
-    [clamp(r), clamp(g), clamp(b)]
-      .map((v) => v.toString(16).padStart(2, '0'))
-      .join('')
-  );
-}
-
-function mixRgb(a: RgbColor, b: RgbColor, weightB: number): RgbColor {
-  const w = Math.max(0, Math.min(1, weightB));
-  return {
-    r: a.r * (1 - w) + b.r * w,
-    g: a.g * (1 - w) + b.g * w,
-    b: a.b * (1 - w) + b.b * w,
-  };
-}
-
-function rgbaString(c: RgbColor, alpha: number): string {
-  return `rgba(${Math.round(c.r)}, ${Math.round(c.g)}, ${Math.round(c.b)}, ${alpha})`;
-}
-
-function relativeLuminance({ r, g, b }: RgbColor): number {
-  return (0.299 * r + 0.587 * g + 0.114 * b) / 255;
-}
-
-interface DerivedMenuTheme {
-  canvas: string;
-  canvasFrosted: string;
-  surface: string;
-  surfaceSoft: string;
-  placeholderStart: string;
-  placeholderEnd: string;
-  ink: string;
-  inkMuted: string;
-  inkSubtle: string;
-  accent: string;
-  accentSoft: string;
-  hairline: string;
-  cardShadow: string;
-  cardShadowHover: string;
-  buttonText: string;
-  isDarkCanvas: boolean;
-}
-
-/**
- * Derives a cohesive, calm editorial palette from the admin's chosen 3 colors:
- * background (default warm milky cream), primary text (default deep espresso),
- * and accent (default soft caramel bronze).
- */
-function deriveMenuTheme(bgHex: string, inkHex: string, accentHex: string): DerivedMenuTheme {
-  const bgRgb = parseHexColor(bgHex, { r: 248, g: 243, b: 235 });
-  const inkRgb = parseHexColor(inkHex, { r: 54, g: 36, b: 25 });
-  const accentRgb = parseHexColor(accentHex, { r: 184, g: 129, b: 77 });
-  const white: RgbColor = { r: 255, g: 255, b: 255 };
-
-  const bgLum = relativeLuminance(bgRgb);
-  const isDarkCanvas = bgLum < 0.42;
-
-  // Card surface gently lifts from canvas without needing heavy borders
-  const surfaceRgb = isDarkCanvas ? mixRgb(bgRgb, white, 0.07) : mixRgb(bgRgb, white, 0.78);
-  const surfaceSoftRgb = mixRgb(bgRgb, inkRgb, isDarkCanvas ? 0.12 : 0.045);
-  const placeholderStartRgb = mixRgb(bgRgb, white, isDarkCanvas ? 0.04 : 0.35);
-  const placeholderEndRgb = mixRgb(bgRgb, inkRgb, isDarkCanvas ? 0.14 : 0.075);
-
-  const inkMutedRgb = mixRgb(inkRgb, bgRgb, 0.3);
-  const inkSubtleRgb = mixRgb(inkRgb, bgRgb, 0.48);
-
-  const inkLum = relativeLuminance(inkRgb);
-  const buttonText = inkLum > 0.55 ? '#221812' : '#FCF9F4';
-
-  return {
-    canvas: rgbToHex(bgRgb),
-    canvasFrosted: rgbaString(bgRgb, 0.92),
-    surface: rgbToHex(surfaceRgb),
-    surfaceSoft: rgbToHex(surfaceSoftRgb),
-    placeholderStart: rgbToHex(placeholderStartRgb),
-    placeholderEnd: rgbToHex(placeholderEndRgb),
-    ink: rgbToHex(inkRgb),
-    inkMuted: rgbToHex(inkMutedRgb),
-    inkSubtle: rgbToHex(inkSubtleRgb),
-    accent: rgbToHex(accentRgb),
-    accentSoft: rgbaString(accentRgb, 0.12),
-    hairline: rgbaString(inkRgb, isDarkCanvas ? 0.14 : 0.085),
-    cardShadow: isDarkCanvas
-      ? `0 12px 30px -16px rgba(0, 0, 0, 0.55), 0 0 0 1px ${rgbaString(inkRgb, 0.08)}`
-      : `0 10px 30px -20px ${rgbaString(inkRgb, 0.18)}, 0 1px 2px ${rgbaString(inkRgb, 0.04)}`,
-    cardShadowHover: isDarkCanvas
-      ? `0 18px 38px -18px rgba(0, 0, 0, 0.7), 0 0 0 1px ${rgbaString(accentRgb, 0.25)}`
-      : `0 18px 38px -20px ${rgbaString(inkRgb, 0.26)}, 0 2px 6px ${rgbaString(inkRgb, 0.06)}`,
-    buttonText,
-    isDarkCanvas,
-  };
-}
 
 function getSavedLanguage(): DigitalMenuLanguage | null {
   try {
@@ -236,12 +151,22 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [activeProduct, setActiveProduct] = useState<PublicMenuProduct | null>(null);
-  const [hoveredCardId, setHoveredCardId] = useState<string | null>(null);
   const [coverFailed, setCoverFailed] = useState(false);
   const [logoFailed, setLogoFailed] = useState(false);
   const [failedProductImages, setFailedProductImages] = useState<Record<string, boolean>>({});
+  const [failedFallbackImages, setFailedFallbackImages] = useState<Record<string, boolean>>({});
+
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const tabButtonRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const heroRef = useRef<HTMLDivElement | null>(null);
+  const menuSectionRef = useRef<HTMLElement | null>(null);
+
+  const { scrollYProgress } = useScroll({
+    target: heroRef,
+    offset: ['start start', 'end start'],
+  });
+  const heroImageY = useTransform(scrollYProgress, [0, 1], ['0%', '14%']);
+  const heroImageScale = useTransform(scrollYProgress, [0, 1], [1.02, 1.1]);
 
   const loadMenu = useCallback(async () => {
     setLoading(true);
@@ -257,7 +182,6 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
         return;
       }
 
-      // Local preview / offline fallback using the exact same sanitized public projection
       const localBranches = getLocalBranches();
       const needle = String(branchParam || '').trim().toLowerCase();
       const matchedBranch = needle
@@ -290,10 +214,10 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
 
   const theme = useMemo(
     () =>
-      deriveMenuTheme(
-        menu?.appearance.backgroundColor || '#F8F3EB',
-        menu?.appearance.primaryColor || '#362419',
-        menu?.appearance.secondaryColor || '#B8814D'
+      deriveEditorialTheme(
+        menu?.appearance.backgroundColor || '#F7F3EC',
+        menu?.appearance.primaryColor || '#2D1F17',
+        menu?.appearance.secondaryColor || '#A9713D'
       ),
     [
       menu?.appearance.backgroundColor,
@@ -344,12 +268,11 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
 
   useEffect(() => {
     if (searchOpen) {
-      const id = window.setTimeout(() => searchInputRef.current?.focus(), 60);
+      const id = window.setTimeout(() => searchInputRef.current?.focus(), 80);
       return () => window.clearTimeout(id);
     }
   }, [searchOpen]);
 
-  // Close product detail sheet on Escape and lock body scroll while open
   useEffect(() => {
     if (!activeProduct) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -379,36 +302,26 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
 
   const t = UI_COPY[lang];
   const isRtl = lang === 'fa';
+  const shopHref = branchParam ? `/shop/${encodeURIComponent(branchParam)}` : '/shop';
 
   const getCategoryTitle = useCallback(
-    (cat: PublicMenuCategory) => {
-      if (lang === 'en') return cat.nameEn || cat.nameFa;
-      return cat.nameFa;
-    },
+    (cat: PublicMenuCategory) => (lang === 'en' ? cat.nameEn || cat.nameFa : cat.nameFa),
     [lang]
   );
 
   const getCategoryDesc = useCallback(
-    (cat: PublicMenuCategory) => {
-      if (lang === 'en') return cat.descriptionEn || '';
-      return cat.descriptionFa || '';
-    },
+    (cat: PublicMenuCategory) => (lang === 'en' ? cat.descriptionEn || '' : cat.descriptionFa || ''),
     [lang]
   );
 
   const getProductTitle = useCallback(
-    (prod: PublicMenuProduct) => {
-      if (lang === 'en') return prod.nameEn || prod.nameFa;
-      return prod.nameFa;
-    },
+    (prod: PublicMenuProduct) => (lang === 'en' ? prod.nameEn || prod.nameFa : prod.nameFa),
     [lang]
   );
 
   const getProductDesc = useCallback(
-    (prod: PublicMenuProduct) => {
-      if (lang === 'en') return prod.descriptionEn || prod.descriptionFa || '';
-      return prod.descriptionFa || '';
-    },
+    (prod: PublicMenuProduct) =>
+      lang === 'en' ? prod.descriptionEn || prod.descriptionFa || '' : prod.descriptionFa || '',
     [lang]
   );
 
@@ -438,10 +351,7 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
             ? `${toPersianDigits(prod.weightGrams)} ${t.weightUnit}`
             : `${prod.weightGrams}${t.weightUnit}`
           : '';
-      if (weightText) {
-        return `${t.perUnitPrefix} ${unitWord} · ${weightText}`;
-      }
-      return `${t.perUnitPrefix} ${unitWord}`;
+      return weightText ? `${t.perUnitPrefix} ${unitWord} · ${weightText}` : `${t.perUnitPrefix} ${unitWord}`;
     },
     [lang, t]
   );
@@ -449,9 +359,7 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
   const categoryMap = useMemo(() => {
     const map = new Map<string, PublicMenuCategory>();
     if (menu) {
-      for (const c of menu.categories) {
-        map.set(c.id, c);
-      }
+      for (const c of menu.categories) map.set(c.id, c);
     }
     return map;
   }, [menu]);
@@ -461,9 +369,7 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
   const filteredProducts = useMemo(() => {
     if (!menu) return [];
     return menu.products.filter((prod) => {
-      if (selectedCategoryId !== 'all' && prod.categoryId !== selectedCategoryId) {
-        return false;
-      }
+      if (selectedCategoryId !== 'all' && prod.categoryId !== selectedCategoryId) return false;
       if (!normalizedQuery) return true;
       const cat = categoryMap.get(prod.categoryId);
       const haystack = [
@@ -530,7 +436,7 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
     return sections;
   }, [menu, filteredProducts, getCategoryTitle, getCategoryDesc, lang]);
 
-  // Loading Skeleton (calm warm cream canvas)
+  // Loading Skeleton
   if (loading) {
     return (
       <div
@@ -538,30 +444,12 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
         className="min-h-screen flex flex-col"
         style={{ backgroundColor: theme.canvas, color: theme.ink }}
       >
-        <div className="max-w-5xl w-full mx-auto px-5 sm:px-8 py-6 flex items-center justify-between">
-          <div
-            className="h-5 w-32 rounded-md animate-pulse"
-            style={{ backgroundColor: theme.surfaceSoft }}
-          />
-          <div
-            className="h-5 w-16 rounded-md animate-pulse"
-            style={{ backgroundColor: theme.surfaceSoft }}
-          />
+        <div className="max-w-6xl w-full mx-auto px-5 sm:px-8 py-6 flex items-center justify-between">
+          <div className="h-5 w-36 rounded-md animate-pulse" style={{ backgroundColor: theme.surfaceSoft }} />
+          <div className="h-9 w-28 rounded-lg animate-pulse" style={{ backgroundColor: theme.surfaceSoft }} />
         </div>
-        <div className="max-w-5xl w-full mx-auto px-5 sm:px-8 space-y-8">
-          <div
-            className="h-56 sm:h-72 rounded-[24px] animate-pulse"
-            style={{ backgroundColor: theme.surfaceSoft }}
-          />
-          <div className="flex gap-6 overflow-hidden">
-            {[1, 2, 3, 4, 5].map((n) => (
-              <div
-                key={n}
-                className="h-4 w-20 rounded animate-pulse shrink-0"
-                style={{ backgroundColor: theme.surfaceSoft }}
-              />
-            ))}
-          </div>
+        <div className="max-w-6xl w-full mx-auto px-5 sm:px-8 space-y-8">
+          <div className="h-64 sm:h-80 rounded-[26px] animate-pulse" style={{ backgroundColor: theme.surfaceSoft }} />
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
             {[1, 2, 3, 4, 5, 6].map((n) => (
               <div
@@ -569,23 +457,11 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
                 className="rounded-[20px] overflow-hidden"
                 style={{ backgroundColor: theme.surface, boxShadow: theme.cardShadow }}
               >
-                <div
-                  className="aspect-[4/3] animate-pulse"
-                  style={{ backgroundColor: theme.surfaceSoft }}
-                />
+                <div className="aspect-[4/3] animate-pulse" style={{ backgroundColor: theme.surfaceSoft }} />
                 <div className="p-5 space-y-3">
-                  <div
-                    className="h-4 w-2/3 rounded animate-pulse"
-                    style={{ backgroundColor: theme.surfaceSoft }}
-                  />
-                  <div
-                    className="h-3 w-full rounded animate-pulse"
-                    style={{ backgroundColor: theme.surfaceSoft }}
-                  />
-                  <div
-                    className="h-4 w-1/3 rounded animate-pulse mt-3"
-                    style={{ backgroundColor: theme.surfaceSoft }}
-                  />
+                  <div className="h-4 w-2/3 rounded animate-pulse" style={{ backgroundColor: theme.surfaceSoft }} />
+                  <div className="h-3 w-full rounded animate-pulse" style={{ backgroundColor: theme.surfaceSoft }} />
+                  <div className="h-4 w-1/3 rounded animate-pulse mt-3" style={{ backgroundColor: theme.surfaceSoft }} />
                 </div>
               </div>
             ))}
@@ -607,6 +483,7 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
         style={{ backgroundColor: theme.canvas, color: theme.ink }}
       >
         <div className="max-w-sm w-full text-center space-y-5">
+          <GatanWheatEmblem className="w-10 h-10 mx-auto opacity-60" color={theme.accent} />
           <h1 className="text-xl font-semibold">{t.errorTitle}</h1>
           {error && (
             <p className="text-xs leading-relaxed" style={{ color: theme.inkMuted }}>
@@ -616,7 +493,7 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
           <button
             type="button"
             onClick={loadMenu}
-            className="inline-flex items-center gap-2 px-6 py-2.5 rounded-full text-sm font-medium cursor-pointer transition-opacity hover:opacity-90"
+            className="inline-flex items-center gap-2 px-6 py-2.5 rounded-xl text-sm font-medium cursor-pointer transition-transform active:scale-[0.98]"
             style={{ backgroundColor: theme.ink, color: theme.buttonText }}
           >
             <RefreshCw className="h-3.5 w-3.5" />
@@ -627,7 +504,7 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
     );
   }
 
-  // Temporarily Disabled State
+  // Disabled State
   if (!menu.enabled) {
     return (
       <div
@@ -636,15 +513,10 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
         style={{ backgroundColor: theme.canvas, color: theme.ink }}
       >
         <div className="max-w-md w-full space-y-5">
-          <div
-            className="w-8 h-[1.5px] mx-auto"
-            style={{ backgroundColor: theme.accent }}
-          />
+          <GatanWheatEmblem className="w-10 h-10 mx-auto" color={theme.accent} />
           <h1
             className={`font-semibold ${
-              lang === 'en'
-                ? 'menu-display-en text-4xl tracking-wide'
-                : 'menu-display-fa text-2xl'
+              lang === 'en' ? 'menu-display-en text-4xl tracking-wide' : 'menu-display-fa text-2xl'
             }`}
           >
             {lang === 'en' ? menu.appearance.cafeNameEn : menu.appearance.cafeNameFa}
@@ -653,11 +525,18 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
           <p className="text-xs leading-relaxed" style={{ color: theme.inkMuted }}>
             {t.disabledBody}
           </p>
-          <div className="pt-2">
+          <div className="pt-2 flex items-center justify-center gap-4">
+            <a
+              href={shopHref}
+              className="px-5 py-2.5 rounded-xl text-xs font-semibold transition-opacity hover:opacity-90"
+              style={{ backgroundColor: theme.ink, color: theme.buttonText }}
+            >
+              {t.orderOnline}
+            </a>
             <button
               type="button"
               onClick={() => handleLanguageChange(lang === 'fa' ? 'en' : 'fa')}
-              className="text-xs font-medium underline underline-offset-4 cursor-pointer transition-opacity hover:opacity-75"
+              className="text-xs font-medium underline underline-offset-4 cursor-pointer"
               style={{ color: theme.accent }}
             >
               {lang === 'fa' ? 'English' : 'فارسی'}
@@ -674,27 +553,122 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
   const cafeAddress = lang === 'en' ? menu.appearance.addressEn : menu.appearance.addressFa;
   const waiterNotice = lang === 'en' ? menu.appearance.waiterNoticeEn : menu.appearance.waiterNoticeFa;
   const resolvedCoverSrc =
-    menu.appearance.coverImageUrl && !coverFailed ? menu.appearance.coverImageUrl : defaultCafeCover;
+    menu.appearance.coverImageUrl && !coverFailed
+      ? menu.appearance.coverImageUrl
+      : GATAN_STUDIO_ASSETS.shopHero;
 
-  const monogramLabel = (menu.appearance.cafeNameEn || cafeTitle || 'G').trim().charAt(0).toUpperCase();
+  const renderProductVisual = (
+    product: PublicMenuProduct,
+    title: string,
+    aspectClass = 'aspect-[4/3]'
+  ) => {
+    const cat = categoryMap.get(product.categoryId);
+    const hasUploaded = Boolean(product.imageUrl) && !failedProductImages[product.id];
+    const studioFallback = resolveCategoryStudioArtwork(
+      `${product.nameFa} ${product.nameEn}`,
+      `${cat?.nameFa || ''} ${cat?.nameEn || ''}`
+    );
+    const fallbackFailed = Boolean(failedFallbackImages[product.id]);
+
+    return (
+      <div
+        className={`relative ${aspectClass} w-full overflow-hidden`}
+        style={{ backgroundColor: theme.surfaceSoft }}
+      >
+        {hasUploaded ? (
+          <img
+            src={product.imageUrl}
+            alt={title}
+            loading="lazy"
+            referrerPolicy="no-referrer"
+            onError={() =>
+              setFailedProductImages((prev) => ({ ...prev, [product.id]: true }))
+            }
+            className={`w-full h-full object-cover transition-transform duration-700 ease-out group-hover:scale-[1.055] ${
+              !product.isAvailable ? 'grayscale-[45%]' : ''
+            }`}
+          />
+        ) : !fallbackFailed ? (
+          <>
+            <img
+              src={studioFallback.src}
+              alt={title}
+              loading="lazy"
+              referrerPolicy="no-referrer"
+              onError={() =>
+                setFailedFallbackImages((prev) => ({ ...prev, [product.id]: true }))
+              }
+              className={`w-full h-full object-cover transition-transform duration-700 ease-out group-hover:scale-[1.055] ${
+                !product.isAvailable ? 'grayscale-[45%]' : 'brightness-[0.96] contrast-[0.98]'
+              }`}
+            />
+            <div
+              className="absolute inset-0 pointer-events-none"
+              style={{
+                background:
+                  'linear-gradient(180deg, rgba(28,19,14,0.03) 0%, rgba(28,19,14,0.28) 100%)',
+              }}
+            />
+          </>
+        ) : (
+          <div
+            className="w-full h-full flex flex-col items-center justify-center px-6 text-center select-none"
+            style={{
+              background: `linear-gradient(145deg, ${theme.placeholderStart} 0%, ${theme.placeholderEnd} 100%)`,
+            }}
+          >
+            <GatanWheatEmblem className="w-9 h-9 opacity-40" color={theme.accent} />
+            <span
+              className={`mt-2 text-xs opacity-50 line-clamp-1 ${
+                lang === 'en' ? 'menu-display-en text-sm italic tracking-wide' : 'font-medium'
+              }`}
+              style={{ color: theme.ink }}
+            >
+              {title}
+            </span>
+          </div>
+        )}
+
+        {/* Quiet frosted indicator strictly for unavailable state */}
+        {!product.isAvailable && (
+          <div
+            className={`absolute top-3 ${
+              isRtl ? 'right-3' : 'left-3'
+            } px-2.5 py-1 rounded-lg text-[11px] font-medium backdrop-blur-md`}
+            style={{
+              backgroundColor: 'rgba(24, 16, 11, 0.78)',
+              color: '#FAF6F0',
+            }}
+          >
+            {t.unavailableLabel}
+          </div>
+        )}
+      </div>
+    );
+  };
 
   const renderProductCard = (product: PublicMenuProduct, idx: number, compactFeatured = false) => {
     const title = getProductTitle(product);
     const description = getProductDesc(product);
     const price = formatPrice(product);
-    const hasImage = Boolean(product.imageUrl) && !failedProductImages[product.id];
     const dietaryTexts = product.dietaryLabels
       .slice(0, 2)
       .map((id) => getDietaryLabel(id, lang));
     const cardKey = `${compactFeatured ? 'feat-' : ''}${product.id}`;
-    const isHovered = hoveredCardId === cardKey;
 
     return (
-      <article
+      <motion.article
         key={cardKey}
+        initial={{ opacity: 0, y: 16 }}
+        whileInView={{ opacity: 1, y: 0 }}
+        viewport={{ once: true, amount: 0.1 }}
+        transition={{
+          duration: 0.42,
+          delay: Math.min(idx, 5) * 0.045,
+          ease: EASE_EDITORIAL,
+        }}
+        whileHover={{ y: -4 }}
         onClick={() => setActiveProduct(product)}
-        onMouseEnter={() => setHoveredCardId(cardKey)}
-        onMouseLeave={() => setHoveredCardId(null)}
         role="button"
         tabIndex={0}
         onKeyDown={(e) => {
@@ -703,75 +677,16 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
             setActiveProduct(product);
           }
         }}
-        className={`group dm-fade-up rounded-[20px] overflow-hidden cursor-pointer focus-visible:outline-none flex flex-col transition-[transform,box-shadow] duration-300 ease-out hover:-translate-y-0.5 ${
+        className={`group rounded-[20px] overflow-hidden cursor-pointer focus-visible:outline-none flex flex-col transition-shadow duration-300 ${
           !product.isAvailable ? 'opacity-70' : ''
-        } ${compactFeatured ? 'w-[276px] sm:w-[304px] shrink-0' : 'w-full'}`}
+        } ${compactFeatured ? 'w-[282px] sm:w-[318px] shrink-0' : 'w-full'}`}
         style={{
           backgroundColor: theme.surface,
-          boxShadow: isHovered ? theme.cardShadowHover : theme.cardShadow,
-          animationDelay: `${Math.min(idx, 8) * 35}ms`,
+          boxShadow: theme.cardShadow,
         }}
       >
-        {/* Large Edge-to-Edge Product Photo (4:3) */}
-        <div
-          className="relative aspect-[4/3] w-full overflow-hidden"
-          style={{ backgroundColor: theme.surfaceSoft }}
-        >
-          {hasImage ? (
-            <img
-              src={product.imageUrl}
-              alt={title}
-              loading="lazy"
-              referrerPolicy="no-referrer"
-              onError={() =>
-                setFailedProductImages((prev) => ({ ...prev, [product.id]: true }))
-              }
-              className={`w-full h-full object-cover transition-transform duration-500 ease-out group-hover:scale-[1.035] ${
-                !product.isAvailable ? 'grayscale-[40%]' : ''
-              }`}
-            />
-          ) : (
-            <div
-              className="w-full h-full flex flex-col items-center justify-center px-6 text-center select-none"
-              style={{
-                background: `linear-gradient(145deg, ${theme.placeholderStart} 0%, ${theme.placeholderEnd} 100%)`,
-              }}
-            >
-              <span
-                className="menu-display-en text-4xl font-normal tracking-widest opacity-25"
-                style={{ color: theme.accent }}
-                aria-hidden="true"
-              >
-                {monogramLabel}
-              </span>
-              <span
-                className={`mt-1.5 text-[11px] opacity-35 line-clamp-1 ${
-                  lang === 'en' ? 'menu-display-en text-sm italic tracking-wide' : 'font-normal'
-                }`}
-                style={{ color: theme.ink }}
-              >
-                {cafeTitle}
-              </span>
-            </div>
-          )}
+        {renderProductVisual(product, title, 'aspect-[4/3]')}
 
-          {/* Quiet frosted status indicator ONLY when an item is temporarily unavailable */}
-          {!product.isAvailable && (
-            <div
-              className={`absolute top-3 ${
-                isRtl ? 'right-3' : 'left-3'
-              } px-2.5 py-1 rounded-lg text-[11px] font-medium backdrop-blur-sm`}
-              style={{
-                backgroundColor: 'rgba(28, 19, 14, 0.76)',
-                color: '#FAF6F0',
-              }}
-            >
-              {t.unavailableLabel}
-            </div>
-          )}
-        </div>
-
-        {/* Clean, Breathable Card Content (Zero Borders, Zero Clutter) */}
         <div className="p-4 sm:p-5 flex-1 flex flex-col justify-between gap-4">
           <div className="space-y-1.5">
             {product.featured && !compactFeatured && product.isAvailable && (
@@ -804,17 +719,16 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
             )}
 
             {dietaryTexts.length > 0 && (
-              <p
-                className="text-[11px] font-medium pt-0.5"
-                style={{ color: theme.accent }}
-              >
+              <p className="text-[11px] font-medium pt-0.5" style={{ color: theme.accent }}>
                 {dietaryTexts.join(' · ')}
               </p>
             )}
           </div>
 
-          {/* Live ERP Price & Serving Unit (Strictly View-Only) */}
-          <div className="flex items-baseline justify-between gap-3 pt-1">
+          <div
+            className="flex items-baseline justify-between gap-3 pt-3"
+            style={{ borderTop: `1px solid ${theme.hairline}` }}
+          >
             {price ? (
               <div className="flex items-baseline gap-1.5 tabular-nums">
                 <span
@@ -824,10 +738,7 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
                   {price.amount}
                 </span>
                 {price.unit && (
-                  <span
-                    className="text-[11.5px] font-medium"
-                    style={{ color: theme.accent }}
-                  >
+                  <span className="text-[11.5px] font-medium" style={{ color: theme.accent }}>
                     {price.unit}
                   </span>
                 )}
@@ -836,22 +747,17 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
               <span />
             )}
 
-            <span
-              className="text-[11px] tabular-nums shrink-0"
-              style={{ color: theme.inkSubtle }}
-            >
+            <span className="text-[11px] tabular-nums shrink-0" style={{ color: theme.inkSubtle }}>
               {formatUnitText(product)}
             </span>
           </div>
         </div>
-      </article>
+      </motion.article>
     );
   };
 
   const footerMetaItems: Array<{ key: string; node: React.ReactNode }> = [];
-  if (cafeHours) {
-    footerMetaItems.push({ key: 'hours', node: <span>{cafeHours}</span> });
-  }
+  if (cafeHours) footerMetaItems.push({ key: 'hours', node: <span>{cafeHours}</span> });
   if (menu.appearance.phoneDisplay) {
     footerMetaItems.push({
       key: 'phone',
@@ -884,645 +790,727 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
   }
 
   return (
-    <div
-      dir={isRtl ? 'rtl' : 'ltr'}
-      className="min-h-screen flex flex-col"
-      style={{ backgroundColor: theme.canvas, color: theme.ink }}
-    >
-      {/* ================= MINIMAL EDITORIAL HEADER ================= */}
-      <header className="w-full">
-        <div className="max-w-5xl mx-auto h-16 sm:h-[72px] px-5 sm:px-8 flex items-center justify-between gap-4">
-          {/* Clean Brand Wordmark (Optional uploaded logo only, zero generic icons) */}
-          <div className="flex items-center gap-3 min-w-0">
-            {menu.appearance.logoUrl && !logoFailed && (
-              <img
-                src={menu.appearance.logoUrl}
-                alt={cafeTitle}
-                referrerPolicy="no-referrer"
-                onError={() => setLogoFailed(true)}
-                className="h-9 w-9 rounded-full object-cover shrink-0"
-              />
-            )}
-            <span
-              className={`truncate ${
-                lang === 'en'
-                  ? 'menu-display-en text-2xl sm:text-[26px] font-semibold tracking-wide'
-                  : 'menu-display-fa text-[16px] sm:text-lg font-bold tracking-tight'
-              }`}
-              style={{ color: theme.ink }}
-            >
-              {cafeTitle}
-            </span>
-          </div>
-
-          {/* Quiet Interactive Utilities: Online Store Link + Search Toggle + Clean Typographic FA / EN */}
-          <div className="flex items-center gap-3 sm:gap-4 shrink-0">
-            <a
-              href={branchParam ? `/shop/${encodeURIComponent(branchParam)}` : '/shop'}
-              className="px-3 py-1.5 rounded-lg text-xs font-bold transition-opacity hover:opacity-85 whitespace-nowrap"
-              style={{ backgroundColor: theme.ink, color: theme.buttonText }}
-            >
-              {lang === 'en' ? 'Order Online' : 'سفارش آنلاین'}
-            </a>
-            <button
-              type="button"
-              onClick={() => {
-                if (searchOpen && searchQuery) {
-                  setSearchQuery('');
-                }
-                setSearchOpen((prev) => !prev);
-              }}
-              aria-label={t.searchAria}
-              aria-expanded={searchOpen}
-              className="h-10 w-10 rounded-full flex items-center justify-center cursor-pointer transition-opacity hover:opacity-70 focus-visible:outline-none"
-              style={{ color: searchOpen ? theme.accent : theme.ink }}
-            >
-              {searchOpen ? <X className="h-[18px] w-[18px]" /> : <Search className="h-[18px] w-[18px]" />}
-            </button>
-
-            <div
-              className="flex items-center gap-2 text-xs select-none"
-              role="group"
-              aria-label="Language switcher"
-            >
-              <button
-                type="button"
-                onClick={() => handleLanguageChange('fa')}
-                className="py-2 px-1 cursor-pointer transition-opacity hover:opacity-100 whitespace-nowrap"
-                style={{
-                  color: lang === 'fa' ? theme.ink : theme.inkSubtle,
-                  fontWeight: lang === 'fa' ? 700 : 400,
-                }}
-              >
-                فارسی
-              </button>
-              <span aria-hidden="true" style={{ color: theme.hairline }}>
-                /
-              </span>
-              <button
-                type="button"
-                onClick={() => handleLanguageChange('en')}
-                className="py-2 px-1 cursor-pointer transition-opacity hover:opacity-100 whitespace-nowrap tracking-wide"
-                style={{
-                  color: lang === 'en' ? theme.ink : theme.inkSubtle,
-                  fontWeight: lang === 'en' ? 600 : 400,
-                }}
-              >
-                EN
-              </button>
-            </div>
-          </div>
-        </div>
-
-        {/* Collapsible Minimal Search Bar (hidden by default for zero visual clutter) */}
-        {(searchOpen || searchQuery.length > 0) && (
-          <div className="max-w-5xl mx-auto px-5 sm:px-8 pb-4 dm-fade-up">
-            <div className="relative max-w-lg">
-              <Search
-                className={`h-4 w-4 absolute top-1/2 -translate-y-1/2 pointer-events-none ${
-                  isRtl ? 'right-4' : 'left-4'
-                }`}
-                style={{ color: theme.inkSubtle }}
-              />
-              <input
-                ref={searchInputRef}
-                type="search"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder={t.searchPlaceholder}
-                aria-label={t.searchPlaceholder}
-                className={`w-full h-11 rounded-2xl text-sm focus:outline-none transition-shadow ${
-                  isRtl ? 'pr-11 pl-10' : 'pl-11 pr-10'
-                }`}
-                style={{
-                  backgroundColor: theme.surface,
-                  color: theme.ink,
-                  boxShadow: theme.cardShadow,
-                }}
-              />
-              {searchQuery && (
-                <button
-                  type="button"
-                  onClick={() => setSearchQuery('')}
-                  aria-label={t.clearSearch}
-                  className={`h-8 w-8 rounded-full flex items-center justify-center absolute top-1/2 -translate-y-1/2 cursor-pointer transition-opacity hover:opacity-70 ${
-                    isRtl ? 'left-2' : 'right-2'
-                  }`}
-                  style={{ color: theme.inkSubtle }}
-                >
-                  <X className="h-4 w-4" />
-                </button>
-              )}
-            </div>
-          </div>
-        )}
-      </header>
-
-      {/* ================= SERENE EDITORIAL HERO PHOTOGRAPH ================= */}
-      <section className="max-w-5xl w-full mx-auto px-4 sm:px-8 pt-1 pb-6 sm:pb-8">
-        <div className="relative rounded-[24px] overflow-hidden min-h-[220px] sm:min-h-[300px] flex items-end">
-          <img
-            src={resolvedCoverSrc}
-            alt={cafeTitle}
-            referrerPolicy="no-referrer"
-            onError={() => setCoverFailed(true)}
-            className="absolute inset-0 w-full h-full object-cover object-center"
-          />
-          <div
-            className="absolute inset-0"
-            style={{
-              background:
-                'linear-gradient(180deg, rgba(26, 18, 13, 0.04) 0%, rgba(26, 18, 13, 0.28) 48%, rgba(22, 15, 10, 0.78) 100%)',
-            }}
-          />
-
-          <div className="relative z-10 w-full p-6 sm:p-9 text-[#FAF6F0] space-y-2">
-            <h1
-              className={`leading-tight [text-wrap:balance] ${
-                lang === 'en'
-                  ? 'menu-display-en text-4xl sm:text-5xl font-medium tracking-wide'
-                  : 'menu-display-fa text-2xl sm:text-[34px] font-bold'
-              }`}
-            >
-              {cafeTitle}
-            </h1>
-
-            {cafeTagline && (
-              <p className="text-xs sm:text-sm text-[#F5EFE7]/90 max-w-xl leading-relaxed font-normal">
-                {cafeTagline}
-              </p>
-            )}
-
-            {cafeHours && (
-              <p className="pt-1 text-[11.5px] sm:text-xs text-[#E8DDD0]/90 tracking-wide">
-                {cafeHours}
-              </p>
-            )}
-          </div>
-        </div>
-      </section>
-
-      {/* ================= STICKY MINIMAL SCROLLABLE CATEGORIES (<= 52px) ================= */}
-      {menu.categories.length > 0 && (
-        <nav
-          aria-label="Menu categories"
-          className="sticky top-0 z-30 backdrop-blur-md"
-          style={{
-            backgroundColor: theme.canvasFrosted,
-            borderBottom: `1px solid ${theme.hairline}`,
-          }}
-        >
-          <div className="max-w-5xl mx-auto px-5 sm:px-8">
-            <div
-              className="flex items-center gap-7 sm:gap-9 overflow-x-auto no-scrollbar scroll-smooth"
-              role="tablist"
-            >
-              <button
-                ref={(el) => {
-                  tabButtonRefs.current['all'] = el;
-                }}
-                type="button"
-                role="tab"
-                aria-selected={selectedCategoryId === 'all'}
-                onClick={() => handleSelectCategory('all')}
-                className="relative shrink-0 h-[50px] inline-flex items-center text-[13.5px] sm:text-sm whitespace-nowrap cursor-pointer transition-colors duration-200 focus-visible:outline-none"
-                style={{
-                  color: selectedCategoryId === 'all' ? theme.ink : theme.inkSubtle,
-                  fontWeight: selectedCategoryId === 'all' ? 600 : 400,
-                }}
-              >
-                <span>{t.allCategories}</span>
-                <span
-                  className="absolute bottom-0 inset-x-0 h-[2px] rounded-full transition-opacity duration-200"
-                  style={{
-                    backgroundColor: theme.accent,
-                    opacity: selectedCategoryId === 'all' ? 1 : 0,
-                  }}
-                />
-              </button>
-
-              {menu.categories.map((cat) => {
-                const active = selectedCategoryId === cat.id;
-                return (
-                  <button
-                    key={cat.id}
-                    ref={(el) => {
-                      tabButtonRefs.current[cat.id] = el;
-                    }}
-                    type="button"
-                    role="tab"
-                    aria-selected={active}
-                    onClick={() => handleSelectCategory(cat.id)}
-                    className="relative shrink-0 h-[50px] inline-flex items-center text-[13.5px] sm:text-sm whitespace-nowrap cursor-pointer transition-colors duration-200 focus-visible:outline-none"
-                    style={{
-                      color: active ? theme.ink : theme.inkSubtle,
-                      fontWeight: active ? 600 : 400,
-                    }}
-                  >
-                    <span>{getCategoryTitle(cat)}</span>
-                    <span
-                      className="absolute bottom-0 inset-x-0 h-[2px] rounded-full transition-opacity duration-200"
-                      style={{
-                        backgroundColor: theme.accent,
-                        opacity: active ? 1 : 0,
-                      }}
-                    />
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        </nav>
-      )}
-
-      {/* ================= MAIN MENU GALLERY ================= */}
-      <main className="flex-1 max-w-5xl w-full mx-auto px-4 sm:px-8 pt-8 sm:pt-10 pb-6 space-y-12 sm:space-y-14">
-        {/* Chef's Selection Horizontal Showcase (Only when unfiltered and featured items exist) */}
-        {featuredProducts.length > 0 && (
-          <section className="space-y-5">
-            <div className="px-1 space-y-1">
-              <div
-                className="text-[11px] font-medium tracking-wider"
-                style={{ color: theme.accent }}
-              >
-                {t.featuredSubtitle}
-              </div>
-              <h2
-                className={`${
-                  lang === 'en'
-                    ? 'menu-display-en text-3xl sm:text-[34px] font-medium'
-                    : 'menu-display-fa text-xl sm:text-2xl font-bold'
-                }`}
-                style={{ color: theme.ink }}
-              >
-                {t.featuredTitle}
-              </h2>
-            </div>
-
-            <div className="flex gap-5 overflow-x-auto no-scrollbar pb-3 -mx-1 px-1">
-              {featuredProducts.map((prod, idx) => renderProductCard(prod, idx, true))}
-            </div>
-          </section>
-        )}
-
-        {/* Categorized Product Grid */}
-        {menu.products.length === 0 ? (
-          <div className="py-20 text-center space-y-3 max-w-sm mx-auto">
-            <div
-              className="w-8 h-[1.5px] mx-auto mb-4"
-              style={{ backgroundColor: theme.accent }}
-            />
-            <h2 className="text-base font-semibold" style={{ color: theme.ink }}>
-              {t.emptyMenuTitle}
-            </h2>
-            <p className="text-xs leading-relaxed" style={{ color: theme.inkMuted }}>
-              {t.emptyMenuBody}
-            </p>
-          </div>
-        ) : groupedSections.length === 0 ? (
-          <div className="py-16 text-center space-y-4 max-w-sm mx-auto">
-            <h2 className="text-base font-semibold" style={{ color: theme.ink }}>
-              {t.emptySearchTitle}
-            </h2>
-            <p className="text-xs leading-relaxed" style={{ color: theme.inkMuted }}>
-              {t.emptySearchBody}
-            </p>
-            <button
-              type="button"
-              onClick={() => {
-                setSearchQuery('');
-                setSelectedCategoryId('all');
-              }}
-              className="mt-2 px-5 py-2.5 rounded-full text-xs font-medium cursor-pointer transition-opacity hover:opacity-85"
-              style={{ backgroundColor: theme.ink, color: theme.buttonText }}
-            >
-              {t.resetFilters}
-            </button>
-          </div>
-        ) : (
-          <div className="space-y-12 sm:space-y-16">
-            {groupedSections.map((section) => (
-              <section key={section.id} className="space-y-5 sm:space-y-6">
-                <div className="px-1 space-y-1">
-                  <div className="flex items-center gap-3">
-                    <h2
-                      className={`${
-                        lang === 'en'
-                          ? 'menu-display-en text-3xl sm:text-[34px] font-medium'
-                          : 'menu-display-fa text-xl sm:text-2xl font-bold'
-                      }`}
-                      style={{ color: theme.ink }}
-                    >
-                      {section.title}
-                    </h2>
-                    <span
-                      className="flex-1 h-[1px]"
-                      style={{ backgroundColor: theme.hairline }}
-                      aria-hidden="true"
-                    />
-                  </div>
-                  {section.description && (
-                    <p
-                      className="text-xs sm:text-[13px] leading-relaxed max-w-xl"
-                      style={{ color: theme.inkMuted }}
-                    >
-                      {section.description}
-                    </p>
-                  )}
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5 sm:gap-7">
-                  {section.products.map((prod, idx) => renderProductCard(prod, idx, false))}
-                </div>
-              </section>
-            ))}
-          </div>
-        )}
-      </main>
-
-      {/* ================= QUIET MINIMAL EDITORIAL FOOTER ================= */}
-      <footer
-        className="mt-14 sm:mt-20"
-        style={{ borderTop: `1px solid ${theme.hairline}` }}
+    <MotionConfig reducedMotion="user">
+      <div
+        dir={isRtl ? 'rtl' : 'ltr'}
+        className="min-h-screen flex flex-col relative"
+        style={{ backgroundColor: theme.canvas, color: theme.ink }}
       >
-        <div className="max-w-5xl mx-auto px-5 sm:px-8 py-10 sm:py-12 space-y-5 text-center sm:text-start">
-          <div className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-4">
-            <div className="space-y-1.5">
-              <div
-                className={`${
+        {/* Subtle Warm Editorial Paper Grain */}
+        <div
+          className="pointer-events-none fixed inset-0 gatan-editorial-grain opacity-50 z-0"
+          aria-hidden="true"
+        />
+
+        {/* ================= 3-ZONE EDITORIAL HEADER ================= */}
+        <header className="relative z-20 w-full">
+          <div className="max-w-6xl mx-auto h-16 sm:h-[74px] px-5 sm:px-8 flex items-center justify-between gap-6">
+            {/* Zone 1: Single-line Brand Wordmark */}
+            <div className="flex items-center gap-3 min-w-0 shrink-0">
+              {menu.appearance.logoUrl && !logoFailed && (
+                <img
+                  src={menu.appearance.logoUrl}
+                  alt={cafeTitle}
+                  referrerPolicy="no-referrer"
+                  onError={() => setLogoFailed(true)}
+                  className="h-9 w-9 rounded-full object-cover shrink-0"
+                />
+              )}
+              <span
+                className={`whitespace-nowrap truncate max-w-[180px] sm:max-w-none ${
                   lang === 'en'
-                    ? 'menu-display-en text-2xl font-semibold'
-                    : 'menu-display-fa text-base font-bold'
+                    ? 'menu-display-en text-2xl sm:text-[26px] font-semibold tracking-wide'
+                    : 'menu-display-fa text-[16px] sm:text-lg font-bold tracking-tight'
                 }`}
                 style={{ color: theme.ink }}
               >
                 {cafeTitle}
-              </div>
-              {waiterNotice && (
-                <p
-                  className="text-xs leading-relaxed max-w-md mx-auto sm:mx-0"
-                  style={{ color: theme.inkMuted }}
-                >
-                  {waiterNotice}
-                </p>
-              )}
+              </span>
             </div>
 
-            {footerMetaItems.length > 0 && (
-              <div
-                className="flex flex-wrap items-center justify-center sm:justify-end gap-x-2.5 gap-y-1.5 text-xs"
-                style={{ color: theme.inkMuted }}
-              >
-                {footerMetaItems.map((item, idx) => (
-                  <React.Fragment key={item.key}>
-                    {idx > 0 && (
-                      <span aria-hidden="true" style={{ color: theme.accent }}>
-                        ·
-                      </span>
-                    )}
-                    {item.node}
-                  </React.Fragment>
-                ))}
-              </div>
-            )}
-          </div>
-
-          {cafeAddress && (
-            <p className="text-xs leading-relaxed" style={{ color: theme.inkSubtle }}>
-              {cafeAddress}
-            </p>
-          )}
-
-          <div
-            className="pt-4 flex items-center justify-center sm:justify-between gap-4 text-[11.5px]"
-            style={{
-              borderTop: `1px solid ${theme.hairline}`,
-              color: theme.inkSubtle,
-            }}
-          >
-            {cafeTagline && <span className="hidden sm:inline truncate max-w-md">{cafeTagline}</span>}
-            <button
-              type="button"
-              onClick={() => handleLanguageChange(lang === 'fa' ? 'en' : 'fa')}
-              className="cursor-pointer transition-opacity hover:opacity-75 font-medium"
-              style={{ color: theme.accent }}
-            >
-              {lang === 'fa' ? 'English Menu' : 'منوی فارسی'}
-            </button>
-          </div>
-        </div>
-      </footer>
-
-      {/* ================= PRODUCT DETAIL SHEET (MOBILE BOTTOM SHEET / DESKTOP MODAL) ================= */}
-      {activeProduct && (
-        <div
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-6 dm-backdrop-in"
-          style={{ backgroundColor: 'rgba(20, 14, 10, 0.56)', backdropFilter: 'blur(4px)' }}
-          onClick={() => setActiveProduct(null)}
-          role="dialog"
-          aria-modal="true"
-          aria-label={getProductTitle(activeProduct)}
-        >
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className="w-full sm:max-w-[500px] max-h-[90vh] overflow-y-auto rounded-t-[28px] sm:rounded-[26px] flex flex-col dm-sheet-up"
-            style={{
-              backgroundColor: theme.canvas,
-              color: theme.ink,
-              boxShadow: '0 24px 64px -20px rgba(15, 10, 6, 0.45)',
-            }}
-          >
-            {/* Large Product Photograph */}
-            <div
-              className="relative aspect-[4/3] w-full shrink-0 overflow-hidden"
-              style={{ backgroundColor: theme.surfaceSoft }}
-            >
-              {activeProduct.imageUrl && !failedProductImages[activeProduct.id] ? (
-                <img
-                  src={activeProduct.imageUrl}
-                  alt={getProductTitle(activeProduct)}
-                  referrerPolicy="no-referrer"
-                  onError={() =>
-                    setFailedProductImages((prev) => ({
-                      ...prev,
-                      [activeProduct.id]: true,
-                    }))
-                  }
-                  className="w-full h-full object-cover"
-                />
-              ) : (
-                <div
-                  className="w-full h-full flex flex-col items-center justify-center select-none"
-                  style={{
-                    background: `linear-gradient(145deg, ${theme.placeholderStart} 0%, ${theme.placeholderEnd} 100%)`,
-                  }}
-                >
-                  <span
-                    className="menu-display-en text-6xl font-normal tracking-widest opacity-25"
-                    style={{ color: theme.accent }}
-                    aria-hidden="true"
-                  >
-                    {monogramLabel}
-                  </span>
-                </div>
-              )}
-
+            {/* Zone 2: Clean Typographic Navigation Utilities */}
+            <div className="flex items-center gap-4 sm:gap-6">
               <button
                 type="button"
-                onClick={() => setActiveProduct(null)}
-                aria-label={t.closeModal}
-                className={`absolute top-4 ${
-                  isRtl ? 'left-4' : 'right-4'
-                } h-10 w-10 rounded-full flex items-center justify-center backdrop-blur-md cursor-pointer transition-opacity hover:opacity-90`}
-                style={{
-                  backgroundColor: 'rgba(26, 18, 13, 0.58)',
-                  color: '#FAF6F0',
+                onClick={() => {
+                  if (searchOpen && searchQuery) setSearchQuery('');
+                  setSearchOpen((prev) => !prev);
                 }}
+                aria-label={t.searchAria}
+                aria-expanded={searchOpen}
+                className="h-10 w-10 rounded-full flex items-center justify-center cursor-pointer transition-transform active:scale-95 hover:opacity-75"
+                style={{ color: searchOpen ? theme.accent : theme.ink }}
               >
-                <X className="h-5 w-5" />
+                {searchOpen ? <X className="h-[18px] w-[18px]" /> : <Search className="h-[18px] w-[18px]" />}
               </button>
+
+              <div
+                className="flex items-center gap-2 text-xs select-none"
+                role="group"
+                aria-label="Language switcher"
+              >
+                <button
+                  type="button"
+                  onClick={() => handleLanguageChange('fa')}
+                  className="py-2 px-1 cursor-pointer transition-opacity whitespace-nowrap shrink-0"
+                  style={{
+                    color: lang === 'fa' ? theme.ink : theme.inkSubtle,
+                    fontWeight: lang === 'fa' ? 700 : 400,
+                  }}
+                >
+                  فارسی
+                </button>
+                <span aria-hidden="true" style={{ color: theme.hairline }}>
+                  /
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handleLanguageChange('en')}
+                  className="py-2 px-1 cursor-pointer transition-opacity whitespace-nowrap shrink-0 tracking-wide"
+                  style={{
+                    color: lang === 'en' ? theme.ink : theme.inkSubtle,
+                    fontWeight: lang === 'en' ? 600 : 400,
+                  }}
+                >
+                  EN
+                </button>
+              </div>
             </div>
 
-            {/* Clean Editorial Product Information */}
-            <div className="p-6 sm:p-7 space-y-5">
-              {/* Quiet Category & Availability Line */}
-              <div className="flex items-center justify-between gap-3 text-xs">
-                <span className="font-medium tracking-wide" style={{ color: theme.accent }}>
-                  {categoryMap.get(activeProduct.categoryId)
-                    ? getCategoryTitle(categoryMap.get(activeProduct.categoryId)!)
-                    : ''}
-                </span>
-                {!activeProduct.isAvailable && (
-                  <span className="font-medium" style={{ color: theme.inkMuted }}>
-                    {t.unavailableLabel}
-                  </span>
+            {/* Zone 3: Single Primary Action */}
+            <div className="shrink-0">
+              <motion.a
+                href={shopHref}
+                whileHover={{ y: -1 }}
+                whileTap={{ scale: 0.97 }}
+                transition={{ duration: 0.16 }}
+                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-semibold whitespace-nowrap shrink-0"
+                style={{ backgroundColor: theme.ink, color: theme.buttonText }}
+              >
+                <ShoppingBag className="w-3.5 h-3.5" />
+                <span>{t.orderOnline}</span>
+              </motion.a>
+            </div>
+          </div>
+
+          {/* Animated Collapsible Search Drawer */}
+          <AnimatePresence initial={false}>
+            {(searchOpen || searchQuery.length > 0) && (
+              <motion.div
+                initial={{ opacity: 0, y: -8 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -8 }}
+                transition={{ duration: 0.22, ease: EASE_EDITORIAL }}
+                className="max-w-6xl mx-auto px-5 sm:px-8 pb-4"
+              >
+                <div className="relative max-w-xl">
+                  <Search
+                    className={`h-4 w-4 absolute top-1/2 -translate-y-1/2 pointer-events-none ${
+                      isRtl ? 'right-4' : 'left-4'
+                    }`}
+                    style={{ color: theme.inkSubtle }}
+                  />
+                  <input
+                    ref={searchInputRef}
+                    type="search"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder={t.searchPlaceholder}
+                    aria-label={t.searchPlaceholder}
+                    className={`w-full h-11 rounded-xl text-sm focus:outline-none ${
+                      isRtl ? 'pr-11 pl-10' : 'pl-11 pr-10'
+                    }`}
+                    style={{
+                      backgroundColor: theme.surface,
+                      color: theme.ink,
+                      boxShadow: theme.cardShadow,
+                    }}
+                  />
+                  {searchQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setSearchQuery('')}
+                      aria-label={t.clearSearch}
+                      className={`h-8 w-8 rounded-full flex items-center justify-center absolute top-1/2 -translate-y-1/2 cursor-pointer transition-opacity hover:opacity-70 ${
+                        isRtl ? 'left-2' : 'right-2'
+                      }`}
+                      style={{ color: theme.inkSubtle }}
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  )}
+                </div>
+              </motion.div>
+            )}
+          </AnimatePresence>
+        </header>
+
+        {/* ================= CINEMATIC PARALLAX EDITORIAL HERO ================= */}
+        <section ref={heroRef} className="relative z-10 max-w-6xl w-full mx-auto px-4 sm:px-8 pt-1 pb-7 sm:pb-9">
+          <div className="relative rounded-[26px] overflow-hidden min-h-[270px] sm:min-h-[370px] lg:min-h-[410px] flex items-end">
+            <motion.img
+              src={resolvedCoverSrc}
+              alt={cafeTitle}
+              referrerPolicy="no-referrer"
+              onError={() => setCoverFailed(true)}
+              style={{ y: heroImageY, scale: heroImageScale }}
+              className="absolute inset-0 w-full h-full object-cover object-center gatan-hero-kenburns"
+            />
+            <div
+              className="absolute inset-0"
+              style={{
+                background:
+                  'linear-gradient(180deg, rgba(24, 16, 11, 0.08) 0%, rgba(24, 16, 11, 0.34) 48%, rgba(20, 13, 9, 0.86) 100%)',
+              }}
+            />
+
+            <div className="relative z-10 w-full p-6 sm:p-10 lg:p-12 text-[#FAF6F0] flex flex-col md:flex-row md:items-end justify-between gap-6">
+              <div className="space-y-3 max-w-2xl">
+                {cafeHours && (
+                  <motion.div
+                    initial={{ opacity: 0, y: 10 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    transition={{ duration: 0.45, ease: EASE_EDITORIAL }}
+                    className="text-[11.5px] sm:text-xs text-[#E8D5BC] tracking-wide"
+                  >
+                    {cafeHours}
+                  </motion.div>
+                )}
+
+                <motion.h1
+                  initial={{ opacity: 0, y: 16 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={{ duration: 0.55, delay: 0.06, ease: EASE_EDITORIAL }}
+                  className={`leading-[1.18] [text-wrap:balance] ${
+                    lang === 'en'
+                      ? 'menu-display-en text-4xl sm:text-5xl lg:text-[56px] font-medium tracking-wide'
+                      : 'menu-display-fa text-2xl sm:text-4xl lg:text-[42px] font-bold'
+                  }`}
+                >
+                  {cafeTitle}
+                </motion.h1>
+
+                {cafeTagline && (
+                  <motion.p
+                    initial={{ opacity: 0, y: 14 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    transition={{ duration: 0.55, delay: 0.14, ease: EASE_EDITORIAL }}
+                    className="text-xs sm:text-[15px] text-[#F5EFE7]/90 max-w-xl leading-relaxed font-normal"
+                  >
+                    {cafeTagline}
+                  </motion.p>
                 )}
               </div>
 
-              {/* Title & Secondary Language Subtitle */}
+              <motion.div
+                initial={{ opacity: 0, y: 12 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{ duration: 0.5, delay: 0.2, ease: EASE_EDITORIAL }}
+                className="flex items-center gap-3 shrink-0"
+              >
+                <button
+                  type="button"
+                  onClick={() =>
+                    menuSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+                  }
+                  className="px-5 py-2.5 rounded-xl text-xs font-semibold backdrop-blur-md cursor-pointer transition-colors hover:bg-white/25 whitespace-nowrap"
+                  style={{
+                    backgroundColor: 'rgba(250, 246, 240, 0.16)',
+                    border: '1px solid rgba(250, 246, 240, 0.28)',
+                    color: '#FAF6F0',
+                  }}
+                >
+                  {t.exploreMenu}
+                </button>
+              </motion.div>
+            </div>
+          </div>
+        </section>
+
+        {/* ================= STICKY SPRING-SLIDING CATEGORY BAR (<= 52px) ================= */}
+        {menu.categories.length > 0 && (
+          <nav
+            aria-label="Menu categories"
+            className="sticky top-0 z-30 backdrop-blur-xl"
+            style={{
+              backgroundColor: theme.canvasFrosted,
+              borderBottom: `1px solid ${theme.hairline}`,
+            }}
+          >
+            <div className="max-w-6xl mx-auto px-5 sm:px-8">
+              <div
+                className="flex items-center gap-7 sm:gap-9 overflow-x-auto no-scrollbar scroll-smooth"
+                role="tablist"
+              >
+                {[{ id: 'all', label: t.allCategories }, ...menu.categories.map((c) => ({ id: c.id, label: getCategoryTitle(c) }))].map(
+                  (tab) => {
+                    const active = selectedCategoryId === tab.id;
+                    return (
+                      <button
+                        key={tab.id}
+                        ref={(el) => {
+                          tabButtonRefs.current[tab.id] = el;
+                        }}
+                        type="button"
+                        role="tab"
+                        aria-selected={active}
+                        onClick={() => handleSelectCategory(tab.id)}
+                        className="relative shrink-0 h-[50px] inline-flex items-center text-[13.5px] sm:text-sm whitespace-nowrap cursor-pointer transition-colors duration-200 focus-visible:outline-none"
+                        style={{
+                          color: active ? theme.ink : theme.inkSubtle,
+                          fontWeight: active ? 700 : 400,
+                        }}
+                      >
+                        <span>{tab.label}</span>
+                        {active && (
+                          <motion.span
+                            layoutId="menu-cat-indicator"
+                            transition={{ type: 'spring', stiffness: 460, damping: 34 }}
+                            className="absolute bottom-0 inset-x-0 h-[2.5px] rounded-full"
+                            style={{ backgroundColor: theme.accent }}
+                          />
+                        )}
+                      </button>
+                    );
+                  }
+                )}
+              </div>
+            </div>
+          </nav>
+        )}
+
+        {/* ================= MAIN MENU GALLERY ================= */}
+        <main
+          ref={menuSectionRef}
+          className="relative z-10 flex-1 max-w-6xl w-full mx-auto px-4 sm:px-8 pt-8 sm:pt-12 pb-6 space-y-14 sm:space-y-16"
+        >
+          {/* 1. Chef's Selection Horizontal Editorial Showcase */}
+          {featuredProducts.length > 0 && (
+            <section className="space-y-5">
+              <div className="px-1 flex items-end justify-between gap-4">
+                <div className="space-y-1">
+                  <div className="text-[11px] font-medium tracking-wider" style={{ color: theme.accent }}>
+                    {t.featuredSubtitle}
+                  </div>
+                  <h2
+                    className={`${
+                      lang === 'en'
+                        ? 'menu-display-en text-3xl sm:text-[36px] font-medium'
+                        : 'menu-display-fa text-xl sm:text-2xl font-bold'
+                    }`}
+                    style={{ color: theme.ink }}
+                  >
+                    {t.featuredTitle}
+                  </h2>
+                </div>
+              </div>
+
+              <div className="flex gap-5 sm:gap-6 overflow-x-auto no-scrollbar pb-3 -mx-1 px-1">
+                {featuredProducts.map((prod, idx) => renderProductCard(prod, idx, true))}
+              </div>
+            </section>
+          )}
+
+          {/* 2. Categorized Product Grid */}
+          {menu.products.length === 0 ? (
+            <div className="py-20 text-center space-y-3 max-w-sm mx-auto">
+              <GatanWheatEmblem className="w-9 h-9 mx-auto opacity-60" color={theme.accent} />
+              <h2 className="text-base font-semibold" style={{ color: theme.ink }}>
+                {t.emptyMenuTitle}
+              </h2>
+              <p className="text-xs leading-relaxed" style={{ color: theme.inkMuted }}>
+                {t.emptyMenuBody}
+              </p>
+            </div>
+          ) : groupedSections.length === 0 ? (
+            <motion.div
+              initial={{ opacity: 0, y: 12 }}
+              animate={{ opacity: 1, y: 0 }}
+              className="py-16 text-center space-y-4 max-w-sm mx-auto"
+            >
+              <h2 className="text-base font-semibold" style={{ color: theme.ink }}>
+                {t.emptySearchTitle}
+              </h2>
+              <p className="text-xs leading-relaxed" style={{ color: theme.inkMuted }}>
+                {t.emptySearchBody}
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchQuery('');
+                  setSelectedCategoryId('all');
+                }}
+                className="mt-2 px-5 py-2.5 rounded-xl text-xs font-medium cursor-pointer transition-opacity hover:opacity-85"
+                style={{ backgroundColor: theme.ink, color: theme.buttonText }}
+              >
+                {t.resetFilters}
+              </button>
+            </motion.div>
+          ) : (
+            <div className="space-y-14 sm:space-y-16">
+              {groupedSections.map((section) => (
+                <section key={section.id} className="space-y-5 sm:space-y-6">
+                  <div className="px-1 space-y-1.5">
+                    <div className="flex items-center gap-4">
+                      <h2
+                        className={`${
+                          lang === 'en'
+                            ? 'menu-display-en text-3xl sm:text-[36px] font-medium'
+                            : 'menu-display-fa text-xl sm:text-2xl font-bold'
+                        }`}
+                        style={{ color: theme.ink }}
+                      >
+                        {section.title}
+                      </h2>
+                      <span
+                        className="flex-1 h-[1px]"
+                        style={{ backgroundColor: theme.hairline }}
+                        aria-hidden="true"
+                      />
+                      <span
+                        className="text-xs tabular-nums shrink-0"
+                        style={{ color: theme.inkSubtle }}
+                      >
+                        {lang === 'fa' ? toPersianDigits(section.products.length) : section.products.length}{' '}
+                        {t.itemsCountSuffix}
+                      </span>
+                    </div>
+                    {section.description && (
+                      <p
+                        className="text-xs sm:text-[13.5px] leading-relaxed max-w-2xl"
+                        style={{ color: theme.inkMuted }}
+                      >
+                        {section.description}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6 sm:gap-7">
+                    {section.products.map((prod, idx) => renderProductCard(prod, idx, false))}
+                  </div>
+                </section>
+              ))}
+            </div>
+          )}
+
+          {/* 3. Quiet Editorial Craftsmanship Showcase */}
+          <section
+            className="pt-10 sm:pt-14 space-y-7"
+            style={{ borderTop: `1px solid ${theme.hairline}` }}
+          >
+            <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
               <div className="space-y-1">
+                <div className="text-[11px] font-medium tracking-wider" style={{ color: theme.accent }}>
+                  {t.craftSubtitle}
+                </div>
                 <h2
-                  className={`leading-snug ${
+                  className={`[text-wrap:balance] ${
                     lang === 'en'
-                      ? 'menu-display-en text-3xl sm:text-[34px] font-semibold'
+                      ? 'menu-display-en text-3xl sm:text-[36px] font-medium'
                       : 'menu-display-fa text-xl sm:text-2xl font-bold'
+                  }`}
+                >
+                  {t.craftTitle}
+                </h2>
+              </div>
+              <a
+                href={shopHref}
+                className="inline-flex items-center gap-1.5 text-xs font-semibold hover:underline underline-offset-4 whitespace-nowrap"
+                style={{ color: theme.accent }}
+              >
+                <span>{t.orderOnline}</span>
+                {isRtl ? <ArrowUpLeft className="w-3.5 h-3.5" /> : <ArrowUpRight className="w-3.5 h-3.5" />}
+              </a>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-6 sm:gap-7">
+              {GATAN_CRAFT_PILLARS.map((pillar, idx) => (
+                <motion.div
+                  key={pillar.id}
+                  initial={{ opacity: 0, y: 18 }}
+                  whileInView={{ opacity: 1, y: 0 }}
+                  viewport={{ once: true, amount: 0.2 }}
+                  transition={{ duration: 0.48, delay: idx * 0.08, ease: EASE_EDITORIAL }}
+                  className="group space-y-3.5"
+                >
+                  <div className="aspect-[4/3] rounded-[20px] overflow-hidden" style={{ backgroundColor: theme.surfaceSoft }}>
+                    <img
+                      src={pillar.image}
+                      alt={lang === 'en' ? pillar.titleEn : pillar.titleFa}
+                      loading="lazy"
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover transition-transform duration-700 ease-out group-hover:scale-[1.045]"
+                    />
+                  </div>
+                  <div className="space-y-1 px-0.5">
+                    <div className="text-[11px] font-medium" style={{ color: theme.accent }}>
+                      {lang === 'en' ? pillar.eyebrowEn : pillar.eyebrowFa}
+                    </div>
+                    <h3 className="text-sm sm:text-[15px] font-bold leading-snug">
+                      {lang === 'en' ? pillar.titleEn : pillar.titleFa}
+                    </h3>
+                    <p className="text-xs leading-[1.75]" style={{ color: theme.inkMuted }}>
+                      {lang === 'en' ? pillar.descEn : pillar.descFa}
+                    </p>
+                  </div>
+                </motion.div>
+              ))}
+            </div>
+          </section>
+        </main>
+
+        {/* ================= QUIET MINIMAL EDITORIAL FOOTER ================= */}
+        <footer className="relative z-10 mt-14 sm:mt-20" style={{ borderTop: `1px solid ${theme.hairline}` }}>
+          <div className="max-w-6xl mx-auto px-5 sm:px-8 py-10 sm:py-12 space-y-5 text-center sm:text-start">
+            <div className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-4">
+              <div className="space-y-1.5">
+                <div
+                  className={`${
+                    lang === 'en'
+                      ? 'menu-display-en text-2xl font-semibold'
+                      : 'menu-display-fa text-base font-bold'
                   }`}
                   style={{ color: theme.ink }}
                 >
-                  {getProductTitle(activeProduct)}
-                </h2>
-                {lang === 'fa' && activeProduct.nameEn && (
-                  <p
-                    className="menu-display-en text-base italic"
-                    style={{ color: theme.inkSubtle }}
-                    dir="ltr"
-                  >
-                    {activeProduct.nameEn}
+                  {cafeTitle}
+                </div>
+                {waiterNotice && (
+                  <p className="text-xs leading-relaxed max-w-md mx-auto sm:mx-0" style={{ color: theme.inkMuted }}>
+                    {waiterNotice}
                   </p>
                 )}
-                {lang === 'en' &&
-                  activeProduct.nameEn &&
-                  activeProduct.nameFa !== activeProduct.nameEn && (
-                    <p className="text-xs" style={{ color: theme.inkSubtle }} dir="rtl">
-                      {activeProduct.nameFa}
-                    </p>
-                  )}
               </div>
 
-              {/* Live ERP Price & Serving Unit */}
-              {formatPrice(activeProduct) && (
+              {footerMetaItems.length > 0 && (
                 <div
-                  className="flex items-baseline justify-between gap-4 py-4"
-                  style={{
-                    borderTop: `1px solid ${theme.hairline}`,
-                    borderBottom: `1px solid ${theme.hairline}`,
-                  }}
+                  className="flex flex-wrap items-center justify-center sm:justify-end gap-x-2.5 gap-y-1.5 text-xs"
+                  style={{ color: theme.inkMuted }}
                 >
-                  <div className="flex items-baseline gap-2 tabular-nums">
-                    <span className="text-2xl font-bold" style={{ color: theme.ink }}>
-                      {formatPrice(activeProduct)!.amount}
+                  {footerMetaItems.map((item, idx) => (
+                    <React.Fragment key={item.key}>
+                      {idx > 0 && (
+                        <span aria-hidden="true" style={{ color: theme.accent }}>
+                          ·
+                        </span>
+                      )}
+                      {item.node}
+                    </React.Fragment>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {cafeAddress && (
+              <p className="text-xs leading-relaxed" style={{ color: theme.inkSubtle }}>
+                {cafeAddress}
+              </p>
+            )}
+
+            <div
+              className="pt-4 flex items-center justify-center sm:justify-between gap-4 text-[11.5px]"
+              style={{
+                borderTop: `1px solid ${theme.hairline}`,
+                color: theme.inkSubtle,
+              }}
+            >
+              {cafeTagline && <span className="hidden sm:inline truncate max-w-md">{cafeTagline}</span>}
+              <div className="flex items-center gap-4">
+                <a
+                  href={shopHref}
+                  className="font-medium hover:underline underline-offset-4"
+                  style={{ color: theme.ink }}
+                >
+                  {t.orderOnline}
+                </a>
+                <span aria-hidden="true" style={{ color: theme.hairline }}>
+                  ·
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handleLanguageChange(lang === 'fa' ? 'en' : 'fa')}
+                  className="cursor-pointer transition-opacity hover:opacity-75 font-medium"
+                  style={{ color: theme.accent }}
+                >
+                  {lang === 'fa' ? 'English Menu' : 'منوی فارسی'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </footer>
+
+        {/* ================= SPRING-ANIMATED PRODUCT DETAIL SHEET ================= */}
+        <AnimatePresence>
+          {activeProduct && (
+            <motion.div
+              key="menu-detail-backdrop"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.2 }}
+              className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-6"
+              style={{ backgroundColor: 'rgba(20, 14, 10, 0.58)', backdropFilter: 'blur(6px)' }}
+              onClick={() => setActiveProduct(null)}
+              role="dialog"
+              aria-modal="true"
+              aria-label={getProductTitle(activeProduct)}
+            >
+              <motion.div
+                key="menu-detail-sheet"
+                initial={{ opacity: 0, y: 40, scale: 0.97 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={{ opacity: 0, y: 28, scale: 0.98 }}
+                transition={{ type: 'spring', stiffness: 360, damping: 32 }}
+                onClick={(e) => e.stopPropagation()}
+                className="w-full sm:max-w-[520px] max-h-[90vh] overflow-y-auto rounded-t-[28px] sm:rounded-[26px] flex flex-col"
+                style={{
+                  backgroundColor: theme.canvas,
+                  color: theme.ink,
+                  boxShadow: '0 28px 72px -20px rgba(15, 10, 6, 0.5)',
+                }}
+              >
+                <div className="relative">
+                  {renderProductVisual(activeProduct, getProductTitle(activeProduct), 'aspect-[16/11]')}
+
+                  <button
+                    type="button"
+                    onClick={() => setActiveProduct(null)}
+                    aria-label={t.closeModal}
+                    className={`absolute top-4 ${
+                      isRtl ? 'left-4' : 'right-4'
+                    } h-10 w-10 rounded-full flex items-center justify-center backdrop-blur-md cursor-pointer transition-transform active:scale-95`}
+                    style={{
+                      backgroundColor: 'rgba(24, 16, 11, 0.62)',
+                      color: '#FAF6F0',
+                    }}
+                  >
+                    <X className="h-5 w-5" />
+                  </button>
+                </div>
+
+                <div className="p-6 sm:p-7 space-y-5">
+                  <div className="flex items-center justify-between gap-3 text-xs">
+                    <span className="font-medium tracking-wide" style={{ color: theme.accent }}>
+                      {categoryMap.get(activeProduct.categoryId)
+                        ? getCategoryTitle(categoryMap.get(activeProduct.categoryId)!)
+                        : ''}
                     </span>
-                    {formatPrice(activeProduct)!.unit && (
-                      <span
-                        className="text-xs font-medium"
-                        style={{ color: theme.accent }}
-                      >
-                        {formatPrice(activeProduct)!.unit}
+                    {!activeProduct.isAvailable && (
+                      <span className="font-medium" style={{ color: theme.inkMuted }}>
+                        {t.unavailableLabel}
                       </span>
                     )}
                   </div>
-                  <span
-                    className="text-xs tabular-nums"
-                    style={{ color: theme.inkSubtle }}
-                  >
-                    {formatUnitText(activeProduct)}
-                  </span>
-                </div>
-              )}
 
-              {/* Product Description */}
-              {getProductDesc(activeProduct) && (
-                <p
-                  className="text-[13.5px] sm:text-sm leading-[1.85] whitespace-pre-line"
-                  style={{ color: theme.inkMuted }}
-                >
-                  {getProductDesc(activeProduct)}
-                </p>
-              )}
-
-              {/* Dietary Notes & Allergens (Unboxed, Clean Typography) */}
-              {(activeProduct.dietaryLabels.length > 0 || activeProduct.allergens.length > 0) && (
-                <div className="space-y-3 pt-1">
-                  {activeProduct.dietaryLabels.length > 0 && (
-                    <div className="space-y-1">
-                      <div
-                        className="text-[11px] font-medium"
-                        style={{ color: theme.inkSubtle }}
-                      >
-                        {t.dietaryTitle}
-                      </div>
-                      <p className="text-xs font-medium" style={{ color: theme.accent }}>
-                        {activeProduct.dietaryLabels
-                          .map((id) => getDietaryLabel(id, lang))
-                          .join(' · ')}
+                  <div className="space-y-1">
+                    <h2
+                      className={`leading-snug ${
+                        lang === 'en'
+                          ? 'menu-display-en text-3xl sm:text-[34px] font-semibold'
+                          : 'menu-display-fa text-xl sm:text-2xl font-bold'
+                      }`}
+                      style={{ color: theme.ink }}
+                    >
+                      {getProductTitle(activeProduct)}
+                    </h2>
+                    {lang === 'fa' && activeProduct.nameEn && (
+                      <p className="menu-display-en text-base italic" style={{ color: theme.inkSubtle }} dir="ltr">
+                        {activeProduct.nameEn}
                       </p>
+                    )}
+                    {lang === 'en' && activeProduct.nameEn && activeProduct.nameFa !== activeProduct.nameEn && (
+                      <p className="text-xs" style={{ color: theme.inkSubtle }} dir="rtl">
+                        {activeProduct.nameFa}
+                      </p>
+                    )}
+                  </div>
+
+                  {formatPrice(activeProduct) && (
+                    <div
+                      className="flex items-baseline justify-between gap-4 py-4"
+                      style={{
+                        borderTop: `1px solid ${theme.hairline}`,
+                        borderBottom: `1px solid ${theme.hairline}`,
+                      }}
+                    >
+                      <div className="flex items-baseline gap-2 tabular-nums">
+                        <span className="text-2xl font-bold" style={{ color: theme.ink }}>
+                          {formatPrice(activeProduct)!.amount}
+                        </span>
+                        {formatPrice(activeProduct)!.unit && (
+                          <span className="text-xs font-medium" style={{ color: theme.accent }}>
+                            {formatPrice(activeProduct)!.unit}
+                          </span>
+                        )}
+                      </div>
+                      <span className="text-xs tabular-nums" style={{ color: theme.inkSubtle }}>
+                        {formatUnitText(activeProduct)}
+                      </span>
                     </div>
                   )}
 
-                  {activeProduct.allergens.length > 0 && (
-                    <div className="space-y-1">
-                      <div
-                        className="text-[11px] font-medium"
-                        style={{ color: theme.inkSubtle }}
-                      >
-                        {t.allergensTitle}
-                      </div>
-                      <p className="text-xs" style={{ color: theme.inkMuted }}>
-                        {activeProduct.allergens
-                          .map((id) => getAllergenLabel(id, lang))
-                          .join(' · ')}
-                      </p>
+                  {getProductDesc(activeProduct) && (
+                    <p
+                      className="text-[13.5px] sm:text-sm leading-[1.85] whitespace-pre-line"
+                      style={{ color: theme.inkMuted }}
+                    >
+                      {getProductDesc(activeProduct)}
+                    </p>
+                  )}
+
+                  {(activeProduct.dietaryLabels.length > 0 || activeProduct.allergens.length > 0) && (
+                    <div className="space-y-3 pt-1">
+                      {activeProduct.dietaryLabels.length > 0 && (
+                        <div className="space-y-1">
+                          <div className="text-[11px] font-medium" style={{ color: theme.inkSubtle }}>
+                            {t.dietaryTitle}
+                          </div>
+                          <p className="text-xs font-medium" style={{ color: theme.accent }}>
+                            {activeProduct.dietaryLabels.map((id) => getDietaryLabel(id, lang)).join(' · ')}
+                          </p>
+                        </div>
+                      )}
+
+                      {activeProduct.allergens.length > 0 && (
+                        <div className="space-y-1">
+                          <div className="text-[11px] font-medium" style={{ color: theme.inkSubtle }}>
+                            {t.allergensTitle}
+                          </div>
+                          <p className="text-xs" style={{ color: theme.inkMuted }}>
+                            {activeProduct.allergens.map((id) => getAllergenLabel(id, lang)).join(' · ')}
+                          </p>
+                        </div>
+                      )}
                     </div>
                   )}
-                </div>
-              )}
 
-              {/* Quiet Hospitality Footer Note (Strictly View-Only) */}
-              {waiterNotice && (
-                <p
-                  className="pt-3 text-[11.5px] leading-relaxed"
-                  style={{
-                    borderTop: `1px solid ${theme.hairline}`,
-                    color: theme.inkSubtle,
-                  }}
-                >
-                  {waiterNotice}
-                </p>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
-    </div>
+                  <div className="pt-2">
+                    <a
+                      href={shopHref}
+                      className="w-full py-3.5 px-5 rounded-xl text-xs sm:text-sm font-bold flex items-center justify-center gap-2 transition-opacity hover:opacity-92"
+                      style={{ backgroundColor: theme.ink, color: theme.buttonText }}
+                    >
+                      <ShoppingBag className="w-4 h-4" />
+                      <span>{t.orderOnlineFromDetail}</span>
+                    </a>
+                  </div>
+
+                  {waiterNotice && (
+                    <p
+                      className="pt-3 text-[11.5px] leading-relaxed"
+                      style={{
+                        borderTop: `1px solid ${theme.hairline}`,
+                        color: theme.inkSubtle,
+                      }}
+                    >
+                      {waiterNotice}
+                    </p>
+                  )}
+                </div>
+              </motion.div>
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </div>
+    </MotionConfig>
   );
 }
