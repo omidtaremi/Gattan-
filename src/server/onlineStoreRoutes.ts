@@ -54,7 +54,29 @@ import {
   upsertOnlineProductInventory,
   writeOnlineAuditLog,
 } from './onlineStoreRepo.ts';
-import type { OnlineOrderStatus, PaymentGatewayProvider } from '../shared/onlineStore.ts';
+import {
+  createCourierSettlementAdmin,
+  deleteCourierAdmin,
+  getAuthenticatedCustomerByToken,
+  getAutoDeliveryQuoteServer,
+  getCourierFinanceOverview,
+  listCustomerOwnOrders,
+  listPublicBranchesWithGeo,
+  requestCustomerOtp,
+  reverseGeocodeCoords,
+  revokeCustomerSession,
+  saveCourierAdmin,
+  searchAddressNominatim,
+  updateCourierAvailabilityAdmin,
+  updateCustomerProfile,
+  updateDeliveryFinancialsAdmin,
+  verifyCustomerOtp,
+} from './onlineStoreExtended.ts';
+import type {
+  CourierAvailability,
+  OnlineOrderStatus,
+  PaymentGatewayProvider,
+} from '../shared/onlineStore.ts';
 
 interface AuthReq extends Request {
   authUser?: PgUserPublic;
@@ -105,6 +127,84 @@ function getClientIp(req: Request): string {
   const fwd = req.headers['x-forwarded-for'];
   if (typeof fwd === 'string' && fwd.trim()) return fwd.split(',')[0].trim();
   return req.socket?.remoteAddress || '';
+}
+
+const CUSTOMER_COOKIE_NAME = 'gatan_shop_token';
+
+function parseCookieValue(cookieHeader: string | undefined, name: string): string {
+  if (!cookieHeader) return '';
+  const parts = cookieHeader.split(';');
+  for (const part of parts) {
+    const idx = part.indexOf('=');
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    if (key === name) {
+      try {
+        return decodeURIComponent(part.slice(idx + 1).trim());
+      } catch {
+        return part.slice(idx + 1).trim();
+      }
+    }
+  }
+  return '';
+}
+
+function extractCustomerToken(req: Request): { token: string; source: 'bearer' | 'cookie' | 'none' } {
+  const authHeader = String(req.headers.authorization || '').trim();
+  if (authHeader.toLowerCase().startsWith('bearer ')) {
+    const bearer = authHeader.slice(7).trim();
+    if (bearer) return { token: bearer, source: 'bearer' };
+  }
+  const fromCookie = parseCookieValue(req.headers.cookie, CUSTOMER_COOKIE_NAME);
+  if (fromCookie) return { token: fromCookie, source: 'cookie' };
+  return { token: '', source: 'none' };
+}
+
+function isRequestHttps(req: Request): boolean {
+  const proto = String(req.headers['x-forwarded-proto'] || req.protocol || '').toLowerCase();
+  return req.secure || proto === 'https';
+}
+
+function setCustomerAuthCookie(req: Request, res: Response, rawToken: string): void {
+  const maxAgeSec = 30 * 24 * 60 * 60;
+  const secure = isRequestHttps(req);
+  const parts = [
+    `${CUSTOMER_COOKIE_NAME}=${encodeURIComponent(rawToken)}`,
+    'HttpOnly',
+    'Path=/',
+    `Max-Age=${maxAgeSec}`,
+  ];
+  if (secure) {
+    parts.push('SameSite=None', 'Secure', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function clearCustomerAuthCookie(req: Request, res: Response): void {
+  const secure = isRequestHttps(req);
+  const parts = [`${CUSTOMER_COOKIE_NAME}=`, 'HttpOnly', 'Path=/', 'Max-Age=0'];
+  if (secure) {
+    parts.push('SameSite=None', 'Secure', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function isCsrfSafeForCookieMutation(req: Request): boolean {
+  if (String(req.headers['x-requested-with'] || '').toLowerCase() === 'xmlhttprequest') {
+    return true;
+  }
+  const origin = String(req.headers.origin || '').trim();
+  const host = String(req.headers['x-forwarded-host'] || req.get('host') || '').trim();
+  if (!origin || !host) return false;
+  try {
+    return new URL(origin).host === host;
+  } catch {
+    return false;
+  }
 }
 
 export function mountOnlineStoreRoutes(
@@ -165,6 +265,9 @@ export function mountOnlineStoreRoutes(
   const publicTrackLimiter = createRateLimiter(25, 60_000);
   const publicCallbackLimiter = createRateLimiter(40, 60_000);
   const smsSendLimiter = createRateLimiter(10, 60_000);
+  const otpRequestLimiter = createRateLimiter(8, 60_000);
+  const otpVerifyLimiter = createRateLimiter(15, 60_000);
+  const geocodeLimiter = createRateLimiter(45, 60_000);
 
   // ==========================================================================
   // A. PUBLIC STOREFRONT ENDPOINTS (/api/shop/*)
@@ -184,21 +287,244 @@ export function mountOnlineStoreRoutes(
     }
   });
 
+  // --- Customer SMS OTP Authentication & Profile ---
+
+  app.post('/api/shop/auth/request-otp', otpRequestLimiter, async (req: Request, res: Response) => {
+    try {
+      const body = req.body || {};
+      const result = await requestCustomerOtp({
+        mobile: String(body.mobile || ''),
+        branchId: typeof body.branchId === 'string' ? body.branchId.trim() : undefined,
+        ipAddress: getClientIp(req),
+      });
+      res.json({ ok: true, ...result });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در ارسال کد تأیید پیامکی' });
+    }
+  });
+
+  app.post('/api/shop/auth/verify-otp', otpVerifyLimiter, async (req: Request, res: Response) => {
+    try {
+      const body = req.body || {};
+      const result = await verifyCustomerOtp({
+        mobile: String(body.mobile || ''),
+        code: String(body.code || ''),
+        fullName: typeof body.fullName === 'string' ? body.fullName : undefined,
+        birthdayJalali: typeof body.birthdayJalali === 'string' ? body.birthdayJalali : undefined,
+        defaultBranchId: typeof body.defaultBranchId === 'string' ? body.defaultBranchId : undefined,
+        marketingSmsOptIn:
+          body.marketingSmsOptIn !== undefined ? Boolean(body.marketingSmsOptIn) : undefined,
+        ipAddress: getClientIp(req),
+        userAgent: String(req.headers['user-agent'] || ''),
+      });
+      setCustomerAuthCookie(req, res, result.token);
+      res.json({ ok: true, ...result });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در بررسی کد تأیید' });
+    }
+  });
+
+  app.get('/api/shop/auth/me', async (req: Request, res: Response) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const { token } = extractCustomerToken(req);
+      if (!token) {
+        res.json({ ok: true, authenticated: false, customer: null });
+        return;
+      }
+      const customer = await getAuthenticatedCustomerByToken(token);
+      if (!customer) {
+        clearCustomerAuthCookie(req, res);
+        res.json({ ok: true, authenticated: false, customer: null });
+        return;
+      }
+      res.json({ ok: true, authenticated: true, customer });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err?.message || 'خطا در بررسی نشست کاربری' });
+    }
+  });
+
+  app.put('/api/shop/auth/profile', async (req: Request, res: Response) => {
+    try {
+      const { token, source } = extractCustomerToken(req);
+      if (!token) {
+        res.status(401).json({ ok: false, error: 'لطفاً ابتدا وارد حساب کاربری خود شوید.' });
+        return;
+      }
+      if (source === 'cookie' && !isCsrfSafeForCookieMutation(req)) {
+        res.status(403).json({ ok: false, error: 'درخواست نامعتبر است.' });
+        return;
+      }
+      const customer = await getAuthenticatedCustomerByToken(token);
+      if (!customer) {
+        res.status(401).json({ ok: false, error: 'نشست شما منقضی شده است. لطفاً مجدداً وارد شوید.' });
+        return;
+      }
+      const body = req.body || {};
+      const updated = await updateCustomerProfile(
+        customer.id,
+        customer.mobile,
+        {
+          fullName: body.fullName,
+          birthdayJalali: body.birthdayJalali,
+          defaultBranchId: body.defaultBranchId,
+          savedAddresses: body.savedAddresses,
+          marketingSmsOptIn: body.marketingSmsOptIn,
+        },
+        typeof body.branchId === 'string' ? body.branchId : undefined
+      );
+      res.json({ ok: true, customer: updated });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در به‌روزرسانی پروفایل' });
+    }
+  });
+
+  app.post('/api/shop/auth/logout', async (req: Request, res: Response) => {
+    try {
+      const { token, source } = extractCustomerToken(req);
+      if (source === 'cookie' && !isCsrfSafeForCookieMutation(req)) {
+        res.status(403).json({ ok: false, error: 'درخواست نامعتبر است.' });
+        return;
+      }
+      if (token) {
+        await revokeCustomerSession(token);
+      }
+      clearCustomerAuthCookie(req, res);
+      res.json({ ok: true });
+    } catch {
+      clearCustomerAuthCookie(req, res);
+      res.json({ ok: true });
+    }
+  });
+
+  app.get('/api/shop/auth/orders', async (req: Request, res: Response) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const { token } = extractCustomerToken(req);
+      if (!token) {
+        res.status(401).json({ ok: false, error: 'لطفاً ابتدا وارد حساب کاربری خود شوید.' });
+        return;
+      }
+      const customer = await getAuthenticatedCustomerByToken(token);
+      if (!customer) {
+        res.status(401).json({ ok: false, error: 'نشست شما منقضی شده است.' });
+        return;
+      }
+      const branchId =
+        typeof req.query.branch === 'string' && req.query.branch.trim()
+          ? req.query.branch.trim()
+          : customer.defaultBranchId || DEFAULT_BRANCH_ID;
+      const orders = await listCustomerOwnOrders(customer.mobile, branchId);
+      res.json({ ok: true, orders });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت تاریخچه سفارش‌ها' });
+    }
+  });
+
+  // --- Nearest Branch Geo Directory, Auto Delivery Quote & OpenStreetMap Nominatim Proxy ---
+
+  app.get('/api/shop/branches-geo', async (_req: Request, res: Response) => {
+    try {
+      const branches = await listPublicBranchesWithGeo();
+      res.json({ ok: true, branches });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت موقعیت شعب' });
+    }
+  });
+
+  app.post('/api/shop/delivery-quote', geocodeLimiter, async (req: Request, res: Response) => {
+    try {
+      const body = req.body || {};
+      const result = await getAutoDeliveryQuoteServer({
+        branchIdOrSlug: body.branchId || body.branchSlug || undefined,
+        customerLat: Number(body.customerLat),
+        customerLng: Number(body.customerLng),
+        subtotalRial: Number(body.subtotalRial || 0),
+      });
+      res.json({ ok: true, ...result });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در محاسبه خودکار هزینه ارسال' });
+    }
+  });
+
+  app.get('/api/shop/geocode/reverse', geocodeLimiter, async (req: Request, res: Response) => {
+    try {
+      const lat = Number(req.query.lat);
+      const lng = Number(req.query.lng);
+      const result = await reverseGeocodeCoords(lat, lng);
+      res.json({ ok: true, ...result });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در دریافت نشانی از نقشه' });
+    }
+  });
+
+  app.get('/api/shop/geocode/search', geocodeLimiter, async (req: Request, res: Response) => {
+    try {
+      const q = String(req.query.q || '');
+      const results = await searchAddressNominatim(q);
+      res.json({ ok: true, results });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در جست‌وجوی نشانی' });
+    }
+  });
+
   app.post('/api/shop/orders', publicOrderLimiter, async (req: Request, res: Response) => {
     try {
       const body = req.body || {};
+      const branchRef = body.branchId || body.branchSlug || DEFAULT_BRANCH_ID;
+      const resolvedBranchId = isPostgresModeActive()
+        ? (await resolveBranchRecord(branchRef)).id
+        : String(branchRef);
+      const branchSettings = await getBranchStoreSettings(resolvedBranchId);
+
+      // Verify customer session (mandatory when requireCustomerLogin !== false)
+      const { token, source } = extractCustomerToken(req);
+      if (source === 'cookie' && !isCsrfSafeForCookieMutation(req)) {
+        res.status(403).json({ ok: false, error: 'درخواست نامعتبر است.' });
+        return;
+      }
+      const authCustomer = token ? await getAuthenticatedCustomerByToken(token) : null;
+
+      if (branchSettings.requireCustomerLogin !== false && !authCustomer) {
+        res.status(401).json({
+          ok: false,
+          requiresAuth: true,
+          error: 'برای ثبت سفارش آنلاین، ابتدا ورود و تأیید پیامکی شماره موبایل الزامی است.',
+        });
+        return;
+      }
+
+      const verifiedMobile = authCustomer ? authCustomer.mobile : body.customerMobile;
+      const verifiedName =
+        String(body.customerName || '').trim() || authCustomer?.fullName || '';
+      const verifiedBirthday =
+        String(body.customerBirthdayJalali || '').trim() || authCustomer?.birthdayJalali || '';
+
       const result = await createOnlineOrder({
-        branchIdOrSlug: body.branchId || body.branchSlug || undefined,
+        branchIdOrSlug: branchRef,
         idempotencyKey: body.idempotencyKey,
-        customerName: body.customerName,
-        customerMobile: body.customerMobile,
+        customerAccountId: authCustomer?.id,
+        customerName: verifiedName,
+        customerMobile: verifiedMobile,
+        customerBirthdayJalali: verifiedBirthday || undefined,
         fulfillmentType: body.fulfillmentType,
         paymentMethod: body.paymentMethod,
         deliveryZoneId: body.deliveryZoneId,
         deliveryAddress: body.deliveryAddress,
         deliveryNotes: body.deliveryNotes,
+        customerLat:
+          body.customerLat !== undefined && body.customerLat !== null
+            ? Number(body.customerLat)
+            : null,
+        customerLng:
+          body.customerLng !== undefined && body.customerLng !== null
+            ? Number(body.customerLng)
+            : null,
         requestedSlot: body.requestedSlot,
-        marketingSmsOptIn: body.marketingSmsOptIn,
+        marketingSmsOptIn:
+          body.marketingSmsOptIn !== undefined
+            ? Boolean(body.marketingSmsOptIn)
+            : authCustomer?.marketingSmsOptIn,
         items: Array.isArray(body.items) ? body.items : [],
         fallbackErpData: !isPostgresModeActive() && !isProductionEnv ? body.fallbackErpData : undefined,
         publicOriginUrl: getRequestOrigin(req),
@@ -220,6 +546,7 @@ export function mountOnlineStoreRoutes(
           orderCode: result.order.publicOrderCode,
           totalRial: result.order.totalRial,
           paymentMethod: result.order.paymentMethod,
+          distanceKm: result.order.deliveryDistanceKm ?? null,
         },
         getClientIp(req)
       );
@@ -653,6 +980,154 @@ export function mountOnlineStoreRoutes(
       res.status(400).json({ ok: false, error: err?.message || 'خطا در ذخیره تنظیمات درگاه' });
     }
   });
+
+  // ==========================================================================
+  // B2. COURIER FLEET MANAGEMENT & COURIER FINANCIAL ACCOUNTING
+  // ==========================================================================
+
+  const requireCouriersAccess = requireStaffPermission(
+    (u) =>
+      canAccessSubTabOrModule(u, 'online_store', 'couriers') ||
+      canAccessSubTabOrModule(u, 'online_store', 'orders'),
+    'شما مجوز مدیریت ناوگان پیک و امور مالی پیک‌ها را ندارید.'
+  );
+
+  app.get('/api/online-store/couriers/overview', requireOnlineStoreView, async (req: AuthReq, res: Response) => {
+    try {
+      const overview = await getCourierFinanceOverview(req.branchId || DEFAULT_BRANCH_ID);
+      res.json({ ok: true, ...overview });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت گزارش ناوگان پیک‌ها' });
+    }
+  });
+
+  app.post('/api/online-store/couriers', requireCouriersAccess, async (req: AuthReq, res: Response) => {
+    try {
+      const courier = await saveCourierAdmin(req.branchId || DEFAULT_BRANCH_ID, req.body || {});
+      await writeOnlineAuditLog(
+        req.branchId || DEFAULT_BRANCH_ID,
+        req.authUser,
+        'online_courier_saved',
+        { courierId: courier.id, fullName: courier.fullName, payModel: courier.payModel },
+        getClientIp(req)
+      );
+      res.status(201).json({ ok: true, courier });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در ثبت اطلاعات پیک' });
+    }
+  });
+
+  app.put('/api/online-store/couriers/:id', requireCouriersAccess, async (req: AuthReq, res: Response) => {
+    try {
+      const courier = await saveCourierAdmin(req.branchId || DEFAULT_BRANCH_ID, {
+        ...(req.body || {}),
+        id: req.params.id,
+      });
+      await writeOnlineAuditLog(
+        req.branchId || DEFAULT_BRANCH_ID,
+        req.authUser,
+        'online_courier_updated',
+        { courierId: courier.id, fullName: courier.fullName, isActive: courier.isActive },
+        getClientIp(req)
+      );
+      res.json({ ok: true, courier });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در ویرایش اطلاعات پیک' });
+    }
+  });
+
+  app.patch(
+    '/api/online-store/couriers/:id/availability',
+    requireCouriersAccess,
+    async (req: AuthReq, res: Response) => {
+      try {
+        const availability = String(req.body?.availability || 'available') as CourierAvailability;
+        const courier = await updateCourierAvailabilityAdmin(
+          req.branchId || DEFAULT_BRANCH_ID,
+          req.params.id,
+          availability
+        );
+        res.json({ ok: true, courier });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در تغییر وضعیت حضور پیک' });
+      }
+    }
+  );
+
+  app.delete('/api/online-store/couriers/:id', requireCouriersAccess, async (req: AuthReq, res: Response) => {
+    try {
+      await deleteCourierAdmin(req.branchId || DEFAULT_BRANCH_ID, req.params.id);
+      await writeOnlineAuditLog(
+        req.branchId || DEFAULT_BRANCH_ID,
+        req.authUser,
+        'online_courier_deleted',
+        { courierId: req.params.id },
+        getClientIp(req)
+      );
+      res.json({ ok: true });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در حذف پیک' });
+    }
+  });
+
+  app.patch(
+    '/api/online-store/deliveries/:orderId/financials',
+    requireCouriersAccess,
+    async (req: AuthReq, res: Response) => {
+      try {
+        const delivery = await updateDeliveryFinancialsAdmin(
+          req.branchId || DEFAULT_BRANCH_ID,
+          req.params.orderId,
+          req.body || {}
+        );
+        broadcastBranchUpdate(req.branchId, {
+          type: 'online_order_updated',
+          keys: ['online_orders'],
+          actorUsername: req.authUser?.username,
+        });
+        res.json({ ok: true, delivery });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در ویرایش اطلاعات مالی ارسال' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/online-store/courier-settlements',
+    requireCouriersAccess,
+    async (req: AuthReq, res: Response) => {
+      try {
+        const settlement = await createCourierSettlementAdmin(
+          req.branchId || DEFAULT_BRANCH_ID,
+          req.body || {},
+          req.authUser?.fullName || req.authUser?.username || 'حسابدار'
+        );
+        if (settlement.linkedTreasuryId) {
+          broadcastBranchUpdate(req.branchId, {
+            type: 'db_update',
+            keys: ['treasuryPayments'],
+            actorUsername: req.authUser?.username,
+          });
+        }
+        await writeOnlineAuditLog(
+          req.branchId || DEFAULT_BRANCH_ID,
+          req.authUser,
+          'online_courier_settlement_created',
+          {
+            settlementId: settlement.id,
+            courierId: settlement.courierId,
+            type: settlement.type,
+            amountRial: settlement.amountRial,
+            linkedTreasuryId: settlement.linkedTreasuryId || null,
+          },
+          getClientIp(req)
+        );
+        res.status(201).json({ ok: true, settlement });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در ثبت تسویه حساب پیک' });
+      }
+    }
+  );
 
   // ==========================================================================
   // C. UNIFIED CRM ENDPOINTS (/api/crm/*)

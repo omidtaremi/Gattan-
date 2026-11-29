@@ -30,23 +30,30 @@ import {
 import { DEFAULT_BRANCH_ID } from '../shared/branches.ts';
 import { formatMoneyFa, rialToToman, toSafeIntegerRial, type CurrencyDisplayMode } from '../shared/currency.ts';
 import {
+  DEFAULT_DELIVERY_TIERS,
   DEFAULT_ONLINE_BRANCH_SETTINGS,
   DEFAULT_SMS_TEMPLATES,
   ORDER_STATUS_LABELS,
   PAYMENT_METHOD_LABELS,
   PAYMENT_STATUS_LABELS,
+  calculateAutoDeliveryQuote,
+  calculateCourierTripWage,
   canTransitionOrderStatus,
+  isValidGeoCoord,
   isValidIranianMobile,
   isWithinStoreHours,
   maskSecret,
   normalizeIranianMobile,
+  type CourierSettlementRecord,
   type CrmAnalyticsSummary,
   type CrmCustomerExtension,
   type CrmFollowupRecord,
   type CrmRfmSegment,
+  type DeliveryDistanceTier,
   type DeliveryZoneConfig,
   type FulfillmentType,
   type OnlineBranchSettings,
+  type OnlineCourierRecord,
   type OnlineDeliveryRecord,
   type OnlineOrderEventRecord,
   type OnlineOrderItemRecord,
@@ -61,6 +68,7 @@ import {
   type ProductOptionGroup,
   type PublicShopCatalogPayload,
   type PublicShopProduct,
+  type ShopCustomerProfile,
   type SmsCampaignRecord,
   type SmsCategory,
   type SmsLogRecord,
@@ -362,9 +370,137 @@ CREATE TABLE IF NOT EXISTS sms_logs (
 
 CREATE INDEX IF NOT EXISTS idx_sms_logs_branch_created
   ON sms_logs (branch_id, created_at DESC);
+
+ALTER TABLE online_branch_settings ADD COLUMN IF NOT EXISTS branch_lat DOUBLE PRECISION;
+ALTER TABLE online_branch_settings ADD COLUMN IF NOT EXISTS branch_lng DOUBLE PRECISION;
+ALTER TABLE online_branch_settings ADD COLUMN IF NOT EXISTS delivery_pricing_mode TEXT NOT NULL DEFAULT 'distance';
+ALTER TABLE online_branch_settings ADD COLUMN IF NOT EXISTS delivery_base_fee_rial BIGINT NOT NULL DEFAULT 350000;
+ALTER TABLE online_branch_settings ADD COLUMN IF NOT EXISTS delivery_included_km DOUBLE PRECISION NOT NULL DEFAULT 2;
+ALTER TABLE online_branch_settings ADD COLUMN IF NOT EXISTS delivery_per_km_rial BIGINT NOT NULL DEFAULT 100000;
+ALTER TABLE online_branch_settings ADD COLUMN IF NOT EXISTS delivery_road_factor DOUBLE PRECISION NOT NULL DEFAULT 1.28;
+ALTER TABLE online_branch_settings ADD COLUMN IF NOT EXISTS delivery_max_radius_km DOUBLE PRECISION NOT NULL DEFAULT 15;
+ALTER TABLE online_branch_settings ADD COLUMN IF NOT EXISTS delivery_free_above_rial BIGINT NOT NULL DEFAULT 5000000;
+ALTER TABLE online_branch_settings ADD COLUMN IF NOT EXISTS delivery_rounding_step_rial BIGINT NOT NULL DEFAULT 50000;
+ALTER TABLE online_branch_settings ADD COLUMN IF NOT EXISTS delivery_peak_multiplier DOUBLE PRECISION NOT NULL DEFAULT 1.0;
+ALTER TABLE online_branch_settings ADD COLUMN IF NOT EXISTS delivery_avg_speed_kmh DOUBLE PRECISION NOT NULL DEFAULT 24;
+ALTER TABLE online_branch_settings ADD COLUMN IF NOT EXISTS delivery_tiers_json JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE online_branch_settings ADD COLUMN IF NOT EXISTS require_customer_login BOOLEAN NOT NULL DEFAULT TRUE;
+
+ALTER TABLE online_orders ADD COLUMN IF NOT EXISTS customer_lat DOUBLE PRECISION;
+ALTER TABLE online_orders ADD COLUMN IF NOT EXISTS customer_lng DOUBLE PRECISION;
+ALTER TABLE online_orders ADD COLUMN IF NOT EXISTS delivery_distance_km DOUBLE PRECISION;
+ALTER TABLE online_orders ADD COLUMN IF NOT EXISTS delivery_estimated_minutes INTEGER;
+ALTER TABLE online_orders ADD COLUMN IF NOT EXISTS customer_account_id TEXT;
+
+ALTER TABLE online_deliveries ADD COLUMN IF NOT EXISTS courier_id TEXT;
+ALTER TABLE online_deliveries ADD COLUMN IF NOT EXISTS distance_km DOUBLE PRECISION;
+ALTER TABLE online_deliveries ADD COLUMN IF NOT EXISTS customer_lat DOUBLE PRECISION;
+ALTER TABLE online_deliveries ADD COLUMN IF NOT EXISTS customer_lng DOUBLE PRECISION;
+ALTER TABLE online_deliveries ADD COLUMN IF NOT EXISTS courier_wage_rial BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE online_deliveries ADD COLUMN IF NOT EXISTS courier_tip_rial BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE online_deliveries ADD COLUMN IF NOT EXISTS cod_expected_rial BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE online_deliveries ADD COLUMN IF NOT EXISTS cod_collected_rial BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE online_deliveries ADD COLUMN IF NOT EXISTS cod_method TEXT;
+ALTER TABLE online_deliveries ADD COLUMN IF NOT EXISTS cod_settled BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE online_deliveries ADD COLUMN IF NOT EXISTS wage_settled BOOLEAN NOT NULL DEFAULT FALSE;
+
+CREATE TABLE IF NOT EXISTS online_customer_accounts (
+  id TEXT PRIMARY KEY,
+  mobile TEXT NOT NULL UNIQUE,
+  full_name TEXT NOT NULL DEFAULT '',
+  birthday_jalali TEXT NOT NULL DEFAULT '',
+  default_branch_id TEXT,
+  saved_addresses_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  marketing_sms_opt_in BOOLEAN NOT NULL DEFAULT FALSE,
+  mobile_verified BOOLEAN NOT NULL DEFAULT FALSE,
+  verified_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_online_customer_accounts_mobile
+  ON online_customer_accounts (mobile);
+
+CREATE TABLE IF NOT EXISTS online_customer_otps (
+  id TEXT PRIMARY KEY,
+  mobile TEXT NOT NULL,
+  otp_hash TEXT NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  expires_at TIMESTAMPTZ NOT NULL,
+  consumed_at TIMESTAMPTZ,
+  ip_address TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_online_customer_otps_mobile
+  ON online_customer_otps (mobile, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS online_customer_sessions (
+  token_hash TEXT PRIMARY KEY,
+  customer_id TEXT NOT NULL REFERENCES online_customer_accounts(id) ON DELETE CASCADE,
+  mobile TEXT NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL,
+  ip_address TEXT,
+  user_agent TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_online_customer_sessions_customer
+  ON online_customer_sessions (customer_id);
+CREATE INDEX IF NOT EXISTS idx_online_customer_sessions_expires
+  ON online_customer_sessions (expires_at);
+
+CREATE TABLE IF NOT EXISTS online_couriers (
+  id TEXT PRIMARY KEY,
+  branch_id TEXT NOT NULL,
+  full_name TEXT NOT NULL,
+  mobile TEXT NOT NULL,
+  national_id TEXT NOT NULL DEFAULT '',
+  vehicle_type TEXT NOT NULL DEFAULT 'motor',
+  vehicle_plate TEXT NOT NULL DEFAULT '',
+  employment_type TEXT NOT NULL DEFAULT 'inhouse_commission',
+  pay_model TEXT NOT NULL DEFAULT 'percent_of_fee',
+  fixed_trip_wage_rial BIGINT NOT NULL DEFAULT 300000,
+  commission_percent DOUBLE PRECISION NOT NULL DEFAULT 80,
+  per_km_wage_rial BIGINT NOT NULL DEFAULT 80000,
+  base_monthly_salary_rial BIGINT NOT NULL DEFAULT 0,
+  bank_name TEXT NOT NULL DEFAULT '',
+  bank_card_no TEXT NOT NULL DEFAULT '',
+  bank_iban TEXT NOT NULL DEFAULT '',
+  availability TEXT NOT NULL DEFAULT 'available',
+  is_active BOOLEAN NOT NULL DEFAULT TRUE,
+  notes TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_online_couriers_branch
+  ON online_couriers (branch_id, is_active);
+
+CREATE TABLE IF NOT EXISTS online_courier_settlements (
+  id TEXT PRIMARY KEY,
+  branch_id TEXT NOT NULL,
+  courier_id TEXT NOT NULL REFERENCES online_couriers(id) ON DELETE CASCADE,
+  courier_name TEXT NOT NULL,
+  type TEXT NOT NULL DEFAULT 'wage_payout',
+  amount_rial BIGINT NOT NULL DEFAULT 0,
+  payment_method TEXT NOT NULL DEFAULT 'bank_transfer',
+  reference_no TEXT NOT NULL DEFAULT '',
+  note TEXT NOT NULL DEFAULT '',
+  linked_order_ids_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  linked_expense_id TEXT,
+  linked_treasury_id TEXT,
+  created_by TEXT NOT NULL DEFAULT 'admin',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_online_courier_settlements_branch
+  ON online_courier_settlements (branch_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_online_courier_settlements_courier
+  ON online_courier_settlements (courier_id, created_at DESC);
 `;
 
-async function getReadyPool(branchId?: string): Promise<{ pool: Pool | null; branchId: string }> {
+export async function getReadyPool(branchId?: string): Promise<{ pool: Pool | null; branchId: string }> {
   const safeBranch = String(branchId || DEFAULT_BRANCH_ID).trim() || DEFAULT_BRANCH_ID;
   if (!isPostgresModeActive()) {
     if (isProductionEnv) {
@@ -387,12 +523,14 @@ async function getReadyPool(branchId?: string): Promise<{ pool: Pool | null; bra
 // Local Non-Production Preview Memory Store (ONLY used when PG is not configured in dev)
 // ---------------------------------------------------------------------------
 
-interface LocalBranchStore {
+export interface LocalBranchStore {
   settings: OnlineBranchSettings;
   inventory: Map<string, OnlineProductInventoryRecord>;
   orders: Map<string, OnlineOrderRecord & { trackingTokenHash: string; idempotencyKey?: string }>;
   deliveries: Map<string, OnlineDeliveryRecord>;
   payments: Map<string, OnlinePaymentTxRecord & { idempotencyKey?: string }>;
+  couriers: Map<string, OnlineCourierRecord>;
+  courierSettlements: CourierSettlementRecord[];
   gateways: Map<PaymentGatewayProvider, {
     enabled: boolean;
     sandbox: boolean;
@@ -421,9 +559,19 @@ interface LocalBranchStore {
   smsLogs: SmsLogRecord[];
 }
 
+export const localCustomerAccounts = new Map<string, ShopCustomerProfile>();
+export const localCustomerOtps = new Map<
+  string,
+  { id: string; mobile: string; otpHash: string; attempts: number; expiresAt: number; consumedAt?: number; createdAt: number }
+>();
+export const localCustomerSessions = new Map<
+  string,
+  { tokenHash: string; customerId: string; mobile: string; expiresAt: number }
+>();
+
 const localStoreByBranch = new Map<string, LocalBranchStore>();
 
-function getLocalStore(branchId: string): LocalBranchStore {
+export function getLocalStore(branchId: string): LocalBranchStore {
   const existing = localStoreByBranch.get(branchId);
   if (existing) return existing;
   const templates = new Map<string, SmsTemplateRecord>();
@@ -436,11 +584,19 @@ function getLocalStore(branchId: string): LocalBranchStore {
     });
   }
   const fresh: LocalBranchStore = {
-    settings: { branchId, ...DEFAULT_ONLINE_BRANCH_SETTINGS, deliveryZones: DEFAULT_ONLINE_BRANCH_SETTINGS.deliveryZones.map((z) => ({ ...z })), timeSlots: [...DEFAULT_ONLINE_BRANCH_SETTINGS.timeSlots] },
+    settings: {
+      branchId,
+      ...DEFAULT_ONLINE_BRANCH_SETTINGS,
+      deliveryZones: DEFAULT_ONLINE_BRANCH_SETTINGS.deliveryZones.map((z) => ({ ...z })),
+      deliveryTiers: DEFAULT_DELIVERY_TIERS.map((t) => ({ ...t })),
+      timeSlots: [...DEFAULT_ONLINE_BRANCH_SETTINGS.timeSlots],
+    },
     inventory: new Map(),
     orders: new Map(),
     deliveries: new Map(),
     payments: new Map(),
+    couriers: new Map(),
+    courierSettlements: [],
     gateways: new Map(),
     crmExtensions: new Map(),
     crmFollowups: [],
@@ -541,12 +697,16 @@ function mapSettingsRow(branchId: string, row: any): OnlineBranchSettings {
       branchId,
       ...DEFAULT_ONLINE_BRANCH_SETTINGS,
       deliveryZones: DEFAULT_ONLINE_BRANCH_SETTINGS.deliveryZones.map((z) => ({ ...z })),
+      deliveryTiers: DEFAULT_DELIVERY_TIERS.map((t) => ({ ...t })),
       timeSlots: [...DEFAULT_ONLINE_BRANCH_SETTINGS.timeSlots],
     };
   }
   const zones: DeliveryZoneConfig[] = Array.isArray(row.delivery_zones_json) && row.delivery_zones_json.length > 0
     ? row.delivery_zones_json
     : DEFAULT_ONLINE_BRANCH_SETTINGS.deliveryZones;
+  const tiers: DeliveryDistanceTier[] = Array.isArray(row.delivery_tiers_json) && row.delivery_tiers_json.length > 0
+    ? row.delivery_tiers_json
+    : DEFAULT_DELIVERY_TIERS;
   const slots: string[] = Array.isArray(row.time_slots_json) && row.time_slots_json.length > 0
     ? row.time_slots_json
     : DEFAULT_ONLINE_BRANCH_SETTINGS.timeSlots;
@@ -573,6 +733,20 @@ function mapSettingsRow(branchId: string, row: any): OnlineBranchSettings {
     pickupAddressFa: String(row.pickup_address_fa || ''),
     deliveryZones: zones,
     timeSlots: slots,
+    branchLat: row.branch_lat !== null && row.branch_lat !== undefined ? Number(row.branch_lat) : DEFAULT_ONLINE_BRANCH_SETTINGS.branchLat,
+    branchLng: row.branch_lng !== null && row.branch_lng !== undefined ? Number(row.branch_lng) : DEFAULT_ONLINE_BRANCH_SETTINGS.branchLng,
+    deliveryPricingMode: row.delivery_pricing_mode === 'tiered' ? 'tiered' : 'distance',
+    deliveryBaseFeeRial: Number(row.delivery_base_fee_rial ?? DEFAULT_ONLINE_BRANCH_SETTINGS.deliveryBaseFeeRial),
+    deliveryIncludedKm: Number(row.delivery_included_km ?? DEFAULT_ONLINE_BRANCH_SETTINGS.deliveryIncludedKm),
+    deliveryPerKmRial: Number(row.delivery_per_km_rial ?? DEFAULT_ONLINE_BRANCH_SETTINGS.deliveryPerKmRial),
+    deliveryRoadFactor: Number(row.delivery_road_factor ?? DEFAULT_ONLINE_BRANCH_SETTINGS.deliveryRoadFactor),
+    deliveryMaxRadiusKm: Number(row.delivery_max_radius_km ?? DEFAULT_ONLINE_BRANCH_SETTINGS.deliveryMaxRadiusKm),
+    deliveryFreeAboveRial: Number(row.delivery_free_above_rial ?? DEFAULT_ONLINE_BRANCH_SETTINGS.deliveryFreeAboveRial),
+    deliveryRoundingStepRial: Number(row.delivery_rounding_step_rial ?? DEFAULT_ONLINE_BRANCH_SETTINGS.deliveryRoundingStepRial),
+    deliveryPeakMultiplier: Number(row.delivery_peak_multiplier ?? DEFAULT_ONLINE_BRANCH_SETTINGS.deliveryPeakMultiplier),
+    deliveryAvgSpeedKmh: Number(row.delivery_avg_speed_kmh ?? DEFAULT_ONLINE_BRANCH_SETTINGS.deliveryAvgSpeedKmh),
+    deliveryTiers: tiers,
+    requireCustomerLogin: row.require_customer_login !== false,
     updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : undefined,
   };
 }
@@ -610,9 +784,36 @@ export async function saveBranchStoreSettings(
         }))
     : current.deliveryZones;
 
+  const sanitizedTiers: DeliveryDistanceTier[] = Array.isArray(input.deliveryTiers)
+    ? input.deliveryTiers
+        .filter((t) => t && Number(t.maxKm) > 0)
+        .map((t, idx) => ({
+          id: String(t.id || `tier-${idx + 1}`).trim().slice(0, 64),
+          label: String(t.label || `شعاع تا ${t.maxKm} کیلومتر`).trim().slice(0, 120),
+          maxKm: Math.max(0.5, Math.min(100, Number(t.maxKm))),
+          feeRial: toSafeIntegerRial(t.feeRial),
+          freeAboveRial: toSafeIntegerRial(t.freeAboveRial),
+          estimatedMinutes: Math.max(10, Math.min(240, Math.round(Number(t.estimatedMinutes || 35)))),
+        }))
+        .sort((a, b) => a.maxKm - b.maxKm)
+    : current.deliveryTiers;
+
   const sanitizedSlots: string[] = Array.isArray(input.timeSlots)
     ? input.timeSlots.map((s) => String(s || '').trim().slice(0, 80)).filter(Boolean)
     : current.timeSlots;
+
+  const nextBranchLat =
+    input.branchLat !== undefined
+      ? isValidGeoCoord(input.branchLat, input.branchLng ?? current.branchLng)
+        ? Number(input.branchLat)
+        : current.branchLat
+      : current.branchLat;
+  const nextBranchLng =
+    input.branchLng !== undefined
+      ? isValidGeoCoord(input.branchLat ?? current.branchLat, input.branchLng)
+        ? Number(input.branchLng)
+        : current.branchLng
+      : current.branchLng;
 
   const next: OnlineBranchSettings = {
     branchId: safeBranch,
@@ -636,6 +837,20 @@ export async function saveBranchStoreSettings(
     pickupAddressFa: typeof input.pickupAddressFa === 'string' ? input.pickupAddressFa.trim().slice(0, 300) : current.pickupAddressFa,
     deliveryZones: sanitizedZones,
     timeSlots: sanitizedSlots.length > 0 ? sanitizedSlots : DEFAULT_ONLINE_BRANCH_SETTINGS.timeSlots,
+    branchLat: nextBranchLat,
+    branchLng: nextBranchLng,
+    deliveryPricingMode: input.deliveryPricingMode === 'tiered' ? 'tiered' : input.deliveryPricingMode === 'distance' ? 'distance' : current.deliveryPricingMode,
+    deliveryBaseFeeRial: input.deliveryBaseFeeRial !== undefined ? toSafeIntegerRial(input.deliveryBaseFeeRial) : current.deliveryBaseFeeRial,
+    deliveryIncludedKm: input.deliveryIncludedKm !== undefined ? Math.max(0, Math.min(50, Number(input.deliveryIncludedKm))) : current.deliveryIncludedKm,
+    deliveryPerKmRial: input.deliveryPerKmRial !== undefined ? toSafeIntegerRial(input.deliveryPerKmRial) : current.deliveryPerKmRial,
+    deliveryRoadFactor: input.deliveryRoadFactor !== undefined ? Math.max(1, Math.min(2.2, Number(input.deliveryRoadFactor))) : current.deliveryRoadFactor,
+    deliveryMaxRadiusKm: input.deliveryMaxRadiusKm !== undefined ? Math.max(1, Math.min(100, Number(input.deliveryMaxRadiusKm))) : current.deliveryMaxRadiusKm,
+    deliveryFreeAboveRial: input.deliveryFreeAboveRial !== undefined ? toSafeIntegerRial(input.deliveryFreeAboveRial) : current.deliveryFreeAboveRial,
+    deliveryRoundingStepRial: input.deliveryRoundingStepRial !== undefined ? Math.max(10_000, toSafeIntegerRial(input.deliveryRoundingStepRial)) : current.deliveryRoundingStepRial,
+    deliveryPeakMultiplier: input.deliveryPeakMultiplier !== undefined ? Math.max(0.5, Math.min(3, Number(input.deliveryPeakMultiplier))) : current.deliveryPeakMultiplier,
+    deliveryAvgSpeedKmh: input.deliveryAvgSpeedKmh !== undefined ? Math.max(8, Math.min(60, Number(input.deliveryAvgSpeedKmh))) : current.deliveryAvgSpeedKmh,
+    deliveryTiers: sanitizedTiers.length > 0 ? sanitizedTiers : DEFAULT_DELIVERY_TIERS,
+    requireCustomerLogin: input.requireCustomerLogin !== undefined ? Boolean(input.requireCustomerLogin) : current.requireCustomerLogin,
     updatedAt: new Date().toISOString(),
   };
 
@@ -651,9 +866,15 @@ export async function saveBranchStoreSettings(
        currency_mode, min_order_rial, packaging_fee_rial,
        default_prep_minutes, reservation_timeout_minutes, open_hour, close_hour,
        closed_message_fa, store_notice_fa, support_phone, pickup_address_fa,
-       delivery_zones_json, time_slots_json, updated_by, updated_at
+       delivery_zones_json, time_slots_json,
+       branch_lat, branch_lng, delivery_pricing_mode, delivery_base_fee_rial,
+       delivery_included_km, delivery_per_km_rial, delivery_road_factor,
+       delivery_max_radius_km, delivery_free_above_rial, delivery_rounding_step_rial,
+       delivery_peak_multiplier, delivery_avg_speed_kmh, delivery_tiers_json,
+       require_customer_login, updated_by, updated_at
      ) VALUES (
-       $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20::jsonb,$21::jsonb,$22,NOW()
+       $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20::jsonb,$21::jsonb,
+       $22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34::jsonb,$35,$36,NOW()
      )
      ON CONFLICT (branch_id) DO UPDATE SET
        enabled = EXCLUDED.enabled,
@@ -676,6 +897,20 @@ export async function saveBranchStoreSettings(
        pickup_address_fa = EXCLUDED.pickup_address_fa,
        delivery_zones_json = EXCLUDED.delivery_zones_json,
        time_slots_json = EXCLUDED.time_slots_json,
+       branch_lat = EXCLUDED.branch_lat,
+       branch_lng = EXCLUDED.branch_lng,
+       delivery_pricing_mode = EXCLUDED.delivery_pricing_mode,
+       delivery_base_fee_rial = EXCLUDED.delivery_base_fee_rial,
+       delivery_included_km = EXCLUDED.delivery_included_km,
+       delivery_per_km_rial = EXCLUDED.delivery_per_km_rial,
+       delivery_road_factor = EXCLUDED.delivery_road_factor,
+       delivery_max_radius_km = EXCLUDED.delivery_max_radius_km,
+       delivery_free_above_rial = EXCLUDED.delivery_free_above_rial,
+       delivery_rounding_step_rial = EXCLUDED.delivery_rounding_step_rial,
+       delivery_peak_multiplier = EXCLUDED.delivery_peak_multiplier,
+       delivery_avg_speed_kmh = EXCLUDED.delivery_avg_speed_kmh,
+       delivery_tiers_json = EXCLUDED.delivery_tiers_json,
+       require_customer_login = EXCLUDED.require_customer_login,
        updated_by = EXCLUDED.updated_by,
        updated_at = NOW()`,
     [
@@ -700,6 +935,20 @@ export async function saveBranchStoreSettings(
       next.pickupAddressFa,
       JSON.stringify(next.deliveryZones),
       JSON.stringify(next.timeSlots),
+      next.branchLat,
+      next.branchLng,
+      next.deliveryPricingMode,
+      next.deliveryBaseFeeRial,
+      next.deliveryIncludedKm,
+      next.deliveryPerKmRial,
+      next.deliveryRoadFactor,
+      next.deliveryMaxRadiusKm,
+      next.deliveryFreeAboveRial,
+      next.deliveryRoundingStepRial,
+      next.deliveryPeakMultiplier,
+      next.deliveryAvgSpeedKmh,
+      JSON.stringify(next.deliveryTiers),
+      next.requireCustomerLogin,
       actorUsername,
     ]
   );
@@ -1308,7 +1557,7 @@ export async function buildPublicShopCatalog(
 // 5. ERP Customer Sync Helper (Zero Duplicate Customer Directory)
 // ---------------------------------------------------------------------------
 
-async function upsertCanonicalErpCustomer(
+export async function upsertCanonicalErpCustomer(
   branchId: string,
   params: { name: string; mobile: string; address?: string }
 ): Promise<string | undefined> {
@@ -1485,13 +1734,17 @@ async function createLinkedTreasuryReceipt(
 export interface CreateOnlineOrderInput {
   branchIdOrSlug?: string;
   idempotencyKey?: string;
+  customerAccountId?: string;
   customerName: string;
   customerMobile: string;
+  customerBirthdayJalali?: string;
   fulfillmentType: FulfillmentType;
   paymentMethod: OnlinePaymentMethod;
   deliveryZoneId?: string;
   deliveryAddress?: string;
   deliveryNotes?: string;
+  customerLat?: number | null;
+  customerLng?: number | null;
   requestedSlot?: string;
   marketingSmsOptIn?: boolean;
   items: Array<{
@@ -1644,22 +1897,34 @@ export async function createOnlineOrder(
     );
   }
 
-  // Delivery zone & fee lookup strictly from server settings
+  // Automatic authoritative delivery fee & distance calculation strictly from server settings
   let deliveryZoneId: string | undefined;
   let deliveryZoneName = '';
   let deliveryFeeRial = 0;
+  let deliveryDistanceKm: number | null = null;
+  let deliveryEstimatedMinutes: number | null = null;
+  const hasCustomerCoords = isValidGeoCoord(input.customerLat, input.customerLng);
+  const customerLat = hasCustomerCoords ? Number(input.customerLat) : null;
+  const customerLng = hasCustomerCoords ? Number(input.customerLng) : null;
 
   if (fulfillmentType === 'delivery') {
-    const activeZones = settings.deliveryZones.filter((z) => z.isActive);
-    const matchedZone =
-      activeZones.find((z) => z.id === input.deliveryZoneId) || activeZones[0];
-    if (matchedZone) {
-      deliveryZoneId = matchedZone.id;
-      deliveryZoneName = matchedZone.name;
-      deliveryFeeRial =
-        matchedZone.freeAboveRial > 0 && subtotalRial >= matchedZone.freeAboveRial
-          ? 0
-          : toSafeIntegerRial(matchedZone.feeRial);
+    if (hasCustomerCoords && customerLat !== null && customerLng !== null) {
+      const quote = calculateAutoDeliveryQuote({
+        settings,
+        customerLat,
+        customerLng,
+        subtotalRial,
+      });
+      if (!quote.deliverable) {
+        throw new Error(quote.reason || 'موقعیت انتخاب‌شده خارج از شعاع پوشش ارسال این شعبه است.');
+      }
+      deliveryZoneId = `auto-${quote.pricingMode}`;
+      deliveryZoneName = quote.tierLabel;
+      deliveryFeeRial = toSafeIntegerRial(quote.feeRial);
+      deliveryDistanceKm = quote.roadDistanceKm;
+      deliveryEstimatedMinutes = quote.estimatedMinutes;
+    } else {
+      throw new Error('لطفاً موقعیت مکانی (لوکیشن) خود را روی نقشه مشخص کنید تا هزینه ارسال به‌صورت خودکار محاسبه شود.');
     }
   }
 
@@ -1755,6 +2020,11 @@ export async function createOnlineOrder(
       deliveryZoneName,
       deliveryAddress: fulfillmentType === 'delivery' ? deliveryAddress : '',
       deliveryNotes: String(input.deliveryNotes || '').trim().slice(0, 300),
+      customerAccountId: input.customerAccountId || undefined,
+      customerLat,
+      customerLng,
+      deliveryDistanceKm,
+      deliveryEstimatedMinutes,
       requestedSlot: String(input.requestedSlot || '').trim().slice(0, 80),
       subtotalRial,
       deliveryFeeRial,
@@ -1788,6 +2058,16 @@ export async function createOnlineOrder(
               zoneId: deliveryZoneId,
               zoneName: deliveryZoneName,
               feeRial: deliveryFeeRial,
+              distanceKm: deliveryDistanceKm,
+              customerLat,
+              customerLng,
+              courierWageRial: 0,
+              courierTipRial: 0,
+              codExpectedRial: input.paymentMethod === 'pos_on_delivery' ? totalRial : 0,
+              codCollectedRial: 0,
+              codMethod: input.paymentMethod === 'pos_on_delivery' ? 'pos' : undefined,
+              codSettled: false,
+              wageSettled: false,
             }
           : null,
       payments: [],
@@ -1824,7 +2104,7 @@ export async function createOnlineOrder(
       marketingConsentSource:
         input.marketingSmsOptIn !== undefined ? 'online_checkout' : prevExt?.marketingConsentSource,
       acquisitionChannel: prevExt?.acquisitionChannel || 'online_shop',
-      birthdayJalali: prevExt?.birthdayJalali,
+      birthdayJalali: input.customerBirthdayJalali || prevExt?.birthdayJalali,
       notes: prevExt?.notes,
       updatedAt: nowIso,
     });
@@ -1898,12 +2178,15 @@ export async function createOnlineOrder(
         `INSERT INTO online_orders (
            id, branch_id, public_order_code, tracking_token_hash, idempotency_key,
            order_type, order_status, payment_method, payment_status,
-           fulfillment_type, delivery_status, customer_id, customer_name, customer_mobile,
-           delivery_zone_id, delivery_zone_name, delivery_address, delivery_notes, requested_slot,
+           fulfillment_type, delivery_status, customer_id, customer_account_id,
+           customer_name, customer_mobile,
+           delivery_zone_id, delivery_zone_name, delivery_address, delivery_notes,
+           customer_lat, customer_lng, delivery_distance_km, delivery_estimated_minutes,
+           requested_slot,
            subtotal_rial, delivery_fee_rial, packaging_fee_rial, discount_rial, total_rial,
            stock_reserved, reservation_expires_at
          ) VALUES (
-           $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,0,$23,TRUE,$24
+           $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,0,$28,TRUE,$29
          )`,
         [
           orderId,
@@ -1918,12 +2201,17 @@ export async function createOnlineOrder(
           fulfillmentType,
           fulfillmentType === 'delivery' ? 'pending_assign' : 'not_applicable',
           customerId || null,
+          input.customerAccountId || null,
           customerName,
           customerMobile,
           deliveryZoneId || null,
           deliveryZoneName || null,
           fulfillmentType === 'delivery' ? deliveryAddress : null,
           String(input.deliveryNotes || '').trim().slice(0, 300) || null,
+          customerLat,
+          customerLng,
+          deliveryDistanceKm,
+          deliveryEstimatedMinutes,
           String(input.requestedSlot || '').trim().slice(0, 80) || null,
           subtotalRial,
           deliveryFeeRial,
@@ -1958,10 +2246,24 @@ export async function createOnlineOrder(
       }
 
       if (fulfillmentType === 'delivery') {
+        const codExpected = input.paymentMethod === 'pos_on_delivery' ? totalRial : 0;
         await client.query(
-          `INSERT INTO online_deliveries (order_id, branch_id, zone_id, zone_name, fee_rial)
-           VALUES ($1,$2,$3,$4,$5)`,
-          [orderId, safeBranch, deliveryZoneId || null, deliveryZoneName, deliveryFeeRial]
+          `INSERT INTO online_deliveries (
+             order_id, branch_id, zone_id, zone_name, fee_rial,
+             distance_km, customer_lat, customer_lng, cod_expected_rial, cod_method
+           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+          [
+            orderId,
+            safeBranch,
+            deliveryZoneId || null,
+            deliveryZoneName,
+            deliveryFeeRial,
+            deliveryDistanceKm,
+            customerLat,
+            customerLng,
+            codExpected,
+            codExpected > 0 ? 'pos' : null,
+          ]
         );
       }
 
@@ -1976,9 +2278,9 @@ export async function createOnlineOrder(
         `ثبت سفارش آنلاین (${PAYMENT_METHOD_LABELS[input.paymentMethod]})`
       );
 
-      // Upsert CRM customer extension (with explicit consent audit)
+      // Upsert CRM customer extension (with explicit consent audit & birthday)
       const prevExtRes = await client.query(
-        `SELECT saved_addresses_json, marketing_sms_opt_in, marketing_consent_at, marketing_consent_source
+        `SELECT saved_addresses_json, marketing_sms_opt_in, marketing_consent_at, marketing_consent_source, birthday_jalali
          FROM crm_customer_extensions WHERE branch_id = $1 AND mobile = $2`,
         [safeBranch, customerMobile]
       );
@@ -1990,6 +2292,8 @@ export async function createOnlineOrder(
           label: deliveryZoneName || 'آدرس تحویل',
           address: deliveryAddress,
           zoneId: deliveryZoneId,
+          lat: customerLat,
+          lng: customerLng,
         });
       }
       const nextOptIn =
@@ -2002,18 +2306,21 @@ export async function createOnlineOrder(
         input.marketingSmsOptIn !== undefined
           ? 'online_checkout'
           : prevExt?.marketing_consent_source || null;
+      const nextBirthday = input.customerBirthdayJalali || prevExt?.birthday_jalali || null;
 
       await client.query(
         `INSERT INTO crm_customer_extensions (
            branch_id, mobile, customer_id, saved_addresses_json,
-           marketing_sms_opt_in, marketing_consent_at, marketing_consent_source, acquisition_channel, updated_at
-         ) VALUES ($1,$2,$3,$4::jsonb,$5,$6,$7,'online_shop',NOW())
+           marketing_sms_opt_in, marketing_consent_at, marketing_consent_source,
+           acquisition_channel, birthday_jalali, updated_at
+         ) VALUES ($1,$2,$3,$4::jsonb,$5,$6,$7,'online_shop',$8,NOW())
          ON CONFLICT (branch_id, mobile) DO UPDATE SET
            customer_id = COALESCE(EXCLUDED.customer_id, crm_customer_extensions.customer_id),
            saved_addresses_json = EXCLUDED.saved_addresses_json,
            marketing_sms_opt_in = EXCLUDED.marketing_sms_opt_in,
            marketing_consent_at = EXCLUDED.marketing_consent_at,
            marketing_consent_source = EXCLUDED.marketing_consent_source,
+           birthday_jalali = COALESCE(EXCLUDED.birthday_jalali, crm_customer_extensions.birthday_jalali),
            updated_at = NOW()`,
         [
           safeBranch,
@@ -2023,6 +2330,7 @@ export async function createOnlineOrder(
           nextOptIn,
           nextConsentAt,
           nextConsentSource,
+          nextBirthday,
         ]
       );
 
@@ -2387,6 +2695,33 @@ function mapPaymentRow(r: any): OnlinePaymentTxRecord {
   };
 }
 
+function mapDeliveryRow(d: any): OnlineDeliveryRecord {
+  return {
+    orderId: String(d.order_id),
+    branchId: String(d.branch_id),
+    courierId: d.courier_id || undefined,
+    courierName: String(d.courier_name || ''),
+    courierPhone: String(d.courier_phone || ''),
+    zoneId: d.zone_id || undefined,
+    zoneName: String(d.zone_name || ''),
+    feeRial: Number(d.fee_rial || 0),
+    distanceKm: d.distance_km !== null && d.distance_km !== undefined ? Number(d.distance_km) : null,
+    customerLat: d.customer_lat !== null && d.customer_lat !== undefined ? Number(d.customer_lat) : null,
+    customerLng: d.customer_lng !== null && d.customer_lng !== undefined ? Number(d.customer_lng) : null,
+    courierWageRial: Number(d.courier_wage_rial || 0),
+    courierTipRial: Number(d.courier_tip_rial || 0),
+    codExpectedRial: Number(d.cod_expected_rial || 0),
+    codCollectedRial: Number(d.cod_collected_rial || 0),
+    codMethod: d.cod_method || undefined,
+    codSettled: Boolean(d.cod_settled),
+    wageSettled: Boolean(d.wage_settled),
+    assignedAt: d.assigned_at ? new Date(d.assigned_at).toISOString() : undefined,
+    dispatchedAt: d.dispatched_at ? new Date(d.dispatched_at).toISOString() : undefined,
+    deliveredAt: d.delivered_at ? new Date(d.delivered_at).toISOString() : undefined,
+    deliveryNote: d.delivery_note || undefined,
+  };
+}
+
 function mapOrderRow(
   r: any,
   items: OnlineOrderItemRecord[],
@@ -2405,12 +2740,17 @@ function mapOrderRow(
     fulfillmentType: r.fulfillment_type === 'pickup' ? 'pickup' : 'delivery',
     deliveryStatus: r.delivery_status,
     customerId: r.customer_id || undefined,
+    customerAccountId: r.customer_account_id || undefined,
     customerName: String(r.customer_name),
     customerMobile: String(r.customer_mobile),
     deliveryZoneId: r.delivery_zone_id || undefined,
     deliveryZoneName: r.delivery_zone_name || undefined,
     deliveryAddress: r.delivery_address || undefined,
     deliveryNotes: r.delivery_notes || undefined,
+    customerLat: r.customer_lat !== null && r.customer_lat !== undefined ? Number(r.customer_lat) : null,
+    customerLng: r.customer_lng !== null && r.customer_lng !== undefined ? Number(r.customer_lng) : null,
+    deliveryDistanceKm: r.delivery_distance_km !== null && r.delivery_distance_km !== undefined ? Number(r.delivery_distance_km) : null,
+    deliveryEstimatedMinutes: r.delivery_estimated_minutes !== null && r.delivery_estimated_minutes !== undefined ? Number(r.delivery_estimated_minutes) : null,
     requestedSlot: r.requested_slot || undefined,
     subtotalRial: Number(r.subtotal_rial || 0),
     deliveryFeeRial: Number(r.delivery_fee_rial || 0),
@@ -2489,21 +2829,7 @@ export async function getOnlineOrderDetail(
   }));
 
   const d = delivRes.rows[0];
-  const delivery: OnlineDeliveryRecord | null = d
-    ? {
-        orderId: String(d.order_id),
-        branchId: String(d.branch_id),
-        courierName: String(d.courier_name || ''),
-        courierPhone: String(d.courier_phone || ''),
-        zoneId: d.zone_id || undefined,
-        zoneName: String(d.zone_name || ''),
-        feeRial: Number(d.fee_rial || 0),
-        assignedAt: d.assigned_at ? new Date(d.assigned_at).toISOString() : undefined,
-        dispatchedAt: d.dispatched_at ? new Date(d.dispatched_at).toISOString() : undefined,
-        deliveredAt: d.delivered_at ? new Date(d.delivered_at).toISOString() : undefined,
-        deliveryNote: d.delivery_note || undefined,
-      }
-    : null;
+  const delivery: OnlineDeliveryRecord | null = d ? mapDeliveryRow(d) : null;
 
   return mapOrderRow(
     orderRes.rows[0],
@@ -2675,19 +3001,7 @@ export async function listOnlineOrders(
 
   const delivByOrder = new Map<string, OnlineDeliveryRecord>();
   for (const d of delivRes.rows) {
-    delivByOrder.set(d.order_id, {
-      orderId: String(d.order_id),
-      branchId: String(d.branch_id),
-      courierName: String(d.courier_name || ''),
-      courierPhone: String(d.courier_phone || ''),
-      zoneId: d.zone_id || undefined,
-      zoneName: String(d.zone_name || ''),
-      feeRial: Number(d.fee_rial || 0),
-      assignedAt: d.assigned_at ? new Date(d.assigned_at).toISOString() : undefined,
-      dispatchedAt: d.dispatched_at ? new Date(d.dispatched_at).toISOString() : undefined,
-      deliveredAt: d.delivered_at ? new Date(d.delivered_at).toISOString() : undefined,
-      deliveryNote: d.delivery_note || undefined,
-    });
+    delivByOrder.set(d.order_id, mapDeliveryRow(d));
   }
 
   const payByOrder = new Map<string, OnlinePaymentTxRecord[]>();
@@ -2781,8 +3095,20 @@ export async function updateOnlineOrderStatus(
     ];
     const deliv = store.deliveries.get(orderId);
     if (deliv) {
-      if (nextStatus === 'out_for_delivery') deliv.dispatchedAt = nowIso;
-      if (nextStatus === 'delivered' || nextStatus === 'completed') deliv.deliveredAt = nowIso;
+      if (nextStatus === 'out_for_delivery') {
+        deliv.dispatchedAt = nowIso;
+        if (deliv.courierId) {
+          const c = store.couriers.get(deliv.courierId);
+          if (c) c.availability = 'busy';
+        }
+      }
+      if (nextStatus === 'delivered' || nextStatus === 'completed' || nextStatus === 'cancelled') {
+        if (nextStatus !== 'cancelled') deliv.deliveredAt = nowIso;
+        if (deliv.courierId) {
+          const c = store.couriers.get(deliv.courierId);
+          if (c) c.availability = 'available';
+        }
+      }
     }
   } else {
     const client = await pool.connect();
@@ -2805,12 +3131,26 @@ export async function updateOnlineOrderStatus(
           `UPDATE online_deliveries SET dispatched_at = COALESCE(dispatched_at, NOW()) WHERE order_id = $1`,
           [orderId]
         );
+        if (existing.delivery?.courierId) {
+          await client.query(
+            `UPDATE online_couriers SET availability = 'busy', updated_at = NOW() WHERE id = $1`,
+            [existing.delivery.courierId]
+          );
+        }
       }
-      if (nextStatus === 'delivered' || nextStatus === 'completed') {
-        await client.query(
-          `UPDATE online_deliveries SET delivered_at = COALESCE(delivered_at, NOW()) WHERE order_id = $1`,
-          [orderId]
-        );
+      if (nextStatus === 'delivered' || nextStatus === 'completed' || nextStatus === 'cancelled') {
+        if (nextStatus !== 'cancelled') {
+          await client.query(
+            `UPDATE online_deliveries SET delivered_at = COALESCE(delivered_at, NOW()) WHERE order_id = $1`,
+            [orderId]
+          );
+        }
+        if (existing.delivery?.courierId) {
+          await client.query(
+            `UPDATE online_couriers SET availability = 'available', updated_at = NOW() WHERE id = $1`,
+            [existing.delivery.courierId]
+          );
+        }
       }
       await insertOrderEventTx(
         client,
@@ -2853,7 +3193,15 @@ export async function updateOnlineOrderStatus(
 export async function assignOnlineOrderDelivery(
   branchId: string,
   orderId: string,
-  input: { courierName: string; courierPhone?: string; deliveryNote?: string; markOutForDelivery?: boolean },
+  input: {
+    courierId?: string;
+    courierName?: string;
+    courierPhone?: string;
+    courierWageRial?: number;
+    courierTipRial?: number;
+    deliveryNote?: string;
+    markOutForDelivery?: boolean;
+  },
   actorName: string
 ): Promise<OnlineOrderRecord> {
   const existing = await getOnlineOrderDetail(branchId, orderId);
@@ -2862,12 +3210,75 @@ export async function assignOnlineOrderDelivery(
     throw new Error('این سفارش از نوع تحویل حضوری است و نیازی به تخصیص پیک ندارد.');
   }
 
-  const courierName = String(input.courierName || '').trim().slice(0, 100);
-  const courierPhone = normalizeIranianMobile(input.courierPhone || '');
-  if (!courierName) throw new Error('نام پیک را وارد کنید.');
-
   const { pool, branchId: safeBranch } = await getReadyPool(branchId);
   const nowIso = new Date().toISOString();
+
+  let courierId = input.courierId ? String(input.courierId).trim() : undefined;
+  let courierName = String(input.courierName || '').trim().slice(0, 100);
+  let courierPhone = normalizeIranianMobile(input.courierPhone || '');
+  let computedWageRial =
+    input.courierWageRial !== undefined && Number.isFinite(Number(input.courierWageRial))
+      ? toSafeIntegerRial(input.courierWageRial)
+      : undefined;
+  const courierTipRial =
+    input.courierTipRial !== undefined ? toSafeIntegerRial(input.courierTipRial) : existing.delivery?.courierTipRial || 0;
+
+  // Lookup registered courier if courierId provided
+  if (courierId) {
+    let matchedCourier: OnlineCourierRecord | null = null;
+    if (!pool) {
+      matchedCourier = getLocalStore(safeBranch).couriers.get(courierId) || null;
+    } else {
+      const cRes = await pool.query(
+        `SELECT * FROM online_couriers WHERE id = $1 AND branch_id = $2 LIMIT 1`,
+        [courierId, safeBranch]
+      );
+      if (cRes.rows[0]) {
+        const cr = cRes.rows[0];
+        matchedCourier = {
+          id: String(cr.id),
+          branchId: String(cr.branch_id),
+          fullName: String(cr.full_name),
+          mobile: String(cr.mobile),
+          nationalId: String(cr.national_id || ''),
+          vehicleType: cr.vehicle_type,
+          vehiclePlate: String(cr.vehicle_plate || ''),
+          employmentType: cr.employment_type,
+          payModel: cr.pay_model,
+          fixedTripWageRial: Number(cr.fixed_trip_wage_rial || 0),
+          commissionPercent: Number(cr.commission_percent || 80),
+          perKmWageRial: Number(cr.per_km_wage_rial || 0),
+          baseMonthlySalaryRial: Number(cr.base_monthly_salary_rial || 0),
+          bankName: String(cr.bank_name || ''),
+          bankCardNo: String(cr.bank_card_no || ''),
+          bankIban: String(cr.bank_iban || ''),
+          availability: cr.availability,
+          isActive: Boolean(cr.is_active),
+          notes: String(cr.notes || ''),
+          createdAt: new Date(cr.created_at).toISOString(),
+          updatedAt: new Date(cr.updated_at).toISOString(),
+        };
+      }
+    }
+    if (matchedCourier) {
+      courierName = matchedCourier.fullName;
+      courierPhone = matchedCourier.mobile;
+      if (computedWageRial === undefined) {
+        computedWageRial = calculateCourierTripWage(
+          matchedCourier,
+          existing.deliveryFeeRial,
+          existing.deliveryDistanceKm
+        );
+      }
+    }
+  }
+
+  if (!courierName) throw new Error('لطفاً پیک را انتخاب کرده یا نام پیک را وارد کنید.');
+  const finalWageRial = computedWageRial ?? existing.delivery?.courierWageRial ?? 0;
+  const codExpectedRial =
+    existing.paymentMethod === 'pos_on_delivery' && existing.paymentStatus !== 'paid'
+      ? existing.totalRial
+      : existing.delivery?.codExpectedRial || 0;
 
   if (!pool) {
     const store = getLocalStore(safeBranch);
@@ -2878,13 +3289,32 @@ export async function assignOnlineOrderDelivery(
       courierPhone: '',
       zoneName: existing.deliveryZoneName || '',
       feeRial: existing.deliveryFeeRial,
+      distanceKm: existing.deliveryDistanceKm ?? null,
+      customerLat: existing.customerLat ?? null,
+      customerLng: existing.customerLng ?? null,
+      courierWageRial: 0,
+      courierTipRial: 0,
+      codExpectedRial,
+      codCollectedRial: 0,
+      codMethod: codExpectedRial > 0 ? 'pos' : undefined,
+      codSettled: false,
+      wageSettled: false,
     };
+    deliv.courierId = courierId;
     deliv.courierName = courierName;
     deliv.courierPhone = courierPhone;
+    deliv.courierWageRial = finalWageRial;
+    deliv.courierTipRial = courierTipRial;
+    deliv.codExpectedRial = codExpectedRial;
     deliv.deliveryNote = String(input.deliveryNote || '').trim().slice(0, 250);
-    deliv.assignedAt = nowIso;
+    deliv.assignedAt = deliv.assignedAt || nowIso;
     if (input.markOutForDelivery) deliv.dispatchedAt = nowIso;
     store.deliveries.set(orderId, deliv);
+
+    if (courierId && input.markOutForDelivery) {
+      const c = store.couriers.get(courierId);
+      if (c) c.availability = 'busy';
+    }
 
     const o = store.orders.get(orderId);
     if (o) {
@@ -2899,26 +3329,50 @@ export async function assignOnlineOrderDelivery(
     try {
       await client.query('BEGIN');
       await client.query(
-        `INSERT INTO online_deliveries (order_id, branch_id, courier_name, courier_phone, zone_id, zone_name, fee_rial, assigned_at, dispatched_at, delivery_note)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,NOW(),$8,$9)
+        `INSERT INTO online_deliveries (
+           order_id, branch_id, courier_id, courier_name, courier_phone,
+           zone_id, zone_name, fee_rial, distance_km, customer_lat, customer_lng,
+           courier_wage_rial, courier_tip_rial, cod_expected_rial, cod_method,
+           assigned_at, dispatched_at, delivery_note
+         )
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,NOW(),$16,$17)
          ON CONFLICT (order_id) DO UPDATE SET
+           courier_id = EXCLUDED.courier_id,
            courier_name = EXCLUDED.courier_name,
            courier_phone = EXCLUDED.courier_phone,
+           courier_wage_rial = EXCLUDED.courier_wage_rial,
+           courier_tip_rial = EXCLUDED.courier_tip_rial,
+           cod_expected_rial = EXCLUDED.cod_expected_rial,
            assigned_at = COALESCE(online_deliveries.assigned_at, NOW()),
            dispatched_at = COALESCE(EXCLUDED.dispatched_at, online_deliveries.dispatched_at),
            delivery_note = EXCLUDED.delivery_note`,
         [
           orderId,
           safeBranch,
+          courierId || null,
           courierName,
           courierPhone,
           existing.deliveryZoneId || null,
           existing.deliveryZoneName || '',
           existing.deliveryFeeRial,
+          existing.deliveryDistanceKm ?? null,
+          existing.customerLat ?? null,
+          existing.customerLng ?? null,
+          finalWageRial,
+          courierTipRial,
+          codExpectedRial,
+          codExpectedRial > 0 ? 'pos' : null,
           input.markOutForDelivery ? nowIso : null,
           String(input.deliveryNote || '').trim().slice(0, 250) || null,
         ]
       );
+
+      if (courierId && input.markOutForDelivery) {
+        await client.query(
+          `UPDATE online_couriers SET availability = 'busy', updated_at = NOW() WHERE id = $1`,
+          [courierId]
+        );
+      }
 
       await client.query(
         `UPDATE online_orders
@@ -2937,7 +3391,7 @@ export async function assignOnlineOrderDelivery(
         input.markOutForDelivery ? 'out_for_delivery' : existing.orderStatus,
         'staff',
         actorName,
-        `تخصیص پیک: ${courierName}${courierPhone ? ` (${courierPhone})` : ''}`
+        `تخصیص پیک: ${courierName}${courierPhone ? ` (${courierPhone})` : ''} — دستمزد: ${formatMoneyFa(finalWageRial, 'toman')}`
       );
       await client.query('COMMIT');
     } catch (err) {

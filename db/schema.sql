@@ -659,4 +659,137 @@ CREATE TABLE IF NOT EXISTS sms_logs (
 CREATE INDEX IF NOT EXISTS idx_sms_logs_branch_created
   ON sms_logs (branch_id, created_at DESC);
 
+-- ============================================================================
+-- 9. احراز هویت پیامکی مشتریان، موقعیت جغرافیایی، کرایه خودکار پیک و مالی پیک‌ها
+-- ============================================================================
+
+ALTER TABLE online_branch_settings ADD COLUMN IF NOT EXISTS branch_lat DOUBLE PRECISION;
+ALTER TABLE online_branch_settings ADD COLUMN IF NOT EXISTS branch_lng DOUBLE PRECISION;
+ALTER TABLE online_branch_settings ADD COLUMN IF NOT EXISTS delivery_pricing_mode TEXT NOT NULL DEFAULT 'distance';
+ALTER TABLE online_branch_settings ADD COLUMN IF NOT EXISTS delivery_base_fee_rial BIGINT NOT NULL DEFAULT 350000;
+ALTER TABLE online_branch_settings ADD COLUMN IF NOT EXISTS delivery_included_km DOUBLE PRECISION NOT NULL DEFAULT 2;
+ALTER TABLE online_branch_settings ADD COLUMN IF NOT EXISTS delivery_per_km_rial BIGINT NOT NULL DEFAULT 100000;
+ALTER TABLE online_branch_settings ADD COLUMN IF NOT EXISTS delivery_road_factor DOUBLE PRECISION NOT NULL DEFAULT 1.28;
+ALTER TABLE online_branch_settings ADD COLUMN IF NOT EXISTS delivery_max_radius_km DOUBLE PRECISION NOT NULL DEFAULT 15;
+ALTER TABLE online_branch_settings ADD COLUMN IF NOT EXISTS delivery_free_above_rial BIGINT NOT NULL DEFAULT 5000000;
+ALTER TABLE online_branch_settings ADD COLUMN IF NOT EXISTS delivery_rounding_step_rial BIGINT NOT NULL DEFAULT 50000;
+ALTER TABLE online_branch_settings ADD COLUMN IF NOT EXISTS delivery_peak_multiplier DOUBLE PRECISION NOT NULL DEFAULT 1.0;
+ALTER TABLE online_branch_settings ADD COLUMN IF NOT EXISTS delivery_avg_speed_kmh DOUBLE PRECISION NOT NULL DEFAULT 24;
+ALTER TABLE online_branch_settings ADD COLUMN IF NOT EXISTS delivery_tiers_json JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE online_branch_settings ADD COLUMN IF NOT EXISTS require_customer_login BOOLEAN NOT NULL DEFAULT TRUE;
+
+ALTER TABLE online_orders ADD COLUMN IF NOT EXISTS customer_lat DOUBLE PRECISION;
+ALTER TABLE online_orders ADD COLUMN IF NOT EXISTS customer_lng DOUBLE PRECISION;
+ALTER TABLE online_orders ADD COLUMN IF NOT EXISTS delivery_distance_km DOUBLE PRECISION;
+ALTER TABLE online_orders ADD COLUMN IF NOT EXISTS delivery_estimated_minutes INTEGER;
+ALTER TABLE online_orders ADD COLUMN IF NOT EXISTS customer_account_id TEXT;
+
+ALTER TABLE online_deliveries ADD COLUMN IF NOT EXISTS courier_id TEXT;
+ALTER TABLE online_deliveries ADD COLUMN IF NOT EXISTS distance_km DOUBLE PRECISION;
+ALTER TABLE online_deliveries ADD COLUMN IF NOT EXISTS customer_lat DOUBLE PRECISION;
+ALTER TABLE online_deliveries ADD COLUMN IF NOT EXISTS customer_lng DOUBLE PRECISION;
+ALTER TABLE online_deliveries ADD COLUMN IF NOT EXISTS courier_wage_rial BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE online_deliveries ADD COLUMN IF NOT EXISTS courier_tip_rial BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE online_deliveries ADD COLUMN IF NOT EXISTS cod_expected_rial BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE online_deliveries ADD COLUMN IF NOT EXISTS cod_collected_rial BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE online_deliveries ADD COLUMN IF NOT EXISTS cod_method TEXT;
+ALTER TABLE online_deliveries ADD COLUMN IF NOT EXISTS cod_settled BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE online_deliveries ADD COLUMN IF NOT EXISTS wage_settled BOOLEAN NOT NULL DEFAULT FALSE;
+
+CREATE TABLE IF NOT EXISTS online_customer_accounts (
+  id TEXT PRIMARY KEY,
+  mobile TEXT NOT NULL UNIQUE,
+  full_name TEXT NOT NULL DEFAULT '',
+  birthday_jalali TEXT NOT NULL DEFAULT '',
+  default_branch_id TEXT,
+  saved_addresses_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  marketing_sms_opt_in BOOLEAN NOT NULL DEFAULT FALSE,
+  mobile_verified BOOLEAN NOT NULL DEFAULT FALSE,
+  verified_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_online_customer_accounts_mobile
+  ON online_customer_accounts (mobile);
+
+CREATE TABLE IF NOT EXISTS online_customer_otps (
+  id TEXT PRIMARY KEY,
+  mobile TEXT NOT NULL,
+  otp_hash TEXT NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  expires_at TIMESTAMPTZ NOT NULL,
+  consumed_at TIMESTAMPTZ,
+  ip_address TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_online_customer_otps_mobile
+  ON online_customer_otps (mobile, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS online_customer_sessions (
+  token_hash TEXT PRIMARY KEY,
+  customer_id TEXT NOT NULL REFERENCES online_customer_accounts(id) ON DELETE CASCADE,
+  mobile TEXT NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL,
+  ip_address TEXT,
+  user_agent TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_online_customer_sessions_customer
+  ON online_customer_sessions (customer_id);
+CREATE INDEX IF NOT EXISTS idx_online_customer_sessions_expires
+  ON online_customer_sessions (expires_at);
+
+CREATE TABLE IF NOT EXISTS online_couriers (
+  id TEXT PRIMARY KEY,
+  branch_id TEXT NOT NULL,
+  full_name TEXT NOT NULL,
+  mobile TEXT NOT NULL,
+  national_id TEXT NOT NULL DEFAULT '',
+  vehicle_type TEXT NOT NULL DEFAULT 'motor',
+  vehicle_plate TEXT NOT NULL DEFAULT '',
+  employment_type TEXT NOT NULL DEFAULT 'inhouse_commission',
+  pay_model TEXT NOT NULL DEFAULT 'percent_of_fee',
+  fixed_trip_wage_rial BIGINT NOT NULL DEFAULT 300000,
+  commission_percent DOUBLE PRECISION NOT NULL DEFAULT 80,
+  per_km_wage_rial BIGINT NOT NULL DEFAULT 80000,
+  base_monthly_salary_rial BIGINT NOT NULL DEFAULT 0,
+  bank_name TEXT NOT NULL DEFAULT '',
+  bank_card_no TEXT NOT NULL DEFAULT '',
+  bank_iban TEXT NOT NULL DEFAULT '',
+  availability TEXT NOT NULL DEFAULT 'available',
+  is_active BOOLEAN NOT NULL DEFAULT TRUE,
+  notes TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_online_couriers_branch
+  ON online_couriers (branch_id, is_active);
+
+CREATE TABLE IF NOT EXISTS online_courier_settlements (
+  id TEXT PRIMARY KEY,
+  branch_id TEXT NOT NULL,
+  courier_id TEXT NOT NULL REFERENCES online_couriers(id) ON DELETE CASCADE,
+  courier_name TEXT NOT NULL,
+  type TEXT NOT NULL DEFAULT 'wage_payout',
+  amount_rial BIGINT NOT NULL DEFAULT 0,
+  payment_method TEXT NOT NULL DEFAULT 'bank_transfer',
+  reference_no TEXT NOT NULL DEFAULT '',
+  note TEXT NOT NULL DEFAULT '',
+  linked_order_ids_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  linked_expense_id TEXT,
+  linked_treasury_id TEXT,
+  created_by TEXT NOT NULL DEFAULT 'admin',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_online_courier_settlements_branch
+  ON online_courier_settlements (branch_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_online_courier_settlements_courier
+  ON online_courier_settlements (courier_id, created_at DESC);
+
+
 

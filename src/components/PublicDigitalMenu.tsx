@@ -30,6 +30,7 @@ import {
   deriveEditorialTheme,
   resolveCategoryStudioArtwork,
 } from './PublicEditorialVisuals';
+import { OfflineStatusBanner, PWAInstallButton } from './ui/PWAInstallButton';
 
 const LANG_STORAGE_KEY = 'gatan_public_menu_lang';
 
@@ -802,6 +803,9 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
           aria-hidden="true"
         />
 
+        {/* Offline PWA Status Indicator */}
+        <OfflineStatusBanner variant="editorial" />
+
         {/* ================= 3-ZONE EDITORIAL HEADER ================= */}
         <header className="relative z-20 w-full">
           <div className="max-w-6xl mx-auto h-16 sm:h-[74px] px-5 sm:px-8 flex items-center justify-between gap-6">
@@ -829,7 +833,12 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
             </div>
 
             {/* Zone 2: Clean Typographic Navigation Utilities */}
-            <div className="flex items-center gap-4 sm:gap-6">
+            <div className="flex items-center gap-3 sm:gap-5">
+              <PWAInstallButton
+                variant="editorial"
+                compact
+                label={lang === 'en' ? 'Install App' : 'نصب اپ'}
+              />
               <button
                 type="button"
                 onClick={() => {

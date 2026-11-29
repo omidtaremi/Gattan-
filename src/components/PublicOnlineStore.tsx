@@ -28,6 +28,13 @@ import {
   ArrowRight,
   Phone,
   RefreshCw,
+  User,
+  Navigation,
+  Crosshair,
+  ShieldCheck,
+  Calendar,
+  Loader2,
+  BookmarkPlus,
 } from 'lucide-react';
 import {
   ALLERGEN_OPTIONS,
@@ -40,18 +47,29 @@ import {
   ORDER_STATUS_LABELS,
   PAYMENT_METHOD_LABELS,
   PAYMENT_STATUS_LABELS,
+  calculateAutoDeliveryQuote,
+  findNearestBranch,
+  isValidGeoCoord,
   isValidIranianMobile,
   normalizeIranianMobile,
+  type AutoDeliveryQuote,
   type FulfillmentType,
   type OnlineOrderRecord,
   type OnlinePaymentMethod,
   type PublicShopCatalogPayload,
   type PublicShopProduct,
+  type ShopBranchGeoInfo,
+  type ShopCustomerAddress,
+  type ShopCustomerProfile,
 } from '../shared/onlineStore';
 import {
+  fetchAutoDeliveryQuoteApi,
+  fetchPublicBranchesGeoApi,
   fetchPublicShopCatalog,
+  fetchShopCustomerMeApi,
   submitPublicOnlineOrder,
   trackPublicOrderApi,
+  updateShopCustomerProfileApi,
 } from '../services/onlineStoreService';
 import { fetchPublicBranches } from '../services/postgresSyncService';
 import { getLocalBranches, loadDatabaseAsync } from '../db';
@@ -64,6 +82,10 @@ import {
   deriveEditorialTheme,
   resolveCategoryStudioArtwork,
 } from './PublicEditorialVisuals';
+import { LocationMapPicker } from './LocationMapPicker';
+import { ShopCustomerAccountModal } from './ShopCustomerAccountModal';
+import { ShopNearestBranchModal } from './ShopNearestBranchModal';
+import { OfflineStatusBanner, PWAInstallButton } from './ui/PWAInstallButton';
 
 interface CartEntry {
   key: string;
@@ -136,11 +158,27 @@ export default function PublicOnlineStore({
   const [failedProductImages, setFailedProductImages] = useState<Record<string, boolean>>({});
   const [failedFallbackImages, setFailedFallbackImages] = useState<Record<string, boolean>>({});
 
+  // Customer Account (SMS OTP Auth)
+  const [customer, setCustomer] = useState<ShopCustomerProfile | null>(null);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [authReasonBanner, setAuthReasonBanner] = useState<string | null>(null);
+  const [pendingCheckoutAfterAuth, setPendingCheckoutAfterAuth] = useState(false);
+
+  // Nearest Branch & Map Location / Auto Delivery Quote
+  const [branchesGeo, setBranchesGeo] = useState<ShopBranchGeoInfo[]>([]);
+  const [nearestBranchModalOpen, setNearestBranchModalOpen] = useState(false);
+  const [customerLat, setCustomerLat] = useState<number | null>(null);
+  const [customerLng, setCustomerLng] = useState<number | null>(null);
+  const [selectedSavedAddrId, setSelectedSavedAddrId] = useState<string>('');
+  const [saveAddressToProfile, setSaveAddressToProfile] = useState(true);
+  const [newAddressLabel, setNewAddressLabel] = useState('منزل');
+  const [autoQuote, setAutoQuote] = useState<AutoDeliveryQuote | null>(null);
+  const [quoteLoading, setQuoteLoading] = useState(false);
+
   // Checkout Form
   const [fulfillmentType, setFulfillmentType] = useState<FulfillmentType>('delivery');
   const [customerName, setCustomerName] = useState('');
   const [customerMobile, setCustomerMobile] = useState('');
-  const [deliveryZoneId, setDeliveryZoneId] = useState('');
   const [deliveryAddress, setDeliveryAddress] = useState('');
   const [deliveryNotes, setDeliveryNotes] = useState('');
   const [requestedSlot, setRequestedSlot] = useState('');
@@ -252,7 +290,7 @@ export default function PublicOnlineStore({
     };
   }, [detailProduct, cartOpen]);
 
-  // Load branches list
+  // Load branches list + geo directory + existing authenticated customer session
   useEffect(() => {
     let active = true;
     fetchPublicBranches()
@@ -270,6 +308,38 @@ export default function PublicOnlineStore({
           setBranches(local.map((b) => ({ id: b.id, name: b.name, slug: b.slug })));
         }
       });
+
+    fetchPublicBranchesGeoApi()
+      .then((res) => {
+        if (active && Array.isArray(res.branches)) {
+          setBranchesGeo(res.branches);
+        }
+      })
+      .catch(() => {
+        // non-blocking
+      });
+
+    fetchShopCustomerMeApi()
+      .then((res) => {
+        if (!active || !res.customer) return;
+        const prof = res.customer;
+        setCustomer(prof);
+        setCustomerName((prev) => prev || prof.fullName || '');
+        setCustomerMobile(prof.mobile || '');
+        setMarketingSmsOptIn(Boolean(prof.marketingSmsOptIn));
+        const defAddr =
+          prof.savedAddresses.find((a) => a.isDefault) || prof.savedAddresses[0] || null;
+        if (defAddr && isValidGeoCoord(defAddr.lat, defAddr.lng)) {
+          setCustomerLat((prev) => (prev === null ? defAddr.lat : prev));
+          setCustomerLng((prev) => (prev === null ? defAddr.lng : prev));
+          setDeliveryAddress((prev) => prev || defAddr.address || '');
+          setSelectedSavedAddrId((prev) => prev || defAddr.id);
+        }
+      })
+      .catch(() => {
+        // guest visitor
+      });
+
     return () => {
       active = false;
     };
@@ -395,8 +465,6 @@ export default function PublicOnlineStore({
 
       const s = finalCatalog.settings;
       if (!s.allowDelivery && s.allowPickup) setFulfillmentType('pickup');
-      const activeZone = s.deliveryZones.find((z) => z.isActive);
-      if (activeZone) setDeliveryZoneId((prev) => prev || activeZone.id);
       if (s.timeSlots.length > 0) setRequestedSlot((prev) => prev || s.timeSlots[0]);
       if (finalCatalog.availablePaymentMethods.length > 0) {
         setPaymentMethod((prev) =>
@@ -591,7 +659,35 @@ export default function PublicOnlineStore({
     });
   }, [catalog, activeCategoryId, onlyAvailable, searchQuery]);
 
-  const cartSummary = useMemo(() => {
+  const activeBranchCoords = useMemo(() => {
+    if (catalog && isValidGeoCoord(catalog.settings.branchLat, catalog.settings.branchLng)) {
+      return {
+        lat: Number(catalog.settings.branchLat),
+        lng: Number(catalog.settings.branchLng),
+        name: catalog.branchName,
+      };
+    }
+    const geoMatch = branchesGeo.find(
+      (b) => b.id === catalog?.branchId || b.slug === selectedBranch
+    );
+    if (geoMatch && isValidGeoCoord(geoMatch.lat, geoMatch.lng)) {
+      return {
+        lat: Number(geoMatch.lat),
+        lng: Number(geoMatch.lng),
+        name: geoMatch.name,
+      };
+    }
+    return null;
+  }, [catalog, branchesGeo, selectedBranch]);
+
+  const activeBranchDistanceKm = useMemo(() => {
+    if (!isValidGeoCoord(customerLat, customerLng) || branchesGeo.length === 0) return null;
+    const ranked = findNearestBranch(branchesGeo, Number(customerLat), Number(customerLng));
+    const current = ranked.find((r) => r.id === catalog?.branchId);
+    return current?.roadDistanceKm ?? null;
+  }, [customerLat, customerLng, branchesGeo, catalog?.branchId]);
+
+  const cartItemsStats = useMemo(() => {
     let itemsCount = 0;
     let subtotalRial = 0;
     for (const c of cart) {
@@ -599,22 +695,69 @@ export default function PublicOnlineStore({
       const optDelta = c.selectedOptionLabels.reduce((s, o) => s + o.priceDeltaRial, 0);
       subtotalRial += (c.product.priceRial + optDelta) * c.quantity;
     }
+    return { itemsCount, subtotalRial };
+  }, [cart]);
 
-    const zones = catalog?.settings.deliveryZones.filter((z) => z.isActive) || [];
-    const selectedZone = zones.find((z) => z.id === deliveryZoneId) || zones[0];
-    let deliveryFeeRial = 0;
-    if (fulfillmentType === 'delivery' && selectedZone) {
-      deliveryFeeRial =
-        selectedZone.freeAboveRial > 0 && subtotalRial >= selectedZone.freeAboveRial
-          ? 0
-          : selectedZone.feeRial;
+  // Automatic delivery quote calculation from active branch to customer map pin
+  useEffect(() => {
+    if (
+      fulfillmentType !== 'delivery' ||
+      !catalog ||
+      !isValidGeoCoord(customerLat, customerLng)
+    ) {
+      setAutoQuote(null);
+      setQuoteLoading(false);
+      return;
     }
+
+    const latNum = Number(customerLat);
+    const lngNum = Number(customerLng);
+    const immediate = calculateAutoDeliveryQuote({
+      settings: catalog.settings,
+      customerLat: latNum,
+      customerLng: lngNum,
+      subtotalRial: cartItemsStats.subtotalRial,
+    });
+    setAutoQuote(immediate);
+
+    let cancelled = false;
+    setQuoteLoading(true);
+    const timer = setTimeout(() => {
+      fetchAutoDeliveryQuoteApi({
+        branchId: catalog.branchId,
+        customerLat: latNum,
+        customerLng: lngNum,
+        subtotalRial: cartItemsStats.subtotalRial,
+      })
+        .then((res) => {
+          if (!cancelled && res.quote) setAutoQuote(res.quote);
+        })
+        .catch(() => {
+          // keep immediate local quote if offline
+        })
+        .finally(() => {
+          if (!cancelled) setQuoteLoading(false);
+        });
+    }, 220);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [fulfillmentType, catalog, customerLat, customerLng, cartItemsStats.subtotalRial]);
+
+  const cartSummary = useMemo(() => {
+    const { itemsCount, subtotalRial } = cartItemsStats;
+    const deliveryFeeRial =
+      fulfillmentType === 'delivery' && autoQuote?.deliverable ? autoQuote.feeRial : 0;
     const packagingFeeRial = catalog?.settings.packagingFeeRial || 0;
     const totalRial = subtotalRial + deliveryFeeRial + packagingFeeRial;
 
     const freeThresholdRial =
-      fulfillmentType === 'delivery' && selectedZone && selectedZone.freeAboveRial > 0
-        ? selectedZone.freeAboveRial
+      fulfillmentType === 'delivery' &&
+      catalog?.settings.deliveryFreeAboveRial &&
+      catalog.settings.deliveryFreeAboveRial > 0
+        ? catalog.settings.deliveryFreeAboveRial
         : 0;
     const remainingForFreeDelivery =
       freeThresholdRial > 0 ? Math.max(0, freeThresholdRial - subtotalRial) : 0;
@@ -625,16 +768,79 @@ export default function PublicOnlineStore({
       deliveryFeeRial,
       packagingFeeRial,
       totalRial,
-      selectedZone,
       freeThresholdRial,
       remainingForFreeDelivery,
     };
-  }, [cart, catalog, deliveryZoneId, fulfillmentType]);
+  }, [cartItemsStats, catalog, fulfillmentType, autoQuote]);
+
+  const handleCustomerAuthChange = (nextCustomer: ShopCustomerProfile | null) => {
+    setCustomer(nextCustomer);
+    if (nextCustomer) {
+      setCustomerName(nextCustomer.fullName || '');
+      setCustomerMobile(nextCustomer.mobile || '');
+      setMarketingSmsOptIn(Boolean(nextCustomer.marketingSmsOptIn));
+      const defAddr =
+        nextCustomer.savedAddresses.find((a) => a.isDefault) ||
+        nextCustomer.savedAddresses[0] ||
+        null;
+      if (defAddr && !isValidGeoCoord(customerLat, customerLng)) {
+        setCustomerLat(defAddr.lat);
+        setCustomerLng(defAddr.lng);
+        setDeliveryAddress((prev) => prev || defAddr.address);
+        setSelectedSavedAddrId(defAddr.id);
+      }
+      if (pendingCheckoutAfterAuth && nextCustomer.fullName.trim().length >= 2) {
+        setPendingCheckoutAfterAuth(false);
+        setAuthReasonBanner(null);
+        setAuthModalOpen(false);
+        setCheckoutError(null);
+        setView('checkout');
+        if (typeof window !== 'undefined') window.scrollTo({ top: 0, behavior: 'smooth' });
+      }
+    } else {
+      setPendingCheckoutAfterAuth(false);
+    }
+  };
+
+  const handleApplySavedAddress = (addr: ShopCustomerAddress) => {
+    setSelectedSavedAddrId(addr.id);
+    setCustomerLat(addr.lat);
+    setCustomerLng(addr.lng);
+    setDeliveryAddress(addr.address);
+    setSaveAddressToProfile(false);
+  };
+
+  const handleProceedToCheckout = () => {
+    setCheckoutError(null);
+    const loginRequired = catalog?.settings.requireCustomerLogin !== false;
+    if (loginRequired && (!customer || customer.fullName.trim().length < 2)) {
+      setPendingCheckoutAfterAuth(true);
+      setAuthReasonBanner(
+        'برای ثبت سفارش آنلاین، لطفاً ابتدا شماره موبایل خود را با کد پیامکی تأیید و نام خود را تکمیل کنید.'
+      );
+      setCartOpen(false);
+      setAuthModalOpen(true);
+      return;
+    }
+    setCartOpen(false);
+    setView('checkout');
+    if (typeof window !== 'undefined') {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  };
 
   const handleCheckoutSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!catalog) return;
     setCheckoutError(null);
+
+    const loginRequired = catalog.settings.requireCustomerLogin !== false;
+    if (loginRequired && (!customer || customer.fullName.trim().length < 2)) {
+      setPendingCheckoutAfterAuth(true);
+      setAuthReasonBanner('برای ثبت نهایی سفارش، احراز هویت پیامکی مشتری الزامی است.');
+      setAuthModalOpen(true);
+      return;
+    }
 
     if (cart.length === 0) {
       setCheckoutError('سبد خرید شما خالی است.');
@@ -646,18 +852,34 @@ export default function PublicOnlineStore({
       );
       return;
     }
-    if (customerName.trim().length < 2) {
+    const finalName = (customerName || customer?.fullName || '').trim();
+    if (finalName.length < 2) {
       setCheckoutError('لطفاً نام و نام خانوادگی خود را وارد کنید.');
       return;
     }
-    const normMobile = normalizeIranianMobile(customerMobile);
+    const normMobile = normalizeIranianMobile(customer?.mobile || customerMobile);
     if (!isValidIranianMobile(normMobile)) {
       setCheckoutError('شماره موبایل معتبر نیست (مثال: 09123456789).');
       return;
     }
-    if (fulfillmentType === 'delivery' && deliveryAddress.trim().length < 8) {
-      setCheckoutError('لطفاً آدرس دقیق تحویل را وارد کنید.');
-      return;
+    if (fulfillmentType === 'delivery') {
+      if (!isValidGeoCoord(customerLat, customerLng)) {
+        setCheckoutError(
+          'لطفاً موقعیت تحویل را روی نقشه انتخاب کنید تا هزینه ارسال پیک به‌صورت خودکار محاسبه شود.'
+        );
+        return;
+      }
+      if (autoQuote && !autoQuote.deliverable) {
+        setCheckoutError(
+          autoQuote.reason ||
+            'موقعیت انتخابی خارج از محدوده ارسال این شعبه است. می‌توانید نزدیک‌ترین شعبه را انتخاب کنید.'
+        );
+        return;
+      }
+      if (deliveryAddress.trim().length < 8) {
+        setCheckoutError('لطفاً آدرس کامل تحویل (پلاک و واحد) را وارد کنید.');
+        return;
+      }
     }
 
     setSubmitting(true);
@@ -665,13 +887,15 @@ export default function PublicOnlineStore({
       const resp = await submitPublicOnlineOrder({
         branchId: catalog.branchId,
         idempotencyKey: checkoutIdempotencyKey,
-        customerName: customerName.trim(),
+        customerName: finalName,
         customerMobile: normMobile,
+        customerBirthdayJalali: customer?.birthdayJalali || undefined,
         fulfillmentType,
         paymentMethod,
-        deliveryZoneId: fulfillmentType === 'delivery' ? deliveryZoneId : undefined,
         deliveryAddress: fulfillmentType === 'delivery' ? deliveryAddress.trim() : undefined,
         deliveryNotes: deliveryNotes.trim(),
+        customerLat: fulfillmentType === 'delivery' ? Number(customerLat) : undefined,
+        customerLng: fulfillmentType === 'delivery' ? Number(customerLng) : undefined,
         requestedSlot,
         marketingSmsOptIn,
         items: cart.map((c) => ({
@@ -682,6 +906,39 @@ export default function PublicOnlineStore({
         })),
         fallbackErpData: serverMode === 'local' ? localFallbackErp : undefined,
       });
+
+      // Optionally save new map location to customer profile in background
+      if (
+        customer &&
+        fulfillmentType === 'delivery' &&
+        saveAddressToProfile &&
+        isValidGeoCoord(customerLat, customerLng) &&
+        deliveryAddress.trim().length >= 8
+      ) {
+        const alreadyExists = customer.savedAddresses.some(
+          (a) =>
+            Math.abs(a.lat - Number(customerLat)) < 0.0005 &&
+            Math.abs(a.lng - Number(customerLng)) < 0.0005
+        );
+        if (!alreadyExists && customer.savedAddresses.length < 10) {
+          const nextAddresses: ShopCustomerAddress[] = [
+            ...customer.savedAddresses,
+            {
+              id: `addr-${Date.now().toString(36)}`,
+              label: newAddressLabel.trim() || 'آدرس جدید',
+              address: deliveryAddress.trim(),
+              lat: Number(customerLat),
+              lng: Number(customerLng),
+              isDefault: customer.savedAddresses.length === 0,
+            },
+          ];
+          updateShopCustomerProfileApi({ savedAddresses: nextAddresses })
+            .then((u) => {
+              if (u.customer) setCustomer(u.customer);
+            })
+            .catch(() => {});
+        }
+      }
 
       setCart([]);
       setCheckoutIdempotencyKey(generateIdempotencyKey());
@@ -994,6 +1251,9 @@ export default function PublicOnlineStore({
           aria-hidden="true"
         />
 
+        {/* Offline PWA Banner */}
+        <OfflineStatusBanner variant="editorial" />
+
         {/* ================= 3-ZONE EDITORIAL TOP BAR ================= */}
         <header
           className="sticky top-0 z-30 backdrop-blur-xl"
@@ -1002,12 +1262,12 @@ export default function PublicOnlineStore({
             borderBottom: `1px solid ${theme.hairline}`,
           }}
         >
-          <div className="max-w-6xl mx-auto px-4 sm:px-8 h-16 flex items-center justify-between gap-6">
+          <div className="max-w-6xl mx-auto px-3 sm:px-8 h-16 flex items-center justify-between gap-2 sm:gap-4">
             {/* Zone 1: Single-line Brand Wordmark */}
             <button
               type="button"
               onClick={() => navigateTo('shop')}
-              className="flex items-center gap-2.5 text-right cursor-pointer min-w-0 shrink-0"
+              className="flex items-center gap-2 text-right cursor-pointer min-w-0 shrink-0"
             >
               {catalog?.appearance.logoUrl && !logoFailed ? (
                 <img
@@ -1018,17 +1278,17 @@ export default function PublicOnlineStore({
                   className="w-8 h-8 rounded-full object-cover shrink-0"
                 />
               ) : null}
-              <span className="font-bold text-[15px] sm:text-[17px] tracking-tight whitespace-nowrap truncate max-w-[160px] sm:max-w-none">
+              <span className="font-bold text-[14px] sm:text-[16px] tracking-tight whitespace-nowrap truncate max-w-[125px] sm:max-w-none">
                 {catalog?.appearance.cafeNameFa || 'فروشگاه آنلاین گاتان'}
               </span>
             </button>
 
-            {/* Zone 2: Clean Single-Line Nav Links */}
-            <nav className="flex items-center gap-4 sm:gap-7 text-xs sm:text-[13px] font-medium">
+            {/* Zone 2: Clean Single-Line Nav Links + Nearest Branch Button */}
+            <nav className="flex items-center gap-3 sm:gap-5 text-xs sm:text-[13px] font-medium">
               <button
                 type="button"
                 onClick={() => navigateTo('shop')}
-                className="cursor-pointer transition-opacity whitespace-nowrap shrink-0 hover:opacity-100"
+                className="hidden md:inline-block cursor-pointer transition-opacity whitespace-nowrap shrink-0 hover:opacity-100"
                 style={{
                   color: view === 'shop' ? theme.ink : theme.inkSubtle,
                   fontWeight: view === 'shop' ? 700 : 500,
@@ -1045,37 +1305,60 @@ export default function PublicOnlineStore({
                   fontWeight: view === 'track' ? 700 : 500,
                 }}
               >
-                پیگیری سفارش
+                پیگیری
               </button>
               <a
                 href={selectedBranch ? `/menu/${encodeURIComponent(selectedBranch)}` : '/menu'}
-                className="hidden sm:inline-block transition-opacity whitespace-nowrap shrink-0 hover:opacity-100"
+                className="hidden lg:inline-block transition-opacity whitespace-nowrap shrink-0 hover:opacity-100"
                 style={{ color: theme.inkSubtle }}
               >
                 منوی دیجیتال
               </a>
-              {branches.length > 1 && (
-                <select
-                  value={selectedBranch || catalog?.branchId || ''}
-                  onChange={(e) => {
-                    setSelectedBranch(e.target.value);
-                    setCart([]);
-                  }}
-                  aria-label="انتخاب شعبه"
-                  className="hidden md:block text-xs px-2.5 py-1.5 rounded-lg border bg-white/75 cursor-pointer focus:outline-none"
-                  style={{ borderColor: theme.hairline, color: theme.ink }}
-                >
-                  {branches.map((b) => (
-                    <option key={b.id} value={b.slug || b.id}>
-                      {b.name}
-                    </option>
-                  ))}
-                </select>
-              )}
+              <button
+                type="button"
+                onClick={() => setNearestBranchModalOpen(true)}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-[11.5px] font-semibold cursor-pointer transition-colors hover:bg-white/80 whitespace-nowrap"
+                style={{ borderColor: theme.hairline, backgroundColor: theme.surface, color: theme.ink }}
+                title="انتخاب نزدیک‌ترین شعبه روی نقشه"
+              >
+                <Navigation className="w-3.5 h-3.5 shrink-0" style={{ color: theme.accent }} />
+                <span className="max-w-[92px] sm:max-w-[140px] truncate">
+                  {catalog?.branchName || 'شعبه نزدیک'}
+                </span>
+                {activeBranchDistanceKm !== null && (
+                  <span className="hidden sm:inline text-[10.5px] tabular-nums" style={{ color: theme.inkSubtle }}>
+                    ({toFaDigits(activeBranchDistanceKm)} ک‌م)
+                  </span>
+                )}
+              </button>
             </nav>
 
-            {/* Zone 3: Single Primary Action (Shopping Bag) */}
-            <div className="shrink-0">
+            {/* Zone 3: PWA Install + Customer Account + Shopping Bag */}
+            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+              <div className="hidden sm:block">
+                <PWAInstallButton variant="editorial" compact label="نصب اپ" />
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setAuthReasonBanner(null);
+                  setPendingCheckoutAfterAuth(false);
+                  setAuthModalOpen(true);
+                }}
+                className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-2 rounded-xl border text-xs font-semibold cursor-pointer transition-colors hover:bg-white whitespace-nowrap shrink-0"
+                style={{ borderColor: theme.hairline, backgroundColor: theme.surface, color: theme.ink }}
+                title={customer ? 'حساب کاربری و سفارش‌ها' : 'ورود یا ثبت‌نام با پیامک'}
+              >
+                <User className="w-3.5 h-3.5" style={{ color: customer ? '#15803d' : theme.accent }} />
+                <span className="hidden sm:inline max-w-[95px] truncate">
+                  {customer ? customer.fullName.split(' ')[0] || 'حساب من' : 'ورود / عضویت'}
+                </span>
+                {customer && (
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-600 shrink-0" aria-hidden="true" />
+                )}
+              </button>
+
               <motion.button
                 type="button"
                 whileHover={{ y: -1 }}
@@ -1084,7 +1367,7 @@ export default function PublicOnlineStore({
                   if (view !== 'shop') navigateTo('shop');
                   setCartOpen(true);
                 }}
-                className="relative flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold cursor-pointer whitespace-nowrap shrink-0"
+                className="relative flex items-center gap-1.5 sm:gap-2 px-3 sm:px-4 py-2 rounded-xl text-xs font-bold cursor-pointer whitespace-nowrap shrink-0"
                 style={{ backgroundColor: theme.ink, color: theme.buttonText }}
               >
                 <ShoppingBag className="w-4 h-4" />
@@ -1574,15 +1857,100 @@ export default function PublicOnlineStore({
                         </div>
                       </div>
 
-                      {/* 2. Customer Info & Address */}
+                      {/* 2. Customer Info & Map Address */}
                       <div
                         className="rounded-[22px] p-5 sm:p-6 space-y-4"
                         style={{ backgroundColor: theme.surface, boxShadow: theme.cardShadow }}
                       >
-                        <h2 className="font-bold text-sm">۲. مشخصات گیرنده و زمان تحویل</h2>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <h2 className="font-bold text-sm">۲. مشخصات مشتری و موقعیت تحویل</h2>
+                          {customer && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setAuthReasonBanner(null);
+                                setAuthModalOpen(true);
+                              }}
+                              className="text-[11.5px] font-semibold underline underline-offset-4 cursor-pointer"
+                              style={{ color: theme.accent }}
+                            >
+                              ویرایش پروفایل و تاریخ تولد
+                            </button>
+                          )}
+                        </div>
+
+                        {/* Mandatory SMS Auth Gate or Verified Customer Card */}
+                        {catalog.settings.requireCustomerLogin !== false &&
+                        (!customer || customer.fullName.trim().length < 2) ? (
+                          <div
+                            className="p-4 rounded-2xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                            style={{
+                              borderColor: theme.accent,
+                              backgroundColor: theme.accentSoft,
+                            }}
+                          >
+                            <div className="space-y-1 text-xs">
+                              <div className="font-bold flex items-center gap-1.5">
+                                <ShieldCheck className="w-4 h-4" style={{ color: theme.accent }} />
+                                <span>ورود و تأیید پیامکی موبایل برای ثبت سفارش الزامی است</span>
+                              </div>
+                              <p className="text-[11.5px]" style={{ color: theme.inkMuted }}>
+                                با تأیید سریع شماره موبایل، اطلاعات پروفایل، تاریخ تولد و آدرس‌های نقشه شما ذخیره می‌شود.
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setPendingCheckoutAfterAuth(true);
+                                setAuthReasonBanner('برای تکمیل سفارش، شماره موبایل خود را با کد پیامکی تأیید کنید.');
+                                setAuthModalOpen(true);
+                              }}
+                              className="px-4 py-2.5 rounded-xl text-xs font-bold cursor-pointer whitespace-nowrap shrink-0"
+                              style={{ backgroundColor: theme.ink, color: theme.buttonText }}
+                            >
+                              ورود / ثبت‌نام پیامکی
+                            </button>
+                          </div>
+                        ) : customer ? (
+                          <div
+                            className="p-3.5 rounded-2xl border flex flex-wrap items-center justify-between gap-3 text-xs"
+                            style={{ borderColor: theme.hairline, backgroundColor: theme.canvas }}
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <div className="w-9 h-9 rounded-full bg-emerald-100 text-emerald-700 flex items-center justify-center shrink-0">
+                                <ShieldCheck className="w-4 h-4" />
+                              </div>
+                              <div className="min-w-0">
+                                <div className="font-bold truncate">{customer.fullName}</div>
+                                <div className="text-[11px] flex flex-wrap items-center gap-2" style={{ color: theme.inkMuted }}>
+                                  <span dir="ltr" className="font-mono">
+                                    {toFaDigits(customer.mobile)}
+                                  </span>
+                                  <span className="text-emerald-700 font-semibold">تأیید پیامکی</span>
+                                  {customer.birthdayJalali ? (
+                                    <span className="inline-flex items-center gap-1">
+                                      <Calendar className="w-3 h-3" style={{ color: theme.accent }} />
+                                      تولد: {toFaDigits(customer.birthdayJalali)}
+                                    </span>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      onClick={() => setAuthModalOpen(true)}
+                                      className="underline cursor-pointer"
+                                      style={{ color: theme.accent }}
+                                    >
+                                      ثبت تاریخ تولد
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+                        ) : null}
+
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                           <div>
-                            <label className="block text-xs font-medium mb-1.5">نام و نام خانوادگی *</label>
+                            <label className="block text-xs font-medium mb-1.5">نام گیرنده *</label>
                             <input
                               type="text"
                               required
@@ -1599,10 +1967,15 @@ export default function PublicOnlineStore({
                               type="tel"
                               dir="ltr"
                               required
-                              value={customerMobile}
-                              onChange={(e) => setCustomerMobile(e.target.value)}
+                              readOnly={Boolean(customer)}
+                              value={customer ? customer.mobile : customerMobile}
+                              onChange={(e) => {
+                                if (!customer) setCustomerMobile(e.target.value);
+                              }}
                               placeholder="09123456789"
-                              className="w-full px-3.5 py-2.5 rounded-xl border text-sm text-left focus:outline-none"
+                              className={`w-full px-3.5 py-2.5 rounded-xl border text-sm text-left focus:outline-none ${
+                                customer ? 'opacity-80 cursor-not-allowed' : ''
+                              }`}
                               style={{ borderColor: theme.hairline, backgroundColor: theme.canvas, color: theme.ink }}
                             />
                           </div>
@@ -1616,40 +1989,183 @@ export default function PublicOnlineStore({
                               animate={{ opacity: 1, y: 0 }}
                               exit={{ opacity: 0, y: -6 }}
                               transition={{ duration: 0.2 }}
-                              className="space-y-3.5"
+                              className="space-y-4"
                             >
-                              {catalog.settings.deliveryZones.filter((z) => z.isActive).length > 0 && (
-                                <div>
-                                  <label className="block text-xs font-medium mb-1.5">محدوده ارسال پیک *</label>
-                                  <select
-                                    value={deliveryZoneId}
-                                    onChange={(e) => setDeliveryZoneId(e.target.value)}
-                                    className="w-full px-3.5 py-2.5 rounded-xl border text-sm focus:outline-none"
-                                    style={{ borderColor: theme.hairline, backgroundColor: theme.canvas, color: theme.ink }}
-                                  >
-                                    {catalog.settings.deliveryZones
-                                      .filter((z) => z.isActive)
-                                      .map((z) => (
-                                        <option key={z.id} value={z.id}>
-                                          {z.name} — {formatMoneyFa(z.feeRial, currencyMode)} (حدود{' '}
-                                          {toFaDigits(z.estimatedMinutes)} دقیقه)
-                                        </option>
-                                      ))}
-                                  </select>
+                              {/* Saved Customer Addresses Quick Selector */}
+                              {customer && customer.savedAddresses.length > 0 && (
+                                <div className="space-y-2">
+                                  <div className="text-xs font-semibold" style={{ color: theme.inkMuted }}>
+                                    آدرس‌های ذخیره‌شده شما
+                                  </div>
+                                  <div className="flex flex-wrap gap-2">
+                                    {customer.savedAddresses.map((addr) => {
+                                      const active = selectedSavedAddrId === addr.id;
+                                      return (
+                                        <button
+                                          key={addr.id}
+                                          type="button"
+                                          onClick={() => handleApplySavedAddress(addr)}
+                                          className="px-3 py-2 rounded-xl border text-right text-xs cursor-pointer transition-colors max-w-full"
+                                          style={{
+                                            borderColor: active ? theme.accent : theme.hairline,
+                                            backgroundColor: active ? theme.accentSoft : theme.canvas,
+                                          }}
+                                        >
+                                          <div className="font-bold flex items-center gap-1">
+                                            <MapPin className="w-3.5 h-3.5 shrink-0" style={{ color: theme.accent }} />
+                                            <span>{addr.label}</span>
+                                          </div>
+                                          <div className="text-[11px] truncate max-w-[210px] mt-0.5" style={{ color: theme.inkMuted }}>
+                                            {addr.address}
+                                          </div>
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
                                 </div>
                               )}
+
+                              {/* Interactive OpenStreetMap Pin Picker */}
+                              <div className="space-y-1.5">
+                                <div className="flex items-center justify-between gap-2">
+                                  <label className="text-xs font-bold flex items-center gap-1.5">
+                                    <Crosshair className="w-3.5 h-3.5" style={{ color: theme.accent }} />
+                                    <span>انتخاب موقعیت تحویل روی نقشه *</span>
+                                  </label>
+                                  <button
+                                    type="button"
+                                    onClick={() => setNearestBranchModalOpen(true)}
+                                    className="text-[11px] font-semibold underline underline-offset-4 cursor-pointer"
+                                    style={{ color: theme.accent }}
+                                  >
+                                    تغییر به نزدیک‌ترین شعبه
+                                  </button>
+                                </div>
+
+                                <LocationMapPicker
+                                  theme="editorial"
+                                  lat={customerLat}
+                                  lng={customerLng}
+                                  activeBranchCoords={activeBranchCoords}
+                                  maxRadiusKm={catalog.settings.deliveryMaxRadiusKm}
+                                  heightClass="h-64 sm:h-72"
+                                  helperText="روی نقشه بزنید یا پین را بکشید؛ هزینه ارسال پیک بر اساس فاصله واقعی از شعبه به‌صورت خودکار محاسبه می‌شود."
+                                  onSelect={({ lat, lng, address }) => {
+                                    setSelectedSavedAddrId('');
+                                    setCustomerLat(lat);
+                                    setCustomerLng(lng);
+                                    if (address && address.trim().length > 4) {
+                                      setDeliveryAddress(address.trim());
+                                    }
+                                  }}
+                                />
+                              </div>
+
+                              {/* Automatic Delivery Fee Calculation Card */}
+                              {!isValidGeoCoord(customerLat, customerLng) ? (
+                                <div
+                                  className="p-3.5 rounded-xl border text-xs flex items-center gap-2"
+                                  style={{ borderColor: theme.hairline, backgroundColor: theme.canvas, color: theme.inkMuted }}
+                                >
+                                  <Navigation className="w-4 h-4 shrink-0" style={{ color: theme.accent }} />
+                                  <span>
+                                    پس از انتخاب موقعیت روی نقشه، مسافت و هزینه ارسال پیک به‌صورت خودکار محاسبه می‌شود.
+                                  </span>
+                                </div>
+                              ) : quoteLoading && !autoQuote ? (
+                                <div
+                                  className="p-3.5 rounded-xl border text-xs flex items-center gap-2"
+                                  style={{ borderColor: theme.hairline, backgroundColor: theme.canvas }}
+                                >
+                                  <Loader2 className="w-4 h-4 animate-spin" style={{ color: theme.accent }} />
+                                  <span>در حال محاسبه هوشمند فاصله و هزینه پیک...</span>
+                                </div>
+                              ) : autoQuote && !autoQuote.deliverable ? (
+                                <div className="p-3.5 rounded-xl border border-rose-200 bg-rose-50 text-rose-900 text-xs space-y-2">
+                                  <div className="font-bold flex items-center gap-1.5">
+                                    <AlertCircle className="w-4 h-4 shrink-0 text-rose-600" />
+                                    <span>{autoQuote.reason || 'خارج از محدوده پوشش ارسال این شعبه'}</span>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={() => setNearestBranchModalOpen(true)}
+                                    className="px-3 py-1.5 rounded-lg bg-rose-700 text-white text-[11px] font-bold cursor-pointer"
+                                  >
+                                    یافتن نزدیک‌ترین شعبه گاتان
+                                  </button>
+                                </div>
+                              ) : autoQuote ? (
+                                <div
+                                  className="p-3.5 rounded-2xl border text-xs space-y-1.5"
+                                  style={{
+                                    borderColor: autoQuote.isFreeDelivery ? '#86efac' : theme.hairline,
+                                    backgroundColor: autoQuote.isFreeDelivery ? '#f0fdf4' : theme.canvas,
+                                  }}
+                                >
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div className="font-bold flex items-center gap-1.5">
+                                      <Truck className="w-4 h-4" style={{ color: theme.accent }} />
+                                      <span>محاسبه خودکار ارسال پیک</span>
+                                      {quoteLoading && <Loader2 className="w-3 h-3 animate-spin opacity-60" />}
+                                    </div>
+                                    <span className="font-bold tabular-nums text-sm" style={{ color: autoQuote.isFreeDelivery ? '#15803d' : theme.ink }}>
+                                      {autoQuote.isFreeDelivery
+                                        ? 'ارسال رایگان'
+                                        : formatMoneyFa(autoQuote.feeRial, currencyMode)}
+                                    </span>
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px]" style={{ color: theme.inkMuted }}>
+                                    <span>فاصله مسیریابی: حدود {toFaDigits(autoQuote.roadDistanceKm)} کیلومتر</span>
+                                    <span>·</span>
+                                    <span>زمان تقریبی تحویل: حدود {toFaDigits(autoQuote.estimatedMinutes)} دقیقه</span>
+                                  </div>
+                                  {autoQuote.tierLabel && (
+                                    <div className="text-[11px]" style={{ color: theme.inkSubtle }}>
+                                      {autoQuote.tierLabel}
+                                    </div>
+                                  )}
+                                </div>
+                              ) : null}
+
                               <div>
-                                <label className="block text-xs font-medium mb-1.5">آدرس کامل تحویل *</label>
+                                <label className="block text-xs font-medium mb-1.5">
+                                  آدرس دقیق تحویل (پلاک، واحد و توضیحات نشانی) *
+                                </label>
                                 <textarea
                                   rows={2}
                                   required
                                   value={deliveryAddress}
                                   onChange={(e) => setDeliveryAddress(e.target.value)}
-                                  placeholder="خیابان، کوچه، پلاک، واحد..."
+                                  placeholder="خیابان، کوچه، پلاک، طبقه و واحد..."
                                   className="w-full px-3.5 py-2.5 rounded-xl border text-sm focus:outline-none"
                                   style={{ borderColor: theme.hairline, backgroundColor: theme.canvas, color: theme.ink }}
                                 />
                               </div>
+
+                              {customer && !selectedSavedAddrId && isValidGeoCoord(customerLat, customerLng) && (
+                                <div className="flex flex-wrap items-center gap-3 pt-0.5">
+                                  <label className="inline-flex items-center gap-2 text-xs cursor-pointer select-none">
+                                    <input
+                                      type="checkbox"
+                                      checked={saveAddressToProfile}
+                                      onChange={(e) => setSaveAddressToProfile(e.target.checked)}
+                                      className="rounded"
+                                    />
+                                    <BookmarkPlus className="w-3.5 h-3.5" style={{ color: theme.accent }} />
+                                    <span>ذخیره این موقعیت در آدرس‌های من</span>
+                                  </label>
+                                  {saveAddressToProfile && (
+                                    <input
+                                      type="text"
+                                      value={newAddressLabel}
+                                      onChange={(e) => setNewAddressLabel(e.target.value)}
+                                      placeholder="عنوان (مثلاً منزل، محل کار)"
+                                      className="px-2.5 py-1.5 rounded-lg border text-xs w-40 focus:outline-none"
+                                      style={{ borderColor: theme.hairline, backgroundColor: theme.canvas, color: theme.ink }}
+                                    />
+                                  )}
+                                </div>
+                              )}
                             </motion.div>
                           ) : catalog.appearance.addressFa ? (
                             <motion.div
@@ -1795,9 +2311,16 @@ export default function PublicOnlineStore({
                         </div>
                         {fulfillmentType === 'delivery' && (
                           <div className="flex justify-between" style={{ color: theme.inkMuted }}>
-                            <span>هزینه ارسال پیک</span>
+                            <span>
+                              هزینه ارسال پیک
+                              {autoQuote?.deliverable ? ` (${toFaDigits(autoQuote.roadDistanceKm)} ک‌م)` : ''}
+                            </span>
                             <span className="tabular-nums">
-                              {cartSummary.deliveryFeeRial === 0
+                              {!isValidGeoCoord(customerLat, customerLng)
+                                ? 'انتخاب روی نقشه'
+                                : autoQuote && !autoQuote.deliverable
+                                ? 'خارج از محدوده'
+                                : cartSummary.deliveryFeeRial === 0
                                 ? 'رایگان'
                                 : formatMoneyFa(cartSummary.deliveryFeeRial, currencyMode)}
                             </span>
@@ -1926,7 +2449,7 @@ export default function PublicOnlineStore({
                           initial={{ opacity: 0, y: 12 }}
                           animate={{ opacity: 1, y: 0 }}
                           transition={{ duration: 0.5, delay: 0.2, ease: EASE_EDITORIAL }}
-                          className="shrink-0"
+                          className="shrink-0 flex flex-wrap items-center gap-2.5"
                         >
                           <motion.button
                             type="button"
@@ -1939,6 +2462,21 @@ export default function PublicOnlineStore({
                             style={{ backgroundColor: '#FAF6EF', color: '#2D1F17' }}
                           >
                             مشاهده منو و سفارش
+                          </motion.button>
+                          <motion.button
+                            type="button"
+                            whileHover={{ y: -1 }}
+                            whileTap={{ scale: 0.97 }}
+                            onClick={() => setNearestBranchModalOpen(true)}
+                            className="px-4 py-3 rounded-xl text-xs sm:text-[13px] font-semibold cursor-pointer whitespace-nowrap inline-flex items-center gap-1.5 border border-white/25 backdrop-blur-md"
+                            style={{ backgroundColor: 'rgba(250, 246, 239, 0.14)', color: '#FAF6EF' }}
+                          >
+                            <Navigation className="w-3.5 h-3.5" />
+                            <span>
+                              {activeBranchDistanceKm !== null
+                                ? `نزدیک‌ترین شعبه (${toFaDigits(activeBranchDistanceKm)} ک‌م)`
+                                : 'انتخاب نزدیک‌ترین شعبه'}
+                            </span>
                           </motion.button>
                         </motion.div>
                       </div>
@@ -2536,19 +3074,14 @@ export default function PublicOnlineStore({
                       type="button"
                       whileTap={{ scale: 0.985 }}
                       disabled={!catalog?.acceptingOrders}
-                      onClick={() => {
-                        setCheckoutError(null);
-                        setCartOpen(false);
-                        setView('checkout');
-                        if (typeof window !== 'undefined') {
-                          window.scrollTo({ top: 0, behavior: 'smooth' });
-                        }
-                      }}
+                      onClick={handleProceedToCheckout}
                       className="w-full py-3.5 rounded-xl text-sm font-bold cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                       style={{ backgroundColor: theme.ink, color: theme.buttonText }}
                     >
                       {catalog && !catalog.acceptingOrders
                         ? 'سفارش‌گیری در حال حاضر بسته است'
+                        : catalog?.settings.requireCustomerLogin !== false && !customer
+                        ? 'تأیید پیامکی و تکمیل سفارش'
                         : 'ادامه و تکمیل سفارش'}
                     </motion.button>
                   </div>
@@ -2588,9 +3121,67 @@ export default function PublicOnlineStore({
               >
                 پیگیری سفارش
               </button>
+              <PWAInstallButton variant="editorial" compact label="نصب اپلیکیشن" />
             </div>
           </div>
         </footer>
+
+        {/* ================= CUSTOMER SMS OTP LOGIN & ACCOUNT MODAL ================= */}
+        <ShopCustomerAccountModal
+          open={authModalOpen}
+          onClose={() => {
+            setAuthModalOpen(false);
+            setPendingCheckoutAfterAuth(false);
+          }}
+          customer={customer}
+          branchId={catalog?.branchId}
+          currencyMode={currencyMode}
+          reasonBanner={authReasonBanner}
+          activeBranchCoords={activeBranchCoords}
+          onAuthChange={handleCustomerAuthChange}
+          onSelectAddressForCheckout={(addr) => {
+            handleApplySavedAddress(addr);
+            setAuthModalOpen(false);
+          }}
+          onTrackOrder={(ord) => {
+            setTrackedOrder({
+              ...ord,
+              customerMobileMasked: ord.customerMobile,
+            });
+            setTrackCode(ord.publicOrderCode);
+            setAuthModalOpen(false);
+            navigateTo('track');
+          }}
+        />
+
+        {/* ================= NEAREST BRANCH LOCATOR MODAL ================= */}
+        <ShopNearestBranchModal
+          open={nearestBranchModalOpen}
+          onClose={() => setNearestBranchModalOpen(false)}
+          branchesGeo={branchesGeo}
+          activeBranchId={catalog?.branchId}
+          initialLat={customerLat}
+          initialLng={customerLng}
+          onSelectBranch={({ branch, customerLat: lat, customerLng: lng, customerAddress }) => {
+            const nextSlug = branch.slug || branch.id;
+            if (branch.id !== catalog?.branchId) {
+              setSelectedBranch(nextSlug);
+              setCart([]);
+              if (typeof window !== 'undefined' && view === 'shop') {
+                window.history.pushState({}, '', `/shop/${encodeURIComponent(nextSlug)}`);
+              }
+            }
+            if (isValidGeoCoord(lat, lng)) {
+              setCustomerLat(lat);
+              setCustomerLng(lng);
+              setSelectedSavedAddrId('');
+            }
+            if (customerAddress && customerAddress.trim().length > 4) {
+              setDeliveryAddress((prev) => prev || customerAddress.trim());
+            }
+            setNearestBranchModalOpen(false);
+          }}
+        />
       </div>
     </MotionConfig>
   );

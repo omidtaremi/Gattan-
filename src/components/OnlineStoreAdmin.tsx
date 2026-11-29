@@ -34,17 +34,24 @@ import {
   Clock,
   Store,
   X,
+  Bike,
+  MapPin,
 } from 'lucide-react';
 import type { AppDatabase } from '../types';
 import { formatMoneyFa, toFaDigits } from '../shared/currency';
 import {
   ALLOWED_ORDER_TRANSITIONS,
+  COURIER_AVAILABILITY_LABELS,
   DELIVERY_STATUS_LABELS,
   ORDER_STATUS_LABELS,
   PAYMENT_METHOD_LABELS,
   PAYMENT_STATUS_LABELS,
-  type DeliveryZoneConfig,
+  calculateAutoDeliveryQuote,
+  calculateCourierTripWage,
+  type DeliveryDistanceTier,
+  type DeliveryPricingMode,
   type OnlineBranchSettings,
+  type OnlineCourierRecord,
   type OnlineOrderRecord,
   type OnlineOrderStatus,
   type OnlinePaymentTxRecord,
@@ -56,6 +63,7 @@ import {
   assignOnlineDeliveryApi,
   confirmPosPaymentApi,
   enqueueOnlineOrderPrintApi,
+  fetchCourierFinanceOverviewApi,
   fetchOnlineInventory,
   fetchOnlineOrderDetailAdmin,
   fetchOnlineOrdersAdmin,
@@ -71,6 +79,8 @@ import {
 import { resolveLiveErpPriceRials } from '../shared/digitalMenu';
 import { ModuleHeader, ModulePrimaryTabs, UnifiedToolbar, ErpButton } from './ui/UnifiedErpUi';
 import { useErpFeedback } from './ui/ToastContext';
+import { CourierManagementPanel } from './CourierManagementPanel';
+import { LocationMapPicker } from './LocationMapPicker';
 
 interface OnlineStoreAdminProps {
   db: AppDatabase;
@@ -81,7 +91,7 @@ interface OnlineStoreAdminProps {
   refreshTrigger?: number;
 }
 
-type AdminSubTab = 'orders' | 'inventory' | 'delivery' | 'payments';
+type AdminSubTab = 'orders' | 'couriers' | 'inventory' | 'delivery' | 'payments';
 
 const STATUS_BADGE_CLASS: Record<OnlineOrderStatus, string> = {
   pending_payment: 'bg-amber-100 text-amber-900 dark:bg-amber-900/30 dark:text-amber-300',
@@ -115,9 +125,13 @@ export default function OnlineStoreAdmin({
   const [selectedOrder, setSelectedOrder] = useState<OnlineOrderRecord | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
 
-  // Courier form inside detail modal
+  // Registered couriers & dispatch form inside detail modal
+  const [registeredCouriers, setRegisteredCouriers] = useState<OnlineCourierRecord[]>([]);
+  const [selectedCourierId, setSelectedCourierId] = useState('');
   const [courierName, setCourierName] = useState('');
   const [courierPhone, setCourierPhone] = useState('');
+  const [courierWageRial, setCourierWageRial] = useState<string>('');
+  const [courierTipRial, setCourierTipRial] = useState<string>('0');
   const [courierNote, setCourierNote] = useState('');
 
   // POS confirmation form inside detail modal
@@ -154,14 +168,16 @@ export default function OnlineStoreAdmin({
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [ordRes, setRes, invRes, gwRes] = await Promise.all([
+      const [ordRes, setRes, invRes, gwRes, courRes] = await Promise.all([
         fetchOnlineOrdersAdmin({ status: statusFilter, paymentStatus: paymentFilter, search: orderSearch }),
         fetchOnlineStoreSettings(),
         fetchOnlineInventory(),
         fetchPaymentGatewaysAdmin(),
+        fetchCourierFinanceOverviewApi().catch(() => ({ couriers: [] as OnlineCourierRecord[] })),
       ]);
       setOrders(ordRes.orders || []);
       setSettings(setRes.settings);
+      setRegisteredCouriers(courRes.couriers || []);
       const map: Record<string, OnlineProductInventoryRecord> = {};
       for (const item of invRes.items || []) map[item.productId] = item;
       setInventoryMap(map);
@@ -244,8 +260,13 @@ export default function OnlineStoreAdmin({
 
   const openOrderDetail = async (order: OnlineOrderRecord) => {
     setSelectedOrder(order);
+    setSelectedCourierId(order.delivery?.courierId || '');
     setCourierName(order.delivery?.courierName || '');
     setCourierPhone(order.delivery?.courierPhone || '');
+    setCourierWageRial(
+      order.delivery?.courierWageRial ? String(order.delivery.courierWageRial) : ''
+    );
+    setCourierTipRial(String(order.delivery?.courierTipRial || 0));
     setCourierNote(order.delivery?.deliveryNote || '');
     setPosModalOpen(false);
     setPosRrn('');
@@ -254,6 +275,16 @@ export default function OnlineStoreAdmin({
     try {
       const full = await fetchOnlineOrderDetailAdmin(order.id);
       setSelectedOrder(full.order);
+      if (full.order.delivery) {
+        setSelectedCourierId(full.order.delivery.courierId || '');
+        setCourierName(full.order.delivery.courierName || '');
+        setCourierPhone(full.order.delivery.courierPhone || '');
+        setCourierWageRial(
+          full.order.delivery.courierWageRial ? String(full.order.delivery.courierWageRial) : ''
+        );
+        setCourierTipRial(String(full.order.delivery.courierTipRial || 0));
+        setCourierNote(full.order.delivery.deliveryNote || '');
+      }
     } catch {
       // keep summary
     }
@@ -273,13 +304,32 @@ export default function OnlineStoreAdmin({
     }
   };
 
+  const handleSelectRegisteredCourier = (courierId: string) => {
+    setSelectedCourierId(courierId);
+    const found = registeredCouriers.find((c) => c.id === courierId);
+    if (!found || !selectedOrder) return;
+    setCourierName(found.fullName);
+    setCourierPhone(found.mobile);
+    const computedWage = calculateCourierTripWage(
+      found,
+      selectedOrder.deliveryFeeRial,
+      selectedOrder.deliveryDistanceKm ?? 3
+    );
+    setCourierWageRial(String(computedWage));
+  };
+
   const handleAssignCourier = async (markOutForDelivery: boolean) => {
     if (!selectedOrder) return;
     setActionBusy(true);
     try {
+      const parsedWage = courierWageRial.trim() !== '' ? Number(courierWageRial) : undefined;
+      const parsedTip = courierTipRial.trim() !== '' ? Number(courierTipRial) : 0;
       const res = await assignOnlineDeliveryApi(selectedOrder.id, {
+        courierId: selectedCourierId || undefined,
         courierName,
         courierPhone,
+        courierWageRial: Number.isFinite(parsedWage) ? parsedWage : undefined,
+        courierTipRial: Number.isFinite(parsedTip) ? parsedTip : 0,
         deliveryNote: courierNote,
         markOutForDelivery,
       });
@@ -470,11 +520,17 @@ export default function OnlineStoreAdmin({
         onChange={(id) => setActiveTab(id as AdminSubTab)}
         tabs={[
           { id: 'orders', label: 'سفارش‌های آنلاین و پیک', icon: ShoppingBag, count: orderStats.newCount || undefined },
+          { id: 'couriers', label: 'مدیریت پیک و مالی پیک‌ها', icon: Bike, count: registeredCouriers.filter((c) => c.isActive).length || undefined },
           { id: 'inventory', label: 'موجودی و سقف فروش روزانه', icon: Package },
-          { id: 'delivery', label: 'تنظیمات شعبه و محدوده پیک', icon: Truck },
+          { id: 'delivery', label: 'موقعیت شعبه و تعرفه خودکار پیک', icon: Truck },
           { id: 'payments', label: 'درگاه‌های پرداخت و تراکنش‌ها', icon: CreditCard },
         ]}
       />
+
+      {/* ===================== TAB 1B: COURIERS & COURIER FINANCE ===================== */}
+      {activeTab === 'couriers' && (
+        <CourierManagementPanel currencyMode={currencyMode} onRefreshParent={loadAll} />
+      )}
 
       {/* ===================== TAB 1: ORDERS ===================== */}
       {activeTab === 'orders' && (
@@ -842,6 +898,14 @@ export default function OnlineStoreAdmin({
                   />
                   <span>پرداخت آنلاین (درگاه بانکی)</span>
                 </label>
+                <label className="flex items-center gap-2 cursor-pointer col-span-2 text-emerald-700 dark:text-emerald-400 font-semibold">
+                  <input
+                    type="checkbox"
+                    checked={settings.requireCustomerLogin !== false}
+                    onChange={(e) => setSettings({ ...settings, requireCustomerLogin: e.target.checked })}
+                  />
+                  <span>الزام ورود و تأیید پیامکی موبایل مشتری برای ثبت سفارش آنلاین</span>
+                </label>
               </div>
 
               <div className="grid grid-cols-2 gap-3 text-xs">
@@ -933,109 +997,302 @@ export default function OnlineStoreAdmin({
               </div>
             </div>
 
-            {/* Delivery Zones */}
-            <div className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl p-5 space-y-4">
+            {/* Branch Coordinates & Automatic Delivery Pricing Engine */}
+            <div className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl p-5 space-y-4 text-xs">
               <div className="flex items-center justify-between">
-                <h3 className="font-bold text-sm">محدوده‌ها و تعرفه ارسال با پیک</h3>
-                <ErpButton
-                  variant="secondary"
-                  size="sm"
-                  onClick={() => {
-                    const nextZone: DeliveryZoneConfig = {
-                      id: `zone-${Date.now()}`,
-                      name: 'محدوده جدید',
-                      feeRial: 450_000,
-                      freeAboveRial: 0,
-                      estimatedMinutes: 40,
-                      isActive: true,
-                    };
-                    setSettings({ ...settings, deliveryZones: [...settings.deliveryZones, nextZone] });
-                  }}
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>افزودن محدوده</span>
-                </ErpButton>
+                <h3 className="font-bold text-sm flex items-center gap-2">
+                  <MapPin className="w-4 h-4 text-emerald-500" />
+                  <span>موقعیت شعبه روی نقشه و محاسبه خودکار کرایه پیک</span>
+                </h3>
+                <span className="text-[11px] text-emerald-600 dark:text-emerald-400 font-semibold">
+                  محاسبه خودکار بدون نیاز به انتخاب مشتری
+                </span>
               </div>
 
-              <div className="space-y-3">
-                {settings.deliveryZones.map((z, idx) => (
-                  <div
-                    key={z.id}
-                    className="p-3 rounded-lg border border-zinc-200 dark:border-zinc-700 space-y-2 text-xs"
+              <LocationMapPicker
+                theme="erp"
+                lat={settings.branchLat ?? 35.7219}
+                lng={settings.branchLng ?? 51.3347}
+                heightClass="h-52"
+                maxRadiusKm={settings.deliveryMaxRadiusKm || 15}
+                autoReverseGeocode={false}
+                helperText="پین را دقیقاً روی موقعیت فیزیکی این شعبه قرار دهید تا فاصله و نزدیک‌ترین شعبه دقیق محاسبه شود."
+                onSelect={({ lat, lng }) =>
+                  setSettings({ ...settings, branchLat: lat, branchLng: lng })
+                }
+              />
+
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+                <div>
+                  <label className="block mb-1 text-zinc-500">حالت محاسبه کرایه</label>
+                  <select
+                    value={settings.deliveryPricingMode || 'distance'}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        deliveryPricingMode: e.target.value as DeliveryPricingMode,
+                      })
+                    }
+                    className="w-full"
                   >
-                    <div className="flex items-center gap-2">
-                      <input
-                        type="text"
-                        value={z.name}
-                        onChange={(e) => {
-                          const next = [...settings.deliveryZones];
-                          next[idx] = { ...z, name: e.target.value };
-                          setSettings({ ...settings, deliveryZones: next });
-                        }}
-                        className="flex-1 px-2.5 py-1.5 rounded border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 font-medium"
-                      />
+                    <option value="distance">فرمول هوشمند مسافت (کیلومتری)</option>
+                    <option value="tiered">تعرفه پله‌ای بر اساس مسافت</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block mb-1 text-zinc-500">حداکثر شعاع ارسال (کیلومتر)</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={80}
+                    step={0.5}
+                    value={settings.deliveryMaxRadiusKm ?? 15}
+                    onChange={(e) =>
+                      setSettings({ ...settings, deliveryMaxRadiusKm: Number(e.target.value || 15) })
+                    }
+                    className="w-full"
+                  />
+                </div>
+                <div>
+                  <label className="block mb-1 text-zinc-500">ارسال رایگان بالای (ریال)</label>
+                  <input
+                    type="number"
+                    min={0}
+                    step={100000}
+                    value={settings.deliveryFreeAboveRial ?? 0}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        deliveryFreeAboveRial: Number(e.target.value || 0),
+                      })
+                    }
+                    className="w-full"
+                  />
+                </div>
+              </div>
+
+              {(settings.deliveryPricingMode || 'distance') === 'distance' ? (
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 p-3 rounded-xl bg-zinc-50 dark:bg-zinc-950/60 border border-zinc-200 dark:border-zinc-800">
+                  <div>
+                    <label className="block mb-1 text-zinc-500">کرایه پایه (ریال)</label>
+                    <input
+                      type="number"
+                      min={0}
+                      step={50000}
+                      value={settings.deliveryBaseFeeRial ?? 350000}
+                      onChange={(e) =>
+                        setSettings({ ...settings, deliveryBaseFeeRial: Number(e.target.value || 0) })
+                      }
+                      className="w-full"
+                    />
+                    <div className="text-[10px] text-zinc-400 mt-0.5">
+                      {formatMoneyFa(settings.deliveryBaseFeeRial ?? 350000, 'toman')}
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block mb-1 text-zinc-500">مسافت مشمول پایه (km)</label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={20}
+                      step={0.5}
+                      value={settings.deliveryIncludedKm ?? 2}
+                      onChange={(e) =>
+                        setSettings({ ...settings, deliveryIncludedKm: Number(e.target.value || 0) })
+                      }
+                      className="w-full"
+                    />
+                  </div>
+                  <div>
+                    <label className="block mb-1 text-zinc-500">نرخ هر کیلومتر مازاد (ریال)</label>
+                    <input
+                      type="number"
+                      min={0}
+                      step={10000}
+                      value={settings.deliveryPerKmFeeRial ?? 120000}
+                      onChange={(e) =>
+                        setSettings({ ...settings, deliveryPerKmFeeRial: Number(e.target.value || 0) })
+                      }
+                      className="w-full"
+                    />
+                    <div className="text-[10px] text-zinc-400 mt-0.5">
+                      {formatMoneyFa(settings.deliveryPerKmFeeRial ?? 120000, 'toman')} / km
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block mb-1 text-zinc-500">ضریب مسیر شهری</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={2.5}
+                      step={0.05}
+                      value={settings.deliveryRoadFactor ?? 1.3}
+                      onChange={(e) =>
+                        setSettings({ ...settings, deliveryRoadFactor: Number(e.target.value || 1.3) })
+                      }
+                      className="w-full"
+                    />
+                  </div>
+                  <div>
+                    <label className="block mb-1 text-zinc-500">رُندسازی مبلغ (ریال)</label>
+                    <input
+                      type="number"
+                      min={0}
+                      step={10000}
+                      value={settings.deliveryRoundingStepRial ?? 50000}
+                      onChange={(e) =>
+                        setSettings({
+                          ...settings,
+                          deliveryRoundingStepRial: Number(e.target.value || 0),
+                        })
+                      }
+                      className="w-full"
+                    />
+                  </div>
+                  <div>
+                    <label className="block mb-1 text-zinc-500">ضریب اوج ترافیک / بارندگی</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={3}
+                      step={0.1}
+                      value={settings.deliveryPeakMultiplier ?? 1}
+                      onChange={(e) =>
+                        setSettings({
+                          ...settings,
+                          deliveryPeakMultiplier: Number(e.target.value || 1),
+                        })
+                      }
+                      className="w-full"
+                    />
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-2 p-3 rounded-xl bg-zinc-50 dark:bg-zinc-950/60 border border-zinc-200 dark:border-zinc-800">
+                  <div className="flex items-center justify-between">
+                    <span className="font-bold">پله‌های مسافتی ارسال</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const prevTiers = settings.deliveryTiers || [];
+                        const lastMax = prevTiers[prevTiers.length - 1]?.maxKm || 3;
+                        const nextMax = lastMax + 3;
+                        const nextTier: DeliveryDistanceTier = {
+                          id: `tier-${Date.now()}`,
+                          label: `شعاع ${lastMax} تا ${nextMax} کیلومتر`,
+                          maxKm: nextMax,
+                          feeRial: 500_000,
+                          freeAboveRial: settings.deliveryFreeAboveRial || 0,
+                          estimatedMinutes: 40,
+                        };
+                        setSettings({
+                          ...settings,
+                          deliveryTiers: [...prevTiers, nextTier],
+                        });
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg bg-emerald-600/20 text-emerald-500 px-2.5 py-1 text-[11px] font-bold cursor-pointer"
+                    >
+                      <Plus className="w-3 h-3" />
+                      پله جدید
+                    </button>
+                  </div>
+                  {(settings.deliveryTiers || []).map((t, idx) => (
+                    <div key={t.id} className="grid grid-cols-4 gap-2 items-end">
+                      <div>
+                        <label className="text-[10px] text-zinc-500">تا مسافت (km)</label>
+                        <input
+                          type="number"
+                          step={0.5}
+                          value={t.maxKm}
+                          onChange={(e) => {
+                            const next = [...(settings.deliveryTiers || [])];
+                            const val = Number(e.target.value || 1);
+                            next[idx] = { ...t, maxKm: val, label: `شعاع تا ${val} کیلومتر` };
+                            setSettings({ ...settings, deliveryTiers: next });
+                          }}
+                          className="w-full"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[10px] text-zinc-500">کرایه (ریال)</label>
+                        <input
+                          type="number"
+                          step={50000}
+                          value={t.feeRial}
+                          onChange={(e) => {
+                            const next = [...(settings.deliveryTiers || [])];
+                            next[idx] = { ...t, feeRial: Number(e.target.value || 0) };
+                            setSettings({ ...settings, deliveryTiers: next });
+                          }}
+                          className="w-full"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[10px] text-zinc-500">زمان (دقیقه)</label>
+                        <input
+                          type="number"
+                          value={t.estimatedMinutes}
+                          onChange={(e) => {
+                            const next = [...(settings.deliveryTiers || [])];
+                            next[idx] = { ...t, estimatedMinutes: Number(e.target.value || 30) };
+                            setSettings({ ...settings, deliveryTiers: next });
+                          }}
+                          className="w-full"
+                        />
+                      </div>
                       <button
                         type="button"
                         onClick={() =>
                           setSettings({
                             ...settings,
-                            deliveryZones: settings.deliveryZones.filter((_, i) => i !== idx),
+                            deliveryTiers: (settings.deliveryTiers || []).filter(
+                              (_, i) => i !== idx
+                            ),
                           })
                         }
-                        className="p-1.5 text-rose-600 hover:bg-rose-50 rounded cursor-pointer"
+                        className="p-2 text-rose-500 hover:bg-rose-500/10 rounded-lg justify-self-center cursor-pointer"
                       >
                         <Trash2 className="w-4 h-4" />
                       </button>
                     </div>
-                    <div className="grid grid-cols-3 gap-2">
-                      <div>
-                        <label className="text-[10px] text-zinc-500">هزینه پیک (ریال)</label>
-                        <input
-                          type="number"
-                          value={z.feeRial}
-                          onChange={(e) => {
-                            const next = [...settings.deliveryZones];
-                            next[idx] = { ...z, feeRial: Number(e.target.value || 0) };
-                            setSettings({ ...settings, deliveryZones: next });
-                          }}
-                          className="w-full px-2 py-1 rounded border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800"
-                        />
-                      </div>
-                      <div>
-                        <label className="text-[10px] text-zinc-500">رایگان بالای (ریال)</label>
-                        <input
-                          type="number"
-                          value={z.freeAboveRial}
-                          onChange={(e) => {
-                            const next = [...settings.deliveryZones];
-                            next[idx] = { ...z, freeAboveRial: Number(e.target.value || 0) };
-                            setSettings({ ...settings, deliveryZones: next });
-                          }}
-                          className="w-full px-2 py-1 rounded border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800"
-                        />
-                      </div>
-                      <div>
-                        <label className="text-[10px] text-zinc-500">زمان تخمینی (دقیقه)</label>
-                        <input
-                          type="number"
-                          value={z.estimatedMinutes}
-                          onChange={(e) => {
-                            const next = [...settings.deliveryZones];
-                            next[idx] = { ...z, estimatedMinutes: Number(e.target.value || 30) };
-                            setSettings({ ...settings, deliveryZones: next });
-                          }}
-                          className="w-full px-2 py-1 rounded border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800"
-                        />
-                      </div>
-                    </div>
-                  </div>
-                ))}
-              </div>
+                  ))}
+                </div>
+              )}
 
-              <div className="pt-2">
+              {/* Live Formula Preview */}
+              {(() => {
+                const bLat = settings.branchLat ?? 35.7219;
+                const bLng = settings.branchLng ?? 51.3347;
+                const sample3 = calculateAutoDeliveryQuote({
+                  settings,
+                  customerLat: bLat + 0.02,
+                  customerLng: bLng + 0.01,
+                  subtotalRial: 1_000_000,
+                });
+                const sample7 = calculateAutoDeliveryQuote({
+                  settings,
+                  customerLat: bLat + 0.045,
+                  customerLng: bLng + 0.03,
+                  subtotalRial: 1_000_000,
+                });
+                return (
+                  <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/25 px-3 py-2.5 text-[11px] flex flex-wrap items-center justify-between gap-2 text-emerald-700 dark:text-emerald-300">
+                    <span>
+                      پیش‌نمایش کرایه خودکار: ~{sample3.roadDistanceKm} km ←{' '}
+                      <strong>{formatMoneyFa(sample3.feeRial, currencyMode)}</strong>
+                    </span>
+                    <span>
+                      ~{sample7.roadDistanceKm} km ←{' '}
+                      <strong>{formatMoneyFa(sample7.feeRial, currencyMode)}</strong>
+                    </span>
+                  </div>
+                );
+              })()}
+
+              <div className="pt-1">
                 <ErpButton variant="primary" onClick={handleSaveSettings} disabled={savingSettings}>
                   <Save className="w-4 h-4" />
-                  <span>{savingSettings ? 'در حال ذخیره...' : 'ذخیره تنظیمات فروشگاه و پیک'}</span>
+                  <span>{savingSettings ? 'در حال ذخیره...' : 'ذخیره تنظیمات شعبه و تعرفه خودکار پیک'}</span>
                 </ErpButton>
               </div>
             </div>
@@ -1383,54 +1640,139 @@ export default function OnlineStoreAdmin({
 
             {/* Delivery & Courier Assignment */}
             {selectedOrder.fulfillmentType === 'delivery' && (
-              <div className="p-3.5 rounded-xl border border-zinc-200 dark:border-zinc-800 space-y-2.5">
-                <div className="font-bold flex items-center justify-between">
+              <div className="p-3.5 rounded-xl border border-zinc-200 dark:border-zinc-800 space-y-3">
+                <div className="font-bold flex flex-wrap items-center justify-between gap-2">
                   <span className="flex items-center gap-1.5">
                     <Truck className="w-4 h-4 text-amber-600" />
                     <span>ارسال با پیک — {DELIVERY_STATUS_LABELS[selectedOrder.deliveryStatus]}</span>
                   </span>
-                  {selectedOrder.deliveryZoneName && (
-                    <span className="text-zinc-500">{selectedOrder.deliveryZoneName}</span>
+                  <div className="flex items-center gap-2 text-[11px] text-zinc-500">
+                    {selectedOrder.deliveryDistanceKm ? (
+                      <span>مسافت: {toFaDigits(selectedOrder.deliveryDistanceKm)} کیلومتر</span>
+                    ) : null}
+                    {selectedOrder.deliveryZoneName && <span>{selectedOrder.deliveryZoneName}</span>}
+                  </div>
+                </div>
+                <div className="text-zinc-600 dark:text-zinc-400 space-y-1.5">
+                  <div>
+                    آدرس: {selectedOrder.deliveryAddress}
+                    {selectedOrder.deliveryNotes ? ` (${selectedOrder.deliveryNotes})` : ''}
+                  </div>
+                  {selectedOrder.customerLat && selectedOrder.customerLng && (
+                    <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                      <a
+                        href={`https://nshn.ir/?lat=${selectedOrder.customerLat}&lng=${selectedOrder.customerLng}`}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 rounded-lg bg-sky-500/15 text-sky-600 dark:text-sky-400 px-2.5 py-1 text-[11px] font-bold hover:underline"
+                      >
+                        <MapPin className="w-3 h-3" />
+                        مسیریابی نشان
+                      </a>
+                      <a
+                        href={`https://balad.ir/location?latitude=${selectedOrder.customerLat}&longitude=${selectedOrder.customerLng}&zoom=16`}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 rounded-lg bg-indigo-500/15 text-indigo-600 dark:text-indigo-400 px-2.5 py-1 text-[11px] font-bold hover:underline"
+                      >
+                        مسیریابی بلد
+                      </a>
+                      <a
+                        href={`https://www.google.com/maps/dir/?api=1&destination=${selectedOrder.customerLat},${selectedOrder.customerLng}`}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 rounded-lg bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 px-2.5 py-1 text-[11px] font-bold hover:underline"
+                      >
+                        گوگل‌مپ
+                      </a>
+                    </div>
                   )}
                 </div>
-                <div className="text-zinc-600 dark:text-zinc-400">
-                  آدرس: {selectedOrder.deliveryAddress}
-                  {selectedOrder.deliveryNotes ? ` (${selectedOrder.deliveryNotes})` : ''}
-                </div>
+
                 {selectedOrder.orderStatus !== 'cancelled' && selectedOrder.orderStatus !== 'completed' && (
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1">
-                    <input
-                      type="text"
-                      value={courierName}
-                      onChange={(e) => setCourierName(e.target.value)}
-                      placeholder="نام پیک *"
-                      className="px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800"
-                    />
-                    <input
-                      type="tel"
-                      dir="ltr"
-                      value={courierPhone}
-                      onChange={(e) => setCourierPhone(e.target.value)}
-                      placeholder="موبایل پیک"
-                      className="px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800"
-                    />
-                    <div className="flex gap-1.5">
-                      <ErpButton
-                        variant="secondary"
-                        size="sm"
-                        disabled={actionBusy}
-                        onClick={() => handleAssignCourier(false)}
-                      >
-                        تخصیص پیک
-                      </ErpButton>
-                      <ErpButton
-                        variant="primary"
-                        size="sm"
-                        disabled={actionBusy}
-                        onClick={() => handleAssignCourier(true)}
-                      >
-                        ارسال شد
-                      </ErpButton>
+                  <div className="space-y-2 pt-1 border-t border-zinc-200 dark:border-zinc-800">
+                    {registeredCouriers.filter((c) => c.isActive).length > 0 && (
+                      <div>
+                        <label className="block text-[11px] text-zinc-500 mb-1">
+                          انتخاب سریع از ناوگان پیک‌های ثبت‌شده (محاسبه خودکار دستمزد)
+                        </label>
+                        <select
+                          value={selectedCourierId}
+                          onChange={(e) => handleSelectRegisteredCourier(e.target.value)}
+                          className="w-full"
+                        >
+                          <option value="">انتخاب پیک ثبت‌شده یا ورود دستی...</option>
+                          {registeredCouriers
+                            .filter((c) => c.isActive)
+                            .map((c) => (
+                              <option key={c.id} value={c.id}>
+                                {c.fullName} — {COURIER_AVAILABILITY_LABELS[c.availability]} ({c.mobile})
+                              </option>
+                            ))}
+                        </select>
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
+                      <input
+                        type="text"
+                        value={courierName}
+                        onChange={(e) => setCourierName(e.target.value)}
+                        placeholder="نام پیک *"
+                        className="px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800"
+                      />
+                      <input
+                        type="tel"
+                        dir="ltr"
+                        value={courierPhone}
+                        onChange={(e) => setCourierPhone(e.target.value)}
+                        placeholder="موبایل پیک"
+                        className="px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800"
+                      />
+                      <input
+                        type="number"
+                        min={0}
+                        value={courierWageRial}
+                        onChange={(e) => setCourierWageRial(e.target.value)}
+                        placeholder="دستمزد پیک (ریال)"
+                        className="px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800"
+                      />
+                      <input
+                        type="number"
+                        min={0}
+                        value={courierTipRial}
+                        onChange={(e) => setCourierTipRial(e.target.value)}
+                        placeholder="انعام / پاداش (ریال)"
+                        className="px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800"
+                      />
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <input
+                        type="text"
+                        value={courierNote}
+                        onChange={(e) => setCourierNote(e.target.value)}
+                        placeholder="یادداشت اعزام (اختیاری)"
+                        className="flex-1 min-w-[180px] px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800"
+                      />
+                      <div className="flex gap-1.5">
+                        <ErpButton
+                          variant="secondary"
+                          size="sm"
+                          disabled={actionBusy}
+                          onClick={() => handleAssignCourier(false)}
+                        >
+                          ذخیره پیک
+                        </ErpButton>
+                        <ErpButton
+                          variant="primary"
+                          size="sm"
+                          disabled={actionBusy}
+                          onClick={() => handleAssignCourier(true)}
+                        >
+                          اعزام و ارسال شد
+                        </ErpButton>
+                      </div>
                     </div>
                   </div>
                 )}

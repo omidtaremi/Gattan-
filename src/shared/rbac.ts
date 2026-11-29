@@ -166,6 +166,7 @@ export const SYSTEM_TABS: SystemTabDefinition[] = [
     label: 'فروشگاه آنلاین و سفارش‌ها',
     subTabs: [
       { id: 'orders', label: 'مدیریت سفارش‌های آنلاین و پیک' },
+      { id: 'couriers', label: 'مدیریت پیک و مالی پیک‌ها' },
       { id: 'inventory', label: 'موجودی و سقف فروش روزانه آنلاین' },
       { id: 'delivery', label: 'تنظیمات شعبه، ساعات و محدوده پیک' },
       { id: 'payments', label: 'درگاه‌های پرداخت و تراکنش‌ها' },

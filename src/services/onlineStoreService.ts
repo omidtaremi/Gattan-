@@ -7,11 +7,18 @@
 
 import { getAuthToken, getSyncBranchId } from './postgresSyncService';
 import type {
+  AutoDeliveryQuote,
+  CourierAvailability,
+  CourierFinanceSummary,
+  CourierSettlementRecord,
+  CourierSettlementType,
   CrmAnalyticsSummary,
   CrmCustomerExtension,
   CrmFollowupRecord,
   FulfillmentType,
   OnlineBranchSettings,
+  OnlineCourierRecord,
+  OnlineDeliveryRecord,
   OnlineOrderRecord,
   OnlineOrderStatus,
   OnlinePaymentMethod,
@@ -20,6 +27,9 @@ import type {
   PaymentGatewayProvider,
   PaymentGatewayPublicConfig,
   PublicShopCatalogPayload,
+  ShopBranchGeoInfo,
+  ShopCustomerAddress,
+  ShopCustomerProfile,
   SmsCampaignRecord,
   SmsLogRecord,
   SmsProviderType,
@@ -27,6 +37,29 @@ import type {
   SmsTemplateRecord,
   UnifiedCrmCustomerProfile,
 } from '../shared/onlineStore';
+
+// In-memory customer session token (paired with server HttpOnly cookie — NEVER stored in localStorage)
+let inMemoryShopCustomerToken = '';
+
+export function setShopCustomerToken(token: string): void {
+  inMemoryShopCustomerToken = String(token || '').trim();
+}
+
+export function getShopCustomerToken(): string {
+  return inMemoryShopCustomerToken;
+}
+
+function buildCustomerHeaders(includeJson = true): Record<string, string> {
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+    'X-Requested-With': 'XMLHttpRequest',
+  };
+  if (includeJson) headers['Content-Type'] = 'application/json';
+  if (inMemoryShopCustomerToken) {
+    headers.Authorization = `Bearer ${inMemoryShopCustomerToken}`;
+  }
+  return headers;
+}
 
 function buildStaffHeaders(branchOverride?: string): Record<string, string> {
   const headers: Record<string, string> = {
@@ -65,17 +98,167 @@ export async function fetchPublicShopCatalog(branch?: string): Promise<{
   return parseJsonResponse(resp);
 }
 
+export async function requestCustomerOtpApi(payload: {
+  mobile: string;
+  branchId?: string;
+}): Promise<{
+  mobile: string;
+  expiresInSeconds: number;
+  cooldownSeconds: number;
+  smsDelivered: boolean;
+  smsMode: 'live_sms' | 'test_unconfigured';
+  demoOtpCode?: string;
+  isExistingCustomer: boolean;
+}> {
+  const resp = await fetch('/api/shop/auth/request-otp', {
+    method: 'POST',
+    credentials: 'include',
+    headers: buildCustomerHeaders(true),
+    body: JSON.stringify(payload),
+  });
+  return parseJsonResponse(resp);
+}
+
+export async function verifyCustomerOtpApi(payload: {
+  mobile: string;
+  code: string;
+  fullName?: string;
+  birthdayJalali?: string;
+  defaultBranchId?: string;
+  marketingSmsOptIn?: boolean;
+}): Promise<{
+  token: string;
+  customer: ShopCustomerProfile;
+  needsProfileCompletion: boolean;
+}> {
+  const resp = await fetch('/api/shop/auth/verify-otp', {
+    method: 'POST',
+    credentials: 'include',
+    headers: buildCustomerHeaders(true),
+    body: JSON.stringify(payload),
+  });
+  const data = await parseJsonResponse<{
+    token: string;
+    customer: ShopCustomerProfile;
+    needsProfileCompletion: boolean;
+  }>(resp);
+  if (data.token) setShopCustomerToken(data.token);
+  return data;
+}
+
+export async function fetchShopCustomerMeApi(): Promise<{
+  authenticated: boolean;
+  customer: ShopCustomerProfile | null;
+}> {
+  const resp = await fetch('/api/shop/auth/me', {
+    method: 'GET',
+    credentials: 'include',
+    headers: buildCustomerHeaders(false),
+    cache: 'no-store',
+  });
+  return parseJsonResponse(resp);
+}
+
+export async function updateShopCustomerProfileApi(payload: {
+  fullName?: string;
+  birthdayJalali?: string;
+  defaultBranchId?: string;
+  savedAddresses?: ShopCustomerAddress[];
+  marketingSmsOptIn?: boolean;
+  branchId?: string;
+}): Promise<{ customer: ShopCustomerProfile }> {
+  const resp = await fetch('/api/shop/auth/profile', {
+    method: 'PUT',
+    credentials: 'include',
+    headers: buildCustomerHeaders(true),
+    body: JSON.stringify(payload),
+  });
+  return parseJsonResponse(resp);
+}
+
+export async function logoutShopCustomerApi(): Promise<void> {
+  await fetch('/api/shop/auth/logout', {
+    method: 'POST',
+    credentials: 'include',
+    headers: buildCustomerHeaders(false),
+  }).catch(() => {});
+  setShopCustomerToken('');
+}
+
+export async function fetchShopCustomerOrdersApi(branch?: string): Promise<{
+  orders: OnlineOrderRecord[];
+}> {
+  const qs = branch ? `?branch=${encodeURIComponent(branch)}` : '';
+  const resp = await fetch(`/api/shop/auth/orders${qs}`, {
+    method: 'GET',
+    credentials: 'include',
+    headers: buildCustomerHeaders(false),
+    cache: 'no-store',
+  });
+  return parseJsonResponse(resp);
+}
+
+export async function fetchPublicBranchesGeoApi(): Promise<{
+  branches: ShopBranchGeoInfo[];
+}> {
+  const resp = await fetch('/api/shop/branches-geo', {
+    method: 'GET',
+    headers: { Accept: 'application/json' },
+    cache: 'no-store',
+  });
+  return parseJsonResponse(resp);
+}
+
+export async function fetchAutoDeliveryQuoteApi(payload: {
+  branchId?: string;
+  branchSlug?: string;
+  customerLat: number;
+  customerLng: number;
+  subtotalRial: number;
+}): Promise<{ branchId: string; quote: AutoDeliveryQuote }> {
+  const resp = await fetch('/api/shop/delivery-quote', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return parseJsonResponse(resp);
+}
+
+export async function reverseGeocodeApi(
+  lat: number,
+  lng: number
+): Promise<{ displayAddress: string; neighbourhood?: string; road?: string; city?: string }> {
+  const resp = await fetch(
+    `/api/shop/geocode/reverse?lat=${encodeURIComponent(lat)}&lng=${encodeURIComponent(lng)}`,
+    { method: 'GET', headers: { Accept: 'application/json' } }
+  );
+  return parseJsonResponse(resp);
+}
+
+export async function searchGeocodeAddressApi(
+  query: string
+): Promise<{ results: Array<{ label: string; lat: number; lng: number }> }> {
+  const resp = await fetch(`/api/shop/geocode/search?q=${encodeURIComponent(query)}`, {
+    method: 'GET',
+    headers: { Accept: 'application/json' },
+  });
+  return parseJsonResponse(resp);
+}
+
 export async function submitPublicOnlineOrder(payload: {
   branchId?: string;
   branchSlug?: string;
   idempotencyKey: string;
   customerName: string;
   customerMobile: string;
+  customerBirthdayJalali?: string;
   fulfillmentType: FulfillmentType;
   paymentMethod: OnlinePaymentMethod;
   deliveryZoneId?: string;
   deliveryAddress?: string;
   deliveryNotes?: string;
+  customerLat?: number | null;
+  customerLng?: number | null;
   requestedSlot?: string;
   marketingSmsOptIn?: boolean;
   items: Array<{
@@ -95,7 +278,8 @@ export async function submitPublicOnlineOrder(payload: {
 }> {
   const resp = await fetch('/api/shop/orders', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    credentials: 'include',
+    headers: buildCustomerHeaders(true),
     body: JSON.stringify(payload),
   });
   return parseJsonResponse(resp);
@@ -212,7 +396,15 @@ export async function updateOnlineOrderStatusApi(
 
 export async function assignOnlineDeliveryApi(
   orderId: string,
-  payload: { courierName: string; courierPhone?: string; deliveryNote?: string; markOutForDelivery?: boolean }
+  payload: {
+    courierId?: string;
+    courierName: string;
+    courierPhone?: string;
+    courierWageRial?: number;
+    courierTipRial?: number;
+    deliveryNote?: string;
+    markOutForDelivery?: boolean;
+  }
 ): Promise<{ order: OnlineOrderRecord }> {
   const resp = await fetch(`/api/online-store/orders/${encodeURIComponent(orderId)}/assign-delivery`, {
     method: 'POST',
@@ -284,6 +476,106 @@ export async function savePaymentGatewayAdmin(payload: {
 }): Promise<{ gateways: PaymentGatewayPublicConfig[] }> {
   const resp = await fetch('/api/online-store/payments/gateways', {
     method: 'PUT',
+    headers: buildStaffHeaders(),
+    body: JSON.stringify(payload),
+  });
+  return parseJsonResponse(resp);
+}
+
+// ============================================================================
+// Courier Fleet & Financial Management APIs (/api/online-store/couriers/*)
+// ============================================================================
+
+export interface CourierDeliveryLedgerRow extends OnlineDeliveryRecord {
+  publicOrderCode: string;
+  orderStatus: string;
+  paymentMethod: string;
+  paymentStatus: string;
+  customerName: string;
+  customerMobile: string;
+  deliveryAddress: string;
+  orderTotalRial: number;
+  orderCreatedAt: string;
+}
+
+export async function fetchCourierFinanceOverviewApi(): Promise<{
+  summary: CourierFinanceSummary;
+  couriers: OnlineCourierRecord[];
+  deliveries: CourierDeliveryLedgerRow[];
+  settlements: CourierSettlementRecord[];
+}> {
+  const resp = await fetch('/api/online-store/couriers/overview', {
+    headers: buildStaffHeaders(),
+    cache: 'no-store',
+  });
+  return parseJsonResponse(resp);
+}
+
+export async function saveCourierAdminApi(
+  payload: Partial<OnlineCourierRecord> & { id?: string }
+): Promise<{ courier: OnlineCourierRecord }> {
+  const url = payload.id
+    ? `/api/online-store/couriers/${encodeURIComponent(payload.id)}`
+    : '/api/online-store/couriers';
+  const resp = await fetch(url, {
+    method: payload.id ? 'PUT' : 'POST',
+    headers: buildStaffHeaders(),
+    body: JSON.stringify(payload),
+  });
+  return parseJsonResponse(resp);
+}
+
+export async function updateCourierAvailabilityApi(
+  courierId: string,
+  availability: CourierAvailability
+): Promise<{ courier: OnlineCourierRecord }> {
+  const resp = await fetch(`/api/online-store/couriers/${encodeURIComponent(courierId)}/availability`, {
+    method: 'PATCH',
+    headers: buildStaffHeaders(),
+    body: JSON.stringify({ availability }),
+  });
+  return parseJsonResponse(resp);
+}
+
+export async function deleteCourierAdminApi(courierId: string): Promise<{ ok: true }> {
+  const resp = await fetch(`/api/online-store/couriers/${encodeURIComponent(courierId)}`, {
+    method: 'DELETE',
+    headers: buildStaffHeaders(),
+  });
+  return parseJsonResponse(resp);
+}
+
+export async function updateDeliveryFinancialsApi(
+  orderId: string,
+  payload: {
+    courierWageRial?: number;
+    courierTipRial?: number;
+    codCollectedRial?: number;
+    codSettled?: boolean;
+    wageSettled?: boolean;
+    deliveryNote?: string;
+  }
+): Promise<{ delivery: OnlineDeliveryRecord }> {
+  const resp = await fetch(`/api/online-store/deliveries/${encodeURIComponent(orderId)}/financials`, {
+    method: 'PATCH',
+    headers: buildStaffHeaders(),
+    body: JSON.stringify(payload),
+  });
+  return parseJsonResponse(resp);
+}
+
+export async function createCourierSettlementApi(payload: {
+  courierId: string;
+  type: CourierSettlementType;
+  amountRial: number;
+  paymentMethod: 'bank_transfer' | 'cash' | 'pos' | 'offset';
+  referenceNo?: string;
+  note?: string;
+  markAllUnsettledTrips?: boolean;
+  recordInTreasury?: boolean;
+}): Promise<{ settlement: CourierSettlementRecord }> {
+  const resp = await fetch('/api/online-store/courier-settlements', {
+    method: 'POST',
     headers: buildStaffHeaders(),
     body: JSON.stringify(payload),
   });

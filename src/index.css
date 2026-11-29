@@ -131,6 +131,37 @@ html.public-menu-mode :is(button, a, input, select, textarea):focus-visible {
 }
 
 /* ==========================================================================
+   OPENSTREETMAP / LEAFLET INTERACTIVE LOCATION PICKER STYLING
+   ========================================================================== */
+.gatan-leaflet-map.leaflet-container {
+  font-family: 'Vazirmatn', Tahoma, sans-serif !important;
+  z-index: 1;
+  background-color: #e8e2d8;
+}
+
+.gatan-leaflet-map .leaflet-popup-content-wrapper {
+  border-radius: 12px !important;
+  font-family: 'Vazirmatn', Tahoma, sans-serif !important;
+  direction: rtl;
+  text-align: right;
+  color: #1f1712 !important;
+  background: #ffffff !important;
+}
+
+.gatan-leaflet-map .leaflet-control-attribution {
+  font-size: 9px !important;
+  background: rgba(255, 255, 255, 0.78) !important;
+  color: #475569 !important;
+  direction: ltr;
+}
+
+.gatan-leaflet-map .leaflet-control-zoom a {
+  background-color: #ffffff !important;
+  color: #1e293b !important;
+  border-color: #cbd5e1 !important;
+}
+
+/* ==========================================================================
    DARK THEME — PREMIUM GRAPHITE ARCHITECTURE (DEFAULT)
    ========================================================================== */
 html.dark body {
