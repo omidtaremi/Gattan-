@@ -1,0 +1,286 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Real-time SSE event hub (per-branch push notifications) &
+ * Safe static image upload / Base64 extraction to disk for Ubuntu 24 VPS + Nginx.
+ */
+
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import type { Response } from 'express';
+import { DEFAULT_BRANCH_ID } from '../shared/branches.ts';
+
+export interface DbRealtimeEvent {
+  type: 'db_update' | 'db_full_reload' | 'roles_update';
+  branchId: string;
+  keys: string[];
+  versions?: Record<string, number>;
+  actorUsername?: string;
+  timestamp: string;
+}
+
+interface SseClient {
+  id: string;
+  res: Response;
+  branchId: string;
+  username: string;
+  heartbeatTimer: ReturnType<typeof setInterval>;
+}
+
+const branchClients = new Map<string, Set<SseClient>>();
+
+export function registerSseClient(
+  res: Response,
+  branchId: string,
+  username: string
+): () => void {
+  const safeBranch = String(branchId || DEFAULT_BRANCH_ID).trim() || DEFAULT_BRANCH_ID;
+
+  // Headers tailored for zero buffering behind Nginx on Ubuntu 24
+  res.status(200);
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  // Send initial connected event immediately
+  const connectedPayload = JSON.stringify({
+    type: 'connected',
+    branchId: safeBranch,
+    timestamp: new Date().toISOString(),
+  });
+  res.write(`event: connected\ndata: ${connectedPayload}\n\n`);
+
+  const client: SseClient = {
+    id: crypto.randomUUID(),
+    res,
+    branchId: safeBranch,
+    username,
+    heartbeatTimer: setInterval(() => {
+      try {
+        res.write(`: ping ${Date.now()}\n\n`);
+      } catch {
+        cleanup();
+      }
+    }, 25_000),
+  };
+
+  let set = branchClients.get(safeBranch);
+  if (!set) {
+    set = new Set<SseClient>();
+    branchClients.set(safeBranch, set);
+  }
+  set.add(client);
+
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    clearInterval(client.heartbeatTimer);
+    const currentSet = branchClients.get(safeBranch);
+    if (currentSet) {
+      currentSet.delete(client);
+      if (currentSet.size === 0) {
+        branchClients.delete(safeBranch);
+      }
+    }
+  };
+
+  return cleanup;
+}
+
+export function broadcastBranchUpdate(
+  branchId: string | undefined,
+  payload: Omit<DbRealtimeEvent, 'branchId' | 'timestamp'>
+): void {
+  const safeBranch = String(branchId || DEFAULT_BRANCH_ID).trim() || DEFAULT_BRANCH_ID;
+  const clients = branchClients.get(safeBranch);
+  if (!clients || clients.size === 0) return;
+
+  const eventObj: DbRealtimeEvent = {
+    ...payload,
+    branchId: safeBranch,
+    timestamp: new Date().toISOString(),
+  };
+  const serialized = `event: ${eventObj.type}\ndata: ${JSON.stringify(eventObj)}\n\n`;
+
+  for (const client of Array.from(clients)) {
+    try {
+      client.res.write(serialized);
+    } catch {
+      clearInterval(client.heartbeatTimer);
+      clients.delete(client);
+    }
+  }
+}
+
+export function broadcastAllBranchesUpdate(
+  payload: Omit<DbRealtimeEvent, 'branchId' | 'timestamp'>
+): void {
+  for (const branchId of Array.from(branchClients.keys())) {
+    broadcastBranchUpdate(branchId, payload);
+  }
+}
+
+export function getRealtimeStats(): { totalClients: number; byBranch: Record<string, number> } {
+  const byBranch: Record<string, number> = {};
+  let totalClients = 0;
+  for (const [bId, set] of branchClients.entries()) {
+    byBranch[bId] = set.size;
+    totalClients += set.size;
+  }
+  return { totalClients, byBranch };
+}
+
+// ============================================================================
+// Static Image Storage & Automatic Base64 Offloading (/uploads)
+// ============================================================================
+
+const ALLOWED_IMAGE_MIME_TO_EXT: Record<string, string> = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/jpg': 'jpg',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+};
+
+const MAX_UPLOAD_IMAGE_BYTES = 6 * 1024 * 1024; // 6 MB per image
+const MIN_OFFLOAD_BASE64_LENGTH = 2048; // Only offload non-trivial images (>~1.5KB)
+
+export const IMAGE_BEARING_COLLECTIONS = new Set<string>([
+  'products',
+  'digitalMenu',
+  'items',
+  'personnel',
+  'customers',
+  'suppliers',
+]);
+
+export function getUploadsRootDir(): string {
+  const configured = (process.env.UPLOADS_DIR || '').trim();
+  const dir = configured ? path.resolve(configured) : path.resolve(process.cwd(), 'uploads');
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  return dir;
+}
+
+function sanitizeBranchFolder(branchId?: string): string {
+  const raw = String(branchId || DEFAULT_BRANCH_ID).trim().toLowerCase();
+  const clean = raw.replace(/[^a-z0-9_-]/g, '');
+  return clean || 'branch-1';
+}
+
+const DATA_URL_REGEX = /^data:(image\/(?:png|jpeg|jpg|webp|gif));base64,([A-Za-z0-9+/=\s]+)$/i;
+
+/**
+ * Validates and saves a Base64 image Data URL to `<uploadsDir>/<branch>/<sha256>.<ext>`.
+ * Returns the static relative URL `/uploads/<branch>/<sha256>.<ext>`.
+ */
+export function saveBase64ImageToDisk(
+  dataUrl: string,
+  branchId?: string
+): { ok: true; url: string; sizeBytes: number } | { ok: false; error: string } {
+  if (typeof dataUrl !== 'string') {
+    return { ok: false, error: 'فرمت تصویر نامعتبر است.' };
+  }
+  const match = dataUrl.trim().match(DATA_URL_REGEX);
+  if (!match) {
+    return {
+      ok: false,
+      error: 'فقط تصاویر با فرمت PNG، JPG، WEBP و GIF مجاز هستند.',
+    };
+  }
+
+  const mime = match[1].toLowerCase();
+  const ext = ALLOWED_IMAGE_MIME_TO_EXT[mime];
+  if (!ext) {
+    return { ok: false, error: 'نوع فایل تصویری پشتیبانی نمی‌شود.' };
+  }
+
+  const base64Body = match[2].replace(/\s+/g, '');
+  const buffer = Buffer.from(base64Body, 'base64');
+  if (buffer.length === 0) {
+    return { ok: false, error: 'تصویر ارسالی خالی است.' };
+  }
+  if (buffer.length > MAX_UPLOAD_IMAGE_BYTES) {
+    return { ok: false, error: 'حجم تصویر بیش از حد مجاز (۶ مگابایت) است.' };
+  }
+
+  const rootDir = getUploadsRootDir();
+  const branchFolder = sanitizeBranchFolder(branchId);
+  const hash = crypto.createHash('sha256').update(buffer).digest('hex').slice(0, 32);
+  const filename = `${hash}.${ext}`;
+
+  const branchDir = path.resolve(rootDir, branchFolder);
+  if (!branchDir.startsWith(rootDir + path.sep)) {
+    return { ok: false, error: 'مسیر ذخیره‌سازی نامعتبر است.' };
+  }
+  if (!fs.existsSync(branchDir)) {
+    fs.mkdirSync(branchDir, { recursive: true });
+  }
+
+  const targetPath = path.resolve(branchDir, filename);
+  if (!targetPath.startsWith(branchDir + path.sep)) {
+    return { ok: false, error: 'مسیر فایل نامعتبر است.' };
+  }
+
+  if (!fs.existsSync(targetPath)) {
+    fs.writeFileSync(targetPath, buffer);
+  }
+
+  return {
+    ok: true,
+    url: `/uploads/${branchFolder}/${filename}`,
+    sizeBytes: buffer.length,
+  };
+}
+
+/**
+ * Recursively scans an object/array for embedded Base64 image data URLs and
+ * offloads them to `/uploads/...` on disk so PostgreSQL JSONB stays lightweight.
+ */
+export function offloadEmbeddedImagesInValue<T>(value: T, branchId?: string): T {
+  if (value === null || value === undefined) return value;
+
+  if (typeof value === 'string') {
+    if (
+      value.length >= MIN_OFFLOAD_BASE64_LENGTH &&
+      value.startsWith('data:image/')
+    ) {
+      const saved = saveBase64ImageToDisk(value, branchId);
+      if (saved.ok) {
+        return saved.url as unknown as T;
+      }
+    }
+    return value;
+  }
+
+  if (Array.isArray(value)) {
+    let changed = false;
+    const next = value.map((item) => {
+      const res = offloadEmbeddedImagesInValue(item, branchId);
+      if (res !== item) changed = true;
+      return res;
+    });
+    return (changed ? next : value) as unknown as T;
+  }
+
+  if (typeof value === 'object') {
+    const obj = value as Record<string, unknown>;
+    let changed = false;
+    const copy: Record<string, unknown> = {};
+    for (const key of Object.keys(obj)) {
+      const orig = obj[key];
+      const next = offloadEmbeddedImagesInValue(orig, branchId);
+      copy[key] = next;
+      if (next !== orig) changed = true;
+    }
+    return (changed ? copy : value) as T;
+  }
+
+  return value;
+}

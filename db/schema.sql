@@ -90,12 +90,30 @@ CREATE TABLE IF NOT EXISTS app_collection_records (
   record_id TEXT NOT NULL,
   sort_order INTEGER NOT NULL DEFAULT 0,
   data JSONB NOT NULL,
+  record_version BIGINT NOT NULL DEFAULT 1,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   PRIMARY KEY (collection_key, record_id)
 );
 
+ALTER TABLE app_collection_records ADD COLUMN IF NOT EXISTS record_version BIGINT NOT NULL DEFAULT 1;
+
 CREATE INDEX IF NOT EXISTS idx_app_collection_records_order
   ON app_collection_records (collection_key, sort_order, record_id);
+
+CREATE INDEX IF NOT EXISTS idx_app_collection_records_version
+  ON app_collection_records (collection_key, record_version);
+
+-- 4c. جدول ثبت رکوردهای حذف‌شده برای همگام‌سازی تفاضلی لحظه‌ای بین کاربران (Delta Tombstones)
+CREATE TABLE IF NOT EXISTS app_collection_tombstones (
+  collection_key TEXT NOT NULL REFERENCES app_collections(collection_key) ON DELETE CASCADE,
+  record_id TEXT NOT NULL,
+  deleted_version BIGINT NOT NULL,
+  deleted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (collection_key, record_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_app_collection_tombstones_version
+  ON app_collection_tombstones (collection_key, deleted_version);
 
 -- 5. جدول فراداده پایگاه داده (Metadata)
 CREATE TABLE IF NOT EXISTS app_metadata (

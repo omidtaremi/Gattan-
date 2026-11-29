@@ -1,4 +1,6 @@
-import React, { useRef } from 'react';
+import React, { createContext, useContext, useEffect, useMemo, useRef } from 'react';
+import type { User } from '../../types';
+import { canAccessSubTab, type SystemTabId } from '../../shared/rbac';
 import {
   Copy,
   Download,
@@ -190,6 +192,40 @@ export const ModuleHeader: React.FC<ModuleHeaderProps> = ({
 };
 
 /* -------------------------------------------------------------------------- */
+/* RBAC Module Context — Enforces Granular Sub-Menu Access Across All Modules */
+/* -------------------------------------------------------------------------- */
+
+interface RbacModuleContextValue {
+  user: User | null;
+  activeModule: SystemTabId | null;
+}
+
+const RbacModuleContext = createContext<RbacModuleContextValue>({
+  user: null,
+  activeModule: null,
+});
+
+export function RbacModuleProvider({
+  user,
+  activeModule,
+  children,
+}: {
+  user: User | null;
+  activeModule: string;
+  children: React.ReactNode;
+}) {
+  const value = useMemo<RbacModuleContextValue>(
+    () => ({ user, activeModule: (activeModule || null) as SystemTabId | null }),
+    [user, activeModule]
+  );
+  return <RbacModuleContext.Provider value={value}>{children}</RbacModuleContext.Provider>;
+}
+
+export function useRbacModuleContext() {
+  return useContext(RbacModuleContext);
+}
+
+/* -------------------------------------------------------------------------- */
 /* Layer 2: ModulePrimaryTabs (Level 1 tabs — bottom-bordered underline)      */
 /* -------------------------------------------------------------------------- */
 
@@ -208,6 +244,7 @@ export interface ModulePrimaryTabsProps<T extends string = string> {
   activeId?: T;
   onChange: (tab: T) => void;
   className?: string;
+  moduleId?: SystemTabId;
 }
 
 export function ModulePrimaryTabs<T extends string = string>({
@@ -216,15 +253,33 @@ export function ModulePrimaryTabs<T extends string = string>({
   activeId,
   onChange,
   className = '',
+  moduleId,
 }: ModulePrimaryTabsProps<T>) {
+  const rbacCtx = useContext(RbacModuleContext);
+  const resolvedModule = moduleId ?? rbacCtx.activeModule;
   const currentTab = activeTab ?? activeId;
+
+  const visibleTabs = useMemo(() => {
+    if (!rbacCtx.user || !resolvedModule) return tabs;
+    const filtered = tabs.filter((t) => canAccessSubTab(rbacCtx.user, resolvedModule, t.id));
+    // Never leave UI completely blank if a custom/unmapped sub-tab is rendered
+    return filtered.length > 0 ? filtered : tabs;
+  }, [tabs, rbacCtx.user, resolvedModule]);
+
+  useEffect(() => {
+    if (!rbacCtx.user || !resolvedModule || visibleTabs.length === 0) return;
+    if (currentTab && !visibleTabs.some((t) => t.id === currentTab)) {
+      onChange(visibleTabs[0].id);
+    }
+  }, [currentTab, visibleTabs, onChange, rbacCtx.user, resolvedModule]);
+
   return (
     <nav
       aria-label="برگه‌های بخش"
       className={`border-b border-slate-200 dark:border-slate-800 overflow-x-auto no-scrollbar ${className}`}
     >
       <div className="flex items-center gap-1 min-w-max">
-        {tabs.map(tab => {
+        {visibleTabs.map(tab => {
           const isActive = tab.id === currentTab;
           return (
             <button

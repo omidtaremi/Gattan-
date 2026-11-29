@@ -23,6 +23,9 @@ import {
 } from './db';
 import { createBlankPeriod, purgePeriodData, getPeriodRecordCounts } from './utils/periodIsolation';
 import { ToastProvider, useErpFeedback } from './components/ui/ToastContext';
+import { RbacModuleProvider } from './components/ui/UnifiedErpUi';
+import { PWAInstallButton } from './components/ui/PWAInstallButton';
+import { useOnlineStatus } from './hooks/usePWAInstall';
 import CopyFromBranchModal from './components/ui/CopyFromBranchModal';
 import LoginScreen from './components/LoginScreen';
 import ItemManagement from './components/ItemManagement';
@@ -58,21 +61,38 @@ import {
   getAllowedBranches,
 } from './shared/branches';
 import {
+  loadBranchSyncMetaFromIDB,
+  saveBranchSyncMetaToIDB,
+  loadOfflineOutboxFromIDB,
+  clearOfflineOutboxInIDB,
+} from './utils/idbStorage';
+import {
+  enqueueOfflineChanges,
+  buildSyncPayloadsFromOutbox,
+  applyServerDeltasToDb,
+  countOutboxPendingOperations,
+  downloadEmergencyOutboxJson,
+} from './services/offlineOutbox';
+import {
   fetchPostgresStatus,
   fetchPublicUsers,
   fetchPublicBranches,
   fetchBranches,
   fetchCurrentUser,
+  getCachedAuthUser,
   logoutFromPostgres,
   loadSharedDatabaseFromPostgres,
+  fetchDatabaseDeltasFromPostgres,
   fetchPostgresVersions,
   syncDeltaToPostgres,
   importDatabaseToPostgres,
+  subscribeToDatabaseEvents,
   setSyncBranchId,
   type ServerDbStatus,
   type PublicUserSummary,
   type RecordPatchPayload,
   type BranchStatusItem,
+  type DbRealtimeEventMessage,
 } from './services/postgresSyncService';
 
 import { 
@@ -171,7 +191,8 @@ function ErpApplication({ onOpenPublicMenu }: { onOpenPublicMenu: (branchSlug?: 
   const [showCopyFromBranchModal, setShowCopyFromBranchModal] = useState(false);
   const activeBranchIdRef = useRef<string>(activeBranchId);
 
-  // PostgreSQL Shared Server States
+  // PostgreSQL Shared Server & Offline-First States
+  const browserOnline = useOnlineStatus();
   const [serverStatus, setServerStatus] = useState<ServerDbStatus | null>(null);
   const [publicUsers, setPublicUsers] = useState<PublicUserSummary[]>([]);
   const [pgSyncState, setPgSyncState] = useState<'synced' | 'syncing' | 'error' | 'offline'>('offline');
@@ -180,6 +201,9 @@ function ErpApplication({ onOpenPublicMenu }: { onOpenPublicMenu: (branchSlug?: 
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
   const [backupRevision, setBackupRevision] = useState(0);
   const [pendingBackupFolderPrompt, setPendingBackupFolderPrompt] = useState(false);
+  const [pendingOutboxCount, setPendingOutboxCount] = useState(0);
+  const [sseConnected, setSseConnected] = useState(false);
+  const [isRetryingOutbox, setIsRetryingOutbox] = useState(false);
 
   const lastSyncedDbRef = useRef<AppDatabase | null>(null);
   const latestDbRef = useRef<AppDatabase | null>(null);
@@ -187,6 +211,9 @@ function ErpApplication({ onOpenPublicMenu }: { onOpenPublicMenu: (branchSlug?: 
   const pgSyncTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const isPgSyncInFlightRef = useRef(false);
   const pendingResyncRef = useRef(false);
+  const pendingRemotePullRef = useRef(false);
+  const isPullInFlightRef = useRef(false);
+  const bgArchiveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const currentUserRef = useRef<User | null>(null);
   const serverMode: 'postgres' | 'local' =
     serverStatus?.mode === 'postgres' && serverStatus?.connected ? 'postgres' : 'local';
@@ -593,99 +620,17 @@ function ErpApplication({ onOpenPublicMenu }: { onOpenPublicMenu: (branchSlug?: 
     downloadSqlServerDDLScript();
   };
 
-  const hydrateFromPostgres = async (
-    user: User,
-    fallbackLocalDb?: AppDatabase | null,
-    branchIdOverride?: string
+  const persistBranchSyncMeta = (
+    branchId: string,
+    versions: Record<string, number>,
+    hydratedFull: boolean
   ) => {
-    const targetBranchId = branchIdOverride || activeBranchIdRef.current || DEFAULT_BRANCH_ID;
-    try {
-      setPgSyncState('syncing');
-      const res = await loadSharedDatabaseFromPostgres();
-      if (!res.ok) {
-        setPgSyncState('error');
-        return;
-      }
-
-      if (res.isEmpty) {
-        if (targetBranchId === DEFAULT_BRANCH_ID) {
-          const localSource = fallbackLocalDb || latestDbRef.current || db || getInitialDatabase();
-          const sanitizedLocal = sanitizeAndMergeDatabase(localSource);
-          latestDbRef.current = sanitizedLocal;
-          lastSyncedDbRef.current = null;
-          collectionVersionsRef.current = res.versions || {};
-          setDb(sanitizedLocal);
-          setPgSyncState('synced');
-          if (isAdminUser(user)) {
-            setShowLocalMigrationBanner(true);
-          }
-        } else {
-          // Brand-new non-default branch starts completely clean and isolated
-          const blankBranchDb = createBlankBranchDatabase(
-            latestDbRef.current?.users || db?.users,
-            latestDbRef.current?.roles || db?.roles
-          );
-          latestDbRef.current = blankBranchDb;
-          lastSyncedDbRef.current = blankBranchDb;
-          collectionVersionsRef.current = res.versions || {};
-          setDb(blankBranchDb);
-          saveDatabase(blankBranchDb, { skipLocalStorage: true, branchId: targetBranchId });
-          setShowLocalMigrationBanner(false);
-          setPgSyncState('synced');
-          setLastPgSyncTime(new Date().toLocaleTimeString('fa-IR'));
-          if (blankBranchDb.periods[0]) {
-            setActivePeriodId(blankBranchDb.periods[0].id);
-          }
-        }
-        return;
-      }
-
-      const baseScaffold =
-        targetBranchId === DEFAULT_BRANCH_ID
-          ? getInitialDatabase()
-          : createBlankBranchDatabase(
-              latestDbRef.current?.users || db?.users,
-              latestDbRef.current?.roles || db?.roles
-            );
-      const { db: merged, migrated } = sanitizeAndMergeDatabaseWithMeta({
-        ...baseScaffold,
-        ...res.collections,
-      } as AppDatabase);
-
-      lastSyncedDbRef.current = merged;
-      latestDbRef.current = merged;
-      collectionVersionsRef.current = res.versions || {};
-      setDb(merged);
-      saveDatabase(merged, { skipLocalStorage: true, branchId: targetBranchId });
-      setShowLocalMigrationBanner(false);
-      setPgSyncState('synced');
-      setLastPgSyncTime(new Date().toLocaleTimeString('fa-IR'));
-
-      if (merged.periods && merged.periods.length > 0) {
-        const preferredId = merged.selectedPeriodId || activePeriodId;
-        const matched =
-          merged.periods.find((p) => p.id === preferredId) ||
-          merged.periods.find((p) => p.id === activePeriodId) ||
-          merged.periods[0];
-        setActivePeriodId(matched.id);
-      }
-
-      // If legacy primary keys or period isolation were upgraded on load, persist back to PostgreSQL cleanly
-      if (migrated && isAdminUser(user)) {
-        importDatabaseToPostgres(merged, 'legacy_simple_id_migration')
-          .then((migRes) => {
-            if (migRes.ok) {
-              if (migRes.versions) collectionVersionsRef.current = migRes.versions;
-              lastSyncedDbRef.current = merged;
-              feedback.info('کلیدهای داده‌های قدیمی بدون از دست رفتن اطلاعات به ساختار جدید بازسازی و همگام‌سازی شدند.');
-            }
-          })
-          .catch(() => {});
-      }
-    } catch (err) {
-      console.warn('Postgres hydration notice:', err);
-      setPgSyncState('error');
-    }
+    saveBranchSyncMetaToIDB(branchId, {
+      branchId,
+      versions: { ...versions },
+      hydratedFull,
+      lastSyncedAt: new Date().toISOString(),
+    }).catch(() => {});
   };
 
   const isUniqueIdRecordArray = (val: unknown): val is Array<Record<string, unknown>> => {
@@ -723,6 +668,353 @@ function ErpApplication({ onOpenPublicMenu }: { onOpenPublicMenu: (branchSlug?: 
     return true;
   };
 
+  const pullRemoteDeltasNow = async (): Promise<boolean> => {
+    const user = currentUserRef.current;
+    const base = latestDbRef.current;
+    if (!user || !base) return false;
+
+    if (isPgSyncInFlightRef.current || pgSyncTimeoutRef.current) {
+      pendingRemotePullRef.current = true;
+      return false;
+    }
+    if (isPullInFlightRef.current) return false;
+
+    const targetBranchId = activeBranchIdRef.current || DEFAULT_BRANCH_ID;
+    isPullInFlightRef.current = true;
+    try {
+      const deltaRes = await fetchDatabaseDeltasFromPostgres(collectionVersionsRef.current);
+      if (deltaRes.status === 401) {
+        setCurrentUser(null);
+        return false;
+      }
+      if (!deltaRes.ok) return false;
+
+      // Ensure branch didn't switch while request was in flight
+      if (activeBranchIdRef.current !== targetBranchId) return false;
+
+      const latestBase = latestDbRef.current || base;
+      const { nextDb, changedKeys } = applyServerDeltasToDb(
+        latestBase,
+        deltaRes.recordDeltas,
+        deltaRes.fullCollections
+      );
+
+      const mergedVersions = {
+        ...collectionVersionsRef.current,
+        ...deltaRes.versions,
+      };
+      collectionVersionsRef.current = mergedVersions;
+
+      if (changedKeys.length > 0) {
+        const sanitized = sanitizeChangedCollections(latestBase, nextDb);
+        lastSyncedDbRef.current = sanitized;
+        latestDbRef.current = sanitized;
+        setDb(sanitized);
+        saveDatabase(sanitized, { skipLocalStorage: true, branchId: targetBranchId });
+        persistBranchSyncMeta(targetBranchId, mergedVersions, true);
+        setLastPgSyncTime(new Date().toLocaleTimeString('fa-IR'));
+      }
+      return true;
+    } catch {
+      return false;
+    } finally {
+      isPullInFlightRef.current = false;
+    }
+  };
+
+  const flushOfflineOutboxNow = async (
+    branchIdOverride?: string
+  ): Promise<{ ok: boolean; flushed: boolean; mergedKeys: string[] }> => {
+    const branchId = branchIdOverride || activeBranchIdRef.current || DEFAULT_BRANCH_ID;
+    const outbox = await loadOfflineOutboxFromIDB(branchId);
+    const pendingCount = countOutboxPendingOperations(outbox);
+    setPendingOutboxCount(pendingCount);
+    if (!outbox || pendingCount === 0) {
+      return { ok: true, flushed: false, mergedKeys: [] };
+    }
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      setPgSyncState('offline');
+      return { ok: false, flushed: false, mergedKeys: [] };
+    }
+
+    const { changes, recordPatches, baseVersions, touchedKeys } = buildSyncPayloadsFromOutbox(outbox);
+    if (touchedKeys.length === 0) {
+      await clearOfflineOutboxInIDB(branchId);
+      setPendingOutboxCount(0);
+      return { ok: true, flushed: false, mergedKeys: [] };
+    }
+
+    setPgSyncState('syncing');
+    try {
+      const res = await syncDeltaToPostgres(changes, baseVersions, recordPatches);
+      if (res.status === 401) {
+        setCurrentUser(null);
+        setPgSyncState('offline');
+        return { ok: false, flushed: false, mergedKeys: [] };
+      }
+
+      if (res.versions && Object.keys(res.versions).length > 0) {
+        collectionVersionsRef.current = {
+          ...collectionVersionsRef.current,
+          ...res.versions,
+        };
+      }
+
+      if (res.ok) {
+        await clearOfflineOutboxInIDB(branchId);
+        setPendingOutboxCount(0);
+        persistBranchSyncMeta(branchId, collectionVersionsRef.current, true);
+        setPgSyncState('synced');
+        setLastPgSyncTime(new Date().toLocaleTimeString('fa-IR'));
+        setSyncNotice(null);
+        return { ok: true, flushed: true, mergedKeys: res.mergedKeys || [] };
+      }
+
+      if (res.status === 409 && res.conflicts.length > 0) {
+        const currentLatest = latestDbRef.current;
+        if (currentLatest) {
+          const reconciled = sanitizeChangedCollections(currentLatest, {
+            ...currentLatest,
+            ...res.conflictedCollections,
+          } as AppDatabase);
+          lastSyncedDbRef.current = reconciled;
+          latestDbRef.current = reconciled;
+          setDb(reconciled);
+          saveDatabase(reconciled, { skipLocalStorage: true, branchId });
+        }
+        await clearOfflineOutboxInIDB(branchId);
+        setPendingOutboxCount(0);
+        persistBranchSyncMeta(branchId, collectionVersionsRef.current, true);
+        setPgSyncState('synced');
+        setSyncNotice('تغییرات هم‌زمان کاربر دیگر از سرور بارگیری و ادغام شد.');
+        return { ok: true, flushed: true, mergedKeys: [] };
+      }
+
+      setPgSyncState('error');
+      if (res.error) setSyncNotice(res.error);
+      return { ok: false, flushed: false, mergedKeys: [] };
+    } catch {
+      setPgSyncState(typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'error');
+      return { ok: false, flushed: false, mergedKeys: [] };
+    }
+  };
+
+  const hydrateFromPostgres = async (
+    user: User,
+    fallbackLocalDb?: AppDatabase | null,
+    branchIdOverride?: string,
+    options?: { forceFull?: boolean }
+  ) => {
+    const targetBranchId = branchIdOverride || activeBranchIdRef.current || DEFAULT_BRANCH_ID;
+    if (bgArchiveTimerRef.current) {
+      clearTimeout(bgArchiveTimerRef.current);
+      bgArchiveTimerRef.current = null;
+    }
+
+    try {
+      setPgSyncState('syncing');
+
+      // 1) Read local IDB cache, version metadata, and any pending offline outbox in parallel
+      const [cachedLocal, cachedMeta, existingOutbox] = await Promise.all([
+        fallbackLocalDb ? Promise.resolve(fallbackLocalDb) : loadDatabaseAsync(targetBranchId).catch(() => null),
+        loadBranchSyncMetaFromIDB(targetBranchId),
+        loadOfflineOutboxFromIDB(targetBranchId),
+      ]);
+
+      // 2) Flush durable offline outbox BEFORE pulling from server so offline entries are NEVER overwritten
+      const outboxPending = countOutboxPendingOperations(existingOutbox);
+      setPendingOutboxCount(outboxPending);
+      if (outboxPending > 0) {
+        if (cachedLocal) {
+          latestDbRef.current = cachedLocal;
+          lastSyncedDbRef.current = cachedLocal;
+          setDb(cachedLocal);
+        }
+        const flushRes = await flushOfflineOutboxNow(targetBranchId);
+        if (!flushRes.ok) {
+          // Server still unreachable; keep user seamlessly working on cached local data
+          return;
+        }
+      }
+
+      // 3) Fast Version-Diff Hydration when this device already has a synced full cache
+      const hasUsableCache =
+        !options?.forceFull &&
+        Boolean(cachedLocal) &&
+        Boolean(cachedMeta?.hydratedFull) &&
+        Object.keys(cachedMeta?.versions || {}).length > 0;
+
+      if (hasUsableCache && cachedLocal && cachedMeta) {
+        const deltaRes = await fetchDatabaseDeltasFromPostgres(cachedMeta.versions);
+        if (deltaRes.ok && Object.keys(deltaRes.versions || {}).length > 0) {
+          const { nextDb, changedKeys } = applyServerDeltasToDb(
+            cachedLocal,
+            deltaRes.recordDeltas,
+            deltaRes.fullCollections
+          );
+          const merged =
+            changedKeys.length > 0
+              ? sanitizeChangedCollections(cachedLocal, nextDb)
+              : cachedLocal;
+
+          const nextVersions = { ...cachedMeta.versions, ...deltaRes.versions };
+          lastSyncedDbRef.current = merged;
+          latestDbRef.current = merged;
+          collectionVersionsRef.current = nextVersions;
+          setDb(merged);
+          if (changedKeys.length > 0) {
+            saveDatabase(merged, { skipLocalStorage: true, branchId: targetBranchId });
+          }
+          persistBranchSyncMeta(targetBranchId, nextVersions, true);
+          setShowLocalMigrationBanner(false);
+          setPgSyncState('synced');
+          setLastPgSyncTime(new Date().toLocaleTimeString('fa-IR'));
+
+          if (merged.periods && merged.periods.length > 0) {
+            const preferredId = merged.selectedPeriodId || activePeriodId;
+            const matched =
+              merged.periods.find((p) => p.id === preferredId) ||
+              merged.periods.find((p) => p.id === activePeriodId) ||
+              merged.periods[0];
+            setActivePeriodId(matched.id);
+          }
+          return;
+        }
+      }
+
+      // 4) Active-Period-First Cold Load (fast first paint on fresh device/tab)
+      const preferredPeriodId =
+        cachedLocal?.selectedPeriodId ||
+        latestDbRef.current?.selectedPeriodId ||
+        activePeriodId ||
+        'p-1';
+      const useActivePeriodFirst = !options?.forceFull && Boolean(preferredPeriodId);
+
+      const res = await loadSharedDatabaseFromPostgres(
+        undefined,
+        useActivePeriodFirst ? { periodId: preferredPeriodId } : undefined
+      );
+      if (!res.ok) {
+        setPgSyncState('error');
+        return;
+      }
+
+      if (res.isEmpty) {
+        if (targetBranchId === DEFAULT_BRANCH_ID) {
+          const localSource = cachedLocal || latestDbRef.current || db || getInitialDatabase();
+          const sanitizedLocal = sanitizeAndMergeDatabase(localSource);
+          latestDbRef.current = sanitizedLocal;
+          lastSyncedDbRef.current = null;
+          collectionVersionsRef.current = res.versions || {};
+          setDb(sanitizedLocal);
+          setPgSyncState('synced');
+          if (isAdminUser(user)) {
+            setShowLocalMigrationBanner(true);
+          }
+        } else {
+          const blankBranchDb = createBlankBranchDatabase(
+            latestDbRef.current?.users || db?.users,
+            latestDbRef.current?.roles || db?.roles
+          );
+          latestDbRef.current = blankBranchDb;
+          lastSyncedDbRef.current = blankBranchDb;
+          collectionVersionsRef.current = res.versions || {};
+          setDb(blankBranchDb);
+          saveDatabase(blankBranchDb, { skipLocalStorage: true, branchId: targetBranchId });
+          persistBranchSyncMeta(targetBranchId, res.versions || {}, true);
+          setShowLocalMigrationBanner(false);
+          setPgSyncState('synced');
+          setLastPgSyncTime(new Date().toLocaleTimeString('fa-IR'));
+          if (blankBranchDb.periods[0]) {
+            setActivePeriodId(blankBranchDb.periods[0].id);
+          }
+        }
+        return;
+      }
+
+      const baseScaffold =
+        targetBranchId === DEFAULT_BRANCH_ID
+          ? getInitialDatabase()
+          : createBlankBranchDatabase(
+              latestDbRef.current?.users || db?.users,
+              latestDbRef.current?.roles || db?.roles
+            );
+      const { db: merged, migrated } = sanitizeAndMergeDatabaseWithMeta({
+        ...baseScaffold,
+        ...res.collections,
+      } as AppDatabase);
+
+      lastSyncedDbRef.current = merged;
+      latestDbRef.current = merged;
+      collectionVersionsRef.current = res.versions || {};
+      setDb(merged);
+      saveDatabase(merged, { skipLocalStorage: true, branchId: targetBranchId });
+      persistBranchSyncMeta(targetBranchId, res.versions || {}, !res.partialPeriodId);
+      setShowLocalMigrationBanner(false);
+      setPgSyncState('synced');
+      setLastPgSyncTime(new Date().toLocaleTimeString('fa-IR'));
+
+      if (merged.periods && merged.periods.length > 0) {
+        const preferredId = merged.selectedPeriodId || activePeriodId;
+        const matched =
+          merged.periods.find((p) => p.id === preferredId) ||
+          merged.periods.find((p) => p.id === activePeriodId) ||
+          merged.periods[0];
+        setActivePeriodId(matched.id);
+      }
+
+      // 5) If we did Active-Period-First cold load, silently hydrate historical periods in background
+      if (res.partialPeriodId) {
+        bgArchiveTimerRef.current = setTimeout(async () => {
+          bgArchiveTimerRef.current = null;
+          if (activeBranchIdRef.current !== targetBranchId) return;
+          if (isPgSyncInFlightRef.current || pgSyncTimeoutRef.current) return;
+          try {
+            const fullRes = await loadSharedDatabaseFromPostgres();
+            if (!fullRes.ok || fullRes.isEmpty || activeBranchIdRef.current !== targetBranchId) return;
+            // Avoid clobbering any unsaved local writes
+            if (isPgSyncInFlightRef.current || pgSyncTimeoutRef.current) return;
+            const outboxCheck = await loadOfflineOutboxFromIDB(targetBranchId);
+            if (countOutboxPendingOperations(outboxCheck) > 0) return;
+
+            const fullMerged = sanitizeAndMergeDatabase({
+              ...baseScaffold,
+              ...fullRes.collections,
+            } as AppDatabase);
+            lastSyncedDbRef.current = fullMerged;
+            latestDbRef.current = fullMerged;
+            collectionVersionsRef.current = fullRes.versions || {};
+            setDb(fullMerged);
+            saveDatabase(fullMerged, { skipLocalStorage: true, branchId: targetBranchId });
+            persistBranchSyncMeta(targetBranchId, fullRes.versions || {}, true);
+          } catch {
+            // silent background archive hydration retry on next load
+          }
+        }, 1200);
+      }
+
+      // If legacy primary keys or period isolation were upgraded on load, persist back to PostgreSQL cleanly
+      if (migrated && !res.partialPeriodId && isAdminUser(user)) {
+        importDatabaseToPostgres(merged, 'legacy_simple_id_migration')
+          .then((migRes) => {
+            if (migRes.ok) {
+              if (migRes.versions) {
+                collectionVersionsRef.current = migRes.versions;
+                persistBranchSyncMeta(targetBranchId, migRes.versions, true);
+              }
+              lastSyncedDbRef.current = merged;
+              feedback.info('کلیدهای داده‌های قدیمی بدون از دست رفتن اطلاعات به ساختار جدید بازسازی و همگام‌سازی شدند.');
+            }
+          })
+          .catch(() => {});
+      }
+    } catch (err) {
+      console.warn('Postgres hydration notice:', err);
+      setPgSyncState(typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'error');
+    }
+  };
+
   const flushDeltaToPostgres = async () => {
     const user = currentUserRef.current;
     const latest = latestDbRef.current;
@@ -733,6 +1025,7 @@ function ErpApplication({ onOpenPublicMenu }: { onOpenPublicMenu: (branchSlug?: 
       return;
     }
 
+    const branchId = activeBranchIdRef.current || DEFAULT_BRANCH_ID;
     const baseline = lastSyncedDbRef.current;
     const changes: Record<string, unknown> = {};
     const recordPatches: Record<string, RecordPatchPayload> = {};
@@ -802,68 +1095,42 @@ function ErpApplication({ onOpenPublicMenu }: { onOpenPublicMenu: (branchSlug?: 
     }
 
     const touchedKeys = Object.keys(syncedSnapshots);
-    if (touchedKeys.length === 0) return;
 
     isPgSyncInFlightRef.current = true;
-    setPgSyncState('syncing');
-
     try {
-      const res = await syncDeltaToPostgres(changes, baseVersions, recordPatches);
-      if (res.status === 401) {
-        setCurrentUser(null);
-        setPgSyncState('offline');
-        return;
-      }
+      // Persist any new local changes directly into the durable IndexedDB Outbox Queue FIRST
+      if (touchedKeys.length > 0) {
+        const queuedOutbox = await enqueueOfflineChanges(
+          branchId,
+          changes,
+          recordPatches,
+          baseVersions
+        );
+        setPendingOutboxCount(queuedOutbox.pendingCount);
 
-      if (res.versions && Object.keys(res.versions).length > 0) {
-        collectionVersionsRef.current = {
-          ...collectionVersionsRef.current,
-          ...res.versions,
-        };
-      }
-
-      if (res.ok) {
+        // Advance in-memory baseline since changes are now durably persisted in IDB outbox
         const nextBaseline: AppDatabase = { ...(lastSyncedDbRef.current || latest) };
         for (const k of touchedKeys) {
           (nextBaseline as any)[k] = syncedSnapshots[k];
         }
         lastSyncedDbRef.current = nextBaseline;
-        setPgSyncState('synced');
-        setLastPgSyncTime(new Date().toLocaleTimeString('fa-IR'));
-        setSyncNotice(null);
-      } else if (res.status === 409 && res.conflicts.length > 0) {
-        // Auto-reconcile server versions for conflicted collections while preserving non-conflicted updates
-        const currentLatest = latestDbRef.current || latest;
-        const reconciled = sanitizeAndMergeDatabase({
-          ...currentLatest,
-          ...res.conflictedCollections,
-        } as AppDatabase);
-        const nextBaseline: AppDatabase = { ...(lastSyncedDbRef.current || reconciled) };
-        for (const k of touchedKeys) {
-          if (!res.conflicts.includes(k)) {
-            (nextBaseline as any)[k] = syncedSnapshots[k];
-          }
-        }
-        for (const ck of res.conflicts) {
-          (nextBaseline as any)[ck] = (reconciled as any)[ck];
-        }
-        lastSyncedDbRef.current = nextBaseline;
-        latestDbRef.current = reconciled;
-        setDb(reconciled);
-        saveDatabase(reconciled, { skipLocalStorage: true, branchId: activeBranchIdRef.current });
-        setPgSyncState('synced');
-        setSyncNotice('تغییرات هم‌زمان کاربر دیگر از سرور بارگیری و جایگزین شد.');
-      } else {
-        setPgSyncState('error');
-        if (res.error) setSyncNotice(res.error);
       }
-    } catch {
-      setPgSyncState('error');
+
+      // Now attempt to flush the durable outbox to PostgreSQL (auto-merges concurrent/offline edits)
+      const flushRes = await flushOfflineOutboxNow(branchId);
+
+      // If server auto-merged concurrent changes from another user, pull their deltas immediately
+      if (flushRes.ok && flushRes.mergedKeys.length > 0) {
+        pendingRemotePullRef.current = true;
+      }
     } finally {
       isPgSyncInFlightRef.current = false;
       if (pendingResyncRef.current) {
         pendingResyncRef.current = false;
         flushDeltaToPostgres();
+      } else if (pendingRemotePullRef.current) {
+        pendingRemotePullRef.current = false;
+        pullRemoteDeltasNow();
       }
     }
   };
@@ -875,12 +1142,11 @@ function ErpApplication({ onOpenPublicMenu }: { onOpenPublicMenu: (branchSlug?: 
     pgSyncTimeoutRef.current = setTimeout(() => {
       pgSyncTimeoutRef.current = null;
       flushDeltaToPostgres();
-    }, 400);
+    }, 150);
   };
 
   // Prevent accidental tab close while a PostgreSQL sync is still pending/in-flight
   useEffect(() => {
-    if (serverMode !== 'postgres') return;
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
       if (isPgSyncInFlightRef.current || pgSyncTimeoutRef.current !== null) {
         if (pgSyncTimeoutRef.current) {
@@ -894,22 +1160,59 @@ function ErpApplication({ onOpenPublicMenu }: { onOpenPublicMenu: (branchSlug?: 
     };
     window.addEventListener('beforeunload', onBeforeUnload);
     return () => window.removeEventListener('beforeunload', onBeforeUnload);
-  }, [serverMode]);
+  }, []);
+
+  const handleRetryOfflineSyncNow = async () => {
+    if (isRetryingOutbox) return;
+    setIsRetryingOutbox(true);
+    try {
+      const targetBranch = activeBranchIdRef.current || DEFAULT_BRANCH_ID;
+      const status = await fetchPostgresStatus(targetBranch, { light: true });
+      setServerStatus(status);
+      if (status.mode === 'postgres' && status.connected) {
+        const res = await flushOfflineOutboxNow(targetBranch);
+        if (res.ok) {
+          await pullRemoteDeltasNow();
+          feedback.success('همگام‌سازی صف آفلاین با سرور با موفقیت انجام شد.');
+        } else {
+          feedback.warning('اتصال با سرور هنوز پایدار نیست؛ اطلاعات همچنان در صف آفلاین مرورگر محفوظ است.');
+        }
+      } else {
+        feedback.warning('سرور در حال حاضر در دسترس نیست؛ تمام تغییرات شما در صف آفلاین ذخیره شده است.');
+      }
+    } finally {
+      setIsRetryingOutbox(false);
+    }
+  };
+
+  const handleDownloadEmergencyOutbox = async () => {
+    const targetBranch = activeBranchIdRef.current || DEFAULT_BRANCH_ID;
+    const downloaded = await downloadEmergencyOutboxJson(targetBranch);
+    if (downloaded) {
+      feedback.success('فایل پشتیبان اضطراری صف آفلاین (JSON) دانلود شد.');
+    } else {
+      feedback.info('تغییر ارسال‌نشده‌ای در صف آفلاین وجود ندارد.');
+    }
+  };
 
   const handleMigrateLocalToPostgres = async () => {
     const targetDb = latestDbRef.current || db;
     if (!targetDb) return;
+    const targetBranch = activeBranchIdRef.current || DEFAULT_BRANCH_ID;
     try {
       const res = await importDatabaseToPostgres(targetDb, 'browser_local_migration');
       if (res.ok) {
         if (res.versions) {
           collectionVersionsRef.current = res.versions;
+          persistBranchSyncMeta(targetBranch, res.versions, true);
         }
+        await clearOfflineOutboxInIDB(targetBranch);
+        setPendingOutboxCount(0);
         lastSyncedDbRef.current = targetDb;
         setShowLocalMigrationBanner(false);
         setPgSyncState('synced');
         setLastPgSyncTime(new Date().toLocaleTimeString('fa-IR'));
-        const refreshed = await fetchPostgresStatus();
+        const refreshed = await fetchPostgresStatus(targetBranch);
         setServerStatus(refreshed);
         alert('تمامی داده‌های محلی با موفقیت به پایگاه داده مشترک PostgreSQL منتقل شدند.');
       } else {
@@ -929,9 +1232,23 @@ function ErpApplication({ onOpenPublicMenu }: { onOpenPublicMenu: (branchSlug?: 
       if (bRes.ok && bRes.branches.length > 0) {
         setBranches(bRes.branches);
       }
-      await hydrateFromPostgres(currentUserRef.current, null, targetBranch);
+      await hydrateFromPostgres(currentUserRef.current, null, targetBranch, { forceFull: true });
     }
   };
+
+  // Refresh full (non-light) server status when opening Database & Server dashboard so exact DB sizes display
+  useEffect(() => {
+    if (activeTab !== 'cloud_sync' || serverMode !== 'postgres' || !currentUser) return;
+    let cancelled = false;
+    fetchPostgresStatus(activeBranchIdRef.current).then((fullStatus) => {
+      if (!cancelled && fullStatus.connected) {
+        setServerStatus(fullStatus);
+      }
+    }).catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, serverMode, currentUser?.id, activeBranchId]);
 
   const applyActiveBranchSelection = (branchId: string) => {
     const clean = String(branchId || '').trim() || DEFAULT_BRANCH_ID;
@@ -957,9 +1274,7 @@ function ErpApplication({ onOpenPublicMenu }: { onOpenPublicMenu: (branchSlug?: 
       if (pgSyncTimeoutRef.current) {
         clearTimeout(pgSyncTimeoutRef.current);
         pgSyncTimeoutRef.current = null;
-        if (serverMode === 'postgres') {
-          await flushDeltaToPostgres();
-        }
+        await flushDeltaToPostgres();
       }
       await flushBrowserDatabaseSaveNow();
 
@@ -970,12 +1285,17 @@ function ErpApplication({ onOpenPublicMenu }: { onOpenPublicMenu: (branchSlug?: 
       setSyncNotice(null);
 
       if (serverMode === 'postgres') {
-        const status = await fetchPostgresStatus(cleanTarget);
+        const status = await fetchPostgresStatus(cleanTarget, { light: true });
         setServerStatus(status);
         await hydrateFromPostgres(user, null, cleanTarget);
       } else {
-        const loadedBranchDb = await loadDatabaseAsync(cleanTarget);
+        const [loadedBranchDb, branchOutbox] = await Promise.all([
+          loadDatabaseAsync(cleanTarget),
+          loadOfflineOutboxFromIDB(cleanTarget),
+        ]);
+        setPendingOutboxCount(countOutboxPendingOperations(branchOutbox));
         latestDbRef.current = loadedBranchDb;
+        lastSyncedDbRef.current = loadedBranchDb;
         setDb(loadedBranchDb);
         if (loadedBranchDb.periods && loadedBranchDb.periods.length > 0) {
           const preferred = loadedBranchDb.selectedPeriodId || loadedBranchDb.periods[0].id;
@@ -1005,8 +1325,8 @@ function ErpApplication({ onOpenPublicMenu }: { onOpenPublicMenu: (branchSlug?: 
     }
     if (serverStatus?.mode === 'postgres' && serverStatus?.connected) {
       const [status, bRes] = await Promise.all([
-        fetchPostgresStatus(targetBranch),
-        fetchBranches(),
+        fetchPostgresStatus(targetBranch, { light: true }),
+        fetchBranches({ light: true }),
       ]);
       setServerStatus(status);
       if (bRes.ok && bRes.branches.length > 0) {
@@ -1016,6 +1336,7 @@ function ErpApplication({ onOpenPublicMenu }: { onOpenPublicMenu: (branchSlug?: 
     } else {
       const loadedBranchDb = await loadDatabaseAsync(targetBranch);
       latestDbRef.current = loadedBranchDb;
+      lastSyncedDbRef.current = loadedBranchDb;
       setDb(loadedBranchDb);
       if (loadedBranchDb.periods && loadedBranchDb.periods.length > 0) {
         const preferred = loadedBranchDb.selectedPeriodId || loadedBranchDb.periods[0].id;
@@ -1042,7 +1363,7 @@ function ErpApplication({ onOpenPublicMenu }: { onOpenPublicMenu: (branchSlug?: 
     };
   }, [isMobileMenuOpen]);
 
-  // 1. Initial database loading on boot with IndexedDB + PostgreSQL detection
+  // 1. Parallelized Fast Boot (IndexedDB + Outbox + Light Postgres Status + Auth in parallel; Offline Recovery supported)
   useEffect(() => {
     let isMounted = true;
 
@@ -1052,34 +1373,41 @@ function ErpApplication({ onOpenPublicMenu }: { onOpenPublicMenu: (branchSlug?: 
       setActiveBranchIdState(initialBranch);
       setSyncBranchId(initialBranch);
 
-      let loadedLocal: AppDatabase;
-      try {
-        loadedLocal = await loadDatabaseAsync(initialBranch);
-      } catch (err) {
+      // Kick off local IDB load & network probes simultaneously (eliminating boot waterfall)
+      const localLoadPromise = loadDatabaseAsync(initialBranch).catch((err) => {
         console.warn('Fallback load on boot:', err);
-        loadedLocal = loadDatabase(initialBranch);
-      }
+        return loadDatabase(initialBranch);
+      });
+      const outboxPromise = loadOfflineOutboxFromIDB(initialBranch);
+      const statusPromise = fetchPostgresStatus(initialBranch, { light: true });
+      const pubUsersPromise = fetchPublicUsers();
+      const pubBranchesPromise = fetchPublicBranches();
+      const sessionUserPromise = fetchCurrentUser();
 
+      const [loadedLocal, existingOutbox] = await Promise.all([localLoadPromise, outboxPromise]);
       if (!isMounted) return;
+
       latestDbRef.current = loadedLocal;
+      lastSyncedDbRef.current = loadedLocal;
       setDb(loadedLocal);
+      setPendingOutboxCount(countOutboxPendingOperations(existingOutbox));
+
       if (loadedLocal && loadedLocal.periods && loadedLocal.periods.length > 0) {
         const defaultPeriod = loadedLocal.selectedPeriodId || loadedLocal.periods[0].id;
         const matched = loadedLocal.periods.find((p) => p.id === defaultPeriod) || loadedLocal.periods[0];
         setActivePeriodId(matched.id);
       }
 
-      const status = await fetchPostgresStatus(initialBranch);
+      const [status, pubUsers, pubBranches, activeSessionUser] = await Promise.all([
+        statusPromise,
+        pubUsersPromise,
+        pubBranchesPromise,
+        sessionUserPromise,
+      ]);
       if (!isMounted) return;
       setServerStatus(status);
 
       if (status.mode === 'postgres' && status.connected) {
-        const [pubUsers, pubBranches, activeSessionUser] = await Promise.all([
-          fetchPublicUsers(),
-          fetchPublicBranches(),
-          fetchCurrentUser(),
-        ]);
-        if (!isMounted) return;
         setPublicUsers(pubUsers);
         if (pubBranches.length > 0) {
           setBranches(
@@ -1095,7 +1423,7 @@ function ErpApplication({ onOpenPublicMenu }: { onOpenPublicMenu: (branchSlug?: 
           );
         }
         if (activeSessionUser) {
-          const bRes = await fetchBranches();
+          const bRes = await fetchBranches({ light: true });
           const availableList =
             bRes.ok && bRes.branches.length > 0
               ? bRes.branches
@@ -1122,7 +1450,7 @@ function ErpApplication({ onOpenPublicMenu }: { onOpenPublicMenu: (branchSlug?: 
             : allowedForSession[0]?.id || DEFAULT_BRANCH_ID;
           if (resolvedBranchId !== initialBranch) {
             applyActiveBranchSelection(resolvedBranchId);
-            const refreshedStatus = await fetchPostgresStatus(resolvedBranchId);
+            const refreshedStatus = await fetchPostgresStatus(resolvedBranchId, { light: true });
             if (!isMounted) return;
             setServerStatus(refreshedStatus);
           }
@@ -1133,12 +1461,22 @@ function ErpApplication({ onOpenPublicMenu }: { onOpenPublicMenu: (branchSlug?: 
           }
           await hydrateFromPostgres(
             activeSessionUser,
-            resolvedBranchId === DEFAULT_BRANCH_ID ? loadedLocal : null,
+            resolvedBranchId === initialBranch ? loadedLocal : null,
             resolvedBranchId
           );
         }
       } else {
         setBranches(getLocalBranches());
+        // Offline-First Continuity: if server is unreachable during boot but user has a cached session,
+        // keep them signed into their local IndexedDB cache so work continues seamlessly!
+        const cachedUser = activeSessionUser || getCachedAuthUser();
+        if (cachedUser) {
+          setCurrentUser(cachedUser);
+          if (!canAccessTab(cachedUser, activeTab as SystemTabId)) {
+            setActiveTab(getFirstAllowedTab(cachedUser));
+          }
+          setPgSyncState('offline');
+        }
       }
     };
 
@@ -1146,61 +1484,107 @@ function ErpApplication({ onOpenPublicMenu }: { onOpenPublicMenu: (branchSlug?: 
 
     return () => {
       isMounted = false;
+      if (bgArchiveTimerRef.current) {
+        clearTimeout(bgArchiveTimerRef.current);
+        bgArchiveTimerRef.current = null;
+      }
     };
   }, []);
 
-  // 1b. Multi-user background polling from PostgreSQL every 12 seconds
+  // 1b. Real-Time SSE Push + Instant Focus/Online Sync + Auto-Retry Outbox
   useEffect(() => {
-    if (serverMode !== 'postgres' || !currentUser) return;
+    if (!currentUser) return;
 
-    const intervalId = setInterval(async () => {
-      if (isPgSyncInFlightRef.current || pgSyncTimeoutRef.current) return;
-      try {
-        const vRes = await fetchPostgresVersions();
-        if (vRes.status === 401) {
-          setCurrentUser(null);
-          return;
+    const handleRealtimeEvent = (evt: DbRealtimeEventMessage) => {
+      if (evt.type === 'db_update') {
+        const incomingVersions = evt.versions || {};
+        const hasNewer = Object.entries(incomingVersions).some(
+          ([k, ver]) => !CLIENT_ONLY_DB_KEYS.has(k) && ver > (collectionVersionsRef.current[k] || 0)
+        );
+        if (hasNewer || (evt.actorUsername && evt.actorUsername !== currentUser.username)) {
+          pullRemoteDeltasNow();
         }
-        if (!vRes.ok) return;
+      } else if (evt.type === 'db_full_reload') {
+        hydrateFromPostgres(currentUser, null, activeBranchIdRef.current, { forceFull: true });
+      } else if (evt.type === 'roles_update') {
+        // Refresh current user's live role/sub-menu permissions immediately
+        fetchCurrentUser().then((updatedUser) => {
+          if (updatedUser) {
+            setCurrentUser(updatedUser);
+            if (!canAccessTab(updatedUser, activeTab as SystemTabId)) {
+              setActiveTab(getFirstAllowedTab(updatedUser));
+            }
+          }
+        }).catch(() => {});
+      }
+    };
 
-        const changedKeys: string[] = [];
-        for (const [k, serverVer] of Object.entries(vRes.versions)) {
-          if (CLIENT_ONLY_DB_KEYS.has(k)) continue;
-          const localVer = collectionVersionsRef.current[k] || 0;
-          if (serverVer > localVer) {
-            changedKeys.push(k);
+    let unsubscribeSse: (() => void) | null = null;
+    if (serverMode === 'postgres') {
+      unsubscribeSse = subscribeToDatabaseEvents(handleRealtimeEvent, setSseConnected);
+    } else {
+      setSseConnected(false);
+    }
+
+    const onVisibilityOrFocus = () => {
+      if (document.visibilityState && document.visibilityState !== 'visible') return;
+      if (serverMode === 'postgres') {
+        flushDeltaToPostgres().then(() => pullRemoteDeltasNow()).catch(() => {});
+      }
+    };
+
+    const onBrowserOnline = async () => {
+      const targetBranch = activeBranchIdRef.current || DEFAULT_BRANCH_ID;
+      const status = await fetchPostgresStatus(targetBranch, { light: true });
+      setServerStatus(status);
+      if (status.mode === 'postgres' && status.connected) {
+        const res = await flushOfflineOutboxNow(targetBranch);
+        if (res.flushed) {
+          feedback.success('اتصال برقرار شد و تغییرات صف آفلاین با موفقیت ثبت گردید.');
+        }
+        await pullRemoteDeltasNow();
+      }
+    };
+
+    window.addEventListener('focus', onVisibilityOrFocus);
+    document.addEventListener('visibilitychange', onVisibilityOrFocus);
+    window.addEventListener('online', onBrowserOnline);
+
+    // Light safety-net polling (45s when SSE live, 8s when SSE disconnected) + offline outbox auto-retry
+    const pollMs = serverMode === 'postgres' ? (sseConnected ? 45_000 : 8_000) : 12_000;
+    const intervalId = setInterval(async () => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      if (serverMode !== 'postgres') {
+        // Probe if PostgreSQL server has recovered from an outage
+        const outbox = await loadOfflineOutboxFromIDB(activeBranchIdRef.current);
+        const hasPending = countOutboxPendingOperations(outbox) > 0;
+        if (hasPending || getCachedAuthUser()) {
+          const status = await fetchPostgresStatus(activeBranchIdRef.current, { light: true });
+          if (status.mode === 'postgres' && status.connected) {
+            setServerStatus(status);
+            await flushOfflineOutboxNow(activeBranchIdRef.current);
+            await pullRemoteDeltasNow();
           }
         }
-
-        if (changedKeys.length === 0) return;
-
-        const pullRes = await loadSharedDatabaseFromPostgres(changedKeys);
-        if (!pullRes.ok) return;
-
-        const base = latestDbRef.current || db;
-        if (!base) return;
-
-        const merged = sanitizeAndMergeDatabase({
-          ...base,
-          ...pullRes.collections,
-        } as AppDatabase);
-
-        collectionVersionsRef.current = {
-          ...collectionVersionsRef.current,
-          ...pullRes.versions,
-        };
-        lastSyncedDbRef.current = merged;
-        latestDbRef.current = merged;
-        setDb(merged);
-        saveDatabase(merged, { skipLocalStorage: true, branchId: activeBranchIdRef.current });
-        setLastPgSyncTime(new Date().toLocaleTimeString('fa-IR'));
-      } catch {
-        // silent background retry next tick
+        return;
       }
-    }, 12000);
 
-    return () => clearInterval(intervalId);
-  }, [serverMode, currentUser?.id, activeBranchId]);
+      if (pendingOutboxCount > 0 && !isPgSyncInFlightRef.current) {
+        await flushOfflineOutboxNow(activeBranchIdRef.current);
+      }
+      if (!isPgSyncInFlightRef.current && !pgSyncTimeoutRef.current) {
+        await pullRemoteDeltasNow();
+      }
+    }, pollMs);
+
+    return () => {
+      unsubscribeSse?.();
+      window.removeEventListener('focus', onVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', onVisibilityOrFocus);
+      window.removeEventListener('online', onBrowserOnline);
+      clearInterval(intervalId);
+    };
+  }, [serverMode, currentUser?.id, activeBranchId, sseConnected, pendingOutboxCount]);
 
   // Automatic Daily Database Backup Scheduler (System Admin Only)
   useEffect(() => {
@@ -1244,7 +1628,7 @@ function ErpApplication({ onOpenPublicMenu }: { onOpenPublicMenu: (branchSlug?: 
     };
   }, [currentUser?.id, serverMode, Boolean(db)]);
 
-  // Update central state and save to local storage + schedule PostgreSQL delta sync
+  // Update central state and save to local storage + durable outbox + schedule PostgreSQL delta sync
   const handleUpdateDatabase = (updatedDb: AppDatabase) => {
     const sanitized = sanitizeChangedCollections(latestDbRef.current, updatedDb);
     latestDbRef.current = sanitized;
@@ -1254,7 +1638,7 @@ function ErpApplication({ onOpenPublicMenu }: { onOpenPublicMenu: (branchSlug?: 
       branchId: activeBranchIdRef.current,
     });
 
-    if (serverMode === 'postgres' && currentUserRef.current) {
+    if (currentUserRef.current && (serverMode === 'postgres' || Boolean(getCachedAuthUser()))) {
       schedulePostgresDeltaSync();
     }
 
@@ -1724,6 +2108,9 @@ function ErpApplication({ onOpenPublicMenu }: { onOpenPublicMenu: (branchSlug?: 
             </div>
 
             <div className="flex items-center gap-1.5 shrink-0">
+              {/* Mobile PWA Install Trigger */}
+              <PWAInstallButton compact />
+
               {/* Mobile Compact Theme Switcher */}
               <button
                 type="button"
@@ -1851,6 +2238,9 @@ function ErpApplication({ onOpenPublicMenu }: { onOpenPublicMenu: (branchSlug?: 
           {/* Quick status trackers */}
           <div className="flex flex-wrap items-center gap-2.5 text-xs font-semibold">
             
+            {/* PWA Install Button */}
+            <PWAInstallButton />
+
             {/* Light / Dark Theme Switcher */}
             <button
               type="button"
@@ -2112,9 +2502,59 @@ function ErpApplication({ onOpenPublicMenu }: { onOpenPublicMenu: (branchSlug?: 
         </div>
       )}
 
-      {/* First-Time Migration / Sync Conflict / Daily Backup Folder Permission Banner */}
-      {(showLocalMigrationBanner || syncNotice || (pendingBackupFolderPrompt && isAdminUser(currentUser))) && (
+      {/* Offline Mode / Durable Outbox / First-Time Migration / Sync Conflict / Daily Backup Banner */}
+      {(!browserOnline || pendingOutboxCount > 0 || showLocalMigrationBanner || syncNotice || (pendingBackupFolderPrompt && isAdminUser(currentUser))) && (
         <div className="max-w-7xl w-full mx-auto px-2.5 sm:px-4 md:px-6 lg:px-8 pt-3 lg:pt-4 space-y-2">
+          {(!browserOnline || pendingOutboxCount > 0) && (
+            <div
+              className={`p-3 rounded-2xl border flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2.5 text-xs ${
+                !browserOnline
+                  ? 'bg-amber-950/40 border-amber-700/50 text-amber-100'
+                  : 'bg-sky-950/35 border-sky-700/45 text-sky-100'
+              }`}
+            >
+              <div className="flex items-center gap-2.5 leading-relaxed">
+                {!browserOnline ? (
+                  <WifiOff className="h-4 w-4 text-amber-400 shrink-0" />
+                ) : (
+                  <RefreshCw className={`h-4 w-4 text-sky-400 shrink-0 ${isRetryingOutbox ? 'animate-spin' : ''}`} />
+                )}
+                <div>
+                  <strong className={!browserOnline ? 'text-amber-300' : 'text-sky-300'}>
+                    {!browserOnline
+                      ? 'اتصال اینترنت یا سرور قطع است — حالت کار آفلاین فعال می‌باشد'
+                      : `صف همگام‌سازی آفلاین: ${toPersianDigits(pendingOutboxCount)} تغییر در انتظار ارسال به سرور`}
+                  </strong>
+                  <span className="block text-[11px] opacity-85">
+                    {pendingOutboxCount > 0
+                      ? `${toPersianDigits(pendingOutboxCount)} رکورد ثبت‌شده به‌صورت امن در حافظه دستگاه ذخیره شده و به‌محض اتصال بدون از دست رفتن اطلاعات با سرور ادغام می‌شود.`
+                      : 'می‌توانید به ثبت سفارش، فروش و سایر عملیات ادامه دهید؛ تغییرات در حافظه داخلی دستگاه محفوظ می‌ماند.'}
+                  </span>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={isRetryingOutbox}
+                  onClick={handleRetryOfflineSyncNow}
+                  className="bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold px-3 py-1.5 rounded-xl cursor-pointer transition-colors flex items-center gap-1.5"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${isRetryingOutbox ? 'animate-spin' : ''}`} />
+                  <span>ارسال مجدد اکنون</span>
+                </button>
+                {pendingOutboxCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleDownloadEmergencyOutbox}
+                    className="bg-zinc-900 hover:bg-zinc-800 text-amber-200 border border-amber-700/50 font-bold px-3 py-1.5 rounded-xl cursor-pointer transition-colors flex items-center gap-1.5"
+                  >
+                    <FileJson className="h-3.5 w-3.5" />
+                    <span>دانلود پشتیبان صف (JSON)</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
           {pendingBackupFolderPrompt && isAdminUser(currentUser) && (
             <div className="p-3.5 rounded-2xl bg-amber-950/35 border border-amber-700/45 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs">
               <div className="text-amber-100 leading-relaxed">
@@ -2247,6 +2687,7 @@ function ErpApplication({ onOpenPublicMenu }: { onOpenPublicMenu: (branchSlug?: 
 
 
         {/* RIGHT FLEXIBLE VIEWPORT CONTAINER */}
+        <RbacModuleProvider user={currentUser} activeModule={activeTab}>
         <section className={`${mobileHasSelectedForm ? 'block' : 'hidden lg:block'} lg:col-span-3 space-y-4 lg:space-y-6 min-w-0`}>
           
           {/* Item Management View */}
@@ -2398,6 +2839,7 @@ function ErpApplication({ onOpenPublicMenu }: { onOpenPublicMenu: (branchSlug?: 
             />
           )}
         </section>
+        </RbacModuleProvider>
       </main>
       <CopyFromBranchModal
         open={showCopyFromBranchModal}

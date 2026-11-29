@@ -1,19 +1,22 @@
 /**
  * @license
  * SPDX-License-Identifier: Apache-2.0
- * 
+ *
  * ماژول ذخیره‌سازی نامحدود پایگاه داده در IndexedDB مرورگر
- * جهت جایگزینی با محدودیت ۵ مگابایتی LocalStorage
+ * شامل ذخیره دیتابیس شعبه‌ها، متادیتای نسخه‌ها (Version-Diff Hydration)
+ * و صف ارسال آفلاین پایدار (Persistent Offline Outbox Queue)
  */
 
 import { AppDatabase } from '../types';
 import { DEFAULT_BRANCH_ID } from '../shared/branches';
 
 const DB_NAME = 'GatanSystemDatabase';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const STORE_NAME = 'app_state';
 export const DAILY_BACKUPS_STORE = 'daily_backups';
 export const BACKUP_CONFIG_STORE = 'backup_config';
+export const SYNC_META_STORE = 'sync_meta';
+export const OFFLINE_OUTBOX_STORE = 'offline_outbox';
 const RECORD_KEY = 'gatan_system_db';
 
 export function getBranchRecordKey(branchId?: string): string {
@@ -22,6 +25,27 @@ export function getBranchRecordKey(branchId?: string): string {
     return RECORD_KEY;
   }
   return `gatan_branch_db_${clean}`;
+}
+
+export interface BranchSyncMeta {
+  branchId: string;
+  versions: Record<string, number>;
+  hydratedFull: boolean;
+  lastSyncedAt: string;
+}
+
+export interface OfflineOutboxRecordPatch {
+  upserts: Record<string, { id: string; sortOrder: number; data: Record<string, unknown> }>;
+  deletes: string[];
+}
+
+export interface OfflineOutboxState {
+  branchId: string;
+  recordPatches: Record<string, OfflineOutboxRecordPatch>;
+  fullChanges: Record<string, unknown>;
+  baseVersions: Record<string, number>;
+  pendingCount: number;
+  updatedAt: string;
 }
 
 let dbPromise: Promise<IDBDatabase> | null = null;
@@ -46,6 +70,12 @@ export function getGatanIDB(): Promise<IDBDatabase> {
           }
           if (!db.objectStoreNames.contains(BACKUP_CONFIG_STORE)) {
             db.createObjectStore(BACKUP_CONFIG_STORE);
+          }
+          if (!db.objectStoreNames.contains(SYNC_META_STORE)) {
+            db.createObjectStore(SYNC_META_STORE);
+          }
+          if (!db.objectStoreNames.contains(OFFLINE_OUTBOX_STORE)) {
+            db.createObjectStore(OFFLINE_OUTBOX_STORE);
           }
         };
 
@@ -146,11 +176,12 @@ export async function deleteBranchFromIndexedDB(branchId: string): Promise<boole
     const recordKey = getBranchRecordKey(branchId);
     return new Promise((resolve) => {
       try {
-        const tx = db.transaction(STORE_NAME, 'readwrite');
-        const store = tx.objectStore(STORE_NAME);
-        const req = store.delete(recordKey);
-        req.onsuccess = () => resolve(true);
-        req.onerror = () => resolve(false);
+        const tx = db.transaction([STORE_NAME, SYNC_META_STORE, OFFLINE_OUTBOX_STORE], 'readwrite');
+        tx.objectStore(STORE_NAME).delete(recordKey);
+        tx.objectStore(SYNC_META_STORE).delete(`sync_meta_${branchId}`);
+        tx.objectStore(OFFLINE_OUTBOX_STORE).delete(`outbox_${branchId}`);
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => resolve(false);
         tx.onabort = () => resolve(false);
       } catch {
         resolve(false);
@@ -198,5 +229,127 @@ export async function loadSharedMetaFromIndexedDB<T>(key: string): Promise<T | n
     });
   } catch {
     return null;
+  }
+}
+
+// ============================================================================
+// Version-Diff Hydration Cache Metadata (Per-Branch)
+// ============================================================================
+
+export async function saveBranchSyncMetaToIDB(
+  branchId: string,
+  meta: BranchSyncMeta
+): Promise<boolean> {
+  try {
+    const db = await getGatanIDB();
+    const key = `sync_meta_${String(branchId || DEFAULT_BRANCH_ID).trim()}`;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(SYNC_META_STORE, 'readwrite');
+        const req = tx.objectStore(SYNC_META_STORE).put(meta, key);
+        req.onsuccess = () => resolve(true);
+        req.onerror = () => resolve(false);
+        tx.onabort = () => resolve(false);
+      } catch {
+        resolve(false);
+      }
+    });
+  } catch {
+    return false;
+  }
+}
+
+export async function loadBranchSyncMetaFromIDB(branchId: string): Promise<BranchSyncMeta | null> {
+  try {
+    const db = await getGatanIDB();
+    const key = `sync_meta_${String(branchId || DEFAULT_BRANCH_ID).trim()}`;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(SYNC_META_STORE, 'readonly');
+        const req = tx.objectStore(SYNC_META_STORE).get(key);
+        req.onsuccess = () => resolve((req.result as BranchSyncMeta) ?? null);
+        req.onerror = () => resolve(null);
+        tx.onabort = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+  } catch {
+    return null;
+  }
+}
+
+// ============================================================================
+// Persistent Offline Outbox Queue (Survives Refresh / Tab Close / Disconnect)
+// ============================================================================
+
+export async function saveOfflineOutboxToIDB(
+  branchId: string,
+  outbox: OfflineOutboxState
+): Promise<boolean> {
+  try {
+    const db = await getGatanIDB();
+    const key = `outbox_${String(branchId || DEFAULT_BRANCH_ID).trim()}`;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(OFFLINE_OUTBOX_STORE, 'readwrite');
+        const store = tx.objectStore(OFFLINE_OUTBOX_STORE);
+        let req: IDBRequest<IDBValidKey>;
+        try {
+          req = store.put(outbox, key);
+        } catch {
+          req = store.put(JSON.parse(JSON.stringify(outbox)), key);
+        }
+        req.onsuccess = () => resolve(true);
+        req.onerror = () => resolve(false);
+        tx.onabort = () => resolve(false);
+      } catch {
+        resolve(false);
+      }
+    });
+  } catch {
+    return false;
+  }
+}
+
+export async function loadOfflineOutboxFromIDB(
+  branchId: string
+): Promise<OfflineOutboxState | null> {
+  try {
+    const db = await getGatanIDB();
+    const key = `outbox_${String(branchId || DEFAULT_BRANCH_ID).trim()}`;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(OFFLINE_OUTBOX_STORE, 'readonly');
+        const req = tx.objectStore(OFFLINE_OUTBOX_STORE).get(key);
+        req.onsuccess = () => resolve((req.result as OfflineOutboxState) ?? null);
+        req.onerror = () => resolve(null);
+        tx.onabort = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function clearOfflineOutboxInIDB(branchId: string): Promise<boolean> {
+  try {
+    const db = await getGatanIDB();
+    const key = `outbox_${String(branchId || DEFAULT_BRANCH_ID).trim()}`;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(OFFLINE_OUTBOX_STORE, 'readwrite');
+        const req = tx.objectStore(OFFLINE_OUTBOX_STORE).delete(key);
+        req.onsuccess = () => resolve(true);
+        req.onerror = () => resolve(false);
+        tx.onabort = () => resolve(false);
+      } catch {
+        resolve(false);
+      }
+    });
+  } catch {
+    return false;
   }
 }

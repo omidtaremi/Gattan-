@@ -18,25 +18,150 @@ export type SystemTabId =
   | 'digital_menu'
   | 'cloud_sync';
 
-export interface SystemTabDefinition {
-  id: SystemTabId;
+export interface SystemSubTabDefinition {
+  id: string;
   label: string;
 }
 
+export interface SystemTabDefinition {
+  id: SystemTabId;
+  label: string;
+  subTabs?: SystemSubTabDefinition[];
+}
+
 export const SYSTEM_TABS: SystemTabDefinition[] = [
-  { id: 'items', label: 'مدیریت کالا و انبارگردانی' },
-  { id: 'suppliers', label: 'تامین کنندگان' },
-  { id: 'customers', label: 'مشتریان' },
-  { id: 'sales', label: 'فروش' },
-  { id: 'cogs', label: 'بهای قیمت تمام شده (COGS)' },
-  { id: 'production_planning', label: 'برنامه‌ریزی تولید و سفارشات' },
-  { id: 'procurement', label: 'سفارش کالا' },
-  { id: 'treasury', label: 'وجوه نقد و بانک (خزانه)' },
-  { id: 'payroll', label: 'حقوق و دستمزد' },
-  { id: 'expenses', label: 'هزینه‌ها و مخارج سربار' },
-  { id: 'dibal_scale', label: 'مدیریت ترازوی دیبال (Dibal M-525)' },
-  { id: 'digital_menu', label: 'منوی دیجیتال کافه (QR)' },
-  { id: 'cloud_sync', label: 'دیتابیس، کاربران و سرور (PostgreSQL)' },
+  {
+    id: 'items',
+    label: 'مدیریت کالا و انبارگردانی',
+    subTabs: [
+      { id: 'items', label: 'تعریف و شناسنامه کالا' },
+      { id: 'categories', label: 'دسته‌بندی مواد اولیه' },
+      { id: 'units', label: 'واحدهای سنجش' },
+      { id: 'purchases', label: 'فاکتور خرید کالا' },
+      { id: 'inventory', label: 'انبارگردانی و شمارش' },
+      { id: 'warehouses', label: 'مدیریت انبارها' },
+    ],
+  },
+  {
+    id: 'suppliers',
+    label: 'تامین کنندگان',
+  },
+  {
+    id: 'customers',
+    label: 'مشتریان',
+    subTabs: [
+      { id: 'orders', label: 'ثبت سفارش تولید' },
+      { id: 'list', label: 'مشتریان' },
+      { id: 'categories', label: 'گروه‌های مشتریان' },
+    ],
+  },
+  {
+    id: 'sales',
+    label: 'فروش',
+    subTabs: [
+      { id: 'products', label: 'تعریف محصولات نهایی' },
+      { id: 'categories', label: 'دسته‌بندی و دپارتمان‌ها' },
+      { id: 'packaging', label: 'نوع بسته‌بندی' },
+      { id: 'barcodes', label: 'تنظیمات بارکد' },
+      { id: 'records', label: 'ثبت فروش ماهانه' },
+      { id: 'analysis', label: 'تحلیل فروش ماهانه' },
+      { id: 'shelf_tags', label: 'تگ و برچسب قفسه' },
+    ],
+  },
+  {
+    id: 'cogs',
+    label: 'بهای قیمت تمام شده (COGS)',
+    subTabs: [
+      { id: 'formulas', label: 'فرمولاسیون و بهای تمام‌شده' },
+      { id: 'timeline', label: 'تولید و تسهیم زمان‌محور' },
+      { id: 'conversions', label: 'ضریب تبدیل واحدها' },
+      { id: 'analytics', label: 'تحلیل سود و زیان' },
+      { id: 'comparison', label: 'مقایسه عملکرد' },
+      { id: 'pricing', label: 'شبیه‌ساز قیمت‌گذاری' },
+      { id: 'wip', label: 'کالای در جریان ساخت (WIP)' },
+    ],
+  },
+  {
+    id: 'production_planning',
+    label: 'برنامه‌ریزی تولید و سفارشات',
+    subTabs: [
+      { id: 'planning', label: 'برنامه‌ریزی و تایم‌لاین' },
+      { id: 'optimization', label: 'بهینه‌سازی تولید' },
+      { id: 'settings', label: 'تنظیمات ظرفیت فر، راک و سینی‌ها' },
+    ],
+  },
+  {
+    id: 'procurement',
+    label: 'سفارش کالا',
+    subTabs: [
+      { id: 'report', label: 'کارتابل مسئول خرید و تحویل' },
+      { id: 'backlog', label: 'اقلام جامانده از قبل' },
+      { id: 'history', label: 'آرشیو سفارش‌ها' },
+      { id: 'create', label: 'ثبت درخواست هفتگی' },
+    ],
+  },
+  {
+    id: 'treasury',
+    label: 'وجوه نقد و بانک (خزانه)',
+    subTabs: [
+      { id: 'receipts', label: 'دریافت وجه' },
+      { id: 'payments', label: 'پرداخت وجه' },
+      { id: 'barter', label: 'تهاتر کالا و خدمات' },
+      { id: 'settlement', label: 'تسویه طرف مقابل' },
+      { id: 'closeout', label: 'بستن حساب صندوق‌دار' },
+      { id: 'bank_accounts', label: 'حساب‌های بانکی' },
+      { id: 'cheque_books', label: 'دسته‌چک و برگه‌ها' },
+      { id: 'cash_drawers', label: 'صندوق‌ها' },
+      { id: 'pos_terminals', label: 'کارتخوان‌ها (POS)' },
+      { id: 'cashiers', label: 'صندوق‌داران' },
+    ],
+  },
+  {
+    id: 'payroll',
+    label: 'حقوق و دستمزد',
+    subTabs: [
+      { id: 'payroll', label: 'محاسبه حقوق و تسهیم دستمزد' },
+      { id: 'employees', label: 'پرونده پرسنل' },
+      { id: 'contracts', label: 'قراردادهای پرسنلی' },
+      { id: 'settlement', label: 'تسویه حساب' },
+      { id: 'payrollConstants', label: 'قوانین و ثوابت دستمزد' },
+      { id: 'attendanceSettings', label: 'تنظیمات حقوق و دستمزد' },
+    ],
+  },
+  {
+    id: 'expenses',
+    label: 'هزینه‌ها و مخارج سربار',
+  },
+  {
+    id: 'dibal_scale',
+    label: 'مدیریت ترازوی دیبال (Dibal M-525)',
+    subTabs: [
+      { id: 'config', label: 'تنظیمات شبکه و پورت' },
+      { id: 'plus', label: 'حافظه کالاها (PLU)' },
+      { id: 'keypad', label: 'کلیدهای مستقیم کیپد' },
+      { id: 'tickets', label: 'قبوض وزن‌کشی' },
+      { id: 'reports', label: 'گزارشات ترازو' },
+      { id: 'label_design', label: 'طراحی قالب لیبل' },
+      { id: 'terminal', label: 'ترمینال پروتکل' },
+      { id: 'manual', label: 'راهنمای Dibal' },
+    ],
+  },
+  {
+    id: 'digital_menu',
+    label: 'منوی دیجیتال کافه (QR)',
+    subTabs: [
+      { id: 'overview', label: 'نمای کلی' },
+      { id: 'categories', label: 'دسته‌بندی‌های منو' },
+      { id: 'products', label: 'محصولات منو' },
+      { id: 'translations', label: 'ترجمه‌های دوزبانه' },
+      { id: 'appearance', label: 'ظاهر و برندینگ' },
+      { id: 'qr', label: 'کد QR کافه' },
+    ],
+  },
+  {
+    id: 'cloud_sync',
+    label: 'دیتابیس، کاربران و سرور (PostgreSQL)',
+  },
 ];
 
 export interface UserRoleDefinition {
@@ -84,6 +209,18 @@ export interface AuthUserLike {
   isActive?: boolean;
 }
 
+export function getModuleDefinition(tabId: string): SystemTabDefinition | undefined {
+  return SYSTEM_TABS.find((t) => t.id === tabId);
+}
+
+export function getModuleSubTabs(tabId: SystemTabId): SystemSubTabDefinition[] {
+  return getModuleDefinition(tabId)?.subTabs || [];
+}
+
+export function makeSubTabPermission(tabId: SystemTabId, subTabId: string): string {
+  return `${tabId}:${subTabId}`;
+}
+
 export function normalizePermissions(permissions?: string[] | null): string[] {
   if (!Array.isArray(permissions)) return [];
   const mapped = new Set<string>();
@@ -92,6 +229,8 @@ export function normalizePermissions(permissions?: string[] | null): string[] {
     if (!p) continue;
     if (p === 'orders') {
       mapped.add('procurement');
+    } else if (p.startsWith('orders:')) {
+      mapped.add(`procurement:${p.slice('orders:'.length)}`);
     } else {
       mapped.add(p);
     }
@@ -110,11 +249,161 @@ export function isAdminUser(user?: AuthUserLike | null): boolean {
   return user.role === 'مدیر ارشد' || perms.includes('*');
 }
 
+/**
+ * Checks whether a user has access to a top-level module.
+ * Access is granted if the user has full access, the bare module permission ('procurement'),
+ * OR any granular sub-menu permission under that module ('procurement:create').
+ */
 export function canAccessTab(user: AuthUserLike | null | undefined, tabId: SystemTabId): boolean {
   if (!user) return false;
   if (isAdminUser(user)) return true;
   const perms = normalizePermissions(user.permissions);
-  return perms.includes(tabId);
+  if (perms.includes(tabId)) return true;
+  const prefix = `${tabId}:`;
+  return perms.some((p) => p.startsWith(prefix));
+}
+
+/**
+ * Checks whether a user has access to a specific sub-menu within a module.
+ * Backward compatible: bare module permission ('procurement') grants access to ALL sub-menus.
+ */
+export function canAccessSubTab(
+  user: AuthUserLike | null | undefined,
+  tabId: SystemTabId,
+  subTabId: string
+): boolean {
+  if (!user) return false;
+  if (isAdminUser(user)) return true;
+  const perms = normalizePermissions(user.permissions);
+  if (perms.includes(tabId)) return true;
+  return perms.includes(`${tabId}:${subTabId}`);
+}
+
+export function getAllowedSubTabIds(
+  user: AuthUserLike | null | undefined,
+  tabId: SystemTabId
+): string[] {
+  const subTabs = getModuleSubTabs(tabId);
+  if (subTabs.length === 0) return [];
+  return subTabs.filter((st) => canAccessSubTab(user, tabId, st.id)).map((st) => st.id);
+}
+
+export function getModulePermissionState(
+  permissions: string[],
+  tabId: SystemTabId
+): { state: 'all' | 'partial' | 'none'; selectedSubTabs: string[]; totalSubTabs: number } {
+  const perms = normalizePermissions(permissions);
+  const subTabs = getModuleSubTabs(tabId);
+  if (perms.includes('*') || perms.includes(tabId)) {
+    return {
+      state: 'all',
+      selectedSubTabs: subTabs.map((s) => s.id),
+      totalSubTabs: subTabs.length,
+    };
+  }
+  if (subTabs.length === 0) {
+    return { state: 'none', selectedSubTabs: [], totalSubTabs: 0 };
+  }
+  const prefix = `${tabId}:`;
+  const selected = subTabs
+    .map((s) => s.id)
+    .filter((sid) => perms.includes(`${prefix}${sid}`));
+  if (selected.length === 0) {
+    return { state: 'none', selectedSubTabs: [], totalSubTabs: subTabs.length };
+  }
+  if (selected.length === subTabs.length) {
+    return { state: 'all', selectedSubTabs: selected, totalSubTabs: subTabs.length };
+  }
+  return { state: 'partial', selectedSubTabs: selected, totalSubTabs: subTabs.length };
+}
+
+/**
+ * Toggles an entire module (including all its sub-menus).
+ * Selecting stores compact bare `tabId`; unselecting removes `tabId` and all `tabId:*` entries.
+ */
+export function toggleModulePermissionInList(permissions: string[], tabId: SystemTabId): string[] {
+  const cleaned = normalizePermissions(permissions).filter((p) => p !== '*');
+  const prefix = `${tabId}:`;
+  const { state } = getModulePermissionState(cleaned, tabId);
+  const withoutModule = cleaned.filter((p) => p !== tabId && !p.startsWith(prefix));
+  if (state === 'all') {
+    return withoutModule;
+  }
+  return [...withoutModule, tabId];
+}
+
+/**
+ * Toggles a single sub-menu inside a module.
+ * - If all sub-menus become selected, consolidates cleanly to bare `tabId`.
+ * - If none are selected, removes the module completely.
+ * - Otherwise stores explicit `tabId:subTabId` entries.
+ */
+export function toggleSubTabPermissionInList(
+  permissions: string[],
+  tabId: SystemTabId,
+  subTabId: string
+): string[] {
+  const cleaned = normalizePermissions(permissions).filter((p) => p !== '*');
+  const subTabs = getModuleSubTabs(tabId);
+  if (subTabs.length === 0) {
+    return toggleModulePermissionInList(cleaned, tabId);
+  }
+  const prefix = `${tabId}:`;
+  const currentlySelected = new Set<string>(
+    cleaned.includes(tabId)
+      ? subTabs.map((s) => s.id)
+      : subTabs.map((s) => s.id).filter((sid) => cleaned.includes(`${prefix}${sid}`))
+  );
+
+  if (currentlySelected.has(subTabId)) {
+    currentlySelected.delete(subTabId);
+  } else {
+    currentlySelected.add(subTabId);
+  }
+
+  const withoutModule = cleaned.filter((p) => p !== tabId && !p.startsWith(prefix));
+  if (currentlySelected.size === 0) {
+    return withoutModule;
+  }
+  if (currentlySelected.size === subTabs.length) {
+    return [...withoutModule, tabId];
+  }
+  const explicitEntries = subTabs
+    .filter((s) => currentlySelected.has(s.id))
+    .map((s) => `${prefix}${s.id}`);
+  return [...withoutModule, ...explicitEntries];
+}
+
+/**
+ * Counts how many distinct top-level modules a permission list grants access to.
+ */
+export function countAccessibleModules(permissions?: string[] | null): number {
+  const perms = normalizePermissions(permissions);
+  if (perms.includes('*')) return SYSTEM_TABS.length;
+  const modules = new Set<string>();
+  for (const p of perms) {
+    const colonIdx = p.indexOf(':');
+    modules.add(colonIdx > 0 ? p.slice(0, colonIdx) : p);
+  }
+  return modules.size;
+}
+
+/**
+ * Produces a concise Persian summary of module + sub-menu permissions for tables/cards.
+ */
+export function summarizePermissionsFa(permissions?: string[] | null): string[] {
+  const perms = normalizePermissions(permissions);
+  if (perms.includes('*')) return ['دسترسی کامل به کل سامانه'];
+  const items: string[] = [];
+  for (const tab of SYSTEM_TABS) {
+    const { state, selectedSubTabs, totalSubTabs } = getModulePermissionState(perms, tab.id);
+    if (state === 'all') {
+      items.push(tab.label);
+    } else if (state === 'partial') {
+      items.push(`${tab.label} (${selectedSubTabs.length}/${totalSubTabs} زیرمنو)`);
+    }
+  }
+  return items;
 }
 
 export function getFirstAllowedTab(user: AuthUserLike | null | undefined): SystemTabId {
@@ -139,7 +428,7 @@ export const CLIENT_ONLY_DB_KEYS = new Set<string>([
 
 /**
  * Maps each AppDatabase collection key to which module tab permissions allow writing it.
- * '*' means admin only. 'ANY_AUTH' means any authenticated user (e.g. non-destructive UI prefs).
+ * '*' means admin only.
  */
 export const COLLECTION_WRITE_PERMISSIONS: Record<string, string[]> = {
   // Admin-only collections
@@ -259,6 +548,5 @@ export function canWriteCollection(user: AuthUserLike | null | undefined, collec
     return false;
   }
   if (allowedTabs.includes('*')) return false;
-  const userPerms = normalizePermissions(user.permissions);
-  return allowedTabs.some(tab => userPerms.includes(tab));
+  return allowedTabs.some((tab) => canAccessTab(user, tab as SystemTabId));
 }

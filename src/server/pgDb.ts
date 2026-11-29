@@ -40,13 +40,19 @@ import {
   normalizeBranchSlug,
   type BranchDefinition,
 } from '../shared/branches.ts';
+import {
+  IMAGE_BEARING_COLLECTIONS,
+  offloadEmbeddedImagesInValue,
+} from './realtimeHub.ts';
 
 const CHUNK_SIZE = 5000;
 const SESSION_TTL_HOURS = 24 * 7; // 7 days
 const PUBLIC_MENU_CACHE_TTL_MS = 30_000;
+const LIGHT_STATUS_CACHE_TTL_MS = 8_000;
 const PUBLIC_MENU_RELEVANT_KEYS = new Set(['periods', 'productCategories', 'products', 'digitalMenu']);
 
 const cachedPublicMenus = new Map<string, { payload: PublicDigitalMenuPayload; expiresAt: number }>();
+const cachedLightStatuses = new Map<string, { status: PgDbStatus; expiresAt: number }>();
 
 export function invalidatePublicDigitalMenuCache(branchId?: string): void {
   if (branchId) {
@@ -566,7 +572,10 @@ export async function getPublicBranchesFromPg(): Promise<
   }));
 }
 
-export async function getBranchesWithStatusFromPg(actor: AuthUserLike): Promise<PgBranchStatus[]> {
+export async function getBranchesWithStatusFromPg(
+  actor: AuthUserLike,
+  options?: { light?: boolean }
+): Promise<PgBranchStatus[]> {
   if (!pool) return [];
   const adminView = isAdminUser(actor);
   const { rows } = await pool.query(
@@ -578,7 +587,7 @@ export async function getBranchesWithStatusFromPg(actor: AuthUserLike): Promise<
     ? allBranches
     : allBranches.filter((b) => b.isActive && canAccessBranch(actor, b.id));
 
-  if (!adminView || visibleBranches.length === 0) {
+  if (!adminView || visibleBranches.length === 0 || options?.light) {
     return visibleBranches;
   }
 
@@ -793,7 +802,10 @@ export async function deleteBranchAdminInPg(
   );
 }
 
-export async function getPostgresStatus(branchId?: string): Promise<PgDbStatus> {
+export async function getPostgresStatus(
+  branchId?: string,
+  options?: { light?: boolean }
+): Promise<PgDbStatus> {
   if (!isPgConfigured) {
     return {
       mode: 'local',
@@ -811,8 +823,44 @@ export async function getPostgresStatus(branchId?: string): Promise<PgDbStatus> 
     };
   }
 
+  const cacheKey = String(branchId || DEFAULT_BRANCH_ID);
+  if (options?.light) {
+    const cached = cachedLightStatuses.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.status;
+    }
+  }
+
   try {
     const { targetPool, branch } = await getBranchContext(branchId);
+
+    if (options?.light) {
+      const [collRes, metaRes] = await Promise.all([
+        targetPool.query<{ cnt: string }>('SELECT COUNT(*)::text AS cnt FROM app_collections'),
+        targetPool.query<{ meta_value: any }>(
+          "SELECT meta_value FROM app_metadata WHERE meta_key = 'seed_state'"
+        ),
+      ]);
+      isPgReady = true;
+      lastPgError = null;
+      const seedState = metaRes.rows[0]?.meta_value;
+      const lightStatus: PgDbStatus = {
+        mode: 'postgres',
+        configured: true,
+        connected: true,
+        databaseName: branch.dbName,
+        branchId: branch.id,
+        branchName: branch.name,
+        isEmpty: Number(collRes.rows[0]?.cnt || 0) === 0,
+        initializedByUser: Boolean(seedState?.initializedByUser),
+      };
+      cachedLightStatuses.set(cacheKey, {
+        status: lightStatus,
+        expiresAt: Date.now() + LIGHT_STATUS_CACHE_TTL_MS,
+      });
+      return lightStatus;
+    }
+
     const [verRes, sizeRes, sessRes, usersRes, collRes, metaRes] = await Promise.all([
       targetPool.query<{ version: string; db_name: string }>(
         'SELECT version() AS version, current_database() AS db_name'
@@ -1434,7 +1482,8 @@ function canStoreAsRecords(value: unknown): value is Array<Record<string, unknow
 async function bulkUpsertRecordsInTx(
   client: PoolClient,
   collectionKey: string,
-  entries: Array<{ id: string; sortOrder: number; data: unknown }>
+  entries: Array<{ id: string; sortOrder: number; data: unknown }>,
+  recordVersion: number
 ): Promise<void> {
   if (entries.length === 0) return;
   for (let offset = 0; offset < entries.length; offset += RECORD_UPSERT_BATCH_SIZE) {
@@ -1448,14 +1497,15 @@ async function bulkUpsertRecordsInTx(
       payloads[i] = safePgJsonStringify(batch[i].data);
     }
     await client.query(
-      `INSERT INTO app_collection_records (collection_key, record_id, sort_order, data, updated_at)
-       SELECT $1, r_id, r_ord, r_data, NOW()
+      `INSERT INTO app_collection_records (collection_key, record_id, sort_order, data, record_version, updated_at)
+       SELECT $1, r_id, r_ord, r_data, $5::bigint, NOW()
        FROM UNNEST($2::text[], $3::int[], $4::jsonb[]) AS t(r_id, r_ord, r_data)
        ON CONFLICT (collection_key, record_id) DO UPDATE
        SET data = EXCLUDED.data,
            sort_order = CASE WHEN EXCLUDED.sort_order >= 0 THEN EXCLUDED.sort_order ELSE app_collection_records.sort_order END,
+           record_version = EXCLUDED.record_version,
            updated_at = NOW()`,
-      [collectionKey, ids, orders, payloads]
+      [collectionKey, ids, orders, payloads, recordVersion]
     );
   }
 }
@@ -1463,13 +1513,21 @@ async function bulkUpsertRecordsInTx(
 async function saveCollectionInTx(
   client: PoolClient,
   collectionKey: string,
-  value: unknown,
-  username: string
+  rawValue: unknown,
+  username: string,
+  branchId?: string
 ): Promise<number> {
+  const value = IMAGE_BEARING_COLLECTIONS.has(collectionKey)
+    ? offloadEmbeddedImagesInValue(rawValue, branchId)
+    : rawValue;
+
   await client.query('DELETE FROM app_collection_chunks WHERE collection_key = $1', [
     collectionKey,
   ]);
   await client.query('DELETE FROM app_collection_records WHERE collection_key = $1', [
+    collectionKey,
+  ]);
+  await client.query('DELETE FROM app_collection_tombstones WHERE collection_key = $1', [
     collectionKey,
   ]);
 
@@ -1492,13 +1550,19 @@ async function saveCollectionInTx(
       [collectionKey, RECORD_STORE_STUB, value.length, username]
     );
 
+    const newVersion = Number(rows[0]?.version || 1);
+    await client.query(
+      `UPDATE app_collections SET data = $2::jsonb WHERE collection_key = $1`,
+      [collectionKey, JSON.stringify({ __recordStore: true, fullResetVersion: newVersion })]
+    );
+
     const entries = value.map((item, idx) => ({
       id: String(item.id).trim(),
       sortOrder: idx,
       data: item,
     }));
-    await bulkUpsertRecordsInTx(client, collectionKey, entries);
-    return Number(rows[0]?.version || 1);
+    await bulkUpsertRecordsInTx(client, collectionKey, entries, newVersion);
+    return newVersion;
   }
 
   if (isArr && (value as unknown[]).length > CHUNK_SIZE) {
@@ -1558,19 +1622,23 @@ async function applyRecordPatchInTx(
   client: PoolClient,
   collectionKey: string,
   patch: RecordPatchInput,
-  username: string
+  username: string,
+  branchId?: string
 ): Promise<{ version: number; itemCount: number; upsertsCount: number; deletesCount: number }> {
-  const { rows: metaRows } = await client.query<{ data: unknown; is_chunked: boolean }>(
-    'SELECT data, is_chunked FROM app_collections WHERE collection_key = $1',
+  const { rows: metaRows } = await client.query<{ data: unknown; is_chunked: boolean; version: string }>(
+    'SELECT data, is_chunked, version::text AS version FROM app_collections WHERE collection_key = $1',
     [collectionKey]
   );
+
+  let currentVersion = Number(metaRows[0]?.version || 0);
 
   if (metaRows.length === 0) {
     await client.query(
       `INSERT INTO app_collections (collection_key, data, item_count, is_chunked, version, updated_by, updated_at)
        VALUES ($1, $2::jsonb, 0, FALSE, 0, $3, NOW())`,
-      [collectionKey, RECORD_STORE_STUB, username]
+      [collectionKey, JSON.stringify({ __recordStore: true, fullResetVersion: 1 }), username]
     );
+    currentVersion = 0;
   } else if (!isRecordStoreMarker(metaRows[0].data)) {
     // One-time transparent migration of existing collection into app_collection_records
     let legacyItems: unknown[] = [];
@@ -1608,15 +1676,18 @@ async function applyRecordPatchInTx(
       seenIds.add(cleanId);
       migratedEntries.push({ id: cleanId, sortOrder: i, data: item });
     }
-    await bulkUpsertRecordsInTx(client, collectionKey, migratedEntries);
+    const migVersion = Math.max(1, currentVersion);
+    await bulkUpsertRecordsInTx(client, collectionKey, migratedEntries, migVersion);
 
     await client.query(
       `UPDATE app_collections
        SET data = $2::jsonb, is_chunked = FALSE
        WHERE collection_key = $1`,
-      [collectionKey, RECORD_STORE_STUB]
+      [collectionKey, JSON.stringify({ __recordStore: true, fullResetVersion: migVersion })]
     );
   }
+
+  const nextVersion = currentVersion + 1;
 
   const cleanDeletes = Array.isArray(patch.deletes)
     ? Array.from(
@@ -1633,18 +1704,31 @@ async function applyRecordPatchInTx(
       'DELETE FROM app_collection_records WHERE collection_key = $1 AND record_id = ANY($2::text[])',
       [collectionKey, cleanDeletes]
     );
+    await client.query(
+      `INSERT INTO app_collection_tombstones (collection_key, record_id, deleted_version, deleted_at)
+       SELECT $1, r_id, $3::bigint, NOW()
+       FROM UNNEST($2::text[]) AS t(r_id)
+       ON CONFLICT (collection_key, record_id) DO UPDATE
+       SET deleted_version = EXCLUDED.deleted_version,
+           deleted_at = NOW()`,
+      [collectionKey, cleanDeletes, nextVersion]
+    );
   }
 
+  const offloadImages = IMAGE_BEARING_COLLECTIONS.has(collectionKey);
   const upsertMap = new Map<string, { id: string; sortOrder: number; data: Record<string, unknown> }>();
   if (Array.isArray(patch.upserts)) {
     for (const entry of patch.upserts) {
       if (!entry || typeof entry !== 'object') continue;
       const rawId = typeof entry.id === 'string' ? entry.id.trim() : '';
-      const dataObj = entry.data && typeof entry.data === 'object' && !Array.isArray(entry.data)
+      const rawDataObj = entry.data && typeof entry.data === 'object' && !Array.isArray(entry.data)
         ? (entry.data as Record<string, unknown>)
         : null;
-      const resolvedId = rawId || (dataObj && typeof dataObj.id === 'string' ? dataObj.id.trim() : '');
-      if (!resolvedId || !dataObj) continue;
+      const resolvedId = rawId || (rawDataObj && typeof rawDataObj.id === 'string' ? rawDataObj.id.trim() : '');
+      if (!resolvedId || !rawDataObj) continue;
+      const dataObj = offloadImages
+        ? offloadEmbeddedImagesInValue(rawDataObj, branchId)
+        : rawDataObj;
       const sortOrder =
         typeof entry.sortOrder === 'number' && Number.isFinite(entry.sortOrder) && entry.sortOrder >= 0
           ? Math.floor(entry.sortOrder)
@@ -1655,22 +1739,35 @@ async function applyRecordPatchInTx(
 
   const upsertEntries = Array.from(upsertMap.values());
   if (upsertEntries.length > 0) {
-    await bulkUpsertRecordsInTx(client, collectionKey, upsertEntries);
+    await bulkUpsertRecordsInTx(client, collectionKey, upsertEntries, nextVersion);
+    const upsertedIds = upsertEntries.map((e) => e.id);
+    await client.query(
+      'DELETE FROM app_collection_tombstones WHERE collection_key = $1 AND record_id = ANY($2::text[])',
+      [collectionKey, upsertedIds]
+    );
   }
 
   const { rows: updatedMeta } = await client.query<{ version: string; item_count: number }>(
     `UPDATE app_collections
      SET item_count = (SELECT COUNT(*)::int FROM app_collection_records WHERE collection_key = $1),
-         version = version + 1,
+         version = $3::bigint,
          updated_by = $2,
          updated_at = NOW()
      WHERE collection_key = $1
      RETURNING version::text AS version, item_count`,
-    [collectionKey, username]
+    [collectionKey, username, nextVersion]
   );
 
+  // Periodically prune tombstones older than 30 days so the tombstone table stays tiny
+  if (nextVersion % 25 === 0) {
+    await client.query(
+      `DELETE FROM app_collection_tombstones WHERE collection_key = $1 AND deleted_at < NOW() - INTERVAL '30 days'`,
+      [collectionKey]
+    );
+  }
+
   return {
-    version: Number(updatedMeta[0]?.version || 1),
+    version: Number(updatedMeta[0]?.version || nextVersion),
     itemCount: Number(updatedMeta[0]?.item_count || 0),
     upsertsCount: upsertEntries.length,
     deletesCount: cleanDeletes.length,
@@ -1690,14 +1787,123 @@ export async function getCollectionVersionsFromPg(branchId?: string): Promise<Re
   return versions;
 }
 
+export interface CollectionRecordDelta {
+  upserts: Array<{ id: string; sortOrder: number; data: Record<string, unknown> }>;
+  deletes: string[];
+  version: number;
+}
+
+/**
+ * Incremental Record-Level Delta Pull:
+ * Compares client's known collection versions against PostgreSQL and returns ONLY
+ * records changed/deleted since clientVer for record-backed collections.
+ */
+export async function loadCollectionDeltasFromPg(
+  actor: AuthUserLike,
+  clientVersions: Record<string, number>,
+  branchId?: string
+): Promise<{
+  recordDeltas: Record<string, CollectionRecordDelta>;
+  fullCollections: Record<string, unknown>;
+  versions: Record<string, number>;
+}> {
+  if (!pool) {
+    return { recordDeltas: {}, fullCollections: {}, versions: {} };
+  }
+
+  const { targetPool } = await getBranchContext(branchId);
+  const { rows } = await targetPool.query<{
+    collection_key: string;
+    data: unknown;
+    is_chunked: boolean;
+    version: string;
+  }>('SELECT collection_key, data, is_chunked, version::text AS version FROM app_collections');
+
+  const versions: Record<string, number> = {};
+  const recordDeltas: Record<string, CollectionRecordDelta> = {};
+  const deltaCandidates: Array<{ key: string; sinceVersion: number; serverVersion: number }> = [];
+  const fullKeys: string[] = [];
+
+  for (const row of rows) {
+    const key = String(row.collection_key);
+    const serverVer = Number(row.version || 1);
+    versions[key] = serverVer;
+
+    const rawClientVer = clientVersions?.[key];
+    const clientVer =
+      typeof rawClientVer === 'number' && Number.isFinite(rawClientVer) && rawClientVer > 0
+        ? Math.floor(rawClientVer)
+        : 0;
+
+    if (clientVer >= serverVer) continue;
+
+    const markerData = isRecordStoreMarker(row.data) ? (row.data as Record<string, unknown>) : null;
+    const fullResetVer = markerData ? Number(markerData.fullResetVersion || 0) : 0;
+
+    if (
+      markerData &&
+      clientVer > 0 &&
+      clientVer >= fullResetVer &&
+      serverVer - clientVer <= 300
+    ) {
+      deltaCandidates.push({ key, sinceVersion: clientVer, serverVersion: serverVer });
+    } else {
+      fullKeys.push(key);
+    }
+  }
+
+  // Query incremental record upserts & tombstones for eligible record-backed collections
+  if (deltaCandidates.length > 0) {
+    await Promise.all(
+      deltaCandidates.map(async ({ key, sinceVersion, serverVersion }) => {
+        const [upsertsRes, deletesRes] = await Promise.all([
+          targetPool.query<{ record_id: string; sort_order: number; data: Record<string, unknown> }>(
+            `SELECT record_id, sort_order, data
+             FROM app_collection_records
+             WHERE collection_key = $1 AND record_version > $2::bigint
+             ORDER BY sort_order ASC, record_id ASC`,
+            [key, sinceVersion]
+          ),
+          targetPool.query<{ record_id: string }>(
+            `SELECT record_id
+             FROM app_collection_tombstones
+             WHERE collection_key = $1 AND deleted_version > $2::bigint`,
+            [key, sinceVersion]
+          ),
+        ]);
+
+        recordDeltas[key] = {
+          upserts: upsertsRes.rows.map((r) => ({
+            id: String(r.record_id),
+            sortOrder: Number(r.sort_order ?? 0),
+            data: r.data,
+          })),
+          deletes: deletesRes.rows.map((r) => String(r.record_id)),
+          version: serverVersion,
+        };
+      })
+    );
+  }
+
+  let fullCollections: Record<string, unknown> = {};
+  if (fullKeys.length > 0) {
+    const loaded = await loadCollectionsFromPg(actor, fullKeys, branchId);
+    fullCollections = loaded.collections;
+  }
+
+  return { recordDeltas, fullCollections, versions };
+}
+
 export async function loadCollectionsFromPg(
   actor: AuthUserLike,
   keys?: string[],
-  branchId?: string
+  branchId?: string,
+  options?: { periodId?: string }
 ): Promise<{
   collections: Record<string, unknown>;
   versions: Record<string, number>;
   isEmpty: boolean;
+  partialPeriodId?: string;
 }> {
   if (!pool) {
     return { collections: {}, versions: {}, isEmpty: true };
@@ -1705,6 +1911,8 @@ export async function loadCollectionsFromPg(
 
   const { targetPool } = await getBranchContext(branchId);
   const filterKeys = Array.isArray(keys) && keys.length > 0 ? keys : null;
+  const targetPeriodId = options?.periodId ? String(options.periodId).trim() : '';
+
   const { rows } = filterKeys
     ? await targetPool.query(
         'SELECT collection_key, data, is_chunked, version::text AS version FROM app_collections WHERE collection_key = ANY($1)',
@@ -1733,15 +1941,29 @@ export async function loadCollectionsFromPg(
     }
   }
 
-  // Batch-load all record-backed collections in ONE query instead of N+1
+  // Batch-load record-backed collections (optionally scoped to Active Period first for instant cold boot)
   if (recordStoreKeys.length > 0) {
-    const { rows: recRows } = await targetPool.query<{ collection_key: string; data: unknown }>(
-      `SELECT collection_key, data
-       FROM app_collection_records
-       WHERE collection_key = ANY($1::text[])
-       ORDER BY collection_key ASC, sort_order ASC, record_id ASC`,
-      [recordStoreKeys]
-    );
+    const { rows: recRows } = targetPeriodId
+      ? await targetPool.query<{ collection_key: string; data: unknown }>(
+          `SELECT collection_key, data
+           FROM app_collection_records
+           WHERE collection_key = ANY($1::text[])
+             AND (
+               collection_key = 'periods'
+               OR data->>'periodId' IS NULL
+               OR data->>'periodId' = ''
+               OR data->>'periodId' = $2
+             )
+           ORDER BY collection_key ASC, sort_order ASC, record_id ASC`,
+          [recordStoreKeys, targetPeriodId]
+        )
+      : await targetPool.query<{ collection_key: string; data: unknown }>(
+          `SELECT collection_key, data
+           FROM app_collection_records
+           WHERE collection_key = ANY($1::text[])
+           ORDER BY collection_key ASC, sort_order ASC, record_id ASC`,
+          [recordStoreKeys]
+        );
     for (const r of recRows) {
       const target = collections[r.collection_key] as unknown[];
       if (target) target.push(r.data);
@@ -1792,7 +2014,12 @@ export async function loadCollectionsFromPg(
     isEmpty = Number(totalRows[0]?.cnt || 0) === 0;
   }
 
-  return { collections, versions, isEmpty };
+  return {
+    collections,
+    versions,
+    isEmpty,
+    ...(targetPeriodId ? { partialPeriodId: targetPeriodId } : {}),
+  };
 }
 
 export async function loadBranchCopySourceFromPg(
@@ -1877,6 +2104,7 @@ export async function syncCollectionsDeltaToPg(
   ok: boolean;
   versions: Record<string, number>;
   conflicts: string[];
+  mergedKeys?: string[];
   conflictedCollections: Record<string, unknown>;
   error?: string;
   forbiddenKeys?: string[];
@@ -1911,7 +2139,7 @@ export async function syncCollectionsDeltaToPg(
 
   if (candidateKeys.length === 0) {
     const versions = await getCollectionVersionsFromPg(branch.id);
-    return { ok: true, versions, conflicts: [], conflictedCollections: {} };
+    return { ok: true, versions, conflicts: [], mergedKeys: [], conflictedCollections: {} };
   }
 
   // RBAC check across both full changes and record-level patches
@@ -1946,44 +2174,52 @@ export async function syncCollectionsDeltaToPg(
 
     const updatedVersions: Record<string, number> = {};
     const conflicts: string[] = [];
+    const mergedKeys: string[] = [];
 
     for (const key of candidateKeys) {
       const serverVer = serverVersions.get(key) || 0;
       const clientBaseVer = baseVersions?.[key];
-
-      if (
+      const hasRecordPatch = Boolean(Object.prototype.hasOwnProperty.call(safePatches, key) && safePatches[key]);
+      const isBehindServer =
         typeof clientBaseVer === 'number' &&
         clientBaseVer > 0 &&
-        serverVer > clientBaseVer
-      ) {
-        conflicts.push(key);
-        updatedVersions[key] = serverVer;
-        continue;
-      }
+        serverVer > clientBaseVer;
 
-      if (Object.prototype.hasOwnProperty.call(safePatches, key) && safePatches[key]) {
+      // Record-level auto-merge: if client sent record patches (even while offline or concurrent),
+      // safely merge them on top of latest server records so NO user's offline records are ever lost!
+      if (hasRecordPatch) {
         const patchResult = await applyRecordPatchInTx(
           client,
           key,
           safePatches[key],
-          actor.username || 'unknown'
+          actor.username || 'unknown',
+          branch.id
         );
         updatedVersions[key] = patchResult.version;
+        if (isBehindServer) {
+          mergedKeys.push(key);
+        }
 
         await logAuditAction(
           client,
           actor.id || null,
           actor.username || 'unknown',
-          'SYNC_PATCH',
+          isBehindServer ? 'SYNC_MERGE' : 'SYNC_PATCH',
           key,
           patchResult.itemCount,
           {
             newVersion: patchResult.version,
             upserts: patchResult.upsertsCount,
             deletes: patchResult.deletesCount,
+            mergedFromBaseVersion: isBehindServer ? clientBaseVer : undefined,
           },
           ipAddress
         );
+      } else if (isBehindServer) {
+        // Non-record-patch full collection blob collision -> return 409 for safe reconciliation
+        conflicts.push(key);
+        updatedVersions[key] = serverVer;
+        continue;
       } else {
         const rawVal = safeChanges[key];
         const val = key === 'digitalMenu' ? sanitizeDigitalMenuConfig(rawVal) : rawVal;
@@ -1991,7 +2227,8 @@ export async function syncCollectionsDeltaToPg(
           client,
           key,
           val,
-          actor.username || 'unknown'
+          actor.username || 'unknown',
+          branch.id
         );
         updatedVersions[key] = newVer;
 
@@ -2019,6 +2256,7 @@ export async function syncCollectionsDeltaToPg(
 
     await client.query('COMMIT');
 
+    cachedLightStatuses.delete(branch.id);
     if (candidateKeys.some((k) => PUBLIC_MENU_RELEVANT_KEYS.has(k))) {
       invalidatePublicDigitalMenuCache(branch.id);
     }
@@ -2035,6 +2273,7 @@ export async function syncCollectionsDeltaToPg(
       ok: conflicts.length === 0,
       versions: { ...allVersions, ...updatedVersions },
       conflicts,
+      mergedKeys,
       conflictedCollections,
     };
   } catch (err: any) {

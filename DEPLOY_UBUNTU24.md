@@ -74,13 +74,56 @@ sudo ufw allow OpenSSH
 sudo ufw allow 'Nginx Full'
 sudo ufw enable
 ```
-در فایل تنظیمات سایت Nginx (`/etc/nginx/sites-available/gatan`) مقدار `client_max_body_size 150M;` و `proxy_read_timeout 120s;` را برای انتقال بکاپ‌های حجیم تنظیم نمایید.
+در فایل تنظیمات سایت Nginx (`/etc/nginx/sites-available/gatan`) تنظیمات زیر را جهت پشتیبانی کامل از همگام‌سازی آنی (**SSE**)، فایل‌های تصاویر آپلودشده (`/uploads`) و بکاپ‌های حجیم قرار دهید:
+
+```nginx
+server {
+    listen 80;
+    server_name your-domain.ir;
+    client_max_body_size 150M;
+
+    # همگام‌سازی آنی چندکاربره (SSE) — بدون بافرینگ Nginx
+    location = /api/db/events {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_buffering off;
+        proxy_cache off;
+        chunked_transfer_encoding off;
+        proxy_read_timeout 86400s;
+    }
+
+    # تصاویر محصولات و منوی دیجیتال (خارج‌شده از دیتابیس با کش مرورگر)
+    location /uploads/ {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_set_header Host $host;
+        expires 30d;
+        add_header Cache-Control "public, max-age=2592000, immutable";
+    }
+
+    location / {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_read_timeout 120s;
+    }
+}
+```
+
+> **نکته PWA و کار آفلاین:** برای فعال شدن نصب اپلیکیشن روی موبایل (PWA) و کش کامل فایل‌ها هنگام قطع اینترنت، گواهی **HTTPS** را با Certbot فعال نمایید (`sudo certbot --nginx -d your-domain.ir`).
 
 ---
 
 ## ورود اولیه و انتقال داده‌های قبلی به PostgreSQL
 1. پس از باز کردن سایت، با کاربر پیش‌فرض **`admin`** و رمز عبور **`123`** وارد شوید.
-2. بلافاصله از بخش **«دیتابیس، کاربران و PostgreSQL»** رمز عبور کاربر `admin` و سایر کاربران را تغییر دهید و برای حسابدار، انباردار یا سایر همکاران حساب کاربری با دسترسی دلخواه ایجاد نمایید.
+2. بلافاصله از بخش **«دیتابیس، کاربران و PostgreSQL»** رمز عبور کاربر `admin` و سایر کاربران را تغییر دهید و برای حسابدار، انباردار یا سایر همکاران حساب کاربری با دسترسی دلخواه (تا سطح زیرمنوها) ایجاد نمایید.
 3. اگر از قبل اطلاعاتی در مرورگر خود یا در فایل اکسل پشتیبان داشتید:
    - با زدن دکمه **«ارسال / جایگزینی کل داده‌های فعلی در PostgreSQL»** (یا دکمه بنر آبی بالای صفحه) تمام اطلاعات مرورگر را به دیتابیس مشترک سرور منتقل کنید، یا از بخش **«پشتیبان اکسل»** فایل `.xlsx` خود را بازیابی نمایید.
-4. از این لحظه تمامی کاربران روی دستگاه‌های مختلف به صورت هم‌زمان به داده‌های مشترک PostgreSQL دسترسی خواهند داشت.
+4. از این لحظه تمامی کاربران روی دستگاه‌های مختلف به صورت آنی (SSE) به داده‌های مشترک PostgreSQL متصل هستند و در صورت قطعی موقت اینترنت، تغییرات در صف آفلاین مرورگر ذخیره و پس از اتصال مجدد به‌طور خودکار ادغام می‌شوند.

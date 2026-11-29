@@ -12,7 +12,19 @@ import {
 } from 'lucide-react';
 import { toPersianDigits } from '../utils/persianUtils';
 import { nextSimpleId } from '../utils/simpleId';
-import { DEFAULT_USER_ROLES, SYSTEM_TABS, isAdminUser, isFullAccessRole, normalizePermissions } from '../shared/rbac';
+import {
+  DEFAULT_USER_ROLES,
+  SYSTEM_TABS,
+  isAdminUser,
+  isFullAccessRole,
+  normalizePermissions,
+  getModulePermissionState,
+  toggleModulePermissionInList,
+  toggleSubTabPermissionInList,
+  countAccessibleModules,
+  summarizePermissionsFa,
+  type SystemTabId,
+} from '../shared/rbac';
 import { DEFAULT_BRANCHES, DEFAULT_BRANCH_ID, normalizeAllowedBranches } from '../shared/branches';
 import {
   createLocalBranch,
@@ -96,6 +108,116 @@ function formatBytes(bytes?: number): string {
   if (bytes < 1024) return `${toPersianDigits(bytes)} بایت`;
   if (bytes < 1024 * 1024) return `${toPersianDigits((bytes / 1024).toFixed(1))} KB`;
   return `${toPersianDigits((bytes / (1024 * 1024)).toFixed(2))} MB`;
+}
+
+function PermissionTreeEditor({
+  permissions,
+  onChange,
+  accentColor = 'amber',
+}: {
+  permissions: string[];
+  onChange: (next: string[]) => void;
+  accentColor?: 'amber' | 'emerald';
+}) {
+  const [expandedModules, setExpandedModules] = useState<Record<string, boolean>>(() => {
+    const initial: Record<string, boolean> = {};
+    for (const tab of SYSTEM_TABS) {
+      if (tab.id === 'cloud_sync' || !tab.subTabs?.length) continue;
+      const st = getModulePermissionState(permissions, tab.id);
+      if (st.state === 'partial') {
+        initial[tab.id] = true;
+      }
+    }
+    return initial;
+  });
+
+  const toggleExpand = (tabId: string) => {
+    setExpandedModules((prev) => ({ ...prev, [tabId]: !prev[tabId] }));
+  };
+
+  const checkAccent =
+    accentColor === 'emerald'
+      ? 'text-emerald-500 focus:ring-emerald-500'
+      : 'text-amber-500 focus:ring-amber-500';
+  const badgeActive =
+    accentColor === 'emerald'
+      ? 'bg-emerald-950/60 text-emerald-300 border-emerald-800/50'
+      : 'bg-amber-950/60 text-amber-300 border-amber-800/50';
+
+  return (
+    <div className="space-y-1.5 max-h-64 overflow-y-auto p-2.5 bg-zinc-900/70 rounded-xl border border-zinc-800">
+      {SYSTEM_TABS.filter((t) => t.id !== 'cloud_sync').map((tab) => {
+        const subTabs = tab.subTabs || [];
+        const hasSubTabs = subTabs.length > 0;
+        const modState = getModulePermissionState(permissions, tab.id);
+        const isExpanded = Boolean(expandedModules[tab.id]);
+
+        return (
+          <div
+            key={tab.id}
+            className="rounded-xl border border-zinc-800/80 bg-zinc-950/60 overflow-hidden"
+          >
+            <div className="flex items-center justify-between gap-2 px-2.5 py-2 hover:bg-zinc-900/80 transition-colors">
+              <label className="flex items-center gap-2 text-xs text-zinc-200 font-bold cursor-pointer flex-1 min-w-0">
+                <input
+                  type="checkbox"
+                  checked={modState.state === 'all'}
+                  ref={(el) => {
+                    if (el) el.indeterminate = modState.state === 'partial';
+                  }}
+                  onChange={() => onChange(toggleModulePermissionInList(permissions, tab.id))}
+                  className={`rounded border-zinc-700 bg-zinc-950 shrink-0 ${checkAccent}`}
+                />
+                <span className="truncate">{tab.label}</span>
+              </label>
+
+              {hasSubTabs && (
+                <button
+                  type="button"
+                  onClick={() => toggleExpand(tab.id)}
+                  className={`flex items-center gap-1 px-2 py-0.5 rounded-lg border text-[10px] font-bold transition-colors cursor-pointer shrink-0 ${
+                    modState.state === 'none'
+                      ? 'bg-zinc-900 text-zinc-500 border-zinc-800 hover:text-zinc-300'
+                      : badgeActive
+                  }`}
+                  title="تعیین دسترسی زیرمنوها"
+                >
+                  <span>
+                    {toPersianDigits(modState.selectedSubTabs.length)}/{toPersianDigits(subTabs.length)} زیرمنو
+                  </span>
+                  {isExpanded ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
+                </button>
+              )}
+            </div>
+
+            {hasSubTabs && isExpanded && (
+              <div className="px-3 pb-2.5 pt-1.5 border-t border-zinc-800/60 bg-zinc-950/90 grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                {subTabs.map((sub) => {
+                  const subChecked = modState.selectedSubTabs.includes(sub.id);
+                  return (
+                    <label
+                      key={sub.id}
+                      className="flex items-center gap-2 px-2 py-1 rounded-lg hover:bg-zinc-900/70 text-[11px] text-zinc-300 cursor-pointer"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={subChecked}
+                        onChange={() =>
+                          onChange(toggleSubTabPermissionInList(permissions, tab.id, sub.id))
+                        }
+                        className={`rounded border-zinc-700 bg-zinc-950 shrink-0 ${checkAccent}`}
+                      />
+                      <span className="truncate">{sub.label}</span>
+                    </label>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
 }
 
 export default function DatabaseServerPanel({
@@ -282,12 +404,7 @@ export default function DatabaseServerPanel({
       setFormPermissions(formPermissions.includes('*') ? [] : ['*']);
       return;
     }
-    const cleaned = formPermissions.filter((p) => p !== '*');
-    if (cleaned.includes(tabId)) {
-      setFormPermissions(cleaned.filter((p) => p !== tabId));
-    } else {
-      setFormPermissions([...cleaned, tabId]);
-    }
+    setFormPermissions(toggleModulePermissionInList(formPermissions, tabId as SystemTabId));
   };
 
   const toggleAllowedBranch = (branchId: string) => {
@@ -475,11 +592,7 @@ export default function DatabaseServerPanel({
   };
 
   const toggleRolePermission = (tabId: string) => {
-    if (rolePermsInput.includes(tabId)) {
-      setRolePermsInput(rolePermsInput.filter((p) => p !== tabId));
-    } else {
-      setRolePermsInput([...rolePermsInput, tabId]);
-    }
+    setRolePermsInput(toggleModulePermissionInList(rolePermsInput, tabId as SystemTabId));
   };
 
   const handleSaveRole = async (e: React.FormEvent) => {
@@ -1063,7 +1176,10 @@ export default function DatabaseServerPanel({
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
               {rolesList.map((role) => {
                 const full = isFullAccessRole(role);
-                const permCount = normalizePermissions(role.permissions).filter((p) => p !== '*').length;
+                const accessibleCount = countAccessibleModules(role.permissions);
+                const partialCount = SYSTEM_TABS.filter(
+                  (t) => t.id !== 'cloud_sync' && getModulePermissionState(role.permissions, t.id).state === 'partial'
+                ).length;
                 const assignedUsers = userCountByRole.get(role.name) || 0;
                 return (
                   <div
@@ -1085,10 +1201,15 @@ export default function DatabaseServerPanel({
                       <div className="text-[10.5px] text-zinc-400">
                         {full ? (
                           <span className="text-emerald-400 font-semibold">دسترسی کامل به کل سامانه</span>
-                        ) : permCount === 0 ? (
+                        ) : accessibleCount === 0 ? (
                           <span className="text-rose-400">بدون بخش مجاز پیش‌فرض</span>
                         ) : (
-                          <span>دسترسی به {toPersianDigits(permCount)} ماژول پیش‌فرض</span>
+                          <span>
+                            دسترسی به {toPersianDigits(accessibleCount)} ماژول
+                            {partialCount > 0
+                              ? ` (${toPersianDigits(partialCount)} مورد با زیرمنوهای محدود)`
+                              : ' پیش‌فرض'}
+                          </span>
                         )}
                       </div>
                       {role.description && (
@@ -1170,11 +1291,7 @@ export default function DatabaseServerPanel({
                         ) : perms.length === 0 ? (
                           <span className="text-rose-400">بدون دسترسی</span>
                         ) : (
-                          <span>
-                            {perms
-                              .map((p) => SYSTEM_TABS.find((t) => t.id === (p === 'orders' ? 'procurement' : p))?.label || p)
-                              .join('، ')}
-                          </span>
+                          <span>{summarizePermissionsFa(perms)}</span>
                         )}
                       </td>
                       <td className="py-2.5 px-3">
@@ -1576,25 +1693,14 @@ export default function DatabaseServerPanel({
                   </div>
                   {formPermissions.includes('*') ? (
                     <div className="p-2.5 rounded-xl bg-emerald-950/25 border border-emerald-800/40 text-[11px] text-emerald-300">
-                      این کاربر دارای دسترسی کامل به تمامی ماژول‌های سامانه است.
+                      این کاربر دارای دسترسی کامل به تمامی ماژول‌ها و زیرمنوهای سامانه است.
                     </div>
                   ) : (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-48 overflow-y-auto p-2 bg-zinc-900/60 rounded-xl border border-zinc-800">
-                      {SYSTEM_TABS.filter((t) => t.id !== 'cloud_sync').map((tab) => {
-                        const checked = formPermissions.includes(tab.id);
-                        return (
-                          <label key={tab.id} className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer">
-                            <input
-                              type="checkbox"
-                              checked={checked}
-                              onChange={() => togglePermission(tab.id)}
-                              className="rounded border-zinc-700 bg-zinc-950 text-emerald-500"
-                            />
-                            <span>{tab.label}</span>
-                          </label>
-                        );
-                      })}
-                    </div>
+                    <PermissionTreeEditor
+                      permissions={formPermissions}
+                      onChange={setFormPermissions}
+                      accentColor="emerald"
+                    />
                   )}
                 </div>
               )}
@@ -1687,7 +1793,7 @@ export default function DatabaseServerPanel({
                   <div className="space-y-2 pt-1">
                     <div className="flex items-center justify-between">
                       <label className="block text-[11px] font-bold text-zinc-300">
-                        ماژول‌های مجاز پیش‌فرض برای این نقش:
+                        ماژول‌ها و زیرمنوهای مجاز پیش‌فرض برای این نقش:
                       </label>
                       <div className="flex gap-3 text-[10.5px]">
                         <button
@@ -1706,22 +1812,11 @@ export default function DatabaseServerPanel({
                         </button>
                       </div>
                     </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-48 overflow-y-auto p-2.5 bg-zinc-900/60 rounded-xl border border-zinc-800">
-                      {SYSTEM_TABS.filter((t) => t.id !== 'cloud_sync').map((tab) => {
-                        const checked = rolePermsInput.includes(tab.id);
-                        return (
-                          <label key={tab.id} className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer">
-                            <input
-                              type="checkbox"
-                              checked={checked}
-                              onChange={() => toggleRolePermission(tab.id)}
-                              className="rounded border-zinc-700 bg-zinc-950 text-amber-500"
-                            />
-                            <span>{tab.label}</span>
-                          </label>
-                        );
-                      })}
-                    </div>
+                    <PermissionTreeEditor
+                      permissions={rolePermsInput}
+                      onChange={setRolePermsInput}
+                      accentColor="amber"
+                    />
                   </div>
                 )}
               </div>

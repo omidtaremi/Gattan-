@@ -85,9 +85,15 @@ export function setSyncBranchId(branchId: string): void {
   }
 }
 
+const CACHED_USER_KEY = 'gatan_pg_cached_user';
+
 export function getAuthToken(): string {
   try {
-    return sessionStorage.getItem(TOKEN_STORAGE_KEY) || '';
+    return (
+      localStorage.getItem(TOKEN_STORAGE_KEY) ||
+      sessionStorage.getItem(TOKEN_STORAGE_KEY) ||
+      ''
+    );
   } catch {
     return '';
   }
@@ -96,8 +102,10 @@ export function getAuthToken(): string {
 export function setAuthToken(token: string): void {
   try {
     if (token) {
-      sessionStorage.setItem(TOKEN_STORAGE_KEY, token);
+      localStorage.setItem(TOKEN_STORAGE_KEY, token);
+      sessionStorage.removeItem(TOKEN_STORAGE_KEY);
     } else {
+      localStorage.removeItem(TOKEN_STORAGE_KEY);
       sessionStorage.removeItem(TOKEN_STORAGE_KEY);
     }
   } catch {
@@ -105,8 +113,32 @@ export function setAuthToken(token: string): void {
   }
 }
 
+export function getCachedAuthUser(): User | null {
+  try {
+    const raw = localStorage.getItem(CACHED_USER_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && parsed.username ? (parsed as User) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function setCachedAuthUser(user: User | null): void {
+  try {
+    if (user) {
+      localStorage.setItem(CACHED_USER_KEY, JSON.stringify(user));
+    } else {
+      localStorage.removeItem(CACHED_USER_KEY);
+    }
+  } catch {
+    // ignore
+  }
+}
+
 export function clearAuthToken(): void {
   setAuthToken('');
+  setCachedAuthUser(null);
 }
 
 function authHeaders(extra?: Record<string, string>): Record<string, string> {
@@ -163,12 +195,16 @@ async function buildCompressedJsonBody(
   };
 }
 
-export async function fetchPostgresStatus(branchId?: string): Promise<ServerDbStatus> {
+export async function fetchPostgresStatus(
+  branchId?: string,
+  options?: { light?: boolean }
+): Promise<ServerDbStatus> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 5000);
   try {
     const targetBranch = branchId || getSyncBranchId();
-    const res = await fetch('/api/db/status', {
+    const qs = options?.light ? '?light=1' : '';
+    const res = await fetch(`/api/db/status${qs}`, {
       method: 'GET',
       headers: {
         Accept: 'application/json',
@@ -218,13 +254,14 @@ export async function fetchPublicBranches(): Promise<
   }
 }
 
-export async function fetchBranches(): Promise<{
+export async function fetchBranches(options?: { light?: boolean }): Promise<{
   ok: boolean;
   branches: BranchStatusItem[];
   error?: string;
 }> {
   try {
-    const res = await fetch('/api/branches', {
+    const qs = options?.light ? '?light=1' : '';
+    const res = await fetch(`/api/branches${qs}`, {
       method: 'GET',
       headers: authHeaders(),
     });
@@ -329,6 +366,9 @@ export async function loginWithPostgres(
   if (data.ok && data.token) {
     setAuthToken(data.token);
   }
+  if (data.ok && data.user) {
+    setCachedAuthUser(data.user);
+  }
   return data;
 }
 
@@ -358,21 +398,47 @@ export async function fetchCurrentUser(): Promise<User | null> {
       return null;
     }
     const data = await res.json();
+    if (data.user) {
+      setCachedAuthUser(data.user);
+    }
     return data.user || null;
   } catch {
-    return null;
+    // Network unreachable (offline mode): fall back to cached session user so work continues uninterrupted
+    return getCachedAuthUser();
   }
 }
 
-export async function loadSharedDatabaseFromPostgres(keys?: string[]): Promise<{
+export interface CollectionRecordDelta {
+  upserts: Array<{ id: string; sortOrder: number; data: Record<string, unknown> }>;
+  deletes: string[];
+  version: number;
+}
+
+export interface DbRealtimeEventMessage {
+  type: 'connected' | 'db_update' | 'db_full_reload' | 'roles_update';
+  branchId?: string;
+  keys?: string[];
+  versions?: Record<string, number>;
+  actorUsername?: string;
+  timestamp?: string;
+}
+
+export async function loadSharedDatabaseFromPostgres(
+  keys?: string[],
+  options?: { periodId?: string }
+): Promise<{
   ok: boolean;
   collections: Record<string, unknown>;
   versions: Record<string, number>;
   isEmpty: boolean;
+  partialPeriodId?: string;
   status?: number;
   error?: string;
 }> {
-  const qs = keys && keys.length > 0 ? `?keys=${encodeURIComponent(keys.join(','))}` : '';
+  const params = new URLSearchParams();
+  if (keys && keys.length > 0) params.set('keys', keys.join(','));
+  if (options?.periodId) params.set('periodId', options.periodId);
+  const qs = params.toString() ? `?${params.toString()}` : '';
   const res = await fetch(`/api/db${qs}`, {
     method: 'GET',
     headers: authHeaders(),
@@ -393,6 +459,204 @@ export async function loadSharedDatabaseFromPostgres(keys?: string[]): Promise<{
     collections: data.collections || {},
     versions: data.versions || {},
     isEmpty: Boolean(data.isEmpty),
+    partialPeriodId: data.partialPeriodId,
+  };
+}
+
+export async function fetchDatabaseDeltasFromPostgres(
+  clientVersions: Record<string, number>
+): Promise<{
+  ok: boolean;
+  recordDeltas: Record<string, CollectionRecordDelta>;
+  fullCollections: Record<string, unknown>;
+  versions: Record<string, number>;
+  status?: number;
+  error?: string;
+}> {
+  try {
+    const qs = `?versions=${encodeURIComponent(JSON.stringify(clientVersions || {}))}`;
+    const res = await fetch(`/api/db/delta${qs}`, {
+      method: 'GET',
+      headers: authHeaders(),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        ok: false,
+        recordDeltas: {},
+        fullCollections: {},
+        versions: {},
+        status: res.status,
+        error: data.error || 'خطا در دریافت تغییرات تفاضلی',
+      };
+    }
+    return {
+      ok: true,
+      recordDeltas: data.recordDeltas || {},
+      fullCollections: data.fullCollections || {},
+      versions: data.versions || {},
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      recordDeltas: {},
+      fullCollections: {},
+      versions: {},
+      error: err?.message || 'خطای شبکه در دریافت تغییرات تفاضلی',
+    };
+  }
+}
+
+export async function uploadImageToServer(
+  dataUrl: string
+): Promise<{ ok: boolean; url?: string; error?: string }> {
+  try {
+    const res = await fetch('/api/uploads/image', {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ dataUrl }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.ok) {
+      return { ok: false, error: data.error || 'خطا در آپلود تصویر' };
+    }
+    return { ok: true, url: data.url };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'خطای شبکه در آپلود تصویر' };
+  }
+}
+
+/**
+ * Subscribes to the server's SSE stream (/api/db/events) via fetch ReadableStream
+ * (sends Authorization Bearer & X-Branch-Id headers cleanly without URL token leakage).
+ * Automatically reconnects with exponential backoff when offline or dropped.
+ */
+export function subscribeToDatabaseEvents(
+  onEvent: (event: DbRealtimeEventMessage) => void,
+  onStatusChange?: (connected: boolean) => void
+): () => void {
+  let stopped = false;
+  let retryDelayMs = 1500;
+  let activeController: AbortController | null = null;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const scheduleReconnect = () => {
+    if (stopped) return;
+    if (retryTimer) clearTimeout(retryTimer);
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      connect();
+    }, retryDelayMs);
+    retryDelayMs = Math.min(retryDelayMs * 1.7, 15_000);
+  };
+
+  const connect = async () => {
+    if (stopped) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      onStatusChange?.(false);
+      scheduleReconnect();
+      return;
+    }
+    const token = getAuthToken();
+    if (!token) {
+      onStatusChange?.(false);
+      return;
+    }
+
+    activeController = new AbortController();
+    try {
+      const res = await fetch('/api/db/events', {
+        method: 'GET',
+        headers: authHeaders({ Accept: 'text/event-stream' }),
+        cache: 'no-store',
+        signal: activeController.signal,
+      });
+
+      if (!res.ok || !res.body) {
+        onStatusChange?.(false);
+        if (res.status === 401 || res.status === 403) {
+          return;
+        }
+        scheduleReconnect();
+        return;
+      }
+
+      retryDelayMs = 1500;
+      onStatusChange?.(true);
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
+
+      while (!stopped) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        let boundaryIdx = buffer.indexOf('\n\n');
+        while (boundaryIdx !== -1) {
+          const rawEvent = buffer.slice(0, boundaryIdx);
+          buffer = buffer.slice(boundaryIdx + 2);
+          boundaryIdx = buffer.indexOf('\n\n');
+
+          const lines = rawEvent.split('\n');
+          let dataText = '';
+          for (const line of lines) {
+            if (line.startsWith('data:')) {
+              dataText += line.slice(5).trim();
+            }
+          }
+          if (dataText) {
+            try {
+              const parsed = JSON.parse(dataText) as DbRealtimeEventMessage;
+              onEvent(parsed);
+            } catch {
+              // ignore malformed keepalive chunk
+            }
+          }
+        }
+      }
+    } catch {
+      // Expected on abort or network interruption
+    } finally {
+      onStatusChange?.(false);
+      activeController = null;
+      if (!stopped) {
+        scheduleReconnect();
+      }
+    }
+  };
+
+  const handleOnline = () => {
+    if (stopped) return;
+    retryDelayMs = 1500;
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+    if (!activeController) {
+      connect();
+    }
+  };
+
+  if (typeof window !== 'undefined') {
+    window.addEventListener('online', handleOnline);
+  }
+  connect();
+
+  return () => {
+    stopped = true;
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('online', handleOnline);
+    }
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+    if (activeController) {
+      activeController.abort();
+      activeController = null;
+    }
   };
 }
 
@@ -452,6 +716,7 @@ export async function syncDeltaToPostgres(
   status: number;
   versions: Record<string, number>;
   conflicts: string[];
+  mergedKeys?: string[];
   conflictedCollections: Record<string, unknown>;
   error?: string;
 }> {
@@ -471,6 +736,7 @@ export async function syncDeltaToPostgres(
     status: res.status,
     versions: data.versions || {},
     conflicts: Array.isArray(data.conflicts) ? data.conflicts : [],
+    mergedKeys: Array.isArray(data.mergedKeys) ? data.mergedKeys : [],
     conflictedCollections: data.conflictedCollections || {},
     error: data.error,
   };

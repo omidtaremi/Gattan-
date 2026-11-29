@@ -1,7 +1,11 @@
 import {StrictMode} from 'react';
 import {createRoot} from 'react-dom/client';
+import { registerSW } from 'virtual:pwa-register';
 import App from './App.tsx';
 import './index.css';
+
+// Register Progressive Web App Service Worker for offline shell & instant reloads
+registerSW({ immediate: true });
 
 // Global handler to gracefully swallow benign AbortErrors (from canceled/timed-out fetches)
 window.addEventListener('unhandledrejection', (event) => {

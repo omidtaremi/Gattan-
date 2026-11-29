@@ -5,6 +5,7 @@
 
 import 'dotenv/config';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import express, { type Request, type Response, type NextFunction } from 'express';
@@ -28,6 +29,7 @@ import {
   deleteRoleAdminInPg,
   getCollectionVersionsFromPg,
   loadCollectionsFromPg,
+  loadCollectionDeltasFromPg,
   exportFullDatabaseFromPg,
   syncCollectionsDeltaToPg,
   importFullDatabaseToPg,
@@ -45,6 +47,13 @@ import {
   loadBranchCopySourceFromPg,
   type PgUserPublic,
 } from './src/server/pgDb.ts';
+import {
+  registerSseClient,
+  broadcastBranchUpdate,
+  broadcastAllBranchesUpdate,
+  getUploadsRootDir,
+  saveBase64ImageToDisk,
+} from './src/server/realtimeHub.ts';
 import { canAccessTab, isAdminUser } from './src/shared/rbac.ts';
 import {
   DEFAULT_BRANCH_ID,
@@ -283,8 +292,31 @@ async function startServer() {
 
   const app = express();
   app.set('trust proxy', 1);
-  app.use(compression());
+  // Exclude SSE event streams from gzip compression so events flush instantaneously
+  app.use(
+    compression({
+      filter: (req, res) => {
+        if (req.path === '/api/db/events' || req.headers.accept === 'text/event-stream') {
+          return false;
+        }
+        return compression.filter(req, res);
+      },
+    })
+  );
   app.use(cors());
+
+  // Serve offloaded static images from /uploads with long-term immutable caching
+  const UPLOADS_DIR = getUploadsRootDir();
+  app.use(
+    '/uploads',
+    express.static(UPLOADS_DIR, {
+      maxAge: '365d',
+      immutable: true,
+      setHeaders: (res) => {
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+      },
+    })
+  );
 
   // Safe streaming gzip JSON request decompression (with strict compressed & decompressed size bounds)
   const MAX_COMPRESSED_BYTES = 50 * 1024 * 1024;
@@ -357,7 +389,7 @@ async function startServer() {
 
   // 1. Health & Database Status
   app.get('/api/health', async (_req: Request, res: Response) => {
-    const status = await getPostgresStatus();
+    const status = await getPostgresStatus(undefined, { light: true });
     res.json({
       ok: true,
       mode: status.mode,
@@ -369,7 +401,8 @@ async function startServer() {
   app.get('/api/db/status', async (req: Request, res: Response) => {
     try {
       const branchId = extractBranchId(req);
-      const status = await getPostgresStatus(branchId);
+      const light = req.query.light === '1' || req.query.light === 'true';
+      const status = await getPostgresStatus(branchId, { light });
       res.json(status);
     } catch (err: any) {
       res.status(500).json({
@@ -565,6 +598,11 @@ async function startServer() {
         req.body || {},
         getClientIp(req)
       );
+      broadcastAllBranchesUpdate({
+        type: 'roles_update',
+        keys: ['users'],
+        actorUsername: req.authUser?.username,
+      });
       res.json({ ok: true, user: updated });
     } catch (err: any) {
       const msg = err?.code === '23505' ? 'این نام کاربری تکراری است.' : (err?.message || 'خطا در ویرایش کاربر');
@@ -617,6 +655,11 @@ async function startServer() {
         req.body || {},
         getClientIp(req)
       );
+      broadcastAllBranchesUpdate({
+        type: 'roles_update',
+        keys: ['roles', 'users'],
+        actorUsername: req.authUser?.username,
+      });
       res.json({ ok: true, role: updated });
     } catch (err: any) {
       const msg = err?.code === '23505' ? 'نام نقش وارد شده تکراری است.' : (err?.message || 'خطا در ویرایش نقش کاربری');
@@ -640,7 +683,8 @@ async function startServer() {
   // 3c. Multi-Branch Management & Cross-Branch Copy Source Routes
   app.get('/api/branches', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
     try {
-      const branches = await getBranchesWithStatusFromPg(req.authUser!);
+      const light = req.query.light === '1' || req.query.light === 'true';
+      const branches = await getBranchesWithStatusFromPg(req.authUser!, { light });
       res.json({ ok: true, branches });
     } catch (err: any) {
       res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت اطلاعات شعبه‌ها' });
@@ -706,7 +750,27 @@ async function startServer() {
     }
   });
 
-  // 4. Shared Database Read / Delta Sync / Import Routes (Branch-Scoped)
+  // 4. Shared Database Read / Incremental Delta / SSE Real-Time Push / Uploads (Branch-Scoped)
+  app.get('/api/db/events', requireAuth, requireBranchAccess, (req: AuthenticatedRequest, res: Response) => {
+    const cleanup = registerSseClient(
+      res,
+      req.branchId || DEFAULT_BRANCH_ID,
+      req.authUser?.username || 'user'
+    );
+    req.on('close', cleanup);
+    res.on('close', cleanup);
+  });
+
+  app.post('/api/uploads/image', requireAuth, requireBranchAccess, (req: AuthenticatedRequest, res: Response) => {
+    const dataUrl = typeof req.body?.dataUrl === 'string' ? req.body.dataUrl : '';
+    const saved = saveBase64ImageToDisk(dataUrl, req.branchId);
+    if (!saved.ok || 'error' in saved) {
+      res.status(400).json({ ok: false, error: 'error' in saved ? saved.error : 'خطا در ذخیره تصویر' });
+      return;
+    }
+    res.json({ ok: true, url: saved.url, sizeBytes: saved.sizeBytes });
+  });
+
   app.get('/api/db', requireAuth, requireBranchAccess, async (req: AuthenticatedRequest, res: Response) => {
     try {
       const keysParam = typeof req.query.keys === 'string' ? req.query.keys : '';
@@ -714,14 +778,42 @@ async function startServer() {
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean);
+      const periodId = typeof req.query.periodId === 'string' ? req.query.periodId.trim() : undefined;
       const data = await loadCollectionsFromPg(
         req.authUser!,
         keys.length > 0 ? keys : undefined,
-        req.branchId
+        req.branchId,
+        periodId ? { periodId } : undefined
       );
       res.json({ ok: true, ...data });
     } catch (err: any) {
       res.status(500).json({ ok: false, error: err?.message || 'خطا در خواندن پایگاه داده' });
+    }
+  });
+
+  app.get('/api/db/delta', requireAuth, requireBranchAccess, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      let clientVersions: Record<string, number> = {};
+      if (typeof req.query.versions === 'string' && req.query.versions.trim()) {
+        try {
+          const parsed = JSON.parse(req.query.versions);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            for (const [k, v] of Object.entries(parsed)) {
+              const num = Number(v);
+              if (typeof k === 'string' && k.trim() && Number.isFinite(num) && num >= 0) {
+                clientVersions[k.trim()] = Math.floor(num);
+              }
+            }
+          }
+        } catch {
+          res.status(400).json({ ok: false, error: 'پارامتر versions نامعتبر است.' });
+          return;
+        }
+      }
+      const delta = await loadCollectionDeltasFromPg(req.authUser!, clientVersions, req.branchId);
+      res.json({ ok: true, ...delta });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت تغییرات تفاضلی' });
     }
   });
 
@@ -746,18 +838,34 @@ async function startServer() {
   app.post('/api/db/sync', requireAuth, requireBranchAccess, async (req: AuthenticatedRequest, res: Response) => {
     try {
       const { changes, recordPatches, baseVersions } = req.body || {};
+      const safeChanges = changes && typeof changes === 'object' ? changes : {};
+      const safePatches = recordPatches && typeof recordPatches === 'object' ? recordPatches : undefined;
       const result = await syncCollectionsDeltaToPg(
         req.authUser!,
-        changes && typeof changes === 'object' ? changes : {},
+        safeChanges,
         baseVersions && typeof baseVersions === 'object' ? baseVersions : {},
         getClientIp(req),
-        recordPatches && typeof recordPatches === 'object' ? recordPatches : undefined,
+        safePatches,
         req.branchId
       );
       if (result.forbiddenKeys && result.forbiddenKeys.length > 0) {
         res.status(403).json(result);
         return;
       }
+
+      const touchedKeys = Array.from(
+        new Set([...Object.keys(safeChanges), ...Object.keys(safePatches || {})])
+      ).filter((k) => !result.conflicts.includes(k));
+
+      if (touchedKeys.length > 0) {
+        broadcastBranchUpdate(req.branchId, {
+          type: 'db_update',
+          keys: touchedKeys,
+          versions: result.versions,
+          actorUsername: req.authUser?.username,
+        });
+      }
+
       if (result.conflicts.length > 0) {
         res.status(409).json(result);
         return;
@@ -782,6 +890,12 @@ async function startServer() {
         getClientIp(req),
         req.branchId
       );
+      broadcastBranchUpdate(req.branchId, {
+        type: 'db_full_reload',
+        keys: Object.keys(result.versions || {}),
+        versions: result.versions,
+        actorUsername: req.authUser?.username,
+      });
       res.json({ ok: true, ...result });
     } catch (err: any) {
       res.status(500).json({ ok: false, error: err?.message || 'خطا در انتقال پایگاه داده' });
@@ -815,6 +929,12 @@ async function startServer() {
         roles,
         req.branchId
       );
+      broadcastBranchUpdate(req.branchId, {
+        type: 'db_full_reload',
+        keys: Object.keys(result.versions || {}),
+        versions: result.versions,
+        actorUsername: req.authUser?.username,
+      });
       res.json({ ok: true, ...result });
     } catch (err: any) {
       res.status(500).json({ ok: false, error: err?.message || 'خطا در نهایی‌سازی ذخیره داده‌ها در PostgreSQL' });
@@ -849,6 +969,11 @@ async function startServer() {
         return;
       }
       const saved = await saveDigitalMenuConfigInPg(req.authUser!, payload, getClientIp(req), req.branchId);
+      broadcastBranchUpdate(req.branchId, {
+        type: 'db_update',
+        keys: ['digitalMenu'],
+        actorUsername: req.authUser?.username,
+      });
       res.json({ ok: true, ...saved });
     } catch (err: any) {
       res.status(400).json({ ok: false, error: err?.message || 'خطا در ذخیره تنظیمات منوی دیجیتال' });
@@ -1180,12 +1305,17 @@ async function startServer() {
     res.status(404).json({ ok: false, error: 'مسیر API یافت نشد.' });
   });
 
+  const httpServer = http.createServer(app);
+
   // 5. Vite Middleware (Dev) or Static Dist (Production)
   const isProd = process.env.NODE_ENV === 'production' || process.env.APP_ENV === 'production';
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -1232,7 +1362,7 @@ async function startServer() {
   setInterval(runAutoServerBackup, 12 * 60 * 60 * 1000);
 
   const port = Number(process.env.PORT || 3000);
-  app.listen(port, '0.0.0.0', () => {
+  httpServer.listen(port, '0.0.0.0', () => {
     console.log(`[Server] Gatan System running on http://0.0.0.0:${port} (${isProd ? 'production' : 'development'})`);
   });
 }
