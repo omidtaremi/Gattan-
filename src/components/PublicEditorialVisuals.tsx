@@ -8,7 +8,7 @@
  */
 
 import React from 'react';
-import { motion } from 'motion/react';
+import { AnimatePresence, motion } from 'motion/react';
 import defaultShopHero from '../assets/images/gatan_shop_hero_artisan_1795994291684.jpg';
 import defaultMenuCover from '../assets/images/gatan_cafe_menu_cover_1795330536825.jpg';
 import craftBreadPhoto from '../assets/images/gatan_craft_bread_story_1795994292305.jpg';
@@ -197,6 +197,31 @@ export function deriveEditorialTheme(
 }
 
 /**
+ * Compositor-only rolling numeric/price transition (<=180ms) for cart totals,
+ * item counts, and live product detail prices.
+ */
+export const AnimatedRollingValue: React.FC<{
+  valueKey: string | number;
+  children: React.ReactNode;
+  className?: string;
+}> = ({ valueKey, children, className = '' }) => (
+  <span className={`inline-flex overflow-hidden align-middle ${className}`}>
+    <AnimatePresence mode="popLayout" initial={false}>
+      <motion.span
+        key={String(valueKey)}
+        initial={{ opacity: 0, y: 7 }}
+        animate={{ opacity: 1, y: 0 }}
+        exit={{ opacity: 0, y: -7 }}
+        transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
+        className="inline-block tabular-nums"
+      >
+        {children}
+      </motion.span>
+    </AnimatePresence>
+  </span>
+);
+
+/**
  * Minimal architectural botanical/wheat emblem used only for graceful fallback art
  * and quiet editorial dividers (zero cartoon clutter).
  */
@@ -256,6 +281,101 @@ export const GatanWheatEmblem: React.FC<{ className?: string; color?: string }> 
   </svg>
 );
 
+export const GatanMinimalDivider: React.FC<{ hairlineColor: string; accentColor: string }> = ({
+  hairlineColor,
+  accentColor,
+}) => (
+  <div className="flex items-center gap-4 my-2" aria-hidden="true">
+    <span className="flex-1 h-[1px]" style={{ backgroundColor: hairlineColor }} />
+    <GatanWheatEmblem className="w-5 h-5 opacity-45 shrink-0" color={accentColor} />
+    <span className="flex-1 h-[1px]" style={{ backgroundColor: hairlineColor }} />
+  </div>
+);
+
+const StageIcon: React.FC<{ stageKey: string; reached: boolean }> = ({ stageKey, reached }) => {
+  const strokeW = reached ? 1.8 : 1.5;
+  switch (stageKey) {
+    case 'new':
+      return (
+        <svg viewBox="0 0 16 16" className="w-3.5 h-3.5" fill="none">
+          <path
+            d="M4 2.5h8v11l-2-1.2-2 1.2-2-1.2-2 1.2v-11Z"
+            stroke="currentColor"
+            strokeWidth={strokeW}
+            strokeLinejoin="round"
+          />
+          <path d="M6 6h4M6 8.5h3" stroke="currentColor" strokeWidth={strokeW} strokeLinecap="round" />
+        </svg>
+      );
+    case 'confirmed':
+      return (
+        <svg viewBox="0 0 16 16" className="w-3.5 h-3.5" fill="none">
+          <motion.path
+            d="M3.5 8.2L6.6 11.2L12.5 5"
+            stroke="currentColor"
+            strokeWidth="1.9"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            initial={{ pathLength: 0 }}
+            animate={{ pathLength: 1 }}
+            transition={{ duration: 0.35 }}
+          />
+        </svg>
+      );
+    case 'preparing':
+      return (
+        <svg viewBox="0 0 16 16" className="w-3.5 h-3.5" fill="none">
+          <path
+            d="M3 10.5h10M4.5 10.5a3.5 3.5 0 0 1 7 0M8 4.2v1.3M5.3 5.3l.8.9M10.7 5.3l-.8.9"
+            stroke="currentColor"
+            strokeWidth={strokeW}
+            strokeLinecap="round"
+          />
+        </svg>
+      );
+    case 'out_for_delivery':
+      return (
+        <svg viewBox="0 0 16 16" className="w-3.5 h-3.5" fill="none">
+          <circle cx="4.5" cy="11.5" r="1.7" stroke="currentColor" strokeWidth={strokeW} />
+          <circle cx="11.8" cy="11.5" r="1.7" stroke="currentColor" strokeWidth={strokeW} />
+          <path
+            d="M6.2 11.5h3.9M4.5 9.8 6.5 6h2.8l1.6 3.8M8.8 4.5h1.8"
+            stroke="currentColor"
+            strokeWidth={strokeW}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        </svg>
+      );
+    case 'ready':
+      return (
+        <svg viewBox="0 0 16 16" className="w-3.5 h-3.5" fill="none">
+          <path
+            d="M3.5 6h9l-.8 7H4.3L3.5 6ZM6 6V4.8a2 2 0 1 1 4 0V6"
+            stroke="currentColor"
+            strokeWidth={strokeW}
+            strokeLinejoin="round"
+          />
+        </svg>
+      );
+    default:
+      return (
+        <svg viewBox="0 0 16 16" className="w-3.5 h-3.5" fill="none">
+          <motion.path
+            d="M3.2 8.4 6.5 11.5 12.8 4.8"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            initial={{ pathLength: 0 }}
+            animate={{ pathLength: 1 }}
+            transition={{ duration: 0.4 }}
+          />
+        </svg>
+      );
+  }
+};
+
 export const GatanOrderStatusStepper: React.FC<{
   status: OnlineOrderStatus;
   fulfillmentType: FulfillmentType;
@@ -276,14 +396,14 @@ export const GatanOrderStatusStepper: React.FC<{
       ? [
           { key: 'new', label: 'ثبت سفارش' },
           { key: 'confirmed', label: 'تأیید شعبه' },
-          { key: 'preparing', label: 'آماده‌سازی' },
+          { key: 'preparing', label: 'در حال آماده‌سازی' },
           { key: 'out_for_delivery', label: 'ارسال با پیک' },
           { key: 'delivered', label: 'تحویل شد' },
         ]
       : [
           { key: 'new', label: 'ثبت سفارش' },
           { key: 'confirmed', label: 'تأیید شعبه' },
-          { key: 'preparing', label: 'آماده‌سازی' },
+          { key: 'preparing', label: 'در حال آماده‌سازی' },
           { key: 'ready', label: 'آماده تحویل' },
           { key: 'completed', label: 'تحویل شد' },
         ];
@@ -302,21 +422,22 @@ export const GatanOrderStatusStepper: React.FC<{
 
   const activeIdx = rankMap[status] ?? 0;
   const progressPercent = (activeIdx / (steps.length - 1)) * 100;
+  const isFinished = activeIdx >= steps.length - 1;
 
   return (
-    <div className="py-2">
+    <div className="py-3">
       <div className="relative">
         {/* Track */}
         <div
-          className="absolute top-3.5 inset-x-4 h-[2px] rounded-full"
+          className="absolute top-[17px] inset-x-5 h-[2px] rounded-full"
           style={{ backgroundColor: hairlineColor }}
         />
         {/* Animated Fill (RTL right-to-left) */}
         <motion.div
-          className="absolute top-3.5 right-4 h-[2px] rounded-full origin-right"
-          style={{ backgroundColor: accentColor, width: 'calc(100% - 2rem)' }}
+          className="absolute top-[17px] right-5 h-[2px] rounded-full origin-right"
+          style={{ backgroundColor: accentColor, width: 'calc(100% - 2.5rem)' }}
           initial={{ scaleX: 0 }}
-          animate={{ scaleX: Math.max(0.05, progressPercent / 100) }}
+          animate={{ scaleX: Math.max(0.04, progressPercent / 100) }}
           transition={{ duration: 0.65, ease: [0.16, 1, 0.3, 1] }}
         />
 
@@ -326,34 +447,31 @@ export const GatanOrderStatusStepper: React.FC<{
             const current = idx === activeIdx;
             return (
               <div key={step.key} className="flex flex-col items-center text-center gap-2">
-                <motion.div
-                  initial={false}
-                  animate={{
-                    scale: current ? 1.12 : 1,
-                    backgroundColor: reached ? inkColor : '#FAF6EF',
-                    borderColor: reached ? inkColor : hairlineColor,
-                  }}
-                  transition={{ type: 'spring', stiffness: 420, damping: 28 }}
-                  className="w-7 h-7 rounded-full border-[1.5px] flex items-center justify-center text-[11px] font-bold"
-                  style={{ color: reached ? '#FAF6EF' : inkColor }}
-                >
-                  {reached ? (
-                    <svg viewBox="0 0 16 16" className="w-3.5 h-3.5" fill="none">
-                      <motion.path
-                        d="M3.5 8.2L6.6 11.2L12.5 5"
-                        stroke="currentColor"
-                        strokeWidth="1.8"
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        initial={{ pathLength: 0 }}
-                        animate={{ pathLength: 1 }}
-                        transition={{ duration: 0.35, delay: idx * 0.06 }}
-                      />
-                    </svg>
-                  ) : (
-                    <span className="opacity-45 text-[10px]">{idx + 1}</span>
+                <div className="relative flex items-center justify-center">
+                  {current && !isFinished && (
+                    <motion.span
+                      aria-hidden="true"
+                      className="absolute inset-0 rounded-full"
+                      style={{ border: `1.5px solid ${accentColor}` }}
+                      initial={{ scale: 1, opacity: 0.65 }}
+                      animate={{ scale: 1.55, opacity: 0 }}
+                      transition={{ duration: 1.8, repeat: Infinity, ease: 'easeOut' }}
+                    />
                   )}
-                </motion.div>
+                  <motion.div
+                    initial={false}
+                    animate={{
+                      scale: current ? 1.1 : 1,
+                      backgroundColor: reached ? inkColor : '#FAF6EF',
+                      borderColor: current ? accentColor : reached ? inkColor : hairlineColor,
+                    }}
+                    transition={{ type: 'spring', stiffness: 420, damping: 28 }}
+                    className="relative z-10 w-9 h-9 rounded-full border-[1.5px] flex items-center justify-center"
+                    style={{ color: reached ? '#FAF6EF' : inkColor }}
+                  >
+                    <StageIcon stageKey={step.key} reached={reached} />
+                  </motion.div>
+                </div>
                 <span
                   className={`text-[10.5px] sm:text-[11px] leading-tight transition-opacity ${
                     current ? 'font-bold opacity-100' : reached ? 'font-medium opacity-80' : 'opacity-45'

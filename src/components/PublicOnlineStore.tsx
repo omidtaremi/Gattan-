@@ -35,6 +35,10 @@ import {
   Calendar,
   Loader2,
   BookmarkPlus,
+  Trash2,
+  ChevronLeft,
+  ChevronRight,
+  ChevronDown,
 } from 'lucide-react';
 import {
   ALLERGEN_OPTIONS,
@@ -75,8 +79,10 @@ import { fetchPublicBranches } from '../services/postgresSyncService';
 import { getLocalBranches, loadDatabaseAsync } from '../db';
 import { DEFAULT_BRANCH_ID } from '../shared/branches';
 import {
+  AnimatedRollingValue,
   GATAN_STUDIO_ASSETS,
   GATAN_CRAFT_PILLARS,
+  GatanMinimalDivider,
   GatanOrderStatusStepper,
   GatanWheatEmblem,
   deriveEditorialTheme,
@@ -146,7 +152,8 @@ export default function PublicOnlineStore({
   // Cart & Modals
   const [cart, setCart] = useState<CartEntry[]>([]);
   const [cartOpen, setCartOpen] = useState(false);
-  const [cartToast, setCartToast] = useState<string | null>(null);
+  const [cartToast, setCartToast] = useState<{ text: string; thumbSrc: string } | null>(null);
+  const [bagPulseCount, setBagPulseCount] = useState(0);
   const [detailProduct, setDetailProduct] = useState<PublicShopProduct | null>(null);
   const [detailQty, setDetailQty] = useState(1);
   const [detailOptions, setDetailOptions] = useState<Record<string, string>>({});
@@ -216,6 +223,7 @@ export default function PublicOnlineStore({
 
   const heroRef = useRef<HTMLDivElement | null>(null);
   const catalogSectionRef = useRef<HTMLElement | null>(null);
+  const featuredCarouselRef = useRef<HTMLDivElement | null>(null);
   const cartToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const { scrollYProgress } = useScroll({
@@ -546,12 +554,6 @@ export default function PublicOnlineStore({
     }
   }, [cart, catalog?.branchId]);
 
-  const showCartFeedback = (productName: string) => {
-    setCartToast(`«${productName}» به سبد خرید اضافه شد`);
-    if (cartToastTimerRef.current) clearTimeout(cartToastTimerRef.current);
-    cartToastTimerRef.current = setTimeout(() => setCartToast(null), 2200);
-  };
-
   const currencyMode = catalog?.settings.currencyMode || 'toman';
 
   const categoryNameMap = useMemo(() => {
@@ -559,6 +561,36 @@ export default function PublicOnlineStore({
     for (const c of catalog?.categories || []) map.set(c.id, c.nameFa);
     return map;
   }, [catalog?.categories]);
+
+  const resolveProductThumbSrc = useCallback(
+    (product: PublicShopProduct) => {
+      if (product.imageUrl && !failedProductImages[product.id]) return product.imageUrl;
+      const catName = categoryNameMap.get(product.categoryId) || '';
+      return resolveCategoryStudioArtwork(`${product.nameFa} ${product.nameEn}`, catName).src;
+    },
+    [failedProductImages, categoryNameMap]
+  );
+
+  const showCartFeedback = (product: PublicShopProduct) => {
+    setCartToast({
+      text: `«${product.nameFa}» به سبد اضافه شد`,
+      thumbSrc: resolveProductThumbSrc(product),
+    });
+    setBagPulseCount((n) => n + 1);
+    if (cartToastTimerRef.current) clearTimeout(cartToastTimerRef.current);
+    cartToastTimerRef.current = setTimeout(() => setCartToast(null), 2400);
+  };
+
+  const detailTotalRial = useMemo(() => {
+    if (!detailProduct) return 0;
+    let optSum = 0;
+    for (const grp of detailProduct.options) {
+      const chId = detailOptions[grp.id];
+      const ch = grp.choices.find((c) => c.id === chId);
+      if (ch) optSum += ch.priceDeltaRial;
+    }
+    return (detailProduct.priceRial + optSum) * detailQty;
+  }, [detailProduct, detailOptions, detailQty]);
 
   const openProductDetail = (prod: PublicShopProduct) => {
     setDetailProduct(prod);
@@ -616,7 +648,7 @@ export default function PublicOnlineStore({
         },
       ];
     });
-    showCartFeedback(product.nameFa);
+    showCartFeedback(product);
   };
 
   const updateCartQty = (key: string, delta: number) => {
@@ -1093,30 +1125,46 @@ export default function PublicOnlineStore({
     return (
       <motion.article
         key={`${compact ? 'feat-' : ''}${product.id}`}
-        initial={{ opacity: 0, y: 16 }}
+        initial={{ opacity: 0, y: 14 }}
         whileInView={{ opacity: 1, y: 0 }}
-        viewport={{ once: true, amount: 0.1 }}
+        viewport={{ once: true, amount: 0.08 }}
         transition={{
-          duration: 0.42,
-          delay: Math.min(idx, 5) * 0.045,
+          duration: 0.36,
+          delay: Math.min(idx, 5) * 0.035,
           ease: EASE_EDITORIAL,
         }}
-        whileHover={{ y: -4 }}
-        className={`group rounded-[20px] overflow-hidden flex flex-col transition-shadow duration-300 ${
+        whileHover={{ y: -3 }}
+        className={`group rounded-[20px] overflow-hidden flex flex-col transition-shadow duration-200 ${
           !product.isAvailable ? 'opacity-70' : ''
-        } ${compact ? 'w-[282px] sm:w-[318px] shrink-0' : 'w-full'}`}
+        } ${compact ? 'w-[276px] sm:w-[310px] shrink-0 snap-start' : 'w-full'}`}
         style={{
           backgroundColor: theme.surface,
-          boxShadow: theme.cardShadow,
+          boxShadow:
+            qtyInCart > 0
+              ? `0 0 0 1.5px ${theme.accent}, ${theme.cardShadow}`
+              : theme.cardShadow,
         }}
       >
-        <div onClick={() => openProductDetail(product)} className="cursor-pointer">
+        <div
+          onClick={() => openProductDetail(product)}
+          className="cursor-pointer relative"
+          role="button"
+          tabIndex={0}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              openProductDetail(product);
+            }
+          }}
+        >
           {renderProductVisual(product, 'aspect-[4/3]')}
         </div>
 
         <div className="p-4 sm:p-5 flex-1 flex flex-col justify-between gap-4">
           <div onClick={() => openProductDetail(product)} className="cursor-pointer space-y-1.5">
-            {(catName || (product.featured && !compact) || (product.trackInventory && product.remainingQty !== null && product.isAvailable)) && (
+            {(catName ||
+              (product.featured && !compact) ||
+              (product.trackInventory && product.remainingQty !== null && product.isAvailable)) && (
               <div className="flex items-center justify-between gap-2 text-[11px]">
                 <span className="font-medium truncate" style={{ color: theme.accent }}>
                   {[
@@ -1128,18 +1176,18 @@ export default function PublicOnlineStore({
                 </span>
                 {product.trackInventory && product.remainingQty !== null && product.isAvailable && (
                   <span className="shrink-0 tabular-nums" style={{ color: theme.inkSubtle }}>
-                    مانده: {toFaDigits(product.remainingQty)}
+                    مانده {toFaDigits(product.remainingQty)}
                   </span>
                 )}
               </div>
             )}
 
-            <h3 className="font-bold text-[15px] sm:text-[16px] leading-snug line-clamp-2">
+            <h3 className="font-bold text-[15px] sm:text-[16px] leading-snug line-clamp-2 group-hover:opacity-90 transition-opacity">
               {product.nameFa}
             </h3>
 
             {product.descriptionFa && (
-              <p className="text-[12.5px] leading-[1.7] line-clamp-2" style={{ color: theme.inkMuted }}>
+              <p className="text-[12.5px] leading-[1.68] line-clamp-2" style={{ color: theme.inkMuted }}>
                 {product.descriptionFa}
               </p>
             )}
@@ -1149,8 +1197,8 @@ export default function PublicOnlineStore({
             className="flex items-center justify-between gap-2 pt-3"
             style={{ borderTop: `1px solid ${theme.hairline}` }}
           >
-            <div>
-              <div className="text-[15.5px] font-bold tabular-nums tracking-tight">
+            <div className="min-w-0">
+              <div className="text-[15.5px] font-bold tabular-nums tracking-tight whitespace-nowrap">
                 {formatMoneyFa(product.priceRial, currencyMode)}
               </div>
               <div className="text-[10.5px]" style={{ color: theme.inkSubtle }}>
@@ -1159,7 +1207,7 @@ export default function PublicOnlineStore({
             </div>
 
             {!product.isAvailable ? (
-              <span className="text-xs font-medium" style={{ color: theme.inkSubtle }}>
+              <span className="text-xs font-medium shrink-0" style={{ color: theme.inkSubtle }}>
                 ناموجود
               </span>
             ) : (
@@ -1170,8 +1218,8 @@ export default function PublicOnlineStore({
                     initial={{ opacity: 0, scale: 0.88 }}
                     animate={{ opacity: 1, scale: 1 }}
                     exit={{ opacity: 0, scale: 0.88 }}
-                    transition={{ type: 'spring', stiffness: 460, damping: 30 }}
-                    className="flex items-center gap-1.5 rounded-xl px-1.5 py-1 border"
+                    transition={{ type: 'spring', stiffness: 500, damping: 32 }}
+                    className="flex items-center gap-1 rounded-xl p-1 border shrink-0"
                     style={{
                       borderColor: theme.hairline,
                       backgroundColor: theme.canvas,
@@ -1181,20 +1229,18 @@ export default function PublicOnlineStore({
                       type="button"
                       whileTap={{ scale: 0.86 }}
                       onClick={() => addToCart(product, 1)}
-                      className="w-7 h-7 rounded-lg flex items-center justify-center cursor-pointer transition-colors"
+                      className="w-7 h-7 rounded-lg flex items-center justify-center cursor-pointer"
                       style={{ backgroundColor: theme.ink, color: theme.buttonText }}
                       aria-label="افزایش تعداد"
                     >
                       <Plus className="w-3.5 h-3.5" />
                     </motion.button>
-                    <motion.span
-                      key={qtyInCart}
-                      initial={{ scale: 0.75 }}
-                      animate={{ scale: 1 }}
-                      className="text-xs font-bold tabular-nums min-w-[20px] text-center"
+                    <AnimatedRollingValue
+                      valueKey={qtyInCart}
+                      className="text-xs font-bold min-w-[24px] justify-center"
                     >
                       {toFaDigits(qtyInCart)}
-                    </motion.span>
+                    </AnimatedRollingValue>
                     <motion.button
                       type="button"
                       whileTap={{ scale: 0.86 }}
@@ -1203,9 +1249,13 @@ export default function PublicOnlineStore({
                         if (entry) updateCartQty(entry.key, -1);
                       }}
                       className="w-7 h-7 rounded-lg flex items-center justify-center cursor-pointer transition-opacity hover:opacity-75"
-                      aria-label="کاهش تعداد"
+                      aria-label={qtyInCart === 1 ? 'حذف از سبد' : 'کاهش تعداد'}
                     >
-                      <Minus className="w-3.5 h-3.5" />
+                      {qtyInCart === 1 ? (
+                        <Trash2 className="w-3.5 h-3.5 opacity-75" />
+                      ) : (
+                        <Minus className="w-3.5 h-3.5" />
+                      )}
                     </motion.button>
                   </motion.div>
                 ) : (
@@ -1216,8 +1266,8 @@ export default function PublicOnlineStore({
                     animate={{ opacity: 1, scale: 1 }}
                     exit={{ opacity: 0, scale: 0.92 }}
                     whileHover={{ scale: 1.03 }}
-                    whileTap={{ scale: 0.94 }}
-                    transition={{ type: 'spring', stiffness: 460, damping: 30 }}
+                    whileTap={{ scale: 0.93 }}
+                    transition={{ type: 'spring', stiffness: 500, damping: 30 }}
                     onClick={() =>
                       hasRequiredOptions || product.options.length > 0
                         ? openProductDetail(product)
@@ -1247,14 +1297,14 @@ export default function PublicOnlineStore({
       >
         {/* Subtle Warm Paper Grain */}
         <div
-          className="pointer-events-none fixed inset-0 gatan-editorial-grain opacity-50 z-0"
+          className="pointer-events-none fixed inset-0 gatan-editorial-grain opacity-45 z-0"
           aria-hidden="true"
         />
 
         {/* Offline PWA Banner */}
         <OfflineStatusBanner variant="editorial" />
 
-        {/* ================= 3-ZONE EDITORIAL TOP BAR ================= */}
+        {/* ================= CALM 3-ZONE EDITORIAL TOP BAR ================= */}
         <header
           className="sticky top-0 z-30 backdrop-blur-xl"
           style={{
@@ -1262,12 +1312,12 @@ export default function PublicOnlineStore({
             borderBottom: `1px solid ${theme.hairline}`,
           }}
         >
-          <div className="max-w-6xl mx-auto px-3 sm:px-8 h-16 flex items-center justify-between gap-2 sm:gap-4">
+          <div className="max-w-6xl mx-auto px-4 sm:px-8 h-14 sm:h-16 flex items-center justify-between gap-4 sm:gap-8">
             {/* Zone 1: Single-line Brand Wordmark */}
             <button
               type="button"
               onClick={() => navigateTo('shop')}
-              className="flex items-center gap-2 text-right cursor-pointer min-w-0 shrink-0"
+              className="flex items-center gap-2.5 text-right cursor-pointer min-w-0 shrink-0"
             >
               {catalog?.appearance.logoUrl && !logoFailed ? (
                 <img
@@ -1278,67 +1328,58 @@ export default function PublicOnlineStore({
                   className="w-8 h-8 rounded-full object-cover shrink-0"
                 />
               ) : null}
-              <span className="font-bold text-[14px] sm:text-[16px] tracking-tight whitespace-nowrap truncate max-w-[125px] sm:max-w-none">
+              <span className="font-bold text-[15px] sm:text-[17px] tracking-tight whitespace-nowrap truncate max-w-[145px] sm:max-w-none">
                 {catalog?.appearance.cafeNameFa || 'فروشگاه آنلاین گاتان'}
               </span>
             </button>
 
-            {/* Zone 2: Clean Single-Line Nav Links + Nearest Branch Button */}
-            <nav className="flex items-center gap-3 sm:gap-5 text-xs sm:text-[13px] font-medium">
+            {/* Zone 2: Clean Typographic Nav Links with Spring Underline */}
+            <nav className="flex items-center gap-5 sm:gap-7 text-xs sm:text-[13px] font-medium">
               <button
                 type="button"
                 onClick={() => navigateTo('shop')}
-                className="hidden md:inline-block cursor-pointer transition-opacity whitespace-nowrap shrink-0 hover:opacity-100"
+                className="relative py-1 cursor-pointer transition-opacity whitespace-nowrap shrink-0 hover:opacity-100"
                 style={{
                   color: view === 'shop' ? theme.ink : theme.inkSubtle,
                   fontWeight: view === 'shop' ? 700 : 500,
                 }}
               >
-                فروشگاه
+                <span>فروشگاه</span>
+                {view === 'shop' && (
+                  <motion.span
+                    layoutId="shop-header-nav-line"
+                    transition={{ type: 'spring', stiffness: 480, damping: 34 }}
+                    className="absolute -bottom-0.5 inset-x-0 h-[2px] rounded-full"
+                    style={{ backgroundColor: theme.accent }}
+                  />
+                )}
               </button>
               <button
                 type="button"
                 onClick={() => navigateTo('track')}
-                className="cursor-pointer transition-opacity whitespace-nowrap shrink-0 hover:opacity-100"
+                className="relative py-1 cursor-pointer transition-opacity whitespace-nowrap shrink-0 hover:opacity-100"
                 style={{
                   color: view === 'track' ? theme.ink : theme.inkSubtle,
                   fontWeight: view === 'track' ? 700 : 500,
                 }}
               >
-                پیگیری
+                <span>پیگیری سفارش</span>
+                {view === 'track' && (
+                  <motion.span
+                    layoutId="shop-header-nav-line"
+                    transition={{ type: 'spring', stiffness: 480, damping: 34 }}
+                    className="absolute -bottom-0.5 inset-x-0 h-[2px] rounded-full"
+                    style={{ backgroundColor: theme.accent }}
+                  />
+                )}
               </button>
               <a
                 href={selectedBranch ? `/menu/${encodeURIComponent(selectedBranch)}` : '/menu'}
-                className="hidden lg:inline-block transition-opacity whitespace-nowrap shrink-0 hover:opacity-100"
+                className="hidden md:inline-block py-1 transition-opacity whitespace-nowrap shrink-0 hover:opacity-100"
                 style={{ color: theme.inkSubtle }}
               >
                 منوی دیجیتال
               </a>
-              <button
-                type="button"
-                onClick={() => setNearestBranchModalOpen(true)}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-[11.5px] font-semibold cursor-pointer transition-colors hover:bg-white/80 whitespace-nowrap"
-                style={{ borderColor: theme.hairline, backgroundColor: theme.surface, color: theme.ink }}
-                title="انتخاب نزدیک‌ترین شعبه روی نقشه"
-              >
-                <Navigation className="w-3.5 h-3.5 shrink-0" style={{ color: theme.accent }} />
-                <span className="max-w-[92px] sm:max-w-[140px] truncate">
-                  {catalog?.branchName || 'شعبه نزدیک'}
-                </span>
-                {activeBranchDistanceKm !== null && (
-                  <span className="hidden sm:inline text-[10.5px] tabular-nums" style={{ color: theme.inkSubtle }}>
-                    ({toFaDigits(activeBranchDistanceKm)} ک‌م)
-                  </span>
-                )}
-              </button>
-            </nav>
-
-            {/* Zone 3: PWA Install + Customer Account + Shopping Bag */}
-            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-              <div className="hidden sm:block">
-                <PWAInstallButton variant="editorial" compact label="نصب اپ" />
-              </div>
-
               <button
                 type="button"
                 onClick={() => {
@@ -1346,44 +1387,53 @@ export default function PublicOnlineStore({
                   setPendingCheckoutAfterAuth(false);
                   setAuthModalOpen(true);
                 }}
-                className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-2 rounded-xl border text-xs font-semibold cursor-pointer transition-colors hover:bg-white whitespace-nowrap shrink-0"
-                style={{ borderColor: theme.hairline, backgroundColor: theme.surface, color: theme.ink }}
+                className="inline-flex items-center gap-1.5 py-1 cursor-pointer transition-opacity whitespace-nowrap shrink-0 hover:opacity-100"
+                style={{
+                  color: customer ? theme.ink : theme.inkSubtle,
+                  fontWeight: customer ? 600 : 500,
+                }}
                 title={customer ? 'حساب کاربری و سفارش‌ها' : 'ورود یا ثبت‌نام با پیامک'}
               >
-                <User className="w-3.5 h-3.5" style={{ color: customer ? '#15803d' : theme.accent }} />
-                <span className="hidden sm:inline max-w-[95px] truncate">
-                  {customer ? customer.fullName.split(' ')[0] || 'حساب من' : 'ورود / عضویت'}
+                <User className="w-3.5 h-3.5 shrink-0" style={{ color: theme.accent }} />
+                <span className="hidden sm:inline max-w-[96px] truncate">
+                  {customer ? customer.fullName.split(' ')[0] || 'حساب من' : 'ورود'}
                 </span>
-                {customer && (
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-600 shrink-0" aria-hidden="true" />
-                )}
               </button>
+            </nav>
 
+            {/* Zone 3: Single Primary Action (Shopping Bag with Spring Pulse) */}
+            <div className="shrink-0">
               <motion.button
+                key={`bag-btn-${bagPulseCount}`}
                 type="button"
+                initial={bagPulseCount > 0 ? { scale: 1 } : false}
+                animate={bagPulseCount > 0 ? { scale: [1, 1.07, 1] } : undefined}
+                transition={{ duration: 0.28, ease: EASE_EDITORIAL }}
                 whileHover={{ y: -1 }}
                 whileTap={{ scale: 0.96 }}
                 onClick={() => {
                   if (view !== 'shop') navigateTo('shop');
                   setCartOpen(true);
                 }}
-                className="relative flex items-center gap-1.5 sm:gap-2 px-3 sm:px-4 py-2 rounded-xl text-xs font-bold cursor-pointer whitespace-nowrap shrink-0"
+                className="relative flex items-center gap-2 px-3.5 sm:px-4 py-2 rounded-xl text-xs font-bold cursor-pointer whitespace-nowrap shrink-0"
                 style={{ backgroundColor: theme.ink, color: theme.buttonText }}
               >
-                <ShoppingBag className="w-4 h-4" />
+                <ShoppingBag className="w-4 h-4 shrink-0" />
                 <span className="hidden sm:inline">سبد خرید</span>
                 <AnimatePresence mode="popLayout">
                   {cartSummary.itemsCount > 0 && (
                     <motion.span
-                      key={cartSummary.itemsCount}
+                      key="bag-count-badge"
                       initial={{ scale: 0.5, opacity: 0 }}
                       animate={{ scale: 1, opacity: 1 }}
                       exit={{ scale: 0.5, opacity: 0 }}
                       transition={{ type: 'spring', stiffness: 520, damping: 24 }}
-                      className="px-1.5 py-0.5 rounded-md text-[11px] font-bold tabular-nums"
+                      className="px-1.5 py-0.5 rounded-md text-[11px] font-bold"
                       style={{ backgroundColor: theme.accent, color: '#FFFDF9' }}
                     >
-                      {toFaDigits(cartSummary.itemsCount)}
+                      <AnimatedRollingValue valueKey={cartSummary.itemsCount}>
+                        {toFaDigits(cartSummary.itemsCount)}
+                      </AnimatedRollingValue>
                     </motion.span>
                   )}
                 </AnimatePresence>
@@ -1629,20 +1679,26 @@ export default function PublicOnlineStore({
 
                       {/* Timeline */}
                       {trackedOrder.events && trackedOrder.events.length > 0 && (
-                        <div className="space-y-2.5">
+                        <div className="space-y-3">
                           <div className="text-xs font-bold" style={{ color: theme.inkMuted }}>
                             تاریخچه وضعیت سفارش
                           </div>
-                          <div className="space-y-2.5 pr-3" style={{ borderRight: `1px solid ${theme.hairline}` }}>
-                            {trackedOrder.events.map((ev) => (
-                              <div key={ev.id} className="text-xs">
+                          <div className="space-y-3 pr-3.5" style={{ borderRight: `1px solid ${theme.hairline}` }}>
+                            {trackedOrder.events.map((ev, evIdx) => (
+                              <motion.div
+                                key={ev.id}
+                                initial={{ opacity: 0, x: 8 }}
+                                animate={{ opacity: 1, x: 0 }}
+                                transition={{ duration: 0.28, delay: Math.min(evIdx, 6) * 0.05, ease: EASE_EDITORIAL }}
+                                className="text-xs"
+                              >
                                 <div className="font-medium">
                                   {ev.note || ORDER_STATUS_LABELS[(ev.toStatus as any) || 'new'] || ev.eventType}
                                 </div>
                                 <div className="text-[11px] tabular-nums" style={{ color: theme.inkSubtle }}>
                                   {new Date(ev.createdAt).toLocaleString('fa-IR')}
                                 </div>
-                              </div>
+                              </motion.div>
                             ))}
                           </div>
                         </div>
@@ -1664,28 +1720,39 @@ export default function PublicOnlineStore({
                     className="rounded-[26px] p-7 sm:p-9 space-y-6 text-center"
                     style={{ backgroundColor: theme.surface, boxShadow: theme.cardShadow }}
                   >
-                    <motion.div
-                      initial={{ scale: 0.7, opacity: 0 }}
-                      animate={{ scale: 1, opacity: 1 }}
-                      transition={{ type: 'spring', stiffness: 360, damping: 24 }}
-                      className="w-16 h-16 rounded-full bg-emerald-100/90 text-emerald-700 flex items-center justify-center mx-auto"
-                    >
-                      <svg viewBox="0 0 32 32" className="w-9 h-9" fill="none">
-                        <motion.path
-                          d="M7 16.5L13.2 22.5L25 10.5"
-                          stroke="currentColor"
-                          strokeWidth="2.8"
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                          initial={{ pathLength: 0 }}
-                          animate={{ pathLength: 1 }}
-                          transition={{ duration: 0.55, delay: 0.15, ease: EASE_EDITORIAL }}
-                        />
-                      </svg>
-                    </motion.div>
+                    <div className="relative w-20 h-20 mx-auto flex items-center justify-center">
+                      <motion.span
+                        aria-hidden="true"
+                        initial={{ scale: 0.65, opacity: 0.7 }}
+                        animate={{ scale: 1.4, opacity: 0 }}
+                        transition={{ duration: 1.1, ease: 'easeOut' }}
+                        className="absolute inset-0 rounded-full border-2 border-emerald-500/40"
+                      />
+                      <motion.div
+                        initial={{ scale: 0.65, opacity: 0 }}
+                        animate={{ scale: 1, opacity: 1 }}
+                        transition={{ type: 'spring', stiffness: 380, damping: 24 }}
+                        className="w-16 h-16 rounded-full bg-emerald-100/90 text-emerald-700 flex items-center justify-center"
+                      >
+                        <svg viewBox="0 0 32 32" className="w-9 h-9" fill="none">
+                          <motion.path
+                            d="M7 16.5L13.2 22.5L25 10.5"
+                            stroke="currentColor"
+                            strokeWidth="2.8"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            initial={{ pathLength: 0 }}
+                            animate={{ pathLength: 1 }}
+                            transition={{ duration: 0.55, delay: 0.15, ease: EASE_EDITORIAL }}
+                          />
+                        </svg>
+                      </motion.div>
+                    </div>
 
                     <div className="space-y-1.5">
-                      <h1 className="text-xl sm:text-2xl font-bold">سفارش شما با موفقیت ثبت شد</h1>
+                      <h1 className="text-xl sm:text-2xl font-bold [text-wrap:balance]">
+                        سفارش شما با موفقیت ثبت شد
+                      </h1>
                       <p className="text-xs leading-relaxed" style={{ color: theme.inkMuted }}>
                         سفارش شما به {catalog?.branchName} ارسال شد و همکاران ما در حال بررسی و آماده‌سازی آن هستند.
                       </p>
@@ -2339,7 +2406,9 @@ export default function PublicOnlineStore({
                           style={{ borderTop: `1px solid ${theme.hairline}` }}
                         >
                           <span>مبلغ نهایی</span>
-                          <span className="tabular-nums">{formatMoneyFa(cartSummary.totalRial, currencyMode)}</span>
+                          <AnimatedRollingValue valueKey={cartSummary.totalRial}>
+                            {formatMoneyFa(cartSummary.totalRial, currencyMode)}
+                          </AnimatedRollingValue>
                         </div>
                       </div>
 
@@ -2374,9 +2443,9 @@ export default function PublicOnlineStore({
                   exit={{ opacity: 0 }}
                   transition={{ duration: 0.24 }}
                 >
-                  {/* 1. Cinematic Parallax Storefront Hero */}
-                  <section ref={heroRef} className="max-w-6xl mx-auto px-4 sm:px-8 pt-5 pb-6">
-                    <div className="relative rounded-[26px] overflow-hidden min-h-[260px] sm:min-h-[360px] lg:min-h-[400px] flex items-end">
+                  {/* 1. Cinematic Parallax Storefront Hero + Food-App Ordering Utility Strip */}
+                  <section ref={heroRef} className="max-w-6xl mx-auto px-4 sm:px-8 pt-4 sm:pt-5 pb-5 space-y-3.5">
+                    <div className="relative rounded-[24px] sm:rounded-[28px] overflow-hidden min-h-[250px] sm:min-h-[340px] lg:min-h-[385px] flex items-end">
                       <motion.img
                         src={resolvedHeroSrc}
                         alt={catalog.appearance.cafeNameFa}
@@ -2389,35 +2458,27 @@ export default function PublicOnlineStore({
                         className="absolute inset-0"
                         style={{
                           background:
-                            'linear-gradient(100deg, rgba(24,16,11,0.22) 0%, rgba(24,16,11,0.68) 55%, rgba(20,13,9,0.92) 100%)',
+                            'linear-gradient(105deg, rgba(20,13,9,0.22) 0%, rgba(20,13,9,0.68) 54%, rgba(16,10,7,0.92) 100%)',
                         }}
                       />
 
                       <div className="relative z-10 w-full p-6 sm:p-10 lg:p-12 text-[#FAF6EF] flex flex-col md:flex-row md:items-end justify-between gap-6">
-                        <div className="max-w-2xl space-y-3">
+                        <div className="max-w-2xl space-y-2.5">
                           <motion.div
                             initial={{ opacity: 0, y: 10 }}
                             animate={{ opacity: 1, y: 0 }}
-                            transition={{ duration: 0.45, ease: EASE_EDITORIAL }}
+                            transition={{ duration: 0.42, ease: EASE_EDITORIAL }}
                             className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11.5px] sm:text-xs text-[#E8D5BC]"
                           >
-                            <span className="inline-flex items-center gap-1.5">
-                              <Clock className="w-3.5 h-3.5" />
-                              {catalog.acceptingOrders ? (
-                                <span>
-                                  {catalog.settings.openHour === catalog.settings.closeHour
-                                    ? 'سفارش‌گیری آنلاین فعال'
-                                    : `سفارش‌گیری فعال (${toFaDigits(catalog.settings.openHour)} تا ${toFaDigits(catalog.settings.closeHour)})`}
-                                </span>
-                              ) : (
-                                <span className="font-bold text-amber-300">سفارش‌گیری موقتاً بسته است</span>
-                              )}
+                            <span>
+                              {catalog.acceptingOrders
+                                ? catalog.settings.openHour === catalog.settings.closeHour
+                                  ? 'سفارش‌گیری آنلاین فعال'
+                                  : `سفارش‌گیری فعال (${toFaDigits(catalog.settings.openHour)} تا ${toFaDigits(catalog.settings.closeHour)})`
+                                : 'سفارش‌گیری موقتاً بسته است'}
                             </span>
                             <span aria-hidden="true" className="opacity-45">·</span>
-                            <span className="inline-flex items-center gap-1.5">
-                              <Truck className="w-3.5 h-3.5" />
-                              آماده‌سازی حدود {toFaDigits(catalog.settings.defaultPrepMinutes)} دقیقه
-                            </span>
+                            <span>آماده‌سازی حدود {toFaDigits(catalog.settings.defaultPrepMinutes)} دقیقه</span>
                             {catalog.branchName && (
                               <>
                                 <span aria-hidden="true" className="opacity-45">·</span>
@@ -2427,18 +2488,18 @@ export default function PublicOnlineStore({
                           </motion.div>
 
                           <motion.h1
-                            initial={{ opacity: 0, y: 16 }}
+                            initial={{ opacity: 0, y: 14 }}
                             animate={{ opacity: 1, y: 0 }}
-                            transition={{ duration: 0.55, delay: 0.06, ease: EASE_EDITORIAL }}
+                            transition={{ duration: 0.5, delay: 0.05, ease: EASE_EDITORIAL }}
                             className="text-2xl sm:text-4xl lg:text-[42px] font-bold leading-[1.2] [text-wrap:balance]"
                           >
                             {catalog.appearance.cafeNameFa}
                           </motion.h1>
 
                           <motion.p
-                            initial={{ opacity: 0, y: 14 }}
+                            initial={{ opacity: 0, y: 12 }}
                             animate={{ opacity: 1, y: 0 }}
-                            transition={{ duration: 0.55, delay: 0.14, ease: EASE_EDITORIAL }}
+                            transition={{ duration: 0.5, delay: 0.12, ease: EASE_EDITORIAL }}
                             className="text-xs sm:text-[15px] text-amber-50/85 leading-relaxed max-w-xl"
                           >
                             {catalog.settings.storeNoticeFa || catalog.appearance.taglineFa}
@@ -2446,10 +2507,10 @@ export default function PublicOnlineStore({
                         </div>
 
                         <motion.div
-                          initial={{ opacity: 0, y: 12 }}
+                          initial={{ opacity: 0, y: 10 }}
                           animate={{ opacity: 1, y: 0 }}
-                          transition={{ duration: 0.5, delay: 0.2, ease: EASE_EDITORIAL }}
-                          className="shrink-0 flex flex-wrap items-center gap-2.5"
+                          transition={{ duration: 0.45, delay: 0.18, ease: EASE_EDITORIAL }}
+                          className="shrink-0"
                         >
                           <motion.button
                             type="button"
@@ -2458,32 +2519,97 @@ export default function PublicOnlineStore({
                             onClick={() =>
                               catalogSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
                             }
-                            className="px-5 py-3 rounded-xl text-xs sm:text-[13px] font-bold cursor-pointer whitespace-nowrap"
+                            className="px-6 py-3 rounded-xl text-xs sm:text-[13px] font-bold cursor-pointer whitespace-nowrap"
                             style={{ backgroundColor: '#FAF6EF', color: '#2D1F17' }}
                           >
                             مشاهده منو و سفارش
-                          </motion.button>
-                          <motion.button
-                            type="button"
-                            whileHover={{ y: -1 }}
-                            whileTap={{ scale: 0.97 }}
-                            onClick={() => setNearestBranchModalOpen(true)}
-                            className="px-4 py-3 rounded-xl text-xs sm:text-[13px] font-semibold cursor-pointer whitespace-nowrap inline-flex items-center gap-1.5 border border-white/25 backdrop-blur-md"
-                            style={{ backgroundColor: 'rgba(250, 246, 239, 0.14)', color: '#FAF6EF' }}
-                          >
-                            <Navigation className="w-3.5 h-3.5" />
-                            <span>
-                              {activeBranchDistanceKm !== null
-                                ? `نزدیک‌ترین شعبه (${toFaDigits(activeBranchDistanceKm)} ک‌م)`
-                                : 'انتخاب نزدیک‌ترین شعبه'}
-                            </span>
                           </motion.button>
                         </motion.div>
                       </div>
                     </div>
 
+                    {/* Minimalist App-Style Delivery/Pickup & Nearest Branch Utility Bar */}
+                    <motion.div
+                      initial={{ opacity: 0, y: 8 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      transition={{ duration: 0.35, delay: 0.15, ease: EASE_EDITORIAL }}
+                      className="rounded-2xl px-3.5 py-2.5 sm:px-5 sm:py-3 flex flex-wrap items-center justify-between gap-3"
+                      style={{ backgroundColor: theme.surface, boxShadow: theme.cardShadow }}
+                    >
+                      <div className="flex flex-wrap items-center gap-3">
+                        {/* Spring Segmented Switch: Delivery vs Pickup */}
+                        {catalog.settings.allowDelivery && catalog.settings.allowPickup && (
+                          <div
+                            className="inline-flex items-center p-1 rounded-xl"
+                            style={{ backgroundColor: theme.surfaceSoft }}
+                            role="tablist"
+                            aria-label="روش دریافت سفارش"
+                          >
+                            {(
+                              [
+                                { id: 'delivery', label: 'ارسال با پیک', Icon: Truck },
+                                { id: 'pickup', label: 'تحویل حضوری', Icon: Store },
+                              ] as const
+                            ).map((mode) => {
+                              const active = fulfillmentType === mode.id;
+                              return (
+                                <button
+                                  key={mode.id}
+                                  type="button"
+                                  role="tab"
+                                  aria-selected={active}
+                                  onClick={() => setFulfillmentType(mode.id)}
+                                  className="relative px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+                                  style={{ color: active ? theme.ink : theme.inkSubtle }}
+                                >
+                                  {active && (
+                                    <motion.span
+                                      layoutId="shop-fulfillment-slider"
+                                      transition={{ type: 'spring', stiffness: 480, damping: 34 }}
+                                      className="absolute inset-0 rounded-lg shadow-xs"
+                                      style={{ backgroundColor: theme.surface }}
+                                    />
+                                  )}
+                                  <mode.Icon className="relative z-10 w-3.5 h-3.5" style={{ color: active ? theme.accent : 'currentColor' }} />
+                                  <span className="relative z-10">{mode.label}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        {/* Nearest Branch Locator Trigger */}
+                        <button
+                          type="button"
+                          onClick={() => setNearestBranchModalOpen(true)}
+                          className="inline-flex items-center gap-1.5 text-xs font-semibold cursor-pointer transition-opacity hover:opacity-80 whitespace-nowrap"
+                          style={{ color: theme.ink }}
+                        >
+                          <Navigation className="w-3.5 h-3.5 shrink-0" style={{ color: theme.accent }} />
+                          <span className="max-w-[160px] sm:max-w-[220px] truncate">
+                            {catalog.branchName || 'انتخاب نزدیک‌ترین شعبه'}
+                          </span>
+                          {activeBranchDistanceKm !== null && (
+                            <span className="text-[11px] font-normal tabular-nums" style={{ color: theme.inkMuted }}>
+                              · {toFaDigits(activeBranchDistanceKm)} کیلومتر
+                            </span>
+                          )}
+                          <ChevronDown className="w-3.5 h-3.5 opacity-60 shrink-0" />
+                        </button>
+                      </div>
+
+                      <div className="flex items-center gap-4 text-[11.5px]" style={{ color: theme.inkMuted }}>
+                        {catalog.settings.deliveryFreeAboveRial > 0 && fulfillmentType === 'delivery' && (
+                          <span className="hidden lg:inline tabular-nums">
+                            ارسال رایگان بالای {formatMoneyFa(catalog.settings.deliveryFreeAboveRial, currencyMode)}
+                          </span>
+                        )}
+                        <PWAInstallButton variant="editorial" compact label="نصب اپلیکیشن" />
+                      </div>
+                    </motion.div>
+
                     {!catalog.acceptingOrders && (
-                      <div className="mt-3 p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-950 text-xs flex items-center gap-2">
+                      <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-950 text-xs flex items-center gap-2">
                         <AlertCircle className="w-4 h-4 shrink-0 text-amber-700" />
                         <span>{catalog.settings.closedMessageFa}</span>
                       </div>
@@ -2493,7 +2619,7 @@ export default function PublicOnlineStore({
                   {/* 2. Sticky Category & Search Utility Bar with Spring Sliding Indicator */}
                   <section
                     ref={catalogSectionRef}
-                    className="sticky top-16 z-20 backdrop-blur-xl"
+                    className="sticky top-14 sm:top-16 z-20 backdrop-blur-xl"
                     style={{
                       backgroundColor: theme.canvasFrosted,
                       borderTop: `1px solid ${theme.hairline}`,
@@ -2522,7 +2648,7 @@ export default function PublicOnlineStore({
                               {active && (
                                 <motion.span
                                   layoutId="shop-cat-indicator"
-                                  transition={{ type: 'spring', stiffness: 460, damping: 34 }}
+                                  transition={{ type: 'spring', stiffness: 480, damping: 34 }}
                                   className="absolute bottom-0 inset-x-0 h-[2.5px] rounded-full"
                                   style={{ backgroundColor: theme.accent }}
                                 />
@@ -2543,7 +2669,7 @@ export default function PublicOnlineStore({
                             value={searchQuery}
                             onChange={(e) => setSearchQuery(e.target.value)}
                             placeholder="جستجو در محصولات..."
-                            className="w-full pr-9 pl-7 py-2 rounded-xl border text-xs focus:outline-none"
+                            className="w-full pr-9 pl-7 py-2 rounded-xl border text-xs focus:outline-none transition-colors"
                             style={{
                               borderColor: theme.hairline,
                               backgroundColor: theme.surface,
@@ -2554,20 +2680,39 @@ export default function PublicOnlineStore({
                             <button
                               type="button"
                               onClick={() => setSearchQuery('')}
+                              aria-label="پاک کردن جستجو"
                               className="absolute left-2 top-1/2 -translate-y-1/2 opacity-55 hover:opacity-100 cursor-pointer"
                             >
                               <X className="w-3.5 h-3.5" />
                             </button>
                           )}
                         </div>
-                        <label className="flex items-center gap-1.5 text-xs cursor-pointer select-none whitespace-nowrap">
-                          <input
-                            type="checkbox"
-                            checked={onlyAvailable}
-                            onChange={(e) => setOnlyAvailable(e.target.checked)}
-                          />
-                          <span>فقط موجود</span>
-                        </label>
+
+                        {/* Minimalist Spring Switch for Available Only */}
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={onlyAvailable}
+                          onClick={() => setOnlyAvailable((v) => !v)}
+                          className="inline-flex items-center gap-2 text-xs cursor-pointer select-none whitespace-nowrap shrink-0"
+                        >
+                          <span
+                            className="w-8 h-[18px] rounded-full p-0.5 flex items-center transition-colors"
+                            style={{
+                              backgroundColor: onlyAvailable ? theme.accent : theme.surfaceSoft,
+                              justifyContent: onlyAvailable ? 'flex-start' : 'flex-end',
+                            }}
+                          >
+                            <motion.span
+                              layout
+                              transition={{ type: 'spring', stiffness: 520, damping: 32 }}
+                              className="w-3.5 h-3.5 rounded-full bg-white shadow-xs"
+                            />
+                          </span>
+                          <span style={{ color: onlyAvailable ? theme.ink : theme.inkMuted }}>
+                            فقط موجود
+                          </span>
+                        </button>
                       </div>
                     </div>
                   </section>
@@ -2576,13 +2721,44 @@ export default function PublicOnlineStore({
                   <section className="max-w-6xl mx-auto px-4 sm:px-8 py-8 sm:py-10 space-y-12 pb-24">
                     {featuredProducts.length > 0 && (
                       <div className="space-y-5">
-                        <div className="space-y-1">
-                          <div className="text-[11px] font-medium" style={{ color: theme.accent }}>
-                            تازه از فر گاتان
+                        <div className="flex items-end justify-between gap-4">
+                          <div className="space-y-1">
+                            <div className="text-[11px] font-medium" style={{ color: theme.accent }}>
+                              تازه از فر گاتان
+                            </div>
+                            <h2 className="text-xl sm:text-2xl font-bold">منتخب روز گاتان</h2>
                           </div>
-                          <h2 className="text-xl sm:text-2xl font-bold">منتخب روز گاتان</h2>
+                          <div className="hidden sm:flex items-center gap-1.5">
+                            <motion.button
+                              type="button"
+                              whileTap={{ scale: 0.9 }}
+                              onClick={() =>
+                                featuredCarouselRef.current?.scrollBy({ left: 320, behavior: 'smooth' })
+                              }
+                              aria-label="اسکرول به راست"
+                              className="w-8 h-8 rounded-full border flex items-center justify-center cursor-pointer transition-opacity hover:opacity-80"
+                              style={{ borderColor: theme.hairline, backgroundColor: theme.surface }}
+                            >
+                              <ChevronRight className="w-4 h-4" />
+                            </motion.button>
+                            <motion.button
+                              type="button"
+                              whileTap={{ scale: 0.9 }}
+                              onClick={() =>
+                                featuredCarouselRef.current?.scrollBy({ left: -320, behavior: 'smooth' })
+                              }
+                              aria-label="اسکرول به چپ"
+                              className="w-8 h-8 rounded-full border flex items-center justify-center cursor-pointer transition-opacity hover:opacity-80"
+                              style={{ borderColor: theme.hairline, backgroundColor: theme.surface }}
+                            >
+                              <ChevronLeft className="w-4 h-4" />
+                            </motion.button>
+                          </div>
                         </div>
-                        <div className="flex gap-5 sm:gap-6 overflow-x-auto no-scrollbar pb-3 -mx-1 px-1">
+                        <div
+                          ref={featuredCarouselRef}
+                          className="flex gap-5 sm:gap-6 overflow-x-auto no-scrollbar snap-x snap-mandatory pb-3 -mx-1 px-1"
+                        >
                           {featuredProducts.map((prod, idx) => renderShopCard(prod, idx, true))}
                         </div>
                       </div>
@@ -2600,7 +2776,9 @@ export default function PublicOnlineStore({
                       )}
 
                       {filteredProducts.length === 0 ? (
-                        <div
+                        <motion.div
+                          initial={{ opacity: 0, y: 10 }}
+                          animate={{ opacity: 1, y: 0 }}
                           className="rounded-[22px] p-12 text-center space-y-3"
                           style={{ backgroundColor: theme.surface, boxShadow: theme.cardShadow }}
                         >
@@ -2611,7 +2789,7 @@ export default function PublicOnlineStore({
                               ? 'هنوز محصولی با قیمت معتبر از طریق منوی دیجیتال / فروشگاه آنلاین فعال نشده است.'
                               : 'عبارت جستجو یا دسته‌بندی را تغییر دهید.'}
                           </p>
-                        </div>
+                        </motion.div>
                       ) : (
                         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6 sm:gap-7">
                           {filteredProducts.map((product, idx) => renderShopCard(product, idx, false))}
@@ -2619,11 +2797,10 @@ export default function PublicOnlineStore({
                       )}
                     </div>
 
+                    <GatanMinimalDivider hairlineColor={theme.hairline} accentColor={theme.accent} />
+
                     {/* 4. Craftsmanship & Freshness Editorial Section */}
-                    <div
-                      className="pt-10 sm:pt-12 space-y-6"
-                      style={{ borderTop: `1px solid ${theme.hairline}` }}
-                    >
+                    <div className="pt-2 space-y-6">
                       <div className="space-y-1">
                         <div className="text-[11px] font-medium" style={{ color: theme.accent }}>
                           استاندارد آشپزخانه و کافه گاتان
@@ -2681,20 +2858,30 @@ export default function PublicOnlineStore({
         <AnimatePresence>
           {cartToast && !cartOpen && view === 'shop' && (
             <motion.div
-              key={cartToast}
-              initial={{ opacity: 0, y: 16, scale: 0.96 }}
+              key={cartToast.text}
+              initial={{ opacity: 0, y: 18, scale: 0.95 }}
               animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={{ opacity: 0, y: 10, scale: 0.96 }}
-              transition={{ duration: 0.22, ease: EASE_EDITORIAL }}
-              className="hidden md:flex fixed bottom-6 left-6 z-40 items-center gap-3 px-4 py-3 rounded-xl shadow-lg text-xs font-medium"
+              exit={{ opacity: 0, y: 10, scale: 0.95 }}
+              transition={{ type: 'spring', stiffness: 460, damping: 32 }}
+              className="hidden md:flex fixed bottom-6 left-6 z-40 items-center gap-3 p-2.5 pl-4 rounded-2xl shadow-xl text-xs font-medium"
               style={{ backgroundColor: theme.ink, color: theme.buttonText }}
             >
-              <Check className="w-4 h-4 text-emerald-400 shrink-0" />
-              <span>{cartToast}</span>
+              <img
+                src={cartToast.thumbSrc}
+                alt=""
+                referrerPolicy="no-referrer"
+                className="w-9 h-9 rounded-xl object-cover shrink-0"
+              />
+              <div className="space-y-0.5">
+                <div className="font-semibold">{cartToast.text}</div>
+                <div className="text-[11px] opacity-75 tabular-nums">
+                  {toFaDigits(cartSummary.itemsCount)} قلم · {formatMoneyFa(cartSummary.subtotalRial, currencyMode)}
+                </div>
+              </div>
               <button
                 type="button"
                 onClick={() => setCartOpen(true)}
-                className="underline underline-offset-4 font-bold cursor-pointer pr-1"
+                className="underline underline-offset-4 font-bold cursor-pointer pr-2 whitespace-nowrap"
                 style={{ color: '#F0CFA0' }}
               >
                 مشاهده سبد
@@ -2703,33 +2890,43 @@ export default function PublicOnlineStore({
           )}
         </AnimatePresence>
 
-        {/* ================= STICKY MOBILE CART BAR (<= 56px, respects 15% cap) ================= */}
+        {/* ================= STICKY MOBILE CART BAR (<= 52px, respects 15% cap) ================= */}
         <AnimatePresence>
           {view === 'shop' && cartSummary.itemsCount > 0 && !cartOpen && (
             <motion.div
               initial={{ opacity: 0, y: 24 }}
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: 24 }}
-              transition={{ type: 'spring', stiffness: 400, damping: 32 }}
+              transition={{ type: 'spring', stiffness: 420, damping: 32 }}
               className="fixed bottom-3.5 inset-x-4 z-30 md:hidden"
             >
-              <button
+              <motion.button
                 type="button"
+                whileTap={{ scale: 0.98 }}
                 onClick={() => setCartOpen(true)}
-                className="w-full h-[52px] px-5 rounded-2xl shadow-xl flex items-center justify-between text-xs font-bold cursor-pointer"
+                className="w-full h-[50px] px-4 rounded-2xl shadow-xl flex items-center justify-between text-xs font-bold cursor-pointer"
                 style={{ backgroundColor: theme.ink, color: theme.buttonText }}
               >
                 <span className="flex items-center gap-2">
-                  <ShoppingBag className="w-4 h-4" />
-                  <span>مشاهده سبد خرید ({toFaDigits(cartSummary.itemsCount)})</span>
+                  <span
+                    className="w-6 h-6 rounded-lg flex items-center justify-center text-[11px] font-bold"
+                    style={{ backgroundColor: theme.accent, color: '#FFFDF9' }}
+                  >
+                    <AnimatedRollingValue valueKey={cartSummary.itemsCount}>
+                      {toFaDigits(cartSummary.itemsCount)}
+                    </AnimatedRollingValue>
+                  </span>
+                  <span>مشاهده سبد خرید</span>
                 </span>
-                <span className="tabular-nums">{formatMoneyFa(cartSummary.subtotalRial, currencyMode)}</span>
-              </button>
+                <AnimatedRollingValue valueKey={cartSummary.subtotalRial}>
+                  {formatMoneyFa(cartSummary.subtotalRial, currencyMode)}
+                </AnimatedRollingValue>
+              </motion.button>
             </motion.div>
           )}
         </AnimatePresence>
 
-        {/* ================= SPRING-ANIMATED PRODUCT DETAIL MODAL ================= */}
+        {/* ================= NATIVE-FEEL PRODUCT DETAIL BOTTOM SHEET / MODAL ================= */}
         <AnimatePresence>
           {detailProduct && (
             <motion.div
@@ -2744,11 +2941,11 @@ export default function PublicOnlineStore({
             >
               <motion.div
                 key="shop-detail-sheet"
-                initial={{ opacity: 0, y: 40, scale: 0.97 }}
+                initial={{ opacity: 0, y: 44, scale: 0.97 }}
                 animate={{ opacity: 1, y: 0, scale: 1 }}
-                exit={{ opacity: 0, y: 28, scale: 0.98 }}
-                transition={{ type: 'spring', stiffness: 360, damping: 32 }}
-                className="w-full sm:max-w-lg rounded-t-[28px] sm:rounded-[24px] max-h-[90vh] overflow-y-auto"
+                exit={{ opacity: 0, y: 30, scale: 0.98 }}
+                transition={{ type: 'spring', stiffness: 380, damping: 34 }}
+                className="w-full sm:max-w-lg rounded-t-[28px] sm:rounded-[24px] max-h-[92vh] flex flex-col overflow-hidden"
                 style={{
                   backgroundColor: theme.canvas,
                   color: theme.ink,
@@ -2756,153 +2953,196 @@ export default function PublicOnlineStore({
                 }}
                 onClick={(e) => e.stopPropagation()}
               >
-                <div className="relative">
-                  {renderProductVisual(detailProduct, 'aspect-[16/10]')}
-                  <button
-                    type="button"
-                    onClick={() => setDetailProduct(null)}
-                    aria-label="بستن"
-                    className="absolute top-4 left-4 w-9 h-9 rounded-full flex items-center justify-center cursor-pointer backdrop-blur-md transition-transform active:scale-95"
-                    style={{ backgroundColor: 'rgba(24, 16, 11, 0.62)', color: '#FAF6F0' }}
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
+                <div className="flex-1 overflow-y-auto">
+                  <div className="relative">
+                    {/* Mobile grab indicator overlay */}
+                    <div className="sm:hidden absolute top-2.5 inset-x-0 z-10 flex justify-center pointer-events-none">
+                      <span className="w-10 h-1 rounded-full bg-white/75" aria-hidden="true" />
+                    </div>
+                    {renderProductVisual(detailProduct, 'aspect-[16/10]')}
+                    <button
+                      type="button"
+                      onClick={() => setDetailProduct(null)}
+                      aria-label="بستن"
+                      className="absolute top-4 left-4 w-9 h-9 rounded-full flex items-center justify-center cursor-pointer backdrop-blur-md transition-transform active:scale-95"
+                      style={{ backgroundColor: 'rgba(24, 16, 11, 0.62)', color: '#FAF6F0' }}
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <div className="p-5 sm:p-6 space-y-4">
+                    <div>
+                      {categoryNameMap.get(detailProduct.categoryId) && (
+                        <div className="text-[11px] font-medium mb-1" style={{ color: theme.accent }}>
+                          {categoryNameMap.get(detailProduct.categoryId)}
+                        </div>
+                      )}
+                      <h2 className="text-lg sm:text-xl font-bold [text-wrap:balance]">
+                        {detailProduct.nameFa}
+                      </h2>
+                      <div className="text-base font-bold mt-1.5 tabular-nums" style={{ color: theme.accent }}>
+                        {formatMoneyFa(detailProduct.priceRial, currencyMode)} / {detailProduct.unit}
+                      </div>
+                      {detailProduct.descriptionFa && (
+                        <p className="text-xs sm:text-[13px] mt-2 leading-relaxed" style={{ color: theme.inkMuted }}>
+                          {detailProduct.descriptionFa}
+                        </p>
+                      )}
+                    </div>
+
+                    {(detailProduct.allergens.length > 0 || detailProduct.dietaryLabels.length > 0) && (
+                      <div
+                        className="text-[11.5px] space-y-1.5 pt-3"
+                        style={{ borderTop: `1px solid ${theme.hairline}` }}
+                      >
+                        {detailProduct.dietaryLabels.length > 0 && (
+                          <div>
+                            <span style={{ color: theme.inkSubtle }}>ویژگی‌ها: </span>
+                            <span className="font-medium" style={{ color: theme.accent }}>
+                              {detailProduct.dietaryLabels
+                                .map((id) => DIETARY_OPTIONS.find((d) => d.id === id)?.labelFa || id)
+                                .join(' · ')}
+                            </span>
+                          </div>
+                        )}
+                        {detailProduct.allergens.length > 0 && (
+                          <div style={{ color: theme.inkMuted }}>
+                            <span style={{ color: theme.inkSubtle }}>مواد حساسیت‌زا: </span>
+                            {detailProduct.allergens
+                              .map((id) => ALLERGEN_OPTIONS.find((a) => a.id === id)?.labelFa || id)
+                              .join(' · ')}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {detailProduct.options.map((grp) => (
+                      <div
+                        key={grp.id}
+                        className="space-y-2.5 pt-3"
+                        style={{ borderTop: `1px solid ${theme.hairline}` }}
+                      >
+                        <div className="text-xs font-bold">
+                          {grp.title} {grp.required && <span className="text-rose-600">*</span>}
+                        </div>
+                        <div className="grid grid-cols-2 gap-2">
+                          {grp.choices.map((ch) => {
+                            const active = detailOptions[grp.id] === ch.id;
+                            return (
+                              <motion.button
+                                key={ch.id}
+                                type="button"
+                                whileTap={{ scale: 0.97 }}
+                                onClick={() => setDetailOptions((prev) => ({ ...prev, [grp.id]: ch.id }))}
+                                className="p-3 rounded-xl border text-right text-xs cursor-pointer transition-colors flex items-start justify-between gap-2"
+                                style={{
+                                  borderColor: active ? theme.accent : theme.hairline,
+                                  backgroundColor: active ? theme.accentSoft : theme.surface,
+                                  fontWeight: active ? 700 : 500,
+                                }}
+                              >
+                                <div className="min-w-0">
+                                  <div className="truncate">{ch.label}</div>
+                                  {ch.priceDeltaRial > 0 && (
+                                    <div className="text-[10.5px] mt-0.5 tabular-nums" style={{ color: theme.inkMuted }}>
+                                      + {formatMoneyFa(ch.priceDeltaRial, currencyMode)}
+                                    </div>
+                                  )}
+                                </div>
+                                <AnimatePresence>
+                                  {active && (
+                                    <motion.span
+                                      initial={{ scale: 0, opacity: 0 }}
+                                      animate={{ scale: 1, opacity: 1 }}
+                                      exit={{ scale: 0, opacity: 0 }}
+                                      transition={{ type: 'spring', stiffness: 520, damping: 28 }}
+                                      className="w-4 h-4 rounded-full flex items-center justify-center shrink-0 mt-0.5"
+                                      style={{ backgroundColor: theme.accent, color: '#FFFDF9' }}
+                                    >
+                                      <Check className="w-2.5 h-2.5" />
+                                    </motion.span>
+                                  )}
+                                </AnimatePresence>
+                              </motion.button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ))}
+
+                    <div>
+                      <label className="block text-xs font-medium mb-1.5">یادداشت این محصول (اختیاری)</label>
+                      <input
+                        type="text"
+                        value={detailNote}
+                        onChange={(e) => setDetailNote(e.target.value)}
+                        placeholder="مثلاً نوشته روی کیک یا درخواست بسته‌بندی..."
+                        className="w-full px-3.5 py-2.5 rounded-xl border text-xs focus:outline-none"
+                        style={{ borderColor: theme.hairline, backgroundColor: theme.surface, color: theme.ink }}
+                      />
+                    </div>
+                  </div>
                 </div>
 
-                <div className="p-6 space-y-4">
-                  <div>
-                    {categoryNameMap.get(detailProduct.categoryId) && (
-                      <div className="text-[11px] font-medium mb-1" style={{ color: theme.accent }}>
-                        {categoryNameMap.get(detailProduct.categoryId)}
-                      </div>
-                    )}
-                    <h2 className="text-lg sm:text-xl font-bold">{detailProduct.nameFa}</h2>
-                    <div className="text-base font-bold mt-1.5 tabular-nums" style={{ color: theme.accent }}>
-                      {formatMoneyFa(detailProduct.priceRial, currencyMode)} / {detailProduct.unit}
-                    </div>
-                    {detailProduct.descriptionFa && (
-                      <p className="text-xs sm:text-[13px] mt-2 leading-relaxed" style={{ color: theme.inkMuted }}>
-                        {detailProduct.descriptionFa}
-                      </p>
-                    )}
-                  </div>
-
-                  {(detailProduct.allergens.length > 0 || detailProduct.dietaryLabels.length > 0) && (
-                    <div
-                      className="text-[11.5px] space-y-1.5 pt-3"
-                      style={{ borderTop: `1px solid ${theme.hairline}` }}
-                    >
-                      {detailProduct.dietaryLabels.length > 0 && (
-                        <div>
-                          <span style={{ color: theme.inkSubtle }}>ویژگی‌ها: </span>
-                          <span className="font-medium" style={{ color: theme.accent }}>
-                            {detailProduct.dietaryLabels
-                              .map((id) => DIETARY_OPTIONS.find((d) => d.id === id)?.labelFa || id)
-                              .join(' · ')}
-                          </span>
-                        </div>
-                      )}
-                      {detailProduct.allergens.length > 0 && (
-                        <div style={{ color: theme.inkMuted }}>
-                          <span style={{ color: theme.inkSubtle }}>مواد حساسیت‌زا: </span>
-                          {detailProduct.allergens
-                            .map((id) => ALLERGEN_OPTIONS.find((a) => a.id === id)?.labelFa || id)
-                            .join(' · ')}
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  {detailProduct.options.map((grp) => (
-                    <div
-                      key={grp.id}
-                      className="space-y-2 pt-3"
-                      style={{ borderTop: `1px solid ${theme.hairline}` }}
-                    >
-                      <div className="text-xs font-bold">
-                        {grp.title} {grp.required && <span className="text-rose-600">*</span>}
-                      </div>
-                      <div className="grid grid-cols-2 gap-2">
-                        {grp.choices.map((ch) => {
-                          const active = detailOptions[grp.id] === ch.id;
-                          return (
-                            <button
-                              key={ch.id}
-                              type="button"
-                              onClick={() => setDetailOptions((prev) => ({ ...prev, [grp.id]: ch.id }))}
-                              className="p-2.5 rounded-xl border text-right text-xs cursor-pointer transition-colors"
-                              style={{
-                                borderColor: active ? theme.accent : theme.hairline,
-                                backgroundColor: active ? theme.accentSoft : theme.surface,
-                                fontWeight: active ? 700 : 500,
-                              }}
-                            >
-                              <div>{ch.label}</div>
-                              {ch.priceDeltaRial > 0 && (
-                                <div className="text-[10.5px] mt-0.5 tabular-nums" style={{ color: theme.inkMuted }}>
-                                  + {formatMoneyFa(ch.priceDeltaRial, currencyMode)}
-                                </div>
-                              )}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  ))}
-
-                  <div>
-                    <label className="block text-xs font-medium mb-1.5">یادداشت این محصول (اختیاری)</label>
-                    <input
-                      type="text"
-                      value={detailNote}
-                      onChange={(e) => setDetailNote(e.target.value)}
-                      placeholder="مثلاً نوشته روی کیک یا درخواست بسته‌بندی..."
-                      className="w-full px-3.5 py-2.5 rounded-xl border text-xs focus:outline-none"
-                      style={{ borderColor: theme.hairline, backgroundColor: theme.surface, color: theme.ink }}
-                    />
-                  </div>
-
-                  <div className="flex items-center gap-3 pt-2">
-                    <div
-                      className="flex items-center gap-2 border rounded-xl px-2 py-1.5"
-                      style={{ borderColor: theme.hairline, backgroundColor: theme.surface }}
-                    >
-                      <button
-                        type="button"
-                        onClick={() => setDetailQty((q) => Math.min(detailProduct.maxPerOrder, q + 1))}
-                        className="w-7 h-7 flex items-center justify-center cursor-pointer"
-                      >
-                        <Plus className="w-4 h-4" />
-                      </button>
-                      <span className="text-sm font-bold min-w-[20px] text-center tabular-nums">
-                        {toFaDigits(detailQty)}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => setDetailQty((q) => Math.max(1, q - 1))}
-                        className="w-7 h-7 flex items-center justify-center cursor-pointer"
-                      >
-                        <Minus className="w-4 h-4" />
-                      </button>
-                    </div>
-
+                {/* Contiguous Sticky Purchase Footer */}
+                <div
+                  className="p-4 sm:px-6 flex items-center gap-3 shrink-0"
+                  style={{
+                    backgroundColor: theme.surface,
+                    borderTop: `1px solid ${theme.hairline}`,
+                  }}
+                >
+                  <div
+                    className="flex items-center gap-1.5 border rounded-xl p-1 shrink-0"
+                    style={{ borderColor: theme.hairline, backgroundColor: theme.canvas }}
+                  >
                     <motion.button
                       type="button"
-                      whileTap={{ scale: 0.97 }}
-                      disabled={!detailProduct.isAvailable}
-                      onClick={() => {
-                        const selectedOptionIds = (Object.entries(detailOptions) as Array<[string, string]>)
-                          .filter(([, choiceId]) => Boolean(choiceId))
-                          .map(([groupId, choiceId]) => ({ groupId, choiceId }));
-                        addToCart(detailProduct, detailQty, selectedOptionIds, detailNote);
-                        setDetailProduct(null);
-                      }}
-                      className="flex-1 py-3.5 rounded-xl text-xs sm:text-sm font-bold cursor-pointer disabled:opacity-50"
+                      whileTap={{ scale: 0.86 }}
+                      onClick={() => setDetailQty((q) => Math.min(detailProduct.maxPerOrder, q + 1))}
+                      className="w-8 h-8 rounded-lg flex items-center justify-center cursor-pointer"
                       style={{ backgroundColor: theme.ink, color: theme.buttonText }}
+                      aria-label="افزایش تعداد"
                     >
-                      افزودن به سبد خرید
+                      <Plus className="w-4 h-4" />
+                    </motion.button>
+                    <AnimatedRollingValue
+                      valueKey={detailQty}
+                      className="text-sm font-bold min-w-[26px] justify-center"
+                    >
+                      {toFaDigits(detailQty)}
+                    </AnimatedRollingValue>
+                    <motion.button
+                      type="button"
+                      whileTap={{ scale: 0.86 }}
+                      onClick={() => setDetailQty((q) => Math.max(1, q - 1))}
+                      className="w-8 h-8 rounded-lg flex items-center justify-center cursor-pointer"
+                      aria-label="کاهش تعداد"
+                    >
+                      <Minus className="w-4 h-4" />
                     </motion.button>
                   </div>
+
+                  <motion.button
+                    type="button"
+                    whileTap={{ scale: 0.97 }}
+                    disabled={!detailProduct.isAvailable}
+                    onClick={() => {
+                      const selectedOptionIds = (Object.entries(detailOptions) as Array<[string, string]>)
+                        .filter(([, choiceId]) => Boolean(choiceId))
+                        .map(([groupId, choiceId]) => ({ groupId, choiceId }));
+                      addToCart(detailProduct, detailQty, selectedOptionIds, detailNote);
+                      setDetailProduct(null);
+                    }}
+                    className="flex-1 py-3.5 px-4 rounded-xl text-xs sm:text-sm font-bold cursor-pointer disabled:opacity-50 flex items-center justify-between gap-2"
+                    style={{ backgroundColor: theme.ink, color: theme.buttonText }}
+                  >
+                    <span>افزودن به سبد</span>
+                    <AnimatedRollingValue valueKey={detailTotalRial} className="text-xs sm:text-[13px] opacity-95">
+                      {formatMoneyFa(detailTotalRial, currencyMode)}
+                    </AnimatedRollingValue>
+                  </motion.button>
                 </div>
               </motion.div>
             </motion.div>
@@ -2927,7 +3167,7 @@ export default function PublicOnlineStore({
                 initial={{ x: '-100%' }}
                 animate={{ x: 0 }}
                 exit={{ x: '-100%' }}
-                transition={{ type: 'spring', stiffness: 360, damping: 36 }}
+                transition={{ type: 'spring', stiffness: 370, damping: 36 }}
                 className="w-full max-w-md h-full flex flex-col shadow-2xl"
                 style={{ backgroundColor: theme.canvas, color: theme.ink }}
                 onClick={(e) => e.stopPropagation()}
@@ -2938,7 +3178,10 @@ export default function PublicOnlineStore({
                 >
                   <div className="flex items-center gap-2 font-bold text-sm">
                     <ShoppingBag className="w-4 h-4" style={{ color: theme.accent }} />
-                    <span>سبد خرید شما ({toFaDigits(cartSummary.itemsCount)})</span>
+                    <span>سبد خرید شما</span>
+                    <span className="text-xs font-medium" style={{ color: theme.inkSubtle }}>
+                      ({toFaDigits(cartSummary.itemsCount)} قلم)
+                    </span>
                   </div>
                   <button
                     type="button"
@@ -2950,10 +3193,10 @@ export default function PublicOnlineStore({
                   </button>
                 </div>
 
-                {/* Free Delivery Progress Indicator */}
+                {/* Compositor-Only (scaleX) Free Delivery Progress Indicator */}
                 {cart.length > 0 && cartSummary.freeThresholdRial > 0 && (
                   <div
-                    className="px-5 py-3 text-[11.5px] space-y-1.5"
+                    className="px-5 py-3 text-[11.5px] space-y-2"
                     style={{ backgroundColor: theme.surface, borderBottom: `1px solid ${theme.hairline}` }}
                   >
                     <div className="flex items-center justify-between">
@@ -2965,18 +3208,24 @@ export default function PublicOnlineStore({
                           </strong>
                         </span>
                       ) : (
-                        <span className="font-bold text-emerald-700">ارسال سفارش شما رایگان شد!</span>
+                        <span className="font-bold text-emerald-700 inline-flex items-center gap-1.5">
+                          <Check className="w-3.5 h-3.5" />
+                          <span>ارسال سفارش شما رایگان شد</span>
+                        </span>
                       )}
                     </div>
                     <div className="h-1.5 rounded-full overflow-hidden" style={{ backgroundColor: theme.surfaceSoft }}>
                       <motion.div
-                        className="h-full rounded-full"
-                        style={{ backgroundColor: theme.accent }}
+                        className="h-full w-full rounded-full origin-right"
+                        style={{
+                          backgroundColor:
+                            cartSummary.remainingForFreeDelivery === 0 ? '#15803d' : theme.accent,
+                        }}
                         initial={false}
                         animate={{
-                          width: `${Math.min(100, (cartSummary.subtotalRial / cartSummary.freeThresholdRial) * 100)}%`,
+                          scaleX: Math.min(1, cartSummary.subtotalRial / cartSummary.freeThresholdRial),
                         }}
-                        transition={{ duration: 0.4, ease: EASE_EDITORIAL }}
+                        transition={{ duration: 0.35, ease: EASE_EDITORIAL }}
                       />
                     </div>
                   </div>
@@ -2989,60 +3238,90 @@ export default function PublicOnlineStore({
                       <p className="text-sm font-medium" style={{ color: theme.inkMuted }}>
                         سبد خرید شما خالی است
                       </p>
+                      <button
+                        type="button"
+                        onClick={() => setCartOpen(false)}
+                        className="px-4 py-2 rounded-xl text-xs font-semibold border cursor-pointer"
+                        style={{ borderColor: theme.hairline, backgroundColor: theme.surface }}
+                      >
+                        بازگشت به منو
+                      </button>
                     </div>
                   ) : (
                     <AnimatePresence initial={false}>
                       {cart.map((c) => {
                         const optDelta = c.selectedOptionLabels.reduce((s, o) => s + o.priceDeltaRial, 0);
+                        const lineTotal = (c.product.priceRial + optDelta) * c.quantity;
                         return (
                           <motion.div
                             key={c.key}
                             layout
                             initial={{ opacity: 0, y: 10 }}
                             animate={{ opacity: 1, y: 0 }}
-                            exit={{ opacity: 0, scale: 0.94 }}
-                            transition={{ duration: 0.22 }}
-                            className="p-3.5 rounded-2xl flex items-start justify-between gap-3"
+                            exit={{ opacity: 0, x: 24, scale: 0.96 }}
+                            transition={{ duration: 0.22, ease: EASE_EDITORIAL }}
+                            className="p-3 rounded-2xl flex items-center gap-3"
                             style={{ backgroundColor: theme.surface, boxShadow: theme.cardShadow }}
                           >
-                            <div className="min-w-0 space-y-0.5">
-                              <div className="text-xs font-bold">{c.product.nameFa}</div>
+                            <img
+                              src={resolveProductThumbSrc(c.product)}
+                              alt={c.product.nameFa}
+                              referrerPolicy="no-referrer"
+                              className="w-14 h-14 rounded-xl object-cover shrink-0"
+                              style={{ backgroundColor: theme.surfaceSoft }}
+                            />
+                            <div className="flex-1 min-w-0 space-y-0.5">
+                              <div className="text-xs font-bold truncate">{c.product.nameFa}</div>
                               {c.selectedOptionLabels.length > 0 && (
-                                <div className="text-[11px]" style={{ color: theme.inkMuted }}>
+                                <div className="text-[11px] truncate" style={{ color: theme.inkMuted }}>
                                   {c.selectedOptionLabels.map((o) => o.choiceLabel).join(' · ')}
                                 </div>
                               )}
                               {c.itemNote && (
-                                <div className="text-[11px]" style={{ color: theme.accent }}>
+                                <div className="text-[11px] truncate" style={{ color: theme.accent }}>
                                   یادداشت: {c.itemNote}
                                 </div>
                               )}
-                              <div className="text-xs font-bold tabular-nums pt-1">
-                                {formatMoneyFa((c.product.priceRial + optDelta) * c.quantity, currencyMode)}
+                              <div className="text-xs font-bold pt-1">
+                                <AnimatedRollingValue valueKey={lineTotal}>
+                                  {formatMoneyFa(lineTotal, currencyMode)}
+                                </AnimatedRollingValue>
                               </div>
                             </div>
 
                             <div
-                              className="flex items-center gap-1.5 border rounded-xl px-1.5 py-1 shrink-0"
+                              className="flex items-center gap-1 border rounded-xl p-1 shrink-0"
                               style={{ borderColor: theme.hairline, backgroundColor: theme.canvas }}
                             >
-                              <button
+                              <motion.button
                                 type="button"
+                                whileTap={{ scale: 0.85 }}
                                 onClick={() => updateCartQty(c.key, 1)}
-                                className="w-6 h-6 flex items-center justify-center cursor-pointer"
+                                aria-label="افزایش"
+                                className="w-6 h-6 rounded-lg flex items-center justify-center cursor-pointer"
+                                style={{ backgroundColor: theme.ink, color: theme.buttonText }}
                               >
-                                <Plus className="w-3.5 h-3.5" />
-                              </button>
-                              <span className="text-xs font-bold tabular-nums min-w-[16px] text-center">
+                                <Plus className="w-3 h-3" />
+                              </motion.button>
+                              <AnimatedRollingValue
+                                valueKey={c.quantity}
+                                className="text-xs font-bold min-w-[20px] justify-center"
+                              >
                                 {toFaDigits(c.quantity)}
-                              </span>
-                              <button
+                              </AnimatedRollingValue>
+                              <motion.button
                                 type="button"
+                                whileTap={{ scale: 0.85 }}
                                 onClick={() => updateCartQty(c.key, -1)}
-                                className="w-6 h-6 flex items-center justify-center cursor-pointer"
+                                aria-label={c.quantity === 1 ? 'حذف' : 'کاهش'}
+                                className="w-6 h-6 rounded-lg flex items-center justify-center cursor-pointer"
                               >
-                                <Minus className="w-3.5 h-3.5" />
-                              </button>
+                                {c.quantity === 1 ? (
+                                  <Trash2 className="w-3 h-3 opacity-75" />
+                                ) : (
+                                  <Minus className="w-3 h-3" />
+                                )}
+                              </motion.button>
                             </div>
                           </motion.div>
                         );
@@ -3058,7 +3337,9 @@ export default function PublicOnlineStore({
                   >
                     <div className="flex justify-between text-sm font-bold">
                       <span>جمع اقلام</span>
-                      <span className="tabular-nums">{formatMoneyFa(cartSummary.subtotalRial, currencyMode)}</span>
+                      <AnimatedRollingValue valueKey={cartSummary.subtotalRial}>
+                        {formatMoneyFa(cartSummary.subtotalRial, currencyMode)}
+                      </AnimatedRollingValue>
                     </div>
                     {catalog && !catalog.acceptingOrders && (
                       <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-[11px] leading-relaxed">

@@ -8,6 +8,7 @@
  */
 
 import React, { useMemo, useState } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
 import { CheckCircle2, Crosshair, Loader2, MapPin, Navigation, Store, X } from 'lucide-react';
 import { toFaDigits } from '../shared/currency';
 import { findNearestBranch, isValidGeoCoord, type ShopBranchGeoInfo } from '../shared/onlineStore';
@@ -58,8 +59,6 @@ export const ShopNearestBranchModal: React.FC<ShopNearestBranchModalProps> = ({
     }));
   }, [lat, lng, branchesGeo]);
 
-  if (!open) return null;
-
   const branchPins = branchesGeo
     .filter((b) => isValidGeoCoord(b.lat, b.lng))
     .map((b) => ({
@@ -92,15 +91,31 @@ export const ShopNearestBranchModal: React.FC<ShopNearestBranchModalProps> = ({
   };
 
   return (
-    <div
-      dir="rtl"
-      className="fixed inset-0 z-[65] flex items-center justify-center bg-[#1A110C]/65 backdrop-blur-sm p-3 sm:p-4"
-      onClick={onClose}
-    >
-      <div
-        className="w-full max-w-2xl max-h-[92vh] overflow-y-auto rounded-[26px] bg-[#FCF8F2] border border-[#E6D7C4] text-[#24160F] shadow-2xl"
-        onClick={(e) => e.stopPropagation()}
-      >
+    <AnimatePresence>
+      {open && (
+        <motion.div
+          key="shop-branch-backdrop"
+          dir="rtl"
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+          transition={{ duration: 0.2 }}
+          className="fixed inset-0 z-[65] flex items-end sm:items-center justify-center bg-[#1A110C]/60 backdrop-blur-sm p-0 sm:p-4"
+          onClick={onClose}
+        >
+          <motion.div
+            key="shop-branch-sheet"
+            initial={{ opacity: 0, y: 36, scale: 0.98 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 24, scale: 0.98 }}
+            transition={{ type: 'spring', stiffness: 380, damping: 34 }}
+            className="w-full max-w-2xl max-h-[92vh] overflow-y-auto rounded-t-[28px] sm:rounded-[26px] bg-[#FCF8F2] border border-[#E6D7C4] text-[#24160F] shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Mobile Drag Handle */}
+            <div className="sm:hidden flex justify-center pt-2.5 pb-1">
+              <span className="w-10 h-1 rounded-full bg-[#D8C7B2]" aria-hidden="true" />
+            </div>
         <div className="sticky top-0 z-10 flex items-center justify-between px-5 py-4 bg-[#FCF8F2]/95 backdrop-blur border-b border-[#EADCC9]">
           <div className="flex items-center gap-2.5">
             <div className="w-9 h-9 rounded-full bg-[#24160F] text-[#FAF4EC] flex items-center justify-center">
@@ -248,8 +263,10 @@ export const ShopNearestBranchModal: React.FC<ShopNearestBranchModalProps> = ({
               );
             })}
           </div>
-        </div>
-      </div>
-    </div>
+            </div>
+          </motion.div>
+        </motion.div>
+      )}
+    </AnimatePresence>
   );
 };
