@@ -3190,6 +3190,152 @@ export async function updateOnlineOrderStatus(
   return updated;
 }
 
+export async function deleteOnlineOrder(
+  branchId: string,
+  orderId: string
+): Promise<{
+  id: string;
+  publicOrderCode: string;
+  customerName: string;
+  totalRial: number;
+  orderStatus: OnlineOrderStatus;
+  paymentStatus: OnlinePaymentStatus;
+  restoredStock: boolean;
+}> {
+  const safeOrderId = String(orderId || '').trim();
+  if (!safeOrderId) {
+    throw new Error('شناسه سفارش نامعتبر است.');
+  }
+
+  const { pool, branchId: safeBranch } = await getReadyPool(branchId);
+
+  if (!pool) {
+    const store = getLocalStore(safeBranch);
+    const existing = store.orders.get(safeOrderId);
+    if (!existing || existing.branchId !== safeBranch) {
+      throw new Error('سفارش مورد نظر یافت نشد.');
+    }
+
+    let restoredStock = false;
+    if (existing.stockReserved) {
+      for (const it of existing.items) {
+        const inv = store.inventory.get(it.productId);
+        if (inv && inv.trackInventory) {
+          inv.availableQty += it.quantity;
+          inv.reservedQty = Math.max(0, inv.reservedQty - it.quantity);
+          restoredStock = true;
+        }
+      }
+    }
+
+    const deliv = store.deliveries.get(safeOrderId);
+    const assignedCourierId = deliv?.courierId;
+
+    store.orders.delete(safeOrderId);
+    store.deliveries.delete(safeOrderId);
+    for (const [txId, tx] of store.payments.entries()) {
+      if (tx.orderId === safeOrderId) {
+        store.payments.delete(txId);
+      }
+    }
+
+    if (assignedCourierId) {
+      const hasOtherActiveTrip = Array.from(store.orders.values()).some((o) => {
+        if (o.orderStatus !== 'out_for_delivery') return false;
+        const d = store.deliveries.get(o.id);
+        return d?.courierId === assignedCourierId;
+      });
+      if (!hasOtherActiveTrip) {
+        const courier = store.couriers.get(assignedCourierId);
+        if (courier && courier.availability === 'busy') {
+          courier.availability = 'available';
+        }
+      }
+    }
+
+    return {
+      id: existing.id,
+      publicOrderCode: existing.publicOrderCode,
+      customerName: existing.customerName,
+      totalRial: existing.totalRial,
+      orderStatus: existing.orderStatus,
+      paymentStatus: existing.paymentStatus,
+      restoredStock,
+    };
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    const orderRes = await client.query(
+      `SELECT id, public_order_code, customer_name, total_rial, order_status, payment_status, stock_reserved
+       FROM online_orders
+       WHERE id = $1 AND branch_id = $2
+       FOR UPDATE`,
+      [safeOrderId, safeBranch]
+    );
+    if (orderRes.rows.length === 0) {
+      await client.query('ROLLBACK');
+      throw new Error('سفارش مورد نظر در این شعبه یافت نشد.');
+    }
+
+    const row = orderRes.rows[0];
+    const delivRes = await client.query(
+      `SELECT courier_id FROM online_deliveries WHERE order_id = $1 LIMIT 1`,
+      [safeOrderId]
+    );
+    const assignedCourierId: string | null = delivRes.rows[0]?.courier_id || null;
+
+    let restoredStock = false;
+    if (row.stock_reserved) {
+      await releaseOrderStockInTx(client, safeBranch, safeOrderId);
+      restoredStock = true;
+    }
+
+    await client.query(
+      `DELETE FROM online_orders WHERE id = $1 AND branch_id = $2`,
+      [safeOrderId, safeBranch]
+    );
+
+    if (assignedCourierId) {
+      const otherActiveRes = await client.query(
+        `SELECT 1
+         FROM online_deliveries d
+         INNER JOIN online_orders o ON o.id = d.order_id
+         WHERE d.courier_id = $1 AND o.branch_id = $2 AND o.order_status = 'out_for_delivery'
+         LIMIT 1`,
+        [assignedCourierId, safeBranch]
+      );
+      if (otherActiveRes.rows.length === 0) {
+        await client.query(
+          `UPDATE online_couriers
+           SET availability = 'available', updated_at = NOW()
+           WHERE id = $1 AND branch_id = $2 AND availability = 'busy'`,
+          [assignedCourierId, safeBranch]
+        );
+      }
+    }
+
+    await client.query('COMMIT');
+
+    return {
+      id: String(row.id),
+      publicOrderCode: String(row.public_order_code),
+      customerName: String(row.customer_name || ''),
+      totalRial: toSafeIntegerRial(row.total_rial),
+      orderStatus: String(row.order_status) as OnlineOrderStatus,
+      paymentStatus: String(row.payment_status) as OnlinePaymentStatus,
+      restoredStock,
+    };
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
 export async function assignOnlineOrderDelivery(
   branchId: string,
   orderId: string,

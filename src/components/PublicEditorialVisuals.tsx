@@ -7,8 +7,8 @@
  * Online Storefront (/shop) and Digital Menu (/menu).
  */
 
-import React from 'react';
-import { AnimatePresence, motion } from 'motion/react';
+import React, { useRef } from 'react';
+import { AnimatePresence, motion, useScroll, useTransform } from 'motion/react';
 import defaultShopHero from '../assets/images/gatan_shop_hero_artisan_1795994291684.jpg';
 import defaultMenuCover from '../assets/images/gatan_cafe_menu_cover_1795330536825.jpg';
 import craftBreadPhoto from '../assets/images/gatan_craft_bread_story_1795994292305.jpg';
@@ -487,3 +487,44 @@ export const GatanOrderStatusStepper: React.FC<{
     </div>
   );
 };
+
+/**
+ * Self-contained parallax hero frame whose target ref is unconditionally hydrated
+ * on first mount, avoiding Motion's "Target ref is defined but not hydrated" error
+ * when parent pages render loading states or switch views.
+ */
+export const ParallaxHeroFrame: React.FC<{
+  src: string;
+  alt: string;
+  onError?: () => void;
+  className?: string;
+  overlayGradient: string;
+  children: React.ReactNode;
+}> = ({ src, alt, onError, className = '', overlayGradient, children }) => {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const { scrollYProgress } = useScroll({
+    target: containerRef,
+    offset: ['start start', 'end start'],
+  });
+  const imageY = useTransform(scrollYProgress, [0, 1], ['0%', '14%']);
+  const imageScale = useTransform(scrollYProgress, [0, 1], [1.02, 1.1]);
+
+  return (
+    <div ref={containerRef} className={className}>
+      <motion.img
+        src={src}
+        alt={alt}
+        referrerPolicy="no-referrer"
+        onError={onError}
+        style={{ y: imageY, scale: imageScale }}
+        className="absolute inset-0 w-full h-full object-cover object-center gatan-hero-kenburns"
+      />
+      <div
+        className="absolute inset-0"
+        style={{ background: overlayGradient }}
+      />
+      {children}
+    </div>
+  );
+};
+

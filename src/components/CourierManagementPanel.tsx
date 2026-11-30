@@ -8,6 +8,7 @@
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Bike,
   Car,
   CheckCircle2,
@@ -50,6 +51,7 @@ import {
 import {
   createCourierSettlementApi,
   deleteCourierAdminApi,
+  deleteOnlineOrderAdminApi,
   fetchCourierFinanceOverviewApi,
   saveCourierAdminApi,
   updateCourierAvailabilityApi,
@@ -138,6 +140,10 @@ export const CourierManagementPanel: React.FC<CourierManagementPanelProps> = ({
     deliveryNote: '',
   });
   const [savingDeliveryFin, setSavingDeliveryFin] = useState(false);
+
+  // Delete Online Order (and its delivery trip) confirmation modal
+  const [deliveryPendingDelete, setDeliveryPendingDelete] = useState<CourierDeliveryLedgerRow | null>(null);
+  const [deletingDeliveryOrder, setDeletingDeliveryOrder] = useState(false);
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -318,6 +324,28 @@ export const CourierManagementPanel: React.FC<CourierManagementPanelProps> = ({
       showToast('وضعیت تسویه سفر به‌روزرسانی شد.');
     } catch (err: any) {
       setError(err?.message || 'خطا در تغییر وضعیت');
+    }
+  };
+
+  const handleConfirmDeleteDeliveryOrder = async () => {
+    if (!deliveryPendingDelete) return;
+    setDeletingDeliveryOrder(true);
+    setError(null);
+    try {
+      const target = deliveryPendingDelete;
+      const res = await deleteOnlineOrderAdminApi(target.orderId);
+      setDeliveryPendingDelete(null);
+      showToast(
+        res.deleted.restoredStock
+          ? `سفارش ${res.deleted.publicOrderCode} و سفر پیک مرتبط حذف شد و موجودی بازگشت.`
+          : `سفارش ${res.deleted.publicOrderCode} و سفر پیک مرتبط با موفقیت حذف شد.`
+      );
+      await loadData();
+      onRefreshParent?.();
+    } catch (err: any) {
+      setError(err?.message || 'خطا در حذف سفارش آنلاین');
+    } finally {
+      setDeletingDeliveryOrder(false);
     }
   };
 
@@ -891,13 +919,23 @@ export const CourierManagementPanel: React.FC<CourierManagementPanelProps> = ({
                         </div>
                       </td>
                       <td className="p-3">
-                        <button
-                          type="button"
-                          onClick={() => openEditDeliveryFin(d)}
-                          className="rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-[11px] font-bold text-slate-200 hover:bg-slate-700 cursor-pointer"
-                        >
-                          ویرایش مالی
-                        </button>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => openEditDeliveryFin(d)}
+                            className="rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-[11px] font-bold text-slate-200 hover:bg-slate-700 cursor-pointer"
+                          >
+                            ویرایش مالی
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setDeliveryPendingDelete(d)}
+                            title="حذف سفارش آنلاین و سفر پیک"
+                            className="p-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 text-rose-400 hover:bg-rose-500/20 hover:text-rose-300 cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   ))
@@ -1537,6 +1575,71 @@ export const CourierManagementPanel: React.FC<CourierManagementPanelProps> = ({
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* DELETE ONLINE ORDER / TRIP CONFIRMATION MODAL */}
+      {deliveryPendingDelete && (
+        <div
+          className="fixed inset-0 z-[70] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => {
+            if (!deletingDeliveryOrder) setDeliveryPendingDelete(null);
+          }}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl border border-slate-700 bg-slate-900 p-5 space-y-4 shadow-2xl text-xs"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-400 flex items-center justify-center shrink-0">
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <div className="space-y-1">
+                <h4 className="text-sm font-black text-slate-100">
+                  حذف سفارش آنلاین{' '}
+                  <span className="font-mono" dir="ltr">
+                    {deliveryPendingDelete.publicOrderCode}
+                  </span>
+                </h4>
+                <p className="text-slate-300 leading-relaxed">
+                  آیا از حذف کامل سفارش مشتری «{deliveryPendingDelete.customerName}» و سفر پیک مرتبط با آن اطمینان دارید؟
+                </p>
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3 text-[11px] text-slate-300 space-y-1">
+              <div>• این عملیات غیرقابل بازگشت است و سفارش از بخش «سفارش‌های آنلاین» و «دفتر سفرهای پیک» حذف می‌شود.</div>
+              {(deliveryPendingDelete.wageSettled || deliveryPendingDelete.codSettled || deliveryPendingDelete.paymentStatus === 'paid') && (
+                <div className="text-rose-400 font-semibold">
+                  • توجه: این سفارش دارای پرداخت یا تسویه مالی ثبت‌شده است؛ اسناد خزانه‌داری و تسویه قبلی به‌صورت خودکار حذف نمی‌شوند.
+                </div>
+              )}
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-800">
+              <button
+                type="button"
+                disabled={deletingDeliveryOrder}
+                onClick={() => setDeliveryPendingDelete(null)}
+                className="rounded-xl border border-slate-700 px-4 py-2 font-bold text-slate-300 hover:bg-slate-800 cursor-pointer disabled:opacity-50"
+              >
+                انصراف
+              </button>
+              <button
+                type="button"
+                disabled={deletingDeliveryOrder}
+                onClick={() => void handleConfirmDeleteDeliveryOrder()}
+                className="rounded-xl bg-rose-600 hover:bg-rose-500 px-4 py-2 font-bold text-white flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                {deletingDeliveryOrder ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Trash2 className="w-3.5 h-3.5" />
+                )}
+                <span>{deletingDeliveryOrder ? 'در حال حذف...' : 'تأیید و حذف سفارش'}</span>
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

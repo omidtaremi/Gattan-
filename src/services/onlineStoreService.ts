@@ -394,6 +394,22 @@ export async function updateOnlineOrderStatusApi(
   return parseJsonResponse(resp);
 }
 
+export async function deleteOnlineOrderAdminApi(orderId: string): Promise<{
+  deleted: {
+    id: string;
+    publicOrderCode: string;
+    customerName: string;
+    totalRial: number;
+    restoredStock: boolean;
+  };
+}> {
+  const resp = await fetch(`/api/online-store/orders/${encodeURIComponent(orderId)}`, {
+    method: 'DELETE',
+    headers: buildStaffHeaders(),
+  });
+  return parseJsonResponse(resp);
+}
+
 export async function assignOnlineDeliveryApi(
   orderId: string,
   payload: {

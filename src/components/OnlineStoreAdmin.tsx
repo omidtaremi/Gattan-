@@ -62,6 +62,7 @@ import {
 import {
   assignOnlineDeliveryApi,
   confirmPosPaymentApi,
+  deleteOnlineOrderAdminApi,
   enqueueOnlineOrderPrintApi,
   fetchCourierFinanceOverviewApi,
   fetchOnlineInventory,
@@ -124,6 +125,8 @@ export default function OnlineStoreAdmin({
   const [orderSearch, setOrderSearch] = useState('');
   const [selectedOrder, setSelectedOrder] = useState<OnlineOrderRecord | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
+  const [orderPendingDelete, setOrderPendingDelete] = useState<OnlineOrderRecord | null>(null);
+  const [deletingOrder, setDeletingOrder] = useState(false);
 
   // Registered couriers & dispatch form inside detail modal
   const [registeredCouriers, setRegisteredCouriers] = useState<OnlineCourierRecord[]>([]);
@@ -390,6 +393,30 @@ export default function OnlineStoreAdmin({
       toast.error(err?.message || 'خطا در ارجاع به تولید');
     } finally {
       setActionBusy(false);
+    }
+  };
+
+  const handleConfirmDeleteOrder = async () => {
+    if (!orderPendingDelete) return;
+    setDeletingOrder(true);
+    try {
+      const target = orderPendingDelete;
+      const res = await deleteOnlineOrderAdminApi(target.id);
+      setOrders((prev) => prev.filter((o) => o.id !== target.id));
+      if (selectedOrder?.id === target.id) {
+        setSelectedOrder(null);
+      }
+      setOrderPendingDelete(null);
+      toast.success(
+        res.deleted.restoredStock
+          ? `سفارش ${res.deleted.publicOrderCode} حذف شد و موجودی رزروشده به انبار آنلاین بازگشت.`
+          : `سفارش ${res.deleted.publicOrderCode} با موفقیت حذف شد.`
+      );
+      await loadAll();
+    } catch (err: any) {
+      toast.error(err?.message || 'خطا در حذف سفارش آنلاین');
+    } finally {
+      setDeletingOrder(false);
     }
   };
 
@@ -690,6 +717,14 @@ export default function OnlineStoreAdmin({
                               className="p-1.5 rounded hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
                             >
                               <Printer className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              title="حذف سفارش آنلاین"
+                              onClick={() => setOrderPendingDelete(ord)}
+                              className="p-1.5 rounded text-zinc-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
                             </button>
                           </div>
                         </td>
@@ -1559,6 +1594,15 @@ export default function OnlineStoreAdmin({
                   <span>تأیید پرداخت کارت‌خوان / حضوری</span>
                 </ErpButton>
               )}
+              <button
+                type="button"
+                disabled={actionBusy || deletingOrder}
+                onClick={() => setOrderPendingDelete(selectedOrder)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-rose-200 dark:border-rose-800/70 bg-rose-50 dark:bg-rose-950/30 text-rose-700 dark:text-rose-300 hover:bg-rose-100 dark:hover:bg-rose-950/60 text-xs font-semibold cursor-pointer disabled:opacity-50"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>حذف سفارش</span>
+              </button>
             </div>
 
             {/* POS Payment Confirmation Inline Panel */}
@@ -1824,6 +1868,71 @@ export default function OnlineStoreAdmin({
                 <span>این سفارش در انتظار تکمیل پرداخت درگاه آنلاین است و تا زمان تأیید وریفای بانکی پرداخت‌شده محسوب نمی‌شود.</span>
               </div>
             )}
+          </div>
+        </div>
+      )}
+
+      {/* ===================== DELETE ORDER CONFIRMATION MODAL ===================== */}
+      {orderPendingDelete && (
+        <div
+          className="fixed inset-0 z-[70] bg-black/55 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => {
+            if (!deletingOrder) setOrderPendingDelete(null);
+          }}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 p-5 space-y-4 shadow-2xl text-xs"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-rose-100 dark:bg-rose-950/60 text-rose-600 dark:text-rose-400 flex items-center justify-center shrink-0">
+                <Trash2 className="w-5 h-5" />
+              </div>
+              <div className="space-y-1">
+                <h3 className="text-sm font-bold text-zinc-900 dark:text-zinc-100">
+                  حذف سفارش آنلاین{' '}
+                  <span className="font-mono" dir="ltr">
+                    {orderPendingDelete.publicOrderCode}
+                  </span>
+                </h3>
+                <p className="text-zinc-600 dark:text-zinc-400 leading-relaxed">
+                  آیا از حذف کامل سفارش مشتری «{orderPendingDelete.customerName}» به مبلغ{' '}
+                  <strong>{formatMoneyFa(orderPendingDelete.totalRial, currencyMode)}</strong> اطمینان دارید؟
+                </p>
+              </div>
+            </div>
+
+            <div className="p-3 rounded-xl bg-zinc-50 dark:bg-zinc-800/60 border border-zinc-200 dark:border-zinc-700 text-[11px] text-zinc-600 dark:text-zinc-300 space-y-1">
+              <div>• این عملیات غیرقابل بازگشت است و اطلاعات سفر پیک مرتبط با این سفارش نیز حذف می‌شود.</div>
+              {orderPendingDelete.stockReserved && (
+                <div>• موجودی رزروشده این سفارش به‌صورت خودکار به موجودی آنلاین شعبه بازگردانده می‌شود.</div>
+              )}
+              {orderPendingDelete.paymentStatus === 'paid' && (
+                <div className="text-rose-600 dark:text-rose-400 font-semibold">
+                  • توجه: این سفارش دارای پرداخت تأییدشده است؛ سند خزانه‌داری ثبت‌شده به‌صورت خودکار حذف نمی‌شود و در صورت نیاز باید از بخش خزانه‌داری بررسی گردد.
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-zinc-200 dark:border-zinc-800">
+              <ErpButton
+                variant="secondary"
+                size="sm"
+                disabled={deletingOrder}
+                onClick={() => setOrderPendingDelete(null)}
+              >
+                انصراف
+              </ErpButton>
+              <button
+                type="button"
+                disabled={deletingOrder}
+                onClick={handleConfirmDeleteOrder}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>{deletingOrder ? 'در حال حذف...' : 'تأیید و حذف سفارش'}</span>
+              </button>
+            </div>
           </div>
         </div>
       )}

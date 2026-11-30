@@ -9,7 +9,7 @@
  */
 
 import React, { useEffect, useMemo, useState, useCallback, useRef } from 'react';
-import { motion, AnimatePresence, MotionConfig, useScroll, useTransform } from 'motion/react';
+import { motion, AnimatePresence, MotionConfig } from 'motion/react';
 import {
   ShoppingBag,
   Search,
@@ -85,6 +85,7 @@ import {
   GatanMinimalDivider,
   GatanOrderStatusStepper,
   GatanWheatEmblem,
+  ParallaxHeroFrame,
   deriveEditorialTheme,
   resolveCategoryStudioArtwork,
 } from './PublicEditorialVisuals';
@@ -221,17 +222,9 @@ export default function PublicOnlineStore({
   const [trackLoading, setTrackLoading] = useState(false);
   const [trackError, setTrackError] = useState<string | null>(null);
 
-  const heroRef = useRef<HTMLDivElement | null>(null);
   const catalogSectionRef = useRef<HTMLElement | null>(null);
   const featuredCarouselRef = useRef<HTMLDivElement | null>(null);
   const cartToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  const { scrollYProgress } = useScroll({
-    target: heroRef,
-    offset: ['start start', 'end start'],
-  });
-  const heroImageY = useTransform(scrollYProgress, [0, 1], ['0%', '14%']);
-  const heroImageScale = useTransform(scrollYProgress, [0, 1], [1.02, 1.1]);
 
   const theme = useMemo(
     () =>
@@ -2444,23 +2437,14 @@ export default function PublicOnlineStore({
                   transition={{ duration: 0.24 }}
                 >
                   {/* 1. Cinematic Parallax Storefront Hero + Food-App Ordering Utility Strip */}
-                  <section ref={heroRef} className="max-w-6xl mx-auto px-4 sm:px-8 pt-4 sm:pt-5 pb-5 space-y-3.5">
-                    <div className="relative rounded-[24px] sm:rounded-[28px] overflow-hidden min-h-[250px] sm:min-h-[340px] lg:min-h-[385px] flex items-end">
-                      <motion.img
-                        src={resolvedHeroSrc}
-                        alt={catalog.appearance.cafeNameFa}
-                        referrerPolicy="no-referrer"
-                        onError={() => setCoverFailed(true)}
-                        style={{ y: heroImageY, scale: heroImageScale }}
-                        className="absolute inset-0 w-full h-full object-cover object-center gatan-hero-kenburns"
-                      />
-                      <div
-                        className="absolute inset-0"
-                        style={{
-                          background:
-                            'linear-gradient(105deg, rgba(20,13,9,0.22) 0%, rgba(20,13,9,0.68) 54%, rgba(16,10,7,0.92) 100%)',
-                        }}
-                      />
+                  <section className="max-w-6xl mx-auto px-4 sm:px-8 pt-4 sm:pt-5 pb-5 space-y-3.5">
+                    <ParallaxHeroFrame
+                      src={resolvedHeroSrc}
+                      alt={catalog.appearance.cafeNameFa}
+                      onError={() => setCoverFailed(true)}
+                      overlayGradient="linear-gradient(105deg, rgba(20,13,9,0.22) 0%, rgba(20,13,9,0.68) 54%, rgba(16,10,7,0.92) 100%)"
+                      className="relative rounded-[24px] sm:rounded-[28px] overflow-hidden min-h-[250px] sm:min-h-[340px] lg:min-h-[385px] flex items-end"
+                    >
 
                       <div className="relative z-10 w-full p-6 sm:p-10 lg:p-12 text-[#FAF6EF] flex flex-col md:flex-row md:items-end justify-between gap-6">
                         <div className="max-w-2xl space-y-2.5">
@@ -2526,7 +2510,7 @@ export default function PublicOnlineStore({
                           </motion.button>
                         </motion.div>
                       </div>
-                    </div>
+                    </ParallaxHeroFrame>
 
                     {/* Minimalist App-Style Delivery/Pickup & Nearest Branch Utility Bar */}
                     <motion.div

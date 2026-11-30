@@ -8,7 +8,7 @@
  */
 
 import React, { useEffect, useMemo, useState, useCallback, useRef } from 'react';
-import { motion, AnimatePresence, MotionConfig, useScroll, useTransform } from 'motion/react';
+import { motion, AnimatePresence, MotionConfig } from 'motion/react';
 import { Search, X, RefreshCw, ArrowUpLeft, ArrowUpRight, ShoppingBag } from 'lucide-react';
 import {
   ALLERGEN_OPTIONS,
@@ -27,6 +27,7 @@ import {
   GATAN_STUDIO_ASSETS,
   GATAN_CRAFT_PILLARS,
   GatanWheatEmblem,
+  ParallaxHeroFrame,
   deriveEditorialTheme,
   resolveCategoryStudioArtwork,
 } from './PublicEditorialVisuals';
@@ -159,15 +160,7 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const tabButtonRefs = useRef<Record<string, HTMLButtonElement | null>>({});
-  const heroRef = useRef<HTMLDivElement | null>(null);
   const menuSectionRef = useRef<HTMLElement | null>(null);
-
-  const { scrollYProgress } = useScroll({
-    target: heroRef,
-    offset: ['start start', 'end start'],
-  });
-  const heroImageY = useTransform(scrollYProgress, [0, 1], ['0%', '14%']);
-  const heroImageScale = useTransform(scrollYProgress, [0, 1], [1.02, 1.1]);
 
   const loadMenu = useCallback(async () => {
     setLoading(true);
@@ -955,23 +948,14 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
         </header>
 
         {/* ================= CINEMATIC PARALLAX EDITORIAL HERO ================= */}
-        <section ref={heroRef} className="relative z-10 max-w-6xl w-full mx-auto px-4 sm:px-8 pt-1 pb-7 sm:pb-9">
-          <div className="relative rounded-[26px] overflow-hidden min-h-[270px] sm:min-h-[370px] lg:min-h-[410px] flex items-end">
-            <motion.img
-              src={resolvedCoverSrc}
-              alt={cafeTitle}
-              referrerPolicy="no-referrer"
-              onError={() => setCoverFailed(true)}
-              style={{ y: heroImageY, scale: heroImageScale }}
-              className="absolute inset-0 w-full h-full object-cover object-center gatan-hero-kenburns"
-            />
-            <div
-              className="absolute inset-0"
-              style={{
-                background:
-                  'linear-gradient(180deg, rgba(24, 16, 11, 0.08) 0%, rgba(24, 16, 11, 0.34) 48%, rgba(20, 13, 9, 0.86) 100%)',
-              }}
-            />
+        <section className="relative z-10 max-w-6xl w-full mx-auto px-4 sm:px-8 pt-1 pb-7 sm:pb-9">
+          <ParallaxHeroFrame
+            src={resolvedCoverSrc}
+            alt={cafeTitle}
+            onError={() => setCoverFailed(true)}
+            overlayGradient="linear-gradient(180deg, rgba(24, 16, 11, 0.08) 0%, rgba(24, 16, 11, 0.34) 48%, rgba(20, 13, 9, 0.86) 100%)"
+            className="relative rounded-[26px] overflow-hidden min-h-[270px] sm:min-h-[370px] lg:min-h-[410px] flex items-end"
+          >
 
             <div className="relative z-10 w-full p-6 sm:p-10 lg:p-12 text-[#FAF6F0] flex flex-col md:flex-row md:items-end justify-between gap-6">
               <div className="space-y-3 max-w-2xl">
@@ -1033,7 +1017,7 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
                 </button>
               </motion.div>
             </div>
-          </div>
+          </ParallaxHeroFrame>
         </section>
 
         {/* ================= STICKY SPRING-SLIDING CATEGORY BAR (<= 52px) ================= */}

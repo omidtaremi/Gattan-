@@ -27,6 +27,7 @@ import {
   confirmPosOrInPersonPayment,
   createCrmFollowup,
   createOnlineOrder,
+  deleteOnlineOrder,
   getBranchStoreSettings,
   getOnlineOrderDetail,
   getPaymentGatewayPublicConfigs,
@@ -824,6 +825,48 @@ export function mountOnlineStoreRoutes(
       res.json({ ok: true, order });
     } catch (err: any) {
       res.status(400).json({ ok: false, error: err?.message || 'خطا در تغییر وضعیت سفارش' });
+    }
+  });
+
+  const requireOrderDeleteAccess = requireStaffPermission(
+    (u) =>
+      canAccessSubTabOrModule(u, 'online_store', 'orders') ||
+      canAccessSubTabOrModule(u, 'online_store', 'couriers'),
+    'شما مجوز حذف سفارش‌های آنلاین را ندارید.'
+  );
+
+  app.delete('/api/online-store/orders/:id', requireOrderDeleteAccess, async (req: AuthReq, res: Response) => {
+    try {
+      const branchId = req.branchId || DEFAULT_BRANCH_ID;
+      const deleted = await deleteOnlineOrder(branchId, req.params.id);
+
+      broadcastBranchUpdate(branchId, {
+        type: 'online_order_updated',
+        keys: ['online_orders'],
+        orderCode: deleted.publicOrderCode,
+        actorUsername: req.authUser?.username,
+      });
+
+      await writeOnlineAuditLog(
+        branchId,
+        req.authUser,
+        'online_order_deleted',
+        {
+          orderId: deleted.id,
+          orderCode: deleted.publicOrderCode,
+          customerName: deleted.customerName,
+          totalRial: deleted.totalRial,
+          orderStatus: deleted.orderStatus,
+          paymentStatus: deleted.paymentStatus,
+          restoredStock: deleted.restoredStock,
+        },
+        getClientIp(req)
+      );
+
+      res.json({ ok: true, deleted });
+    } catch (err: any) {
+      const msg = err?.message || 'خطا در حذف سفارش آنلاین';
+      res.status(msg.includes('یافت نشد') ? 404 : 400).json({ ok: false, error: msg });
     }
   });
 
