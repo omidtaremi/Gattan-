@@ -29,6 +29,21 @@ export interface Warehouse {
   isActive?: boolean;
 }
 
+export type ItemStorageType = '' | 'خشک' | 'یخچالی' | 'فریزری';
+export type ItemShelfLifePreset =
+  | ''
+  | '1d'
+  | '3d'
+  | '7d'
+  | '14d'
+  | '30d'
+  | '90d'
+  | '180d'
+  | '365d'
+  | 'over_365d'
+  | 'custom';
+export type ItemRecipeConsumptionUnit = 'کیلو' | 'گرم' | 'لیتر' | 'عدد';
+
 export interface Item {
   id: string;
   periodId: string;
@@ -36,16 +51,31 @@ export interface Item {
   accountId: string; // کد حسابداری
   name: string;
   categoryId: string; // From ItemCategory
-  unit: 'عددی' | 'کیلویی'; // default 'کیلویی'
+  unit: 'عددی' | 'کیلویی' | string; // default 'کیلویی' / primary unit
+  purchaseUnit?: string; // واحد خرید کالا (جداگانه تعریف‌شده؛ می‌تواند تعیین نشده باشد)
+  purchaseConversionFactor?: number; // ضریب تبدیل واحد خرید کالا به واحد سنجش اصلی (پیش‌فرض 1)
   barcode: string;
   systemBarcode?: string; // بارکد شناسه سیستمی
-  packageType: 'کارتن' | 'گونی' | 'سطل' | 'حلب'; // default 'کارتن'
+  packageType: 'کارتن' | 'گونی' | 'سطل' | 'حلب' | string; // default 'کارتن'
   qtyPerPackage: number; // default 1
   weightPerPackage: number; // default 1
   reorderThreshold: number;
   price: number; // قیمت خرید پیش‌فرض / قیمت ریالی
   isActive: boolean;
   warehouse?: string; // انبار محل کالا
+  // Optional extended specifications (collapsed by default in UI)
+  brandName?: string; // نام برند
+  containerWeightGrams?: number; // وزن ظرف یا بسته‌بندی به گرم (پیش‌فرض 0)
+  storageType?: ItemStorageType; // نوع نگهداری: خشک، یخچالی، فریزری (پیش‌فرض تعیین نشده)
+  shelfLifePreset?: ItemShelfLifePreset; // مدت تاریخ انقضا برای کنترل ضایعات (پیش‌فرض تعیین نشده)
+  shelfLifeCustomDays?: number; // تعداد روز دلخواه برای تاریخ انقضا
+  isAllergenic?: boolean; // عنوان کالا حساسیت‌زا (پیش‌فرض غیرفعال)
+  allergens?: string[]; // لیست حساسیت‌زاهای انتخاب‌شده در صورت فعال بودن
+  technicalSpecs?: string; // مشخصات فنی مواد تخصصی
+  usableInRecipe?: boolean; // قابلیت مصرف در دستور تولید (پیش‌فرض فعال)
+  standardWastePercent?: number; // ضریب پرت استاندارد به درصد (پیش‌فرض 0)
+  recipeConsumptionUnit?: ItemRecipeConsumptionUnit; // واحد مصرف در دستور تولید (کیلو، گرم، لیتر، عدد)
+  recipeConsumptionFactor?: number; // ضریب مصرف نسبت به واحد سنجش اصلی (پیش‌فرض 1)
 }
 
 export interface PurchaseInvoiceItem {
@@ -596,10 +626,11 @@ export interface SalesTransaction {
 export interface UnitOfMeasurement {
   id: string;
   periodId?: string;
-  name: string; // e.g. 'کیلوگرم', 'عدد', 'لیتر'
+  name: string; // e.g. 'کیلوگرم', 'عدد', 'لیتر' or purchase unit 'کارتن', 'گونی'
   symbol?: string; // e.g. 'kg', 'pcs', 'L'
   description?: string;
   isActive?: boolean;
+  unitType?: 'primary' | 'purchase' | 'package'; // پیش‌فرض 'primary' (واحد سنجش اصلی) | 'purchase' (واحد خرید کالا) | 'package' (نوع بسته‌بندی)
 }
 
 export interface PackagingType {

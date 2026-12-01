@@ -35,6 +35,7 @@ import {
   UnifiedToolbar,
 } from './ui/UnifiedErpUi';
 import { downloadTemplateExcel } from '../utils/tableIoUtils';
+import { resolveItemCogsProfile, computeIngredientWeightGrams } from '../shared/itemSpecs';
 
 interface CogsManagementProps {
   db: AppDatabase;
@@ -1988,20 +1989,36 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
     );
   }, [products, db.productFormulas, selectedProductId]);
 
-  // Calculate matching conversion factors
-  const activeConversionFactor = useMemo(() => {
-    if (!draftMaterialId) return 1;
+  // Calculate matching conversion factors & COGS profile (auto-synced with Item Specs)
+  const activeDraftProfile = useMemo(() => {
+    if (!draftMaterialId) {
+      return { consumptionUnit: 'گرم/واحد', factor: 1, standardWastePercent: 0, wasteMultiplier: 1, source: 'legacy_default' as const };
+    }
     const resolved = resolveMaterialByKey(draftMaterialId);
-    const rItem = resolved.item;
-    if (rItem && rItem.unit === 'کیلویی') {
-      return 1000;
+    if (resolved.item) {
+      return resolveItemCogsProfile(resolved.item, findMaterialConversion(draftMaterialId, resolved.item));
     }
     if (resolved.wip) {
-      return resolved.wip.unit === 'کیلو' ? 1000 : 1;
+      const isKg = resolved.wip.unit === 'کیلو';
+      return {
+        consumptionUnit: isKg ? 'گرم' : 'عدد',
+        factor: isKg ? 1000 : 1,
+        standardWastePercent: 0,
+        wasteMultiplier: 1,
+        source: 'legacy_default' as const,
+      };
     }
-    const matched = findMaterialConversion(draftMaterialId, rItem);
-    return matched ? matched.factor : 1;
+    const matched = findMaterialConversion(draftMaterialId, undefined);
+    return {
+      consumptionUnit: matched?.consumptionUnit || 'گرم/واحد',
+      factor: matched ? matched.factor : 1,
+      standardWastePercent: 0,
+      wasteMultiplier: 1,
+      source: matched ? ('manual_conversion' as const) : ('legacy_default' as const),
+    };
   }, [draftMaterialId, resolveMaterialByKey, findMaterialConversion]);
+
+  const activeConversionFactor = activeDraftProfile.factor;
 
   const categoryFilteredProducts = useMemo(() => {
     if (formulaCategoryFilter === 'all') return products;
@@ -2487,8 +2504,9 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
             const resolved = resolveMaterialByKey(ing.rawMaterialId);
             if (resolved.item) {
               const raw = resolved.item;
-              const factor = raw.unit === 'کیلویی' ? 1000 : safeNum(findMaterialConversion(ing.rawMaterialId, raw)?.factor || 1);
-              const unitPrice = factor > 0 ? (safeNum(raw.price) / factor) : 0;
+              const profile = resolveItemCogsProfile(raw, findMaterialConversion(ing.rawMaterialId, raw));
+              const factor = safeNum(profile.factor);
+              const unitPrice = factor > 0 ? (safeNum(raw.price) / factor) * profile.wasteMultiplier : 0;
               rawIngSum += ingQty * unitPrice;
             } else if (resolved.wip) {
               const wipProduct = resolved.wip;
@@ -2878,10 +2896,16 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
   }, [draftMaterialId, resolveMaterialByKey, fullCalculatedCOGSMap]);
 
   const selectableMaterials = useMemo(() => {
-    const rawOptions = activeRawItems.map(i => ({
-      value: getMaterialFormulaKey(i),
-      label: `[ماده خام] ${i.accountId ? `${i.accountId} | ` : ''}${i.code} | ${i.name}`
-    }));
+    const rawOptions = activeRawItems
+      .filter(i => {
+        if (i.usableInRecipe !== false) return true;
+        const key = getMaterialFormulaKey(i);
+        return key === draftMaterialId || key === editingMaterialId;
+      })
+      .map(i => ({
+        value: getMaterialFormulaKey(i),
+        label: `[ماده خام] ${i.accountId ? `${i.accountId} | ` : ''}${i.code} | ${i.name}`
+      }));
 
     const wipProducts = products.filter(p => p.isWip && p.id !== selectedProductId);
     const wipOptions = wipProducts.map(w => ({
@@ -2890,7 +2914,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
     }));
 
     return [...rawOptions, ...wipOptions];
-  }, [activeRawItems, products, selectedProductId]);
+  }, [activeRawItems, products, selectedProductId, draftMaterialId, editingMaterialId]);
 
 
   // ==========================================
@@ -5102,22 +5126,8 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
                                     weightInGrams = ing.quantity;
                                   }
                                 } else if (resolved.item) {
-                                  if (resolved.item.unit === 'کیلویی') {
-                                    weightInGrams = ing.quantity;
-                                  } else {
-                                    const conv = findMaterialConversion(ing.rawMaterialId, resolved.item);
-                                    if (conv) {
-                                      const cUnit = conv.consumptionUnit || '';
-                                      const isWeightBased = cUnit === 'گرم' || cUnit === 'سی سی' || cUnit.includes('گرم') || cUnit.includes('سی‌سی') || cUnit.includes('سی سی') || cUnit.includes('کیلو');
-                                      if (isWeightBased) {
-                                        if (cUnit.includes('کیلو')) {
-                                          weightInGrams = ing.quantity * 1000;
-                                        } else {
-                                          weightInGrams = ing.quantity;
-                                        }
-                                      }
-                                    }
-                                  }
+                                  const profile = resolveItemCogsProfile(resolved.item, findMaterialConversion(ing.rawMaterialId, resolved.item));
+                                  weightInGrams = computeIngredientWeightGrams(ing.quantity, profile.consumptionUnit);
                                 }
                                 return sum + weightInGrams;
                               }, 0);
@@ -5961,7 +5971,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
 
                         <div className="md:col-span-6 lg:col-span-2">
                           <label htmlFor="recipe-consumption-qty-premium" className="text-[10px] font-bold text-slate-400 block mb-1">
-                            مقدار مصرف ({selectedDraftMaterial?.unit === 'کیلویی' ? 'گرم' : (findMaterialConversion(draftMaterialId, selectedDraftMaterial?.rawItem)?.consumptionUnit || (selectedDraftMaterial?.isWip ? (selectedDraftMaterial.unit === 'کیلویی' ? 'گرم' : 'عدد') : selectedDraftMaterial?.unit) || 'گرم/واحد')})
+                            مقدار مصرف ({selectedDraftMaterial ? activeDraftProfile.consumptionUnit : 'گرم/واحد'})
                           </label>
                           <input
                             id="recipe-consumption-qty-premium"
@@ -6036,9 +6046,28 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
                         </div>
                         <div className="grid grid-cols-2 md:grid-cols-4 gap-4 font-mono text-slate-400 text-[11px]">
                           <div>نرخ خرید مبدا: <span className="text-white font-bold">{formatWithCommas(selectedDraftMaterial.price)} ریال</span></div>
-                          <div>واحد خرید: <span className="text-white font-bold">{selectedDraftMaterial.unit}</span></div>
-                          <div>جعبه/بسته‌بندی: <span className="text-white font-bold">{selectedDraftMaterial.packageType}</span></div>
-                          <div>نرخ کالیبراسیون: <span className="text-amber-400 font-bold">۱ {selectedDraftMaterial.unit === 'کیلویی' ? 'کیلو' : 'عدد'} = {toPersianDigits(activeConversionFactor)} {selectedDraftMaterial.unit === 'کیلویی' ? 'گرم' : (findMaterialConversion(draftMaterialId, selectedDraftMaterial.rawItem)?.consumptionUnit || 'گرم')}</span></div>
+                          <div>
+                            واحد اصلی: <span className="text-white font-bold">{selectedDraftMaterial.unit}</span>
+                            {!selectedDraftMaterial.isWip && selectedDraftMaterial.rawItem?.purchaseUnit && (
+                              <span className="block text-[10px] text-teal-400 mt-0.5">
+                                خرید: {selectedDraftMaterial.rawItem.purchaseUnit} (×{toPersianDigits(selectedDraftMaterial.rawItem.purchaseConversionFactor ?? 1)})
+                              </span>
+                            )}
+                          </div>
+                          <div>
+                            جعبه/بسته‌بندی: <span className="text-white font-bold">{selectedDraftMaterial.packageType}</span>
+                            {activeDraftProfile.standardWastePercent > 0 && (
+                              <span className="block text-[10px] text-amber-400 mt-0.5">
+                                پرت استاندارد: {toPersianDigits(activeDraftProfile.standardWastePercent)}٪
+                              </span>
+                            )}
+                          </div>
+                          <div>
+                            نرخ کالیبراسیون:{' '}
+                            <span className="text-amber-400 font-bold">
+                              ۱ {selectedDraftMaterial.unit === 'کیلویی' ? 'کیلو' : selectedDraftMaterial.unit} = {toPersianDigits(activeConversionFactor)} {activeDraftProfile.consumptionUnit}
+                            </span>
+                          </div>
                         </div>
                       </motion.div>
                     )}
@@ -6123,6 +6152,8 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
                                   let itemPrice = 0;
                                   let consumptionUnit = 'گرم/عدد';
                                   let factor = 1;
+                                  let wasteMultiplier = 1;
+                                  let standardWastePercent = 0;
                                   let displayPricePerUnit = '';
 
                                   if (isWipItem && resolved.wip) {
@@ -6132,18 +6163,15 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
                                     displayPricePerUnit = `به ازای هر ${resolved.wip.unit === 'کیلو' ? 'کیلو' : 'عدد'}`;
                                   } else if (resolved.item) {
                                     itemPrice = resolved.item.price;
-                                    if (resolved.item.unit === 'کیلویی') {
-                                      factor = 1000;
-                                      consumptionUnit = 'گرم';
-                                    } else {
-                                      const conv = findMaterialConversion(ing.rawMaterialId, resolved.item);
-                                      factor = conv ? conv.factor : 1;
-                                      consumptionUnit = conv?.consumptionUnit || 'عدد';
-                                    }
-                                    displayPricePerUnit = `به ازای هر ${resolved.item.unit === 'کیلویی' ? 'کیلو' : 'عدد'}`;
+                                    const profile = resolveItemCogsProfile(resolved.item, findMaterialConversion(ing.rawMaterialId, resolved.item));
+                                    factor = profile.factor;
+                                    consumptionUnit = profile.consumptionUnit;
+                                    wasteMultiplier = profile.wasteMultiplier;
+                                    standardWastePercent = profile.standardWastePercent;
+                                    displayPricePerUnit = `به ازای هر ${resolved.item.unit === 'کیلویی' ? 'کیلو' : resolved.item.unit}`;
                                   }
 
-                                  const unitPrice = itemPrice / factor;
+                                  const unitPrice = factor > 0 ? (itemPrice / factor) * wasteMultiplier : 0;
                                   const cost = ing.quantity * unitPrice;
                                   const canonicalMatKey = getMaterialFormulaKey(item);
 
@@ -6154,6 +6182,11 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
                                           <div className="font-extrabold text-slate-200">{item.name}</div>
                                           {isWipItem && (
                                             <span className="bg-indigo-500/10 text-indigo-400 border border-indigo-500/20 text-[8px] px-1 rounded font-bold">نیمه‌ساخته</span>
+                                          )}
+                                          {standardWastePercent > 0 && (
+                                            <span className="bg-amber-500/10 text-amber-300 border border-amber-500/20 text-[8px] px-1.5 py-0.5 rounded font-bold">
+                                              پرت {toPersianDigits(standardWastePercent)}٪
+                                            </span>
                                           )}
                                           {!item.accountId && (
                                             <span className="bg-amber-500/10 text-amber-300 border border-amber-500/20 text-[8px] px-1 rounded font-bold">فاقد کد معین</span>
@@ -6199,7 +6232,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
 
                                 {/* ROW SUM TOTALS - EXTREMELY ELEGANT & COLUMN ALIGNED */}
                                 {(() => {
-                                  // calculate total weight in grams directly from (items with KG unit) + (items that have been converted)
+                                  // calculate total weight in grams directly from resolved COGS consumption units
                                   const totalWeight = activeFormulaData.ingredients.reduce((sum, ing) => {
                                     const resolved = resolveMaterialByKey(ing.rawMaterialId);
                                     const item = resolved.item || resolved.wip;
@@ -6212,27 +6245,13 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
                                         weightInGrams = ing.quantity;
                                       }
                                     } else if (resolved.item) {
-                                      if (resolved.item.unit === 'کیلویی') {
-                                        weightInGrams = ing.quantity;
-                                      } else {
-                                        const conv = findMaterialConversion(ing.rawMaterialId, resolved.item);
-                                        if (conv) {
-                                          const cUnit = conv.consumptionUnit || '';
-                                          const isWeightBased = cUnit === 'گرم' || cUnit === 'سی سی' || cUnit.includes('گرم') || cUnit.includes('سی‌سی') || cUnit.includes('سی سی') || cUnit.includes('کیلو');
-                                          if (isWeightBased) {
-                                            if (cUnit.includes('کیلو')) {
-                                              weightInGrams = ing.quantity * 1000;
-                                            } else {
-                                              weightInGrams = ing.quantity;
-                                            }
-                                          }
-                                        }
-                                      }
+                                      const profile = resolveItemCogsProfile(resolved.item, findMaterialConversion(ing.rawMaterialId, resolved.item));
+                                      weightInGrams = computeIngredientWeightGrams(ing.quantity, profile.consumptionUnit);
                                     }
                                     return sum + weightInGrams;
                                   }, 0);
 
-                                  // calculate total cost
+                                  // calculate total cost (including standard waste multiplier)
                                   const totalCost = activeFormulaData.ingredients.reduce((sum, ing) => {
                                     const resolved = resolveMaterialByKey(ing.rawMaterialId);
                                     const item = resolved.item || resolved.wip;
@@ -6240,16 +6259,19 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
 
                                     let itemPrice = 0;
                                     let factor = 1;
+                                    let wasteMultiplier = 1;
 
                                     if (resolved.isWip && resolved.wip) {
                                       itemPrice = fullCalculatedCOGSMap[resolved.wip.id]?.totalCOGSPrice || resolved.wip.cogsPrice || 0;
                                       factor = resolved.wip.unit === 'کیلو' ? 1000 : 1;
                                     } else if (resolved.item) {
                                       itemPrice = resolved.item.price;
-                                      factor = resolved.item.unit === 'کیلویی' ? 1000 : (findMaterialConversion(ing.rawMaterialId, resolved.item)?.factor || 1);
+                                      const profile = resolveItemCogsProfile(resolved.item, findMaterialConversion(ing.rawMaterialId, resolved.item));
+                                      factor = profile.factor;
+                                      wasteMultiplier = profile.wasteMultiplier;
                                     }
 
-                                    const unitPrice = itemPrice / factor;
+                                    const unitPrice = factor > 0 ? (itemPrice / factor) * wasteMultiplier : 0;
                                     return sum + Math.round(ing.quantity * unitPrice);
                                   }, 0);
 
@@ -6329,7 +6351,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
                     id="conv-raw-select-premium"
                     value={newConvMatId}
                     onChange={(val) => setNewConvMatId(val)}
-                    options={rawItems.filter(r => r.unit === 'عددی').map(r => ({
+                    options={rawItems.filter(r => r.usableInRecipe !== false && r.unit === 'عددی').map(r => ({
                       value: r.id,
                       label: `${r.name} (${r.code})`
                     }))}
@@ -8685,17 +8707,22 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
                     const itemPrice = resolved.isWip && resolved.wip
                       ? (fullCalculatedCOGSMap[resolved.wip.id]?.totalCOGSPrice || resolved.wip.cogsPrice || 0)
                       : (resolved.item?.price || 0);
+                    const rawProfile = resolved.item
+                      ? resolveItemCogsProfile(resolved.item, findMaterialConversion(ing.rawMaterialId, resolved.item))
+                      : undefined;
                     const factor = resolved.isWip && resolved.wip
                       ? (resolved.wip.unit === 'کیلو' ? 1000 : 1)
-                      : (resolved.item?.unit === 'کیلویی' ? 1000 : (findMaterialConversion(ing.rawMaterialId, resolved.item)?.factor || 1));
-                    const unitPrice = itemPrice / factor;
+                      : (rawProfile?.factor || 1);
+                    const wasteMultiplier = rawProfile?.wasteMultiplier || 1;
+                    const standardWastePercent = rawProfile?.standardWastePercent || 0;
+                    const unitPrice = factor > 0 ? (itemPrice / factor) * wasteMultiplier : 0;
                     const ingredientCost = ing.quantity * unitPrice;
                     const consumptionUnit = resolved.isWip && resolved.wip
                       ? (resolved.wip.unit === 'کیلو' ? 'گرم' : 'عدد')
-                      : (resolved.item?.unit === 'کیلویی' ? 'گرم' : (findMaterialConversion(ing.rawMaterialId, resolved.item)?.consumptionUnit || 'عدد'));
+                      : (rawProfile?.consumptionUnit || 'عدد');
                     const purchaseUnitLabel = resolved.isWip && resolved.wip
                       ? resolved.wip.unit
-                      : (resolved.item?.unit === 'کیلویی' ? 'کیلو' : 'عدد');
+                      : (resolved.item?.unit === 'کیلویی' ? 'کیلو' : (resolved.item?.unit || 'عدد'));
 
                     return (
                       <tr key={`${ing.rawMaterialId}-${idx}`}>
@@ -8703,6 +8730,11 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
                         <td style={{ textAlign: 'center', fontFamily: 'monospace', fontSize: '10px' }}>{toPersianDigits(item.code)}</td>
                         <td style={{ textAlign: 'right', fontWeight: 'bold' }}>
                           {item.name}
+                          {standardWastePercent > 0 ? (
+                            <span style={{ fontSize: '9px', color: '#b45309', marginRight: '6px' }}>
+                              (پرت {toPersianDigits(standardWastePercent)}٪)
+                            </span>
+                          ) : null}
                           {item.accountId ? <span style={{ fontSize: '9px', color: '#64748b', marginRight: '6px' }}>(حساب: {toPersianDigits(item.accountId)})</span> : null}
                         </td>
                         <td style={{ textAlign: 'center', fontWeight: '900', color: '#b91c1c' }}>
@@ -8731,22 +8763,8 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
                           weightInGrams = ing.quantity;
                         }
                       } else if (resolved.item) {
-                        if (resolved.item.unit === 'کیلویی') {
-                          weightInGrams = ing.quantity;
-                        } else {
-                          const conv = findMaterialConversion(ing.rawMaterialId, resolved.item);
-                          if (conv) {
-                            const cUnit = conv.consumptionUnit || '';
-                            const isWeightBased = cUnit === 'گرم' || cUnit === 'سی سی' || cUnit.includes('گرم') || cUnit.includes('سی‌سی') || cUnit.includes('سی سی') || cUnit.includes('کیلو');
-                            if (isWeightBased) {
-                              if (cUnit.includes('کیلو')) {
-                                weightInGrams = ing.quantity * 1000;
-                              } else {
-                                weightInGrams = ing.quantity;
-                              }
-                            }
-                          }
-                        }
+                        const profile = resolveItemCogsProfile(resolved.item, findMaterialConversion(ing.rawMaterialId, resolved.item));
+                        weightInGrams = computeIngredientWeightGrams(ing.quantity, profile.consumptionUnit);
                       }
                       return sum + weightInGrams;
                     }, 0);
@@ -8758,10 +8776,16 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
                       const itemPrice = resolved.isWip && resolved.wip
                         ? (fullCalculatedCOGSMap[resolved.wip.id]?.totalCOGSPrice || resolved.wip.cogsPrice || 0)
                         : (resolved.item?.price || 0);
-                      const factor = resolved.isWip && resolved.wip
-                        ? (resolved.wip.unit === 'کیلو' ? 1000 : 1)
-                        : (resolved.item?.unit === 'کیلویی' ? 1000 : (findMaterialConversion(ing.rawMaterialId, resolved.item)?.factor || 1));
-                      const unitPrice = itemPrice / factor;
+                      let factor = 1;
+                      let wasteMultiplier = 1;
+                      if (resolved.isWip && resolved.wip) {
+                        factor = resolved.wip.unit === 'کیلو' ? 1000 : 1;
+                      } else if (resolved.item) {
+                        const profile = resolveItemCogsProfile(resolved.item, findMaterialConversion(ing.rawMaterialId, resolved.item));
+                        factor = profile.factor;
+                        wasteMultiplier = profile.wasteMultiplier;
+                      }
+                      const unitPrice = factor > 0 ? (itemPrice / factor) * wasteMultiplier : 0;
                       return sum + Math.round(ing.quantity * unitPrice);
                     }, 0);
 

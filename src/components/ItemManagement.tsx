@@ -19,7 +19,7 @@ import {
   Printer, ArrowRight, Save, Calendar, FileText, Check, AlertTriangle, RefreshCw, Download, Upload,
   Ruler, Scale, Folder, Layers, Tag, ChevronDown, ChevronUp, Eye, Filter, Settings, X, Package, 
   SlidersHorizontal, ArrowUpDown, Sparkles, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight,
-  ScanLine, Building2, CheckSquare
+  ScanLine, Building2, CheckSquare, Box
 } from 'lucide-react';
 import SearchableSelect from './SearchableSelect';
 import ShamsiDatePicker from './ShamsiDatePicker';
@@ -45,6 +45,22 @@ import {
 import CopyFromPeriodModal from './ui/CopyFromPeriodModal';
 import { CopySectionKey } from '../utils/periodCopyEngine';
 import { useErpFeedback } from './ui/ToastContext';
+import { ItemExtendedSpecsFields } from './ItemExtendedSpecsFields';
+import {
+  DEFAULT_PACKAGE_TYPES,
+  DEFAULT_PURCHASE_UNITS,
+  calculateAutoRecipeConsumptionFactor,
+  countItemExtendedSpecs,
+  formatShelfLifeLabel,
+  getAllergenLabel,
+  isPackageTypeDef,
+  isPrimaryUnitDef,
+  isPurchaseUnitDef,
+  parseAllergensFromExcel,
+  parseRecipeUnitFromExcel,
+  parseShelfLifeFromExcel,
+  parseStorageTypeFromExcel,
+} from '../shared/itemSpecs';
 
 // Utility to round numbers to at most 2 decimal places
 export function roundTo2Decimals(val: number | undefined | null): number {
@@ -467,12 +483,17 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId }: ItemM
   const itemBarcodeScanInputRef = React.useRef<HTMLInputElement>(null);
   const itemNameInputRef = React.useRef<HTMLInputElement>(null);
   const itemBarcodeScanDebounceRef = React.useRef<number | null>(null);
+  const [showExtendedSpecsInForm, setShowExtendedSpecsInForm] = useState(false);
+  const [specsModalItem, setSpecsModalItem] = useState<Item | null>(null);
+  const [specsModalDraft, setSpecsModalDraft] = useState<Partial<Item>>({});
   const [newItem, setNewItem] = useState<Partial<Item>>({
     code: '',
     accountId: '',
     name: '',
     categoryId: categories[0]?.id || '',
     unit: 'کیلوگرم' as any,
+    purchaseUnit: '',
+    purchaseConversionFactor: 1,
     barcode: '',
     systemBarcode: '',
     packageType: 'کارتن',
@@ -481,7 +502,19 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId }: ItemM
     reorderThreshold: 10,
     price: 0,
     isActive: true,
-    warehouse: ''
+    warehouse: '',
+    brandName: '',
+    containerWeightGrams: 0,
+    storageType: '',
+    shelfLifePreset: '',
+    shelfLifeCustomDays: undefined,
+    isAllergenic: false,
+    allergens: [],
+    technicalSpecs: '',
+    usableInRecipe: true,
+    standardWastePercent: 0,
+    recipeConsumptionUnit: undefined,
+    recipeConsumptionFactor: 1
   });
 
   const focusItemBarcodeScannerInput = React.useCallback(() => {
@@ -560,6 +593,8 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId }: ItemM
         name: '',
         categoryId: categories[0]?.id || '',
         unit: 'کیلویی',
+        purchaseUnit: '',
+        purchaseConversionFactor: 1,
         barcode: normalized,
         systemBarcode: '',
         packageType: 'کارتن',
@@ -568,7 +603,19 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId }: ItemM
         reorderThreshold: 10,
         price: 0,
         isActive: true,
-        warehouse: ''
+        warehouse: '',
+        brandName: '',
+        containerWeightGrams: 0,
+        storageType: '',
+        shelfLifePreset: '',
+        shelfLifeCustomDays: undefined,
+        isAllergenic: false,
+        allergens: [],
+        technicalSpecs: '',
+        usableInRecipe: true,
+        standardWastePercent: 0,
+        recipeConsumptionUnit: undefined,
+        recipeConsumptionFactor: 1
       });
       setItemBarcodeScanValue('');
       setItemBarcodeScanFeedback({
@@ -654,11 +701,30 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId }: ItemM
     setCatalogPage(1);
   }, [itemSearch, itemCategoryFilter, itemWarehouseFilter]);
 
-  // Units of Measurement list state (strictly isolated by activePeriodId)
+  // Units of Measurement list state (strictly isolated by activePeriodId, separated into primary, purchase & package types)
   const unitsOfMeasurementList = useMemo(() => {
     return (db.unitsOfMeasurement || []).filter(u => u.periodId === activePeriodId);
   }, [db.unitsOfMeasurement, activePeriodId]);
 
+  const primaryUnitsList = useMemo(() => {
+    return unitsOfMeasurementList.filter(isPrimaryUnitDef);
+  }, [unitsOfMeasurementList]);
+
+  const purchaseUnitsList = useMemo(() => {
+    return unitsOfMeasurementList.filter(isPurchaseUnitDef);
+  }, [unitsOfMeasurementList]);
+
+  const packageTypesList = useMemo(() => {
+    return unitsOfMeasurementList.filter(isPackageTypeDef);
+  }, [unitsOfMeasurementList]);
+
+  const effectivePackageTypeOptions = useMemo(() => {
+    const names = packageTypesList.map(p => p.name).filter(Boolean);
+    if (names.length > 0) return Array.from(new Set(names));
+    return ['کارتن', 'گونی', 'سطل', 'حلب'];
+  }, [packageTypesList]);
+
+  const [unitSubTab, setUnitSubTab] = useState<'primary' | 'purchase' | 'package'>('primary');
   const [unitSearch, setUnitSearch] = useState('');
   const [editingUnit, setEditingUnit] = useState<UnitOfMeasurement | null>(null);
   const [newUnit, setNewUnit] = useState<{ name: string; symbol: string; description: string }>({
@@ -667,79 +733,157 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId }: ItemM
     description: ''
   });
 
+  const activeUnitsList =
+    unitSubTab === 'purchase'
+      ? purchaseUnitsList
+      : unitSubTab === 'package'
+      ? packageTypesList
+      : primaryUnitsList;
+
   const searchedUnits = useMemo(() => {
-    if (!unitSearch) return unitsOfMeasurementList;
-    return unitsOfMeasurementList.filter(u => 
-      matchPersianString(u.name, unitSearch) || 
+    if (!unitSearch) return activeUnitsList;
+    return activeUnitsList.filter(u =>
+      matchPersianString(u.name, unitSearch) ||
       (u.symbol && matchPersianString(u.symbol, unitSearch)) ||
       (u.description && matchPersianString(u.description, unitSearch))
     );
-  }, [unitsOfMeasurementList, unitSearch]);
+  }, [activeUnitsList, unitSearch]);
+
+  const getUnitTypeLabel = (t?: 'primary' | 'purchase' | 'package') =>
+    t === 'purchase' ? 'واحد خرید کالا' : t === 'package' ? 'نوع بسته‌بندی' : 'واحد سنجش اصلی';
 
   const handleAddOrUpdateUnit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newUnit.name.trim() && !editingUnit?.name.trim()) {
-      toast('لطفاً عنوان واحد سنجش اصلی را وارد کنید.', 'error');
+    const activeLabel = getUnitTypeLabel(unitSubTab);
+    const rawName = (editingUnit ? editingUnit.name : newUnit.name).trim();
+    if (!rawName) {
+      toast(`لطفاً عنوان ${activeLabel} را وارد کنید.`, 'error');
+      return;
+    }
+
+    const duplicate = activeUnitsList.some(
+      u => (!editingUnit || u.id !== editingUnit.id) && u.name.trim().toLowerCase() === rawName.toLowerCase()
+    );
+    if (duplicate) {
+      toast(`${activeLabel} «${rawName}» قبلاً در این دوره ثبت شده است.`, 'error');
       return;
     }
 
     const allUnits = db.unitsOfMeasurement || [];
     let updatedUnits = [...allUnits];
     if (editingUnit) {
-      updatedUnits = updatedUnits.map(u => u.id === editingUnit.id ? { ...editingUnit, periodId: activePeriodId, name: editingUnit.name.trim() } : u);
+      updatedUnits = updatedUnits.map(u =>
+        u.id === editingUnit.id
+          ? {
+              ...editingUnit,
+              periodId: activePeriodId,
+              name: rawName,
+              unitType: editingUnit.unitType || unitSubTab,
+            }
+          : u
+      );
       setEditingUnit(null);
     } else {
+      const idPrefix = unitSubTab === 'purchase' ? 'punit' : unitSubTab === 'package' ? 'pkgtype' : 'unit';
+      const defaultDesc =
+        unitSubTab === 'purchase'
+          ? 'واحد خرید کالا از تأمین‌کننده'
+          : unitSubTab === 'package'
+          ? 'نوع بسته‌بندی تحویلی و انبارداری کالا'
+          : 'واحد سنجش اصلی انبار';
       const newObj: UnitOfMeasurement = {
-        id: nextSimpleId(allUnits, 'unit'),
+        id: nextSimpleId(allUnits, idPrefix),
         periodId: activePeriodId,
-        name: newUnit.name.trim(),
-        symbol: newUnit.symbol.trim() || 'واحد',
-        description: newUnit.description.trim() || 'واحد سنجش انبار',
-        isActive: true
+        name: rawName,
+        symbol: newUnit.symbol.trim() || (unitSubTab === 'package' ? 'pkg' : 'واحد'),
+        description: newUnit.description.trim() || defaultDesc,
+        isActive: true,
+        unitType: unitSubTab,
       };
       updatedUnits.push(newObj);
       setNewUnit({ name: '', symbol: '', description: '' });
     }
 
     onUpdateDb({ ...db, unitsOfMeasurement: updatedUnits });
-    toast('اطلاعات واحد سنجش با موفقیت ذخیره شد.', 'success');
+    toast(`اطلاعات ${activeLabel} با موفقیت ذخیره شد.`, 'success');
   };
 
   const handleDeleteUnit = (unitId: string) => {
     const targetUnit = unitsOfMeasurementList.find(u => u.id === unitId);
     if (!targetUnit) return;
+    const label = getUnitTypeLabel(targetUnit.unitType);
     askConfirm(
-      'حذف واحد سنجش اصلی',
-      `آیا از حذف واحد سنجش "${targetUnit.name}" اطمینان دارید؟`,
+      `حذف ${label}`,
+      `آیا از حذف ${label} "${targetUnit.name}" اطمینان دارید؟`,
       () => {
         const updated = (db.unitsOfMeasurement || []).filter(u => u.id !== unitId);
         onUpdateDb({ ...db, unitsOfMeasurement: updated });
-        toast('واحد سنجش با موفقیت حذف شد.', 'info');
+        toast(`${label} با موفقیت حذف شد.`, 'info');
       }
     );
   };
 
   const handleResetDefaultUnits = () => {
-    askConfirm(
-      'ایجاد واحدهای سنجش استاندارد در این دوره',
-      'آیا مایل به بازنشانی واحدهای سنجش این دوره به حالت اولیه استاندارد انبار هستید؟',
-      () => {
-        const otherPeriodUnits = (db.unitsOfMeasurement || []).filter(u => u.periodId !== activePeriodId);
-        const genUnitId = createSimpleIdGenerator(otherPeriodUnits, 'unit');
-        const defaultUnits: UnitOfMeasurement[] = [
-          { id: genUnitId(), periodId: activePeriodId, name: 'کیلوگرم', symbol: 'kg', description: 'واحد سنجش وزنی اصلی انبار', isActive: true },
-          { id: genUnitId(), periodId: activePeriodId, name: 'عدد', symbol: 'pcs', description: 'واحد شمارش عددی محصولات و کالاها', isActive: true },
-          { id: genUnitId(), periodId: activePeriodId, name: 'لیتر', symbol: 'L', description: 'واحد سنجش حجم مایعات روغن و اسانس', isActive: true },
-          { id: genUnitId(), periodId: activePeriodId, name: 'بسته', symbol: 'pack', description: 'بسته‌بندی‌های چندتایی و پک', isActive: true },
-          { id: genUnitId(), periodId: activePeriodId, name: 'گرم', symbol: 'g', description: 'واحد مصرفی جزئی فرمولاسیون تولید', isActive: true },
-          { id: genUnitId(), periodId: activePeriodId, name: 'متر', symbol: 'm', description: 'طول نایلون و لفاف', isActive: true },
-          { id: genUnitId(), periodId: activePeriodId, name: 'کارتن', symbol: 'box', description: 'کارتن‌های مادر تحویلی', isActive: true },
-          { id: genUnitId(), periodId: activePeriodId, name: 'گونی', symbol: 'sack', description: 'گونی و کیسه مواد اولیه خام', isActive: true }
-        ];
-        onUpdateDb({ ...db, unitsOfMeasurement: [...otherPeriodUnits, ...defaultUnits] });
-        toast('واحدهای سنجش استاندارد در این دوره ثبت شدند.', 'success');
-      }
-    );
+    const isPurchase = unitSubTab === 'purchase';
+    const isPackage = unitSubTab === 'package';
+    const confirmTitle = isPurchase
+      ? 'ایجاد واحدهای خرید استاندارد در این دوره'
+      : isPackage
+      ? 'ایجاد انواع بسته‌بندی استاندارد در این دوره'
+      : 'ایجاد واحدهای سنجش استاندارد در این دوره';
+    const confirmMessage = isPurchase
+      ? 'آیا مایل به بازنشانی واحدهای خرید کالا (کارتن، گونی، بسته، سطل، حلب و...) در این دوره هستید؟ سایر بخش‌ها بدون تغییر می‌مانند.'
+      : isPackage
+      ? 'آیا مایل به بازنشانی انواع بسته‌بندی کالا (کارتن، گونی، سطل، حلب، جعبه، بطری و...) در این دوره هستید؟ سایر بخش‌ها بدون تغییر می‌مانند.'
+      : 'آیا مایل به بازنشانی واحدهای سنجش اصلی این دوره به حالت استاندارد هستید؟ سایر بخش‌ها بدون تغییر می‌مانند.';
+
+    askConfirm(confirmTitle, confirmMessage, () => {
+      const preserved = (db.unitsOfMeasurement || []).filter(u => {
+        if (u.periodId !== activePeriodId) return true;
+        if (isPurchase) return !isPurchaseUnitDef(u);
+        if (isPackage) return !isPackageTypeDef(u);
+        return !isPrimaryUnitDef(u);
+      });
+      const idPrefix = isPurchase ? 'punit' : isPackage ? 'pkgtype' : 'unit';
+      const genUnitId = createSimpleIdGenerator(preserved, idPrefix);
+      const defaults: UnitOfMeasurement[] = isPurchase
+        ? DEFAULT_PURCHASE_UNITS.map(u => ({
+            id: genUnitId(),
+            periodId: activePeriodId,
+            name: u.name,
+            symbol: u.symbol,
+            description: u.description,
+            isActive: true,
+            unitType: 'purchase',
+          }))
+        : isPackage
+        ? DEFAULT_PACKAGE_TYPES.map(u => ({
+            id: genUnitId(),
+            periodId: activePeriodId,
+            name: u.name,
+            symbol: u.symbol,
+            description: u.description,
+            isActive: true,
+            unitType: 'package',
+          }))
+        : [
+            { id: genUnitId(), periodId: activePeriodId, name: 'کیلوگرم', symbol: 'kg', description: 'واحد سنجش وزنی اصلی انبار', isActive: true, unitType: 'primary' },
+            { id: genUnitId(), periodId: activePeriodId, name: 'عدد', symbol: 'pcs', description: 'واحد شمارش عددی محصولات و کالاها', isActive: true, unitType: 'primary' },
+            { id: genUnitId(), periodId: activePeriodId, name: 'لیتر', symbol: 'L', description: 'واحد سنجش حجم مایعات روغن و اسانس', isActive: true, unitType: 'primary' },
+            { id: genUnitId(), periodId: activePeriodId, name: 'بسته', symbol: 'pack', description: 'بسته‌بندی‌های چندتایی و پک', isActive: true, unitType: 'primary' },
+            { id: genUnitId(), periodId: activePeriodId, name: 'گرم', symbol: 'g', description: 'واحد مصرفی جزئی فرمولاسیون تولید', isActive: true, unitType: 'primary' },
+            { id: genUnitId(), periodId: activePeriodId, name: 'متر', symbol: 'm', description: 'طول نایلون و لفاف', isActive: true, unitType: 'primary' },
+          ];
+      onUpdateDb({ ...db, unitsOfMeasurement: [...preserved, ...defaults] });
+      toast(
+        isPurchase
+          ? 'واحدهای خرید استاندارد کالا در این دوره ثبت شدند.'
+          : isPackage
+          ? 'انواع بسته‌بندی استاندارد کالا در این دوره ثبت شدند.'
+          : 'واحدهای سنجش اصلی استاندارد در این دوره ثبت شدند.',
+        'success'
+      );
+    });
   };
 
   const handleBatchDeleteItems = () => {
@@ -854,13 +998,15 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId }: ItemM
       }
     }
     if (itemSearch) {
-      list = list.filter(i => 
-        matchPersianString(i.name, itemSearch) || 
-        matchPersianString(i.accountId, itemSearch) || 
-        matchPersianString(i.code, itemSearch) || 
+      list = list.filter(i =>
+        matchPersianString(i.name, itemSearch) ||
+        matchPersianString(i.accountId, itemSearch) ||
+        matchPersianString(i.code, itemSearch) ||
         matchPersianString(i.barcode, itemSearch) ||
         matchPersianString(i.systemBarcode || '', itemSearch) ||
-        matchPersianString(i.warehouse || '', itemSearch)
+        matchPersianString(i.warehouse || '', itemSearch) ||
+        matchPersianString(i.brandName || '', itemSearch) ||
+        matchPersianString(i.purchaseUnit || '', itemSearch)
       );
     }
     return list;
@@ -887,9 +1033,59 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId }: ItemM
     }
     const resolvedCategoryId = hasValidCat ? String(rawCatId) : (categories[0]?.id || '');
     const rawSystemBarcode = toEnglishDigits((isEdit ? editingItem!.systemBarcode : newItem.systemBarcode) || '').trim();
+    const rawTarget = isEdit ? editingItem! : newItem;
+    const cleanPurchaseUnit = String(rawTarget.purchaseUnit || '').trim() || undefined;
+    const cleanPurchaseFactor =
+      Number(rawTarget.purchaseConversionFactor) > 0
+        ? Number(rawTarget.purchaseConversionFactor)
+        : 1;
+    const cleanContainerWeight = Math.max(0, Number(rawTarget.containerWeightGrams || 0));
+    const cleanWaste = Math.min(95, Math.max(0, Number(rawTarget.standardWastePercent || 0)));
+    const cleanIsAllergenic = Boolean(rawTarget.isAllergenic);
+    const cleanShelfPreset = rawTarget.shelfLifePreset || '';
+    const cleanRecipeFactor =
+      rawTarget.recipeConsumptionFactor !== undefined &&
+      Number(rawTarget.recipeConsumptionFactor) > 0
+        ? Number(rawTarget.recipeConsumptionFactor)
+        : rawTarget.recipeConsumptionUnit
+        ? calculateAutoRecipeConsumptionFactor(String(rawTarget.unit || ''), rawTarget.recipeConsumptionUnit)
+        : 1;
+
+    const normalizedExtendedFields: Partial<Item> = {
+      purchaseUnit: cleanPurchaseUnit,
+      purchaseConversionFactor: cleanPurchaseFactor,
+      brandName: String(rawTarget.brandName || '').trim() || undefined,
+      containerWeightGrams: cleanContainerWeight,
+      storageType: rawTarget.storageType || '',
+      shelfLifePreset: cleanShelfPreset,
+      shelfLifeCustomDays:
+        cleanShelfPreset === 'custom' && Number(rawTarget.shelfLifeCustomDays || 0) > 0
+          ? Math.round(Number(rawTarget.shelfLifeCustomDays))
+          : undefined,
+      isAllergenic: cleanIsAllergenic,
+      allergens: cleanIsAllergenic && Array.isArray(rawTarget.allergens) ? rawTarget.allergens : [],
+      technicalSpecs: String(rawTarget.technicalSpecs || '').trim() || undefined,
+      usableInRecipe: rawTarget.usableInRecipe !== false,
+      standardWastePercent: cleanWaste,
+      recipeConsumptionUnit: rawTarget.recipeConsumptionUnit || undefined,
+      recipeConsumptionFactor: cleanRecipeFactor,
+    };
+
     const targetItem = isEdit
-      ? { ...editingItem!, categoryId: resolvedCategoryId, systemBarcode: rawSystemBarcode || undefined }
-      : { ...newItem, categoryId: resolvedCategoryId, systemBarcode: rawSystemBarcode || undefined, id: stableId, periodId: activePeriodId } as Item;
+      ? {
+          ...editingItem!,
+          ...normalizedExtendedFields,
+          categoryId: resolvedCategoryId,
+          systemBarcode: rawSystemBarcode || undefined,
+        }
+      : ({
+          ...newItem,
+          ...normalizedExtendedFields,
+          categoryId: resolvedCategoryId,
+          systemBarcode: rawSystemBarcode || undefined,
+          id: stableId,
+          periodId: activePeriodId,
+        } as Item);
 
     const currentCode = (targetItem.code || '').trim();
     // Validate required fields
@@ -968,6 +1164,8 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId }: ItemM
         name: '',
         categoryId: categories[0]?.id || '',
         unit: 'کیلویی',
+        purchaseUnit: '',
+        purchaseConversionFactor: 1,
         barcode: '',
         systemBarcode: '',
         packageType: 'کارتن',
@@ -976,14 +1174,89 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId }: ItemM
         reorderThreshold: 10,
         price: 0,
         isActive: true,
-        warehouse: ''
+        warehouse: '',
+        brandName: '',
+        containerWeightGrams: 0,
+        storageType: '',
+        shelfLifePreset: '',
+        shelfLifeCustomDays: undefined,
+        isAllergenic: false,
+        allergens: [],
+        technicalSpecs: '',
+        usableInRecipe: true,
+        standardWastePercent: 0,
+        recipeConsumptionUnit: undefined,
+        recipeConsumptionFactor: 1
       });
     }
 
     onUpdateDb({ ...db, items: updatedItems, stockCounts: updatedStockCounts, productFormulas: updatedFormulas });
     setItemBarcodeScanValue('');
     setItemBarcodeScanFeedback(null);
+    setShowExtendedSpecsInForm(false);
     setIsItemFormOpen(false);
+  };
+
+  const openQuickSpecsModal = (item: Item) => {
+    setSpecsModalItem(item);
+    setSpecsModalDraft({
+      brandName: item.brandName || '',
+      containerWeightGrams: item.containerWeightGrams ?? 0,
+      storageType: item.storageType || '',
+      shelfLifePreset: item.shelfLifePreset || '',
+      shelfLifeCustomDays: item.shelfLifeCustomDays,
+      isAllergenic: Boolean(item.isAllergenic),
+      allergens: Array.isArray(item.allergens) ? [...item.allergens] : [],
+      technicalSpecs: item.technicalSpecs || '',
+      usableInRecipe: item.usableInRecipe !== false,
+      standardWastePercent: item.standardWastePercent ?? 0,
+      recipeConsumptionUnit: item.recipeConsumptionUnit,
+      recipeConsumptionFactor: item.recipeConsumptionFactor ?? 1,
+    });
+  };
+
+  const handleSaveSpecsModal = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!specsModalItem) return;
+    const cleanShelfPreset = specsModalDraft.shelfLifePreset || '';
+    const cleanIsAllergenic = Boolean(specsModalDraft.isAllergenic);
+    const cleanWaste = Math.min(95, Math.max(0, Number(specsModalDraft.standardWastePercent || 0)));
+    const cleanRecipeFactor =
+      specsModalDraft.recipeConsumptionFactor !== undefined &&
+      Number(specsModalDraft.recipeConsumptionFactor) > 0
+        ? Number(specsModalDraft.recipeConsumptionFactor)
+        : specsModalDraft.recipeConsumptionUnit
+        ? calculateAutoRecipeConsumptionFactor(String(specsModalItem.unit || ''), specsModalDraft.recipeConsumptionUnit)
+        : 1;
+
+    const updatedItems = db.items.map((it) =>
+      it.id === specsModalItem.id
+        ? {
+            ...it,
+            brandName: String(specsModalDraft.brandName || '').trim() || undefined,
+            containerWeightGrams: Math.max(0, Number(specsModalDraft.containerWeightGrams || 0)),
+            storageType: specsModalDraft.storageType || '',
+            shelfLifePreset: cleanShelfPreset,
+            shelfLifeCustomDays:
+              cleanShelfPreset === 'custom' && Number(specsModalDraft.shelfLifeCustomDays || 0) > 0
+                ? Math.round(Number(specsModalDraft.shelfLifeCustomDays))
+                : undefined,
+            isAllergenic: cleanIsAllergenic,
+            allergens:
+              cleanIsAllergenic && Array.isArray(specsModalDraft.allergens)
+                ? specsModalDraft.allergens
+                : [],
+            technicalSpecs: String(specsModalDraft.technicalSpecs || '').trim() || undefined,
+            usableInRecipe: specsModalDraft.usableInRecipe !== false,
+            standardWastePercent: cleanWaste,
+            recipeConsumptionUnit: specsModalDraft.recipeConsumptionUnit || undefined,
+            recipeConsumptionFactor: cleanRecipeFactor,
+          }
+        : it
+    );
+    onUpdateDb({ ...db, items: updatedItems });
+    toast(`مشخصات تکمیلی کالای «${specsModalItem.name}» ذخیره شد.`, 'success');
+    setSpecsModalItem(null);
   };
 
   const deleteItem = (id: string) => {
@@ -1000,62 +1273,122 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId }: ItemM
   };
 
   const exportItemsCSV = () => {
-    const headers = ['کد کالا', 'کد حسابداری', 'نام کالا', 'دسته‌بندی', 'واحد سنجش', 'بارکد', 'بسته‌بندی', 'تعداد در بسته', 'وزن هر بسته', 'آستانه هشدار موجودی', 'قیمت ریالی', 'وضعیت فعال', 'انبار', 'بارکد شناسه سیستمی'];
-    const rows = items.map(i => [
-      i.code,
-      i.accountId,
-      i.name,
-      categoryMap[i.categoryId] || 'مشترک',
-      i.unit,
-      i.barcode,
-      i.packageType,
-      i.qtyPerPackage,
-      i.weightPerPackage,
-      i.reorderThreshold,
-      i.price,
-      i.isActive ? 'فعال' : 'غیرفعال',
-      i.warehouse || '',
-      i.systemBarcode || ''
-    ]);
-    downloadCSV('Gatan_Catalog_Items', headers, rows);
+    exportRowsToExcel(
+      items.map((i) => ({
+        'کد کالا': i.code,
+        'کد حسابداری': i.accountId,
+        'نام کالا': i.name,
+        'دسته‌بندی': categoryMap[i.categoryId] || 'مشترک',
+        'واحد سنجش': i.unit,
+        'واحد خرید کالا': i.purchaseUnit || '',
+        'ضریب تبدیل واحد خرید': i.purchaseConversionFactor ?? 1,
+        'بارکد': i.barcode,
+        'بسته‌بندی': i.packageType,
+        'تعداد در بسته': i.qtyPerPackage,
+        'وزن هر بسته': i.weightPerPackage,
+        'آستانه هشدار موجودی': i.reorderThreshold,
+        'قیمت ریالی': i.price,
+        'وضعیت فعال': i.isActive ? 'فعال' : 'غیرفعال',
+        'انبار': i.warehouse || '',
+        'بارکد شناسه سیستمی': i.systemBarcode || '',
+        'نام برند': i.brandName || '',
+        'وزن ظرف/بسته‌بندی (گرم)': i.containerWeightGrams ?? 0,
+        'نوع نگهداری': i.storageType || 'تعیین نشده',
+        'مدت تاریخ انقضا': formatShelfLifeLabel(i.shelfLifePreset, i.shelfLifeCustomDays),
+        'حساسیت‌زا': i.isAllergenic ? 'بله' : 'خیر',
+        'انواع حساسیت‌زا': (i.allergens || []).map(getAllergenLabel).join('، '),
+        'مشخصات فنی': i.technicalSpecs || '',
+        'قابل مصرف در دستور تولید': i.usableInRecipe === false ? 'خیر' : 'بله',
+        'ضریب پرت استاندارد (%)': i.standardWastePercent ?? 0,
+        'واحد مصرف در دستور': i.recipeConsumptionUnit || '',
+        'ضریب مصرف در دستور': i.recipeConsumptionFactor ?? 1,
+      })),
+      'Gatan_Catalog_Items',
+      'شناسنامه کالا'
+    );
   };
 
-  const importItemsCSV = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const importItemsCSV = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
 
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      const buffer = event.target?.result as ArrayBuffer;
-      if (!buffer) return;
+    try {
+      const sheetRows = await readSpreadsheetRows(file);
+      if (sheetRows.length === 0) {
+        toast('فایل اکسل یا CSV خالی است یا سطر معتبری یافت نشد.', 'error');
+        return;
+      }
 
-      const text = decodeFileBuffer(buffer);
-      const rows = parseCSVText(text);
       const updatedItems = [...db.items];
       const genItemId = createSimpleIdGenerator(updatedItems, 'item');
       let importCount = 0;
       let updatedCount = 0;
 
-      rows.forEach((row, index) => {
-        if (index === 0 || row.length === 0) return; // headers / empty
-        const codeVal = (row[0] || '').toString().trim();
-        const accountIdVal = (row[1] || '').toString().trim();
-        if (!codeVal && !accountIdVal) return;
+      for (const row of sheetRows) {
+        const codeVal = String(pickRowField(row, ['کد کالا', 'کد اختصاصی', 'code']) ?? '').trim();
+        const accountIdVal = String(pickRowField(row, ['کد حسابداری', 'کد معین', 'accountId']) ?? '').trim();
+        if (!codeVal && !accountIdVal) continue;
 
-        // Try mapping category
-        const catName = normCat(row[3] || 'مشترک');
+        const nameVal = String(pickRowField(row, ['نام کالا', 'شرح کالا', 'عنوان کالا', 'name']) ?? '').trim();
+        const catRaw = String(pickRowField(row, ['دسته‌بندی', 'دسته بندی', 'گروه کالا', 'category']) ?? 'مشترک').trim();
+        const catName = normCat(catRaw);
         let matchedCat = categories.find(c => normCat(c.name) === catName);
         if (!matchedCat && categories.length > 0) {
           matchedCat = categories[0];
         }
 
-        const priceVal = parseNumber(row[10]) || 0;
-        const warehouseVal = row[12] ? row[12].trim() : '';
-        const systemBarcodeVal = row[13] ? toEnglishDigits(row[13]).trim() : '';
+        const unitRaw = String(pickRowField(row, ['واحد سنجش', 'واحد سنجش اصلی', 'واحد اصلی', 'unit']) ?? '').trim();
+        const purchaseUnitRaw = String(pickRowField(row, ['واحد خرید کالا', 'واحد خرید', 'purchaseUnit']) ?? '').trim();
+        const purchaseFactorRaw = pickRowField(row, ['ضریب تبدیل واحد خرید', 'ضریب خرید', 'purchaseConversionFactor']);
+        const barcodeVal = String(pickRowField(row, ['بارکد', 'شناسه بارکد', 'barcode']) ?? '').trim();
+        const pkgVal = String(pickRowField(row, ['بسته‌بندی', 'بسته بندی', 'packageType']) ?? 'کارتن').trim();
+        const qtyPerPkgVal = parseNumber(pickRowField(row, ['تعداد در بسته', 'qtyPerPackage'])) || 1;
+        const weightPerPkgVal = parseNumber(pickRowField(row, ['وزن هر بسته', 'وزن بسته', 'weightPerPackage'])) || 1;
+        const thresholdVal = parseNumber(pickRowField(row, ['آستانه هشدار موجودی', 'حد هشدار', 'reorderThreshold'])) || 10;
+        const priceVal = parseNumber(pickRowField(row, ['قیمت ریالی', 'قیمت خرید', 'قیمت پایه', 'price'])) || 0;
+        const activeRaw = String(pickRowField(row, ['وضعیت فعال', 'وضعیت', 'isActive']) ?? 'فعال').trim();
+        const warehouseVal = String(pickRowField(row, ['انبار', 'محل نگهداری', 'warehouse']) ?? '').trim();
+        const systemBarcodeVal = toEnglishDigits(
+          String(pickRowField(row, ['بارکد شناسه سیستمی', 'بارکد سیستمی', 'systemBarcode']) ?? '')
+        ).trim();
 
-        // Compare using accountId (if present). If accountId is empty, we fall back to code.
-        const duplicateIndex = updatedItems.findIndex(ui => 
-          ui.periodId === activePeriodId && 
+        // Optional extended specifications (100% backward compatible when absent)
+        const brandRaw = pickRowField(row, ['نام برند', 'برند', 'brandName']);
+        const containerWeightRaw = pickRowField(row, ['وزن ظرف/بسته‌بندی (گرم)', 'وزن ظرف', 'وزن بسته بندی گرم', 'containerWeightGrams']);
+        const storageRaw = pickRowField(row, ['نوع نگهداری', 'نگهداری', 'storageType']);
+        const shelfLifeRaw = pickRowField(row, ['مدت تاریخ انقضا', 'تاریخ انقضا', 'shelfLife']);
+        const allergenicRaw = pickRowField(row, ['حساسیت‌زا', 'حساسیت زا', 'isAllergenic']);
+        const allergensListRaw = pickRowField(row, ['انواع حساسیت‌زا', 'حساسیت‌زاها', 'allergens']);
+        const techSpecsRaw = pickRowField(row, ['مشخصات فنی', 'technicalSpecs']);
+        const usableRecipeRaw = pickRowField(row, ['قابل مصرف در دستور تولید', 'قابلیت مصرف در دستور تولید', 'usableInRecipe']);
+        const wasteRaw = pickRowField(row, ['ضریب پرت استاندارد (%)', 'ضریب پرت استاندارد', 'پرت استاندارد', 'standardWastePercent']);
+        const recipeUnitRaw = pickRowField(row, ['واحد مصرف در دستور', 'واحد مصرف', 'recipeConsumptionUnit']);
+        const recipeFactorRaw = pickRowField(row, ['ضریب مصرف در دستور', 'ضریب مصرف', 'recipeConsumptionFactor']);
+
+        const parsedShelf = shelfLifeRaw !== undefined ? parseShelfLifeFromExcel(shelfLifeRaw) : undefined;
+        const parsedAllergens = allergensListRaw !== undefined ? parseAllergensFromExcel(allergensListRaw) : undefined;
+        const parsedIsAllergenic =
+          allergenicRaw !== undefined
+            ? ['بله', 'فعال', 'true', '1', 'yes', 'دارد'].includes(String(allergenicRaw).trim().toLowerCase()) ||
+              Boolean(parsedAllergens && parsedAllergens.length > 0)
+            : undefined;
+        const parsedUsableInRecipe =
+          usableRecipeRaw !== undefined
+            ? !['خیر', 'غیرفعال', 'false', '0', 'no', 'ندارد'].includes(String(usableRecipeRaw).trim().toLowerCase())
+            : undefined;
+        const parsedRecipeUnit = recipeUnitRaw !== undefined ? parseRecipeUnitFromExcel(recipeUnitRaw) : undefined;
+        const parsedRecipeFactor =
+          recipeFactorRaw !== undefined && parseNumber(recipeFactorRaw) > 0
+            ? parseNumber(recipeFactorRaw)
+            : undefined;
+        const parsedPurchaseFactor =
+          purchaseFactorRaw !== undefined && parseNumber(purchaseFactorRaw) > 0
+            ? parseNumber(purchaseFactorRaw)
+            : undefined;
+
+        const duplicateIndex = updatedItems.findIndex(ui =>
+          ui.periodId === activePeriodId &&
           (
             (accountIdVal && ui.accountId && ui.accountId.trim() === accountIdVal) ||
             (!accountIdVal && ui.code === codeVal)
@@ -1063,59 +1396,218 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId }: ItemM
         );
 
         if (duplicateIndex >= 0) {
-          // If already registered, update ONLY the base price (قیمت ریالی / price)
-          updatedItems[duplicateIndex] = {
-            ...updatedItems[duplicateIndex],
-            price: priceVal
+          const prev = updatedItems[duplicateIndex];
+          const nextItem: Item = {
+            ...prev,
+            price: priceVal,
           };
-          if (warehouseVal) {
-            updatedItems[duplicateIndex].warehouse = warehouseVal;
+          if (warehouseVal) nextItem.warehouse = warehouseVal;
+          if (systemBarcodeVal && !prev.systemBarcode) nextItem.systemBarcode = systemBarcodeVal;
+          if (purchaseUnitRaw && purchaseUnitRaw !== 'تعیین نشده') nextItem.purchaseUnit = purchaseUnitRaw;
+          if (parsedPurchaseFactor !== undefined) nextItem.purchaseConversionFactor = parsedPurchaseFactor;
+          if (brandRaw !== undefined && String(brandRaw).trim()) nextItem.brandName = String(brandRaw).trim();
+          if (containerWeightRaw !== undefined && String(containerWeightRaw).trim() !== '') {
+            nextItem.containerWeightGrams = Math.max(0, parseNumber(containerWeightRaw) || 0);
           }
-          if (systemBarcodeVal && !updatedItems[duplicateIndex].systemBarcode) {
-            updatedItems[duplicateIndex].systemBarcode = systemBarcodeVal;
+          if (storageRaw !== undefined && String(storageRaw).trim()) {
+            nextItem.storageType = parseStorageTypeFromExcel(storageRaw);
           }
+          if (parsedShelf && parsedShelf.preset) {
+            nextItem.shelfLifePreset = parsedShelf.preset;
+            nextItem.shelfLifeCustomDays = parsedShelf.customDays;
+          }
+          if (parsedIsAllergenic !== undefined) {
+            nextItem.isAllergenic = parsedIsAllergenic;
+            if (parsedAllergens) nextItem.allergens = parsedIsAllergenic ? parsedAllergens : [];
+          }
+          if (techSpecsRaw !== undefined && String(techSpecsRaw).trim()) {
+            nextItem.technicalSpecs = String(techSpecsRaw).trim();
+          }
+          if (parsedUsableInRecipe !== undefined) nextItem.usableInRecipe = parsedUsableInRecipe;
+          if (wasteRaw !== undefined && String(wasteRaw).trim() !== '') {
+            nextItem.standardWastePercent = Math.min(95, Math.max(0, parseNumber(wasteRaw) || 0));
+          }
+          if (parsedRecipeUnit) nextItem.recipeConsumptionUnit = parsedRecipeUnit;
+          if (parsedRecipeFactor !== undefined) nextItem.recipeConsumptionFactor = parsedRecipeFactor;
+          updatedItems[duplicateIndex] = nextItem;
           updatedCount++;
         } else {
-          // Otherwise, insert as new item with simple sequential ID
-          const tempId = genItemId();
+          const resolvedUnit = unitRaw || 'کیلویی';
+          const finalRecipeFactor =
+            parsedRecipeFactor ??
+            (parsedRecipeUnit ? calculateAutoRecipeConsumptionFactor(resolvedUnit, parsedRecipeUnit) : 1);
           const item: Item = {
-            id: tempId,
+            id: genItemId(),
             periodId: activePeriodId,
             code: codeVal,
             accountId: accountIdVal,
-            name: row[2] || 'کالای وارداتی',
+            name: nameVal || 'کالای وارداتی',
             categoryId: matchedCat?.id || '',
-            unit: row[4]?.includes('عددی') ? 'عددی' : 'کیلویی',
-            barcode: row[5] || '',
+            unit: resolvedUnit,
+            purchaseUnit: purchaseUnitRaw && purchaseUnitRaw !== 'تعیین نشده' ? purchaseUnitRaw : undefined,
+            purchaseConversionFactor: parsedPurchaseFactor ?? 1,
+            barcode: barcodeVal,
             systemBarcode: systemBarcodeVal || undefined,
-            packageType: (row[6] || 'کارتن') as any,
-            qtyPerPackage: parseNumber(row[7]) || 1,
-            weightPerPackage: parseNumber(row[8]) || 1,
-            reorderThreshold: parseNumber(row[9]) || 10,
+            packageType: (pkgVal || 'کارتن') as any,
+            qtyPerPackage: qtyPerPkgVal,
+            weightPerPackage: weightPerPkgVal,
+            reorderThreshold: thresholdVal,
             price: priceVal,
-            isActive: row[11]?.includes('غیر') ? false : true,
-            warehouse: warehouseVal
+            isActive: activeRaw.includes('غیر') ? false : true,
+            warehouse: warehouseVal,
+            brandName: brandRaw !== undefined ? String(brandRaw).trim() || undefined : undefined,
+            containerWeightGrams:
+              containerWeightRaw !== undefined ? Math.max(0, parseNumber(containerWeightRaw) || 0) : 0,
+            storageType: storageRaw !== undefined ? parseStorageTypeFromExcel(storageRaw) : '',
+            shelfLifePreset: parsedShelf?.preset || '',
+            shelfLifeCustomDays: parsedShelf?.customDays,
+            isAllergenic: parsedIsAllergenic ?? false,
+            allergens: parsedIsAllergenic && parsedAllergens ? parsedAllergens : [],
+            technicalSpecs: techSpecsRaw !== undefined ? String(techSpecsRaw).trim() || undefined : undefined,
+            usableInRecipe: parsedUsableInRecipe ?? true,
+            standardWastePercent:
+              wasteRaw !== undefined ? Math.min(95, Math.max(0, parseNumber(wasteRaw) || 0)) : 0,
+            recipeConsumptionUnit: parsedRecipeUnit,
+            recipeConsumptionFactor: finalRecipeFactor,
           };
           updatedItems.push(item);
           importCount++;
         }
-      });
+      }
 
       onUpdateDb({ ...db, items: updatedItems });
-      alert(`عملیات بارگذاری اکسل پایان یافت:\nتعداد ${toPersianDigits(updatedCount)} کالا (به علت تشابه کد حسابداری) قیمت پایه به‌روزرسانی شد.\nتعداد ${toPersianDigits(importCount)} کالا جدید به سامانه افزوده گشت.`);
-    };
-    reader.readAsArrayBuffer(file);
-    e.target.value = '';
+      toast(
+        `بارگذاری انجام شد: ${toPersianDigits(importCount)} کالای جدید افزوده شد و ${toPersianDigits(updatedCount)} کالا به‌روزرسانی گردید.`,
+        'success'
+      );
+    } catch {
+      toast('خطا در خواندن فایل اکسل یا CSV شناسنامه کالا.', 'error');
+    }
   };
 
   const downloadSampleItemsCSV = () => {
-    const headers = ['کد کالا', 'کد حسابداری', 'نام کالا', 'دسته‌بندی', 'واحد سنجش', 'بارکد', 'بسته‌بندی', 'تعداد در بسته', 'وزن هر بسته', 'آستانه هشدار موجودی', 'قیمت ریالی', 'وضعیت فعال', 'انبار', 'بارکد شناسه سیستمی'];
-    const rows = [
-      ['R-101', '102030', 'آرد نول شیرینی', 'آردها', 'کیلویی', '100000000001', 'گونی', '1', '40', '10', '420000', 'فعال', 'انبار مرکزی آرد', '90000001'],
-      ['R-102', '102031', 'روغن مارگارین قنادی', 'روغن‌ها', 'کیلویی', '100000000002', 'کارتن', '1', '10', '5', '950000', 'فعال', 'سردخانه شماره ۱', '90000002'],
-      ['R-103', '102032', 'سلفون بسته‌بندی نهایی', 'لفاف و نایلون', 'عددی', '100000000003', 'رول', '1', '1', '50', '250000', 'فعال', 'سوله ملزومات', '90000003']
-    ];
-    downloadCSV('Sample_Gatan_Catalog_Items', headers, rows);
+    downloadTemplateExcel(
+      [
+        'کد کالا',
+        'کد حسابداری',
+        'نام کالا',
+        'دسته‌بندی',
+        'واحد سنجش',
+        'واحد خرید کالا',
+        'ضریب تبدیل واحد خرید',
+        'بارکد',
+        'بسته‌بندی',
+        'تعداد در بسته',
+        'وزن هر بسته',
+        'آستانه هشدار موجودی',
+        'قیمت ریالی',
+        'وضعیت فعال',
+        'انبار',
+        'بارکد شناسه سیستمی',
+        'نام برند',
+        'وزن ظرف/بسته‌بندی (گرم)',
+        'نوع نگهداری',
+        'مدت تاریخ انقضا',
+        'حساسیت‌زا',
+        'انواع حساسیت‌زا',
+        'مشخصات فنی',
+        'قابل مصرف در دستور تولید',
+        'ضریب پرت استاندارد (%)',
+        'واحد مصرف در دستور',
+        'ضریب مصرف در دستور',
+      ],
+      [
+        {
+          'کد کالا': 'R-101',
+          'کد حسابداری': '102030',
+          'نام کالا': 'آرد نول شیرینی',
+          'دسته‌بندی': 'آردها',
+          'واحد سنجش': 'کیلوگرم',
+          'واحد خرید کالا': 'گونی',
+          'ضریب تبدیل واحد خرید': 40,
+          'بارکد': '100000000001',
+          'بسته‌بندی': 'گونی',
+          'تعداد در بسته': 1,
+          'وزن هر بسته': 40,
+          'آستانه هشدار موجودی': 10,
+          'قیمت ریالی': 420000,
+          'وضعیت فعال': 'فعال',
+          'انبار': 'انبار مرکزی آرد',
+          'بارکد شناسه سیستمی': '90000001',
+          'نام برند': 'زر',
+          'وزن ظرف/بسته‌بندی (گرم)': 150,
+          'نوع نگهداری': 'خشک',
+          'مدت تاریخ انقضا': '۶ ماه (۱۸۰ روز)',
+          'حساسیت‌زا': 'بله',
+          'انواع حساسیت‌زا': 'گلوتن (گندم و غلات)',
+          'مشخصات فنی': 'پروتئین ۱۱ درصد، ویژه نان و قنادی',
+          'قابل مصرف در دستور تولید': 'بله',
+          'ضریب پرت استاندارد (%)': 2,
+          'واحد مصرف در دستور': 'گرم',
+          'ضریب مصرف در دستور': 1000,
+        },
+        {
+          'کد کالا': 'R-102',
+          'کد حسابداری': '102031',
+          'نام کالا': 'خامه قنادی پرچرب',
+          'دسته‌بندی': 'لبنیات',
+          'واحد سنجش': 'کیلوگرم',
+          'واحد خرید کالا': 'کارتن',
+          'ضریب تبدیل واحد خرید': 12,
+          'بارکد': '100000000002',
+          'بسته‌بندی': 'کارتن',
+          'تعداد در بسته': 12,
+          'وزن هر بسته': 12,
+          'آستانه هشدار موجودی': 5,
+          'قیمت ریالی': 1450000,
+          'وضعیت فعال': 'فعال',
+          'انبار': 'سردخانه شماره ۱',
+          'بارکد شناسه سیستمی': '90000002',
+          'نام برند': 'کاله',
+          'وزن ظرف/بسته‌بندی (گرم)': 45,
+          'نوع نگهداری': 'فریزری',
+          'مدت تاریخ انقضا': '۳ ماه (۹۰ روز)',
+          'حساسیت‌زا': 'بله',
+          'انواع حساسیت‌زا': 'لبنیات (شیر، کره، خامه)',
+          'مشخصات فنی': 'چربی ۳۵ درصد',
+          'قابل مصرف در دستور تولید': 'بله',
+          'ضریب پرت استاندارد (%)': 3,
+          'واحد مصرف در دستور': 'گرم',
+          'ضریب مصرف در دستور': 1000,
+        },
+        {
+          'کد کالا': 'R-103',
+          'کد حسابداری': '102032',
+          'نام کالا': 'سلفون بسته‌بندی نهایی',
+          'دسته‌بندی': 'لفاف و نایلون',
+          'واحد سنجش': 'عدد',
+          'واحد خرید کالا': '',
+          'ضریب تبدیل واحد خرید': 1,
+          'بارکد': '100000000003',
+          'بسته‌بندی': 'کارتن',
+          'تعداد در بسته': 1,
+          'وزن هر بسته': 1,
+          'آستانه هشدار موجودی': 50,
+          'قیمت ریالی': 250000,
+          'وضعیت فعال': 'فعال',
+          'انبار': 'سوله ملزومات',
+          'بارکد شناسه سیستمی': '90000003',
+          'نام برند': '',
+          'وزن ظرف/بسته‌بندی (گرم)': 0,
+          'نوع نگهداری': 'تعیین نشده',
+          'مدت تاریخ انقضا': 'تعیین نشده',
+          'حساسیت‌زا': 'خیر',
+          'انواع حساسیت‌زا': '',
+          'مشخصات فنی': '',
+          'قابل مصرف در دستور تولید': 'خیر',
+          'ضریب پرت استاندارد (%)': 0,
+          'واحد مصرف در دستور': '',
+          'ضریب مصرف در دستور': 1,
+        },
+      ],
+      'شناسنامه کالا',
+      'نمونه_شناسنامه_کالا'
+    );
   };
 
   interface PendingPriceUpdateItem {
@@ -1125,7 +1617,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId }: ItemM
     name: string;
     categoryId: string;
     unit: 'عددی' | 'کیلویی';
-    packageType: 'کارتن' | 'گونی' | 'سطل' | 'حلب';
+    packageType: string;
     qtyPerPackage: number;
     weightPerPackage: number;
     reorderThreshold: number;
@@ -1476,7 +1968,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId }: ItemM
     name: string;
     categoryId: string;
     unit: 'عددی' | 'کیلویی';
-    packageType: 'کارتن' | 'گونی' | 'سطل' | 'حلب';
+    packageType: string;
     qtyPerPackage: number;
     weightPerPackage: number;
     reorderThreshold: number;
@@ -3352,29 +3844,45 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId }: ItemM
     [purchases]
   );
 
-  // Units Excel Template / Import / Export
+  // Units Excel Template / Import / Export (supports primary, purchase & packaging types separately)
   const downloadSampleUnitsExcel = () => {
+    const isPurchase = unitSubTab === 'purchase';
+    const isPackage = unitSubTab === 'package';
     downloadTemplateExcel(
-      ['نام واحد سنجش', 'نماد اختصاری', 'توضیحات'],
-      [
-        { 'نام واحد سنجش': 'کیلوگرم', 'نماد اختصاری': 'kg', 'توضیحات': 'واحد وزنی پایه' },
-        { 'نام واحد سنجش': 'بسته', 'نماد اختصاری': 'pack', 'توضیحات': 'بسته‌بندی انبار' },
-      ],
-      'واحدهای سنجش',
-      'نمونه_واحدهای_سنجش'
+      [isPackage ? 'نام نوع بسته‌بندی' : 'نام واحد سنجش', 'نماد اختصاری', 'توضیحات'],
+      isPurchase
+        ? [
+            { 'نام واحد سنجش': 'کارتن', 'نماد اختصاری': 'ctn', 'توضیحات': 'واحد خرید کارتنی' },
+            { 'نام واحد سنجش': 'گونی', 'نماد اختصاری': 'sack', 'توضیحات': 'واحد خرید گونی و کیسه' },
+          ]
+        : isPackage
+        ? [
+            { 'نام نوع بسته‌بندی': 'کارتن', 'نماد اختصاری': 'ctn', 'توضیحات': 'بسته‌بندی کارتنی استاندارد' },
+            { 'نام نوع بسته‌بندی': 'گونی', 'نماد اختصاری': 'sack', 'توضیحات': 'بسته‌بندی گونی مواد خشک' },
+            { 'نام نوع بسته‌بندی': 'سطل', 'نماد اختصاری': 'bucket', 'توضیحات': 'بسته‌بندی سطلی' },
+          ]
+        : [
+            { 'نام واحد سنجش': 'کیلوگرم', 'نماد اختصاری': 'kg', 'توضیحات': 'واحد وزنی پایه' },
+            { 'نام واحد سنجش': 'لیتر', 'نماد اختصاری': 'L', 'توضیحات': 'واحد حجم مایعات' },
+          ],
+      isPurchase ? 'واحدهای خرید' : isPackage ? 'انواع بسته‌بندی' : 'واحدهای سنجش',
+      isPurchase ? 'نمونه_واحدهای_خرید_کالا' : isPackage ? 'نمونه_انواع_بسته_بندی' : 'نمونه_واحدهای_سنجش'
     );
   };
 
   const exportUnitsExcel = () => {
+    const isPurchase = unitSubTab === 'purchase';
+    const isPackage = unitSubTab === 'package';
     exportRowsToExcel(
       searchedUnits.map((u, idx) => ({
         'ردیف': idx + 1,
-        'نام واحد سنجش': u.name,
+        'عنوان': u.name,
         'نماد اختصاری': u.symbol || '',
+        'دسته': getUnitTypeLabel(unitSubTab),
         'توضیحات': u.description || '',
       })),
-      'واحدهای_سنجش_انبار',
-      'واحدهای سنجش'
+      isPurchase ? 'واحدهای_خرید_کالا' : isPackage ? 'انواع_بسته_بندی_کالا' : 'واحدهای_سنجش_اصلی',
+      isPurchase ? 'واحدهای خرید' : isPackage ? 'انواع بسته‌بندی' : 'واحدهای سنجش'
     );
   };
 
@@ -3389,11 +3897,27 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId }: ItemM
         return;
       }
       const existing = db.unitsOfMeasurement || [];
-      const genId = createSimpleIdGenerator(existing, 'uom');
-      const existingNames = new Set(existing.filter(u => u.periodId === activePeriodId).map(u => u.name.trim().toLowerCase()));
+      const idPrefix = unitSubTab === 'purchase' ? 'punit' : unitSubTab === 'package' ? 'pkgtype' : 'uom';
+      const genId = createSimpleIdGenerator(existing, idPrefix);
+      const existingNames = new Set(
+        activeUnitsList.map(u => u.name.trim().toLowerCase())
+      );
       const added: UnitOfMeasurement[] = [];
       for (const row of rows) {
-        const name = String(pickRowField(row, ['نام واحد سنجش', 'نام واحد', 'واحد', 'name']) || '').trim();
+        const name = String(
+          pickRowField(row, [
+            'نام نوع بسته‌بندی',
+            'نام نوع بسته بندی',
+            'نوع بسته‌بندی',
+            'بسته‌بندی',
+            'نام واحد سنجش',
+            'نام واحد خرید',
+            'نام واحد',
+            'عنوان',
+            'واحد',
+            'name',
+          ]) || ''
+        ).trim();
         if (!name || existingNames.has(name.toLowerCase())) continue;
         existingNames.add(name.toLowerCase());
         added.push({
@@ -3402,16 +3926,18 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId }: ItemM
           name,
           symbol: String(pickRowField(row, ['نماد اختصاری', 'نماد', 'symbol']) || '').trim(),
           description: String(pickRowField(row, ['توضیحات', 'description']) || '').trim(),
+          isActive: true,
+          unitType: unitSubTab,
         });
       }
       if (added.length === 0) {
-        toast('هیچ واحد سنجش جدیدی در فایل یافت نشد.', 'info');
+        toast('هیچ مورد جدیدی در فایل یافت نشد.', 'info');
         return;
       }
       onUpdateDb({ ...db, unitsOfMeasurement: [...existing, ...added] });
-      toast(`${toPersianDigits(added.length)} واحد سنجش جدید با موفقیت وارد شد.`, 'success');
+      toast(`${toPersianDigits(added.length)} ${getUnitTypeLabel(unitSubTab)} جدید وارد شد.`, 'success');
     } catch {
-      toast('خطا در خواندن فایل اکسل واحدهای سنجش.', 'error');
+      toast('خطا در خواندن فایل اکسل واحدها.', 'error');
     }
   };
 
@@ -3777,16 +4303,93 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId }: ItemM
                     id="item-unit-select"
                     className="w-full px-3 py-2 text-xs bg-zinc-950 border border-zinc-800 rounded-xl text-zinc-100 focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 hover:border-zinc-700 transition-all cursor-pointer font-bold"
                     value={editingItem ? editingItem.unit : newItem.unit}
-                    onChange={(e) => editingItem ? setEditingItem({...editingItem, unit: e.target.value as any}) : setNewItem({...newItem, unit: e.target.value as any})}
+                    onChange={(e) => {
+                      const nextUnit = e.target.value as any;
+                      if (editingItem) {
+                        const autoFactor = editingItem.recipeConsumptionUnit
+                          ? calculateAutoRecipeConsumptionFactor(nextUnit, editingItem.recipeConsumptionUnit)
+                          : editingItem.recipeConsumptionFactor;
+                        setEditingItem({ ...editingItem, unit: nextUnit, recipeConsumptionFactor: autoFactor });
+                      } else {
+                        const autoFactor = newItem.recipeConsumptionUnit
+                          ? calculateAutoRecipeConsumptionFactor(nextUnit, newItem.recipeConsumptionUnit)
+                          : newItem.recipeConsumptionFactor;
+                        setNewItem({ ...newItem, unit: nextUnit, recipeConsumptionFactor: autoFactor });
+                      }
+                    }}
                   >
-                    {unitsOfMeasurementList.map(u => (
+                    {primaryUnitsList.map(u => (
                       <option key={u.id} value={u.name} className="bg-zinc-950 text-zinc-100">
                         {u.name} {u.symbol ? `(${u.symbol})` : ''}
                       </option>
                     ))}
-                    {!unitsOfMeasurementList.some(u => u.name === 'کیلوگرم') && <option value="کیلوگرم" className="bg-zinc-950 text-zinc-100">کیلوگرم</option>}
-                    {!unitsOfMeasurementList.some(u => u.name === 'عدد') && <option value="عدد" className="bg-zinc-950 text-zinc-100">عدد</option>}
+                    {!primaryUnitsList.some(u => u.name === 'کیلوگرم') && <option value="کیلوگرم" className="bg-zinc-950 text-zinc-100">کیلوگرم</option>}
+                    {!primaryUnitsList.some(u => u.name === 'کیلویی') && (editingItem?.unit === 'کیلویی' || newItem.unit === 'کیلویی') && <option value="کیلویی" className="bg-zinc-950 text-zinc-100">کیلویی</option>}
+                    {!primaryUnitsList.some(u => u.name === 'عدد') && <option value="عدد" className="bg-zinc-950 text-zinc-100">عدد</option>}
+                    {!primaryUnitsList.some(u => u.name === 'عددی') && (editingItem?.unit === 'عددی' || newItem.unit === 'عددی') && <option value="عددی" className="bg-zinc-950 text-zinc-100">عددی</option>}
                   </select>
+                </div>
+
+                {/* 6b. Purchase Unit (defined separately in Units tab; can be unset) */}
+                <div>
+                  <label htmlFor="item-purchase-unit-select" className="block text-[11px] font-bold text-zinc-400 mb-1.5">واحد خرید کالا</label>
+                  <select
+                    id="item-purchase-unit-select"
+                    className="w-full px-3 py-2 text-xs bg-zinc-950 border border-zinc-800 rounded-xl text-zinc-100 focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 hover:border-zinc-700 transition-all cursor-pointer"
+                    value={(editingItem ? editingItem.purchaseUnit : newItem.purchaseUnit) || ''}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (editingItem) setEditingItem({ ...editingItem, purchaseUnit: val });
+                      else setNewItem({ ...newItem, purchaseUnit: val });
+                    }}
+                  >
+                    <option value="" className="bg-zinc-950 text-zinc-400">--- تعیین نشده ---</option>
+                    {purchaseUnitsList.map(u => (
+                      <option key={u.id} value={u.name} className="bg-zinc-950 text-zinc-100">
+                        {u.name} {u.symbol ? `(${u.symbol})` : ''}
+                      </option>
+                    ))}
+                    {Boolean((editingItem ? editingItem.purchaseUnit : newItem.purchaseUnit)) &&
+                      !purchaseUnitsList.some(u => u.name === (editingItem ? editingItem.purchaseUnit : newItem.purchaseUnit)) && (
+                        <option
+                          value={(editingItem ? editingItem.purchaseUnit : newItem.purchaseUnit) || ''}
+                          className="bg-zinc-950 text-zinc-100"
+                        >
+                          {editingItem ? editingItem.purchaseUnit : newItem.purchaseUnit}
+                        </option>
+                      )}
+                  </select>
+                  {purchaseUnitsList.length === 0 && (
+                    <div className="text-[10px] text-amber-500/90 mt-1">
+                      واحدهای خرید در تب «واحدهای سنجش ← واحدهای خرید کالا» تعریف می‌شوند.
+                    </div>
+                  )}
+                </div>
+
+                {/* 6c. Purchase Conversion Factor (default 1) */}
+                <div>
+                  <label htmlFor="item-purchase-factor-input" className="block text-[11px] font-bold text-zinc-400 mb-1.5">ضریب تبدیل واحد خرید کالا</label>
+                  <input
+                    id="item-purchase-factor-input"
+                    type="number"
+                    min={0.0001}
+                    step="any"
+                    onFocus={handleFocus}
+                    className="w-full px-3.5 py-2 text-xs bg-zinc-950 border border-zinc-800 rounded-xl text-zinc-100 placeholder-zinc-500 focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 hover:border-zinc-700 transition-all font-mono"
+                    value={(editingItem ? editingItem.purchaseConversionFactor : newItem.purchaseConversionFactor) ?? 1}
+                    onChange={(e) => {
+                      const val = parseNumber(e.target.value);
+                      if (editingItem) setEditingItem({ ...editingItem, purchaseConversionFactor: val > 0 ? val : 1 });
+                      else setNewItem({ ...newItem, purchaseConversionFactor: val > 0 ? val : 1 });
+                    }}
+                  />
+                  {Boolean(editingItem ? editingItem.purchaseUnit : newItem.purchaseUnit) && (
+                    <div className="text-[10px] text-zinc-500 mt-1 font-mono">
+                      هر ۱ {editingItem ? editingItem.purchaseUnit : newItem.purchaseUnit} ={' '}
+                      {toPersianDigits((editingItem ? editingItem.purchaseConversionFactor : newItem.purchaseConversionFactor) ?? 1)}{' '}
+                      {(editingItem ? editingItem.unit : newItem.unit) || 'واحد اصلی'}
+                    </div>
+                  )}
                 </div>
 
                 {/* 7. Barcode */}
@@ -3841,12 +4444,20 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId }: ItemM
                     id="item-pkg-select"
                     className="w-full px-3 py-2 text-xs bg-zinc-950 border border-zinc-800 rounded-xl text-zinc-100 focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 hover:border-zinc-700 transition-all cursor-pointer"
                     value={editingItem ? editingItem.packageType : newItem.packageType}
-                    onChange={(e) => editingItem ? setEditingItem({...editingItem, packageType: e.target.value as any}) : setNewItem({...newItem, packageType: e.target.value as any})}
+                    onChange={(e) => editingItem ? setEditingItem({...editingItem, packageType: e.target.value}) : setNewItem({...newItem, packageType: e.target.value})}
                   >
-                    <option value="کارتن" className="bg-zinc-950 text-zinc-100">کارتن</option>
-                    <option value="گونی" className="bg-zinc-950 text-zinc-100">گونی</option>
-                    <option value="سطل" className="bg-zinc-950 text-zinc-100">سطل</option>
-                    <option value="حلب" className="bg-zinc-950 text-zinc-100">حلب</option>
+                    {effectivePackageTypeOptions.map(pkgName => (
+                      <option key={pkgName} value={pkgName} className="bg-zinc-950 text-zinc-100">{pkgName}</option>
+                    ))}
+                    {(editingItem ? editingItem.packageType : newItem.packageType) &&
+                      !effectivePackageTypeOptions.includes(editingItem ? editingItem.packageType : newItem.packageType) && (
+                        <option
+                          value={editingItem ? editingItem.packageType : newItem.packageType}
+                          className="bg-zinc-950 text-zinc-100"
+                        >
+                          {editingItem ? editingItem.packageType : newItem.packageType}
+                        </option>
+                      )}
                   </select>
                 </div>
 
@@ -3910,6 +4521,54 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId }: ItemM
                   />
                 </div>
               </div>
+
+              {/* Collapsible Optional Extended Specifications Toggle */}
+              {(() => {
+                const activeFormTarget = editingItem || newItem;
+                const filledSpecsCount = countItemExtendedSpecs(activeFormTarget);
+                return (
+                  <div className="space-y-3 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setShowExtendedSpecsInForm(prev => !prev)}
+                      className={`w-full flex items-center justify-between gap-2 px-4 py-2.5 rounded-xl border text-xs font-bold transition-all cursor-pointer ${
+                        showExtendedSpecsInForm
+                          ? 'bg-zinc-900 border-rose-500/40 text-zinc-100'
+                          : 'bg-zinc-950/70 border-zinc-800 text-zinc-300 hover:border-zinc-700 hover:text-white'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2">
+                        <SlidersHorizontal className="h-4 w-4 text-rose-400" />
+                        <span>مشخصات تکمیلی، نگهداری، حساسیت‌زا و دستور تولید (اختیاری)</span>
+                        {filledSpecsCount > 0 && (
+                          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/15 border border-emerald-500/30 text-emerald-300">
+                            {toPersianDigits(filledSpecsCount)} مورد تکمیل‌شده
+                          </span>
+                        )}
+                      </span>
+                      {showExtendedSpecsInForm ? (
+                        <ChevronUp className="h-4 w-4 text-zinc-400" />
+                      ) : (
+                        <ChevronDown className="h-4 w-4 text-zinc-400" />
+                      )}
+                    </button>
+
+                    {showExtendedSpecsInForm && (
+                      <ItemExtendedSpecsFields
+                        value={activeFormTarget}
+                        primaryUnit={String(activeFormTarget.unit || '')}
+                        onChange={(patch) => {
+                          if (editingItem) {
+                            setEditingItem({ ...editingItem, ...patch });
+                          } else {
+                            setNewItem({ ...newItem, ...patch });
+                          }
+                        }}
+                      />
+                    )}
+                  </div>
+                );
+              })()}
 
               {/* Bottom Row: Active Checkbox & Actions */}
               <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 pt-3 border-t border-zinc-800/80">
@@ -4151,11 +4810,11 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId }: ItemM
                         className="w-full bg-zinc-950 border border-zinc-700 text-zinc-100 text-xs px-3 py-2 rounded-xl focus:outline-none focus:border-sky-500 cursor-pointer font-bold"
                       >
                         <option value="__keep__">-- بدون تغییر واحد سنجش --</option>
-                        {unitsOfMeasurementList.map(u => (
+                        {primaryUnitsList.map(u => (
                           <option key={u.id} value={u.name}>{u.name} {u.symbol ? `(${u.symbol})` : ''}</option>
                         ))}
-                        {!unitsOfMeasurementList.some(u => u.name === 'کیلویی') && <option value="کیلویی">کیلویی</option>}
-                        {!unitsOfMeasurementList.some(u => u.name === 'عددی') && <option value="عددی">عددی</option>}
+                        {!primaryUnitsList.some(u => u.name === 'کیلویی') && <option value="کیلویی">کیلویی</option>}
+                        {!primaryUnitsList.some(u => u.name === 'عددی') && <option value="عددی">عددی</option>}
                       </select>
                     </div>
 
@@ -4246,12 +4905,14 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId }: ItemM
                               <select 
                                 className="px-2 py-1 bg-zinc-900 border border-amber-500/30 rounded text-zinc-200 focus:outline-none focus:border-amber-500 text-[10px]"
                                 value={item.packageType}
-                                onChange={(e) => handleUnmatchedCatalogItemChange(idx, 'packageType', e.target.value as any)}
+                                onChange={(e) => handleUnmatchedCatalogItemChange(idx, 'packageType', e.target.value)}
                               >
-                                <option value="کارتن">کارتن</option>
-                                <option value="گونی">گونی</option>
-                                <option value="سطل">سطل</option>
-                                <option value="حلب">حلب</option>
+                                {effectivePackageTypeOptions.map(pkgName => (
+                                  <option key={pkgName} value={pkgName}>{pkgName}</option>
+                                ))}
+                                {item.packageType && !effectivePackageTypeOptions.includes(item.packageType) && (
+                                  <option value={item.packageType}>{item.packageType}</option>
+                                )}
                               </select>
                             </td>
                             <td className="px-1 py-2 text-center">
@@ -4462,7 +5123,14 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId }: ItemM
                                       </span>
                                     </td>
                                     <td className="px-3.5 py-4 text-zinc-400 text-xs font-semibold">{i.warehouse || '-'}</td>
-                                    <td className="px-3.5 py-4 text-xs text-zinc-400">{i.unit} <span className="text-zinc-500">({i.packageType})</span></td>
+                                    <td className="px-3.5 py-4 text-xs text-zinc-400">
+                                      <div>{i.unit} <span className="text-zinc-500">({i.packageType})</span></div>
+                                      {i.purchaseUnit && (
+                                        <div className="text-[10px] text-amber-400/90 mt-0.5 font-mono">
+                                          خرید: {i.purchaseUnit} (×{toPersianDigits(i.purchaseConversionFactor ?? 1)})
+                                        </div>
+                                      )}
+                                    </td>
                                     <td className="px-3.5 py-4 text-left font-mono font-extrabold text-[#fafafa]">{formatWithCommas(i.price)}</td>
                                     <td className="px-3.5 py-4 text-center">
                                       {i.isActive ? (
@@ -4477,9 +5145,24 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId }: ItemM
                                       )}
                                     </td>
                                     <td className="px-3.5 py-4 text-center">
-                                      <div className="flex justify-center gap-2">
+                                      <div className="flex justify-center gap-1.5">
                                         <button
-                                          onClick={() => { setEditingItem(i); setIsItemFormOpen(true); }}
+                                          type="button"
+                                          onClick={() => openQuickSpecsModal(i)}
+                                          className={`p-1 px-2 border rounded-lg transition-all cursor-pointer inline-flex items-center gap-1 text-[10px] font-bold ${
+                                            countItemExtendedSpecs(i) > 0
+                                              ? 'border-emerald-500/35 bg-emerald-950/30 text-emerald-300 hover:bg-emerald-900/40'
+                                              : 'border-zinc-800 bg-zinc-900 hover:bg-zinc-800 text-zinc-400 hover:text-white'
+                                          }`}
+                                          title="مشاهده و ویرایش مشخصات تکمیلی، نگهداری و دستور تولید"
+                                        >
+                                          <SlidersHorizontal className="h-3.5 w-3.5" />
+                                          {countItemExtendedSpecs(i) > 0 && (
+                                            <span>{toPersianDigits(countItemExtendedSpecs(i))}</span>
+                                          )}
+                                        </button>
+                                        <button
+                                          onClick={() => { setEditingItem(i); setShowExtendedSpecsInForm(false); setIsItemFormOpen(true); }}
                                           className="p-1 px-2 border border-zinc-800 bg-zinc-900 hover:bg-zinc-800 text-zinc-400 hover:text-white rounded-lg transition-all cursor-pointer"
                                           title="ویرایش کالا"
                                         >
@@ -4588,7 +5271,14 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId }: ItemM
                                       </span>
                                     </td>
                                     <td className="px-3.5 py-4 text-sky-300 text-xs font-bold">{i.warehouse || '-'}</td>
-                                    <td className="px-3.5 py-4 text-xs text-zinc-400">{i.unit} <span className="text-zinc-500">({i.packageType})</span></td>
+                                    <td className="px-3.5 py-4 text-xs text-zinc-400">
+                                      <div>{i.unit} <span className="text-zinc-500">({i.packageType})</span></div>
+                                      {i.purchaseUnit && (
+                                        <div className="text-[10px] text-amber-400/90 mt-0.5 font-mono">
+                                          خرید: {i.purchaseUnit} (×{toPersianDigits(i.purchaseConversionFactor ?? 1)})
+                                        </div>
+                                      )}
+                                    </td>
                                     <td className="px-3.5 py-4 text-left font-mono font-extrabold text-[#fafafa]">{formatWithCommas(i.price)}</td>
                                     <td className="px-3.5 py-4 text-center">
                                       {i.isActive ? (
@@ -4603,9 +5293,24 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId }: ItemM
                                       )}
                                     </td>
                                     <td className="px-3.5 py-4 text-center">
-                                      <div className="flex justify-center gap-2">
+                                      <div className="flex justify-center gap-1.5">
                                         <button
-                                          onClick={() => { setEditingItem(i); setIsItemFormOpen(true); }}
+                                          type="button"
+                                          onClick={() => openQuickSpecsModal(i)}
+                                          className={`p-1 px-2 border rounded-lg transition-all cursor-pointer inline-flex items-center gap-1 text-[10px] font-bold ${
+                                            countItemExtendedSpecs(i) > 0
+                                              ? 'border-emerald-500/35 bg-emerald-950/30 text-emerald-300 hover:bg-emerald-900/40'
+                                              : 'border-zinc-800 bg-zinc-900 hover:bg-zinc-800 text-zinc-400 hover:text-white'
+                                          }`}
+                                          title="مشاهده و ویرایش مشخصات تکمیلی، نگهداری و دستور تولید"
+                                        >
+                                          <SlidersHorizontal className="h-3.5 w-3.5" />
+                                          {countItemExtendedSpecs(i) > 0 && (
+                                            <span>{toPersianDigits(countItemExtendedSpecs(i))}</span>
+                                          )}
+                                        </button>
+                                        <button
+                                          onClick={() => { setEditingItem(i); setShowExtendedSpecsInForm(false); setIsItemFormOpen(true); }}
                                           className="p-1 px-2 border border-zinc-800 bg-zinc-900 hover:bg-zinc-800 text-zinc-400 hover:text-white rounded-lg transition-all cursor-pointer"
                                           title="ویرایش کالا"
                                         >
@@ -4660,7 +5365,14 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId }: ItemM
                               </span>
                             </td>
                             <td className="px-3.5 py-4.5 text-zinc-400 text-xs font-semibold">{i.warehouse || '-'}</td>
-                            <td className="px-3.5 py-4.5 text-xs text-zinc-400">{i.unit} <span className="text-zinc-500">({i.packageType})</span></td>
+                            <td className="px-3.5 py-4.5 text-xs text-zinc-400">
+                              <div>{i.unit} <span className="text-zinc-500">({i.packageType})</span></div>
+                              {i.purchaseUnit && (
+                                <div className="text-[10px] text-amber-400/90 mt-0.5 font-mono">
+                                  خرید: {i.purchaseUnit} (×{toPersianDigits(i.purchaseConversionFactor ?? 1)})
+                                </div>
+                              )}
+                            </td>
                             <td className="px-3.5 py-4.5 text-left font-mono font-extrabold text-[#fafafa]">{formatWithCommas(i.price)}</td>
                             <td className="px-3.5 py-4.5 text-center">
                               {i.isActive ? (
@@ -4675,9 +5387,24 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId }: ItemM
                               )}
                             </td>
                             <td className="px-3.5 py-4.5 text-center">
-                              <div className="flex justify-center gap-2">
+                              <div className="flex justify-center gap-1.5">
                                 <button
-                                  onClick={() => { setEditingItem(i); setIsItemFormOpen(true); }}
+                                  type="button"
+                                  onClick={() => openQuickSpecsModal(i)}
+                                  className={`p-1 px-2 border rounded-lg transition-all cursor-pointer inline-flex items-center gap-1 text-[10px] font-bold ${
+                                    countItemExtendedSpecs(i) > 0
+                                      ? 'border-emerald-500/35 bg-emerald-950/30 text-emerald-300 hover:bg-emerald-900/40'
+                                      : 'border-zinc-800 bg-zinc-900 hover:bg-zinc-800 text-zinc-400 hover:text-white'
+                                  }`}
+                                  title="مشاهده و ویرایش مشخصات تکمیلی، نگهداری و دستور تولید"
+                                >
+                                  <SlidersHorizontal className="h-3.5 w-3.5" />
+                                  {countItemExtendedSpecs(i) > 0 && (
+                                    <span>{toPersianDigits(countItemExtendedSpecs(i))}</span>
+                                  )}
+                                </button>
+                                <button
+                                  onClick={() => { setEditingItem(i); setShowExtendedSpecsInForm(false); setIsItemFormOpen(true); }}
                                   className="p-1 px-2 border border-zinc-800 bg-zinc-900 hover:bg-zinc-800 text-zinc-400 hover:text-white rounded-lg transition-all cursor-pointer"
                                   title="ویرایش کالا"
                                 >
@@ -4841,23 +5568,121 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId }: ItemM
 
       {/* ==================== TAB: UNITS OF MEASUREMENT ==================== */}
       {activeTab === 'units' && (
-        <div className="space-y-6 animate-fade-in">
+        <div className="space-y-5 animate-fade-in">
+          {/* Segmented Sub-Tabs: Primary Units vs Purchase Units vs Packaging Types */}
+          <div className="flex flex-wrap items-center justify-between gap-3 bg-zinc-900/50 border border-zinc-800 rounded-2xl p-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setUnitSubTab('primary');
+                  setEditingUnit(null);
+                  setUnitSearch('');
+                }}
+                className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                  unitSubTab === 'primary'
+                    ? 'bg-rose-600 text-white shadow-md'
+                    : 'bg-zinc-950 border border-zinc-800 text-zinc-300 hover:text-white hover:bg-zinc-800'
+                }`}
+              >
+                <Scale className="h-3.5 w-3.5" />
+                <span>واحدهای سنجش اصلی</span>
+                <span className="px-1.5 py-0.5 rounded-md text-[10px] bg-black/25 font-mono">
+                  {toPersianDigits(primaryUnitsList.length)}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setUnitSubTab('purchase');
+                  setEditingUnit(null);
+                  setUnitSearch('');
+                }}
+                className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                  unitSubTab === 'purchase'
+                    ? 'bg-amber-600 text-white shadow-md'
+                    : 'bg-zinc-950 border border-zinc-800 text-zinc-300 hover:text-white hover:bg-zinc-800'
+                }`}
+              >
+                <Package className="h-3.5 w-3.5" />
+                <span>واحدهای خرید کالا (جداگانه)</span>
+                <span className="px-1.5 py-0.5 rounded-md text-[10px] bg-black/25 font-mono">
+                  {toPersianDigits(purchaseUnitsList.length)}
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setUnitSubTab('package');
+                  setEditingUnit(null);
+                  setUnitSearch('');
+                }}
+                className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                  unitSubTab === 'package'
+                    ? 'bg-indigo-600 text-white shadow-md'
+                    : 'bg-zinc-950 border border-zinc-800 text-zinc-300 hover:text-white hover:bg-zinc-800'
+                }`}
+              >
+                <Box className="h-3.5 w-3.5" />
+                <span>انواع بسته‌بندی</span>
+                <span className="px-1.5 py-0.5 rounded-md text-[10px] bg-black/25 font-mono">
+                  {toPersianDigits(packageTypesList.length)}
+                </span>
+              </button>
+            </div>
+            <div className="text-[11px] text-zinc-400 px-2">
+              {unitSubTab === 'purchase'
+                ? 'واحدهای خرید (مانند کارتن، گونی، سطل، شانه) به‌صورت مجزا در فیلد «واحد خرید کالا» قابل انتخاب هستند.'
+                : unitSubTab === 'package'
+                ? 'انواع بسته‌بندی تعریف‌شده در این بخش در فیلد «نوع بسته‌بندی تحویلی» شناسنامه کالا و انبارگردانی نمایش داده می‌شوند.'
+                : 'واحدهای سنجش اصلی (مانند کیلوگرم، عدد، لیتر) مبنای نگهداری موجودی و قیمت پایه کالا هستند.'}
+            </div>
+          </div>
+
           <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
             
             {/* Create/Edit Unit Form */}
             <div className="bg-zinc-900/40 border border-zinc-800 backdrop-blur-md p-6 rounded-2xl h-fit space-y-4 shadow-xl">
               <h3 className="text-xs font-black text-zinc-100 flex items-center gap-2 border-b border-zinc-800 pb-3">
-                <Ruler className="h-4.5 w-4.5 text-rose-500" />
-                {editingUnit ? 'ویرایش واحد سنجش اصلی' : 'تعریف واحد سنجش اصلی جدید'}
+                {unitSubTab === 'purchase' ? (
+                  <Package className="h-4.5 w-4.5 text-amber-500" />
+                ) : unitSubTab === 'package' ? (
+                  <Box className="h-4.5 w-4.5 text-indigo-400" />
+                ) : (
+                  <Ruler className="h-4.5 w-4.5 text-rose-500" />
+                )}
+                {editingUnit
+                  ? unitSubTab === 'purchase'
+                    ? 'ویرایش واحد خرید کالا'
+                    : unitSubTab === 'package'
+                    ? 'ویرایش نوع بسته‌بندی'
+                    : 'ویرایش واحد سنجش اصلی'
+                  : unitSubTab === 'purchase'
+                  ? 'تعریف واحد خرید کالای جدید'
+                  : unitSubTab === 'package'
+                  ? 'تعریف نوع بسته‌بندی جدید'
+                  : 'تعریف واحد سنجش اصلی جدید'}
               </h3>
               <form onSubmit={handleAddOrUpdateUnit} className="space-y-4.5">
                 <div>
-                  <label htmlFor="unit-name-input" className="block text-[11px] font-bold text-zinc-400 mb-1.5">نام واحد سنجش (الزامی)</label>
+                  <label htmlFor="unit-name-input" className="block text-[11px] font-bold text-zinc-400 mb-1.5">
+                    {unitSubTab === 'purchase'
+                      ? 'نام واحد خرید کالا (الزامی)'
+                      : unitSubTab === 'package'
+                      ? 'عنوان نوع بسته‌بندی (الزامی)'
+                      : 'نام واحد سنجش اصلی (الزامی)'}
+                  </label>
                   <input
                     id="unit-name-input"
                     type="text"
                     className="w-full px-3.5 py-2.5 text-xs bg-zinc-950 border border-zinc-800 rounded-xl text-zinc-100 placeholder-zinc-500 focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 transition-all font-bold"
-                    placeholder="مثال: کیلوگرم، عدد، لیتر، بسته"
+                    placeholder={
+                      unitSubTab === 'purchase'
+                        ? 'مثال: کارتن، گونی، سطل، حلب، بطری، شانه'
+                        : unitSubTab === 'package'
+                        ? 'مثال: کارتن، گونی، سطل، حلب، جعبه، بطری، قوطی'
+                        : 'مثال: کیلوگرم، عدد، لیتر، گرم'
+                    }
                     value={editingUnit ? editingUnit.name : newUnit.name}
                     onChange={(e) => editingUnit ? setEditingUnit({ ...editingUnit, name: e.target.value }) : setNewUnit({ ...newUnit, name: e.target.value })}
                     required
@@ -4870,19 +5695,31 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId }: ItemM
                     id="unit-symbol-input"
                     type="text"
                     className="w-full px-3.5 py-2 text-xs bg-zinc-950 border border-zinc-800 rounded-xl text-zinc-100 placeholder-zinc-500 focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 transition-all font-mono"
-                    placeholder="مثال: kg, pcs, L, pack"
+                    placeholder={
+                      unitSubTab === 'purchase'
+                        ? 'مثال: ctn, sack, bucket, tray'
+                        : unitSubTab === 'package'
+                        ? 'مثال: ctn, sack, tin, box, btl'
+                        : 'مثال: kg, pcs, L, g'
+                    }
                     value={editingUnit ? (editingUnit.symbol || '') : newUnit.symbol}
                     onChange={(e) => editingUnit ? setEditingUnit({ ...editingUnit, symbol: e.target.value }) : setNewUnit({ ...newUnit, symbol: e.target.value })}
                   />
                 </div>
 
                 <div>
-                  <label htmlFor="unit-desc-input" className="block text-[11px] font-bold text-zinc-400 mb-1.5">توضیحات و کاربرد در انبار</label>
+                  <label htmlFor="unit-desc-input" className="block text-[11px] font-bold text-zinc-400 mb-1.5">توضیحات و کاربرد</label>
                   <textarea
                     id="unit-desc-input"
                     rows={3}
                     className="w-full px-3.5 py-2 text-xs bg-zinc-950 border border-zinc-800 rounded-xl text-zinc-100 placeholder-zinc-500 focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 transition-all"
-                    placeholder="توضیحات درباره نحوه انبارگردانی یا سنجش مواد اولیه..."
+                    placeholder={
+                      unitSubTab === 'purchase'
+                        ? 'توضیحات درباره نحوه خرید و بسته‌بندی تأمین‌کننده...'
+                        : unitSubTab === 'package'
+                        ? 'توضیحات درباره جنس ظرف، ابعاد یا کاربرد در انبار...'
+                        : 'توضیحات درباره نحوه انبارگردانی یا سنجش مواد اولیه...'
+                    }
                     value={editingUnit ? (editingUnit.description || '') : newUnit.description}
                     onChange={(e) => editingUnit ? setEditingUnit({ ...editingUnit, description: e.target.value }) : setNewUnit({ ...newUnit, description: e.target.value })}
                   />
@@ -4891,16 +5728,28 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId }: ItemM
                 <div className="flex items-center gap-2 pt-2">
                   <button
                     type="submit"
-                    className="flex-1 bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold py-2.5 rounded-xl shadow-lg transition-all cursor-pointer flex items-center justify-center gap-2"
+                    className={`flex-1 text-white text-xs font-bold py-2.5 rounded-xl shadow-lg transition-all cursor-pointer flex items-center justify-center gap-2 ${
+                      unitSubTab === 'purchase'
+                        ? 'bg-amber-600 hover:bg-amber-500'
+                        : unitSubTab === 'package'
+                        ? 'bg-indigo-600 hover:bg-indigo-500'
+                        : 'bg-rose-600 hover:bg-rose-500'
+                    }`}
                   >
                     <Save className="h-4 w-4" />
-                    {editingUnit ? 'ثبت تغییرات واحد' : 'ثبت واحد سنجش جدید'}
+                    {editingUnit
+                      ? 'ثبت تغییرات'
+                      : unitSubTab === 'purchase'
+                      ? 'ثبت واحد خرید جدید'
+                      : unitSubTab === 'package'
+                      ? 'ثبت نوع بسته‌بندی جدید'
+                      : 'ثبت واحد سنجش جدید'}
                   </button>
                   {editingUnit && (
                     <button
                       type="button"
                       onClick={() => setEditingUnit(null)}
-                      className="px-4 py-2.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-300 rounded-xl text-xs font-bold transition-all"
+                      className="px-4 py-2.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-300 rounded-xl text-xs font-bold transition-all cursor-pointer"
                     >
                       انصراف
                     </button>
@@ -4914,7 +5763,12 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId }: ItemM
                   onClick={handleResetDefaultUnits}
                   className="w-full flex items-center justify-center gap-2 px-3 py-2 bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-400 hover:text-zinc-200 text-xs font-bold rounded-xl transition-all cursor-pointer"
                 >
-                  <RefreshCw className="h-3.5 w-3.5" /> بازنشانی واحدهای سنجش پیش‌فرض
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  {unitSubTab === 'purchase'
+                    ? 'ایجاد واحدهای خرید پیش‌فرض'
+                    : unitSubTab === 'package'
+                    ? 'ایجاد انواع بسته‌بندی پیش‌فرض'
+                    : 'بازنشانی واحدهای سنجش اصلی پیش‌فرض'}
                 </button>
               </div>
             </div>
@@ -4924,19 +5778,40 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId }: ItemM
               <UnifiedToolbar
                 searchValue={unitSearch}
                 onSearchChange={setUnitSearch}
-                searchPlaceholder="جستجو در واحدهای سنجش انبار..."
+                searchPlaceholder={
+                  unitSubTab === 'purchase'
+                    ? 'جستجو در واحدهای خرید کالا...'
+                    : unitSubTab === 'package'
+                    ? 'جستجو در انواع بسته‌بندی کالا...'
+                    : 'جستجو در واحدهای سنجش اصلی انبار...'
+                }
                 onDownloadTemplate={downloadSampleUnitsExcel}
                 onImportExcel={importUnitsFile}
                 importAccept=".xlsx,.xls,.csv"
                 onExportExcel={exportUnitsExcel}
-                onPrint={() => printElement('item-units-printable-section', 'فهرست واحدهای سنجش انبار')}
+                onPrint={() =>
+                  printElement(
+                    'item-units-printable-section',
+                    unitSubTab === 'purchase'
+                      ? 'فهرست واحدهای خرید کالا'
+                      : unitSubTab === 'package'
+                      ? 'فهرست انواع بسته‌بندی کالا'
+                      : 'فهرست واحدهای سنجش اصلی انبار'
+                  )
+                }
               />
 
               <div id="item-units-printable-section" className="overflow-x-auto border border-slate-800 rounded-2xl bg-slate-950/70 backdrop-blur-md">
                 <table className="min-w-full divide-y divide-slate-800 text-right">
                   <thead className="bg-slate-900/90 text-slate-400">
                     <tr>
-                      <th className="px-4 py-3.5 text-2xs font-bold tracking-wider text-zinc-400">نام واحد سنجش اصلی</th>
+                      <th className="px-4 py-3.5 text-2xs font-bold tracking-wider text-zinc-400">
+                        {unitSubTab === 'purchase'
+                          ? 'نام واحد خرید کالا'
+                          : unitSubTab === 'package'
+                          ? 'عنوان نوع بسته‌بندی'
+                          : 'نام واحد سنجش اصلی'}
+                      </th>
                       <th className="px-4 py-3.5 text-2xs font-bold tracking-wider text-zinc-400">نماد اختصاری</th>
                       <th className="px-4 py-3.5 text-2xs font-bold tracking-wider text-zinc-400">توضیحات و کاربرد</th>
                       <th className="px-4 py-3.5 text-2xs font-bold tracking-wider text-zinc-400 text-center">کالاهای تخصیصی</th>
@@ -4947,19 +5822,42 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId }: ItemM
                     {searchedUnits.length === 0 ? (
                       <tr>
                         <td colSpan={5} className="px-4 py-10 text-center text-zinc-500">
-                          هیچ واحد سنجشی تعریف یا یافت نشده است.
+                          {unitSubTab === 'purchase'
+                            ? 'هنوز واحد خریدی تعریف نشده است. می‌توانید از دکمه «ایجاد واحدهای خرید پیش‌فرض» استفاده کنید.'
+                            : unitSubTab === 'package'
+                            ? 'هنوز نوع بسته‌بندی اختصاصی تعریف نشده است (در حالت پیش‌فرض کارتن، گونی، سطل و حلب فعال هستند). می‌توانید مورد جدید ثبت کنید یا از دکمه «ایجاد انواع بسته‌بندی پیش‌فرض» استفاده کنید.'
+                            : 'هیچ واحد سنجش اصلی تعریف یا یافت نشده است.'}
                         </td>
                       </tr>
                     ) : (
                       searchedUnits.map(unit => {
-                        const linkedItemsCount = db.items.filter(i => i.unit === unit.name).length;
+                        const linkedItemsCount =
+                          unitSubTab === 'purchase'
+                            ? items.filter(i => i.purchaseUnit === unit.name).length
+                            : unitSubTab === 'package'
+                            ? items.filter(i => i.packageType === unit.name).length
+                            : items.filter(i => i.unit === unit.name).length;
                         return (
                           <tr key={unit.id} className="hover:bg-zinc-900/10 transition-colors">
                             <td className="px-4 py-4 font-bold text-white text-xs flex items-center gap-2">
-                              <Scale className="h-4 w-4 text-rose-500" />
+                              {unitSubTab === 'purchase' ? (
+                                <Package className="h-4 w-4 text-amber-500" />
+                              ) : unitSubTab === 'package' ? (
+                                <Box className="h-4 w-4 text-indigo-400" />
+                              ) : (
+                                <Scale className="h-4 w-4 text-rose-500" />
+                              )}
                               {unit.name}
                             </td>
-                            <td className="px-4 py-4 font-mono text-rose-400 text-xs font-semibold">
+                            <td
+                              className={`px-4 py-4 font-mono text-xs font-semibold ${
+                                unitSubTab === 'purchase'
+                                  ? 'text-amber-400'
+                                  : unitSubTab === 'package'
+                                  ? 'text-indigo-400'
+                                  : 'text-rose-400'
+                              }`}
+                            >
                               {unit.symbol || '-'}
                             </td>
                             <td className="px-4 py-4 text-zinc-400 text-xs max-w-xs truncate">
@@ -4976,7 +5874,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId }: ItemM
                                   type="button"
                                   onClick={() => setEditingUnit(unit)}
                                   className="text-zinc-400 hover:text-white text-xs border border-zinc-800 bg-zinc-900 hover:bg-zinc-800 p-1 px-3 rounded-lg transition-all cursor-pointer"
-                                  title="ویرایش واحد"
+                                  title="ویرایش"
                                 >
                                   ویرایش
                                 </button>
@@ -4984,7 +5882,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId }: ItemM
                                   type="button"
                                   onClick={() => handleDeleteUnit(unit.id)}
                                   className="text-rose-400 hover:text-rose-300 text-xs border border-rose-950/40 bg-rose-950/20 hover:bg-rose-900/30 p-1 px-3 rounded-lg transition-all cursor-pointer"
-                                  title="حذف واحد"
+                                  title="حذف"
                                 >
                                   حذف
                                 </button>
@@ -5225,12 +6123,14 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId }: ItemM
                             <select 
                               className="px-2 py-1 bg-zinc-900 border border-amber-500/30 rounded text-zinc-200 focus:outline-none focus:border-amber-500 text-[10px]"
                               value={item.packageType}
-                              onChange={(e) => handleUnmatchedItemChange(idx, 'packageType', e.target.value as any)}
+                              onChange={(e) => handleUnmatchedItemChange(idx, 'packageType', e.target.value)}
                             >
-                              <option value="کارتن">کارتن</option>
-                              <option value="گونی">گونی</option>
-                              <option value="سطل">سطل</option>
-                              <option value="حلب">حلب</option>
+                              {effectivePackageTypeOptions.map(pkgName => (
+                                <option key={pkgName} value={pkgName}>{pkgName}</option>
+                              ))}
+                              {item.packageType && !effectivePackageTypeOptions.includes(item.packageType) && (
+                                <option value={item.packageType}>{item.packageType}</option>
+                              )}
                             </select>
                           </td>
                           <td className="px-1.5 py-2 text-center">
@@ -6591,12 +7491,14 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId }: ItemM
                   <select
                     className="w-full px-3 py-2 bg-zinc-950 border border-zinc-800 rounded-xl text-xs text-white focus:outline-none focus:ring-2 focus:ring-sky-500/30 focus:border-sky-500 cursor-pointer"
                     value={quickEditItem.packageType}
-                    onChange={(e) => setQuickEditItem({ ...quickEditItem, packageType: e.target.value as any })}
+                    onChange={(e) => setQuickEditItem({ ...quickEditItem, packageType: e.target.value })}
                   >
-                    <option value="کارتن">کارتن</option>
-                    <option value="گونی">گونی</option>
-                    <option value="سطل">سطل</option>
-                    <option value="حلب">حلب</option>
+                    {effectivePackageTypeOptions.map(pkgName => (
+                      <option key={pkgName} value={pkgName}>{pkgName}</option>
+                    ))}
+                    {quickEditItem.packageType && !effectivePackageTypeOptions.includes(quickEditItem.packageType) && (
+                      <option value={quickEditItem.packageType}>{quickEditItem.packageType}</option>
+                    )}
                   </select>
                 </div>
 
@@ -6746,6 +7648,65 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId }: ItemM
           </div>
         </div>
       )}
+      {specsModalItem && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-sm p-4"
+          dir="rtl"
+          onClick={() => setSpecsModalItem(null)}
+        >
+          <div
+            className="bg-zinc-900 border border-zinc-800 rounded-2xl w-full max-w-3xl max-h-[90vh] overflow-y-auto shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="sticky top-0 z-10 flex items-center justify-between gap-3 px-5 py-4 bg-zinc-900/95 backdrop-blur border-b border-zinc-800">
+              <div>
+                <h3 className="text-sm font-black text-zinc-100 flex items-center gap-2">
+                  <SlidersHorizontal className="h-4 w-4 text-rose-400" />
+                  <span>مشخصات تکمیلی، نگهداری و دستور تولید کالا</span>
+                </h3>
+                <p className="text-[11px] text-zinc-400 mt-0.5">
+                  <strong className="text-zinc-200">{specsModalItem.name}</strong> • کد{' '}
+                  <span className="font-mono text-rose-400">{specsModalItem.code}</span> • واحد اصلی:{' '}
+                  <span className="text-zinc-200 font-bold">{specsModalItem.unit}</span>
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSpecsModalItem(null)}
+                className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-zinc-800 cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveSpecsModal} className="p-5 space-y-4">
+              <ItemExtendedSpecsFields
+                value={specsModalDraft}
+                primaryUnit={String(specsModalItem.unit || '')}
+                onChange={(patch) => setSpecsModalDraft((prev) => ({ ...prev, ...patch }))}
+              />
+
+              <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-zinc-800">
+                <button
+                  type="button"
+                  onClick={() => setSpecsModalItem(null)}
+                  className="px-4 py-2 bg-zinc-800 hover:bg-zinc-700 text-zinc-300 font-bold text-xs rounded-xl transition-colors cursor-pointer"
+                >
+                  انصراف
+                </button>
+                <button
+                  type="submit"
+                  className="px-5 py-2 bg-rose-600 hover:bg-rose-500 text-white font-bold text-xs rounded-xl shadow-lg transition-all cursor-pointer flex items-center gap-1.5"
+                >
+                  <Save className="h-3.5 w-3.5" />
+                  <span>ذخیره مشخصات تکمیلی</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
       {copySection && (
         <CopyFromPeriodModal
           open={true}
