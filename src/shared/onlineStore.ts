@@ -286,6 +286,7 @@ export interface PublicShopProduct {
   descriptionEn: string;
   imageUrl: string;
   priceRial: number;
+  packagingFeeRial?: number;
   unit: string;
   weightGrams: number | null;
   featured: boolean;
@@ -479,6 +480,7 @@ export interface SmsPublicConfig {
   senderLine: string;
   username?: string;
   maxBatchSize: number;
+  kavenegarOtpTemplateFromEnv?: string;
   updatedAt?: string;
 }
 

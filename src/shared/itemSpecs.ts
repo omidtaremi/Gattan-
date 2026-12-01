@@ -11,6 +11,12 @@ import type {
   ItemRecipeConsumptionUnit,
   ItemShelfLifePreset,
   ItemStorageType,
+  ProcurementOrderItem,
+  Product,
+  ProductCategory,
+  ProductConsumerPriceBatch,
+  ProductSupplyType,
+  StockCountUnitMode,
   UnitConversion,
   UnitOfMeasurement,
 } from '../types';
@@ -104,6 +110,61 @@ export function isPrimaryUnitDef(unit: Pick<UnitOfMeasurement, 'unitType'>): boo
   return unit.unitType !== 'purchase' && unit.unitType !== 'package';
 }
 
+/**
+ * Computes total package weight/count ("وزن کالا" or "تعداد کالا"):
+ * - For countable items (عددی / عدد): تعداد/وزن در بسته (qtyPerPackage)
+ * - For weight/kg items (کیلویی / کیلوگرم / غیرعددی): تعداد/وزن در بسته × وزن هر بسته (qtyPerPackage × packWeight)
+ */
+export function calculateItemPackageTotalWeight(
+  qtyPerPackage?: number | null,
+  packWeight?: number | null,
+  primaryUnit?: string | null
+): number {
+  const safeQty =
+    typeof qtyPerPackage === 'number' && Number.isFinite(qtyPerPackage) && qtyPerPackage > 0
+      ? qtyPerPackage
+      : 1;
+  if (isCountableUnit(primaryUnit)) {
+    return Math.round((safeQty + Number.EPSILON) * 1000) / 1000;
+  }
+  const safePackWeight =
+    typeof packWeight === 'number' && Number.isFinite(packWeight) && packWeight > 0
+      ? packWeight
+      : 1;
+  return Math.round((safeQty * safePackWeight + Number.EPSILON) * 1000) / 1000;
+}
+
+/**
+ * Computes procurement order quantity in base unit ("کیلو سفارش" or "تعداد سفارش"):
+ * - If primary unit is countable (عددی / عدد): مقدار سفارش × تعداد در بسته
+ * - If primary unit is weight/kg (کیلویی / کیلوگرم / ...) or non-countable: مقدار سفارش × تعداد در بسته × وزن هر بسته
+ */
+export function calculateOrderWeightKg(
+  orderQty?: number | null,
+  packWeight?: number | null,
+  qtyPerPackage?: number | null,
+  primaryUnit?: string | null
+): number | undefined {
+  if (typeof orderQty !== 'number' || !Number.isFinite(orderQty) || orderQty <= 0) {
+    return undefined;
+  }
+  const safeQtyPerPkg =
+    typeof qtyPerPackage === 'number' && Number.isFinite(qtyPerPackage) && qtyPerPackage > 0
+      ? qtyPerPackage
+      : 1;
+  if (isCountableUnit(primaryUnit)) {
+    const total = Math.round((orderQty * safeQtyPerPkg + Number.EPSILON) * 1000) / 1000;
+    return total > 0 ? total : undefined;
+  }
+  const safePackWeight =
+    typeof packWeight === 'number' && Number.isFinite(packWeight) && packWeight > 0
+      ? packWeight
+      : 1;
+  const total = Math.round((orderQty * safeQtyPerPkg * safePackWeight + Number.EPSILON) * 1000) / 1000;
+  return total > 0 ? total : undefined;
+}
+
+
 type CanonicalMeasure = 'kg' | 'g' | 'l' | 'ml' | 'pcs' | 'other';
 
 export function classifyUnitMeasure(rawUnit?: string | null): CanonicalMeasure {
@@ -129,6 +190,83 @@ export function classifyUnitMeasure(rawUnit?: string | null): CanonicalMeasure {
     return 'pcs';
   }
   return 'other';
+}
+
+/**
+ * Returns true if the item's primary unit represents a countable (عددی / عدد) item.
+ */
+export function isCountableUnit(unit?: string | null): boolean {
+  return classifyUnitMeasure(unit) === 'pcs';
+}
+
+/**
+ * Returns true if the item's primary unit represents a kilogram/weight (کیلویی / کیلوگرم / کیلو) item.
+ */
+export function isWeightKgUnit(unit?: string | null): boolean {
+  return classifyUnitMeasure(unit) === 'kg';
+}
+
+/**
+ * Resolves the item's independent "وزن هر بسته" (packWeight) with default 1.
+ */
+export function resolveItemPackWeight(item?: Pick<Item, 'packWeight'> | null): number {
+  const val = item?.packWeight;
+  return typeof val === 'number' && Number.isFinite(val) && val > 0 ? val : 1;
+}
+
+/**
+ * Computes total counted volume (in primary unit: kg or count) for an inventory stock count record:
+ * - When countUnitMode === 'primary' (واحد شمارش اصلی):
+ *   - Weight/kg item: fullPackages (کیلو کامل) + looseQty (مقدار جزئی)
+ *   - Countable item: fullPackages (تعداد کامل) + looseQty (تعداد جزئی)
+ * - When countUnitMode === 'purchase' (واحد شمارش خرید - default):
+ *   - Weight/kg item: (fullPackages × qtyPerPackage × packWeight) + (looseQty × packWeight)
+ *   - Countable item: (fullPackages × qtyPerPackage) + looseQty
+ */
+export function calculateStockCountQuantity(
+  item: Pick<Item, 'unit' | 'qtyPerPackage' | 'weightPerPackage' | 'packWeight'>,
+  fullPackages: number,
+  looseQty: number,
+  countUnitMode: StockCountUnitMode = 'purchase'
+): number {
+  const safePacks = Number.isFinite(fullPackages) ? fullPackages : 0;
+  const safeLoose = Number.isFinite(looseQty) ? looseQty : 0;
+
+  if (countUnitMode === 'primary') {
+    const total = safePacks + safeLoose;
+    return Math.round((total + Number.EPSILON) * 100) / 100;
+  }
+
+  const safeQtyPerPkg =
+    typeof item.qtyPerPackage === 'number' && Number.isFinite(item.qtyPerPackage) && item.qtyPerPackage > 0
+      ? item.qtyPerPackage
+      : 1;
+
+  if (isCountableUnit(item.unit)) {
+    const total = safePacks * safeQtyPerPkg + safeLoose;
+    return Math.round((total + Number.EPSILON) * 100) / 100;
+  }
+
+  const safePackWeight = resolveItemPackWeight(item);
+  const total = safePacks * safeQtyPerPkg * safePackWeight + safeLoose * safePackWeight;
+  return Math.round((total + Number.EPSILON) * 100) / 100;
+}
+
+export function formatStockCountUnitModeLabel(mode?: StockCountUnitMode): string {
+  return mode === 'primary' ? 'واحد شمارش اصلی' : 'واحد شمارش خرید';
+}
+
+export function parseStockCountUnitModeFromExcel(raw: unknown): StockCountUnitMode {
+  const s = String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/\u200c/g, ' ')
+    .replace(/\s+/g, ' ');
+  if (!s) return 'purchase';
+  if (s === 'primary' || s === 'main' || s.includes('اصلی') || s.includes('اصلي')) {
+    return 'primary';
+  }
+  return 'purchase';
 }
 
 export function inferDefaultRecipeUnit(primaryUnit?: string | null): ItemRecipeConsumptionUnit {
@@ -378,3 +516,132 @@ export function parseAllergensFromExcel(raw: unknown): string[] {
   }
   return Array.from(result);
 }
+
+export const PRODUCT_SUPPLY_TYPE_LABELS: Record<ProductSupplyType, string> = {
+  produced: 'تولیدی',
+  resale: 'خریداری',
+  repackaged: 'خریداری (تبدیلی)',
+};
+
+/**
+ * Resolves the effective default supply type of a ProductCategory
+ * (supports explicit `defaultSupplyType` and legacy `isPurchased`).
+ */
+export function resolveCategorySupplyType(
+  category?: Pick<ProductCategory, 'isPurchased' | 'defaultSupplyType'> | null
+): ProductSupplyType {
+  if (
+    category?.defaultSupplyType === 'produced' ||
+    category?.defaultSupplyType === 'resale' ||
+    category?.defaultSupplyType === 'repackaged'
+  ) {
+    return category.defaultSupplyType;
+  }
+  return category?.isPurchased ? 'resale' : 'produced';
+}
+
+/**
+ * Resolves the effective supply type of a Product while maintaining full backward
+ * compatibility with legacy `isPurchased` flags and category defaults.
+ */
+export function resolveProductSupplyType(
+  product: Pick<Product, 'productSupplyType' | 'isPurchased' | 'linkedItemId' | 'categoryId'>,
+  category?: Pick<ProductCategory, 'isPurchased' | 'defaultSupplyType'> | null,
+  hasFormula?: boolean
+): ProductSupplyType {
+  if (
+    product.productSupplyType === 'produced' ||
+    product.productSupplyType === 'resale' ||
+    product.productSupplyType === 'repackaged'
+  ) {
+    return product.productSupplyType;
+  }
+  if (product.isPurchased === false) return 'produced';
+  if (product.isPurchased === true) {
+    if (product.linkedItemId) return 'resale';
+    if (hasFormula) return 'repackaged';
+    return 'resale';
+  }
+  // Inherit from category defaultSupplyType (or legacy category.isPurchased)
+  const catType = resolveCategorySupplyType(category);
+  if (category?.defaultSupplyType) {
+    return catType;
+  }
+  if (catType === 'produced') return 'produced';
+  if (product.linkedItemId) return 'resale';
+  if (hasFormula) return 'repackaged';
+  return 'resale';
+}
+
+export function isPurchasedSupplyType(supplyType: ProductSupplyType): boolean {
+  return supplyType === 'resale' || supplyType === 'repackaged';
+}
+
+/**
+ * Returns all currently active consumer price batches for a resale product,
+ * ordered newest first. Synthesizes a fallback entry if only legacy `consumerPrice` is set.
+ */
+export function getActiveConsumerPriceBatches(
+  product: Pick<Product, 'id' | 'consumerPrice' | 'consumerPriceBatches'>
+): ProductConsumerPriceBatch[] {
+  const batches = Array.isArray(product.consumerPriceBatches)
+    ? product.consumerPriceBatches.filter((b) => b && Number(b.price) > 0)
+    : [];
+  const active = batches.filter((b) => b.isActive);
+  if (active.length > 0) {
+    return [...active].reverse();
+  }
+  if (batches.length === 0 && typeof product.consumerPrice === 'number' && product.consumerPrice > 0) {
+    return [
+      {
+        id: `legacy_${product.id}`,
+        price: product.consumerPrice,
+        recordedAt: '',
+        isActive: true,
+      },
+    ];
+  }
+  return [];
+}
+
+/**
+ * Returns the latest active consumer price (or fallback legacy consumerPrice) for a product.
+ */
+export function getLatestConsumerPrice(
+  product: Pick<Product, 'id' | 'consumerPrice' | 'consumerPriceBatches'>
+): number | undefined {
+  const active = getActiveConsumerPriceBatches(product);
+  if (active.length > 0) return active[0].price;
+  if (typeof product.consumerPrice === 'number' && product.consumerPrice > 0) {
+    return product.consumerPrice;
+  }
+  const all = Array.isArray(product.consumerPriceBatches)
+    ? product.consumerPriceBatches.filter((b) => b && Number(b.price) > 0)
+    : [];
+  if (all.length > 0) return all[all.length - 1].price;
+  return undefined;
+}
+
+/**
+ * Finds all resale products linked to a procurement order row (either via `linkedItemId === row.rawMaterialId`
+ * or direct `product.id === row.productId`).
+ */
+export function findLinkedResaleProductsForOrderRow(
+  products: Product[],
+  categories: ProductCategory[],
+  row: Pick<ProcurementOrderItem, 'rawMaterialId' | 'productId'>
+): Product[] {
+  const catMap = new Map(categories.map((c) => [c.id, c]));
+  return products.filter((p) => {
+    const supplyType = resolveProductSupplyType(p, catMap.get(p.categoryId));
+    if (supplyType !== 'resale') return false;
+    if (row.rawMaterialId && p.linkedItemId && p.linkedItemId === row.rawMaterialId) {
+      return true;
+    }
+    if (row.productId && p.id === row.productId) {
+      return true;
+    }
+    return false;
+  });
+}
+

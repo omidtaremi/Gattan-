@@ -57,7 +57,12 @@ import {
   resolveSmsCredentials,
   upsertCanonicalErpCustomer,
 } from './onlineStoreRepo.ts';
-import { hasSmsCredentials, renderSmsTemplate, sendSmsViaProvider } from './smsProviders.ts';
+import {
+  hasSmsCredentials,
+  renderSmsTemplate,
+  sendKavenegarVerifyLookup,
+  sendSmsViaProvider,
+} from './smsProviders.ts';
 
 const OTP_TTL_MS = 5 * 60_000; // 5 minutes
 const OTP_COOLDOWN_MS = 45_000; // 45 seconds between resends
@@ -230,13 +235,25 @@ export async function requestCustomerOtp(params: {
   const smsIsLiveConfigured =
     creds.enabled && creds.provider !== 'none' && hasSmsCredentials(creds);
 
+  const lookupTemplateName =
+    creds.provider === 'kavenegar'
+      ? String(otpTpl?.providerTemplateName || creds.kavenegarOtpTemplate || '').trim()
+      : '';
+
   let smsDelivered = false;
   if (smsIsLiveConfigured) {
-    const sendRes = await sendSmsViaProvider(creds, mobile, smsMessage);
+    const sendRes = lookupTemplateName
+      ? await sendKavenegarVerifyLookup(creds, mobile, {
+          template: lookupTemplateName,
+          token: otpCode,
+        })
+      : await sendSmsViaProvider(creds, mobile, smsMessage);
     smsDelivered = sendRes.ok;
 
     // Record OTP SMS log (mask OTP code inside logs for security)
-    const maskedBody = smsMessage.replace(otpCode, '••••••');
+    const maskedBody = lookupTemplateName
+      ? `[الگوی اعتبارسنجی کاوه‌نگار: ${lookupTemplateName}] کد تأیید ورود: ••••••`
+      : smsMessage.replace(otpCode, '••••••');
     const logId = `smslog-${crypto.randomUUID()}`;
     const { pool: logPool } = await getReadyPool(targetBranch);
     if (logPool) {

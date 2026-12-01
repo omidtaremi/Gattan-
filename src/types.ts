@@ -58,7 +58,8 @@ export interface Item {
   systemBarcode?: string; // بارکد شناسه سیستمی
   packageType: 'کارتن' | 'گونی' | 'سطل' | 'حلب' | string; // default 'کارتن'
   qtyPerPackage: number; // default 1
-  weightPerPackage: number; // default 1
+  weightPerPackage: number; // default 1 (ضریب تبدیل واحد خرید کالا)
+  packWeight?: number; // وزن هر بسته (مخصوص کالاهای کیلویی، پیش‌فرض 1)
   reorderThreshold: number;
   price: number; // قیمت خرید پیش‌فرض / قیمت ریالی
   isActive: boolean;
@@ -101,14 +102,17 @@ export interface StockCountAudit {
   date: string; // Jalali
 }
 
+export type StockCountUnitMode = 'purchase' | 'primary';
+
 export interface StockCount {
   id: string;
   auditId: string;
   periodId: string;
   itemId: string;
-  fullPackages: number; // تعداد بسته کامل
+  countUnitMode?: StockCountUnitMode; // واحد شمارش: purchase (واحد شمارش خرید - پیش‌فرض) | primary (واحد شمارش اصلی)
+  fullPackages: number; // تعداد بسته کامل یا مقدار کامل
   looseQty: number; // مقدار جزئی
-  totalCalculatedQty: number; // (Packs * PerPack) + Loose
+  totalCalculatedQty: number; // مجموع حجم شمارش شده بر حسب واحد اصلی
   value: number; // value in Rials
   warehouse?: string; // انبار محل شمارش
   shelfLocation?: string; // قفسه یا جایگاه در انبار
@@ -202,7 +206,21 @@ export interface ProductCategory {
   name: string;
   targetMargin?: number;
   departmentId?: string; // Mapped production Department ID
-  isPurchased?: boolean; // آیا کالاهای این دسته‌بندی به‌صورت پیش‌فرض خریداری (بازرگانی) هستند؟
+  isPurchased?: boolean; // سازگاری با نسخه‌های قبلی: true برای خریداری و خریداری (تبدیلی)
+  defaultSupplyType?: ProductSupplyType; // نوع تامین پیش‌فرض گروه کالا: produced (تولیدی) | resale (خریداری) | repackaged (خریداری تبدیلی)
+}
+
+export type ProductSupplyType = 'produced' | 'resale' | 'repackaged';
+
+export interface ProductConsumerPriceBatch {
+  id: string;
+  price: number; // قیمت مصرف‌کننده (ریال)
+  recordedAt: string; // تاریخ ثبت (شمسی)
+  recordedBy?: string; // نام ثبت‌کننده یا تحویل‌گیرنده
+  orderId?: string; // شناسه سفارش خرید در صورت ثبت هنگام تحویل کالا
+  orderLineId?: string; // شناسه ردیف سفارش خرید
+  isActive: boolean; // آیا موجودی با این قیمت مصرف‌کننده هنوز در فروشگاه فعال است؟
+  notes?: string;
 }
 
 export interface Product {
@@ -221,6 +239,7 @@ export interface Product {
   packageType: 'سلفون' | 'شیرینک' | 'لانچ باکس' | 'جعبه'; // default 'سلفون'
   qtyPerPackage: number; // default 1
   weightPerPackage: number; // default 1
+  packWeight?: number; // وزن هر بسته (مخصوص محصولات کیلویی، پیش‌فرض 1)
   salePrice: number;
   cogsPrice: number; // Calculated or manually specified
   purchaseCost?: number; // بهای خرید پایه کالاهای خریداری‌شده (بدون فرمول تولید) جهت جلوگیری از خطای تجمعی سربار
@@ -228,6 +247,10 @@ export interface Product {
   approvedPrice?: number; // قیمت فروش تایید شده مصوب
   isWip?: boolean; // آیا کالای در جریان ساخت است یاخیر
   isPurchased?: boolean; // true = کالای خریداری (حقوق مستقیم صفر)، false = کالای تولیدی، undefined = تبعیت از دسته‌بندی
+  productSupplyType?: ProductSupplyType; // نوع تامین محصول: produced (تولیدی)، resale (خریداری/بازرگانی مستقیم)، repackaged (خریداری با بسته‌بندی مجدد)
+  linkedItemId?: string; // شناسه شناسنامه کالا (Item.id) متصل به محصول بازرگانی مستقیم (رابطه ۱ به ۱)
+  consumerPrice?: number; // آخرین قیمت مصرف‌کننده فعال (ریال)
+  consumerPriceBatches?: ProductConsumerPriceBatch[]; // پارت‌های فعال و سوابق قیمت مصرف‌کننده
 }
 
 export interface SalesPeriod {
@@ -739,6 +762,7 @@ export interface AppDatabase {
   productionPlanningSettings?: any;
   productionPlanningSettingsByPeriod?: Record<string, ProductionPlanningSettings>;
   productionPlanningOrders?: any[];
+  dailyDepartmentOrders?: DailyDepartmentOrder[];
   customerProductionOrders?: CustomerProductionOrder[];
   customerOrderPurposes?: string[];
   dibalScales?: DibalScaleConfig[];
@@ -893,6 +917,9 @@ export interface ProcurementOrderItem {
   receivedBy?: string; // نام تحویل‌گیرنده
   receivedAt?: string; // تاریخ تایید دریافت
   receiptNotes?: string; // یادداشت تحویل یا علت مغایرت
+  receivedConsumerPrice?: number; // قیمت مصرف‌کننده ثبت/تاییدشده هنگام تحویل کالا
+  previousConsumerPrice?: number; // آخرین قیمت مصرف‌کننده پیش از این تحویل
+  consumerPriceChanged?: boolean; // آیا قیمت مصرف‌کننده نسبت به آخرین قیمت فعال تغییر کرده است؟
   carriedOverFromOrderId?: string; // شناسه سفارش قبلی در صورت انتقال از جاماندگان
   carriedOverFromLineId?: string;
   carriedOverFromTitle?: string;
@@ -1082,6 +1109,62 @@ export interface ProductionPlanningOrder {
   postBakeNotes?: string;
   dateStr: string; // "1405/01/15"
   calculateKneadingTime?: boolean; // user response for different sections override
+}
+
+export type DailyProductionDeptStatus =
+  | 'pending'       // در انتظار
+  | 'in_production' // در حال تولید
+  | 'completed'     // تکمیل‌شده
+  | 'stopped';      // متوقف
+
+export type DailyDepartmentOrderOverallStatus =
+  | 'pending'
+  | 'in_production'
+  | 'completed'
+  | 'stopped'
+  | 'cancelled';
+
+export interface DailyDepartmentOrderItem {
+  lineId: string;
+  productId: string;
+  productName: string;
+  productCode?: string;
+  departmentId: string;
+  departmentName: string;
+  requiredQty: number;
+  unit?: string;
+  productionNotes?: string;
+}
+
+export interface DailyDepartmentTrackingRecord {
+  departmentId: string;
+  departmentName: string;
+  status: DailyProductionDeptStatus;
+  producedQty: number;
+  wasteQty: number;
+  itemProgress?: Record<string, { producedQty: number; wasteQty: number }>;
+  notes?: string;
+  stopReason?: string;
+  updatedBy?: string;
+  updatedAt?: string;
+}
+
+export interface DailyDepartmentOrder {
+  id: string;
+  orderNumber: string; // e.g. DPO-14050115-01
+  periodId: string;
+  date: string; // Jalali YYYY/MM/DD
+  items: DailyDepartmentOrderItem[];
+  departmentTracking: Record<string, DailyDepartmentTrackingRecord>;
+  status: DailyDepartmentOrderOverallStatus;
+  notes?: string;
+  cancelReason?: string;
+  cancelledBy?: string;
+  cancelledAt?: string;
+  createdBy?: string;
+  createdAt: string;
+  updatedBy?: string;
+  updatedAt: string;
 }
 
 export interface DibalScaleConfig {

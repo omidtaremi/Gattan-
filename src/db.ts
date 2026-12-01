@@ -1974,6 +1974,14 @@ export function exportMasterCSV(db: AppDatabase): string {
     output += `"${ordersEsc}"\n`;
   }
 
+  // Section: Daily Department Orders
+  output += '\n===DAILY_DEPT_ORDERS===\n';
+  output += 'DAILY_DEPT_ORDERS_JSON\n';
+  if (db.dailyDepartmentOrders && db.dailyDepartmentOrders.length > 0) {
+    const dailyOrdersEsc = JSON.stringify(db.dailyDepartmentOrders).replace(/"/g, '""');
+    output += `"${dailyOrdersEsc}"\n`;
+  }
+
   return '\uFEFF' + output; // Add BOM for excel support
 }
 
@@ -1993,6 +2001,7 @@ export function importMasterCSV(csvText: string, currentDb: AppDatabase): AppDat
   let tempOverheads: PeriodOverhead[] = [];
   let importedSettings: any = null;
   let importedOrders: any[] = [];
+  let importedDailyDeptOrders: any[] = [];
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trim();
@@ -2157,6 +2166,15 @@ export function importMasterCSV(csvText: string, currentDb: AppDatabase): AppDat
         } catch (e) {
           console.error('Error importing production orders:', e);
         }
+      } else if (currentSection === 'DAILY_DEPT_ORDERS') {
+        try {
+          const rawJson = row[0] ? row[0].replace(/""/g, '"') : '';
+          if (rawJson) {
+            importedDailyDeptOrders = JSON.parse(rawJson);
+          }
+        } catch (e) {
+          console.error('Error importing daily department orders:', e);
+        }
       }
     } catch (e) {
       console.error('Error importing line in section', currentSection, e);
@@ -2173,6 +2191,7 @@ export function importMasterCSV(csvText: string, currentDb: AppDatabase): AppDat
   if (tempOverheads.length > 0) result.periodOverheads = tempOverheads;
   if (importedSettings) result.productionPlanningSettings = importedSettings;
   if (importedOrders && importedOrders.length > 0) result.productionPlanningOrders = importedOrders;
+  if (importedDailyDeptOrders && importedDailyDeptOrders.length > 0) result.dailyDepartmentOrders = importedDailyDeptOrders;
 
   return result;
 }

@@ -405,7 +405,7 @@ export default function PublicOnlineStore({
             digitalMenu: localDb.digitalMenu || null,
           };
           setLocalFallbackErp(erpData);
-          const menuPayload = buildPublicDigitalMenuPayload(erpData);
+          const menuPayload = buildPublicDigitalMenuPayload({ ...erpData, channel: 'online' });
           const localProducts: PublicShopProduct[] = menuPayload.products
             .filter((p) => p.priceRials > 0)
             .map((mp) => ({
@@ -418,6 +418,7 @@ export default function PublicOnlineStore({
               descriptionEn: mp.descriptionEn,
               imageUrl: mp.imageUrl,
               priceRial: mp.priceRials,
+              packagingFeeRial: mp.onlinePackagingFeeRial || 0,
               unit: mp.unit,
               weightGrams: mp.weightGrams,
               featured: mp.featured,
@@ -715,12 +716,14 @@ export default function PublicOnlineStore({
   const cartItemsStats = useMemo(() => {
     let itemsCount = 0;
     let subtotalRial = 0;
+    let itemsPackagingFeeRial = 0;
     for (const c of cart) {
       itemsCount += c.quantity;
       const optDelta = c.selectedOptionLabels.reduce((s, o) => s + o.priceDeltaRial, 0);
       subtotalRial += (c.product.priceRial + optDelta) * c.quantity;
+      itemsPackagingFeeRial += (c.product.packagingFeeRial || 0) * c.quantity;
     }
-    return { itemsCount, subtotalRial };
+    return { itemsCount, subtotalRial, itemsPackagingFeeRial };
   }, [cart]);
 
   // Automatic delivery quote calculation from active branch to customer map pin
@@ -772,10 +775,10 @@ export default function PublicOnlineStore({
   }, [fulfillmentType, catalog, customerLat, customerLng, cartItemsStats.subtotalRial]);
 
   const cartSummary = useMemo(() => {
-    const { itemsCount, subtotalRial } = cartItemsStats;
+    const { itemsCount, subtotalRial, itemsPackagingFeeRial } = cartItemsStats;
     const deliveryFeeRial =
       fulfillmentType === 'delivery' && autoQuote?.deliverable ? autoQuote.feeRial : 0;
-    const packagingFeeRial = catalog?.settings.packagingFeeRial || 0;
+    const packagingFeeRial = (catalog?.settings.packagingFeeRial || 0) + itemsPackagingFeeRial;
     const totalRial = subtotalRial + deliveryFeeRial + packagingFeeRial;
 
     const freeThresholdRial =
@@ -1196,6 +1199,11 @@ export default function PublicOnlineStore({
               </div>
               <div className="text-[10.5px]" style={{ color: theme.inkSubtle }}>
                 هر {product.unit}
+                {(product.packagingFeeRial || 0) > 0 && (
+                  <span className="mr-1.5 font-medium" style={{ color: theme.accent }}>
+                    · +{formatMoneyFa(product.packagingFeeRial || 0, currencyMode)} بسته‌بندی
+                  </span>
+                )}
               </div>
             </div>
 
@@ -2968,6 +2976,11 @@ export default function PublicOnlineStore({
                       <div className="text-base font-bold mt-1.5 tabular-nums" style={{ color: theme.accent }}>
                         {formatMoneyFa(detailProduct.priceRial, currencyMode)} / {detailProduct.unit}
                       </div>
+                      {(detailProduct.packagingFeeRial || 0) > 0 && (
+                        <div className="text-[11px] font-medium mt-0.5" style={{ color: theme.inkMuted }}>
+                          + {formatMoneyFa(detailProduct.packagingFeeRial || 0, currencyMode)} هزینه بسته‌بندی ارسال (به ازای هر {detailProduct.unit})
+                        </div>
+                      )}
                       {detailProduct.descriptionFa && (
                         <p className="text-xs sm:text-[13px] mt-2 leading-relaxed" style={{ color: theme.inkMuted }}>
                           {detailProduct.descriptionFa}

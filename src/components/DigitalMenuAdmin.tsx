@@ -36,6 +36,9 @@ import {
   X,
   FolderPlus,
   RotateCcw,
+  Coffee,
+  ShoppingBag,
+  Package,
 } from 'lucide-react';
 import defaultCafeCover from '../assets/images/gatan_cafe_menu_cover_1795330536825.jpg';
 import {
@@ -63,6 +66,8 @@ import {
   resolveDigitalMenuPeriod,
   resolveLiveErpPriceRials,
   convertPriceForDisplay,
+  isCategoryEnabledForChannel,
+  isProductEnabledForChannel,
 } from '../shared/digitalMenu';
 import { saveDigitalMenuConfigToServer } from '../services/postgresSyncService';
 import { toPersianDigits } from '../utils/persianUtils';
@@ -75,6 +80,8 @@ interface DigitalMenuAdminProps {
   serverMode: 'postgres' | 'local';
   activeBranch?: { id: string; slug: string; name: string; isDefault?: boolean };
   onOpenPublicPreview?: () => void;
+  /** When embedded inside unified OnlineChannelsHub: 'catalog' renders shared categories/products/translations; 'cafe_settings' renders cafe status/appearance/QR */
+  embeddedMode?: 'catalog' | 'cafe_settings';
 }
 
 type AdminSubTab = 'overview' | 'products' | 'categories' | 'translations' | 'appearance' | 'qr';
@@ -182,8 +189,11 @@ export default function DigitalMenuAdmin({
   serverMode,
   activeBranch,
   onOpenPublicPreview,
+  embeddedMode,
 }: DigitalMenuAdminProps) {
-  const [subTab, setSubTab] = useState<AdminSubTab>('overview');
+  const defaultSubTab: AdminSubTab =
+    embeddedMode === 'catalog' ? 'products' : 'overview';
+  const [subTab, setSubTab] = useState<AdminSubTab>(defaultSubTab);
   const [config, setConfig] = useState<DigitalMenuConfig>(() =>
     sanitizeDigitalMenuConfig(db.digitalMenu || DEFAULT_DIGITAL_MENU_CONFIG)
   );
@@ -191,11 +201,32 @@ export default function DigitalMenuAdmin({
   const [isSaving, setIsSaving] = useState(false);
   const [toast, setToast] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
+  useEffect(() => {
+    if (embeddedMode === 'catalog') {
+      if (!['products', 'categories', 'translations'].includes(subTab)) {
+        setSubTab('products');
+      }
+    } else if (embeddedMode === 'cafe_settings') {
+      if (!['overview', 'appearance', 'qr'].includes(subTab)) {
+        setSubTab('overview');
+      }
+    }
+  }, [embeddedMode, subTab]);
+
   // Filters for Menu Products & Translations
   const [productSearch, setProductSearch] = useState('');
   const [productMenuCategoryFilter, setProductMenuCategoryFilter] = useState<string>('all');
   const [productStatusFilter, setProductStatusFilter] = useState<
-    'all' | 'visible' | 'hidden' | 'unavailable' | 'featured' | 'no_image'
+    | 'all'
+    | 'cafe_active'
+    | 'online_active'
+    | 'both_channels'
+    | 'cafe_only'
+    | 'online_only'
+    | 'hidden'
+    | 'unavailable'
+    | 'featured'
+    | 'no_image'
   >('all');
   const [expandedProductId, setExpandedProductId] = useState<string | null>(null);
   const [bulkMoveTargetCategoryId, setBulkMoveTargetCategoryId] = useState<string>('');
@@ -330,21 +361,38 @@ export default function DigitalMenuAdmin({
     return counts;
   }, [menuProductEntries]);
 
-  // Product setting patch & remove helpers
+  // Product setting patch & remove helpers (keeps visible synced with independent cafe/online flags)
   const patchProductSetting = useCallback(
     (productId: string, patch: Partial<DigitalMenuProductSetting>) => {
       updateConfig((prev) => {
         const existing = prev.products[productId];
         if (!existing) return prev;
+        const nextMerged: DigitalMenuProductSetting = {
+          ...existing,
+          ...patch,
+          productId,
+        };
+        const showCafe =
+          patch.showInCafeMenu !== undefined
+            ? Boolean(patch.showInCafeMenu)
+            : isProductEnabledForChannel(existing, 'cafe');
+        const showOnline =
+          patch.showInOnlineStore !== undefined
+            ? Boolean(patch.showInOnlineStore)
+            : isProductEnabledForChannel(existing, 'online');
+        if (patch.showInCafeMenu !== undefined || patch.showInOnlineStore !== undefined) {
+          nextMerged.showInCafeMenu = showCafe;
+          nextMerged.showInOnlineStore = showOnline;
+          nextMerged.visible = showCafe || showOnline;
+        } else if (patch.visible !== undefined) {
+          nextMerged.showInCafeMenu = patch.visible;
+          nextMerged.showInOnlineStore = patch.visible;
+        }
         return {
           ...prev,
           products: {
             ...prev.products,
-            [productId]: {
-              ...existing,
-              ...patch,
-              productId,
-            },
+            [productId]: nextMerged,
           },
         };
       });
@@ -399,6 +447,9 @@ export default function DigitalMenuAdmin({
               productId: pid,
               menuCategoryId: targetMenuCategoryId,
               visible: true,
+              showInCafeMenu: true,
+              showInOnlineStore: true,
+              onlinePackagingFeeRial: 0,
               featured: false,
               isAvailable: true,
               displayOrder: maxOrder,
@@ -435,6 +486,8 @@ export default function DigitalMenuAdmin({
       descriptionFa: newCatDescFa.trim(),
       descriptionEn: newCatDescEn.trim(),
       visible: true,
+      showInCafeMenu: true,
+      showInOnlineStore: true,
       displayOrder: maxOrder + 10,
     };
     updateConfig((prev) => ({
@@ -445,16 +498,34 @@ export default function DigitalMenuAdmin({
     setNewCatNameEn('');
     setNewCatDescFa('');
     setNewCatDescEn('');
-    showToast('success', `دسته‌بندی «${fa}» به منوی دیجیتال اضافه شد.`);
+    showToast('success', `دسته‌بندی مشترک «${fa}» اضافه شد.`);
   };
 
   const patchMenuCategory = useCallback(
     (catId: string, patch: Partial<DigitalMenuCategory>) => {
       updateConfig((prev) => ({
         ...prev,
-        menuCategories: prev.menuCategories.map((c) =>
-          c.id === catId ? { ...c, ...patch } : c
-        ),
+        menuCategories: prev.menuCategories.map((c) => {
+          if (c.id !== catId) return c;
+          const nextCat: DigitalMenuCategory = { ...c, ...patch };
+          if (patch.showInCafeMenu !== undefined || patch.showInOnlineStore !== undefined) {
+            const showCafe =
+              patch.showInCafeMenu !== undefined
+                ? Boolean(patch.showInCafeMenu)
+                : isCategoryEnabledForChannel(c, 'cafe');
+            const showOnline =
+              patch.showInOnlineStore !== undefined
+                ? Boolean(patch.showInOnlineStore)
+                : isCategoryEnabledForChannel(c, 'online');
+            nextCat.showInCafeMenu = showCafe;
+            nextCat.showInOnlineStore = showOnline;
+            nextCat.visible = showCafe || showOnline;
+          } else if (patch.visible !== undefined) {
+            nextCat.showInCafeMenu = patch.visible;
+            nextCat.showInOnlineStore = patch.visible;
+          }
+          return nextCat;
+        }),
       }));
     },
     [updateConfig]
@@ -573,12 +644,20 @@ export default function DigitalMenuAdmin({
     modalSearch,
   ]);
 
-  // Overview KPI Metrics (strictly based on opt-in menu products & standalone menu categories)
+  // Overview KPI Metrics (strictly based on opt-in shared catalog products & categories)
   const overviewStats = useMemo(() => {
+    const cafeCatIds = new Set(
+      menuCategories.filter((c) => isCategoryEnabledForChannel(c, 'cafe')).map((c) => c.id)
+    );
+    const onlineCatIds = new Set(
+      menuCategories.filter((c) => isCategoryEnabledForChannel(c, 'online')).map((c) => c.id)
+    );
     const visibleCatIds = new Set(
-      menuCategories.filter((c) => c.visible !== false).map((c) => c.id)
+      menuCategories.filter((c) => isCategoryEnabledForChannel(c, 'cafe') || isCategoryEnabledForChannel(c, 'online')).map((c) => c.id)
     );
     let visibleProducts = 0;
+    let cafeProductsCount = 0;
+    let onlineProductsCount = 0;
     let unassignedProducts = 0;
     let featuredCount = 0;
     let missingImages = 0;
@@ -587,9 +666,11 @@ export default function DigitalMenuAdmin({
     for (const { setting } of menuProductEntries) {
       const hasValidCat = Boolean(setting.menuCategoryId && menuCategoryMap.has(setting.menuCategoryId));
       if (!hasValidCat) unassignedProducts++;
-      const isEffectivelyVisible =
-        setting.visible && hasValidCat && visibleCatIds.has(setting.menuCategoryId);
-      if (isEffectivelyVisible) visibleProducts++;
+      const inCafe = isProductEnabledForChannel(setting, 'cafe') && hasValidCat && cafeCatIds.has(setting.menuCategoryId);
+      const inOnline = isProductEnabledForChannel(setting, 'online') && hasValidCat && onlineCatIds.has(setting.menuCategoryId);
+      if (inCafe) cafeProductsCount++;
+      if (inOnline) onlineProductsCount++;
+      if (inCafe || inOnline) visibleProducts++;
       if (setting.featured) featuredCount++;
       if (!setting.imageUrl) missingImages++;
       if (!setting.nameEn?.trim()) missingEnglish++;
@@ -599,6 +680,8 @@ export default function DigitalMenuAdmin({
       totalErpProducts: erpProductsInPeriod.length,
       selectedMenuProducts: menuProductEntries.length,
       visibleProducts,
+      cafeProductsCount,
+      onlineProductsCount,
       unassignedProducts,
       featuredCount,
       totalCategories: menuCategories.length,
@@ -619,8 +702,15 @@ export default function DigitalMenuAdmin({
         if (setting.menuCategoryId !== productMenuCategoryFilter) return false;
       }
 
-      if (productStatusFilter === 'visible' && !setting.visible) return false;
-      if (productStatusFilter === 'hidden' && setting.visible) return false;
+      const inCafe = isProductEnabledForChannel(setting, 'cafe');
+      const inOnline = isProductEnabledForChannel(setting, 'online');
+
+      if (productStatusFilter === 'cafe_active' && !inCafe) return false;
+      if (productStatusFilter === 'online_active' && !inOnline) return false;
+      if (productStatusFilter === 'both_channels' && !(inCafe && inOnline)) return false;
+      if (productStatusFilter === 'cafe_only' && !(inCafe && !inOnline)) return false;
+      if (productStatusFilter === 'online_only' && !(!inCafe && inOnline)) return false;
+      if (productStatusFilter === 'hidden' && (inCafe || inOnline)) return false;
       if (productStatusFilter === 'unavailable' && setting.isAvailable) return false;
       if (productStatusFilter === 'featured' && !setting.featured) return false;
       if (productStatusFilter === 'no_image' && Boolean(setting.imageUrl)) return false;
@@ -732,7 +822,12 @@ export default function DigitalMenuAdmin({
       const nextProducts: Record<string, DigitalMenuProductSetting> = { ...prev.products };
       for (const pid of ids) {
         if (nextProducts[pid]) {
-          nextProducts[pid] = { ...nextProducts[pid], visible };
+          nextProducts[pid] = {
+            ...nextProducts[pid],
+            visible,
+            showInCafeMenu: visible,
+            showInOnlineStore: visible,
+          };
         }
       }
       return { ...prev, products: nextProducts };
@@ -925,24 +1020,34 @@ export default function DigitalMenuAdmin({
     }
   };
 
-  const subTabs: Array<{ id: AdminSubTab; label: string; icon: React.ReactNode; badge?: number }> = [
-    { id: 'overview', label: 'نمای کلی', icon: <LayoutGrid className="h-4 w-4" /> },
-    {
-      id: 'categories',
-      label: 'دسته‌بندی‌های منو',
-      icon: <FolderTree className="h-4 w-4" />,
-      badge: menuCategories.length,
-    },
+  const allSubTabs: Array<{ id: AdminSubTab; label: string; icon: React.ReactNode; badge?: number }> = [
+    { id: 'overview', label: 'وضعیت منوی کافه', icon: <LayoutGrid className="h-4 w-4" /> },
     {
       id: 'products',
-      label: 'محصولات منو',
+      label: 'محصولات و کانال‌های انتشار',
       icon: <Eye className="h-4 w-4" />,
       badge: menuProductEntries.length,
     },
+    {
+      id: 'categories',
+      label: 'دسته‌بندی‌های مشترک',
+      icon: <FolderTree className="h-4 w-4" />,
+      badge: menuCategories.length,
+    },
     { id: 'translations', label: 'ترجمه‌های دوزبانه', icon: <Languages className="h-4 w-4" /> },
-    { id: 'appearance', label: 'ظاهر و برندینگ', icon: <Palette className="h-4 w-4" /> },
-    { id: 'qr', label: 'کد QR کافه', icon: <QrCode className="h-4 w-4" /> },
+    { id: 'appearance', label: 'ظاهر و برندینگ کافه', icon: <Palette className="h-4 w-4" /> },
+    { id: 'qr', label: 'کد QR میزهای کافه', icon: <QrCode className="h-4 w-4" /> },
   ];
+
+  const subTabs = useMemo(() => {
+    if (embeddedMode === 'catalog') {
+      return allSubTabs.filter((t) => ['products', 'categories', 'translations'].includes(t.id));
+    }
+    if (embeddedMode === 'cafe_settings') {
+      return allSubTabs.filter((t) => ['overview', 'appearance', 'qr'].includes(t.id));
+    }
+    return allSubTabs;
+  }, [embeddedMode, menuCategories.length, menuProductEntries.length]);
 
   const formatDisplayPriceAdmin = (priceRials: number) => {
     const val = convertPriceForDisplay(priceRials, config.appearance.currencyMode);
@@ -960,76 +1065,124 @@ export default function DigitalMenuAdmin({
         'کد محصول': p?.code || prodId,
         'نام فارسی': s.nameFaOverride || p?.name || '',
         'نام انگلیسی': s.nameEn || '',
-        'دسته‌بندی منو': s.menuCategoryId ? (catMap.get(s.menuCategoryId) || '') : '',
-        'قیمت (ریال)': p?.salesPrice || 0,
-        'وضعیت نمایش': s.visible !== false ? 'فعال' : 'مخفی',
+        'دسته‌بندی مشترک': s.menuCategoryId ? (catMap.get(s.menuCategoryId) || '') : '',
+        'قیمت پایه ERP (ریال)': p ? resolveLiveErpPriceRials(p) : 0,
+        'منوی کافه': isProductEnabledForChannel(s, 'cafe') ? 'فعال' : 'غیرفعال',
+        'فروشگاه آنلاین': isProductEnabledForChannel(s, 'online') ? 'فعال' : 'غیرفعال',
+        'هزینه بسته‌بندی آنلاین (ریال)': s.onlinePackagingFeeRial || 0,
         'پیشنهاد سرآشپز': s.featured ? 'بله' : 'خیر',
       };
     });
-    exportRowsToExcel(rows, 'منوی دیجیتال', 'منوی_دیجیتال_گاتان');
+    exportRowsToExcel(rows, 'کاتالوگ آنلاین', 'کاتالوگ_مشترک_گاتان');
   };
 
   return (
-    <div className="space-y-6 animate-fadeIn pb-12 font-sans text-right" dir="rtl">
-      {/* ================= UNIFIED MODULE HEADER + PRIMARY TABS ================= */}
-      <div className="bg-white dark:bg-slate-900 p-4 sm:p-6 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm space-y-4">
-        <ModuleHeader
-          icon={<QrCode className="h-5 w-5" />}
-          title="مدیریت منوی دیجیتال عمومی (QR)"
-          subtitle={`دسته‌بندی‌های اختصاصی منو + انتخاب دلخواه از محصولات ERP با قیمت زنده — ${config.enabled ? 'فعال و عمومی' : 'موقتاً غیرفعال'}`}
-          periodName={resolvedPeriod.name || 'نامشخص'}
-          recordCount={overviewStats.selectedMenuProducts}
-          recordLabel="محصول در منو"
-          actions={
-            <>
-              <ErpButton
-                variant="secondary"
-                size="sm"
-                onClick={handleOpenPreview}
-                icon={<ExternalLink className="h-3.5 w-3.5 text-emerald-400" />}
-              >
-                پیش‌نمایش زنده /menu
-              </ErpButton>
-              <ErpButton
-                variant="primary"
-                size="sm"
-                onClick={handleSaveConfig}
-                disabled={isSaving}
-                icon={isSaving ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
-              >
-                {isSaving ? 'در حال ذخیره...' : hasUnsavedChanges ? 'ذخیره و انتشار تغییرات' : 'ذخیره تنظیمات'}
-              </ErpButton>
-            </>
-          }
-        />
+    <div className="space-y-4 animate-fadeIn pb-8 font-sans text-right" dir="rtl">
+      {/* ================= HEADER / SUB-TAB BAR ================= */}
+      {!embeddedMode ? (
+        <div className="bg-white dark:bg-slate-900 p-4 sm:p-6 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm space-y-4">
+          <ModuleHeader
+            icon={<QrCode className="h-5 w-5" />}
+            title="مدیریت کاتالوگ مشترک و منوی دیجیتال (QR)"
+            subtitle={`دسته‌بندی و محصولات یک‌بار تعریف می‌شوند و در منوی کافه یا فروشگاه آنلاین منتشر می‌گردند — ${config.enabled ? 'فعال' : 'موقتاً غیرفعال'}`}
+            periodName={resolvedPeriod.name || 'نامشخص'}
+            recordCount={overviewStats.selectedMenuProducts}
+            recordLabel="محصول در کاتالوگ"
+            actions={
+              <>
+                <ErpButton
+                  variant="secondary"
+                  size="sm"
+                  onClick={handleOpenPreview}
+                  icon={<ExternalLink className="h-3.5 w-3.5 text-emerald-400" />}
+                >
+                  پیش‌نمایش زنده /menu
+                </ErpButton>
+                <ErpButton
+                  variant="primary"
+                  size="sm"
+                  onClick={handleSaveConfig}
+                  disabled={isSaving}
+                  icon={isSaving ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
+                >
+                  {isSaving ? 'در حال ذخیره...' : hasUnsavedChanges ? 'ذخیره و انتشار تغییرات' : 'ذخیره تنظیمات'}
+                </ErpButton>
+              </>
+            }
+          />
 
-        <ModulePrimaryTabs
-          activeId={subTab}
-          onChange={(id) => setSubTab(id as AdminSubTab)}
-          tabs={subTabs.map((tab) => ({
-            id: tab.id,
-            label: tab.label,
-            icon: tab.icon,
-            count: typeof tab.badge === 'number' ? tab.badge : undefined,
-          }))}
-        />
-      </div>
+          <ModulePrimaryTabs
+            activeId={subTab}
+            onChange={(id) => setSubTab(id as AdminSubTab)}
+            tabs={subTabs.map((tab) => ({
+              id: tab.id,
+              label: tab.label,
+              icon: tab.icon,
+              count: typeof tab.badge === 'number' ? tab.badge : undefined,
+            }))}
+          />
+        </div>
+      ) : (
+        <div className="flex flex-wrap items-center justify-between gap-3 bg-slate-900/80 border border-slate-800 rounded-2xl p-2.5 sm:p-3">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {subTabs.map((tab) => {
+              const active = subTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setSubTab(tab.id)}
+                  className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer ${
+                    active
+                      ? 'bg-emerald-600 text-white shadow-sm'
+                      : 'bg-slate-950/70 border border-slate-800 text-slate-300 hover:text-white hover:bg-slate-800'
+                  }`}
+                >
+                  {tab.icon}
+                  <span>{tab.label}</span>
+                  {typeof tab.badge === 'number' && (
+                    <span className="px-1.5 py-0.5 rounded-md text-[10px] bg-black/25 font-mono">
+                      {toPersianDigits(tab.badge)}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+          <div className="flex items-center gap-2">
+            {hasUnsavedChanges && (
+              <span className="text-[11px] font-bold text-amber-400">تغییرات ذخیره‌نشده دارید</span>
+            )}
+            <ErpButton
+              variant="primary"
+              size="sm"
+              onClick={handleSaveConfig}
+              disabled={isSaving}
+              icon={isSaving ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
+            >
+              {isSaving ? 'در حال ذخیره...' : hasUnsavedChanges ? 'ذخیره و انتشار تغییرات' : 'ذخیره تنظیمات'}
+            </ErpButton>
+          </div>
+        </div>
+      )}
 
       {/* Main Content Card */}
       <div className="bg-slate-900 border border-slate-800 text-slate-100 rounded-2xl sm:rounded-3xl shadow-xl p-3.5 sm:p-6 space-y-5 font-sans text-right" dir="rtl">
         <KpiStrip
           items={[
-            { label: 'محصولات انتخاب‌شده در منو', value: `${toPersianDigits(overviewStats.selectedMenuProducts)} / ${toPersianDigits(overviewStats.totalErpProducts)}`, sublabel: `${toPersianDigits(overviewStats.visibleProducts)} مورد فعال نمایشی`, tone: 'default' },
-            { label: 'دسته‌بندی‌های اختصاصی منو', value: `${toPersianDigits(overviewStats.activeCategories)} / ${toPersianDigits(overviewStats.totalCategories)}`, sublabel: `${toPersianDigits(overviewStats.featuredCount)} پیشنهاد ویژه سرآشپز`, tone: 'info' },
-            { label: 'محصولات بدون تصویر', value: toPersianDigits(overviewStats.missingImages), sublabel: 'نیازمند بارگذاری تصویر', tone: overviewStats.missingImages > 0 ? 'warning' : 'success' },
-            { label: 'محصولات بدون ترجمه EN', value: toPersianDigits(overviewStats.missingEnglish), sublabel: 'تکمیل نسخه انگلیسی', tone: overviewStats.missingEnglish > 0 ? 'warning' : 'success' },
+            { label: 'کل کاتالوگ آنلاین', value: `${toPersianDigits(overviewStats.selectedMenuProducts)} / ${toPersianDigits(overviewStats.totalErpProducts)}`, sublabel: `${toPersianDigits(overviewStats.activeCategories)} دسته‌بندی مشترک`, tone: 'default' },
+            { label: 'فعال در منوی کافه (QR)', value: toPersianDigits(overviewStats.cafeProductsCount), sublabel: `${toPersianDigits(overviewStats.featuredCount)} پیشنهاد ویژه`, tone: 'info' },
+            { label: 'فعال در فروشگاه آنلاین', value: toPersianDigits(overviewStats.onlineProductsCount), sublabel: 'ارسال بیرون‌بر و پیک', tone: 'success' },
+            { label: 'محصولات بدون تصویر', value: toPersianDigits(overviewStats.missingImages), sublabel: `${toPersianDigits(overviewStats.missingEnglish)} مورد بدون نام انگلیسی`, tone: overviewStats.missingImages > 0 ? 'warning' : 'success' },
           ]}
         />
 
-        <UnifiedToolbar
-          onExportExcel={handleExportDigitalMenuExcel}
-          onPrint={() => printElement('digital-menu-admin-printable', 'مدیریت منوی دیجیتال عمومی گاتان')}
-        />
+        {embeddedMode !== 'cafe_settings' && (
+          <UnifiedToolbar
+            onExportExcel={handleExportDigitalMenuExcel}
+            onPrint={() => printElement('digital-menu-admin-printable', 'کاتالوگ مشترک منو و فروشگاه آنلاین گاتان')}
+          />
+        )}
 
       {/* Feedback Toast */}
       {toast && (
@@ -1343,12 +1496,14 @@ export default function DigitalMenuAdmin({
             <div className="space-y-3">
               {menuCategories.map((cat, idx) => {
                 const assignedCount = productCountByMenuCategory.get(cat.id) || 0;
+                const catInCafe = isCategoryEnabledForChannel(cat, 'cafe');
+                const catInOnline = isCategoryEnabledForChannel(cat, 'online');
 
                 return (
                   <div
                     key={cat.id}
                     className={`bg-white dark:bg-[#11131a] border rounded-2xl p-4 space-y-3 transition-opacity ${
-                      cat.visible
+                      catInCafe || catInOnline
                         ? 'border-slate-200 dark:border-zinc-800'
                         : 'border-slate-200/60 dark:border-zinc-800/50 opacity-70'
                     }`}
@@ -1401,20 +1556,35 @@ export default function DigitalMenuAdmin({
                           className="px-2.5 py-1.5 rounded-xl border border-emerald-200 dark:border-emerald-700/40 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 text-[11px] font-bold flex items-center gap-1 cursor-pointer hover:opacity-90"
                         >
                           <Plus className="h-3.5 w-3.5" />
-                          <span>افزودن محصول به این دسته</span>
+                          <span>افزودن محصول</span>
                         </button>
 
                         <button
                           type="button"
-                          onClick={() => patchMenuCategory(cat.id, { visible: !cat.visible })}
-                          className={`px-3 py-1.5 rounded-xl border text-xs font-bold flex items-center gap-1.5 cursor-pointer ${
-                            cat.visible
-                              ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-700/40 text-emerald-700 dark:text-emerald-300'
-                              : 'bg-slate-100 dark:bg-zinc-800 border-slate-300 dark:border-zinc-700 text-slate-500'
+                          onClick={() => patchMenuCategory(cat.id, { showInCafeMenu: !catInCafe })}
+                          title="نمایش این دسته در منوی دیجیتال کافه (QR)"
+                          className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-bold flex items-center gap-1.5 cursor-pointer transition-colors ${
+                            catInCafe
+                              ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-700/50 text-emerald-700 dark:text-emerald-300'
+                              : 'bg-slate-100 dark:bg-zinc-900 border-slate-300 dark:border-zinc-700 text-slate-500'
                           }`}
                         >
-                          {cat.visible ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
-                          <span>{cat.visible ? 'نمایش' : 'مخفی'}</span>
+                          <Coffee className="h-3.5 w-3.5" />
+                          <span>منوی کافه</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => patchMenuCategory(cat.id, { showInOnlineStore: !catInOnline })}
+                          title="نمایش این دسته در فروشگاه آنلاین (ارسال بیرون‌بر)"
+                          className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-bold flex items-center gap-1.5 cursor-pointer transition-colors ${
+                            catInOnline
+                              ? 'bg-amber-50 dark:bg-amber-950/50 border-amber-300 dark:border-amber-700/50 text-amber-700 dark:text-amber-300'
+                              : 'bg-slate-100 dark:bg-zinc-900 border-slate-300 dark:border-zinc-700 text-slate-500'
+                          }`}
+                        >
+                          <ShoppingBag className="h-3.5 w-3.5" />
+                          <span>فروشگاه آنلاین</span>
                         </button>
 
                         <button
@@ -1555,9 +1725,13 @@ export default function DigitalMenuAdmin({
                     onChange={(e) => setProductStatusFilter(e.target.value as any)}
                     className="px-3 py-2 rounded-xl border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs font-bold"
                   >
-                    <option value="all">همه وضعیت‌ها</option>
-                    <option value="visible">فقط فعال در منو</option>
-                    <option value="hidden">فقط مخفی موقت</option>
+                    <option value="all">همه کانال‌ها و وضعیت‌ها</option>
+                    <option value="cafe_active">فعال در منوی کافه (QR)</option>
+                    <option value="online_active">فعال در فروشگاه آنلاین</option>
+                    <option value="both_channels">مشترک در هر دو کانال</option>
+                    <option value="cafe_only">فقط منوی کافه (غیرفعال در فروشگاه)</option>
+                    <option value="online_only">فقط فروشگاه آنلاین (خارج از منوی کافه)</option>
+                    <option value="hidden">مخفی در هر دو کانال</option>
                     <option value="featured">فقط پیشنهاد ویژه</option>
                     <option value="unavailable">فقط ناموجود</option>
                     <option value="no_image">فقط فاقد تصویر</option>
@@ -1648,6 +1822,8 @@ export default function DigitalMenuAdmin({
                 const hasValidCategory = Boolean(
                   setting.menuCategoryId && menuCategoryMap.has(setting.menuCategoryId)
                 );
+                const inCafe = isProductEnabledForChannel(setting, 'cafe');
+                const inOnline = isProductEnabledForChannel(setting, 'online');
 
                 return (
                   <div
@@ -1655,7 +1831,7 @@ export default function DigitalMenuAdmin({
                     className={`bg-white dark:bg-[#11131a] border rounded-2xl p-3.5 transition-colors ${
                       !hasValidCategory
                         ? 'border-amber-300 dark:border-amber-700/60'
-                        : setting.visible
+                        : inCafe || inOnline
                         ? 'border-slate-200 dark:border-zinc-800'
                         : 'border-slate-200/60 dark:border-zinc-800/50 opacity-70'
                     }`}
@@ -1693,20 +1869,20 @@ export default function DigitalMenuAdmin({
                           </div>
 
                           <div className="flex flex-wrap items-center gap-2 text-[11px]">
-                            {/* Dedicated Digital Menu Category Assignment Selector */}
+                            {/* Shared Category Assignment Selector */}
                             <select
                               value={hasValidCategory ? setting.menuCategoryId : ''}
                               onChange={(e) =>
                                 patchProductSetting(product.id, { menuCategoryId: e.target.value })
                               }
-                              aria-label="دسته‌بندی منوی دیجیتال"
+                              aria-label="دسته‌بندی مشترک"
                               className={`px-2.5 py-1 rounded-lg border text-[11px] font-bold outline-none ${
                                 hasValidCategory
                                   ? 'border-emerald-300 dark:border-emerald-700/50 bg-emerald-50/60 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-300'
                                   : 'border-amber-400 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300'
                               }`}
                             >
-                              <option value="">-- انتخاب دسته‌بندی منو --</option>
+                              <option value="">-- انتخاب دسته‌بندی مشترک --</option>
                               {menuCategories.map((cat) => (
                                 <option key={cat.id} value={cat.id}>
                                   {cat.nameFa}
@@ -1717,8 +1893,30 @@ export default function DigitalMenuAdmin({
                             <span className="text-slate-300 dark:text-zinc-700">·</span>
 
                             <span className="font-bold text-emerald-700 dark:text-emerald-400 tabular-nums">
-                              قیمت زنده ERP: {formatDisplayPriceAdmin(livePriceRials)}
+                              قیمت پایه: {formatDisplayPriceAdmin(livePriceRials)}
                             </span>
+
+                            {inOnline && (
+                              <>
+                                <span className="text-slate-300 dark:text-zinc-700">·</span>
+                                <label className="inline-flex items-center gap-1.5 bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/50 rounded-lg px-2 py-0.5 text-[10.5px] text-amber-800 dark:text-amber-300 font-bold">
+                                  <Package className="h-3 w-3 shrink-0" />
+                                  <span>بسته‌بندی آنلاین (ریال):</span>
+                                  <input
+                                    type="number"
+                                    min={0}
+                                    step={10000}
+                                    value={setting.onlinePackagingFeeRial || 0}
+                                    onChange={(e) =>
+                                      patchProductSetting(product.id, {
+                                        onlinePackagingFeeRial: Math.max(0, Math.round(Number(e.target.value) || 0)),
+                                      })
+                                    }
+                                    className="w-20 text-center font-mono bg-white dark:bg-zinc-950 border border-amber-300 dark:border-amber-700/60 rounded px-1 py-0.5 text-[11px] text-slate-900 dark:text-white outline-none"
+                                  />
+                                </label>
+                              </>
+                            )}
                           </div>
                         </div>
                       </div>
@@ -1795,23 +1993,37 @@ export default function DigitalMenuAdmin({
                           {setting.isAvailable ? 'موجود' : 'ناموجود'}
                         </button>
 
+                        {/* Independent Channel Switches */}
                         <button
                           type="button"
                           onClick={() =>
-                            patchProductSetting(product.id, { visible: !setting.visible })
+                            patchProductSetting(product.id, { showInCafeMenu: !inCafe })
                           }
+                          title="انتشار در منوی دیجیتال کافه (QR)"
                           className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-bold flex items-center gap-1 cursor-pointer transition-colors ${
-                            setting.visible
-                              ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-700/40 text-emerald-700 dark:text-emerald-300'
-                              : 'bg-slate-100 dark:bg-zinc-800 border-slate-300 dark:border-zinc-700 text-slate-500 dark:text-zinc-400'
+                            inCafe
+                              ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-300 dark:border-emerald-700/50 text-emerald-700 dark:text-emerald-300'
+                              : 'bg-slate-100 dark:bg-zinc-900 border-slate-300 dark:border-zinc-700 text-slate-500 dark:text-zinc-400'
                           }`}
                         >
-                          {setting.visible ? (
-                            <Eye className="h-3.5 w-3.5" />
-                          ) : (
-                            <EyeOff className="h-3.5 w-3.5" />
-                          )}
-                          <span>{setting.visible ? 'نمایش' : 'مخفی'}</span>
+                          <Coffee className="h-3.5 w-3.5" />
+                          <span>منوی کافه</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() =>
+                            patchProductSetting(product.id, { showInOnlineStore: !inOnline })
+                          }
+                          title="انتشار در فروشگاه آنلاین (ارسال بیرون‌بر و پیک)"
+                          className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-bold flex items-center gap-1 cursor-pointer transition-colors ${
+                            inOnline
+                              ? 'bg-amber-50 dark:bg-amber-950/50 border-amber-300 dark:border-amber-700/50 text-amber-700 dark:text-amber-300'
+                              : 'bg-slate-100 dark:bg-zinc-900 border-slate-300 dark:border-zinc-700 text-slate-500 dark:text-zinc-400'
+                          }`}
+                        >
+                          <ShoppingBag className="h-3.5 w-3.5" />
+                          <span>فروشگاه</span>
                         </button>
 
                         <button
@@ -1830,7 +2042,7 @@ export default function DigitalMenuAdmin({
                         <button
                           type="button"
                           onClick={() => removeProductsFromMenu([product.id])}
-                          title="حذف از منوی دیجیتال (کالا در ERP حفظ می‌شود)"
+                          title="حذف از کاتالوگ آنلاین (کالا در ERP حفظ می‌شود)"
                           className="p-1.5 rounded-lg border border-rose-200 dark:border-rose-800/50 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
                         >
                           <Trash2 className="h-3.5 w-3.5" />

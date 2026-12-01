@@ -603,6 +603,7 @@ export default function CustomerProductionOrders({
   const [editingOrderId, setEditingOrderId] = useState<string | null>(null);
   const [selectedCustomerId, setSelectedCustomerId] = useState<string>('');
   const [customerSearch, setCustomerSearch] = useState('');
+  const [isCustomerPickerOpen, setIsCustomerPickerOpen] = useState(false);
   const [customerName, setCustomerName] = useState('');
   const [customerPhone, setCustomerPhone] = useState('');
   const [customerCategoryId, setCustomerCategoryId] = useState('');
@@ -729,6 +730,7 @@ export default function CustomerProductionOrders({
     setEditingOrderId(null);
     setSelectedCustomerId('');
     setCustomerSearch('');
+    setIsCustomerPickerOpen(false);
     setCustomerName('');
     setCustomerPhone('');
     setCustomerCategoryId('');
@@ -766,14 +768,34 @@ export default function CustomerProductionOrders({
   };
 
   const openEditOrderForm = (order: CustomerProductionOrder) => {
+    // Resolve linked customer record (with fallback match by phone or exact name for legacy orders)
+    const normalizedOrderPhone = toEnglishDigits(order.customerPhone || '').trim();
+    const matchedExistingCustomer =
+      (order.customerId ? periodCustomers.find(c => c.id === order.customerId) : undefined) ||
+      (normalizedOrderPhone
+        ? periodCustomers.find(c => toEnglishDigits(c.phone || '').trim() === normalizedOrderPhone)
+        : undefined) ||
+      periodCustomers.find(c => c.name.trim() === (order.customerName || '').trim());
+
     setEditingOrderId(order.id);
-    setSelectedCustomerId(order.customerId || '');
+    setSelectedCustomerId(matchedExistingCustomer?.id || '');
     setCustomerSearch('');
-    setCustomerName(order.customerName);
-    setCustomerPhone(order.customerPhone);
-    setCustomerCategoryId(order.customerCategoryId || '');
-    setCustomerCategoryName(order.customerCategoryName || '');
+    setIsCustomerPickerOpen(false);
+    setCustomerName(matchedExistingCustomer?.name || order.customerName);
+    setCustomerPhone(matchedExistingCustomer?.phone || order.customerPhone);
+    setCustomerCategoryId(matchedExistingCustomer?.categoryId || order.customerCategoryId || '');
+    setCustomerCategoryName(
+      (matchedExistingCustomer?.categoryId
+        ? customerCategories.find(cc => cc.id === matchedExistingCustomer.categoryId)?.name
+        : undefined) ||
+        order.customerCategoryName ||
+        ''
+    );
     setShowQuickAddCustomer(false);
+    if (!matchedExistingCustomer) {
+      setQuickCustName(order.customerName || '');
+      setQuickCustPhone(order.customerPhone || '');
+    }
     setOrderDate(order.orderDate || todayJalali);
     setDeliveryDate(order.deliveryDate || tomorrowJalali);
     setDeliveryTime(order.deliveryTime || '17:00');
@@ -825,6 +847,7 @@ export default function CustomerProductionOrders({
       setDeliveryAddress(cust.deliveryAddress || cust.address || '');
     }
     setCustomerSearch('');
+    setIsCustomerPickerOpen(false);
     setShowQuickAddCustomer(false);
   };
 
@@ -980,12 +1003,22 @@ export default function CustomerProductionOrders({
   const handleSaveOrder = (e: React.FormEvent) => {
     e.preventDefault();
 
-    if (!customerName.trim()) {
-      showToast('warning', 'لطفاً مشتری را انتخاب کنید یا نام مشتری را وارد نمایید.');
+    const matchedSelectedCustomer = selectedCustomerId
+      ? periodCustomers.find(c => c.id === selectedCustomerId)
+      : undefined;
+
+    if (!selectedCustomerId || !matchedSelectedCustomer) {
+      showToast('warning', 'امکان ثبت سفارش بدون انتخاب مشتری قبلی یا ثبت مشتری جدید وجود ندارد. لطفاً ابتدا مشتری را انتخاب یا ثبت کنید.');
       return;
     }
-    if (!customerPhone.trim()) {
-      showToast('warning', 'لطفاً شماره تماس مشتری را جهت هماهنگی تحویل وارد نمایید.');
+    const resolvedCustomerName = (matchedSelectedCustomer.name || customerName).trim();
+    const resolvedCustomerPhone = (matchedSelectedCustomer.phone || customerPhone).trim();
+    if (!resolvedCustomerName) {
+      showToast('warning', 'اطلاعات نام مشتری انتخاب‌شده کامل نیست. لطفاً مشتری معتبر انتخاب کنید.');
+      return;
+    }
+    if (!resolvedCustomerPhone) {
+      showToast('warning', 'برای مشتری انتخاب‌شده شماره تماس ثبت نشده است. لطفاً شماره تماس مشتری را تکمیل یا مشتری دیگری انتخاب کنید.');
       return;
     }
     if (!deliveryDate.trim()) {
@@ -1067,9 +1100,9 @@ export default function CustomerProductionOrders({
       id: editingOrderId || nextSimpleId(existingOrders, 'cpo'),
       orderNumber,
       periodId: activePeriodId,
-      customerId: selectedCustomerId || undefined,
-      customerName: customerName.trim(),
-      customerPhone: toEnglishDigits(customerPhone.trim()),
+      customerId: matchedSelectedCustomer.id,
+      customerName: resolvedCustomerName,
+      customerPhone: toEnglishDigits(resolvedCustomerPhone),
       customerCategoryId: customerCategoryId || undefined,
       customerCategoryName: customerCategoryName || undefined,
       orderDate: orderDate || todayJalali,
@@ -2442,7 +2475,7 @@ export default function CustomerProductionOrders({
             )}
 
             {/* Existing Customer Quick Search Picker */}
-            {periodCustomers.length > 0 && (
+            {periodCustomers.length > 0 ? (
               <div className="space-y-2">
                 <div className="relative">
                   <span className="absolute inset-y-0 right-0 pr-3 flex items-center pointer-events-none">
@@ -2451,13 +2484,30 @@ export default function CustomerProductionOrders({
                   <input
                     type="text"
                     value={customerSearch}
-                    onChange={e => setCustomerSearch(e.target.value)}
+                    onFocus={() => setIsCustomerPickerOpen(true)}
+                    onChange={e => {
+                      setCustomerSearch(e.target.value);
+                      setIsCustomerPickerOpen(true);
+                    }}
                     placeholder="جستجو و انتخاب از مشتریان ثبت‌شده (نام، شماره تماس یا کد مشتری)..."
-                    className="w-full pr-10 pl-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-bold text-slate-900 dark:text-white focus:outline-none focus:border-emerald-500"
+                    className="w-full pr-10 pl-9 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-bold text-slate-900 dark:text-white focus:outline-none focus:border-emerald-500"
                   />
+                  {(isCustomerPickerOpen || customerSearch.trim()) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCustomerSearch('');
+                        setIsCustomerPickerOpen(false);
+                      }}
+                      className="absolute inset-y-0 left-0 pl-2.5 flex items-center text-slate-400 hover:text-slate-700 dark:hover:text-white cursor-pointer"
+                      aria-label="بستن لیست مشتریان"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
                 </div>
-                {customerSearch.trim() && (
-                  <div className="max-h-40 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-1.5 p-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                {(isCustomerPickerOpen || customerSearch.trim()) && (
+                  <div className="max-h-44 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-1.5 p-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
                     {filteredCustomersForPicker.length === 0 ? (
                       <div className="col-span-full py-3 text-center text-[11px] text-slate-500">
                         مشتری با این مشخصات یافت نشد — می‌توانید از دکمه «ثبت سریع مشتری جدید» استفاده کنید.
@@ -2468,7 +2518,11 @@ export default function CustomerProductionOrders({
                           key={c.id}
                           type="button"
                           onClick={() => handleSelectExistingCustomer(c)}
-                          className="text-right p-2 rounded-lg border border-slate-200 dark:border-slate-800 hover:border-emerald-500 hover:bg-emerald-50/50 dark:hover:bg-emerald-500/10 cursor-pointer transition-colors"
+                          className={`text-right p-2 rounded-lg border cursor-pointer transition-colors ${
+                            selectedCustomerId === c.id
+                              ? 'border-emerald-500 bg-emerald-50 dark:bg-emerald-500/15'
+                              : 'border-slate-200 dark:border-slate-800 hover:border-emerald-500 hover:bg-emerald-50/50 dark:hover:bg-emerald-500/10'
+                          }`}
                         >
                           <div className="text-xs font-black text-slate-900 dark:text-white truncate">{c.name}</div>
                           <div className="text-[10.5px] font-mono text-slate-500 mt-0.5">
@@ -2480,35 +2534,63 @@ export default function CustomerProductionOrders({
                   </div>
                 )}
               </div>
+            ) : (
+              <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-500/35 text-xs text-amber-800 dark:text-amber-300 font-bold flex flex-wrap items-center justify-between gap-2">
+                <span>هنوز هیچ مشتری در سیستم ثبت نشده است. برای ثبت سفارش ابتدا یک مشتری جدید ثبت کنید.</span>
+                <button
+                  type="button"
+                  onClick={() => setShowQuickAddCustomer(true)}
+                  className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-extrabold cursor-pointer"
+                >
+                  ثبت سریع مشتری جدید
+                </button>
+              </div>
             )}
 
-            {/* Customer Active Fields + Delivery Date/Time */}
+            {/* Required Customer Selection Status Notice */}
+            {!selectedCustomerId && periodCustomers.length > 0 && (
+              <div className="px-3 py-2 rounded-xl bg-amber-50 dark:bg-amber-950/25 border border-amber-300 dark:border-amber-500/35 text-[11px] font-bold text-amber-800 dark:text-amber-300 flex items-center justify-between gap-2">
+                <span>لطفاً برای ثبت سفارش، ابتدا مشتری را از کادر جستجوی بالا انتخاب کنید یا از دکمه «ثبت سریع مشتری جدید» اقدام نمایید.</span>
+              </div>
+            )}
+
+            {/* Customer Active Fields (Read-Only) + Delivery Date/Time */}
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
               <div>
-                <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300 mb-1.5">
-                  نام و نام خانوادگی مشتری *
-                </label>
+                <div className="flex items-center justify-between gap-1 mb-1.5">
+                  <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300">
+                    نام و نام خانوادگی مشتری *
+                  </label>
+                  <span className="text-[9.5px] font-bold text-slate-500 dark:text-slate-400">
+                    (فقط خواندنی)
+                  </span>
+                </div>
                 <input
                   type="text"
-                  required
-                  value={customerName}
-                  onChange={e => setCustomerName(e.target.value)}
-                  placeholder="نام مشتری..."
-                  className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-bold text-slate-900 dark:text-white focus:outline-none focus:border-emerald-500"
+                  readOnly
+                  tabIndex={-1}
+                  value={selectedCustomerId ? customerName : ''}
+                  placeholder="ابتدا مشتری را انتخاب یا ثبت کنید"
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-100/90 dark:bg-slate-900/70 text-xs font-bold text-slate-800 dark:text-slate-200 placeholder-slate-400 dark:placeholder-slate-500 cursor-not-allowed select-none focus:outline-none"
                 />
               </div>
 
               <div>
-                <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300 mb-1.5">
-                  شماره تلفن همراه *
-                </label>
+                <div className="flex items-center justify-between gap-1 mb-1.5">
+                  <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300">
+                    شماره تلفن همراه *
+                  </label>
+                  <span className="text-[9.5px] font-bold text-slate-500 dark:text-slate-400">
+                    (فقط خواندنی)
+                  </span>
+                </div>
                 <input
                   type="tel"
-                  required
-                  value={customerPhone}
-                  onChange={e => setCustomerPhone(e.target.value)}
-                  placeholder="0912..."
-                  className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono font-bold text-slate-900 dark:text-white focus:outline-none focus:border-emerald-500"
+                  readOnly
+                  tabIndex={-1}
+                  value={selectedCustomerId ? toPersianDigits(customerPhone) : ''}
+                  placeholder="—"
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-100/90 dark:bg-slate-900/70 text-xs font-mono font-bold text-slate-800 dark:text-slate-200 placeholder-slate-400 dark:placeholder-slate-500 cursor-not-allowed select-none focus:outline-none"
                 />
               </div>
 
@@ -3311,12 +3393,23 @@ export default function CustomerProductionOrders({
                   </button>
                   <button
                     type="submit"
-                    className="flex-[2] px-5 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold flex items-center justify-center gap-2 shadow-md cursor-pointer"
+                    disabled={!selectedCustomerId}
+                    title={!selectedCustomerId ? 'ابتدا یک مشتری را انتخاب یا ثبت کنید' : undefined}
+                    className={`flex-[2] px-5 py-3 rounded-xl text-xs font-extrabold flex items-center justify-center gap-2 transition-colors ${
+                      selectedCustomerId
+                        ? 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-md cursor-pointer'
+                        : 'bg-slate-300 dark:bg-slate-800 text-slate-500 dark:text-slate-500 cursor-not-allowed'
+                    }`}
                   >
                     <CheckCircle className="h-4 w-4 shrink-0" />
                     <span>{editingOrderId ? 'ذخیره تغییرات سفارش تولید' : 'ثبت نهایی و ارسال به دپارتمان'}</span>
                   </button>
                 </div>
+                {!selectedCustomerId && (
+                  <p className="text-[11px] font-bold text-amber-700 dark:text-amber-400 text-center">
+                    برای فعال شدن دکمه ثبت، ابتدا مشتری را انتخاب یا ثبت سریع نمایید.
+                  </p>
+                )}
               </div>
             </div>
           </div>

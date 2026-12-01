@@ -715,11 +715,24 @@ export async function saveSmsTemplateAdmin(payload: {
   return parseJsonResponse(resp);
 }
 
-export async function sendTestSmsAdmin(mobile: string, message: string): Promise<{ ok: boolean; log: SmsLogRecord }> {
+export async function sendTestSmsAdmin(
+  mobile: string,
+  message: string,
+  lookupOptions?: {
+    lookupTemplateName?: string;
+    lookupToken?: string;
+    lookupToken2?: string;
+    lookupToken10?: string;
+  }
+): Promise<{ ok: boolean; log: SmsLogRecord }> {
   const resp = await fetch('/api/sms/test', {
     method: 'POST',
     headers: buildStaffHeaders(),
-    body: JSON.stringify({ mobile, message }),
+    body: JSON.stringify({
+      mobile,
+      message,
+      ...(lookupOptions || {}),
+    }),
   });
   const data = (await resp.json().catch(() => null)) as any;
   if (!data?.log && !resp.ok) {

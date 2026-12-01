@@ -42,9 +42,8 @@ import TreasuryManagement from './components/TreasuryManagement';
 import DatabaseServerPanel from './components/DatabaseServerPanel';
 import DatabaseBackupModal from './components/DatabaseBackupModal';
 import PublicDigitalMenu from './components/PublicDigitalMenu';
-import DigitalMenuAdmin from './components/DigitalMenuAdmin';
 import PublicOnlineStore from './components/PublicOnlineStore';
-import OnlineStoreAdmin from './components/OnlineStoreAdmin';
+import OnlineChannelsHub from './components/OnlineChannelsHub';
 import { performDatabaseBackup } from './services/backupService';
 import { testSqlServerConnection, pushToSqlServer, pullFromSqlServer, downloadSqlServerDDLScript } from './services/sqlServerService';
 import { exportDatabaseToExcel, importExcelToDatabase, exportDibalDataToExcel, importDibalDataFromExcel } from './utils/excelService';
@@ -101,7 +100,7 @@ import {
   Database, RefreshCw, LogOut, ChevronDown, CheckCircle, AlertTriangle, 
   Settings, FolderKanban, ShieldAlert, Wifi, WifiOff, FileJson, Upload, LayoutDashboard,
   Boxes, Users2, LineChart, Banknote, FileCheck, Landmark, GraduationCap, Coins, Download, Cloud, Check,
-  Trash2, Calendar, Scale, Users, Server, HardDrive, Link, Copy, MoreVertical, X, Sun, Moon, QrCode, Building2, ShoppingBag
+  Trash2, Calendar, Scale, Users, Server, HardDrive, Link, Copy, MoreVertical, X, Sun, Moon, Building2, ShoppingBag
 } from 'lucide-react';
 import {
   toPersianDigits,
@@ -2101,8 +2100,7 @@ function ErpApplication({
     { id: 'payroll', label: 'حقوق و دستمزد', shortLabel: 'حقوق و دستمزد', icon: <GraduationCap className="h-4.5 w-4.5 shrink-0" /> },
     { id: 'expenses', label: 'هزینه‌ها و مخارج سربار', shortLabel: 'هزینه‌ها و سربار', icon: <Landmark className="h-4.5 w-4.5 shrink-0" /> },
     { id: 'dibal_scale', label: 'مدیریت ترازوی دیبال (Dibal M-525)', shortLabel: 'ترازوی دیبال', icon: <Scale className="h-4.5 w-4.5 shrink-0" /> },
-    { id: 'digital_menu', label: 'منوی دیجیتال کافه (QR)', shortLabel: 'منوی دیجیتال', icon: <QrCode className="h-4.5 w-4.5 text-emerald-400 shrink-0" /> },
-    { id: 'online_store', label: 'فروشگاه آنلاین و سفارش‌ها', shortLabel: 'فروشگاه آنلاین', icon: <ShoppingBag className="h-4.5 w-4.5 text-amber-400 shrink-0" /> },
+    { id: 'online_store', label: 'فروش و منوی آنلاین', shortLabel: 'فروش و منوی آنلاین', icon: <ShoppingBag className="h-4.5 w-4.5 text-amber-400 shrink-0" /> },
     { id: 'cloud_sync', label: 'دیتابیس، کاربران و PostgreSQL', shortLabel: 'دیتابیس و کاربران', icon: <Server className="h-4.5 w-4.5 text-emerald-400 shrink-0" /> },
   ];
 
@@ -2811,6 +2809,8 @@ function ErpApplication({
               db={db}
               onUpdateDb={handleUpdateDatabase}
               activePeriodId={activePeriodId}
+              currentUserName={currentUser?.fullName || currentUser?.name || currentUser?.username || ''}
+              activeBranchName={activeBranch?.name || ''}
             />
           )}
 
@@ -2861,29 +2861,20 @@ function ErpApplication({
             />
           )}
 
-          {/* Public QR Digital Menu Admin View */}
-          {activeTab === 'digital_menu' && db && (
-            <DigitalMenuAdmin
+          {/* Unified Online Channels Hub (Shared Catalog, Cafe QR Menu & Online Storefront) */}
+          {(activeTab === 'online_store' || activeTab === 'digital_menu') && db && (
+            <OnlineChannelsHub
               db={db}
               onUpdateDb={handleUpdateDatabase}
               activePeriodId={activePeriodId}
               serverMode={serverMode}
               activeBranch={activeBranch}
-              onOpenPublicPreview={() =>
-                onOpenPublicMenu(activeBranch && !activeBranch.isDefault ? activeBranch.slug : undefined)
-              }
-            />
-          )}
-
-          {/* Online Storefront & Orders Management View */}
-          {activeTab === 'online_store' && db && (
-            <OnlineStoreAdmin
-              db={db}
-              activePeriodId={activePeriodId}
               activeBranchId={activeBranchId}
               activeBranchSlug={activeBranch && !activeBranch.isDefault ? activeBranch.slug : undefined}
+              onOpenPublicMenu={onOpenPublicMenu}
               onOpenPublicShop={onOpenPublicShop}
               refreshTrigger={onlineStoreRefreshTick}
+              initialSection={activeTab === 'digital_menu' ? 'cafe_settings' : 'orders'}
             />
           )}
 

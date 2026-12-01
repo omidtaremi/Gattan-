@@ -26,6 +26,7 @@ export const COLLECTION_ID_PREFIXES: Record<string, string> = {
   unitConversions: 'conv',
   dailyProductionSegments: 'seg',
   productionPlanningOrders: 'ppo',
+  dailyDepartmentOrders: 'ddo',
   customerProductionOrders: 'cpo',
   procurementOrders: 'po',
   purchaseInvoices: 'inv',

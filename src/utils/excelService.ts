@@ -205,6 +205,7 @@ export function exportDatabaseToExcel(db: AppDatabase) {
     packageType: r.packageType,
     qtyPerPackage: r.qtyPerPackage,
     weightPerPackage: r.weightPerPackage,
+    packWeight: r.packWeight ?? 1,
     reorderThreshold: r.reorderThreshold,
     price: r.price,
     isActive: r.isActive,
@@ -685,6 +686,26 @@ export function exportDatabaseToExcel(db: AppDatabase) {
     );
   }
 
+  // 16b2. Daily Department Production Orders
+  const dailyDeptOrdersExport = (db.dailyDepartmentOrders || []).map(o => ({
+    id: o.id,
+    orderNumber: o.orderNumber,
+    periodId: o.periodId,
+    date: o.date,
+    items: JSON.stringify(o.items || []),
+    departmentTracking: JSON.stringify(o.departmentTracking || {}),
+    status: o.status,
+    notes: o.notes || '',
+    cancelReason: o.cancelReason || '',
+    cancelledBy: o.cancelledBy || '',
+    cancelledAt: o.cancelledAt || '',
+    createdBy: o.createdBy || '',
+    createdAt: o.createdAt || '',
+    updatedBy: o.updatedBy || '',
+    updatedAt: o.updatedAt || '',
+  }));
+  addSheet(dailyDeptOrdersExport, "Daily_Dept_Orders");
+
   // 16c. Digital Menu Configuration
   const digitalMenuExport = [];
   const dmMap = db.digitalMenuByPeriod || {};
@@ -717,6 +738,7 @@ export function exportDatabaseToExcel(db: AppDatabase) {
     auditId: r.auditId,
     periodId: r.periodId,
     itemId: r.itemId,
+    countUnitMode: r.countUnitMode || 'purchase',
     fullPackages: r.fullPackages,
     looseQty: r.looseQty,
     totalCalculatedQty: r.totalCalculatedQty,
@@ -1708,6 +1730,7 @@ export function importExcelToDatabase(fileBuffer: ArrayBuffer, currentDb: AppDat
       packageType: (r.packageType || 'کارتن') as any,
       qtyPerPackage: parseNumber(r.qtyPerPackage) || 1,
       weightPerPackage: parseNumber(r.weightPerPackage) || 1,
+      packWeight: r.packWeight !== undefined && r.packWeight !== '' ? (parseNumber(r.packWeight) || 1) : 1,
       reorderThreshold: parseNumber(r.reorderThreshold),
       price: parseNumber(r.price),
       isActive: parseBoolean(r.isActive),
@@ -2109,6 +2132,30 @@ export function importExcelToDatabase(fileBuffer: ArrayBuffer, currentDb: AppDat
     }
   }
 
+  // 16b2. Daily Department Production Orders
+  const dailyDeptOrdersRows = getSheetData("Daily_Dept_Orders");
+  if (dailyDeptOrdersRows) {
+    result.dailyDepartmentOrders = dailyDeptOrdersRows
+      .map(r => ({
+        id: String(r.id || ''),
+        orderNumber: String(r.orderNumber || ''),
+        periodId: String(r.periodId || ''),
+        date: String(r.date || ''),
+        items: parseJSON(r.items, []),
+        departmentTracking: parseJSON(r.departmentTracking, {}),
+        status: String(r.status || 'pending') as any,
+        notes: r.notes ? String(r.notes) : undefined,
+        cancelReason: r.cancelReason ? String(r.cancelReason) : undefined,
+        cancelledBy: r.cancelledBy ? String(r.cancelledBy) : undefined,
+        cancelledAt: r.cancelledAt ? String(r.cancelledAt) : undefined,
+        createdBy: r.createdBy ? String(r.createdBy) : undefined,
+        createdAt: String(r.createdAt || new Date().toISOString()),
+        updatedBy: r.updatedBy ? String(r.updatedBy) : undefined,
+        updatedAt: String(r.updatedAt || new Date().toISOString()),
+      }))
+      .filter(x => x.id);
+  }
+
   // 16c. Digital Menu Configuration
   const digitalMenuRows = getSheetData("Digital_Menu_Config");
   if (digitalMenuRows && digitalMenuRows.length > 0) {
@@ -2144,6 +2191,7 @@ export function importExcelToDatabase(fileBuffer: ArrayBuffer, currentDb: AppDat
       auditId: String(r.auditId || ''),
       periodId: String(r.periodId || ''),
       itemId: String(r.itemId || ''),
+      countUnitMode: (r.countUnitMode === 'primary' ? 'primary' : r.countUnitMode === 'purchase' ? 'purchase' : undefined) as 'purchase' | 'primary' | undefined,
       fullPackages: parseNumber(r.fullPackages),
       looseQty: parseNumber(r.looseQty),
       totalCalculatedQty: parseNumber(r.totalCalculatedQty),

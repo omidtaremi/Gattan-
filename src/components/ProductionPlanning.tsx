@@ -4,7 +4,8 @@ import {
   Plus, Trash2, Edit, Save, ArrowUp, ArrowDown, Settings, Clock, 
   Layers, Info, AlertTriangle, CheckCircle, RefreshCcw, HelpCircle, 
   Play, Calendar, HelpCircle as HelpIcon, Flame, Thermometer, Wind,
-  Sliders, Shuffle, Sparkles, Printer, FileSpreadsheet, ChevronDown, Check, X, Search
+  Sliders, Shuffle, Sparkles, Printer, FileSpreadsheet, ChevronDown, Check, X, Search,
+  ClipboardList
 } from 'lucide-react';
 import { AppDatabase, Product, ProductionOven, ProductionTray, ProductTrayAssignment, ProductionPlanningSettings, ProductionPlanningOrder, ProductionRackDefinition } from '../types';
 import { toPersianDigits, formatWithCommas, getTodayJalali, printElement, getDefaultYearMonthFromPeriod } from '../utils/persianUtils';
@@ -22,17 +23,30 @@ import {
 import { downloadTemplateExcel } from '../utils/tableIoUtils';
 import CopyFromPeriodModal from './ui/CopyFromPeriodModal';
 import { CopySectionKey } from '../utils/periodCopyEngine';
+import DailyDepartmentOrdersTab from './DailyDepartmentOrdersTab';
 
 interface ProductionPlanningProps {
   db: AppDatabase;
   onUpdateDb: (updated: AppDatabase) => void;
   activePeriodId: string;
+  currentUserName?: string;
+  activeBranchName?: string;
 }
 
-export default function ProductionPlanning({ db, onUpdateDb, activePeriodId }: ProductionPlanningProps) {
-  const [activeTab, setActiveTab] = useState<'planning' | 'settings' | 'optimization'>('planning');
+export default function ProductionPlanning({
+  db,
+  onUpdateDb,
+  activePeriodId,
+  currentUserName = '',
+  activeBranchName = '',
+}: ProductionPlanningProps) {
+  const [activeTab, setActiveTab] = useState<'daily_orders' | 'planning' | 'settings' | 'optimization'>('daily_orders');
   const [copySection, setCopySection] = useState<CopySectionKey | null>(null);
   const activePeriodObj = useMemo(() => db.periods.find(p => p.id === activePeriodId), [db.periods, activePeriodId]);
+  const activeDailyOrdersCount = useMemo(
+    () => (db.dailyDepartmentOrders || []).filter(o => o && o.periodId === activePeriodId && o.status !== 'cancelled').length,
+    [db.dailyDepartmentOrders, activePeriodId]
+  );
   const [selectedDate, setSelectedDate] = useState<string>(() => {
     const { year, month } = getDefaultYearMonthFromPeriod(db.periods.find(p => p.id === activePeriodId), activePeriodId);
     return `${year}/${String(month).padStart(2, '0')}/15`;
@@ -2303,15 +2317,23 @@ export default function ProductionPlanning({ db, onUpdateDb, activePeriodId }: P
         <ModuleHeader
           icon={<Sliders className="h-5 w-5" />}
           title="برنامه‌ریزی تولید و سفارشات کارگاه"
-          subtitle="چیدمان راک‌های تولیدی، زمان‌بندی زنجیره پخت، مدیریت گرمخانه تخمیر و آنالیز تداخل فرها"
+          subtitle="ثبت سفارش روزانه و پیگیری تولید دپارتمان‌ها، چیدمان راک‌های تولیدی، زمان‌بندی زنجیره پخت و آنالیز تداخل فرها"
           periodName={activePeriodObj?.name}
-          recordCount={orders.length}
-          recordLabel="راک برنامه‌ریزی‌شده"
+          recordCount={activeTab === 'daily_orders' ? activeDailyOrdersCount : orders.length}
+          recordLabel={activeTab === 'daily_orders' ? 'سفارش روزانه فعال' : 'راک برنامه‌ریزی‌شده'}
           actions={
             <ErpButton
               variant="secondary"
               size="sm"
-              onClick={() => setCopySection(activeTab === 'settings' ? 'productionPlanningSettings' : 'productionPlanningOrders')}
+              onClick={() =>
+                setCopySection(
+                  activeTab === 'settings'
+                    ? 'productionPlanningSettings'
+                    : activeTab === 'daily_orders'
+                    ? 'dailyDepartmentOrders'
+                    : 'productionPlanningOrders'
+                )
+              }
             >
               {ERP_BUTTON_LABELS.copyFromPeriod}
             </ErpButton>
@@ -2322,6 +2344,7 @@ export default function ProductionPlanning({ db, onUpdateDb, activePeriodId }: P
           activeId={activeTab}
           onChange={(id) => setActiveTab(id as typeof activeTab)}
           tabs={[
+            { id: 'daily_orders', label: 'سفارش روزانه', icon: <ClipboardList className="h-4 w-4" />, count: activeDailyOrdersCount },
             { id: 'planning', label: 'برنامه‌ریزی و تایم‌لاین', count: orders.length },
             { id: 'optimization', label: 'بهینه‌سازی تولید', icon: <Sparkles className="h-4 w-4" /> },
             { id: 'settings', label: 'تنظیمات ظرفیت فر، راک و سینی‌ها', icon: <Settings className="h-4 w-4" /> },
@@ -2329,7 +2352,18 @@ export default function ProductionPlanning({ db, onUpdateDb, activePeriodId }: P
         />
       </div>
 
-      {/* Main Content Card */}
+      {activeTab === 'daily_orders' ? (
+        <DailyDepartmentOrdersTab
+          db={db}
+          onUpdateDb={onUpdateDb}
+          activePeriodId={activePeriodId}
+          activePeriodName={activePeriodObj?.name}
+          currentUserName={currentUserName}
+          activeBranchName={activeBranchName}
+          onOpenCopyFromPeriod={() => setCopySection('dailyDepartmentOrders')}
+        />
+      ) : (
+      /* Main Content Card */
       <div className="bg-slate-900 border border-slate-800 text-slate-100 rounded-2xl sm:rounded-3xl shadow-xl p-3.5 sm:p-6 space-y-5 font-sans text-right" dir="rtl">
         <KpiStrip
           items={[
@@ -5186,6 +5220,7 @@ export default function ProductionPlanning({ db, onUpdateDb, activePeriodId }: P
       )}
 
       </div>
+      )}
 
       {copySection && (
         <CopyFromPeriodModal

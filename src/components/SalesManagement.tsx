@@ -5,23 +5,32 @@
 
 import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { 
-  AppDatabase, Product, ProductCategory, Department, SalesPeriod, ProductSale, SalesTransaction, PackagingType
+  AppDatabase, Product, ProductCategory, Department, SalesPeriod, ProductSale, SalesTransaction, PackagingType,
+  Item, ProductSupplyType, ProductConsumerPriceBatch
 } from '../types';
 import { 
-  toPersianDigits, formatWithCommas, parseNumber, downloadCSV, printElement, matchPersianString, normalizePersianString, toEnglishDigits, getFiscalYearFromPeriod, getDefaultYearMonthFromPeriod,
+  toPersianDigits, formatWithCommas, parseNumber, downloadCSV, printElement, matchPersianString, normalizePersianString, toEnglishDigits, getFiscalYearFromPeriod, getDefaultYearMonthFromPeriod, getTodayJalali,
   getProductFormulaKey, getMaterialFormulaKey, doesFormulaMatchProduct, doesIngredientMatchMaterial, normalizeAccountingCode
 } from '../utils/persianUtils';
 import { decodeFileBuffer, parseCSVText } from '../utils/csvUtils';
 import { 
   Plus, Search, Edit2, Trash2, CheckCircle, AlertTriangle, FileSpreadsheet, 
   Printer, Save, TrendingUp, TrendingDown, Layers, BarChart3, PieChart, Info, DollarSign, Download,
-  Calendar, Sparkles, RefreshCw, Upload, Clock, Check, CheckSquare, X, Package, Box, Barcode as BarcodeIcon, Scale, Copy, ShoppingBag, Tag, ArrowRight
+  Calendar, Sparkles, RefreshCw, Upload, Clock, Check, CheckSquare, X, Package, Box, Barcode as BarcodeIcon, Scale, Copy, ShoppingBag, Tag, ArrowRight, Link2
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import SearchableSelect from './SearchableSelect';
 import SalesAnalysisDashboard from './SalesAnalysisDashboard';
 import { BarcodeManagement } from './BarcodeManagement';
 import { parseScannedBarcode } from '../utils/barcodeParser';
+import {
+  resolveProductSupplyType,
+  resolveCategorySupplyType,
+  isPurchasedSupplyType,
+  PRODUCT_SUPPLY_TYPE_LABELS,
+  getActiveConsumerPriceBatches,
+  getLatestConsumerPrice,
+} from '../shared/itemSpecs';
 import { generateCode128Svg } from '../utils/barcodeSvg';
 import { nextSimpleId, createSimpleIdGenerator, getPrefixForCollection } from '../utils/simpleId';
 import { getPeriodBarcodeSettings } from '../utils/periodIsolation';
@@ -1793,6 +1802,29 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId }: Sale
     return map;
   }, [db.products]);
 
+  const catalogItems = useMemo(() => {
+    return (db.items || []).filter(i => i.periodId === activePeriodId);
+  }, [db.items, activePeriodId]);
+
+  const catalogItemById = useMemo(() => {
+    const map: Record<string, Item> = {};
+    catalogItems.forEach(i => { map[i.id] = i; });
+    return map;
+  }, [catalogItems]);
+
+  const formulaProductIdsSet = useMemo(() => {
+    const set = new Set<string>();
+    const periodFormulas = (db.productFormulas || []).filter(
+      f => f.periodId === activePeriodId && Array.isArray(f.ingredients) && f.ingredients.length > 0
+    );
+    products.forEach(p => {
+      if (periodFormulas.some(f => doesFormulaMatchProduct(f.productId, p))) {
+        set.add(p.id);
+      }
+    });
+    return set;
+  }, [db.productFormulas, activePeriodId, products]);
+
   // ==========================================
   // TAB 1: DEFINE PRODUCTS (تعریف محصول نهایی)
   // ==========================================
@@ -1806,12 +1838,106 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId }: Sale
   const [selectedCatFilter, setSelectedCatFilter] = useState('ALL');
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
   const [isProductFormOpen, setIsProductFormOpen] = useState(false);
+  const [consumerPriceModalProductId, setConsumerPriceModalProductId] = useState<string | null>(null);
+  const [newBatchPriceStr, setNewBatchPriceStr] = useState<string>('');
+  const [newBatchNotes, setNewBatchNotes] = useState<string>('');
+  const [deactivateOldOnAdd, setDeactivateOldOnAdd] = useState<boolean>(false);
   const barcodeExcelInputRef = useRef<HTMLInputElement | null>(null);
   const [barcodeExcelNotice, setBarcodeExcelNotice] = useState<{
     type: 'success' | 'warning' | 'error';
     title: string;
     details: string[];
   } | null>(null);
+
+  const consumerPriceModalProduct = useMemo(() => {
+    if (!consumerPriceModalProductId) return null;
+    return products.find(p => p.id === consumerPriceModalProductId) || null;
+  }, [consumerPriceModalProductId, products]);
+
+  const handleAddConsumerPriceBatch = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!consumerPriceModalProduct) return;
+    const priceNum = Math.round(parseNumber(newBatchPriceStr));
+    if (priceNum <= 0) return;
+    const todayStr = getTodayJalali();
+    const existingBatches: ProductConsumerPriceBatch[] = Array.isArray(consumerPriceModalProduct.consumerPriceBatches)
+      ? consumerPriceModalProduct.consumerPriceBatches
+      : (consumerPriceModalProduct.consumerPrice && consumerPriceModalProduct.consumerPrice > 0
+          ? [{
+              id: `cpb_init_${consumerPriceModalProduct.id}`,
+              price: consumerPriceModalProduct.consumerPrice,
+              recordedAt: todayStr,
+              isActive: true,
+              notes: 'قیمت مصرف‌کننده قبلی'
+            }]
+          : []);
+
+    const baseBatches = deactivateOldOnAdd
+      ? existingBatches.map(b => ({ ...b, isActive: false }))
+      : existingBatches;
+
+    const newBatch: ProductConsumerPriceBatch = {
+      id: `cpb_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      price: priceNum,
+      recordedAt: todayStr,
+      isActive: true,
+      notes: newBatchNotes.trim() || undefined,
+    };
+
+    const nextBatches = [...baseBatches, newBatch];
+    const updatedProducts = db.products.map(p =>
+      p.id === consumerPriceModalProduct.id
+        ? { ...p, consumerPrice: priceNum, consumerPriceBatches: nextBatches }
+        : p
+    );
+    onUpdateDb({ ...db, products: updatedProducts });
+    setNewBatchPriceStr('');
+    setNewBatchNotes('');
+    setDeactivateOldOnAdd(false);
+  };
+
+  const handleToggleConsumerPriceBatchActive = (productId: string, batchId: string) => {
+    const targetProd = db.products.find(p => p.id === productId);
+    if (!targetProd) return;
+    const existingBatches: ProductConsumerPriceBatch[] = Array.isArray(targetProd.consumerPriceBatches)
+      ? targetProd.consumerPriceBatches
+      : getActiveConsumerPriceBatches(targetProd);
+
+    const nextBatches = existingBatches.map(b =>
+      b.id === batchId ? { ...b, isActive: !b.isActive } : b
+    );
+    const activeAfter = nextBatches.filter(b => b.isActive);
+    const nextLatest = activeAfter.length > 0
+      ? activeAfter[activeAfter.length - 1].price
+      : (nextBatches.length > 0 ? nextBatches[nextBatches.length - 1].price : undefined);
+
+    const updatedProducts = db.products.map(p =>
+      p.id === productId
+        ? { ...p, consumerPrice: nextLatest, consumerPriceBatches: nextBatches }
+        : p
+    );
+    onUpdateDb({ ...db, products: updatedProducts });
+  };
+
+  const handleDeleteConsumerPriceBatch = (productId: string, batchId: string) => {
+    const targetProd = db.products.find(p => p.id === productId);
+    if (!targetProd) return;
+    const existingBatches: ProductConsumerPriceBatch[] = Array.isArray(targetProd.consumerPriceBatches)
+      ? targetProd.consumerPriceBatches
+      : [];
+    const nextBatches = existingBatches.filter(b => b.id !== batchId);
+    const activeAfter = nextBatches.filter(b => b.isActive);
+    const nextLatest = activeAfter.length > 0
+      ? activeAfter[activeAfter.length - 1].price
+      : (nextBatches.length > 0 ? nextBatches[nextBatches.length - 1].price : undefined);
+
+    const updatedProducts = db.products.map(p =>
+      p.id === productId
+        ? { ...p, consumerPrice: nextLatest, consumerPriceBatches: nextBatches }
+        : p
+    );
+    onUpdateDb({ ...db, products: updatedProducts });
+  };
 
   const handleApplyBulkEditProducts = () => {
     if (selectedProductIds.length === 0) return;
@@ -1821,7 +1947,7 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId }: Sale
       bulkEditPackageType === '__keep__' &&
       bulkEditPurchasedType === '__keep__'
     ) {
-      setBulkEditFeedback('لطفاً حداقل یکی از فیلدهای گروه کالا، واحد فروش، نوع بسته‌بندی یا نوع تولیدی/خریداری را انتخاب کنید.');
+      setBulkEditFeedback('لطفاً حداقل یکی از فیلدهای گروه کالا، واحد فروش، نوع بسته‌بندی یا نوع تامین محصول را انتخاب کنید.');
       setTimeout(() => setBulkEditFeedback(''), 4000);
       return;
     }
@@ -1841,11 +1967,19 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId }: Sale
       if (bulkEditPackageType !== '__keep__') {
         next.packageType = bulkEditPackageType as Product['packageType'];
       }
-      if (bulkEditPurchasedType === 'purchased') {
+      if (bulkEditPurchasedType === 'resale') {
+        next.productSupplyType = 'resale';
         next.isPurchased = true;
+      } else if (bulkEditPurchasedType === 'repackaged') {
+        next.productSupplyType = 'repackaged';
+        next.isPurchased = true;
+        delete next.linkedItemId;
       } else if (bulkEditPurchasedType === 'produced') {
+        next.productSupplyType = 'produced';
         next.isPurchased = false;
+        delete next.linkedItemId;
       } else if (bulkEditPurchasedType === 'inherit') {
+        delete next.productSupplyType;
         delete next.isPurchased;
       }
       return next;
@@ -2149,10 +2283,56 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId }: Sale
       alert('لطفاً گروه کالا را برای این محصول از فهرست انتخاب نمایید.');
       return;
     }
+    const resolvedCatId = hasValidCat ? rawTarget.categoryId : defaultProductCategoryId;
+    const catObj = categories.find(c => c.id === resolvedCatId);
+    const effectiveSupplyType = resolveProductSupplyType(
+      { ...rawTarget, categoryId: resolvedCatId },
+      catObj,
+      formulaProductIdsSet.has(rawTarget.id)
+    );
+
     const target: Product = {
       ...rawTarget,
-      categoryId: hasValidCat ? rawTarget.categoryId : defaultProductCategoryId
+      categoryId: resolvedCatId,
     };
+
+    if (effectiveSupplyType === 'resale') {
+      const linkedId = target.linkedItemId ? String(target.linkedItemId).trim() : '';
+      target.linkedItemId = linkedId || undefined;
+      if (linkedId && catalogItemById[linkedId]) {
+        const linkedPrice = Math.round(Number(catalogItemById[linkedId].price || 0));
+        if (linkedPrice > 0) {
+          target.purchaseCost = linkedPrice;
+          if (!target.cogsPrice || target.cogsPrice <= 0) {
+            target.cogsPrice = linkedPrice;
+          }
+        }
+      }
+      const cp = typeof target.consumerPrice === 'number' && Number.isFinite(target.consumerPrice)
+        ? Math.round(target.consumerPrice)
+        : 0;
+      if (cp > 0) {
+        target.consumerPrice = cp;
+        const existingBatches = Array.isArray(target.consumerPriceBatches) ? target.consumerPriceBatches : [];
+        const hasActiveMatch = existingBatches.some(b => b.isActive && Math.round(Number(b.price)) === cp);
+        if (!hasActiveMatch) {
+          target.consumerPriceBatches = [
+            ...existingBatches,
+            {
+              id: `cpb_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              price: cp,
+              recordedAt: getTodayJalali(),
+              isActive: true,
+              notes: 'ثبت در فرم تعریف محصول',
+            },
+          ];
+        }
+      } else {
+        target.consumerPrice = undefined;
+      }
+    } else {
+      delete target.linkedItemId;
+    }
 
     let updated = [...db.products];
     let updatedFormulas = db.productFormulas;
@@ -2188,7 +2368,12 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId }: Sale
         weightPerPackage: 1,
         salePrice: 0,
         cogsPrice: 0,
-        weight: 0
+        weight: 0,
+        productSupplyType: undefined,
+        isPurchased: undefined,
+        linkedItemId: undefined,
+        consumerPrice: undefined,
+        consumerPriceBatches: undefined,
       });
     }
 
@@ -2559,8 +2744,11 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId }: Sale
   const [pcatDeptIdInput, setPcatDeptIdInput] = useState('');
   const [newPcatName, setNewPcatName] = useState('');
   const [newPcatDeptId, setNewPcatDeptId] = useState('');
-  const [newPcatIsPurchased, setNewPcatIsPurchased] = useState(false);
+  const [newPcatSupplyType, setNewPcatSupplyType] = useState<ProductSupplyType>('produced');
   const [catAllocFilter, setCatAllocFilter] = useState<'ALL' | 'UNASSIGNED' | 'ASSIGNED'>('ALL');
+  const [selectedCategoryIds, setSelectedCategoryIds] = useState<string[]>([]);
+  const [bulkCatSupplyType, setBulkCatSupplyType] = useState<ProductSupplyType>('produced');
+  const [bulkDeptSupplyTarget, setBulkDeptSupplyTarget] = useState<string>('');
 
   const [newDeptName, setNewDeptName] = useState('');
   const [editingDeptId, setEditingDeptId] = useState<string | null>(null);
@@ -2681,21 +2869,58 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId }: Sale
         periodId: activePeriodId,
         name: cleanedName,
         departmentId: newPcatDeptId || undefined,
-        isPurchased: newPcatIsPurchased || undefined
+        defaultSupplyType: newPcatSupplyType,
+        isPurchased: isPurchasedSupplyType(newPcatSupplyType)
       }]
     });
     setNewPcatName('');
     setNewPcatDeptId('');
-    setNewPcatIsPurchased(false);
+    setNewPcatSupplyType('produced');
   };
 
-  const handleToggleCategoryPurchased = (catId: string) => {
+  const handleChangeCategorySupplyType = (catId: string, nextSupplyType: ProductSupplyType) => {
     onUpdateDb({
       ...db,
       productCategories: db.productCategories.map(c =>
-        c.id === catId ? { ...c, isPurchased: !c.isPurchased } : c
+        c.id === catId
+          ? {
+              ...c,
+              defaultSupplyType: nextSupplyType,
+              isPurchased: isPurchasedSupplyType(nextSupplyType),
+            }
+          : c
       )
     });
+  };
+
+  const handleApplyBulkCategorySupplyType = (targetCatIds: string[], nextSupplyType: ProductSupplyType) => {
+    if (targetCatIds.length === 0) return;
+    const idSet = new Set(targetCatIds);
+    onUpdateDb({
+      ...db,
+      productCategories: db.productCategories.map(c =>
+        idSet.has(c.id)
+          ? {
+              ...c,
+              defaultSupplyType: nextSupplyType,
+              isPurchased: isPurchasedSupplyType(nextSupplyType),
+            }
+          : c
+      )
+    });
+    setSelectedCategoryIds([]);
+  };
+
+  const handleSelectCategoriesByDepartment = (deptId: string) => {
+    setBulkDeptSupplyTarget(deptId);
+    if (!deptId) {
+      setSelectedCategoryIds([]);
+      return;
+    }
+    const matchingIds = categories
+      .filter(c => (deptId === '__unassigned__' ? (!c.departmentId || !deptMap[c.departmentId]) : c.departmentId === deptId))
+      .map(c => c.id);
+    setSelectedCategoryIds(matchingIds);
   };
 
   const savePCatEdit = (id: string) => {
@@ -3777,29 +4002,191 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId }: Sale
                 </div>
 
                 <div>
-                  <label htmlFor="p-purchased-type" className="block text-[11px] font-bold text-slate-300 mb-1.5">نوع کالا (تسهیم حقوق مستقیم)</label>
+                  <label htmlFor="p-purchased-type" className="block text-[11px] font-bold text-slate-300 mb-1.5">نوع تامین کالا (فرمول و تسهیم هزینه)</label>
                   <select
                     id="p-purchased-type"
                     className="w-full px-3 py-2.5 bg-slate-950 border border-slate-800 rounded-xl text-xs font-bold text-slate-200 focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 cursor-pointer"
                     value={(() => {
-                      const curr = editingProduct ? editingProduct.isPurchased : newProduct.isPurchased;
-                      if (curr === true) return 'purchased';
-                      if (curr === false) return 'produced';
+                      const activeObj = editingProduct || newProduct;
+                      if (activeObj.productSupplyType) return activeObj.productSupplyType;
+                      if (activeObj.isPurchased === true) {
+                        const hasF = editingProduct ? formulaProductIdsSet.has(editingProduct.id) : false;
+                        return activeObj.linkedItemId ? 'resale' : (hasF ? 'repackaged' : 'resale');
+                      }
+                      if (activeObj.isPurchased === false) return 'produced';
                       return 'inherit';
                     })()}
                     onChange={(e) => {
                       const val = e.target.value;
-                      const nextIsPurchased = val === 'purchased' ? true : (val === 'produced' ? false : undefined);
-                      if (editingProduct) setEditingProduct({ ...editingProduct, isPurchased: nextIsPurchased });
-                      else setNewProduct({ ...newProduct, isPurchased: nextIsPurchased });
+                      let nextSupply: ProductSupplyType | undefined;
+                      let nextIsPurchased: boolean | undefined;
+                      if (val === 'produced') {
+                        nextSupply = 'produced';
+                        nextIsPurchased = false;
+                      } else if (val === 'resale') {
+                        nextSupply = 'resale';
+                        nextIsPurchased = true;
+                      } else if (val === 'repackaged') {
+                        nextSupply = 'repackaged';
+                        nextIsPurchased = true;
+                      } else {
+                        nextSupply = undefined;
+                        nextIsPurchased = undefined;
+                      }
+                      if (editingProduct) {
+                        setEditingProduct({
+                          ...editingProduct,
+                          productSupplyType: nextSupply,
+                          isPurchased: nextIsPurchased,
+                          ...(nextSupply !== 'resale' ? { linkedItemId: undefined } : {}),
+                        });
+                      } else {
+                        setNewProduct({
+                          ...newProduct,
+                          productSupplyType: nextSupply,
+                          isPurchased: nextIsPurchased,
+                          ...(nextSupply !== 'resale' ? { linkedItemId: undefined } : {}),
+                        });
+                      }
                     }}
                   >
                     <option value="inherit">تبعیت از گروه کالا (پیش‌فرض)</option>
-                    <option value="produced">تولیدی کارگاه (مشمول حقوق مستقیم)</option>
-                    <option value="purchased">خریداری / بازرگانی (بدون حقوق مستقیم)</option>
+                    <option value="produced">تولیدی (فرمول + حقوق مستقیم + حقوق مشترک + سربار)</option>
+                    <option value="resale">خریداری (بدون فرمول + اتصال به کالا + حقوق مشترک + سربار)</option>
+                    <option value="repackaged">خریداری (تبدیلی) (فرمول‌دار + بدون حقوق مستقیم + حقوق مشترک + سربار)</option>
                   </select>
                 </div>
               </div>
+
+              {/* Conditional Supply Mode Panel: Resale (1:1 Item Link + Consumer Price) or Repackaged notice */}
+              {(() => {
+                const activeObj = editingProduct || newProduct;
+                const catObj = categories.find(c => c.id === (activeObj.categoryId || defaultProductCategoryId));
+                const effType = resolveProductSupplyType(
+                  {
+                    productSupplyType: activeObj.productSupplyType,
+                    isPurchased: activeObj.isPurchased,
+                    linkedItemId: activeObj.linkedItemId,
+                    categoryId: activeObj.categoryId || defaultProductCategoryId,
+                  },
+                  catObj,
+                  editingProduct ? formulaProductIdsSet.has(editingProduct.id) : false
+                );
+
+                if (effType === 'resale') {
+                  const linkedItem = activeObj.linkedItemId ? catalogItemById[activeObj.linkedItemId] : undefined;
+                  const activeBatchesCount = editingProduct ? getActiveConsumerPriceBatches(editingProduct).length : 0;
+                  return (
+                    <div className="bg-sky-950/25 border border-sky-500/30 p-4 rounded-xl space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 text-xs font-extrabold text-sky-300">
+                          <Link2 className="h-4 w-4 text-sky-400 shrink-0" />
+                          <span>تنظیمات محصول خریداری (بدون فرمول • اتصال مستقیم به کالا)</span>
+                        </div>
+                        <span className="text-[10.5px] text-sky-200/80">
+                          بهای خرید از شناسنامه کالا + حقوق مشترک + سربار (حقوق مستقیم صفر)
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5 items-start">
+                        <div>
+                          <label className="block text-[11px] font-bold text-slate-300 mb-1.5">
+                            اتصال به شناسنامه کالا (رابطه ۱ به ۱)
+                          </label>
+                          <SearchableSelect
+                            options={catalogItems.map(item => ({
+                              value: item.id,
+                              label: `${item.name} (${item.code || item.accountId || 'بدون کد'}) — ${formatWithCommas(Math.round(item.price || 0))} ریال / ${item.unit}`,
+                              subLabel: item.brandName ? `برند: ${item.brandName}` : undefined,
+                            }))}
+                            value={activeObj.linkedItemId || ''}
+                            onChange={(val) => {
+                              const picked = val ? catalogItemById[val] : undefined;
+                              const nextPurchase = picked && picked.price > 0 ? Math.round(picked.price) : undefined;
+                              if (editingProduct) {
+                                setEditingProduct({
+                                  ...editingProduct,
+                                  linkedItemId: val || undefined,
+                                  ...(nextPurchase ? { purchaseCost: nextPurchase } : {}),
+                                });
+                              } else {
+                                setNewProduct({
+                                  ...newProduct,
+                                  linkedItemId: val || undefined,
+                                  ...(nextPurchase ? { purchaseCost: nextPurchase, cogsPrice: nextPurchase } : {}),
+                                });
+                              }
+                            }}
+                            placeholder="انتخاب کالای متناظر از شناسنامه کالا..."
+                          />
+                          {linkedItem ? (
+                            <div className="mt-1.5 text-[11px] text-emerald-300 font-bold flex flex-wrap items-center gap-2">
+                              <span>قیمت خرید پایه شناسنامه کالا:</span>
+                              <span className="font-mono">{formatWithCommas(Math.round(linkedItem.price || 0))} ریال</span>
+                              <span className="text-slate-400 font-normal">({linkedItem.unit})</span>
+                            </div>
+                          ) : (
+                            <div className="mt-1.5 text-[10.5px] text-amber-300/90">
+                              با انتخاب شناسنامه کالا، قیمت خرید در بهای تمام‌شده خودکار همگام و هنگام تایید تحویل، قیمت مصرف‌کننده ثبت می‌شود.
+                            </div>
+                          )}
+                        </div>
+
+                        <div>
+                          <div className="flex items-center justify-between gap-2 mb-1.5">
+                            <label htmlFor="p-consumer-price" className="block text-[11px] font-bold text-slate-300">
+                              قیمت مصرف‌کننده (ریال)
+                            </label>
+                            {editingProduct && activeBatchesCount > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => setConsumerPriceModalProductId(editingProduct.id)}
+                                className="text-[10.5px] font-bold text-sky-300 hover:text-sky-200 underline cursor-pointer"
+                              >
+                                مدیریت پارت‌ها ({toPersianDigits(activeBatchesCount)} فعال)
+                              </button>
+                            )}
+                          </div>
+                          <input
+                            id="p-consumer-price"
+                            type="text"
+                            onFocus={handleFocus}
+                            placeholder="مثلاً ۲۵۰,۰۰۰"
+                            className="w-full px-3.5 py-2.5 bg-slate-950 border border-sky-500/35 rounded-xl text-xs font-mono font-bold text-sky-300 focus:outline-none focus:ring-2 focus:ring-sky-500/20 focus:border-sky-400"
+                            value={activeObj.consumerPrice ? formatWithCommas(activeObj.consumerPrice) : ''}
+                            onChange={(e) => {
+                              const v = parseNumber(e.target.value);
+                              if (editingProduct) {
+                                setEditingProduct({ ...editingProduct, consumerPrice: v > 0 ? v : undefined });
+                              } else {
+                                setNewProduct({ ...newProduct, consumerPrice: v > 0 ? v : undefined });
+                              }
+                            }}
+                          />
+                          <div className="mt-1.5 text-[10.5px] text-slate-400">
+                            قیمت فروش به‌صورت خودکار تغییر نمی‌کند؛ در هر تحویل جدید امکان ثبت پارت قیمت مصرف‌کننده جدید وجود دارد.
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                }
+
+                if (effType === 'repackaged') {
+                  return (
+                    <div className="bg-violet-950/25 border border-violet-500/30 px-4 py-3 rounded-xl flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="flex items-center gap-2 font-bold text-violet-300">
+                        <Package className="h-4 w-4 text-violet-400 shrink-0" />
+                        <span>خریداری (تبدیلی) — فرمول‌دار</span>
+                      </div>
+                      <span className="text-[11px] text-violet-200/80">
+                        فرمول ساخت در بخش «بهای تمام‌شده» تعریف می‌شود؛ حقوق مستقیم صفر و فقط مواد فرمول + حقوق مشترک + سربار اضافه می‌گردد.
+                      </span>
+                    </div>
+                  );
+                }
+                return null;
+              })()}
 
               {/* Row 3: Barcode Definition Section (Variable Dibal Scale & Simple Fixed) */}
               <div className="bg-slate-950/70 border border-slate-800/80 p-4 rounded-xl space-y-3.5">
@@ -4052,15 +4439,16 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId }: Sale
                 </div>
 
                 <div>
-                  <label className="block text-[11px] font-bold text-zinc-300 mb-1">نوع کالا (تولیدی / خریداری)</label>
+                  <label className="block text-[11px] font-bold text-zinc-300 mb-1">نوع تامین محصول</label>
                   <select
                     value={bulkEditPurchasedType}
                     onChange={(e) => setBulkEditPurchasedType(e.target.value)}
                     className="w-full bg-zinc-950 border border-zinc-700 text-zinc-100 text-xs px-3 py-2 rounded-xl focus:outline-none focus:border-sky-500 cursor-pointer font-bold"
                   >
-                    <option value="__keep__">-- بدون تغییر نوع کالا --</option>
-                    <option value="produced">تولیدی کارگاه</option>
-                    <option value="purchased">خریداری / بازرگانی</option>
+                    <option value="__keep__">-- بدون تغییر نوع تامین --</option>
+                    <option value="produced">تولیدی</option>
+                    <option value="resale">خریداری</option>
+                    <option value="repackaged">خریداری (تبدیلی)</option>
                     <option value="inherit">تبعیت از دسته‌بندی</option>
                   </select>
                 </div>
@@ -4157,12 +4545,39 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId }: Sale
                           </span>
                           {(() => {
                             const catObj = categories.find(c => c.id === p.categoryId);
-                            const effPurchased = p.isPurchased !== undefined ? Boolean(p.isPurchased) : Boolean(catObj?.isPurchased);
-                            return effPurchased ? (
-                              <span className="text-[9.5px] px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/30 font-bold">
-                                خریداری
+                            const supplyType = resolveProductSupplyType(p, catObj, formulaProductIdsSet.has(p.id));
+                            if (supplyType === 'resale') {
+                              const linkedItem = p.linkedItemId ? catalogItemById[p.linkedItemId] : undefined;
+                              return (
+                                <>
+                                  <span className="text-[9.5px] px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/30 font-bold">
+                                    خریداری
+                                  </span>
+                                  {linkedItem ? (
+                                    <span className="text-[9.5px] px-1.5 py-0.5 rounded bg-slate-900 text-slate-300 border border-slate-700/80 font-medium inline-flex items-center gap-1" title={`متصل به شناسنامه کالا: ${linkedItem.name}`}>
+                                      <Link2 className="h-2.5 w-2.5 text-sky-400" />
+                                      <span className="truncate max-w-[140px]">{linkedItem.name}</span>
+                                    </span>
+                                  ) : (
+                                    <span className="text-[9.5px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 font-bold">
+                                      بدون اتصال کالا
+                                    </span>
+                                  )}
+                                </>
+                              );
+                            }
+                            if (supplyType === 'repackaged') {
+                              return (
+                                <span className="text-[9.5px] px-1.5 py-0.5 rounded bg-violet-500/15 text-violet-300 border border-violet-500/30 font-bold">
+                                  خریداری (تبدیلی)
+                                </span>
+                              );
+                            }
+                            return (
+                              <span className="text-[9.5px] px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-300 border border-emerald-500/25 font-bold">
+                                تولیدی
                               </span>
-                            ) : null;
+                            );
                           })()}
                         </div>
                       </td>
@@ -4194,10 +4609,71 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId }: Sale
                       </td>
                       <td className="px-4 py-4 text-xs text-slate-400">{p.unit} ({p.packageType})</td>
                       <td className="px-4 py-4 text-center font-mono text-slate-300">{p.weight !== undefined ? toPersianDigits(p.weight) : '۰'}</td>
-                      <td className="px-4 py-4 text-left font-mono font-black text-emerald-400">{formatWithCommas(p.salePrice)}</td>
+                      <td className="px-4 py-4 text-left font-mono">
+                        <div className="font-black text-emerald-400">{formatWithCommas(p.salePrice)}</div>
+                        {(() => {
+                          const catObj = categories.find(c => c.id === p.categoryId);
+                          const supplyType = resolveProductSupplyType(p, catObj, formulaProductIdsSet.has(p.id));
+                          if (supplyType !== 'resale') return null;
+                          const activeBatches = getActiveConsumerPriceBatches(p);
+                          const latestCp = getLatestConsumerPrice(p);
+                          const hasDiff = Boolean(latestCp && p.salePrice > 0 && latestCp !== p.salePrice);
+                          return (
+                            <div className="mt-1 flex flex-col items-end gap-0.5 font-sans">
+                              {activeBatches.length > 1 ? (
+                                <button
+                                  type="button"
+                                  onClick={() => setConsumerPriceModalProductId(p.id)}
+                                  className="text-[10px] font-bold text-sky-300 hover:text-sky-200 bg-sky-500/15 border border-sky-500/30 px-1.5 py-0.5 rounded cursor-pointer"
+                                >
+                                  {toPersianDigits(activeBatches.length)} قیمت مصرف‌کننده فعال
+                                </button>
+                              ) : latestCp ? (
+                                <button
+                                  type="button"
+                                  onClick={() => setConsumerPriceModalProductId(p.id)}
+                                  className="text-[10px] font-bold text-sky-300 hover:text-sky-200 cursor-pointer"
+                                  title="مدیریت پارت‌های قیمت مصرف‌کننده"
+                                >
+                                  مصرف‌کننده: <span className="font-mono">{formatWithCommas(latestCp)}</span>
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setConsumerPriceModalProductId(p.id)}
+                                  className="text-[10px] text-slate-500 hover:text-sky-300 cursor-pointer"
+                                >
+                                  + ثبت مصرف‌کننده
+                                </button>
+                              )}
+                              {hasDiff && (
+                                <span className="text-[9.5px] font-bold text-amber-300 bg-amber-500/15 border border-amber-500/30 px-1.5 py-0.5 rounded">
+                                  اختلاف با قیمت فروش
+                                </span>
+                              )}
+                            </div>
+                          );
+                        })()}
+                      </td>
                       <td className="px-4 py-4 text-left font-mono font-bold text-rose-400">{formatWithCommas(p.cogsPrice || 0)}</td>
                       <td className="px-4 py-4 text-center">
-                        <div className="flex justify-center gap-1.5">
+                        <div className="flex justify-center gap-1.5 flex-wrap">
+                          {(() => {
+                            const catObj = categories.find(c => c.id === p.categoryId);
+                            const supplyType = resolveProductSupplyType(p, catObj, formulaProductIdsSet.has(p.id));
+                            if (supplyType !== 'resale') return null;
+                            const activeCount = getActiveConsumerPriceBatches(p).length;
+                            return (
+                              <button
+                                type="button"
+                                onClick={() => setConsumerPriceModalProductId(p.id)}
+                                className="text-xs text-sky-300 hover:text-sky-200 border border-sky-500/30 bg-sky-950/30 p-1 px-2 rounded-lg transition-all cursor-pointer font-bold"
+                                title="مدیریت پارت‌های قیمت مصرف‌کننده در فروشگاه"
+                              >
+                                مصرف‌کننده{activeCount > 1 ? ` (${toPersianDigits(activeCount)})` : ''}
+                              </button>
+                            );
+                          })()}
                           <button
                             onClick={() => { setEditingProduct(p); setIsProductFormOpen(true); }}
                             className="text-xs text-slate-200 border border-slate-800 bg-slate-900 hover:bg-slate-800 p-1 px-2.5 rounded-lg transition-all cursor-pointer"
@@ -4366,17 +4842,21 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId }: Sale
                     ))}
                   </select>
                 </div>
-                <label className="flex items-center gap-2.5 p-2.5 rounded-xl bg-sky-950/20 border border-sky-500/20 cursor-pointer select-none">
-                  <input
-                    type="checkbox"
-                    checked={newPcatIsPurchased}
-                    onChange={(e) => setNewPcatIsPurchased(e.target.checked)}
-                    className="rounded border-sky-500/40 bg-zinc-950 text-sky-500 focus:ring-0 w-4 h-4 cursor-pointer"
-                  />
-                  <span className="text-[11px] font-bold text-sky-300">
-                    گروه کالای خریداری / بازرگانی (بدون تسهیم حقوق مستقیم)
-                  </span>
-                </label>
+                <div className="space-y-1.5">
+                  <label htmlFor="new-pcat-supply-type" className="block text-[11px] font-bold text-zinc-400">
+                    نوع تامین پیش‌فرض گروه کالا
+                  </label>
+                  <select
+                    id="new-pcat-supply-type"
+                    value={newPcatSupplyType}
+                    onChange={(e) => setNewPcatSupplyType(e.target.value as ProductSupplyType)}
+                    className="w-full px-3.5 py-2.5 bg-zinc-950 border border-zinc-800 rounded-xl text-zinc-100 text-xs font-bold focus:outline-none focus:border-rose-500 cursor-pointer"
+                  >
+                    <option value="produced">تولیدی (فرمول + حقوق مستقیم + مشترک + سربار)</option>
+                    <option value="resale">خریداری (بدون فرمول + اتصال به کالا + مشترک + سربار)</option>
+                    <option value="repackaged">خریداری (تبدیلی) (فرمول‌دار + بدون حقوق مستقیم + مشترک + سربار)</option>
+                  </select>
+                </div>
                 <button
                   type="submit"
                   className="w-full px-5 py-2.5 bg-rose-600 hover:bg-rose-500 text-white font-bold rounded-xl text-xs shadow-lg shadow-rose-600/15 cursor-pointer transition-all"
@@ -4447,27 +4927,147 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId }: Sale
                 />
               </div>
 
+              {/* Bulk Supply Type Assignment Bar for Categories & Departments */}
+              <div className="bg-sky-950/25 border border-sky-500/30 p-3.5 rounded-2xl flex flex-col gap-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-extrabold text-sky-300">
+                    <CheckSquare className="h-4 w-4 text-sky-400 shrink-0" />
+                    <span>انتساب دسته‌جمعی نوع تامین کالا بر اساس دسته‌بندی یا دپارتمان</span>
+                  </div>
+                  <span className="text-[10.5px] text-slate-400">
+                    اعمال روی تمام محصولات «تبعیت از گروه کالا» در دسته‌های انتخاب‌شده
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+                  <div className="sm:col-span-4">
+                    <label className="block text-[10.5px] font-bold text-slate-400 mb-1">
+                      انتخاب سریع دسته‌های یک دپارتمان
+                    </label>
+                    <select
+                      value={bulkDeptSupplyTarget}
+                      onChange={(e) => handleSelectCategoriesByDepartment(e.target.value)}
+                      className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs font-bold text-slate-200 focus:outline-none focus:border-sky-500 cursor-pointer"
+                    >
+                      <option value="">-- انتخاب دستی از جدول --</option>
+                      {departments.map(d => (
+                        <option key={d.id} value={d.id}>
+                          دپارتمان {d.name} ({toPersianDigits(categories.filter(c => c.departmentId === d.id).length)} دسته)
+                        </option>
+                      ))}
+                      <option value="__unassigned__">
+                        دسته‌های بدون دپارتمان ({toPersianDigits(categories.filter(c => !c.departmentId || !deptMap[c.departmentId]).length)} دسته)
+                      </option>
+                    </select>
+                  </div>
+
+                  <div className="sm:col-span-4">
+                    <label className="block text-[10.5px] font-bold text-slate-400 mb-1">
+                      نوع تامین جدید برای دسته‌های انتخاب‌شده
+                    </label>
+                    <select
+                      value={bulkCatSupplyType}
+                      onChange={(e) => setBulkCatSupplyType(e.target.value as ProductSupplyType)}
+                      className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs font-bold text-slate-100 focus:outline-none focus:border-sky-500 cursor-pointer"
+                    >
+                      <option value="produced">{PRODUCT_SUPPLY_TYPE_LABELS.produced}</option>
+                      <option value="resale">{PRODUCT_SUPPLY_TYPE_LABELS.resale}</option>
+                      <option value="repackaged">{PRODUCT_SUPPLY_TYPE_LABELS.repackaged}</option>
+                    </select>
+                  </div>
+
+                  <div className="sm:col-span-4 flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={selectedCategoryIds.length === 0}
+                      onClick={() => handleApplyBulkCategorySupplyType(selectedCategoryIds, bulkCatSupplyType)}
+                      className={`flex-1 py-2 px-3 rounded-xl text-xs font-extrabold flex items-center justify-center gap-1.5 transition-all ${
+                        selectedCategoryIds.length > 0
+                          ? 'bg-sky-600 hover:bg-sky-500 text-white shadow-md shadow-sky-600/20 cursor-pointer'
+                          : 'bg-slate-800/70 text-slate-500 border border-slate-800 cursor-not-allowed'
+                      }`}
+                    >
+                      <Save className="h-3.5 w-3.5" />
+                      <span>
+                        اعمال روی {toPersianDigits(selectedCategoryIds.length)} دسته
+                      </span>
+                    </button>
+                    {selectedCategoryIds.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedCategoryIds([]);
+                          setBulkDeptSupplyTarget('');
+                        }}
+                        className="px-2.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold cursor-pointer"
+                        title="لغو انتخاب"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+
               <div id="sales-categories-printable" className="border border-slate-800 rounded-2xl overflow-x-auto bg-slate-950/70 backdrop-blur-md">
                 <table className="min-w-full text-right text-xs">
                   <thead className="bg-slate-900/90 text-slate-400 border-b border-slate-800">
                     <tr>
+                      <th className="px-3 py-3.5 text-center w-[40px]">
+                        <input
+                          type="checkbox"
+                          className="rounded border-slate-700 text-sky-500 focus:ring-sky-500/25 h-3.5 w-3.5 bg-slate-950 cursor-pointer"
+                          checked={searchedPCats.length > 0 && searchedPCats.every(c => selectedCategoryIds.includes(c.id))}
+                          onChange={(e) => {
+                            if (e.target.checked) {
+                              setSelectedCategoryIds(prev => {
+                                const next = [...prev];
+                                searchedPCats.forEach(c => {
+                                  if (!next.includes(c.id)) next.push(c.id);
+                                });
+                                return next;
+                              });
+                            } else {
+                              const visibleIds = new Set(searchedPCats.map(c => c.id));
+                              setSelectedCategoryIds(prev => prev.filter(id => !visibleIds.has(id)));
+                            }
+                          }}
+                          title="انتخاب همه دسته‌های قابل مشاهده"
+                        />
+                      </th>
                       <th className="px-4 py-3.5 font-bold tracking-wider">عنوان دسته‌بندی محصول</th>
-                      <th className="px-4 py-3.5 font-bold tracking-wider w-[30%]">دپارتمان تولیدی تخصیص‌یافته</th>
-                      <th className="px-4 py-3.5 text-center font-bold tracking-wider w-[18%]">نوع گروه کالا</th>
-                      <th className="px-4 py-3.5 text-center font-bold tracking-wider w-[18%]">عملیات مدیریت</th>
+                      <th className="px-4 py-3.5 font-bold tracking-wider w-[26%]">دپارتمان تولیدی تخصیص‌یافته</th>
+                      <th className="px-4 py-3.5 text-center font-bold tracking-wider w-[22%]">نوع تامین گروه کالا</th>
+                      <th className="px-4 py-3.5 text-center font-bold tracking-wider w-[16%]">عملیات مدیریت</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-zinc-900/50 text-zinc-350">
                     {searchedPCats.length === 0 ? (
                       <tr>
-                        <td colSpan={4} className="px-4 py-8 text-center text-zinc-500 text-xs">
+                        <td colSpan={5} className="px-4 py-8 text-center text-zinc-500 text-xs">
                           دسته‌بندی مطابق با فیلتر انتخابی یافت نشد.
                         </td>
                       </tr>
                     ) : searchedPCats.map(c => {
                       const hasValidDept = Boolean(c.departmentId && deptMap[c.departmentId]);
+                      const catSupplyType = resolveCategorySupplyType(c);
+                      const isChecked = selectedCategoryIds.includes(c.id);
+                      const catProductCount = products.filter(p => p.categoryId === c.id).length;
                       return (
-                        <tr key={c.id} className="hover:bg-zinc-900/10 transition-all">
+                        <tr key={c.id} className={`hover:bg-zinc-900/10 transition-all ${isChecked ? 'bg-sky-950/20' : ''}`}>
+                          <td className="px-3 py-4 text-center">
+                            <input
+                              type="checkbox"
+                              className="rounded border-slate-700 text-sky-500 focus:ring-sky-500/25 h-3.5 w-3.5 bg-slate-950 cursor-pointer"
+                              checked={isChecked}
+                              onChange={(e) => {
+                                if (e.target.checked) {
+                                  setSelectedCategoryIds(prev => [...prev, c.id]);
+                                } else {
+                                  setSelectedCategoryIds(prev => prev.filter(id => id !== c.id));
+                                }
+                              }}
+                            />
+                          </td>
                           <td className="px-4 py-4 font-bold text-zinc-200" style={{ color: '#fafafa' }}>
                             {editingPcatId === c.id ? (
                               <form
@@ -4489,7 +5089,10 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId }: Sale
                             ) : (
                               <div className="flex items-center gap-2 flex-wrap">
                                 <span>{c.name}</span>
-                                {!hasValidDept && !c.isPurchased && (
+                                <span className="text-[10px] text-slate-500 font-mono">
+                                  ({toPersianDigits(catProductCount)} محصول)
+                                </span>
+                                {!hasValidDept && catSupplyType === 'produced' && (
                                   <span className="text-[9.5px] px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/35 font-bold">
                                     تخصیص‌نیافته
                                   </span>
@@ -4510,7 +5113,9 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId }: Sale
                               className={`w-full px-3 py-2 rounded-xl text-xs font-bold cursor-pointer focus:outline-none border transition-colors ${
                                 hasValidDept
                                   ? 'bg-slate-900 border-slate-700 text-emerald-300 focus:border-indigo-500'
-                                  : 'bg-amber-950/35 border-amber-500/50 text-amber-200 focus:border-amber-400'
+                                  : catSupplyType !== 'produced'
+                                    ? 'bg-slate-900/70 border-slate-800 text-slate-400 focus:border-sky-500'
+                                    : 'bg-amber-950/35 border-amber-500/50 text-amber-200 focus:border-amber-400'
                               }`}
                             >
                               <option value="">-- بدون دپارتمان (تخصیص‌نیافته) --</option>
@@ -4520,18 +5125,22 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId }: Sale
                             </select>
                           </td>
                           <td className="px-4 py-3 text-center">
-                            <button
-                              type="button"
-                              onClick={() => handleToggleCategoryPurchased(c.id)}
-                              className={`px-2.5 py-1.5 rounded-xl text-[11px] font-bold border cursor-pointer transition-all ${
-                                c.isPurchased
-                                  ? 'bg-sky-500/15 text-sky-300 border-sky-500/35 hover:bg-sky-500/25'
-                                  : 'bg-emerald-500/10 text-emerald-300 border-emerald-500/25 hover:bg-emerald-500/20'
+                            <select
+                              value={catSupplyType}
+                              onChange={(e) => handleChangeCategorySupplyType(c.id, e.target.value as ProductSupplyType)}
+                              className={`w-full px-2.5 py-2 rounded-xl text-[11px] font-bold border cursor-pointer focus:outline-none transition-all ${
+                                catSupplyType === 'resale'
+                                  ? 'bg-sky-950/40 text-sky-300 border-sky-500/40'
+                                  : catSupplyType === 'repackaged'
+                                    ? 'bg-violet-950/40 text-violet-300 border-violet-500/40'
+                                    : 'bg-emerald-950/30 text-emerald-300 border-emerald-500/35'
                               }`}
-                              title="کلیک جهت تغییر وضعیت کل کالاهای این دسته‌بندی بین تولیدی و خریداری"
+                              title="تغییر نوع تامین پیش‌فرض این گروه کالا (اعمال روی محصولات تبعیت از گروه کالا)"
                             >
-                              {c.isPurchased ? 'خریداری (بازرگانی)' : 'تولیدی کارگاه'}
-                            </button>
+                              <option value="produced">{PRODUCT_SUPPLY_TYPE_LABELS.produced}</option>
+                              <option value="resale">{PRODUCT_SUPPLY_TYPE_LABELS.resale}</option>
+                              <option value="repackaged">{PRODUCT_SUPPLY_TYPE_LABELS.repackaged}</option>
+                            </select>
                           </td>
                           <td className="px-4 py-3 text-center">
                             <div className="flex items-center justify-center gap-1.5">
@@ -5875,6 +6484,182 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId }: Sale
         </div>
       )}
       </div>
+
+      {consumerPriceModalProduct && (() => {
+        const allBatches: ProductConsumerPriceBatch[] = Array.isArray(consumerPriceModalProduct.consumerPriceBatches) && consumerPriceModalProduct.consumerPriceBatches.length > 0
+          ? [...consumerPriceModalProduct.consumerPriceBatches].reverse()
+          : getActiveConsumerPriceBatches(consumerPriceModalProduct);
+        const activeCount = allBatches.filter(b => b.isActive).length;
+        const linkedItem = consumerPriceModalProduct.linkedItemId
+          ? catalogItemById[consumerPriceModalProduct.linkedItemId]
+          : undefined;
+
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-sm p-4" dir="rtl">
+            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 max-w-lg w-full shadow-2xl text-right space-y-4 max-h-[90vh] overflow-y-auto">
+              <div className="flex items-start justify-between gap-3 border-b border-slate-800 pb-3">
+                <div>
+                  <h3 className="text-sm font-black text-white flex items-center gap-2">
+                    <Tag className="h-4 w-4 text-sky-400" />
+                    <span>مدیریت پارت‌های قیمت مصرف‌کننده</span>
+                  </h3>
+                  <p className="text-[11px] text-slate-400 mt-1">
+                    {consumerPriceModalProduct.name}
+                    {linkedItem ? ` · کالای متصل: ${linkedItem.name}` : ''}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConsumerPriceModalProductId(null);
+                    setNewBatchPriceStr('');
+                    setNewBatchNotes('');
+                    setDeactivateOldOnAdd(false);
+                  }}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-white cursor-pointer"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5 text-xs">
+                <div className="p-2.5 rounded-xl bg-slate-950 border border-slate-800">
+                  <div className="text-[10.5px] text-slate-400">قیمت فروش فعلی سیستم</div>
+                  <div className="font-mono font-black text-emerald-400 mt-0.5">
+                    {formatWithCommas(consumerPriceModalProduct.salePrice || 0)} ریال
+                  </div>
+                </div>
+                <div className="p-2.5 rounded-xl bg-slate-950 border border-slate-800">
+                  <div className="text-[10.5px] text-slate-400">تعداد قیمت مصرف‌کننده فعال</div>
+                  <div className="font-mono font-black text-sky-400 mt-0.5">
+                    {toPersianDigits(activeCount)} پارت فعال در فروشگاه
+                  </div>
+                </div>
+              </div>
+
+              <form onSubmit={handleAddConsumerPriceBatch} className="p-3.5 rounded-xl bg-slate-950/80 border border-slate-800 space-y-3">
+                <div className="text-xs font-extrabold text-slate-200">ثبت پارت قیمت مصرف‌کننده جدید</div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div>
+                    <label className="block text-[10.5px] font-bold text-slate-400 mb-1">قیمت مصرف‌کننده جدید (ریال) *</label>
+                    <input
+                      type="text"
+                      required
+                      placeholder="مثلاً ۳۲۰,۰۰۰"
+                      value={newBatchPriceStr}
+                      onChange={(e) => {
+                        const raw = parseNumber(e.target.value);
+                        setNewBatchPriceStr(raw > 0 ? formatWithCommas(raw) : '');
+                      }}
+                      className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs font-mono font-bold text-sky-300 focus:outline-none focus:border-sky-500"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[10.5px] font-bold text-slate-400 mb-1">توضیح (اختیاری)</label>
+                    <input
+                      type="text"
+                      placeholder="مثال: سری جدید / تولید جدید"
+                      value={newBatchNotes}
+                      onChange={(e) => setNewBatchNotes(e.target.value)}
+                      className="w-full px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs text-slate-200 focus:outline-none focus:border-sky-500"
+                    />
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={deactivateOldOnAdd}
+                      onChange={(e) => setDeactivateOldOnAdd(e.target.checked)}
+                      className="rounded border-slate-700 bg-slate-900 text-sky-500 h-3.5 w-3.5 cursor-pointer"
+                    />
+                    <span>موجودی پارت‌های قبلی تمام شده (غیرفعال شوند)</span>
+                  </label>
+                  <button
+                    type="submit"
+                    className="px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-extrabold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    <span>افزودن پارت قیمت</span>
+                  </button>
+                </div>
+              </form>
+
+              <div className="space-y-2">
+                <div className="text-xs font-bold text-slate-300">سوابق و پارت‌های ثبت‌شده</div>
+                {allBatches.length === 0 ? (
+                  <div className="text-center py-6 text-xs text-slate-500 bg-slate-950/60 rounded-xl border border-slate-800/80">
+                    هنوز قیمت مصرف‌کننده‌ای برای این محصول ثبت نشده است.
+                  </div>
+                ) : (
+                  <div className="space-y-2 max-h-60 overflow-y-auto pr-0.5">
+                    {allBatches.map(batch => {
+                      const differsFromSale = consumerPriceModalProduct.salePrice > 0 && batch.price !== consumerPriceModalProduct.salePrice;
+                      return (
+                        <div
+                          key={batch.id}
+                          className={`p-3 rounded-xl border flex flex-wrap items-center justify-between gap-2 ${
+                            batch.isActive
+                              ? 'bg-sky-950/20 border-sky-500/35'
+                              : 'bg-slate-950/60 border-slate-800 opacity-70'
+                          }`}
+                        >
+                          <div className="space-y-0.5">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="font-mono font-black text-sm text-white">
+                                {formatWithCommas(batch.price)} <span className="text-[10px] font-sans font-normal text-slate-400">ریال</span>
+                              </span>
+                              <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded border ${
+                                batch.isActive
+                                  ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                                  : 'bg-slate-800 text-slate-400 border-slate-700'
+                              }`}>
+                                {batch.isActive ? 'فعال در فروشگاه' : 'اتمام موجودی'}
+                              </span>
+                              {batch.isActive && differsFromSale && (
+                                <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                                  متفاوت با فروش
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[10.5px] text-slate-400 flex flex-wrap items-center gap-x-2">
+                              {batch.recordedAt && <span>تاریخ: {toPersianDigits(batch.recordedAt)}</span>}
+                              {batch.recordedBy && <span>· ثبت‌کننده: {batch.recordedBy}</span>}
+                              {batch.notes && <span>· {batch.notes}</span>}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => handleToggleConsumerPriceBatchActive(consumerPriceModalProduct.id, batch.id)}
+                              className={`px-2.5 py-1 rounded-lg text-[10.5px] font-bold border cursor-pointer transition-colors ${
+                                batch.isActive
+                                  ? 'border-amber-500/30 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20'
+                                  : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20'
+                              }`}
+                            >
+                              {batch.isActive ? 'اتمام موجودی' : 'فعال‌سازی مجدد'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteConsumerPriceBatch(consumerPriceModalProduct.id, batch.id)}
+                              className="p-1.5 rounded-lg border border-rose-500/20 bg-rose-950/20 text-rose-400 hover:text-rose-300 cursor-pointer"
+                              title="حذف ردیف"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {confirmModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 animate-fadeIn animate-duration-200" dir="rtl">

@@ -6,7 +6,7 @@
 import React, { useState, useMemo } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { 
-  AppDatabase, Product, Item, ProductFormula, ProductFormulaItem, UnitConversion, DailyProductionSegment, PayrollItem, PersonnelAllocation, Department, ProductCategory 
+  AppDatabase, Product, Item, ProductFormula, ProductFormulaItem, UnitConversion, DailyProductionSegment, PayrollItem, PersonnelAllocation, Department, ProductCategory, ProductSupplyType
 } from '../types';
 import SearchableSelect from './SearchableSelect';
 import { 
@@ -21,7 +21,7 @@ import {
   TrendingDown, FileSpreadsheet, Percent, Info, Layers, Users, Building, 
   ShieldAlert, Activity, Coffee, ArrowUpRight, Upload, Check, Clock,
   Printer, PieChart, BarChart3, AlertTriangle, Scale, X, Save, CheckSquare,
-  ArrowUpDown, ArrowUp, ArrowDown, Calendar
+  ArrowUpDown, ArrowUp, ArrowDown, Calendar, Link2, Package
 } from 'lucide-react';
 import { nextSimpleId, createSimpleIdGenerator } from '../utils/simpleId';
 import { CopySectionKey } from '../utils/periodCopyEngine';
@@ -35,7 +35,14 @@ import {
   UnifiedToolbar,
 } from './ui/UnifiedErpUi';
 import { downloadTemplateExcel } from '../utils/tableIoUtils';
-import { resolveItemCogsProfile, computeIngredientWeightGrams } from '../shared/itemSpecs';
+import {
+  resolveItemCogsProfile,
+  computeIngredientWeightGrams,
+  resolveProductSupplyType,
+  isPurchasedSupplyType,
+  PRODUCT_SUPPLY_TYPE_LABELS,
+  getActiveConsumerPriceBatches,
+} from '../shared/itemSpecs';
 
 interface CogsManagementProps {
   db: AppDatabase;
@@ -154,7 +161,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
   const [approvedPrices, setApprovedPrices] = useState<Record<string, number>>({});
   const [originalPrices, setOriginalPrices] = useState<Record<string, number>>({});
   const [analyticsSearch, setAnalyticsSearch] = useState('');
-  const [analyticsFormulaFilter, setAnalyticsFormulaFilter] = useState<'all' | 'with_formula' | 'without_formula' | 'purchased'>('all');
+  const [analyticsFormulaFilter, setAnalyticsFormulaFilter] = useState<'all' | 'with_formula' | 'without_formula' | 'resale' | 'repackaged'>('all');
   const [analyticsCategoryFilter, setAnalyticsCategoryFilter] = useState<string>('all');
   const [pricingSearch, setPricingSearch] = useState('');
   const [pricingFilterMode, setPricingFilterMode] = useState<'all' | 'approved' | 'hasCost'>('all');
@@ -258,12 +265,18 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
     return map;
   }, [productCategories]);
 
-  // Effective purchased/resale classifier: Product-level override > Category-level default > false (produced)
-  const isProductPurchased = React.useCallback((p: Product): boolean => {
-    if (p.isPurchased !== undefined) return Boolean(p.isPurchased);
+  // Effective supply type & purchased classifier:
+  // produced -> direct labor + shared labor + overhead (formula-driven)
+  // resale -> direct 1:1 linked catalog item cost + shared labor + overhead (NO formula, direct labor = 0)
+  // repackaged -> formula-driven (purchased bulk + packaging) + shared labor + overhead (direct labor = 0)
+  const getProductSupplyType = React.useCallback((p: Product, hasFormulaOverride?: boolean): ProductSupplyType => {
     const cat = categoryByIdMap[p.categoryId];
-    return Boolean(cat?.isPurchased);
+    return resolveProductSupplyType(p, cat, hasFormulaOverride);
   }, [categoryByIdMap]);
+
+  const isProductPurchased = React.useCallback((p: Product): boolean => {
+    return isPurchasedSupplyType(getProductSupplyType(p));
+  }, [getProductSupplyType]);
 
   const resolveProductDepartmentId = React.useCallback((productCategoryId?: string): string => {
     if (!productCategoryId) return UNASSIGNED_DEPT_ID;
@@ -473,11 +486,25 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
     }
     
     if (analyticsFormulaFilter === 'with_formula') {
-      list = list.filter(g => !isProductPurchased(g.prod) && db.productFormulas.some(f => doesFormulaMatchProduct(f.productId, g.prod) && f.periodId === activePeriodId && f.ingredients.length > 0));
+      list = list.filter(g => {
+        const hasF = db.productFormulas.some(f => doesFormulaMatchProduct(f.productId, g.prod) && f.periodId === activePeriodId && f.ingredients.length > 0);
+        return getProductSupplyType(g.prod, hasF) === 'produced' && hasF;
+      });
     } else if (analyticsFormulaFilter === 'without_formula') {
-      list = list.filter(g => !isProductPurchased(g.prod) && !db.productFormulas.some(f => doesFormulaMatchProduct(f.productId, g.prod) && f.periodId === activePeriodId && f.ingredients.length > 0));
-    } else if (analyticsFormulaFilter === 'purchased') {
-      list = list.filter(g => isProductPurchased(g.prod));
+      list = list.filter(g => {
+        const hasF = db.productFormulas.some(f => doesFormulaMatchProduct(f.productId, g.prod) && f.periodId === activePeriodId && f.ingredients.length > 0);
+        return getProductSupplyType(g.prod, hasF) === 'produced' && !hasF;
+      });
+    } else if (analyticsFormulaFilter === 'resale') {
+      list = list.filter(g => {
+        const hasF = db.productFormulas.some(f => doesFormulaMatchProduct(f.productId, g.prod) && f.periodId === activePeriodId && f.ingredients.length > 0);
+        return getProductSupplyType(g.prod, hasF) === 'resale';
+      });
+    } else if (analyticsFormulaFilter === 'repackaged') {
+      list = list.filter(g => {
+        const hasF = db.productFormulas.some(f => doesFormulaMatchProduct(f.productId, g.prod) && f.periodId === activePeriodId && f.ingredients.length > 0);
+        return getProductSupplyType(g.prod, hasF) === 'repackaged';
+      });
     }
 
     if (analyticsCategoryFilter && analyticsCategoryFilter !== 'all') {
@@ -485,7 +512,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
     }
     
     return list;
-  }, [growthComparisonList, analyticsSearch, analyticsFormulaFilter, analyticsCategoryFilter, db.productFormulas, activePeriodId, resolveProductDepartmentId, isProductPurchased]);
+  }, [growthComparisonList, analyticsSearch, analyticsFormulaFilter, analyticsCategoryFilter, db.productFormulas, activePeriodId, resolveProductDepartmentId, getProductSupplyType]);
 
   const searchedGrowthTotals = useMemo(() => {
     let priorRevSum = 0;
@@ -1291,7 +1318,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
   // Formula products tabs settings
   const [selectedProductId, setSelectedProductId] = useState(products[0]?.id || '');
   const [formulaSearchQuery, setFormulaSearchQuery] = useState('');
-  const [formulaFilter, setFormulaFilter] = useState<'all' | 'has_formula' | 'no_formula' | 'purchased'>('all');
+  const [formulaFilter, setFormulaFilter] = useState<'all' | 'has_formula' | 'no_formula' | 'resale' | 'repackaged'>('all');
   const [formulaCategoryFilter, setFormulaCategoryFilter] = useState<string>('all');
 
   // Timeline Scheduler States
@@ -2028,18 +2055,40 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
   const searchedFormulaProducts = useMemo(() => {
     let list = categoryFilteredProducts;
     if (formulaFilter === 'has_formula') {
-      list = categoryFilteredProducts.filter(p => !isProductPurchased(p) && formulas.some(f => doesFormulaMatchProduct(f.productId, p) && f.ingredients.length > 0));
+      list = categoryFilteredProducts.filter(p => {
+        const hasF = formulas.some(f => doesFormulaMatchProduct(f.productId, p) && f.ingredients.length > 0);
+        return getProductSupplyType(p, hasF) === 'produced' && hasF;
+      });
     } else if (formulaFilter === 'no_formula') {
-      list = categoryFilteredProducts.filter(p => !isProductPurchased(p) && !formulas.some(f => doesFormulaMatchProduct(f.productId, p) && f.ingredients.length > 0));
-    } else if (formulaFilter === 'purchased') {
-      list = categoryFilteredProducts.filter(p => isProductPurchased(p));
+      list = categoryFilteredProducts.filter(p => {
+        const hasF = formulas.some(f => doesFormulaMatchProduct(f.productId, p) && f.ingredients.length > 0);
+        return getProductSupplyType(p, hasF) === 'produced' && !hasF;
+      });
+    } else if (formulaFilter === 'resale') {
+      list = categoryFilteredProducts.filter(p => {
+        const hasF = formulas.some(f => doesFormulaMatchProduct(f.productId, p) && f.ingredients.length > 0);
+        return getProductSupplyType(p, hasF) === 'resale';
+      });
+    } else if (formulaFilter === 'repackaged') {
+      list = categoryFilteredProducts.filter(p => {
+        const hasF = formulas.some(f => doesFormulaMatchProduct(f.productId, p) && f.ingredients.length > 0);
+        return getProductSupplyType(p, hasF) === 'repackaged';
+      });
     }
 
     if (!formulaSearchQuery) return list;
     return list.filter(p => matchPersianString(p.name, formulaSearchQuery) || matchPersianString(p.code, formulaSearchQuery));
-  }, [categoryFilteredProducts, formulas, formulaFilter, formulaSearchQuery, isProductPurchased]);
+  }, [categoryFilteredProducts, formulas, formulaFilter, formulaSearchQuery, getProductSupplyType]);
 
-  // Immutable base purchase cost lookup for purchased goods (products without formula)
+  const rawItemById = useMemo(() => {
+    const map: Record<string, Item> = {};
+    rawItems.forEach(item => {
+      map[item.id] = item;
+    });
+    return map;
+  }, [rawItems]);
+
+  // Immutable base purchase cost lookup for purchased goods (products without formula or direct resale)
   // Prevents runaway feedback loops where allocated sharedLabor/overhead saved to p.cogsPrice would be re-added on every render.
   const rawItemByLookupKey = useMemo(() => {
     const map: Record<string, Item> = {};
@@ -2057,9 +2106,18 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
   }, [rawItems]);
 
   const getPurchasedBaseCost = React.useCallback((p: Product): number => {
+    // 1. Direct 1:1 link to catalog Item always takes live catalog purchase price for resale products
+    if (p.linkedItemId) {
+      const linkedRaw = rawItemById[p.linkedItemId];
+      if (linkedRaw && Number.isFinite(Number(linkedRaw.price)) && Number(linkedRaw.price) > 0) {
+        return Math.round(Number(linkedRaw.price));
+      }
+    }
+    // 2. Explicit stored purchaseCost
     if (p.purchaseCost !== undefined && p.purchaseCost !== null && Number.isFinite(Number(p.purchaseCost))) {
       return Math.max(0, Math.round(Number(p.purchaseCost)));
     }
+    // 3. Fallback matching by accounting code or item code
     const accKey = p.accountId ? normalizeAccountingCode(p.accountId) : '';
     const codeKey = p.code ? normalizeAccountingCode(p.code) : '';
     const matchedRaw = (accKey && rawItemByLookupKey[accKey]) || (codeKey && rawItemByLookupKey[codeKey]);
@@ -2068,7 +2126,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
     }
     const fallback = Number(p.cogsPrice);
     return Number.isFinite(fallback) ? Math.max(0, Math.round(fallback)) : 0;
-  }, [rawItemByLookupKey]);
+  }, [rawItemById, rawItemByLookupKey]);
 
   // ==========================================
   // REAL-TIME COMPREHENSIVE COGS ESTIMATION MATRIX
@@ -2083,16 +2141,20 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
       totalCOGSPrice: number;
     }> = {};
 
-    // Pre-resolve active formula & purchased status per product once
+    // Pre-resolve active formula, supply type & purchased status per product once
     const activeRecipeByProductId: Record<string, ProductFormula | undefined> = {};
     const hasFormulaByProductId: Record<string, boolean> = {};
+    const supplyTypeByProductId: Record<string, ProductSupplyType> = {};
     const isPurchasedByProductId: Record<string, boolean> = {};
     products.forEach(p => {
       const productFormulasList = formulas.filter(f => doesFormulaMatchProduct(f.productId, p));
       const recipe = productFormulasList.find(f => f.isActive) || productFormulasList[0];
+      const hasF = Boolean(recipe && recipe.ingredients && recipe.ingredients.length > 0);
       activeRecipeByProductId[p.id] = recipe;
-      hasFormulaByProductId[p.id] = Boolean(recipe && recipe.ingredients && recipe.ingredients.length > 0);
-      isPurchasedByProductId[p.id] = isProductPurchased(p);
+      hasFormulaByProductId[p.id] = hasF;
+      const supplyType = getProductSupplyType(p, hasF);
+      supplyTypeByProductId[p.id] = supplyType;
+      isPurchasedByProductId[p.id] = isPurchasedSupplyType(supplyType);
     });
 
     // 1. Aggregate monthly sales qty/net-revenue/weight globally (all products) AND per mapped Department (produced products ONLY — strictly excluding purchased goods)
@@ -2495,8 +2557,9 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
         let ingredientsSum = 0;
         const recipe = activeRecipeByProductId[p.id];
         const hasFormula = hasFormulaByProductId[p.id];
+        const isResaleDirect = supplyTypeByProductId[p.id] === 'resale';
 
-        if (hasFormula && recipe) {
+        if (!isResaleDirect && hasFormula && recipe) {
           let rawIngSum = 0;
           recipe.ingredients.forEach(ing => {
             const ingQty = safeNum(ing.quantity);
@@ -2540,7 +2603,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
     }
 
     return results;
-  }, [products, formulas, resolveMaterialByKey, findMaterialConversion, salesTotalsByProductId, payrollItems, overhead, timeCoefficents, db.monthlyWorkdaySettings, db.productSales, activePeriodId, selectedCogsYear, selectedCogsMonth, departments, allocationLookupByEmpCode, isSharedDeptId, resolveCanonicalCategoryId, resolveProductDepartmentId, getPurchasedBaseCost, isProductPurchased, recalcTrigger]);
+  }, [products, formulas, resolveMaterialByKey, findMaterialConversion, salesTotalsByProductId, payrollItems, overhead, timeCoefficents, db.monthlyWorkdaySettings, db.productSales, activePeriodId, selectedCogsYear, selectedCogsMonth, departments, allocationLookupByEmpCode, isSharedDeptId, resolveCanonicalCategoryId, resolveProductDepartmentId, getPurchasedBaseCost, getProductSupplyType, recalcTrigger]);
 
   // Real-time Profit & Loss analysis directly synced with fullCalculatedCOGSMap
   const productsWithLossAndProfit = useMemo(() => {
@@ -2607,11 +2670,25 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
     }
 
     if (analyticsFormulaFilter === 'with_formula') {
-      list = list.filter(x => !isProductPurchased(x.prod) && db.productFormulas.some(f => doesFormulaMatchProduct(f.productId, x.prod) && f.periodId === activePeriodId && f.ingredients.length > 0));
+      list = list.filter(x => {
+        const hasF = db.productFormulas.some(f => doesFormulaMatchProduct(f.productId, x.prod) && f.periodId === activePeriodId && f.ingredients.length > 0);
+        return getProductSupplyType(x.prod, hasF) === 'produced' && hasF;
+      });
     } else if (analyticsFormulaFilter === 'without_formula') {
-      list = list.filter(x => !isProductPurchased(x.prod) && !db.productFormulas.some(f => doesFormulaMatchProduct(f.productId, x.prod) && f.periodId === activePeriodId && f.ingredients.length > 0));
-    } else if (analyticsFormulaFilter === 'purchased') {
-      list = list.filter(x => isProductPurchased(x.prod));
+      list = list.filter(x => {
+        const hasF = db.productFormulas.some(f => doesFormulaMatchProduct(f.productId, x.prod) && f.periodId === activePeriodId && f.ingredients.length > 0);
+        return getProductSupplyType(x.prod, hasF) === 'produced' && !hasF;
+      });
+    } else if (analyticsFormulaFilter === 'resale') {
+      list = list.filter(x => {
+        const hasF = db.productFormulas.some(f => doesFormulaMatchProduct(f.productId, x.prod) && f.periodId === activePeriodId && f.ingredients.length > 0);
+        return getProductSupplyType(x.prod, hasF) === 'resale';
+      });
+    } else if (analyticsFormulaFilter === 'repackaged') {
+      list = list.filter(x => {
+        const hasF = db.productFormulas.some(f => doesFormulaMatchProduct(f.productId, x.prod) && f.periodId === activePeriodId && f.ingredients.length > 0);
+        return getProductSupplyType(x.prod, hasF) === 'repackaged';
+      });
     }
 
     if (analyticsCategoryFilter && analyticsCategoryFilter !== 'all') {
@@ -2619,7 +2696,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
     }
 
     return list;
-  }, [productsWithLossAndProfit, analyticsSearch, analyticsFormulaFilter, analyticsCategoryFilter, db.productFormulas, activePeriodId, resolveProductDepartmentId, isProductPurchased]);
+  }, [productsWithLossAndProfit, analyticsSearch, analyticsFormulaFilter, analyticsCategoryFilter, db.productFormulas, activePeriodId, resolveProductDepartmentId, getProductSupplyType]);
 
   const searchedTotals = useMemo(() => {
     let netSalesAmountSum = 0;
@@ -3542,6 +3619,9 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
       if (p.periodId !== activePeriodId) return p;
       periodCount++;
       const hasFormula = formulas.some(f => doesFormulaMatchProduct(f.productId, p) && f.ingredients.length > 0);
+      const supplyType = getProductSupplyType(p, hasFormula);
+      const isDirectResale = supplyType === 'resale';
+      const usesBasePurchaseCost = isDirectResale || !hasFormula;
       const calcEntry = fullCalculatedCOGSMap[p.id];
       const currentCogs = Number.isFinite(Number(p.cogsPrice)) ? Math.round(Number(p.cogsPrice)) : 0;
       const nextCogs = calcEntry !== undefined && Number.isFinite(calcEntry.totalCOGSPrice)
@@ -3552,16 +3632,19 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
         p.purchaseCost !== undefined &&
         p.purchaseCost !== null &&
         Number.isFinite(Number(p.purchaseCost));
-      const nextPurchaseCost = !hasFormula
-        ? (hasStoredPurchaseCost ? Math.max(0, Math.round(Number(p.purchaseCost))) : getPurchasedBaseCost(p))
+      const hasLiveLinkedItem = Boolean(isDirectResale && p.linkedItemId && rawItemById[p.linkedItemId]);
+      const nextPurchaseCost = usesBasePurchaseCost
+        ? (hasLiveLinkedItem
+            ? getPurchasedBaseCost(p)
+            : (hasStoredPurchaseCost ? Math.max(0, Math.round(Number(p.purchaseCost))) : getPurchasedBaseCost(p)))
         : undefined;
 
-      sigParts.push(`${p.id}:${nextCogs}:${hasFormula ? '-' : nextPurchaseCost}`);
+      sigParts.push(`${p.id}:${nextCogs}:${usesBasePurchaseCost ? nextPurchaseCost : '-'}`);
 
       const cogsChanged = p.cogsPrice !== nextCogs;
       const saleChanged = Boolean(p.isWip) && p.salePrice !== nextCogs;
       const purchaseCostChanged =
-        !hasFormula &&
+        usesBasePurchaseCost &&
         (!hasStoredPurchaseCost || Number(p.purchaseCost) !== nextPurchaseCost);
 
       if (cogsChanged || saleChanged || purchaseCostChanged) {
@@ -3569,7 +3652,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
         updatedCount++;
         return {
           ...p,
-          ...(!hasFormula ? { purchaseCost: nextPurchaseCost } : {}),
+          ...(usesBasePurchaseCost ? { purchaseCost: nextPurchaseCost } : {}),
           cogsPrice: nextCogs,
           ...(p.isWip ? { salePrice: nextCogs } : {})
         };
@@ -3594,7 +3677,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
       const timeStr = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`;
       setRecalcFeedback({ total: periodCount, updated: updatedCount, time: timeStr });
     }
-  }, [activePeriodId, selectedCogsYear, selectedCogsMonth, formulas, fullCalculatedCOGSMap, getPurchasedBaseCost]);
+  }, [activePeriodId, selectedCogsYear, selectedCogsMonth, formulas, fullCalculatedCOGSMap, getPurchasedBaseCost, getProductSupplyType, rawItemById]);
 
   // Push Calculated COGS Price to master Product catalog
   const applyCogsPricesToProductCatalog = () => {
@@ -3624,13 +3707,33 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
     setRecalcTrigger(prev => prev + 1);
   };
 
-  const handleToggleProductPurchased = (productId: string) => {
-    const target = db.products.find(p => p.id === productId);
-    if (!target) return;
-    const nextPurchased = !isProductPurchased(target);
+  const handleSetProductSupplyType = (productId: string, nextType: ProductSupplyType) => {
+    const nextPurchased = isPurchasedSupplyType(nextType);
     const updatedProducts = db.products.map(p =>
       p.id === productId
-        ? { ...p, isPurchased: nextPurchased }
+        ? {
+            ...p,
+            productSupplyType: nextType,
+            isPurchased: nextPurchased,
+            ...(nextType !== 'resale' ? { linkedItemId: undefined } : {}),
+          }
+        : p
+    );
+    lastAutoSyncSignatureRef.current = '';
+    onUpdateDbRef.current({ ...db, products: updatedProducts });
+    setRecalcTrigger(prev => prev + 1);
+  };
+
+  const handleLinkResaleCatalogItem = (productId: string, itemId: string) => {
+    const picked = itemId ? rawItemById[itemId] : undefined;
+    const nextPurchaseCost = picked && Number(picked.price) > 0 ? Math.round(Number(picked.price)) : undefined;
+    const updatedProducts = db.products.map(p =>
+      p.id === productId
+        ? {
+            ...p,
+            linkedItemId: itemId || undefined,
+            ...(nextPurchaseCost !== undefined ? { purchaseCost: nextPurchaseCost } : {}),
+          }
         : p
     );
     lastAutoSyncSignatureRef.current = '';
@@ -4714,12 +4817,12 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
                 </select>
               </div>
 
-              {/* Filter Toggles (3-state classification + All) */}
+              {/* Filter Toggles (5-way classification: All, Produced w/ Formula, Produced w/o Formula, Resale, Repackaged) */}
               <div className="grid grid-cols-2 gap-1 p-1 bg-slate-900 rounded-xl border border-slate-850 text-[10px] font-bold select-none">
                 <button
                   type="button"
                   onClick={() => setFormulaFilter('all')}
-                  className={`py-1.5 px-1.5 rounded-lg transition-all cursor-pointer text-center font-sans ${
+                  className={`col-span-2 py-1.5 px-1.5 rounded-lg transition-all cursor-pointer text-center font-sans ${
                     formulaFilter === 'all'
                       ? 'bg-rose-600 text-white shadow-md font-extrabold'
                       : 'text-slate-400 hover:text-white'
@@ -4737,7 +4840,10 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
                   }`}
                 >
                   <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 shrink-0"></span>
-                  تولیدی فرمول‌دار ({toPersianDigits(categoryFilteredProducts.filter(p => !isProductPurchased(p) && formulas.some(f => doesFormulaMatchProduct(f.productId, p) && f.ingredients.length > 0)).length)})
+                  تولیدی فرمول‌دار ({toPersianDigits(categoryFilteredProducts.filter(p => {
+                    const hasF = formulas.some(f => doesFormulaMatchProduct(f.productId, p) && f.ingredients.length > 0);
+                    return getProductSupplyType(p, hasF) === 'produced' && hasF;
+                  }).length)})
                 </button>
                 <button
                   type="button"
@@ -4749,19 +4855,40 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
                   }`}
                 >
                   <span className="h-1.5 w-1.5 rounded-full bg-amber-400 shrink-0"></span>
-                  تولیدی بدون فرمول ({toPersianDigits(categoryFilteredProducts.filter(p => !isProductPurchased(p) && !formulas.some(f => doesFormulaMatchProduct(f.productId, p) && f.ingredients.length > 0)).length)})
+                  تولیدی بدون فرمول ({toPersianDigits(categoryFilteredProducts.filter(p => {
+                    const hasF = formulas.some(f => doesFormulaMatchProduct(f.productId, p) && f.ingredients.length > 0);
+                    return getProductSupplyType(p, hasF) === 'produced' && !hasF;
+                  }).length)})
                 </button>
                 <button
                   type="button"
-                  onClick={() => setFormulaFilter('purchased')}
+                  onClick={() => setFormulaFilter('resale')}
                   className={`py-1.5 px-1.5 rounded-lg transition-all cursor-pointer text-center flex items-center justify-center gap-1 font-sans ${
-                    formulaFilter === 'purchased'
+                    formulaFilter === 'resale'
                       ? 'bg-sky-600 text-white shadow-md font-extrabold'
                       : 'text-slate-400 hover:text-white'
                   }`}
                 >
                   <span className="h-1.5 w-1.5 rounded-full bg-sky-400 shrink-0"></span>
-                  خریداری ({toPersianDigits(categoryFilteredProducts.filter(p => isProductPurchased(p)).length)})
+                  خریداری ({toPersianDigits(categoryFilteredProducts.filter(p => {
+                    const hasF = formulas.some(f => doesFormulaMatchProduct(f.productId, p) && f.ingredients.length > 0);
+                    return getProductSupplyType(p, hasF) === 'resale';
+                  }).length)})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFormulaFilter('repackaged')}
+                  className={`py-1.5 px-1.5 rounded-lg transition-all cursor-pointer text-center flex items-center justify-center gap-1 font-sans ${
+                    formulaFilter === 'repackaged'
+                      ? 'bg-violet-600 text-white shadow-md font-extrabold'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  <span className="h-1.5 w-1.5 rounded-full bg-violet-400 shrink-0"></span>
+                  خریداری (تبدیلی) ({toPersianDigits(categoryFilteredProducts.filter(p => {
+                    const hasF = formulas.some(f => doesFormulaMatchProduct(f.productId, p) && f.ingredients.length > 0);
+                    return getProductSupplyType(p, hasF) === 'repackaged';
+                  }).length)})
                 </button>
               </div>
 
@@ -4771,7 +4898,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
                   const compCogs = fullCalculatedCOGSMap[p.id];
                   const isSelected = selectedProductId === p.id;
                   const hasFormula = formulas.some(f => doesFormulaMatchProduct(f.productId, p) && f.ingredients.length > 0);
-                  const isPurchased = isProductPurchased(p);
+                  const supplyType = getProductSupplyType(p, hasFormula);
                   const pFormulasCount = formulas.filter(f => doesFormulaMatchProduct(f.productId, p)).length;
 
                   return (
@@ -4786,17 +4913,23 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
                     >
                       <div className="space-y-1">
                         <div className="font-extrabold text-xs flex items-center gap-1.5 flex-wrap">
-                          {isPurchased ? (
-                            <span className="h-1.5 w-1.5 bg-sky-400 rounded-full" title="کالای خریداری (بازرگانی) — حقوق مستقیم صفر"></span>
+                          {supplyType === 'resale' ? (
+                            <span className="h-1.5 w-1.5 bg-sky-400 rounded-full" title="خریداری — بدون فرمول، حقوق مستقیم صفر، متصل به کالا"></span>
+                          ) : supplyType === 'repackaged' ? (
+                            <span className="h-1.5 w-1.5 bg-violet-400 rounded-full" title="خریداری (تبدیلی) — فرمول‌دار، حقوق مستقیم صفر"></span>
                           ) : hasFormula ? (
                             <span className="h-1.5 w-1.5 bg-emerald-500 rounded-full" title="تولیدی (دارای فرمول ساخت)"></span>
                           ) : (
                             <span className="h-1.5 w-1.5 bg-amber-500 rounded-full" title="تولیدی (بدون فرمول — حقوق مستقیم بر اساس سهم فروش دپارتمان)"></span>
                           )}
                           <span className={`${isSelected ? 'text-white font-black' : 'text-slate-200 group-hover:text-white'}`}>{p.name}</span>
-                          {isPurchased ? (
+                          {supplyType === 'resale' ? (
                             <span className="bg-sky-500/15 text-sky-300 border border-sky-500/30 text-[8px] px-1.5 py-0.5 rounded font-sans font-bold">
                               خریداری
+                            </span>
+                          ) : supplyType === 'repackaged' ? (
+                            <span className="bg-violet-500/15 text-violet-300 border border-violet-500/30 text-[8px] px-1.5 py-0.5 rounded font-sans font-bold">
+                              خریداری (تبدیلی)
                             </span>
                           ) : !hasFormula ? (
                             <span className="bg-amber-500/15 text-amber-300 border border-amber-500/30 text-[8px] px-1.5 py-0.5 rounded font-sans font-bold">
@@ -4860,13 +4993,18 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
                             <span className="text-[10px] bg-amber-950/40 border border-amber-500/30 px-2 py-0.5 rounded-md text-amber-300">بدون کد حسابداری (اتصال موقت با شناسه)</span>
                           )}
                           {(() => {
-                            const selPurchased = isProductPurchased(selectedProductData);
                             const selHasFormula = Boolean(activeFormulaData && activeFormulaData.ingredients.length > 0);
+                            const selSupplyType = getProductSupplyType(selectedProductData, selHasFormula);
+                            const linkedItem = selectedProductData.linkedItemId ? rawItemById[selectedProductData.linkedItemId] : undefined;
                             return (
                               <>
-                                {selPurchased ? (
+                                {selSupplyType === 'resale' ? (
                                   <span className="text-[10px] bg-sky-500/15 border border-sky-500/35 px-2 py-0.5 rounded-md font-bold text-sky-300">
-                                    خریداری (بازرگانی • حقوق مستقیم صفر)
+                                    خریداری (بدون فرمول • حقوق مستقیم صفر)
+                                  </span>
+                                ) : selSupplyType === 'repackaged' ? (
+                                  <span className="text-[10px] bg-violet-500/15 border border-violet-500/35 px-2 py-0.5 rounded-md font-bold text-violet-300">
+                                    خریداری (تبدیلی) (فرمول‌دار • حقوق مستقیم صفر)
                                   </span>
                                 ) : selHasFormula ? (
                                   <span className="text-[10px] bg-emerald-500/15 border border-emerald-500/30 px-2 py-0.5 rounded-md font-bold text-emerald-300">
@@ -4877,35 +5015,61 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
                                     تولیدی (بدون فرمول • حقوق مستقیم بر مبنای سهم فروش دپارتمان)
                                   </span>
                                 )}
-                                <button
-                                  type="button"
-                                  onClick={() => handleToggleProductPurchased(selectedProductData.id)}
-                                  className="text-[10px] px-2 py-0.5 rounded-md border border-slate-700 bg-slate-900 hover:bg-slate-800 text-slate-200 font-bold cursor-pointer transition-colors"
-                                  title="تغییر سریع وضعیت کالا بین تولیدی کارگاه و خریداری (بازرگانی)"
+                                {selSupplyType === 'resale' && linkedItem && (
+                                  <span className="text-[10px] bg-slate-900 border border-sky-500/30 px-2 py-0.5 rounded-md font-bold text-sky-200">
+                                    کالای متصل: {linkedItem.name} ({formatWithCommas(Math.round(linkedItem.price || 0))} ریال)
+                                  </span>
+                                )}
+                                <select
+                                  value={selSupplyType}
+                                  onChange={(e) => handleSetProductSupplyType(selectedProductData.id, e.target.value as ProductSupplyType)}
+                                  className="text-[10px] px-2 py-0.5 rounded-md border border-slate-700 bg-slate-900 hover:bg-slate-800 text-slate-200 font-bold cursor-pointer focus:outline-none focus:border-rose-500 transition-colors"
+                                  title="تغییر سریع نوع تامین محصول"
                                 >
-                                  {selPurchased ? 'تبدیل به تولیدی' : 'تبدیل به خریداری'}
-                                </button>
+                                  <option value="produced">{PRODUCT_SUPPLY_TYPE_LABELS.produced}</option>
+                                  <option value="resale">{PRODUCT_SUPPLY_TYPE_LABELS.resale}</option>
+                                  <option value="repackaged">{PRODUCT_SUPPLY_TYPE_LABELS.repackaged}</option>
+                                </select>
                               </>
                             );
                           })()}
                         </div>
-                        <div className="flex items-center gap-4 mt-2">
+                        <div className="flex flex-wrap items-center gap-4 mt-2">
                           <p className="text-[11px] text-slate-400">واحد سنجش نهایی: <strong className="text-slate-200">{selectedProductData.unit}</strong></p>
                           <p className="text-[11px] text-slate-400">قیمت فروش کارخانه‌ای مصوب: <strong className="text-indigo-400 font-mono underline">{formatWithCommas(selectedProductData.salePrice)} ریال</strong></p>
+                          {(() => {
+                            const selHasFormula = Boolean(activeFormulaData && activeFormulaData.ingredients.length > 0);
+                            if (getProductSupplyType(selectedProductData, selHasFormula) !== 'resale') return null;
+                            const activeBatches = getActiveConsumerPriceBatches(selectedProductData);
+                            if (activeBatches.length === 0) return null;
+                            return (
+                              <p className="text-[11px] text-sky-300 font-bold">
+                                قیمت مصرف‌کننده فعال:{' '}
+                                <span className="font-mono">
+                                  {activeBatches.map(b => `${formatWithCommas(b.price)}`).join(' / ')} ریال
+                                </span>
+                              </p>
+                            );
+                          })()}
                         </div>
                       </div>
 
                       <div className="flex flex-wrap gap-2 w-full sm:w-auto">
-                        {activeFormulaData && activeFormulaData.ingredients.length > 0 && (
-                          <button
-                            type="button"
-                            onClick={printFormulationReport}
-                            className="w-full sm:w-auto px-3.5 sm:px-4 py-2 bg-slate-900 hover:bg-slate-850 text-slate-200 hover:text-white border border-slate-800 hover:border-slate-700 rounded-xl text-[11px] sm:text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer"
-                          >
-                            <Printer className="h-4 w-4 text-emerald-450 shrink-0" />
-                            <span>چاپ گزارش حرفه‌ای بها و فرمولاسیون</span>
-                          </button>
-                        )}
+                        {(() => {
+                          const selHasFormula = Boolean(activeFormulaData && activeFormulaData.ingredients.length > 0);
+                          const selSupplyType = getProductSupplyType(selectedProductData, selHasFormula);
+                          if (selSupplyType === 'resale' || !selHasFormula) return null;
+                          return (
+                            <button
+                              type="button"
+                              onClick={printFormulationReport}
+                              className="w-full sm:w-auto px-3.5 sm:px-4 py-2 bg-slate-900 hover:bg-slate-850 text-slate-200 hover:text-white border border-slate-800 hover:border-slate-700 rounded-xl text-[11px] sm:text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer"
+                            >
+                              <Printer className="h-4 w-4 text-emerald-450 shrink-0" />
+                              <span>چاپ گزارش حرفه‌ای بها و فرمولاسیون</span>
+                            </button>
+                          );
+                        })()}
                         <button
                           onClick={applyCogsPricesToProductCatalog}
                           className="w-full sm:w-auto px-3.5 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-[11px] sm:text-xs font-bold transition-all shadow-md shadow-rose-600/10 hover:shadow-rose-600/20 flex items-center justify-center gap-1.5 cursor-pointer"
@@ -4927,16 +5091,27 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
                         <div className="grid grid-cols-1 md:grid-cols-5 gap-3.5">
                           
                           {/* Card 1: RAW INGREDIENTS RECIPE SUM OR PURCHASED BASE COST */}
+                          {(() => {
+                            const selHasFormula = Boolean(activeFormulaData && activeFormulaData.ingredients.length > 0);
+                            const selSupplyType = getProductSupplyType(selectedProductData, selHasFormula);
+                            const isDirectResale = selSupplyType === 'resale';
+                            const hasLinkedCatalogPrice = Boolean(isDirectResale && selectedProductData.linkedItemId && rawItemById[selectedProductData.linkedItemId]);
+                            const canManualEditBase = !hasLinkedCatalogPrice && (isDirectResale || !selHasFormula);
+                            return (
                           <div className="p-3 bg-slate-900 border border-slate-850 rounded-2xl space-y-2 relative group hover:border-slate-800 transition-all">
                             <div className="flex items-center justify-between gap-1">
                               <span className="block text-[10px] text-slate-400 font-bold">
-                                {activeFormulaData && activeFormulaData.ingredients.length > 0
-                                  ? 'بهای کل مواد خام'
-                                  : isProductPurchased(selectedProductData)
-                                    ? 'بهای خرید پایه (کالای خریداری)'
-                                    : 'بهای پایه کالا (تولیدی بدون فرمول)'}
+                                {isDirectResale
+                                  ? 'بهای خرید کالا (متصل به بخش کالا)'
+                                  : selHasFormula
+                                    ? selSupplyType === 'repackaged'
+                                      ? 'بهای مواد فرمول (تبدیلی)'
+                                      : 'بهای کل مواد خام'
+                                    : selSupplyType === 'repackaged'
+                                      ? 'بهای پایه (خریداری تبدیلی)'
+                                      : 'بهای پایه کالا (تولیدی بدون فرمول)'}
                               </span>
-                              {(!activeFormulaData || activeFormulaData.ingredients.length === 0) && !isEditingPurchaseCost && (
+                              {canManualEditBase && !isEditingPurchaseCost && (
                                 <button
                                   type="button"
                                   onClick={() => {
@@ -4944,13 +5119,13 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
                                     setIsEditingPurchaseCost(true);
                                   }}
                                   className="text-[9px] text-indigo-400 hover:text-indigo-300 font-bold cursor-pointer"
-                                  title="اصلاح بهای پایه کالای بدون فرمول"
+                                  title="اصلاح بهای پایه کالا"
                                 >
                                   ویرایش
                                 </button>
                               )}
                             </div>
-                            {isEditingPurchaseCost && (!activeFormulaData || activeFormulaData.ingredients.length === 0) ? (
+                            {isEditingPurchaseCost && canManualEditBase ? (
                               <div className="flex items-center gap-1 mt-1">
                                 <input
                                   type="text"
@@ -4987,6 +5162,8 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
                               </span>
                             </div>
                           </div>
+                            );
+                          })()}
 
                           {/* Card 2: ALLOCATED DIRECT LABOR WAGES */}
                           <div className="p-3 bg-slate-900 border border-slate-850 rounded-2xl space-y-2 hover:border-slate-800 transition-all">
@@ -5258,6 +5435,110 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
                         )}
                       </div>
                     )}
+
+                    {/* RESALE DIRECT ITEM LINKER vs FORMULATION BUILDER (PRODUCED & REPACKAGED) */}
+                    {(() => {
+                      const selHasFormula = Boolean(activeFormulaData && activeFormulaData.ingredients.length > 0);
+                      const selSupplyType = getProductSupplyType(selectedProductData, selHasFormula);
+                      if (selSupplyType === 'resale') {
+                        const linkedItem = selectedProductData.linkedItemId
+                          ? rawItemById[selectedProductData.linkedItemId]
+                          : undefined;
+                        const activeBatches = getActiveConsumerPriceBatches(selectedProductData);
+                        return (
+                          <div className="bg-sky-950/20 p-5 rounded-2xl border border-sky-500/30 space-y-4">
+                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-sky-500/20">
+                              <div className="flex items-center gap-2.5">
+                                <div className="p-2 rounded-xl bg-sky-500/15 border border-sky-500/30 text-sky-300 shrink-0">
+                                  <Link2 className="h-4.5 w-4.5" />
+                                </div>
+                                <div>
+                                  <h3 className="text-xs sm:text-sm font-black text-sky-200">
+                                    انتخاب کالای خریداری‌شده از بخش کالا (بدون فرمول ساخت)
+                                  </h3>
+                                  <p className="text-[10.5px] text-slate-400 mt-0.5">
+                                    محصولات «خریداری» فرمول ساخت و حقوق مستقیم ندارند؛ بهای تمام‌شده از قیمت خرید کالای متصل + سهم حقوق مشترک + سربار محاسبه می‌شود.
+                                  </p>
+                                </div>
+                              </div>
+                              {linkedItem && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleLinkResaleCatalogItem(selectedProductData.id, '')}
+                                  className="px-3 py-1.5 rounded-xl bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/30 text-rose-300 text-[11px] font-bold cursor-pointer self-end sm:self-auto shrink-0"
+                                >
+                                  قطع اتصال کالا
+                                </button>
+                              )}
+                            </div>
+
+                            <div className="space-y-2">
+                              <label className="block text-[11px] font-bold text-slate-300">
+                                انتخاب کالا از شناسنامه کالاها (رابطه ۱ به ۱)
+                              </label>
+                              <SearchableSelect
+                                id="cogs-resale-linked-item"
+                                value={selectedProductData.linkedItemId || ''}
+                                onChange={(val) => handleLinkResaleCatalogItem(selectedProductData.id, val)}
+                                options={rawItems.map(item => ({
+                                  value: item.id,
+                                  label: `${item.name} (${item.code || item.accountId || 'بدون کد'}) — ${formatWithCommas(Math.round(item.price || 0))} ریال / ${item.unit}`,
+                                  subLabel: item.brandName ? `برند: ${item.brandName}` : undefined,
+                                }))}
+                                placeholder="جستجو و انتخاب کالای خریداری‌شده از بخش کالا..."
+                              />
+                            </div>
+
+                            {linkedItem ? (
+                              <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 bg-slate-950/75 border border-sky-500/25 p-3.5 rounded-xl text-xs">
+                                <div>
+                                  <span className="block text-[10px] text-slate-400">نام کالای متصل</span>
+                                  <span className="font-extrabold text-white mt-0.5 block">{linkedItem.name}</span>
+                                </div>
+                                <div>
+                                  <span className="block text-[10px] text-slate-400">کد کالا / واحد سنجش</span>
+                                  <span className="font-mono font-bold text-slate-200 mt-0.5 block">
+                                    {toPersianDigits(linkedItem.code || linkedItem.accountId || '—')} · {linkedItem.unit}
+                                  </span>
+                                </div>
+                                <div>
+                                  <span className="block text-[10px] text-slate-400">قیمت خرید ثبت‌شده در کالا</span>
+                                  <span className="font-mono font-black text-emerald-400 mt-0.5 block">
+                                    {formatWithCommas(Math.round(linkedItem.price || 0))} ریال
+                                  </span>
+                                </div>
+                                <div>
+                                  <span className="block text-[10px] text-slate-400">قیمت مصرف‌کننده فعال</span>
+                                  <span className="font-mono font-bold text-sky-300 mt-0.5 block">
+                                    {activeBatches.length > 0
+                                      ? `${activeBatches.map(b => formatWithCommas(b.price)).join(' / ')} ریال`
+                                      : 'ثبت نشده'}
+                                  </span>
+                                </div>
+                              </div>
+                            ) : (
+                              <div className="flex items-center gap-2 p-3 rounded-xl bg-amber-950/30 border border-amber-500/30 text-amber-300 text-[11px] font-bold">
+                                <AlertTriangle className="h-4 w-4 shrink-0 text-amber-400" />
+                                <span>هنوز هیچ کالایی از بخش کالا برای این محصول انتخاب نشده است. لطفاً کالای خریداری‌شده متناظر را از لیست بالا انتخاب کنید.</span>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      }
+
+                      return (
+                        <div className="space-y-6">
+                          {selSupplyType === 'repackaged' && (
+                            <div className="bg-violet-950/25 border border-violet-500/30 px-4 py-3 rounded-2xl flex flex-wrap items-center justify-between gap-2 text-xs">
+                              <div className="flex items-center gap-2 font-extrabold text-violet-300">
+                                <Package className="h-4 w-4 text-violet-400 shrink-0" />
+                                <span>محصول خریداری (تبدیلی) — فرمول‌دار</span>
+                              </div>
+                              <span className="text-[11px] text-violet-200/85">
+                                در این حالت فرمول ساخت (مواد خریداری‌شده + اقلام بسته‌بندی) تعریف می‌شود؛ حقوق مستقیم صفر است و فقط حقوق مشترک + سربار اضافه می‌گردد.
+                              </span>
+                            </div>
+                          )}
 
                     {/* MULTIPLE FORMULAS SECTION */}
                     <div className="bg-slate-900/60 p-4 rounded-2xl border border-slate-850 space-y-4">
@@ -6048,14 +6329,17 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
                           <div>نرخ خرید مبدا: <span className="text-white font-bold">{formatWithCommas(selectedDraftMaterial.price)} ریال</span></div>
                           <div>
                             واحد اصلی: <span className="text-white font-bold">{selectedDraftMaterial.unit}</span>
-                            {!selectedDraftMaterial.isWip && selectedDraftMaterial.rawItem?.purchaseUnit && (
-                              <span className="block text-[10px] text-teal-400 mt-0.5">
-                                خرید: {selectedDraftMaterial.rawItem.purchaseUnit} (×{toPersianDigits(selectedDraftMaterial.rawItem.purchaseConversionFactor ?? 1)})
-                              </span>
-                            )}
                           </div>
                           <div>
-                            جعبه/بسته‌بندی: <span className="text-white font-bold">{selectedDraftMaterial.packageType}</span>
+                            واحد خرید کالا:{' '}
+                            <span className="text-white font-bold">
+                              {selectedDraftMaterial.packageType}
+                              {!selectedDraftMaterial.isWip && selectedDraftMaterial.rawItem && (
+                                <span className="text-teal-400 mr-1">
+                                  (×{toPersianDigits(selectedDraftMaterial.rawItem.weightPerPackage || 1)})
+                                </span>
+                              )}
+                            </span>
                             {activeDraftProfile.standardWastePercent > 0 && (
                               <span className="block text-[10px] text-amber-400 mt-0.5">
                                 پرت استاندارد: {toPersianDigits(activeDraftProfile.standardWastePercent)}٪
@@ -6314,6 +6598,9 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
                         </table>
                       </div>
                     </div>
+                        </div>
+                      );
+                    })()}
 
                   </motion.div>
                 ) : (
@@ -6885,7 +7172,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
               {/* Formula status split filter */}
               <div className="flex flex-wrap items-center gap-2">
                 <span className="text-xs text-slate-400 font-bold">تفکیک فرمول تولید:</span>
-                <div className="flex bg-slate-900 p-0.5 rounded-xl border border-slate-800">
+                <div className="flex flex-wrap bg-slate-900 p-0.5 rounded-xl border border-slate-800">
                   <button
                     type="button"
                     onClick={() => setAnalyticsFormulaFilter('all')}
@@ -6895,7 +7182,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
                         : 'text-slate-400 hover:text-slate-200'
                     }`}
                   >
-                    همه فرآورده‌ها ({toPersianDigits(productsWithLossAndProfit.length)})
+                    همه ({toPersianDigits(productsWithLossAndProfit.length)})
                   </button>
                   <button
                     type="button"
@@ -6906,7 +7193,10 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
                         : 'text-slate-400 hover:text-slate-200'
                     }`}
                   >
-                    تولیدی (دارای فرمول) ({toPersianDigits(productsWithLossAndProfit.filter(x => !isProductPurchased(x.prod) && db.productFormulas.some(f => doesFormulaMatchProduct(f.productId, x.prod) && f.periodId === activePeriodId && f.ingredients.length > 0)).length)})
+                    تولیدی فرمول‌دار ({toPersianDigits(productsWithLossAndProfit.filter(x => {
+                      const hasF = db.productFormulas.some(f => doesFormulaMatchProduct(f.productId, x.prod) && f.periodId === activePeriodId && f.ingredients.length > 0);
+                      return getProductSupplyType(x.prod, hasF) === 'produced' && hasF;
+                    }).length)})
                   </button>
                   <button
                     type="button"
@@ -6917,18 +7207,38 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
                         : 'text-slate-400 hover:text-slate-200'
                     }`}
                   >
-                    تولیدی (بدون فرمول) ({toPersianDigits(productsWithLossAndProfit.filter(x => !isProductPurchased(x.prod) && !db.productFormulas.some(f => doesFormulaMatchProduct(f.productId, x.prod) && f.periodId === activePeriodId && f.ingredients.length > 0)).length)})
+                    تولیدی بدون فرمول ({toPersianDigits(productsWithLossAndProfit.filter(x => {
+                      const hasF = db.productFormulas.some(f => doesFormulaMatchProduct(f.productId, x.prod) && f.periodId === activePeriodId && f.ingredients.length > 0);
+                      return getProductSupplyType(x.prod, hasF) === 'produced' && !hasF;
+                    }).length)})
                   </button>
                   <button
                     type="button"
-                    onClick={() => setAnalyticsFormulaFilter('purchased')}
+                    onClick={() => setAnalyticsFormulaFilter('resale')}
                     className={`px-3 py-1.5 text-[11px] font-bold rounded-lg transition-all cursor-pointer flex items-center gap-1 ${
-                      analyticsFormulaFilter === 'purchased'
+                      analyticsFormulaFilter === 'resale'
                         ? 'bg-sky-600 text-white shadow'
                         : 'text-slate-400 hover:text-slate-200'
                     }`}
                   >
-                    خریداری ({toPersianDigits(productsWithLossAndProfit.filter(x => isProductPurchased(x.prod)).length)})
+                    خریداری ({toPersianDigits(productsWithLossAndProfit.filter(x => {
+                      const hasF = db.productFormulas.some(f => doesFormulaMatchProduct(f.productId, x.prod) && f.periodId === activePeriodId && f.ingredients.length > 0);
+                      return getProductSupplyType(x.prod, hasF) === 'resale';
+                    }).length)})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAnalyticsFormulaFilter('repackaged')}
+                    className={`px-3 py-1.5 text-[11px] font-bold rounded-lg transition-all cursor-pointer flex items-center gap-1 ${
+                      analyticsFormulaFilter === 'repackaged'
+                        ? 'bg-violet-600 text-white shadow'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    خریداری (تبدیلی) ({toPersianDigits(productsWithLossAndProfit.filter(x => {
+                      const hasF = db.productFormulas.some(f => doesFormulaMatchProduct(f.productId, x.prod) && f.periodId === activePeriodId && f.ingredients.length > 0);
+                      return getProductSupplyType(x.prod, hasF) === 'repackaged';
+                    }).length)})
                   </button>
                 </div>
               </div>
@@ -7124,7 +7434,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
                       <>
                         {searchedProductsWithLossAndProfit.map((x, idx) => {
                           const hasFormula = db.productFormulas.some(f => doesFormulaMatchProduct(f.productId, x.prod) && f.periodId === activePeriodId && f.ingredients.length > 0);
-                          const isPurchased = isProductPurchased(x.prod);
+                          const supplyType = getProductSupplyType(x.prod, hasFormula);
                           const pDeptId = resolveProductDepartmentId(x.prod.categoryId);
                           const deptName = pDeptId === UNASSIGNED_DEPT_ID
                             ? `تخصیص‌نیافته (${categoryByIdMap[x.prod.categoryId]?.name || 'نامشخص'})`
@@ -7137,12 +7447,14 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
                                 <div className="flex flex-wrap items-center gap-2 mt-1">
                                   <span className="text-[10px] text-slate-400">قیمت مصوب: {formatWithCommas(Math.round(x.prod.salePrice))}</span>
                                   <span className={`inline-flex items-center text-[9px] font-black px-1 py-0.5 rounded border ${pDeptId === UNASSIGNED_DEPT_ID ? 'bg-amber-500/10 text-amber-300 border-amber-500/30' : 'bg-indigo-500/10 text-indigo-400 border-indigo-500/20'}`}>دپارتمان: {deptName}</span>
-                                  {isPurchased ? (
-                                    <span className="inline-flex items-center text-[9px] font-black bg-sky-500/15 text-sky-300 border border-sky-500/30 px-1.5 py-0.5 rounded">خریداری (بازرگانی)</span>
+                                  {supplyType === 'resale' ? (
+                                    <span className="inline-flex items-center text-[9px] font-black bg-sky-500/15 text-sky-300 border border-sky-500/30 px-1.5 py-0.5 rounded">خریداری</span>
+                                  ) : supplyType === 'repackaged' ? (
+                                    <span className="inline-flex items-center text-[9px] font-black bg-violet-500/15 text-violet-300 border border-violet-500/30 px-1.5 py-0.5 rounded">خریداری (تبدیلی)</span>
                                   ) : hasFormula ? (
-                                    <span className="inline-flex items-center text-[9px] font-black bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 px-1.5 py-0.5 rounded">تولیدی (دارای فرمول)</span>
+                                    <span className="inline-flex items-center text-[9px] font-black bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 px-1.5 py-0.5 rounded">تولیدی فرمول‌دار</span>
                                   ) : (
-                                    <span className="inline-flex items-center text-[9px] font-black bg-amber-500/15 text-amber-300 border border-amber-500/30 px-1.5 py-0.5 rounded">تولیدی (بدون فرمول)</span>
+                                    <span className="inline-flex items-center text-[9px] font-black bg-amber-500/15 text-amber-300 border border-amber-500/30 px-1.5 py-0.5 rounded">تولیدی بدون فرمول</span>
                                   )}
                                 </div>
                               </td>

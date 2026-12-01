@@ -88,6 +88,7 @@ export const SYSTEM_TABS: SystemTabDefinition[] = [
     id: 'production_planning',
     label: 'برنامه‌ریزی تولید و سفارشات',
     subTabs: [
+      { id: 'daily_orders', label: 'سفارش روزانه' },
       { id: 'planning', label: 'برنامه‌ریزی و تایم‌لاین' },
       { id: 'optimization', label: 'بهینه‌سازی تولید' },
       { id: 'settings', label: 'تنظیمات ظرفیت فر، راک و سینی‌ها' },
@@ -150,26 +151,15 @@ export const SYSTEM_TABS: SystemTabDefinition[] = [
     ],
   },
   {
-    id: 'digital_menu',
-    label: 'منوی دیجیتال کافه (QR)',
-    subTabs: [
-      { id: 'overview', label: 'نمای کلی' },
-      { id: 'categories', label: 'دسته‌بندی‌های منو' },
-      { id: 'products', label: 'محصولات منو' },
-      { id: 'translations', label: 'ترجمه‌های دوزبانه' },
-      { id: 'appearance', label: 'ظاهر و برندینگ' },
-      { id: 'qr', label: 'کد QR کافه' },
-    ],
-  },
-  {
     id: 'online_store',
-    label: 'فروشگاه آنلاین و سفارش‌ها',
+    label: 'فروش و منوی آنلاین',
     subTabs: [
-      { id: 'orders', label: 'مدیریت سفارش‌های آنلاین و پیک' },
+      { id: 'catalog', label: 'کاتالوگ و دسته‌بندی مشترک' },
+      { id: 'orders', label: 'سفارش‌های آنلاین و پیک' },
       { id: 'couriers', label: 'مدیریت پیک و مالی پیک‌ها' },
-      { id: 'inventory', label: 'موجودی و سقف فروش روزانه آنلاین' },
-      { id: 'delivery', label: 'تنظیمات شعبه، ساعات و محدوده پیک' },
-      { id: 'payments', label: 'درگاه‌های پرداخت و تراکنش‌ها' },
+      { id: 'inventory', label: 'موجودی و سقف فروش روزانه' },
+      { id: 'cafe_settings', label: 'منوی کافه (ظاهر و QR)' },
+      { id: 'store_settings', label: 'تنظیمات فروشگاه و درگاه‌ها' },
     ],
   },
   {
@@ -245,6 +235,19 @@ export function normalizePermissions(permissions?: string[] | null): string[] {
       mapped.add('procurement');
     } else if (p.startsWith('orders:')) {
       mapped.add(`procurement:${p.slice('orders:'.length)}`);
+    } else if (p === 'digital_menu') {
+      mapped.add('online_store:catalog');
+      mapped.add('online_store:cafe_settings');
+    } else if (p.startsWith('digital_menu:')) {
+      const sub = p.slice('digital_menu:'.length);
+      if (sub === 'categories' || sub === 'products' || sub === 'translations') {
+        mapped.add('online_store:catalog');
+      } else {
+        mapped.add('online_store:cafe_settings');
+      }
+    } else if (p === 'online_store:delivery' || p === 'online_store:payments') {
+      mapped.add('online_store:store_settings');
+      mapped.add(p);
     } else {
       mapped.add(p);
     }
@@ -488,6 +491,7 @@ export const COLLECTION_WRITE_PERMISSIONS: Record<string, string[]> = {
   dailyProductionSegments: ['production_planning', 'cogs'],
   productionPlanningSettings: ['production_planning'],
   productionPlanningOrders: ['production_planning'],
+  dailyDepartmentOrders: ['production_planning'],
   customerProductionOrders: ['customers', 'production_planning', 'sales', 'online_store'],
   customerOrderPurposes: ['customers', 'production_planning', 'sales', 'online_store'],
 
@@ -580,6 +584,7 @@ export function canAccessSubTabOrModule(
 export function canConfirmOnlinePayment(user: AuthUserLike | null | undefined): boolean {
   return (
     canAccessSubTabOrModule(user, 'online_store', 'payments') ||
+    canAccessSubTabOrModule(user, 'online_store', 'store_settings') ||
     canAccessSubTabOrModule(user, 'online_store', 'orders') ||
     canAccessTab(user, 'treasury')
   );
@@ -589,7 +594,8 @@ export function canManageOnlineStoreSettings(user: AuthUserLike | null | undefin
   return (
     isAdminUser(user) ||
     canAccessSubTabOrModule(user, 'online_store', 'delivery') ||
-    canAccessSubTabOrModule(user, 'online_store', 'payments')
+    canAccessSubTabOrModule(user, 'online_store', 'payments') ||
+    canAccessSubTabOrModule(user, 'online_store', 'store_settings')
   );
 }
 

@@ -45,6 +45,7 @@ export const ISOLATED_ARRAY_COLLECTIONS: ReadonlyArray<keyof AppDatabase> = [
   'productFormulas',
   'dailyProductionSegments',
   'productionPlanningOrders',
+  'dailyDepartmentOrders',
   'procurementOrders',
   'periodOverheads',
   'bankAccounts',
@@ -846,6 +847,35 @@ export function migrateLegacyKeysAndPeriodIsolation(db: AppDatabase): {
             : ord.items,
         }));
       }
+    }
+
+    // 3.14b dailyDepartmentOrders -> items[].productId, items[].departmentId, departmentTracking keys
+    if ((productMap.size > 0 || deptMap.size > 0) && Array.isArray(working.dailyDepartmentOrders)) {
+      working.dailyDepartmentOrders = working.dailyDepartmentOrders.map((ord: any) => {
+        const nextItems = Array.isArray(ord.items)
+          ? ord.items.map((it: any) => ({
+              ...it,
+              productId: it.productId ? remapVal(it.productId, productMap) : it.productId,
+              departmentId: it.departmentId ? remapVal(it.departmentId, deptMap) : it.departmentId,
+            }))
+          : ord.items;
+        let nextTracking = ord.departmentTracking;
+        if (deptMap.size > 0 && ord.departmentTracking && typeof ord.departmentTracking === 'object') {
+          const remapped: Record<string, any> = {};
+          for (const [k, rec] of Object.entries(ord.departmentTracking as Record<string, any>)) {
+            const newDeptId = remapVal(k, deptMap) || k;
+            remapped[newDeptId] = rec && typeof rec === 'object'
+              ? { ...rec, departmentId: newDeptId }
+              : rec;
+          }
+          nextTracking = remapped;
+        }
+        return {
+          ...ord,
+          items: nextItems,
+          departmentTracking: nextTracking,
+        };
+      });
     }
 
     // 3.15 procurementOrders -> supplierId, items[].rawMaterialId/productId/supplierId/carriedOver*

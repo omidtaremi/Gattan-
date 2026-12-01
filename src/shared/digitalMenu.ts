@@ -6,6 +6,7 @@
 export type DigitalMenuLanguage = 'fa' | 'en';
 export type DigitalMenuCurrencyMode = 'toman' | 'rial';
 export type DigitalMenuUnavailableMode = 'badge' | 'hide';
+export type CatalogChannel = 'cafe' | 'online';
 
 export interface BilingualOption {
   id: string;
@@ -70,6 +71,9 @@ export interface DigitalMenuCategory {
   descriptionFa?: string;
   descriptionEn?: string;
   visible: boolean;
+  /** Independent channel publishing toggles (legacy records without these fields fall back to `visible`) */
+  showInCafeMenu?: boolean;
+  showInOnlineStore?: boolean;
   displayOrder: number;
 }
 
@@ -94,6 +98,11 @@ export interface DigitalMenuProductSetting {
   productId: string;
   menuCategoryId: string;
   visible: boolean;
+  /** Independent channel publishing toggles (legacy records without these fields fall back to `visible`) */
+  showInCafeMenu?: boolean;
+  showInOnlineStore?: boolean;
+  /** Optional takeaway/delivery packaging surcharge in Rials applied ONLY in Online Store (base price stays identical) */
+  onlinePackagingFeeRial?: number;
   featured: boolean;
   isAvailable: boolean;
   displayOrder: number;
@@ -104,6 +113,26 @@ export interface DigitalMenuProductSetting {
   descriptionEn?: string;
   allergens?: string[];
   dietaryLabels?: string[];
+}
+
+export function isCategoryEnabledForChannel(
+  cat: Pick<DigitalMenuCategory, 'visible' | 'showInCafeMenu' | 'showInOnlineStore'>,
+  channel: CatalogChannel
+): boolean {
+  if (channel === 'cafe') {
+    return cat.showInCafeMenu !== undefined ? Boolean(cat.showInCafeMenu) : cat.visible !== false;
+  }
+  return cat.showInOnlineStore !== undefined ? Boolean(cat.showInOnlineStore) : cat.visible !== false;
+}
+
+export function isProductEnabledForChannel(
+  setting: Pick<DigitalMenuProductSetting, 'visible' | 'showInCafeMenu' | 'showInOnlineStore'>,
+  channel: CatalogChannel
+): boolean {
+  if (channel === 'cafe') {
+    return setting.showInCafeMenu !== undefined ? Boolean(setting.showInCafeMenu) : setting.visible !== false;
+  }
+  return setting.showInOnlineStore !== undefined ? Boolean(setting.showInOnlineStore) : setting.visible !== false;
 }
 
 export interface DigitalMenuConfig {
@@ -145,6 +174,7 @@ export interface PublicMenuProduct {
   displayOrder: number;
   allergens: string[];
   dietaryLabels: string[];
+  onlinePackagingFeeRial?: number;
 }
 
 export interface PublicDigitalMenuPayload {
@@ -415,19 +445,27 @@ export function sanitizeDigitalMenuConfig(input: unknown): DigitalMenuConfig {
       const nameEn = clampString(cat.nameEn, 120, '');
       if (!nameFa && !nameEn) return;
       seenCatIds.add(id);
+      const showInCafeMenu = cat.showInCafeMenu !== undefined ? Boolean(cat.showInCafeMenu) : cat.visible !== false;
+      const showInOnlineStore = cat.showInOnlineStore !== undefined ? Boolean(cat.showInOnlineStore) : cat.visible !== false;
       menuCategories.push({
         id,
         nameFa: nameFa || nameEn,
         nameEn,
         descriptionFa: clampString(cat.descriptionFa, 260, ''),
         descriptionEn: clampString(cat.descriptionEn, 260, ''),
-        visible: cat.visible !== false,
+        visible: showInCafeMenu || showInOnlineStore,
+        showInCafeMenu,
+        showInOnlineStore,
         displayOrder: clampOrder(cat.displayOrder, (idx + 1) * 10),
       });
     });
     menuCategories.sort((a, b) => a.displayOrder - b.displayOrder);
   } else {
-    menuCategories = DEFAULT_DIGITAL_MENU_CATEGORIES.map((c) => ({ ...c }));
+    menuCategories = DEFAULT_DIGITAL_MENU_CATEGORIES.map((c) => ({
+      ...c,
+      showInCafeMenu: true,
+      showInOnlineStore: true,
+    }));
   }
 
   const products: Record<string, DigitalMenuProductSetting> = {};
@@ -443,10 +481,18 @@ export function sanitizeDigitalMenuConfig(input: unknown): DigitalMenuConfig {
       const dietaryLabels = Array.isArray(entry.dietaryLabels)
         ? Array.from(new Set(entry.dietaryLabels.filter((d): d is string => typeof d === 'string' && VALID_DIETARY_IDS.has(d))))
         : [];
+      const showInCafeMenu = entry.showInCafeMenu !== undefined ? Boolean(entry.showInCafeMenu) : entry.visible !== false;
+      const showInOnlineStore = entry.showInOnlineStore !== undefined ? Boolean(entry.showInOnlineStore) : entry.visible !== false;
+      const rawPkgFee = Number(entry.onlinePackagingFeeRial || 0);
+      const onlinePackagingFeeRial =
+        Number.isFinite(rawPkgFee) && rawPkgFee > 0 ? Math.min(50_000_000, Math.round(rawPkgFee)) : 0;
       products[prodId] = {
         productId: prodId,
         menuCategoryId: clampString(entry.menuCategoryId, 120, ''),
-        visible: entry.visible !== false,
+        visible: showInCafeMenu || showInOnlineStore,
+        showInCafeMenu,
+        showInOnlineStore,
+        onlinePackagingFeeRial,
         featured: Boolean(entry.featured),
         isAvailable: entry.isAvailable !== false,
         displayOrder: clampOrder(entry.displayOrder, 0),
@@ -565,7 +611,9 @@ export function buildPublicDigitalMenuPayload(input: {
   productCategories?: ErpCategoryLike[];
   products?: ErpProductLike[];
   digitalMenu?: DigitalMenuConfig | null;
+  channel?: CatalogChannel;
 }): PublicDigitalMenuPayload {
+  const channel: CatalogChannel = input.channel === 'online' ? 'online' : 'cafe';
   const config = sanitizeDigitalMenuConfig(input.digitalMenu || DEFAULT_DIGITAL_MENU_CONFIG);
   const periods = Array.isArray(input.periods) ? input.periods : [];
   const allProducts = Array.isArray(input.products) ? input.products : [];
@@ -586,20 +634,20 @@ export function buildPublicDigitalMenuPayload(input: {
     }
   }
 
-  // Visible standalone Digital Menu categories in configured order
+  // Visible shared categories enabled for the requested channel in configured order
   const visibleMenuCategories = config.menuCategories
-    .filter((c) => c.visible !== false)
+    .filter((c) => isCategoryEnabledForChannel(c, channel))
     .sort((a, b) => a.displayOrder - b.displayOrder);
 
   const visibleCategoryIdSet = new Set(visibleMenuCategories.map((c) => c.id));
 
-  // Project ONLY opt-in products explicitly added to the Digital Menu
+  // Project ONLY opt-in products enabled for the requested channel
   const projectedProducts: Array<PublicMenuProduct & { _origIdx: number }> = [];
   const productSettingsList = Object.values(config.products);
 
   for (let idx = 0; idx < productSettingsList.length; idx++) {
     const setting = productSettingsList[idx];
-    if (!setting || !setting.productId || !setting.visible) continue;
+    if (!setting || !setting.productId || !isProductEnabledForChannel(setting, channel)) continue;
     if (!setting.menuCategoryId || !visibleCategoryIdSet.has(setting.menuCategoryId)) {
       continue;
     }
@@ -608,7 +656,7 @@ export function buildPublicDigitalMenuPayload(input: {
     if (!erpProd) continue;
 
     const isAvailable = setting.isAvailable !== false;
-    if (!isAvailable && config.appearance.unavailableBehavior === 'hide') {
+    if (!isAvailable && channel === 'cafe' && config.appearance.unavailableBehavior === 'hide') {
       continue;
     }
 
@@ -636,6 +684,7 @@ export function buildPublicDigitalMenuPayload(input: {
       displayOrder: setting.displayOrder,
       allergens: Array.isArray(setting.allergens) ? setting.allergens : [],
       dietaryLabels: Array.isArray(setting.dietaryLabels) ? setting.dietaryLabels : [],
+      onlinePackagingFeeRial: setting.onlinePackagingFeeRial || 0,
       _origIdx: idx,
     });
   }

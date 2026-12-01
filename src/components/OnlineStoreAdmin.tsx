@@ -77,7 +77,10 @@ import {
   savePaymentGatewayAdmin,
   updateOnlineOrderStatusApi,
 } from '../services/onlineStoreService';
-import { resolveLiveErpPriceRials } from '../shared/digitalMenu';
+import {
+  resolveLiveErpPriceRials,
+  isProductEnabledForChannel,
+} from '../shared/digitalMenu';
 import { ModuleHeader, ModulePrimaryTabs, UnifiedToolbar, ErpButton } from './ui/UnifiedErpUi';
 import { useErpFeedback } from './ui/ToastContext';
 import { CourierManagementPanel } from './CourierManagementPanel';
@@ -90,6 +93,8 @@ interface OnlineStoreAdminProps {
   activeBranchSlug?: string;
   onOpenPublicShop?: (branchSlug?: string) => void;
   refreshTrigger?: number;
+  /** When embedded inside unified OnlineChannelsHub, renders only the selected section without outer header/tabs */
+  embeddedSection?: 'orders' | 'couriers' | 'inventory' | 'store_settings';
 }
 
 type AdminSubTab = 'orders' | 'couriers' | 'inventory' | 'delivery' | 'payments';
@@ -113,10 +118,24 @@ export default function OnlineStoreAdmin({
   activeBranchSlug,
   onOpenPublicShop,
   refreshTrigger = 0,
+  embeddedSection,
 }: OnlineStoreAdminProps) {
   const toast = useErpFeedback();
-  const [activeTab, setActiveTab] = useState<AdminSubTab>('orders');
+  const [activeTab, setActiveTab] = useState<AdminSubTab>(() => {
+    if (embeddedSection === 'store_settings') return 'delivery';
+    if (embeddedSection) return embeddedSection;
+    return 'orders';
+  });
   const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    if (!embeddedSection) return;
+    if (embeddedSection === 'store_settings') {
+      setActiveTab((prev) => (prev === 'delivery' || prev === 'payments' ? prev : 'delivery'));
+    } else {
+      setActiveTab(embeddedSection);
+    }
+  }, [embeddedSection]);
 
   // Orders state
   const [orders, setOrders] = useState<OnlineOrderRecord[]>([]);
@@ -210,29 +229,37 @@ export default function OnlineStoreAdmin({
     loadAll();
   }, [loadAll, refreshTrigger]);
 
-  // Active ERP products & Digital Menu opt-in products (Single Source of Truth)
+  // Active ERP products & shared catalog channel settings (Single Source of Truth)
   const erpProducts = useMemo(() => {
     const dmProducts = db.digitalMenu?.products || {};
     return (db.products || [])
       .filter((p) => p && !p.isWip && (!activePeriodId || p.periodId === activePeriodId))
-      .map((p) => ({
-        product: p,
-        inDigitalMenu: Boolean(dmProducts[p.id]?.visible),
-        livePriceRial: resolveLiveErpPriceRials(p),
-        inv: inventoryMap[p.id] || {
-          branchId: activeBranchId,
-          productId: p.id,
-          onlineEnabled: true,
-          trackInventory: false,
-          dailyCap: 0,
-          availableQty: 0,
-          reservedQty: 0,
-          prepMinutes: settings?.defaultPrepMinutes || 20,
-          maxPerOrder: 20,
-          isCustomOrder: false,
-          options: [],
-        },
-      }))
+      .map((p) => {
+        const setting = dmProducts[p.id];
+        const inOnlineStore = Boolean(setting && isProductEnabledForChannel(setting, 'online'));
+        const inCafeMenu = Boolean(setting && isProductEnabledForChannel(setting, 'cafe'));
+        const itemPackagingFeeRial = Math.max(0, Math.round(Number(setting?.onlinePackagingFeeRial) || 0));
+        return {
+          product: p,
+          inOnlineStore,
+          inCafeMenu,
+          itemPackagingFeeRial,
+          livePriceRial: resolveLiveErpPriceRials(p),
+          inv: inventoryMap[p.id] || {
+            branchId: activeBranchId,
+            productId: p.id,
+            onlineEnabled: true,
+            trackInventory: false,
+            dailyCap: 0,
+            availableQty: 0,
+            reservedQty: 0,
+            prepMinutes: settings?.defaultPrepMinutes || 20,
+            maxPerOrder: 20,
+            isCustomOrder: false,
+            options: [],
+          },
+        };
+      })
       .filter((row) => {
         if (!invSearch.trim()) return true;
         const q = invSearch.trim().toLowerCase();
@@ -241,7 +268,11 @@ export default function OnlineStoreAdmin({
           String(row.product.code || '').toLowerCase().includes(q)
         );
       })
-      .sort((a, b) => Number(b.inDigitalMenu) - Number(a.inDigitalMenu));
+      .sort(
+        (a, b) =>
+          Number(b.inOnlineStore) - Number(a.inOnlineStore) ||
+          Number(b.inCafeMenu) - Number(a.inCafeMenu)
+      );
   }, [db.products, db.digitalMenu, activePeriodId, inventoryMap, activeBranchId, settings?.defaultPrepMinutes, invSearch]);
 
   const activePosTerminals = useMemo(() => {
@@ -508,51 +539,84 @@ export default function OnlineStoreAdmin({
 
   return (
     <div className="space-y-4">
-      <ModuleHeader
-        title="فروشگاه آنلاین و مدیریت سفارش‌ها"
-        subtitle="مدیریت یکپارچه سفارش‌های وب‌سایت، موجودی روزانه آنلاین شعبه، پیک، کارت‌خوان در محل و درگاه‌های پرداخت ایران"
-        icon={ShoppingBag}
-        actions={
-          <div className="flex flex-wrap items-center gap-2">
-            <ErpButton
-              variant="secondary"
-              size="sm"
-              onClick={() => {
-                navigator.clipboard?.writeText(publicShopUrl).catch(() => {});
-                setCopiedShopLink(true);
-                setTimeout(() => setCopiedShopLink(false), 2000);
-                toast.success('لینک فروشگاه آنلاین کپی شد.');
-              }}
-            >
-              {copiedShopLink ? <Check className="w-4 h-4 text-emerald-600" /> : <Copy className="w-4 h-4" />}
-              <span>کپی لینک فروشگاه</span>
-            </ErpButton>
-            <ErpButton
-              variant="primary"
-              size="sm"
-              onClick={() => {
-                if (onOpenPublicShop) onOpenPublicShop(activeBranchSlug);
-                else if (typeof window !== 'undefined') window.location.href = publicShopUrl;
-              }}
-            >
-              <ExternalLink className="w-4 h-4" />
-              <span>مشاهده فروشگاه (/shop)</span>
-            </ErpButton>
-          </div>
-        }
-      />
+      {!embeddedSection && (
+        <>
+          <ModuleHeader
+            title="فروشگاه آنلاین و مدیریت سفارش‌ها"
+            subtitle="مدیریت یکپارچه سفارش‌های وب‌سایت، موجودی روزانه آنلاین شعبه، پیک، کارت‌خوان در محل و درگاه‌های پرداخت ایران"
+            icon={ShoppingBag}
+            actions={
+              <div className="flex flex-wrap items-center gap-2">
+                <ErpButton
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => {
+                    navigator.clipboard?.writeText(publicShopUrl).catch(() => {});
+                    setCopiedShopLink(true);
+                    setTimeout(() => setCopiedShopLink(false), 2000);
+                    toast.success('لینک فروشگاه آنلاین کپی شد.');
+                  }}
+                >
+                  {copiedShopLink ? <Check className="w-4 h-4 text-emerald-600" /> : <Copy className="w-4 h-4" />}
+                  <span>کپی لینک فروشگاه</span>
+                </ErpButton>
+                <ErpButton
+                  variant="primary"
+                  size="sm"
+                  onClick={() => {
+                    if (onOpenPublicShop) onOpenPublicShop(activeBranchSlug);
+                    else if (typeof window !== 'undefined') window.location.href = publicShopUrl;
+                  }}
+                >
+                  <ExternalLink className="w-4 h-4" />
+                  <span>مشاهده فروشگاه (/shop)</span>
+                </ErpButton>
+              </div>
+            }
+          />
 
-      <ModulePrimaryTabs
-        activeTab={activeTab}
-        onChange={(id) => setActiveTab(id as AdminSubTab)}
-        tabs={[
-          { id: 'orders', label: 'سفارش‌های آنلاین و پیک', icon: ShoppingBag, count: orderStats.newCount || undefined },
-          { id: 'couriers', label: 'مدیریت پیک و مالی پیک‌ها', icon: Bike, count: registeredCouriers.filter((c) => c.isActive).length || undefined },
-          { id: 'inventory', label: 'موجودی و سقف فروش روزانه', icon: Package },
-          { id: 'delivery', label: 'موقعیت شعبه و تعرفه خودکار پیک', icon: Truck },
-          { id: 'payments', label: 'درگاه‌های پرداخت و تراکنش‌ها', icon: CreditCard },
-        ]}
-      />
+          <ModulePrimaryTabs
+            activeTab={activeTab}
+            onChange={(id) => setActiveTab(id as AdminSubTab)}
+            tabs={[
+              { id: 'orders', label: 'سفارش‌های آنلاین و پیک', icon: ShoppingBag, count: orderStats.newCount || undefined },
+              { id: 'couriers', label: 'مدیریت پیک و مالی پیک‌ها', icon: Bike, count: registeredCouriers.filter((c) => c.isActive).length || undefined },
+              { id: 'inventory', label: 'موجودی و سقف فروش روزانه', icon: Package },
+              { id: 'delivery', label: 'موقعیت شعبه و تعرفه خودکار پیک', icon: Truck },
+              { id: 'payments', label: 'درگاه‌های پرداخت و تراکنش‌ها', icon: CreditCard },
+            ]}
+          />
+        </>
+      )}
+
+      {embeddedSection === 'store_settings' && (
+        <div className="flex flex-wrap items-center gap-2 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl p-2">
+          <button
+            type="button"
+            onClick={() => setActiveTab('delivery')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+              activeTab === 'delivery'
+                ? 'bg-amber-600 text-white shadow-xs'
+                : 'text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+            }`}
+          >
+            <Truck className="w-3.5 h-3.5" />
+            <span>ساعات، موقعیت شعبه و تعرفه پیک</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('payments')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+              activeTab === 'payments'
+                ? 'bg-amber-600 text-white shadow-xs'
+                : 'text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+            }`}
+          >
+            <CreditCard className="w-3.5 h-3.5" />
+            <span>درگاه‌های پرداخت و تراکنش‌ها</span>
+          </button>
+        </div>
+      )}
 
       {/* ===================== TAB 1B: COURIERS & COURIER FINANCE ===================== */}
       {activeTab === 'couriers' && (
@@ -754,7 +818,7 @@ export default function OnlineStoreAdmin({
           />
 
           <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200">
-            <strong>منبع واحد کاتالوگ:</strong> محصولات قابل مشاهده در فروشگاه آنلاین مستقیماً از محصولات فعال‌شده در «منوی دیجیتال کافه» و قیمت زنده ERP خوانده می‌شوند. در این جدول می‌توانید فروش آنلاین، سقف روزانه و موجودی لحظه‌ای هر محصول را در این شعبه کنترل کنید.
+            <strong>منبع واحد کاتالوگ:</strong> انتشار هر محصول در «منوی کافه» یا «فروشگاه آنلاین» و هزینه بسته‌بندی اختصاصی آن در تب <strong>کاتالوگ و دسته‌بندی مشترک</strong> تعیین می‌شود. در این جدول می‌توانید سقف فروش روزانه، موجودی لحظه‌ای و حالت سفارش اختصاصی (کیک سفارشی) را در این شعبه کنترل کنید.
           </div>
 
           <div className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl overflow-hidden">
@@ -763,7 +827,7 @@ export default function OnlineStoreAdmin({
                 <thead className="bg-zinc-50 dark:bg-zinc-800/70 border-b border-zinc-200 dark:border-zinc-800">
                   <tr>
                     <th className="py-2.5 px-3 text-right">محصول</th>
-                    <th className="py-2.5 px-3 text-right">قیمت زنده ERP</th>
+                    <th className="py-2.5 px-3 text-right">قیمت پایه ERP</th>
                     <th className="py-2.5 px-3 text-center">فروش آنلاین</th>
                     <th className="py-2.5 px-3 text-center">کنترل موجودی</th>
                     <th className="py-2.5 px-3 text-center">سقف روزانه</th>
@@ -773,16 +837,35 @@ export default function OnlineStoreAdmin({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800">
-                  {erpProducts.map(({ product, inDigitalMenu, livePriceRial, inv }) => (
+                  {erpProducts.map(({ product, inOnlineStore, inCafeMenu, itemPackagingFeeRial, livePriceRial, inv }) => (
                     <tr key={product.id}>
                       <td className="py-2.5 px-3">
                         <div className="font-semibold">{product.name}</div>
-                        <div className="text-[11px] text-zinc-500">
-                          {inDigitalMenu ? 'فعال در منوی دیجیتال' : 'خارج از منوی دیجیتال'} • کد {product.code || '-'}
+                        <div className="flex flex-wrap items-center gap-1.5 mt-0.5 text-[10px]">
+                          {inOnlineStore ? (
+                            <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300 font-bold">
+                              فروشگاه آنلاین
+                            </span>
+                          ) : (
+                            <span className="px-1.5 py-0.5 rounded bg-zinc-100 text-zinc-500 dark:bg-zinc-800 dark:text-zinc-400">
+                              خارج از فروشگاه
+                            </span>
+                          )}
+                          {inCafeMenu && (
+                            <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300 font-bold">
+                              منوی کافه
+                            </span>
+                          )}
+                          <span className="text-zinc-400">کد {product.code || '-'}</span>
                         </div>
                       </td>
                       <td className="py-2.5 px-3 tabular-nums font-medium">
-                        {formatMoneyFa(livePriceRial, currencyMode)}
+                        <div>{formatMoneyFa(livePriceRial, currencyMode)}</div>
+                        {itemPackagingFeeRial > 0 && (
+                          <div className="text-[10px] text-amber-600 dark:text-amber-400 font-semibold">
+                            + {formatMoneyFa(itemPackagingFeeRial, currencyMode)} بسته‌بندی
+                          </div>
+                        )}
                       </td>
                       <td className="py-2.5 px-3 text-center">
                         <input

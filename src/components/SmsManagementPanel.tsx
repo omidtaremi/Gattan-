@@ -69,8 +69,13 @@ export default function SmsManagementPanel({ db, activePeriodId }: SmsManagement
   const [savingConfig, setSavingConfig] = useState(false);
 
   // Test SMS
+  const [testMode, setTestMode] = useState<'standard' | 'kavenegar_lookup'>('standard');
   const [testMobile, setTestMobile] = useState('');
   const [testMessage, setTestMessage] = useState('تست اتصال پنل پیامک سامانه گاتان');
+  const [testLookupTemplate, setTestLookupTemplate] = useState('');
+  const [testLookupToken, setTestLookupToken] = useState('123456');
+  const [testLookupToken2, setTestLookupToken2] = useState('');
+  const [testLookupToken10, setTestLookupToken10] = useState('');
   const [sendingTest, setSendingTest] = useState(false);
 
   // Campaign form
@@ -97,6 +102,11 @@ export default function SmsManagementPanel({ db, activePeriodId }: SmsManagement
       setMaxBatchSize(res.config.maxBatchSize || 100);
       setApiKey('');
       setPassword('');
+
+      const otpTpl = (res.templates || []).find((t) => t.eventKey === 'otp_login');
+      const defaultLookupTpl =
+        otpTpl?.providerTemplateName?.trim() || res.config.kavenegarOtpTemplateFromEnv || '';
+      setTestLookupTemplate((prev) => prev || defaultLookupTpl);
     } catch (err: any) {
       toast.error(err?.message || 'خطا در بارگذاری پنل پیامک');
     } finally {
@@ -138,9 +148,30 @@ export default function SmsManagementPanel({ db, activePeriodId }: SmsManagement
       toast.error('شماره موبایل تست را وارد کنید.');
       return;
     }
+    if (testMode === 'kavenegar_lookup') {
+      if (!testLookupTemplate.trim()) {
+        toast.error('نام الگوی اعتبارسنجی کاوه‌نگار را وارد کنید.');
+        return;
+      }
+      if (!testLookupToken.trim()) {
+        toast.error('مقدار token تست (مثلاً 123456) را وارد کنید.');
+        return;
+      }
+    }
     setSendingTest(true);
     try {
-      const res = await sendTestSmsAdmin(testMobile, testMessage);
+      const res = await sendTestSmsAdmin(
+        testMobile,
+        testMessage,
+        testMode === 'kavenegar_lookup'
+          ? {
+              lookupTemplateName: testLookupTemplate.trim(),
+              lookupToken: testLookupToken.trim(),
+              lookupToken2: testLookupToken2.trim() || undefined,
+              lookupToken10: testLookupToken10.trim() || undefined,
+            }
+          : undefined
+      );
       if (res.ok) toast.success('پیامک تست با موفقیت ارسال شد.');
       else toast.warning(res.log.errorMessage || 'پیامک ارسال نشد (سرویس پیکربندی نشده است).');
       loadAll();
@@ -157,6 +188,7 @@ export default function SmsManagementPanel({ db, activePeriodId }: SmsManagement
         eventKey: tpl.eventKey,
         titleFa: tpl.titleFa,
         bodyTemplate: tpl.bodyTemplate,
+        providerTemplateName: tpl.providerTemplateName?.trim() || '',
         enabled: tpl.enabled,
       });
       setTemplates(res.templates);
@@ -258,48 +290,107 @@ export default function SmsManagementPanel({ db, activePeriodId }: SmsManagement
       {/* SECTION 1: TRANSACTIONAL TEMPLATES */}
       {section === 'templates' && (
         <div className="space-y-3">
+          <div className="p-3 rounded-xl bg-sky-50 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-800 text-[11px] text-sky-900 dark:text-sky-200 space-y-1">
+            <div className="font-bold">پشتیبانی از الگوی اعتبارسنجی کاوه‌نگار (Verify Lookup) بدون نیاز به خط خدماتی</div>
+            <div>
+              برای عبور از بلک‌لیست مخابراتی در کاوه‌نگار، کافی است در پنل کاوه‌نگار (بخش اعتبارسنجی / الگوها) الگو بسازید و نام انگلیسی آن را در کادر «نام الگوی اعتبارسنجی کاوه‌نگار» هر رویداد وارد کنید. اگر این کادر خالی باشد، متن عادی زیر از طریق <code dir="ltr">sms/send</code> ارسال می‌شود.
+            </div>
+            <div className="text-sky-800/90 dark:text-sky-300/90">
+              توکن‌های ارسالی به کاوه‌نگار: برای کد ورود (OTP): <code dir="ltr">%token</code> (کد ۶ رقمی) — برای رویدادهای سفارش: <code dir="ltr">%token</code> (کد سفارش)، <code dir="ltr">%token2</code> (مبلغ تومان)، <code dir="ltr">%token10</code> (نام مشتری).
+            </div>
+          </div>
+
           <div className="text-[11px] text-zinc-500">
-            متغیرهای مجاز در متن الگوها:{' '}
-            <code dir="ltr">{'{{customerName}}'}</code>، <code dir="ltr">{'{{orderCode}}'}</code>،{' '}
-            <code dir="ltr">{'{{totalToman}}'}</code>، <code dir="ltr">{'{{trackingUrl}}'}</code>
+            متغیرهای مجاز در متن ارسال عادی:{' '}
+            <code dir="ltr">{'{{otpCode}}'}</code>، <code dir="ltr">{'{{customerName}}'}</code>،{' '}
+            <code dir="ltr">{'{{orderCode}}'}</code>، <code dir="ltr">{'{{totalToman}}'}</code>،{' '}
+            <code dir="ltr">{'{{trackingUrl}}'}</code>
           </div>
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
-            {templates.map((tpl, idx) => (
-              <div
-                key={tpl.eventKey}
-                className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl p-4 space-y-2.5"
-              >
-                <div className="flex items-center justify-between">
-                  <div className="font-bold">{tpl.titleFa}</div>
-                  <label className="flex items-center gap-1.5 cursor-pointer">
+            {templates.map((tpl, idx) => {
+              const isOtp = tpl.eventKey === 'otp_login';
+              const envFallback = isOtp ? config?.kavenegarOtpTemplateFromEnv : undefined;
+              const effectiveLookup = tpl.providerTemplateName?.trim() || envFallback || '';
+              return (
+                <div
+                  key={tpl.eventKey}
+                  className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl p-4 space-y-2.5"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="font-bold">{tpl.titleFa}</span>
+                      {effectiveLookup && (
+                        <span className="px-2 py-0.5 rounded bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 text-[10px] font-bold">
+                          Verify Lookup فعال
+                        </span>
+                      )}
+                    </div>
+                    <label className="flex items-center gap-1.5 cursor-pointer shrink-0">
+                      <input
+                        type="checkbox"
+                        checked={tpl.enabled}
+                        onChange={(e) => {
+                          const next = [...templates];
+                          next[idx] = { ...tpl, enabled: e.target.checked };
+                          setTemplates(next);
+                        }}
+                      />
+                      <span>ارسال خودکار</span>
+                    </label>
+                  </div>
+
+                  <div>
+                    <label className="block mb-1 text-[11px] text-zinc-500">
+                      نام الگوی اعتبارسنجی کاوه‌نگار (اختیاری — <code dir="ltr">verify/lookup</code>)
+                    </label>
                     <input
-                      type="checkbox"
-                      checked={tpl.enabled}
+                      type="text"
+                      dir="ltr"
+                      value={tpl.providerTemplateName || ''}
                       onChange={(e) => {
                         const next = [...templates];
-                        next[idx] = { ...tpl, enabled: e.target.checked };
+                        next[idx] = { ...tpl, providerTemplateName: e.target.value };
                         setTemplates(next);
                       }}
+                      placeholder={
+                        isOtp
+                          ? envFallback
+                            ? `پیش‌فرض از .env: ${envFallback}`
+                            : 'مثلاً gatan-otp'
+                          : 'مثلاً gatan-order (خالی = ارسال عادی)'
+                      }
+                      className="w-full px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 font-mono text-xs"
                     />
-                    <span>ارسال خودکار</span>
-                  </label>
+                    <div className="text-[10px] text-zinc-500 mt-1">
+                      {isOtp
+                        ? 'در متن الگوی کاوه‌نگار از %token برای کد تأیید استفاده کنید.'
+                        : 'در الگوی کاوه‌نگار: %token = کد سفارش، %token2 = مبلغ تومان، %token10 = نام مشتری'}
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block mb-1 text-[11px] text-zinc-500">
+                      متن ارسال عادی (در صورت خالی بودن نام الگوی کاوه‌نگار یا استفاده از ملی‌پیامک)
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={tpl.bodyTemplate}
+                      onChange={(e) => {
+                        const next = [...templates];
+                        next[idx] = { ...tpl, bodyTemplate: e.target.value };
+                        setTemplates(next);
+                      }}
+                      className="w-full px-3 py-2 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800"
+                    />
+                  </div>
+
+                  <ErpButton variant="secondary" size="sm" onClick={() => handleSaveTemplate(tpl)}>
+                    <Save className="w-3.5 h-3.5" />
+                    <span>ذخیره الگو</span>
+                  </ErpButton>
                 </div>
-                <textarea
-                  rows={2}
-                  value={tpl.bodyTemplate}
-                  onChange={(e) => {
-                    const next = [...templates];
-                    next[idx] = { ...tpl, bodyTemplate: e.target.value };
-                    setTemplates(next);
-                  }}
-                  className="w-full px-3 py-2 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800"
-                />
-                <ErpButton variant="secondary" size="sm" onClick={() => handleSaveTemplate(tpl)}>
-                  <Save className="w-3.5 h-3.5" />
-                  <span>ذخیره الگو</span>
-                </ErpButton>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       )}
@@ -547,7 +638,9 @@ export default function SmsManagementPanel({ db, activePeriodId }: SmsManagement
 
             <div className="grid grid-cols-2 gap-2">
               <div>
-                <label className="block mb-1 text-zinc-500">شماره خط ارسال‌کننده</label>
+                <label className="block mb-1 text-zinc-500">
+                  شماره خط ارسال‌کننده {provider === 'kavenegar' ? '(در Verify Lookup اختیاری)' : ''}
+                </label>
                 <input
                   type="text"
                   dir="ltr"
@@ -570,6 +663,13 @@ export default function SmsManagementPanel({ db, activePeriodId }: SmsManagement
               </div>
             </div>
 
+            {provider === 'kavenegar' && config?.kavenegarOtpTemplateFromEnv && (
+              <div className="p-2.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 text-[11px] text-emerald-900 dark:text-emerald-200">
+                الگوی پیش‌فرض OTP کاوه‌نگار از فایل <code dir="ltr">.env</code> خوانده شده است:{' '}
+                <strong dir="ltr" className="font-mono">{config.kavenegarOtpTemplateFromEnv}</strong>
+              </div>
+            )}
+
             <ErpButton variant="primary" size="sm" disabled={savingConfig} onClick={handleSaveConfig}>
               <Save className="w-3.5 h-3.5" />
               <span>ذخیره تنظیمات پیامک</span>
@@ -578,6 +678,32 @@ export default function SmsManagementPanel({ db, activePeriodId }: SmsManagement
 
           <div className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl p-5 space-y-3">
             <h3 className="font-bold text-sm">ارسال پیامک تست</h3>
+
+            <div className="grid grid-cols-2 gap-1.5 p-1 rounded-lg bg-zinc-100 dark:bg-zinc-800">
+              <button
+                type="button"
+                onClick={() => setTestMode('standard')}
+                className={`py-1.5 px-2 rounded-md text-[11px] font-bold transition-colors cursor-pointer ${
+                  testMode === 'standard'
+                    ? 'bg-white dark:bg-zinc-900 text-zinc-900 dark:text-white shadow-xs'
+                    : 'text-zinc-500 hover:text-zinc-700 dark:hover:text-zinc-300'
+                }`}
+              >
+                ارسال عادی (sms/send)
+              </button>
+              <button
+                type="button"
+                onClick={() => setTestMode('kavenegar_lookup')}
+                className={`py-1.5 px-2 rounded-md text-[11px] font-bold transition-colors cursor-pointer ${
+                  testMode === 'kavenegar_lookup'
+                    ? 'bg-white dark:bg-zinc-900 text-emerald-700 dark:text-emerald-300 shadow-xs'
+                    : 'text-zinc-500 hover:text-zinc-700 dark:hover:text-zinc-300'
+                }`}
+              >
+                تست الگوی کاوه‌نگار (Lookup)
+              </button>
+            </div>
+
             <div>
               <label className="block mb-1 text-zinc-500">شماره موبایل گیرنده تست</label>
               <input
@@ -589,18 +715,78 @@ export default function SmsManagementPanel({ db, activePeriodId }: SmsManagement
                 className="w-full px-3 py-2 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800"
               />
             </div>
-            <div>
-              <label className="block mb-1 text-zinc-500">متن تست</label>
-              <textarea
-                rows={3}
-                value={testMessage}
-                onChange={(e) => setTestMessage(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800"
-              />
-            </div>
+
+            {testMode === 'standard' ? (
+              <div>
+                <label className="block mb-1 text-zinc-500">متن تست</label>
+                <textarea
+                  rows={3}
+                  value={testMessage}
+                  onChange={(e) => setTestMessage(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800"
+                />
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="block mb-1 text-zinc-500">نام الگوی کاوه‌نگار (template)</label>
+                    <input
+                      type="text"
+                      dir="ltr"
+                      value={testLookupTemplate}
+                      onChange={(e) => setTestLookupTemplate(e.target.value)}
+                      placeholder="مثلاً gatan-otp"
+                      className="w-full px-3 py-2 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block mb-1 text-zinc-500">مقدار %token (الزامی، بدون فاصله)</label>
+                    <input
+                      type="text"
+                      dir="ltr"
+                      value={testLookupToken}
+                      onChange={(e) => setTestLookupToken(e.target.value)}
+                      placeholder="123456"
+                      className="w-full px-3 py-2 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 font-mono"
+                    />
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="block mb-1 text-zinc-500">مقدار %token2 (اختیاری)</label>
+                    <input
+                      type="text"
+                      dir="ltr"
+                      value={testLookupToken2}
+                      onChange={(e) => setTestLookupToken2(e.target.value)}
+                      placeholder="مثلاً 450,000"
+                      className="w-full px-3 py-2 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800"
+                    />
+                  </div>
+                  <div>
+                    <label className="block mb-1 text-zinc-500">مقدار %token10 (اختیاری، با فاصله)</label>
+                    <input
+                      type="text"
+                      value={testLookupToken10}
+                      onChange={(e) => setTestLookupToken10(e.target.value)}
+                      placeholder="مثلاً علی رضایی"
+                      className="w-full px-3 py-2 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800"
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
+
             <ErpButton variant="secondary" size="sm" disabled={sendingTest} onClick={handleSendTest}>
               <Send className="w-3.5 h-3.5" />
-              <span>{sendingTest ? 'در حال ارسال...' : 'ارسال پیامک تست'}</span>
+              <span>
+                {sendingTest
+                  ? 'در حال ارسال...'
+                  : testMode === 'kavenegar_lookup'
+                  ? 'ارسال تست الگوی اعتبارسنجی'
+                  : 'ارسال پیامک تست'}
+              </span>
             </ErpButton>
           </div>
         </div>

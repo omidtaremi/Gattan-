@@ -9,6 +9,7 @@ import {
   Supplier,
   Item,
   Product,
+  ProductConsumerPriceBatch,
   ProcurementOrder,
   ProcurementOrderItem,
   ProcurementItemStatus
@@ -72,32 +73,46 @@ import {
   LayoutGrid,
   UserCheck,
   Lock,
-  ChevronDown
+  ChevronDown,
+  Tag
 } from 'lucide-react';
-
-const ORDER_UNIT_OPTIONS = ['کیلو', 'گونی', 'کارتن', 'شل', 'سطل', 'بسته'] as const;
+import {
+  DEFAULT_PACKAGE_TYPES,
+  calculateItemPackageTotalWeight,
+  calculateOrderWeightKg,
+  calculateStockCountQuantity,
+  findLinkedResaleProductsForOrderRow,
+  getActiveConsumerPriceBatches,
+  getLatestConsumerPrice,
+  isCountableUnit,
+  isPackageTypeDef,
+  isPurchaseUnitDef,
+  isWeightKgUnit,
+  resolveItemPackWeight
+} from '../shared/itemSpecs';
 
 function resolveDefaultOrderUnit(catalogUnit?: string, packageType?: string): string {
-  const combined = `${catalogUnit || ''} ${packageType || ''}`.trim();
-  if (catalogUnit && (catalogUnit.includes('کیلو') || catalogUnit.toLowerCase().includes('kg'))) return 'کیلو';
-  if (combined.includes('گونی') || combined.includes('کیسه')) return 'گونی';
-  if (combined.includes('کارتن')) return 'کارتن';
-  if (combined.includes('شل')) return 'شل';
-  if (combined.includes('سطل')) return 'سطل';
-  if (combined.includes('بسته')) return 'بسته';
+  const pkg = (packageType || '').trim();
+  if (pkg) return pkg;
+  const unit = (catalogUnit || '').trim();
+  if (unit) return unit;
   return 'کیلو';
 }
 
 function computeRowOrderTotal(
-  _qtyProposed: number,
+  qtyProposed: number,
   orderWeightKg: number | undefined,
   unitCost: number,
-  _catalogUnit?: string
+  catalogUnit?: string
 ): number {
   const safeCost = Number.isFinite(unitCost) && unitCost > 0 ? unitCost : 0;
-  const safeKg =
-    orderWeightKg !== undefined && Number.isFinite(orderWeightKg) && orderWeightKg > 0 ? orderWeightKg : 0;
-  return safeKg > 0 && safeCost > 0 ? Math.round(safeKg * safeCost) : 0;
+  const safeWeightOrCount =
+    orderWeightKg !== undefined && Number.isFinite(orderWeightKg) && orderWeightKg > 0
+      ? orderWeightKg
+      : isCountableUnit(catalogUnit) && Number.isFinite(qtyProposed) && qtyProposed > 0
+      ? qtyProposed
+      : 0;
+  return safeWeightOrCount > 0 && safeCost > 0 ? Math.round(safeWeightOrCount * safeCost) : 0;
 }
 
 interface ProcurementManagementProps {
@@ -155,6 +170,7 @@ interface EnrichedReportRow {
   carriedOverToOrderId?: string;
   qtyPerPackage: number;
   weightPerPackage: number;
+  packWeight: number;
   packageType: string;
   estimatedWeightKg: number;
   rawLine: ProcurementOrderItem;
@@ -175,6 +191,15 @@ interface ReceiptModalState {
   receiptNotes: string;
   alreadyReceived: boolean;
   isOrderActive: boolean;
+  linkedResaleProducts: Array<{
+    id: string;
+    name: string;
+    salePrice: number;
+    latestConsumerPrice?: number;
+    activePrices: number[];
+  }>;
+  consumerPriceStr: string;
+  deactivatePreviousConsumerPrices: boolean;
 }
 
 function normalizeJalaliSortable(dateStr?: string): string {
@@ -204,12 +229,24 @@ function resolveOrderRowSupplierId(order: ProcurementOrder, it: ProcurementOrder
 function formatCatalogPackagingSummary(
   packageType?: string,
   qtyPerPackage?: number,
-  weightPerPackage?: number
+  packWeight?: number,
+  primaryUnit?: string
 ): string {
   const parts: string[] = [];
   if (packageType) parts.push(packageType);
-  if (qtyPerPackage && qtyPerPackage > 0) parts.push(`${toPersianDigits(qtyPerPackage)} در بسته`);
-  if (weightPerPackage && weightPerPackage > 0) parts.push(`وزن بسته ${toPersianDigits(weightPerPackage)} کیلو`);
+  const safeQty = qtyPerPackage && qtyPerPackage > 0 ? qtyPerPackage : 1;
+  const safePackWeight = packWeight && packWeight > 0 ? packWeight : 1;
+  const countable = isCountableUnit(primaryUnit);
+  const totalVal = calculateItemPackageTotalWeight(safeQty, safePackWeight, primaryUnit);
+  if (qtyPerPackage && qtyPerPackage > 0) parts.push(`تعداد/وزن در بسته ${toPersianDigits(qtyPerPackage)}`);
+  if (!countable && isWeightKgUnit(primaryUnit)) parts.push(`وزن هر بسته ${toPersianDigits(safePackWeight)} کیلو`);
+  if (totalVal > 0) {
+    parts.push(
+      countable
+        ? `تعداد کالا ${toPersianDigits(totalVal)} عدد`
+        : `وزن کالا ${toPersianDigits(totalVal)} کیلو`
+    );
+  }
   return parts.join(' · ');
 }
 
@@ -307,15 +344,19 @@ export default function ProcurementManagement({
     catalogUnit: string;
     qtyPerPackage: number;
     weightPerPackage: number;
+    packWeight: number;
     packageType: string;
   } | null>(null);
   const [entryQtyStr, setEntryQtyStr] = useState('');
   const [entryOrderUnit, setEntryOrderUnit] = useState<string>('کیلو');
   const [entryWeightKgStr, setEntryWeightKgStr] = useState('');
+  const [entryWeightManualOverride, setEntryWeightManualOverride] = useState(false);
   const [entrySupplierId, setEntrySupplierId] = useState('');
   const [entryRowNotes, setEntryRowNotes] = useState('');
+  const [editingBasketLineId, setEditingBasketLineId] = useState<string | null>(null);
   const [basketFilterQuery, setBasketFilterQuery] = useState('');
 
+  const entryFormRef = useRef<HTMLFormElement | null>(null);
   const itemSearchInputRef = useRef<HTMLInputElement | null>(null);
   const itemComboContainerRef = useRef<HTMLDivElement | null>(null);
   const entryQtyInputRef = useRef<HTMLInputElement | null>(null);
@@ -357,9 +398,29 @@ export default function ProcurementManagement({
   // History (Tab 3) Search
   const [historySearch, setHistorySearch] = useState('');
 
-  // In-App Modals (Receipt Confirmation & Delete Confirmation)
+  // In-App Modals (Receipt Confirmation, Delete Confirmation, Quick Edit Item Packaging)
   const [receiptModal, setReceiptModal] = useState<ReceiptModalState | null>(null);
   const [deleteTargetOrder, setDeleteTargetOrder] = useState<ProcurementOrder | null>(null);
+  const [quickEditItemModal, setQuickEditItemModal] = useState<{
+    id: string;
+    isProduct: boolean;
+    name: string;
+    code: string;
+    catalogUnit: string;
+    packageType: string;
+    weightPerPackage: string;
+    qtyPerPackage: string;
+    packWeight: string;
+  } | null>(null);
+
+  const purchaseUnitOptions = useMemo(() => {
+    const periodUnits = (db.unitsOfMeasurement || []).filter(
+      u => u.periodId === activePeriodId && (isPurchaseUnitDef(u) || isPackageTypeDef(u))
+    );
+    const names = periodUnits.map(u => u.name).filter(Boolean);
+    if (names.length > 0) return Array.from(new Set(names));
+    return DEFAULT_PACKAGE_TYPES.map(p => p.name);
+  }, [db.unitsOfMeasurement, activePeriodId]);
 
   const handleFocus = (e: React.FocusEvent<HTMLInputElement>) => {
     e.target.select();
@@ -643,7 +704,10 @@ export default function ProcurementManagement({
         catalogUnit: item.unit || 'واحد',
         qtyPerPackage: item.qtyPerPackage || 0,
         weightPerPackage: item.weightPerPackage || 0,
-        packageType: item.packageType || ''
+        packWeight: resolveItemPackWeight(item),
+        packageType: item.packageType || '',
+        price: Number(item.price) || 0,
+        warehouse: item.warehouse || ''
       }));
     const prodEntries = purchasedProducts.map(prod => ({
       id: prod.id,
@@ -654,10 +718,49 @@ export default function ProcurementManagement({
       catalogUnit: prod.unit || 'واحد',
       qtyPerPackage: prod.qtyPerPackage || 0,
       weightPerPackage: prod.weightPerPackage || 0,
-      packageType: prod.packageType || ''
+      packWeight: resolveItemPackWeight(prod),
+      packageType: prod.packageType || '',
+      price: Number(prod.purchaseCost ?? prod.salePrice) || 0,
+      warehouse: ''
     }));
     return [...rawEntries, ...prodEntries];
   }, [rawItems, purchasedProducts]);
+
+  // Keep currently selected order-entry item synced with live catalog updates
+  useEffect(() => {
+    if (!entrySelectedItem) return;
+    const liveRef = entrySelectedItem.isProduct
+      ? productMap[entrySelectedItem.id]
+      : rawItemMap[entrySelectedItem.id];
+    if (!liveRef) return;
+    const nextName = liveRef.name;
+    const nextCode = liveRef.code || '';
+    const nextUnit = liveRef.unit || 'واحد';
+    const nextQtyPerPkg = liveRef.qtyPerPackage && liveRef.qtyPerPackage > 0 ? liveRef.qtyPerPackage : 1;
+    const nextWeightPerPkg = liveRef.weightPerPackage && liveRef.weightPerPackage > 0 ? liveRef.weightPerPackage : 1;
+    const nextPackWeight = resolveItemPackWeight(liveRef);
+    const nextPackageType = liveRef.packageType || '';
+    if (
+      entrySelectedItem.name !== nextName ||
+      entrySelectedItem.code !== nextCode ||
+      entrySelectedItem.catalogUnit !== nextUnit ||
+      entrySelectedItem.qtyPerPackage !== nextQtyPerPkg ||
+      entrySelectedItem.weightPerPackage !== nextWeightPerPkg ||
+      entrySelectedItem.packWeight !== nextPackWeight ||
+      entrySelectedItem.packageType !== nextPackageType
+    ) {
+      setEntrySelectedItem({
+        ...entrySelectedItem,
+        name: nextName,
+        code: nextCode,
+        catalogUnit: nextUnit,
+        qtyPerPackage: nextQtyPerPkg,
+        weightPerPackage: nextWeightPerPkg,
+        packWeight: nextPackWeight,
+        packageType: nextPackageType
+      });
+    }
+  }, [entrySelectedItem, rawItemMap, productMap]);
 
   const filteredComboboxItems = useMemo(() => {
     const q = entryItemQuery.trim();
@@ -739,11 +842,13 @@ export default function ProcurementManagement({
 
   // ==================== AUTO-SAVE ORDER ENGINE ====================
   const resetEntryFields = useCallback(() => {
+    setEditingBasketLineId(null);
     setEntrySelectedItem(null);
     setEntryItemQuery('');
     setEntryQtyStr('');
     setEntryOrderUnit('کیلو');
     setEntryWeightKgStr('');
+    setEntryWeightManualOverride(false);
     setEntrySupplierId('');
     setEntryRowNotes('');
     setEntryDropdownOpen(false);
@@ -951,21 +1056,38 @@ export default function ProcurementManagement({
       catalogUnit: string;
       qtyPerPackage?: number;
       weightPerPackage?: number;
+      packWeight?: number;
       packageType?: string;
     }) => {
+      const resolvedPackWeight = entry.packWeight && entry.packWeight > 0 ? entry.packWeight : 1;
       setEntrySelectedItem({
         id: entry.id,
         isProduct: entry.isProduct,
         name: entry.name,
         code: entry.code,
         catalogUnit: entry.catalogUnit,
-        qtyPerPackage: entry.qtyPerPackage || 0,
-        weightPerPackage: entry.weightPerPackage || 0,
+        qtyPerPackage: entry.qtyPerPackage && entry.qtyPerPackage > 0 ? entry.qtyPerPackage : 1,
+        weightPerPackage: entry.weightPerPackage && entry.weightPerPackage > 0 ? entry.weightPerPackage : 1,
+        packWeight: resolvedPackWeight,
         packageType: entry.packageType || ''
       });
       setEntryItemQuery(entry.name);
       setEntryDropdownOpen(false);
       setEntryOrderUnit(resolveDefaultOrderUnit(entry.catalogUnit, entry.packageType));
+      setEntryWeightManualOverride(false);
+
+      const currentQty = entryQtyStr.trim() ? parseNumber(entryQtyStr.trim()) : 0;
+      if (Number.isFinite(currentQty) && currentQty > 0) {
+        const autoKg = calculateOrderWeightKg(
+          currentQty,
+          resolvedPackWeight,
+          entry.qtyPerPackage || 1,
+          entry.catalogUnit
+        );
+        setEntryWeightKgStr(autoKg !== undefined ? String(autoKg) : '');
+      } else {
+        setEntryWeightKgStr('');
+      }
 
       const suggestedSups = getSuggestedSuppliersForItem(entry.id, entry.isProduct);
       const lastPriceGeneral = getLastPurchaseInfo(entry.id, entry.isProduct);
@@ -981,10 +1103,213 @@ export default function ProcurementManagement({
         entryQtyInputRef.current?.focus();
       }, 30);
     },
-    [getSuggestedSuppliersForItem, getLastPurchaseInfo]
+    [entryQtyStr, getSuggestedSuppliersForItem, getLastPurchaseInfo]
   );
 
-  // Step 2: Add item as a NEW row & immediately auto-save + refocus item search combobox
+  const handleEntryQtyChange = useCallback(
+    (rawVal: string) => {
+      setEntryQtyStr(rawVal);
+      setEntryWeightManualOverride(false);
+      const trimmed = rawVal.trim();
+      if (!trimmed) {
+        setEntryWeightKgStr('');
+        return;
+      }
+      const parsedQty = parseNumber(trimmed);
+      if (entrySelectedItem && Number.isFinite(parsedQty) && parsedQty > 0) {
+        const autoKg = calculateOrderWeightKg(
+          parsedQty,
+          entrySelectedItem.packWeight,
+          entrySelectedItem.qtyPerPackage,
+          entrySelectedItem.catalogUnit
+        );
+        setEntryWeightKgStr(autoKg !== undefined ? String(autoKg) : '');
+      } else {
+        setEntryWeightKgStr('');
+      }
+    },
+    [entrySelectedItem]
+  );
+
+  const openQuickEditItemModal = useCallback(
+    (itemId: string, isProduct: boolean) => {
+      const refObj = isProduct ? productMap[itemId] : rawItemMap[itemId];
+      if (!refObj) return;
+      setQuickEditItemModal({
+        id: refObj.id,
+        isProduct,
+        name: refObj.name,
+        code: refObj.code || '',
+        catalogUnit: refObj.unit || 'کیلویی',
+        packageType: refObj.packageType || purchaseUnitOptions[0] || 'کارتن',
+        weightPerPackage: String(refObj.weightPerPackage && refObj.weightPerPackage > 0 ? refObj.weightPerPackage : 1),
+        qtyPerPackage: String(refObj.qtyPerPackage && refObj.qtyPerPackage > 0 ? refObj.qtyPerPackage : 1),
+        packWeight: String(resolveItemPackWeight(refObj))
+      });
+    },
+    [productMap, rawItemMap, purchaseUnitOptions]
+  );
+
+  const handleSaveQuickEditItem = useCallback(
+    (e: React.FormEvent) => {
+      e.preventDefault();
+      if (!quickEditItemModal) return;
+
+      const nextPackageType = quickEditItemModal.packageType.trim() || purchaseUnitOptions[0] || 'کارتن';
+      const parsedFactor = parseNumber(quickEditItemModal.weightPerPackage);
+      const nextWeightPerPackage = Number.isFinite(parsedFactor) && parsedFactor > 0 ? parsedFactor : 1;
+      const parsedQty = parseNumber(quickEditItemModal.qtyPerPackage);
+      const nextQtyPerPackage = Number.isFinite(parsedQty) && parsedQty > 0 ? parsedQty : 1;
+      const parsedPackWeight = parseNumber(quickEditItemModal.packWeight);
+      const nextPackWeight = Number.isFinite(parsedPackWeight) && parsedPackWeight > 0 ? parsedPackWeight : 1;
+
+      const updatedItemsList = quickEditItemModal.isProduct
+        ? db.items
+        : db.items.map(it =>
+            it.id === quickEditItemModal.id
+              ? {
+                  ...it,
+                  packageType: nextPackageType,
+                  weightPerPackage: nextWeightPerPackage,
+                  qtyPerPackage: nextQtyPerPackage,
+                  packWeight: nextPackWeight
+                }
+              : it
+          );
+
+      const updatedProductsList = quickEditItemModal.isProduct
+        ? db.products.map(p =>
+            p.id === quickEditItemModal.id
+              ? {
+                  ...p,
+                  packageType: nextPackageType,
+                  weightPerPackage: nextWeightPerPackage,
+                  qtyPerPackage: nextQtyPerPackage,
+                  packWeight: nextPackWeight
+                }
+              : p
+          )
+        : db.products;
+
+      // Also keep inventory audit counts synchronized if a raw catalog item was updated
+      const updatedStockCounts = quickEditItemModal.isProduct
+        ? db.stockCounts
+        : (db.stockCounts || []).map(c => {
+            if (c.itemId !== quickEditItemModal.id) return c;
+            const rawItem = rawItemMap[quickEditItemModal.id];
+            const syncedItem = {
+              unit: rawItem?.unit || quickEditItemModal.catalogUnit,
+              qtyPerPackage: nextQtyPerPackage,
+              weightPerPackage: nextWeightPerPackage,
+              packWeight: nextPackWeight
+            };
+            const newQty = calculateStockCountQuantity(syncedItem, c.fullPackages || 0, c.looseQty || 0, c.countUnitMode || 'purchase');
+            const newVal = Math.round(newQty * (rawItem?.price || 0) * 100) / 100;
+            return {
+              ...c,
+              totalCalculatedQty: newQty,
+              value: newVal
+            };
+          });
+
+      // Update matching rows in current order basket so unit & kg stay synchronized immediately
+      let basketChanged = false;
+      const nextBasketItems = basketItems.map(row => {
+        const matches = quickEditItemModal.isProduct
+          ? row.productId === quickEditItemModal.id
+          : row.rawMaterialId === quickEditItemModal.id;
+        if (!matches) return row;
+        basketChanged = true;
+        const recalculatedKg =
+          row.qtyProposed > 0
+            ? calculateOrderWeightKg(
+                row.qtyProposed,
+                nextPackWeight,
+                nextQtyPerPackage,
+                quickEditItemModal.catalogUnit
+              )
+            : row.orderWeightKg;
+        const unitCost = row.estimatedCostPerUnit || row.lastPurchasePrice || 0;
+        return {
+          ...row,
+          orderUnit: nextPackageType,
+          orderWeightKg: recalculatedKg,
+          totalEstimatedCost: computeRowOrderTotal(row.qtyProposed, recalculatedKg, unitCost, quickEditItemModal.catalogUnit)
+        };
+      });
+
+      let updatedOrders = db.procurementOrders || [];
+      if (basketChanged) {
+        setBasketItems(nextBasketItems);
+        if (editingOrderId) {
+          const totalBill = nextBasketItems.reduce((sum, it) => sum + it.totalEstimatedCost, 0);
+          updatedOrders = updatedOrders.map(o =>
+            o.id === editingOrderId
+              ? {
+                  ...o,
+                  items: nextBasketItems,
+                  totalBill,
+                  status: computeOrderStatus(nextBasketItems),
+                  updatedAt: new Date().toISOString()
+                }
+              : o
+          );
+        }
+      }
+
+      onUpdateDb({
+        ...db,
+        items: updatedItemsList,
+        products: updatedProductsList,
+        stockCounts: updatedStockCounts,
+        procurementOrders: updatedOrders
+      });
+
+      // Immediately refresh active Step 2 selected item state & auto-recalculate order weight kg
+      if (
+        entrySelectedItem &&
+        entrySelectedItem.id === quickEditItemModal.id &&
+        entrySelectedItem.isProduct === quickEditItemModal.isProduct
+      ) {
+        setEntrySelectedItem({
+          ...entrySelectedItem,
+          packageType: nextPackageType,
+          weightPerPackage: nextWeightPerPackage,
+          qtyPerPackage: nextQtyPerPackage,
+          packWeight: nextPackWeight
+        });
+        setEntryOrderUnit(nextPackageType);
+        setEntryWeightManualOverride(false);
+        if (entryParsedQty > 0) {
+          const autoKg = calculateOrderWeightKg(
+            entryParsedQty,
+            nextPackWeight,
+            nextQtyPerPackage,
+            entrySelectedItem.catalogUnit
+          );
+          setEntryWeightKgStr(autoKg !== undefined ? String(autoKg) : '');
+        }
+      }
+
+      const savedName = quickEditItemModal.name;
+      setQuickEditItemModal(null);
+      showToast('success', `اطلاعات خرید و بسته‌بندی «${savedName}» با موفقیت ذخیره و در سفارش بروزرسانی شد.`);
+    },
+    [
+      quickEditItemModal,
+      purchaseUnitOptions,
+      db,
+      rawItemMap,
+      basketItems,
+      editingOrderId,
+      onUpdateDb,
+      entrySelectedItem,
+      entryParsedQty,
+      showToast
+    ]
+  );
+
+  // Step 2: Add new item OR update currently edited row & immediately auto-save
   const handleAddEntryItem = (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     if (!entrySelectedItem) {
@@ -993,15 +1318,49 @@ export default function ProcurementManagement({
       return;
     }
 
-    const newLineId = generateLineId();
     const priceInfo = entryLastPriceInfo;
+    const resolvedOrderUnit = resolveDefaultOrderUnit(
+      entrySelectedItem.catalogUnit,
+      entrySelectedItem.packageType
+    );
+
+    if (editingBasketLineId) {
+      const nextItems = basketItems.map(row => {
+        if (row.lineId !== editingBasketLineId) return row;
+        return {
+          ...row,
+          rawMaterialId: entrySelectedItem.isProduct ? undefined : entrySelectedItem.id,
+          productId: entrySelectedItem.isProduct ? entrySelectedItem.id : undefined,
+          supplierId: entrySupplierId || undefined,
+          qtyProposed: entryParsedQty,
+          orderUnit: resolvedOrderUnit,
+          orderWeightKg: entryParsedWeightKg,
+          estimatedCostPerUnit: priceInfo.price,
+          totalEstimatedCost: entryComputedTotal,
+          lastPurchasePrice: priceInfo.price,
+          lastPurchasePriceSource: priceInfo.source,
+          lastPurchaseDate: priceInfo.date,
+          rowNotes: entryRowNotes.trim() || undefined
+        };
+      });
+      setBasketItems(nextItems);
+      persistOrderDraft(nextItems);
+      const editedName = entrySelectedItem.name;
+      resetEntryFields();
+      showToast('success', `تغییرات «${editedName}» در جدول سفارشات ذخیره شد.`);
+      itemSearchInputRef.current?.focus();
+      focusItemSearchInput(false);
+      return;
+    }
+
+    const newLineId = generateLineId();
     const newRow: ProcurementOrderItem = {
       lineId: newLineId,
       rawMaterialId: entrySelectedItem.isProduct ? undefined : entrySelectedItem.id,
       productId: entrySelectedItem.isProduct ? entrySelectedItem.id : undefined,
       supplierId: entrySupplierId || undefined,
       qtyProposed: entryParsedQty,
-      orderUnit: entryOrderUnit || 'کیلو',
+      orderUnit: resolvedOrderUnit,
       orderWeightKg: entryParsedWeightKg,
       estimatedCostPerUnit: priceInfo.price,
       totalEstimatedCost: entryComputedTotal,
@@ -1024,6 +1383,80 @@ export default function ProcurementManagement({
     itemSearchInputRef.current?.focus();
     focusItemSearchInput(false);
   };
+
+  const handleStartEditBasketRow = useCallback(
+    (entry: {
+      lineId: string;
+      itemId: string;
+      isProduct: boolean;
+      name: string;
+      code: string;
+      unit: string;
+      packageType: string;
+      qtyPerPackage: number;
+      weightPerPackage: number;
+      packWeight?: number;
+      orderUnit: string;
+      orderWeightKg?: number;
+      row: ProcurementOrderItem;
+    }) => {
+      const matchedCatalog = allCatalogEntries.find(
+        c => c.id === entry.itemId && c.isProduct === entry.isProduct
+      );
+      const selectedObj = matchedCatalog || {
+        id: entry.itemId,
+        isProduct: entry.isProduct,
+        name: entry.name,
+        code: entry.code === '-' ? '' : entry.code,
+        accountId: '',
+        catalogUnit: entry.unit || 'واحد',
+        qtyPerPackage: entry.qtyPerPackage || 1,
+        weightPerPackage: entry.weightPerPackage || 1,
+        packWeight: entry.packWeight && entry.packWeight > 0 ? entry.packWeight : 1,
+        packageType: entry.packageType || entry.orderUnit || ''
+      };
+
+      const qtyVal = entry.row.qtyProposed > 0 ? entry.row.qtyProposed : 0;
+      const autoWeight =
+        qtyVal > 0
+          ? calculateOrderWeightKg(
+              qtyVal,
+              selectedObj.packWeight,
+              selectedObj.qtyPerPackage,
+              selectedObj.catalogUnit
+            )
+          : undefined;
+      const existingWeight =
+        entry.orderWeightKg !== undefined && entry.orderWeightKg > 0 ? entry.orderWeightKg : undefined;
+      const isManualWeight = Boolean(
+        existingWeight !== undefined &&
+          autoWeight !== undefined &&
+          Math.abs(existingWeight - autoWeight) > 0.0001
+      );
+
+      setEditingBasketLineId(entry.lineId);
+      setEntrySelectedItem(selectedObj);
+      setEntryItemQuery(selectedObj.name);
+      setEntryOrderUnit(resolveDefaultOrderUnit(selectedObj.catalogUnit, selectedObj.packageType));
+      setEntryQtyStr(qtyVal > 0 ? String(qtyVal) : '');
+      setEntryWeightKgStr(existingWeight !== undefined ? String(existingWeight) : '');
+      setEntryWeightManualOverride(isManualWeight);
+      setEntrySupplierId(entry.row.supplierId || '');
+      setEntryRowNotes(entry.row.rowNotes || '');
+      setEntryDropdownOpen(false);
+
+      window.setTimeout(() => {
+        try {
+          entryFormRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          entryQtyInputRef.current?.focus();
+          entryQtyInputRef.current?.select();
+        } catch {
+          // Ignore focus errors
+        }
+      }, 40);
+    },
+    [allCatalogEntries]
+  );
 
   const handleFastEnterSubmit = (e: React.KeyboardEvent) => {
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -1050,6 +1483,9 @@ export default function ProcurementManagement({
   }, [activeTab, editingOrderId, createStep, resetOrderForm, handleProceedToItemsStep, focusItemSearchInput]);
 
   const removeBasketRow = (lineId: string) => {
+    if (editingBasketLineId === lineId) {
+      resetEntryFields();
+    }
     const nextItems = basketItems.filter(x => x.lineId !== lineId);
     setBasketItems(nextItems);
     if (editingOrderId) {
@@ -1057,85 +1493,15 @@ export default function ProcurementManagement({
     }
   };
 
-  const updateBasketRowSupplier = (lineId: string, supplierId: string) => {
-    const nextItems = basketItems.map(row => {
-      if (row.lineId !== lineId) return row;
-      const isProduct = !!row.productId;
-      const itemId = isProduct ? row.productId! : row.rawMaterialId!;
-      const refObj = isProduct ? productMap[itemId] : rawItemMap[itemId];
-      const priceInfo = getLastPurchaseInfo(itemId, isProduct, supplierId || undefined);
-      const nextUnitCost = priceInfo.price;
-      return {
-        ...row,
-        supplierId: supplierId || undefined,
-        lastPurchasePrice: priceInfo.price,
-        lastPurchasePriceSource: priceInfo.source,
-        lastPurchaseDate: priceInfo.date,
-        estimatedCostPerUnit: nextUnitCost,
-        totalEstimatedCost: computeRowOrderTotal(row.qtyProposed, row.orderWeightKg, nextUnitCost, refObj?.unit)
-      };
-    });
-    setBasketItems(nextItems);
-    if (editingOrderId) persistOrderDraft(nextItems);
-  };
-
-  const updateBasketRowQty = (lineId: string, rawVal: string) => {
-    const t = rawVal.trim();
-    const safeQty = t ? Math.max(0, parseNumber(t)) : 0;
-    const nextItems = basketItems.map(row => {
-      if (row.lineId !== lineId) return row;
-      const isProduct = !!row.productId;
-      const itemId = isProduct ? row.productId! : row.rawMaterialId!;
-      const refObj = isProduct ? productMap[itemId] : rawItemMap[itemId];
-      return {
-        ...row,
-        qtyProposed: safeQty,
-        totalEstimatedCost: computeRowOrderTotal(safeQty, row.orderWeightKg, row.estimatedCostPerUnit, refObj?.unit)
-      };
-    });
-    setBasketItems(nextItems);
-    if (editingOrderId) persistOrderDraft(nextItems);
-  };
-
-  const updateBasketRowUnit = (lineId: string, orderUnit: string) => {
-    const nextItems = basketItems.map(row => (row.lineId === lineId ? { ...row, orderUnit } : row));
-    setBasketItems(nextItems);
-    if (editingOrderId) persistOrderDraft(nextItems);
-  };
-
-  const updateBasketRowWeight = (lineId: string, rawVal: string) => {
-    const t = rawVal.trim();
-    const parsed = t ? parseNumber(t) : NaN;
-    const nextWeight = Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
-    const nextItems = basketItems.map(row => {
-      if (row.lineId !== lineId) return row;
-      const isProduct = !!row.productId;
-      const itemId = isProduct ? row.productId! : row.rawMaterialId!;
-      const refObj = isProduct ? productMap[itemId] : rawItemMap[itemId];
-      return {
-        ...row,
-        orderWeightKg: nextWeight,
-        totalEstimatedCost: computeRowOrderTotal(row.qtyProposed, nextWeight, row.estimatedCostPerUnit, refObj?.unit)
-      };
-    });
-    setBasketItems(nextItems);
-    if (editingOrderId) persistOrderDraft(nextItems);
-  };
-
-  const updateBasketRowNotes = (lineId: string, rowNotes: string) => {
-    const nextItems = basketItems.map(row => (row.lineId === lineId ? { ...row, rowNotes } : row));
-    setBasketItems(nextItems);
-    if (editingOrderId) persistOrderDraft(nextItems);
-  };
-
-  // Enriched order rows for Step 3 table/cards
+  // Enriched order rows for Step 3 table/cards (ordered newest-added first)
   const enrichedBasketRows = useMemo(() => {
-    return basketItems.map(row => {
+    return [...basketItems].reverse().map(row => {
       const isProduct = !!row.productId;
       const itemId = isProduct ? row.productId! : row.rawMaterialId!;
       const refObj = isProduct ? productMap[itemId] : rawItemMap[itemId];
       const unit = refObj?.unit || 'واحد';
-      const orderUnit = row.orderUnit || resolveDefaultOrderUnit(unit, refObj?.packageType);
+      const orderUnit =
+        (refObj?.packageType || '').trim() || row.orderUnit || resolveDefaultOrderUnit(unit, refObj?.packageType);
       const suggestedSuppliers = getSuggestedSuppliersForItem(itemId, isProduct);
       const otherSuppliers = activeSuppliers.filter(s => !suggestedSuppliers.some(ms => ms.id === s.id));
       const liveLastPrice = getLastPurchaseInfo(itemId, isProduct, row.supplierId);
@@ -1148,6 +1514,11 @@ export default function ProcurementManagement({
         name: refObj?.name || 'کالای نامشخص',
         code: refObj?.code || '-',
         unit,
+        isCountable: isCountableUnit(unit),
+        packageType: refObj?.packageType || '',
+        qtyPerPackage: refObj?.qtyPerPackage || 1,
+        weightPerPackage: refObj?.weightPerPackage || 1,
+        packWeight: resolveItemPackWeight(refObj),
         orderUnit,
         orderWeightKg: row.orderWeightKg,
         suggestedSuppliers,
@@ -1180,7 +1551,9 @@ export default function ProcurementManagement({
   const draftTotals = useMemo(() => {
     const totalBill = enrichedBasketRows.reduce((acc, r) => acc + (r.row.totalEstimatedCost || 0), 0);
     const totalWeightKg =
-      Math.round(enrichedBasketRows.reduce((acc, r) => acc + (r.orderWeightKg || 0), 0) * 100) / 100;
+      Math.round(
+        enrichedBasketRows.reduce((acc, r) => acc + (!r.isCountable ? (r.orderWeightKg || 0) : 0), 0) * 100
+      ) / 100;
     const distinctSuppliers = new Set(enrichedBasketRows.map(r => r.row.supplierId).filter(Boolean)).size;
     return {
       rowCount: enrichedBasketRows.length,
@@ -1262,6 +1635,7 @@ export default function ProcurementManagement({
         const unit = refObj?.unit || 'واحد';
         const qtyPerPackage = refObj?.qtyPerPackage || 0;
         const weightPerPackage = refObj?.weightPerPackage || 0;
+        const packWeight = resolveItemPackWeight(refObj);
         const packageType = refObj?.packageType || '';
         const fallbackPriceInfo = getLastPurchaseInfo(itemId, isProduct, rowSupId || undefined);
         const unitCost = it.estimatedCostPerUnit || it.lastPurchasePrice || fallbackPriceInfo.price || 0;
@@ -1313,6 +1687,7 @@ export default function ProcurementManagement({
           carriedOverToOrderId: it.carriedOverToOrderId,
           qtyPerPackage,
           weightPerPackage,
+          packWeight,
           packageType,
           estimatedWeightKg: rowWeightKg || 0,
           rawLine: it
@@ -1527,6 +1902,20 @@ export default function ProcurementManagement({
     if (row.qtyProposed > 0) orderQtyParts.push(`${toPersianDigits(row.qtyProposed)} ${row.orderUnit}`);
     if (row.orderWeightKg && row.orderWeightKg > 0) orderQtyParts.push(`${toPersianDigits(row.orderWeightKg)} کیلو`);
 
+    const periodProds = (db.products || []).filter(p => p.periodId === activePeriodId);
+    const periodCats = (db.productCategories || []).filter(c => c.periodId === activePeriodId);
+    const linkedResale = findLinkedResaleProductsForOrderRow(periodProds, periodCats, row.rawLine);
+    const linkedSummaries = linkedResale.map(p => ({
+      id: p.id,
+      name: p.name,
+      salePrice: p.salePrice || 0,
+      latestConsumerPrice: getLatestConsumerPrice(p),
+      activePrices: getActiveConsumerPriceBatches(p).map(b => b.price),
+    }));
+    const prefillConsumerPrice =
+      row.rawLine.receivedConsumerPrice ??
+      linkedSummaries.find(s => s.latestConsumerPrice && s.latestConsumerPrice > 0)?.latestConsumerPrice;
+
     setReceiptModal({
       orderId: row.orderId,
       itemIndex: row.itemIndex,
@@ -1535,13 +1924,16 @@ export default function ProcurementManagement({
       qtyProposed: targetQty,
       orderQtyLabel: orderQtyParts.length > 0 ? orderQtyParts.join(' · ') : 'ثبت نشده',
       supplierName: row.supplierName,
-      packagingSummary: formatCatalogPackagingSummary(row.packageType, row.qtyPerPackage, row.weightPerPackage),
+      packagingSummary: formatCatalogPackagingSummary(row.packageType, row.qtyPerPackage, row.packWeight, row.unit),
       receivedQty: String(row.receivedQty ?? (targetQty > 0 ? targetQty : '')),
       receivedBy: row.receivedBy || currentUserName || '',
       receivedAt: row.receivedAt || todayJalali,
       receiptNotes: row.receiptNotes || '',
       alreadyReceived: row.itemStatus === 'received',
-      isOrderActive: row.isOrderActive
+      isOrderActive: row.isOrderActive,
+      linkedResaleProducts: linkedSummaries,
+      consumerPriceStr: prefillConsumerPrice && prefillConsumerPrice > 0 ? formatWithCommas(prefillConsumerPrice) : '',
+      deactivatePreviousConsumerPrices: false,
     });
   };
 
@@ -1558,19 +1950,48 @@ export default function ProcurementManagement({
       return;
     }
 
+    const hasLinkedResale = receiptModal.linkedResaleProducts.length > 0;
+    const enteredConsumerPrice = hasLinkedResale ? Math.round(parseNumber(receiptModal.consumerPriceStr)) : 0;
+    if (hasLinkedResale && enteredConsumerPrice <= 0) {
+      showToast('warning', 'برای کالای بازرگانی متصل به محصول فروش، ثبت یا تایید قیمت مصرف‌کننده الزامی است.');
+      return;
+    }
+
+    const prevConsumerPrice = hasLinkedResale
+      ? receiptModal.linkedResaleProducts.find(lp => lp.latestConsumerPrice && lp.latestConsumerPrice > 0)?.latestConsumerPrice
+      : undefined;
+    const consumerPriceChanged = Boolean(
+      hasLinkedResale &&
+      prevConsumerPrice !== undefined &&
+      prevConsumerPrice > 0 &&
+      prevConsumerPrice !== enteredConsumerPrice
+    );
+
+    const receiptDateStr = receiptModal.receivedAt || todayJalali;
+    const receiverName = receiptModal.receivedBy.trim();
+    let capturedLineId: string | undefined;
+
     const updatedOrders = (db.procurementOrders || []).map(o => {
       if (o.id !== receiptModal.orderId) return o;
       const updatedItems = o.items.map((it, idx) => {
         if (idx !== receiptModal.itemIndex) return it;
+        capturedLineId = it.lineId;
         return {
           ...it,
           itemStatus: 'received' as ProcurementItemStatus,
           isReceived: true,
-          purchasedAt: it.purchasedAt || receiptModal.receivedAt || todayJalali,
+          purchasedAt: it.purchasedAt || receiptDateStr,
           receivedQty: actualQty,
-          receivedBy: receiptModal.receivedBy.trim(),
-          receivedAt: receiptModal.receivedAt || todayJalali,
-          receiptNotes: receiptModal.receiptNotes.trim() || undefined
+          receivedBy: receiverName,
+          receivedAt: receiptDateStr,
+          receiptNotes: receiptModal.receiptNotes.trim() || undefined,
+          ...(hasLinkedResale
+            ? {
+                receivedConsumerPrice: enteredConsumerPrice,
+                previousConsumerPrice: prevConsumerPrice,
+                consumerPriceChanged,
+              }
+            : {}),
         };
       });
       return {
@@ -1581,10 +2002,76 @@ export default function ProcurementManagement({
       };
     });
 
-    onUpdateDb({ ...db, procurementOrders: updatedOrders });
+    // Update linked resale products' consumerPrice & consumerPriceBatches WITHOUT modifying salePrice
+    let updatedProducts = db.products;
+    if (hasLinkedResale && enteredConsumerPrice > 0) {
+      const linkedIds = new Set(receiptModal.linkedResaleProducts.map(lp => lp.id));
+      updatedProducts = (db.products || []).map(p => {
+        if (!linkedIds.has(p.id)) return p;
+        const existingBatches: ProductConsumerPriceBatch[] = Array.isArray(p.consumerPriceBatches)
+          ? p.consumerPriceBatches
+          : (p.consumerPrice && p.consumerPrice > 0
+              ? [{
+                  id: `cpb_legacy_${p.id}`,
+                  price: p.consumerPrice,
+                  recordedAt: receiptDateStr,
+                  isActive: true,
+                  notes: 'قیمت مصرف‌کننده قبلی',
+                }]
+              : []);
+
+        const baseBatches = receiptModal.deactivatePreviousConsumerPrices
+          ? existingBatches.map(b => ({ ...b, isActive: false }))
+          : existingBatches;
+
+        const matchingActiveIdx = baseBatches.findIndex(
+          b => b.isActive && Math.round(Number(b.price)) === enteredConsumerPrice
+        );
+
+        let nextBatches: ProductConsumerPriceBatch[];
+        if (matchingActiveIdx >= 0) {
+          nextBatches = baseBatches.map((b, i) =>
+            i === matchingActiveIdx
+              ? {
+                  ...b,
+                  recordedAt: receiptDateStr,
+                  recordedBy: receiverName,
+                  orderId: receiptModal.orderId,
+                  orderLineId: capturedLineId,
+                  notes: receiptModal.receiptNotes.trim() || b.notes || 'تایید قیمت هنگام تحویل کالا',
+                }
+              : b
+          );
+        } else {
+          nextBatches = [
+            ...baseBatches,
+            {
+              id: `cpb_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              price: enteredConsumerPrice,
+              recordedAt: receiptDateStr,
+              recordedBy: receiverName,
+              orderId: receiptModal.orderId,
+              orderLineId: capturedLineId,
+              isActive: true,
+              notes: receiptModal.receiptNotes.trim() || 'ثبت هنگام تایید تحویل کالا',
+            },
+          ];
+        }
+
+        return {
+          ...p,
+          consumerPrice: enteredConsumerPrice,
+          consumerPriceBatches: nextBatches,
+        };
+      });
+    }
+
+    onUpdateDb({ ...db, procurementOrders: updatedOrders, products: updatedProducts });
     showToast(
       'success',
-      `دریافت «${receiptModal.itemName}» به مقدار ${toPersianDigits(actualQty)} ${receiptModal.unit} توسط ${receiptModal.receivedBy.trim()} ثبت شد.`
+      hasLinkedResale
+        ? `دریافت «${receiptModal.itemName}» ثبت و قیمت مصرف‌کننده ${toPersianDigits(formatWithCommas(enteredConsumerPrice))} ریال ${consumerPriceChanged ? '(پارت جدید)' : '(تایید شد)'} ذخیره گردید.`
+        : `دریافت «${receiptModal.itemName}» به مقدار ${toPersianDigits(actualQty)} ${receiptModal.unit} توسط ${receiverName} ثبت شد.`
     );
     setReceiptModal(null);
   };
@@ -1715,7 +2202,7 @@ export default function ProcurementManagement({
       x.orderUnit,
       x.orderWeightKg && x.orderWeightKg > 0 ? String(x.orderWeightKg) : '',
       x.unit,
-      formatCatalogPackagingSummary(x.packageType, x.qtyPerPackage, x.weightPerPackage),
+      formatCatalogPackagingSummary(x.packageType, x.qtyPerPackage, x.packWeight, x.unit),
       String(x.estimatedCostPerUnit),
       String(x.totalEstimatedCost),
       x.rawLine.rowNotes || '',
@@ -1744,7 +2231,7 @@ export default function ProcurementManagement({
         const supId = resolveOrderRowSupplierId(order, it);
         const sup = supId ? supplierMap[supId] : undefined;
         const unit = refObj?.unit || 'واحد';
-        const pkgSummary = formatCatalogPackagingSummary(refObj?.packageType, refObj?.qtyPerPackage, refObj?.weightPerPackage);
+        const pkgSummary = formatCatalogPackagingSummary(refObj?.packageType, refObj?.qtyPerPackage, resolveItemPackWeight(refObj), unit);
         const status = resolveLineStatus(it);
         const statusText =
           status === 'received'
@@ -1880,7 +2367,7 @@ export default function ProcurementManagement({
           <tbody>
             ${filteredReportRows
               .map(row => {
-                const pkgSummary = formatCatalogPackagingSummary(row.packageType, row.qtyPerPackage, row.weightPerPackage);
+                const pkgSummary = formatCatalogPackagingSummary(row.packageType, row.qtyPerPackage, row.packWeight, row.unit);
                 return `
               <tr>
                 <td style="padding: 7px; border: 1px solid #cbd5e1;">
@@ -2158,7 +2645,7 @@ export default function ProcurementManagement({
                 </div>
                 {editingOrderId && (
                   <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
-                    سند شماره {editingOrderId.slice(-6)}
+                    سند شماره {toPersianDigits(editingOrderId.slice(-6))}
                   </span>
                 )}
               </div>
@@ -2268,7 +2755,7 @@ export default function ProcurementManagement({
                     </h3>
                     {editingOrderId && (
                       <span className="text-[11px] font-mono text-emerald-700 dark:text-emerald-400 font-semibold whitespace-nowrap">
-                        ذخیره خودکار · #{editingOrderId.slice(-6)}
+                        ذخیره خودکار · #{toPersianDigits(editingOrderId.slice(-6))}
                       </span>
                     )}
                   </div>
@@ -2320,19 +2807,48 @@ export default function ProcurementManagement({
                 </div>
               </div>
 
-              {/* STEP 2: FOCAL SINGLE-ITEM FAST ENTRY WORKBENCH */}
+              {/* STEP 2: FOCAL SINGLE-ITEM FAST ENTRY & ROW EDIT WORKBENCH */}
+              {(() => {
+                const entryIsCountable = entrySelectedItem ? isCountableUnit(entrySelectedItem.catalogUnit) : false;
+                return (
               <form
+                ref={entryFormRef}
                 onSubmit={handleAddEntryItem}
-                className="bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 sm:p-5 space-y-4"
+                className={`rounded-2xl p-4 sm:p-5 space-y-4 border transition-colors ${
+                  editingBasketLineId
+                    ? 'bg-sky-50/70 dark:bg-sky-950/20 border-sky-400 dark:border-sky-500/50'
+                    : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800'
+                }`}
               >
-                <div className="flex flex-wrap items-baseline justify-between gap-2">
-                  <h4 className="text-xs sm:text-sm font-extrabold text-slate-900 dark:text-white tracking-tight">
-                    ۲. افزودن کالا به ردیف‌های سفارش
-                  </h4>
-                  {!entrySelectedItem && (
-                    <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                      با انتخاب کالا و زدن Enter ردیف بلافاصله ذخیره می‌شود
-                    </span>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h4 className="text-xs sm:text-sm font-extrabold text-slate-900 dark:text-white tracking-tight">
+                      {editingBasketLineId ? '۲. ویرایش ردیف سفارش' : '۲. افزودن کالا به ردیف‌های سفارش'}
+                    </h4>
+                    {editingBasketLineId && entrySelectedItem && (
+                      <span className="px-2 py-0.5 rounded-lg bg-sky-100 dark:bg-sky-500/20 border border-sky-300 dark:border-sky-500/40 text-[10.5px] font-bold text-sky-800 dark:text-sky-300">
+                        در حال ویرایش: {entrySelectedItem.name}
+                      </span>
+                    )}
+                  </div>
+                  {editingBasketLineId ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        resetEntryFields();
+                        focusItemSearchInput(false);
+                      }}
+                      className="px-3 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                      <span>انصراف از ویرایش</span>
+                    </button>
+                  ) : (
+                    !entrySelectedItem && (
+                      <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                        با انتخاب کالا و زدن Enter ردیف بلافاصله ذخیره می‌شود
+                      </span>
+                    )
                   )}
                 </div>
 
@@ -2453,7 +2969,7 @@ export default function ProcurementManagement({
                                   {catItem.name}
                                 </div>
                                 <div className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                                  {catItem.code && <span className="font-mono">{catItem.code}</span>}
+                                  {catItem.code && <span className="font-mono">{toPersianDigits(catItem.code)}</span>}
                                   <span>{catItem.isProduct ? 'محصول آماده' : 'ماده اولیه'}</span>
                                   <span>· واحد کالا: <strong className="text-slate-700 dark:text-slate-200">{catItem.catalogUnit}</strong></span>
                                   {catItem.packageType && (
@@ -2475,39 +2991,108 @@ export default function ProcurementManagement({
                   )}
                 </div>
 
-                {/* Selected Item Read-Only Packaging & Catalog Metadata Strip */}
-                {entrySelectedItem && (
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs">
-                    <div className="min-w-0">
-                      <span className="block text-[10.5px] text-slate-500 dark:text-slate-400">واحد کالا</span>
-                      <span className="font-bold text-sky-700 dark:text-sky-300 mt-0.5 block truncate">
-                        {entrySelectedItem.catalogUnit}
-                      </span>
-                    </div>
-                    <div className="min-w-0">
-                      <span className="block text-[10.5px] text-slate-500 dark:text-slate-400">نوع بسته‌بندی</span>
-                      <span className="font-bold text-slate-900 dark:text-slate-100 mt-0.5 block truncate">
-                        {entrySelectedItem.packageType || '—'}
-                      </span>
-                    </div>
-                    <div className="min-w-0">
-                      <span className="block text-[10.5px] text-slate-500 dark:text-slate-400">تعداد در بسته</span>
-                      <span className="font-mono font-bold text-slate-900 dark:text-slate-100 tabular-nums mt-0.5 block">
-                        {entrySelectedItem.qtyPerPackage > 0 ? toPersianDigits(entrySelectedItem.qtyPerPackage) : '—'}
-                      </span>
-                    </div>
-                    <div className="min-w-0">
-                      <span className="block text-[10.5px] text-slate-500 dark:text-slate-400">وزن بسته</span>
-                      <span className="font-mono font-bold text-slate-900 dark:text-slate-100 tabular-nums mt-0.5 block">
-                        {entrySelectedItem.weightPerPackage > 0
-                          ? `${toPersianDigits(entrySelectedItem.weightPerPackage)} کیلو`
-                          : '—'}
-                      </span>
-                    </div>
-                  </div>
-                )}
+                {/* Compact Selected Item Info + Quick Edit Button (matching Inventory Stock Count item strip, live-updated) */}
+                {entrySelectedItem && (() => {
+                  const liveRawRef = !entrySelectedItem.isProduct ? rawItemMap[entrySelectedItem.id] : undefined;
+                  const liveProdRef = entrySelectedItem.isProduct ? productMap[entrySelectedItem.id] : undefined;
+                  const liveCode = liveRawRef?.code ?? liveProdRef?.code ?? entrySelectedItem.code;
+                  const liveUnit = liveRawRef?.unit ?? liveProdRef?.unit ?? entrySelectedItem.catalogUnit;
+                  const livePackageType = liveRawRef?.packageType ?? liveProdRef?.packageType ?? entrySelectedItem.packageType;
+                  const liveQtyPerPkg =
+                    (liveRawRef?.qtyPerPackage ?? liveProdRef?.qtyPerPackage ?? entrySelectedItem.qtyPerPackage) || 1;
+                  const livePackWeight = liveRawRef
+                    ? resolveItemPackWeight(liveRawRef)
+                    : liveProdRef
+                    ? resolveItemPackWeight(liveProdRef)
+                    : entrySelectedItem.packWeight || 1;
+                  const livePrice = liveRawRef
+                    ? Number(liveRawRef.price) || entryLastPriceInfo.price || 0
+                    : liveProdRef
+                    ? entryLastPriceInfo.price || Number(liveProdRef.purchaseCost ?? liveProdRef.salePrice) || 0
+                    : entryLastPriceInfo.price || 0;
+                  const liveWarehouse = liveRawRef?.warehouse || '';
+                  const selectedIsCountable = isCountableUnit(liveUnit);
+                  const totalPkgVal = calculateItemPackageTotalWeight(liveQtyPerPkg, livePackWeight, liveUnit);
 
-                {/* Row 2: Quantity, Order Unit, Order Weight (kg), Last Price (RO), Order Total (RO) */}
+                  return (
+                    <div className="bg-slate-50/90 dark:bg-zinc-950/80 border border-slate-200 dark:border-zinc-800/90 px-3 py-2 rounded-xl flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 text-[11px] text-slate-600 dark:text-zinc-400">
+                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 font-mono">
+                        <span>
+                          کد:{' '}
+                          <strong className="text-slate-900 dark:text-zinc-200">
+                            {liveCode ? toPersianDigits(liveCode) : '—'}
+                          </strong>
+                        </span>
+                        <span className="text-slate-300 dark:text-zinc-700">|</span>
+                        <span>
+                          واحد:{' '}
+                          <strong className="text-slate-900 dark:text-zinc-200 font-sans">
+                            {liveUnit || '—'}
+                          </strong>
+                        </span>
+                        <span className="text-slate-300 dark:text-zinc-700">|</span>
+                        <span>
+                          واحد خرید:{' '}
+                          <strong className="text-slate-900 dark:text-zinc-200 font-sans">
+                            {livePackageType || 'تعیین نشده'}
+                          </strong>
+                        </span>
+                        <span className="text-slate-300 dark:text-zinc-700">|</span>
+                        <span>
+                          تعداد/وزن در بسته:{' '}
+                          <strong className="text-slate-900 dark:text-zinc-200">
+                            {toPersianDigits(liveQtyPerPkg)}
+                          </strong>
+                        </span>
+                        {isWeightKgUnit(liveUnit) && (
+                          <>
+                            <span className="text-slate-300 dark:text-zinc-700">|</span>
+                            <span>
+                              وزن هر بسته:{' '}
+                              <strong className="text-amber-700 dark:text-amber-300">
+                                {toPersianDigits(livePackWeight)} کیلو
+                              </strong>
+                            </span>
+                          </>
+                        )}
+                        <span className="text-slate-300 dark:text-zinc-700">|</span>
+                        <span>
+                          {selectedIsCountable ? 'تعداد کالا:' : 'وزن کالا:'}{' '}
+                          <strong className="text-sky-700 dark:text-sky-300">
+                            {toPersianDigits(totalPkgVal)}{' '}
+                            {selectedIsCountable ? 'عدد' : (liveUnit === 'کیلویی' ? 'کیلو' : liveUnit)}
+                          </strong>
+                        </span>
+                        <span className="text-slate-300 dark:text-zinc-700">|</span>
+                        <span>
+                          فی:{' '}
+                          <strong className="text-emerald-700 dark:text-emerald-400">
+                            {toPersianDigits(formatWithCommas(livePrice))} ریال
+                          </strong>
+                        </span>
+                        <span className="text-slate-300 dark:text-zinc-700">|</span>
+                        <span>
+                          انبار:{' '}
+                          <strong className="text-amber-700 dark:text-amber-300 font-sans">
+                            {liveWarehouse || 'تعیین نشده'}
+                          </strong>
+                        </span>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => openQuickEditItemModal(entrySelectedItem.id, entrySelectedItem.isProduct)}
+                        className="px-2.5 py-1 bg-white dark:bg-zinc-900 hover:bg-rose-50 dark:hover:bg-rose-950/50 text-rose-600 dark:text-rose-400 hover:text-rose-700 dark:hover:text-rose-300 border border-rose-200 dark:border-zinc-700/80 hover:border-rose-400 dark:hover:border-rose-500/60 rounded-lg text-[10.5px] font-bold flex items-center gap-1 transition-all cursor-pointer shrink-0"
+                        title="ویرایش سریع واحد خرید، تعداد/وزن در بسته و وزن هر بسته"
+                      >
+                        <Pencil className="h-3 w-3" />
+                        <span>ویرایش کالا</span>
+                      </button>
+                    </div>
+                  );
+                })()}
+
+                {/* Row 2: Quantity, Order Unit (Read-Only Purchase Unit), Order Weight/Count (Auto + Editable), Last Price (RO), Order Total (RO) */}
                 <div className="grid grid-cols-2 sm:grid-cols-6 lg:grid-cols-12 gap-3">
                   <div className="col-span-1 sm:col-span-2 lg:col-span-2">
                     <label htmlFor="entry-qty-inp" className="block text-[11.5px] font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
@@ -2521,36 +3106,54 @@ export default function ProcurementManagement({
                       enterKeyHint="done"
                       onFocus={handleFocus}
                       onKeyDown={handleFastEnterSubmit}
-                      value={entryQtyStr}
-                      onChange={e => setEntryQtyStr(e.target.value)}
-                      placeholder="اختیاری"
+                      value={toPersianDigits(entryQtyStr)}
+                      onChange={e => handleEntryQtyChange(toEnglishDigits(e.target.value))}
+                      placeholder="تعداد واحد خرید"
                       className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono font-bold text-center text-sm text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none focus:border-rose-500 focus-visible:ring-2 focus-visible:ring-rose-500/25 tabular-nums transition-colors"
                     />
                   </div>
 
                   <div className="col-span-1 sm:col-span-2 lg:col-span-2">
-                    <label htmlFor="entry-unit-sel" className="block text-[11.5px] font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
-                      واحد سفارش
-                    </label>
-                    <select
+                    <span className="block text-[11.5px] font-semibold text-slate-500 dark:text-slate-400 mb-1.5">
+                      واحد سفارش (واحد خرید)
+                    </span>
+                    <div
                       id="entry-unit-sel"
-                      value={entryOrderUnit}
-                      onChange={e => setEntryOrderUnit(e.target.value)}
-                      onKeyDown={handleFastEnterSubmit}
-                      className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-bold text-slate-900 dark:text-white focus:outline-none focus:border-rose-500 focus-visible:ring-2 focus-visible:ring-rose-500/25 transition-colors"
+                      className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-100/80 dark:bg-slate-900/70 text-xs font-extrabold text-slate-800 dark:text-slate-200 flex items-center justify-center text-center select-none"
+                      title="بر اساس واحد خرید کالا در شناسنامه (از دکمه ویرایش سریع قابل تغییر است)"
                     >
-                      {ORDER_UNIT_OPTIONS.map(u => (
-                        <option key={u} value={u}>
-                          {u}
-                        </option>
-                      ))}
-                    </select>
+                      {entrySelectedItem
+                        ? resolveDefaultOrderUnit(entrySelectedItem.catalogUnit, entrySelectedItem.packageType)
+                        : '—'}
+                    </div>
                   </div>
 
                   <div className="col-span-1 sm:col-span-2 lg:col-span-2">
-                    <label htmlFor="entry-kg-inp" className="block text-[11.5px] font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
-                      کیلو سفارش
-                    </label>
+                    <div className="flex items-center justify-between gap-1 mb-1.5">
+                      <label htmlFor="entry-kg-inp" className="block text-[11.5px] font-semibold text-slate-700 dark:text-slate-300">
+                        {entryIsCountable ? 'تعداد سفارش' : 'کیلو سفارش'}
+                      </label>
+                      {entrySelectedItem && entryWeightManualOverride && entryParsedQty > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const autoKg = calculateOrderWeightKg(
+                              entryParsedQty,
+                              entrySelectedItem.packWeight,
+                              entrySelectedItem.qtyPerPackage,
+                              entrySelectedItem.catalogUnit
+                            );
+                            setEntryWeightKgStr(autoKg !== undefined ? String(autoKg) : '');
+                            setEntryWeightManualOverride(false);
+                          }}
+                          className="text-[10px] font-bold text-sky-600 dark:text-sky-400 hover:underline inline-flex items-center gap-0.5 cursor-pointer"
+                          title="بازگردانی به مقدار محاسبه‌شده خودکار"
+                        >
+                          <RotateCcw className="h-2.5 w-2.5" />
+                          <span>محاسبه</span>
+                        </button>
+                      )}
+                    </div>
                     <input
                       id="entry-kg-inp"
                       type="text"
@@ -2558,11 +3161,21 @@ export default function ProcurementManagement({
                       enterKeyHint="done"
                       onFocus={handleFocus}
                       onKeyDown={handleFastEnterSubmit}
-                      value={entryWeightKgStr}
-                      onChange={e => setEntryWeightKgStr(e.target.value)}
-                      placeholder="اختیاری"
+                      value={toPersianDigits(entryWeightKgStr)}
+                      onChange={e => {
+                        setEntryWeightKgStr(toEnglishDigits(e.target.value));
+                        setEntryWeightManualOverride(true);
+                      }}
+                      placeholder="محاسبه خودکار"
                       className="w-full min-h-[44px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono font-bold text-center text-sm text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none focus:border-rose-500 focus-visible:ring-2 focus-visible:ring-rose-500/25 tabular-nums transition-colors"
                     />
+                    {entrySelectedItem && entryParsedQty > 0 && (
+                      <div className="text-[9.5px] text-slate-500 dark:text-slate-400 mt-1 text-center font-mono tabular-nums truncate">
+                        {entryIsCountable
+                          ? `${toPersianDigits(entryParsedQty)} × ${toPersianDigits(entrySelectedItem.qtyPerPackage || 1)} (تعداد / وزن در بسته)`
+                          : `${toPersianDigits(entryParsedQty)} × ${toPersianDigits(entrySelectedItem.qtyPerPackage || 1)} × ${toPersianDigits(entrySelectedItem.packWeight || 1)} (وزن بسته)`}
+                      </div>
+                    )}
                   </div>
 
                   <div className="col-span-1 sm:col-span-3 lg:col-span-3">
@@ -2588,7 +3201,7 @@ export default function ProcurementManagement({
 
                   <div className="col-span-2 sm:col-span-3 lg:col-span-3">
                     <span className="block text-[11.5px] font-semibold text-slate-500 dark:text-slate-400 mb-1.5">
-                      مبلغ سفارش (کیلو × فی)
+                      {entryIsCountable ? 'مبلغ سفارش (تعداد × فی)' : 'مبلغ سفارش (کیلو × فی)'}
                     </span>
                     <div className="min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center justify-between gap-2">
                       <span className="font-mono font-extrabold text-sm text-slate-900 dark:text-white tabular-nums">
@@ -2599,7 +3212,7 @@ export default function ProcurementManagement({
                   </div>
                 </div>
 
-                {/* Row 3: Supplier Combobox, Notes, Primary Add Button */}
+                {/* Row 3: Supplier Combobox, Notes, Primary Add / Save Button */}
                 <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
                   <div className="sm:col-span-5 lg:col-span-4">
                     <label className="block text-[11.5px] font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
@@ -2635,14 +3248,29 @@ export default function ProcurementManagement({
                   <div className="sm:col-span-12 lg:col-span-2">
                     <button
                       type="submit"
-                      className="w-full min-h-[44px] px-5 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs sm:text-sm font-extrabold flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap transition-colors"
+                      className={`w-full min-h-[44px] px-5 py-2.5 rounded-xl text-white text-xs sm:text-sm font-extrabold flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap transition-colors ${
+                        editingBasketLineId
+                          ? 'bg-sky-600 hover:bg-sky-500'
+                          : 'bg-rose-600 hover:bg-rose-500'
+                      }`}
                     >
-                      <Plus className="h-4 w-4 shrink-0" />
-                      <span>افزودن</span>
+                      {editingBasketLineId ? (
+                        <>
+                          <Check className="h-4 w-4 shrink-0" />
+                          <span>ذخیره تغییرات</span>
+                        </>
+                      ) : (
+                        <>
+                          <Plus className="h-4 w-4 shrink-0" />
+                          <span>افزودن</span>
+                        </>
+                      )}
                     </button>
                   </div>
                 </div>
               </form>
+                );
+              })()}
 
               {/* ORDER ROWS LEDGER — FLAT, CLEAN, INLINE-EDITABLE, AUTO-SAVED */}
               <div className="space-y-3 pt-1">
@@ -2727,35 +3355,39 @@ export default function ProcurementManagement({
                   </div>
                 ) : (
                   <>
-                    {/* Desktop High-Density Enterprise Ledger Table */}
+                    {/* Desktop Read-Only Enterprise Ledger Table (Newest First, Edit via Top Form) */}
                     <div className="hidden lg:block overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950">
-                      <table className="w-full text-right border-collapse min-w-[1040px]">
+                      <table className="w-full text-right border-collapse min-w-[980px]">
                         <thead>
                           <tr className="bg-slate-50 dark:bg-slate-900 text-slate-600 dark:text-slate-400 text-[11px] font-bold border-b border-slate-200 dark:border-slate-800">
-                            <th className="py-3 px-2.5 text-center w-[3%]">#</th>
-                            <th className="py-3 px-3 w-[20%]">نام کالا</th>
+                            <th className="py-3 px-2.5 text-center w-[4%]">#</th>
+                            <th className="py-3 px-3 w-[22%]">نام کالا</th>
                             <th className="py-3 px-2 text-center w-[8%]">مقدار</th>
-                            <th className="py-3 px-2 text-center w-[9%]">واحد</th>
-                            <th className="py-3 px-2 text-center w-[8%]">کیلو</th>
+                            <th className="py-3 px-2 text-center w-[8%]">واحد</th>
+                            <th className="py-3 px-2 text-center w-[10%]">کیلو / تعداد</th>
                             <th className="py-3 px-3 text-left w-[11%]">فی آخرین قیمت</th>
                             <th className="py-3 px-3 text-left w-[11%]">مبلغ سفارش</th>
-                            <th className="py-3 px-2 w-[15%]">تامین‌کننده</th>
-                            <th className="py-3 px-2 w-[12%]">توضیحات</th>
-                            <th className="py-3 px-2 text-center w-[3%]">حذف</th>
+                            <th className="py-3 px-2.5 w-[12%]">تامین‌کننده</th>
+                            <th className="py-3 px-2.5 w-[8%]">توضیحات</th>
+                            <th className="py-3 px-2 text-center w-[6%]">عملیات</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-xs">
                           {filteredBasketRows.map((entry, idx) => {
-                            const hasAssignedSuppliers = entry.suggestedSuppliers.length > 0;
-                            const savedSupplierFallback =
-                              hasAssignedSuppliers &&
-                              entry.row.supplierId &&
-                              !entry.suggestedSuppliers.some(s => s.id === entry.row.supplierId)
-                                ? supplierMap[entry.row.supplierId]
-                                : undefined;
+                            const supName = entry.row.supplierId
+                              ? supplierMap[entry.row.supplierId]?.name || 'بدون تامین‌کننده'
+                              : 'بدون تامین‌کننده';
+                            const isBeingEdited = editingBasketLineId === entry.lineId;
 
                             return (
-                              <tr key={entry.lineId} className="group hover:bg-slate-50 dark:hover:bg-slate-900/60 transition-colors">
+                              <tr
+                                key={entry.lineId}
+                                className={`transition-colors ${
+                                  isBeingEdited
+                                    ? 'bg-sky-50/80 dark:bg-sky-950/35'
+                                    : 'hover:bg-slate-50 dark:hover:bg-slate-900/60'
+                                }`}
+                              >
                                 <td className="py-2.5 px-2.5 text-center font-mono text-[11px] text-slate-500 tabular-nums">
                                   {toPersianDigits(idx + 1)}
                                 </td>
@@ -2765,9 +3397,13 @@ export default function ProcurementManagement({
                                     {entry.name}
                                   </div>
                                   <div className="text-[10.5px] text-slate-500 mt-0.5 flex flex-wrap items-center gap-x-1.5">
-                                    <span className="font-mono">{entry.code}</span>
+                                    <span className="font-mono">{toPersianDigits(entry.code)}</span>
                                     <span aria-hidden="true">·</span>
-                                    <span>واحد کالا: {entry.unit}</span>
+                                    <span>
+                                      {entry.isCountable
+                                        ? `${toPersianDigits(entry.qtyPerPackage)} عدد در بسته`
+                                        : `${toPersianDigits(entry.qtyPerPackage)} در بسته × وزن بسته ${toPersianDigits(entry.packWeight)} کیلو`}
+                                    </span>
                                     {entry.row.carriedOverFromTitle && (
                                       <>
                                         <span aria-hidden="true">·</span>
@@ -2779,47 +3415,30 @@ export default function ProcurementManagement({
                                   </div>
                                 </td>
 
-                                <td className="py-2 px-1.5">
-                                  <input
-                                    type="text"
-                                    inputMode="decimal"
-                                    onFocus={handleFocus}
-                                    value={entry.row.qtyProposed > 0 ? String(entry.row.qtyProposed) : ''}
-                                    onChange={e => updateBasketRowQty(entry.lineId, e.target.value)}
-                                    placeholder="—"
-                                    className="w-full min-h-[34px] px-2 py-1 rounded-lg border border-transparent hover:border-slate-300 dark:hover:border-slate-700 focus:border-rose-500 bg-transparent focus:bg-white dark:focus:bg-slate-900 font-mono font-bold text-center text-xs text-slate-900 dark:text-white tabular-nums focus:outline-none transition-colors"
-                                  />
+                                <td className="py-2.5 px-2 text-center font-mono font-bold text-slate-900 dark:text-white tabular-nums">
+                                  {entry.row.qtyProposed > 0 ? toPersianDigits(entry.row.qtyProposed) : '—'}
                                 </td>
 
-                                <td className="py-2 px-1.5">
-                                  <select
-                                    value={entry.orderUnit}
-                                    onChange={e => updateBasketRowUnit(entry.lineId, e.target.value)}
-                                    className="w-full min-h-[34px] px-2 py-1 rounded-lg border border-transparent hover:border-slate-300 dark:hover:border-slate-700 focus:border-rose-500 bg-transparent focus:bg-white dark:focus:bg-slate-900 text-xs font-semibold text-slate-900 dark:text-slate-100 focus:outline-none cursor-pointer transition-colors"
+                                <td className="py-2.5 px-2 text-center">
+                                  <span
+                                    className="inline-flex items-center justify-center px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-[11px] font-bold text-slate-700 dark:text-slate-300"
+                                    title="واحد خرید کالا"
                                   >
-                                    {ORDER_UNIT_OPTIONS.map(u => (
-                                      <option key={u} value={u} className="bg-white dark:bg-slate-900 text-slate-900 dark:text-white">
-                                        {u}
-                                      </option>
-                                    ))}
-                                    {!ORDER_UNIT_OPTIONS.includes(entry.orderUnit as any) && (
-                                      <option value={entry.orderUnit} className="bg-white dark:bg-slate-900 text-slate-900 dark:text-white">
-                                        {entry.orderUnit}
-                                      </option>
-                                    )}
-                                  </select>
+                                    {entry.orderUnit}
+                                  </span>
                                 </td>
 
-                                <td className="py-2 px-1.5">
-                                  <input
-                                    type="text"
-                                    inputMode="decimal"
-                                    onFocus={handleFocus}
-                                    value={entry.orderWeightKg !== undefined && entry.orderWeightKg > 0 ? String(entry.orderWeightKg) : ''}
-                                    onChange={e => updateBasketRowWeight(entry.lineId, e.target.value)}
-                                    placeholder="—"
-                                    className="w-full min-h-[34px] px-2 py-1 rounded-lg border border-transparent hover:border-slate-300 dark:hover:border-slate-700 focus:border-rose-500 bg-transparent focus:bg-white dark:focus:bg-slate-900 font-mono font-bold text-center text-xs text-slate-900 dark:text-white tabular-nums focus:outline-none transition-colors"
-                                  />
+                                <td className="py-2.5 px-2 text-center font-mono font-bold tabular-nums">
+                                  {entry.orderWeightKg !== undefined && entry.orderWeightKg > 0 ? (
+                                    <span className="text-sky-700 dark:text-sky-400">
+                                      {toPersianDigits(entry.orderWeightKg)}{' '}
+                                      <span className="font-sans text-[10px] font-semibold">
+                                        {entry.isCountable ? 'عدد' : 'کیلو'}
+                                      </span>
+                                    </span>
+                                  ) : (
+                                    <span className="text-slate-400 dark:text-slate-500">—</span>
+                                  )}
                                 </td>
 
                                 <td className="py-2.5 px-3 text-left font-mono">
@@ -2837,55 +3456,39 @@ export default function ProcurementManagement({
                                   {toPersianDigits(formatWithCommas(entry.row.totalEstimatedCost))}
                                 </td>
 
-                                <td className="py-2 px-1.5">
-                                  <select
-                                    value={entry.row.supplierId || ''}
-                                    onChange={e => updateBasketRowSupplier(entry.lineId, e.target.value)}
-                                    className="w-full min-h-[34px] px-2 py-1 rounded-lg border border-transparent hover:border-slate-300 dark:hover:border-slate-700 focus:border-rose-500 bg-transparent focus:bg-white dark:focus:bg-slate-900 text-[11.5px] font-semibold text-slate-800 dark:text-slate-200 focus:outline-none cursor-pointer transition-colors"
-                                  >
-                                    <option value="" className="bg-white dark:bg-slate-900 text-slate-900 dark:text-white">بدون تامین‌کننده</option>
-                                    {savedSupplierFallback && (
-                                      <option value={savedSupplierFallback.id} className="bg-white dark:bg-slate-900 text-slate-900 dark:text-white">
-                                        {savedSupplierFallback.name}
-                                      </option>
-                                    )}
-                                    {hasAssignedSuppliers && (
-                                      <optgroup label="تامین‌کنندگان کالا" className="bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300">
-                                        {entry.suggestedSuppliers.map(s => (
-                                          <option key={s.id} value={s.id} className="bg-white dark:bg-slate-900 text-slate-900 dark:text-white">{s.name}</option>
-                                        ))}
-                                      </optgroup>
-                                    )}
-                                    {entry.otherSuppliers.length > 0 && (
-                                      <optgroup label="سایر تامین‌کنندگان" className="bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300">
-                                        {entry.otherSuppliers.map(s => (
-                                          <option key={s.id} value={s.id} className="bg-white dark:bg-slate-900 text-slate-900 dark:text-white">{s.name}</option>
-                                        ))}
-                                      </optgroup>
-                                    )}
-                                  </select>
+                                <td className="py-2.5 px-2.5 text-[11.5px] font-semibold text-slate-800 dark:text-slate-200">
+                                  {supName}
                                 </td>
 
-                                <td className="py-2 px-1.5">
-                                  <input
-                                    type="text"
-                                    value={entry.row.rowNotes || ''}
-                                    onChange={e => updateBasketRowNotes(entry.lineId, e.target.value)}
-                                    placeholder="توضیح..."
-                                    className="w-full min-h-[34px] px-2 py-1 rounded-lg border border-transparent hover:border-slate-300 dark:hover:border-slate-700 focus:border-rose-500 bg-transparent focus:bg-white dark:focus:bg-slate-900 text-[11.5px] text-slate-800 dark:text-slate-200 placeholder-slate-400 dark:placeholder-slate-600 focus:outline-none transition-colors"
-                                  />
+                                <td className="py-2.5 px-2.5 text-[11px] text-slate-600 dark:text-slate-400 max-w-[140px] truncate" title={entry.row.rowNotes || ''}>
+                                  {entry.row.rowNotes || '—'}
                                 </td>
 
-                                <td className="py-2 px-1.5 text-center">
-                                  <button
-                                    type="button"
-                                    onClick={() => removeBasketRow(entry.lineId)}
-                                    className="p-1.5 rounded-lg text-slate-400 dark:text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/10 cursor-pointer transition-colors"
-                                    title="حذف ردیف"
-                                    aria-label="حذف ردیف"
-                                  >
-                                    <Trash2 className="h-4 w-4" />
-                                  </button>
+                                <td className="py-2 px-2 text-center">
+                                  <div className="inline-flex items-center justify-center gap-1">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleStartEditBasketRow(entry)}
+                                      className={`p-1.5 rounded-lg cursor-pointer transition-colors ${
+                                        isBeingEdited
+                                          ? 'bg-sky-600 text-white'
+                                          : 'text-slate-500 dark:text-slate-400 hover:text-sky-600 dark:hover:text-sky-400 hover:bg-sky-50 dark:hover:bg-sky-500/10'
+                                      }`}
+                                      title="ویرایش ردیف در فرم بالا"
+                                      aria-label="ویرایش ردیف"
+                                    >
+                                      <Pencil className="h-3.5 w-3.5" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => removeBasketRow(entry.lineId)}
+                                      className="p-1.5 rounded-lg text-slate-400 dark:text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/10 cursor-pointer transition-colors"
+                                      title="حذف ردیف"
+                                      aria-label="حذف ردیف"
+                                    >
+                                      <Trash2 className="h-3.5 w-3.5" />
+                                    </button>
+                                  </div>
                                 </td>
                               </tr>
                             );
@@ -2897,7 +3500,7 @@ export default function ProcurementManagement({
                               جمع کل ({toPersianDigits(draftTotals.rowCount)} ردیف)
                             </td>
                             <td className="py-3 px-2 text-center font-mono font-bold text-slate-800 dark:text-slate-200 tabular-nums">
-                              {draftTotals.totalWeightKg > 0 ? `${toPersianDigits(draftTotals.totalWeightKg)} kg` : '—'}
+                              {draftTotals.totalWeightKg > 0 ? `${toPersianDigits(draftTotals.totalWeightKg)} کیلو` : '—'}
                             </td>
                             <td className="py-3 px-3" />
                             <td className="py-3 px-3 text-left font-mono font-black text-emerald-700 dark:text-emerald-400 tabular-nums whitespace-nowrap">
@@ -2910,19 +3513,21 @@ export default function ProcurementManagement({
                       </table>
                     </div>
 
-                    {/* Mobile Clean Hairline-Divided Sheet */}
+                    {/* Mobile Clean Read-Only Sheet (Newest First, Edit via Top Form) */}
                     <div className="lg:hidden rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950 divide-y divide-slate-200 dark:divide-slate-800 overflow-hidden">
                       {filteredBasketRows.map((entry, idx) => {
-                        const hasAssignedSuppliers = entry.suggestedSuppliers.length > 0;
-                        const savedSupplierFallback =
-                          hasAssignedSuppliers &&
-                          entry.row.supplierId &&
-                          !entry.suggestedSuppliers.some(s => s.id === entry.row.supplierId)
-                            ? supplierMap[entry.row.supplierId]
-                            : undefined;
+                        const supName = entry.row.supplierId
+                          ? supplierMap[entry.row.supplierId]?.name || 'بدون تامین‌کننده'
+                          : 'بدون تامین‌کننده';
+                        const isBeingEdited = editingBasketLineId === entry.lineId;
 
                         return (
-                          <div key={entry.lineId} className="p-3.5 sm:p-4 space-y-3">
+                          <div
+                            key={entry.lineId}
+                            className={`p-3.5 sm:p-4 space-y-2.5 transition-colors ${
+                              isBeingEdited ? 'bg-sky-50/70 dark:bg-sky-950/30' : ''
+                            }`}
+                          >
                             <div className="flex items-start justify-between gap-2">
                               <div className="min-w-0 flex-1">
                                 <div className="text-[13px] font-extrabold text-slate-900 dark:text-white leading-snug whitespace-normal break-words">
@@ -2932,106 +3537,72 @@ export default function ProcurementManagement({
                                   {entry.name}
                                 </div>
                                 <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 flex flex-wrap items-center gap-x-1.5">
-                                  <span className="font-mono">{entry.code}</span>
+                                  <span className="font-mono">{toPersianDigits(entry.code)}</span>
                                   <span aria-hidden="true">·</span>
-                                  <span>واحد کالا: {entry.unit}</span>
+                                  <span>
+                                    {entry.isCountable
+                                      ? `${toPersianDigits(entry.qtyPerPackage)} عدد در بسته`
+                                      : `${toPersianDigits(entry.qtyPerPackage)} در بسته × وزن بسته ${toPersianDigits(entry.packWeight)} کیلو`}
+                                  </span>
                                 </div>
                               </div>
-                              <button
-                                type="button"
-                                onClick={() => removeBasketRow(entry.lineId)}
-                                className="p-2 rounded-xl text-slate-400 dark:text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/10 shrink-0 cursor-pointer transition-colors"
-                                aria-label="حذف ردیف"
-                              >
-                                <Trash2 className="h-4 w-4" />
-                              </button>
-                            </div>
-
-                            <div className="grid grid-cols-3 gap-2">
-                              <div>
-                                <label className="block text-[10.5px] font-semibold text-slate-500 dark:text-slate-400 mb-1">مقدار</label>
-                                <input
-                                  type="text"
-                                  inputMode="decimal"
-                                  onFocus={handleFocus}
-                                  value={entry.row.qtyProposed > 0 ? String(entry.row.qtyProposed) : ''}
-                                  onChange={e => updateBasketRowQty(entry.lineId, e.target.value)}
-                                  placeholder="—"
-                                  className="w-full min-h-[42px] px-2 py-1.5 rounded-xl border border-slate-300 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 font-mono font-bold text-center text-xs text-slate-900 dark:text-white tabular-nums focus:outline-none focus:border-rose-500"
-                                />
-                              </div>
-
-                              <div>
-                                <label className="block text-[10.5px] font-semibold text-slate-500 dark:text-slate-400 mb-1">واحد</label>
-                                <select
-                                  value={entry.orderUnit}
-                                  onChange={e => updateBasketRowUnit(entry.lineId, e.target.value)}
-                                  className="w-full min-h-[42px] px-2 py-1.5 rounded-xl border border-slate-300 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 text-xs font-bold text-slate-900 dark:text-white focus:outline-none focus:border-rose-500"
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => handleStartEditBasketRow(entry)}
+                                  className={`p-2 rounded-xl cursor-pointer transition-colors ${
+                                    isBeingEdited
+                                      ? 'bg-sky-600 text-white'
+                                      : 'text-slate-500 dark:text-slate-400 hover:text-sky-600 dark:hover:text-sky-400 hover:bg-sky-50 dark:hover:bg-sky-500/10'
+                                  }`}
+                                  title="ویرایش ردیف در فرم بالا"
+                                  aria-label="ویرایش ردیف"
                                 >
-                                  {ORDER_UNIT_OPTIONS.map(u => (
-                                    <option key={u} value={u}>
-                                      {u}
-                                    </option>
-                                  ))}
-                                  {!ORDER_UNIT_OPTIONS.includes(entry.orderUnit as any) && (
-                                    <option value={entry.orderUnit}>{entry.orderUnit}</option>
-                                  )}
-                                </select>
-                              </div>
-
-                              <div>
-                                <label className="block text-[10.5px] font-semibold text-slate-500 dark:text-slate-400 mb-1">کیلو</label>
-                                <input
-                                  type="text"
-                                  inputMode="decimal"
-                                  onFocus={handleFocus}
-                                  value={entry.orderWeightKg !== undefined && entry.orderWeightKg > 0 ? String(entry.orderWeightKg) : ''}
-                                  onChange={e => updateBasketRowWeight(entry.lineId, e.target.value)}
-                                  placeholder="—"
-                                  className="w-full min-h-[42px] px-2 py-1.5 rounded-xl border border-slate-300 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 font-mono font-bold text-center text-xs text-slate-900 dark:text-white tabular-nums focus:outline-none focus:border-rose-500"
-                                />
+                                  <Pencil className="h-4 w-4" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => removeBasketRow(entry.lineId)}
+                                  className="p-2 rounded-xl text-slate-400 dark:text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/10 cursor-pointer transition-colors"
+                                  aria-label="حذف ردیف"
+                                >
+                                  <Trash2 className="h-4 w-4" />
+                                </button>
                               </div>
                             </div>
 
-                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                              <div>
-                                <label className="block text-[10.5px] font-semibold text-slate-500 dark:text-slate-400 mb-1">تامین‌کننده</label>
-                                <select
-                                  value={entry.row.supplierId || ''}
-                                  onChange={e => updateBasketRowSupplier(entry.lineId, e.target.value)}
-                                  className="w-full min-h-[42px] px-2.5 py-1.5 rounded-xl border border-slate-300 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 text-xs font-semibold text-slate-900 dark:text-white focus:outline-none focus:border-rose-500"
-                                >
-                                  <option value="">بدون تامین‌کننده</option>
-                                  {savedSupplierFallback && (
-                                    <option value={savedSupplierFallback.id}>{savedSupplierFallback.name}</option>
-                                  )}
-                                  {hasAssignedSuppliers && (
-                                    <optgroup label="تامین‌کنندگان کالا">
-                                      {entry.suggestedSuppliers.map(s => (
-                                        <option key={s.id} value={s.id}>{s.name}</option>
-                                      ))}
-                                    </optgroup>
-                                  )}
-                                  {entry.otherSuppliers.length > 0 && (
-                                    <optgroup label="سایر تامین‌کنندگان">
-                                      {entry.otherSuppliers.map(s => (
-                                        <option key={s.id} value={s.id}>{s.name}</option>
-                                      ))}
-                                    </optgroup>
-                                  )}
-                                </select>
+                            <div className="grid grid-cols-3 gap-2 text-center">
+                              <div className="px-2 py-1.5 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                                <span className="block text-[10px] text-slate-500 dark:text-slate-400">مقدار</span>
+                                <span className="font-mono font-bold text-xs text-slate-900 dark:text-white tabular-nums">
+                                  {entry.row.qtyProposed > 0 ? toPersianDigits(entry.row.qtyProposed) : '—'}
+                                </span>
                               </div>
+                              <div className="px-2 py-1.5 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                                <span className="block text-[10px] text-slate-500 dark:text-slate-400">واحد خرید</span>
+                                <span className="font-bold text-xs text-slate-800 dark:text-slate-200">
+                                  {entry.orderUnit}
+                                </span>
+                              </div>
+                              <div className="px-2 py-1.5 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                                <span className="block text-[10px] text-slate-500 dark:text-slate-400">
+                                  {entry.isCountable ? 'تعداد سفارش' : 'کیلو سفارش'}
+                                </span>
+                                <span className="font-mono font-bold text-xs text-sky-700 dark:text-sky-400 tabular-nums">
+                                  {entry.orderWeightKg !== undefined && entry.orderWeightKg > 0
+                                    ? `${toPersianDigits(entry.orderWeightKg)} ${entry.isCountable ? 'عدد' : 'کیلو'}`
+                                    : '—'}
+                                </span>
+                              </div>
+                            </div>
 
-                              <div>
-                                <label className="block text-[10.5px] font-semibold text-slate-500 dark:text-slate-400 mb-1">توضیحات</label>
-                                <input
-                                  type="text"
-                                  value={entry.row.rowNotes || ''}
-                                  onChange={e => updateBasketRowNotes(entry.lineId, e.target.value)}
-                                  placeholder="توضیح..."
-                                  className="w-full min-h-[42px] px-2.5 py-1.5 rounded-xl border border-slate-300 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 text-xs text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none focus:border-rose-500"
-                                />
-                              </div>
+                            <div className="text-[11px] text-slate-600 dark:text-slate-300 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                              <span>
+                                تامین‌کننده: <strong className="text-slate-900 dark:text-white">{supName}</strong>
+                              </span>
+                              {entry.row.rowNotes && (
+                                <span className="text-slate-500 dark:text-slate-400">· توضیح: {entry.row.rowNotes}</span>
+                              )}
                             </div>
 
                             <div className="flex items-center justify-between pt-2 border-t border-slate-200 dark:border-slate-800 text-[11.5px]">
@@ -3282,7 +3853,7 @@ export default function ProcurementManagement({
                             row.receivedQty !== undefined &&
                             targetQty > 0 &&
                             row.receivedQty !== targetQty;
-                          const pkgSummary = formatCatalogPackagingSummary(row.packageType, row.qtyPerPackage, row.weightPerPackage);
+                          const pkgSummary = formatCatalogPackagingSummary(row.packageType, row.qtyPerPackage, row.packWeight, row.unit);
 
                           return (
                             <tr key={`${row.orderId}-${row.lineId}`} className="hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors">
@@ -3334,7 +3905,8 @@ export default function ProcurementManagement({
                               <td className="p-3 text-center font-mono font-bold tabular-nums">
                                 {row.orderWeightKg && row.orderWeightKg > 0 ? (
                                   <span className="text-sky-700 dark:text-sky-400">
-                                    {toPersianDigits(row.orderWeightKg)} <span className="font-sans text-[10px]">کیلو</span>
+                                    {toPersianDigits(row.orderWeightKg)}{' '}
+                                    <span className="font-sans text-[10px]">{isCountableUnit(row.unit) ? 'عدد' : 'کیلو'}</span>
                                   </span>
                                 ) : (
                                   <span className="text-slate-400 dark:text-slate-500">—</span>
@@ -3441,6 +4013,16 @@ export default function ProcurementManagement({
                                         اختلاف با سفارش: {toPersianDigits((row.receivedQty || 0) - targetQty)} {displayUnit}
                                       </div>
                                     )}
+                                    {row.rawLine.receivedConsumerPrice && row.rawLine.receivedConsumerPrice > 0 && (
+                                      <div className="text-[10px] font-bold text-sky-700 dark:text-sky-300 flex flex-wrap items-center justify-center gap-1">
+                                        <span>مصرف‌کننده: <span className="font-mono">{toPersianDigits(formatWithCommas(row.rawLine.receivedConsumerPrice))}</span></span>
+                                        {row.rawLine.consumerPriceChanged && (
+                                          <span className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-500/20 text-amber-800 dark:text-amber-300 text-[9px] font-extrabold">
+                                            تغییر قیمت
+                                          </span>
+                                        )}
+                                      </div>
+                                    )}
                                     {row.isOrderActive && (
                                       <button
                                         type="button"
@@ -3464,7 +4046,7 @@ export default function ProcurementManagement({
                   {/* Mobile Report Cards */}
                   <div className="lg:hidden space-y-3">
                     {filteredReportRows.map(row => {
-                      const pkgSummary = formatCatalogPackagingSummary(row.packageType, row.qtyPerPackage, row.weightPerPackage);
+                      const pkgSummary = formatCatalogPackagingSummary(row.packageType, row.qtyPerPackage, row.packWeight, row.unit);
                       return (
                       <div
                         key={`${row.orderId}-${row.lineId}`}
@@ -3578,19 +4160,31 @@ export default function ProcurementManagement({
                         )}
 
                         {row.itemStatus === 'received' && (
-                          <div className="flex items-center justify-between pt-1 text-[11px] text-emerald-700 dark:text-emerald-400 font-bold">
-                            <span>
-                              تحویل: {toPersianDigits(row.receivedQty ?? (row.qtyProposed > 0 ? row.qtyProposed : row.orderWeightKg || 0))}{' '}
-                              {row.qtyProposed > 0 ? row.orderUnit : (row.orderWeightKg && row.orderWeightKg > 0 ? 'کیلو' : row.unit)} · {row.receivedBy || '-'}
-                            </span>
-                            {row.isOrderActive && (
-                              <button
-                                type="button"
-                                onClick={() => openReceiptConfirmationModal(row)}
-                                className="underline text-slate-600 dark:text-slate-300 cursor-pointer"
-                              >
-                                ویرایش
-                              </button>
+                          <div className="space-y-1 pt-1">
+                            <div className="flex items-center justify-between text-[11px] text-emerald-700 dark:text-emerald-400 font-bold">
+                              <span>
+                                تحویل: {toPersianDigits(row.receivedQty ?? (row.qtyProposed > 0 ? row.qtyProposed : row.orderWeightKg || 0))}{' '}
+                                {row.qtyProposed > 0 ? row.orderUnit : (row.orderWeightKg && row.orderWeightKg > 0 ? 'کیلو' : row.unit)} · {row.receivedBy || '-'}
+                              </span>
+                              {row.isOrderActive && (
+                                <button
+                                  type="button"
+                                  onClick={() => openReceiptConfirmationModal(row)}
+                                  className="underline text-slate-600 dark:text-slate-300 cursor-pointer"
+                                >
+                                  ویرایش
+                                </button>
+                              )}
+                            </div>
+                            {row.rawLine.receivedConsumerPrice && row.rawLine.receivedConsumerPrice > 0 && (
+                              <div className="text-[10.5px] font-bold text-sky-700 dark:text-sky-300 flex flex-wrap items-center gap-1.5">
+                                <span>قیمت مصرف‌کننده: <span className="font-mono">{toPersianDigits(formatWithCommas(row.rawLine.receivedConsumerPrice))}</span> ریال</span>
+                                {row.rawLine.consumerPriceChanged && (
+                                  <span className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-500/20 text-amber-800 dark:text-amber-300 text-[9.5px]">
+                                    تغییر قیمت
+                                  </span>
+                                )}
+                              </div>
                             )}
                           </div>
                         )}
@@ -3657,7 +4251,7 @@ export default function ProcurementManagement({
 
                     <div className="divide-y divide-slate-200 dark:divide-slate-800">
                       {group.rows.map(row => {
-                        const pkgSummary = formatCatalogPackagingSummary(row.packageType, row.qtyPerPackage, row.weightPerPackage);
+                        const pkgSummary = formatCatalogPackagingSummary(row.packageType, row.qtyPerPackage, row.packWeight, row.unit);
                         return (
                         <div
                           key={`${row.orderId}-${row.lineId}`}
@@ -3860,7 +4454,7 @@ export default function ProcurementManagement({
                   {displayedBacklogRows.map(row => {
                     const rowKey = `${row.orderId}::${row.lineId}`;
                     const checked = !!selectedBacklogKeys[rowKey];
-                    const pkgSummary = formatCatalogPackagingSummary(row.packageType, row.qtyPerPackage, row.weightPerPackage);
+                    const pkgSummary = formatCatalogPackagingSummary(row.packageType, row.qtyPerPackage, row.packWeight, row.unit);
                     return (
                       <tr
                         key={rowKey}
@@ -4138,7 +4732,7 @@ export default function ProcurementManagement({
                             <th className="p-2.5 w-[24%]">کالا</th>
                             <th className="p-2.5 w-[16%]">تامین‌کننده</th>
                             <th className="p-2.5 text-center w-[11%]">مقدار و واحد</th>
-                            <th className="p-2.5 text-center w-[10%]">کیلو سفارش</th>
+                            <th className="p-2.5 text-center w-[10%]">کیلو / تعداد</th>
                             <th className="p-2.5 text-left w-[12%]">فی آخرین قیمت</th>
                             <th className="p-2.5 text-left w-[13%]">مبلغ سفارش</th>
                             <th className="p-2.5 text-center w-[14%]">وضعیت و تحویل</th>
@@ -4156,7 +4750,7 @@ export default function ProcurementManagement({
                             const kgVal = it.orderWeightKg && it.orderWeightKg > 0 ? it.orderWeightKg : undefined;
                             const unitCost = it.estimatedCostPerUnit || it.lastPurchasePrice || 0;
                             const rowTotal = computeRowOrderTotal(it.qtyProposed, kgVal, unitCost, unit);
-                            const pkgSummary = formatCatalogPackagingSummary(refObj?.packageType, refObj?.qtyPerPackage, refObj?.weightPerPackage);
+                            const pkgSummary = formatCatalogPackagingSummary(refObj?.packageType, refObj?.qtyPerPackage, resolveItemPackWeight(refObj), unit);
                             return (
                               <tr key={it.lineId || idx}>
                                 <td className="p-2.5">
@@ -4189,7 +4783,8 @@ export default function ProcurementManagement({
                                 <td className="p-2.5 text-center font-mono font-bold tabular-nums">
                                   {kgVal ? (
                                     <span className="text-sky-700 dark:text-sky-400">
-                                      {toPersianDigits(kgVal)} <span className="font-sans text-[10px]">کیلو</span>
+                                      {toPersianDigits(kgVal)}{' '}
+                                      <span className="font-sans text-[10px]">{isCountableUnit(unit) ? 'عدد' : 'کیلو'}</span>
                                     </span>
                                   ) : (
                                     <span className="text-slate-400 dark:text-slate-500">—</span>
@@ -4203,9 +4798,17 @@ export default function ProcurementManagement({
                                 </td>
                                 <td className="p-2.5 text-center font-bold">
                                   {st === 'received' && (
-                                    <span className="text-emerald-700 dark:text-emerald-400">
-                                      تحویل {toPersianDigits(it.receivedQty ?? (it.qtyProposed > 0 ? it.qtyProposed : kgVal || 0))} ({it.receivedBy || '-'})
-                                    </span>
+                                    <div className="space-y-0.5">
+                                      <span className="block text-emerald-700 dark:text-emerald-400">
+                                        تحویل {toPersianDigits(it.receivedQty ?? (it.qtyProposed > 0 ? it.qtyProposed : kgVal || 0))} ({it.receivedBy || '-'})
+                                      </span>
+                                      {it.receivedConsumerPrice && it.receivedConsumerPrice > 0 && (
+                                        <span className="block text-[10px] text-sky-700 dark:text-sky-300 font-mono">
+                                          مصرف‌کننده: {toPersianDigits(formatWithCommas(it.receivedConsumerPrice))}
+                                          {it.consumerPriceChanged ? ' (تغییر)' : ''}
+                                        </span>
+                                      )}
+                                    </div>
                                   )}
                                   {st === 'purchased' && (
                                     <span className="text-sky-700 dark:text-sky-400">خریداری شده</span>
@@ -4241,7 +4844,7 @@ export default function ProcurementManagement({
       {receiptModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs">
           <div
-            className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl p-5 space-y-4 text-right"
+            className="w-full max-w-md max-h-[90vh] overflow-y-auto rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl p-5 space-y-4 text-right"
             dir="rtl"
           >
             <div className="flex items-start justify-between gap-2 border-b border-slate-200 dark:border-slate-800 pb-3">
@@ -4308,6 +4911,100 @@ export default function ProcurementManagement({
                   );
                 })()}
               </div>
+
+              {receiptModal.linkedResaleProducts.length > 0 && (() => {
+                const enteredVal = Math.round(parseNumber(receiptModal.consumerPriceStr));
+                const prevPrice = receiptModal.linkedResaleProducts.find(lp => lp.latestConsumerPrice && lp.latestConsumerPrice > 0)?.latestConsumerPrice;
+                const allActivePrices: number[] = Array.from(
+                  new Set<number>(receiptModal.linkedResaleProducts.flatMap(lp => lp.activePrices))
+                );
+                return (
+                  <div className="p-3.5 rounded-xl bg-sky-50/80 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-500/35 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11.5px] font-black text-sky-900 dark:text-sky-300 flex items-center gap-1.5">
+                        <Tag className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400 shrink-0" />
+                        <span>ثبت / تایید قیمت مصرف‌کننده (محصول بازرگانی)</span>
+                      </span>
+                    </div>
+
+                    <div className="text-[10.5px] text-slate-700 dark:text-slate-300 space-y-1">
+                      <div>
+                        محصول متصل:{' '}
+                        <strong className="text-slate-900 dark:text-white">
+                          {receiptModal.linkedResaleProducts.map(lp => lp.name).join('، ')}
+                        </strong>
+                      </div>
+                      {allActivePrices.length > 0 && (
+                        <div>
+                          قیمت مصرف‌کننده فعال فعلی:{' '}
+                          <strong className="font-mono text-sky-800 dark:text-sky-300">
+                            {allActivePrices.map(p => `${toPersianDigits(formatWithCommas(p))} ریال`).join(' / ')}
+                          </strong>
+                        </div>
+                      )}
+                      <div>
+                        قیمت فروش فعلی سیستم:{' '}
+                        <strong className="font-mono text-emerald-700 dark:text-emerald-400">
+                          {toPersianDigits(formatWithCommas(receiptModal.linkedResaleProducts[0].salePrice))} ریال
+                        </strong>
+                        <span className="text-[10px] text-slate-500 dark:text-slate-400 mr-1">(به‌صورت خودکار تغییر نمی‌کند)</span>
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-800 dark:text-slate-200 mb-1">
+                        قیمت مصرف‌کننده درج‌شده روی کالا (ریال) *
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        onFocus={handleFocus}
+                        placeholder="مثلاً ۲۵۰,۰۰۰"
+                        value={receiptModal.consumerPriceStr}
+                        onChange={e => {
+                          const raw = parseNumber(e.target.value);
+                          setReceiptModal({
+                            ...receiptModal,
+                            consumerPriceStr: raw > 0 ? formatWithCommas(raw) : '',
+                          });
+                        }}
+                        className="w-full px-3 py-2 rounded-xl border border-sky-300 dark:border-sky-500/40 bg-white dark:bg-slate-950 font-mono font-black text-center text-sm text-sky-900 dark:text-sky-300 focus:outline-none focus:border-sky-500"
+                      />
+                      {enteredVal > 0 && (
+                        <div className="mt-1.5 text-[10.5px] font-bold">
+                          {prevPrice && prevPrice > 0 ? (
+                            enteredVal === prevPrice ? (
+                              <span className="text-emerald-700 dark:text-emerald-400">
+                                ✓ تایید قیمت مصرف‌کننده بدون تغییر نسبت به پارت قبلی
+                              </span>
+                            ) : (
+                              <span className="text-amber-700 dark:text-amber-300">
+                                تغییر قیمت مصرف‌کننده: {toPersianDigits(formatWithCommas(prevPrice))} ← {toPersianDigits(formatWithCommas(enteredVal))} ریال (پارت جدید ثبت می‌شود)
+                              </span>
+                            )
+                          ) : (
+                            <span className="text-sky-700 dark:text-sky-300">
+                              ثبت اولیه قیمت مصرف‌کننده در پارت‌های فعال فروشگاه
+                            </span>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {allActivePrices.length > 0 && (
+                      <label className="flex items-center gap-2 text-[10.5px] font-semibold text-slate-700 dark:text-slate-300 cursor-pointer select-none pt-0.5">
+                        <input
+                          type="checkbox"
+                          checked={receiptModal.deactivatePreviousConsumerPrices}
+                          onChange={e => setReceiptModal({ ...receiptModal, deactivatePreviousConsumerPrices: e.target.checked })}
+                          className="rounded border-slate-300 dark:border-slate-700 text-sky-600 h-3.5 w-3.5 cursor-pointer"
+                        />
+                        <span>موجودی قیمت قبلی در فروشگاه تمام شده است (پارت قبلی غیرفعال شود)</span>
+                      </label>
+                    )}
+                  </div>
+                );
+              })()}
 
               <div>
                 <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300 mb-1">
@@ -4420,6 +5117,160 @@ export default function ProcurementManagement({
           </div>
         </div>
       )}
+      {/* ==================== MODAL 3: QUICK EDIT ITEM PACKAGING ==================== */}
+      {quickEditItemModal && (() => {
+        const previewQtyPerPkg = parseNumber(quickEditItemModal.qtyPerPackage) || 1;
+        const previewPackWeight = parseNumber(quickEditItemModal.packWeight) || 1;
+        const qeIsCountable = isCountableUnit(quickEditItemModal.catalogUnit);
+        const qeIsKg = isWeightKgUnit(quickEditItemModal.catalogUnit) || !qeIsCountable;
+        const previewOrderBasis = qeIsCountable
+          ? previewQtyPerPkg
+          : Math.round((previewQtyPerPkg * previewPackWeight + Number.EPSILON) * 1000) / 1000;
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs">
+            <div
+              className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl p-5 space-y-4 text-right"
+              dir="rtl"
+            >
+              <div className="flex items-start justify-between gap-3 pb-3 border-b border-slate-200 dark:border-slate-800">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="p-2 rounded-xl bg-rose-50 dark:bg-rose-500/10 border border-rose-200 dark:border-rose-500/25 text-rose-600 dark:text-rose-400 shrink-0">
+                    <Pencil className="h-4 w-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <h3 className="text-sm font-black text-slate-900 dark:text-white">ویرایش سریع اطلاعات کالا</h3>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                      {quickEditItemModal.name} {quickEditItemModal.code ? `(${toPersianDigits(quickEditItemModal.code)})` : ''}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setQuickEditItemModal(null)}
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                  aria-label="بستن"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              <form onSubmit={handleSaveQuickEditItem} className="space-y-3.5">
+                <div>
+                  <label htmlFor="qe-proc-pkg" className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
+                    واحد خرید کالا
+                  </label>
+                  <select
+                    id="qe-proc-pkg"
+                    value={quickEditItemModal.packageType}
+                    onChange={e =>
+                      setQuickEditItemModal({ ...quickEditItemModal, packageType: e.target.value })
+                    }
+                    className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-bold text-slate-900 dark:text-white focus:outline-none focus:border-rose-500 cursor-pointer"
+                  >
+                    {purchaseUnitOptions.map(u => (
+                      <option key={u} value={u}>
+                        {u}
+                      </option>
+                    ))}
+                    {quickEditItemModal.packageType &&
+                      !purchaseUnitOptions.includes(quickEditItemModal.packageType) && (
+                        <option value={quickEditItemModal.packageType}>{quickEditItemModal.packageType}</option>
+                      )}
+                  </select>
+                </div>
+
+                <div className={`grid ${qeIsKg ? 'grid-cols-3' : 'grid-cols-2'} gap-3`}>
+                  <div>
+                    <label htmlFor="qe-proc-factor" className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
+                      ضریب واحد خرید
+                    </label>
+                    <input
+                      id="qe-proc-factor"
+                      type="text"
+                      inputMode="decimal"
+                      onFocus={handleFocus}
+                      value={toPersianDigits(quickEditItemModal.weightPerPackage)}
+                      onChange={e =>
+                        setQuickEditItemModal({ ...quickEditItemModal, weightPerPackage: toEnglishDigits(e.target.value) })
+                      }
+                      className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono font-bold text-center text-xs text-slate-900 dark:text-white focus:outline-none focus:border-rose-500"
+                      required
+                    />
+                  </div>
+
+                  <div>
+                    <label htmlFor="qe-proc-qpack" className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
+                      تعداد / وزن در بسته
+                    </label>
+                    <input
+                      id="qe-proc-qpack"
+                      type="text"
+                      inputMode="decimal"
+                      onFocus={handleFocus}
+                      value={toPersianDigits(quickEditItemModal.qtyPerPackage)}
+                      onChange={e =>
+                        setQuickEditItemModal({ ...quickEditItemModal, qtyPerPackage: toEnglishDigits(e.target.value) })
+                      }
+                      className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono font-bold text-center text-xs text-slate-900 dark:text-white focus:outline-none focus:border-rose-500"
+                      required
+                    />
+                  </div>
+
+                  {qeIsKg && (
+                    <div>
+                      <label htmlFor="qe-proc-pack-weight" className="block text-xs font-bold text-amber-700 dark:text-amber-300 mb-1.5">
+                        وزن هر بسته
+                      </label>
+                      <input
+                        id="qe-proc-pack-weight"
+                        type="text"
+                        inputMode="decimal"
+                        onFocus={handleFocus}
+                        value={toPersianDigits(quickEditItemModal.packWeight)}
+                        onChange={e =>
+                          setQuickEditItemModal({ ...quickEditItemModal, packWeight: toEnglishDigits(e.target.value) })
+                        }
+                        className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-amber-300 dark:border-amber-500/40 bg-white dark:bg-slate-950 font-mono font-bold text-center text-xs text-slate-900 dark:text-white focus:outline-none focus:border-amber-500"
+                        required
+                      />
+                    </div>
+                  )}
+                </div>
+
+                <div className="rounded-xl border border-sky-200 dark:border-sky-500/30 bg-sky-50 dark:bg-sky-950/30 px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs">
+                  <span className="font-bold text-sky-800 dark:text-sky-300">
+                    {qeIsCountable ? 'مبنای تعداد سفارش (تعداد / وزن در بسته):' : 'مبنای کیلو سفارش (تعداد / وزن در بسته × وزن بسته):'}
+                  </span>
+                  <span className="font-mono font-extrabold text-sky-900 dark:text-sky-200 tabular-nums">
+                    {toPersianDigits(previewOrderBasis)} {qeIsCountable ? 'عدد' : 'کیلو'} / {quickEditItemModal.packageType || 'بسته'}
+                  </span>
+                </div>
+
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                  تغییرات مستقیماً در شناسنامه کالا ذخیره شده و واحد خرید و {qeIsCountable ? 'تعداد سفارش' : 'کیلو سفارش'} در همین فرم به‌صورت آنی بروزرسانی می‌شوند.
+                </p>
+
+                <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+                  <button
+                    type="button"
+                    onClick={() => setQuickEditItemModal(null)}
+                    className="px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 text-xs font-bold hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                  >
+                    انصراف
+                  </button>
+                  <button
+                    type="submit"
+                    className="px-5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-extrabold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Check className="h-4 w-4" />
+                    <span>ذخیره و بروزرسانی</span>
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        );
+      })()}
       </div>
       <CopyFromPeriodModal
         open={showCopyModal}

@@ -38,6 +38,7 @@ export type CopySectionKey =
   | 'dailyProductionSegments'
   | 'productionPlanningSettings'
   | 'productionPlanningOrders'
+  | 'dailyDepartmentOrders'
   | 'procurementOrders'
   | 'bankAccounts'
   | 'cashDrawers'
@@ -118,6 +119,7 @@ export const COPY_SECTION_META: Record<CopySectionKey, CopySectionMeta> = {
   dailyProductionSegments: { key: 'dailyProductionSegments', title: 'بازه‌های تولید روزانه', description: 'زمان‌بندی و حجم تولید محصولات' },
   productionPlanningSettings: { key: 'productionPlanningSettings', title: 'تنظیمات برنامه‌ریزی تولید', description: 'فرها، سینی‌ها، قفسه‌ها و تنظیمات پخت هر محصول', isSingleton: true },
   productionPlanningOrders: { key: 'productionPlanningOrders', title: 'برنامه‌های تولید ثبت‌شده', description: 'برنامه‌های پخت و چیدمان قفسه‌ها' },
+  dailyDepartmentOrders: { key: 'dailyDepartmentOrders', title: 'سفارش‌های روزانه دپارتمان‌ها', description: 'سفارش‌های روزانه تولید و وضعیت پیگیری هر دپارتمان' },
   procurementOrders: { key: 'procurementOrders', title: 'سفارش‌های خرید کالا', description: 'درخواست‌های خرید هفتگی و تامین' },
   bankAccounts: { key: 'bankAccounts', title: 'حساب‌های بانکی', description: 'اطلاعات حساب‌های بانکی و شبا' },
   cashDrawers: { key: 'cashDrawers', title: 'صندوق‌های نقدی و تنخواه', description: 'فهرست صندوق‌های فروشگاهی و کارگاهی' },
@@ -432,6 +434,12 @@ export function getCopyPreviewItems(
           title: `${toPersianDigits(r.orderNumber)} — ${r.customerName}`,
           subtitle: `تحویل: ${toPersianDigits(r.deliveryDate)}`,
           meta: `${formatWithCommas(r.totalAmount)} ریال`,
+        };
+      case 'dailyDepartmentOrders':
+        return {
+          id: r.id,
+          title: `${toPersianDigits(r.orderNumber || r.id)} — تاریخ ${toPersianDigits(r.date || '')}`,
+          subtitle: `${toPersianDigits(r.items?.length || 0)} ردیف محصول`,
         };
       case 'procurementOrders':
         return {
@@ -810,6 +818,41 @@ export function executeCopyFromPeriod(
       cloned.productId =
         findTargetRef('products', row.productId, (s, t) => norm(s.accountId || s.code || s.name) === norm(t.accountId || t.code || t.name)) ||
         row.productId;
+    } else if (section === 'dailyDepartmentOrders') {
+      const deptIdRemap = new Map<string, string>();
+      if (Array.isArray(row.items)) {
+        cloned.items = row.items.map((it: any) => {
+          const mappedProdId =
+            findTargetRef('products', it.productId, (s, t) => norm(s.accountId || s.code || s.name) === norm(t.accountId || t.code || t.name)) ||
+            it.productId;
+          const mappedDeptId =
+            it.departmentId && it.departmentId !== 'unassigned'
+              ? findTargetRef('departments', it.departmentId, (s, t) => norm(s.name) === norm(t.name)) || it.departmentId
+              : it.departmentId;
+          if (it.departmentId && mappedDeptId) {
+            deptIdRemap.set(it.departmentId, mappedDeptId);
+          }
+          return {
+            ...it,
+            productId: mappedProdId,
+            departmentId: mappedDeptId,
+          };
+        });
+      }
+      if (row.departmentTracking && typeof row.departmentTracking === 'object') {
+        const nextTracking: Record<string, any> = {};
+        for (const [oldDeptId, rec] of Object.entries(row.departmentTracking as Record<string, any>)) {
+          const mappedDeptId =
+            deptIdRemap.get(oldDeptId) ||
+            (oldDeptId !== 'unassigned'
+              ? findTargetRef('departments', oldDeptId, (s, t) => norm(s.name) === norm(t.name)) || oldDeptId
+              : oldDeptId);
+          nextTracking[mappedDeptId] = rec && typeof rec === 'object'
+            ? { ...rec, departmentId: mappedDeptId }
+            : rec;
+        }
+        cloned.departmentTracking = nextTracking;
+      }
     } else if (section === 'posTerminals') {
       cloned.bankAccountId =
         ensureTargetRef('bankAccounts', row.bankAccountId, (s, t) => norm(s.accountNo) === norm(t.accountNo), 'حساب‌های بانکی') ||

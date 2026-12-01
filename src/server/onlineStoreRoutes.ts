@@ -1321,11 +1321,20 @@ export function mountOnlineStoreRoutes(
 
   app.post('/api/sms/test', requireSmsAccess, smsSendLimiter, async (req: AuthReq, res: Response) => {
     try {
+      const lookupTemplateName = String(req.body?.lookupTemplateName || '').trim();
       const log = await sendTestSmsMessage(
         req.branchId || DEFAULT_BRANCH_ID,
         String(req.body?.mobile || ''),
         String(req.body?.message || 'پیامک تست اتصال سامانه گاتان'),
-        req.authUser?.fullName || req.authUser?.username || 'کاربر'
+        req.authUser?.fullName || req.authUser?.username || 'کاربر',
+        lookupTemplateName
+          ? {
+              lookupTemplateName,
+              lookupToken: String(req.body?.lookupToken || '123456'),
+              lookupToken2: req.body?.lookupToken2 ? String(req.body.lookupToken2) : undefined,
+              lookupToken10: req.body?.lookupToken10 ? String(req.body.lookupToken10) : undefined,
+            }
+          : undefined
       );
       res.json({ ok: log.status === 'sent', log });
     } catch (err: any) {

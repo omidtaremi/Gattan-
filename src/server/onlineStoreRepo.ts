@@ -86,6 +86,7 @@ import {
 import {
   hasSmsCredentials,
   renderSmsTemplate,
+  sendKavenegarVerifyLookup,
   sendSmsViaProvider,
   type ResolvedSmsCredentials,
 } from './smsProviders.ts';
@@ -1434,6 +1435,7 @@ export async function buildPublicShopCatalog(
     productCategories,
     products,
     digitalMenu,
+    channel: 'online',
   });
 
   const shopProducts: PublicShopProduct[] = [];
@@ -1457,6 +1459,7 @@ export async function buildPublicShopCatalog(
       descriptionEn: mp.descriptionEn,
       imageUrl: mp.imageUrl,
       priceRial: mp.priceRials,
+      packagingFeeRial: toSafeIntegerRial(mp.onlinePackagingFeeRial || 0),
       unit: mp.unit,
       weightGrams: mp.weightGrams,
       featured: mp.featured,
@@ -1829,6 +1832,7 @@ export async function createOnlineOrder(
   const productMap = new Map(catalog.products.map((p) => [p.id, p]));
   const builtItems: Array<Omit<OnlineOrderItemRecord, 'id' | 'orderId'>> = [];
   let subtotalRial = 0;
+  let itemsPackagingFeeRial = 0;
   let hasCustomCake = false;
 
   for (const rawItem of input.items) {
@@ -1875,6 +1879,7 @@ export async function createOnlineOrder(
     const unitPriceRial = toSafeIntegerRial(prod.priceRial);
     const lineTotalRial = (unitPriceRial + optionsDeltaRial) * qty;
     subtotalRial += lineTotalRial;
+    itemsPackagingFeeRial += toSafeIntegerRial(prod.packagingFeeRial || 0) * qty;
     if (prod.isCustomOrder) hasCustomCake = true;
 
     builtItems.push({
@@ -1928,7 +1933,7 @@ export async function createOnlineOrder(
     }
   }
 
-  const packagingFeeRial = toSafeIntegerRial(settings.packagingFeeRial);
+  const packagingFeeRial = toSafeIntegerRial(settings.packagingFeeRial) + itemsPackagingFeeRial;
   const totalRial = subtotalRial + deliveryFeeRial + packagingFeeRial;
 
   const isGatewayMethod = input.paymentMethod === 'zarinpal' || input.paymentMethod === 'idpay';
@@ -4396,6 +4401,7 @@ export async function resolveSmsCredentials(branchId: string): Promise<ResolvedS
 
   const envKaveKey = String(process.env.KAVENEGAR_API_KEY || '').trim();
   const envKaveSender = String(process.env.KAVENEGAR_SENDER || '').trim();
+  const envKaveOtpTemplate = String(process.env.KAVENEGAR_OTP_TEMPLATE || '').trim();
   const envMeliUser = String(process.env.MELIPAYAMAK_USERNAME || '').trim();
   const envMeliPass = String(process.env.MELIPAYAMAK_PASSWORD || '').trim();
   const envMeliSender = String(process.env.MELIPAYAMAK_SENDER || '').trim();
@@ -4439,6 +4445,7 @@ export async function resolveSmsCredentials(branchId: string): Promise<ResolvedS
     password,
     maxBatchSize: Math.max(10, Math.min(500, Number(row?.max_batch_size ?? row?.maxBatchSize ?? 100))),
     configuredViaEnv,
+    kavenegarOtpTemplate: envKaveOtpTemplate || undefined,
   };
 }
 
@@ -4455,6 +4462,7 @@ export async function getSmsPublicConfig(branchId: string): Promise<SmsPublicCon
     senderLine: creds.senderLine,
     username: creds.username || undefined,
     maxBatchSize: creds.maxBatchSize,
+    kavenegarOtpTemplateFromEnv: creds.kavenegarOtpTemplate || undefined,
   };
 }
 
@@ -4666,22 +4674,36 @@ export async function triggerOrderTransactionalSms(
   const creds = await resolveSmsCredentials(branchId);
   if (!creds.transactionalEnabled) return null;
 
+  const totalTomanStr = rialToToman(order.totalRial).toLocaleString('en-US');
   const body = renderSmsTemplate(tpl.bodyTemplate, {
     customerName: order.customerName,
     orderCode: order.publicOrderCode,
-    totalToman: rialToToman(order.totalRial).toLocaleString('en-US'),
+    totalToman: totalTomanStr,
     totalRial: order.totalRial.toLocaleString('en-US'),
     trackingUrl: trackingUrl || `/shop/track?code=${order.publicOrderCode}`,
   });
 
-  const sendRes = await sendSmsViaProvider(creds, order.customerMobile, body);
+  const lookupTemplateName =
+    creds.provider === 'kavenegar' ? String(tpl.providerTemplateName || '').trim() : '';
+
+  const sendRes = lookupTemplateName
+    ? await sendKavenegarVerifyLookup(creds, order.customerMobile, {
+        template: lookupTemplateName,
+        token: order.publicOrderCode,
+        token2: totalTomanStr,
+        token10: order.customerName,
+      })
+    : await sendSmsViaProvider(creds, order.customerMobile, body);
+
   return appendSmsLog(branchId, {
     category: 'transactional',
     provider: creds.provider,
     recipientMobile: order.customerMobile,
     recipientName: order.customerName,
     orderId: order.id,
-    messageBody: body,
+    messageBody: lookupTemplateName
+      ? `[الگوی اعتبارسنجی کاوه‌نگار: ${lookupTemplateName}] کد سفارش: ${order.publicOrderCode} | مبلغ: ${totalTomanStr} تومان`
+      : body,
     status: sendRes.status,
     providerMessageId: sendRes.providerMessageId,
     errorMessage: sendRes.error,
@@ -4693,10 +4715,43 @@ export async function sendTestSmsMessage(
   branchId: string,
   mobileRaw: string,
   messageBody: string,
-  actorName: string
+  actorName: string,
+  lookupOptions?: {
+    lookupTemplateName?: string;
+    lookupToken?: string;
+    lookupToken2?: string;
+    lookupToken10?: string;
+  }
 ): Promise<SmsLogRecord> {
   const creds = await resolveSmsCredentials(branchId);
   const mobile = normalizeIranianMobile(mobileRaw);
+  const lookupTemplate = String(lookupOptions?.lookupTemplateName || '').trim();
+
+  if (lookupTemplate) {
+    const token = String(lookupOptions?.lookupToken || '123456').trim() || '123456';
+    const token2 = String(lookupOptions?.lookupToken2 || '').trim() || undefined;
+    const token10 = String(lookupOptions?.lookupToken10 || '').trim() || undefined;
+    const sendRes = await sendKavenegarVerifyLookup(creds, mobile, {
+      template: lookupTemplate,
+      token,
+      token2,
+      token10,
+    });
+    const summaryParts = [`token=${token}`];
+    if (token2) summaryParts.push(`token2=${token2}`);
+    if (token10) summaryParts.push(`token10=${token10}`);
+    return appendSmsLog(branchId, {
+      category: 'test',
+      provider: creds.provider,
+      recipientMobile: mobile,
+      messageBody: `[تست Verify Lookup | الگو: ${lookupTemplate}] ${summaryParts.join(' | ')}`,
+      status: sendRes.status,
+      providerMessageId: sendRes.providerMessageId,
+      errorMessage: sendRes.error,
+      actorName,
+    });
+  }
+
   const sendRes = await sendSmsViaProvider(creds, mobile, messageBody);
   return appendSmsLog(branchId, {
     category: 'test',
