@@ -5930,37 +5930,51 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
                           </div>
 
                           {/* Ingredient inputs for batch */}
-                          <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end bg-slate-950 p-3.5 rounded-2xl border border-slate-850">
-                            <div className="sm:col-span-6 text-right">
-                              <label className="text-[10.5px] font-bold text-slate-400 block mb-1">انتخاب ماده اولیـه یا کالای نیمه‌ساخته ورودی</label>
+                          <div className="space-y-3 bg-slate-950 p-3.5 sm:p-4 rounded-2xl border border-slate-850">
+                            {/* Row 1: Full-width Material / WIP Combobox so item name is completely readable */}
+                            <div className="w-full text-right">
+                              <label htmlFor="batch-material-select" className="text-[11px] font-bold text-slate-300 block mb-1.5">
+                                انتخاب ماده اولیـه یا کالای نیمه‌ساخته ورودی
+                              </label>
                               <SearchableSelect
                                 id="batch-material-select"
+                                variant="dark"
                                 value={batchDraftMaterialId}
                                 onChange={(val) => setBatchDraftMaterialId(val)}
                                 options={selectableMaterials}
                                 placeholder="-- کالا یا ماده مصرفی را انتخاب کنید --"
+                                searchPlaceholder="جستجو بر اساس نام، کد کالا یا کد حسابداری..."
+                                className="w-full"
                               />
                             </div>
 
-                            <div className="sm:col-span-4 text-right">
-                              <label className="text-[10.5px] font-bold text-slate-400 block mb-1">مقدار مصرف در این بچ (گرم)</label>
-                              <input
-                                type="number"
-                                className="w-full p-2 border border-slate-800 rounded-xl text-xs font-mono bg-slate-900 text-white outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
-                                placeholder="وزن گرم مصرفی"
-                                value={batchDraftQty}
-                                onChange={(e) => setBatchDraftQty(e.target.value === '' ? '' : Math.abs(parseFloat(e.target.value)))}
-                              />
-                            </div>
+                            {/* Row 2: Consumption Quantity + Add Button side-by-side */}
+                            <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+                              <div className="sm:col-span-8 lg:col-span-9 text-right">
+                                <label htmlFor="batch-material-qty-input" className="text-[11px] font-bold text-slate-300 block mb-1.5">
+                                  مقدار مصرف در این بچ (گرم)
+                                </label>
+                                <input
+                                  id="batch-material-qty-input"
+                                  type="number"
+                                  step="any"
+                                  className="w-full px-3 py-2.5 border border-slate-800 rounded-xl text-xs font-mono bg-slate-900 text-white outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 min-h-[42px]"
+                                  placeholder="وزن گرم مصرفی"
+                                  value={batchDraftQty}
+                                  onChange={(e) => setBatchDraftQty(e.target.value === '' ? '' : Math.abs(parseFloat(e.target.value)))}
+                                />
+                              </div>
 
-                            <div className="sm:col-span-2">
-                              <button
-                                type="button"
-                                onClick={handleAddBatchIngredient}
-                                className="w-full bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl py-2 text-xs font-bold transition-all shadow-md cursor-pointer h-9 flex items-center justify-center gap-1"
-                              >
-                                {batchIngredients.some(item => item.rawMaterialId === batchDraftMaterialId) ? 'تغییر مقدار' : 'افزودن مـاده'}
-                              </button>
+                              <div className="sm:col-span-4 lg:col-span-3">
+                                <button
+                                  type="button"
+                                  onClick={handleAddBatchIngredient}
+                                  className="w-full bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl px-4 py-2.5 text-xs font-bold transition-all shadow-md cursor-pointer min-h-[42px] flex items-center justify-center gap-1.5 whitespace-nowrap"
+                                >
+                                  <Plus className="h-4 w-4 shrink-0" />
+                                  <span>{batchIngredients.some(item => item.rawMaterialId === batchDraftMaterialId) ? 'تغییر مقدار' : 'افزودن ماده'}</span>
+                                </button>
+                              </div>
                             </div>
                           </div>
 

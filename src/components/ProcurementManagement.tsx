@@ -606,6 +606,36 @@ export default function ProcurementManagement({
     [activeSuppliers, invoiceHistoryIndex, productMap, rawItemMap]
   );
 
+  // Strictly authorized suppliers explicitly assigned to the item in Supplier Management (suppliedItemIds)
+  const getAuthorizedSuppliersForItem = useCallback(
+    (itemId: string, isProduct: boolean): Supplier[] => {
+      const refObj = isProduct ? productMap[itemId] : rawItemMap[itemId];
+      const linkedRawItem =
+        isProduct && (refObj as Product | undefined)?.linkedItemId
+          ? rawItemMap[(refObj as Product).linkedItemId!]
+          : undefined;
+      const keys = new Set<string>(
+        [
+          itemId,
+          refObj?.id,
+          refObj?.code,
+          refObj?.accountId,
+          linkedRawItem?.id,
+          linkedRawItem?.code,
+          linkedRawItem?.accountId
+        ]
+          .filter(Boolean)
+          .map(k => String(k).trim().toLowerCase())
+      );
+
+      return activeSuppliers.filter(s => {
+        const suppliedIds = Array.isArray(s.suppliedItemIds) ? s.suppliedItemIds : [];
+        return suppliedIds.some(sid => keys.has(String(sid).trim().toLowerCase()));
+      });
+    },
+    [activeSuppliers, productMap, rawItemMap]
+  );
+
   const getLastPurchaseInfo = useCallback(
     (itemId: string, isProduct: boolean, preferredSupplierId?: string): LastPriceInfo => {
       const refObj = isProduct ? productMap[itemId] : rawItemMap[itemId];
@@ -810,35 +840,25 @@ export default function ProcurementManagement({
       { value: '', label: 'بدون تامین‌کننده', searchText: 'بدون تامین کننده آزاد بازار' }
     ];
     if (entrySelectedItem) {
-      const suggested = getSuggestedSuppliersForItem(entrySelectedItem.id, entrySelectedItem.isProduct);
-      const suggestedIds = new Set(suggested.map(s => s.id));
-      suggested.forEach(s => {
+      const authorized = getAuthorizedSuppliersForItem(entrySelectedItem.id, entrySelectedItem.isProduct);
+      authorized.forEach(s => {
         baseOpts.push({
           value: s.id,
-          label: `${s.name} (تامین‌کننده کالا)`,
-          searchText: `${s.name} ${s.phone || ''}`
-        });
-      });
-      activeSuppliers
-        .filter(s => !suggestedIds.has(s.id))
-        .forEach(s => {
-          baseOpts.push({
-            value: s.id,
-            label: s.name,
-            searchText: `${s.name} ${s.phone || ''}`
-          });
-        });
-    } else {
-      activeSuppliers.forEach(s => {
-        baseOpts.push({
-          value: s.id,
-          label: s.name,
+          label: `${s.name} (تامین‌کننده مجاز)`,
           searchText: `${s.name} ${s.phone || ''}`
         });
       });
     }
     return baseOpts;
-  }, [entrySelectedItem, getSuggestedSuppliersForItem, activeSuppliers]);
+  }, [entrySelectedItem, getAuthorizedSuppliersForItem]);
+
+  // Ensure selected supplier always remains either empty ("بدون تامین‌کننده") or an authorized supplier
+  useEffect(() => {
+    if (!entrySupplierId) return;
+    if (!entrySupplierOptions.some(opt => opt.value === entrySupplierId)) {
+      setEntrySupplierId('');
+    }
+  }, [entrySupplierId, entrySupplierOptions]);
 
   // ==================== AUTO-SAVE ORDER ENGINE ====================
   const resetEntryFields = useCallback(() => {
@@ -1089,13 +1109,13 @@ export default function ProcurementManagement({
         setEntryWeightKgStr('');
       }
 
-      const suggestedSups = getSuggestedSuppliersForItem(entry.id, entry.isProduct);
+      const authorizedSups = getAuthorizedSuppliersForItem(entry.id, entry.isProduct);
       const lastPriceGeneral = getLastPurchaseInfo(entry.id, entry.isProduct);
       const autoSupplierId =
-        suggestedSups.length > 0
-          ? lastPriceGeneral.supplierId && suggestedSups.some(s => s.id === lastPriceGeneral.supplierId)
+        authorizedSups.length > 0
+          ? lastPriceGeneral.supplierId && authorizedSups.some(s => s.id === lastPriceGeneral.supplierId)
             ? lastPriceGeneral.supplierId
-            : suggestedSups[0].id
+            : authorizedSups[0].id
           : '';
       setEntrySupplierId(autoSupplierId);
 
@@ -1103,7 +1123,7 @@ export default function ProcurementManagement({
         entryQtyInputRef.current?.focus();
       }, 30);
     },
-    [entryQtyStr, getSuggestedSuppliersForItem, getLastPurchaseInfo]
+    [entryQtyStr, getAuthorizedSuppliersForItem, getLastPurchaseInfo]
   );
 
   const handleEntryQtyChange = useCallback(
@@ -1441,7 +1461,12 @@ export default function ProcurementManagement({
       setEntryQtyStr(qtyVal > 0 ? String(qtyVal) : '');
       setEntryWeightKgStr(existingWeight !== undefined ? String(existingWeight) : '');
       setEntryWeightManualOverride(isManualWeight);
-      setEntrySupplierId(entry.row.supplierId || '');
+      const authorizedSups = getAuthorizedSuppliersForItem(selectedObj.id, selectedObj.isProduct);
+      const validSupplierId =
+        entry.row.supplierId && authorizedSups.some(s => s.id === entry.row.supplierId)
+          ? entry.row.supplierId
+          : '';
+      setEntrySupplierId(validSupplierId);
       setEntryRowNotes(entry.row.rowNotes || '');
       setEntryDropdownOpen(false);
 
@@ -1455,7 +1480,7 @@ export default function ProcurementManagement({
         }
       }, 40);
     },
-    [allCatalogEntries]
+    [allCatalogEntries, getAuthorizedSuppliersForItem]
   );
 
   const handleFastEnterSubmit = (e: React.KeyboardEvent) => {
@@ -3215,16 +3240,25 @@ export default function ProcurementManagement({
                 {/* Row 3: Supplier Combobox, Notes, Primary Add / Save Button */}
                 <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
                   <div className="sm:col-span-5 lg:col-span-4">
-                    <label className="block text-[11.5px] font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
-                      تامین‌کننده
-                    </label>
+                    <div className="flex items-center justify-between gap-1 mb-1.5">
+                      <label className="block text-[11.5px] font-semibold text-slate-700 dark:text-slate-300">
+                        تامین‌کننده (فقط مجاز)
+                      </label>
+                      {entrySelectedItem && (
+                        <span className="text-[10px] font-bold text-slate-500 dark:text-slate-400">
+                          {entrySupplierOptions.length > 1
+                            ? `${toPersianDigits(entrySupplierOptions.length - 1)} مجاز`
+                            : 'بدون تامین‌کننده مجاز'}
+                        </span>
+                      )}
+                    </div>
                     <SearchableSelect
                       variant="dark"
                       value={entrySupplierId}
                       onChange={setEntrySupplierId}
                       options={entrySupplierOptions}
                       placeholder="بدون تامین‌کننده"
-                      searchPlaceholder="جستجوی نام تامین‌کننده..."
+                      searchPlaceholder="جستجوی تامین‌کننده مجاز..."
                       className="min-h-[44px] rounded-xl text-xs font-bold"
                     />
                   </div>

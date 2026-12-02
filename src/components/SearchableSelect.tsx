@@ -151,7 +151,7 @@ export default function SearchableSelect({
                     key={`${opt.value}-${optIdx}`}
                     type="button"
                     onClick={() => handleSelect(opt.value)}
-                    className={`w-full text-right px-3.5 py-2.5 text-xs font-sans flex items-center justify-between transition-all cursor-pointer ${
+                    className={`w-full text-right px-3.5 py-2.5 text-xs font-sans flex items-center justify-between gap-2 transition-all cursor-pointer ${
                       isDark
                         ? isSelected
                           ? 'bg-rose-500/20 text-rose-200 font-black'
@@ -161,7 +161,7 @@ export default function SearchableSelect({
                           : 'text-slate-900 hover:bg-rose-50/50 hover:text-rose-950 font-bold'
                     }`}
                   >
-                    <span className="truncate">{opt.label}</span>
+                    <span className="whitespace-normal break-words leading-relaxed text-right">{opt.label}</span>
                     {isSelected && <Check className={`h-3.5 w-3.5 flex-shrink-0 ${isDark ? 'text-rose-400' : 'text-rose-600'}`} />}
                   </button>
                 );
