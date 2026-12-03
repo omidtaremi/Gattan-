@@ -26,6 +26,7 @@ import { ToastProvider, useErpFeedback } from './components/ui/ToastContext';
 import { RbacModuleProvider } from './components/ui/UnifiedErpUi';
 import { PWAInstallButton, PWAMobileInstallBanner } from './components/ui/PWAInstallButton';
 import { useOnlineStatus } from './hooks/usePWAInstall';
+import { ROUTE_SEO_DEFAULTS, applyPageSeo } from './utils/seo';
 import CopyFromBranchModal from './components/ui/CopyFromBranchModal';
 import LoginScreen from './components/LoginScreen';
 import ItemManagement from './components/ItemManagement';
@@ -247,6 +248,21 @@ function ErpApplication({
   const [db, setDb] = useState<AppDatabase | null>(null);
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [onlineStoreRefreshTick, setOnlineStoreRefreshTick] = useState(0);
+
+  // Enforce private noindex SEO metadata on /erp and all internal ERP views
+  useEffect(() => {
+    applyPageSeo({
+      title: ROUTE_SEO_DEFAULTS.erp.title,
+      description: ROUTE_SEO_DEFAULTS.erp.description,
+      canonical: ROUTE_SEO_DEFAULTS.erp.canonical,
+      robots: ROUTE_SEO_DEFAULTS.erp.robots,
+      ogUrl: 'https://gattan.ir/erp',
+      ogImage: 'https://gattan.ir/pwa-512x512.png',
+      lang: 'fa',
+      dir: 'rtl',
+      jsonLd: null,
+    });
+  }, []);
 
   // Multi-Branch States
   const [branches, setBranches] = useState<BranchStatusItem[]>(() => getLocalBranches());

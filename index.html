@@ -16,10 +16,74 @@
     <link rel="apple-touch-icon" href="/shop-apple-touch-icon.png" />
     <link rel="icon" type="image/png" sizes="192x192" href="/shop-icon-192.png" />
     <link rel="icon" type="image/svg+xml" href="/shop-icon.svg" />
-    <title>Gatan Comprehensive System</title>
-    <meta name="description" content="Comprehensive system for management of inventory, suppliers, monthly sales, COGS calculation, orders, payroll, and expenses with offline support." />
-    <meta property="og:title" content="Gatan Comprehensive System" />
-    <meta property="og:description" content="Comprehensive system for management of inventory, suppliers, monthly sales, COGS calculation, orders, payroll, and expenses with offline support." />
+    <title>کافه نان و شیرینی گاتان شیراز | سفارش آنلاین</title>
+    <meta
+      name="description"
+      content="کافه نان و شیرینی گاتان در شیراز؛ مشاهده محصولات تازه، انواع نان، شیرینی و خوراکی‌های خوشمزه و ثبت سفارش آنلاین از فروشگاه گاتان."
+    />
+    <meta name="robots" content="index, follow" />
+    <link rel="canonical" href="https://gattan.ir/" />
+    <meta property="og:type" content="website" />
+    <meta property="og:locale" content="fa_IR" />
+    <meta property="og:site_name" content="کافه نان و شیرینی گاتان شیراز" />
+    <meta property="og:title" content="کافه نان و شیرینی گاتان شیراز | سفارش آنلاین" />
+    <meta
+      property="og:description"
+      content="کافه نان و شیرینی گاتان در شیراز؛ مشاهده محصولات تازه، انواع نان، شیرینی و خوراکی‌های خوشمزه و ثبت سفارش آنلاین از فروشگاه گاتان."
+    />
+    <meta property="og:url" content="https://gattan.ir/" />
+    <meta property="og:image" content="https://gattan.ir/shop-icon-512.png" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="کافه نان و شیرینی گاتان شیراز | سفارش آنلاین" />
+    <meta
+      name="twitter:description"
+      content="کافه نان و شیرینی گاتان در شیراز؛ مشاهده محصولات تازه، انواع نان، شیرینی و خوراکی‌های خوشمزه و ثبت سفارش آنلاین از فروشگاه گاتان."
+    />
+    <meta name="twitter:image" content="https://gattan.ir/shop-icon-512.png" />
+    <script type="application/ld+json" id="gatan-seo-jsonld">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "WebSite",
+            "@id": "https://gattan.ir/#website",
+            "url": "https://gattan.ir/",
+            "name": "کافه نان و شیرینی گاتان شیراز",
+            "inLanguage": "fa-IR",
+            "publisher": { "@id": "https://gattan.ir/#business" }
+          },
+          {
+            "@type": ["CafeOrCoffeeShop", "Bakery"],
+            "@id": "https://gattan.ir/#business",
+            "name": "کافه نان و شیرینی گاتان شیراز",
+            "url": "https://gattan.ir/",
+            "description": "کافه نان و شیرینی گاتان در شیراز؛ مشاهده محصولات تازه، انواع نان، شیرینی و خوراکی‌های خوشمزه و ثبت سفارش آنلاین از فروشگاه گاتان.",
+            "image": "https://gattan.ir/shop-icon-512.png",
+            "logo": "https://gattan.ir/shop-icon-512.png",
+            "servesCuisine": ["نان تازه", "شیرینی", "فینگرفود", "قهوه و نوشیدنی‌های کافه"],
+            "hasMenu": "https://gattan.ir/menu",
+            "address": {
+              "@type": "PostalAddress",
+              "addressLocality": "شیراز",
+              "addressRegion": "فارس",
+              "addressCountry": "IR"
+            }
+          },
+          {
+            "@type": "BreadcrumbList",
+            "@id": "https://gattan.ir/#breadcrumb",
+            "itemListElement": [
+              {
+                "@type": "ListItem",
+                "position": 1,
+                "name": "فروشگاه آنلاین کافه نان و شیرینی گاتان شیراز",
+                "item": "https://gattan.ir/"
+              }
+            ]
+          }
+        ]
+      }
+    </script>
     <script>
       (function () {
         try {
@@ -36,6 +100,13 @@
         try {
           var p = window.location.pathname.replace(/\/+$/, '') || '/';
           if (p === '/erp' || p.indexOf('/erp/') === 0) {
+            document.title = 'پنل مدیریت و ERP گاتان';
+            var robotsMeta = document.querySelector('meta[name="robots"]');
+            if (robotsMeta) robotsMeta.setAttribute('content', 'noindex, nofollow, noarchive');
+            var canonicalLink = document.querySelector('link[rel="canonical"]');
+            if (canonicalLink) canonicalLink.parentNode.removeChild(canonicalLink);
+            var ldScript = document.getElementById('gatan-seo-jsonld');
+            if (ldScript) ldScript.parentNode.removeChild(ldScript);
             var appleTitle = document.querySelector('meta[name="apple-mobile-web-app-title"]');
             if (appleTitle) appleTitle.setAttribute('content', 'گاتان ERP');
             var themeMeta = document.querySelector('meta[name="theme-color"]');
@@ -61,6 +132,10 @@
             };
             applyErpManifest();
             document.addEventListener('DOMContentLoaded', applyErpManifest);
+          } else if (p === '/menu' || p.indexOf('/menu/') === 0) {
+            document.title = 'منوی دیجیتال کافه گاتان شیراز | مشاهده منو و قیمت‌ها';
+            var menuCanonical = document.querySelector('link[rel="canonical"]');
+            if (menuCanonical) menuCanonical.setAttribute('href', 'https://gattan.ir/menu');
           }
         } catch (e) {
           // ignore

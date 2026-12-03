@@ -71,7 +71,14 @@ export default defineConfig(() => {
           cleanupOutdatedCaches: true,
           maximumFileSizeToCacheInBytes: 20 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
-          navigateFallbackDenylist: [/^\/api\//, /^\/uploads\//, /^\/erp(\/|$)/],
+          navigateFallbackDenylist: [
+            /^\/api\//,
+            /^\/uploads\//,
+            /^\/erp(\/|$)/,
+            /^\/menu(\/|$)/,
+            /^\/robots\.txt$/,
+            /^\/sitemap\.xml$/,
+          ],
           runtimeCaching: [
             {
               urlPattern: ({ request, url }) =>
@@ -79,6 +86,18 @@ export default defineConfig(() => {
               handler: 'NetworkFirst',
               options: {
                 cacheName: 'gatan-erp-html-cache',
+                networkTimeoutSeconds: 5,
+                cacheableResponse: {
+                  statuses: [200],
+                },
+              },
+            },
+            {
+              urlPattern: ({ request, url }) =>
+                request.mode === 'navigate' && /^\/menu(\/|$)/.test(url.pathname),
+              handler: 'NetworkFirst',
+              options: {
+                cacheName: 'gatan-menu-html-cache',
                 networkTimeoutSeconds: 5,
                 cacheableResponse: {
                   statuses: [200],

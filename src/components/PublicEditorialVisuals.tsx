@@ -28,21 +28,21 @@ export const GATAN_CRAFT_PILLARS = [
   {
     id: 'bakery',
     image: craftBreadPhoto,
-    eyebrowFa: 'نانوایی دست‌ساز',
+    eyebrowFa: 'نانوایی دست‌ساز گاتان شیراز',
     eyebrowEn: 'Artisan Boulangerie',
-    titleFa: 'پخت تازه هر صبح با خمیرترش طبیعی',
+    titleFa: 'پخت تازه هر صبح برای خرید نان تازه در شیراز',
     titleEn: 'Baked fresh every morning with natural sourdough',
-    descFa: 'نان‌های اروپایی، کروسان کره‌ای و وینوزری لایه‌لایه با تخمیر آرام و کره تازه.',
+    descFa: 'نان‌های اروپایی با خمیرترش طبیعی، کروسان کره‌ای و وینوزری لایه‌لایه در نان و شیرینی گاتان شیراز.',
     descEn: 'Slow-fermented country loaves and laminated butter viennoiserie straight from the stone oven.',
   },
   {
     id: 'patisserie',
     image: pastryShowcasePhoto,
-    eyebrowFa: 'شیرینی و فینگرفود',
+    eyebrowFa: 'شیرینی و فینگرفود گاتان',
     eyebrowEn: 'Fine Pâtisserie & Fingerfood',
-    titleFa: 'طعم‌های اصیل در قالبی ظریف و مدرن',
+    titleFa: 'سفارش آنلاین شیرینی در شیراز با طعم‌های اصیل',
     titleEn: 'Refined pastries and savory party bites',
-    descFa: 'اکلر پسته، تارت میوه‌ای تازه و سینی‌های فینگرفود مجلسی آماده پذیرایی.',
+    descFa: 'اکلر پسته، تارت میوه‌ای تازه و سینی‌های فینگرفود مجلسی آماده پذیرایی و ارسال روزانه.',
     descEn: 'Pistachio eclairs, seasonal fruit tartlets, and curated savory trays crafted for gatherings.',
   },
   {
@@ -50,9 +50,9 @@ export const GATAN_CRAFT_PILLARS = [
     image: coffeeBarPhoto,
     eyebrowFa: 'بار قهوه تخصصی',
     eyebrowEn: 'Specialty Coffee Bar',
-    titleFa: 'رست تازه و عصاره‌گیری دقیق هر فنجان',
+    titleFa: 'کافه گاتان شیراز؛ رست تازه و عصاره‌گیری دقیق',
     titleEn: 'Small-batch roasts, poured with precision',
-    descFa: 'انواع اسپرسو، نوشیدنی‌های سرد و گرم کافه هماهنگ با طعم شیرینی‌های روز گاتان.',
+    descFa: 'انواع اسپرسو، نوشیدنی‌های سرد و گرم کافه هماهنگ با طعم شیرینی‌های روز گاتان در منوی دیجیتال کافه گاتان.',
     descEn: 'Balanced espresso drinks and cold brews crafted to pair effortlessly with our daily bake.',
   },
 ] as const;
@@ -514,6 +514,8 @@ export const ParallaxHeroFrame: React.FC<{
       <motion.img
         src={src}
         alt={alt}
+        fetchPriority="high"
+        decoding="async"
         referrerPolicy="no-referrer"
         onError={onError}
         style={{ y: imageY, scale: imageScale }}

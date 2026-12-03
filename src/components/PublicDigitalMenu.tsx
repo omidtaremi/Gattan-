@@ -32,6 +32,12 @@ import {
   resolveCategoryStudioArtwork,
 } from './PublicEditorialVisuals';
 import { OfflineStatusBanner, PWAInstallButton } from './ui/PWAInstallButton';
+import {
+  ROUTE_SEO_DEFAULTS,
+  applyPageSeo,
+  buildMenuJsonLd,
+  type SeoMenuSectionItem,
+} from '../utils/seo';
 
 const LANG_STORAGE_KEY = 'gatan_public_menu_lang';
 
@@ -252,12 +258,48 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
     const html = document.documentElement;
     html.setAttribute('dir', lang === 'fa' ? 'rtl' : 'ltr');
     html.setAttribute('lang', lang);
-    if (menu) {
-      document.title =
+
+    const sections: SeoMenuSectionItem[] = (menu?.categories || []).map((cat) => {
+      const catItems = (menu?.products || []).filter((p) => p.categoryId === cat.id);
+      return {
+        name: cat.nameFa || cat.nameEn,
+        description: cat.descriptionFa || undefined,
+        items: catItems.map((item) => ({
+          name: item.nameFa || item.nameEn,
+          description: item.descriptionFa || undefined,
+          priceRial: menu?.appearance.showPrices ? item.priceRial : undefined,
+          isAvailable: item.isAvailable,
+        })),
+      };
+    });
+
+    const jsonLd = buildMenuJsonLd(
+      {
+        name: menu?.appearance.cafeNameFa || undefined,
+        description: ROUTE_SEO_DEFAULTS.menu.description,
+        addressFa: menu?.appearance.addressFa || undefined,
+        phoneDisplay: menu?.appearance.phoneDisplay || undefined,
+        instagramHandle: menu?.appearance.instagramHandle || undefined,
+        imageUrl: menu?.appearance.coverImageUrl || undefined,
+        logoUrl: menu?.appearance.logoUrl || undefined,
+      },
+      sections
+    );
+
+    applyPageSeo({
+      title:
         lang === 'en'
-          ? `${menu.appearance.cafeNameEn} — Menu`
-          : `${menu.appearance.cafeNameFa} | منو`;
-    }
+          ? `${menu?.appearance.cafeNameEn || 'Gatan Cafe Shiraz'} — Digital Menu`
+          : ROUTE_SEO_DEFAULTS.menu.title,
+      description: ROUTE_SEO_DEFAULTS.menu.description,
+      canonical: ROUTE_SEO_DEFAULTS.menu.canonical,
+      robots: ROUTE_SEO_DEFAULTS.menu.robots,
+      ogUrl: ROUTE_SEO_DEFAULTS.menu.canonical,
+      ogImage: menu?.appearance.coverImageUrl || undefined,
+      lang,
+      dir: lang === 'fa' ? 'rtl' : 'ltr',
+      jsonLd,
+    });
   }, [lang, menu]);
 
   useEffect(() => {
@@ -572,8 +614,13 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
         {hasUploaded ? (
           <img
             src={product.imageUrl}
-            alt={title}
+            alt={
+              lang === 'en'
+                ? `${title} | Gatan Cafe Shiraz Menu`
+                : `${title} | منوی دیجیتال کافه گاتان شیراز`
+            }
             loading="lazy"
+            decoding="async"
             referrerPolicy="no-referrer"
             onError={() =>
               setFailedProductImages((prev) => ({ ...prev, [product.id]: true }))
@@ -586,8 +633,13 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
           <>
             <img
               src={studioFallback.src}
-              alt={title}
+              alt={
+                lang === 'en'
+                  ? `${title} | Gatan Cafe Shiraz Menu`
+                  : `${title} | منوی دیجیتال کافه گاتان شیراز`
+              }
               loading="lazy"
+              decoding="async"
               referrerPolicy="no-referrer"
               onError={() =>
                 setFailedFallbackImages((prev) => ({ ...prev, [product.id]: true }))
@@ -951,7 +1003,11 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
         <section className="relative z-10 max-w-6xl w-full mx-auto px-4 sm:px-8 pt-1 pb-7 sm:pb-9">
           <ParallaxHeroFrame
             src={resolvedCoverSrc}
-            alt={cafeTitle}
+            alt={
+              lang === 'en'
+                ? `${cafeTitle} — Digital Cafe & Bakery Menu`
+                : 'منوی دیجیتال کافه گاتان شیراز — انواع نوشیدنی، نان و شیرینی تازه'
+            }
             onError={() => setCoverFailed(true)}
             overlayGradient="linear-gradient(180deg, rgba(24, 16, 11, 0.08) 0%, rgba(24, 16, 11, 0.34) 48%, rgba(20, 13, 9, 0.86) 100%)"
             className="relative rounded-[26px] overflow-hidden min-h-[270px] sm:min-h-[370px] lg:min-h-[410px] flex items-end"
@@ -1300,13 +1356,17 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
             )}
 
             <div
-              className="pt-4 flex items-center justify-center sm:justify-between gap-4 text-[11.5px]"
+              className="pt-4 flex flex-col sm:flex-row items-center justify-center sm:justify-between gap-3 text-[11.5px]"
               style={{
                 borderTop: `1px solid ${theme.hairline}`,
                 color: theme.inkSubtle,
               }}
             >
-              {cafeTagline && <span className="hidden sm:inline truncate max-w-md">{cafeTagline}</span>}
+              <span className="truncate max-w-xl">
+                {lang === 'en'
+                  ? cafeTagline || 'Gatan Cafe & Bakery Shiraz — Digital Menu'
+                  : cafeTagline || 'منوی دیجیتال کافه گاتان شیراز؛ مشاهده قیمت نوشیدنی، نان و شیرینی تازه'}
+              </span>
               <div className="flex items-center gap-4">
                 <a
                   href={shopHref}

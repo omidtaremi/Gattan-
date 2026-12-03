@@ -1,0 +1,6 @@
+User-agent: *
+Allow: /
+Allow: /menu
+Disallow: /api/
+
+Sitemap: https://gattan.ir/sitemap.xml

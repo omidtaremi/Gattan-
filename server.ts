@@ -1320,6 +1320,174 @@ async function startServer() {
 
   const httpServer = http.createServer(app);
 
+  // ==================== SEO: ROBOTS.TXT, SITEMAP.XML & ROUTE-AWARE HTML META ====================
+  const CANONICAL_ORIGIN = 'https://gattan.ir';
+  const ROBOTS_TXT_CONTENT = [
+    'User-agent: *',
+    'Allow: /',
+    'Allow: /menu',
+    'Disallow: /api/',
+    '',
+    `Sitemap: ${CANONICAL_ORIGIN}/sitemap.xml`,
+    '',
+  ].join('\n');
+
+  const SITEMAP_XML_CONTENT = [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
+    '  <url>',
+    `    <loc>${CANONICAL_ORIGIN}/</loc>`,
+    '    <changefreq>daily</changefreq>',
+    '    <priority>1.0</priority>',
+    '  </url>',
+    '  <url>',
+    `    <loc>${CANONICAL_ORIGIN}/menu</loc>`,
+    '    <changefreq>daily</changefreq>',
+    '    <priority>0.9</priority>',
+    '  </url>',
+    '</urlset>',
+    '',
+  ].join('\n');
+
+  const MENU_JSON_LD = JSON.stringify({
+    '@context': 'https://schema.org',
+    '@graph': [
+      {
+        '@type': ['CafeOrCoffeeShop', 'Bakery'],
+        '@id': `${CANONICAL_ORIGIN}/#business`,
+        name: 'کافه نان و شیرینی گاتان شیراز',
+        url: `${CANONICAL_ORIGIN}/`,
+        description:
+          'منوی دیجیتال کافه گاتان شیراز؛ مشاهده انواع نوشیدنی، نان، شیرینی و خوراکی‌ها همراه با قیمت و جزئیات محصولات.',
+        image: `${CANONICAL_ORIGIN}/shop-icon-512.png`,
+        logo: `${CANONICAL_ORIGIN}/shop-icon-512.png`,
+        servesCuisine: ['نان تازه', 'شیرینی', 'فینگرفود', 'قهوه و نوشیدنی‌های کافه'],
+        hasMenu: `${CANONICAL_ORIGIN}/menu`,
+        address: {
+          '@type': 'PostalAddress',
+          addressLocality: 'شیراز',
+          addressRegion: 'فارس',
+          addressCountry: 'IR',
+        },
+      },
+      {
+        '@type': 'BreadcrumbList',
+        '@id': `${CANONICAL_ORIGIN}/menu#breadcrumb`,
+        itemListElement: [
+          {
+            '@type': 'ListItem',
+            position: 1,
+            name: 'فروشگاه آنلاین گاتان',
+            item: `${CANONICAL_ORIGIN}/`,
+          },
+          {
+            '@type': 'ListItem',
+            position: 2,
+            name: 'منوی دیجیتال کافه گاتان شیراز',
+            item: `${CANONICAL_ORIGIN}/menu`,
+          },
+        ],
+      },
+      {
+        '@type': 'Menu',
+        '@id': `${CANONICAL_ORIGIN}/menu#menu`,
+        name: 'منوی دیجیتال کافه گاتان شیراز',
+        url: `${CANONICAL_ORIGIN}/menu`,
+        inLanguage: 'fa-IR',
+      },
+    ],
+  });
+
+  const applySeoAndPwaToHtml = (rawHtml: string, reqPath: string, res: Response): string => {
+    const normalizedPath = reqPath.replace(/\/+$/, '') || '/';
+    const isErp = normalizedPath === '/erp' || normalizedPath.startsWith('/erp/');
+    const isMenu = normalizedPath === '/menu' || normalizedPath.startsWith('/menu/');
+    const isTrack = normalizedPath === '/track' || normalizedPath === '/shop/track';
+
+    const replaceMeta = (html: string, attr: 'name' | 'property', key: string, value: string) =>
+      html.replace(
+        new RegExp(`<meta\\s+[^>]*${attr}="${key}"[^>]*>`, 'is'),
+        `<meta ${attr}="${key}" content="${value}" />`
+      );
+
+    if (isErp) {
+      res.setHeader('X-Robots-Tag', 'noindex, nofollow, noarchive');
+      let html = rawHtml
+        .replace(/<title>[\s\S]*?<\/title>/i, '<title>پنل مدیریت و ERP گاتان</title>')
+        .replace(/<link\s+[^>]*rel="canonical"[^>]*>\s*/i, '')
+        .replace(/<script\s+type="application\/ld\+json"\s+id="gatan-seo-jsonld">[\s\S]*?<\/script>\s*/i, '')
+        .replace(/href="\/manifest\.webmanifest"/g, 'href="/manifest-erp.webmanifest"')
+        .replace(/href="\/shop-apple-touch-icon\.png"/g, 'href="/apple-touch-icon.png"')
+        .replace(/href="\/shop-icon-192\.png"/g, 'href="/pwa-192x192.png"')
+        .replace(/href="\/shop-icon\.svg"/g, 'href="/icon.svg"')
+        .replace(
+          /name="apple-mobile-web-app-title" content="[^"]*"/g,
+          'name="apple-mobile-web-app-title" content="گاتان ERP"'
+        )
+        .replace(
+          /name="theme-color" content="[^"]*"/g,
+          'name="theme-color" content="#059669"'
+        );
+      html = replaceMeta(html, 'name', 'description', 'پنل مدیریت یکپارچه و سامانه ERP داخلی گاتان.');
+      html = replaceMeta(html, 'name', 'robots', 'noindex, nofollow, noarchive');
+      html = replaceMeta(html, 'property', 'og:title', 'پنل مدیریت و ERP گاتان');
+      html = replaceMeta(html, 'property', 'og:description', 'پنل مدیریت یکپارچه و سامانه ERP داخلی گاتان.');
+      html = replaceMeta(html, 'property', 'og:url', `${CANONICAL_ORIGIN}/erp`);
+      html = replaceMeta(html, 'property', 'og:image', `${CANONICAL_ORIGIN}/pwa-512x512.png`);
+      html = replaceMeta(html, 'name', 'twitter:title', 'پنل مدیریت و ERP گاتان');
+      html = replaceMeta(html, 'name', 'twitter:description', 'پنل مدیریت یکپارچه و سامانه ERP داخلی گاتان.');
+      html = replaceMeta(html, 'name', 'twitter:image', `${CANONICAL_ORIGIN}/pwa-512x512.png`);
+      return html;
+    }
+
+    if (isMenu) {
+      const menuTitle = 'منوی دیجیتال کافه گاتان شیراز | مشاهده منو و قیمت‌ها';
+      const menuDesc =
+        'منوی دیجیتال کافه گاتان شیراز؛ مشاهده انواع نوشیدنی، نان، شیرینی و خوراکی‌ها همراه با قیمت و جزئیات محصولات.';
+      let html = rawHtml
+        .replace(/<title>[\s\S]*?<\/title>/i, `<title>${menuTitle}</title>`)
+        .replace(
+          /<link\s+[^>]*rel="canonical"[^>]*>/i,
+          `<link rel="canonical" href="${CANONICAL_ORIGIN}/menu" />`
+        )
+        .replace(
+          /<script\s+type="application\/ld\+json"\s+id="gatan-seo-jsonld">[\s\S]*?<\/script>/i,
+          `<script type="application/ld+json" id="gatan-seo-jsonld">${MENU_JSON_LD}</script>`
+        );
+      html = replaceMeta(html, 'name', 'description', menuDesc);
+      html = replaceMeta(html, 'name', 'robots', 'index, follow');
+      html = replaceMeta(html, 'property', 'og:title', menuTitle);
+      html = replaceMeta(html, 'property', 'og:description', menuDesc);
+      html = replaceMeta(html, 'property', 'og:url', `${CANONICAL_ORIGIN}/menu`);
+      html = replaceMeta(html, 'name', 'twitter:title', menuTitle);
+      html = replaceMeta(html, 'name', 'twitter:description', menuDesc);
+      return html;
+    }
+
+    if (isTrack) {
+      res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+      let html = rawHtml
+        .replace(/<title>[\s\S]*?<\/title>/i, '<title>پیگیری سفارش آنلاین | کافه نان و شیرینی گاتان شیراز</title>')
+        .replace(/<link\s+[^>]*rel="canonical"[^>]*>\s*/i, '');
+      html = replaceMeta(html, 'name', 'robots', 'noindex, nofollow');
+      return html;
+    }
+
+    return rawHtml;
+  };
+
+  app.get('/robots.txt', (_req: Request, res: Response) => {
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.send(ROBOTS_TXT_CONTENT);
+  });
+
+  app.get('/sitemap.xml', (_req: Request, res: Response) => {
+    res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.send(SITEMAP_XML_CONTENT);
+  });
+
   // 5. Vite Middleware (Dev) or Static Dist (Production)
   const isProd = process.env.NODE_ENV === 'production' || process.env.APP_ENV === 'production';
   if (!isProd) {
@@ -1402,13 +1570,33 @@ export { ErrorOverlay, createHotContext, injectQuery, removeStyle, updateStyle }
         hmr: false,
         ws: false,
       },
-      appType: 'spa',
+      appType: 'custom',
     });
     app.use(vite.middlewares);
+
+    const devIndexHtmlPath = path.resolve(process.cwd(), 'index.html');
+    app.get('*', async (req: Request, res: Response, next: NextFunction) => {
+      if (
+        req.path.startsWith('/api/') ||
+        /\.(js|mjs|ts|tsx|css|png|jpg|jpeg|webp|svg|ico|woff2?|webmanifest|map|xml|txt)$/i.test(req.path)
+      ) {
+        next();
+        return;
+      }
+      try {
+        const rawHtml = fs.readFileSync(devIndexHtmlPath, 'utf-8');
+        const transformed = await vite.transformIndexHtml(req.originalUrl, rawHtml);
+        const finalHtml = applySeoAndPwaToHtml(transformed, req.path, res);
+        res.status(200).setHeader('Content-Type', 'text/html; charset=utf-8').send(finalHtml);
+      } catch (err) {
+        next(err);
+      }
+    });
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(
       express.static(distDir, {
+        index: false,
         setHeaders: (res, filePath) => {
           if (filePath.endsWith('.webmanifest')) {
             res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
@@ -1430,28 +1618,12 @@ export { ErrorOverlay, createHotContext, injectQuery, removeStyle, updateStyle }
         return;
       }
       res.setHeader('Cache-Control', 'no-cache');
-      const normalizedPath = req.path.replace(/\/+$/, '') || '/';
-      if (
-        (normalizedPath === '/erp' || normalizedPath.startsWith('/erp/')) &&
-        fs.existsSync(indexHtmlPath)
-      ) {
+      if (fs.existsSync(indexHtmlPath)) {
         try {
-          const html = fs
-            .readFileSync(indexHtmlPath, 'utf-8')
-            .replace(/href="\/manifest\.webmanifest"/g, 'href="/manifest-erp.webmanifest"')
-            .replace(/href="\/shop-apple-touch-icon\.png"/g, 'href="/apple-touch-icon.png"')
-            .replace(/href="\/shop-icon-192\.png"/g, 'href="/pwa-192x192.png"')
-            .replace(/href="\/shop-icon\.svg"/g, 'href="/icon.svg"')
-            .replace(
-              /name="apple-mobile-web-app-title" content="[^"]*"/g,
-              'name="apple-mobile-web-app-title" content="گاتان ERP"'
-            )
-            .replace(
-              /name="theme-color" content="[^"]*"/g,
-              'name="theme-color" content="#059669"'
-            );
+          const rawHtml = fs.readFileSync(indexHtmlPath, 'utf-8');
+          const finalHtml = applySeoAndPwaToHtml(rawHtml, req.path, res);
           res.setHeader('Content-Type', 'text/html; charset=utf-8');
-          res.send(html);
+          res.send(finalHtml);
           return;
         } catch {
           // fallback to raw index.html

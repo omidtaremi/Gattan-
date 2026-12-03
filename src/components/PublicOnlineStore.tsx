@@ -102,6 +102,12 @@ import { LocationMapPicker } from './LocationMapPicker';
 import { ShopCustomerAccountModal } from './ShopCustomerAccountModal';
 import { ShopNearestBranchModal } from './ShopNearestBranchModal';
 import { OfflineStatusBanner, PWAInstallButton, PWAMobileInstallBanner } from './ui/PWAInstallButton';
+import {
+  ROUTE_SEO_DEFAULTS,
+  applyPageSeo,
+  buildStoreJsonLd,
+  type SeoProductItem,
+} from '../utils/seo';
 
 interface CartEntry {
   key: string;
@@ -316,10 +322,67 @@ export default function PublicOnlineStore({
   useEffect(() => {
     document.body.style.backgroundColor = theme.canvas;
     document.body.style.color = theme.ink;
-    if (catalog?.appearance.cafeNameFa) {
-      document.title = `${catalog.appearance.cafeNameFa} | فروشگاه آنلاین`;
+  }, [theme.canvas, theme.ink]);
+
+  // Keep page SEO metadata, canonical URL, Open Graph, Twitter Card & Schema.org JSON-LD synchronized
+  useEffect(() => {
+    if (view === 'track' || view === 'checkout') {
+      applyPageSeo({
+        title:
+          view === 'track'
+            ? ROUTE_SEO_DEFAULTS.track.title
+            : 'تکمیل سفارش آنلاین | کافه نان و شیرینی گاتان شیراز',
+        description: ROUTE_SEO_DEFAULTS.track.description,
+        canonical: null,
+        robots: ROUTE_SEO_DEFAULTS.track.robots,
+        lang: 'fa',
+        dir: 'rtl',
+        jsonLd: null,
+      });
+      return;
     }
-  }, [theme.canvas, theme.ink, catalog?.appearance.cafeNameFa]);
+
+    const activeBranchGeo = branchesGeo.find((b) => b.id === catalog?.branchId);
+    const catMap = new Map<string, string>();
+    (catalog?.categories || []).forEach((c) => catMap.set(c.id, c.nameFa));
+
+    const seoProducts: SeoProductItem[] = (catalog?.products || []).map((p) => ({
+      id: p.id,
+      name: p.nameFa,
+      description: p.descriptionFa,
+      imageUrl: p.imageUrl,
+      categoryName: catMap.get(p.categoryId),
+      priceRial: p.priceRial,
+      isAvailable: p.isAvailable,
+    }));
+
+    const jsonLd = buildStoreJsonLd(
+      {
+        name: catalog?.appearance.cafeNameFa || undefined,
+        description: ROUTE_SEO_DEFAULTS.store.description,
+        addressFa: catalog?.appearance.addressFa || undefined,
+        phoneDisplay: catalog?.appearance.phoneDisplay || undefined,
+        instagramHandle: catalog?.appearance.instagramHandle || undefined,
+        imageUrl: catalog?.appearance.coverImageUrl || undefined,
+        logoUrl: catalog?.appearance.logoUrl || undefined,
+        lat: activeBranchGeo?.lat ?? null,
+        lng: activeBranchGeo?.lng ?? null,
+      },
+      seoProducts
+    );
+
+    applyPageSeo({
+      title: ROUTE_SEO_DEFAULTS.store.title,
+      description: ROUTE_SEO_DEFAULTS.store.description,
+      canonical: ROUTE_SEO_DEFAULTS.store.canonical,
+      robots: ROUTE_SEO_DEFAULTS.store.robots,
+      ogUrl: ROUTE_SEO_DEFAULTS.store.canonical,
+      ogImage: catalog?.appearance.coverImageUrl || undefined,
+      lang: 'fa',
+      dir: 'rtl',
+      jsonLd,
+    });
+  }, [view, catalog, branchesGeo]);
 
   // Escape closes modals/drawers
   useEffect(() => {
@@ -1304,6 +1367,8 @@ export default function PublicOnlineStore({
     );
     const fallbackFailed = Boolean(failedFallbackImages[product.id]);
 
+    const descriptiveAlt = `${product.nameFa}${catName ? ` - ${catName}` : ''} | کافه نان و شیرینی گاتان شیراز`;
+
     return (
       <div
         className={`relative ${aspectClass} w-full overflow-hidden`}
@@ -1312,8 +1377,9 @@ export default function PublicOnlineStore({
         {hasUploaded ? (
           <img
             src={product.imageUrl}
-            alt={product.nameFa}
+            alt={descriptiveAlt}
             loading="lazy"
+            decoding="async"
             referrerPolicy="no-referrer"
             onError={() => setFailedProductImages((prev) => ({ ...prev, [product.id]: true }))}
             className={`w-full h-full object-cover transition-transform duration-700 ease-out group-hover:scale-[1.055] ${
@@ -1324,8 +1390,9 @@ export default function PublicOnlineStore({
           <>
             <img
               src={studioFallback.src}
-              alt={product.nameFa}
+              alt={descriptiveAlt}
               loading="lazy"
+              decoding="async"
               referrerPolicy="no-referrer"
               onError={() => setFailedFallbackImages((prev) => ({ ...prev, [product.id]: true }))}
               className={`w-full h-full object-cover transition-transform duration-700 ease-out group-hover:scale-[1.055] ${
@@ -2851,7 +2918,7 @@ export default function PublicOnlineStore({
                   <section className="max-w-6xl w-full mx-auto px-3 sm:px-8 pt-3.5 sm:pt-5 pb-5 space-y-3.5">
                     <ParallaxHeroFrame
                       src={resolvedHeroSrc}
-                      alt={catalog.appearance.cafeNameFa}
+                      alt={`${catalog.appearance.cafeNameFa || 'کافه نان و شیرینی گاتان شیراز'} — سفارش آنلاین نان تازه و شیرینی`}
                       onError={() => setCoverFailed(true)}
                       overlayGradient="linear-gradient(105deg, rgba(20,13,9,0.22) 0%, rgba(20,13,9,0.68) 54%, rgba(16,10,7,0.92) 100%)"
                       className="relative rounded-[22px] sm:rounded-[28px] overflow-hidden min-h-[235px] sm:min-h-[340px] lg:min-h-[385px] flex items-end"
@@ -4079,42 +4146,50 @@ export default function PublicOnlineStore({
         </AnimatePresence>
 
         {/* ================= QUIET EDITORIAL FOOTER ================= */}
-        <footer className="relative z-10 py-7 text-xs" style={{ borderTop: `1px solid ${theme.hairline}`, color: theme.inkMuted }}>
-          <div className="max-w-6xl mx-auto px-4 sm:px-8 flex flex-col sm:flex-row items-center justify-between gap-3">
-            <div className="font-semibold" style={{ color: theme.ink }}>
-              {catalog?.appearance.cafeNameFa || 'نان، شیرینی و کافه گاتان'}
-            </div>
-            <div className="flex flex-wrap items-center justify-center gap-4">
-              {catalog?.appearance.phoneDisplay && (
+        <footer className="relative z-10 py-8 text-xs" style={{ borderTop: `1px solid ${theme.hairline}`, color: theme.inkMuted }}>
+          <div className="max-w-6xl mx-auto px-4 sm:px-8 space-y-4">
+            <div className="flex flex-col sm:flex-row items-center justify-between gap-3">
+              <div className="space-y-1 text-center sm:text-right">
+                <div className="font-semibold" style={{ color: theme.ink }}>
+                  {catalog?.appearance.cafeNameFa || 'کافه نان و شیرینی گاتان شیراز'}
+                </div>
+                <p className="text-[11px] leading-relaxed" style={{ color: theme.inkMuted }}>
+                  نان و شیرینی گاتان شیراز؛ خرید نان تازه در شیراز و سفارش آنلاین شیرینی در شیراز با پخت روزانه.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center justify-center gap-4">
+                {catalog?.appearance.phoneDisplay && (
+                  <a
+                    href={`tel:${catalog.appearance.phoneDisplay.replace(/[^+\d]/g, '')}`}
+                    className="inline-flex items-center gap-1 hover:underline underline-offset-4"
+                    dir="ltr"
+                  >
+                    <Phone className="w-3.5 h-3.5" />
+                    {catalog.appearance.phoneDisplay}
+                  </a>
+                )}
                 <a
-                  href={`tel:${catalog.appearance.phoneDisplay.replace(/[^+\d]/g, '')}`}
-                  className="inline-flex items-center gap-1 hover:underline underline-offset-4"
-                  dir="ltr"
+                  href={selectedBranch ? `/menu/${encodeURIComponent(selectedBranch)}` : '/menu'}
+                  className="hover:underline underline-offset-4"
                 >
-                  <Phone className="w-3.5 h-3.5" />
-                  {catalog.appearance.phoneDisplay}
+                  منوی دیجیتال کافه گاتان
                 </a>
-              )}
-              <a
-                href={selectedBranch ? `/menu/${encodeURIComponent(selectedBranch)}` : '/menu'}
-                className="hover:underline underline-offset-4"
-              >
-                منوی دیجیتال
-              </a>
-              <button
-                type="button"
-                onClick={() => navigateTo('track')}
-                className="hover:underline underline-offset-4 cursor-pointer"
-              >
-                پیگیری سفارش
-              </button>
-              <a
-                href="/erp"
-                className="hover:underline underline-offset-4 opacity-75 hover:opacity-100"
-              >
-                ورود کارکنان
-              </a>
-              <PWAInstallButton variant="editorial" compact label="نصب اپلیکیشن" />
+                <button
+                  type="button"
+                  onClick={() => navigateTo('track')}
+                  className="hover:underline underline-offset-4 cursor-pointer"
+                >
+                  پیگیری سفارش
+                </button>
+                <a
+                  href="/erp"
+                  rel="nofollow"
+                  className="hover:underline underline-offset-4 opacity-75 hover:opacity-100"
+                >
+                  ورود کارکنان
+                </a>
+                <PWAInstallButton variant="editorial" compact label="نصب اپلیکیشن" />
+              </div>
             </div>
           </div>
         </footer>
