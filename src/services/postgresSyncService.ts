@@ -510,20 +510,42 @@ export async function fetchDatabaseDeltasFromPostgres(
 
 export async function uploadImageToServer(
   dataUrl: string
-): Promise<{ ok: boolean; url?: string; error?: string }> {
+): Promise<{ ok: boolean; url?: string; sizeBytes?: number; error?: string }> {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 30_000);
   try {
     const res = await fetch('/api/uploads/image', {
       method: 'POST',
       headers: authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ dataUrl }),
+      signal: controller.signal,
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || !data.ok) {
-      return { ok: false, error: data.error || 'خطا در آپلود تصویر' };
+      if (res.status === 401 || res.status === 403) {
+        return { ok: false, error: data.error || 'نشست کاربری شما منقضی شده یا مجوز آپلود ندارید.' };
+      }
+      if (res.status === 413) {
+        return { ok: false, error: 'حجم تصویر بیش از سقف مجاز سرور است.' };
+      }
+      return { ok: false, error: data.error || 'خطا در آپلود تصویر روی سرور.' };
     }
-    return { ok: true, url: data.url };
+    const uploadedUrl = typeof data.url === 'string' ? data.url.trim() : '';
+    if (!uploadedUrl) {
+      return { ok: false, error: 'آدرس تصویر آپلودشده از سرور دریافت نشد.' };
+    }
+    return {
+      ok: true,
+      url: uploadedUrl,
+      sizeBytes: typeof data.sizeBytes === 'number' ? data.sizeBytes : undefined,
+    };
   } catch (err: any) {
-    return { ok: false, error: err?.message || 'خطای شبکه در آپلود تصویر' };
+    if (err?.name === 'AbortError') {
+      return { ok: false, error: 'زمان آپلود تصویر به پایان رسید. لطفاً اتصال اینترنت را بررسی و دوباره تلاش کنید.' };
+    }
+    return { ok: false, error: err?.message || 'خطای شبکه در آپلود تصویر روی سرور.' };
+  } finally {
+    clearTimeout(timeoutId);
   }
 }
 

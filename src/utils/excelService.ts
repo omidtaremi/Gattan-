@@ -707,6 +707,39 @@ export function exportDatabaseToExcel(db: AppDatabase) {
   }));
   addSheet(dailyDeptOrdersExport, "Daily_Dept_Orders");
 
+  // 16b3. End-of-Day Surplus & Returned Waste Records
+  const eodSurplusExport = (db.endOfDaySurplusRecords || []).map(r => ({
+    id: r.id,
+    periodId: r.periodId,
+    branchId: r.branchId || '',
+    branchName: r.branchName || '',
+    productionDate: r.productionDate,
+    recordedDate: r.recordedDate,
+    recordedAt: r.recordedAt,
+    recordedBy: r.recordedBy,
+    productId: r.productId,
+    productName: r.productName,
+    productCode: r.productCode || '',
+    departmentId: r.departmentId,
+    departmentName: r.departmentName,
+    rawBarcode: r.rawBarcode || '',
+    barcodeType: r.barcodeType,
+    extractedBarcodeValue: r.extractedBarcodeValue ?? '',
+    recordedQty: r.recordedQty,
+    unit: r.unit,
+    notes: r.notes || '',
+    status: r.status,
+    approvedQty: r.approvedQty ?? '',
+    approvalNote: r.approvalNote || '',
+    approvedBy: r.approvedBy || '',
+    approvedAt: r.approvedAt || '',
+    approvedDateShamsi: r.approvedDateShamsi || '',
+    linkedDailyOrderId: r.linkedDailyOrderId || '',
+    linkedDailyOrderNumber: r.linkedDailyOrderNumber || '',
+    linkedDailyOrderLineId: r.linkedDailyOrderLineId || '',
+  }));
+  addSheet(eodSurplusExport, "EOD_Surplus_Records");
+
   // 16c. Digital Menu Configuration
   const digitalMenuExport = [];
   const dmMap = db.digitalMenuByPeriod || {};
@@ -2154,6 +2187,43 @@ export function importExcelToDatabase(fileBuffer: ArrayBuffer, currentDb: AppDat
         createdAt: String(r.createdAt || new Date().toISOString()),
         updatedBy: r.updatedBy ? String(r.updatedBy) : undefined,
         updatedAt: String(r.updatedAt || new Date().toISOString()),
+      }))
+      .filter(x => x.id);
+  }
+
+  // 16b3. End-of-Day Surplus & Returned Waste Records
+  const eodSurplusRows = getSheetData("EOD_Surplus_Records");
+  if (eodSurplusRows) {
+    result.endOfDaySurplusRecords = eodSurplusRows
+      .map(r => ({
+        id: String(r.id || ''),
+        periodId: String(r.periodId || ''),
+        branchId: r.branchId ? String(r.branchId) : undefined,
+        branchName: r.branchName ? String(r.branchName) : undefined,
+        productionDate: String(r.productionDate || ''),
+        recordedDate: String(r.recordedDate || ''),
+        recordedAt: String(r.recordedAt || new Date().toISOString()),
+        recordedBy: String(r.recordedBy || ''),
+        productId: String(r.productId || ''),
+        productName: String(r.productName || ''),
+        productCode: r.productCode ? String(r.productCode) : undefined,
+        departmentId: String(r.departmentId || 'unassigned'),
+        departmentName: String(r.departmentName || 'دپارتمان تعیین‌نشده'),
+        rawBarcode: r.rawBarcode ? String(r.rawBarcode) : undefined,
+        barcodeType: String(r.barcodeType || 'manual') as any,
+        extractedBarcodeValue: r.extractedBarcodeValue !== '' && r.extractedBarcodeValue !== undefined ? Number(r.extractedBarcodeValue) : undefined,
+        recordedQty: Number(r.recordedQty) || 0,
+        unit: String(r.unit || 'عدد'),
+        notes: r.notes ? String(r.notes) : undefined,
+        status: String(r.status || 'pending_approval') as any,
+        approvedQty: r.approvedQty !== '' && r.approvedQty !== undefined ? Number(r.approvedQty) : undefined,
+        approvalNote: r.approvalNote ? String(r.approvalNote) : undefined,
+        approvedBy: r.approvedBy ? String(r.approvedBy) : undefined,
+        approvedAt: r.approvedAt ? String(r.approvedAt) : undefined,
+        approvedDateShamsi: r.approvedDateShamsi ? String(r.approvedDateShamsi) : undefined,
+        linkedDailyOrderId: r.linkedDailyOrderId ? String(r.linkedDailyOrderId) : undefined,
+        linkedDailyOrderNumber: r.linkedDailyOrderNumber ? String(r.linkedDailyOrderNumber) : undefined,
+        linkedDailyOrderLineId: r.linkedDailyOrderLineId ? String(r.linkedDailyOrderLineId) : undefined,
       }))
       .filter(x => x.id);
   }

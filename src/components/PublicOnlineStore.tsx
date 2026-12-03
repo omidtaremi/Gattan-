@@ -39,6 +39,7 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronDown,
+  Package,
 } from 'lucide-react';
 import {
   ALLERGEN_OPTIONS,
@@ -52,14 +53,22 @@ import {
   PAYMENT_METHOD_LABELS,
   PAYMENT_STATUS_LABELS,
   calculateAutoDeliveryQuote,
+  calculateSaleTypeLinePricing,
   findNearestBranch,
+  formatBaseQtyFa,
+  getActiveSaleTypes,
+  getProductStartingPriceRial,
   isValidGeoCoord,
   isValidIranianMobile,
   normalizeIranianMobile,
+  resolveDefaultSaleSelection,
+  roundBaseQty,
   type AutoDeliveryQuote,
   type FulfillmentType,
   type OnlineOrderRecord,
   type OnlinePaymentMethod,
+  type ProductPackagingOption,
+  type ProductSaleTypeConfig,
   type PublicShopCatalogPayload,
   type PublicShopProduct,
   type ShopBranchGeoInfo,
@@ -98,6 +107,13 @@ interface CartEntry {
   key: string;
   product: PublicShopProduct;
   quantity: number;
+  saleTypeId?: string;
+  saleTypeTitle?: string;
+  baseEquivalentPerUnit: number;
+  packagingOptionId?: string;
+  packagingTitle?: string;
+  packagingFeeRial: number;
+  saleTypeBasePriceRial: number;
   selectedOptionIds: Array<{ groupId: string; choiceId: string }>;
   selectedOptionLabels: Array<{ groupTitle: string; choiceLabel: string; priceDeltaRial: number }>;
   itemNote: string;
@@ -115,13 +131,43 @@ const EASE_EDITORIAL = [0.16, 1, 0.3, 1] as const;
 function buildCartKey(
   productId: string,
   options: Array<{ groupId: string; choiceId: string }>,
-  note: string
+  note: string,
+  saleTypeId = '',
+  packagingOptionId = ''
 ): string {
   const optSig = [...options]
     .sort((a, b) => a.groupId.localeCompare(b.groupId))
     .map((o) => `${o.groupId}=${o.choiceId}`)
     .join('&');
-  return `${productId}::${optSig}::${note.trim()}`;
+  return `${productId}::${saleTypeId}::${packagingOptionId}::${optSig}::${note.trim()}`;
+}
+
+function getCartBaseQtyForProduct(
+  entries: CartEntry[],
+  productId: string,
+  excludeKey?: string
+): number {
+  let sum = 0;
+  for (const c of entries) {
+    if (c.product.id !== productId) continue;
+    if (excludeKey && c.key === excludeKey) continue;
+    sum += (c.baseEquivalentPerUnit || 1) * c.quantity;
+  }
+  return roundBaseQty(sum, 3);
+}
+
+function getMaxQtyAllowedForProduct(
+  product: PublicShopProduct,
+  baseEquivalentPerUnit: number,
+  otherBaseQtyInCart: number
+): number {
+  if (!product.isAvailable) return 0;
+  if (product.trackInventory && product.remainingQty !== null) {
+    const avail = Math.max(0, roundBaseQty(product.remainingQty - otherBaseQtyInCart, 3));
+    const maxByStock = Math.floor((avail + 1e-6) / Math.max(0.001, baseEquivalentPerUnit));
+    return Math.max(0, Math.min(product.maxPerOrder, maxByStock));
+  }
+  return product.maxPerOrder;
 }
 
 function generateIdempotencyKey(): string {
@@ -157,6 +203,8 @@ export default function PublicOnlineStore({
   const [bagPulseCount, setBagPulseCount] = useState(0);
   const [detailProduct, setDetailProduct] = useState<PublicShopProduct | null>(null);
   const [detailQty, setDetailQty] = useState(1);
+  const [detailSaleTypeId, setDetailSaleTypeId] = useState<string>('');
+  const [detailPackagingId, setDetailPackagingId] = useState<string>('');
   const [detailOptions, setDetailOptions] = useState<Record<string, string>>({});
   const [detailNote, setDetailNote] = useState('');
 
@@ -431,6 +479,7 @@ export default function PublicOnlineStore({
               allergens: mp.allergens,
               dietaryLabels: mp.dietaryLabels,
               options: [],
+              saleTypes: getActiveSaleTypes(mp.saleTypes),
               displayOrder: mp.displayOrder,
             }));
 
@@ -495,6 +544,8 @@ export default function PublicOnlineStore({
       const saved = JSON.parse(raw) as Array<{
         productId: string;
         quantity: number;
+        saleTypeId?: string;
+        packagingOptionId?: string;
         selectedOptionIds: Array<{ groupId: string; choiceId: string }>;
         itemNote: string;
       }>;
@@ -506,6 +557,30 @@ export default function PublicOnlineStore({
       for (const s of saved) {
         const prod = prodMap.get(s.productId);
         if (!prod || !prod.isAvailable) continue;
+
+        const activeSaleTypes = getActiveSaleTypes(prod.saleTypes);
+        let chosenSaleType: ProductSaleTypeConfig | null = null;
+        let chosenPkg: ProductPackagingOption | null = null;
+
+        if (activeSaleTypes.length > 0) {
+          chosenSaleType =
+            (s.saleTypeId ? activeSaleTypes.find((st) => st.id === s.saleTypeId) : null) ||
+            resolveDefaultSaleSelection(activeSaleTypes).saleType;
+          if (!chosenSaleType) continue;
+          const activePkgs = chosenSaleType.packagingOptions;
+          if (activePkgs.length === 1) {
+            chosenPkg = activePkgs[0];
+          } else if (activePkgs.length > 1) {
+            chosenPkg =
+              (s.packagingOptionId
+                ? activePkgs.find((pk) => pk.id === s.packagingOptionId)
+                : null) ||
+              activePkgs.find((pk) => pk.isDefault) ||
+              activePkgs[0] ||
+              null;
+          }
+        }
+
         const labels: CartEntry['selectedOptionLabels'] = [];
         for (const opt of s.selectedOptionIds || []) {
           const grp = prod.options.find((g) => g.id === opt.groupId);
@@ -518,10 +593,41 @@ export default function PublicOnlineStore({
             });
           }
         }
+        const optDelta = labels.reduce((sum, o) => sum + o.priceDeltaRial, 0);
+        const pricing = calculateSaleTypeLinePricing({
+          baseUnitPriceRial: prod.priceRial,
+          saleType: chosenSaleType,
+          packagingOption: chosenPkg,
+          optionsDeltaRial: optDelta,
+          quantity: 1,
+          legacyPackagingFeeRial: prod.packagingFeeRial || 0,
+        });
+
+        const otherBaseQty = getCartBaseQtyForProduct(hydrated, prod.id);
+        const maxQty = getMaxQtyAllowedForProduct(
+          prod,
+          pricing.baseEquivalentPerUnit,
+          otherBaseQty
+        );
+        if (maxQty <= 0) continue;
+
         hydrated.push({
-          key: buildCartKey(prod.id, s.selectedOptionIds || [], s.itemNote || ''),
+          key: buildCartKey(
+            prod.id,
+            s.selectedOptionIds || [],
+            s.itemNote || '',
+            chosenSaleType?.id || '',
+            chosenPkg?.id || ''
+          ),
           product: prod,
-          quantity: Math.max(1, Math.min(prod.maxPerOrder, Number(s.quantity || 1))),
+          quantity: Math.max(1, Math.min(maxQty, Number(s.quantity || 1))),
+          saleTypeId: chosenSaleType?.id,
+          saleTypeTitle: chosenSaleType?.title,
+          baseEquivalentPerUnit: pricing.baseEquivalentPerUnit,
+          packagingOptionId: chosenPkg?.id,
+          packagingTitle: chosenPkg?.title,
+          packagingFeeRial: pricing.packagingFeeRial,
+          saleTypeBasePriceRial: pricing.saleTypeBasePriceRial,
           selectedOptionIds: s.selectedOptionIds || [],
           selectedOptionLabels: labels,
           itemNote: s.itemNote || '',
@@ -539,6 +645,8 @@ export default function PublicOnlineStore({
       const compact = cart.map((c) => ({
         productId: c.product.id,
         quantity: c.quantity,
+        saleTypeId: c.saleTypeId,
+        packagingOptionId: c.packagingOptionId,
         selectedOptionIds: c.selectedOptionIds,
         itemNote: c.itemNote,
       }));
@@ -565,9 +673,11 @@ export default function PublicOnlineStore({
     [failedProductImages, categoryNameMap]
   );
 
-  const showCartFeedback = (product: PublicShopProduct) => {
+  const showCartFeedback = (product: PublicShopProduct, suffix?: string) => {
     setCartToast({
-      text: `«${product.nameFa}» به سبد اضافه شد`,
+      text: suffix
+        ? `«${product.nameFa} — ${suffix}» به سبد اضافه شد`
+        : `«${product.nameFa}» به سبد اضافه شد`,
       thumbSrc: resolveProductThumbSrc(product),
     });
     setBagPulseCount((n) => n + 1);
@@ -575,21 +685,91 @@ export default function PublicOnlineStore({
     cartToastTimerRef.current = setTimeout(() => setCartToast(null), 2400);
   };
 
-  const detailTotalRial = useMemo(() => {
-    if (!detailProduct) return 0;
+  const detailSelection = useMemo(() => {
+    if (!detailProduct) return null;
+    const activeSaleTypes = getActiveSaleTypes(detailProduct.saleTypes);
+    const hasSaleTypes = activeSaleTypes.length > 0;
+    const saleType = hasSaleTypes
+      ? activeSaleTypes.find((s) => s.id === detailSaleTypeId) ||
+        resolveDefaultSaleSelection(activeSaleTypes).saleType
+      : null;
+    const activePkgs = saleType ? saleType.packagingOptions : [];
+    const packagingOption =
+      activePkgs.length === 1
+        ? activePkgs[0]
+        : activePkgs.length > 1
+        ? activePkgs.find((p) => p.id === detailPackagingId) ||
+          activePkgs.find((p) => p.isDefault) ||
+          activePkgs[0] ||
+          null
+        : null;
+
     let optSum = 0;
     for (const grp of detailProduct.options) {
       const chId = detailOptions[grp.id];
       const ch = grp.choices.find((c) => c.id === chId);
       if (ch) optSum += ch.priceDeltaRial;
     }
-    return (detailProduct.priceRial + optSum) * detailQty;
-  }, [detailProduct, detailOptions, detailQty]);
+
+    const pricing = calculateSaleTypeLinePricing({
+      baseUnitPriceRial: detailProduct.priceRial,
+      saleType,
+      packagingOption,
+      optionsDeltaRial: optSum,
+      quantity: detailQty,
+      legacyPackagingFeeRial: detailProduct.packagingFeeRial || 0,
+    });
+
+    const otherBaseQtyInCart = getCartBaseQtyForProduct(cart, detailProduct.id);
+    const maxQtyAllowed = getMaxQtyAllowedForProduct(
+      detailProduct,
+      pricing.baseEquivalentPerUnit,
+      otherBaseQtyInCart
+    );
+    const remainingBaseAfterCart =
+      detailProduct.trackInventory && detailProduct.remainingQty !== null
+        ? Math.max(0, roundBaseQty(detailProduct.remainingQty - otherBaseQtyInCart, 3))
+        : null;
+
+    return {
+      activeSaleTypes,
+      hasSaleTypes,
+      saleType,
+      activePkgs,
+      packagingOption,
+      pricing,
+      maxQtyAllowed,
+      remainingBaseAfterCart,
+    };
+  }, [detailProduct, detailSaleTypeId, detailPackagingId, detailOptions, detailQty, cart]);
 
   const openProductDetail = (prod: PublicShopProduct) => {
     setDetailProduct(prod);
     setDetailQty(1);
     setDetailNote('');
+
+    const { activeSaleTypes, saleType: defSt, packagingOption: defPkg } =
+      resolveDefaultSaleSelection(prod.saleTypes);
+    let chosenSt = defSt;
+    if (
+      chosenSt &&
+      prod.trackInventory &&
+      prod.remainingQty !== null
+    ) {
+      const usedBase = getCartBaseQtyForProduct(cart, prod.id);
+      const availBase = Math.max(0, roundBaseQty(prod.remainingQty - usedBase, 3));
+      if (chosenSt.baseEquivalentQty > availBase + 1e-6) {
+        const affordable = activeSaleTypes.find((s) => s.baseEquivalentQty <= availBase + 1e-6);
+        if (affordable) chosenSt = affordable;
+      }
+    }
+    const chosenPkg = chosenSt
+      ? chosenSt.packagingOptions.find((p) => p.isDefault) || chosenSt.packagingOptions[0] || null
+      : defPkg;
+
+    setDetailSaleTypeId(chosenSt?.id || '');
+    setDetailPackagingId(chosenPkg?.id || '');
+
     const initOpts: Record<string, string> = {};
     for (const grp of prod.options) {
       if (grp.required && grp.choices.length > 0) {
@@ -599,13 +779,43 @@ export default function PublicOnlineStore({
     setDetailOptions(initOpts);
   };
 
+  const handleSelectDetailSaleType = (st: ProductSaleTypeConfig) => {
+    setDetailSaleTypeId(st.id);
+    const nextPkg = st.packagingOptions.find((p) => p.isDefault) || st.packagingOptions[0] || null;
+    setDetailPackagingId(nextPkg?.id || '');
+    setDetailQty(1);
+  };
+
   const addToCart = (
     product: PublicShopProduct,
     quantity = 1,
     selectedOptionIds: Array<{ groupId: string; choiceId: string }> = [],
-    itemNote = ''
+    itemNote = '',
+    saleTypeId?: string,
+    packagingOptionId?: string
   ) => {
     if (!product.isAvailable) return;
+    const activeSaleTypes = getActiveSaleTypes(product.saleTypes);
+    let chosenSaleType: ProductSaleTypeConfig | null = null;
+    let chosenPkg: ProductPackagingOption | null = null;
+
+    if (activeSaleTypes.length > 0) {
+      chosenSaleType =
+        (saleTypeId ? activeSaleTypes.find((s) => s.id === saleTypeId) : null) ||
+        resolveDefaultSaleSelection(activeSaleTypes).saleType;
+      if (!chosenSaleType) return;
+      const activePkgs = chosenSaleType.packagingOptions;
+      if (activePkgs.length === 1) {
+        chosenPkg = activePkgs[0];
+      } else if (activePkgs.length > 1) {
+        chosenPkg =
+          (packagingOptionId ? activePkgs.find((p) => p.id === packagingOptionId) : null) ||
+          activePkgs.find((p) => p.isDefault) ||
+          activePkgs[0] ||
+          null;
+      }
+    }
+
     const labels: CartEntry['selectedOptionLabels'] = [];
     for (const opt of selectedOptionIds) {
       const grp = product.options.find((g) => g.id === opt.groupId);
@@ -618,48 +828,88 @@ export default function PublicOnlineStore({
         });
       }
     }
-    const key = buildCartKey(product.id, selectedOptionIds, itemNote);
+    const optDelta = labels.reduce((s, o) => s + o.priceDeltaRial, 0);
+    const pricing = calculateSaleTypeLinePricing({
+      baseUnitPriceRial: product.priceRial,
+      saleType: chosenSaleType,
+      packagingOption: chosenPkg,
+      optionsDeltaRial: optDelta,
+      quantity: 1,
+      legacyPackagingFeeRial: product.packagingFeeRial || 0,
+    });
+
+    const key = buildCartKey(
+      product.id,
+      selectedOptionIds,
+      itemNote,
+      chosenSaleType?.id || '',
+      chosenPkg?.id || ''
+    );
+
+    let added = false;
     setCart((prev) => {
       const existing = prev.find((c) => c.key === key);
-      const maxAllowed =
-        product.trackInventory && product.remainingQty !== null
-          ? Math.min(product.maxPerOrder, product.remainingQty)
-          : product.maxPerOrder;
+      const otherBaseQty = getCartBaseQtyForProduct(prev, product.id, existing ? key : undefined);
+      const maxAllowed = getMaxQtyAllowedForProduct(
+        product,
+        pricing.baseEquivalentPerUnit,
+        otherBaseQty
+      );
+      if (maxAllowed <= 0) return prev;
+
       if (existing) {
-        return prev.map((c) =>
-          c.key === key ? { ...c, quantity: Math.min(maxAllowed, c.quantity + quantity) } : c
-        );
+        const nextQty = Math.min(maxAllowed, existing.quantity + quantity);
+        if (nextQty <= existing.quantity) return prev;
+        added = true;
+        return prev.map((c) => (c.key === key ? { ...c, quantity: nextQty } : c));
       }
+      added = true;
       return [
         ...prev,
         {
           key,
           product,
           quantity: Math.max(1, Math.min(maxAllowed, quantity)),
+          saleTypeId: chosenSaleType?.id,
+          saleTypeTitle: chosenSaleType?.title,
+          baseEquivalentPerUnit: pricing.baseEquivalentPerUnit,
+          packagingOptionId: chosenPkg?.id,
+          packagingTitle: chosenPkg?.title,
+          packagingFeeRial: pricing.packagingFeeRial,
+          saleTypeBasePriceRial: pricing.saleTypeBasePriceRial,
           selectedOptionIds,
           selectedOptionLabels: labels,
           itemNote: itemNote.trim(),
         },
       ];
     });
-    showCartFeedback(product);
+    if (added) {
+      showCartFeedback(
+        product,
+        [chosenSaleType?.title, chosenPkg?.title].filter(Boolean).join(' · ') || undefined
+      );
+    }
   };
 
   const updateCartQty = (key: string, delta: number) => {
-    setCart((prev) =>
-      prev
+    setCart((prev) => {
+      const target = prev.find((c) => c.key === key);
+      if (!target) return prev;
+      const otherBaseQty = getCartBaseQtyForProduct(prev, target.product.id, key);
+      const maxAllowed = getMaxQtyAllowedForProduct(
+        target.product,
+        target.baseEquivalentPerUnit || 1,
+        otherBaseQty
+      );
+      return prev
         .map((c) => {
           if (c.key !== key) return c;
-          const maxAllowed =
-            c.product.trackInventory && c.product.remainingQty !== null
-              ? Math.min(c.product.maxPerOrder, c.product.remainingQty)
-              : c.product.maxPerOrder;
           const next = c.quantity + delta;
           if (next <= 0) return null;
           return { ...c, quantity: Math.min(maxAllowed, next) };
         })
-        .filter(Boolean) as CartEntry[]
-    );
+        .filter(Boolean) as CartEntry[];
+    });
   };
 
   const getProductCartCount = (productId: string) =>
@@ -720,8 +970,8 @@ export default function PublicOnlineStore({
     for (const c of cart) {
       itemsCount += c.quantity;
       const optDelta = c.selectedOptionLabels.reduce((s, o) => s + o.priceDeltaRial, 0);
-      subtotalRial += (c.product.priceRial + optDelta) * c.quantity;
-      itemsPackagingFeeRial += (c.product.packagingFeeRial || 0) * c.quantity;
+      subtotalRial += (c.saleTypeBasePriceRial + optDelta) * c.quantity;
+      itemsPackagingFeeRial += (c.packagingFeeRial || 0) * c.quantity;
     }
     return { itemsCount, subtotalRial, itemsPackagingFeeRial };
   }, [cart]);
@@ -929,6 +1179,8 @@ export default function PublicOnlineStore({
         items: cart.map((c) => ({
           productId: c.product.id,
           quantity: c.quantity,
+          saleTypeId: c.saleTypeId,
+          packagingOptionId: c.packagingOptionId,
           selectedOptionIds: c.selectedOptionIds,
           itemNote: c.itemNote,
         })),
@@ -1116,6 +1368,11 @@ export default function PublicOnlineStore({
   const renderShopCard = (product: PublicShopProduct, idx: number, compact = false) => {
     const qtyInCart = getProductCartCount(product.id);
     const hasRequiredOptions = product.options.some((g) => g.required);
+    const activeSaleTypes = getActiveSaleTypes(product.saleTypes);
+    const hasSaleTypes = activeSaleTypes.length > 0;
+    const startPrice = hasSaleTypes
+      ? getProductStartingPriceRial(product.priceRial, activeSaleTypes, product.packagingFeeRial)
+      : null;
     const catName = categoryNameMap.get(product.categoryId);
 
     return (
@@ -1172,7 +1429,7 @@ export default function PublicOnlineStore({
                 </span>
                 {product.trackInventory && product.remainingQty !== null && product.isAvailable && (
                   <span className="shrink-0 tabular-nums" style={{ color: theme.inkSubtle }}>
-                    مانده {toFaDigits(product.remainingQty)}
+                    مانده {formatBaseQtyFa(product.remainingQty, product.unit)}
                   </span>
                 )}
               </div>
@@ -1187,6 +1444,32 @@ export default function PublicOnlineStore({
                 {product.descriptionFa}
               </p>
             )}
+
+            {hasSaleTypes && (
+              <div className="flex flex-wrap items-center gap-1 pt-1">
+                {activeSaleTypes.slice(0, 3).map((st) => (
+                  <span
+                    key={st.id}
+                    className="inline-flex items-center px-2 py-0.5 rounded-md text-[10.5px] font-medium border"
+                    style={{
+                      borderColor: theme.hairline,
+                      backgroundColor: theme.canvas,
+                      color: theme.inkMuted,
+                    }}
+                  >
+                    {st.title}
+                  </span>
+                ))}
+                {activeSaleTypes.length > 3 && (
+                  <span
+                    className="text-[10.5px] font-medium px-1"
+                    style={{ color: theme.accent }}
+                  >
+                    +{toFaDigits(activeSaleTypes.length - 3)}
+                  </span>
+                )}
+              </div>
+            )}
           </div>
 
           <div
@@ -1194,17 +1477,31 @@ export default function PublicOnlineStore({
             style={{ borderTop: `1px solid ${theme.hairline}` }}
           >
             <div className="min-w-0">
-              <div className="text-[15.5px] font-bold tabular-nums tracking-tight whitespace-nowrap">
-                {formatMoneyFa(product.priceRial, currencyMode)}
-              </div>
-              <div className="text-[10.5px]" style={{ color: theme.inkSubtle }}>
-                هر {product.unit}
-                {(product.packagingFeeRial || 0) > 0 && (
-                  <span className="mr-1.5 font-medium" style={{ color: theme.accent }}>
-                    · +{formatMoneyFa(product.packagingFeeRial || 0, currencyMode)} بسته‌بندی
-                  </span>
-                )}
-              </div>
+              {hasSaleTypes && startPrice ? (
+                <>
+                  <div className="text-[15px] font-bold tabular-nums tracking-tight whitespace-nowrap">
+                    {startPrice.hasMultipleVariants ? 'از ' : ''}
+                    {formatMoneyFa(startPrice.minBaseRial, currencyMode)}
+                  </div>
+                  <div className="text-[10.5px] truncate" style={{ color: theme.inkSubtle }}>
+                    پایه {formatMoneyFa(product.priceRial, currencyMode)} / {product.unit}
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="text-[15.5px] font-bold tabular-nums tracking-tight whitespace-nowrap">
+                    {formatMoneyFa(product.priceRial, currencyMode)}
+                  </div>
+                  <div className="text-[10.5px]" style={{ color: theme.inkSubtle }}>
+                    هر {product.unit}
+                    {(product.packagingFeeRial || 0) > 0 && (
+                      <span className="mr-1.5 font-medium" style={{ color: theme.accent }}>
+                        · +{formatMoneyFa(product.packagingFeeRial || 0, currencyMode)} بسته‌بندی
+                      </span>
+                    )}
+                  </div>
+                </>
+              )}
             </div>
 
             {!product.isAvailable ? (
@@ -1213,7 +1510,7 @@ export default function PublicOnlineStore({
               </span>
             ) : (
               <AnimatePresence mode="popLayout" initial={false}>
-                {qtyInCart > 0 && !hasRequiredOptions ? (
+                {qtyInCart > 0 && !hasRequiredOptions && !hasSaleTypes ? (
                   <motion.div
                     key="stepper"
                     initial={{ opacity: 0, scale: 0.88 }}
@@ -1270,15 +1567,23 @@ export default function PublicOnlineStore({
                     whileTap={{ scale: 0.93 }}
                     transition={{ type: 'spring', stiffness: 500, damping: 30 }}
                     onClick={() =>
-                      hasRequiredOptions || product.options.length > 0
+                      hasSaleTypes || hasRequiredOptions || product.options.length > 0
                         ? openProductDetail(product)
                         : addToCart(product, 1)
                     }
-                    className="px-4 py-2 rounded-xl text-xs font-bold cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                    className="px-3.5 py-2 rounded-xl text-xs font-bold cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
                     style={{ backgroundColor: theme.ink, color: theme.buttonText }}
                   >
                     <Plus className="w-3.5 h-3.5" />
-                    <span>{product.options.length > 0 ? 'انتخاب' : 'افزودن'}</span>
+                    <span>
+                      {hasSaleTypes
+                        ? qtyInCart > 0
+                          ? `انتخاب (${toFaDigits(qtyInCart)})`
+                          : 'انتخاب وزن / بسته'
+                        : product.options.length > 0
+                        ? 'انتخاب'
+                        : 'افزودن'}
+                    </span>
                   </motion.button>
                 )}
               </AnimatePresence>
@@ -1612,28 +1917,74 @@ export default function PublicOnlineStore({
                         <div className="text-xs font-bold" style={{ color: theme.inkMuted }}>
                           اقلام سفارش
                         </div>
-                        {trackedOrder.items.map((it) => (
-                          <div
-                            key={it.id}
-                            className="flex items-start justify-between gap-3 py-2 text-sm"
-                            style={{ borderBottom: `1px solid ${theme.hairline}` }}
-                          >
-                            <div>
-                              <div className="font-medium">
-                                {toFaDigits(it.quantity)} × {it.productName}
-                              </div>
-                              {it.selectedOptions.length > 0 && (
-                                <div className="text-[11px] mt-0.5" style={{ color: theme.inkMuted }}>
-                                  {it.selectedOptions.map((o) => `${o.groupTitle}: ${o.choiceLabel}`).join(' · ')}
+                        {trackedOrder.items.map((it) => {
+                          const pkgTotal = it.packagingTotalRial || 0;
+                          const baseLine = it.lineBaseTotalRial ?? it.lineTotalRial - pkgTotal;
+                          return (
+                            <div
+                              key={it.id}
+                              className="flex items-start justify-between gap-3 py-2 text-sm"
+                              style={{ borderBottom: `1px solid ${theme.hairline}` }}
+                            >
+                              <div className="space-y-0.5">
+                                <div className="font-medium flex flex-wrap items-center gap-1.5">
+                                  <span>
+                                    {toFaDigits(it.quantity)} × {it.productName}
+                                  </span>
+                                  {it.saleTypeTitle && (
+                                    <span
+                                      className="inline-flex items-center px-1.5 py-0.5 rounded-md text-[10.5px] font-bold"
+                                      style={{ backgroundColor: theme.accentSoft, color: theme.accent }}
+                                    >
+                                      {it.saleTypeTitle}
+                                    </span>
+                                  )}
                                 </div>
-                              )}
+                                {it.packagingTitle && (
+                                  <div className="text-[11px]" style={{ color: theme.inkMuted }}>
+                                    بسته‌بندی: {it.packagingTitle}
+                                    {pkgTotal > 0 ? ` (+${formatMoneyFa(pkgTotal, currencyMode)})` : ' (رایگان)'}
+                                  </div>
+                                )}
+                                {it.saleTypeTitle && it.baseEquivalentTotal && (
+                                  <div className="text-[10.5px]" style={{ color: theme.inkSubtle }}>
+                                    معادل {formatBaseQtyFa(it.baseEquivalentTotal, it.unit)}
+                                  </div>
+                                )}
+                                {it.selectedOptions.length > 0 && (
+                                  <div className="text-[11px] mt-0.5" style={{ color: theme.inkMuted }}>
+                                    {it.selectedOptions.map((o) => `${o.groupTitle}: ${o.choiceLabel}`).join(' · ')}
+                                  </div>
+                                )}
+                              </div>
+                              <div className="text-left shrink-0">
+                                <div className="font-semibold tabular-nums">
+                                  {formatMoneyFa(it.lineTotalRial, currencyMode)}
+                                </div>
+                                {pkgTotal > 0 && (
+                                  <div className="text-[10px] tabular-nums" style={{ color: theme.inkSubtle }}>
+                                    پایه {formatMoneyFa(baseLine, currencyMode)}
+                                  </div>
+                                )}
+                              </div>
                             </div>
-                            <div className="font-semibold tabular-nums shrink-0">
-                              {formatMoneyFa(it.lineTotalRial, currencyMode)}
-                            </div>
-                          </div>
-                        ))}
+                          );
+                        })}
                         <div className="pt-2 space-y-1 text-xs">
+                          <div className="flex justify-between" style={{ color: theme.inkMuted }}>
+                            <span>جمع پایه اقلام</span>
+                            <span className="tabular-nums">
+                              {formatMoneyFa(trackedOrder.subtotalRial, currencyMode)}
+                            </span>
+                          </div>
+                          {trackedOrder.packagingFeeRial > 0 && (
+                            <div className="flex justify-between" style={{ color: theme.inkMuted }}>
+                              <span>هزینه بسته‌بندی</span>
+                              <span className="tabular-nums">
+                                {formatMoneyFa(trackedOrder.packagingFeeRial, currencyMode)}
+                              </span>
+                            </div>
+                          )}
                           {trackedOrder.deliveryFeeRial > 0 && (
                             <div className="flex justify-between" style={{ color: theme.inkMuted }}>
                               <span>هزینه ارسال پیک</span>
@@ -1797,6 +2148,31 @@ export default function PublicOnlineStore({
                       style={{ borderTop: `1px solid ${theme.hairline}` }}
                     >
                       <div className="flex justify-between">
+                        <span style={{ color: theme.inkMuted }}>جمع پایه اقلام:</span>
+                        <span className="tabular-nums">
+                          {formatMoneyFa(confirmedResult.order.subtotalRial, currencyMode)}
+                        </span>
+                      </div>
+                      {confirmedResult.order.packagingFeeRial > 0 && (
+                        <div className="flex justify-between">
+                          <span style={{ color: theme.inkMuted }}>هزینه بسته‌بندی:</span>
+                          <span className="tabular-nums">
+                            {formatMoneyFa(confirmedResult.order.packagingFeeRial, currencyMode)}
+                          </span>
+                        </div>
+                      )}
+                      {confirmedResult.order.deliveryFeeRial > 0 && (
+                        <div className="flex justify-between">
+                          <span style={{ color: theme.inkMuted }}>هزینه ارسال پیک:</span>
+                          <span className="tabular-nums">
+                            {formatMoneyFa(confirmedResult.order.deliveryFeeRial, currencyMode)}
+                          </span>
+                        </div>
+                      )}
+                      <div
+                        className="flex justify-between pt-2"
+                        style={{ borderTop: `1px solid ${theme.hairline}` }}
+                      >
                         <span style={{ color: theme.inkMuted }}>مبلغ قابل پرداخت / کل:</span>
                         <strong className="tabular-nums">
                           {formatMoneyFa(confirmedResult.order.totalRial, currencyMode)}
@@ -2349,21 +2725,47 @@ export default function PublicOnlineStore({
                       <div className="space-y-2.5 max-h-72 overflow-y-auto pl-1">
                         {cart.map((c) => {
                           const optDelta = c.selectedOptionLabels.reduce((s, o) => s + o.priceDeltaRial, 0);
+                          const lineBase = (c.saleTypeBasePriceRial + optDelta) * c.quantity;
+                          const linePkg = (c.packagingFeeRial || 0) * c.quantity;
+                          const lineTotal = lineBase + linePkg;
                           return (
                             <div key={c.key} className="flex justify-between gap-2 text-xs">
-                              <div>
-                                <div className="font-medium">
-                                  {toFaDigits(c.quantity)} × {c.product.nameFa}
+                              <div className="min-w-0">
+                                <div className="font-medium flex flex-wrap items-center gap-1">
+                                  <span>
+                                    {toFaDigits(c.quantity)} × {c.product.nameFa}
+                                  </span>
+                                  {c.saleTypeTitle && (
+                                    <span
+                                      className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold"
+                                      style={{ backgroundColor: theme.accentSoft, color: theme.accent }}
+                                    >
+                                      {c.saleTypeTitle}
+                                    </span>
+                                  )}
                                 </div>
+                                {c.packagingTitle && (
+                                  <div className="text-[10.5px]" style={{ color: theme.inkMuted }}>
+                                    بسته‌بندی: {c.packagingTitle}
+                                    {linePkg > 0 ? ` (+${formatMoneyFa(linePkg, currencyMode)})` : ' (رایگان)'}
+                                  </div>
+                                )}
                                 {c.selectedOptionLabels.length > 0 && (
                                   <div className="text-[11px]" style={{ color: theme.inkSubtle }}>
                                     {c.selectedOptionLabels.map((o) => o.choiceLabel).join(' · ')}
                                   </div>
                                 )}
                               </div>
-                              <span className="font-semibold tabular-nums shrink-0">
-                                {formatMoneyFa((c.product.priceRial + optDelta) * c.quantity, currencyMode)}
-                              </span>
+                              <div className="text-left shrink-0">
+                                <div className="font-semibold tabular-nums">
+                                  {formatMoneyFa(lineTotal, currencyMode)}
+                                </div>
+                                {linePkg > 0 && (
+                                  <div className="text-[10px] tabular-nums" style={{ color: theme.inkSubtle }}>
+                                    پایه {formatMoneyFa(lineBase, currencyMode)}
+                                  </div>
+                                )}
+                              </div>
                             </div>
                           );
                         })}
@@ -2374,7 +2776,7 @@ export default function PublicOnlineStore({
                         style={{ borderTop: `1px solid ${theme.hairline}` }}
                       >
                         <div className="flex justify-between" style={{ color: theme.inkMuted }}>
-                          <span>جمع اقلام</span>
+                          <span>جمع پایه اقلام</span>
                           <span className="tabular-nums">{formatMoneyFa(cartSummary.subtotalRial, currencyMode)}</span>
                         </div>
                         {fulfillmentType === 'delivery' && (
@@ -2396,7 +2798,7 @@ export default function PublicOnlineStore({
                         )}
                         {cartSummary.packagingFeeRial > 0 && (
                           <div className="flex justify-between" style={{ color: theme.inkMuted }}>
-                            <span>بسته‌بندی</span>
+                            <span>هزینه بسته‌بندی</span>
                             <span className="tabular-nums">
                               {formatMoneyFa(cartSummary.packagingFeeRial, currencyMode)}
                             </span>
@@ -2910,8 +3312,8 @@ export default function PublicOnlineStore({
                   </span>
                   <span>مشاهده سبد خرید</span>
                 </span>
-                <AnimatedRollingValue valueKey={cartSummary.subtotalRial}>
-                  {formatMoneyFa(cartSummary.subtotalRial, currencyMode)}
+                <AnimatedRollingValue valueKey={cartSummary.subtotalRial + cartSummary.packagingFeeRial}>
+                  {formatMoneyFa(cartSummary.subtotalRial + cartSummary.packagingFeeRial, currencyMode)}
                 </AnimatedRollingValue>
               </motion.button>
             </motion.div>
@@ -2973,10 +3375,18 @@ export default function PublicOnlineStore({
                       <h2 className="text-lg sm:text-xl font-bold [text-wrap:balance]">
                         {detailProduct.nameFa}
                       </h2>
-                      <div className="text-base font-bold mt-1.5 tabular-nums" style={{ color: theme.accent }}>
-                        {formatMoneyFa(detailProduct.priceRial, currencyMode)} / {detailProduct.unit}
+                      <div className="flex flex-wrap items-center justify-between gap-2 mt-1.5">
+                        <div className="text-sm sm:text-base font-bold tabular-nums" style={{ color: theme.accent }}>
+                          {detailSelection?.hasSaleTypes ? 'قیمت پایه: ' : ''}
+                          {formatMoneyFa(detailProduct.priceRial, currencyMode)} / {detailProduct.unit}
+                        </div>
+                        {detailProduct.trackInventory && detailSelection?.remainingBaseAfterCart !== null && detailSelection && (
+                          <span className="text-[11px] font-medium tabular-nums" style={{ color: theme.inkSubtle }}>
+                            موجودی قابل سفارش: {formatBaseQtyFa(detailSelection.remainingBaseAfterCart, detailProduct.unit)}
+                          </span>
+                        )}
                       </div>
-                      {(detailProduct.packagingFeeRial || 0) > 0 && (
+                      {!detailSelection?.hasSaleTypes && (detailProduct.packagingFeeRial || 0) > 0 && (
                         <div className="text-[11px] font-medium mt-0.5" style={{ color: theme.inkMuted }}>
                           + {formatMoneyFa(detailProduct.packagingFeeRial || 0, currencyMode)} هزینه بسته‌بندی ارسال (به ازای هر {detailProduct.unit})
                         </div>
@@ -3009,6 +3419,170 @@ export default function PublicOnlineStore({
                             {detailProduct.allergens
                               .map((id) => ALLERGEN_OPTIONS.find((a) => a.id === id)?.labelFa || id)
                               .join(' · ')}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Step 1: Sale Types Selection */}
+                    {detailSelection?.hasSaleTypes && (
+                      <div
+                        className="space-y-2.5 pt-3"
+                        style={{ borderTop: `1px solid ${theme.hairline}` }}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-bold">
+                            انتخاب نوع فروش <span className="text-rose-600">*</span>
+                          </span>
+                          <span className="text-[10.5px]" style={{ color: theme.inkSubtle }}>
+                            محاسبه خودکار از قیمت پایه
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-2 gap-2">
+                          {detailSelection.activeSaleTypes.map((st) => {
+                            const active = detailSelection.saleType?.id === st.id;
+                            const stBasePrice = Math.round(detailProduct.priceRial * st.baseEquivalentQty);
+                            const outOfStock =
+                              detailProduct.trackInventory &&
+                              detailSelection.remainingBaseAfterCart !== null &&
+                              st.baseEquivalentQty > detailSelection.remainingBaseAfterCart + 1e-6;
+                            return (
+                              <motion.button
+                                key={st.id}
+                                type="button"
+                                disabled={outOfStock}
+                                whileTap={outOfStock ? undefined : { scale: 0.97 }}
+                                onClick={() => handleSelectDetailSaleType(st)}
+                                className="p-3 rounded-xl border text-right text-xs cursor-pointer transition-colors flex items-start justify-between gap-2 disabled:opacity-45 disabled:cursor-not-allowed"
+                                style={{
+                                  borderColor: active ? theme.accent : theme.hairline,
+                                  backgroundColor: active ? theme.accentSoft : theme.surface,
+                                }}
+                              >
+                                <div className="min-w-0 space-y-0.5">
+                                  <div className="font-bold truncate">{st.title}</div>
+                                  <div className="text-[11px] font-semibold tabular-nums" style={{ color: theme.accent }}>
+                                    {formatMoneyFa(stBasePrice, currencyMode)}
+                                  </div>
+                                  <div className="text-[10px]" style={{ color: theme.inkSubtle }}>
+                                    {outOfStock
+                                      ? 'موجودی ناکافی'
+                                      : `معادل ${formatBaseQtyFa(st.baseEquivalentQty, detailProduct.unit)}`}
+                                  </div>
+                                </div>
+                                <AnimatePresence>
+                                  {active && (
+                                    <motion.span
+                                      initial={{ scale: 0, opacity: 0 }}
+                                      animate={{ scale: 1, opacity: 1 }}
+                                      exit={{ scale: 0, opacity: 0 }}
+                                      transition={{ type: 'spring', stiffness: 520, damping: 28 }}
+                                      className="w-4 h-4 rounded-full flex items-center justify-center shrink-0 mt-0.5"
+                                      style={{ backgroundColor: theme.accent, color: '#FFFDF9' }}
+                                    >
+                                      <Check className="w-2.5 h-2.5" />
+                                    </motion.span>
+                                  )}
+                                </AnimatePresence>
+                              </motion.button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Step 2: Allowed Packaging Options for Selected Sale Type */}
+                    {detailSelection?.saleType && detailSelection.activePkgs.length > 0 && (
+                      <div
+                        className="space-y-2.5 pt-3"
+                        style={{ borderTop: `1px solid ${theme.hairline}` }}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-bold flex items-center gap-1.5">
+                            <Package className="w-3.5 h-3.5" style={{ color: theme.accent }} />
+                            <span>بسته‌بندی</span>
+                            {detailSelection.activePkgs.length > 1 && <span className="text-rose-600">*</span>}
+                          </span>
+                          {detailSelection.activePkgs.length === 1 && (
+                            <span className="text-[10.5px]" style={{ color: theme.inkSubtle }}>
+                              انتخاب خودکار
+                            </span>
+                          )}
+                        </div>
+
+                        {detailSelection.activePkgs.length === 1 ? (
+                          <div
+                            className="p-3 rounded-xl border flex items-center justify-between gap-2 text-xs"
+                            style={{
+                              borderColor: theme.accent,
+                              backgroundColor: theme.accentSoft,
+                            }}
+                          >
+                            <div className="min-w-0">
+                              <div className="font-bold">{detailSelection.activePkgs[0].title}</div>
+                              {detailSelection.activePkgs[0].capacityValue ? (
+                                <div className="text-[10.5px]" style={{ color: theme.inkMuted }}>
+                                  ظرفیت تا {toFaDigits(detailSelection.activePkgs[0].capacityValue)}{' '}
+                                  {detailSelection.activePkgs[0].capacityUnit || detailProduct.unit}
+                                </div>
+                              ) : null}
+                            </div>
+                            <span className="font-bold tabular-nums shrink-0" style={{ color: theme.accent }}>
+                              {detailSelection.activePkgs[0].feeRial > 0
+                                ? `+ ${formatMoneyFa(detailSelection.activePkgs[0].feeRial, currencyMode)}`
+                                : 'رایگان'}
+                            </span>
+                          </div>
+                        ) : (
+                          <div className="grid grid-cols-2 gap-2">
+                            {detailSelection.activePkgs.map((pkg) => {
+                              const active = detailSelection.packagingOption?.id === pkg.id;
+                              return (
+                                <motion.button
+                                  key={pkg.id}
+                                  type="button"
+                                  whileTap={{ scale: 0.97 }}
+                                  onClick={() => setDetailPackagingId(pkg.id)}
+                                  className="p-3 rounded-xl border text-right text-xs cursor-pointer transition-colors flex items-start justify-between gap-2"
+                                  style={{
+                                    borderColor: active ? theme.accent : theme.hairline,
+                                    backgroundColor: active ? theme.accentSoft : theme.surface,
+                                  }}
+                                >
+                                  <div className="min-w-0 space-y-0.5">
+                                    <div className="font-bold truncate">{pkg.title}</div>
+                                    <div
+                                      className="text-[11px] font-medium tabular-nums"
+                                      style={{ color: pkg.feeRial > 0 ? theme.accent : theme.inkMuted }}
+                                    >
+                                      {pkg.feeRial > 0
+                                        ? `+ ${formatMoneyFa(pkg.feeRial, currencyMode)}`
+                                        : 'رایگان'}
+                                    </div>
+                                    {pkg.capacityValue ? (
+                                      <div className="text-[10px]" style={{ color: theme.inkSubtle }}>
+                                        ظرفیت تا {toFaDigits(pkg.capacityValue)}{' '}
+                                        {pkg.capacityUnit || detailProduct.unit}
+                                      </div>
+                                    ) : null}
+                                  </div>
+                                  <AnimatePresence>
+                                    {active && (
+                                      <motion.span
+                                        initial={{ scale: 0, opacity: 0 }}
+                                        animate={{ scale: 1, opacity: 1 }}
+                                        exit={{ scale: 0, opacity: 0 }}
+                                        transition={{ type: 'spring', stiffness: 520, damping: 28 }}
+                                        className="w-4 h-4 rounded-full flex items-center justify-center shrink-0 mt-0.5"
+                                        style={{ backgroundColor: theme.accent, color: '#FFFDF9' }}
+                                      >
+                                        <Check className="w-2.5 h-2.5" />
+                                      </motion.span>
+                                    )}
+                                  </AnimatePresence>
+                                </motion.button>
+                              );
+                            })}
                           </div>
                         )}
                       </div>
@@ -3068,6 +3642,61 @@ export default function PublicOnlineStore({
                       </div>
                     ))}
 
+                    {/* Transparent Price Breakdown */}
+                    {detailSelection && (detailSelection.hasSaleTypes || detailSelection.pricing.packagingFeeRial > 0 || detailSelection.pricing.optionsDeltaRial > 0) && (
+                      <div
+                        className="p-3.5 rounded-2xl space-y-1.5 text-xs"
+                        style={{ backgroundColor: theme.surface, border: `1px solid ${theme.hairline}` }}
+                      >
+                        <div className="flex justify-between" style={{ color: theme.inkMuted }}>
+                          <span>
+                            قیمت پایه ({detailSelection.saleType?.title || detailProduct.unit}) × {toFaDigits(detailQty)}
+                          </span>
+                          <span className="tabular-nums font-medium">
+                            {formatMoneyFa(detailSelection.pricing.saleTypeBasePriceRial * detailQty, currencyMode)}
+                          </span>
+                        </div>
+                        {detailSelection.pricing.optionsDeltaRial > 0 && (
+                          <div className="flex justify-between" style={{ color: theme.inkMuted }}>
+                            <span>افزودنی‌ها × {toFaDigits(detailQty)}</span>
+                            <span className="tabular-nums font-medium">
+                              + {formatMoneyFa(detailSelection.pricing.optionsDeltaRial * detailQty, currencyMode)}
+                            </span>
+                          </div>
+                        )}
+                        {(detailSelection.packagingOption || detailSelection.pricing.packagingFeeRial > 0) && (
+                          <div className="flex justify-between" style={{ color: theme.inkMuted }}>
+                            <span>
+                              هزینه بسته‌بندی
+                              {detailSelection.packagingOption ? ` (${detailSelection.packagingOption.title})` : ''}
+                              {detailQty > 1 ? ` × ${toFaDigits(detailQty)}` : ''}
+                            </span>
+                            <span className="tabular-nums font-medium">
+                              {detailSelection.pricing.packagingTotalRial > 0
+                                ? `+ ${formatMoneyFa(detailSelection.pricing.packagingTotalRial, currencyMode)}`
+                                : 'رایگان'}
+                            </span>
+                          </div>
+                        )}
+                        <div
+                          className="flex items-center justify-between pt-1.5 font-bold"
+                          style={{ borderTop: `1px solid ${theme.hairline}` }}
+                        >
+                          <span className="flex flex-col">
+                            <span>جمع این ردیف</span>
+                            {detailSelection.hasSaleTypes && (
+                              <span className="text-[10px] font-normal" style={{ color: theme.inkSubtle }}>
+                                معادل {formatBaseQtyFa(detailSelection.pricing.baseEquivalentTotal, detailProduct.unit)}
+                              </span>
+                            )}
+                          </span>
+                          <span className="tabular-nums text-sm" style={{ color: theme.accent }}>
+                            {formatMoneyFa(detailSelection.pricing.lineTotalRial, currencyMode)}
+                          </span>
+                        </div>
+                      </div>
+                    )}
+
                     <div>
                       <label className="block text-xs font-medium mb-1.5">یادداشت این محصول (اختیاری)</label>
                       <input
@@ -3097,8 +3726,13 @@ export default function PublicOnlineStore({
                     <motion.button
                       type="button"
                       whileTap={{ scale: 0.86 }}
-                      onClick={() => setDetailQty((q) => Math.min(detailProduct.maxPerOrder, q + 1))}
-                      className="w-8 h-8 rounded-lg flex items-center justify-center cursor-pointer"
+                      disabled={!detailSelection || detailQty >= Math.max(1, detailSelection.maxQtyAllowed)}
+                      onClick={() =>
+                        setDetailQty((q) =>
+                          Math.min(Math.max(1, detailSelection?.maxQtyAllowed || detailProduct.maxPerOrder), q + 1)
+                        )
+                      }
+                      className="w-8 h-8 rounded-lg flex items-center justify-center cursor-pointer disabled:opacity-40"
                       style={{ backgroundColor: theme.ink, color: theme.buttonText }}
                       aria-label="افزایش تعداد"
                     >
@@ -3124,20 +3758,34 @@ export default function PublicOnlineStore({
                   <motion.button
                     type="button"
                     whileTap={{ scale: 0.97 }}
-                    disabled={!detailProduct.isAvailable}
+                    disabled={!detailProduct.isAvailable || !detailSelection || detailSelection.maxQtyAllowed <= 0}
                     onClick={() => {
                       const selectedOptionIds = (Object.entries(detailOptions) as Array<[string, string]>)
                         .filter(([, choiceId]) => Boolean(choiceId))
                         .map(([groupId, choiceId]) => ({ groupId, choiceId }));
-                      addToCart(detailProduct, detailQty, selectedOptionIds, detailNote);
+                      addToCart(
+                        detailProduct,
+                        detailQty,
+                        selectedOptionIds,
+                        detailNote,
+                        detailSelection?.saleType?.id,
+                        detailSelection?.packagingOption?.id
+                      );
                       setDetailProduct(null);
                     }}
                     className="flex-1 py-3.5 px-4 rounded-xl text-xs sm:text-sm font-bold cursor-pointer disabled:opacity-50 flex items-center justify-between gap-2"
                     style={{ backgroundColor: theme.ink, color: theme.buttonText }}
                   >
-                    <span>افزودن به سبد</span>
-                    <AnimatedRollingValue valueKey={detailTotalRial} className="text-xs sm:text-[13px] opacity-95">
-                      {formatMoneyFa(detailTotalRial, currencyMode)}
+                    <span>
+                      {detailSelection && detailSelection.maxQtyAllowed <= 0
+                        ? 'موجودی ناکافی'
+                        : 'افزودن به سبد'}
+                    </span>
+                    <AnimatedRollingValue
+                      valueKey={detailSelection?.pricing.lineTotalRial || 0}
+                      className="text-xs sm:text-[13px] opacity-95"
+                    >
+                      {formatMoneyFa(detailSelection?.pricing.lineTotalRial || 0, currencyMode)}
                     </AnimatedRollingValue>
                   </motion.button>
                 </div>
@@ -3248,7 +3896,15 @@ export default function PublicOnlineStore({
                     <AnimatePresence initial={false}>
                       {cart.map((c) => {
                         const optDelta = c.selectedOptionLabels.reduce((s, o) => s + o.priceDeltaRial, 0);
-                        const lineTotal = (c.product.priceRial + optDelta) * c.quantity;
+                        const lineBase = (c.saleTypeBasePriceRial + optDelta) * c.quantity;
+                        const linePkg = (c.packagingFeeRial || 0) * c.quantity;
+                        const lineTotal = lineBase + linePkg;
+                        const otherBase = getCartBaseQtyForProduct(cart, c.product.id, c.key);
+                        const maxQty = getMaxQtyAllowedForProduct(
+                          c.product,
+                          c.baseEquivalentPerUnit || 1,
+                          otherBase
+                        );
                         return (
                           <motion.div
                             key={c.key}
@@ -3269,6 +3925,31 @@ export default function PublicOnlineStore({
                             />
                             <div className="flex-1 min-w-0 space-y-0.5">
                               <div className="text-xs font-bold truncate">{c.product.nameFa}</div>
+                              {(c.saleTypeTitle || c.packagingTitle) && (
+                                <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                                  {c.saleTypeTitle && (
+                                    <span
+                                      className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold"
+                                      style={{ backgroundColor: theme.accentSoft, color: theme.accent }}
+                                    >
+                                      {c.saleTypeTitle}
+                                    </span>
+                                  )}
+                                  {c.packagingTitle && (
+                                    <span
+                                      className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium border"
+                                      style={{
+                                        borderColor: theme.hairline,
+                                        backgroundColor: theme.canvas,
+                                        color: theme.inkMuted,
+                                      }}
+                                    >
+                                      {c.packagingTitle}
+                                      {linePkg > 0 ? ` (+${formatMoneyFa(linePkg, currencyMode)})` : ''}
+                                    </span>
+                                  )}
+                                </div>
+                              )}
                               {c.selectedOptionLabels.length > 0 && (
                                 <div className="text-[11px] truncate" style={{ color: theme.inkMuted }}>
                                   {c.selectedOptionLabels.map((o) => o.choiceLabel).join(' · ')}
@@ -3279,10 +3960,17 @@ export default function PublicOnlineStore({
                                   یادداشت: {c.itemNote}
                                 </div>
                               )}
-                              <div className="text-xs font-bold pt-1">
-                                <AnimatedRollingValue valueKey={lineTotal}>
-                                  {formatMoneyFa(lineTotal, currencyMode)}
-                                </AnimatedRollingValue>
+                              <div className="flex flex-wrap items-baseline gap-x-2 pt-1">
+                                <span className="text-xs font-bold">
+                                  <AnimatedRollingValue valueKey={lineTotal}>
+                                    {formatMoneyFa(lineTotal, currencyMode)}
+                                  </AnimatedRollingValue>
+                                </span>
+                                {linePkg > 0 && (
+                                  <span className="text-[10px] tabular-nums" style={{ color: theme.inkSubtle }}>
+                                    (پایه {formatMoneyFa(lineBase, currencyMode)})
+                                  </span>
+                                )}
                               </div>
                             </div>
 
@@ -3293,9 +3981,10 @@ export default function PublicOnlineStore({
                               <motion.button
                                 type="button"
                                 whileTap={{ scale: 0.85 }}
+                                disabled={c.quantity >= maxQty}
                                 onClick={() => updateCartQty(c.key, 1)}
                                 aria-label="افزایش"
-                                className="w-6 h-6 rounded-lg flex items-center justify-center cursor-pointer"
+                                className="w-6 h-6 rounded-lg flex items-center justify-center cursor-pointer disabled:opacity-40"
                                 style={{ backgroundColor: theme.ink, color: theme.buttonText }}
                               >
                                 <Plus className="w-3 h-3" />
@@ -3332,11 +4021,30 @@ export default function PublicOnlineStore({
                     className="p-5 space-y-3"
                     style={{ backgroundColor: theme.surface, borderTop: `1px solid ${theme.hairline}` }}
                   >
-                    <div className="flex justify-between text-sm font-bold">
-                      <span>جمع اقلام</span>
-                      <AnimatedRollingValue valueKey={cartSummary.subtotalRial}>
-                        {formatMoneyFa(cartSummary.subtotalRial, currencyMode)}
-                      </AnimatedRollingValue>
+                    <div className="space-y-1.5 text-xs">
+                      <div className="flex justify-between" style={{ color: theme.inkMuted }}>
+                        <span>جمع پایه اقلام</span>
+                        <span className="tabular-nums">
+                          {formatMoneyFa(cartSummary.subtotalRial, currencyMode)}
+                        </span>
+                      </div>
+                      {cartSummary.packagingFeeRial > 0 && (
+                        <div className="flex justify-between" style={{ color: theme.inkMuted }}>
+                          <span>هزینه بسته‌بندی</span>
+                          <span className="tabular-nums">
+                            {formatMoneyFa(cartSummary.packagingFeeRial, currencyMode)}
+                          </span>
+                        </div>
+                      )}
+                      <div
+                        className="flex justify-between text-sm font-bold pt-1.5"
+                        style={{ borderTop: `1px solid ${theme.hairline}` }}
+                      >
+                        <span>جمع سبد (بدون ارسال)</span>
+                        <AnimatedRollingValue valueKey={cartSummary.subtotalRial + cartSummary.packagingFeeRial}>
+                          {formatMoneyFa(cartSummary.subtotalRial + cartSummary.packagingFeeRial, currencyMode)}
+                        </AnimatedRollingValue>
+                      </div>
                     </div>
                     {catalog && !catalog.acceptingOrders && (
                       <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-[11px] leading-relaxed">

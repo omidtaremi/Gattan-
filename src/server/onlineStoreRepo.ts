@@ -38,12 +38,16 @@ import {
   PAYMENT_STATUS_LABELS,
   calculateAutoDeliveryQuote,
   calculateCourierTripWage,
+  calculateSaleTypeLinePricing,
   canTransitionOrderStatus,
+  formatBaseQtyFa,
+  getActiveSaleTypes,
   isValidGeoCoord,
   isValidIranianMobile,
   isWithinStoreHours,
   maskSecret,
   normalizeIranianMobile,
+  roundBaseQty,
   type CourierSettlementRecord,
   type CrmAnalyticsSummary,
   type CrmCustomerExtension,
@@ -66,6 +70,7 @@ import {
   type PaymentGatewayProvider,
   type PaymentGatewayPublicConfig,
   type ProductOptionGroup,
+  type ProductSaleTypeMode,
   type PublicShopCatalogPayload,
   type PublicShopProduct,
   type ShopCustomerProfile,
@@ -404,6 +409,24 @@ ALTER TABLE online_deliveries ADD COLUMN IF NOT EXISTS cod_collected_rial BIGINT
 ALTER TABLE online_deliveries ADD COLUMN IF NOT EXISTS cod_method TEXT;
 ALTER TABLE online_deliveries ADD COLUMN IF NOT EXISTS cod_settled BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE online_deliveries ADD COLUMN IF NOT EXISTS wage_settled BOOLEAN NOT NULL DEFAULT FALSE;
+
+ALTER TABLE online_product_inventory ALTER COLUMN daily_cap TYPE NUMERIC(12,3) USING daily_cap::numeric(12,3);
+ALTER TABLE online_product_inventory ALTER COLUMN available_qty TYPE NUMERIC(12,3) USING available_qty::numeric(12,3);
+ALTER TABLE online_product_inventory ALTER COLUMN reserved_qty TYPE NUMERIC(12,3) USING reserved_qty::numeric(12,3);
+
+ALTER TABLE online_order_items ADD COLUMN IF NOT EXISTS base_unit_price_rial BIGINT;
+ALTER TABLE online_order_items ADD COLUMN IF NOT EXISTS line_base_total_rial BIGINT;
+ALTER TABLE online_order_items ADD COLUMN IF NOT EXISTS packaging_fee_rial BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE online_order_items ADD COLUMN IF NOT EXISTS packaging_total_rial BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE online_order_items ADD COLUMN IF NOT EXISTS sale_type_id TEXT;
+ALTER TABLE online_order_items ADD COLUMN IF NOT EXISTS sale_type_title TEXT;
+ALTER TABLE online_order_items ADD COLUMN IF NOT EXISTS sale_type_mode TEXT;
+ALTER TABLE online_order_items ADD COLUMN IF NOT EXISTS sale_unit_label TEXT;
+ALTER TABLE online_order_items ADD COLUMN IF NOT EXISTS sale_unit_qty NUMERIC(12,3);
+ALTER TABLE online_order_items ADD COLUMN IF NOT EXISTS base_equivalent_per_unit NUMERIC(12,4);
+ALTER TABLE online_order_items ADD COLUMN IF NOT EXISTS base_equivalent_total NUMERIC(12,3);
+ALTER TABLE online_order_items ADD COLUMN IF NOT EXISTS packaging_option_id TEXT;
+ALTER TABLE online_order_items ADD COLUMN IF NOT EXISTS packaging_title TEXT;
 
 CREATE TABLE IF NOT EXISTS online_customer_accounts (
   id TEXT PRIMARY KEY,
@@ -967,9 +990,9 @@ function mapInventoryRow(row: any): OnlineProductInventoryRecord {
     productId: String(row.product_id),
     onlineEnabled: Boolean(row.online_enabled),
     trackInventory: Boolean(row.track_inventory),
-    dailyCap: Math.max(0, Number(row.daily_cap || 0)),
-    availableQty: Math.max(0, Number(row.available_qty || 0)),
-    reservedQty: Math.max(0, Number(row.reserved_qty || 0)),
+    dailyCap: roundBaseQty(Math.max(0, Number(row.daily_cap || 0)), 3),
+    availableQty: roundBaseQty(Math.max(0, Number(row.available_qty || 0)), 3),
+    reservedQty: roundBaseQty(Math.max(0, Number(row.reserved_qty || 0)), 3),
     prepMinutes: Math.max(5, Number(row.prep_minutes || 20)),
     maxPerOrder: Math.max(1, Number(row.max_per_order || 20)),
     isCustomOrder: Boolean(row.is_custom_order),
@@ -1018,8 +1041,8 @@ export async function upsertOnlineProductInventory(
         }))
     : [];
 
-  const dailyCap = Math.max(0, Math.round(Number(input.dailyCap || 0)));
-  const availableQty = Math.max(0, Math.round(Number(input.availableQty ?? dailyCap)));
+  const dailyCap = roundBaseQty(Math.max(0, Number(input.dailyCap || 0)), 3);
+  const availableQty = roundBaseQty(Math.max(0, Number(input.availableQty ?? dailyCap)), 3);
 
   const rec: OnlineProductInventoryRecord = {
     branchId: safeBranch,
@@ -1028,7 +1051,7 @@ export async function upsertOnlineProductInventory(
     trackInventory: Boolean(input.trackInventory),
     dailyCap,
     availableQty,
-    reservedQty: Math.max(0, Math.round(Number(input.reservedQty || 0))),
+    reservedQty: roundBaseQty(Math.max(0, Number(input.reservedQty || 0)), 3),
     prepMinutes: Math.max(5, Math.min(480, Math.round(Number(input.prepMinutes || 20)))),
     maxPerOrder: Math.max(1, Math.min(200, Math.round(Number(input.maxPerOrder || 20)))),
     isCustomOrder: Boolean(input.isCustomOrder),
@@ -1124,8 +1147,9 @@ export async function releaseExpiredReservations(branchId: string): Promise<numb
         for (const item of order.items) {
           const inv = store.inventory.get(item.productId);
           if (inv && inv.trackInventory) {
-            inv.availableQty += item.quantity;
-            inv.reservedQty = Math.max(0, inv.reservedQty - item.quantity);
+            const releaseQty = roundBaseQty(Number(item.baseEquivalentTotal ?? item.quantity), 3);
+            inv.availableQty = roundBaseQty(inv.availableQty + releaseQty, 3);
+            inv.reservedQty = roundBaseQty(Math.max(0, inv.reservedQty - releaseQty), 3);
           }
         }
         order.stockReserved = false;
@@ -1184,17 +1208,21 @@ export async function releaseExpiredReservations(branchId: string): Promise<numb
 
 async function releaseOrderStockInTx(client: PoolClient, branchId: string, orderId: string): Promise<void> {
   const itemsRes = await client.query(
-    `SELECT product_id, quantity FROM online_order_items WHERE order_id = $1`,
+    `SELECT product_id, quantity, base_equivalent_total FROM online_order_items WHERE order_id = $1`,
     [orderId]
   );
   for (const it of itemsRes.rows) {
+    const releaseQty = roundBaseQty(
+      Number(it.base_equivalent_total !== null && it.base_equivalent_total !== undefined ? it.base_equivalent_total : it.quantity || 0),
+      3
+    );
     await client.query(
       `UPDATE online_product_inventory
        SET available_qty = available_qty + $3,
            reserved_qty = GREATEST(0, reserved_qty - $3),
            updated_at = NOW()
        WHERE branch_id = $1 AND product_id = $2 AND track_inventory = TRUE`,
-      [branchId, it.product_id, Number(it.quantity || 0)]
+      [branchId, it.product_id, releaseQty]
     );
   }
 }
@@ -1446,8 +1474,14 @@ export async function buildPublicShopCatalog(
     if (mp.priceRials <= 0) continue;
 
     const trackInventory = Boolean(inv?.trackInventory);
-    const remainingQty = trackInventory ? Math.max(0, Number(inv?.availableQty || 0)) : null;
-    const isAvailable = mp.isAvailable && (!trackInventory || (remainingQty !== null && remainingQty > 0));
+    const remainingQty = trackInventory ? roundBaseQty(Math.max(0, Number(inv?.availableQty || 0)), 3) : null;
+    const saleTypes = getActiveSaleTypes(mp.saleTypes);
+    const minReqBase =
+      saleTypes.length > 0
+        ? Math.min(...saleTypes.map((st) => Math.max(0.001, Number(st.baseEquivalentQty || 1))))
+        : 1;
+    const isAvailable =
+      mp.isAvailable && (!trackInventory || (remainingQty !== null && remainingQty + 1e-6 >= minReqBase));
 
     shopProducts.push({
       id: mp.id,
@@ -1472,6 +1506,7 @@ export async function buildPublicShopCatalog(
       allergens: mp.allergens,
       dietaryLabels: mp.dietaryLabels,
       options: inv?.options || [],
+      saleTypes,
       displayOrder: mp.displayOrder,
     });
   }
@@ -1562,7 +1597,13 @@ export async function buildPublicShopCatalog(
 
 export async function upsertCanonicalErpCustomer(
   branchId: string,
-  params: { name: string; mobile: string; address?: string }
+  params: {
+    name: string;
+    mobile: string;
+    address?: string;
+    source?: 'online_store' | 'in_store';
+    hasOnlineAccount?: boolean;
+  }
 ): Promise<string | undefined> {
   if (!isPostgresModeActive()) return undefined;
   try {
@@ -1584,10 +1625,71 @@ export async function upsertCanonicalErpCustomer(
     const activePeriodId = String(activePeriod?.id || 'period-1');
 
     const normMobile = normalizeIranianMobile(params.mobile);
+    const incomingSource = params.source || 'online_store';
+    const incomingName = (params.name || '').trim();
+    const incomingAddr = (params.address || '').trim();
+    const markOnlineAccount = params.hasOnlineAccount === true || incomingSource === 'online_store';
+
     const matched = customers.find(
       (c) => c && normalizeIranianMobile(c.phone) === normMobile
     );
     if (matched) {
+      const existingSource: 'in_store' | 'online_store' | 'both' =
+        matched.customerSource ||
+        (String(matched.id || '').startsWith('cust-onl-') ||
+        String(matched.notes || '').includes('فروشگاه آنلاین') ||
+        matched.hasOnlineAccount
+          ? 'online_store'
+          : 'in_store');
+
+      let nextSource: 'in_store' | 'online_store' | 'both' = existingSource;
+      if (incomingSource === 'online_store' && existingSource === 'in_store') {
+        nextSource = 'both';
+      } else if (incomingSource === 'in_store' && existingSource === 'online_store') {
+        nextSource = 'both';
+      }
+
+      const curName = String(matched.name || '').trim();
+      const curNameIsPlaceholder =
+        !curName ||
+        normalizeIranianMobile(curName) === normMobile ||
+        curName === 'مشتری فروشگاه آنلاین';
+      const nextName =
+        curNameIsPlaceholder && incomingName.length >= 2 && normalizeIranianMobile(incomingName) !== normMobile
+          ? incomingName
+          : curName || incomingName || normMobile;
+
+      const nextAddress = String(matched.address || '').trim() || incomingAddr;
+      const nextHasOnline = Boolean(matched.hasOnlineAccount || markOnlineAccount);
+
+      const changed =
+        matched.customerSource !== nextSource ||
+        Boolean(matched.hasOnlineAccount) !== nextHasOnline ||
+        nextName !== curName ||
+        nextAddress !== String(matched.address || '').trim();
+
+      if (changed) {
+        const updatedCustomer = {
+          ...matched,
+          name: nextName,
+          address: nextAddress,
+          customerSource: nextSource,
+          hasOnlineAccount: nextHasOnline,
+        };
+        await syncCollectionsDeltaToPg(
+          systemActor,
+          {},
+          loaded.versions,
+          undefined,
+          {
+            customers: {
+              upserts: [{ id: String(matched.id), data: updatedCustomer }],
+              deletes: [],
+            },
+          },
+          branchId
+        );
+      }
       return String(matched.id);
     }
 
@@ -1597,14 +1699,21 @@ export async function upsertCanonicalErpCustomer(
     const nextCode = `C-${(numericCodes.length > 0 ? Math.max(...numericCodes) : 1000) + 1}`;
     const newId = `cust-onl-${crypto.randomUUID().slice(0, 8)}`;
 
+    const resolvedNewName =
+      incomingName && normalizeIranianMobile(incomingName) !== normMobile
+        ? incomingName
+        : `مشتری آنلاین ${normMobile}`;
+
     const newCustomer = {
       id: newId,
       periodId: activePeriodId,
       code: nextCode,
-      name: params.name.trim(),
+      name: resolvedNewName,
       type: 'حقیقی',
+      customerSource: incomingSource,
+      hasOnlineAccount: markOnlineAccount,
       phone: normMobile,
-      address: (params.address || '').trim(),
+      address: incomingAddr,
       creditLimit: 0,
       discountPercent: 0,
       isActive: true,
@@ -1753,6 +1862,8 @@ export interface CreateOnlineOrderInput {
   items: Array<{
     productId: string;
     quantity: number;
+    saleTypeId?: string;
+    packagingOptionId?: string;
     selectedOptionIds?: Array<{ groupId: string; choiceId: string }>;
     itemNote?: string;
   }>;
@@ -1876,10 +1987,54 @@ export async function createOnlineOrder(
       }
     }
 
-    const unitPriceRial = toSafeIntegerRial(prod.priceRial);
-    const lineTotalRial = (unitPriceRial + optionsDeltaRial) * qty;
-    subtotalRial += lineTotalRial;
-    itemsPackagingFeeRial += toSafeIntegerRial(prod.packagingFeeRial || 0) * qty;
+    // Validate sale type & allowed packaging strictly against authoritative server catalog
+    const activeSaleTypes = getActiveSaleTypes(prod.saleTypes);
+    let chosenSaleType = null as (typeof activeSaleTypes)[number] | null;
+    let chosenPackaging = null as (typeof activeSaleTypes)[number]['packagingOptions'][number] | null;
+
+    if (activeSaleTypes.length > 0) {
+      const reqSaleTypeId = String(rawItem.saleTypeId || '').trim();
+      if (reqSaleTypeId) {
+        chosenSaleType = activeSaleTypes.find((st) => st.id === reqSaleTypeId) || null;
+        if (!chosenSaleType) {
+          throw new Error(`نوع فروش انتخاب‌شده برای «${prod.nameFa}» معتبر یا فعال نیست.`);
+        }
+      } else if (activeSaleTypes.length === 1) {
+        chosenSaleType = activeSaleTypes[0];
+      } else {
+        throw new Error(`لطفاً نوع فروش مورد نظر را برای «${prod.nameFa}» انتخاب کنید.`);
+      }
+
+      const activePkgs = chosenSaleType.packagingOptions;
+      if (activePkgs.length === 1) {
+        const reqPkgId = String(rawItem.packagingOptionId || '').trim();
+        if (reqPkgId && reqPkgId !== activePkgs[0].id) {
+          throw new Error(`بسته‌بندی انتخاب‌شده برای «${prod.nameFa} (${chosenSaleType.title})» معتبر نیست.`);
+        }
+        chosenPackaging = activePkgs[0];
+      } else if (activePkgs.length > 1) {
+        const reqPkgId = String(rawItem.packagingOptionId || '').trim();
+        if (!reqPkgId) {
+          throw new Error(`لطفاً نوع بسته‌بندی را برای «${prod.nameFa} (${chosenSaleType.title})» انتخاب کنید.`);
+        }
+        chosenPackaging = activePkgs.find((p) => p.id === reqPkgId) || null;
+        if (!chosenPackaging) {
+          throw new Error(`بسته‌بندی انتخاب‌شده برای «${prod.nameFa} (${chosenSaleType.title})» معتبر یا فعال نیست.`);
+        }
+      }
+    }
+
+    const pricing = calculateSaleTypeLinePricing({
+      baseUnitPriceRial: prod.priceRial,
+      saleType: chosenSaleType,
+      packagingOption: chosenPackaging,
+      optionsDeltaRial,
+      quantity: qty,
+      legacyPackagingFeeRial: prod.packagingFeeRial || 0,
+    });
+
+    subtotalRial += pricing.lineBaseTotalRial;
+    itemsPackagingFeeRial += pricing.packagingTotalRial;
     if (prod.isCustomOrder) hasCustomCake = true;
 
     builtItems.push({
@@ -1888,9 +2043,22 @@ export async function createOnlineOrder(
       productName: prod.nameFa,
       unit: prod.unit,
       quantity: qty,
-      unitPriceRial,
-      optionsDeltaRial,
-      lineTotalRial,
+      baseUnitPriceRial: pricing.baseUnitPriceRial,
+      unitPriceRial: pricing.saleTypeBasePriceRial,
+      optionsDeltaRial: pricing.optionsDeltaRial,
+      lineBaseTotalRial: pricing.lineBaseTotalRial,
+      packagingFeeRial: pricing.packagingFeeRial,
+      packagingTotalRial: pricing.packagingTotalRial,
+      lineTotalRial: pricing.lineTotalRial,
+      saleTypeId: chosenSaleType?.id,
+      saleTypeTitle: chosenSaleType?.title,
+      saleTypeMode: chosenSaleType?.mode,
+      saleUnitLabel: chosenSaleType?.saleUnit,
+      saleUnitQty: chosenSaleType?.saleQuantity,
+      baseEquivalentPerUnit: pricing.baseEquivalentPerUnit,
+      baseEquivalentTotal: pricing.baseEquivalentTotal,
+      packagingOptionId: chosenPackaging?.id,
+      packagingTitle: chosenPackaging?.title,
       selectedOptions,
       itemNote: String(rawItem.itemNote || '').trim().slice(0, 200),
     });
@@ -1985,20 +2153,32 @@ export async function createOnlineOrder(
       }
     }
 
-    // Reserve tracked inventory atomically
+    // Reserve tracked inventory atomically using aggregated base-unit equivalent quantities
+    const localBaseQtyByProduct = new Map<string, { name: string; unit: string; baseQty: number }>();
     for (const bi of builtItems) {
-      const inv = store.inventory.get(bi.productId);
+      const prev = localBaseQtyByProduct.get(bi.productId);
+      const itemBaseQty = roundBaseQty(Number(bi.baseEquivalentTotal ?? bi.quantity), 3);
+      localBaseQtyByProduct.set(bi.productId, {
+        name: bi.productName,
+        unit: bi.unit,
+        baseQty: roundBaseQty((prev?.baseQty || 0) + itemBaseQty, 3),
+      });
+    }
+    for (const [productId, reqInfo] of localBaseQtyByProduct.entries()) {
+      const inv = store.inventory.get(productId);
       if (inv && inv.trackInventory) {
-        if (inv.availableQty < bi.quantity) {
-          throw new Error(`موجودی آنلاین «${bi.productName}» کافی نیست (باقی‌مانده: ${inv.availableQty}).`);
+        if (inv.availableQty + 1e-6 < reqInfo.baseQty) {
+          throw new Error(
+            `موجودی آنلاین «${reqInfo.name}» کافی نیست (مورد نیاز: ${formatBaseQtyFa(reqInfo.baseQty, reqInfo.unit)} | باقی‌مانده: ${formatBaseQtyFa(inv.availableQty, reqInfo.unit)}).`
+          );
         }
       }
     }
-    for (const bi of builtItems) {
-      const inv = store.inventory.get(bi.productId);
+    for (const [productId, reqInfo] of localBaseQtyByProduct.entries()) {
+      const inv = store.inventory.get(productId);
       if (inv && inv.trackInventory) {
-        inv.availableQty -= bi.quantity;
-        inv.reservedQty += bi.quantity;
+        inv.availableQty = roundBaseQty(Math.max(0, inv.availableQty - reqInfo.baseQty), 3);
+        inv.reservedQty = roundBaseQty(inv.reservedQty + reqInfo.baseQty, 3);
       }
     }
 
@@ -2139,13 +2319,15 @@ export async function createOnlineOrder(
         }
       }
 
-      // Lock & decrement tracked online inventory atomically
-      const qtyByProduct = new Map<string, { name: string; qty: number }>();
+      // Lock & decrement tracked online inventory atomically using aggregated base-unit equivalent quantities
+      const qtyByProduct = new Map<string, { name: string; unit: string; baseQty: number }>();
       for (const bi of builtItems) {
         const prev = qtyByProduct.get(bi.productId);
+        const itemBaseQty = roundBaseQty(Number(bi.baseEquivalentTotal ?? bi.quantity), 3);
         qtyByProduct.set(bi.productId, {
           name: bi.productName,
-          qty: (prev?.qty || 0) + bi.quantity,
+          unit: bi.unit,
+          baseQty: roundBaseQty((prev?.baseQty || 0) + itemBaseQty, 3),
         });
       }
 
@@ -2163,17 +2345,19 @@ export async function createOnlineOrder(
             throw new Error(`فروش آنلاین محصول «${reqInfo.name}» متوقف شده است.`);
           }
           if (invRow.track_inventory) {
-            const avail = Number(invRow.available_qty || 0);
-            if (avail < reqInfo.qty) {
-              throw new Error(`موجودی آنلاین «${reqInfo.name}» کافی نیست (باقی‌مانده: ${avail}).`);
+            const avail = roundBaseQty(Number(invRow.available_qty || 0), 3);
+            if (avail + 1e-6 < reqInfo.baseQty) {
+              throw new Error(
+                `موجودی آنلاین «${reqInfo.name}» کافی نیست (مورد نیاز: ${formatBaseQtyFa(reqInfo.baseQty, reqInfo.unit)} | باقی‌مانده: ${formatBaseQtyFa(avail, reqInfo.unit)}).`
+              );
             }
             await client.query(
               `UPDATE online_product_inventory
-               SET available_qty = available_qty - $3,
+               SET available_qty = GREATEST(0, available_qty - $3),
                    reserved_qty = reserved_qty + $3,
                    updated_at = NOW()
                WHERE branch_id = $1 AND product_id = $2`,
-              [safeBranch, productId, reqInfo.qty]
+              [safeBranch, productId, reqInfo.baseQty]
             );
           }
         }
@@ -2231,8 +2415,15 @@ export async function createOnlineOrder(
         await client.query(
           `INSERT INTO online_order_items (
              id, order_id, product_id, product_code, product_name, unit, quantity,
-             unit_price_rial, options_delta_rial, line_total_rial, selected_options_json, item_note
-           ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12)`,
+             base_unit_price_rial, unit_price_rial, options_delta_rial,
+             line_base_total_rial, packaging_fee_rial, packaging_total_rial, line_total_rial,
+             sale_type_id, sale_type_title, sale_type_mode, sale_unit_label, sale_unit_qty,
+             base_equivalent_per_unit, base_equivalent_total,
+             packaging_option_id, packaging_title,
+             selected_options_json, item_note
+           ) VALUES (
+             $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24::jsonb,$25
+           )`,
           [
             `onli-${orderId}-${i + 1}`,
             orderId,
@@ -2241,9 +2432,22 @@ export async function createOnlineOrder(
             bi.productName,
             bi.unit,
             bi.quantity,
+            bi.baseUnitPriceRial ?? bi.unitPriceRial,
             bi.unitPriceRial,
             bi.optionsDeltaRial,
+            bi.lineBaseTotalRial ?? (bi.unitPriceRial + bi.optionsDeltaRial) * bi.quantity,
+            bi.packagingFeeRial ?? 0,
+            bi.packagingTotalRial ?? 0,
             bi.lineTotalRial,
+            bi.saleTypeId || null,
+            bi.saleTypeTitle || null,
+            bi.saleTypeMode || null,
+            bi.saleUnitLabel || null,
+            bi.saleUnitQty ?? null,
+            bi.baseEquivalentPerUnit ?? 1,
+            bi.baseEquivalentTotal ?? bi.quantity,
+            bi.packagingOptionId || null,
+            bi.packagingTitle || null,
             JSON.stringify(bi.selectedOptions),
             bi.itemNote,
           ]
@@ -2727,6 +2931,61 @@ function mapDeliveryRow(d: any): OnlineDeliveryRecord {
   };
 }
 
+function mapOrderItemRow(it: any): OnlineOrderItemRecord {
+  const quantity = Number(it.quantity || 1);
+  const unitPriceRial = Number(it.unit_price_rial || 0);
+  const optionsDeltaRial = Number(it.options_delta_rial || 0);
+  const lineTotalRial = Number(it.line_total_rial || 0);
+  const packagingFeeRial = Number(it.packaging_fee_rial || 0);
+  const packagingTotalRial = Number(it.packaging_total_rial || packagingFeeRial * quantity);
+  const lineBaseTotalRial =
+    it.line_base_total_rial !== null && it.line_base_total_rial !== undefined
+      ? Number(it.line_base_total_rial)
+      : Math.max(0, lineTotalRial - packagingTotalRial);
+  const baseEquivalentPerUnit =
+    it.base_equivalent_per_unit !== null && it.base_equivalent_per_unit !== undefined
+      ? roundBaseQty(Number(it.base_equivalent_per_unit), 4)
+      : 1;
+  const baseEquivalentTotal =
+    it.base_equivalent_total !== null && it.base_equivalent_total !== undefined
+      ? roundBaseQty(Number(it.base_equivalent_total), 3)
+      : roundBaseQty(quantity * baseEquivalentPerUnit, 3);
+
+  return {
+    id: String(it.id),
+    orderId: String(it.order_id),
+    productId: String(it.product_id),
+    productCode: String(it.product_code || ''),
+    productName: String(it.product_name),
+    unit: String(it.unit || 'عدد'),
+    quantity,
+    baseUnitPriceRial:
+      it.base_unit_price_rial !== null && it.base_unit_price_rial !== undefined
+        ? Number(it.base_unit_price_rial)
+        : unitPriceRial,
+    unitPriceRial,
+    optionsDeltaRial,
+    lineBaseTotalRial,
+    packagingFeeRial,
+    packagingTotalRial,
+    lineTotalRial,
+    saleTypeId: it.sale_type_id || undefined,
+    saleTypeTitle: it.sale_type_title || undefined,
+    saleTypeMode: (it.sale_type_mode || undefined) as ProductSaleTypeMode | undefined,
+    saleUnitLabel: it.sale_unit_label || undefined,
+    saleUnitQty:
+      it.sale_unit_qty !== null && it.sale_unit_qty !== undefined
+        ? roundBaseQty(Number(it.sale_unit_qty), 3)
+        : undefined,
+    baseEquivalentPerUnit,
+    baseEquivalentTotal,
+    packagingOptionId: it.packaging_option_id || undefined,
+    packagingTitle: it.packaging_title || undefined,
+    selectedOptions: Array.isArray(it.selected_options_json) ? it.selected_options_json : [],
+    itemNote: String(it.item_note || ''),
+  };
+}
+
 function mapOrderRow(
   r: any,
   items: OnlineOrderItemRecord[],
@@ -2806,20 +3065,7 @@ export async function getOnlineOrderDetail(
     pool.query(`SELECT * FROM online_payment_transactions WHERE order_id = $1 ORDER BY created_at DESC`, [orderId]),
   ]);
 
-  const items: OnlineOrderItemRecord[] = itemsRes.rows.map((it) => ({
-    id: String(it.id),
-    orderId: String(it.order_id),
-    productId: String(it.product_id),
-    productCode: String(it.product_code || ''),
-    productName: String(it.product_name),
-    unit: String(it.unit || 'عدد'),
-    quantity: Number(it.quantity || 1),
-    unitPriceRial: Number(it.unit_price_rial || 0),
-    optionsDeltaRial: Number(it.options_delta_rial || 0),
-    lineTotalRial: Number(it.line_total_rial || 0),
-    selectedOptions: Array.isArray(it.selected_options_json) ? it.selected_options_json : [],
-    itemNote: String(it.item_note || ''),
-  }));
+  const items: OnlineOrderItemRecord[] = itemsRes.rows.map(mapOrderItemRow);
 
   const events: OnlineOrderEventRecord[] = eventsRes.rows.map((ev) => ({
     id: String(ev.id),
@@ -2987,20 +3233,7 @@ export async function listOnlineOrders(
   const itemsByOrder = new Map<string, OnlineOrderItemRecord[]>();
   for (const it of itemsRes.rows) {
     const arr = itemsByOrder.get(it.order_id) || [];
-    arr.push({
-      id: String(it.id),
-      orderId: String(it.order_id),
-      productId: String(it.product_id),
-      productCode: String(it.product_code || ''),
-      productName: String(it.product_name),
-      unit: String(it.unit || 'عدد'),
-      quantity: Number(it.quantity || 1),
-      unitPriceRial: Number(it.unit_price_rial || 0),
-      optionsDeltaRial: Number(it.options_delta_rial || 0),
-      lineTotalRial: Number(it.line_total_rial || 0),
-      selectedOptions: Array.isArray(it.selected_options_json) ? it.selected_options_json : [],
-      itemNote: String(it.item_note || ''),
-    });
+    arr.push(mapOrderItemRow(it));
     itemsByOrder.set(it.order_id, arr);
   }
 
@@ -3074,8 +3307,9 @@ export async function updateOnlineOrderStatus(
       for (const it of o.items) {
         const inv = store.inventory.get(it.productId);
         if (inv && inv.trackInventory) {
-          inv.availableQty += it.quantity;
-          inv.reservedQty = Math.max(0, inv.reservedQty - it.quantity);
+          const releaseQty = roundBaseQty(Number(it.baseEquivalentTotal ?? it.quantity), 3);
+          inv.availableQty = roundBaseQty(inv.availableQty + releaseQty, 3);
+          inv.reservedQty = roundBaseQty(Math.max(0, inv.reservedQty - releaseQty), 3);
         }
       }
       o.stockReserved = false;
@@ -3226,8 +3460,9 @@ export async function deleteOnlineOrder(
       for (const it of existing.items) {
         const inv = store.inventory.get(it.productId);
         if (inv && inv.trackInventory) {
-          inv.availableQty += it.quantity;
-          inv.reservedQty = Math.max(0, inv.reservedQty - it.quantity);
+          const releaseQty = roundBaseQty(Number(it.baseEquivalentTotal ?? it.quantity), 3);
+          inv.availableQty = roundBaseQty(inv.availableQty + releaseQty, 3);
+          inv.reservedQty = roundBaseQty(Math.max(0, inv.reservedQty - releaseQty), 3);
           restoredStock = true;
         }
       }
@@ -3747,22 +3982,27 @@ export async function linkOnlineOrderToProductionOrder(
       notes: `ارجاع‌شده از سفارش آنلاین ${existing.publicOrderCode}${existing.deliveryNotes ? ` - ${existing.deliveryNotes}` : ''}`,
       registeredBy: actorName,
       createdAt: now.toISOString(),
-      items: existing.items.map((it, idx) => ({
-        id: `cpoi-${idx + 1}`,
-        productId: it.productId,
-        productName: it.productName,
-        quantity: it.quantity,
-        unit: it.unit,
-        unitPrice: it.unitPriceRial,
-        totalPrice: it.lineTotalRial,
-        itemStatus: 'pending',
-        notes: [
+      items: existing.items.map((it, idx) => {
+        const baseTotal = roundBaseQty(Number(it.baseEquivalentTotal ?? it.quantity), 3);
+        const noteParts = [
+          it.saleTypeTitle ? `نوع فروش: ${it.saleTypeTitle} (تعداد خرید: ${it.quantity})` : '',
+          it.packagingTitle ? `بسته‌بندی: ${it.packagingTitle}` : '',
+          it.saleTypeTitle ? `معادل تولید: ${formatBaseQtyFa(baseTotal, it.unit)}` : '',
           ...it.selectedOptions.map((o) => `${o.groupTitle}: ${o.choiceLabel}`),
           it.itemNote,
-        ]
-          .filter(Boolean)
-          .join(' | '),
-      })),
+        ].filter(Boolean);
+        return {
+          id: `cpoi-${idx + 1}`,
+          productId: it.productId,
+          productName: it.productName,
+          quantity: baseTotal,
+          unit: it.unit,
+          unitPrice: it.baseUnitPriceRial || it.unitPriceRial,
+          totalPrice: it.lineTotalRial,
+          itemStatus: 'pending',
+          notes: noteParts.join(' | '),
+        };
+      }),
     };
 
     await syncCollectionsDeltaToPg(
@@ -3806,6 +4046,21 @@ export function buildOnlineOrderReceiptHtml(
 ): string {
   const rowsHtml = order.items
     .map((it) => {
+      const saleTypeLine = it.saleTypeTitle
+        ? `<div style="font-size:10px;color:#222;">نوع فروش: <strong>${escapeHtml(it.saleTypeTitle)}</strong>${
+            it.baseEquivalentTotal !== undefined
+              ? ` • معادل پایه: ${escapeHtml(formatBaseQtyFa(it.baseEquivalentTotal, it.unit))}`
+              : ''
+          }</div>`
+        : '';
+      const pkgLine =
+        it.packagingTitle || (it.packagingTotalRial && it.packagingTotalRial > 0)
+          ? `<div style="font-size:10px;color:#333;">بسته‌بندی: ${escapeHtml(it.packagingTitle || 'استاندارد')}${
+              it.packagingTotalRial && it.packagingTotalRial > 0
+                ? ` (+${escapeHtml(formatMoneyFa(it.packagingTotalRial, currencyMode))})`
+                : ' (رایگان)'
+            }</div>`
+          : '';
       const opts = it.selectedOptions.length
         ? `<div style="font-size:10px;color:#444;">${it.selectedOptions
             .map((o) => `${escapeHtml(o.groupTitle)}: ${escapeHtml(o.choiceLabel)}`)
@@ -3814,14 +4069,20 @@ export function buildOnlineOrderReceiptHtml(
       const note = it.itemNote
         ? `<div style="font-size:10px;color:#333;">توضیح: ${escapeHtml(it.itemNote)}</div>`
         : '';
+      const lineBase = it.lineBaseTotalRial ?? Math.max(0, it.lineTotalRial - (it.packagingTotalRial || 0));
       return `
         <tr>
           <td style="padding:4px 0;border-bottom:1px dashed #999;">
-            <strong>${escapeHtml(it.productName)}</strong>${opts}${note}
+            <strong>${escapeHtml(it.productName)}</strong>${saleTypeLine}${pkgLine}${opts}${note}
           </td>
           <td style="padding:4px 4px;text-align:center;border-bottom:1px dashed #999;">${it.quantity}</td>
           <td style="padding:4px 0;text-align:left;border-bottom:1px dashed #999;white-space:nowrap;">
-            ${escapeHtml(formatMoneyFa(it.lineTotalRial, currencyMode, false))}
+            <div>${escapeHtml(formatMoneyFa(it.lineTotalRial, currencyMode, false))}</div>
+            ${
+              it.packagingTotalRial && it.packagingTotalRial > 0
+                ? `<div style="font-size:9px;color:#555;">پایه: ${escapeHtml(formatMoneyFa(lineBase, currencyMode, false))}</div>`
+                : ''
+            }
           </td>
         </tr>`;
     })
@@ -3861,9 +4122,9 @@ export function buildOnlineOrderReceiptHtml(
     <tbody>${rowsHtml}</tbody>
   </table>
   <div style="margin-top:8px;">
-    <div class="sum-row"><span>جمع اقلام:</span><span>${escapeHtml(formatMoneyFa(order.subtotalRial, currencyMode))}</span></div>
+    <div class="sum-row"><span>جمع پایه اقلام:</span><span>${escapeHtml(formatMoneyFa(order.subtotalRial, currencyMode))}</span></div>
+    ${order.packagingFeeRial > 0 ? `<div class="sum-row"><span>جمع هزینه بسته‌بندی:</span><span>${escapeHtml(formatMoneyFa(order.packagingFeeRial, currencyMode))}</span></div>` : ''}
     ${order.deliveryFeeRial > 0 ? `<div class="sum-row"><span>هزینه ارسال پیک:</span><span>${escapeHtml(formatMoneyFa(order.deliveryFeeRial, currencyMode))}</span></div>` : ''}
-    ${order.packagingFeeRial > 0 ? `<div class="sum-row"><span>بسته‌بندی:</span><span>${escapeHtml(formatMoneyFa(order.packagingFeeRial, currencyMode))}</span></div>` : ''}
     <div class="sum-row total"><span>مبلغ کل:</span><span>${escapeHtml(formatMoneyFa(order.totalRial, currencyMode))}</span></div>
   </div>
   ${order.deliveryNotes ? `<div style="margin-top:8px;font-size:11px;border-top:1px dashed #000;padding-top:4px;">یادداشت: ${escapeHtml(order.deliveryNotes)}</div>` : ''}
@@ -3873,10 +4134,19 @@ export function buildOnlineOrderReceiptHtml(
 
 export function buildOnlineOrderWorkshopHtml(order: OnlineOrderRecord, branchName: string): string {
   const itemsHtml = order.items
-    .map(
-      (it) => `
+    .map((it) => {
+      const baseTotal = roundBaseQty(Number(it.baseEquivalentTotal ?? it.quantity), 3);
+      return `
       <div style="padding:6px 0;border-bottom:1px dashed #000;">
-        <div style="font-size:14px;font-weight:bold;">${it.quantity} × ${escapeHtml(it.productName)}</div>
+        <div style="font-size:14px;font-weight:bold;">${it.quantity} × ${escapeHtml(it.productName)}${
+          it.saleTypeTitle ? ` — [${escapeHtml(it.saleTypeTitle)}]` : ''
+        }</div>
+        ${
+          it.packagingTitle
+            ? `<div style="font-size:12px;font-weight:bold;margin-top:2px;">بسته‌بندی: ${escapeHtml(it.packagingTitle)}</div>`
+            : ''
+        }
+        <div style="font-size:11px;margin-top:2px;">معادل تولید / موجودی پایه: <strong>${escapeHtml(formatBaseQtyFa(baseTotal, it.unit))}</strong></div>
         ${
           it.selectedOptions.length
             ? `<div style="font-size:11px;margin-top:2px;">${it.selectedOptions
@@ -3885,8 +4155,8 @@ export function buildOnlineOrderWorkshopHtml(order: OnlineOrderRecord, branchNam
             : ''
         }
         ${it.itemNote ? `<div style="font-size:11px;font-weight:bold;margin-top:2px;">توضیح: ${escapeHtml(it.itemNote)}</div>` : ''}
-      </div>`
-    )
+      </div>`;
+    })
     .join('');
 
   return `<!doctype html>
@@ -4001,15 +4271,70 @@ export async function getUnifiedCrmData(
     }));
   }
 
+  // Load verified online customer accounts (centrally stored in DEFAULT_BRANCH_ID) so OTP-registered users immediately show in CRM
+  const onlineAccounts: Array<{
+    mobile: string;
+    fullName: string;
+    birthdayJalali?: string;
+    marketingSmsOptIn: boolean;
+    address?: string;
+  }> = [];
+  try {
+    const { pool: authPool } = await getReadyPool(DEFAULT_BRANCH_ID);
+    if (authPool) {
+      const accRes = await authPool.query(
+        `SELECT mobile, full_name, birthday_jalali, marketing_sms_opt_in, saved_addresses_json
+         FROM online_customer_accounts
+         WHERE mobile_verified = TRUE`
+      );
+      for (const r of accRes.rows) {
+        const norm = normalizeIranianMobile(String(r.mobile || ''));
+        if (!norm) continue;
+        const addrs = Array.isArray(r.saved_addresses_json) ? r.saved_addresses_json : [];
+        const primary = addrs.find((a: any) => a?.isDefault) || addrs[0];
+        onlineAccounts.push({
+          mobile: norm,
+          fullName: String(r.full_name || '').trim(),
+          birthdayJalali: r.birthday_jalali ? String(r.birthday_jalali) : undefined,
+          marketingSmsOptIn: Boolean(r.marketing_sms_opt_in),
+          address: primary?.address ? String(primary.address) : undefined,
+        });
+      }
+    }
+  } catch {
+    // Non-fatal if auth table not yet initialized
+  }
+
   // Merge all customers into a single unified map keyed by normalized mobile (or customerId if no mobile)
   const profileMap = new Map<string, UnifiedCrmCustomerProfile>();
+  const erpSourceByKey = new Map<string, 'in_store' | 'online_store' | 'both'>();
 
-  const getOrCreate = (key: string, init: { mobile: string; name: string; customerId?: string; code?: string; type?: string; address?: string }) => {
+  const getOrCreate = (
+    key: string,
+    init: {
+      mobile: string;
+      name: string;
+      customerId?: string;
+      code?: string;
+      type?: string;
+      address?: string;
+      defaultChannel?: CrmCustomerExtension['acquisitionChannel'];
+      hasOnlineAccount?: boolean;
+    }
+  ) => {
     const existing = profileMap.get(key);
     if (existing) {
       if (!existing.customerId && init.customerId) existing.customerId = init.customerId;
       if (!existing.code && init.code) existing.code = init.code;
       if (!existing.address && init.address) existing.address = init.address;
+      if (init.hasOnlineAccount) existing.hasOnlineAccount = true;
+      if (
+        init.name &&
+        init.name.trim().length >= 2 &&
+        (existing.name === 'مشتری بدون نام' || existing.name === existing.mobile)
+      ) {
+        existing.name = init.name.trim();
+      }
       return existing;
     }
     const ext = extMap.get(init.mobile) || {
@@ -4019,16 +4344,17 @@ export async function getUnifiedCrmData(
       savedAddresses: [],
       tags: [],
       marketingSmsOptIn: false,
-      acquisitionChannel: 'in_store' as const,
+      acquisitionChannel: init.defaultChannel || ('in_store' as const),
     };
     const fresh: UnifiedCrmCustomerProfile = {
       key,
       mobile: init.mobile,
       customerId: init.customerId,
       code: init.code,
-      name: init.name || 'مشتری بدون نام',
+      name: init.name || (init.mobile ? `مشتری آنلاین ${init.mobile}` : 'مشتری بدون نام'),
       type: init.type,
       address: init.address,
+      hasOnlineAccount: Boolean(init.hasOnlineAccount),
       onlineOrdersCount: 0,
       onlineSpentRial: 0,
       productionOrdersCount: 0,
@@ -4054,6 +4380,14 @@ export async function getUnifiedCrmData(
     const norm = normalizeIranianMobile(c.phone || c.tel || '');
     const key = norm || `cid:${c.id}`;
     if (c.id) customerIdToKey.set(String(c.id), key);
+    const inferredSource: 'in_store' | 'online_store' | 'both' =
+      c.customerSource ||
+      (String(c.id || '').startsWith('cust-onl-') ||
+      String(c.notes || '').includes('فروشگاه آنلاین') ||
+      c.hasOnlineAccount
+        ? 'online_store'
+        : 'in_store');
+    erpSourceByKey.set(key, inferredSource);
     getOrCreate(key, {
       mobile: norm,
       name: String(c.name || ''),
@@ -4061,6 +4395,39 @@ export async function getUnifiedCrmData(
       code: c.code ? String(c.code) : undefined,
       type: c.type ? String(c.type) : undefined,
       address: c.address ? String(c.address) : undefined,
+      defaultChannel: inferredSource === 'online_store' ? 'online_shop' : 'in_store',
+      hasOnlineAccount: Boolean(c.hasOnlineAccount || inferredSource === 'online_store' || inferredSource === 'both'),
+    });
+  }
+
+  // Merge all verified online store customer accounts (even before first order)
+  for (const acc of onlineAccounts) {
+    const prof = getOrCreate(acc.mobile, {
+      mobile: acc.mobile,
+      name: acc.fullName || `مشتری آنلاین ${acc.mobile}`,
+      address: acc.address,
+      defaultChannel: 'online_shop',
+      hasOnlineAccount: true,
+    });
+    prof.hasOnlineAccount = true;
+    if (!prof.extension.birthdayJalali && acc.birthdayJalali) {
+      prof.extension = { ...prof.extension, birthdayJalali: acc.birthdayJalali };
+    }
+    if (!prof.extension.marketingSmsOptIn && acc.marketingSmsOptIn) {
+      prof.extension = { ...prof.extension, marketingSmsOptIn: true };
+    }
+  }
+
+  // Ensure CRM extension-only records (e.g. local mode OTP signups) are also represented
+  for (const [mobile, ext] of extMap.entries()) {
+    const norm = normalizeIranianMobile(mobile);
+    if (!norm || profileMap.has(norm)) continue;
+    getOrCreate(norm, {
+      mobile: norm,
+      name: `مشتری آنلاین ${norm}`,
+      customerId: ext.customerId,
+      defaultChannel: ext.acquisitionChannel || 'online_shop',
+      hasOnlineAccount: ext.acquisitionChannel === 'online_shop',
     });
   }
 
@@ -4149,8 +4516,31 @@ export async function getUnifiedCrmData(
     p.rfmSegment = classifyRfmSegment(p.totalOrdersCount, p.totalSpentRial, p.daysSinceLastOrder);
     p.openFollowupsCount = p.mobile ? openFuByMobile.get(p.mobile) || 0 : 0;
 
+    // Classify clear channel source: in_store | online_store | both
+    const erpSource = erpSourceByKey.get(p.key);
+    const hasOnlineActivity = Boolean(
+      p.hasOnlineAccount ||
+        p.onlineOrdersCount > 0 ||
+        p.extension.acquisitionChannel === 'online_shop' ||
+        erpSource === 'online_store' ||
+        erpSource === 'both'
+    );
+    const hasInStoreActivity = Boolean(
+      p.inStoreSalesCount > 0 ||
+        p.productionOrdersCount > 0 ||
+        erpSource === 'in_store' ||
+        erpSource === 'both' ||
+        (!hasOnlineActivity && p.extension.acquisitionChannel === 'in_store')
+    );
+    p.customerSource =
+      hasOnlineActivity && hasInStoreActivity
+        ? 'both'
+        : hasOnlineActivity
+        ? 'online_store'
+        : 'in_store';
+
     segmentCounts[p.rfmSegment] += 1;
-    const ch = p.extension.acquisitionChannel || 'in_store';
+    const ch = p.extension.acquisitionChannel || (hasOnlineActivity ? 'online_shop' : 'in_store');
     channelCounts[ch] = (channelCounts[ch] || 0) + 1;
     if (p.onlineOrdersCount > 0) {
       onlineBuyersCount += 1;

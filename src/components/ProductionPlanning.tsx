@@ -5,7 +5,7 @@ import {
   Layers, Info, AlertTriangle, CheckCircle, RefreshCcw, HelpCircle, 
   Play, Calendar, HelpCircle as HelpIcon, Flame, Thermometer, Wind,
   Sliders, Shuffle, Sparkles, Printer, FileSpreadsheet, ChevronDown, Check, X, Search,
-  ClipboardList
+  ClipboardList, ScanBarcode
 } from 'lucide-react';
 import { AppDatabase, Product, ProductionOven, ProductionTray, ProductTrayAssignment, ProductionPlanningSettings, ProductionPlanningOrder, ProductionRackDefinition } from '../types';
 import { toPersianDigits, formatWithCommas, getTodayJalali, printElement, getDefaultYearMonthFromPeriod } from '../utils/persianUtils';
@@ -24,12 +24,14 @@ import { downloadTemplateExcel } from '../utils/tableIoUtils';
 import CopyFromPeriodModal from './ui/CopyFromPeriodModal';
 import { CopySectionKey } from '../utils/periodCopyEngine';
 import DailyDepartmentOrdersTab from './DailyDepartmentOrdersTab';
+import EndOfDaySurplusWasteTab from './EndOfDaySurplusWasteTab';
 
 interface ProductionPlanningProps {
   db: AppDatabase;
   onUpdateDb: (updated: AppDatabase) => void;
   activePeriodId: string;
   currentUserName?: string;
+  activeBranchId?: string;
   activeBranchName?: string;
 }
 
@@ -38,14 +40,19 @@ export default function ProductionPlanning({
   onUpdateDb,
   activePeriodId,
   currentUserName = '',
+  activeBranchId = '',
   activeBranchName = '',
 }: ProductionPlanningProps) {
-  const [activeTab, setActiveTab] = useState<'daily_orders' | 'planning' | 'settings' | 'optimization'>('daily_orders');
+  const [activeTab, setActiveTab] = useState<'daily_orders' | 'eod_surplus' | 'planning' | 'settings' | 'optimization'>('daily_orders');
   const [copySection, setCopySection] = useState<CopySectionKey | null>(null);
   const activePeriodObj = useMemo(() => db.periods.find(p => p.id === activePeriodId), [db.periods, activePeriodId]);
   const activeDailyOrdersCount = useMemo(
     () => (db.dailyDepartmentOrders || []).filter(o => o && o.periodId === activePeriodId && o.status !== 'cancelled').length,
     [db.dailyDepartmentOrders, activePeriodId]
+  );
+  const pendingSurplusCount = useMemo(
+    () => (db.endOfDaySurplusRecords || []).filter(r => r && (!r.periodId || r.periodId === activePeriodId) && r.status === 'pending_approval').length,
+    [db.endOfDaySurplusRecords, activePeriodId]
   );
   const [selectedDate, setSelectedDate] = useState<string>(() => {
     const { year, month } = getDefaultYearMonthFromPeriod(db.periods.find(p => p.id === activePeriodId), activePeriodId);
@@ -2319,24 +2326,38 @@ export default function ProductionPlanning({
           title="برنامه‌ریزی تولید و سفارشات کارگاه"
           subtitle="ثبت سفارش روزانه و پیگیری تولید دپارتمان‌ها، چیدمان راک‌های تولیدی، زمان‌بندی زنجیره پخت و آنالیز تداخل فرها"
           periodName={activePeriodObj?.name}
-          recordCount={activeTab === 'daily_orders' ? activeDailyOrdersCount : orders.length}
-          recordLabel={activeTab === 'daily_orders' ? 'سفارش روزانه فعال' : 'راک برنامه‌ریزی‌شده'}
+          recordCount={
+            activeTab === 'daily_orders'
+              ? activeDailyOrdersCount
+              : activeTab === 'eod_surplus'
+              ? pendingSurplusCount
+              : orders.length
+          }
+          recordLabel={
+            activeTab === 'daily_orders'
+              ? 'سفارش روزانه فعال'
+              : activeTab === 'eod_surplus'
+              ? 'مازاد در انتظار تأیید'
+              : 'راک برنامه‌ریزی‌شده'
+          }
           actions={
-            <ErpButton
-              variant="secondary"
-              size="sm"
-              onClick={() =>
-                setCopySection(
-                  activeTab === 'settings'
-                    ? 'productionPlanningSettings'
-                    : activeTab === 'daily_orders'
-                    ? 'dailyDepartmentOrders'
-                    : 'productionPlanningOrders'
-                )
-              }
-            >
-              {ERP_BUTTON_LABELS.copyFromPeriod}
-            </ErpButton>
+            activeTab !== 'eod_surplus' ? (
+              <ErpButton
+                variant="secondary"
+                size="sm"
+                onClick={() =>
+                  setCopySection(
+                    activeTab === 'settings'
+                      ? 'productionPlanningSettings'
+                      : activeTab === 'daily_orders'
+                      ? 'dailyDepartmentOrders'
+                      : 'productionPlanningOrders'
+                  )
+                }
+              >
+                {ERP_BUTTON_LABELS.copyFromPeriod}
+              </ErpButton>
+            ) : undefined
           }
         />
 
@@ -2345,6 +2366,7 @@ export default function ProductionPlanning({
           onChange={(id) => setActiveTab(id as typeof activeTab)}
           tabs={[
             { id: 'daily_orders', label: 'سفارش روزانه', icon: <ClipboardList className="h-4 w-4" />, count: activeDailyOrdersCount },
+            { id: 'eod_surplus', label: 'مازاد پایان روز و ضایعات برگشتی', icon: <ScanBarcode className="h-4 w-4" />, count: pendingSurplusCount },
             { id: 'planning', label: 'برنامه‌ریزی و تایم‌لاین', count: orders.length },
             { id: 'optimization', label: 'بهینه‌سازی تولید', icon: <Sparkles className="h-4 w-4" /> },
             { id: 'settings', label: 'تنظیمات ظرفیت فر، راک و سینی‌ها', icon: <Settings className="h-4 w-4" /> },
@@ -2361,6 +2383,17 @@ export default function ProductionPlanning({
           currentUserName={currentUserName}
           activeBranchName={activeBranchName}
           onOpenCopyFromPeriod={() => setCopySection('dailyDepartmentOrders')}
+        />
+      ) : activeTab === 'eod_surplus' ? (
+        <EndOfDaySurplusWasteTab
+          db={db}
+          onUpdateDb={onUpdateDb}
+          activePeriodId={activePeriodId}
+          activePeriodName={activePeriodObj?.name}
+          currentUserName={currentUserName}
+          activeBranchId={activeBranchId}
+          activeBranchName={activeBranchName}
+          onNavigateToDailyOrders={() => setActiveTab('daily_orders')}
         />
       ) : (
       /* Main Content Card */

@@ -90,6 +90,36 @@ export interface DigitalMenuCategorySetting {
   descriptionEn?: string;
 }
 
+export type ProductSaleTypeMode = 'weight' | 'count' | 'unit';
+export type ProductSaleUnit = 'گرم' | 'کیلو' | 'عدد' | 'بسته' | 'پرس' | 'سایر';
+export type PackagingCapacityUnit = 'گرم' | 'کیلو' | 'عدد' | 'پرس';
+
+export interface ProductPackagingOption {
+  id: string;
+  title: string;
+  feeRial: number;
+  isActive: boolean;
+  isDefault: boolean;
+  capacityValue?: number;
+  capacityUnit?: PackagingCapacityUnit;
+  capacityLabel?: string;
+  displayOrder: number;
+}
+
+export interface ProductSaleTypeConfig {
+  id: string;
+  title: string;
+  mode: ProductSaleTypeMode;
+  saleUnit: ProductSaleUnit;
+  saleQuantity: number;
+  /** Equivalent quantity in the ERP base product's unit (e.g. 500g of 'کیلو' => 0.5; 4-pack of 'عدد' => 4) */
+  baseEquivalentQty: number;
+  isActive: boolean;
+  isDefault: boolean;
+  displayOrder: number;
+  packagingOptions: ProductPackagingOption[];
+}
+
 /**
  * Opt-in reference to an existing ERP Product (single source of truth for pricing).
  * Only products explicitly added to `config.products` are included in the Digital Menu.
@@ -101,8 +131,12 @@ export interface DigitalMenuProductSetting {
   /** Independent channel publishing toggles (legacy records without these fields fall back to `visible`) */
   showInCafeMenu?: boolean;
   showInOnlineStore?: boolean;
-  /** Optional takeaway/delivery packaging surcharge in Rials applied ONLY in Online Store (base price stays identical) */
+  /** Optional legacy takeaway/delivery packaging surcharge in Rials applied when product has no sale types */
   onlinePackagingFeeRial?: number;
+  /** Configured online store sale types & per-sale-type allowed packaging options */
+  onlineSaleTypes?: ProductSaleTypeConfig[];
+  /** Marks product as having custom per-product sale/packaging config protected during bulk apply */
+  hasCustomOnlineSaleTypes?: boolean;
   featured: boolean;
   isAvailable: boolean;
   displayOrder: number;
@@ -175,6 +209,7 @@ export interface PublicMenuProduct {
   allergens: string[];
   dietaryLabels: string[];
   onlinePackagingFeeRial?: number;
+  saleTypes?: ProductSaleTypeConfig[];
 }
 
 export interface PublicDigitalMenuPayload {
@@ -385,6 +420,352 @@ function clampOrder(value: unknown, fallback = 0): number {
   return Math.max(-9999, Math.min(99999, Math.round(num)));
 }
 
+const VALID_SALE_MODES = new Set<ProductSaleTypeMode>(['weight', 'count', 'unit']);
+const VALID_SALE_UNITS = new Set<ProductSaleUnit>(['گرم', 'کیلو', 'عدد', 'بسته', 'پرس', 'سایر']);
+const VALID_CAP_UNITS = new Set<PackagingCapacityUnit>(['گرم', 'کیلو', 'عدد', 'پرس']);
+
+export function roundBaseQty(value: number, decimals = 3): number {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return 0;
+  const factor = 10 ** decimals;
+  return Math.round((num + Number.EPSILON) * factor) / factor;
+}
+
+export function formatQuantityFa(value: number, maxDecimals = 3): string {
+  const rounded = roundBaseQty(value, maxDecimals);
+  const str = Number.isInteger(rounded)
+    ? String(rounded)
+    : rounded.toFixed(maxDecimals).replace(/\.?0+$/, '');
+  return str
+    .replace('.', '٫')
+    .replace(/\d/g, (d) => '۰۱۲۳۴۵۶۷۸۹'[Number(d)]);
+}
+
+export function formatBaseQtyFa(value: number, baseUnit: string): string {
+  const unitLabel = baseUnit === 'کیلو' ? 'کیلوگرم' : baseUnit || 'عدد';
+  return `${formatQuantityFa(value, 3)} ${unitLabel}`;
+}
+
+export function computeBaseEquivalentQty(
+  baseProductUnit: string,
+  mode: ProductSaleTypeMode,
+  saleUnit: ProductSaleUnit,
+  saleQuantity: number,
+  manualBaseEquivalent?: number
+): number {
+  const qty = Number(saleQuantity);
+  const safeQty = Number.isFinite(qty) && qty > 0 ? qty : 1;
+  const isKiloBase = baseProductUnit === 'کیلو';
+
+  if (isKiloBase) {
+    if (saleUnit === 'گرم') {
+      return Math.max(0.001, roundBaseQty(safeQty / 1000, 4));
+    }
+    if (saleUnit === 'کیلو') {
+      return Math.max(0.001, roundBaseQty(safeQty, 4));
+    }
+    if (Number.isFinite(Number(manualBaseEquivalent)) && Number(manualBaseEquivalent) > 0) {
+      return Math.max(0.001, roundBaseQty(Number(manualBaseEquivalent), 4));
+    }
+    return Math.max(0.001, roundBaseQty(safeQty, 4));
+  }
+
+  // Base unit is 'عدد'
+  if (mode === 'count' && (saleUnit === 'عدد' || saleUnit === 'بسته')) {
+    if (saleUnit === 'بسته' && Number.isFinite(Number(manualBaseEquivalent)) && Number(manualBaseEquivalent) > 0) {
+      return Math.max(0.001, roundBaseQty(Number(manualBaseEquivalent), 4));
+    }
+    return Math.max(0.001, roundBaseQty(safeQty, 4));
+  }
+  if (Number.isFinite(Number(manualBaseEquivalent)) && Number(manualBaseEquivalent) > 0) {
+    return Math.max(0.001, roundBaseQty(Number(manualBaseEquivalent), 4));
+  }
+  return Math.max(0.001, roundBaseQty(safeQty, 4));
+}
+
+export function sanitizeProductPackagingOptions(raw: unknown): ProductPackagingOption[] {
+  if (!Array.isArray(raw)) return [];
+  const seenIds = new Set<string>();
+  const out: ProductPackagingOption[] = [];
+
+  for (let i = 0; i < raw.length && out.length < 30; i++) {
+    const item = raw[i] as Partial<ProductPackagingOption> | null | undefined;
+    if (!item || typeof item !== 'object') continue;
+    const title = clampString(item.title, 100, '');
+    if (!title) continue;
+    let id = clampString(item.id, 80, '') || `pkg-${i + 1}`;
+    if (seenIds.has(id)) id = `${id}-${i + 1}`;
+    seenIds.add(id);
+
+    const rawFee = Number(item.feeRial ?? 0);
+    const feeRial = Number.isFinite(rawFee) && rawFee > 0 ? Math.min(50_000_000, Math.round(rawFee)) : 0;
+    const rawCap = Number(item.capacityValue ?? 0);
+    const capacityValue = Number.isFinite(rawCap) && rawCap > 0 ? Math.min(100_000, roundBaseQty(rawCap, 3)) : undefined;
+    const capacityUnit =
+      typeof item.capacityUnit === 'string' && VALID_CAP_UNITS.has(item.capacityUnit as PackagingCapacityUnit)
+        ? (item.capacityUnit as PackagingCapacityUnit)
+        : undefined;
+    const capacityLabel = clampString(item.capacityLabel, 80, '') || undefined;
+
+    out.push({
+      id,
+      title,
+      feeRial,
+      isActive: item.isActive !== false,
+      isDefault: Boolean(item.isDefault),
+      capacityValue,
+      capacityUnit: capacityValue ? capacityUnit : undefined,
+      capacityLabel,
+      displayOrder: clampOrder(item.displayOrder, (i + 1) * 10),
+    });
+  }
+
+  out.sort((a, b) => a.displayOrder - b.displayOrder);
+
+  // Ensure at most one active option is default; if none active is default, promote first active
+  let defaultAssigned = false;
+  for (const opt of out) {
+    if (!opt.isActive) {
+      opt.isDefault = false;
+      continue;
+    }
+    if (opt.isDefault && !defaultAssigned) {
+      defaultAssigned = true;
+    } else if (opt.isDefault && defaultAssigned) {
+      opt.isDefault = false;
+    }
+  }
+  if (!defaultAssigned) {
+    const firstActive = out.find((o) => o.isActive);
+    if (firstActive) firstActive.isDefault = true;
+  }
+
+  return out;
+}
+
+export function sanitizeProductSaleTypes(
+  raw: unknown,
+  baseProductUnit?: string
+): ProductSaleTypeConfig[] {
+  if (!Array.isArray(raw)) return [];
+  const seenIds = new Set<string>();
+  const out: ProductSaleTypeConfig[] = [];
+
+  for (let i = 0; i < raw.length && out.length < 30; i++) {
+    const item = raw[i] as Partial<ProductSaleTypeConfig> | null | undefined;
+    if (!item || typeof item !== 'object') continue;
+    const title = clampString(item.title, 100, '');
+    if (!title) continue;
+    let id = clampString(item.id, 80, '') || `st-${i + 1}`;
+    if (seenIds.has(id)) id = `${id}-${i + 1}`;
+    seenIds.add(id);
+
+    const mode: ProductSaleTypeMode =
+      typeof item.mode === 'string' && VALID_SALE_MODES.has(item.mode as ProductSaleTypeMode)
+        ? (item.mode as ProductSaleTypeMode)
+        : 'count';
+    const saleUnit: ProductSaleUnit =
+      typeof item.saleUnit === 'string' && VALID_SALE_UNITS.has(item.saleUnit as ProductSaleUnit)
+        ? (item.saleUnit as ProductSaleUnit)
+        : mode === 'weight'
+        ? 'گرم'
+        : mode === 'unit'
+        ? 'پرس'
+        : 'عدد';
+    const rawQty = Number(item.saleQuantity ?? 1);
+    const saleQuantity = Number.isFinite(rawQty) && rawQty > 0 ? Math.min(100_000, roundBaseQty(rawQty, 3)) : 1;
+
+    const rawBaseEq = Number(item.baseEquivalentQty ?? 0);
+    const baseEquivalentQty =
+      Number.isFinite(rawBaseEq) && rawBaseEq > 0
+        ? Math.min(10_000, Math.max(0.001, roundBaseQty(rawBaseEq, 4)))
+        : computeBaseEquivalentQty(baseProductUnit || 'عدد', mode, saleUnit, saleQuantity);
+
+    out.push({
+      id,
+      title,
+      mode,
+      saleUnit,
+      saleQuantity,
+      baseEquivalentQty,
+      isActive: item.isActive !== false,
+      isDefault: Boolean(item.isDefault),
+      displayOrder: clampOrder(item.displayOrder, (i + 1) * 10),
+      packagingOptions: sanitizeProductPackagingOptions(item.packagingOptions),
+    });
+  }
+
+  out.sort((a, b) => a.displayOrder - b.displayOrder);
+
+  let defaultAssigned = false;
+  for (const st of out) {
+    if (!st.isActive) {
+      st.isDefault = false;
+      continue;
+    }
+    if (st.isDefault && !defaultAssigned) {
+      defaultAssigned = true;
+    } else if (st.isDefault && defaultAssigned) {
+      st.isDefault = false;
+    }
+  }
+  if (!defaultAssigned) {
+    const firstActive = out.find((s) => s.isActive);
+    if (firstActive) firstActive.isDefault = true;
+  }
+
+  return out;
+}
+
+export function getActiveSaleTypes(
+  saleTypes?: ProductSaleTypeConfig[] | null
+): ProductSaleTypeConfig[] {
+  if (!Array.isArray(saleTypes) || saleTypes.length === 0) return [];
+  const active = saleTypes
+    .filter((st) => st && st.isActive !== false && Number(st.baseEquivalentQty) > 0)
+    .map((st) => {
+      const activePkgs = (Array.isArray(st.packagingOptions) ? st.packagingOptions : [])
+        .filter((p) => p && p.isActive !== false)
+        .sort((a, b) => a.displayOrder - b.displayOrder);
+      // Normalize default packaging among active options
+      const hasDef = activePkgs.some((p) => p.isDefault);
+      const normalizedPkgs = activePkgs.map((p, idx) => ({
+        ...p,
+        isDefault: hasDef ? Boolean(p.isDefault) : idx === 0,
+      }));
+      return {
+        ...st,
+        packagingOptions: normalizedPkgs,
+      };
+    })
+    .sort((a, b) => a.displayOrder - b.displayOrder);
+
+  const hasDefSt = active.some((s) => s.isDefault);
+  return active.map((s, idx) => ({
+    ...s,
+    isDefault: hasDefSt ? Boolean(s.isDefault) : idx === 0,
+  }));
+}
+
+export function resolveDefaultSaleSelection(
+  saleTypes?: ProductSaleTypeConfig[] | null
+): {
+  activeSaleTypes: ProductSaleTypeConfig[];
+  saleType: ProductSaleTypeConfig | null;
+  packagingOption: ProductPackagingOption | null;
+} {
+  const activeSaleTypes = getActiveSaleTypes(saleTypes);
+  if (activeSaleTypes.length === 0) {
+    return { activeSaleTypes: [], saleType: null, packagingOption: null };
+  }
+  const saleType = activeSaleTypes.find((s) => s.isDefault) || activeSaleTypes[0];
+  const packagingOption =
+    saleType.packagingOptions.find((p) => p.isDefault) || saleType.packagingOptions[0] || null;
+  return { activeSaleTypes, saleType, packagingOption };
+}
+
+export interface SaleTypeLinePricingResult {
+  baseUnitPriceRial: number;
+  baseEquivalentPerUnit: number;
+  baseEquivalentTotal: number;
+  saleTypeBasePriceRial: number;
+  optionsDeltaRial: number;
+  packagingFeeRial: number;
+  unitFinalPriceRial: number;
+  lineBaseTotalRial: number;
+  packagingTotalRial: number;
+  lineTotalRial: number;
+}
+
+/**
+ * Authoritative line pricing formula used identically on client and server:
+ *   saleTypeBasePrice = round(baseUnitPrice * baseEquivalentPerUnit)
+ *   unitFinalPrice    = saleTypeBasePrice + optionsDelta + packagingFee
+ *   lineBaseTotal     = (saleTypeBasePrice + optionsDelta) * quantity
+ *   packagingTotal    = packagingFee * quantity
+ *   lineTotal         = lineBaseTotal + packagingTotal
+ */
+export function calculateSaleTypeLinePricing(params: {
+  baseUnitPriceRial: number;
+  saleType?: Pick<ProductSaleTypeConfig, 'baseEquivalentQty'> | null;
+  packagingOption?: Pick<ProductPackagingOption, 'feeRial'> | null;
+  optionsDeltaRial?: number;
+  quantity: number;
+  legacyPackagingFeeRial?: number;
+}): SaleTypeLinePricingResult {
+  const baseUnitPriceRial = Math.max(0, Math.round(Number(params.baseUnitPriceRial || 0)));
+  const qty = Math.max(1, Math.round(Number(params.quantity || 1)));
+  const optionsDeltaRial = Math.max(0, Math.round(Number(params.optionsDeltaRial || 0)));
+
+  const hasSaleType = Boolean(params.saleType);
+  const baseEquivalentPerUnit = hasSaleType
+    ? Math.max(0.001, roundBaseQty(Number(params.saleType!.baseEquivalentQty || 1), 4))
+    : 1;
+  const saleTypeBasePriceRial = Math.max(0, Math.round(baseUnitPriceRial * baseEquivalentPerUnit));
+  const packagingFeeRial = hasSaleType
+    ? params.packagingOption
+      ? Math.max(0, Math.round(Number(params.packagingOption.feeRial || 0)))
+      : 0
+    : Math.max(0, Math.round(Number(params.legacyPackagingFeeRial || 0)));
+
+  const unitFinalPriceRial = saleTypeBasePriceRial + optionsDeltaRial + packagingFeeRial;
+  const lineBaseTotalRial = (saleTypeBasePriceRial + optionsDeltaRial) * qty;
+  const packagingTotalRial = packagingFeeRial * qty;
+  const lineTotalRial = lineBaseTotalRial + packagingTotalRial;
+  const baseEquivalentTotal = roundBaseQty(baseEquivalentPerUnit * qty, 3);
+
+  return {
+    baseUnitPriceRial,
+    baseEquivalentPerUnit,
+    baseEquivalentTotal,
+    saleTypeBasePriceRial,
+    optionsDeltaRial,
+    packagingFeeRial,
+    unitFinalPriceRial,
+    lineBaseTotalRial,
+    packagingTotalRial,
+    lineTotalRial,
+  };
+}
+
+export function getProductStartingPriceRial(
+  baseUnitPriceRial: number,
+  saleTypes?: ProductSaleTypeConfig[] | null,
+  legacyPackagingFeeRial = 0
+): { minTotalRial: number; minBaseRial: number; hasMultipleVariants: boolean } {
+  const active = getActiveSaleTypes(saleTypes);
+  if (active.length === 0) {
+    const base = Math.max(0, Math.round(Number(baseUnitPriceRial || 0)));
+    const pkg = Math.max(0, Math.round(Number(legacyPackagingFeeRial || 0)));
+    return { minTotalRial: base + pkg, minBaseRial: base, hasMultipleVariants: false };
+  }
+
+  let minTotalRial = Number.POSITIVE_INFINITY;
+  let minBaseRial = Number.POSITIVE_INFINITY;
+  let variantCount = 0;
+
+  for (const st of active) {
+    const stBase = Math.max(0, Math.round(Number(baseUnitPriceRial || 0) * st.baseEquivalentQty));
+    if (stBase < minBaseRial) minBaseRial = stBase;
+    if (st.packagingOptions.length === 0) {
+      variantCount += 1;
+      if (stBase < minTotalRial) minTotalRial = stBase;
+    } else {
+      for (const pkg of st.packagingOptions) {
+        variantCount += 1;
+        const tot = stBase + Math.max(0, Math.round(Number(pkg.feeRial || 0)));
+        if (tot < minTotalRial) minTotalRial = tot;
+      }
+    }
+  }
+
+  return {
+    minTotalRial: Number.isFinite(minTotalRial) ? minTotalRial : Math.max(0, Math.round(baseUnitPriceRial)),
+    minBaseRial: Number.isFinite(minBaseRial) ? minBaseRial : Math.max(0, Math.round(baseUnitPriceRial)),
+    hasMultipleVariants: variantCount > 1,
+  };
+}
+
 export function sanitizeDigitalMenuConfig(input: unknown): DigitalMenuConfig {
   const raw = (input && typeof input === 'object' ? input : {}) as Partial<DigitalMenuConfig>;
   const rawApp = (raw.appearance && typeof raw.appearance === 'object'
@@ -486,6 +867,7 @@ export function sanitizeDigitalMenuConfig(input: unknown): DigitalMenuConfig {
       const rawPkgFee = Number(entry.onlinePackagingFeeRial || 0);
       const onlinePackagingFeeRial =
         Number.isFinite(rawPkgFee) && rawPkgFee > 0 ? Math.min(50_000_000, Math.round(rawPkgFee)) : 0;
+      const onlineSaleTypes = sanitizeProductSaleTypes(entry.onlineSaleTypes);
       products[prodId] = {
         productId: prodId,
         menuCategoryId: clampString(entry.menuCategoryId, 120, ''),
@@ -493,6 +875,8 @@ export function sanitizeDigitalMenuConfig(input: unknown): DigitalMenuConfig {
         showInCafeMenu,
         showInOnlineStore,
         onlinePackagingFeeRial,
+        onlineSaleTypes,
+        hasCustomOnlineSaleTypes: Boolean(entry.hasCustomOnlineSaleTypes),
         featured: Boolean(entry.featured),
         isAvailable: entry.isAvailable !== false,
         displayOrder: clampOrder(entry.displayOrder, 0),
@@ -685,6 +1069,7 @@ export function buildPublicDigitalMenuPayload(input: {
       allergens: Array.isArray(setting.allergens) ? setting.allergens : [],
       dietaryLabels: Array.isArray(setting.dietaryLabels) ? setting.dietaryLabels : [],
       onlinePackagingFeeRial: setting.onlinePackagingFeeRial || 0,
+      saleTypes: channel === 'online' ? getActiveSaleTypes(setting.onlineSaleTypes) : undefined,
       _origIdx: idx,
     });
   }

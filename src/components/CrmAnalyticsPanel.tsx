@@ -67,6 +67,39 @@ const CHANNEL_LABELS: Record<string, string> = {
   other: 'سایر',
 };
 
+const CUSTOMER_SOURCE_META: Record<
+  'in_store' | 'online_store' | 'both',
+  { label: string; cls: string }
+> = {
+  in_store: {
+    label: 'حضوری فروشگاه',
+    cls: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/30 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-700/40',
+  },
+  online_store: {
+    label: 'فروشگاه آنلاین',
+    cls: 'bg-amber-100 text-amber-800 dark:bg-amber-900/30 dark:text-amber-300 border border-amber-200 dark:border-amber-700/40',
+  },
+  both: {
+    label: 'حضوری و آنلاین',
+    cls: 'bg-sky-100 text-sky-800 dark:bg-sky-900/30 dark:text-sky-300 border border-sky-200 dark:border-sky-700/40',
+  },
+};
+
+function resolveProfileSource(p: UnifiedCrmCustomerProfile): 'in_store' | 'online_store' | 'both' {
+  if (p.customerSource === 'in_store' || p.customerSource === 'online_store' || p.customerSource === 'both') {
+    return p.customerSource;
+  }
+  const hasOnline = Boolean(
+    p.hasOnlineAccount || p.onlineOrdersCount > 0 || p.extension.acquisitionChannel === 'online_shop'
+  );
+  const hasInStore = Boolean(
+    p.inStoreSalesCount > 0 || p.productionOrdersCount > 0 || (!hasOnline && p.extension.acquisitionChannel === 'in_store')
+  );
+  if (hasOnline && hasInStore) return 'both';
+  if (hasOnline) return 'online_store';
+  return 'in_store';
+}
+
 export default function CrmAnalyticsPanel({ db, activePeriodId }: CrmAnalyticsPanelProps) {
   const toast = useErpFeedback();
   const [loading, setLoading] = useState(false);
@@ -75,6 +108,7 @@ export default function CrmAnalyticsPanel({ db, activePeriodId }: CrmAnalyticsPa
   const [followups, setFollowups] = useState<CrmFollowupRecord[]>([]);
 
   const [segmentFilter, setSegmentFilter] = useState<'all' | CrmRfmSegment>('all');
+  const [channelSourceFilter, setChannelSourceFilter] = useState<'all' | 'online_store' | 'in_store' | 'both'>('all');
   const [optInOnly, setOptInOnly] = useState(false);
   const [search, setSearch] = useState('');
 
@@ -121,6 +155,12 @@ export default function CrmAnalyticsPanel({ db, activePeriodId }: CrmAnalyticsPa
     const q = search.trim().toLowerCase();
     return profiles.filter((p) => {
       if (segmentFilter !== 'all' && p.rfmSegment !== segmentFilter) return false;
+      if (channelSourceFilter !== 'all') {
+        const src = resolveProfileSource(p);
+        if (channelSourceFilter === 'online_store' && src !== 'online_store' && src !== 'both') return false;
+        if (channelSourceFilter === 'in_store' && src !== 'in_store' && src !== 'both') return false;
+        if (channelSourceFilter === 'both' && src !== 'both') return false;
+      }
       if (optInOnly && !p.extension.marketingSmsOptIn) return false;
       if (q) {
         const hay = `${p.name} ${p.mobile} ${p.code || ''} ${p.extension.tags.join(' ')}`.toLowerCase();
@@ -128,7 +168,7 @@ export default function CrmAnalyticsPanel({ db, activePeriodId }: CrmAnalyticsPa
       }
       return true;
     });
-  }, [profiles, segmentFilter, optInOnly, search]);
+  }, [profiles, segmentFilter, channelSourceFilter, optInOnly, search]);
 
   const openProfile = (p: UnifiedCrmCustomerProfile) => {
     setSelected(p);
@@ -203,6 +243,7 @@ export default function CrmAnalyticsPanel({ db, activePeriodId }: CrmAnalyticsPa
     const headers = [
       'نام مشتری',
       'موبایل',
+      'نوع مشتری (حضوری/آنلاین)',
       'سگمنت RFM',
       'تعداد سفارش آنلاین',
       'جمع خرید کل (ریال)',
@@ -213,6 +254,7 @@ export default function CrmAnalyticsPanel({ db, activePeriodId }: CrmAnalyticsPa
     const rows = filteredProfiles.map((p) => [
       p.name,
       p.mobile || '-',
+      CUSTOMER_SOURCE_META[resolveProfileSource(p)].label,
       SEGMENT_META[p.rfmSegment].label,
       String(p.onlineOrdersCount),
       String(p.totalSpentRial),
@@ -312,17 +354,30 @@ export default function CrmAnalyticsPanel({ db, activePeriodId }: CrmAnalyticsPa
         searchValue={search}
         onSearchChange={setSearch}
         searchPlaceholder="جستجو با نام، موبایل، کد مشتری یا تگ..."
-        hasActiveFilters={optInOnly || segmentFilter !== 'all' || Boolean(search)}
+        hasActiveFilters={optInOnly || segmentFilter !== 'all' || channelSourceFilter !== 'all' || Boolean(search)}
         onClearFilters={() => {
           setSearch('');
           setOptInOnly(false);
           setSegmentFilter('all');
+          setChannelSourceFilter('all');
         }}
         filters={
-          <label className="flex items-center gap-1.5 text-xs cursor-pointer select-none px-2">
-            <input type="checkbox" checked={optInOnly} onChange={(e) => setOptInOnly(e.target.checked)} />
-            <span>فقط دارای رضایت پیامک تبلیغاتی</span>
-          </label>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <select
+              value={channelSourceFilter}
+              onChange={(e) => setChannelSourceFilter(e.target.value as any)}
+              className="px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs font-bold cursor-pointer"
+            >
+              <option value="all">همه کانال‌ها (حضوری و آنلاین)</option>
+              <option value="online_store">فقط مشتریان فروشگاه آنلاین</option>
+              <option value="in_store">فقط مشتریان حضوری فروشگاه</option>
+              <option value="both">مشتریان مشترک (حضوری + آنلاین)</option>
+            </select>
+            <label className="flex items-center gap-1.5 text-xs cursor-pointer select-none px-1">
+              <input type="checkbox" checked={optInOnly} onChange={(e) => setOptInOnly(e.target.checked)} />
+              <span>فقط دارای رضایت پیامک تبلیغاتی</span>
+            </label>
+          </div>
         }
         extraSecondaryActions={
           <ErpButton variant="secondary" size="sm" onClick={handleExportCsv}>
@@ -363,8 +418,24 @@ export default function CrmAnalyticsPanel({ db, activePeriodId }: CrmAnalyticsPa
                     className="hover:bg-zinc-50 dark:hover:bg-zinc-800/40 cursor-pointer"
                   >
                     <td className="py-2.5 px-3">
-                      <div className="font-semibold">{p.name}</div>
-                      <div className="text-[11px] text-zinc-500" dir="ltr">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-semibold">{p.name}</span>
+                        {(() => {
+                          const src = resolveProfileSource(p);
+                          const meta = CUSTOMER_SOURCE_META[src];
+                          return (
+                            <span className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-bold ${meta.cls}`}>
+                              {src === 'online_store' ? (
+                                <ShoppingBag className="w-2.5 h-2.5" />
+                              ) : (
+                                <Store className="w-2.5 h-2.5" />
+                              )}
+                              <span>{meta.label}</span>
+                            </span>
+                          );
+                        })()}
+                      </div>
+                      <div className="text-[11px] text-zinc-500 mt-0.5" dir="ltr">
                         {p.mobile || 'بدون موبایل'} {p.code ? `• ${p.code}` : ''}
                       </div>
                     </td>
@@ -420,7 +491,23 @@ export default function CrmAnalyticsPanel({ db, activePeriodId }: CrmAnalyticsPa
           >
             <div className="flex items-start justify-between border-b border-zinc-200 dark:border-zinc-800 pb-3">
               <div>
-                <h3 className="text-base font-bold">{selected.name}</h3>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-base font-bold">{selected.name}</h3>
+                  {(() => {
+                    const src = resolveProfileSource(selected);
+                    const meta = CUSTOMER_SOURCE_META[src];
+                    return (
+                      <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold ${meta.cls}`}>
+                        {src === 'online_store' ? (
+                          <ShoppingBag className="w-3 h-3" />
+                        ) : (
+                          <Store className="w-3 h-3" />
+                        )}
+                        <span>{meta.label}</span>
+                      </span>
+                    );
+                  })()}
+                </div>
                 <div className="text-zinc-500 mt-0.5" dir="ltr">
                   {selected.mobile || 'شماره موبایل ثبت نشده'} {selected.code ? `• ${selected.code}` : ''}
                 </div>

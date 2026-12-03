@@ -2810,6 +2810,7 @@ function ErpApplication({
               onUpdateDb={handleUpdateDatabase}
               activePeriodId={activePeriodId}
               currentUserName={currentUser?.fullName || currentUser?.name || currentUser?.username || ''}
+              activeBranchId={activeBranch?.id || ''}
               activeBranchName={activeBranch?.name || ''}
             />
           )}

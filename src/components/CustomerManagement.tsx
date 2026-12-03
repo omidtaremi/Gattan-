@@ -4,13 +4,13 @@
  */
 
 import React, { useState, useMemo } from 'react';
-import { AppDatabase, Customer, CustomerCategory, CustomerBankAccount, Product } from '../types';
+import { AppDatabase, Customer, CustomerCategory, CustomerBankAccount, CustomerChannelSource, Product } from '../types';
 import { 
   Users, Plus, Search, Edit2, Trash2, CheckCircle, XCircle, FileSpreadsheet, 
   Printer, Save, Phone, MapPin, CreditCard, Banknote, ListPlus, X, AlertTriangle, 
   Download, Building2, UserCheck, ShieldAlert, Tag, Percent, Calendar, FileText,
   Clock, Hash, Mail, ArrowUpDown, ChevronDown, Check, Eye, Layers, Store, Briefcase, RefreshCw, Upload, ChefHat,
-  TrendingUp, MessageSquareText
+  TrendingUp, MessageSquareText, ShoppingBag
 } from 'lucide-react';
 import { 
   toPersianDigits, formatWithCommas, parseNumber, downloadCSV, printElement, matchPersianString 
@@ -48,9 +48,42 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
   const [searchQuery, setSearchQuery] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
   const [typeFilter, setTypeFilter] = useState<string>('all');
+  const [sourceFilter, setSourceFilter] = useState<'all' | CustomerChannelSource>('all');
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [sortBy, setSortBy] = useState<'code' | 'name' | 'creditLimit' | 'discount'>('code');
   const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('asc');
+
+  const resolveCustomerSource = (c: Customer): CustomerChannelSource => {
+    if (c.customerSource === 'online_store' || c.customerSource === 'in_store' || c.customerSource === 'both') {
+      return c.customerSource;
+    }
+    if (
+      String(c.id || '').startsWith('cust-onl-') ||
+      String(c.notes || '').includes('فروشگاه آنلاین') ||
+      c.hasOnlineAccount
+    ) {
+      return 'online_store';
+    }
+    return 'in_store';
+  };
+
+  const CUSTOMER_SOURCE_META: Record<
+    CustomerChannelSource,
+    { label: string; badgeClass: string }
+  > = {
+    in_store: {
+      label: 'حضوری فروشگاه',
+      badgeClass: 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30',
+    },
+    online_store: {
+      label: 'فروشگاه آنلاین',
+      badgeClass: 'bg-amber-500/15 text-amber-300 border border-amber-500/30',
+    },
+    both: {
+      label: 'حضوری و آنلاین',
+      badgeClass: 'bg-sky-500/15 text-sky-300 border border-sky-500/30',
+    },
+  };
 
   // Modals & Active Selections
   const [editingCustomer, setEditingCustomer] = useState<Customer | null>(null);
@@ -118,6 +151,9 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
     const totalCredit = customers.reduce((sum, c) => sum + (c.creditLimit || 0), 0);
     const corporateCount = customers.filter(c => c.type === 'حقوقی' || c.type === 'فروشگاه' || c.type === 'سازمانی').length;
     const individualCount = customers.filter(c => c.type === 'حقیقی').length;
+    const onlineOnlyCount = customers.filter(c => resolveCustomerSource(c) === 'online_store').length;
+    const inStoreOnlyCount = customers.filter(c => resolveCustomerSource(c) === 'in_store').length;
+    const bothChannelsCount = customers.filter(c => resolveCustomerSource(c) === 'both').length;
 
     return {
       total,
@@ -125,7 +161,12 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
       blockedCount,
       totalCredit,
       corporateCount,
-      individualCount
+      individualCount,
+      onlineOnlyCount,
+      inStoreOnlyCount,
+      bothChannelsCount,
+      totalOnlineCount: onlineOnlyCount + bothChannelsCount,
+      totalInStoreCount: inStoreOnlyCount + bothChannelsCount,
     };
   }, [customers]);
 
@@ -158,6 +199,14 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
           return false;
         }
 
+        // Channel Source Filter
+        if (sourceFilter !== 'all') {
+          const src = resolveCustomerSource(c);
+          if (sourceFilter === 'online_store' && src !== 'online_store' && src !== 'both') return false;
+          if (sourceFilter === 'in_store' && src !== 'in_store' && src !== 'both') return false;
+          if (sourceFilter === 'both' && src !== 'both') return false;
+        }
+
         // Status Filter
         if (statusFilter !== 'all') {
           if (statusFilter === 'active' && (!c.isActive || c.status === 'blocked')) return false;
@@ -180,7 +229,7 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
         if (valA > valB) return sortOrder === 'asc' ? 1 : -1;
         return 0;
       });
-  }, [customers, searchQuery, categoryFilter, typeFilter, statusFilter, sortBy, sortOrder]);
+  }, [customers, searchQuery, categoryFilter, typeFilter, sourceFilter, statusFilter, sortBy, sortOrder]);
 
   // Suggest Next Customer Code
   const nextCustomerCode = useMemo(() => {
@@ -201,6 +250,7 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
     accountingCode: '',
     name: '',
     type: 'حقیقی',
+    customerSource: 'in_store',
     categoryId: categories[0]?.id || '',
     contactPerson: '',
     nationalId: '',
@@ -300,6 +350,7 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
       accountingCode: '',
       name: '',
       type: 'حقیقی',
+      customerSource: 'in_store',
       categoryId: categories[0]?.id || '',
       contactPerson: '',
       nationalId: '',
@@ -351,6 +402,13 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
       accountingCode: formData.accountingCode?.trim() || '',
       name: formData.name.trim(),
       type: formData.type || 'حقیقی',
+      customerSource: formData.customerSource || (isEdit ? resolveCustomerSource(editingCustomer) : 'in_store'),
+      hasOnlineAccount:
+        formData.customerSource === 'online_store' || formData.customerSource === 'both'
+          ? true
+          : isEdit
+          ? editingCustomer.hasOnlineAccount
+          : false,
       categoryId: (formData.categoryId && categories.some(c => c.id === formData.categoryId) ? formData.categoryId : categories[0]?.id) || undefined,
       contactPerson: formData.contactPerson?.trim() || '',
       nationalId: formData.nationalId?.trim() || '',
@@ -498,6 +556,7 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
     const headers = [
       'کد مشتری',
       'نام و عنوان تجاری',
+      'کانال مشتری',
       'نوع مشتری',
       'گروه مشتری',
       'مسئول خرید / رابط',
@@ -520,6 +579,7 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
     const rows = customers.map(c => [
       c.code,
       c.name,
+      CUSTOMER_SOURCE_META[resolveCustomerSource(c)].label,
       c.type,
       categoryMap[c.categoryId || ''] || '-',
       c.contactPerson || '-',
@@ -763,10 +823,14 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
             </div>
 
             <div className="bg-slate-950/70 p-3.5 rounded-2xl border border-slate-800/80 min-w-0">
-              <span className="text-[11px] text-amber-400 block mb-1 truncate">فروشگاه‌ها و سازمانی</span>
-              <div className="flex items-baseline justify-between gap-1.5">
-                <span className="text-sm sm:text-[15px] font-black text-amber-400 font-mono tabular-nums tracking-tight">{toPersianDigits(stats.corporateCount)}</span>
-                <span className="text-[10px] text-slate-500 shrink-0">شرکت / فروشگاه</span>
+              <span className="text-[11px] text-amber-400 block mb-1 truncate">تفکیک حضوری / آنلاین</span>
+              <div className="flex flex-wrap items-baseline justify-between gap-1.5">
+                <span className="text-xs sm:text-sm font-black text-emerald-400 font-mono tabular-nums tracking-tight">
+                  {toPersianDigits(stats.totalInStoreCount)} <span className="text-[10px] font-sans text-slate-400">حضوری</span>
+                </span>
+                <span className="text-xs sm:text-sm font-black text-amber-400 font-mono tabular-nums tracking-tight">
+                  {toPersianDigits(stats.totalOnlineCount)} <span className="text-[10px] font-sans text-slate-400">آنلاین</span>
+                </span>
               </div>
             </div>
           </div>
@@ -777,11 +841,12 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
               searchValue={searchQuery}
               onSearchChange={setSearchQuery}
               searchPlaceholder="جستجو در نام مشتری، کد، موبایل، کد ملی یا شهر..."
-              hasActiveFilters={Boolean(searchQuery || categoryFilter !== 'all' || typeFilter !== 'all' || statusFilter !== 'all')}
+              hasActiveFilters={Boolean(searchQuery || categoryFilter !== 'all' || typeFilter !== 'all' || sourceFilter !== 'all' || statusFilter !== 'all')}
               onResetFilters={() => {
                 setSearchQuery('');
                 setCategoryFilter('all');
                 setTypeFilter('all');
+                setSourceFilter('all');
                 setStatusFilter('all');
               }}
               onDownloadTemplate={downloadSampleCustomersCSV}
@@ -795,7 +860,22 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
             <div className="bg-slate-900/90 p-3.5 rounded-2xl border border-slate-800">
 
             {/* FILTERS ROW */}
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+              {/* Channel Source Filter */}
+              <div>
+                <label className="block text-[10px] font-bold text-slate-400 mb-1">کانال مشتری</label>
+                <select
+                  value={sourceFilter}
+                  onChange={(e) => setSourceFilter(e.target.value as 'all' | CustomerChannelSource)}
+                  className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-slate-200 text-xs font-bold focus:outline-none focus:border-rose-500 cursor-pointer"
+                >
+                  <option value="all">همه کانال‌ها ({toPersianDigits(customers.length)})</option>
+                  <option value="online_store">فروشگاه آنلاین ({toPersianDigits(stats.totalOnlineCount)})</option>
+                  <option value="in_store">حضوری فروشگاه ({toPersianDigits(stats.totalInStoreCount)})</option>
+                  <option value="both">مشترک (حضوری و آنلاین) ({toPersianDigits(stats.bothChannelsCount)})</option>
+                </select>
+              </div>
+
               {/* Category Filter */}
               <div>
                 <label className="block text-[10px] font-bold text-slate-400 mb-1">گروه مشتری</label>
@@ -913,7 +993,7 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
                             {cust.code}
                           </td>
 
-                          {/* Name & Type */}
+                          {/* Name & Channel Source */}
                           <td className="px-4 py-3.5">
                             <div className="font-bold text-slate-100 flex items-center gap-1.5">
                               {cust.type === 'فروشگاه' && <Store className="h-3.5 w-3.5 text-amber-400 shrink-0" />}
@@ -922,11 +1002,31 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
                               {cust.type === 'حقیقی' && <Users className="h-3.5 w-3.5 text-emerald-400 shrink-0" />}
                               <span>{cust.name}</span>
                             </div>
-                            {cust.accountingCode && (
-                              <span className="text-[10px] text-slate-500 font-mono block mt-0.5">
-                                کد حسابداری: {cust.accountingCode}
-                              </span>
-                            )}
+                            <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                              {(() => {
+                                const src = resolveCustomerSource(cust);
+                                const meta = CUSTOMER_SOURCE_META[src];
+                                return (
+                                  <span
+                                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-black ${meta.badgeClass}`}
+                                  >
+                                    {src === 'online_store' ? (
+                                      <ShoppingBag className="w-3 h-3" />
+                                    ) : src === 'in_store' ? (
+                                      <Store className="w-3 h-3" />
+                                    ) : (
+                                      <Layers className="w-3 h-3" />
+                                    )}
+                                    <span>{meta.label}</span>
+                                  </span>
+                                );
+                              })()}
+                              {cust.accountingCode && (
+                                <span className="text-[10px] text-slate-500 font-mono">
+                                  کد حسابداری: {cust.accountingCode}
+                                </span>
+                              )}
+                            </div>
                           </td>
 
                           {/* Category & Type Badges */}
@@ -1131,6 +1231,25 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
                     <option value="حقوقی">شرکت / سازمان حقوقی</option>
                     <option value="فروشگاه">فروشگاه و هایپرمارکت</option>
                     <option value="سازمانی">سازمانی / ارگانی / نهاد</option>
+                  </select>
+                </div>
+
+                {/* Customer Channel Source */}
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-300 mb-1.5">کانال مشتری</label>
+                  <select
+                    value={formData.customerSource || 'in_store'}
+                    onChange={(e) =>
+                      setFormData({
+                        ...formData,
+                        customerSource: e.target.value as CustomerChannelSource,
+                      })
+                    }
+                    className="w-full px-3 py-2 bg-slate-900 border border-slate-800 rounded-xl text-xs font-bold text-slate-200 focus:outline-none focus:border-rose-500 cursor-pointer"
+                  >
+                    <option value="in_store">حضوری فروشگاه</option>
+                    <option value="online_store">فروشگاه آنلاین</option>
+                    <option value="both">هر دو (حضوری و آنلاین)</option>
                   </select>
                 </div>
 

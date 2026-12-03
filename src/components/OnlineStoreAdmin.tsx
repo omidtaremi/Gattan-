@@ -36,8 +36,11 @@ import {
   X,
   Bike,
   MapPin,
+  BarChart3,
+  Download,
 } from 'lucide-react';
 import type { AppDatabase } from '../types';
+import { exportRowsToExcel } from '../utils/tableIoUtils';
 import { formatMoneyFa, toFaDigits } from '../shared/currency';
 import {
   ALLOWED_ORDER_TRANSITIONS,
@@ -48,6 +51,9 @@ import {
   PAYMENT_STATUS_LABELS,
   calculateAutoDeliveryQuote,
   calculateCourierTripWage,
+  formatBaseQtyFa,
+  getActiveSaleTypes,
+  roundBaseQty,
   type DeliveryDistanceTier,
   type DeliveryPricingMode,
   type OnlineBranchSettings,
@@ -690,10 +696,103 @@ export default function OnlineStoreAdmin({
                     </option>
                   ))}
                 </select>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const rows = orders
+                      .filter((o) => o.orderStatus !== 'cancelled')
+                      .flatMap((o) =>
+                        o.items.map((it) => {
+                          const baseTotal = roundBaseQty(Number(it.baseEquivalentTotal ?? it.quantity), 3);
+                          const baseSub =
+                            it.lineBaseTotalRial ??
+                            Math.max(0, it.lineTotalRial - (it.packagingTotalRial || 0));
+                          return {
+                            'کد سفارش': o.publicOrderCode,
+                            'مشتری': o.customerName,
+                            'محصول': it.productName,
+                            'نوع فروش': it.saleTypeTitle || 'فروش عادی',
+                            'تعداد خرید': it.quantity,
+                            'معادل واحد پایه': `${baseTotal} ${it.unit}`,
+                            'بسته‌بندی': it.packagingTitle || (it.packagingTotalRial ? 'بسته‌بندی استاندارد' : 'بدون بسته‌بندی'),
+                            'مبلغ پایه (ریال)': baseSub,
+                            'هزینه بسته‌بندی (ریال)': it.packagingTotalRial || 0,
+                            'جمع نهایی ردیف (ریال)': it.lineTotalRial,
+                          };
+                        })
+                      );
+                    if (rows.length === 0) {
+                      toast.info('سفارش فعالی برای خروجی گزارش وجود ندارد.');
+                      return;
+                    }
+                    exportRowsToExcel(rows, 'online-sales-packaging-report', 'فروش و بسته‌بندی آنلاین');
+                    toast.success('فایل اکسل گزارش تفکیکی فروش، بسته‌بندی و معادل پایه دانلود شد.');
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-bold rounded-xl border border-emerald-300 dark:border-emerald-700/60 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-100 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>خروجی اکسل تفکیکی فروش و بسته‌بندی</span>
+                </button>
               </>
             }
             onRefresh={loadAll}
           />
+
+          {/* Compact Sale Types, Packaging & Base Equivalent Summary Strip */}
+          {(() => {
+            const validOrders = orders.filter((o) => o.orderStatus !== 'cancelled');
+            if (validOrders.length === 0) return null;
+            const byProductBase = new Map<string, { name: string; unit: string; baseQty: number; soldUnits: number; packagingTotalRial: number; baseSalesRial: number }>();
+            let totalPkgRial = 0;
+            for (const o of validOrders) {
+              totalPkgRial += o.packagingFeeRial || 0;
+              for (const it of o.items) {
+                const prev = byProductBase.get(it.productId) || {
+                  name: it.productName,
+                  unit: it.unit,
+                  baseQty: 0,
+                  soldUnits: 0,
+                  packagingTotalRial: 0,
+                  baseSalesRial: 0,
+                };
+                prev.baseQty = roundBaseQty(prev.baseQty + Number(it.baseEquivalentTotal ?? it.quantity), 3);
+                prev.soldUnits += it.quantity;
+                prev.packagingTotalRial += it.packagingTotalRial || 0;
+                prev.baseSalesRial += it.lineBaseTotalRial ?? Math.max(0, it.lineTotalRial - (it.packagingTotalRial || 0));
+                byProductBase.set(it.productId, prev);
+              }
+            }
+            const topItems = Array.from(byProductBase.values()).slice(0, 6);
+            return (
+              <div className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl p-3.5 space-y-2 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="font-bold text-zinc-800 dark:text-zinc-100 flex items-center gap-1.5">
+                    <BarChart3 className="w-4 h-4 text-amber-600" />
+                    <span>خلاصه مصرف پایه و بسته‌بندی سفارش‌های فیلترشده ({toFaDigits(validOrders.length)} سفارش فعال)</span>
+                  </div>
+                  <div className="flex items-center gap-3 text-[11px] font-bold">
+                    <span className="text-amber-700 dark:text-amber-300">
+                      جمع هزینه بسته‌بندی: {formatMoneyFa(totalPkgRial, currencyMode)}
+                    </span>
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {topItems.map((row) => (
+                    <div
+                      key={row.name}
+                      className="px-2.5 py-1.5 rounded-lg bg-zinc-50 dark:bg-zinc-800/70 border border-zinc-200/80 dark:border-zinc-700 text-[11px] flex items-center gap-1.5"
+                    >
+                      <span className="font-bold text-zinc-800 dark:text-zinc-100">{row.name}:</span>
+                      <span className="text-emerald-700 dark:text-emerald-400 font-bold">
+                        {formatBaseQtyFa(row.baseQty, row.unit)}
+                      </span>
+                      <span className="text-zinc-400">({toFaDigits(row.soldUnits)} بسته/عدد)</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            );
+          })()}
 
           <div className="bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl overflow-hidden">
             <div className="overflow-x-auto">
@@ -837,7 +936,12 @@ export default function OnlineStoreAdmin({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800">
-                  {erpProducts.map(({ product, inOnlineStore, inCafeMenu, itemPackagingFeeRial, livePriceRial, inv }) => (
+                  {erpProducts.map(({ product, inOnlineStore, inCafeMenu, itemPackagingFeeRial, livePriceRial, inv }) => {
+                    const setting = db.digitalMenu?.products?.[product.id];
+                    const activeSaleTypes = getActiveSaleTypes(setting?.onlineSaleTypes);
+                    const isKilo = product.unit === 'کیلو';
+                    const unitLabel = isKilo ? 'کیلو' : 'عدد';
+                    return (
                     <tr key={product.id}>
                       <td className="py-2.5 px-3">
                         <div className="font-semibold">{product.name}</div>
@@ -856,12 +960,17 @@ export default function OnlineStoreAdmin({
                               منوی کافه
                             </span>
                           )}
-                          <span className="text-zinc-400">کد {product.code || '-'}</span>
+                          {activeSaleTypes.length > 0 && (
+                            <span className="px-1.5 py-0.5 rounded bg-sky-100 text-sky-800 dark:bg-sky-900/40 dark:text-sky-300 font-bold">
+                              {toFaDigits(activeSaleTypes.length)} نوع فروش
+                            </span>
+                          )}
+                          <span className="text-zinc-400">واحد پایه: {unitLabel} · کد {product.code || '-'}</span>
                         </div>
                       </td>
                       <td className="py-2.5 px-3 tabular-nums font-medium">
-                        <div>{formatMoneyFa(livePriceRial, currencyMode)}</div>
-                        {itemPackagingFeeRial > 0 && (
+                        <div>{formatMoneyFa(livePriceRial, currencyMode)} / {unitLabel}</div>
+                        {activeSaleTypes.length === 0 && itemPackagingFeeRial > 0 && (
                           <div className="text-[10px] text-amber-600 dark:text-amber-400 font-semibold">
                             + {formatMoneyFa(itemPackagingFeeRial, currencyMode)} بسته‌بندی
                           </div>
@@ -892,34 +1001,42 @@ export default function OnlineStoreAdmin({
                         />
                       </td>
                       <td className="py-2.5 px-3 text-center">
-                        <input
-                          type="number"
-                          min={0}
-                          disabled={!inv.trackInventory}
-                          value={inv.dailyCap}
-                          onChange={(e) =>
-                            setInventoryMap((prev) => ({
-                              ...prev,
-                              [product.id]: { ...inv, dailyCap: Number(e.target.value || 0) },
-                            }))
-                          }
-                          className="w-20 px-2 py-1 text-center rounded border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 disabled:opacity-40"
-                        />
+                        <div className="inline-flex items-center gap-1">
+                          <input
+                            type="number"
+                            min={0}
+                            step={isKilo ? '0.25' : '1'}
+                            disabled={!inv.trackInventory}
+                            value={inv.dailyCap}
+                            onChange={(e) =>
+                              setInventoryMap((prev) => ({
+                                ...prev,
+                                [product.id]: { ...inv, dailyCap: roundBaseQty(Number(e.target.value || 0), 3) },
+                              }))
+                            }
+                            className="w-20 px-2 py-1 text-center rounded border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 disabled:opacity-40"
+                          />
+                          <span className="text-[10px] text-zinc-400">{unitLabel}</span>
+                        </div>
                       </td>
                       <td className="py-2.5 px-3 text-center">
-                        <input
-                          type="number"
-                          min={0}
-                          disabled={!inv.trackInventory}
-                          value={inv.availableQty}
-                          onChange={(e) =>
-                            setInventoryMap((prev) => ({
-                              ...prev,
-                              [product.id]: { ...inv, availableQty: Number(e.target.value || 0) },
-                            }))
-                          }
-                          className="w-20 px-2 py-1 text-center rounded border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 disabled:opacity-40"
-                        />
+                        <div className="inline-flex items-center gap-1">
+                          <input
+                            type="number"
+                            min={0}
+                            step={isKilo ? '0.25' : '1'}
+                            disabled={!inv.trackInventory}
+                            value={inv.availableQty}
+                            onChange={(e) =>
+                              setInventoryMap((prev) => ({
+                                ...prev,
+                                [product.id]: { ...inv, availableQty: roundBaseQty(Number(e.target.value || 0), 3) },
+                              }))
+                            }
+                            className="w-20 px-2 py-1 text-center rounded border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 disabled:opacity-40"
+                          />
+                          <span className="text-[10px] text-zinc-400">{unitLabel}</span>
+                        </div>
                       </td>
                       <td className="py-2.5 px-3 text-center">
                         <input
@@ -944,7 +1061,7 @@ export default function OnlineStoreAdmin({
                         </ErpButton>
                       </td>
                     </tr>
-                  ))}
+                  );})}
                 </tbody>
               </table>
             </div>
@@ -1911,37 +2028,88 @@ export default function OnlineStoreAdmin({
               <table className="w-full text-xs">
                 <thead className="bg-zinc-50 dark:bg-zinc-800/60">
                   <tr>
-                    <th className="py-2 px-3 text-right">محصول</th>
+                    <th className="py-2 px-3 text-right">محصول / نوع فروش و بسته‌بندی</th>
                     <th className="py-2 px-3 text-center">تعداد</th>
+                    <th className="py-2 px-3 text-center">معادل پایه</th>
                     <th className="py-2 px-3 text-left">مبلغ ردیف</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800">
-                  {selectedOrder.items.map((it) => (
-                    <tr key={it.id}>
-                      <td className="py-2 px-3">
-                        <div className="font-semibold">{it.productName}</div>
-                        {it.selectedOptions.length > 0 && (
-                          <div className="text-[11px] text-zinc-500">
-                            {it.selectedOptions.map((o) => `${o.groupTitle}: ${o.choiceLabel}`).join(' • ')}
+                  {selectedOrder.items.map((it) => {
+                    const baseTotal = roundBaseQty(Number(it.baseEquivalentTotal ?? it.quantity), 3);
+                    const lineBase =
+                      it.lineBaseTotalRial ?? Math.max(0, it.lineTotalRial - (it.packagingTotalRial || 0));
+                    return (
+                      <tr key={it.id}>
+                        <td className="py-2.5 px-3 space-y-1">
+                          <div className="font-semibold flex flex-wrap items-center gap-1.5">
+                            <span>{it.productName}</span>
+                            {it.saleTypeTitle && (
+                              <span className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-900/40 text-amber-900 dark:text-amber-200 text-[10.5px] font-bold">
+                                {it.saleTypeTitle}
+                              </span>
+                            )}
                           </div>
-                        )}
-                        {it.itemNote && <div className="text-[11px] text-amber-700">توضیح: {it.itemNote}</div>}
-                      </td>
-                      <td className="py-2 px-3 text-center tabular-nums">{toFaDigits(it.quantity)}</td>
-                      <td className="py-2 px-3 text-left font-semibold tabular-nums">
-                        {formatMoneyFa(it.lineTotalRial, currencyMode)}
-                      </td>
-                    </tr>
-                  ))}
+                          {(it.packagingTitle || (it.packagingTotalRial || 0) > 0) && (
+                            <div className="text-[11px] text-zinc-600 dark:text-zinc-300 flex flex-wrap items-center gap-1.5">
+                              <span>بسته‌بندی: <strong>{it.packagingTitle || 'استاندارد'}</strong></span>
+                              {(it.packagingTotalRial || 0) > 0 ? (
+                                <span className="text-amber-700 dark:text-amber-400">
+                                  ({formatMoneyFa(it.packagingTotalRial || 0, currencyMode)})
+                                </span>
+                              ) : (
+                                <span className="text-emerald-600">(رایگان)</span>
+                              )}
+                            </div>
+                          )}
+                          {it.selectedOptions.length > 0 && (
+                            <div className="text-[11px] text-zinc-500">
+                              {it.selectedOptions.map((o) => `${o.groupTitle}: ${o.choiceLabel}`).join(' • ')}
+                            </div>
+                          )}
+                          {it.itemNote && <div className="text-[11px] text-amber-700">توضیح: {it.itemNote}</div>}
+                        </td>
+                        <td className="py-2.5 px-3 text-center tabular-nums font-bold">
+                          {toFaDigits(it.quantity)}
+                        </td>
+                        <td className="py-2.5 px-3 text-center tabular-nums">
+                          <span className="px-2 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-300 font-bold text-[11px]">
+                            {formatBaseQtyFa(baseTotal, it.unit)}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-3 text-left tabular-nums">
+                          <div className="font-semibold">
+                            {formatMoneyFa(it.lineTotalRial, currencyMode)}
+                          </div>
+                          {(it.packagingTotalRial || 0) > 0 && (
+                            <div className="text-[10px] text-zinc-500">
+                              پایه: {formatMoneyFa(lineBase, currencyMode)} + بسته‌بندی:{' '}
+                              {formatMoneyFa(it.packagingTotalRial || 0, currencyMode)}
+                            </div>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
-              <div className="p-3 bg-zinc-50 dark:bg-zinc-800/40 border-t border-zinc-200 dark:border-zinc-800 flex flex-wrap justify-between gap-2 font-bold">
-                <span>
-                  پرداخت: {PAYMENT_METHOD_LABELS[selectedOrder.paymentMethod]} (
-                  {PAYMENT_STATUS_LABELS[selectedOrder.paymentStatus]})
-                </span>
-                <span className="tabular-nums">جمع کل: {formatMoneyFa(selectedOrder.totalRial, currencyMode)}</span>
+              <div className="p-3 bg-zinc-50 dark:bg-zinc-800/40 border-t border-zinc-200 dark:border-zinc-800 space-y-1.5">
+                <div className="flex flex-wrap justify-between gap-2 text-[11px] text-zinc-600 dark:text-zinc-300">
+                  <span>جمع پایه اقلام: {formatMoneyFa(selectedOrder.subtotalRial, currencyMode)}</span>
+                  {selectedOrder.packagingFeeRial > 0 && (
+                    <span>جمع بسته‌بندی: {formatMoneyFa(selectedOrder.packagingFeeRial, currencyMode)}</span>
+                  )}
+                  {selectedOrder.deliveryFeeRial > 0 && (
+                    <span>ارسال پیک: {formatMoneyFa(selectedOrder.deliveryFeeRial, currencyMode)}</span>
+                  )}
+                </div>
+                <div className="flex flex-wrap justify-between gap-2 font-bold pt-1 border-t border-zinc-200/70 dark:border-zinc-700/70">
+                  <span>
+                    پرداخت: {PAYMENT_METHOD_LABELS[selectedOrder.paymentMethod]} (
+                    {PAYMENT_STATUS_LABELS[selectedOrder.paymentStatus]})
+                  </span>
+                  <span className="tabular-nums">جمع کل: {formatMoneyFa(selectedOrder.totalRial, currencyMode)}</span>
+                </div>
               </div>
             </div>
 

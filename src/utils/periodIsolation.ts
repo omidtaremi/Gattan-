@@ -46,6 +46,7 @@ export const ISOLATED_ARRAY_COLLECTIONS: ReadonlyArray<keyof AppDatabase> = [
   'dailyProductionSegments',
   'productionPlanningOrders',
   'dailyDepartmentOrders',
+  'endOfDaySurplusRecords',
   'procurementOrders',
   'periodOverheads',
   'bankAccounts',
@@ -883,6 +884,15 @@ export function migrateLegacyKeysAndPeriodIsolation(db: AppDatabase): {
           departmentTracking: nextTracking,
         };
       });
+    }
+
+    // 3.14c endOfDaySurplusRecords -> productId, departmentId
+    if ((productMap.size > 0 || deptMap.size > 0) && Array.isArray(working.endOfDaySurplusRecords)) {
+      working.endOfDaySurplusRecords = working.endOfDaySurplusRecords.map((rec: any) => ({
+        ...rec,
+        productId: rec.productId ? remapVal(rec.productId, productMap) : rec.productId,
+        departmentId: rec.departmentId ? remapVal(rec.departmentId, deptMap) : rec.departmentId,
+      }));
     }
 
     // 3.15 procurementOrders -> supplierId, items[].rawMaterialId/productId/supplierId/carriedOver*

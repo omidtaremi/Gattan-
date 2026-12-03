@@ -1982,6 +1982,14 @@ export function exportMasterCSV(db: AppDatabase): string {
     output += `"${dailyOrdersEsc}"\n`;
   }
 
+  // Section: End-of-Day Surplus & Returned Waste Records
+  output += '\n===EOD_SURPLUS_RECORDS===\n';
+  output += 'EOD_SURPLUS_RECORDS_JSON\n';
+  if (db.endOfDaySurplusRecords && db.endOfDaySurplusRecords.length > 0) {
+    const eodEsc = JSON.stringify(db.endOfDaySurplusRecords).replace(/"/g, '""');
+    output += `"${eodEsc}"\n`;
+  }
+
   return '\uFEFF' + output; // Add BOM for excel support
 }
 
@@ -2002,6 +2010,7 @@ export function importMasterCSV(csvText: string, currentDb: AppDatabase): AppDat
   let importedSettings: any = null;
   let importedOrders: any[] = [];
   let importedDailyDeptOrders: any[] = [];
+  let importedEodSurplusRecords: any[] = [];
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i].trim();
@@ -2175,6 +2184,15 @@ export function importMasterCSV(csvText: string, currentDb: AppDatabase): AppDat
         } catch (e) {
           console.error('Error importing daily department orders:', e);
         }
+      } else if (currentSection === 'EOD_SURPLUS_RECORDS') {
+        try {
+          const rawJson = row[0] ? row[0].replace(/""/g, '"') : '';
+          if (rawJson) {
+            importedEodSurplusRecords = JSON.parse(rawJson);
+          }
+        } catch (e) {
+          console.error('Error importing EOD surplus records:', e);
+        }
       }
     } catch (e) {
       console.error('Error importing line in section', currentSection, e);
@@ -2192,6 +2210,7 @@ export function importMasterCSV(csvText: string, currentDb: AppDatabase): AppDat
   if (importedSettings) result.productionPlanningSettings = importedSettings;
   if (importedOrders && importedOrders.length > 0) result.productionPlanningOrders = importedOrders;
   if (importedDailyDeptOrders && importedDailyDeptOrders.length > 0) result.dailyDepartmentOrders = importedDailyDeptOrders;
+  if (importedEodSurplusRecords && importedEodSurplusRecords.length > 0) result.endOfDaySurplusRecords = importedEodSurplusRecords;
 
   return result;
 }

@@ -65,6 +65,11 @@ import {
   ERP_BUTTON_LABELS,
 } from './ui/UnifiedErpUi';
 import { useErpFeedback } from './ui/ToastContext';
+import {
+  computeDepartmentWasteTotals,
+  getLineReturnedWasteEntries,
+  roundSurplusQty,
+} from '../utils/surplusWastePosting';
 
 interface DailyDepartmentOrdersTabProps {
   db: AppDatabase;
@@ -219,10 +224,15 @@ function syncDepartmentTracking(
     if (!next[deptId]) {
       const prev = existing?.[deptId];
       if (prev) {
+        const totals = computeDepartmentWasteTotals(prev);
         next[deptId] = {
           ...prev,
           departmentId: deptId,
           departmentName: it.departmentName || prev.departmentName || UNASSIGNED_DEPT_NAME,
+          workshopWasteQty: totals.workshopWasteQty,
+          returnedWasteQty: totals.returnedWasteQty,
+          returnedWasteEntries: totals.uniqueReturnedEntries,
+          wasteQty: totals.totalWasteQty,
         };
       } else {
         next[deptId] = {
@@ -231,6 +241,9 @@ function syncDepartmentTracking(
           status: 'pending',
           producedQty: 0,
           wasteQty: 0,
+          workshopWasteQty: 0,
+          returnedWasteQty: 0,
+          returnedWasteEntries: [],
           itemProgress: {},
           notes: '',
           stopReason: '',
@@ -477,11 +490,11 @@ export default function DailyDepartmentOrdersTab({
         const tr = order.departmentTracking?.[deptId];
         const st: DailyProductionDeptStatus = tr?.status || 'pending';
         const produced = Number(tr?.producedQty) || 0;
-        const waste = Number(tr?.wasteQty) || 0;
+        const waste = computeDepartmentWasteTotals(tr).totalWasteQty;
 
         totalPlannedQty += g.planned;
         totalProducedQty += produced;
-        totalWasteQty += waste;
+        totalWasteQty = roundSurplusQty(totalWasteQty + waste, 3);
 
         if (st === 'pending') pendingDepts += 1;
         else if (st === 'in_production') inProductionDepts += 1;
@@ -796,15 +809,21 @@ export default function DailyDepartmentOrdersTab({
     };
     const deptItems = order.items.filter((i) => (i.departmentId || UNASSIGNED_DEPT_ID) === deptId);
     let sumProduced = 0;
-    let sumWaste = 0;
+    let sumWorkshopWaste = 0;
     for (const item of deptItems) {
       sumProduced += Number(nextItemProgress[item.lineId]?.producedQty) || 0;
-      sumWaste += Number(nextItemProgress[item.lineId]?.wasteQty) || 0;
+      sumWorkshopWaste += Number(nextItemProgress[item.lineId]?.wasteQty) || 0;
     }
+    const baseWasteTotals = computeDepartmentWasteTotals(base);
+    const workshopWasteQty = roundSurplusQty(sumWorkshopWaste, 3);
+    const returnedWasteQty = baseWasteTotals.returnedWasteQty;
     patchDeptDraft(order, deptId, {
       itemProgress: nextItemProgress,
-      producedQty: sumProduced,
-      wasteQty: sumWaste,
+      producedQty: roundSurplusQty(sumProduced, 3),
+      workshopWasteQty,
+      returnedWasteQty,
+      returnedWasteEntries: baseWasteTotals.uniqueReturnedEntries,
+      wasteQty: roundSurplusQty(workshopWasteQty + returnedWasteQty, 3),
     });
   };
 
@@ -818,15 +837,18 @@ export default function DailyDepartmentOrdersTab({
       toast.error('برای وضعیت «متوقف»، ثبت علت توقف الزامی است.');
       return;
     }
-    const producedQty = Math.max(0, Number(draft.producedQty) || 0);
-    const wasteQty = Math.max(0, Number(draft.wasteQty) || 0);
+    const producedQty = roundSurplusQty(Math.max(0, Number(draft.producedQty) || 0), 3);
+    const wasteTotals = computeDepartmentWasteTotals(draft);
     const nowTs = getNowJalaliTimestamp();
 
     const savedRec: DailyDepartmentTrackingRecord = {
       ...draft,
       departmentId: deptId,
       producedQty,
-      wasteQty,
+      workshopWasteQty: wasteTotals.workshopWasteQty,
+      returnedWasteQty: wasteTotals.returnedWasteQty,
+      returnedWasteEntries: wasteTotals.uniqueReturnedEntries,
+      wasteQty: wasteTotals.totalWasteQty,
       notes: draft.notes?.trim() || undefined,
       stopReason: draft.status === 'stopped' ? draft.stopReason?.trim() : undefined,
       updatedBy: resolvedUserName,
@@ -900,19 +922,30 @@ export default function DailyDepartmentOrdersTab({
     const sectionsHtml = deptGroups
       .map((group) => {
         const tr = order.departmentTracking?.[group.departmentId];
+        const trWasteTotals = computeDepartmentWasteTotals(tr);
         const deptStatusLabel = DEPT_STATUS_META[tr?.status || 'pending'].label;
         const rowsHtml = group.items
           .map((item, idx) => {
             const lineProg = tr?.itemProgress?.[item.lineId];
+            const lineRetEntries = getLineReturnedWasteEntries(tr, item.lineId, item.productId);
+            const lineRetQty = roundSurplusQty(
+              lineRetEntries.reduce((s, e) => s + (Number(e.qty) || 0), 0),
+              3
+            );
             const actualText =
               lineProg && lineProg.producedQty > 0 ? toPersianDigits(formatWithCommas(lineProg.producedQty)) : '';
-            const wasteText =
+            const workshopWastePart =
               lineProg && lineProg.wasteQty > 0 ? toPersianDigits(formatWithCommas(lineProg.wasteQty)) : '';
+            const retWastePart =
+              lineRetQty > 0
+                ? `<div style="font-size:8.5px; color:#be123c; font-weight:700;">برگشتی مازاد: ${toPersianDigits(formatWithCommas(lineRetQty))}</div>`
+                : '';
             return `
               <tr>
                 <td style="text-align:center; width:34px; font-weight:700;">${toPersianDigits(idx + 1)}</td>
                 <td style="font-weight:800;">
                   ${escapeHtml(item.productName)}
+                  ${item.isReturnedSurplusLine ? `<span style="font-size:8.5px; color:#be123c; background:#fff1f2; border:1px solid #fecdd3; border-radius:4px; padding:1px 4px; margin-right:4px;">برگشتی مازاد پایان روز</span>` : ''}
                   ${item.productCode ? `<div style="font-size:9px; color:#64748b;">کد: ${escapeHtml(toPersianDigits(item.productCode))}</div>` : ''}
                 </td>
                 <td style="text-align:center; font-weight:900; white-space:nowrap;">
@@ -920,7 +953,7 @@ export default function DailyDepartmentOrdersTab({
                 </td>
                 <td>${escapeHtml(item.productionNotes || '—')}</td>
                 <td style="text-align:center; width:78px; background:#ffffff;">${actualText}</td>
-                <td style="text-align:center; width:68px; background:#ffffff;">${wasteText}</td>
+                <td style="text-align:center; width:76px; background:#ffffff;">${workshopWastePart}${retWastePart}</td>
                 <td style="text-align:center; width:76px; font-size:9.5px;">${escapeHtml(deptStatusLabel)}</td>
               </tr>
             `;
@@ -941,7 +974,7 @@ export default function DailyDepartmentOrdersTab({
                   <th style="text-align:center; width:95px;">تعداد برنامه‌ریزی‌شده</th>
                   <th>توضیحات / نکته تولید</th>
                   <th style="text-align:center; width:78px;">مقدار واقعی</th>
-                  <th style="text-align:center; width:68px;">ضایعات</th>
+                  <th style="text-align:center; width:76px;">ضایعات</th>
                   <th style="text-align:center; width:76px;">وضعیت</th>
                 </tr>
               </thead>
@@ -951,7 +984,7 @@ export default function DailyDepartmentOrdersTab({
             </table>
             <div style="padding:6px 10px; background:#f8fafc; border-top:1px solid #e2e8f0; display:flex; flex-wrap:wrap; justify-content:space-between; gap:8px; font-size:10px;">
               <span>جمع تولید واقعی دپارتمان: <strong>${tr?.producedQty ? toPersianDigits(formatWithCommas(tr.producedQty)) : '...............'}</strong></span>
-              <span>جمع ضایعات: <strong>${tr?.wasteQty ? toPersianDigits(formatWithCommas(tr.wasteQty)) : '...............'}</strong></span>
+              <span>جمع کل ضایعات: <strong>${trWasteTotals.totalWasteQty ? toPersianDigits(formatWithCommas(trWasteTotals.totalWasteQty)) : '...............'}</strong>${trWasteTotals.returnedWasteQty > 0 ? ` <span style="color:#be123c;">(کارگاه: ${toPersianDigits(formatWithCommas(trWasteTotals.workshopWasteQty))} + برگشتی مازاد: ${toPersianDigits(formatWithCommas(trWasteTotals.returnedWasteQty))})</span>` : ''}</span>
               <span>توضیحات / علت توقف: <strong>${escapeHtml(tr?.stopReason ? `علت توقف: ${tr.stopReason}` : tr?.notes || '........................................')}</strong></span>
               <span>امضاء مسئول دپارتمان: <strong>........................</strong></span>
             </div>
@@ -1011,21 +1044,32 @@ export default function DailyDepartmentOrdersTab({
 
     const deptName = deptItems[0].departmentName || UNASSIGNED_DEPT_NAME;
     const tr = order.departmentTracking?.[deptId];
+    const trWasteTotals = computeDepartmentWasteTotals(tr);
     const deptStatusLabel = DEPT_STATUS_META[tr?.status || 'pending'].label;
     const totalPlanned = deptItems.reduce((s, i) => s + (Number(i.requiredQty) || 0), 0);
 
     const rowsHtml = deptItems
       .map((item, idx) => {
         const lineProg = tr?.itemProgress?.[item.lineId];
+        const lineRetEntries = getLineReturnedWasteEntries(tr, item.lineId, item.productId);
+        const lineRetQty = roundSurplusQty(
+          lineRetEntries.reduce((s, e) => s + (Number(e.qty) || 0), 0),
+          3
+        );
         const actualText =
           lineProg && lineProg.producedQty > 0 ? toPersianDigits(formatWithCommas(lineProg.producedQty)) : '';
         const wasteText =
           lineProg && lineProg.wasteQty > 0 ? toPersianDigits(formatWithCommas(lineProg.wasteQty)) : '';
+        const retWasteHtml =
+          lineRetQty > 0
+            ? `<div style="font-size:8.5px; color:#be123c; font-weight:700;">برگشتی مازاد: ${toPersianDigits(formatWithCommas(lineRetQty))}</div>`
+            : '';
         return `
           <tr>
             <td style="text-align:center; width:36px; font-weight:800;">${toPersianDigits(idx + 1)}</td>
             <td style="font-weight:800; font-size:11.5px;">
               ${escapeHtml(item.productName)}
+              ${item.isReturnedSurplusLine ? `<span style="font-size:8.5px; color:#be123c; background:#fff1f2; border:1px solid #fecdd3; border-radius:4px; padding:1px 4px; margin-right:4px;">برگشتی مازاد پایان روز</span>` : ''}
               ${item.productCode ? `<div style="font-size:9px; color:#64748b;">کد محصول: ${escapeHtml(toPersianDigits(item.productCode))}</div>` : ''}
             </td>
             <td style="text-align:center; font-weight:900; font-size:12px; white-space:nowrap;">
@@ -1033,7 +1077,7 @@ export default function DailyDepartmentOrdersTab({
             </td>
             <td style="font-size:10.5px;">${escapeHtml(item.productionNotes || '—')}</td>
             <td style="text-align:center; width:88px; height:32px; background:#ffffff;">${actualText}</td>
-            <td style="text-align:center; width:76px; height:32px; background:#ffffff;">${wasteText}</td>
+            <td style="text-align:center; width:84px; height:32px; background:#ffffff;">${wasteText}${retWasteHtml}</td>
             <td style="text-align:center; width:92px; font-size:9.5px; background:#ffffff;">☐ انجام شد</td>
           </tr>
         `;
@@ -1087,7 +1131,7 @@ export default function DailyDepartmentOrdersTab({
         </div>
         <div style="display:grid; grid-template-columns:repeat(3, 1fr); gap:10px; font-size:10.5px; margin-bottom:10px;">
           <div>جمع مقدار واقعی تولیدشده: <strong>${tr?.producedQty ? toPersianDigits(formatWithCommas(tr.producedQty)) : '.....................'}</strong></div>
-          <div>جمع مقدار ضایعات: <strong>${tr?.wasteQty ? toPersianDigits(formatWithCommas(tr.wasteQty)) : '.....................'}</strong></div>
+          <div>جمع کل ضایعات: <strong>${trWasteTotals.totalWasteQty ? toPersianDigits(formatWithCommas(trWasteTotals.totalWasteQty)) : '.....................'}</strong>${trWasteTotals.returnedWasteQty > 0 ? `<div style="font-size:9px; color:#be123c;">کارگاه: ${toPersianDigits(formatWithCommas(trWasteTotals.workshopWasteQty))} + برگشتی مازاد: ${toPersianDigits(formatWithCommas(trWasteTotals.returnedWasteQty))}</div>` : ''}</div>
           <div>وضعیت نهایی: <strong>☐ تکمیل‌شده &nbsp; ☐ در حال تولید &nbsp; ☐ متوقف</strong></div>
         </div>
         <div style="font-size:10.5px; line-height:2;">
@@ -1579,14 +1623,30 @@ export default function DailyDepartmentOrdersTab({
                                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                                   {group.items.map((item, idx) => {
                                     const lineProg = draft.itemProgress?.[item.lineId];
+                                    const lineReturnedEntries = getLineReturnedWasteEntries(
+                                      draft,
+                                      item.lineId,
+                                      item.productId
+                                    );
+                                    const lineReturnedQty = roundSurplusQty(
+                                      lineReturnedEntries.reduce((s, e) => s + (Number(e.qty) || 0), 0),
+                                      3
+                                    );
                                     return (
                                       <tr key={item.lineId} className="hover:bg-slate-50/50 dark:hover:bg-slate-800/20">
                                         <td className="py-2.5 px-3 text-center text-slate-400 font-bold tabular-nums">
                                           {toPersianDigits(idx + 1)}
                                         </td>
                                         <td className="py-2.5 px-3">
-                                          <div className="font-bold text-slate-900 dark:text-slate-100">
-                                            {item.productName}
+                                          <div className="flex flex-wrap items-center gap-1.5">
+                                            <span className="font-bold text-slate-900 dark:text-slate-100">
+                                              {item.productName}
+                                            </span>
+                                            {item.isReturnedSurplusLine && (
+                                              <span className="px-1.5 py-0.5 rounded-md text-[10px] font-black bg-rose-50 dark:bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-500/30">
+                                                برگشتی مازاد پایان روز
+                                              </span>
+                                            )}
                                           </div>
                                           {item.productCode && (
                                             <div className="text-[10.5px] text-slate-400 font-mono">
@@ -1644,6 +1704,19 @@ export default function DailyDepartmentOrdersTab({
                                             }
                                             className="w-20 px-2 py-1 text-center rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-rose-700 dark:text-rose-300 font-bold tabular-nums outline-none focus:border-rose-500 disabled:opacity-50"
                                           />
+                                          {lineReturnedQty > 0 && (
+                                            <div
+                                              title={lineReturnedEntries
+                                                .map(
+                                                  (e) =>
+                                                    `برگشتی مازاد: ${e.qty} ${e.unit} (ثبت: ${e.recordedBy} · تأیید: ${e.approvedBy})`
+                                                )
+                                                .join('\n')}
+                                              className="mt-1 inline-block px-1.5 py-0.5 rounded-md bg-rose-50 dark:bg-rose-500/15 border border-rose-200 dark:border-rose-500/30 text-[10px] font-black text-rose-700 dark:text-rose-300 tabular-nums whitespace-nowrap"
+                                            >
+                                              + برگشتی مازاد: {toPersianDigits(formatWithCommas(lineReturnedQty))}
+                                            </div>
+                                          )}
                                         </td>
                                       </tr>
                                     );
@@ -1749,24 +1822,58 @@ export default function DailyDepartmentOrdersTab({
                                   />
                                 </div>
 
-                                <div>
-                                  <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
-                                    جمع مقدار ضایعات
-                                  </label>
-                                  <input
-                                    type="number"
-                                    min={0}
-                                    step="any"
-                                    disabled={isCancelled}
-                                    value={draft.wasteQty}
-                                    onChange={(e) =>
-                                      patchDeptDraft(order, group.departmentId, {
-                                        wasteQty: Math.max(0, Number(e.target.value) || 0),
-                                      })
-                                    }
-                                    className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-rose-700 dark:text-rose-300 font-bold tabular-nums outline-none focus:border-rose-500 disabled:opacity-50"
-                                  />
-                                </div>
+                                {(() => {
+                                  const draftWasteTotals = computeDepartmentWasteTotals(draft);
+                                  return (
+                                    <div>
+                                      <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                                        {draftWasteTotals.returnedWasteQty > 0
+                                          ? 'ضایعات تولید کارگاه'
+                                          : 'جمع مقدار ضایعات'}
+                                      </label>
+                                      <input
+                                        type="number"
+                                        min={0}
+                                        step="any"
+                                        disabled={isCancelled}
+                                        value={draftWasteTotals.workshopWasteQty}
+                                        onChange={(e) => {
+                                          const nextWorkshop = roundSurplusQty(
+                                            Math.max(0, Number(e.target.value) || 0),
+                                            3
+                                          );
+                                          patchDeptDraft(order, group.departmentId, {
+                                            workshopWasteQty: nextWorkshop,
+                                            returnedWasteQty: draftWasteTotals.returnedWasteQty,
+                                            returnedWasteEntries:
+                                              draftWasteTotals.uniqueReturnedEntries,
+                                            wasteQty: roundSurplusQty(
+                                              nextWorkshop + draftWasteTotals.returnedWasteQty,
+                                              3
+                                            ),
+                                          });
+                                        }}
+                                        className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-rose-700 dark:text-rose-300 font-bold tabular-nums outline-none focus:border-rose-500 disabled:opacity-50"
+                                      />
+                                      {draftWasteTotals.returnedWasteQty > 0 && (
+                                        <div className="mt-1.5 flex flex-wrap items-center justify-between gap-1 text-[10.5px] px-2 py-1 rounded-lg bg-rose-50/80 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-500/30 text-rose-700 dark:text-rose-300">
+                                          <span className="font-bold">
+                                            برگشتی مازاد پایان روز:{' '}
+                                            <strong className="tabular-nums">
+                                              {toPersianDigits(
+                                                formatWithCommas(draftWasteTotals.returnedWasteQty)
+                                              )}
+                                            </strong>{' '}
+                                            ({toPersianDigits(draftWasteTotals.uniqueReturnedEntries.length)} مورد)
+                                          </span>
+                                          <span className="font-black tabular-nums">
+                                            جمع کل: {toPersianDigits(formatWithCommas(draftWasteTotals.totalWasteQty))}
+                                          </span>
+                                        </div>
+                                      )}
+                                    </div>
+                                  );
+                                })()}
 
                                 <div className={draft.status === 'stopped' ? 'sm:col-span-2' : 'sm:col-span-2'}>
                                   <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">

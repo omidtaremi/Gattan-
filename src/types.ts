@@ -156,6 +156,8 @@ export interface CustomerCategory {
   description?: string;
 }
 
+export type CustomerChannelSource = 'in_store' | 'online_store' | 'both';
+
 export interface Customer {
   id: string;
   periodId: string;
@@ -163,6 +165,10 @@ export interface Customer {
   accountingCode?: string; // کد معین / تفصیلی حسابداری
   name: string; // نام شخص یا عنوان واحد تجاری
   type: 'حقیقی' | 'حقوقی' | 'فروشگاه' | 'سازمانی'; // نوع مشتری
+  /** کانال / منبع مشتری: حضوری فروشگاه | فروشگاه آنلاین | هر دو */
+  customerSource?: CustomerChannelSource;
+  /** آیا حساب تاییدشده در فروشگاه آنلاین دارد */
+  hasOnlineAccount?: boolean;
   categoryId?: string; // شناسه گروه مشتری
   contactPerson?: string; // نام رابط / مدیر خرید
   nationalId?: string; // کد ملی شخص یا شناسه ملی شرکت
@@ -772,6 +778,7 @@ export interface AppDatabase {
   productionPlanningSettingsByPeriod?: Record<string, ProductionPlanningSettings>;
   productionPlanningOrders?: any[];
   dailyDepartmentOrders?: DailyDepartmentOrder[];
+  endOfDaySurplusRecords?: EndOfDaySurplusRecord[];
   customerProductionOrders?: CustomerProductionOrder[];
   customerOrderPurposes?: string[];
   dibalScales?: DibalScaleConfig[];
@@ -1143,6 +1150,21 @@ export interface DailyDepartmentOrderItem {
   requiredQty: number;
   unit?: string;
   productionNotes?: string;
+  /** ردیف ایجادشده صرفاً برای ثبت ضایعات برگشتی مازاد پایان روز (بدون سفارش تولید مجدد) */
+  isReturnedSurplusLine?: boolean;
+}
+
+export interface DailyDepartmentReturnedWasteEntry {
+  surplusRecordId: string;
+  productId: string;
+  productName: string;
+  lineId?: string;
+  qty: number;
+  unit: string;
+  recordedBy: string;
+  approvedBy: string;
+  approvedAt: string;
+  note?: string;
 }
 
 export interface DailyDepartmentTrackingRecord {
@@ -1150,7 +1172,14 @@ export interface DailyDepartmentTrackingRecord {
   departmentName: string;
   status: DailyProductionDeptStatus;
   producedQty: number;
+  /** جمع کل ضایعات دپارتمان = ضایعات تولید کارگاه + ضایعات برگشتی مازاد پایان روز (بدون دوباره‌شماری) */
   wasteQty: number;
+  /** ضایعات تولید کارگاه (ثبت‌شده در فرم تولید روزانه) */
+  workshopWasteQty?: number;
+  /** جمع ضایعات برگشتی مازاد پایان روز (محاسبه‌شده از returnedWasteEntries یکتا) */
+  returnedWasteQty?: number;
+  /** فهرست رکوردهای تأییدشده‌ی ضایعات برگشتی متصل‌شده به این دپارتمان (کلید یکتایی: surplusRecordId) */
+  returnedWasteEntries?: DailyDepartmentReturnedWasteEntry[];
   itemProgress?: Record<string, { producedQty: number; wasteQty: number }>;
   notes?: string;
   stopReason?: string;
@@ -1174,6 +1203,48 @@ export interface DailyDepartmentOrder {
   createdAt: string;
   updatedBy?: string;
   updatedAt: string;
+}
+
+export type EndOfDaySurplusStatus = 'pending_approval' | 'approved' | 'rejected';
+
+export type EndOfDaySurplusBarcodeType = 'simple' | 'count' | 'weighted' | 'manual';
+
+export interface EndOfDaySurplusRecord {
+  id: string;
+  periodId: string;
+  branchId?: string;
+  branchName?: string;
+  /** تاریخ تولید اصلی / پایان روز قبل (YYYY/MM/DD شمسی) */
+  productionDate: string;
+  /** تاریخ ثبت مازاد (YYYY/MM/DD شمسی) */
+  recordedDate: string;
+  recordedAt: string; // ISO timestamp
+  recordedBy: string;
+  productId: string;
+  productName: string; // اسنپ‌شات نام محصول در زمان ثبت
+  productCode?: string;
+  departmentId: string;
+  departmentName: string;
+  rawBarcode?: string;
+  barcodeType: EndOfDaySurplusBarcodeType;
+  /** مقدار استخراج‌شده از بارکد متغیر (گرم/کیلو یا تعداد درج‌شده روی لیبل) جهت شفافیت ممیزی */
+  extractedBarcodeValue?: number;
+  /** مقدار ثبت‌شده توسط پرسنل به واحد پایه محصول */
+  recordedQty: number;
+  unit: string;
+  notes?: string;
+  status: EndOfDaySurplusStatus;
+  /** مقدار نهایی تأییدشده توسط سرپرست */
+  approvedQty?: number;
+  /** توضیح یا علت اصلاح سرپرست */
+  approvalNote?: string;
+  approvedBy?: string;
+  approvedAt?: string; // ISO timestamp
+  approvedDateShamsi?: string;
+  /** پیوند یکتا به سفارش روزانه تولید جهت جلوگیری از ثبت تکراری و دوباره‌شماری */
+  linkedDailyOrderId?: string;
+  linkedDailyOrderNumber?: string;
+  linkedDailyOrderLineId?: string;
 }
 
 export interface DibalScaleConfig {

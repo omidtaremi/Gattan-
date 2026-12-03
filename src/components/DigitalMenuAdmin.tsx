@@ -27,6 +27,7 @@ import {
   ArrowDown,
   Save,
   CheckCircle2,
+  AlertCircle,
   AlertTriangle,
   Sparkles,
   ChevronDown,
@@ -39,7 +40,11 @@ import {
   Coffee,
   ShoppingBag,
   Package,
+  Layers,
+  Box,
+  ShieldCheck,
 } from 'lucide-react';
+import { OnlineSalePackagingManagerModal } from './OnlineSalePackagingManagerModal';
 import defaultCafeCover from '../assets/images/gatan_cafe_menu_cover_1795330536825.jpg';
 import {
   AppDatabase,
@@ -68,8 +73,13 @@ import {
   convertPriceForDisplay,
   isCategoryEnabledForChannel,
   isProductEnabledForChannel,
+  getActiveSaleTypes,
+  type ProductSaleTypeConfig,
 } from '../shared/digitalMenu';
-import { saveDigitalMenuConfigToServer } from '../services/postgresSyncService';
+import {
+  saveDigitalMenuConfigToServer,
+  uploadImageToServer,
+} from '../services/postgresSyncService';
 import { toPersianDigits } from '../utils/persianUtils';
 import { nextSimpleId } from '../utils/simpleId';
 
@@ -128,14 +138,24 @@ function escapeHtml(text: string): string {
     .replace(/'/g, '&#39;');
 }
 
+type ImageUploadStage = 'preparing' | 'uploading' | 'error';
+
+interface ImageUploadProgressState {
+  status: ImageUploadStage;
+  error?: string;
+  lastFile?: File;
+}
+
 /**
- * Compresses an uploaded image file via HTML5 Canvas to keep database storage lean on VPS.
+ * Compresses an uploaded image file via HTML5 Canvas (prefers WebP with JPEG/PNG fallback)
+ * using createObjectURL for fast decoding and minimal memory footprint before separate upload.
  */
 async function compressImageFileToDataUrl(
   file: File,
-  maxWidth = 960,
-  maxHeight = 720,
-  quality = 0.82
+  maxWidth = 900,
+  maxHeight = 675,
+  quality = 0.8,
+  preserveAlpha = false
 ): Promise<string> {
   const allowedMimes = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/gif'];
   if (!allowedMimes.includes(file.type.toLowerCase())) {
@@ -146,14 +166,18 @@ async function compressImageFileToDataUrl(
   }
 
   return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(new Error('خطا در خواندن فایل تصویر.'));
-    reader.onload = () => {
-      const img = new Image();
-      img.onerror = () => reject(new Error('تصویر انتخاب‌شده معتبر نیست.'));
-      img.onload = () => {
-        let targetW = img.width;
-        let targetH = img.height;
+    const objectUrl = URL.createObjectURL(file);
+    const img = new Image();
+    const cleanup = () => URL.revokeObjectURL(objectUrl);
+
+    img.onerror = () => {
+      cleanup();
+      reject(new Error('تصویر انتخاب‌شده معتبر نیست یا قابل خواندن نبود.'));
+    };
+    img.onload = () => {
+      try {
+        let targetW = img.naturalWidth || img.width;
+        let targetH = img.naturalHeight || img.height;
         if (targetW > maxWidth || targetH > maxHeight) {
           const ratio = Math.min(maxWidth / targetW, maxHeight / targetH);
           targetW = Math.max(1, Math.round(targetW * ratio));
@@ -165,20 +189,40 @@ async function compressImageFileToDataUrl(
         canvas.height = targetH;
         const ctx = canvas.getContext('2d');
         if (!ctx) {
+          cleanup();
           reject(new Error('مرورگر از پردازش تصویر پشتیبانی نمی‌کند.'));
           return;
         }
-        ctx.fillStyle = '#FFFFFF';
-        ctx.fillRect(0, 0, targetW, targetH);
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+
+        const keepTransparency =
+          preserveAlpha && (file.type === 'image/png' || file.type === 'image/webp');
+        if (!keepTransparency) {
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fillRect(0, 0, targetW, targetH);
+        }
         ctx.drawImage(img, 0, 0, targetW, targetH);
 
-        const outType = file.type === 'image/png' && maxWidth <= 400 ? 'image/png' : 'image/jpeg';
-        const dataUrl = canvas.toDataURL(outType, quality);
+        // Prefer WebP for significantly smaller files at high visual sharpness; fallback to PNG/JPEG
+        const webpCandidate = canvas.toDataURL('image/webp', quality);
+        const supportsWebp = webpCandidate.startsWith('data:image/webp');
+        let dataUrl: string;
+        if (supportsWebp) {
+          dataUrl = webpCandidate;
+        } else {
+          const fallbackType = keepTransparency ? 'image/png' : 'image/jpeg';
+          dataUrl = canvas.toDataURL(fallbackType, quality);
+        }
+
+        cleanup();
         resolve(dataUrl);
-      };
-      img.src = String(reader.result || '');
+      } catch (err: any) {
+        cleanup();
+        reject(new Error(err?.message || 'خطا در فشرده‌سازی تصویر.'));
+      }
     };
-    reader.readAsDataURL(file);
+    img.src = objectUrl;
   });
 }
 
@@ -200,6 +244,25 @@ export default function DigitalMenuAdmin({
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [toast, setToast] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [productImageUploads, setProductImageUploads] = useState<
+    Record<string, ImageUploadProgressState>
+  >({});
+  const [appearanceImageUploads, setAppearanceImageUploads] = useState<
+    Partial<Record<'logoUrl' | 'coverImageUrl', ImageUploadProgressState>>
+  >({});
+
+  const activeImageUploadCount = useMemo(() => {
+    let count = 0;
+    for (const k of Object.keys(productImageUploads)) {
+      const st = productImageUploads[k];
+      if (st && (st.status === 'preparing' || st.status === 'uploading')) count++;
+    }
+    for (const k of ['logoUrl', 'coverImageUrl'] as const) {
+      const st = appearanceImageUploads[k];
+      if (st && (st.status === 'preparing' || st.status === 'uploading')) count++;
+    }
+    return count;
+  }, [productImageUploads, appearanceImageUploads]);
 
   useEffect(() => {
     if (embeddedMode === 'catalog') {
@@ -224,8 +287,10 @@ export default function DigitalMenuAdmin({
     | 'cafe_only'
     | 'online_only'
     | 'hidden'
+    | 'available'
     | 'unavailable'
     | 'featured'
+    | 'has_image'
     | 'no_image'
   >('all');
   const [expandedProductId, setExpandedProductId] = useState<string | null>(null);
@@ -251,6 +316,14 @@ export default function DigitalMenuAdmin({
   // Safe Category Delete Modal state (when category has assigned products)
   const [deleteCategoryTarget, setDeleteCategoryTarget] = useState<DigitalMenuCategory | null>(null);
   const [reassignCategoryId, setReassignCategoryId] = useState<string>('');
+
+  // Online Sale Types & Packaging Manager modal + bulk selection state
+  const [saleModalState, setSaleModalState] = useState<{
+    open: boolean;
+    mode: 'product' | 'bulk';
+    productId?: string;
+  }>({ open: false, mode: 'bulk' });
+  const [selectedBulkSaleIds, setSelectedBulkSaleIds] = useState<string[]>([]);
 
   // QR states
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
@@ -711,8 +784,10 @@ export default function DigitalMenuAdmin({
       if (productStatusFilter === 'cafe_only' && !(inCafe && !inOnline)) return false;
       if (productStatusFilter === 'online_only' && !(!inCafe && inOnline)) return false;
       if (productStatusFilter === 'hidden' && (inCafe || inOnline)) return false;
+      if (productStatusFilter === 'available' && !setting.isAvailable) return false;
       if (productStatusFilter === 'unavailable' && setting.isAvailable) return false;
       if (productStatusFilter === 'featured' && !setting.featured) return false;
+      if (productStatusFilter === 'has_image' && !Boolean(setting.imageUrl)) return false;
       if (productStatusFilter === 'no_image' && Boolean(setting.imageUrl)) return false;
 
       if (!q) return true;
@@ -783,21 +858,64 @@ export default function DigitalMenuAdmin({
     };
   }, [publicMenuUrl]);
 
-  // Persist changes to ERP state + PostgreSQL API (if connected)
+  // Persist changes to ERP state + PostgreSQL API (if connected) — always sending URLs, never Base64
   const handleSaveConfig = async () => {
+    if (activeImageUploadCount > 0) {
+      showToast('error', 'آپلود یک یا چند تصویر هنوز در حال انجام است. لطفاً چند لحظه صبر کنید.');
+      return;
+    }
+
     setIsSaving(true);
     try {
-      const sanitized = sanitizeDigitalMenuConfig({
+      let sanitized = sanitizeDigitalMenuConfig({
         ...config,
         updatedAt: new Date().toISOString(),
       });
 
       if (serverMode === 'postgres') {
+        // Offload any legacy/residual Base64 images via /api/uploads/image before saving menu config
+        let nextAppearance = sanitized.appearance;
+        for (const field of ['logoUrl', 'coverImageUrl'] as const) {
+          const val = nextAppearance[field];
+          if (typeof val === 'string' && val.startsWith('data:image/')) {
+            const up = await uploadImageToServer(val);
+            if (!up.ok || !up.url) {
+              showToast('error', up.error || 'خطا در آپلود تصویر ظاهر منو پیش از ذخیره‌سازی.');
+              setIsSaving(false);
+              return;
+            }
+            nextAppearance = { ...nextAppearance, [field]: up.url };
+          }
+        }
+
+        const nextProducts: Record<string, DigitalMenuProductSetting> = { ...sanitized.products };
+        for (const pid of Object.keys(nextProducts)) {
+          const item = nextProducts[pid];
+          if (item && typeof item.imageUrl === 'string' && item.imageUrl.startsWith('data:image/')) {
+            const up = await uploadImageToServer(item.imageUrl);
+            if (!up.ok || !up.url) {
+              showToast('error', up.error || 'خطا در آپلود تصویر یکی از محصولات پیش از ذخیره‌سازی.');
+              setIsSaving(false);
+              return;
+            }
+            nextProducts[pid] = { ...item, imageUrl: up.url };
+          }
+        }
+
+        sanitized = sanitizeDigitalMenuConfig({
+          ...sanitized,
+          appearance: nextAppearance,
+          products: nextProducts,
+        });
+
         const res = await saveDigitalMenuConfigToServer(sanitized);
         if (!res.ok) {
           showToast('error', res.error || 'خطا در ذخیره تنظیمات منوی دیجیتال در سرور.');
           setIsSaving(false);
           return;
+        }
+        if (res.config) {
+          sanitized = sanitizeDigitalMenuConfig(res.config);
         }
       }
 
@@ -858,31 +976,126 @@ export default function DigitalMenuAdmin({
     setBulkMoveTargetCategoryId('');
   };
 
+  const clearProductUploadError = (productId: string) => {
+    setProductImageUploads((prev) => {
+      if (!prev[productId]) return prev;
+      const next = { ...prev };
+      delete next[productId];
+      return next;
+    });
+  };
+
   const handleUploadProductImage = async (productId: string, file?: File) => {
     if (!file) return;
+    setProductImageUploads((prev) => ({
+      ...prev,
+      [productId]: { status: 'preparing', lastFile: file },
+    }));
+
     try {
-      const dataUrl = await compressImageFileToDataUrl(file, 900, 675, 0.82);
-      patchProductSetting(productId, { imageUrl: dataUrl });
-      showToast('success', 'تصویر محصول فشرده‌سازی و بارگذاری شد. برای انتشار نهایی دکمه ذخیره را بزنید.');
+      const dataUrl = await compressImageFileToDataUrl(file, 900, 675, 0.8, false);
+
+      if (serverMode === 'postgres') {
+        setProductImageUploads((prev) => ({
+          ...prev,
+          [productId]: { status: 'uploading', lastFile: file },
+        }));
+
+        const uploaded = await uploadImageToServer(dataUrl);
+        if (!uploaded.ok || !uploaded.url) {
+          const errMsg = uploaded.error || 'خطا در آپلود تصویر محصول روی سرور.';
+          setProductImageUploads((prev) => ({
+            ...prev,
+            [productId]: { status: 'error', error: errMsg, lastFile: file },
+          }));
+          showToast('error', errMsg);
+          return;
+        }
+
+        clearProductUploadError(productId);
+        patchProductSetting(productId, { imageUrl: uploaded.url });
+        const kbLabel = uploaded.sizeBytes
+          ? ` (${toPersianDigits(Math.max(1, Math.round(uploaded.sizeBytes / 1024)))} کیلوبایت)`
+          : '';
+        showToast(
+          'success',
+          `تصویر محصول روی سرور آپلود شد${kbLabel}. برای انتشار نهایی دکمه ذخیره را بزنید.`
+        );
+      } else {
+        clearProductUploadError(productId);
+        patchProductSetting(productId, { imageUrl: dataUrl });
+        showToast('success', 'تصویر محصول فشرده‌سازی و بارگذاری شد. برای انتشار نهایی دکمه ذخیره را بزنید.');
+      }
     } catch (err: any) {
-      showToast('error', err?.message || 'خطا در بارگذاری تصویر');
+      const errMsg = err?.message || 'خطا در آماده‌سازی تصویر محصول.';
+      setProductImageUploads((prev) => ({
+        ...prev,
+        [productId]: { status: 'error', error: errMsg, lastFile: file },
+      }));
+      showToast('error', errMsg);
     }
+  };
+
+  const clearAppearanceUploadError = (field: 'logoUrl' | 'coverImageUrl') => {
+    setAppearanceImageUploads((prev) => {
+      if (!prev[field]) return prev;
+      const next = { ...prev };
+      delete next[field];
+      return next;
+    });
   };
 
   const handleUploadAppearanceImage = async (field: 'logoUrl' | 'coverImageUrl', file?: File) => {
     if (!file) return;
+    setAppearanceImageUploads((prev) => ({
+      ...prev,
+      [field]: { status: 'preparing', lastFile: file },
+    }));
+
     try {
       const dataUrl =
         field === 'logoUrl'
-          ? await compressImageFileToDataUrl(file, 360, 360, 0.88)
-          : await compressImageFileToDataUrl(file, 1440, 720, 0.82);
-      updateConfig((prev) => ({
-        ...prev,
-        appearance: { ...prev.appearance, [field]: dataUrl },
-      }));
-      showToast('success', 'تصویر با موفقیت بارگذاری شد.');
+          ? await compressImageFileToDataUrl(file, 360, 360, 0.86, true)
+          : await compressImageFileToDataUrl(file, 1440, 720, 0.8, false);
+
+      if (serverMode === 'postgres') {
+        setAppearanceImageUploads((prev) => ({
+          ...prev,
+          [field]: { status: 'uploading', lastFile: file },
+        }));
+
+        const uploaded = await uploadImageToServer(dataUrl);
+        if (!uploaded.ok || !uploaded.url) {
+          const errMsg = uploaded.error || 'خطا در آپلود تصویر روی سرور.';
+          setAppearanceImageUploads((prev) => ({
+            ...prev,
+            [field]: { status: 'error', error: errMsg, lastFile: file },
+          }));
+          showToast('error', errMsg);
+          return;
+        }
+
+        clearAppearanceUploadError(field);
+        updateConfig((prev) => ({
+          ...prev,
+          appearance: { ...prev.appearance, [field]: uploaded.url! },
+        }));
+        showToast('success', 'تصویر روی سرور آپلود شد. برای ثبت نهایی دکمه ذخیره را بزنید.');
+      } else {
+        clearAppearanceUploadError(field);
+        updateConfig((prev) => ({
+          ...prev,
+          appearance: { ...prev.appearance, [field]: dataUrl },
+        }));
+        showToast('success', 'تصویر با موفقیت بارگذاری شد.');
+      }
     } catch (err: any) {
-      showToast('error', err?.message || 'خطا در بارگذاری تصویر');
+      const errMsg = err?.message || 'خطا در آماده‌سازی تصویر.';
+      setAppearanceImageUploads((prev) => ({
+        ...prev,
+        [field]: { status: 'error', error: errMsg, lastFile: file },
+      }));
+      showToast('error', errMsg);
     }
   };
 
@@ -1102,10 +1315,22 @@ export default function DigitalMenuAdmin({
                   variant="primary"
                   size="sm"
                   onClick={handleSaveConfig}
-                  disabled={isSaving}
-                  icon={isSaving ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
+                  disabled={isSaving || activeImageUploadCount > 0}
+                  icon={
+                    isSaving || activeImageUploadCount > 0 ? (
+                      <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Save className="h-3.5 w-3.5" />
+                    )
+                  }
                 >
-                  {isSaving ? 'در حال ذخیره...' : hasUnsavedChanges ? 'ذخیره و انتشار تغییرات' : 'ذخیره تنظیمات'}
+                  {isSaving
+                    ? 'در حال ذخیره...'
+                    : activeImageUploadCount > 0
+                    ? `در حال آپلود ${toPersianDigits(activeImageUploadCount)} تصویر...`
+                    : hasUnsavedChanges
+                    ? 'ذخیره و انتشار تغییرات'
+                    : 'ذخیره تنظیمات'}
                 </ErpButton>
               </>
             }
@@ -1157,10 +1382,22 @@ export default function DigitalMenuAdmin({
               variant="primary"
               size="sm"
               onClick={handleSaveConfig}
-              disabled={isSaving}
-              icon={isSaving ? <RefreshCw className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
+              disabled={isSaving || activeImageUploadCount > 0}
+              icon={
+                isSaving || activeImageUploadCount > 0 ? (
+                  <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Save className="h-3.5 w-3.5" />
+                )
+              }
             >
-              {isSaving ? 'در حال ذخیره...' : hasUnsavedChanges ? 'ذخیره و انتشار تغییرات' : 'ذخیره تنظیمات'}
+              {isSaving
+                ? 'در حال ذخیره...'
+                : activeImageUploadCount > 0
+                ? `در حال آپلود ${toPersianDigits(activeImageUploadCount)} تصویر...`
+                : hasUnsavedChanges
+                ? 'ذخیره و انتشار تغییرات'
+                : 'ذخیره تنظیمات'}
             </ErpButton>
           </div>
         </div>
@@ -1733,7 +1970,9 @@ export default function DigitalMenuAdmin({
                     <option value="online_only">فقط فروشگاه آنلاین (خارج از منوی کافه)</option>
                     <option value="hidden">مخفی در هر دو کانال</option>
                     <option value="featured">فقط پیشنهاد ویژه</option>
+                    <option value="available">فقط موجود</option>
                     <option value="unavailable">فقط ناموجود</option>
+                    <option value="has_image">فقط دارای عکس</option>
                     <option value="no_image">فقط فاقد تصویر</option>
                   </select>
                 </div>
@@ -1769,6 +2008,21 @@ export default function DigitalMenuAdmin({
                         )}
                       </div>
                     )}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setSaleModalState({ open: true, mode: 'bulk' })
+                      }
+                      className="px-3 py-1.5 rounded-lg bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-700/50 font-bold flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Layers className="h-3.5 w-3.5" />
+                      <span>
+                        انواع فروش و بسته‌بندی دسته‌جمعی / کپی
+                        {selectedBulkSaleIds.length > 0
+                          ? ` (${toPersianDigits(selectedBulkSaleIds.length)} انتخاب‌شده)`
+                          : ''}
+                      </span>
+                    </button>
                     <button
                       type="button"
                       onClick={() => handleBulkVisibility(true)}
@@ -1824,12 +2078,23 @@ export default function DigitalMenuAdmin({
                 );
                 const inCafe = isProductEnabledForChannel(setting, 'cafe');
                 const inOnline = isProductEnabledForChannel(setting, 'online');
+                const activeSaleTypes = getActiveSaleTypes(setting.onlineSaleTypes);
+                const totalPackagingCount = activeSaleTypes.reduce(
+                  (acc, st) => acc + st.packagingOptions.length,
+                  0
+                );
+                const isSelectedForBulk = selectedBulkSaleIds.includes(product.id);
+                const imgUpload = productImageUploads[product.id];
+                const isImgBusy =
+                  imgUpload?.status === 'preparing' || imgUpload?.status === 'uploading';
 
                 return (
                   <div
                     key={product.id}
                     className={`bg-white dark:bg-[#11131a] border rounded-2xl p-3.5 transition-colors ${
-                      !hasValidCategory
+                      isSelectedForBulk
+                        ? 'border-amber-400 dark:border-amber-600 ring-1 ring-amber-400/40'
+                        : !hasValidCategory
                         ? 'border-amber-300 dark:border-amber-700/60'
                         : inCafe || inOnline
                         ? 'border-slate-200 dark:border-zinc-800'
@@ -1839,6 +2104,19 @@ export default function DigitalMenuAdmin({
                     <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
                       {/* Thumbnail + Title + Live ERP Price + Inline Menu Category Selector */}
                       <div className="flex items-center gap-3 min-w-0 flex-1">
+                        <input
+                          type="checkbox"
+                          checked={isSelectedForBulk}
+                          onChange={(e) => {
+                            setSelectedBulkSaleIds((prev) =>
+                              e.target.checked
+                                ? Array.from(new Set([...prev, product.id]))
+                                : prev.filter((id) => id !== product.id)
+                            );
+                          }}
+                          title="انتخاب برای اعمال دسته‌جمعی انواع فروش و بسته‌بندی"
+                          className="h-4 w-4 rounded border-slate-300 text-amber-600 cursor-pointer shrink-0"
+                        />
                         <div className="relative h-14 w-16 rounded-xl overflow-hidden bg-slate-100 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-700 shrink-0 flex items-center justify-center">
                           {setting.imageUrl ? (
                             <img
@@ -1848,6 +2126,11 @@ export default function DigitalMenuAdmin({
                             />
                           ) : (
                             <ImageIcon className="h-5 w-5 text-slate-400" />
+                          )}
+                          {isImgBusy && (
+                            <div className="absolute inset-0 bg-slate-950/65 backdrop-blur-[1px] flex items-center justify-center">
+                              <RefreshCw className="h-4 w-4 text-amber-300 animate-spin" />
+                            </div>
                           )}
                         </div>
 
@@ -1893,28 +2176,75 @@ export default function DigitalMenuAdmin({
                             <span className="text-slate-300 dark:text-zinc-700">·</span>
 
                             <span className="font-bold text-emerald-700 dark:text-emerald-400 tabular-nums">
-                              قیمت پایه: {formatDisplayPriceAdmin(livePriceRials)}
+                              قیمت پایه ({product.unit || 'عدد'}): {formatDisplayPriceAdmin(livePriceRials)}
                             </span>
 
                             {inOnline && (
                               <>
                                 <span className="text-slate-300 dark:text-zinc-700">·</span>
-                                <label className="inline-flex items-center gap-1.5 bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/50 rounded-lg px-2 py-0.5 text-[10.5px] text-amber-800 dark:text-amber-300 font-bold">
-                                  <Package className="h-3 w-3 shrink-0" />
-                                  <span>بسته‌بندی آنلاین (ریال):</span>
-                                  <input
-                                    type="number"
-                                    min={0}
-                                    step={10000}
-                                    value={setting.onlinePackagingFeeRial || 0}
-                                    onChange={(e) =>
-                                      patchProductSetting(product.id, {
-                                        onlinePackagingFeeRial: Math.max(0, Math.round(Number(e.target.value) || 0)),
+                                {activeSaleTypes.length > 0 ? (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setSaleModalState({
+                                        open: true,
+                                        mode: 'product',
+                                        productId: product.id,
                                       })
                                     }
-                                    className="w-20 text-center font-mono bg-white dark:bg-zinc-950 border border-amber-300 dark:border-amber-700/60 rounded px-1 py-0.5 text-[11px] text-slate-900 dark:text-white outline-none"
-                                  />
-                                </label>
+                                    className="inline-flex items-center gap-1.5 bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700/60 rounded-lg px-2.5 py-0.5 text-[10.5px] text-amber-900 dark:text-amber-200 font-bold hover:bg-amber-100 dark:hover:bg-amber-950/60 cursor-pointer"
+                                  >
+                                    <Box className="h-3 w-3 shrink-0 text-amber-600" />
+                                    <span>
+                                      {toPersianDigits(activeSaleTypes.length)} نوع فروش ·{' '}
+                                      {toPersianDigits(totalPackagingCount)} بسته‌بندی
+                                    </span>
+                                    {setting.hasCustomOnlineSaleTypes && (
+                                      <span
+                                        title="تنظیم اختصاصی محافظت‌شده"
+                                        className="inline-flex items-center text-sky-600 dark:text-sky-400"
+                                      >
+                                        <ShieldCheck className="h-3 w-3" />
+                                      </span>
+                                    )}
+                                  </button>
+                                ) : (
+                                  <div className="inline-flex flex-wrap items-center gap-1.5">
+                                    <label className="inline-flex items-center gap-1.5 bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/50 rounded-lg px-2 py-0.5 text-[10.5px] text-amber-800 dark:text-amber-300 font-bold">
+                                      <Package className="h-3 w-3 shrink-0" />
+                                      <span>بسته‌بندی عادی (ریال):</span>
+                                      <input
+                                        type="number"
+                                        min={0}
+                                        step={10000}
+                                        value={setting.onlinePackagingFeeRial || 0}
+                                        onChange={(e) =>
+                                          patchProductSetting(product.id, {
+                                            onlinePackagingFeeRial: Math.max(
+                                              0,
+                                              Math.round(Number(e.target.value) || 0)
+                                            ),
+                                          })
+                                        }
+                                        className="w-20 text-center font-mono bg-white dark:bg-zinc-950 border border-amber-300 dark:border-amber-700/60 rounded px-1 py-0.5 text-[11px] text-slate-900 dark:text-white outline-none"
+                                      />
+                                    </label>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setSaleModalState({
+                                          open: true,
+                                          mode: 'product',
+                                          productId: product.id,
+                                        })
+                                      }
+                                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border border-slate-300 dark:border-zinc-700 hover:border-amber-500 text-[10.5px] font-bold text-slate-700 dark:text-zinc-200 cursor-pointer"
+                                    >
+                                      <Box className="h-3 w-3 text-amber-600" />
+                                      <span>انواع فروش و بسته‌بندی</span>
+                                    </button>
+                                  </div>
+                                )}
                               </>
                             )}
                           </div>
@@ -1923,12 +2253,31 @@ export default function DigitalMenuAdmin({
 
                       {/* Quick Controls */}
                       <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                        <label className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-900 hover:bg-slate-100 dark:hover:bg-zinc-800 text-[11px] font-bold text-slate-700 dark:text-zinc-200 flex items-center gap-1 cursor-pointer">
-                          <Upload className="h-3.5 w-3.5" />
-                          <span>{setting.imageUrl ? 'تغییر عکس' : 'عکس'}</span>
+                        <label
+                          className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-bold flex items-center gap-1 transition-colors ${
+                            isImgBusy
+                              ? 'border-amber-300 dark:border-amber-700/60 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 cursor-wait pointer-events-none'
+                              : 'border-slate-300 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-900 hover:bg-slate-100 dark:hover:bg-zinc-800 text-slate-700 dark:text-zinc-200 cursor-pointer'
+                          }`}
+                        >
+                          {isImgBusy ? (
+                            <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Upload className="h-3.5 w-3.5" />
+                          )}
+                          <span>
+                            {imgUpload?.status === 'preparing'
+                              ? 'در حال آماده‌سازی...'
+                              : imgUpload?.status === 'uploading'
+                              ? 'در حال آپلود...'
+                              : setting.imageUrl
+                              ? 'تغییر عکس'
+                              : 'عکس'}
+                          </span>
                           <input
                             type="file"
                             accept="image/jpeg,image/png,image/webp"
+                            disabled={isImgBusy}
                             className="hidden"
                             onChange={(e) => {
                               const file = e.target.files?.[0];
@@ -1938,10 +2287,13 @@ export default function DigitalMenuAdmin({
                           />
                         </label>
 
-                        {setting.imageUrl && (
+                        {setting.imageUrl && !isImgBusy && (
                           <button
                             type="button"
-                            onClick={() => patchProductSetting(product.id, { imageUrl: '' })}
+                            onClick={() => {
+                              clearProductUploadError(product.id);
+                              patchProductSetting(product.id, { imageUrl: '' });
+                            }}
                             title="حذف تصویر محصول"
                             className="p-1.5 rounded-lg border border-slate-200 dark:border-zinc-700 text-slate-500 hover:text-rose-500 cursor-pointer"
                           >
@@ -2049,6 +2401,39 @@ export default function DigitalMenuAdmin({
                         </button>
                       </div>
                     </div>
+
+                    {imgUpload?.status === 'error' && (
+                      <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-200 dark:border-rose-800/60 bg-rose-50 dark:bg-rose-950/35 px-3 py-2 text-[11px] text-rose-700 dark:text-rose-300">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                          <span className="font-bold truncate">
+                            {imgUpload.error || 'آپلود تصویر با خطا مواجه شد.'}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {imgUpload.lastFile && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleUploadProductImage(product.id, imgUpload.lastFile)
+                              }
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-bold cursor-pointer"
+                            >
+                              <RefreshCw className="h-3 w-3" />
+                              <span>تلاش مجدد</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => clearProductUploadError(product.id)}
+                            aria-label="بستن پیام خطا"
+                            className="p-1 rounded-lg hover:bg-rose-100 dark:hover:bg-rose-900/50 cursor-pointer"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    )}
 
                     {/* Expanded Product Metadata Editor */}
                     {isExpanded && (
@@ -2376,7 +2761,7 @@ export default function DigitalMenuAdmin({
                   لوگوی کافه
                 </label>
                 <div className="flex items-center gap-3">
-                  <div className="h-14 w-14 rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-900 overflow-hidden flex items-center justify-center shrink-0">
+                  <div className="relative h-14 w-14 rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-900 overflow-hidden flex items-center justify-center shrink-0">
                     {config.appearance.logoUrl ? (
                       <img
                         src={config.appearance.logoUrl}
@@ -2386,13 +2771,40 @@ export default function DigitalMenuAdmin({
                     ) : (
                       <ImageIcon className="h-5 w-5 text-slate-400" />
                     )}
+                    {(appearanceImageUploads.logoUrl?.status === 'preparing' ||
+                      appearanceImageUploads.logoUrl?.status === 'uploading') && (
+                      <div className="absolute inset-0 bg-slate-950/65 flex items-center justify-center">
+                        <RefreshCw className="h-4 w-4 text-amber-300 animate-spin" />
+                      </div>
+                    )}
                   </div>
                   <div className="flex flex-col gap-1.5">
-                    <label className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-900 text-[11px] font-bold cursor-pointer text-center">
-                      بارگذاری لوگو
+                    <label
+                      className={`px-3 py-1.5 rounded-lg border text-[11px] font-bold text-center inline-flex items-center justify-center gap-1.5 ${
+                        appearanceImageUploads.logoUrl?.status === 'preparing' ||
+                        appearanceImageUploads.logoUrl?.status === 'uploading'
+                          ? 'border-amber-300 dark:border-amber-700/60 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 cursor-wait pointer-events-none'
+                          : 'border-slate-300 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-900 cursor-pointer'
+                      }`}
+                    >
+                      {(appearanceImageUploads.logoUrl?.status === 'preparing' ||
+                        appearanceImageUploads.logoUrl?.status === 'uploading') && (
+                        <RefreshCw className="h-3 w-3 animate-spin" />
+                      )}
+                      <span>
+                        {appearanceImageUploads.logoUrl?.status === 'preparing'
+                          ? 'در حال آماده‌سازی...'
+                          : appearanceImageUploads.logoUrl?.status === 'uploading'
+                          ? 'در حال آپلود...'
+                          : 'بارگذاری لوگو'}
+                      </span>
                       <input
                         type="file"
                         accept="image/jpeg,image/png,image/webp"
+                        disabled={
+                          appearanceImageUploads.logoUrl?.status === 'preparing' ||
+                          appearanceImageUploads.logoUrl?.status === 'uploading'
+                        }
                         className="hidden"
                         onChange={(e) => {
                           const f = e.target.files?.[0];
@@ -2404,12 +2816,13 @@ export default function DigitalMenuAdmin({
                     {config.appearance.logoUrl && (
                       <button
                         type="button"
-                        onClick={() =>
+                        onClick={() => {
+                          clearAppearanceUploadError('logoUrl');
                           updateConfig((prev) => ({
                             ...prev,
                             appearance: { ...prev.appearance, logoUrl: '' },
-                          }))
-                        }
+                          }));
+                        }}
                         className="text-[11px] text-rose-500 hover:underline cursor-pointer"
                       >
                         حذف لوگو
@@ -2417,6 +2830,34 @@ export default function DigitalMenuAdmin({
                     )}
                   </div>
                 </div>
+                {appearanceImageUploads.logoUrl?.status === 'error' && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-200 dark:border-rose-800/60 bg-rose-50 dark:bg-rose-950/35 px-2.5 py-1.5 text-[11px] text-rose-700 dark:text-rose-300">
+                    <span className="font-bold">{appearanceImageUploads.logoUrl.error}</span>
+                    <div className="flex items-center gap-1">
+                      {appearanceImageUploads.logoUrl.lastFile && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleUploadAppearanceImage(
+                              'logoUrl',
+                              appearanceImageUploads.logoUrl?.lastFile
+                            )
+                          }
+                          className="px-2 py-0.5 rounded bg-rose-600 text-white font-bold cursor-pointer"
+                        >
+                          تلاش مجدد
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => clearAppearanceUploadError('logoUrl')}
+                        className="p-0.5 cursor-pointer"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
 
               <div className="space-y-2">
@@ -2429,13 +2870,45 @@ export default function DigitalMenuAdmin({
                     alt="Cover preview"
                     className="w-full h-full object-cover"
                   />
+                  {(appearanceImageUploads.coverImageUrl?.status === 'preparing' ||
+                    appearanceImageUploads.coverImageUrl?.status === 'uploading') && (
+                    <div className="absolute inset-0 bg-slate-950/65 flex items-center justify-center gap-1.5 text-amber-200 text-xs font-bold">
+                      <RefreshCw className="h-4 w-4 animate-spin" />
+                      <span>
+                        {appearanceImageUploads.coverImageUrl?.status === 'preparing'
+                          ? 'در حال آماده‌سازی...'
+                          : 'در حال آپلود...'}
+                      </span>
+                    </div>
+                  )}
                 </div>
                 <div className="flex items-center gap-2">
-                  <label className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-900 text-[11px] font-bold cursor-pointer">
-                    بارگذاری کاور اختصاصی
+                  <label
+                    className={`px-3 py-1.5 rounded-lg border text-[11px] font-bold inline-flex items-center gap-1.5 ${
+                      appearanceImageUploads.coverImageUrl?.status === 'preparing' ||
+                      appearanceImageUploads.coverImageUrl?.status === 'uploading'
+                        ? 'border-amber-300 dark:border-amber-700/60 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 cursor-wait pointer-events-none'
+                        : 'border-slate-300 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-900 cursor-pointer'
+                    }`}
+                  >
+                    {(appearanceImageUploads.coverImageUrl?.status === 'preparing' ||
+                      appearanceImageUploads.coverImageUrl?.status === 'uploading') && (
+                      <RefreshCw className="h-3 w-3 animate-spin" />
+                    )}
+                    <span>
+                      {appearanceImageUploads.coverImageUrl?.status === 'preparing'
+                        ? 'در حال آماده‌سازی...'
+                        : appearanceImageUploads.coverImageUrl?.status === 'uploading'
+                        ? 'در حال آپلود...'
+                        : 'بارگذاری کاور اختصاصی'}
+                    </span>
                     <input
                       type="file"
                       accept="image/jpeg,image/png,image/webp"
+                      disabled={
+                        appearanceImageUploads.coverImageUrl?.status === 'preparing' ||
+                        appearanceImageUploads.coverImageUrl?.status === 'uploading'
+                      }
                       className="hidden"
                       onChange={(e) => {
                         const f = e.target.files?.[0];
@@ -2447,18 +2920,47 @@ export default function DigitalMenuAdmin({
                   {config.appearance.coverImageUrl && (
                     <button
                       type="button"
-                      onClick={() =>
+                      onClick={() => {
+                        clearAppearanceUploadError('coverImageUrl');
                         updateConfig((prev) => ({
                           ...prev,
                           appearance: { ...prev.appearance, coverImageUrl: '' },
-                        }))
-                      }
+                        }));
+                      }}
                       className="text-[11px] text-rose-500 hover:underline cursor-pointer"
                     >
                       بازگشت به کاور پیش‌فرض
                     </button>
                   )}
                 </div>
+                {appearanceImageUploads.coverImageUrl?.status === 'error' && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-200 dark:border-rose-800/60 bg-rose-50 dark:bg-rose-950/35 px-2.5 py-1.5 text-[11px] text-rose-700 dark:text-rose-300">
+                    <span className="font-bold">{appearanceImageUploads.coverImageUrl.error}</span>
+                    <div className="flex items-center gap-1">
+                      {appearanceImageUploads.coverImageUrl.lastFile && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleUploadAppearanceImage(
+                              'coverImageUrl',
+                              appearanceImageUploads.coverImageUrl?.lastFile
+                            )
+                          }
+                          className="px-2 py-0.5 rounded bg-rose-600 text-white font-bold cursor-pointer"
+                        >
+                          تلاش مجدد
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => clearAppearanceUploadError('coverImageUrl')}
+                        className="p-0.5 cursor-pointer"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
 
@@ -3317,6 +3819,49 @@ export default function DigitalMenuAdmin({
           </div>
         </div>
       )}
+
+      {/* ===================================================================== */}
+      {/* MODAL C: ONLINE SALE TYPES & PACKAGING MANAGER (PRODUCT + BULK/COPY)  */}
+      {/* ===================================================================== */}
+      <OnlineSalePackagingManagerModal
+        open={saleModalState.open}
+        mode={saleModalState.mode}
+        currencyMode={config.appearance.currencyMode}
+        targetEntry={
+          saleModalState.mode === 'product' && saleModalState.productId
+            ? menuProductEntries.find((e) => e.product.id === saleModalState.productId) || null
+            : null
+        }
+        allEntries={menuProductEntries}
+        categories={menuCategories}
+        initialSelectedProductIds={selectedBulkSaleIds}
+        onClose={() => setSaleModalState((prev) => ({ ...prev, open: false }))}
+        onSaveProductSaleTypes={(productId, saleTypes: ProductSaleTypeConfig[], hasCustom) => {
+          patchProductSetting(productId, {
+            onlineSaleTypes: saleTypes,
+            hasCustomOnlineSaleTypes: hasCustom,
+          });
+          showToast('success', 'تنظیمات انواع فروش و بسته‌بندی محصول ثبت شد (برای ذخیره نهایی دکمه ذخیره را بزنید).');
+        }}
+        onBulkApplySaleTypes={(updates, summaryMessage) => {
+          updateConfig((prev) => {
+            const nextProducts = { ...prev.products };
+            for (const pid of Object.keys(updates)) {
+              const patch = updates[pid];
+              const existing = nextProducts[pid];
+              if (!existing || !patch) continue;
+              nextProducts[pid] = {
+                ...existing,
+                onlineSaleTypes: patch.onlineSaleTypes,
+                hasCustomOnlineSaleTypes: patch.hasCustomOnlineSaleTypes,
+              };
+            }
+            return { ...prev, products: nextProducts };
+          });
+          setSelectedBulkSaleIds([]);
+          showToast('success', summaryMessage);
+        }}
+      />
       </div>
     </div>
   );

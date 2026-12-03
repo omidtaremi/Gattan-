@@ -264,6 +264,8 @@ export async function submitPublicOnlineOrder(payload: {
   items: Array<{
     productId: string;
     quantity: number;
+    saleTypeId?: string;
+    packagingOptionId?: string;
     selectedOptionIds?: Array<{ groupId: string; choiceId: string }>;
     itemNote?: string;
   }>;

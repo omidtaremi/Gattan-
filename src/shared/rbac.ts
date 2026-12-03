@@ -89,6 +89,7 @@ export const SYSTEM_TABS: SystemTabDefinition[] = [
     label: 'برنامه‌ریزی تولید و سفارشات',
     subTabs: [
       { id: 'daily_orders', label: 'سفارش روزانه' },
+      { id: 'eod_surplus', label: 'مازاد پایان روز و ضایعات برگشتی' },
       { id: 'planning', label: 'برنامه‌ریزی و تایم‌لاین' },
       { id: 'optimization', label: 'بهینه‌سازی تولید' },
       { id: 'settings', label: 'تنظیمات ظرفیت فر، راک و سینی‌ها' },
@@ -476,11 +477,11 @@ export const COLLECTION_WRITE_PERMISSIONS: Record<string, string[]> = {
   salesPeriods: ['sales', 'cogs'],
   productSales: ['sales', 'cogs'],
   salesTransactions: ['sales', 'treasury'],
-  barcodeSettings: ['sales', 'items', 'dibal_scale'],
+  barcodeSettings: ['sales', 'items', 'dibal_scale', 'production_planning'],
 
   // Products, COGS & Formulas
   productCategories: ['cogs', 'items', 'sales', 'production_planning'],
-  departments: ['cogs', 'payroll'],
+  departments: ['cogs', 'payroll', 'production_planning'],
   products: ['cogs', 'items', 'sales', 'production_planning', 'dibal_scale'],
   unitConversions: ['cogs', 'items'],
   productFormulas: ['cogs'],
@@ -492,6 +493,7 @@ export const COLLECTION_WRITE_PERMISSIONS: Record<string, string[]> = {
   productionPlanningSettings: ['production_planning'],
   productionPlanningOrders: ['production_planning'],
   dailyDepartmentOrders: ['production_planning'],
+  endOfDaySurplusRecords: ['production_planning', 'sales'],
   customerProductionOrders: ['customers', 'production_planning', 'sales', 'online_store'],
   customerOrderPurposes: ['customers', 'production_planning', 'sales', 'online_store'],
 

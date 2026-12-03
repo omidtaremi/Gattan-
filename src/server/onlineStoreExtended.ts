@@ -395,6 +395,22 @@ export async function verifyCustomerOtp(params: {
       expiresAt: now + CUSTOMER_SESSION_TTL_MS,
     });
 
+    // Also reflect immediately in local CRM extension
+    const syncBranchLocal = params.defaultBranchId || DEFAULT_BRANCH_ID;
+    const localStore = getLocalStore(syncBranchLocal);
+    if (!localStore.crmExtensions.has(mobile)) {
+      localStore.crmExtensions.set(mobile, {
+        branchId: syncBranchLocal,
+        mobile,
+        savedAddresses: [],
+        tags: [],
+        marketingSmsOptIn: profile.marketingSmsOptIn,
+        acquisitionChannel: 'online_shop',
+        birthdayJalali: profile.birthdayJalali || undefined,
+        updatedAt: nowIso,
+      });
+    }
+
     return {
       token: rawToken,
       customer: profile,
@@ -499,6 +515,42 @@ export async function verifyCustomerOtp(params: {
     throw err;
   } finally {
     client.release();
+  }
+
+  // Immediately sync verified online store customer into canonical ERP customers directory & CRM
+  const syncBranch = params.defaultBranchId || customerProfile.defaultBranchId || DEFAULT_BRANCH_ID;
+  try {
+    const erpCustomerId = await upsertCanonicalErpCustomer(syncBranch, {
+      name: customerProfile.fullName || `مشتری آنلاین ${mobile}`,
+      mobile,
+      source: 'online_store',
+      hasOnlineAccount: true,
+    });
+
+    const { pool: bPool } = await getReadyPool(syncBranch);
+    if (bPool) {
+      await bPool.query(
+        `INSERT INTO crm_customer_extensions (
+           branch_id, mobile, customer_id, saved_addresses_json, tags_json,
+           marketing_sms_opt_in, marketing_consent_at, marketing_consent_source,
+           acquisition_channel, birthday_jalali, updated_at
+         ) VALUES ($1,$2,$3,'[]'::jsonb,'[]'::jsonb,$4,NOW(),'otp_signup','online_shop',$5,NOW())
+         ON CONFLICT (branch_id, mobile) DO UPDATE SET
+           customer_id = COALESCE(EXCLUDED.customer_id, crm_customer_extensions.customer_id),
+           birthday_jalali = COALESCE(NULLIF(EXCLUDED.birthday_jalali, ''), crm_customer_extensions.birthday_jalali),
+           marketing_sms_opt_in = CASE WHEN EXCLUDED.marketing_sms_opt_in THEN TRUE ELSE crm_customer_extensions.marketing_sms_opt_in END,
+           updated_at = NOW()`,
+        [
+          syncBranch,
+          mobile,
+          erpCustomerId || null,
+          Boolean(customerProfile.marketingSmsOptIn),
+          customerProfile.birthdayJalali || null,
+        ]
+      );
+    }
+  } catch {
+    // Non-fatal: customer login succeeds even if secondary ERP sync fails temporarily
   }
 
   return {
@@ -634,6 +686,8 @@ export async function updateCustomerProfile(
       name: updated.fullName || mobile,
       mobile,
       address: primaryAddr?.address || '',
+      source: 'online_store',
+      hasOnlineAccount: true,
     });
 
     const { pool: bPool } = await getReadyPool(syncBranch);

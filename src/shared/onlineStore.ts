@@ -10,6 +10,32 @@
  */
 
 import type { CurrencyDisplayMode } from './currency.ts';
+import type {
+  PackagingCapacityUnit,
+  ProductPackagingOption,
+  ProductSaleTypeConfig,
+  ProductSaleTypeMode,
+  ProductSaleUnit,
+} from './digitalMenu.ts';
+
+export {
+  calculateSaleTypeLinePricing,
+  computeBaseEquivalentQty,
+  formatBaseQtyFa,
+  formatQuantityFa,
+  getActiveSaleTypes,
+  getProductStartingPriceRial,
+  resolveDefaultSaleSelection,
+  roundBaseQty,
+  sanitizeProductPackagingOptions,
+  sanitizeProductSaleTypes,
+  type PackagingCapacityUnit,
+  type ProductPackagingOption,
+  type ProductSaleTypeConfig,
+  type ProductSaleTypeMode,
+  type ProductSaleUnit,
+  type SaleTypeLinePricingResult,
+} from './digitalMenu.ts';
 
 export type OnlineOrderType = 'retail' | 'custom_cake';
 export type FulfillmentType = 'delivery' | 'pickup';
@@ -299,6 +325,7 @@ export interface PublicShopProduct {
   allergens: string[];
   dietaryLabels: string[];
   options: ProductOptionGroup[];
+  saleTypes: ProductSaleTypeConfig[];
   displayOrder: number;
 }
 
@@ -350,9 +377,30 @@ export interface OnlineOrderItemRecord {
   productName: string;
   unit: string;
   quantity: number;
+  /** ERP base unit price in Rials at purchase time */
+  baseUnitPriceRial?: number;
+  /** Per-unit sale type base price in Rials (baseUnitPriceRial * baseEquivalentPerUnit) */
   unitPriceRial: number;
   optionsDeltaRial: number;
+  /** Product-only line subtotal: (unitPriceRial + optionsDeltaRial) * quantity */
+  lineBaseTotalRial?: number;
+  /** Per-unit packaging fee in Rials */
+  packagingFeeRial?: number;
+  /** Total packaging fee for this line: packagingFeeRial * quantity */
+  packagingTotalRial?: number;
+  /** Final line total including base + options + packaging */
   lineTotalRial: number;
+  saleTypeId?: string;
+  saleTypeTitle?: string;
+  saleTypeMode?: ProductSaleTypeMode;
+  saleUnitLabel?: string;
+  saleUnitQty?: number;
+  /** Base product unit equivalent per 1 purchased unit (e.g. 0.5 kg or 4 pcs) */
+  baseEquivalentPerUnit?: number;
+  /** Total base product equivalent consumed by this line: quantity * baseEquivalentPerUnit */
+  baseEquivalentTotal?: number;
+  packagingOptionId?: string;
+  packagingTitle?: string;
   selectedOptions: Array<{ groupTitle: string; choiceLabel: string; priceDeltaRial: number }>;
   itemNote: string;
 }
@@ -577,6 +625,9 @@ export interface UnifiedCrmCustomerProfile {
   name: string;
   type?: string;
   address?: string;
+  /** کانال مشتری: حضوری فروشگاه | فروشگاه آنلاین | هر دو */
+  customerSource?: 'in_store' | 'online_store' | 'both';
+  hasOnlineAccount?: boolean;
   onlineOrdersCount: number;
   onlineSpentRial: number;
   productionOrdersCount: number;

@@ -900,9 +900,9 @@ export const ShopCustomerAccountModal: React.FC<ShopCustomerAccountModalProps> =
                     myOrders.map((ord) => (
                       <div
                         key={ord.id}
-                        className="rounded-2xl border border-[#E6D7C4] bg-white p-3.5 flex items-center justify-between gap-3 text-xs"
+                        className="rounded-2xl border border-[#E6D7C4] bg-white p-3.5 flex items-start justify-between gap-3 text-xs"
                       >
-                        <div className="space-y-1">
+                        <div className="space-y-1.5 min-w-0">
                           <div className="flex items-center gap-2">
                             <span className="font-mono font-bold" dir="ltr">
                               {ord.publicOrderCode}
@@ -911,6 +911,20 @@ export const ShopCustomerAccountModal: React.FC<ShopCustomerAccountModalProps> =
                               {ORDER_STATUS_LABELS[ord.orderStatus]}
                             </span>
                           </div>
+                          {ord.items && ord.items.length > 0 && (
+                            <div className="text-[11px] text-[#5A4435] leading-relaxed">
+                              {ord.items
+                                .slice(0, 3)
+                                .map((it) => {
+                                  const meta = [it.saleTypeTitle, it.packagingTitle]
+                                    .filter(Boolean)
+                                    .join(' · ');
+                                  return `${toFaDigits(it.quantity)}× ${it.productName}${meta ? ` (${meta})` : ''}`;
+                                })
+                                .join('، ')}
+                              {ord.items.length > 3 && ` و ${toFaDigits(ord.items.length - 3)} قلم دیگر`}
+                            </div>
+                          )}
                           <div className="text-[11px] text-[#7D6553]">
                             {new Date(ord.createdAt).toLocaleString('fa-IR')} •{' '}
                             <strong className="text-[#24160F]">
