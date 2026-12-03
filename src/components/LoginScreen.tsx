@@ -181,7 +181,7 @@ export default function LoginScreen({
         finalizeAuthorizedLogin(found);
       }
     } else {
-      setLoginError('نام کاربری یا رمز عبور اشتباه است (رمز پیش‌فرض تمامی کاربران 123 است)');
+      setLoginError('نام کاربری یا رمز عبور اشتباه است.');
     }
   };
 
@@ -499,13 +499,6 @@ export default function LoginScreen({
               </div>
             </form>
           )}
-
-          {/* Quick Info Box */}
-          <div className="mt-8 pt-5 border-t border-slate-200 dark:border-zinc-800/80 text-[10.5px] text-slate-600 dark:text-zinc-400 text-center space-y-1 bg-slate-50 dark:bg-zinc-950/40 -mx-6 -mb-8 px-6 py-4 rounded-b-3xl">
-            <div className="text-slate-500 dark:text-zinc-500">کاربران پیش‌فرض اولیه سیستم:</div>
-            <div className="font-semibold text-slate-800 dark:text-zinc-300">مدیر اصلی: admin | حسابدار: acc | انباردار: store</div>
-            <div>رمز اولیه همگی: <span className="font-mono bg-emerald-50 dark:bg-zinc-850 px-1.5 py-0.5 rounded text-emerald-700 dark:text-emerald-400 font-bold border border-emerald-200 dark:border-transparent">123</span></div>
-          </div>
         </div>
       </div>
 

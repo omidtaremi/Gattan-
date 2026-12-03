@@ -12,6 +12,12 @@
 /* ==========================================================================
    BASE TYPOGRAPHY & SHARED UTILITIES
    ========================================================================== */
+html,
+body {
+  max-width: 100%;
+  overflow-x: clip;
+}
+
 body {
   font-family: 'Vazirmatn', Tahoma, sans-serif !important;
   font-feature-settings: "ss05" 1, "locl" 1 !important;

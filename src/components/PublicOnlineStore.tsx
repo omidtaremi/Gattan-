@@ -1389,7 +1389,7 @@ export default function PublicOnlineStore({
         whileHover={{ y: -3 }}
         className={`group rounded-[20px] overflow-hidden flex flex-col transition-shadow duration-200 ${
           !product.isAvailable ? 'opacity-70' : ''
-        } ${compact ? 'w-[276px] sm:w-[310px] shrink-0 snap-start' : 'w-full'}`}
+        } ${compact ? 'w-[min(260px,78vw)] sm:w-[310px] shrink-0 snap-start' : 'w-full min-w-0'}`}
         style={{
           backgroundColor: theme.surface,
           boxShadow:
@@ -1571,7 +1571,7 @@ export default function PublicOnlineStore({
                         ? openProductDetail(product)
                         : addToCart(product, 1)
                     }
-                    className="px-3.5 py-2 rounded-xl text-xs font-bold cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                    className="px-3 sm:px-3.5 py-2 rounded-xl text-[11.5px] sm:text-xs font-bold cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
                     style={{ backgroundColor: theme.ink, color: theme.buttonText }}
                   >
                     <Plus className="w-3.5 h-3.5" />
@@ -1598,7 +1598,7 @@ export default function PublicOnlineStore({
     <MotionConfig reducedMotion="user">
       <div
         dir="rtl"
-        className="min-h-screen flex flex-col font-sans relative selection:bg-amber-200/60"
+        className="min-h-screen w-full max-w-full overflow-x-clip flex flex-col font-sans relative selection:bg-amber-200/60"
         style={{ backgroundColor: theme.canvas, color: theme.ink }}
       >
         {/* Subtle Warm Paper Grain */}
@@ -1612,18 +1612,18 @@ export default function PublicOnlineStore({
 
         {/* ================= CALM 3-ZONE EDITORIAL TOP BAR ================= */}
         <header
-          className="sticky top-0 z-30 backdrop-blur-xl"
+          className="sticky top-0 z-30 w-full backdrop-blur-xl"
           style={{
             backgroundColor: theme.canvasFrosted,
             borderBottom: `1px solid ${theme.hairline}`,
           }}
         >
-          <div className="max-w-6xl mx-auto px-4 sm:px-8 h-14 sm:h-16 flex items-center justify-between gap-4 sm:gap-8">
+          <div className="max-w-6xl w-full mx-auto px-3 sm:px-8 h-14 sm:h-16 flex items-center justify-between gap-2 sm:gap-8 min-w-0">
             {/* Zone 1: Single-line Brand Wordmark */}
             <button
               type="button"
               onClick={() => navigateTo('shop')}
-              className="flex items-center gap-2.5 text-right cursor-pointer min-w-0 shrink-0"
+              className="flex items-center gap-2 sm:gap-2.5 text-right cursor-pointer min-w-0 shrink"
             >
               {catalog?.appearance.logoUrl && !logoFailed ? (
                 <img
@@ -1631,16 +1631,16 @@ export default function PublicOnlineStore({
                   alt={catalog.appearance.cafeNameFa}
                   referrerPolicy="no-referrer"
                   onError={() => setLogoFailed(true)}
-                  className="w-8 h-8 rounded-full object-cover shrink-0"
+                  className="w-7 h-7 sm:w-8 sm:h-8 rounded-full object-cover shrink-0"
                 />
               ) : null}
-              <span className="font-bold text-[15px] sm:text-[17px] tracking-tight whitespace-nowrap truncate max-w-[145px] sm:max-w-none">
+              <span className="font-bold text-[13.5px] sm:text-[17px] tracking-tight whitespace-nowrap truncate max-w-[115px] sm:max-w-none">
                 {catalog?.appearance.cafeNameFa || 'فروشگاه آنلاین گاتان'}
               </span>
             </button>
 
             {/* Zone 2: Clean Typographic Nav Links with Spring Underline */}
-            <nav className="flex items-center gap-5 sm:gap-7 text-xs sm:text-[13px] font-medium">
+            <nav className="flex items-center gap-2.5 sm:gap-7 text-[11.5px] sm:text-[13px] font-medium shrink-0">
               <button
                 type="button"
                 onClick={() => navigateTo('shop')}
@@ -1669,7 +1669,8 @@ export default function PublicOnlineStore({
                   fontWeight: view === 'track' ? 700 : 500,
                 }}
               >
-                <span>پیگیری سفارش</span>
+                <span className="sm:hidden">پیگیری</span>
+                <span className="hidden sm:inline">پیگیری سفارش</span>
                 {view === 'track' && (
                   <motion.span
                     layoutId="shop-header-nav-line"
@@ -1693,14 +1694,14 @@ export default function PublicOnlineStore({
                   setPendingCheckoutAfterAuth(false);
                   setAuthModalOpen(true);
                 }}
-                className="inline-flex items-center gap-1.5 py-1 cursor-pointer transition-opacity whitespace-nowrap shrink-0 hover:opacity-100"
+                className="inline-flex items-center gap-1 sm:gap-1.5 py-1 cursor-pointer transition-opacity whitespace-nowrap shrink-0 hover:opacity-100"
                 style={{
                   color: customer ? theme.ink : theme.inkSubtle,
                   fontWeight: customer ? 600 : 500,
                 }}
                 title={customer ? 'حساب کاربری و سفارش‌ها' : 'ورود یا ثبت‌نام با پیامک'}
               >
-                <User className="w-3.5 h-3.5 shrink-0" style={{ color: theme.accent }} />
+                <User className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" style={{ color: theme.accent }} />
                 <span className="hidden sm:inline max-w-[96px] truncate">
                   {customer ? customer.fullName.split(' ')[0] || 'حساب من' : 'ورود'}
                 </span>
@@ -1721,7 +1722,7 @@ export default function PublicOnlineStore({
                   if (view !== 'shop') navigateTo('shop');
                   setCartOpen(true);
                 }}
-                className="relative flex items-center gap-2 px-3.5 sm:px-4 py-2 rounded-xl text-xs font-bold cursor-pointer whitespace-nowrap shrink-0"
+                className="relative flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-xl text-xs font-bold cursor-pointer whitespace-nowrap shrink-0"
                 style={{ backgroundColor: theme.ink, color: theme.buttonText }}
               >
                 <ShoppingBag className="w-4 h-4 shrink-0" />
@@ -1749,7 +1750,7 @@ export default function PublicOnlineStore({
         </header>
 
         {/* ================= MAIN VIEW ROUTER ================= */}
-        <main className="relative z-10 flex-1">
+        <main className="relative z-10 flex-1 w-full min-w-0">
           {loading && !catalog ? (
             <div className="max-w-6xl mx-auto px-4 sm:px-8 py-8 space-y-8">
               <div className="h-64 sm:h-80 rounded-[26px] animate-pulse" style={{ backgroundColor: theme.surfaceSoft }} />
@@ -2847,17 +2848,17 @@ export default function PublicOnlineStore({
                   transition={{ duration: 0.24 }}
                 >
                   {/* 1. Cinematic Parallax Storefront Hero + Food-App Ordering Utility Strip */}
-                  <section className="max-w-6xl mx-auto px-4 sm:px-8 pt-4 sm:pt-5 pb-5 space-y-3.5">
+                  <section className="max-w-6xl w-full mx-auto px-3 sm:px-8 pt-3.5 sm:pt-5 pb-5 space-y-3.5">
                     <ParallaxHeroFrame
                       src={resolvedHeroSrc}
                       alt={catalog.appearance.cafeNameFa}
                       onError={() => setCoverFailed(true)}
                       overlayGradient="linear-gradient(105deg, rgba(20,13,9,0.22) 0%, rgba(20,13,9,0.68) 54%, rgba(16,10,7,0.92) 100%)"
-                      className="relative rounded-[24px] sm:rounded-[28px] overflow-hidden min-h-[250px] sm:min-h-[340px] lg:min-h-[385px] flex items-end"
+                      className="relative rounded-[22px] sm:rounded-[28px] overflow-hidden min-h-[235px] sm:min-h-[340px] lg:min-h-[385px] flex items-end"
                     >
 
-                      <div className="relative z-10 w-full p-6 sm:p-10 lg:p-12 text-[#FAF6EF] flex flex-col md:flex-row md:items-end justify-between gap-6">
-                        <div className="max-w-2xl space-y-2.5">
+                      <div className="relative z-10 w-full min-w-0 p-4 sm:p-10 lg:p-12 text-[#FAF6EF] flex flex-col md:flex-row md:items-end justify-between gap-4 sm:gap-6">
+                        <div className="max-w-2xl min-w-0 space-y-2.5">
                           <motion.div
                             initial={{ opacity: 0, y: 10 }}
                             animate={{ opacity: 1, y: 0 }}
@@ -2927,14 +2928,14 @@ export default function PublicOnlineStore({
                       initial={{ opacity: 0, y: 8 }}
                       animate={{ opacity: 1, y: 0 }}
                       transition={{ duration: 0.35, delay: 0.15, ease: EASE_EDITORIAL }}
-                      className="rounded-2xl px-3.5 py-2.5 sm:px-5 sm:py-3 flex flex-wrap items-center justify-between gap-3"
+                      className="rounded-2xl px-3 py-2.5 sm:px-5 sm:py-3 flex flex-wrap items-center justify-between gap-2.5 sm:gap-3 min-w-0 max-w-full"
                       style={{ backgroundColor: theme.surface, boxShadow: theme.cardShadow }}
                     >
-                      <div className="flex flex-wrap items-center gap-3">
+                      <div className="flex flex-wrap items-center gap-2.5 sm:gap-3 min-w-0 max-w-full">
                         {/* Spring Segmented Switch: Delivery vs Pickup */}
                         {catalog.settings.allowDelivery && catalog.settings.allowPickup && (
                           <div
-                            className="inline-flex items-center p-1 rounded-xl"
+                            className="inline-flex items-center p-1 rounded-xl max-w-full"
                             style={{ backgroundColor: theme.surfaceSoft }}
                             role="tablist"
                             aria-label="روش دریافت سفارش"
@@ -2953,7 +2954,7 @@ export default function PublicOnlineStore({
                                   role="tab"
                                   aria-selected={active}
                                   onClick={() => setFulfillmentType(mode.id)}
-                                  className="relative px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+                                  className="relative px-2.5 sm:px-3 py-1.5 rounded-lg text-[11.5px] sm:text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
                                   style={{ color: active ? theme.ink : theme.inkSubtle }}
                                 >
                                   {active && (
@@ -2976,15 +2977,15 @@ export default function PublicOnlineStore({
                         <button
                           type="button"
                           onClick={() => setNearestBranchModalOpen(true)}
-                          className="inline-flex items-center gap-1.5 text-xs font-semibold cursor-pointer transition-opacity hover:opacity-80 whitespace-nowrap"
+                          className="inline-flex items-center gap-1.5 text-xs font-semibold cursor-pointer transition-opacity hover:opacity-80 min-w-0 max-w-full"
                           style={{ color: theme.ink }}
                         >
                           <Navigation className="w-3.5 h-3.5 shrink-0" style={{ color: theme.accent }} />
-                          <span className="max-w-[160px] sm:max-w-[220px] truncate">
+                          <span className="max-w-[140px] sm:max-w-[220px] truncate">
                             {catalog.branchName || 'انتخاب نزدیک‌ترین شعبه'}
                           </span>
                           {activeBranchDistanceKm !== null && (
-                            <span className="text-[11px] font-normal tabular-nums" style={{ color: theme.inkMuted }}>
+                            <span className="text-[11px] font-normal tabular-nums shrink-0" style={{ color: theme.inkMuted }}>
                               · {toFaDigits(activeBranchDistanceKm)} کیلومتر
                             </span>
                           )}
@@ -3013,15 +3014,15 @@ export default function PublicOnlineStore({
                   {/* 2. Sticky Category & Search Utility Bar with Spring Sliding Indicator */}
                   <section
                     ref={catalogSectionRef}
-                    className="sticky top-14 sm:top-16 z-20 backdrop-blur-xl"
+                    className="sticky top-14 sm:top-16 z-20 w-full backdrop-blur-xl"
                     style={{
                       backgroundColor: theme.canvasFrosted,
                       borderTop: `1px solid ${theme.hairline}`,
                       borderBottom: `1px solid ${theme.hairline}`,
                     }}
                   >
-                    <div className="max-w-6xl mx-auto px-4 sm:px-8 flex flex-col md:flex-row md:items-center justify-between gap-2 md:gap-4">
-                      <div className="flex items-center gap-6 sm:gap-7 overflow-x-auto no-scrollbar">
+                    <div className="max-w-6xl w-full mx-auto px-3 sm:px-8 flex flex-col md:flex-row md:items-center justify-between gap-2 md:gap-4 min-w-0">
+                      <div className="flex items-center gap-4 sm:gap-7 overflow-x-auto no-scrollbar w-full min-w-0 max-w-full">
                         {[
                           { id: 'all', label: `همه (${toFaDigits(catalog.products.length)})` },
                           ...catalog.categories.map((cat) => ({ id: cat.id, label: cat.nameFa })),
@@ -3032,7 +3033,7 @@ export default function PublicOnlineStore({
                               key={tab.id}
                               type="button"
                               onClick={() => setActiveCategoryId(tab.id)}
-                              className="relative shrink-0 h-[48px] inline-flex items-center text-xs sm:text-[13.5px] whitespace-nowrap cursor-pointer transition-colors"
+                              className="relative shrink-0 h-[46px] sm:h-[48px] inline-flex items-center text-xs sm:text-[13.5px] whitespace-nowrap cursor-pointer transition-colors"
                               style={{
                                 color: active ? theme.ink : theme.inkSubtle,
                                 fontWeight: active ? 700 : 400,
@@ -3052,8 +3053,8 @@ export default function PublicOnlineStore({
                         })}
                       </div>
 
-                      <div className="flex items-center gap-3 pb-2.5 md:pb-0 shrink-0">
-                        <div className="relative flex-1 md:w-56">
+                      <div className="flex items-center gap-2.5 sm:gap-3 pb-2.5 md:pb-0 w-full md:w-auto min-w-0 md:shrink-0">
+                        <div className="relative flex-1 min-w-0 md:w-56">
                           <Search
                             className="w-4 h-4 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none"
                             style={{ color: theme.inkSubtle }}
@@ -3112,11 +3113,11 @@ export default function PublicOnlineStore({
                   </section>
 
                   {/* 3. Featured Signature Showcase + Full Catalog Grid */}
-                  <section className="max-w-6xl mx-auto px-4 sm:px-8 py-8 sm:py-10 space-y-12 pb-24">
+                  <section className="max-w-6xl w-full mx-auto px-3 sm:px-8 py-6 sm:py-10 space-y-10 sm:space-y-12 pb-24 min-w-0">
                     {featuredProducts.length > 0 && (
-                      <div className="space-y-5">
+                      <div className="space-y-4 sm:space-y-5 min-w-0">
                         <div className="flex items-end justify-between gap-4">
-                          <div className="space-y-1">
+                          <div className="space-y-1 min-w-0">
                             <div className="text-[11px] font-medium" style={{ color: theme.accent }}>
                               تازه از فر گاتان
                             </div>
@@ -3151,7 +3152,7 @@ export default function PublicOnlineStore({
                         </div>
                         <div
                           ref={featuredCarouselRef}
-                          className="flex gap-5 sm:gap-6 overflow-x-auto no-scrollbar snap-x snap-mandatory pb-3 -mx-1 px-1"
+                          className="flex gap-3.5 sm:gap-6 overflow-x-auto no-scrollbar snap-x snap-mandatory pb-3 w-full max-w-full"
                         >
                           {featuredProducts.map((prod, idx) => renderShopCard(prod, idx, true))}
                         </div>
