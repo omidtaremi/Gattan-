@@ -42,63 +42,46 @@ export function parseNumber(val: string | number | undefined | null): number {
   return isNaN(parsed) ? 0 : parsed;
 }
 
-export function getTodayJalali(): string {
-  try {
-    const formatter = new Intl.DateTimeFormat('fa-IR-u-nu-latn', {
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      calendar: 'persian'
-    });
-    const parts = formatter.formatToParts(new Date());
-    const year = parts.find(p => p.type === 'year')?.value;
-    const month = parts.find(p => p.type === 'month')?.value;
-    const day = parts.find(p => p.type === 'day')?.value;
-    if (year && month && day) {
-      return `${year}/${month.padStart(2, '0')}/${day.padStart(2, '0')}`;
-    }
-  } catch (e) {
-    // Fallback below
+function gregorianDateToJalaliFallback(date: Date): string {
+  let gy = date.getFullYear();
+  const gm = date.getMonth() + 1;
+  const gd = date.getDate();
+
+  const g_d_m = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+  let jy: number;
+  if (gy > 1600) {
+    jy = 979;
+    gy -= 1600;
+  } else {
+    jy = 0;
+    gy -= 621;
   }
-
-  const today = new Date();
-  const gy = today.getFullYear();
-  const gm = today.getMonth() + 1;
-  const gd = today.getDate();
-
-  const g_days_in_month = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-  const j_days_in_month = [0, 31, 31, 31, 31, 31, 31, 30, 30, 30, 30, 30, 29];
-
-  let gy2 = (gm > 2) ? (gy + 1) : gy;
-  let g_day_no = 365 * gy + Math.floor((gy2 + 3) / 4) - Math.floor((gy2 + 99) / 100) + Math.floor((gy2 + 399) / 400);
-
-  for (let i = 1; i < gm; ++i) g_day_no += g_days_in_month[i];
-  g_day_no += gd;
-
-  let j_day_no = g_day_no - 719527;
-  let j_np = Math.floor(j_day_no / 12053);
-  j_day_no %= 12053;
-
-  let jy = 979 + 33 * j_np + 4 * Math.floor(j_day_no / 1461);
-  j_day_no %= 1461;
-
-  if (j_day_no >= 366) {
-    jy += Math.floor((j_day_no - 1) / 365);
-    j_day_no = (j_day_no - 1) % 365;
+  const gy2 = gm > 2 ? gy + 1 : gy;
+  let days =
+    365 * gy +
+    Math.floor((gy2 + 3) / 4) -
+    Math.floor((gy2 + 99) / 100) +
+    Math.floor((gy2 + 399) / 400) -
+    80 +
+    gd +
+    g_d_m[gm - 1];
+  jy += 33 * Math.floor(days / 12053);
+  days %= 12053;
+  jy += 4 * Math.floor(days / 1461);
+  days %= 1461;
+  if (days > 365) {
+    jy += Math.floor((days - 1) / 365);
+    days = (days - 1) % 365;
   }
-
-  let jm = 1;
-  for (let i = 1; i <= 12; ++i) {
-    if (j_day_no < j_days_in_month[i]) {
-      jm = i;
-      break;
-    }
-    j_day_no -= j_days_in_month[i];
-  }
-  let jd = j_day_no + 1;
+  const jm = days < 186 ? 1 + Math.floor(days / 31) : 7 + Math.floor((days - 186) / 30);
+  const jd = 1 + (days < 186 ? days % 31 : (days - 186) % 30);
 
   const pad = (n: number) => n.toString().padStart(2, '0');
   return `${jy}/${pad(jm)}/${pad(jd)}`;
+}
+
+export function getTodayJalali(): string {
+  return gregorianToJalali(new Date());
 }
 
 // Convert JSON/Objects to CSV and prompt browser download with UTF-8 BOM
@@ -790,46 +773,10 @@ export function getJalaliDaysDifference(targetDate: string, baseDate?: string): 
  * Calculates a relative Jalali date by adding/subtracting N days to/from today
  */
 export function getRelativeJalaliDate(offsetDays: number): string {
-  const now = new Date();
-  now.setDate(now.getDate() + offsetDays);
-  
-  const gy = now.getFullYear();
-  const gm = now.getMonth() + 1;
-  const gd = now.getDate();
-
-  const g_days_in_month = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-  const j_days_in_month = [0, 31, 31, 31, 31, 31, 31, 30, 30, 30, 30, 30, 29];
-
-  let gy2 = (gm > 2) ? (gy + 1) : gy;
-  let g_day_no = 365 * gy + Math.floor((gy2 + 3) / 4) - Math.floor((gy2 + 99) / 100) + Math.floor((gy2 + 399) / 400);
-
-  for (let i = 1; i < gm; ++i) g_day_no += g_days_in_month[i];
-  g_day_no += gd;
-
-  let j_day_no = g_day_no - 719527;
-  let j_np = Math.floor(j_day_no / 12053);
-  j_day_no %= 12053;
-
-  let jy = 979 + 33 * j_np + 4 * Math.floor(j_day_no / 1461);
-  j_day_no %= 1461;
-
-  if (j_day_no >= 366) {
-    jy += Math.floor((j_day_no - 1) / 365);
-    j_day_no = (j_day_no - 1) % 365;
-  }
-
-  let jm = 1;
-  for (let i = 1; i <= 12; ++i) {
-    if (j_day_no < j_days_in_month[i]) {
-      jm = i;
-      break;
-    }
-    j_day_no -= j_days_in_month[i];
-  }
-  let jd = j_day_no + 1;
-
-  const pad = (n: number) => n.toString().padStart(2, '0');
-  return `${jy}/${pad(jm)}/${pad(jd)}`;
+  const target = new Date();
+  target.setHours(12, 0, 0, 0);
+  target.setDate(target.getDate() + offsetDays);
+  return gregorianToJalali(target);
 }
 
 /**
@@ -909,9 +856,11 @@ export function isValidJalaliDate(dateStr: string | undefined | null): boolean {
  * Converts a Gregorian Date or ISO string into accurate standard Jalali date (YYYY/MM/DD)
  */
 export function gregorianToJalali(date: Date | string): string {
+  const d = typeof date === 'string' ? new Date(date) : date;
+  if (isNaN(d.getTime())) {
+    return gregorianDateToJalaliFallback(new Date());
+  }
   try {
-    const d = typeof date === 'string' ? new Date(date) : date;
-    if (isNaN(d.getTime())) return getTodayJalali();
     const formatter = new Intl.DateTimeFormat('fa-IR-u-nu-latn', {
       year: 'numeric',
       month: '2-digit',
@@ -919,16 +868,22 @@ export function gregorianToJalali(date: Date | string): string {
       calendar: 'persian'
     });
     const parts = formatter.formatToParts(d);
-    const year = parts.find(p => p.type === 'year')?.value;
-    const month = parts.find(p => p.type === 'month')?.value;
-    const day = parts.find(p => p.type === 'day')?.value;
-    if (year && month && day) {
-      return `${year}/${month.padStart(2, '0')}/${day.padStart(2, '0')}`;
+    const yearRaw = parts.find(p => p.type === 'year')?.value;
+    const monthRaw = parts.find(p => p.type === 'month')?.value;
+    const dayRaw = parts.find(p => p.type === 'day')?.value;
+    if (yearRaw && monthRaw && dayRaw) {
+      const year = toEnglishDigits(yearRaw).replace(/\D/g, '');
+      const month = toEnglishDigits(monthRaw).replace(/\D/g, '');
+      const day = toEnglishDigits(dayRaw).replace(/\D/g, '');
+      const yNum = parseInt(year, 10);
+      if (yNum >= 1300 && yNum <= 1550 && month && day) {
+        return `${year}/${month.padStart(2, '0')}/${day.padStart(2, '0')}`;
+      }
     }
   } catch (e) {
-    // fallback to today
+    // Fallback below
   }
-  return getTodayJalali();
+  return gregorianDateToJalaliFallback(d);
 }
 
 /**
