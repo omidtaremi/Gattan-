@@ -24,7 +24,7 @@ import {
 import { createBlankPeriod, purgePeriodData, getPeriodRecordCounts } from './utils/periodIsolation';
 import { ToastProvider, useErpFeedback } from './components/ui/ToastContext';
 import { RbacModuleProvider } from './components/ui/UnifiedErpUi';
-import { PWAInstallButton } from './components/ui/PWAInstallButton';
+import { PWAInstallButton, PWAMobileInstallBanner } from './components/ui/PWAInstallButton';
 import { useOnlineStatus } from './hooks/usePWAInstall';
 import CopyFromBranchModal from './components/ui/CopyFromBranchModal';
 import LoginScreen from './components/LoginScreen';
@@ -111,6 +111,11 @@ import {
 } from './utils/persianUtils';
 import { useTheme } from './utils/theme';
 
+function isErpPath(pathname: string): boolean {
+  const normalized = pathname.replace(/\/+$/, '') || '/';
+  return normalized === '/erp' || normalized.startsWith('/erp/');
+}
+
 function isPublicMenuPath(pathname: string): boolean {
   const normalized = pathname.replace(/\/+$/, '') || '/';
   return normalized === '/menu' || normalized.startsWith('/menu/');
@@ -138,18 +143,28 @@ function extractPublicMenuBranchParam(pathname: string, search = ''): string | u
   return undefined;
 }
 
-function isPublicShopPath(pathname: string): boolean {
+function isPublicShopTrackPath(pathname: string, search = ''): boolean {
   const normalized = pathname.replace(/\/+$/, '') || '/';
-  return normalized === '/shop' || normalized.startsWith('/shop/');
-}
-
-function isPublicShopTrackPath(pathname: string): boolean {
-  const normalized = pathname.replace(/\/+$/, '') || '/';
-  return normalized === '/shop/track';
+  if (normalized === '/track' || normalized === '/shop/track') return true;
+  try {
+    const params = new URLSearchParams(search);
+    if (params.get('view') === 'track') return true;
+  } catch {
+    // ignore
+  }
+  return false;
 }
 
 function extractPublicShopBranchParam(pathname: string, search = ''): string | undefined {
+  try {
+    const params = new URLSearchParams(search);
+    const qBranch = (params.get('branch') || '').trim();
+    if (qBranch) return qBranch;
+  } catch {
+    // ignore
+  }
   const normalized = pathname.replace(/\/+$/, '') || '/';
+  // Backward compatibility for legacy /shop/:branchSlug links
   if (normalized.startsWith('/shop/') && normalized !== '/shop/track') {
     const seg = normalized.slice('/shop/'.length).split('/')[0];
     if (seg && seg !== 'track') {
@@ -159,13 +174,6 @@ function extractPublicShopBranchParam(pathname: string, search = ''): string | u
         return seg.trim() || undefined;
       }
     }
-  }
-  try {
-    const params = new URLSearchParams(search);
-    const qBranch = (params.get('branch') || '').trim();
-    if (qBranch) return qBranch;
-  } catch {
-    // ignore
   }
   return undefined;
 }
@@ -187,41 +195,43 @@ export default function App() {
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
+  if (isErpPath(pathname)) {
+    return (
+      <ToastProvider>
+        <ErpApplication
+          onOpenPublicMenu={(branchSlug?: string) => {
+            if (typeof window !== 'undefined') {
+              const targetPath = branchSlug ? `/menu/${encodeURIComponent(branchSlug)}` : '/menu';
+              window.history.pushState({}, '', targetPath);
+              setPathname(targetPath);
+              setSearchStr('');
+            }
+          }}
+          onOpenPublicShop={(branchSlug?: string) => {
+            if (typeof window !== 'undefined') {
+              const targetSearch = branchSlug ? `?branch=${encodeURIComponent(branchSlug)}` : '';
+              const targetUrl = `/${targetSearch}`;
+              window.history.pushState({}, '', targetUrl);
+              setPathname('/');
+              setSearchStr(targetSearch);
+            }
+          }}
+        />
+      </ToastProvider>
+    );
+  }
+
   if (isPublicMenuPath(pathname)) {
     return <PublicDigitalMenu branchParam={extractPublicMenuBranchParam(pathname, searchStr)} />;
   }
 
-  if (isPublicShopPath(pathname)) {
-    return (
-      <PublicOnlineStore
-        branchParam={extractPublicShopBranchParam(pathname, searchStr)}
-        initialView={isPublicShopTrackPath(pathname) ? 'track' : 'shop'}
-        searchStr={searchStr}
-      />
-    );
-  }
-
+  // Primary root path `/` (and legacy `/shop`, `/shop/*`, `/track`) renders PublicOnlineStore
   return (
-    <ToastProvider>
-      <ErpApplication
-        onOpenPublicMenu={(branchSlug?: string) => {
-          if (typeof window !== 'undefined') {
-            const targetPath = branchSlug ? `/menu/${encodeURIComponent(branchSlug)}` : '/menu';
-            window.history.pushState({}, '', targetPath);
-            setPathname(targetPath);
-            setSearchStr('');
-          }
-        }}
-        onOpenPublicShop={(branchSlug?: string) => {
-          if (typeof window !== 'undefined') {
-            const targetPath = branchSlug ? `/shop/${encodeURIComponent(branchSlug)}` : '/shop';
-            window.history.pushState({}, '', targetPath);
-            setPathname(targetPath);
-            setSearchStr('');
-          }
-        }}
-      />
-    </ToastProvider>
+    <PublicOnlineStore
+      branchParam={extractPublicShopBranchParam(pathname, searchStr)}
+      initialView={isPublicShopTrackPath(pathname, searchStr) ? 'track' : 'shop'}
+      searchStr={searchStr}
+    />
   );
 }
 
@@ -3212,6 +3222,12 @@ function ErpApplication({
           </div>
         );
       })()}
+
+      <PWAMobileInstallBanner
+        variant="erp"
+        appName="اپلیکیشن گاتان ERP"
+        storageKey="gatan_erp_pwa_banner_v1"
+      />
 
     </div>
   );

@@ -540,8 +540,8 @@ export default function OnlineStoreAdmin({
 
   const publicShopUrl =
     typeof window !== 'undefined'
-      ? `${window.location.origin}${activeBranchSlug ? `/shop/${encodeURIComponent(activeBranchSlug)}` : '/shop'}`
-      : '/shop';
+      ? `${window.location.origin}${activeBranchSlug ? `/?branch=${encodeURIComponent(activeBranchSlug)}` : '/'}`
+      : '/';
 
   return (
     <div className="space-y-4">
@@ -575,7 +575,7 @@ export default function OnlineStoreAdmin({
                   }}
                 >
                   <ExternalLink className="w-4 h-4" />
-                  <span>مشاهده فروشگاه (/shop)</span>
+                  <span>مشاهده فروشگاه</span>
                 </ErpButton>
               </div>
             }

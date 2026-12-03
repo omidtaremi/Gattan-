@@ -74,7 +74,10 @@ export default function OnlineChannelsHub({
   const origin = typeof window !== 'undefined' ? window.location.origin : '';
   const slugSegment = activeBranchSlug ? `/${encodeURIComponent(activeBranchSlug)}` : '';
   const publicMenuUrl = `${origin}/menu${slugSegment}`;
-  const publicShopUrl = `${origin}/shop${slugSegment}`;
+  const publicShopUrl =
+    activeBranchSlug && !activeBranch?.isDefault
+      ? `${origin}/?branch=${encodeURIComponent(activeBranchSlug)}`
+      : `${origin}/`;
 
   const handleCopyLink = (target: 'menu' | 'shop') => {
     const url = target === 'menu' ? publicMenuUrl : publicShopUrl;

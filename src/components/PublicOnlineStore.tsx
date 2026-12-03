@@ -101,7 +101,7 @@ import {
 import { LocationMapPicker } from './LocationMapPicker';
 import { ShopCustomerAccountModal } from './ShopCustomerAccountModal';
 import { ShopNearestBranchModal } from './ShopNearestBranchModal';
-import { OfflineStatusBanner, PWAInstallButton } from './ui/PWAInstallButton';
+import { OfflineStatusBanner, PWAInstallButton, PWAMobileInstallBanner } from './ui/PWAInstallButton';
 
 interface CartEntry {
   key: string;
@@ -1278,10 +1278,10 @@ export default function PublicOnlineStore({
     if (typeof window !== 'undefined') {
       const target =
         nextView === 'track'
-          ? '/shop/track'
+          ? '/track'
           : selectedBranch
-          ? `/shop/${encodeURIComponent(selectedBranch)}`
-          : '/shop';
+          ? `/?branch=${encodeURIComponent(selectedBranch)}`
+          : '/';
       window.history.pushState({}, '', target);
       window.scrollTo({ top: 0, behavior: 'smooth' });
     }
@@ -4107,6 +4107,12 @@ export default function PublicOnlineStore({
               >
                 پیگیری سفارش
               </button>
+              <a
+                href="/erp"
+                className="hover:underline underline-offset-4 opacity-75 hover:opacity-100"
+              >
+                ورود کارکنان
+              </a>
               <PWAInstallButton variant="editorial" compact label="نصب اپلیکیشن" />
             </div>
           </div>
@@ -4154,7 +4160,7 @@ export default function PublicOnlineStore({
               setSelectedBranch(nextSlug);
               setCart([]);
               if (typeof window !== 'undefined' && view === 'shop') {
-                window.history.pushState({}, '', `/shop/${encodeURIComponent(nextSlug)}`);
+                window.history.pushState({}, '', `/?branch=${encodeURIComponent(nextSlug)}`);
               }
             }
             if (isValidGeoCoord(lat, lng)) {
@@ -4168,6 +4174,14 @@ export default function PublicOnlineStore({
             setNearestBranchModalOpen(false);
           }}
         />
+        {cart.length === 0 && (
+          <PWAMobileInstallBanner
+            variant="editorial"
+            appName="فروشگاه آنلاین گاتان"
+            subtitle="سفارش سریع نان تازه، شیرینی و کافه با دسترسی یک‌لمسی"
+            storageKey="gatan_shop_pwa_banner_v1"
+          />
+        )}
       </div>
     </MotionConfig>
   );

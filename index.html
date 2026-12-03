@@ -2,13 +2,19 @@
 <html lang="fa" dir="rtl" class="dark">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="theme-color" content="#059669" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#24160F" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
-    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-    <meta name="apple-mobile-web-app-title" content="گاتان ERP" />
+    <meta name="apple-touch-fullscreen" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-title" content="فروشگاه گاتان" />
+    <meta name="format-detection" content="telephone=no" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+    <link rel="apple-touch-icon" sizes="167x167" href="/apple-touch-icon.png" />
+    <link rel="apple-touch-icon" sizes="152x152" href="/apple-touch-icon.png" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/pwa-192x192.png" />
     <link rel="icon" type="image/svg+xml" href="/icon.svg" />
     <title>Gatan Comprehensive System</title>
     <meta name="description" content="Comprehensive system for management of inventory, suppliers, monthly sales, COGS calculation, orders, payroll, and expenses with offline support." />
@@ -26,6 +32,28 @@
           root.style.colorScheme = theme;
         } catch (e) {
           document.documentElement.classList.add('dark');
+        }
+        try {
+          var p = window.location.pathname.replace(/\/+$/, '') || '/';
+          if (p === '/erp' || p.indexOf('/erp/') === 0) {
+            var appleTitle = document.querySelector('meta[name="apple-mobile-web-app-title"]');
+            if (appleTitle) appleTitle.setAttribute('content', 'گاتان ERP');
+            var themeMeta = document.querySelector('meta[name="theme-color"]');
+            if (themeMeta) themeMeta.setAttribute('content', '#059669');
+            document.addEventListener('DOMContentLoaded', function () {
+              var manifestLink = document.querySelector('link[rel="manifest"]');
+              if (manifestLink) {
+                manifestLink.setAttribute('href', '/manifest-erp.webmanifest');
+              } else {
+                var link = document.createElement('link');
+                link.rel = 'manifest';
+                link.href = '/manifest-erp.webmanifest';
+                document.head.appendChild(link);
+              }
+            });
+          }
+        } catch (e) {
+          // ignore
         }
       })();
     </script>

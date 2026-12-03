@@ -19,6 +19,7 @@ import {
   loginWithPostgres,
   type PublicUserSummary,
 } from '../services/postgresSyncService';
+import { PWAInstallButton, PWAMobileInstallBanner } from './ui/PWAInstallButton';
 
 export interface LoginBranchOption {
   id: string;
@@ -297,7 +298,8 @@ export default function LoginScreen({
 
   return (
     <div className="min-h-screen bg-[#e8eef5] dark:bg-[#09090b] text-slate-900 dark:text-[#fafafa] flex flex-col justify-center py-12 px-4 sm:px-6 lg:px-8 font-sans relative" dir="rtl">
-      <div className="absolute top-4 left-4">
+      <div className="absolute top-4 left-4 flex items-center gap-2">
+        <PWAInstallButton compact />
         <button
           type="button"
           onClick={toggleTheme}
@@ -506,6 +508,12 @@ export default function LoginScreen({
           </div>
         </div>
       </div>
+
+      <PWAMobileInstallBanner
+        variant="erp"
+        appName="اپلیکیشن گاتان ERP"
+        storageKey="gatan_erp_pwa_banner_v1"
+      />
     </div>
   );
 }

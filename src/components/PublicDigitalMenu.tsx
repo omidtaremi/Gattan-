@@ -296,7 +296,7 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
 
   const t = UI_COPY[lang];
   const isRtl = lang === 'fa';
-  const shopHref = branchParam ? `/shop/${encodeURIComponent(branchParam)}` : '/shop';
+  const shopHref = branchParam ? `/?branch=${encodeURIComponent(branchParam)}` : '/';
 
   const getCategoryTitle = useCallback(
     (cat: PublicMenuCategory) => (lang === 'en' ? cat.nameEn || cat.nameFa : cat.nameFa),

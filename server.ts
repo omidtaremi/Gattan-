@@ -1403,9 +1403,54 @@ export { ErrorOverlay, createHotContext, injectQuery, removeStyle, updateStyle }
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req: Request, res: Response) => {
-      res.sendFile(path.join(distDir, 'index.html'));
+    app.use(
+      express.static(distDir, {
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('.webmanifest')) {
+            res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          } else if (
+            filePath.endsWith('sw.js') ||
+            filePath.endsWith('registerSW.js') ||
+            filePath.endsWith('index.html')
+          ) {
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          }
+        },
+      })
+    );
+    const indexHtmlPath = path.join(distDir, 'index.html');
+    app.get('*', (req: Request, res: Response) => {
+      if (/\.(js|mjs|css|png|jpg|jpeg|webp|svg|ico|woff2?|webmanifest|map)$/i.test(req.path)) {
+        res.status(404).end();
+        return;
+      }
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      const normalizedPath = req.path.replace(/\/+$/, '') || '/';
+      if (
+        (normalizedPath === '/erp' || normalizedPath.startsWith('/erp/')) &&
+        fs.existsSync(indexHtmlPath)
+      ) {
+        try {
+          const html = fs
+            .readFileSync(indexHtmlPath, 'utf-8')
+            .replace(/href="\/manifest\.webmanifest"/g, 'href="/manifest-erp.webmanifest"')
+            .replace(
+              /name="apple-mobile-web-app-title" content="[^"]*"/g,
+              'name="apple-mobile-web-app-title" content="گاتان ERP"'
+            )
+            .replace(
+              /name="theme-color" content="[^"]*"/g,
+              'name="theme-color" content="#059669"'
+            );
+          res.setHeader('Content-Type', 'text/html; charset=utf-8');
+          res.send(html);
+          return;
+        } catch {
+          // fallback to raw index.html
+        }
+      }
+      res.sendFile(indexHtmlPath);
     });
   }
 

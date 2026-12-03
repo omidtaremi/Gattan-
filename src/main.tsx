@@ -1,8 +1,12 @@
 import {StrictMode} from 'react';
 import {createRoot} from 'react-dom/client';
 import { registerSW } from 'virtual:pwa-register';
+import { initPwaInstallCapture } from './hooks/usePWAInstall';
 import App from './App.tsx';
 import './index.css';
+
+// Capture browser beforeinstallprompt immediately before React mounts
+initPwaInstallCapture();
 
 // Register Progressive Web App Service Worker for offline shell & instant reloads
 registerSW({ immediate: true });
