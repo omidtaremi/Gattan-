@@ -297,11 +297,20 @@ export interface DailyProductionSegment {
   producedQty: number;
 }
 
+export interface ProductFormulaBatchSpec {
+  ingredients: ProductFormulaItem[]; // مقادیر واقعی مصرف‌شده در بچ تولید (ثابت و بدون تغییر پس از تبدیل به وزن هدف)
+  outputWeight?: number; // وزن فرآورده نهایی تولیدشده در بچ (گرم)؛ در صورت خالی بودن، مجموع وزن مواد بچ مبنا قرار می‌گیرد
+  wastagePercent?: number; // درصد افت پخت / ضایعات فرآیند (%)
+  targetWeight?: number; // وزن چانه یا کالای هدف تبدیل (گرم)
+  updatedAt?: string;
+}
+
 export interface ProductFormula {
   id: string;
   periodId: string;
   productId: string; // کد حسابداری محصول (یا شناسه در صورت نبود کد)
   ingredients: ProductFormulaItem[];
+  batchSpec?: ProductFormulaBatchSpec; // اطلاعات ذخیره‌شده بچ تولید اختصاصی همین فرمول
   name?: string;
   isActive?: boolean;
 }

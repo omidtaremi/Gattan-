@@ -789,20 +789,27 @@ export function migrateLegacyKeysAndPeriodIsolation(db: AppDatabase): {
       }));
     }
 
-    // 3.12 productFormulas -> productId (only if storing old ID rather than accountId), ingredients[].rawMaterialId
+    // 3.12 productFormulas -> productId (only if storing old ID rather than accountId), ingredients[].rawMaterialId & batchSpec.ingredients[].rawMaterialId
     if ((productMap.size > 0 || itemMap.size > 0) && Array.isArray(working.productFormulas)) {
+      const remapFormulaItems = (list: any[]) =>
+        list.map((ing: any) => ({
+          ...ing,
+          rawMaterialId:
+            itemMap.get(ing.rawMaterialId) ||
+            productMap.get(ing.rawMaterialId) ||
+            ing.rawMaterialId,
+        }));
       working.productFormulas = working.productFormulas.map((f: any) => ({
         ...f,
         productId: productMap.get(f.productId) || f.productId,
-        ingredients: Array.isArray(f.ingredients)
-          ? f.ingredients.map((ing: any) => ({
-              ...ing,
-              rawMaterialId:
-                itemMap.get(ing.rawMaterialId) ||
-                productMap.get(ing.rawMaterialId) ||
-                ing.rawMaterialId,
-            }))
-          : f.ingredients,
+        ingredients: Array.isArray(f.ingredients) ? remapFormulaItems(f.ingredients) : f.ingredients,
+        batchSpec:
+          f.batchSpec && Array.isArray(f.batchSpec.ingredients)
+            ? {
+                ...f.batchSpec,
+                ingredients: remapFormulaItems(f.batchSpec.ingredients),
+              }
+            : f.batchSpec,
       }));
     }
 

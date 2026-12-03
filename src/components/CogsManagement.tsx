@@ -6,7 +6,7 @@
 import React, { useState, useMemo } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { 
-  AppDatabase, Product, Item, ProductFormula, ProductFormulaItem, UnitConversion, DailyProductionSegment, PayrollItem, PersonnelAllocation, Department, ProductCategory, ProductSupplyType
+  AppDatabase, Product, Item, ItemRecipeConsumptionUnit, ProductFormula, ProductFormulaItem, ProductFormulaBatchSpec, UnitConversion, DailyProductionSegment, PayrollItem, PersonnelAllocation, Department, ProductCategory, ProductSupplyType
 } from '../types';
 import SearchableSelect from './SearchableSelect';
 import { 
@@ -42,6 +42,9 @@ import {
   isPurchasedSupplyType,
   PRODUCT_SUPPLY_TYPE_LABELS,
   getActiveConsumerPriceBatches,
+  ITEM_RECIPE_UNIT_OPTIONS,
+  calculateAutoRecipeConsumptionFactor,
+  inferDefaultRecipeUnit,
 } from '../shared/itemSpecs';
 
 interface CogsManagementProps {
@@ -882,6 +885,17 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
   // Input states for UX inline material modifier
   const [editingItemInline, setEditingItemInline] = useState<Item | null>(null);
   const [editingMaterialId, setEditingMaterialId] = useState<string | null>(null);
+  // Inline table-row editor states for Active BOM (identical UX to Production Batch table)
+  const [editingBomMatId, setEditingBomMatId] = useState<string | null>(null);
+  const [editingBomSelectedMatId, setEditingBomSelectedMatId] = useState<string>('');
+  const [editingBomQty, setEditingBomQty] = useState<number | ''>('');
+  // On-demand print container mounting (avoids keeping thousands of hidden print DOM nodes mounted on every render)
+  const [pendingPrintTarget, setPendingPrintTarget] = useState<'pricing' | 'formulation' | null>(null);
+  // Debounce ref for batch numeric inputs so typing does not trigger full COGS recompute on every keystroke
+  const batchSpecDebounceRef = React.useRef<{ timer: number | null; flush: (() => void) | null }>({
+    timer: null,
+    flush: null,
+  });
 
   const handleFocus = (e: React.FocusEvent<HTMLInputElement>) => {
     e.target.select();
@@ -893,6 +907,74 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
   const activeRawItems = useMemo(() => rawItems.filter(i => i.isActive), [rawItems]);
   const formulas = useMemo(() => db.productFormulas.filter(f => f.periodId === activePeriodId), [db.productFormulas, activePeriodId]);
   const conversions = useMemo(() => db.unitConversions.filter(c => c.periodId === activePeriodId), [db.unitConversions, activePeriodId]);
+
+  // O(P + F) pre-indexed formula metadata map per product (eliminates repeated O(P*F) scans on every render)
+  const productFormulaMetaMap = useMemo(() => {
+    const byRawKey = new Map<string, ProductFormula[]>();
+    const byNormKey = new Map<string, ProductFormula[]>();
+
+    for (let i = 0; i < formulas.length; i++) {
+      const f = formulas[i];
+      if (!f.productId) continue;
+      const rawKey = String(f.productId).trim();
+      const normKey = normalizeAccountingCode(rawKey);
+      if (rawKey) {
+        const arr = byRawKey.get(rawKey);
+        if (arr) arr.push(f);
+        else byRawKey.set(rawKey, [f]);
+      }
+      if (normKey) {
+        const arr = byNormKey.get(normKey);
+        if (arr) arr.push(f);
+        else byNormKey.set(normKey, [f]);
+      }
+    }
+
+    const map: Record<
+      string,
+      {
+        list: ProductFormula[];
+        hasFormula: boolean;
+        count: number;
+        activeRecipe: ProductFormula | undefined;
+        supplyType: ProductSupplyType;
+      }
+    > = {};
+
+    for (let i = 0; i < products.length; i++) {
+      const p = products[i];
+      const matchedSet = new Set<ProductFormula>();
+      const pAcc = normalizeAccountingCode(p.accountId);
+      if (pAcc) {
+        const accList = byNormKey.get(pAcc);
+        if (accList) accList.forEach(f => matchedSet.add(f));
+      }
+      if (p.id) {
+        const rawId = String(p.id).trim();
+        const rawList = byRawKey.get(rawId);
+        if (rawList) rawList.forEach(f => matchedSet.add(f));
+        const normId = normalizeAccountingCode(p.id);
+        if (normId) {
+          const normList = byNormKey.get(normId);
+          if (normList) normList.forEach(f => matchedSet.add(f));
+        }
+      }
+
+      const list = Array.from(matchedSet);
+      const activeRecipe = list.find(f => f.isActive) || list[0];
+      const hasFormula = list.some(f => f.ingredients && f.ingredients.length > 0);
+      const supplyType = getProductSupplyType(p, hasFormula);
+      map[p.id] = {
+        list,
+        hasFormula,
+        count: list.length,
+        activeRecipe,
+        supplyType,
+      };
+    }
+
+    return map;
+  }, [products, formulas, getProductSupplyType]);
   const sales = activeSalesRecords;
 
   // Aggregated sales per canonical productId for the selected month
@@ -1354,9 +1436,21 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
   const [copySourceProductId, setCopySourceProductId] = useState('');
 
   React.useEffect(() => {
+    if (batchSpecDebounceRef.current.timer !== null) {
+      window.clearTimeout(batchSpecDebounceRef.current.timer);
+      batchSpecDebounceRef.current.timer = null;
+    }
+    if (batchSpecDebounceRef.current.flush) {
+      const fn = batchSpecDebounceRef.current.flush;
+      batchSpecDebounceRef.current.flush = null;
+      fn();
+    }
     setCopySourceProductId('');
     setIsEditingWeight(false);
     setTempWeight('');
+    setEditingBomMatId(null);
+    setEditingBomSelectedMatId('');
+    setEditingBomQty('');
   }, [selectedProductId]);
 
   React.useEffect(() => {
@@ -1394,19 +1488,20 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
   const [isEditingWeight, setIsEditingWeight] = useState(false);
   const [tempWeight, setTempWeight] = useState('');
 
-  // Batch workshop calculator states
-  const [showBatchCalculator, setShowBatchCalculator] = useState(false);
+  // Formulation workspace & Batch workshop calculator states (per-formula persistent batchSpec)
+  const [formulaWorkspaceTab, setFormulaWorkspaceTab] = useState<'bom' | 'batch'>('bom');
+  const [showCopyFormulaDrawer, setShowCopyFormulaDrawer] = useState(false);
   const [batchOutputWeight, setBatchOutputWeight] = useState<number | ''>('');
   const [batchWastagePercent, setBatchWastagePercent] = useState<number | ''>('');
+  const [batchTargetWeight, setBatchTargetWeight] = useState<number | ''>('');
   const [batchIngredients, setBatchIngredients] = useState<{ rawMaterialId: string; quantity: number }[]>([]);
   const [batchDraftMaterialId, setBatchDraftMaterialId] = useState('');
   const [batchDraftQty, setBatchDraftQty] = useState<number | ''>('');
-  const [isEditingBatchTargetWeight, setIsEditingBatchTargetWeight] = useState(false);
-  const [tempBatchTargetWeight, setTempBatchTargetWeight] = useState('');
   const [batchSearchQuery, setBatchSearchQuery] = useState('');
   const [editingBatchMatId, setEditingBatchMatId] = useState<string | null>(null);
   const [editingBatchMatSelectedId, setEditingBatchMatSelectedId] = useState<string>('');
   const [editingBatchMatQty, setEditingBatchMatQty] = useState<number | ''>('');
+  const [batchFeedback, setBatchFeedback] = useState<{ type: 'saved' | 'applied' | 'info'; text: string } | null>(null);
 
   // WIP (Semi-finished) Products definition states
   const [wipCode, setWipCode] = useState('');
@@ -1695,9 +1790,147 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
     e.target.value = '';
   };
 
+  const buildNormalizedBatchSpec = (
+    nextIngredients: { rawMaterialId: string; quantity: number }[],
+    nextOutputWeight: number | '',
+    nextWastagePercent: number | '',
+    nextTargetWeight: number | ''
+  ): ProductFormulaBatchSpec => ({
+    ingredients: nextIngredients.map(item => {
+      const resolved = resolveMaterialByKey(item.rawMaterialId);
+      const ent = resolved.item || resolved.wip;
+      return {
+        rawMaterialId: ent ? getMaterialFormulaKey(ent) : (normalizeAccountingCode(item.rawMaterialId) || item.rawMaterialId),
+        quantity: item.quantity
+      };
+    }),
+    outputWeight: typeof nextOutputWeight === 'number' && Number.isFinite(nextOutputWeight) && nextOutputWeight > 0 ? nextOutputWeight : undefined,
+    wastagePercent: typeof nextWastagePercent === 'number' && Number.isFinite(nextWastagePercent) && nextWastagePercent >= 0 ? nextWastagePercent : undefined,
+    targetWeight: typeof nextTargetWeight === 'number' && Number.isFinite(nextTargetWeight) && nextTargetWeight > 0 ? nextTargetWeight : undefined,
+    updatedAt: new Date().toISOString()
+  });
+
+  // Persist batchSpec strictly to the currently selected formula WITHOUT touching active BOM ingredients
+  const persistBatchSpecToFormula = (
+    nextIngredients: { rawMaterialId: string; quantity: number }[],
+    nextOutputWeight: number | '',
+    nextWastagePercent: number | '',
+    nextTargetWeight: number | '',
+    feedbackMessage?: string
+  ) => {
+    if (!selectedProductId) return;
+    const nextBatchSpec = buildNormalizedBatchSpec(
+      nextIngredients,
+      nextOutputWeight,
+      nextWastagePercent,
+      nextTargetWeight
+    );
+
+    let updatedFormulas = [...db.productFormulas];
+    const matchedRecipeObj = activeFormulaData;
+
+    if (matchedRecipeObj) {
+      updatedFormulas = updatedFormulas.map(f =>
+        f.id === matchedRecipeObj.id
+          ? { ...f, productId: selectedProductFormulaKey, batchSpec: nextBatchSpec }
+          : f
+      );
+      onUpdateDb({ ...db, productFormulas: updatedFormulas });
+    } else if (nextIngredients.length > 0 || nextBatchSpec.outputWeight || nextBatchSpec.targetWeight || nextBatchSpec.wastagePercent !== undefined) {
+      const newFormulaId = nextSimpleId(updatedFormulas, 'form');
+      updatedFormulas.push({
+        id: newFormulaId,
+        periodId: activePeriodId,
+        productId: selectedProductFormulaKey,
+        ingredients: [],
+        batchSpec: nextBatchSpec,
+        name: 'فرمول اصلی',
+        isActive: productFormulas.length === 0
+      });
+      onUpdateDb({ ...db, productFormulas: updatedFormulas });
+      setSelectedFormulaId(newFormulaId);
+    }
+
+    if (feedbackMessage) {
+      setBatchFeedback({ type: 'saved', text: feedbackMessage });
+    }
+  };
+
+  const flushPendingBatchSpecSave = () => {
+    if (batchSpecDebounceRef.current.timer !== null) {
+      window.clearTimeout(batchSpecDebounceRef.current.timer);
+      batchSpecDebounceRef.current.timer = null;
+    }
+    if (batchSpecDebounceRef.current.flush) {
+      const fn = batchSpecDebounceRef.current.flush;
+      batchSpecDebounceRef.current.flush = null;
+      fn();
+    }
+  };
+
+  // Debounced auto-save for typing inside numeric batch parameters (keeps input silky-fast)
+  const schedulePersistBatchSpec = (
+    nextIngredients: { rawMaterialId: string; quantity: number }[],
+    nextOutputWeight: number | '',
+    nextWastagePercent: number | '',
+    nextTargetWeight: number | ''
+  ) => {
+    if (batchSpecDebounceRef.current.timer !== null) {
+      window.clearTimeout(batchSpecDebounceRef.current.timer);
+      batchSpecDebounceRef.current.timer = null;
+    }
+    const snapshotFormulaId = activeFormulaData?.id || null;
+    const snapshotProductKey = selectedProductFormulaKey;
+    const snapshotPeriodId = activePeriodId;
+    const snapshotIsFirst = productFormulas.length === 0;
+    const nextBatchSpec = buildNormalizedBatchSpec(
+      nextIngredients,
+      nextOutputWeight,
+      nextWastagePercent,
+      nextTargetWeight
+    );
+
+    const commit = () => {
+      let updatedFormulas = [...db.productFormulas];
+      if (snapshotFormulaId) {
+        updatedFormulas = updatedFormulas.map(f =>
+          f.id === snapshotFormulaId
+            ? { ...f, productId: snapshotProductKey, batchSpec: nextBatchSpec }
+            : f
+        );
+        onUpdateDb({ ...db, productFormulas: updatedFormulas });
+      } else if (
+        nextIngredients.length > 0 ||
+        nextBatchSpec.outputWeight ||
+        nextBatchSpec.targetWeight ||
+        nextBatchSpec.wastagePercent !== undefined
+      ) {
+        const newFormulaId = nextSimpleId(updatedFormulas, 'form');
+        updatedFormulas.push({
+          id: newFormulaId,
+          periodId: snapshotPeriodId,
+          productId: snapshotProductKey,
+          ingredients: [],
+          batchSpec: nextBatchSpec,
+          name: 'فرمول اصلی',
+          isActive: snapshotIsFirst
+        });
+        onUpdateDb({ ...db, productFormulas: updatedFormulas });
+        setSelectedFormulaId(newFormulaId);
+      }
+    };
+
+    batchSpecDebounceRef.current.flush = commit;
+    batchSpecDebounceRef.current.timer = window.setTimeout(() => {
+      batchSpecDebounceRef.current.timer = null;
+      batchSpecDebounceRef.current.flush = null;
+      commit();
+    }, 350);
+  };
+
   const handleLoadIngredientsFromActive = () => {
     if (!activeFormulaData || activeFormulaData.ingredients.length === 0) {
-      alert('فرمولاسیون فعلی کالا فاقد ماده اولیه ثبت شده است.');
+      setBatchFeedback({ type: 'info', text: 'فرمولاسیون فعال فعلی فاقد ماده اولیه ثبت‌شده است.' });
       return;
     }
     const mapped = activeFormulaData.ingredients.map(item => {
@@ -1709,37 +1942,49 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
       };
     });
     setBatchIngredients(mapped);
-    alert(`تعداد ${toPersianDigits(mapped.length)} ماده اولیه از فرمول پیش‌فرض بارگذاری شد.`);
+    persistBatchSpecToFormula(
+      mapped,
+      batchOutputWeight,
+      batchWastagePercent,
+      batchTargetWeight,
+      `تعداد ${toPersianDigits(mapped.length)} ماده اولیه از فرمول فعال در بچ تولید بارگذاری و ذخیره شد.`
+    );
   };
 
   const handleAddBatchIngredient = () => {
     if (!batchDraftMaterialId) {
-      alert('لطفا ابتدا کالا یا ماده مصرفی را انتخاب فرمایید.');
+      setBatchFeedback({ type: 'info', text: 'لطفاً ابتدا ماده اولیه یا کالای نیمه‌ساخته را انتخاب کنید.' });
       return;
     }
     const parsedQty = Number(batchDraftQty);
     if (isNaN(parsedQty) || parsedQty <= 0) {
-      alert('مقدار مصرفی در بچ باید بزرگتر از صفر باشد.');
+      setBatchFeedback({ type: 'info', text: 'مقدار مصرفی در بچ تولید باید بزرگ‌تر از صفر باشد.' });
       return;
     }
 
-    setBatchIngredients(prev => {
-      const existingIdx = prev.findIndex(item => item.rawMaterialId === batchDraftMaterialId);
-      if (existingIdx >= 0) {
-        const copy = [...prev];
-        copy[existingIdx].quantity = parsedQty;
-        return copy;
-      } else {
-        return [...prev, { rawMaterialId: batchDraftMaterialId, quantity: parsedQty }];
-      }
-    });
+    const existingIdx = batchIngredients.findIndex(item => item.rawMaterialId === batchDraftMaterialId);
+    const nextList =
+      existingIdx >= 0
+        ? batchIngredients.map((item, idx) => (idx === existingIdx ? { ...item, quantity: parsedQty } : item))
+        : [...batchIngredients, { rawMaterialId: batchDraftMaterialId, quantity: parsedQty }];
+
+    setBatchIngredients(nextList);
+    persistBatchSpecToFormula(
+      nextList,
+      batchOutputWeight,
+      batchWastagePercent,
+      batchTargetWeight,
+      'ماده مصرفی در بچ تولید ثبت و به‌صورت خودکار ذخیره شد.'
+    );
 
     setBatchDraftMaterialId('');
     setBatchDraftQty('');
   };
 
   const handleRemoveBatchIngredient = (rawMatId: string) => {
-    setBatchIngredients(prev => prev.filter(item => item.rawMaterialId !== rawMatId));
+    const nextList = batchIngredients.filter(item => item.rawMaterialId !== rawMatId);
+    setBatchIngredients(nextList);
+    persistBatchSpecToFormula(nextList, batchOutputWeight, batchWastagePercent, batchTargetWeight);
     if (editingBatchMatId === rawMatId) {
       setEditingBatchMatId(null);
       setEditingBatchMatQty('');
@@ -1755,29 +2000,34 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
   const handleSaveInlineEditBatch = (originalRawMatId: string) => {
     const parsedQty = Number(editingBatchMatQty);
     if (isNaN(parsedQty) || parsedQty <= 0) {
-      alert('مقدار مصرفی در بچ باید بزرگتر از صفر باشد.');
+      setBatchFeedback({ type: 'info', text: 'مقدار مصرفی در بچ باید بزرگ‌تر از صفر باشد.' });
       return;
     }
     if (!editingBatchMatSelectedId) {
-      alert('لطفاً کالا یا ماده مصرفی مناسب را انتخاب کنید.');
+      setBatchFeedback({ type: 'info', text: 'لطفاً کالا یا ماده مصرفی مناسب را انتخاب کنید.' });
       return;
     }
 
-    // Check duplication if they changed the material ID
     if (editingBatchMatSelectedId !== originalRawMatId) {
       const alreadyExists = batchIngredients.some(item => item.rawMaterialId === editingBatchMatSelectedId);
       if (alreadyExists) {
-        alert('این کالا قبلاً در لیست مواد مصرفی بچ ثبت شده است.');
+        setBatchFeedback({ type: 'info', text: 'این کالا قبلاً در لیست مواد بچ تولید ثبت شده است.' });
         return;
       }
     }
 
-    setBatchIngredients(prev =>
-      prev.map(item =>
-        item.rawMaterialId === originalRawMatId 
-          ? { rawMaterialId: editingBatchMatSelectedId, quantity: parsedQty } 
-          : item
-      )
+    const nextList = batchIngredients.map(item =>
+      item.rawMaterialId === originalRawMatId
+        ? { rawMaterialId: editingBatchMatSelectedId, quantity: parsedQty }
+        : item
+    );
+    setBatchIngredients(nextList);
+    persistBatchSpecToFormula(
+      nextList,
+      batchOutputWeight,
+      batchWastagePercent,
+      batchTargetWeight,
+      'تغییرات ردیف بچ تولید ذخیره شد.'
     );
     setEditingBatchMatId(null);
     setEditingBatchMatQty('');
@@ -1790,19 +2040,49 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
     setEditingBatchMatSelectedId('');
   };
 
+  const handleSaveBatchSpecExplicit = () => {
+    if (!selectedProductId) return;
+    persistBatchSpecToFormula(
+      batchIngredients,
+      batchOutputWeight,
+      batchWastagePercent,
+      batchTargetWeight,
+      'اطلاعات بچ تولید اختصاصی این فرمول با موفقیت ذخیره شد.'
+    );
+  };
+
+  const handleClearBatchSpec = () => {
+    setBatchIngredients([]);
+    setBatchOutputWeight('');
+    setBatchWastagePercent('');
+    setBatchTargetWeight(selectedProductData?.weight || '');
+    persistBatchSpecToFormula([], '', '', selectedProductData?.weight || '', 'لیست بچ تولید این فرمول پاکسازی و ذخیره شد.');
+  };
+
   const handleApplyBatchToFormula = () => {
     if (!selectedProductId) return;
     if (batchIngredients.length === 0) {
-      alert('لطفا حداقل یک ماده مصرفی در بخش محاسبه بچ وارد کنید.');
+      setBatchFeedback({ type: 'info', text: 'لطفاً حداقل یک ماده مصرفی در جدول بچ تولید وارد کنید.' });
       return;
     }
-    
-    const targetW = selectedProductData?.weight || 1000;
-    const batchOutW = Number(batchOutputWeight) || targetW;
-    const wastageP = Number(batchWastagePercent) || 0;
 
+    const totalBatchWeight = batchIngredients.reduce((sum, item) => sum + item.quantity, 0);
+    const targetW =
+      typeof batchTargetWeight === 'number' && batchTargetWeight > 0
+        ? batchTargetWeight
+        : selectedProductData?.weight || 1000;
+    const batchOutW =
+      typeof batchOutputWeight === 'number' && batchOutputWeight > 0
+        ? batchOutputWeight
+        : totalBatchWeight > 0
+        ? totalBatchWeight
+        : targetW;
+    const wastageP =
+      typeof batchWastagePercent === 'number' && batchWastagePercent > 0 ? batchWastagePercent : 0;
+
+    // Transfer strictly from the converted column — batchSpec remains 100% untouched!
     const finalIngredients = batchIngredients.map(item => {
-      const ratio = item.quantity / batchOutW; 
+      const ratio = batchOutW > 0 ? item.quantity / batchOutW : 0;
       const baseQty = ratio * targetW;
       const quantityWithWastage = baseQty * (1 + wastageP / 100);
       const resolved = resolveMaterialByKey(item.rawMaterialId);
@@ -1813,41 +2093,71 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
       };
     });
 
+    const preservedBatchSpec = buildNormalizedBatchSpec(
+      batchIngredients,
+      batchOutputWeight,
+      batchWastagePercent,
+      batchTargetWeight
+    );
+
     let updatedFormulas = [...db.productFormulas];
     const matchedRecipeObj = activeFormulaData;
 
     if (matchedRecipeObj) {
-      updatedFormulas = updatedFormulas.map(f => f.id === matchedRecipeObj.id ? { ...f, productId: selectedProductFormulaKey, ingredients: finalIngredients } : f);
+      updatedFormulas = updatedFormulas.map(f =>
+        f.id === matchedRecipeObj.id
+          ? {
+              ...f,
+              productId: selectedProductFormulaKey,
+              ingredients: finalIngredients,
+              batchSpec: preservedBatchSpec
+            }
+          : f
+      );
+      onUpdateDb({ ...db, productFormulas: updatedFormulas });
     } else {
+      const newFormulaId = nextSimpleId(updatedFormulas, 'form');
       updatedFormulas.push({
-        id: nextSimpleId(updatedFormulas, 'form'),
+        id: newFormulaId,
         periodId: activePeriodId,
         productId: selectedProductFormulaKey,
         ingredients: finalIngredients,
-        name: 'فرمول بچ محاسباتی',
+        batchSpec: preservedBatchSpec,
+        name: 'فرمول اصلی',
         isActive: true
       });
+      onUpdateDb({ ...db, productFormulas: updatedFormulas });
+      setSelectedFormulaId(newFormulaId);
     }
 
-    onUpdateDb({ ...db, productFormulas: updatedFormulas });
-    alert('فرمولاسیون کارگاهی با موفقیت کالیبره و در دستور ساخت کالای جاری ثبت شد.');
-    setShowBatchCalculator(false);
+    setBatchFeedback({
+      type: 'applied',
+      text: `ستون تبدیل‌شده (${toPersianDigits(targetW)} گرم هدف با افت ${toPersianDigits(wastageP)}٪) با موفقیت به فرمولاسیون فعال منتقل شد و فرمول بچ تولید بدون تغییر حفظ گردید.`
+    });
   };
 
   const productFormulas = useMemo(() => {
     if (!selectedProductData) return [];
-    return formulas.filter(f => doesFormulaMatchProduct(f.productId, selectedProductData));
-  }, [formulas, selectedProductData]);
+    return productFormulaMetaMap[selectedProductData.id]?.list || [];
+  }, [productFormulaMetaMap, selectedProductData]);
 
   const handleCreateNewFormula = (name: string, shouldCloneCurrent: boolean) => {
     if (!selectedProductId) return;
     const cleanName = name.trim() || `فرمول شماره ${toPersianDigits(productFormulas.length + 1)}`;
     const newFormulaId = nextSimpleId(db.productFormulas, 'form');
+    const clonedBatchSpec: ProductFormulaBatchSpec | undefined =
+      shouldCloneCurrent && activeFormulaData?.batchSpec
+        ? {
+            ...activeFormulaData.batchSpec,
+            ingredients: (activeFormulaData.batchSpec.ingredients || []).map(i => ({ ...i }))
+          }
+        : undefined;
     const newFormula: ProductFormula = {
       id: newFormulaId,
       periodId: activePeriodId,
       productId: selectedProductFormulaKey,
-      ingredients: shouldCloneCurrent && activeFormulaData ? [...activeFormulaData.ingredients] : [],
+      ingredients: shouldCloneCurrent && activeFormulaData ? activeFormulaData.ingredients.map(i => ({ ...i })) : [],
+      batchSpec: clonedBatchSpec,
       name: cleanName,
       isActive: productFormulas.length === 0
     };
@@ -1941,23 +2251,13 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
     setIsEditingWeight(false);
   };
 
-  const handleSaveBatchTargetWeight = () => {
-    if (!selectedProductId) return;
-    const parsed = parseFloat(tempBatchTargetWeight);
-    const finalWeightValue = isNaN(parsed) || parsed < 0 ? 0 : parsed;
-    
-    const updatedProducts = db.products.map(p => {
-      if (p.id === selectedProductId) {
-        return {
-          ...p,
-          weight: finalWeightValue
-        };
-      }
-      return p;
-    });
-    
+  const handleSyncBatchTargetWeightToCatalog = (weightValue: number) => {
+    if (!selectedProductId || !Number.isFinite(weightValue) || weightValue <= 0) return;
+    const updatedProducts = db.products.map(p =>
+      p.id === selectedProductId ? { ...p, weight: weightValue } : p
+    );
     onUpdateDb({ ...db, products: updatedProducts });
-    setIsEditingBatchTargetWeight(false);
+    setBatchFeedback({ type: 'saved', text: `وزن کاتالوگ کالا با ${toPersianDigits(weightValue)} گرم همگام‌سازی شد.` });
   };
 
   React.useEffect(() => {
@@ -1969,8 +2269,11 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
     if (pFormulas.length === 0) {
       setSelectedFormulaId(null);
     } else {
-      const activeF = pFormulas.find(f => f.isActive) || pFormulas[0];
-      setSelectedFormulaId(activeF.id);
+      setSelectedFormulaId(prev => {
+        if (prev && pFormulas.some(f => f.id === prev)) return prev;
+        const activeF = pFormulas.find(f => f.isActive) || pFormulas[0];
+        return activeF.id;
+      });
     }
   }, [selectedProductId, selectedProductData, activePeriodId, formulas]);
 
@@ -1984,9 +2287,11 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
     return pFormulas.find(f => f.isActive) || pFormulas[0];
   }, [formulas, selectedProductData, selectedFormulaId]);
 
+  // Hydrate batch editor strictly from saved formula.batchSpec (never overwrite with active BOM ingredients!)
   React.useEffect(() => {
-    if (activeFormulaData) {
-      const mapped = (activeFormulaData.ingredients || []).map(item => {
+    const savedBatch = activeFormulaData?.batchSpec;
+    if (savedBatch) {
+      const mapped = (savedBatch.ingredients || []).map(item => {
         const resolved = resolveMaterialByKey(item.rawMaterialId);
         const ent = resolved.item || resolved.wip;
         return {
@@ -1995,26 +2300,54 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
         };
       });
       setBatchIngredients(mapped);
+      setBatchOutputWeight(savedBatch.outputWeight && savedBatch.outputWeight > 0 ? savedBatch.outputWeight : '');
+      setBatchWastagePercent(
+        savedBatch.wastagePercent !== undefined && savedBatch.wastagePercent >= 0 ? savedBatch.wastagePercent : ''
+      );
+      setBatchTargetWeight(
+        savedBatch.targetWeight && savedBatch.targetWeight > 0
+          ? savedBatch.targetWeight
+          : selectedProductData?.weight || ''
+      );
     } else {
       setBatchIngredients([]);
+      setBatchOutputWeight('');
+      setBatchWastagePercent('');
+      setBatchTargetWeight(selectedProductData?.weight || '');
     }
-    setBatchOutputWeight('');
-    setBatchWastagePercent('');
     setBatchDraftQty('');
     setBatchDraftMaterialId('');
     setBatchSearchQuery('');
     setEditingBatchMatId(null);
     setEditingBatchMatSelectedId('');
-  }, [activeFormulaData?.id, selectedProductId, resolveMaterialByKey]);
-
-
+    setEditingBomMatId(null);
+    setEditingBomSelectedMatId('');
+    setEditingBomQty('');
+    setBatchFeedback(null);
+  }, [activeFormulaData?.id, selectedProductId]);
 
   const sourceProductsForCopy = useMemo(() => {
-    return products.filter(p => 
-      p.id !== selectedProductId && 
-      db.productFormulas.some(f => doesFormulaMatchProduct(f.productId, p) && f.ingredients.length > 0)
-    );
-  }, [products, db.productFormulas, selectedProductId]);
+    if (!showCopyFormulaDrawer) return [];
+    const formulaRawKeys = new Set<string>();
+    const formulaNormKeys = new Set<string>();
+    for (let i = 0; i < db.productFormulas.length; i++) {
+      const f = db.productFormulas[i];
+      if (!f.productId || !f.ingredients || f.ingredients.length === 0) continue;
+      const rawKey = String(f.productId).trim();
+      const normKey = normalizeAccountingCode(rawKey);
+      if (rawKey) formulaRawKeys.add(rawKey);
+      if (normKey) formulaNormKeys.add(normKey);
+    }
+    return products.filter(p => {
+      if (p.id === selectedProductId) return false;
+      const pAcc = normalizeAccountingCode(p.accountId);
+      if (pAcc && formulaNormKeys.has(pAcc)) return true;
+      const rawId = String(p.id).trim();
+      if (formulaRawKeys.has(rawId)) return true;
+      const normId = normalizeAccountingCode(p.id);
+      return Boolean(normId && formulaNormKeys.has(normId));
+    });
+  }, [showCopyFormulaDrawer, products, db.productFormulas, selectedProductId]);
 
   // Calculate matching conversion factors & COGS profile (auto-synced with Item Specs)
   const activeDraftProfile = useMemo(() => {
@@ -2047,38 +2380,81 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
 
   const activeConversionFactor = activeDraftProfile.factor;
 
+  const activeBatchDraftProfile = useMemo(() => {
+    if (!batchDraftMaterialId) {
+      return { consumptionUnit: 'گرم', factor: 1, standardWastePercent: 0, wasteMultiplier: 1, source: 'legacy_default' as const };
+    }
+    const resolved = resolveMaterialByKey(batchDraftMaterialId);
+    if (resolved.item) {
+      return resolveItemCogsProfile(resolved.item, findMaterialConversion(batchDraftMaterialId, resolved.item));
+    }
+    if (resolved.wip) {
+      const isKg = resolved.wip.unit === 'کیلو';
+      return {
+        consumptionUnit: isKg ? 'گرم' : 'عدد',
+        factor: isKg ? 1000 : 1,
+        standardWastePercent: 0,
+        wasteMultiplier: 1,
+        source: 'legacy_default' as const,
+      };
+    }
+    const matched = findMaterialConversion(batchDraftMaterialId, undefined);
+    return {
+      consumptionUnit: matched?.consumptionUnit || 'گرم',
+      factor: matched ? matched.factor : 1,
+      standardWastePercent: 0,
+      wasteMultiplier: 1,
+      source: matched ? ('manual_conversion' as const) : ('legacy_default' as const),
+    };
+  }, [batchDraftMaterialId, resolveMaterialByKey, findMaterialConversion]);
+
   const categoryFilteredProducts = useMemo(() => {
     if (formulaCategoryFilter === 'all') return products;
     return products.filter(p => resolveProductCategoryFilterId(p.categoryId) === formulaCategoryFilter);
   }, [products, formulaCategoryFilter, resolveProductCategoryFilterId]);
 
+  const formulaFilterCounts = useMemo(() => {
+    let has_formula = 0;
+    let no_formula = 0;
+    let resale = 0;
+    let repackaged = 0;
+    for (let i = 0; i < categoryFilteredProducts.length; i++) {
+      const p = categoryFilteredProducts[i];
+      const meta = productFormulaMetaMap[p.id];
+      const hasF = meta?.hasFormula || false;
+      const st = meta?.supplyType || getProductSupplyType(p, hasF);
+      if (st === 'resale') resale++;
+      else if (st === 'repackaged') repackaged++;
+      else if (hasF) has_formula++;
+      else no_formula++;
+    }
+    return {
+      all: categoryFilteredProducts.length,
+      has_formula,
+      no_formula,
+      resale,
+      repackaged,
+    };
+  }, [categoryFilteredProducts, productFormulaMetaMap, getProductSupplyType]);
+
   const searchedFormulaProducts = useMemo(() => {
     let list = categoryFilteredProducts;
-    if (formulaFilter === 'has_formula') {
+    if (formulaFilter !== 'all') {
       list = categoryFilteredProducts.filter(p => {
-        const hasF = formulas.some(f => doesFormulaMatchProduct(f.productId, p) && f.ingredients.length > 0);
-        return getProductSupplyType(p, hasF) === 'produced' && hasF;
-      });
-    } else if (formulaFilter === 'no_formula') {
-      list = categoryFilteredProducts.filter(p => {
-        const hasF = formulas.some(f => doesFormulaMatchProduct(f.productId, p) && f.ingredients.length > 0);
-        return getProductSupplyType(p, hasF) === 'produced' && !hasF;
-      });
-    } else if (formulaFilter === 'resale') {
-      list = categoryFilteredProducts.filter(p => {
-        const hasF = formulas.some(f => doesFormulaMatchProduct(f.productId, p) && f.ingredients.length > 0);
-        return getProductSupplyType(p, hasF) === 'resale';
-      });
-    } else if (formulaFilter === 'repackaged') {
-      list = categoryFilteredProducts.filter(p => {
-        const hasF = formulas.some(f => doesFormulaMatchProduct(f.productId, p) && f.ingredients.length > 0);
-        return getProductSupplyType(p, hasF) === 'repackaged';
+        const meta = productFormulaMetaMap[p.id];
+        const hasF = meta?.hasFormula || false;
+        const st = meta?.supplyType || getProductSupplyType(p, hasF);
+        if (formulaFilter === 'has_formula') return st === 'produced' && hasF;
+        if (formulaFilter === 'no_formula') return st === 'produced' && !hasF;
+        if (formulaFilter === 'resale') return st === 'resale';
+        if (formulaFilter === 'repackaged') return st === 'repackaged';
+        return true;
       });
     }
 
     if (!formulaSearchQuery) return list;
     return list.filter(p => matchPersianString(p.name, formulaSearchQuery) || matchPersianString(p.code, formulaSearchQuery));
-  }, [categoryFilteredProducts, formulas, formulaFilter, formulaSearchQuery, getProductSupplyType]);
+  }, [categoryFilteredProducts, productFormulaMetaMap, formulaFilter, formulaSearchQuery, getProductSupplyType]);
 
   const rawItemById = useMemo(() => {
     const map: Record<string, Item> = {};
@@ -2147,8 +2523,8 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
     const supplyTypeByProductId: Record<string, ProductSupplyType> = {};
     const isPurchasedByProductId: Record<string, boolean> = {};
     products.forEach(p => {
-      const productFormulasList = formulas.filter(f => doesFormulaMatchProduct(f.productId, p));
-      const recipe = productFormulasList.find(f => f.isActive) || productFormulasList[0];
+      const meta = productFormulaMetaMap[p.id];
+      const recipe = meta?.activeRecipe;
       const hasF = Boolean(recipe && recipe.ingredients && recipe.ingredients.length > 0);
       activeRecipeByProductId[p.id] = recipe;
       hasFormulaByProductId[p.id] = hasF;
@@ -2972,26 +3348,76 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
     return undefined;
   }, [draftMaterialId, resolveMaterialByKey, fullCalculatedCOGSMap]);
 
-  const selectableMaterials = useMemo(() => {
-    const rawOptions = activeRawItems
+  const selectedBatchDraftMaterial = useMemo(() => {
+    if (!batchDraftMaterialId) return undefined;
+    const resolved = resolveMaterialByKey(batchDraftMaterialId);
+    if (resolved.item) {
+      return { ...resolved.item, isWip: false as const, rawItem: resolved.item };
+    }
+    if (resolved.wip) {
+      const pItem = resolved.wip;
+      return {
+        id: pItem.id,
+        accountId: pItem.accountId || '',
+        code: pItem.code,
+        name: pItem.name,
+        unit: pItem.unit === 'کیلو' ? 'کیلویی' : 'عددی',
+        price: fullCalculatedCOGSMap[pItem.id]?.totalCOGSPrice || pItem.cogsPrice || 0,
+        packageType: 'لانچ باکس' as const,
+        isWip: true as const,
+        rawItem: undefined
+      };
+    }
+    return undefined;
+  }, [batchDraftMaterialId, resolveMaterialByKey, fullCalculatedCOGSMap]);
+
+  const openInlineItemEditor = (item: Item) => {
+    const profile = resolveItemCogsProfile(item, findMaterialConversion(getMaterialFormulaKey(item), item));
+    const resolvedRecipeUnit: ItemRecipeConsumptionUnit =
+      item.recipeConsumptionUnit ||
+      (ITEM_RECIPE_UNIT_OPTIONS.includes(profile.consumptionUnit as ItemRecipeConsumptionUnit)
+        ? (profile.consumptionUnit as ItemRecipeConsumptionUnit)
+        : inferDefaultRecipeUnit(item.unit));
+    const resolvedFactor =
+      item.recipeConsumptionFactor !== undefined && item.recipeConsumptionFactor > 0
+        ? item.recipeConsumptionFactor
+        : profile.factor > 0
+        ? profile.factor
+        : calculateAutoRecipeConsumptionFactor(item.unit, resolvedRecipeUnit);
+
+    setEditingItemInline({
+      ...item,
+      recipeConsumptionUnit: resolvedRecipeUnit,
+      recipeConsumptionFactor: resolvedFactor,
+      standardWastePercent: item.standardWastePercent ?? profile.standardWastePercent ?? 0,
+    });
+  };
+
+  const baseRawMaterialOptions = useMemo(() => {
+    return activeRawItems
       .filter(i => {
         if (i.usableInRecipe !== false) return true;
         const key = getMaterialFormulaKey(i);
-        return key === draftMaterialId || key === editingMaterialId;
+        return key === draftMaterialId || key === editingMaterialId || key === editingBomSelectedMatId || key === editingBatchMatSelectedId;
       })
       .map(i => ({
         value: getMaterialFormulaKey(i),
         label: `[ماده خام] ${i.accountId ? `${i.accountId} | ` : ''}${i.code} | ${i.name}`
       }));
+  }, [activeRawItems, draftMaterialId, editingMaterialId, editingBomSelectedMatId, editingBatchMatSelectedId]);
 
-    const wipProducts = products.filter(p => p.isWip && p.id !== selectedProductId);
-    const wipOptions = wipProducts.map(w => ({
-      value: getMaterialFormulaKey(w),
-      label: `[نیمه ساخته] ${w.accountId ? `${w.accountId} | ` : ''}${w.code} | ${w.name}`
-    }));
+  const wipProductsList = useMemo(() => products.filter(p => p.isWip), [products]);
 
-    return [...rawOptions, ...wipOptions];
-  }, [activeRawItems, products, selectedProductId, draftMaterialId, editingMaterialId]);
+  const selectableMaterials = useMemo(() => {
+    const wipOptions = wipProductsList
+      .filter(p => p.id !== selectedProductId)
+      .map(w => ({
+        value: getMaterialFormulaKey(w),
+        label: `[نیمه ساخته] ${w.accountId ? `${w.accountId} | ` : ''}${w.code} | ${w.name}`
+      }));
+
+    return [...baseRawMaterialOptions, ...wipOptions];
+  }, [baseRawMaterialOptions, wipProductsList, selectedProductId]);
 
 
   // ==========================================
@@ -3325,22 +3751,39 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
     downloadCSV(`گزارش_پیشنهاد_و_تایید_قیمت_فروش_دوره_${activePeriodId}`, headers, rows);
   };
 
+  React.useEffect(() => {
+    if (!pendingPrintTarget) return;
+    const rafId = window.requestAnimationFrame(() => {
+      if (pendingPrintTarget === 'pricing') {
+        const el = document.getElementById('pricing-printable-report-container');
+        if (el) {
+          printElement('گزارش تغییرات قیمت‌های فروش مصوب و سودآوری', el.outerHTML);
+        } else {
+          alert('موردی برای چاپ یافت نشد.');
+        }
+      } else if (pendingPrintTarget === 'formulation') {
+        const el = document.getElementById('formulation-printable-report-container');
+        if (el) {
+          printElement(`شناسنامه فنی و فرمولاسیون ${selectedProductData?.name || ''}`, el.outerHTML);
+        } else {
+          alert('فرمولی برای چاپ یافت نشد.');
+        }
+      }
+      setPendingPrintTarget(null);
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [pendingPrintTarget, selectedProductData?.name]);
+
   const printPricingReport = () => {
-    const el = document.getElementById('pricing-printable-report-container');
-    if (el) {
-      printElement('گزارش تغییرات قیمت‌های فروش مصوب و سودآوری', el.outerHTML);
-    } else {
-      alert('موردی برای چاپ یافت نشد.');
-    }
+    setPendingPrintTarget('pricing');
   };
 
   const printFormulationReport = () => {
-    const el = document.getElementById('formulation-printable-report-container');
-    if (el) {
-      printElement(`شناسنامه فنی و فرمولاسیون ${selectedProductData?.name || ''}`, el.outerHTML);
-    } else {
+    if (!selectedProductData || !activeFormulaData) {
       alert('فرمولی برای چاپ یافت نشد.');
+      return;
     }
+    setPendingPrintTarget('formulation');
   };
 
 
@@ -3469,6 +3912,70 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
     setEditingMaterialId(null);
   };
 
+  const handleStartInlineEditBom = (rawMatId: string, canonicalMatKey: string, currentQty: number) => {
+    setEditingBomMatId(rawMatId);
+    setEditingBomSelectedMatId(canonicalMatKey || rawMatId);
+    setEditingBomQty(currentQty);
+  };
+
+  const handleCancelInlineEditBom = () => {
+    setEditingBomMatId(null);
+    setEditingBomSelectedMatId('');
+    setEditingBomQty('');
+  };
+
+  const handleSaveInlineEditBom = (originalRawMatId: string) => {
+    if (!activeFormulaData) return;
+    const parsedQty = Number(editingBomQty);
+    if (!Number.isFinite(parsedQty) || parsedQty <= 0) {
+      alert('مقدار مصرف ماده مصرفی باید بزرگتر از صفر باشد.');
+      return;
+    }
+    if (!editingBomSelectedMatId) {
+      alert('لطفاً کالا یا ماده مصرفی را انتخاب فرمایید.');
+      return;
+    }
+
+    const resolvedEnt =
+      resolveMaterialByKey(editingBomSelectedMatId).item ||
+      resolveMaterialByKey(editingBomSelectedMatId).wip;
+    const nextMatKey = resolvedEnt
+      ? getMaterialFormulaKey(resolvedEnt)
+      : (normalizeAccountingCode(editingBomSelectedMatId) || editingBomSelectedMatId);
+
+    const normOriginal = normalizeAccountingCode(originalRawMatId);
+    const normNext = normalizeAccountingCode(nextMatKey);
+    const isSameMaterial =
+      originalRawMatId === nextMatKey || (Boolean(normOriginal) && normOriginal === normNext);
+
+    if (!isSameMaterial) {
+      const duplicateExists = activeFormulaData.ingredients.some(
+        x =>
+          x.rawMaterialId !== originalRawMatId &&
+          (x.rawMaterialId === nextMatKey || (Boolean(normNext) && normalizeAccountingCode(x.rawMaterialId) === normNext))
+      );
+      if (duplicateExists) {
+        alert('این ماده اولیه قبلاً در ردیف دیگری از فرمول ثبت شده است.');
+        return;
+      }
+    }
+
+    const updatedIngredients = activeFormulaData.ingredients.map(x =>
+      x.rawMaterialId === originalRawMatId
+        ? { rawMaterialId: nextMatKey, quantity: parsedQty }
+        : x
+    );
+
+    const updatedFormulas = db.productFormulas.map(f =>
+      f.id === activeFormulaData.id
+        ? { ...f, productId: selectedProductFormulaKey, ingredients: updatedIngredients }
+        : f
+    );
+
+    onUpdateDb({ ...db, productFormulas: updatedFormulas });
+    handleCancelInlineEditBom();
+  };
+
   const deleteIngredient = (rawMatId: string) => {
     if (!activeFormulaData) return;
     if (confirm('آیا مایل به حذف این ماده مصرفی از فرمول هستید؟')) {
@@ -3520,9 +4027,30 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
         };
       });
 
+      const duplicatedBatchSpec: ProductFormulaBatchSpec | undefined = sourceFormulaObj.batchSpec
+        ? {
+            ...sourceFormulaObj.batchSpec,
+            ingredients: (sourceFormulaObj.batchSpec.ingredients || []).map(ing => {
+              const resolved = resolveMaterialByKey(ing.rawMaterialId);
+              const ent = resolved.item || resolved.wip;
+              return {
+                ...ing,
+                rawMaterialId: ent ? getMaterialFormulaKey(ent) : ing.rawMaterialId
+              };
+            })
+          }
+        : undefined;
+
       if (activeFormula) {
         updatedFormulas = updatedFormulas.map(f => 
-          f.id === activeFormula.id ? { ...f, productId: selectedProductFormulaKey, ingredients: duplicatedIngredients } : f
+          f.id === activeFormula.id
+            ? {
+                ...f,
+                productId: selectedProductFormulaKey,
+                ingredients: duplicatedIngredients,
+                batchSpec: duplicatedBatchSpec ?? f.batchSpec
+              }
+            : f
         );
       } else {
         updatedFormulas.push({
@@ -3530,6 +4058,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
           periodId: activePeriodId,
           productId: selectedProductFormulaKey,
           ingredients: duplicatedIngredients,
+          batchSpec: duplicatedBatchSpec,
           name: 'فرمول اصلی',
           isActive: true
         });
@@ -3537,6 +4066,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
 
       onUpdateDb({ ...db, productFormulas: updatedFormulas });
       setCopySourceProductId('');
+      setShowCopyFormulaDrawer(false);
       alert('فرمولاسیون با موفقیت کپی و جایگزین گردید.');
     }
   };
@@ -4277,17 +4807,38 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
     reader.readAsArrayBuffer(file);
   };
 
-  // Inline Modifier Action for raw material catalog
+  // Inline Modifier Action for raw material catalog (including COGS calibration)
   const handleSaveInlineItemEdit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingItemInline) return;
 
+    const sanitizedFactor =
+      Number.isFinite(Number(editingItemInline.recipeConsumptionFactor)) &&
+      Number(editingItemInline.recipeConsumptionFactor) > 0
+        ? Number(editingItemInline.recipeConsumptionFactor)
+        : calculateAutoRecipeConsumptionFactor(
+            editingItemInline.unit,
+            editingItemInline.recipeConsumptionUnit || inferDefaultRecipeUnit(editingItemInline.unit)
+          );
+    const sanitizedWaste =
+      Number.isFinite(Number(editingItemInline.standardWastePercent)) &&
+      Number(editingItemInline.standardWastePercent) >= 0
+        ? Math.min(95, Number(editingItemInline.standardWastePercent))
+        : 0;
+
+    const updatedItem: Item = {
+      ...editingItemInline,
+      recipeConsumptionUnit: editingItemInline.recipeConsumptionUnit || inferDefaultRecipeUnit(editingItemInline.unit),
+      recipeConsumptionFactor: sanitizedFactor,
+      standardWastePercent: sanitizedWaste,
+    };
+
     onUpdateDb({
       ...db,
-      items: db.items.map(i => i.id === editingItemInline.id ? editingItemInline : i)
+      items: db.items.map(i => (i.id === updatedItem.id ? updatedItem : i)),
     });
     setEditingItemInline(null);
-    alert('اطلاعات ماده اولیه با موفقیت اصلاح شد و محاسبات بهای تولید فرآوری گردید.');
+    alert('اطلاعات و کالیبراسیون ماده اولیه با موفقیت اصلاح شد و محاسبات بهای تولید به‌روزرسانی گردید.');
   };
 
   // Memoized departmental monthly direct labor wages (for selected month)
@@ -4779,10 +5330,10 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
             
             {/* Left Column: List Sidebar (Interactive Explorer) */}
-            <div className="lg:col-span-4 bg-slate-950 p-4 rounded-3xl border border-slate-850 h-fit space-y-4">
-              <div className="flex items-center justify-between border-b border-slate-850 pb-2">
-                <span className="text-xs font-black text-slate-200">فرآورده‌های نهایی کارگاه</span>
-                <span className="text-[10px] bg-slate-900 border border-slate-800 px-2 py-0.5 text-slate-400 rounded-full font-bold">کاتالوگ دوره</span>
+            <div className="lg:col-span-4 xl:col-span-3 bg-slate-900 p-4 rounded-2xl sm:rounded-3xl border border-slate-800 shadow-xl h-fit space-y-4">
+              <div className="flex items-center justify-between border-b border-slate-800 pb-2.5">
+                <span className="text-xs font-black text-slate-100">فرآورده‌های نهایی کارگاه</span>
+                <span className="text-[10px] bg-slate-950/80 border border-slate-800 px-2 py-0.5 text-slate-400 rounded-full font-bold">کاتالوگ دوره</span>
               </div>
 
               {/* Sidebar Search Input */}
@@ -4794,7 +5345,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
                   id="formula-p-search-premium"
                   type="text"
                   placeholder="جستجو بر اساس نام یا کد..."
-                  className="w-full pl-3 pr-10 py-2 border border-slate-800 rounded-xl text-xs bg-slate-900 text-white placeholder-slate-500 outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 transition-all font-sans font-medium"
+                  className="w-full pl-3 pr-10 py-2 border border-slate-800 rounded-xl text-xs bg-slate-950 text-white placeholder-slate-500 outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 transition-all font-sans font-medium"
                   value={formulaSearchQuery}
                   onChange={(e) => setFormulaSearchQuery(e.target.value)}
                 />
@@ -4806,7 +5357,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
                 <select
                   value={formulaCategoryFilter}
                   onChange={(e) => setFormulaCategoryFilter(e.target.value)}
-                  className="w-full bg-slate-900 border border-slate-800 text-xs text-slate-200 rounded-xl py-2 px-3 outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 transition-all font-sans font-medium"
+                  className="w-full bg-slate-950 border border-slate-800 text-xs text-slate-200 rounded-xl py-2 px-3 outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 transition-all font-sans font-medium"
                 >
                   <option value="all" className="bg-slate-950 text-white font-bold">همه دسته‌بندی‌ها</option>
                   {productCategories.map(cat => (
@@ -4817,8 +5368,8 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
                 </select>
               </div>
 
-              {/* Filter Toggles (5-way classification: All, Produced w/ Formula, Produced w/o Formula, Resale, Repackaged) */}
-              <div className="grid grid-cols-2 gap-1 p-1 bg-slate-900 rounded-xl border border-slate-850 text-[10px] font-bold select-none">
+              {/* Filter Toggles (O(1) precomputed counts) */}
+              <div className="grid grid-cols-2 gap-1 p-1 bg-slate-950/70 rounded-xl border border-slate-800/80 text-[10px] font-bold select-none">
                 <button
                   type="button"
                   onClick={() => setFormulaFilter('all')}
@@ -4828,7 +5379,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
                       : 'text-slate-400 hover:text-white'
                   }`}
                 >
-                  همه ({toPersianDigits(categoryFilteredProducts.length)})
+                  همه ({toPersianDigits(formulaFilterCounts.all)})
                 </button>
                 <button
                   type="button"
@@ -4840,10 +5391,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
                   }`}
                 >
                   <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 shrink-0"></span>
-                  تولیدی فرمول‌دار ({toPersianDigits(categoryFilteredProducts.filter(p => {
-                    const hasF = formulas.some(f => doesFormulaMatchProduct(f.productId, p) && f.ingredients.length > 0);
-                    return getProductSupplyType(p, hasF) === 'produced' && hasF;
-                  }).length)})
+                  تولیدی فرمول‌دار ({toPersianDigits(formulaFilterCounts.has_formula)})
                 </button>
                 <button
                   type="button"
@@ -4855,10 +5403,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
                   }`}
                 >
                   <span className="h-1.5 w-1.5 rounded-full bg-amber-400 shrink-0"></span>
-                  تولیدی بدون فرمول ({toPersianDigits(categoryFilteredProducts.filter(p => {
-                    const hasF = formulas.some(f => doesFormulaMatchProduct(f.productId, p) && f.ingredients.length > 0);
-                    return getProductSupplyType(p, hasF) === 'produced' && !hasF;
-                  }).length)})
+                  تولیدی بدون فرمول ({toPersianDigits(formulaFilterCounts.no_formula)})
                 </button>
                 <button
                   type="button"
@@ -4870,10 +5415,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
                   }`}
                 >
                   <span className="h-1.5 w-1.5 rounded-full bg-sky-400 shrink-0"></span>
-                  خریداری ({toPersianDigits(categoryFilteredProducts.filter(p => {
-                    const hasF = formulas.some(f => doesFormulaMatchProduct(f.productId, p) && f.ingredients.length > 0);
-                    return getProductSupplyType(p, hasF) === 'resale';
-                  }).length)})
+                  خریداری ({toPersianDigits(formulaFilterCounts.resale)})
                 </button>
                 <button
                   type="button"
@@ -4885,33 +5427,36 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
                   }`}
                 >
                   <span className="h-1.5 w-1.5 rounded-full bg-violet-400 shrink-0"></span>
-                  خریداری (تبدیلی) ({toPersianDigits(categoryFilteredProducts.filter(p => {
-                    const hasF = formulas.some(f => doesFormulaMatchProduct(f.productId, p) && f.ingredients.length > 0);
-                    return getProductSupplyType(p, hasF) === 'repackaged';
-                  }).length)})
+                  خریداری (تبدیلی) ({toPersianDigits(formulaFilterCounts.repackaged)})
                 </button>
               </div>
 
-              {/* Sidebar list items */}
-              <div className="max-h-[38rem] overflow-y-auto divide-y divide-slate-900 pr-1 select-none space-y-1 bg-slate-950/60 rounded-xl p-1">
+              {/* Sidebar list items (O(1) formula metadata lookup) */}
+              <div className="max-h-[38rem] overflow-y-auto divide-y divide-slate-800/60 pr-1 select-none space-y-1 bg-slate-950/70 border border-slate-800/80 rounded-2xl p-1.5">
                 {searchedFormulaProducts.map(p => {
                   const compCogs = fullCalculatedCOGSMap[p.id];
                   const isSelected = selectedProductId === p.id;
-                  const hasFormula = formulas.some(f => doesFormulaMatchProduct(f.productId, p) && f.ingredients.length > 0);
-                  const supplyType = getProductSupplyType(p, hasFormula);
-                  const pFormulasCount = formulas.filter(f => doesFormulaMatchProduct(f.productId, p)).length;
+                  const meta = productFormulaMetaMap[p.id];
+                  const hasFormula = meta?.hasFormula || false;
+                  const supplyType = meta?.supplyType || getProductSupplyType(p, hasFormula);
+                  const pFormulasCount = meta?.count || 0;
+                  const cogsVal = compCogs ? compCogs.totalCOGSPrice : 0;
+                  const salePrice = p.salePrice || 0;
+                  const nominalProfit = salePrice - cogsVal;
+                  const marginPct = salePrice > 0 ? (nominalProfit / salePrice) * 100 : 0;
+                  const isProfit = nominalProfit >= 0;
 
                   return (
                     <button
                       key={p.id}
                       onClick={() => setSelectedProductId(p.id)}
-                      className={`w-full text-right p-3 rounded-2xl flex justify-between items-center transition-all cursor-pointer group ${
+                      className={`w-full text-right p-3 rounded-xl flex justify-between items-center transition-colors cursor-pointer group ${
                         isSelected 
                           ? 'bg-rose-950/50 border border-rose-500 text-white' 
-                          : 'bg-transparent border border-transparent hover:bg-slate-900/60 text-slate-300'
+                          : 'bg-transparent border border-transparent hover:bg-slate-800/50 text-slate-300'
                       }`}
                     >
-                      <div className="space-y-1">
+                      <div className="space-y-1 min-w-0">
                         <div className="font-extrabold text-xs flex items-center gap-1.5 flex-wrap">
                           {supplyType === 'resale' ? (
                             <span className="h-1.5 w-1.5 bg-sky-400 rounded-full" title="خریداری — بدون فرمول، حقوق مستقیم صفر، متصل به کالا"></span>
@@ -4950,11 +5495,22 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
                         <div className="text-[9px] text-slate-500 font-mono">کد: {p.code} | حساب: {p.accountId || 'ثبت‌نشده'}</div>
                       </div>
 
-                      <div className="text-left space-y-1">
-                        <span className="block text-[10px] font-black font-mono text-white">
-                          {compCogs ? formatWithCommas(Math.round(compCogs.totalCOGSPrice)) : '0'} <span className="text-[8px] text-slate-500">ریال</span>
+                      <div className="text-left flex flex-col items-end gap-1 shrink-0 mr-2">
+                        <span className={`text-[10px] font-black leading-none ${isProfit ? 'text-emerald-400' : 'text-rose-400'}`}>
+                          {isProfit ? 'سود' : 'زیان'}
                         </span>
-                        <span className="block text-[8px] text-slate-400">بهای تمام‌شده</span>
+                        <span
+                          className={`inline-flex items-center px-1.5 py-0.5 rounded font-mono text-[9.5px] font-black border whitespace-nowrap ${
+                            isProfit
+                              ? 'text-emerald-300 bg-emerald-950/40 border-emerald-500/30'
+                              : 'text-rose-300 bg-rose-950/40 border-rose-500/30'
+                          }`}
+                        >
+                          <span dir="ltr">
+                            {marginPct > 0 ? '+' : marginPct < 0 ? '-' : ''}
+                            {toPersianDigits(Math.abs(marginPct).toFixed(1))}٪
+                          </span>
+                        </span>
                       </div>
                     </button>
                   );
@@ -4967,479 +5523,419 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
               </div>
             </div>
 
-            {/* Right Column: Main Pricing breakdowns and calculations */}
-            <div className="lg:col-span-8 space-y-6">
-              <AnimatePresence mode="wait">
-                {selectedProductId && selectedProductData ? (
-                  <motion.div 
-                    key={selectedProductId}
-                    initial={{ opacity: 0, y: 15 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0, y: -15 }}
-                    transition={{ duration: 0.2 }}
-                    className="bg-slate-950 ring-1 ring-slate-850 p-6 rounded-3xl space-y-6"
-                  >
+            {/* Right Column: Main Pricing breakdowns and calculations (instant in-place switching without unmount animation) */}
+            <div className="lg:col-span-8 xl:col-span-9 space-y-6">
+              {selectedProductId && selectedProductData ? (
+                <div className="bg-slate-900 border border-slate-800 shadow-xl p-4 sm:p-6 rounded-2xl sm:rounded-3xl space-y-5">
                     
-                    {/* Header: Selected product state, and action to Catalog */}
-                    <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center border-b pb-4 border-slate-900 gap-3">
-                      <div>
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <Calculator className="h-5 w-5 text-rose-500" />
-                          <h2 className="text-base font-black text-white">{selectedProductData.name}</h2>
-                          <span className="text-[10px] bg-slate-900 border border-slate-850 px-2 py-0.5 rounded-md font-mono text-slate-400">کد محصول: {selectedProductData.code}</span>
-                          {selectedProductData.accountId ? (
-                            <span className="text-[10px] bg-emerald-950/40 border border-emerald-500/30 px-2 py-0.5 rounded-md font-mono text-emerald-300">کد حسابداری (کلید فرمول): {selectedProductData.accountId}</span>
-                          ) : (
-                            <span className="text-[10px] bg-amber-950/40 border border-amber-500/30 px-2 py-0.5 rounded-md text-amber-300">بدون کد حسابداری (اتصال موقت با شناسه)</span>
-                          )}
-                          {(() => {
-                            const selHasFormula = Boolean(activeFormulaData && activeFormulaData.ingredients.length > 0);
-                            const selSupplyType = getProductSupplyType(selectedProductData, selHasFormula);
-                            const linkedItem = selectedProductData.linkedItemId ? rawItemById[selectedProductData.linkedItemId] : undefined;
-                            return (
-                              <>
-                                {selSupplyType === 'resale' ? (
-                                  <span className="text-[10px] bg-sky-500/15 border border-sky-500/35 px-2 py-0.5 rounded-md font-bold text-sky-300">
-                                    خریداری (بدون فرمول • حقوق مستقیم صفر)
-                                  </span>
-                                ) : selSupplyType === 'repackaged' ? (
-                                  <span className="text-[10px] bg-violet-500/15 border border-violet-500/35 px-2 py-0.5 rounded-md font-bold text-violet-300">
-                                    خریداری (تبدیلی) (فرمول‌دار • حقوق مستقیم صفر)
-                                  </span>
-                                ) : selHasFormula ? (
-                                  <span className="text-[10px] bg-emerald-500/15 border border-emerald-500/30 px-2 py-0.5 rounded-md font-bold text-emerald-300">
-                                    تولیدی (دارای فرمول)
-                                  </span>
-                                ) : (
-                                  <span className="text-[10px] bg-amber-500/15 border border-amber-500/35 px-2 py-0.5 rounded-md font-bold text-amber-300">
-                                    تولیدی (بدون فرمول • حقوق مستقیم بر مبنای سهم فروش دپارتمان)
-                                  </span>
-                                )}
-                                {selSupplyType === 'resale' && linkedItem && (
-                                  <span className="text-[10px] bg-slate-900 border border-sky-500/30 px-2 py-0.5 rounded-md font-bold text-sky-200">
-                                    کالای متصل: {linkedItem.name} ({formatWithCommas(Math.round(linkedItem.price || 0))} ریال)
-                                  </span>
-                                )}
-                                <select
-                                  value={selSupplyType}
-                                  onChange={(e) => handleSetProductSupplyType(selectedProductData.id, e.target.value as ProductSupplyType)}
-                                  className="text-[10px] px-2 py-0.5 rounded-md border border-slate-700 bg-slate-900 hover:bg-slate-800 text-slate-200 font-bold cursor-pointer focus:outline-none focus:border-rose-500 transition-colors"
-                                  title="تغییر سریع نوع تامین محصول"
-                                >
-                                  <option value="produced">{PRODUCT_SUPPLY_TYPE_LABELS.produced}</option>
-                                  <option value="resale">{PRODUCT_SUPPLY_TYPE_LABELS.resale}</option>
-                                  <option value="repackaged">{PRODUCT_SUPPLY_TYPE_LABELS.repackaged}</option>
-                                </select>
-                              </>
-                            );
-                          })()}
-                        </div>
-                        <div className="flex flex-wrap items-center gap-4 mt-2">
-                          <p className="text-[11px] text-slate-400">واحد سنجش نهایی: <strong className="text-slate-200">{selectedProductData.unit}</strong></p>
-                          <p className="text-[11px] text-slate-400">قیمت فروش کارخانه‌ای مصوب: <strong className="text-indigo-400 font-mono underline">{formatWithCommas(selectedProductData.salePrice)} ریال</strong></p>
-                          {(() => {
-                            const selHasFormula = Boolean(activeFormulaData && activeFormulaData.ingredients.length > 0);
-                            if (getProductSupplyType(selectedProductData, selHasFormula) !== 'resale') return null;
-                            const activeBatches = getActiveConsumerPriceBatches(selectedProductData);
-                            if (activeBatches.length === 0) return null;
-                            return (
-                              <p className="text-[11px] text-sky-300 font-bold">
-                                قیمت مصرف‌کننده فعال:{' '}
-                                <span className="font-mono">
-                                  {activeBatches.map(b => `${formatWithCommas(b.price)}`).join(' / ')} ریال
-                                </span>
-                              </p>
-                            );
-                          })()}
-                        </div>
-                      </div>
-
-                      <div className="flex flex-wrap gap-2 w-full sm:w-auto">
-                        {(() => {
-                          const selHasFormula = Boolean(activeFormulaData && activeFormulaData.ingredients.length > 0);
-                          const selSupplyType = getProductSupplyType(selectedProductData, selHasFormula);
-                          if (selSupplyType === 'resale' || !selHasFormula) return null;
-                          return (
-                            <button
-                              type="button"
-                              onClick={printFormulationReport}
-                              className="w-full sm:w-auto px-3.5 sm:px-4 py-2 bg-slate-900 hover:bg-slate-850 text-slate-200 hover:text-white border border-slate-800 hover:border-slate-700 rounded-xl text-[11px] sm:text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer"
-                            >
-                              <Printer className="h-4 w-4 text-emerald-450 shrink-0" />
-                              <span>چاپ گزارش حرفه‌ای بها و فرمولاسیون</span>
-                            </button>
-                          );
-                        })()}
-                        <button
-                          onClick={applyCogsPricesToProductCatalog}
-                          className="w-full sm:w-auto px-3.5 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-[11px] sm:text-xs font-bold transition-all shadow-md shadow-rose-600/10 hover:shadow-rose-600/20 flex items-center justify-center gap-1.5 cursor-pointer"
-                        >
-                          <CheckCircle className="h-4 w-4 shrink-0" />
-                          <span>ثبت نهایی بهای تمام شده در کاتالوگ</span>
-                        </button>
-                      </div>
-                    </div>
-
-                    {/* INTERACTIVE BENTO GRID FOR COGS COMPONENT COST PILES */}
-                    {fullCalculatedCOGSMap[selectedProductId] && (
-                      <div className="space-y-4">
-                        <h4 className="text-xs font-black text-slate-300 flex items-center gap-1.5 pb-1">
-                          <Activity className="h-3.5 w-3.5 text-rose-400" />
-                          آنالیز تفکیکی بهای تمام شده مصارف کارگاه
-                        </h4>
-                        
-                        <div className="grid grid-cols-1 md:grid-cols-5 gap-3.5">
-                          
-                          {/* Card 1: RAW INGREDIENTS RECIPE SUM OR PURCHASED BASE COST */}
-                          {(() => {
-                            const selHasFormula = Boolean(activeFormulaData && activeFormulaData.ingredients.length > 0);
-                            const selSupplyType = getProductSupplyType(selectedProductData, selHasFormula);
-                            const isDirectResale = selSupplyType === 'resale';
-                            const hasLinkedCatalogPrice = Boolean(isDirectResale && selectedProductData.linkedItemId && rawItemById[selectedProductData.linkedItemId]);
-                            const canManualEditBase = !hasLinkedCatalogPrice && (isDirectResale || !selHasFormula);
-                            return (
-                          <div className="p-3 bg-slate-900 border border-slate-850 rounded-2xl space-y-2 relative group hover:border-slate-800 transition-all">
-                            <div className="flex items-center justify-between gap-1">
-                              <span className="block text-[10px] text-slate-400 font-bold">
-                                {isDirectResale
-                                  ? 'بهای خرید کالا (متصل به بخش کالا)'
-                                  : selHasFormula
-                                    ? selSupplyType === 'repackaged'
-                                      ? 'بهای مواد فرمول (تبدیلی)'
-                                      : 'بهای کل مواد خام'
-                                    : selSupplyType === 'repackaged'
-                                      ? 'بهای پایه (خریداری تبدیلی)'
-                                      : 'بهای پایه کالا (تولیدی بدون فرمول)'}
-                              </span>
-                              {canManualEditBase && !isEditingPurchaseCost && (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setTempPurchaseCost(String(getPurchasedBaseCost(selectedProductData)));
-                                    setIsEditingPurchaseCost(true);
-                                  }}
-                                  className="text-[9px] text-indigo-400 hover:text-indigo-300 font-bold cursor-pointer"
-                                  title="اصلاح بهای پایه کالا"
-                                >
-                                  ویرایش
-                                </button>
-                              )}
-                            </div>
-                            {isEditingPurchaseCost && canManualEditBase ? (
-                              <div className="flex items-center gap-1 mt-1">
-                                <input
-                                  type="text"
-                                  inputMode="numeric"
-                                  value={tempPurchaseCost}
-                                  onChange={(e) => setTempPurchaseCost(e.target.value)}
-                                  onKeyDown={(e) => {
-                                    if (e.key === 'Enter') handleSavePurchaseCost();
-                                    if (e.key === 'Escape') setIsEditingPurchaseCost(false);
-                                  }}
-                                  className="w-full px-2 py-1 rounded-lg bg-slate-950 border border-indigo-500/50 text-xs font-mono text-white focus:outline-none"
-                                  autoFocus
-                                />
-                                <button
-                                  type="button"
-                                  onClick={handleSavePurchaseCost}
-                                  className="px-2 py-1 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-[10px] font-bold cursor-pointer"
-                                >
-                                  ثبت
-                                </button>
-                              </div>
-                            ) : (
-                              <div className="flex items-baseline gap-1 mt-1">
-                                <strong className="text-[13px] font-black text-white font-mono">{formatWithCommas(Math.round(fullCalculatedCOGSMap[selectedProductId].materialCost))}</strong>
-                                <span className="text-[9px] text-slate-500">ریال</span>
-                              </div>
-                            )}
-                            <div className="pt-2 border-t border-slate-850/80 flex items-center justify-between text-[9px] text-slate-450">
-                              <span>سهم از کل:</span>
-                              <span className="font-mono text-slate-300 font-bold">
-                                {fullCalculatedCOGSMap[selectedProductId].totalCOGSPrice > 0 
-                                  ? ((fullCalculatedCOGSMap[selectedProductId].materialCost / fullCalculatedCOGSMap[selectedProductId].totalCOGSPrice) * 100).toFixed(0) 
-                                  : 0}%
-                              </span>
-                            </div>
-                          </div>
-                            );
-                          })()}
-
-                          {/* Card 2: ALLOCATED DIRECT LABOR WAGES */}
-                          <div className="p-3 bg-slate-900 border border-slate-850 rounded-2xl space-y-2 hover:border-slate-800 transition-all">
-                            <span className="block text-[10px] text-slate-400 font-bold">حقوق مستقیم دپارتمان</span>
-                            <div className="flex items-baseline gap-1 mt-1 font-mono">
-                              <strong className="text-[13px] font-black text-white font-mono">{formatWithCommas(Math.round(fullCalculatedCOGSMap[selectedProductId].directLabor))}</strong>
-                              <span className="text-[9px] text-slate-500">ریال</span>
-                            </div>
-                            <div className="pt-2 border-t border-slate-850/80 flex items-center justify-between text-[9px] text-slate-450">
-                              <span>سهم از کل:</span>
-                              <span className="font-mono text-slate-300 font-bold">
-                                {fullCalculatedCOGSMap[selectedProductId].totalCOGSPrice > 0 
-                                  ? ((fullCalculatedCOGSMap[selectedProductId].directLabor / fullCalculatedCOGSMap[selectedProductId].totalCOGSPrice) * 100).toFixed(0) 
-                                  : 0}%
-                              </span>
-                            </div>
-                          </div>
-
-                          {/* Card 3: CENTRAL WAGES SHARE */}
-                          <div className="p-3 bg-slate-900 border border-slate-850 rounded-2xl space-y-2 hover:border-slate-800 transition-all">
-                            <span className="block text-[10px] text-slate-400 font-bold">سهم حقوق مشترک</span>
-                            <div className="flex items-baseline gap-1 mt-1 font-mono">
-                              <strong className="text-[13px] font-black text-white font-mono">{formatWithCommas(Math.round(fullCalculatedCOGSMap[selectedProductId].sharedLabor))}</strong>
-                              <span className="text-[9px] text-slate-500">ریال</span>
-                            </div>
-                            <div className="pt-2 border-t border-slate-850/80 flex items-center justify-between text-[9px] text-slate-450">
-                              <span>سهم از کل:</span>
-                              <span className="font-mono text-slate-300 font-bold">
-                                {fullCalculatedCOGSMap[selectedProductId].totalCOGSPrice > 0 
-                                  ? ((fullCalculatedCOGSMap[selectedProductId].sharedLabor / fullCalculatedCOGSMap[selectedProductId].totalCOGSPrice) * 100).toFixed(0) 
-                                  : 0}%
-                              </span>
-                            </div>
-                          </div>
-
-                          {/* Card 4: INDIRECT OVERHEAD */}
-                          <div className="p-3 bg-slate-900 border border-slate-850 rounded-2xl space-y-2 hover:border-slate-800 transition-all">
-                            <span className="block text-[10px] text-slate-400 font-bold">هزینه‌های سربار تخصیصی</span>
-                            <div className="flex items-baseline gap-1 mt-1 font-mono">
-                              <strong className="text-[13px] font-black text-white font-mono">{formatWithCommas(Math.round(fullCalculatedCOGSMap[selectedProductId].overheadCost))}</strong>
-                              <span className="text-[9px] text-slate-500">ریال</span>
-                            </div>
-                            <div className="pt-2 border-t border-slate-850/80 flex items-center justify-between text-[9px] text-slate-450">
-                              <span>سهم از کل:</span>
-                              <span className="font-mono text-slate-300 font-bold">
-                                {fullCalculatedCOGSMap[selectedProductId].totalCOGSPrice > 0 
-                                  ? ((fullCalculatedCOGSMap[selectedProductId].overheadCost / fullCalculatedCOGSMap[selectedProductId].totalCOGSPrice) * 100).toFixed(0) 
-                                  : 0}%
-                              </span>
-                            </div>
-                          </div>
-
-                          {/* Card 5: FINAL SYSTEM COST BASE & PROFITABILITY LEVEL ASSESSMENT */}
-                          {(() => {
-                            const finalPrice = fullCalculatedCOGSMap[selectedProductId].totalCOGSPrice;
-                            const salePrice = selectedProductData.salePrice;
-                            const nominalProfit = salePrice - finalPrice;
-                            const marginPercent = salePrice > 0 ? (nominalProfit / salePrice) * 100 : 0;
-
-                            let badgeColor = 'text-emerald-400 bg-emerald-950/40 border-emerald-500/20';
-                            let statusText = `سودآور عالی (${toPersianDigits(marginPercent.toFixed(0))}٪)`;
-                            if (salePrice <= 0) {
-                              badgeColor = 'text-slate-400 bg-slate-800/60 border-slate-700';
-                              statusText = 'قیمت فروش ثبت نشده';
-                            } else if (nominalProfit < 0) {
-                              badgeColor = 'text-rose-400 bg-rose-950/40 border-rose-500/20';
-                              statusText = 'فروش در زیان ⚠️';
-                            } else if (marginPercent < 15) {
-                              badgeColor = 'text-amber-400 bg-amber-950/40 border-amber-500/20';
-                              statusText = `حاشیه سود پایین (${toPersianDigits(marginPercent.toFixed(0))}٪)`;
-                            }
-
-                            return (
-                              <div className="p-3 bg-gradient-to-br from-slate-900 to-rose-950/30 border border-rose-500/10 rounded-2xl space-y-2 col-span-1 md:col-span-1">
-                                <span className="block text-[10px] text-rose-300 font-black">بهای تمام‌شده مصوب</span>
-                                <div className="flex items-baseline gap-1 mt-1 font-mono">
-                                  <strong className="text-[13.5px] font-black text-rose-400 font-mono">{formatWithCommas(Math.round(finalPrice))}</strong>
-                                  <span className="text-[8px] text-slate-400">ریال</span>
-                                </div>
-                                <div className="pt-2 border-t border-rose-900/40 text-[9px] flex flex-wrap gap-1">
-                                  <span className={`px-1.5 py-0.5 rounded border text-[8px] ${badgeColor}`}>{statusText}</span>
-                                </div>
-                              </div>
-                            );
-                          })()}
-
-                        </div>
-
-                        {/* Interactive Visual cost visualizer split bar (custom progress) */}
-                        {fullCalculatedCOGSMap[selectedProductId].totalCOGSPrice > 0 && (
-                          <div className="bg-slate-900/60 p-3.5 rounded-2xl border border-slate-850">
-                            <div className="flex justify-between items-center text-[10px] text-slate-450 mb-2">
-                              <span>توزیع بصری سرفصل‌های هزینه ورودی:</span>
-                              <div className="flex gap-3 font-mono">
-                                <span className="flex items-center gap-1"><span className="h-2 w-2 bg-indigo-500 rounded-sm"></span>مواد: {((fullCalculatedCOGSMap[selectedProductId].materialCost / fullCalculatedCOGSMap[selectedProductId].totalCOGSPrice) * 100).toFixed(0)}%</span>
-                                <span className="flex items-center gap-1"><span className="h-2 w-2 bg-emerald-500 rounded-sm"></span>حقوق مستقیم: {((fullCalculatedCOGSMap[selectedProductId].directLabor / fullCalculatedCOGSMap[selectedProductId].totalCOGSPrice) * 100).toFixed(0)}%</span>
-                                <span className="flex items-center gap-1"><span className="h-2 w-2 bg-blue-500 rounded-sm"></span>حقوق مشترک: {((fullCalculatedCOGSMap[selectedProductId].sharedLabor / fullCalculatedCOGSMap[selectedProductId].totalCOGSPrice) * 100).toFixed(0)}%</span>
-                                <span className="flex items-center gap-1"><span className="h-2 w-2 bg-amber-500 rounded-sm"></span>سربار غیرمستقیم: {((fullCalculatedCOGSMap[selectedProductId].overheadCost / fullCalculatedCOGSMap[selectedProductId].totalCOGSPrice) * 100).toFixed(0)}%</span>
-                              </div>
-                            </div>
-                            <div className="w-full h-3 rounded-full overflow-hidden bg-slate-950 flex">
-                              <div 
-                                style={{ width: `${(fullCalculatedCOGSMap[selectedProductId].materialCost / fullCalculatedCOGSMap[selectedProductId].totalCOGSPrice) * 100}%` }} 
-                                className="bg-indigo-500 h-full transition-all"
-                                title="سهم مواد اولیه"
-                              />
-                              <div 
-                                style={{ width: `${(fullCalculatedCOGSMap[selectedProductId].directLabor / fullCalculatedCOGSMap[selectedProductId].totalCOGSPrice) * 100}%` }} 
-                                className="bg-emerald-500 h-full transition-all"
-                                title="سهم حقوق مستقیم"
-                              />
-                              <div 
-                                style={{ width: `${(fullCalculatedCOGSMap[selectedProductId].sharedLabor / fullCalculatedCOGSMap[selectedProductId].totalCOGSPrice) * 100}%` }} 
-                                className="bg-blue-500 h-full transition-all"
-                                title="سهم حقوق مشترک"
-                              />
-                              <div 
-                                style={{ width: `${(fullCalculatedCOGSMap[selectedProductId].overheadCost / fullCalculatedCOGSMap[selectedProductId].totalCOGSPrice) * 100}%` }} 
-                                className="bg-amber-500 h-full transition-all"
-                                title="سهم سربار ساخت"
-                              />
-                            </div>
-                            
-                            {/* BOM Recipe Weight and Cost Summary Display */}
-                            {(() => {
-                              if (!activeFormulaData || !activeFormulaData.ingredients || activeFormulaData.ingredients.length === 0) return null;
-                              
-                              // calculate weight
-                              const totalWeight = activeFormulaData.ingredients.reduce((sum, ing) => {
-                                const resolved = resolveMaterialByKey(ing.rawMaterialId);
-                                const item = resolved.item || resolved.wip;
-                                if (!item) return sum;
-
-                                let weightInGrams = 0;
-                                if (resolved.wip) {
-                                  if (resolved.wip.unit === 'کیلو') {
-                                    weightInGrams = ing.quantity;
-                                  }
-                                } else if (resolved.item) {
-                                  const profile = resolveItemCogsProfile(resolved.item, findMaterialConversion(ing.rawMaterialId, resolved.item));
-                                  weightInGrams = computeIngredientWeightGrams(ing.quantity, profile.consumptionUnit);
-                                }
-                                return sum + weightInGrams;
-                              }, 0);
-
-                              return (
-                                <div className="mt-3.5 pt-3 border-t border-slate-850/60 flex flex-col gap-3">
-                                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                                    <div className="flex items-center gap-1.5 text-slate-350">
-                                      <Coffee className="h-4.5 w-4.5 text-indigo-400" />
-                                      <span>سرجمع فرمول پخت کالا (BOM):</span>
-                                    </div>
-                                    <div className="flex flex-wrap gap-2 items-center">
-                                      {totalWeight > 0 && (
-                                        <span className="bg-rose-500/10 text-rose-400 border border-rose-500/20 px-2.5 py-1 rounded-xl font-mono text-center text-xs font-black">
-                                          وزن کل فرمول: {toPersianDigits(totalWeight.toFixed(totalWeight % 1 === 0 ? 0 : 2))} گرم
-                                        </span>
-                                      )}
-                                      <span className="bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 px-2.5 py-1 rounded-xl font-mono text-center text-xs font-black">
-                                        بهای کل مواد خام: {formatWithCommas(Math.round(fullCalculatedCOGSMap[selectedProductId].materialCost))} ریال
-                                      </span>
-                                    </div>
-                                  </div>
-
-                                  {selectedProductData && (
-                                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-slate-900/60 p-3 rounded-xl border border-slate-850/80">
-                                      <div className="flex flex-col gap-0.5">
-                                        <span className="text-[11px] font-bold text-slate-350 flex items-center gap-1.5">
-                                          <Scale className="h-3.5 w-3.5 text-indigo-400" />
-                                          وزن بسته‌بندی نهایی فرآورده (کاتالوگ):
-                                        </span>
-                                        <p className="text-[9.5px] text-slate-500">
-                                          وزن خالص هر واحد فروش کالا جهت درج در شناسنامه فنی و فرمولاسیون
-                                        </p>
-                                      </div>
-                                      
-                                      <div className="flex items-center gap-2">
-                                        {isEditingWeight ? (
-                                          <div className="flex items-center gap-1 bg-slate-950 px-2 py-1 rounded-lg border border-indigo-500/40">
-                                            <input
-                                              type="number"
-                                              value={tempWeight}
-                                              onChange={(e) => setTempWeight(e.target.value)}
-                                              className="w-16 bg-transparent text-left font-mono font-bold text-xs text-indigo-400 focus:outline-none ml-1 placeholder-slate-600"
-                                              placeholder="مثلا ۷۵۰"
-                                              autoFocus
-                                              onKeyDown={(e) => {
-                                                if (e.key === 'Enter') {
-                                                  e.preventDefault();
-                                                  handleSaveWeight();
-                                                } else if (e.key === 'Escape') {
-                                                  setIsEditingWeight(false);
-                                                }
-                                              }}
-                                            />
-                                            <span className="text-[9px] font-bold text-slate-500 font-sans">گرم</span>
-                                            <div className="border-r border-slate-800 h-3 mx-1"></div>
-                                            <button
-                                              type="button"
-                                              onClick={handleSaveWeight}
-                                              className="p-1 hover:bg-slate-900 rounded text-emerald-500 hover:text-emerald-400 cursor-pointer"
-                                              title="ذخیره وزن"
-                                            >
-                                              <Check className="h-3 w-3" />
-                                            </button>
-                                            <button
-                                              type="button"
-                                              onClick={() => setIsEditingWeight(false)}
-                                              className="p-1 hover:bg-slate-900 rounded text-rose-500 hover:text-rose-400 cursor-pointer"
-                                              title="انصراف"
-                                            >
-                                              <X className="h-3 w-3" />
-                                            </button>
-                                          </div>
-                                        ) : (
-                                          <div className="flex items-center gap-1.5">
-                                            <span className="text-xs font-black text-indigo-300 font-mono bg-indigo-500/10 border border-indigo-500/20 px-2.5 py-1 rounded-lg tracking-wide">
-                                              {selectedProductData.weight ? toPersianDigits(selectedProductData.weight) : toPersianDigits(0)} <span className="text-[10px] font-bold text-indigo-450">گرم</span>
-                                            </span>
-                                            <button
-                                              type="button"
-                                              onClick={() => {
-                                                setTempWeight(selectedProductData.weight ? String(selectedProductData.weight) : '');
-                                                setIsEditingWeight(true);
-                                              }}
-                                              className="p-1.5 hover:bg-slate-800 bg-slate-900/40 border border-slate-800/80 rounded-lg text-slate-450 hover:text-indigo-400 hover:border-indigo-500/30 transition-all cursor-pointer flex items-center gap-1"
-                                              title="اصلاح وزن خالص این محصول"
-                                            >
-                                              <Edit className="h-3 w-3" />
-                                              <span className="text-[9px] font-bold">اصلاح وزن</span>
-                                            </button>
-                                          </div>
-                                        )}
-                                      </div>
-                                    </div>
-                                  )}
-                                </div>
-                              );
-                            })()}
-                            
-                            {/* Gross Profit Margin Indicator widget */}
-                            {(() => {
-                              const finalPrice = fullCalculatedCOGSMap[selectedProductId].totalCOGSPrice;
-                              const salePrice = selectedProductData.salePrice;
-                              const marginPct = salePrice > 0 ? ((salePrice - finalPrice) / salePrice) * 100 : 0;
-                              return (
-                                <div className="mt-3 pt-3 border-t border-slate-850 flex flex-wrap items-center justify-between text-xs">
-                                  <span className="text-slate-400">تحلیل حاشیه سود کارگاه (Gross Margin):</span>
-                                  <div className="flex items-center gap-3">
-                                    <span className="text-slate-400">حجم حاشیه سود ریالی: <strong className="font-mono text-slate-100">{formatWithCommas(Math.round(salePrice - finalPrice))} ریال</strong></span>
-                                    <span className="px-2 py-0.5 rounded-full text-[10px] font-black font-mono shadow-md flex items-center gap-1 bg-slate-900 border border-slate-800">
-                                      {marginPct > 0 ? (
-                                        <>
-                                          <TrendingUp className="h-3 w-3 text-emerald-400" />
-                                          <span className="text-emerald-400">+{marginPct.toFixed(1)}% سود ناخالص</span>
-                                        </>
-                                      ) : (
-                                        <>
-                                          <TrendingDown className="h-3 w-3 text-rose-405" />
-                                          <span className="text-rose-400">{marginPct.toFixed(1)}% زیان ناخالص</span>
-                                        </>
-                                      )}
-                                    </span>
-                                  </div>
-                                </div>
-                              );
-                            })()}
-                          </div>
-                        )}
-                      </div>
-                    )}
-
-                    {/* RESALE DIRECT ITEM LINKER vs FORMULATION BUILDER (PRODUCED & REPACKAGED) */}
+                    {/* BLOCK 1: COMPACT PRODUCT HEADER, GROSS MARGIN & PRIMARY ACTIONS + CATALOG WEIGHT */}
                     {(() => {
                       const selHasFormula = Boolean(activeFormulaData && activeFormulaData.ingredients.length > 0);
                       const selSupplyType = getProductSupplyType(selectedProductData, selHasFormula);
+                      const isDirectResale = selSupplyType === 'resale';
+                      const linkedItem = selectedProductData.linkedItemId ? rawItemById[selectedProductData.linkedItemId] : undefined;
+                      const activeBatches = isDirectResale ? getActiveConsumerPriceBatches(selectedProductData) : [];
+                      const headerCogs = fullCalculatedCOGSMap[selectedProductId];
+                      const headerFinalPrice = headerCogs ? headerCogs.totalCOGSPrice : 0;
+                      const headerSalePrice = selectedProductData.salePrice;
+                      const headerNominalProfit = headerSalePrice - headerFinalPrice;
+                      const headerMarginPct = headerSalePrice > 0 ? (headerNominalProfit / headerSalePrice) * 100 : 0;
+
+                      return (
+                        <div className="flex flex-col gap-3.5 border-b border-slate-800 pb-4">
+                          {/* Top Row: Product Identity & Primary Actions */}
+                          <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
+                            <div className="flex items-center gap-2 flex-wrap min-w-0 flex-1">
+                              <Calculator className="h-5 w-5 text-rose-500 shrink-0" />
+                              <h2 className="text-base sm:text-lg font-black text-slate-100">{selectedProductData.name}</h2>
+                              <span className="text-[10px] bg-slate-950 border border-slate-800 px-2 py-0.5 rounded-md font-mono text-slate-300">
+                                کد: {toPersianDigits(selectedProductData.code)}
+                              </span>
+                              {selectedProductData.accountId ? (
+                                <span className="text-[10px] bg-emerald-950/40 border border-emerald-500/30 px-2 py-0.5 rounded-md font-mono text-emerald-300">
+                                  معین: {toPersianDigits(selectedProductData.accountId)}
+                                </span>
+                              ) : (
+                                <span className="text-[10px] bg-amber-950/40 border border-amber-500/30 px-2 py-0.5 rounded-md text-amber-300">
+                                  بدون کد معین
+                                </span>
+                              )}
+                              <select
+                                value={selSupplyType}
+                                onChange={(e) => handleSetProductSupplyType(selectedProductData.id, e.target.value as ProductSupplyType)}
+                                className="text-[10.5px] px-2.5 py-0.5 rounded-md border border-slate-800 bg-slate-950 hover:bg-slate-800 text-slate-200 font-bold cursor-pointer focus:outline-none focus:border-rose-500 transition-colors"
+                                title="تغییر سریع نوع تامین محصول"
+                              >
+                                <option value="produced">{PRODUCT_SUPPLY_TYPE_LABELS.produced}</option>
+                                <option value="resale">{PRODUCT_SUPPLY_TYPE_LABELS.resale}</option>
+                                <option value="repackaged">{PRODUCT_SUPPLY_TYPE_LABELS.repackaged}</option>
+                              </select>
+                              {isDirectResale && linkedItem && (
+                                <span className="text-[10px] text-sky-300 font-bold bg-sky-950/30 border border-sky-500/30 px-2 py-0.5 rounded-md">
+                                  متصل به: {linkedItem.name}
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="flex flex-wrap gap-2 w-full sm:w-auto shrink-0">
+                              {!isDirectResale && selHasFormula && (
+                                <button
+                                  type="button"
+                                  onClick={printFormulationReport}
+                                  className="flex-1 sm:flex-none px-3.5 py-2 bg-slate-950 hover:bg-slate-800 text-slate-200 hover:text-white border border-slate-800 rounded-xl text-[11px] font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer"
+                                >
+                                  <Printer className="h-4 w-4 text-emerald-400 shrink-0" />
+                                  <span>چاپ گزارش</span>
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={applyCogsPricesToProductCatalog}
+                                className="flex-1 sm:flex-none px-3.5 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-[11px] font-bold transition-all shadow-md shadow-rose-600/15 flex items-center justify-center gap-1.5 cursor-pointer"
+                              >
+                                <CheckCircle className="h-4 w-4 shrink-0" />
+                                <span>ثبت بها در کاتالوگ</span>
+                              </button>
+                            </div>
+                          </div>
+
+                          {/* Divided Organized Key Metadata Strip: Sale Unit | Approved Price | Approved COGS | Merged Gross Profit & % | Catalog Weight */}
+                          <div className="border-t border-slate-800 pt-3 grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-5 gap-2.5">
+                            {/* 1. Sale Unit */}
+                            <div className="min-w-0 bg-slate-950/70 border border-slate-800/80 rounded-xl px-3 py-2.5 flex flex-col justify-between gap-1">
+                              <span className="text-[10.5px] text-slate-400 font-bold leading-snug">واحد فروش</span>
+                              <span className="text-xs font-black text-slate-100 leading-snug">{selectedProductData.unit}</span>
+                            </div>
+
+                            {/* 2. Approved Sale Price */}
+                            <div className="min-w-0 bg-slate-950/70 border border-slate-800/80 rounded-xl px-3 py-2.5 flex flex-col justify-between gap-1">
+                              <span className="text-[10.5px] text-slate-400 font-bold leading-snug">قیمت فروش مصوب</span>
+                              <div className="flex flex-wrap items-baseline gap-x-1 gap-y-0.5 font-mono">
+                                <strong className="text-xs font-black text-cyan-400 break-all">
+                                  {formatWithCommas(selectedProductData.salePrice)}
+                                </strong>
+                                <span className="text-[9.5px] text-slate-500">ریال</span>
+                              </div>
+                            </div>
+
+                            {/* 3. Approved COGS (right after Approved Sale Price) */}
+                            <div className="min-w-0 bg-slate-950/70 border border-slate-800/80 rounded-xl px-3 py-2.5 flex flex-col justify-between gap-1">
+                              <span className="text-[10.5px] text-slate-100 font-black leading-snug">بهای تمام‌شده مصوب</span>
+                              <div className="flex flex-wrap items-baseline gap-x-1 gap-y-0.5 font-mono">
+                                <strong className="text-xs font-black text-slate-100 break-all">
+                                  {formatWithCommas(Math.round(headerFinalPrice))}
+                                </strong>
+                                <span className="text-[9.5px] text-slate-500">ریال</span>
+                              </div>
+                            </div>
+
+                            {/* 4. Merged Gross Profit (Rial + %) */}
+                            <div className="min-w-0 bg-slate-950/70 border border-slate-800/80 rounded-xl px-3 py-2.5 flex flex-col justify-between gap-1">
+                              <div className="flex items-center justify-between gap-1 flex-wrap">
+                                <span className="text-[10.5px] text-slate-400 font-bold leading-snug">سود ناخالص</span>
+                                {headerCogs && (
+                                  <span className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md font-mono text-[10px] font-black border ${
+                                    headerMarginPct >= 0
+                                      ? 'text-emerald-400 bg-emerald-950/40 border-emerald-500/25'
+                                      : 'text-rose-400 bg-rose-950/40 border-rose-500/25'
+                                  }`}>
+                                    {headerMarginPct >= 0 ? (
+                                      <TrendingUp className="h-3 w-3 shrink-0" />
+                                    ) : (
+                                      <TrendingDown className="h-3 w-3 shrink-0" />
+                                    )}
+                                    <span>{headerMarginPct >= 0 ? '+' : ''}{toPersianDigits(headerMarginPct.toFixed(1))}٪</span>
+                                  </span>
+                                )}
+                              </div>
+                              <div className="flex flex-wrap items-baseline gap-x-1 gap-y-0.5 font-mono">
+                                <strong className={`text-xs font-black break-all ${headerNominalProfit >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                                  {headerCogs ? formatWithCommas(Math.round(headerNominalProfit)) : '۰'}
+                                </strong>
+                                <span className="text-[9.5px] text-slate-500">ریال</span>
+                              </div>
+                            </div>
+
+                            {/* 5. Catalog Weight (or Consumer Price for Direct Resale) */}
+                            {!isDirectResale ? (
+                              <div className="col-span-2 sm:col-span-2 xl:col-span-1 min-w-0 bg-slate-950/70 border border-slate-800/80 rounded-xl px-3 py-2.5 flex flex-col justify-between gap-1">
+                                <div className="flex items-center justify-between gap-1">
+                                  <span className="text-[10.5px] text-slate-400 font-bold flex items-center gap-1 leading-snug">
+                                    <Scale className="h-3 w-3 text-cyan-400 shrink-0" />
+                                    <span>وزن کاتالوگ</span>
+                                  </span>
+                                  {!isEditingWeight && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setTempWeight(selectedProductData.weight ? String(selectedProductData.weight) : '');
+                                        setIsEditingWeight(true);
+                                      }}
+                                      className="p-0.5 hover:bg-slate-800 rounded text-slate-400 hover:text-cyan-300 transition-colors cursor-pointer shrink-0"
+                                      title="اصلاح وزن خالص کاتالوگ محصول"
+                                    >
+                                      <Edit className="h-3 w-3" />
+                                    </button>
+                                  )}
+                                </div>
+                                {isEditingWeight ? (
+                                  <div className="flex items-center gap-1">
+                                    <input
+                                      type="number"
+                                      value={tempWeight}
+                                      onChange={(e) => setTempWeight(e.target.value)}
+                                      className="w-full min-w-0 bg-slate-900 border border-cyan-500/50 rounded px-1.5 py-0.5 text-left font-mono font-bold text-xs text-cyan-300 focus:outline-none"
+                                      placeholder="۷۵۰"
+                                      autoFocus
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter') {
+                                          e.preventDefault();
+                                          handleSaveWeight();
+                                        } else if (e.key === 'Escape') {
+                                          setIsEditingWeight(false);
+                                        }
+                                      }}
+                                    />
+                                    <button
+                                      type="button"
+                                      onClick={handleSaveWeight}
+                                      className="p-1 hover:bg-slate-800 rounded text-emerald-400 cursor-pointer shrink-0"
+                                      title="ذخیره وزن کاتالوگ"
+                                    >
+                                      <Check className="h-3 w-3" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setIsEditingWeight(false)}
+                                      className="p-1 hover:bg-slate-800 rounded text-rose-400 cursor-pointer shrink-0"
+                                      title="انصراف"
+                                    >
+                                      <X className="h-3 w-3" />
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <div className="flex flex-wrap items-baseline gap-x-1 gap-y-0.5 font-mono">
+                                    <strong className="text-xs font-black text-cyan-400">
+                                      {toPersianDigits(selectedProductData.weight || 0)}
+                                    </strong>
+                                    <span className="text-[9.5px] text-slate-500">گرم</span>
+                                  </div>
+                                )}
+                              </div>
+                            ) : (
+                              <div className="col-span-2 sm:col-span-2 xl:col-span-1 min-w-0 bg-slate-950/70 border border-slate-800/80 rounded-xl px-3 py-2.5 flex flex-col justify-between gap-1">
+                                <span className="text-[10.5px] text-slate-400 font-bold leading-snug">قیمت مصرف‌کننده فعال</span>
+                                <span className="text-xs font-black font-mono text-sky-300 break-words leading-snug">
+                                  {activeBatches.length > 0
+                                    ? `${activeBatches.map(b => formatWithCommas(b.price)).join(' / ')} ریال`
+                                    : 'ثبت نشده'}
+                                </span>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })()}
+
+                    {/* BLOCK 2: COMPACT COGS BREAKDOWN & VISUAL COST SPLIT */}
+                    {fullCalculatedCOGSMap[selectedProductId] && (() => {
+                      const cogs = fullCalculatedCOGSMap[selectedProductId];
+                      const finalPrice = cogs.totalCOGSPrice;
+                      const salePrice = selectedProductData.salePrice;
+                      const nominalProfit = salePrice - finalPrice;
+                      const marginPct = salePrice > 0 ? (nominalProfit / salePrice) * 100 : 0;
+
+                      const selHasFormula = Boolean(activeFormulaData && activeFormulaData.ingredients.length > 0);
+                      const selSupplyType = getProductSupplyType(selectedProductData, selHasFormula);
+                      const isDirectResale = selSupplyType === 'resale';
+                      const hasLinkedCatalogPrice = Boolean(isDirectResale && selectedProductData.linkedItemId && rawItemById[selectedProductData.linkedItemId]);
+                      const canManualEditBase = !hasLinkedCatalogPrice && (isDirectResale || !selHasFormula);
+
+                      const pct = (val: number) => (finalPrice > 0 ? ((val / finalPrice) * 100).toFixed(0) : '0');
+
+                      let badgeColor = 'text-emerald-400 bg-emerald-950/40 border-emerald-500/25';
+                      let statusText = `سودآور (${toPersianDigits(marginPct.toFixed(0))}٪)`;
+                      if (salePrice <= 0) {
+                        badgeColor = 'text-slate-400 bg-slate-800/60 border-slate-700';
+                        statusText = 'بدون قیمت فروش';
+                      } else if (nominalProfit < 0) {
+                        badgeColor = 'text-rose-400 bg-rose-950/40 border-rose-500/25';
+                        statusText = 'فروش در زیان';
+                      } else if (marginPct < 15) {
+                        badgeColor = 'text-amber-400 bg-amber-950/40 border-amber-500/25';
+                        statusText = `حاشیه پایین (${toPersianDigits(marginPct.toFixed(0))}٪)`;
+                      }
+
+                      const bomTotalWeight = (activeFormulaData?.ingredients || []).reduce((sum, ing) => {
+                        const resolved = resolveMaterialByKey(ing.rawMaterialId);
+                        const item = resolved.item || resolved.wip;
+                        if (!item) return sum;
+                        if (resolved.wip) {
+                          return sum + (resolved.wip.unit === 'کیلو' ? ing.quantity : 0);
+                        }
+                        if (resolved.item) {
+                          const profile = resolveItemCogsProfile(resolved.item, findMaterialConversion(ing.rawMaterialId, resolved.item));
+                          return sum + computeIngredientWeightGrams(ing.quantity, profile.consumptionUnit);
+                        }
+                        return sum;
+                      }, 0);
+
+                      return (
+                        <div className="space-y-3">
+                          {/* 5-Card COGS Strip (Spacious responsive grid so every label & value fits completely without clipping) */}
+                          <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-5 gap-2.5">
+                            {/* Card 1: Material / Base Cost */}
+                            <div className="min-w-0 p-3 bg-slate-950/70 border border-slate-800/80 rounded-2xl flex flex-col justify-between gap-2 hover:border-slate-700 transition-colors">
+                              <div className="space-y-1.5">
+                                <div className="flex items-start justify-between gap-1">
+                                  <span className="text-[10.5px] text-slate-400 font-bold leading-snug">
+                                    {isDirectResale
+                                      ? 'بهای خرید کالا'
+                                      : selHasFormula
+                                        ? selSupplyType === 'repackaged'
+                                          ? 'بهای مواد (تبدیلی)'
+                                          : 'بهای مواد خام'
+                                        : 'بهای پایه کالا'}
+                                  </span>
+                                  {canManualEditBase && !isEditingPurchaseCost && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setTempPurchaseCost(String(getPurchasedBaseCost(selectedProductData)));
+                                        setIsEditingPurchaseCost(true);
+                                      }}
+                                      className="text-[9.5px] text-cyan-400 hover:text-cyan-300 font-bold cursor-pointer shrink-0"
+                                      title="اصلاح بهای پایه کالا"
+                                    >
+                                      ویرایش
+                                    </button>
+                                  )}
+                                </div>
+                                {isEditingPurchaseCost && canManualEditBase ? (
+                                  <div className="flex items-center gap-1">
+                                    <input
+                                      type="text"
+                                      inputMode="numeric"
+                                      value={tempPurchaseCost}
+                                      onChange={(e) => setTempPurchaseCost(e.target.value)}
+                                      onKeyDown={(e) => {
+                                        if (e.key === 'Enter') handleSavePurchaseCost();
+                                        if (e.key === 'Escape') setIsEditingPurchaseCost(false);
+                                      }}
+                                      className="w-full min-w-0 px-2 py-1 rounded-lg bg-slate-900 border border-cyan-500/60 text-xs font-mono text-white focus:outline-none"
+                                      autoFocus
+                                    />
+                                    <button
+                                      type="button"
+                                      onClick={handleSavePurchaseCost}
+                                      className="px-2 py-1 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-[10px] font-bold cursor-pointer shrink-0"
+                                    >
+                                      ثبت
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <div className="flex flex-wrap items-baseline gap-x-1 gap-y-0.5 font-mono">
+                                    <strong className="text-sm font-black text-slate-100 break-all">{formatWithCommas(Math.round(cogs.materialCost))}</strong>
+                                    <span className="text-[9.5px] text-slate-500">ریال</span>
+                                  </div>
+                                )}
+                              </div>
+                              <div className="pt-1.5 border-t border-slate-800/80 flex items-center justify-between text-[10px] text-slate-400">
+                                <span className="flex items-center gap-1"><span className="h-1.5 w-1.5 rounded-full bg-indigo-500 shrink-0" />سهم:</span>
+                                <span className="font-mono text-slate-200 font-bold">{toPersianDigits(pct(cogs.materialCost))}٪</span>
+                              </div>
+                            </div>
+
+                            {/* Card 2: Direct Labor */}
+                            <div className="min-w-0 p-3 bg-slate-950/70 border border-slate-800/80 rounded-2xl flex flex-col justify-between gap-2 hover:border-slate-700 transition-colors">
+                              <div className="space-y-1.5">
+                                <span className="block text-[10.5px] text-emerald-400 font-bold leading-snug">حقوق مستقیم دپارتمان</span>
+                                <div className="flex flex-wrap items-baseline gap-x-1 gap-y-0.5 font-mono">
+                                  <strong className="text-sm font-black text-slate-100 break-all">{formatWithCommas(Math.round(cogs.directLabor))}</strong>
+                                  <span className="text-[9.5px] text-slate-500">ریال</span>
+                                </div>
+                              </div>
+                              <div className="pt-1.5 border-t border-slate-800/80 flex items-center justify-between text-[10px] text-slate-400">
+                                <span className="flex items-center gap-1"><span className="h-1.5 w-1.5 rounded-full bg-emerald-500 shrink-0" />سهم:</span>
+                                <span className="font-mono text-slate-200 font-bold">{toPersianDigits(pct(cogs.directLabor))}٪</span>
+                              </div>
+                            </div>
+
+                            {/* Card 3: Shared Labor */}
+                            <div className="min-w-0 p-3 bg-slate-950/70 border border-slate-800/80 rounded-2xl flex flex-col justify-between gap-2 hover:border-slate-700 transition-colors">
+                              <div className="space-y-1.5">
+                                <span className="block text-[10.5px] text-cyan-400 font-bold leading-snug">سهم حقوق مشترک</span>
+                                <div className="flex flex-wrap items-baseline gap-x-1 gap-y-0.5 font-mono">
+                                  <strong className="text-sm font-black text-slate-100 break-all">{formatWithCommas(Math.round(cogs.sharedLabor))}</strong>
+                                  <span className="text-[9.5px] text-slate-500">ریال</span>
+                                </div>
+                              </div>
+                              <div className="pt-1.5 border-t border-slate-800/80 flex items-center justify-between text-[10px] text-slate-400">
+                                <span className="flex items-center gap-1"><span className="h-1.5 w-1.5 rounded-full bg-cyan-500 shrink-0" />سهم:</span>
+                                <span className="font-mono text-slate-200 font-bold">{toPersianDigits(pct(cogs.sharedLabor))}٪</span>
+                              </div>
+                            </div>
+
+                            {/* Card 4: Overhead */}
+                            <div className="min-w-0 p-3 bg-slate-950/70 border border-slate-800/80 rounded-2xl flex flex-col justify-between gap-2 hover:border-slate-700 transition-colors">
+                              <div className="space-y-1.5">
+                                <span className="block text-[10.5px] text-amber-400 font-bold leading-snug">سربار تخصیصی</span>
+                                <div className="flex flex-wrap items-baseline gap-x-1 gap-y-0.5 font-mono">
+                                  <strong className="text-sm font-black text-slate-100 break-all">{formatWithCommas(Math.round(cogs.overheadCost))}</strong>
+                                  <span className="text-[9.5px] text-slate-500">ریال</span>
+                                </div>
+                              </div>
+                              <div className="pt-1.5 border-t border-slate-800/80 flex items-center justify-between text-[10px] text-slate-400">
+                                <span className="flex items-center gap-1"><span className="h-1.5 w-1.5 rounded-full bg-amber-500 shrink-0" />سهم:</span>
+                                <span className="font-mono text-slate-200 font-bold">{toPersianDigits(pct(cogs.overheadCost))}٪</span>
+                              </div>
+                            </div>
+
+                            {/* Card 5: Final COGS (Retained as requested, same surface & dark-ink text hierarchy as cards 1-4) */}
+                            <div className="col-span-2 sm:col-span-2 xl:col-span-1 min-w-0 p-3 bg-slate-950/70 border border-slate-800/80 rounded-2xl flex flex-col justify-between gap-2 hover:border-slate-700 transition-colors">
+                              <div className="space-y-1.5">
+                                <span className="block text-[10.5px] text-slate-100 font-black leading-snug">بهای تمام‌شده مصوب</span>
+                                <div className="flex flex-wrap items-baseline gap-x-1 gap-y-0.5 font-mono">
+                                  <strong className="text-sm font-black text-slate-100 break-all">{formatWithCommas(Math.round(finalPrice))}</strong>
+                                  <span className="text-[9.5px] text-slate-500">ریال</span>
+                                </div>
+                              </div>
+                              <div className="pt-1.5 border-t border-slate-800/80 flex items-center justify-between">
+                                <span className={`px-1.5 py-0.5 rounded border text-[9.5px] font-bold leading-snug ${badgeColor}`}>{statusText}</span>
+                              </div>
+                            </div>
+                          </div>
+
+                          {/* Slim Visual Cost Split Bar + BOM Weight */}
+                          {(finalPrice > 0 || bomTotalWeight > 0) && (
+                            <div className="bg-slate-950/70 px-3.5 py-2.5 rounded-2xl border border-slate-800/80 flex flex-col sm:flex-row sm:items-center gap-2.5">
+                              {finalPrice > 0 && (
+                                <div className="flex-1 h-2 rounded-full overflow-hidden bg-slate-900 flex">
+                                  <div style={{ width: `${(cogs.materialCost / finalPrice) * 100}%` }} className="bg-indigo-500 h-full transition-all" title="سهم مواد اولیه" />
+                                  <div style={{ width: `${(cogs.directLabor / finalPrice) * 100}%` }} className="bg-emerald-500 h-full transition-all" title="سهم حقوق مستقیم" />
+                                  <div style={{ width: `${(cogs.sharedLabor / finalPrice) * 100}%` }} className="bg-cyan-500 h-full transition-all" title="سهم حقوق مشترک" />
+                                  <div style={{ width: `${(cogs.overheadCost / finalPrice) * 100}%` }} className="bg-amber-500 h-full transition-all" title="سهم سربار ساخت" />
+                                </div>
+                              )}
+                              {bomTotalWeight > 0 && (
+                                <span className="text-[11px] text-slate-400 whitespace-nowrap shrink-0">
+                                  وزن کل فرمول (BOM):{' '}
+                                  <strong className="font-mono text-rose-400">
+                                    {toPersianDigits(bomTotalWeight.toFixed(bomTotalWeight % 1 === 0 ? 0 : 1))} گرم
+                                  </strong>
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
+
+                    {/* BLOCK 3: RESALE DIRECT ITEM LINKER vs UNIFIED FORMULATION WORKSPACE */}
+                    {(() => {
+                      const selHasFormula = Boolean(activeFormulaData && activeFormulaData.ingredients.length > 0);
+                      const selSupplyType = getProductSupplyType(selectedProductData, selHasFormula);
+
                       if (selSupplyType === 'resale') {
                         const linkedItem = selectedProductData.linkedItemId
                           ? rawItemById[selectedProductData.linkedItemId]
@@ -5478,6 +5974,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
                               </label>
                               <SearchableSelect
                                 id="cogs-resale-linked-item"
+                                variant="dark"
                                 value={selectedProductData.linkedItemId || ''}
                                 onChange={(val) => handleLinkResaleCatalogItem(selectedProductData.id, val)}
                                 options={rawItems.map(item => ({
@@ -5490,7 +5987,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
                             </div>
 
                             {linkedItem ? (
-                              <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 bg-slate-950/75 border border-sky-500/25 p-3.5 rounded-xl text-xs">
+                              <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 bg-slate-950/70 border border-sky-500/25 p-3.5 rounded-xl text-xs">
                                 <div>
                                   <span className="block text-[10px] text-slate-400">نام کالای متصل</span>
                                   <span className="font-extrabold text-white mt-0.5 block">{linkedItem.name}</span>
@@ -5526,634 +6023,727 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
                         );
                       }
 
+                      // Batch math helpers (strictly aligned with handleApplyBatchToFormula)
+                      const totalBatchWeight = batchIngredients.reduce((sum, item) => sum + item.quantity, 0);
+                      const effectiveTargetW =
+                        typeof batchTargetWeight === 'number' && batchTargetWeight > 0
+                          ? batchTargetWeight
+                          : selectedProductData?.weight || 1000;
+                      const isAutoOutputWeight = !(typeof batchOutputWeight === 'number' && batchOutputWeight > 0);
+                      const effectiveBatchBaseW =
+                        !isAutoOutputWeight
+                          ? Number(batchOutputWeight)
+                          : totalBatchWeight > 0
+                          ? totalBatchWeight
+                          : effectiveTargetW;
+                      const effectiveWastageP =
+                        typeof batchWastagePercent === 'number' && batchWastagePercent > 0 ? batchWastagePercent : 0;
+
+                      const filteredBatchIngredients = batchIngredients.filter(item => {
+                        if (!batchSearchQuery) return true;
+                        const res = resolveMaterialByKey(item.rawMaterialId);
+                        const rawMat = res.item || res.wip;
+                        if (!rawMat) return matchPersianString(item.rawMaterialId, batchSearchQuery);
+                        return (
+                          matchPersianString(rawMat.name, batchSearchQuery) ||
+                          matchPersianString(rawMat.code || '', batchSearchQuery) ||
+                          matchPersianString(rawMat.accountId || '', batchSearchQuery)
+                        );
+                      });
+
+                      const totalConvertedBaseAll =
+                        effectiveBatchBaseW > 0 ? (totalBatchWeight / effectiveBatchBaseW) * effectiveTargetW : 0;
+                      const totalConvertedFinalAll = totalConvertedBaseAll * (1 + effectiveWastageP / 100);
+                      const totalBatchRatioPctAll =
+                        effectiveBatchBaseW > 0 ? (totalBatchWeight / effectiveBatchBaseW) * 100 : 0;
+
+                      const bomCount = activeFormulaData?.ingredients?.length || 0;
+                      const batchCount = batchIngredients.length;
+
                       return (
-                        <div className="space-y-6">
+                        <div className="space-y-4">
                           {selSupplyType === 'repackaged' && (
-                            <div className="bg-violet-950/25 border border-violet-500/30 px-4 py-3 rounded-2xl flex flex-wrap items-center justify-between gap-2 text-xs">
+                            <div className="bg-violet-950/25 border border-violet-500/30 px-4 py-2.5 rounded-2xl flex flex-wrap items-center justify-between gap-2 text-xs">
                               <div className="flex items-center gap-2 font-extrabold text-violet-300">
                                 <Package className="h-4 w-4 text-violet-400 shrink-0" />
                                 <span>محصول خریداری (تبدیلی) — فرمول‌دار</span>
                               </div>
                               <span className="text-[11px] text-violet-200/85">
-                                در این حالت فرمول ساخت (مواد خریداری‌شده + اقلام بسته‌بندی) تعریف می‌شود؛ حقوق مستقیم صفر است و فقط حقوق مشترک + سربار اضافه می‌گردد.
+                                مواد خریداری‌شده و اقلام بسته‌بندی در فرمول ثبت می‌شوند؛ حقوق مستقیم صفر است و فقط حقوق مشترک + سربار اضافه می‌گردد.
                               </span>
                             </div>
                           )}
 
-                    {/* MULTIPLE FORMULAS SECTION */}
-                    <div className="bg-slate-900/60 p-4 rounded-2xl border border-slate-850 space-y-4">
-                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-2 border-b border-slate-800/60">
-                        <div className="flex items-center gap-2 text-right">
-                          <Layers className="h-4.5 w-4.5 text-rose-500" />
-                          <div>
-                            <h3 className="text-xs font-black text-slate-200">فرمول‌های ساخت موازی کالا (Formulations)</h3>
-                            <p className="text-[9.5px] text-slate-450">امکان ثبت چندین فرمول؛ یک فرمول به عنوان فعال (مبنای استخراج خودکار قیمت تمام‌شده) علامت‌گذاری می‌شود.</p>
-                          </div>
-                        </div>
-                        
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setNewFormulaName(`فرمول شماره ${toPersianDigits(productFormulas.length + 1)}`);
-                            setCloneCurrentFormula(true);
-                            setIsCreatingFormula(!isCreatingFormula);
-                          }}
-                          className="px-3.5 py-1.5 bg-rose-600/10 hover:bg-rose-600 border border-rose-500/30 text-rose-400 hover:text-white rounded-xl text-[10.5px] font-bold transition-all cursor-pointer flex items-center justify-center gap-1.5 self-end sm:self-auto"
-                        >
-                          <Plus className="h-3.5 w-3.5" />
-                          تعریف فرمول جدید
-                        </button>
-                      </div>
+                          {/* UNIFIED FORMULATION WORKSPACE CONTAINER (CustomerManagement color structure) */}
+                          <div className="bg-slate-950/40 border border-slate-800 rounded-2xl overflow-hidden">
+                            {/* TOP BAR: Parallel Formula Selector + Create & Copy Actions */}
+                            <div className="p-4 border-b border-slate-800 space-y-3 bg-slate-950/70">
+                              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                                <div className="flex items-center gap-2">
+                                  <Layers className="h-4 w-4 text-rose-500 shrink-0" />
+                                  <h3 className="text-xs font-black text-slate-100">فرمول‌های ساخت کالا</h3>
+                                </div>
 
-                      {/* Create New Formula Inline Form */}
-                      {isCreatingFormula && (
-                        <div className="bg-slate-950 p-4 rounded-xl border border-slate-850 space-y-3">
-                          <h4 className="text-[11px] font-bold text-slate-300">مشخصات فرمول متمم</h4>
-                          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 items-end">
-                            <div>
-                              <label className="text-[10px] text-slate-400 block mb-1">نام فرمول:</label>
-                              <input
-                                type="text"
-                                className="w-full p-2 border border-slate-800 rounded-lg text-xs bg-slate-900 text-white outline-none focus:border-rose-500"
-                                placeholder="مثلاً: فرمول اقتصادی، فرمول پرمیوم"
-                                value={newFormulaName}
-                                onChange={(e) => setNewFormulaName(e.target.value)}
-                              />
-                            </div>
-                            <div className="flex items-center h-10">
-                              <label className="flex items-center gap-2 text-xs text-slate-400 cursor-pointer select-none">
-                                <input
-                                  type="checkbox"
-                                  checked={cloneCurrentFormula}
-                                  onChange={(e) => setCloneCurrentFormula(e.target.checked)}
-                                  className="rounded border-slate-800 text-rose-600 focus:ring-rose-500 bg-slate-900 h-4 w-4"
-                                />
-                                کپی برداری از مواد فرمول فعلی
-                              </label>
-                            </div>
-                            <div className="flex gap-2">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  handleCreateNewFormula(newFormulaName, cloneCurrentFormula);
-                                  setIsCreatingFormula(false);
-                                }}
-                                className="flex-1 bg-rose-600 hover:bg-rose-700 text-white rounded-lg py-1.5 text-xs font-bold transition-all h-9 cursor-pointer"
-                              >
-                                ثبت فرمول
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setIsCreatingFormula(false)}
-                                className="px-3 bg-slate-800 hover:bg-slate-700 text-slate-350 rounded-lg py-1.5 text-xs font-bold transition-all h-9 cursor-pointer"
-                              >
-                                انصراف
-                              </button>
-                            </div>
-                          </div>
-                        </div>
-                      )}
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setShowCopyFormulaDrawer(prev => !prev);
+                                      setIsCreatingFormula(false);
+                                    }}
+                                    className={`px-3 py-1.5 rounded-xl text-[11px] font-bold transition-all cursor-pointer flex items-center gap-1.5 border ${
+                                      showCopyFormulaDrawer
+                                        ? 'bg-cyan-600/20 text-cyan-300 border-cyan-500/40'
+                                        : 'bg-slate-900 hover:bg-slate-800 text-slate-300 border-slate-800'
+                                    }`}
+                                  >
+                                    <Copy className="h-3.5 w-3.5 text-cyan-400" />
+                                    <span>کپی از کالای دیگر</span>
+                                  </button>
 
-                      {/* Formulas List Tabs */}
-                      <div className="flex flex-wrap gap-2.5">
-                        {productFormulas.length === 0 ? (
-                          <div className="text-slate-500 text-xs italic py-1 gap-1 flex items-center">
-                            <Info className="h-4 w-4" />
-                            هنوز فرمولی طراحی نشده است. اولین ماده مصرفی را اضافه کنید تا فرمول پیش‌فرض ساخته شود.
-                          </div>
-                        ) : (
-                          productFormulas.map((f, idx) => {
-                            const isCurrentSelected = activeFormulaData?.id === f.id;
-                            const isActiveCalculatedBasis = f.isActive || (!productFormulas.some(x => x.isActive) && idx === 0);
-                            return (
-                              <div
-                                key={f.id}
-                                className={`flex items-center rounded-xl p-0.5 border select-none transition-all ${
-                                  isCurrentSelected
-                                    ? 'bg-rose-950/20 border-rose-500/50 text-white'
-                                    : 'bg-slate-950/40 border-slate-850/70 text-slate-450 hover:border-slate-805 hover:text-slate-200'
-                                }`}
-                              >
-                                <button
-                                  type="button"
-                                  onClick={() => editingFormulaId !== f.id && setSelectedFormulaId(f.id)}
-                                  className={`px-3 py-1.5 text-xs font-semibold flex items-center gap-1.5 ${editingFormulaId === f.id ? 'cursor-default' : 'cursor-pointer'}`}
-                                >
-                                  <Layers className={`h-3.5 w-3.5 ${isCurrentSelected ? 'text-rose-500' : 'text-slate-550'}`} />
-                                  {editingFormulaId === f.id ? (
-                                    <input
-                                      type="text"
-                                      value={renamingValue}
-                                      onChange={(e) => setRenamingValue(e.target.value)}
-                                      className="bg-slate-900 border border-slate-700 text-white rounded px-1.5 py-0.5 text-xs tracking-wide focus:outline-none focus:border-rose-500 w-28 text-right font-medium"
-                                      onClick={(e) => e.stopPropagation()}
-                                      onMouseDown={(e) => e.stopPropagation()}
-                                      onPointerDown={(e) => e.stopPropagation()}
-                                      onKeyDown={(e) => {
-                                        if (e.key === 'Enter') {
-                                          e.preventDefault();
-                                          saveRenameFormula(f.id);
-                                        } else if (e.key === 'Escape') {
-                                          setEditingFormulaId(null);
-                                        }
-                                      }}
-                                      autoFocus
-                                    />
-                                  ) : (
-                                    <span>{f.name || `فرمول شماره ${toPersianDigits(idx + 1)}`}</span>
-                                  )}
-                                  {isActiveCalculatedBasis && editingFormulaId !== f.id && (
-                                    <span className="bg-emerald-500/15 border border-emerald-500/30 text-emerald-450 px-1.5 py-0.5 rounded text-[8px] font-black mr-1">
-                                      فرمول مبنا
-                                    </span>
-                                  )}
-                                </button>
-                                
-                                <div className="border-r border-slate-800/80 h-4 mr-1 pr-1 flex items-center gap-1">
-                                  {editingFormulaId === f.id ? (
-                                    <>
-                                      <button
-                                        type="button"
-                                        onClick={(e) => {
-                                          e.stopPropagation();
-                                          saveRenameFormula(f.id);
-                                        }}
-                                        title="ذخیره نام"
-                                        className="p-1 hover:bg-slate-800 rounded text-emerald-500 hover:text-emerald-400 transition-all cursor-pointer"
-                                      >
-                                        <Check className="h-3 w-3" />
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={(e) => {
-                                          e.stopPropagation();
-                                          setEditingFormulaId(null);
-                                        }}
-                                        title="انصراف"
-                                        className="p-1 hover:bg-slate-800 rounded text-rose-500 hover:text-rose-400 transition-all cursor-pointer"
-                                      >
-                                        <RefreshCcw className="h-3 w-3" />
-                                      </button>
-                                    </>
-                                  ) : (
-                                    <button
-                                      type="button"
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        handleRenameFormula(f.id, f.name || `فرمول شماره ${idx + 1}`);
-                                      }}
-                                      title="ویرایش نام فرمول"
-                                      className="p-1 hover:bg-slate-800 rounded text-slate-500 hover:text-indigo-400 transition-all cursor-pointer"
-                                    >
-                                      <Edit className="h-3 w-3" />
-                                    </button>
-                                  )}
-                                  
-                                  {!isActiveCalculatedBasis && editingFormulaId !== f.id && (
-                                    <button
-                                      type="button"
-                                      onClick={() => handleSetActiveFormula(f.id)}
-                                      title="فعال‌سازی به عنوان فرمول اصلی (مبنای محاسبات)"
-                                      className="p-1 hover:bg-slate-800 rounded text-slate-500 hover:text-emerald-400 transition-all cursor-pointer"
-                                    >
-                                      <CheckCircle className="h-3 w-3" />
-                                    </button>
-                                  )}
-                                  
-                                  {productFormulas.length > 1 && editingFormulaId !== f.id && (
-                                    <button
-                                      type="button"
-                                      onClick={() => handleDeleteFormula(f.id)}
-                                      title="حذف کامل این فرمول"
-                                      className="p-1 hover:bg-slate-800 rounded text-slate-500 hover:text-rose-500 transition-all cursor-pointer"
-                                    >
-                                      <Trash2 className="h-3 w-3" />
-                                    </button>
-                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setNewFormulaName(`فرمول شماره ${toPersianDigits(productFormulas.length + 1)}`);
+                                      setCloneCurrentFormula(true);
+                                      setIsCreatingFormula(prev => !prev);
+                                      setShowCopyFormulaDrawer(false);
+                                    }}
+                                    className={`px-3 py-1.5 rounded-xl text-[11px] font-bold transition-all cursor-pointer flex items-center gap-1.5 border ${
+                                      isCreatingFormula
+                                        ? 'bg-rose-600 text-white border-rose-500'
+                                        : 'bg-rose-600/10 hover:bg-rose-600 text-rose-300 hover:text-white border-rose-500/30'
+                                    }`}
+                                  >
+                                    <Plus className="h-3.5 w-3.5" />
+                                    <span>فرمول جدید</span>
+                                  </button>
                                 </div>
                               </div>
-                            );
-                          })
-                        )}
-                      </div>
-                    </div>
 
-                    {/* Copy Formulation section */}
-                    <div className="bg-slate-905 p-4 rounded-2xl border border-slate-850 space-y-3">
-                      <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-1">
-                        <div className="flex items-center gap-1.5 text-slate-300 font-bold text-xs">
-                          <Copy className="h-4 w-4 text-indigo-400" />
-                          <span>کپی فرمولاسیون از سایر کالاها</span>
-                        </div>
-                        <span className="text-[10px] text-slate-500">جایگزینی فرمولاسیون کالای جاری با فرمول یکی از فرآورده‌های دیگر</span>
-                      </div>
-                      
-                      <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
-                        <div className="flex-1">
-                          <SearchableSelect
-                            id="copy-formula-source-select"
-                            value={copySourceProductId}
-                            onChange={(val) => setCopySourceProductId(val)}
-                            options={sourceProductsForCopy.map(p => {
-                              const activeF = formulas.find(f => doesFormulaMatchProduct(f.productId, p));
-                              const pFormula = activeF || db.productFormulas.find(f => doesFormulaMatchProduct(f.productId, p) && f.ingredients.length > 0);
-                              const ingCount = pFormula ? pFormula.ingredients.length : 0;
-                              return {
-                                value: p.id,
-                                label: `${p.code} | ${p.name} (${toPersianDigits(ingCount)} ماده مصرفی)`
-                              };
-                            })}
-                            placeholder="-- انتخاب کالای منبع برای الگوبرداری --"
-                          />
-                        </div>
-                        
-                        <button
-                          type="button"
-                          onClick={() => handleCopyFormulationFromProduct(copySourceProductId)}
-                          disabled={!copySourceProductId}
-                          className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-1.5 select-none h-9 cursor-pointer ${
-                            copySourceProductId
-                              ? 'bg-indigo-600 hover:bg-indigo-700 text-white shadow-md shadow-indigo-600/10'
-                              : 'bg-slate-850 text-slate-500 border border-slate-800 cursor-not-allowed'
-                          }`}
-                        >
-                          <Copy className="h-3.5 w-3.5" />
-                          کپی و جایگزینی فرمولاسیون
-                        </button>
-                      </div>
-                    </div>
-
-                    {/* Batch Workshop Calculator banner */}
-                    <div className="bg-gradient-to-r from-slate-900 via-indigo-950/20 to-slate-900 p-4 rounded-2xl border border-indigo-500/10 space-y-3">
-                      <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
-                        <div className="space-y-1">
-                          <h4 className="text-xs font-black text-white flex items-center gap-2">
-                            <Scale className="h-4 w-4 text-rose-500 animate-pulse" />
-                            محاسبه‌گر پیشرفته بچ تولید کارگاهی و کسر پخت (سرشکن ضایعات)
-                          </h4>
-                          <p className="text-[10px] text-slate-400">
-                            فرمول را بر اساس مقادیر واقعی مصرفی یک بچ تستی (مثلا خامه و نان رولتی) وارد کنید، سیستم بر اساس وزن بسته‌بندی نهایی شبیه‌سازی و ضایعات را تسهیم می‌کند.
-                          </p>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setShowBatchCalculator(!showBatchCalculator);
-                            if (!showBatchCalculator && batchIngredients.length === 0 && activeFormulaData?.ingredients) {
-                              // Auto-load if calculator was empty and formulation had formulas
-                              const mapped = activeFormulaData.ingredients.map(item => {
-                                const resolved = resolveMaterialByKey(item.rawMaterialId);
-                                const ent = resolved.item || resolved.wip;
-                                return {
-                                  rawMaterialId: ent ? getMaterialFormulaKey(ent) : item.rawMaterialId,
-                                  quantity: item.quantity
-                                };
-                              });
-                              setBatchIngredients(mapped);
-                            }
-                          }}
-                          className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
-                            showBatchCalculator 
-                              ? 'bg-rose-550/20 text-rose-300 border border-rose-500/25' 
-                              : 'bg-indigo-600/20 text-indigo-300 border border-indigo-500/35 hover:bg-indigo-600/35'
-                          }`}
-                        >
-                          {showBatchCalculator ? 'بستن پنل محاسبه بچ' : 'راه‌اندازی و باز کردن پنل بچ'}
-                        </button>
-                      </div>
-
-                      {showBatchCalculator && (
-                        <div className="border-t border-slate-800/80 pt-4 space-y-4">
-                          {/* Top row targets */}
-                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                            <div>
-                              <label className="text-[10px] font-bold text-slate-300 block mb-1">وزن فرآورده نهایی تولید شده در این بچ (گرم)</label>
-                              <div className="relative">
-                                <input
-                                  type="number"
-                                  className="w-full p-2.5 pr-8 border border-slate-800 rounded-xl text-xs font-mono bg-slate-950 text-white outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500"
-                                  placeholder="مثلاً ۳۰۰۰"
-                                  value={batchOutputWeight}
-                                  onChange={(e) => setBatchOutputWeight(e.target.value === '' ? '' : Math.abs(parseFloat(e.target.value)))}
-                                />
-                                <span className="absolute left-3 top-3 text-[9px] font-bold text-slate-505">گرم</span>
-                              </div>
-                            </div>
-
-                            <div>
-                              <label className="text-[10px] font-bold text-slate-300 block mb-1">درصد افت پخت / ضایعات فرآیند (%)</label>
-                              <div className="relative">
-                                <input
-                                  type="number"
-                                  className="w-full p-2.5 pr-8 border border-slate-800 rounded-xl text-xs font-mono bg-slate-950 text-white outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500"
-                                  placeholder="مثلاً ۱۰٪ یا ۵٪"
-                                  value={batchWastagePercent}
-                                  onChange={(e) => setBatchWastagePercent(e.target.value === '' ? '' : Math.abs(parseFloat(e.target.value)))}
-                                />
-                                <span className="absolute left-3 top-3 text-[9px] font-bold text-slate-505">درصد</span>
-                              </div>
-                            </div>
-
-                            <div className="flex flex-col justify-end">
-                              <span className="text-[10px] font-bold text-slate-400 block mb-1">کالای هدف جاری</span>
-                              <div className="bg-slate-950 p-2.5 rounded-xl border border-slate-850 flex items-center justify-between gap-1.5 min-h-[42px]">
-                                <span className="text-xs text-slate-400 font-bold truncate max-w-[120px]">{selectedProductData?.name}</span>
-                                {isEditingBatchTargetWeight ? (
-                                  <div className="flex items-center gap-1 bg-slate-900 border border-indigo-505 px-1.5 py-0.5 rounded-lg">
-                                    <input
-                                      type="number"
-                                      className="w-12 bg-transparent text-left font-mono font-bold text-[10.5px] text-indigo-400 focus:outline-none"
-                                      value={tempBatchTargetWeight}
-                                      onChange={(e) => setTempBatchTargetWeight(e.target.value)}
-                                      autoFocus
-                                      onKeyDown={(e) => {
-                                        if (e.key === 'Enter') {
-                                          e.preventDefault();
-                                          handleSaveBatchTargetWeight();
-                                        } else if (e.key === 'Escape') {
-                                          setIsEditingBatchTargetWeight(false);
-                                        }
-                                      }}
-                                    />
-                                    <button
-                                      type="button"
-                                      onClick={handleSaveBatchTargetWeight}
-                                      className="p-0.5 hover:bg-slate-850 rounded text-emerald-450 hover:text-emerald-400 cursor-pointer flex items-center justify-center"
-                                      title="ذخیره"
-                                    >
-                                      <Check className="h-3 w-3" />
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => setIsEditingBatchTargetWeight(false)}
-                                      className="p-0.5 hover:bg-slate-850 rounded text-rose-455 hover:text-rose-400 cursor-pointer flex items-center justify-center"
-                                      title="انصراف"
-                                    >
-                                      <X className="h-3 w-3" />
-                                    </button>
+                              {/* Parallel Formulas Chips */}
+                              <div className="flex flex-wrap gap-2">
+                                {productFormulas.length === 0 ? (
+                                  <div className="text-slate-400 text-[11px] py-1 flex items-center gap-1.5">
+                                    <Info className="h-3.5 w-3.5 text-slate-500 shrink-0" />
+                                    <span>هنوز فرمولی ثبت نشده است. با افزودن اولین ماده در BOM یا بچ تولید، «فرمول اصلی» به‌صورت خودکار ایجاد می‌شود.</span>
                                   </div>
                                 ) : (
-                                  <div className="flex items-center gap-1.5">
-                                    <span className="text-[11px] text-indigo-400 font-mono font-black bg-indigo-500/10 px-2 py-0.5 rounded-lg border border-indigo-500/20">
-                                      {toPersianDigits(selectedProductData?.weight || 1000)} گرم هدف
-                                    </span>
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        setTempBatchTargetWeight(String(selectedProductData?.weight || 1000));
-                                        setIsEditingBatchTargetWeight(true);
-                                      }}
-                                      className="p-1 border border-slate-800 hover:bg-slate-900 text-slate-400 hover:text-white rounded-lg transition-colors cursor-pointer flex items-center justify-center"
-                                      title="ویرایش وزن هدف"
-                                    >
-                                      <Edit className="h-3 w-3" />
-                                    </button>
-                                  </div>
+                                  productFormulas.map((f, idx) => {
+                                    const isCurrentSelected = activeFormulaData?.id === f.id;
+                                    const isActiveCalculatedBasis = f.isActive || (!productFormulas.some(x => x.isActive) && idx === 0);
+                                    const savedBatchCount = f.batchSpec?.ingredients?.length || 0;
+                                    return (
+                                      <div
+                                        key={f.id}
+                                        className={`flex items-center rounded-xl p-0.5 border select-none transition-all ${
+                                          isCurrentSelected
+                                            ? 'bg-rose-950/35 border-rose-500/60 text-white shadow-sm'
+                                            : 'bg-slate-900 border-slate-800 text-slate-400 hover:border-slate-700 hover:text-slate-200'
+                                        }`}
+                                      >
+                                        <button
+                                          type="button"
+                                          onClick={() => editingFormulaId !== f.id && setSelectedFormulaId(f.id)}
+                                          className={`px-2.5 py-1.5 text-xs font-bold flex items-center gap-1.5 ${editingFormulaId === f.id ? 'cursor-default' : 'cursor-pointer'}`}
+                                        >
+                                          <Layers className={`h-3.5 w-3.5 ${isCurrentSelected ? 'text-rose-400' : 'text-slate-500'}`} />
+                                          {editingFormulaId === f.id ? (
+                                            <input
+                                              type="text"
+                                              value={renamingValue}
+                                              onChange={(e) => setRenamingValue(e.target.value)}
+                                              className="bg-slate-950 border border-slate-700 text-white rounded px-1.5 py-0.5 text-xs focus:outline-none focus:border-rose-500 w-28 text-right font-medium"
+                                              onClick={(e) => e.stopPropagation()}
+                                              onMouseDown={(e) => e.stopPropagation()}
+                                              onPointerDown={(e) => e.stopPropagation()}
+                                              onKeyDown={(e) => {
+                                                if (e.key === 'Enter') {
+                                                  e.preventDefault();
+                                                  saveRenameFormula(f.id);
+                                                } else if (e.key === 'Escape') {
+                                                  setEditingFormulaId(null);
+                                                }
+                                              }}
+                                              autoFocus
+                                            />
+                                          ) : (
+                                            <span>{f.name || `فرمول شماره ${toPersianDigits(idx + 1)}`}</span>
+                                          )}
+                                          {isActiveCalculatedBasis && editingFormulaId !== f.id && (
+                                            <span className="bg-emerald-500/15 border border-emerald-500/30 text-emerald-400 px-1.5 py-0.5 rounded text-[9px] font-black">
+                                              مبنا
+                                            </span>
+                                          )}
+                                          {savedBatchCount > 0 && editingFormulaId !== f.id && (
+                                            <span
+                                              className="bg-cyan-500/15 border border-cyan-500/30 text-cyan-300 px-1.5 py-0.5 rounded text-[9px] font-bold"
+                                              title="دارای فرمول بچ تولید ذخیره‌شده"
+                                            >
+                                              بچ: {toPersianDigits(savedBatchCount)}
+                                            </span>
+                                          )}
+                                        </button>
+
+                                        <div className="border-r border-slate-800 h-4 mr-0.5 pr-1 flex items-center gap-0.5">
+                                          {editingFormulaId === f.id ? (
+                                            <>
+                                              <button
+                                                type="button"
+                                                onClick={(e) => {
+                                                  e.stopPropagation();
+                                                  saveRenameFormula(f.id);
+                                                }}
+                                                title="ذخیره نام"
+                                                className="p-1 hover:bg-slate-800 rounded text-emerald-400 cursor-pointer"
+                                              >
+                                                <Check className="h-3 w-3" />
+                                              </button>
+                                              <button
+                                                type="button"
+                                                onClick={(e) => {
+                                                  e.stopPropagation();
+                                                  setEditingFormulaId(null);
+                                                }}
+                                                title="انصراف"
+                                                className="p-1 hover:bg-slate-800 rounded text-rose-400 cursor-pointer"
+                                              >
+                                                <X className="h-3 w-3" />
+                                              </button>
+                                            </>
+                                          ) : (
+                                            <button
+                                              type="button"
+                                              onClick={(e) => {
+                                                e.stopPropagation();
+                                                handleRenameFormula(f.id, f.name || `فرمول شماره ${idx + 1}`);
+                                              }}
+                                              title="ویرایش نام فرمول"
+                                              className="p-1 hover:bg-slate-800 rounded text-slate-400 hover:text-amber-400 cursor-pointer"
+                                            >
+                                              <Edit className="h-3 w-3" />
+                                            </button>
+                                          )}
+
+                                          {!isActiveCalculatedBasis && editingFormulaId !== f.id && (
+                                            <button
+                                              type="button"
+                                              onClick={() => handleSetActiveFormula(f.id)}
+                                              title="فعال‌سازی به عنوان فرمول مبنای محاسبه بهای تمام‌شده"
+                                              className="p-1 hover:bg-slate-800 rounded text-slate-400 hover:text-emerald-400 cursor-pointer"
+                                            >
+                                              <CheckCircle className="h-3 w-3" />
+                                            </button>
+                                          )}
+
+                                          {productFormulas.length > 1 && editingFormulaId !== f.id && (
+                                            <button
+                                              type="button"
+                                              onClick={() => handleDeleteFormula(f.id)}
+                                              title="حذف کامل این فرمول"
+                                              className="p-1 hover:bg-slate-800 rounded text-slate-400 hover:text-rose-400 cursor-pointer"
+                                            >
+                                              <Trash2 className="h-3 w-3" />
+                                            </button>
+                                          )}
+                                        </div>
+                                      </div>
+                                    );
+                                  })
                                 )}
                               </div>
-                            </div>
-                          </div>
 
-                          {/* Action helper bar */}
-                          <div className="flex justify-between items-center border-b border-slate-800/60 pb-2">
-                            <span className="text-[10px] font-extrabold text-slate-300 flex items-center gap-1.5">
-                              <Coffee className="h-3 w-3 text-indigo-400" />
-                              لیست مواد مصرف شده در بچ آزمایشی:
-                            </span>
-                            <button
-                              type="button"
-                              onClick={handleLoadIngredientsFromActive}
-                              className="text-[10px] text-cyan-400 hover:text-cyan-300 font-bold underline flex items-center gap-1 bg-cyan-950/20 hover:bg-cyan-950/40 px-2.5 py-1 rounded-lg border border-cyan-850 cursor-pointer"
-                            >
-                              بارگذاری مواد از فرمولاسیون فعلی محصول
-                            </button>
-                          </div>
-
-                          {/* Ingredient inputs for batch */}
-                          <div className="space-y-3 bg-slate-950 p-3.5 sm:p-4 rounded-2xl border border-slate-850">
-                            {/* Row 1: Full-width Material / WIP Combobox so item name is completely readable */}
-                            <div className="w-full text-right">
-                              <label htmlFor="batch-material-select" className="text-[11px] font-bold text-slate-300 block mb-1.5">
-                                انتخاب ماده اولیـه یا کالای نیمه‌ساخته ورودی
-                              </label>
-                              <SearchableSelect
-                                id="batch-material-select"
-                                variant="dark"
-                                value={batchDraftMaterialId}
-                                onChange={(val) => setBatchDraftMaterialId(val)}
-                                options={selectableMaterials}
-                                placeholder="-- کالا یا ماده مصرفی را انتخاب کنید --"
-                                searchPlaceholder="جستجو بر اساس نام، کد کالا یا کد حسابداری..."
-                                className="w-full"
-                              />
-                            </div>
-
-                            {/* Row 2: Consumption Quantity + Add Button side-by-side */}
-                            <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
-                              <div className="sm:col-span-8 lg:col-span-9 text-right">
-                                <label htmlFor="batch-material-qty-input" className="text-[11px] font-bold text-slate-300 block mb-1.5">
-                                  مقدار مصرف در این بچ (گرم)
-                                </label>
-                                <input
-                                  id="batch-material-qty-input"
-                                  type="number"
-                                  step="any"
-                                  className="w-full px-3 py-2.5 border border-slate-800 rounded-xl text-xs font-mono bg-slate-900 text-white outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 min-h-[42px]"
-                                  placeholder="وزن گرم مصرفی"
-                                  value={batchDraftQty}
-                                  onChange={(e) => setBatchDraftQty(e.target.value === '' ? '' : Math.abs(parseFloat(e.target.value)))}
-                                />
-                              </div>
-
-                              <div className="sm:col-span-4 lg:col-span-3">
-                                <button
-                                  type="button"
-                                  onClick={handleAddBatchIngredient}
-                                  className="w-full bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl px-4 py-2.5 text-xs font-bold transition-all shadow-md cursor-pointer min-h-[42px] flex items-center justify-center gap-1.5 whitespace-nowrap"
-                                >
-                                  <Plus className="h-4 w-4 shrink-0" />
-                                  <span>{batchIngredients.some(item => item.rawMaterialId === batchDraftMaterialId) ? 'تغییر مقدار' : 'افزودن ماده'}</span>
-                                </button>
-                              </div>
-                            </div>
-                          </div>
-
-                          {/* Selected Batch ingredients view and live comparison */}
-                          <div className="space-y-2">
-                            {batchIngredients.length === 0 ? (
-                              <div className="text-center p-6 text-slate-500 text-xs border border-dashed border-slate-850 rounded-2xl bg-slate-950/40">
-                                هیچ ماده مصرفی هنوز برای بچ وارد نشده است. مقادیر واقعی را در فرم بالا اضافه کنید یا از فرمول کنونی بارگذاری اولیه نمایید.
-                              </div>
-                            ) : (
-                              <div className="space-y-3">
-                                {/* Search and filter bar for batch list */}
-                                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-slate-900/40 p-3 rounded-2xl border border-slate-850/70">
-                                  <div className="relative flex-1">
-                                    <span className="absolute inset-y-0 right-3 flex items-center pointer-events-none">
-                                      <Search className="h-4 w-4 text-slate-400" />
-                                    </span>
-                                    <input
-                                      type="text"
-                                      placeholder="جستجو در بین مواد مصرف شده در بچ جاری..."
-                                      className="w-full pl-3 pr-9 py-1.5 border border-slate-800 rounded-xl text-xs bg-slate-950 text-white placeholder-slate-500 outline-none focus:ring-1 focus:ring-indigo-500 focus:border-indigo-550 font-sans"
-                                      value={batchSearchQuery}
-                                      onChange={(e) => setBatchSearchQuery(e.target.value)}
-                                    />
-                                    {batchSearchQuery && (
+                              {/* Inline Create New Formula Panel */}
+                              {isCreatingFormula && (
+                                <div className="bg-slate-900 p-3.5 rounded-xl border border-rose-500/30 space-y-3">
+                                  <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+                                    <div className="md:col-span-5">
+                                      <label className="text-[10.5px] font-bold text-slate-300 block mb-1">نام فرمول جدید</label>
+                                      <input
+                                        type="text"
+                                        className="w-full px-3 py-2 border border-slate-800 rounded-xl text-xs bg-slate-950 text-white outline-none focus:border-rose-500"
+                                        placeholder="مثلاً: فرمول اقتصادی، فرمول پرمیوم"
+                                        value={newFormulaName}
+                                        onChange={(e) => setNewFormulaName(e.target.value)}
+                                      />
+                                    </div>
+                                    <div className="md:col-span-4 flex items-center h-9">
+                                      <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer select-none">
+                                        <input
+                                          type="checkbox"
+                                          checked={cloneCurrentFormula}
+                                          onChange={(e) => setCloneCurrentFormula(e.target.checked)}
+                                          className="rounded border-slate-700 text-rose-600 focus:ring-rose-500 bg-slate-950 h-4 w-4"
+                                        />
+                                        <span>کپی مواد و بچ از فرمول فعلی</span>
+                                      </label>
+                                    </div>
+                                    <div className="md:col-span-3 flex gap-2">
                                       <button
                                         type="button"
-                                        onClick={() => setBatchSearchQuery('')}
-                                        className="absolute inset-y-0 left-3 flex items-center text-slate-400 hover:text-white text-xs cursor-pointer"
+                                        onClick={() => {
+                                          handleCreateNewFormula(newFormulaName, cloneCurrentFormula);
+                                          setIsCreatingFormula(false);
+                                        }}
+                                        className="flex-1 bg-rose-600 hover:bg-rose-700 text-white rounded-xl py-2 text-xs font-bold transition-all cursor-pointer"
                                       >
-                                        <X className="h-3 w-3" />
+                                        ثبت
                                       </button>
-                                    )}
-                                  </div>
-                                  <div className="text-[10px] text-slate-450 font-sans font-bold text-left sm:text-right">
-                                    تعداد نمایش: <span className="font-mono text-white">{toPersianDigits(batchIngredients.filter(item => {
-                                      if (!batchSearchQuery) return true;
-                                      const res = resolveMaterialByKey(item.rawMaterialId);
-                                      const rawMat = res.item || res.wip;
-                                      if (!rawMat) return matchPersianString(item.rawMaterialId, batchSearchQuery);
-                                      return matchPersianString(rawMat.name, batchSearchQuery) || matchPersianString(rawMat.code || '', batchSearchQuery) || matchPersianString(rawMat.accountId || '', batchSearchQuery);
-                                    }).length)}</span> از <span className="font-mono text-white">{toPersianDigits(batchIngredients.length)}</span> ردیف
+                                      <button
+                                        type="button"
+                                        onClick={() => setIsCreatingFormula(false)}
+                                        className="px-3 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl py-2 text-xs font-bold transition-all cursor-pointer"
+                                      >
+                                        انصراف
+                                      </button>
+                                    </div>
                                   </div>
                                 </div>
+                              )}
 
-                                {batchIngredients.filter(item => {
-                                  if (!batchSearchQuery) return true;
-                                  const res = resolveMaterialByKey(item.rawMaterialId);
-                                  const rawMat = res.item || res.wip;
-                                  if (!rawMat) return matchPersianString(item.rawMaterialId, batchSearchQuery);
-                                  return matchPersianString(rawMat.name, batchSearchQuery) || matchPersianString(rawMat.code || '', batchSearchQuery) || matchPersianString(rawMat.accountId || '', batchSearchQuery);
-                                }).length === 0 ? (
-                                  <div className="text-center p-6 text-slate-500 text-xs border border-dashed border-slate-850 rounded-2xl bg-slate-950/40">
-                                    ماده‌ای منطبق با عبارت جستجوی شما در لیست بچ یافت نشد.
+                              {/* Inline Copy Formula Drawer */}
+                              {showCopyFormulaDrawer && (
+                                <div className="bg-slate-900 p-3.5 rounded-xl border border-cyan-500/30 space-y-2.5">
+                                  <div className="flex items-center justify-between">
+                                    <span className="text-[11px] font-bold text-cyan-300 flex items-center gap-1.5">
+                                      <Copy className="h-3.5 w-3.5" />
+                                      کپی فرمولاسیون (و اطلاعات بچ ذخیره‌شده) از کالای دیگر
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() => setShowCopyFormulaDrawer(false)}
+                                      className="p-1 text-slate-400 hover:text-white cursor-pointer"
+                                    >
+                                      <X className="h-3.5 w-3.5" />
+                                    </button>
                                   </div>
-                                ) : (
-                                  <div className="border border-slate-850 rounded-2xl overflow-hidden bg-slate-950">
-                                    <table className="min-w-full text-right text-xs">
-                                      <thead className="bg-slate-900 text-slate-400 border-b border-slate-850">
-                                        <tr>
-                                          <th className="px-3.5 py-2.5 font-bold">نام ماده اولیـه اصلی</th>
-                                          <th className="px-3.5 py-2.5 text-center font-bold">مصرف در بچ واقعی</th>
-                                          <th className="px-3.5 py-2.5 text-center font-bold">نسبت سهم (%)</th>
-                                          <th className="px-3.5 py-2.5 text-center font-bold">سهم در وزن بسته‌بندی</th>
-                                          <th className="px-3.5 py-2.5 text-center text-rose-455 font-bold">با احتساب کسر پخت / ضایعات</th>
-                                          <th className="px-3.5 py-2.5 text-center font-bold">عملیات</th>
-                                        </tr>
-                                      </thead>
-                                      <tbody className="divide-y divide-slate-850 font-medium font-sans">
-                                        {batchIngredients
-                                          .filter(item => {
-                                            if (!batchSearchQuery) return true;
-                                            const res = resolveMaterialByKey(item.rawMaterialId);
-                                            const rawMat = res.item || res.wip;
-                                            if (!rawMat) return matchPersianString(item.rawMaterialId, batchSearchQuery);
-                                            return matchPersianString(rawMat.name, batchSearchQuery) || matchPersianString(rawMat.code || '', batchSearchQuery) || matchPersianString(rawMat.accountId || '', batchSearchQuery);
-                                          })
-                                          .map((item, idx) => {
-                                            const res = resolveMaterialByKey(item.rawMaterialId);
-                                            const rawMat = res.item || res.wip;
-                                            const targetWeight = selectedProductData?.weight || 1000;
-                                            const batchOutW = Number(batchOutputWeight) || targetWeight;
-                                            const wastageP = Number(batchWastagePercent) || 0;
+                                  <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+                                    <div className="flex-1">
+                                      <SearchableSelect
+                                        id="copy-formula-source-select"
+                                        variant="dark"
+                                        value={copySourceProductId}
+                                        onChange={(val) => setCopySourceProductId(val)}
+                                        options={sourceProductsForCopy.map(p => {
+                                          const activeF = formulas.find(f => doesFormulaMatchProduct(f.productId, p));
+                                          const pFormula = activeF || db.productFormulas.find(f => doesFormulaMatchProduct(f.productId, p) && f.ingredients.length > 0);
+                                          const ingCount = pFormula ? pFormula.ingredients.length : 0;
+                                          return {
+                                            value: p.id,
+                                            label: `${p.code} | ${p.name} (${toPersianDigits(ingCount)} ماده مصرفی)`
+                                          };
+                                        })}
+                                        placeholder="-- انتخاب کالای منبع برای الگوبرداری --"
+                                      />
+                                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={() => handleCopyFormulationFromProduct(copySourceProductId)}
+                                      disabled={!copySourceProductId}
+                                      className={`px-4 py-2.5 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-1.5 shrink-0 ${
+                                        copySourceProductId
+                                          ? 'bg-cyan-600 hover:bg-cyan-500 text-white cursor-pointer'
+                                          : 'bg-slate-800 text-slate-500 border border-slate-700 cursor-not-allowed'
+                                      }`}
+                                    >
+                                      <Copy className="h-3.5 w-3.5" />
+                                      <span>کپی و جایگزینی</span>
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
+                            </div>
 
-                                            // Math ratios
-                                            const ratioFraction = item.quantity / batchOutW;
-                                            const ratioPercent = ratioFraction * 100;
-                                            const pWeight = ratioFraction * targetWeight;
-                                            const pWeightWastage = pWeight * (1 + wastageP / 100);
+                            {/* 2-TAB WORKSPACE SWITCHER: ACTIVE BOM vs PRODUCTION BATCH & CONVERSION */}
+                            <div className="grid grid-cols-2 bg-slate-950/90 border-b border-slate-800 p-1.5 gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => setFormulaWorkspaceTab('bom')}
+                                className={`py-2.5 px-3 rounded-xl text-xs font-black transition-all flex items-center justify-center gap-2 cursor-pointer ${
+                                  formulaWorkspaceTab === 'bom'
+                                    ? 'bg-rose-600 text-white shadow-md shadow-rose-600/20'
+                                    : 'text-slate-400 hover:text-white hover:bg-slate-900'
+                                }`}
+                              >
+                                <Coffee className="h-4 w-4 shrink-0" />
+                                <span>فرمولاسیون فعال (BOM)</span>
+                                <span
+                                  className={`px-1.5 py-0.5 rounded-md font-mono text-[10px] ${
+                                    formulaWorkspaceTab === 'bom'
+                                      ? 'bg-white/20 text-white'
+                                      : 'bg-slate-800 text-slate-300'
+                                  }`}
+                                >
+                                  {toPersianDigits(bomCount)}
+                                </span>
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() => setFormulaWorkspaceTab('batch')}
+                                className={`py-2.5 px-3 rounded-xl text-xs font-black transition-all flex items-center justify-center gap-2 cursor-pointer ${
+                                  formulaWorkspaceTab === 'batch'
+                                    ? 'bg-rose-600 text-white shadow-md shadow-rose-600/20'
+                                    : 'text-slate-400 hover:text-white hover:bg-slate-900'
+                                }`}
+                              >
+                                <Scale className="h-4 w-4 shrink-0" />
+                                <span>بچ تولید و تبدیل به وزن هدف</span>
+                                <span
+                                  className={`px-1.5 py-0.5 rounded-md font-mono text-[10px] ${
+                                    formulaWorkspaceTab === 'batch'
+                                      ? 'bg-white/20 text-white'
+                                      : 'bg-slate-800 text-slate-300'
+                                  }`}
+                                >
+                                  {toPersianDigits(batchCount)}
+                                </span>
+                              </button>
+                            </div>
+
+                            {/* TAB 1: ACTIVE BOM FORMULATION */}
+                            {formulaWorkspaceTab === 'bom' && (
+                              <div className="p-4 space-y-4">
+                                {/* Add / Edit BOM Ingredient Form */}
+                                <form onSubmit={handleAddIngredient} className="bg-slate-950/70 p-3.5 sm:p-4 rounded-2xl border border-slate-800/80 space-y-3">
+                                  <div className="w-full text-right space-y-2">
+                                    <div>
+                                      <label htmlFor="recipe-raw-select-premium" className="text-[11px] font-bold text-slate-300 block mb-1.5">
+                                        {editingMaterialId ? 'ویرایش ماده مصرفی در فرمول فعال' : 'افزودن ماده اولیه یا نیمه‌ساخته به فرمول فعال (BOM)'}
+                                      </label>
+                                      <SearchableSelect
+                                        id="recipe-raw-select-premium"
+                                        variant="dark"
+                                        value={draftMaterialId}
+                                        onChange={(val) => setDraftMaterialId(val)}
+                                        options={selectableMaterials}
+                                        placeholder="-- کالا یا ماده مصرفی را انتخاب کنید --"
+                                        searchPlaceholder="جستجو بر اساس نام، کد کالا یا کد حسابداری..."
+                                      />
+                                    </div>
+
+                                    {/* Compact Selected Material Info + Edit Catalog Button (Inventory Audit Style) */}
+                                    {selectedDraftMaterial && (
+                                      <div className="bg-slate-900/90 border border-slate-800 px-3 py-2 rounded-xl flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 text-[10.5px] text-slate-400">
+                                        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 font-mono">
+                                          <span>کد: <strong className="text-slate-200">{toPersianDigits(selectedDraftMaterial.code || '-')}</strong></span>
+                                          <span className="text-slate-700">|</span>
+                                          <span>واحد اصلی: <strong className="text-slate-200 font-sans">{selectedDraftMaterial.unit}</strong></span>
+                                          <span className="text-slate-700">|</span>
+                                          <span>نرخ خرید: <strong className="text-emerald-400">{formatWithCommas(Math.round(selectedDraftMaterial.price))} ریال</strong></span>
+                                          <span className="text-slate-700">|</span>
+                                          <span>
+                                            بسته‌بندی:{' '}
+                                            <strong className="text-slate-200 font-sans">
+                                              {selectedDraftMaterial.packageType}
+                                              {!selectedDraftMaterial.isWip && selectedDraftMaterial.rawItem && (
+                                                <span className="text-cyan-400 font-mono mr-1">
+                                                  (×{toPersianDigits(selectedDraftMaterial.rawItem.weightPerPackage || 1)})
+                                                </span>
+                                              )}
+                                            </strong>
+                                          </span>
+                                          <span className="text-slate-700">|</span>
+                                          <span>
+                                            کالیبراسیون:{' '}
+                                            <strong className="text-amber-400 font-sans">
+                                              ۱ {selectedDraftMaterial.unit === 'کیلویی' ? 'کیلو' : selectedDraftMaterial.unit} ={' '}
+                                              <span className="font-mono">{toPersianDigits(activeConversionFactor)}</span>{' '}
+                                              {activeDraftProfile.consumptionUnit}
+                                            </strong>
+                                          </span>
+                                          {activeDraftProfile.standardWastePercent > 0 && (
+                                            <>
+                                              <span className="text-slate-700">|</span>
+                                              <span>پرت استاندارد: <strong className="text-amber-400">{toPersianDigits(activeDraftProfile.standardWastePercent)}٪</strong></span>
+                                            </>
+                                          )}
+                                        </div>
+
+                                        {!selectedDraftMaterial.isWip && selectedDraftMaterial.rawItem ? (
+                                          <button
+                                            type="button"
+                                            onClick={() => openInlineItemEditor(selectedDraftMaterial.rawItem!)}
+                                            className="px-2.5 py-1 bg-slate-950 hover:bg-rose-950/50 text-rose-400 hover:text-rose-300 border border-slate-700/80 hover:border-rose-500/60 rounded-lg text-[10px] font-bold flex items-center gap-1 transition-all cursor-pointer shrink-0"
+                                            title="ویرایش سریع شناسنامه و کالیبراسیون کالا"
+                                          >
+                                            <Edit className="h-3 w-3" />
+                                            <span>ویرایش شناسنامه کالا</span>
+                                          </button>
+                                        ) : (
+                                          <span className="px-2 py-0.5 rounded-lg bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 text-[10px] font-bold shrink-0">
+                                            کالای نیمه‌ساخته
+                                          </span>
+                                        )}
+                                      </div>
+                                    )}
+                                  </div>
+
+                                  <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+                                    <div className="sm:col-span-7 lg:col-span-8">
+                                      <label htmlFor="recipe-consumption-qty-premium" className="text-[11px] font-bold text-slate-300 block mb-1.5">
+                                        مقدار مصرف ({selectedDraftMaterial ? activeDraftProfile.consumptionUnit : 'گرم / واحد'})
+                                      </label>
+                                      <input
+                                        id="recipe-consumption-qty-premium"
+                                        type="number"
+                                        step="any"
+                                        onFocus={handleFocus}
+                                        className="w-full px-3 py-2.5 border border-slate-800 rounded-xl text-xs font-mono bg-slate-900 text-white outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 h-10"
+                                        placeholder="مقدار مصرف به واحد کالیبره"
+                                        value={draftMaterialQty || ''}
+                                        onChange={(e) => setDraftMaterialQty(parseNumber(e.target.value))}
+                                        min={0.0001}
+                                        required
+                                      />
+                                    </div>
+
+                                    <div className="sm:col-span-5 lg:col-span-4">
+                                      {editingMaterialId ? (
+                                        <div className="flex gap-2">
+                                          <button
+                                            type="submit"
+                                            className="flex-1 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl px-3 text-xs font-bold transition-all cursor-pointer h-10 flex items-center justify-center gap-1.5"
+                                          >
+                                            <Check className="h-4 w-4" />
+                                            <span>ثبت تغییرات</span>
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              setEditingMaterialId(null);
+                                              setDraftMaterialId('');
+                                              setDraftMaterialQty(0);
+                                            }}
+                                            className="px-3 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl text-xs font-bold transition-all cursor-pointer h-10"
+                                          >
+                                            انصراف
+                                          </button>
+                                        </div>
+                                      ) : (
+                                        <button
+                                          type="submit"
+                                          className="w-full bg-rose-600 hover:bg-rose-500 text-white rounded-xl px-4 text-xs font-bold transition-all cursor-pointer h-10 flex items-center justify-center gap-1.5"
+                                        >
+                                          <Plus className="h-4 w-4" />
+                                          <span>افزودن به فرمول</span>
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
+                                </form>
+
+                                {/* BOM LIST TABLE (CustomerManagement table palette + inline row editing matching Batch table) */}
+                                <div className="bg-slate-900/90 border border-slate-800 rounded-2xl shadow-lg overflow-x-auto">
+                                  <table className="min-w-full text-right text-xs">
+                                    <thead className="bg-slate-950/90 text-slate-400 border-b border-slate-800">
+                                      <tr>
+                                        <th className="px-3.5 py-3 text-[11px] font-bold">کد و نام ماده اولیه / نیمه‌ساخته</th>
+                                        <th className="px-3 py-3 text-center text-[11px] font-bold">مقدار مصرف</th>
+                                        <th className="px-3 py-3 text-left text-[11px] font-bold">نرخ مرجع (ریال)</th>
+                                        <th className="px-3 py-3 text-left text-[11px] font-bold">بهای مصرف ردیف</th>
+                                        <th className="px-3 py-3 text-center text-[11px] font-bold">عملیات</th>
+                                      </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-slate-800/60 font-medium">
+                                      {!activeFormulaData || activeFormulaData.ingredients.length === 0 ? (
+                                        <tr>
+                                          <td colSpan={5} className="px-4 py-8 text-center text-slate-500">
+                                            هنوز ماده‌ای در فرمول فعال ثبت نشده است. از فرم بالا اضافه کنید یا از تب «بچ تولید و تبدیل به وزن هدف» منتقل نمایید.
+                                          </td>
+                                        </tr>
+                                      ) : (
+                                        <>
+                                          {activeFormulaData.ingredients.map((ing, index) => {
+                                            const isRowEditing = editingBomMatId === ing.rawMaterialId;
+                                            const resolved = resolveMaterialByKey(isRowEditing && editingBomSelectedMatId ? editingBomSelectedMatId : ing.rawMaterialId);
+                                            const item = resolved.item || resolved.wip;
+
+                                            if (!item && !isRowEditing) {
+                                              return (
+                                                <tr key={`${ing.rawMaterialId}-${index}`} className="bg-amber-950/15 hover:bg-amber-950/25 transition-colors">
+                                                  <td className="px-3.5 py-2.5">
+                                                    <div className="flex items-center gap-1.5 flex-wrap">
+                                                      <span className="font-extrabold text-amber-300">کالا / ماده اولیه یافت نشد (حذف‌شده)</span>
+                                                      <span className="bg-amber-500/15 text-amber-300 border border-amber-500/30 text-[8.5px] px-1.5 py-0.5 rounded font-bold">
+                                                        منتظر ثبت مجدد با همین کد
+                                                      </span>
+                                                    </div>
+                                                    <div className="text-[9.5px] text-amber-400/80 font-mono">
+                                                      کد معین ذخیره‌شده: {toPersianDigits(ing.rawMaterialId)}
+                                                    </div>
+                                                  </td>
+                                                  <td className="px-3.5 py-2.5 text-center font-mono font-black text-rose-400">
+                                                    {toPersianDigits(ing.quantity)}
+                                                  </td>
+                                                  <td className="px-3.5 py-2.5 text-left font-mono text-slate-500">۰</td>
+                                                  <td className="px-3.5 py-2.5 text-left font-mono font-black text-slate-500">۰ ریال</td>
+                                                  <td className="px-3.5 py-2.5 text-center">
+                                                    <div className="flex items-center justify-center gap-1">
+                                                      <button
+                                                        type="button"
+                                                        onClick={() => handleStartInlineEditBom(ing.rawMaterialId, '', ing.quantity)}
+                                                        className="p-1.5 bg-slate-800 hover:bg-slate-700 text-amber-400 rounded-lg transition-colors cursor-pointer"
+                                                        title="جایگزینی و ویرایش ردیف"
+                                                      >
+                                                        <Edit className="h-3.5 w-3.5" />
+                                                      </button>
+                                                      <button
+                                                        type="button"
+                                                        onClick={() => deleteIngredient(ing.rawMaterialId)}
+                                                        className="p-1.5 bg-slate-800 hover:bg-rose-950/60 text-slate-400 hover:text-rose-400 rounded-lg transition-colors cursor-pointer"
+                                                        title="حذف ردیف"
+                                                      >
+                                                        <Trash2 className="h-3.5 w-3.5" />
+                                                      </button>
+                                                    </div>
+                                                  </td>
+                                                </tr>
+                                              );
+                                            }
+
+                                            const isWipItem = resolved.isWip;
+                                            let itemPrice = 0;
+                                            let consumptionUnit = 'گرم/عدد';
+                                            let factor = 1;
+                                            let wasteMultiplier = 1;
+                                            let standardWastePercent = 0;
+                                            let displayPricePerUnit = '';
+
+                                            if (isWipItem && resolved.wip) {
+                                              itemPrice = fullCalculatedCOGSMap[resolved.wip.id]?.totalCOGSPrice || resolved.wip.cogsPrice || 0;
+                                              consumptionUnit = resolved.wip.unit === 'کیلو' ? 'گرم' : 'عدد';
+                                              factor = resolved.wip.unit === 'کیلو' ? 1000 : 1;
+                                              displayPricePerUnit = `هر ${resolved.wip.unit === 'کیلو' ? 'کیلو' : 'عدد'}`;
+                                            } else if (resolved.item) {
+                                              itemPrice = resolved.item.price;
+                                              const profile = resolveItemCogsProfile(resolved.item, findMaterialConversion(isRowEditing ? editingBomSelectedMatId : ing.rawMaterialId, resolved.item));
+                                              factor = profile.factor;
+                                              consumptionUnit = profile.consumptionUnit;
+                                              wasteMultiplier = profile.wasteMultiplier;
+                                              standardWastePercent = profile.standardWastePercent;
+                                              displayPricePerUnit = `هر ${resolved.item.unit === 'کیلویی' ? 'کیلو' : resolved.item.unit}`;
+                                            }
+
+                                            const displayQty = isRowEditing ? (Number(editingBomQty) || 0) : ing.quantity;
+                                            const unitPrice = factor > 0 ? (itemPrice / factor) * wasteMultiplier : 0;
+                                            const cost = displayQty * unitPrice;
+                                            const canonicalMatKey = item ? getMaterialFormulaKey(item) : ing.rawMaterialId;
 
                                             return (
-                                              <tr key={`${item.rawMaterialId}-${idx}`} className="hover:bg-slate-900/60 transition-colors">
-                                                <td className="px-3.5 py-2.5 font-bold text-slate-200">
-                                                  {editingBatchMatId === item.rawMaterialId ? (
-                                                    <div className="w-full text-right" style={{ direction: 'rtl' }}>
+                                              <tr key={`${ing.rawMaterialId}-${index}`} className="hover:bg-slate-800/50 transition-colors">
+                                                <td className="px-3.5 py-2.5">
+                                                  {isRowEditing ? (
+                                                    <div className="min-w-[220px] text-right" style={{ direction: 'rtl' }}>
                                                       <SearchableSelect
-                                                        id={`batch-edit-mat-select-${item.rawMaterialId}`}
-                                                        value={editingBatchMatSelectedId}
-                                                        onChange={(val) => setEditingBatchMatSelectedId(val)}
+                                                        id={`bom-edit-mat-select-${ing.rawMaterialId}`}
+                                                        variant="dark"
+                                                        usePortal
+                                                        value={editingBomSelectedMatId}
+                                                        onChange={(val) => setEditingBomSelectedMatId(val)}
                                                         options={selectableMaterials}
-                                                        placeholder="-- کالا/ماده مصرفی را انتخاب کنید --"
+                                                        placeholder="-- انتخاب ماده مصرفی --"
+                                                        searchPlaceholder="جستجو بر اساس نام یا کد..."
                                                       />
                                                     </div>
-                                                  ) : (
+                                                  ) : item ? (
                                                     <>
                                                       <div className="flex items-center gap-1.5 flex-wrap">
-                                                        <span>{rawMat?.name || `ماده اولیه حذف‌شده (${item.rawMaterialId})`}</span>
-                                                        {rawMat && 'isWip' in rawMat && rawMat.isWip && (
-                                                          <span className="bg-indigo-500/15 text-indigo-400 border border-indigo-500/30 text-[8px] px-1.5 py-0.5 rounded font-sans font-bold">نیمه‌ساخته</span>
+                                                        <span className="font-extrabold text-slate-100">{item.name}</span>
+                                                        {isWipItem && (
+                                                          <span className="bg-indigo-500/15 text-indigo-300 border border-indigo-500/30 text-[8.5px] px-1.5 py-0.5 rounded font-bold">
+                                                            نیمه‌ساخته
+                                                          </span>
+                                                        )}
+                                                        {standardWastePercent > 0 && (
+                                                          <span className="bg-amber-500/15 text-amber-300 border border-amber-500/30 text-[8.5px] px-1.5 py-0.5 rounded font-bold">
+                                                            پرت {toPersianDigits(standardWastePercent)}٪
+                                                          </span>
+                                                        )}
+                                                        {!item.accountId && (
+                                                          <span className="bg-amber-500/10 text-amber-300 border border-amber-500/20 text-[8.5px] px-1 rounded font-bold">
+                                                            فاقد معین
+                                                          </span>
                                                         )}
                                                       </div>
-                                                      <div className="text-[9px] text-slate-500 font-mono">کد: {rawMat?.code || '-'} | معین: {rawMat?.accountId || item.rawMaterialId}</div>
+                                                      <div className="text-[9.5px] text-slate-500 font-mono">
+                                                        کد: {toPersianDigits(item.code || '-')} | معین: {toPersianDigits(item.accountId || 'ثبت‌نشده')}
+                                                      </div>
                                                     </>
-                                                  )}
+                                                  ) : null}
                                                 </td>
-                                                <td className="px-3.5 py-2.5 text-center font-mono text-zinc-300">
-                                                  {editingBatchMatId === item.rawMaterialId ? (
+                                                <td className="px-3 py-2.5 text-center font-mono font-black text-rose-400 whitespace-nowrap">
+                                                  {isRowEditing ? (
                                                     <div className="flex items-center justify-center gap-1.5" dir="ltr">
-                                                      <span className="text-[10px] text-slate-450 font-sans">گرم</span>
+                                                      <span className="text-[10px] text-slate-400 font-sans">{consumptionUnit}</span>
                                                       <input
                                                         type="number"
-                                                        className="w-20 py-0.5 px-2 border border-indigo-500 rounded-lg text-xs font-mono bg-slate-900 text-white outline-none focus:ring-1 focus:ring-indigo-500 text-center"
-                                                        value={editingBatchMatQty}
-                                                        onChange={(e) => setEditingBatchMatQty(e.target.value === '' ? '' : Math.abs(parseFloat(e.target.value)))}
+                                                        step="any"
+                                                        min={0.0001}
+                                                        onFocus={handleFocus}
+                                                        className="w-24 py-1 px-2 border border-rose-500 rounded-lg text-xs font-mono bg-slate-950 text-white outline-none text-center"
+                                                        value={editingBomQty}
+                                                        onChange={(e) => setEditingBomQty(e.target.value === '' ? '' : Math.abs(parseFloat(e.target.value)))}
                                                         autoFocus
                                                         onKeyDown={(e) => {
                                                           if (e.key === 'Enter') {
                                                             e.preventDefault();
-                                                            handleSaveInlineEditBatch(item.rawMaterialId);
+                                                            handleSaveInlineEditBom(ing.rawMaterialId);
                                                           } else if (e.key === 'Escape') {
-                                                            handleCancelInlineEditBatch();
+                                                            handleCancelInlineEditBom();
                                                           }
                                                         }}
                                                       />
                                                     </div>
                                                   ) : (
-                                                    <span>{toPersianDigits(item.quantity)} گرم</span>
+                                                    <>
+                                                      {toPersianDigits(ing.quantity)} {consumptionUnit}
+                                                    </>
                                                   )}
                                                 </td>
-                                                <td className="px-3.5 py-2.5 text-center font-mono text-cyan-400">{toPersianDigits(ratioPercent.toFixed(1))}%</td>
-                                                <td className="px-3.5 py-2.5 text-center font-mono text-slate-400">{toPersianDigits(pWeight.toFixed(1))} گرم</td>
-                                                <td className="px-3.5 py-2.5 text-center font-mono text-emerald-400 bg-emerald-500/[0.02]">
-                                                  {toPersianDigits(pWeightWastage.toFixed(1))} گرم
+                                                <td className="px-3 py-2.5 text-left font-mono text-slate-300 whitespace-nowrap">
+                                                  {formatWithCommas(Math.round(itemPrice))}{' '}
+                                                  <span className="text-[9.5px] text-slate-500">{displayPricePerUnit}</span>
                                                 </td>
-                                                <td className="px-3.5 py-2.5 text-center">
-                                                  {editingBatchMatId === item.rawMaterialId ? (
-                                                    <div className="flex items-center justify-center gap-1.5">
+                                                <td className="px-3 py-2.5 text-left font-mono font-black text-emerald-400 whitespace-nowrap">
+                                                  {formatWithCommas(Math.round(cost))}{' '}
+                                                  <span className="text-[9.5px] text-slate-500 font-normal">ریال</span>
+                                                </td>
+                                                <td className="px-3 py-2.5 text-center whitespace-nowrap">
+                                                  {isRowEditing ? (
+                                                    <div className="flex items-center justify-center gap-1">
                                                       <button
                                                         type="button"
-                                                        onClick={() => handleSaveInlineEditBatch(item.rawMaterialId)}
-                                                        className="p-1 hover:bg-emerald-950 rounded text-emerald-450 hover:text-emerald-400 transition-colors cursor-pointer"
-                                                        title="ذخیره تغییرات"
+                                                        onClick={() => handleSaveInlineEditBom(ing.rawMaterialId)}
+                                                        className="p-1.5 bg-slate-800 hover:bg-emerald-950 text-emerald-400 rounded-lg transition-colors cursor-pointer"
+                                                        title="ذخیره تغییرات ردیف"
                                                       >
                                                         <Check className="h-3.5 w-3.5" />
                                                       </button>
                                                       <button
                                                         type="button"
-                                                        onClick={handleCancelInlineEditBatch}
-                                                        className="p-1 hover:bg-slate-900 rounded text-slate-400 hover:text-slate-300 transition-colors cursor-pointer"
+                                                        onClick={handleCancelInlineEditBom}
+                                                        className="p-1.5 bg-slate-800 hover:bg-slate-700 text-slate-400 rounded-lg transition-colors cursor-pointer"
                                                         title="انصراف"
                                                       >
                                                         <X className="h-3.5 w-3.5" />
                                                       </button>
                                                     </div>
                                                   ) : (
-                                                    <div className="flex items-center justify-center gap-1.5">
+                                                    <div className="flex items-center justify-center gap-1">
                                                       <button
                                                         type="button"
-                                                        onClick={() => handleStartInlineEditBatch(item.rawMaterialId, item.quantity)}
-                                                        className="p-1 hover:bg-slate-900 rounded text-slate-400 hover:text-indigo-400 transition-all cursor-pointer"
-                                                        title="ویرایش مقدار"
+                                                        onClick={() => handleStartInlineEditBom(ing.rawMaterialId, canonicalMatKey, ing.quantity)}
+                                                        className="p-1.5 bg-slate-800 hover:bg-slate-700 text-amber-400 rounded-lg transition-colors cursor-pointer"
+                                                        title="ویرایش کالا و مقدار مصرف در همین ردیف"
                                                       >
                                                         <Edit className="h-3.5 w-3.5" />
                                                       </button>
                                                       <button
                                                         type="button"
-                                                        onClick={() => handleRemoveBatchIngredient(item.rawMaterialId)}
-                                                        className="p-1 hover:bg-rose-950/60 rounded text-slate-500 hover:text-rose-455 transition-all cursor-pointer"
-                                                        title="حذف"
+                                                        onClick={() => deleteIngredient(ing.rawMaterialId)}
+                                                        className="p-1.5 bg-slate-800 hover:bg-rose-950/60 text-slate-400 hover:text-rose-400 rounded-lg transition-colors cursor-pointer"
+                                                        title="حذف ردیف"
                                                       >
                                                         <Trash2 className="h-3.5 w-3.5" />
                                                       </button>
@@ -6163,467 +6753,631 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
                                               </tr>
                                             );
                                           })}
-                                      </tbody>
-                                    <tfoot className="bg-slate-900 border-t-2 border-slate-800 font-bold text-xs text-white">
-                                      <tr className="bg-slate-900/95">
-                                        <td className="px-3.5 py-3 font-extrabold text-slate-350">مجموع کل مصارف در بچ</td>
-                                        <td className="px-3.5 py-3 text-center font-mono text-zinc-100">
-                                          {toPersianDigits(batchIngredients.reduce((sum, item) => sum + item.quantity, 0).toFixed(0))} <span className="text-[10px] text-slate-550">گرم</span>
-                                        </td>
-                                        <td className="px-3.5 py-3 text-center font-mono text-cyan-400">
-                                          {toPersianDigits(((batchIngredients.reduce((sum, item) => sum + item.quantity, 0) / (Number(batchOutputWeight) || (selectedProductData?.weight || 1000))) * 100).toFixed(1))}%
-                                        </td>
-                                        <td className="px-3.5 py-3 text-center font-mono text-slate-300">
-                                          {toPersianDigits(((batchIngredients.reduce((sum, item) => sum + item.quantity, 0) / (Number(batchOutputWeight) || (selectedProductData?.weight || 1000))) * (selectedProductData?.weight || 1000)).toFixed(1))} <span className="text-[10px] text-slate-550">گرم</span>
-                                        </td>
-                                        <td className="px-3.5 py-3 text-center font-mono text-emerald-400 bg-emerald-500/[0.04]">
-                                          {toPersianDigits((
-                                            ((batchIngredients.reduce((sum, item) => sum + item.quantity, 0) / (Number(batchOutputWeight) || (selectedProductData?.weight || 1000))) * (selectedProductData?.weight || 1000)) * (1 + (Number(batchWastagePercent) || 0) / 100)
-                                          ).toFixed(1))} <span className="text-[10px] text-emerald-500/60">گرم</span>
-                                        </td>
-                                        <td className="px-3.5 py-3 text-center"></td>
-                                      </tr>
-                                    </tfoot>
+
+                                          {/* BOM Summary Total Row */}
+                                          {(() => {
+                                            const totalWeight = activeFormulaData.ingredients.reduce((sum, ing) => {
+                                              const resolved = resolveMaterialByKey(ing.rawMaterialId);
+                                              const item = resolved.item || resolved.wip;
+                                              if (!item) return sum;
+                                              if (resolved.isWip && resolved.wip) {
+                                                return sum + (resolved.wip.unit === 'کیلو' ? ing.quantity : 0);
+                                              }
+                                              if (resolved.item) {
+                                                const profile = resolveItemCogsProfile(resolved.item, findMaterialConversion(ing.rawMaterialId, resolved.item));
+                                                return sum + computeIngredientWeightGrams(ing.quantity, profile.consumptionUnit);
+                                              }
+                                              return sum;
+                                            }, 0);
+
+                                            const totalCost = activeFormulaData.ingredients.reduce((sum, ing) => {
+                                              const resolved = resolveMaterialByKey(ing.rawMaterialId);
+                                              const item = resolved.item || resolved.wip;
+                                              if (!item) return sum;
+                                              let itemPrice = 0;
+                                              let factor = 1;
+                                              let wasteMultiplier = 1;
+                                              if (resolved.isWip && resolved.wip) {
+                                                itemPrice = fullCalculatedCOGSMap[resolved.wip.id]?.totalCOGSPrice || resolved.wip.cogsPrice || 0;
+                                                factor = resolved.wip.unit === 'کیلو' ? 1000 : 1;
+                                              } else if (resolved.item) {
+                                                itemPrice = resolved.item.price;
+                                                const profile = resolveItemCogsProfile(resolved.item, findMaterialConversion(ing.rawMaterialId, resolved.item));
+                                                factor = profile.factor;
+                                                wasteMultiplier = profile.wasteMultiplier;
+                                              }
+                                              const unitPrice = factor > 0 ? (itemPrice / factor) * wasteMultiplier : 0;
+                                              return sum + Math.round(ing.quantity * unitPrice);
+                                            }, 0);
+
+                                            return (
+                                              <tr className="bg-slate-950/90 font-black border-t border-slate-800">
+                                                <td className="px-3.5 py-3 text-slate-200 text-xs">سرجمع فرمول فعال (BOM)</td>
+                                                <td className="px-3 py-3 text-center">
+                                                  {totalWeight > 0 ? (
+                                                    <span className="bg-rose-500/15 text-rose-300 border border-rose-500/30 px-2.5 py-1 rounded-lg font-mono text-xs inline-block">
+                                                      {toPersianDigits(totalWeight.toFixed(totalWeight % 1 === 0 ? 0 : 2))} گرم
+                                                    </span>
+                                                  ) : (
+                                                    <span className="text-slate-500 font-mono">-</span>
+                                                  )}
+                                                </td>
+                                                <td className="px-3 py-3 text-left text-slate-500 font-normal">-</td>
+                                                <td className="px-3 py-3 text-left">
+                                                  <span className="bg-emerald-950/60 border border-emerald-500/30 px-3 py-1 rounded-lg font-mono text-xs text-emerald-300 inline-block">
+                                                    {formatWithCommas(Math.round(totalCost))} ریال
+                                                  </span>
+                                                </td>
+                                                <td className="px-3 py-3 text-center text-slate-500 font-normal">-</td>
+                                              </tr>
+                                            );
+                                          })()}
+                                        </>
+                                      )}
+                                    </tbody>
                                   </table>
                                 </div>
-                              )}
+                              </div>
+                            )}
 
-                                {/* Total and Actions */}
-                                <div className="bg-slate-950 p-4 rounded-2xl border border-slate-850 flex flex-col md:flex-row justify-between items-stretch md:items-center gap-4">
-                                  <div className="flex flex-wrap items-center gap-4 text-[11px] text-slate-305 font-bold">
-                                    <div>
-                                      مجموع مواد در مصرف بچ: <span className="text-white font-mono">{toPersianDigits(batchIngredients.reduce((acc, i) => acc + i.quantity, 0))} گرم</span>
-                                    </div>
-                                    <div className="border-r border-slate-800 h-4 hidden sm:block"></div>
-                                    <div>
-                                      وزن پر شده تک بسته هدف: <span className="text-white font-mono">{toPersianDigits(selectedProductData?.weight || 1000)} گرم</span>
-                                    </div>
-                                    <div className="border-r border-slate-800 h-4 hidden sm:block"></div>
-                                    <div className="text-emerald-400 bg-emerald-500/10 border border-emerald-500/20 px-2 py-0.5 rounded-lg">
-                                      مجموع مواد برای پارت تک محصول با کسر پخت {toPersianDigits(batchWastagePercent || 0)}٪: 
-                                      <span className="font-mono font-black ml-1">
-                                        {toPersianDigits((
-                                          batchIngredients.reduce((acc, item) => {
-                                            const targetW = selectedProductData?.weight || 1000;
-                                            const batchOutW = Number(batchOutputWeight) || targetW;
-                                            const wastageP = Number(batchWastagePercent) || 0;
-                                            const ratio = item.quantity / batchOutW; 
-                                            const pWeight = ratio * targetW;
-                                            return acc + pWeight * (1 + wastageP / 100);
-                                          }, 0)
-                                        ).toFixed(1))} گرم
-                                      </span>
-                                    </div>
-                                  </div>
+                            {/* TAB 2: PERSISTENT PRODUCTION BATCH & NON-DESTRUCTIVE CONVERSION */}
+                            {formulaWorkspaceTab === 'batch' && (
+                              <div className="p-4 space-y-4">
+                                {/* Compact Batch Header + Quick Actions */}
+                                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 bg-slate-950/70 border border-slate-800/80 px-3.5 py-2.5 rounded-2xl">
+                                  <h4 className="text-xs font-black text-slate-100 flex items-center gap-1.5">
+                                    <Scale className="h-4 w-4 text-rose-400 shrink-0" />
+                                    <span>فرمول بچ تولید</span>
+                                  </h4>
 
-                                  <div className="flex gap-2">
+                                  <div className="flex flex-wrap items-center gap-2 shrink-0">
                                     <button
                                       type="button"
-                                      onClick={() => {
-                                        setBatchIngredients([]);
-                                        setBatchOutputWeight('');
-                                        setBatchWastagePercent('');
-                                      }}
-                                      className="px-4 py-2 bg-slate-900 border border-slate-800 text-slate-400 hover:text-white rounded-xl text-xs font-bold transition-all hover:bg-slate-850 cursor-pointer"
+                                      onClick={handleSaveBatchSpecExplicit}
+                                      className="px-3 py-1.5 bg-rose-600 hover:bg-rose-500 text-white rounded-xl text-[11px] font-bold transition-all cursor-pointer flex items-center gap-1.5"
                                     >
-                                      پاکسازی همه
+                                      <Save className="h-3.5 w-3.5" />
+                                      <span>ذخیره اطلاعات بچ</span>
                                     </button>
                                     <button
                                       type="button"
-                                      onClick={handleApplyBatchToFormula}
-                                      className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-black transition-all shadow-md shadow-emerald-600/10 flex items-center gap-1.5 cursor-pointer"
+                                      onClick={handleLoadIngredientsFromActive}
+                                      className="px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-cyan-400 border border-slate-800 hover:border-cyan-500/40 rounded-xl text-[11px] font-bold transition-all cursor-pointer"
                                     >
-                                      <Check className="h-4 w-4" />
-                                      محاسبه و درج خودکار به فرمولاسیون فعال
+                                      بارگذاری از فرمول فعال
                                     </button>
+                                    {batchIngredients.length > 0 && (
+                                      <button
+                                        type="button"
+                                        onClick={handleClearBatchSpec}
+                                        className="px-3 py-1.5 bg-slate-900 hover:bg-rose-950/50 text-slate-300 hover:text-rose-300 border border-slate-800 hover:border-rose-500/40 rounded-xl text-[11px] font-bold transition-all cursor-pointer"
+                                      >
+                                        پاکسازی بچ
+                                      </button>
+                                    )}
                                   </div>
                                 </div>
+
+                                {/* Inline Feedback Banner */}
+                                {batchFeedback && (
+                                  <div
+                                    className={`px-3.5 py-2.5 rounded-xl border text-xs font-bold flex flex-wrap items-center justify-between gap-2 ${
+                                      batchFeedback.type === 'applied'
+                                        ? 'bg-emerald-950/35 border-emerald-500/40 text-emerald-300'
+                                        : batchFeedback.type === 'saved'
+                                        ? 'bg-cyan-950/35 border-cyan-500/40 text-cyan-200'
+                                        : 'bg-amber-950/35 border-amber-500/40 text-amber-300'
+                                    }`}
+                                  >
+                                    <div className="flex items-center gap-2">
+                                      {batchFeedback.type === 'info' ? (
+                                        <AlertCircle className="h-4 w-4 shrink-0" />
+                                      ) : (
+                                        <CheckCircle className="h-4 w-4 shrink-0" />
+                                      )}
+                                      <span>{batchFeedback.text}</span>
+                                    </div>
+                                    <div className="flex items-center gap-2">
+                                      {batchFeedback.type === 'applied' && (
+                                        <button
+                                          type="button"
+                                          onClick={() => setFormulaWorkspaceTab('bom')}
+                                          className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold cursor-pointer"
+                                        >
+                                          مشاهده فرمولاسیون فعال
+                                        </button>
+                                      )}
+                                      <button
+                                        type="button"
+                                        onClick={() => setBatchFeedback(null)}
+                                        className="p-1 opacity-75 hover:opacity-100 cursor-pointer"
+                                        title="بستن"
+                                      >
+                                        <X className="h-3.5 w-3.5" />
+                                      </button>
+                                    </div>
+                                  </div>
+                                )}
+
+                                {/* Conversion Parameters Bar (3 Strictly Aligned Auto-Saving Fields: Output Weight | Wastage % | Target Dough Weight) */}
+                                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-slate-950/70 p-3.5 rounded-2xl border border-slate-800/80 items-start">
+                                  {/* Field 1 (Right): Final Batch Output Weight */}
+                                  <div className="flex flex-col">
+                                    <label className="h-5 flex items-center text-[11px] font-bold text-slate-300 mb-1.5 whitespace-nowrap truncate">
+                                      وزن خروجی نهایی بچ (گرم)
+                                    </label>
+                                    <div className="relative">
+                                      <input
+                                        type="number"
+                                        step="any"
+                                        className="w-full h-10 px-3 pl-12 border border-slate-800 rounded-xl text-xs font-mono bg-slate-900 text-white outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500"
+                                        placeholder={
+                                          totalBatchWeight > 0
+                                            ? `خودکار: ${toPersianDigits(totalBatchWeight)}`
+                                            : 'خالی = جمع وزن بچ'
+                                        }
+                                        value={batchOutputWeight}
+                                        onChange={(e) => {
+                                          const nextVal: number | '' = e.target.value === '' ? '' : Math.abs(parseFloat(e.target.value));
+                                          setBatchOutputWeight(nextVal);
+                                          schedulePersistBatchSpec(batchIngredients, nextVal, batchWastagePercent, batchTargetWeight);
+                                        }}
+                                        onBlur={flushPendingBatchSpecSave}
+                                      />
+                                      <span className="absolute left-3 top-1/2 -translate-y-1/2 text-[10px] font-bold text-slate-500">گرم</span>
+                                    </div>
+                                    <p className="text-[9.5px] text-slate-500 mt-1.5 leading-relaxed">
+                                      {isAutoOutputWeight
+                                        ? `مبنای خودکار: مجموع وزن مواد بچ (${toPersianDigits(totalBatchWeight)} گرم)`
+                                        : 'مبنای خروجی دستی برای محاسبه سهم هر ماده'}
+                                    </p>
+                                  </div>
+
+                                  {/* Field 2 (Middle): Baking Loss / Wastage % */}
+                                  <div className="flex flex-col">
+                                    <label className="h-5 flex items-center text-[11px] font-bold text-slate-300 mb-1.5 whitespace-nowrap truncate">
+                                      درصد افت پخت / ضایعات (%)
+                                    </label>
+                                    <div className="relative">
+                                      <input
+                                        type="number"
+                                        step="any"
+                                        className="w-full h-10 px-3 pl-12 border border-slate-800 rounded-xl text-xs font-mono bg-slate-900 text-white outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500"
+                                        placeholder="مثلاً ۱۰ یا ۵"
+                                        value={batchWastagePercent}
+                                        onChange={(e) => {
+                                          const nextVal: number | '' = e.target.value === '' ? '' : Math.abs(parseFloat(e.target.value));
+                                          setBatchWastagePercent(nextVal);
+                                          schedulePersistBatchSpec(batchIngredients, batchOutputWeight, nextVal, batchTargetWeight);
+                                        }}
+                                        onBlur={flushPendingBatchSpecSave}
+                                      />
+                                      <span className="absolute left-3 top-1/2 -translate-y-1/2 text-[10px] font-bold text-slate-500">درصد</span>
+                                    </div>
+                                    <p className="text-[9.5px] text-slate-500 mt-1.5 leading-relaxed">
+                                      فقط روی ستون نهایی تبدیل‌شده اعمال می‌شود
+                                    </p>
+                                  </div>
+
+                                  {/* Field 3 (Left): Target / Dough Weight */}
+                                  <div className="flex flex-col">
+                                    <label className="h-5 flex items-center text-[11px] font-bold text-slate-300 mb-1.5 whitespace-nowrap truncate">
+                                      وزن چانه / کالای هدف (گرم)
+                                    </label>
+                                    <div className="relative">
+                                      <input
+                                        type="number"
+                                        step="any"
+                                        className="w-full h-10 px-3 pl-12 border border-emerald-500/40 rounded-xl text-xs font-mono bg-slate-900 text-emerald-300 font-bold outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500"
+                                        placeholder={String(selectedProductData?.weight || 1000)}
+                                        value={batchTargetWeight}
+                                        onChange={(e) => {
+                                          const nextVal: number | '' = e.target.value === '' ? '' : Math.abs(parseFloat(e.target.value));
+                                          setBatchTargetWeight(nextVal);
+                                          schedulePersistBatchSpec(batchIngredients, batchOutputWeight, batchWastagePercent, nextVal);
+                                        }}
+                                        onBlur={flushPendingBatchSpecSave}
+                                      />
+                                      <span className="absolute left-3 top-1/2 -translate-y-1/2 text-[10px] font-bold text-slate-500">گرم</span>
+                                    </div>
+                                    <div className="flex items-center justify-between gap-2 mt-1.5 text-[9.5px] text-slate-500">
+                                      <span>وزن کاتالوگ: {toPersianDigits(selectedProductData?.weight || 0)} گرم</span>
+                                      {typeof batchTargetWeight === 'number' &&
+                                        batchTargetWeight > 0 &&
+                                        batchTargetWeight !== (selectedProductData?.weight || 0) && (
+                                          <button
+                                            type="button"
+                                            onClick={() => handleSyncBatchTargetWeightToCatalog(batchTargetWeight)}
+                                            className="text-cyan-400 hover:text-cyan-300 font-bold underline cursor-pointer shrink-0"
+                                            title="ذخیره این مقدار به عنوان وزن کاتالوگ محصول"
+                                          >
+                                            ثبت در کاتالوگ
+                                          </button>
+                                        )}
+                                    </div>
+                                  </div>
+                                </div>
+
+                                {/* Add Material to Production Batch (Full-width Combobox + Material Info Bar + Qty & Add Button below) */}
+                                <div className="space-y-3 bg-slate-950/70 p-3.5 sm:p-4 rounded-2xl border border-slate-800/80">
+                                  <div className="w-full text-right space-y-2">
+                                    <div>
+                                      <label htmlFor="batch-material-select" className="text-[11px] font-bold text-slate-300 block mb-1.5">
+                                        انتخاب ماده اولیـه یا کالای نیمه‌ساخته ورودی بچ تولید
+                                      </label>
+                                      <SearchableSelect
+                                        id="batch-material-select"
+                                        variant="dark"
+                                        value={batchDraftMaterialId}
+                                        onChange={(val) => setBatchDraftMaterialId(val)}
+                                        options={selectableMaterials}
+                                        placeholder="-- کالا یا ماده مصرفی را انتخاب کنید --"
+                                        searchPlaceholder="جستجو بر اساس نام، کد کالا یا کد حسابداری..."
+                                        className="w-full"
+                                      />
+                                    </div>
+
+                                    {/* Compact Selected Material Info + Edit Catalog Button (Inventory Audit Style) */}
+                                    {selectedBatchDraftMaterial && (
+                                      <div className="bg-slate-900/90 border border-slate-800 px-3 py-2 rounded-xl flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 text-[10.5px] text-slate-400">
+                                        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 font-mono">
+                                          <span>کد: <strong className="text-slate-200">{toPersianDigits(selectedBatchDraftMaterial.code || '-')}</strong></span>
+                                          <span className="text-slate-700">|</span>
+                                          <span>واحد اصلی: <strong className="text-slate-200 font-sans">{selectedBatchDraftMaterial.unit}</strong></span>
+                                          <span className="text-slate-700">|</span>
+                                          <span>نرخ خرید: <strong className="text-emerald-400">{formatWithCommas(Math.round(selectedBatchDraftMaterial.price))} ریال</strong></span>
+                                          <span className="text-slate-700">|</span>
+                                          <span>
+                                            بسته‌بندی:{' '}
+                                            <strong className="text-slate-200 font-sans">
+                                              {selectedBatchDraftMaterial.packageType}
+                                              {!selectedBatchDraftMaterial.isWip && selectedBatchDraftMaterial.rawItem && (
+                                                <span className="text-cyan-400 font-mono mr-1">
+                                                  (×{toPersianDigits(selectedBatchDraftMaterial.rawItem.weightPerPackage || 1)})
+                                                </span>
+                                              )}
+                                            </strong>
+                                          </span>
+                                          <span className="text-slate-700">|</span>
+                                          <span>
+                                            کالیبراسیون:{' '}
+                                            <strong className="text-amber-400 font-sans">
+                                              ۱ {selectedBatchDraftMaterial.unit === 'کیلویی' ? 'کیلو' : selectedBatchDraftMaterial.unit} ={' '}
+                                              <span className="font-mono">{toPersianDigits(activeBatchDraftProfile.factor)}</span>{' '}
+                                              {activeBatchDraftProfile.consumptionUnit}
+                                            </strong>
+                                          </span>
+                                          {activeBatchDraftProfile.standardWastePercent > 0 && (
+                                            <>
+                                              <span className="text-slate-700">|</span>
+                                              <span>پرت استاندارد: <strong className="text-amber-400">{toPersianDigits(activeBatchDraftProfile.standardWastePercent)}٪</strong></span>
+                                            </>
+                                          )}
+                                        </div>
+
+                                        {!selectedBatchDraftMaterial.isWip && selectedBatchDraftMaterial.rawItem ? (
+                                          <button
+                                            type="button"
+                                            onClick={() => openInlineItemEditor(selectedBatchDraftMaterial.rawItem!)}
+                                            className="px-2.5 py-1 bg-slate-950 hover:bg-rose-950/50 text-rose-400 hover:text-rose-300 border border-slate-700/80 hover:border-rose-500/60 rounded-lg text-[10px] font-bold flex items-center gap-1 transition-all cursor-pointer shrink-0"
+                                            title="ویرایش سریع شناسنامه و کالیبراسیون کالا"
+                                          >
+                                            <Edit className="h-3 w-3" />
+                                            <span>ویرایش شناسنامه کالا</span>
+                                          </button>
+                                        ) : (
+                                          <span className="px-2 py-0.5 rounded-lg bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 text-[10px] font-bold shrink-0">
+                                            کالای نیمه‌ساخته
+                                          </span>
+                                        )}
+                                      </div>
+                                    )}
+                                  </div>
+
+                                  <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+                                    <div className="sm:col-span-8 lg:col-span-9 text-right">
+                                      <label htmlFor="batch-material-qty-input" className="text-[11px] font-bold text-slate-300 block mb-1.5">
+                                        مقدار مصرف واقعی در این بچ ({selectedBatchDraftMaterial ? activeBatchDraftProfile.consumptionUnit : 'گرم'})
+                                      </label>
+                                      <input
+                                        id="batch-material-qty-input"
+                                        type="number"
+                                        step="any"
+                                        className="w-full px-3 border border-slate-800 rounded-xl text-xs font-mono bg-slate-900 text-white outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 h-10"
+                                        placeholder="وزن گرم مصرفی واقعی در بچ"
+                                        value={batchDraftQty}
+                                        onChange={(e) => setBatchDraftQty(e.target.value === '' ? '' : Math.abs(parseFloat(e.target.value)))}
+                                        onKeyDown={(e) => {
+                                          if (e.key === 'Enter') {
+                                            e.preventDefault();
+                                            handleAddBatchIngredient();
+                                          }
+                                        }}
+                                      />
+                                    </div>
+
+                                    <div className="sm:col-span-4 lg:col-span-3">
+                                      <button
+                                        type="button"
+                                        onClick={handleAddBatchIngredient}
+                                        className="w-full bg-rose-600 hover:bg-rose-500 text-white rounded-xl px-4 text-xs font-bold transition-all cursor-pointer h-10 flex items-center justify-center gap-1.5 whitespace-nowrap"
+                                      >
+                                        <Plus className="h-4 w-4 shrink-0" />
+                                        <span>
+                                          {batchIngredients.some(item => item.rawMaterialId === batchDraftMaterialId)
+                                            ? 'به‌روزرسانی مقدار'
+                                            : 'افزودن ماده'}
+                                        </span>
+                                      </button>
+                                    </div>
+                                  </div>
+                                </div>
+
+                                {/* Production Batch & Conversion Table */}
+                                {batchIngredients.length === 0 ? (
+                                  <div className="text-center p-8 text-slate-400 text-xs border border-dashed border-slate-800 rounded-2xl bg-slate-950/60 space-y-2">
+                                    <p>هنوز هیچ ماده‌ای برای بچ تولید این فرمول ثبت نشده است.</p>
+                                    <p className="text-[11px] text-slate-500">
+                                      مقادیر واقعی مصرفی کارگاه را از فرم بالا اضافه کنید یا از دکمه «بارگذاری از فرمول فعال» استفاده نمایید.
+                                    </p>
+                                  </div>
+                                ) : (
+                                  <div className="space-y-3">
+                                    {/* Search bar */}
+                                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 bg-slate-950/70 px-3 py-2 rounded-xl border border-slate-800/80">
+                                      <div className="relative flex-1">
+                                        <span className="absolute inset-y-0 right-3 flex items-center pointer-events-none">
+                                          <Search className="h-3.5 w-3.5 text-slate-400" />
+                                        </span>
+                                        <input
+                                          type="text"
+                                          placeholder="جستجو در مواد بچ تولید..."
+                                          className="w-full pl-8 pr-9 py-1.5 border border-slate-800 rounded-lg text-xs bg-slate-900 text-white placeholder-slate-500 outline-none focus:border-rose-500"
+                                          value={batchSearchQuery}
+                                          onChange={(e) => setBatchSearchQuery(e.target.value)}
+                                        />
+                                        {batchSearchQuery && (
+                                          <button
+                                            type="button"
+                                            onClick={() => setBatchSearchQuery('')}
+                                            className="absolute inset-y-0 left-2.5 flex items-center text-slate-400 hover:text-white cursor-pointer"
+                                          >
+                                            <X className="h-3.5 w-3.5" />
+                                          </button>
+                                        )}
+                                      </div>
+                                      <span className="text-[10.5px] text-slate-400 font-bold whitespace-nowrap">
+                                        نمایش <span className="font-mono text-white">{toPersianDigits(filteredBatchIngredients.length)}</span> از{' '}
+                                        <span className="font-mono text-white">{toPersianDigits(batchIngredients.length)}</span> ماده
+                                      </span>
+                                    </div>
+
+                                    {filteredBatchIngredients.length === 0 ? (
+                                      <div className="text-center p-6 text-slate-500 text-xs border border-dashed border-slate-800 rounded-2xl bg-slate-950/60">
+                                        ماده‌ای منطبق با جستجوی شما در لیست بچ یافت نشد.
+                                      </div>
+                                    ) : (
+                                      <div className="bg-slate-900/90 border border-slate-800 rounded-2xl overflow-x-auto shadow-lg">
+                                        <table className="min-w-full text-right text-xs">
+                                          <thead>
+                                            {/* Visual Group Header Row separating Fixed Batch vs Converted Target Columns */}
+                                            <tr className="border-b border-slate-800 text-[10px] font-black">
+                                              <th colSpan={3} className="px-3.5 py-2 bg-slate-950/90 text-slate-300 border-l border-slate-800 text-right">
+                                                فرمول بچ تولید (ثابت)
+                                              </th>
+                                              <th colSpan={2} className="px-3.5 py-2 bg-emerald-950/35 text-emerald-300 border-l border-slate-800 text-center">
+                                                محاسبه تبدیل به وزن هدف ({toPersianDigits(effectiveTargetW)} گرم)
+                                              </th>
+                                              <th className="px-3 py-2 bg-slate-950/90 text-slate-400 text-center">مدیریت</th>
+                                            </tr>
+                                            <tr className="bg-slate-950/70 text-slate-400 border-b border-slate-800 text-[10.5px]">
+                                              <th className="px-3.5 py-2.5 font-bold">نام ماده اولیه / نیمه‌ساخته</th>
+                                              <th className="px-3 py-2.5 text-center font-bold">مصرف بچ تولید (گرم)</th>
+                                              <th className="px-3 py-2.5 text-center font-bold border-l border-slate-800">سهم (%)</th>
+                                              <th className="px-3 py-2.5 text-center font-bold text-slate-300 bg-emerald-950/10">تبدیل بدون افت</th>
+                                              <th className="px-3 py-2.5 text-center font-black text-emerald-300 bg-emerald-950/25 border-l border-slate-800">
+                                                نهایی با افت ({toPersianDigits(effectiveWastageP)}٪) • مبنای انتقال
+                                              </th>
+                                              <th className="px-3 py-2.5 text-center font-bold">عملیات</th>
+                                            </tr>
+                                          </thead>
+                                          <tbody className="divide-y divide-slate-800/60 font-medium">
+                                            {filteredBatchIngredients.map((item, idx) => {
+                                              const res = resolveMaterialByKey(item.rawMaterialId);
+                                              const rawMat = res.item || res.wip;
+                                              const ratioFraction = effectiveBatchBaseW > 0 ? item.quantity / effectiveBatchBaseW : 0;
+                                              const ratioPercent = ratioFraction * 100;
+                                              const convertedBase = ratioFraction * effectiveTargetW;
+                                              const convertedFinal = convertedBase * (1 + effectiveWastageP / 100);
+
+                                              return (
+                                                <tr key={`${item.rawMaterialId}-${idx}`} className="hover:bg-slate-800/50 transition-colors">
+                                                  <td className="px-3.5 py-2.5 font-bold text-slate-100">
+                                                    {editingBatchMatId === item.rawMaterialId ? (
+                                                      <div className="min-w-[200px] text-right" style={{ direction: 'rtl' }}>
+                                                        <SearchableSelect
+                                                          id={`batch-edit-mat-select-${item.rawMaterialId}`}
+                                                          variant="dark"
+                                                          usePortal
+                                                          value={editingBatchMatSelectedId}
+                                                          onChange={(val) => setEditingBatchMatSelectedId(val)}
+                                                          options={selectableMaterials}
+                                                          placeholder="-- انتخاب ماده مصرفی --"
+                                                        />
+                                                      </div>
+                                                    ) : (
+                                                      <>
+                                                        <div className="flex items-center gap-1.5 flex-wrap">
+                                                          <span>{rawMat?.name || `ماده اولیه حذف‌شده (${item.rawMaterialId})`}</span>
+                                                          {rawMat && 'isWip' in rawMat && rawMat.isWip && (
+                                                            <span className="bg-indigo-500/15 text-indigo-300 border border-indigo-500/30 text-[8.5px] px-1.5 py-0.5 rounded font-bold">
+                                                              نیمه‌ساخته
+                                                            </span>
+                                                          )}
+                                                        </div>
+                                                        <div className="text-[9.5px] text-slate-500 font-mono">
+                                                          کد: {toPersianDigits(rawMat?.code || '-')} | معین: {toPersianDigits(rawMat?.accountId || item.rawMaterialId)}
+                                                        </div>
+                                                      </>
+                                                    )}
+                                                  </td>
+
+                                                  <td className="px-3 py-2.5 text-center font-mono text-slate-100 whitespace-nowrap">
+                                                    {editingBatchMatId === item.rawMaterialId ? (
+                                                      <div className="flex items-center justify-center gap-1" dir="ltr">
+                                                        <span className="text-[10px] text-slate-400 font-sans">گرم</span>
+                                                        <input
+                                                          type="number"
+                                                          step="any"
+                                                          className="w-20 py-1 px-2 border border-rose-500 rounded-lg text-xs font-mono bg-slate-950 text-white outline-none text-center"
+                                                          value={editingBatchMatQty}
+                                                          onChange={(e) => setEditingBatchMatQty(e.target.value === '' ? '' : Math.abs(parseFloat(e.target.value)))}
+                                                          autoFocus
+                                                          onKeyDown={(e) => {
+                                                            if (e.key === 'Enter') {
+                                                              e.preventDefault();
+                                                              handleSaveInlineEditBatch(item.rawMaterialId);
+                                                            } else if (e.key === 'Escape') {
+                                                              handleCancelInlineEditBatch();
+                                                            }
+                                                          }}
+                                                        />
+                                                      </div>
+                                                    ) : (
+                                                      <span className="font-bold">{toPersianDigits(item.quantity)} گرم</span>
+                                                    )}
+                                                  </td>
+
+                                                  <td className="px-3 py-2.5 text-center font-mono text-cyan-400 border-l border-slate-800/80 whitespace-nowrap">
+                                                    {toPersianDigits(ratioPercent.toFixed(1))}٪
+                                                  </td>
+
+                                                  <td className="px-3 py-2.5 text-center font-mono text-slate-300 bg-emerald-950/10 whitespace-nowrap">
+                                                    {toPersianDigits(Number(convertedBase.toFixed(2)))} گرم
+                                                  </td>
+
+                                                  <td className="px-3 py-2.5 text-center font-mono font-black text-emerald-300 bg-emerald-950/20 border-l border-slate-800/80 whitespace-nowrap">
+                                                    {toPersianDigits(Number(convertedFinal.toFixed(2)))} گرم
+                                                  </td>
+
+                                                  <td className="px-3 py-2.5 text-center whitespace-nowrap">
+                                                    {editingBatchMatId === item.rawMaterialId ? (
+                                                      <div className="flex items-center justify-center gap-1">
+                                                        <button
+                                                          type="button"
+                                                          onClick={() => handleSaveInlineEditBatch(item.rawMaterialId)}
+                                                          className="p-1.5 bg-slate-800 hover:bg-emerald-950 rounded-lg text-emerald-400 cursor-pointer"
+                                                          title="ذخیره تغییرات"
+                                                        >
+                                                          <Check className="h-3.5 w-3.5" />
+                                                        </button>
+                                                        <button
+                                                          type="button"
+                                                          onClick={handleCancelInlineEditBatch}
+                                                          className="p-1.5 bg-slate-800 hover:bg-slate-700 rounded-lg text-slate-400 cursor-pointer"
+                                                          title="انصراف"
+                                                        >
+                                                          <X className="h-3.5 w-3.5" />
+                                                        </button>
+                                                      </div>
+                                                    ) : (
+                                                      <div className="flex items-center justify-center gap-1">
+                                                        <button
+                                                          type="button"
+                                                          onClick={() => handleStartInlineEditBatch(item.rawMaterialId, item.quantity)}
+                                                          className="p-1.5 bg-slate-800 hover:bg-slate-700 rounded-lg text-amber-400 cursor-pointer"
+                                                          title="ویرایش ردیف بچ"
+                                                        >
+                                                          <Edit className="h-3.5 w-3.5" />
+                                                        </button>
+                                                        <button
+                                                          type="button"
+                                                          onClick={() => handleRemoveBatchIngredient(item.rawMaterialId)}
+                                                          className="p-1.5 bg-slate-800 hover:bg-rose-950/60 rounded-lg text-slate-400 hover:text-rose-400 cursor-pointer"
+                                                          title="حذف از بچ"
+                                                        >
+                                                          <Trash2 className="h-3.5 w-3.5" />
+                                                        </button>
+                                                      </div>
+                                                    )}
+                                                  </td>
+                                                </tr>
+                                              );
+                                            })}
+                                          </tbody>
+
+                                          <tfoot className="bg-slate-950/90 border-t border-slate-800 font-black text-xs text-white">
+                                            <tr>
+                                              <td className="px-3.5 py-3 text-slate-200">مجموع کل بچ تولید</td>
+                                              <td className="px-3 py-3 text-center font-mono text-white whitespace-nowrap">
+                                                {toPersianDigits(Number(totalBatchWeight.toFixed(2)))}{' '}
+                                                <span className="text-[10px] text-slate-400 font-normal">گرم</span>
+                                              </td>
+                                              <td className="px-3 py-3 text-center font-mono text-cyan-400 border-l border-slate-800 whitespace-nowrap">
+                                                {toPersianDigits(totalBatchRatioPctAll.toFixed(1))}٪
+                                              </td>
+                                              <td className="px-3 py-3 text-center font-mono text-slate-200 bg-emerald-950/15 whitespace-nowrap">
+                                                {toPersianDigits(Number(totalConvertedBaseAll.toFixed(2)))}{' '}
+                                                <span className="text-[10px] text-slate-400 font-normal">گرم</span>
+                                              </td>
+                                              <td className="px-3 py-3 text-center font-mono text-emerald-300 bg-emerald-950/30 border-l border-slate-800 whitespace-nowrap">
+                                                {toPersianDigits(Number(totalConvertedFinalAll.toFixed(2)))}{' '}
+                                                <span className="text-[10px] text-emerald-400/80 font-normal">گرم</span>
+                                              </td>
+                                              <td className="px-3 py-3 text-center text-slate-500">-</td>
+                                            </tr>
+                                          </tfoot>
+                                        </table>
+                                      </div>
+                                    )}
+
+                                    {/* Conversion Transfer Footer Bar */}
+                                    <div className="bg-slate-950/70 p-4 rounded-2xl border border-emerald-500/30 flex flex-col lg:flex-row justify-between items-stretch lg:items-center gap-3.5">
+                                      <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-[11px] text-slate-300 font-bold">
+                                        <div>
+                                          جمع مواد بچ:{' '}
+                                          <span className="text-white font-mono">{toPersianDigits(Number(totalBatchWeight.toFixed(2)))} گرم</span>
+                                        </div>
+                                        <div>
+                                          مبنای خروجی:{' '}
+                                          <span className="text-cyan-400 font-mono">
+                                            {toPersianDigits(Number(effectiveBatchBaseW.toFixed(2)))} گرم
+                                            {isAutoOutputWeight ? ' (خودکار)' : ''}
+                                          </span>
+                                        </div>
+                                        <div className="text-emerald-300 bg-emerald-500/10 border border-emerald-500/25 px-2.5 py-1 rounded-lg">
+                                          ستون آماده انتقال ({toPersianDigits(effectiveTargetW)} گرم + افت {toPersianDigits(effectiveWastageP)}٪):{' '}
+                                          <span className="font-mono font-black mr-1">
+                                            {toPersianDigits(Number(totalConvertedFinalAll.toFixed(2)))} گرم
+                                          </span>
+                                        </div>
+                                      </div>
+
+                                      <button
+                                        type="button"
+                                        onClick={handleApplyBatchToFormula}
+                                        className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-black transition-all shadow-md shadow-emerald-600/20 flex items-center justify-center gap-2 cursor-pointer shrink-0"
+                                      >
+                                        <Check className="h-4 w-4 shrink-0" />
+                                        <span>محاسبه و درج خودکار به فرمولاسیون فعال</span>
+                                      </button>
+                                    </div>
+                                  </div>
+                                )}
                               </div>
                             )}
                           </div>
                         </div>
-                      )}
-                    </div>
-
-                    {/* Formula components addition form */}
-                    <div className="bg-slate-900 p-4 rounded-2xl border border-slate-850 space-y-3">
-                      <div className="flex items-center gap-1 text-slate-300 font-bold text-xs">
-                        <Plus className="h-4 w-4 text-rose-500" />
-                        <span>افزودن ماده خام / کالا به دستور مصرف پخت</span>
-                      </div>
-                      
-                      <form onSubmit={handleAddIngredient} className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
-                        <div className="md:col-span-12 lg:col-span-8">
-                          <label htmlFor="recipe-raw-select-premium" className="text-[10px] font-bold text-slate-400 block mb-1">کالا یا ماده خام مصرفی</label>
-                          <SearchableSelect
-                            id="recipe-raw-select-premium"
-                            value={draftMaterialId}
-                            onChange={(val) => setDraftMaterialId(val)}
-                            options={selectableMaterials}
-                            placeholder="-- کالا یا ماده مصرفی را انتخاب کنید --"
-                          />
-                        </div>
-
-                        <div className="md:col-span-6 lg:col-span-2">
-                          <label htmlFor="recipe-consumption-qty-premium" className="text-[10px] font-bold text-slate-400 block mb-1">
-                            مقدار مصرف ({selectedDraftMaterial ? activeDraftProfile.consumptionUnit : 'گرم/واحد'})
-                          </label>
-                          <input
-                            id="recipe-consumption-qty-premium"
-                            type="number"
-                            step="any"
-                            onFocus={handleFocus}
-                            className="w-full p-2 border border-slate-800 rounded-xl text-xs font-mono bg-slate-950 text-white outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500"
-                            placeholder="مقدار به عنوان واحد مصرف"
-                            value={draftMaterialQty || ''}
-                            onChange={(e) => setDraftMaterialQty(parseNumber(e.target.value))}
-                            min={0.0001}
-                            required
-                          />
-                        </div>
-
-                         <div className="md:col-span-6 lg:col-span-2">
-                          {editingMaterialId ? (
-                            <div className="flex gap-2">
-                              <button
-                                type="submit"
-                                className="w-2/3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl py-2 px-3 text-xs font-bold transition-all shadow-md shadow-emerald-600/10 cursor-pointer h-10 flex items-center justify-center gap-1"
-                              >
-                                <Check className="h-4 w-4" />
-                                ثبت تغییرات
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setEditingMaterialId(null);
-                                  setDraftMaterialId('');
-                                  setDraftMaterialQty(0);
-                                }}
-                                className="w-1/3 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl py-2 px-2 text-xs font-bold transition-all cursor-pointer h-10 flex items-center justify-center"
-                              >
-                                انصراف
-                              </button>
-                            </div>
-                          ) : (
-                            <button
-                              type="submit"
-                              className="w-full bg-rose-600 hover:bg-rose-700 text-white rounded-xl py-2 px-4 text-xs font-bold transition-all shadow-md shadow-rose-600/10 cursor-pointer h-10 flex items-center justify-center gap-1"
-                            >
-                              <Plus className="h-4 w-4" />
-                              افزودن
-                            </button>
-                          )}
-                        </div>
-                      </form>
-                    </div>
-
-                    {/* LIVE SPEC EDITOR SHORTCUT FOR MATERIAL (UX speedup) */}
-                    {selectedDraftMaterial && (
-                      <motion.div 
-                        initial={{ opacity: 0, height: 0 }}
-                        animate={{ opacity: 1, height: 'auto' }}
-                        className="bg-slate-900 border border-slate-850/80 p-3.5 rounded-2xl text-xs text-slate-300 space-y-2"
-                      >
-                        <div className="flex justify-between items-center border-b border-slate-850 pb-2">
-                          <span className="flex items-center gap-1 font-bold text-slate-200">
-                            <Info className="h-3.5 w-3.5 text-blue-400" />
-                            برگ مشخصات خرید مبدا: <strong className="text-white">{selectedDraftMaterial.name}</strong>
-                          </span>
-                          {!selectedDraftMaterial.isWip && selectedDraftMaterial.rawItem && (
-                            <button
-                              type="button"
-                              onClick={() => setEditingItemInline(selectedDraftMaterial.rawItem!)}
-                              className="text-rose-455 hover:text-rose-400 font-extrabold flex items-center gap-0.5 hover:underline cursor-pointer"
-                            >
-                              <Edit className="h-3.5 w-3.5" /> ویرایش ثبتی ماده خام
-                            </button>
-                          )}
-                        </div>
-                        <div className="grid grid-cols-2 md:grid-cols-4 gap-4 font-mono text-slate-400 text-[11px]">
-                          <div>نرخ خرید مبدا: <span className="text-white font-bold">{formatWithCommas(selectedDraftMaterial.price)} ریال</span></div>
-                          <div>
-                            واحد اصلی: <span className="text-white font-bold">{selectedDraftMaterial.unit}</span>
-                          </div>
-                          <div>
-                            واحد خرید کالا:{' '}
-                            <span className="text-white font-bold">
-                              {selectedDraftMaterial.packageType}
-                              {!selectedDraftMaterial.isWip && selectedDraftMaterial.rawItem && (
-                                <span className="text-teal-400 mr-1">
-                                  (×{toPersianDigits(selectedDraftMaterial.rawItem.weightPerPackage || 1)})
-                                </span>
-                              )}
-                            </span>
-                            {activeDraftProfile.standardWastePercent > 0 && (
-                              <span className="block text-[10px] text-amber-400 mt-0.5">
-                                پرت استاندارد: {toPersianDigits(activeDraftProfile.standardWastePercent)}٪
-                              </span>
-                            )}
-                          </div>
-                          <div>
-                            نرخ کالیبراسیون:{' '}
-                            <span className="text-amber-400 font-bold">
-                              ۱ {selectedDraftMaterial.unit === 'کیلویی' ? 'کیلو' : selectedDraftMaterial.unit} = {toPersianDigits(activeConversionFactor)} {activeDraftProfile.consumptionUnit}
-                            </span>
-                          </div>
-                        </div>
-                      </motion.div>
-                    )}
-
-                    {/* BOM LIST TABLE */}
-                    <div className="space-y-3">
-                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-2 border-b border-slate-900">
-                        <div className="space-y-0.5 text-right">
-                          <h3 className="text-xs font-black text-slate-200 flex items-center gap-1.5">
-                            <Coffee className="h-4 w-4 text-rose-500" />
-                            مواد تشکیل‌دهنده فرمول ساخت (BOM):
-                          </h3>
-                          <p className="text-[10px] text-zinc-400">بهای محاسباتی مصرفی بر اساس تقسیم ضریب کالیبراسیون بر قیمت خرید مرجع (ذخیره‌سازی با کد معین حسابداری)</p>
-                        </div>
-                        {activeFormulaData && activeFormulaData.ingredients.length > 0 && (
-                          <button
-                            type="button"
-                            onClick={printFormulationReport}
-                            className="bg-zinc-900 hover:bg-zinc-850 text-slate-200 hover:text-white border border-zinc-800 hover:border-zinc-700 px-3.5 py-2 rounded-xl text-[10.5px] font-bold cursor-pointer transition-all flex items-center gap-1.5 self-end sm:self-auto"
-                          >
-                            <Printer className="h-3.5 w-3.5 text-emerald-400" />
-                            چاپ گزارش حرفه‌ای فرمولاسیون
-                          </button>
-                        )}
-                      </div>
-                      
-                      <div className="border border-slate-850 rounded-2xl overflow-x-auto bg-slate-950 shadow-inner">
-                        <table className="min-w-full text-right text-xs">
-                          <thead className="bg-slate-900/80 text-slate-400 border-b border-slate-850">
-                            <tr>
-                              <th className="px-4 py-3 text-[10px] text-slate-450 border-b border-slate-850">کد و نام ماده اولیـه اصلی</th>
-                              <th className="px-4 py-2 text-center text-[10px] text-slate-450 border-b border-slate-850">حجم مصرفی در فرمول پخت</th>
-                              <th className="px-4 py-3 text-left text-[10px] text-slate-450 border-b border-slate-850">بهای خرید مرجع (ریال/واحد)</th>
-                              <th className="px-4 py-3 text-left text-[10px] text-slate-450 border-b border-slate-850">بهای محاسباتی مصرف تک ردیف</th>
-                              <th className="px-4 py-2 text-center text-[10px] text-slate-450 border-b border-slate-850">عملیات مدیریت</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-slate-900 font-medium">
-                            {!activeFormulaData || activeFormulaData.ingredients.length === 0 ? (
-                              <tr>
-                                <td colSpan={5} className="px-4 py-8 text-center text-slate-500 animate-pulse">فرمول ساخت و اجزای مصرفی آرد، مغز و افزودنی ها هنوز ثمر نبخشیده است. از فرم فوق اضافه فرمایید.</td>
-                              </tr>
-                            ) : (
-                              <>
-                                {activeFormulaData.ingredients.map((ing, index) => {
-                                  const resolved = resolveMaterialByKey(ing.rawMaterialId);
-                                  const item = resolved.item || resolved.wip;
-                                  if (!item) {
-                                    return (
-                                      <tr key={`${ing.rawMaterialId}-${index}`} className="bg-amber-950/15 hover:bg-amber-950/25 transition-all">
-                                        <td className="px-4 py-3 border-r border-slate-900">
-                                          <div className="flex items-center gap-1.5 flex-wrap">
-                                            <div className="font-extrabold text-amber-300">کالا / ماده اولیه یافت نشد (حذف‌شده)</div>
-                                            <span className="bg-amber-500/15 text-amber-300 border border-amber-500/30 text-[8px] px-1.5 py-0.5 rounded font-bold">منتظر ثبت مجدد با همین کد</span>
-                                          </div>
-                                          <div className="text-[9px] text-amber-400/80 font-mono">کد معین حسابداری ذخیره‌شده: {toPersianDigits(ing.rawMaterialId)}</div>
-                                        </td>
-                                        <td className="px-4 py-2 text-center font-mono font-black text-rose-450">
-                                          {toPersianDigits(ing.quantity)}
-                                        </td>
-                                        <td className="px-4 py-2 text-left font-mono text-slate-500">
-                                          ۰ <span className="text-[9px]">نامشخص</span>
-                                        </td>
-                                        <td className="px-4 py-2 text-left font-mono font-black text-slate-500">
-                                          ۰ <span className="text-[9px] font-normal">ریال</span>
-                                        </td>
-                                        <td className="px-4 py-2 text-center">
-                                          <button
-                                            type="button"
-                                            onClick={() => deleteIngredient(ing.rawMaterialId)}
-                                            className="text-rose-500 hover:text-rose-400 text-[11px] font-black cursor-pointer hover:bg-rose-500/10 px-2 py-1 rounded-lg transition-all inline-block"
-                                          >
-                                            حذف ردیف
-                                          </button>
-                                        </td>
-                                      </tr>
-                                    );
-                                  }
-
-                                  const isWipItem = resolved.isWip;
-
-                                  let itemPrice = 0;
-                                  let consumptionUnit = 'گرم/عدد';
-                                  let factor = 1;
-                                  let wasteMultiplier = 1;
-                                  let standardWastePercent = 0;
-                                  let displayPricePerUnit = '';
-
-                                  if (isWipItem && resolved.wip) {
-                                    itemPrice = fullCalculatedCOGSMap[resolved.wip.id]?.totalCOGSPrice || resolved.wip.cogsPrice || 0;
-                                    consumptionUnit = resolved.wip.unit === 'کیلو' ? 'گرم' : 'عدد';
-                                    factor = resolved.wip.unit === 'کیلو' ? 1000 : 1;
-                                    displayPricePerUnit = `به ازای هر ${resolved.wip.unit === 'کیلو' ? 'کیلو' : 'عدد'}`;
-                                  } else if (resolved.item) {
-                                    itemPrice = resolved.item.price;
-                                    const profile = resolveItemCogsProfile(resolved.item, findMaterialConversion(ing.rawMaterialId, resolved.item));
-                                    factor = profile.factor;
-                                    consumptionUnit = profile.consumptionUnit;
-                                    wasteMultiplier = profile.wasteMultiplier;
-                                    standardWastePercent = profile.standardWastePercent;
-                                    displayPricePerUnit = `به ازای هر ${resolved.item.unit === 'کیلویی' ? 'کیلو' : resolved.item.unit}`;
-                                  }
-
-                                  const unitPrice = factor > 0 ? (itemPrice / factor) * wasteMultiplier : 0;
-                                  const cost = ing.quantity * unitPrice;
-                                  const canonicalMatKey = getMaterialFormulaKey(item);
-
-                                  return (
-                                    <tr key={`${ing.rawMaterialId}-${index}`} className="hover:bg-slate-900/50 transition-all">
-                                      <td className="px-4 py-3 border-r border-slate-900">
-                                        <div className="flex items-center gap-1.5 flex-wrap">
-                                          <div className="font-extrabold text-slate-200">{item.name}</div>
-                                          {isWipItem && (
-                                            <span className="bg-indigo-500/10 text-indigo-400 border border-indigo-500/20 text-[8px] px-1 rounded font-bold">نیمه‌ساخته</span>
-                                          )}
-                                          {standardWastePercent > 0 && (
-                                            <span className="bg-amber-500/10 text-amber-300 border border-amber-500/20 text-[8px] px-1.5 py-0.5 rounded font-bold">
-                                              پرت {toPersianDigits(standardWastePercent)}٪
-                                            </span>
-                                          )}
-                                          {!item.accountId && (
-                                            <span className="bg-amber-500/10 text-amber-300 border border-amber-500/20 text-[8px] px-1 rounded font-bold">فاقد کد معین</span>
-                                          )}
-                                        </div>
-                                        <div className="text-[9px] text-slate-500 font-mono">کد: {item.code} | کد معین حسابداری: {item.accountId || 'ثبت‌نشده'}</div>
-                                      </td>
-                                      <td className="px-4 py-2 text-center font-mono font-black text-rose-450">
-                                        {toPersianDigits(ing.quantity)} {consumptionUnit}
-                                      </td>
-                                      <td className="px-4 py-2 text-left font-mono text-slate-350">
-                                        {formatWithCommas(Math.round(itemPrice))} <span className="text-[9px] text-slate-500">{displayPricePerUnit}</span>
-                                      </td>
-                                      <td className="px-4 py-2 text-left font-mono font-black text-emerald-450">
-                                        {formatWithCommas(Math.round(cost))} <span className="text-[9px] text-slate-500 font-normal">ریال</span>
-                                      </td>
-                                      <td className="px-4 py-2 text-center">
-                                        <div className="flex items-center justify-center gap-2">
-                                          <button
-                                            type="button"
-                                            onClick={() => {
-                                              setDraftMaterialId(canonicalMatKey);
-                                              setDraftMaterialQty(ing.quantity);
-                                              setEditingMaterialId(ing.rawMaterialId);
-                                            }}
-                                            className="text-amber-500 hover:text-amber-400 text-[11px] font-black cursor-pointer hover:bg-amber-500/10 px-2 py-1 rounded-lg transition-all inline-block"
-                                          >
-                                            ویرایش ردیف
-                                          </button>
-                                          <span className="text-slate-800">|</span>
-                                          <button
-                                            type="button"
-                                            onClick={() => deleteIngredient(ing.rawMaterialId)}
-                                            className="text-rose-500 hover:text-rose-400 text-[11px] font-black cursor-pointer hover:bg-rose-500/10 px-2 py-1 rounded-lg transition-all inline-block"
-                                          >
-                                            حذف ردیف
-                                          </button>
-                                        </div>
-                                      </td>
-                                    </tr>
-                                  );
-                                })}
-
-                                {/* ROW SUM TOTALS - EXTREMELY ELEGANT & COLUMN ALIGNED */}
-                                {(() => {
-                                  // calculate total weight in grams directly from resolved COGS consumption units
-                                  const totalWeight = activeFormulaData.ingredients.reduce((sum, ing) => {
-                                    const resolved = resolveMaterialByKey(ing.rawMaterialId);
-                                    const item = resolved.item || resolved.wip;
-                                    if (!item) return sum;
-
-                                    let weightInGrams = 0;
-
-                                    if (resolved.isWip && resolved.wip) {
-                                      if (resolved.wip.unit === 'کیلو') {
-                                        weightInGrams = ing.quantity;
-                                      }
-                                    } else if (resolved.item) {
-                                      const profile = resolveItemCogsProfile(resolved.item, findMaterialConversion(ing.rawMaterialId, resolved.item));
-                                      weightInGrams = computeIngredientWeightGrams(ing.quantity, profile.consumptionUnit);
-                                    }
-                                    return sum + weightInGrams;
-                                  }, 0);
-
-                                  // calculate total cost (including standard waste multiplier)
-                                  const totalCost = activeFormulaData.ingredients.reduce((sum, ing) => {
-                                    const resolved = resolveMaterialByKey(ing.rawMaterialId);
-                                    const item = resolved.item || resolved.wip;
-                                    if (!item) return sum;
-
-                                    let itemPrice = 0;
-                                    let factor = 1;
-                                    let wasteMultiplier = 1;
-
-                                    if (resolved.isWip && resolved.wip) {
-                                      itemPrice = fullCalculatedCOGSMap[resolved.wip.id]?.totalCOGSPrice || resolved.wip.cogsPrice || 0;
-                                      factor = resolved.wip.unit === 'کیلو' ? 1000 : 1;
-                                    } else if (resolved.item) {
-                                      itemPrice = resolved.item.price;
-                                      const profile = resolveItemCogsProfile(resolved.item, findMaterialConversion(ing.rawMaterialId, resolved.item));
-                                      factor = profile.factor;
-                                      wasteMultiplier = profile.wasteMultiplier;
-                                    }
-
-                                    const unitPrice = factor > 0 ? (itemPrice / factor) * wasteMultiplier : 0;
-                                    return sum + Math.round(ing.quantity * unitPrice);
-                                  }, 0);
-
-                                  return (
-                                    <tr className="bg-slate-900/60 font-black border-t-2 border-slate-800">
-                                      <td className="px-4 py-4 text-slate-300 font-extrabold text-xs">
-                                        <div className="flex items-center gap-1.5">
-                                          <span className="inline-block h-2 w-2 rounded-full bg-rose-500 animate-pulse"></span>
-                                          سرجمع فرمول پخت کالا (BOM):
-                                        </div>
-                                      </td>
-                                      <td className="px-4 py-4 text-center">
-                                        <div className="flex flex-col gap-1 items-center justify-center">
-                                          {totalWeight > 0 ? (
-                                            <span className="bg-rose-500/10 text-rose-400 border border-rose-500/20 px-3 py-1.5 rounded-xl font-mono text-center text-xs font-black min-w-[120px] inline-block">
-                                              وزن کل: {toPersianDigits(totalWeight.toFixed(totalWeight % 1 === 0 ? 0 : 2))} گرم
-                                            </span>
-                                          ) : (
-                                            <span className="text-slate-500 font-mono">-</span>
-                                          )}
-                                        </div>
-                                      </td>
-                                      <td className="px-4 py-4 text-left text-slate-400 font-normal">
-                                        -
-                                      </td>
-                                      <td className="px-4 py-4 text-left">
-                                        <div className="inline-block bg-emerald-950/40 border border-emerald-500/20 px-4 py-2 rounded-xl font-mono text-xs text-emerald-400 font-black">
-                                          بهای کل مواد: {formatWithCommas(Math.round(totalCost))} <span className="text-[10px] text-emerald-300 font-normal">ریال</span>
-                                        </div>
-                                      </td>
-                                      <td className="px-4 py-4 text-center text-slate-500 font-normal">
-                                        -
-                                      </td>
-                                    </tr>
-                                  );
-                                })()}
-                              </>
-                            )}
-                          </tbody>
-                        </table>
-                      </div>
-                    </div>
-                        </div>
                       );
                     })()}
 
-                  </motion.div>
-                ) : (
-                  <div className="bg-slate-950 p-16 text-center rounded-3xl text-slate-500 border border-slate-850 flex flex-col items-center justify-center space-y-3 h-[400px]">
-                    <Layers className="h-10 w-10 text-slate-700 animate-bounce" />
-                    <span className="text-xs font-bold text-slate-400">لطفا یک فرآورده نهایی را جهت نمایش، ترسیم قیمت تمام شده یا تدوین فرمول ساخت مصرفی از منوی پهلو گزینش بفرمایید.</span>
-                  </div>
-                )}
-              </AnimatePresence>
+                </div>
+              ) : (
+                <div className="bg-slate-900 p-16 text-center rounded-2xl sm:rounded-3xl text-slate-500 border border-slate-800 shadow-xl flex flex-col items-center justify-center space-y-3 h-[400px]">
+                  <Layers className="h-10 w-10 text-slate-700 animate-bounce" />
+                  <span className="text-xs font-bold text-slate-400">لطفا یک فرآورده نهایی را جهت نمایش، ترسیم قیمت تمام شده یا تدوین فرمول ساخت مصرفی از منوی پهلو گزینش بفرمایید.</span>
+                </div>
+              )}
             </div>
 
           </div>
@@ -8651,9 +9405,11 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
       )}
 
 
-      {/* HIDDEN PRINT CONTAINERS (MIGRATED OUTSIDE OF TABS SO ALWAYS IN DOM) */}
+      {/* HIDDEN PRINT CONTAINERS (MOUNTED ON DEMAND ONLY WHEN PRINTING TO KEEP FORM RENDERING INSTANT) */}
+      {pendingPrintTarget && (
       <div className="hidden">
         {/* pricing-printable-report-container start */}
+        {pendingPrintTarget === 'pricing' && (
         <div id="pricing-printable-report-container" className="bg-white text-black text-right print:p-0" dir="rtl" style={{ fontFamily: '"Vazirmatn", "Tahoma", sans-serif', padding: '0px' }}>
           <style>
             {`
@@ -8865,9 +9621,11 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
             </div>
           </div>
         </div>
+        )}
         {/* pricing-printable-report-container end */}
 
         {/* formulation-printable-report-container start */}
+        {pendingPrintTarget === 'formulation' && (
         <div id="formulation-printable-report-container" className="bg-white text-black text-right print:p-0" dir="rtl" style={{ fontFamily: '"Vazirmatn", "Tahoma", sans-serif', padding: '0px' }}>
           {selectedProductData && activeFormulaData && (
             <>
@@ -9199,110 +9957,232 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
             </>
           )}
         </div>
+        )}
         {/* formulation-printable-report-container end */}
       </div>
+      )}
 
-      {/* ===================== APPLE-INSPIRED PREMIUM INLINE MODAL DIALOG (MATERIALS DIRECT EDITOR) ===================== */}
-      {editingItemInline && (
-        <div className="fixed inset-0 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4 z-50 font-sans" dir="rtl">
-          <motion.div 
-            initial={{ opacity: 0, scale: 0.95 }}
-            animate={{ opacity: 1, scale: 1 }}
-            className="bg-slate-950 border border-slate-800 rounded-3xl p-6 max-w-md w-full shadow-2xl space-y-4 text-right"
-          >
-            <div className="flex justify-between items-center border-b border-slate-900 pb-3">
-              <h3 className="text-sm font-black text-white flex items-center gap-1.5">
-                <Edit className="h-4 w-4 text-rose-500" />
-                ویرایش مشخصات اصلی ماده کالا: {editingItemInline.name}
-              </h3>
-            </div>
-            
-            <form onSubmit={handleSaveInlineItemEdit} className="space-y-4">
-              <div>
-                <label htmlFor="inline-item-name-premium" className="block text-xs font-semibold text-slate-400 mb-1.5">عنوان نام فارسی کالا</label>
-                <input
-                  id="inline-item-name-premium"
-                  type="text"
-                  className="w-full p-2.5 border border-slate-800 rounded-xl text-xs bg-slate-900 text-white outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 font-sans"
-                  value={editingItemInline.name}
-                  onChange={(e) => setEditingItemInline({...editingItemInline, name: e.target.value})}
-                  required
-                />
-              </div>
+      {/* ===================== QUICK INLINE ITEM & CALIBRATION EDITOR MODAL ===================== */}
+      {editingItemInline && (() => {
+        const modalRecipeUnit: ItemRecipeConsumptionUnit =
+          editingItemInline.recipeConsumptionUnit || inferDefaultRecipeUnit(editingItemInline.unit);
+        const modalFactor =
+          editingItemInline.recipeConsumptionFactor !== undefined && editingItemInline.recipeConsumptionFactor > 0
+            ? editingItemInline.recipeConsumptionFactor
+            : calculateAutoRecipeConsumptionFactor(editingItemInline.unit, modalRecipeUnit);
+        const modalUnitLabel = editingItemInline.unit === 'کیلویی' ? 'کیلو' : editingItemInline.unit;
 
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label htmlFor="inline-item-price-premium" className="block text-xs font-semibold text-slate-400 mb-1.5">نرخ خرید عمده (ریال)</label>
-                  <input
-                    id="inline-item-price-premium"
-                    type="text"
-                    onFocus={handleFocus}
-                    className="w-full p-2.5 border border-slate-800 rounded-xl text-xs bg-slate-900 text-white font-mono outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500"
-                    value={formatWithCommas(editingItemInline.price)}
-                    onChange={(e) => setEditingItemInline({...editingItemInline, price: parseNumber(e.target.value)})}
-                  />
-                </div>
-
-                <div>
-                  <label htmlFor="inline-item-unit-premium" className="block text-xs font-semibold text-slate-400 mb-1.5">واحد پایه خرید</label>
-                  <select
-                    id="inline-item-unit-premium"
-                    className="w-full p-2.5 border border-slate-800 rounded-xl text-xs bg-slate-100 text-slate-900 outline-none font-bold"
-                    value={editingItemInline.unit}
-                    onChange={(e) => setEditingItemInline({...editingItemInline, unit: e.target.value as any})}
-                  >
-                    <option value="کیلویی">کیلویی</option>
-                    <option value="عددی">عددی</option>
-                  </select>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label htmlFor="inline-item-qpack-premium" className="block text-xs font-semibold text-slate-400 mb-1.5">تعداد در بسته‌بندی</label>
-                  <input
-                    id="inline-item-qpack-premium"
-                    type="number"
-                    onFocus={handleFocus}
-                    className="w-full p-2.5 border border-slate-800 rounded-xl text-xs bg-slate-900 text-white font-mono outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500"
-                    value={editingItemInline.qtyPerPackage}
-                    onChange={(e) => setEditingItemInline({...editingItemInline, qtyPerPackage: parseNumber(e.target.value)})}
-                  />
-                </div>
-
-                <div>
-                  <label htmlFor="inline-item-wpack-premium" className="block text-xs font-semibold text-slate-400 mb-1.5">وزن خالص در بسته</label>
-                  <input
-                    id="inline-item-wpack-premium"
-                    type="number"
-                    step="any"
-                    onFocus={handleFocus}
-                    className="w-full p-2.5 border border-slate-800 rounded-xl text-xs bg-slate-900 text-white font-mono outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500"
-                    value={editingItemInline.weightPerPackage}
-                    onChange={(e) => setEditingItemInline({...editingItemInline, weightPerPackage: parseNumber(e.target.value)})}
-                  />
-                </div>
-              </div>
-
-              <div className="flex gap-2 pt-3">
-                <button
-                  type="submit"
-                  className="flex-grow bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold py-2.5 rounded-xl transition-all cursor-pointer shadow-lg shadow-rose-600/10"
-                >
-                  بروزآوری مشخصات خرید
-                </button>
+        return (
+          <div className="fixed inset-0 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4 z-50 font-sans" dir="rtl">
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95 }}
+              animate={{ opacity: 1, scale: 1 }}
+              className="bg-slate-900 border border-slate-800 rounded-3xl p-5 sm:p-6 max-w-lg w-full shadow-2xl space-y-4 text-right max-h-[92vh] overflow-y-auto"
+            >
+              <div className="flex justify-between items-center border-b border-slate-800 pb-3">
+                <h3 className="text-sm font-black text-slate-100 flex items-center gap-1.5">
+                  <Edit className="h-4 w-4 text-rose-500 shrink-0" />
+                  <span>ویرایش شناسنامه و کالیبراسیون کالا: {editingItemInline.name}</span>
+                </h3>
                 <button
                   type="button"
                   onClick={() => setEditingItemInline(null)}
-                  className="px-4 border border-slate-850 hover:bg-slate-905 text-slate-400 hover:text-white rounded-xl text-xs cursor-pointer transition-all bg-slate-900"
+                  className="p-1 text-slate-400 hover:text-slate-100 rounded-lg hover:bg-slate-800 cursor-pointer"
+                  title="بستن"
                 >
-                  انصراف
+                  <X className="h-4 w-4" />
                 </button>
               </div>
-            </form>
-          </motion.div>
-        </div>
-      )}
+
+              <form onSubmit={handleSaveInlineItemEdit} className="space-y-4">
+                <div>
+                  <label htmlFor="inline-item-name-premium" className="block text-xs font-semibold text-slate-400 mb-1.5">
+                    عنوان نام فارسی کالا
+                  </label>
+                  <input
+                    id="inline-item-name-premium"
+                    type="text"
+                    className="w-full p-2.5 border border-slate-800 rounded-xl text-xs bg-slate-950 text-white outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 font-sans"
+                    value={editingItemInline.name}
+                    onChange={(e) => setEditingItemInline({ ...editingItemInline, name: e.target.value })}
+                    required
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label htmlFor="inline-item-price-premium" className="block text-xs font-semibold text-slate-400 mb-1.5">
+                      نرخ خرید عمده (ریال)
+                    </label>
+                    <input
+                      id="inline-item-price-premium"
+                      type="text"
+                      onFocus={handleFocus}
+                      className="w-full p-2.5 border border-slate-800 rounded-xl text-xs bg-slate-950 text-white font-mono outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500"
+                      value={formatWithCommas(editingItemInline.price)}
+                      onChange={(e) => setEditingItemInline({ ...editingItemInline, price: parseNumber(e.target.value) })}
+                    />
+                  </div>
+
+                  <div>
+                    <label htmlFor="inline-item-unit-premium" className="block text-xs font-semibold text-slate-400 mb-1.5">
+                      واحد پایه خرید
+                    </label>
+                    <select
+                      id="inline-item-unit-premium"
+                      className="w-full p-2.5 border border-slate-800 rounded-xl text-xs bg-slate-950 text-white outline-none font-bold focus:border-rose-500"
+                      value={editingItemInline.unit}
+                      onChange={(e) => {
+                        const nextUnit = e.target.value;
+                        const nextRecipeUnit = inferDefaultRecipeUnit(nextUnit);
+                        const nextFactor = calculateAutoRecipeConsumptionFactor(nextUnit, nextRecipeUnit);
+                        setEditingItemInline({
+                          ...editingItemInline,
+                          unit: nextUnit as any,
+                          recipeConsumptionUnit: nextRecipeUnit,
+                          recipeConsumptionFactor: nextFactor,
+                        });
+                      }}
+                    >
+                      <option value="کیلویی">کیلویی</option>
+                      <option value="عددی">عددی</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label htmlFor="inline-item-qpack-premium" className="block text-xs font-semibold text-slate-400 mb-1.5">
+                      تعداد در بسته‌بندی
+                    </label>
+                    <input
+                      id="inline-item-qpack-premium"
+                      type="number"
+                      onFocus={handleFocus}
+                      className="w-full p-2.5 border border-slate-800 rounded-xl text-xs bg-slate-950 text-white font-mono outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500"
+                      value={editingItemInline.qtyPerPackage}
+                      onChange={(e) => setEditingItemInline({ ...editingItemInline, qtyPerPackage: parseNumber(e.target.value) })}
+                    />
+                  </div>
+
+                  <div>
+                    <label htmlFor="inline-item-wpack-premium" className="block text-xs font-semibold text-slate-400 mb-1.5">
+                      وزن خالص در بسته
+                    </label>
+                    <input
+                      id="inline-item-wpack-premium"
+                      type="number"
+                      step="any"
+                      onFocus={handleFocus}
+                      className="w-full p-2.5 border border-slate-800 rounded-xl text-xs bg-slate-950 text-white font-mono outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500"
+                      value={editingItemInline.weightPerPackage}
+                      onChange={(e) => setEditingItemInline({ ...editingItemInline, weightPerPackage: parseNumber(e.target.value) })}
+                    />
+                  </div>
+                </div>
+
+                {/* Calibration Section */}
+                <div className="bg-slate-950/70 border border-slate-800/80 rounded-2xl p-3.5 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-black text-amber-400 flex items-center gap-1.5">
+                      <ArrowLeftRight className="h-3.5 w-3.5 shrink-0" />
+                      <span>کالیبراسیون مصرف در فرمول</span>
+                    </span>
+                    <span className="text-[10.5px] font-bold text-slate-300 bg-slate-900 border border-slate-800 px-2 py-0.5 rounded-lg">
+                      ۱ {modalUnitLabel} = <span className="font-mono text-amber-400">{toPersianDigits(modalFactor)}</span> {modalRecipeUnit}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-2.5">
+                    <div>
+                      <label htmlFor="inline-item-recipe-unit" className="block text-[10.5px] font-semibold text-slate-400 mb-1">
+                        واحد مصرف فرمول
+                      </label>
+                      <select
+                        id="inline-item-recipe-unit"
+                        className="w-full p-2 border border-slate-800 rounded-xl text-xs bg-slate-900 text-white outline-none font-bold focus:border-amber-500"
+                        value={modalRecipeUnit}
+                        onChange={(e) => {
+                          const nextRecipeUnit = e.target.value as ItemRecipeConsumptionUnit;
+                          const autoFactor = calculateAutoRecipeConsumptionFactor(editingItemInline.unit, nextRecipeUnit);
+                          setEditingItemInline({
+                            ...editingItemInline,
+                            recipeConsumptionUnit: nextRecipeUnit,
+                            recipeConsumptionFactor: autoFactor,
+                          });
+                        }}
+                      >
+                        {ITEM_RECIPE_UNIT_OPTIONS.map(u => (
+                          <option key={u} value={u}>{u}</option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div>
+                      <label htmlFor="inline-item-recipe-factor" className="block text-[10.5px] font-semibold text-slate-400 mb-1">
+                        ضریب تبدیل
+                      </label>
+                      <input
+                        id="inline-item-recipe-factor"
+                        type="number"
+                        step="any"
+                        min={0.0001}
+                        onFocus={handleFocus}
+                        className="w-full p-2 border border-slate-800 rounded-xl text-xs bg-slate-900 text-white font-mono outline-none focus:border-amber-500"
+                        value={editingItemInline.recipeConsumptionFactor ?? modalFactor}
+                        onChange={(e) =>
+                          setEditingItemInline({
+                            ...editingItemInline,
+                            recipeConsumptionFactor: e.target.value === '' ? 0 : Math.abs(parseFloat(e.target.value)),
+                          })
+                        }
+                      />
+                    </div>
+
+                    <div>
+                      <label htmlFor="inline-item-waste-pct" className="block text-[10.5px] font-semibold text-slate-400 mb-1">
+                        پرت استاندارد (%)
+                      </label>
+                      <input
+                        id="inline-item-waste-pct"
+                        type="number"
+                        step="any"
+                        min={0}
+                        max={95}
+                        onFocus={handleFocus}
+                        className="w-full p-2 border border-slate-800 rounded-xl text-xs bg-slate-900 text-white font-mono outline-none focus:border-amber-500"
+                        value={editingItemInline.standardWastePercent ?? 0}
+                        onChange={(e) =>
+                          setEditingItemInline({
+                            ...editingItemInline,
+                            standardWastePercent: e.target.value === '' ? 0 : Math.min(95, Math.abs(parseFloat(e.target.value))),
+                          })
+                        }
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex gap-2 pt-2">
+                  <button
+                    type="submit"
+                    className="flex-grow bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold py-2.5 rounded-xl transition-all cursor-pointer shadow-lg shadow-rose-600/10"
+                  >
+                    بروزآوری مشخصات و کالیبراسیون
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEditingItemInline(null)}
+                    className="px-4 border border-slate-800 hover:bg-slate-800 text-slate-300 hover:text-white rounded-xl text-xs cursor-pointer transition-all bg-slate-950"
+                  >
+                    انصراف
+                  </button>
+                </div>
+              </form>
+            </motion.div>
+          </div>
+        );
+      })()}
 
       {/* ===================== WAGES AND OVERHEAD ALLOCATION TABLE MODAL ===================== */}
       {showAllocationTableModal && (

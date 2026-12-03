@@ -310,6 +310,7 @@ export function exportDatabaseToExcel(db: AppDatabase) {
     periodId: f.periodId,
     productId: f.productId,
     ingredients: JSON.stringify(f.ingredients || []),
+    batchSpec: f.batchSpec ? JSON.stringify(f.batchSpec) : '',
     name: f.name || '',
     isActive: f.isActive || false
   }));
@@ -1854,6 +1855,7 @@ export function importExcelToDatabase(fileBuffer: ArrayBuffer, currentDb: AppDat
       periodId: String(r.periodId || ''),
       productId: String(r.productId || ''),
       ingredients: parseJSON(r.ingredients, []),
+      batchSpec: r.batchSpec ? parseJSON(r.batchSpec, undefined) : undefined,
       name: r.name ? String(r.name) : undefined,
       isActive: r.isActive === true || r.isActive === 'true' || r.isActive === 1 || r.isActive === '1' ? true : undefined,
     })).filter(x => x.id);
