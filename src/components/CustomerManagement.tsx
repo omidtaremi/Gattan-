@@ -60,6 +60,8 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
     if (
       String(c.id || '').startsWith('cust-onl-') ||
       String(c.notes || '').includes('فروشگاه آنلاین') ||
+      String(c.notes || '').includes('آنلاین') ||
+      String(c.name || '').startsWith('مشتری آنلاین') ||
       c.hasOnlineAccount
     ) {
       return 'online_store';
@@ -336,6 +338,7 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
     setEditingCustomer(cust);
     setFormData({
       ...cust,
+      customerSource: resolveCustomerSource(cust),
       bankAccounts: cust.bankAccounts ? [...cust.bankAccounts] : [],
       preferredProductIds: cust.preferredProductIds ? [...cust.preferredProductIds] : []
     });
@@ -960,6 +963,7 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
                   <tr className="bg-slate-950/90 text-slate-400 text-[11px] font-bold border-b border-slate-800">
                     <th className="px-4 py-3.5">کد</th>
                     <th className="px-4 py-3.5">نام مشتری / واحد تجاری</th>
+                    <th className="px-4 py-3.5">کانال مشتری</th>
                     <th className="px-4 py-3.5">گروه و نوع</th>
                     <th className="px-4 py-3.5">مسئول خرید / تماس</th>
                     <th className="px-4 py-3.5">اطلاعات تماس و نشانی</th>
@@ -972,7 +976,7 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
                 <tbody className="divide-y divide-slate-800/60 text-xs">
                   {filteredCustomers.length === 0 ? (
                     <tr>
-                      <td colSpan={9} className="px-4 py-12 text-center text-slate-500">
+                      <td colSpan={10} className="px-4 py-12 text-center text-slate-500">
                         <Users className="h-10 w-10 mx-auto text-slate-700 mb-2 opacity-50" />
                         هیچ مشتری با فیلترهای مشخص‌شده یافت نشد.
                       </td>
@@ -982,6 +986,8 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
                       const catName = categoryMap[cust.categoryId || ''] || 'نامشخص';
                       const isBlocked = cust.status === 'blocked';
                       const isInactive = !cust.isActive;
+                      const src = resolveCustomerSource(cust);
+                      const srcMeta = CUSTOMER_SOURCE_META[src];
 
                       return (
                         <tr 
@@ -993,7 +999,7 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
                             {cust.code}
                           </td>
 
-                          {/* Name & Channel Source */}
+                          {/* Name */}
                           <td className="px-4 py-3.5">
                             <div className="font-bold text-slate-100 flex items-center gap-1.5">
                               {cust.type === 'فروشگاه' && <Store className="h-3.5 w-3.5 text-amber-400 shrink-0" />}
@@ -1002,28 +1008,31 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
                               {cust.type === 'حقیقی' && <Users className="h-3.5 w-3.5 text-emerald-400 shrink-0" />}
                               <span>{cust.name}</span>
                             </div>
-                            <div className="flex flex-wrap items-center gap-1.5 mt-1">
-                              {(() => {
-                                const src = resolveCustomerSource(cust);
-                                const meta = CUSTOMER_SOURCE_META[src];
-                                return (
-                                  <span
-                                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-black ${meta.badgeClass}`}
-                                  >
-                                    {src === 'online_store' ? (
-                                      <ShoppingBag className="w-3 h-3" />
-                                    ) : src === 'in_store' ? (
-                                      <Store className="w-3 h-3" />
-                                    ) : (
-                                      <Layers className="w-3 h-3" />
-                                    )}
-                                    <span>{meta.label}</span>
-                                  </span>
-                                );
-                              })()}
-                              {cust.accountingCode && (
-                                <span className="text-[10px] text-slate-500 font-mono">
-                                  کد حسابداری: {cust.accountingCode}
+                            {cust.accountingCode && (
+                              <div className="text-[10px] text-slate-500 font-mono mt-1">
+                                کد حسابداری: {cust.accountingCode}
+                              </div>
+                            )}
+                          </td>
+
+                          {/* Dedicated Customer Channel Column */}
+                          <td className="px-4 py-3.5 whitespace-nowrap">
+                            <div className="flex flex-col gap-1 items-start">
+                              <span
+                                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[10.5px] font-black ${srcMeta.badgeClass}`}
+                              >
+                                {src === 'online_store' ? (
+                                  <ShoppingBag className="w-3 h-3 shrink-0" />
+                                ) : src === 'in_store' ? (
+                                  <Store className="w-3 h-3 shrink-0" />
+                                ) : (
+                                  <Layers className="w-3 h-3 shrink-0" />
+                                )}
+                                <span>{srcMeta.label}</span>
+                              </span>
+                              {cust.hasOnlineAccount && (
+                                <span className="text-[9.5px] text-amber-300/80 font-medium">
+                                  حساب کاربری آنلاین
                                 </span>
                               )}
                             </div>

@@ -10,12 +10,12 @@
     <meta name="apple-mobile-web-app-status-bar-style" content="default" />
     <meta name="apple-mobile-web-app-title" content="فروشگاه گاتان" />
     <meta name="format-detection" content="telephone=no" />
-    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
-    <link rel="apple-touch-icon" sizes="167x167" href="/apple-touch-icon.png" />
-    <link rel="apple-touch-icon" sizes="152x152" href="/apple-touch-icon.png" />
-    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
-    <link rel="icon" type="image/png" sizes="192x192" href="/pwa-192x192.png" />
-    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/shop-apple-touch-icon.png" />
+    <link rel="apple-touch-icon" sizes="167x167" href="/shop-apple-touch-icon.png" />
+    <link rel="apple-touch-icon" sizes="152x152" href="/shop-apple-touch-icon.png" />
+    <link rel="apple-touch-icon" href="/shop-apple-touch-icon.png" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/shop-icon-192.png" />
+    <link rel="icon" type="image/svg+xml" href="/shop-icon.svg" />
     <title>Gatan Comprehensive System</title>
     <meta name="description" content="Comprehensive system for management of inventory, suppliers, monthly sales, COGS calculation, orders, payroll, and expenses with offline support." />
     <meta property="og:title" content="Gatan Comprehensive System" />
@@ -40,7 +40,15 @@
             if (appleTitle) appleTitle.setAttribute('content', 'گاتان ERP');
             var themeMeta = document.querySelector('meta[name="theme-color"]');
             if (themeMeta) themeMeta.setAttribute('content', '#059669');
-            document.addEventListener('DOMContentLoaded', function () {
+            var appleIcons = document.querySelectorAll('link[rel="apple-touch-icon"]');
+            for (var i = 0; i < appleIcons.length; i++) {
+              appleIcons[i].setAttribute('href', '/apple-touch-icon.png');
+            }
+            var pngIcon = document.querySelector('link[rel="icon"][type="image/png"]');
+            if (pngIcon) pngIcon.setAttribute('href', '/pwa-192x192.png');
+            var svgIcon = document.querySelector('link[rel="icon"][type="image/svg+xml"]');
+            if (svgIcon) svgIcon.setAttribute('href', '/icon.svg');
+            var applyErpManifest = function () {
               var manifestLink = document.querySelector('link[rel="manifest"]');
               if (manifestLink) {
                 manifestLink.setAttribute('href', '/manifest-erp.webmanifest');
@@ -50,7 +58,9 @@
                 link.href = '/manifest-erp.webmanifest';
                 document.head.appendChild(link);
               }
-            });
+            };
+            applyErpManifest();
+            document.addEventListener('DOMContentLoaded', applyErpManifest);
           }
         } catch (e) {
           // ignore

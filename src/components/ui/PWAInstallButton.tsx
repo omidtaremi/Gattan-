@@ -142,20 +142,20 @@ const InstallGuideModal: React.FC<InstallGuideModalProps> = ({
         >
           <div className="flex items-center gap-2.5 min-w-0">
             <img
-              src="/pwa-192x192.png"
+              src={isEditorial ? '/shop-icon-192.png' : '/pwa-192x192.png'}
               alt={appName}
               className="w-10 h-10 rounded-xl shadow-sm shrink-0 border border-black/10"
             />
             <div className="min-w-0">
               <h3 className="text-sm font-black truncate">
-                {mode === 'ios' ? `نصب ${appName} روی آیفون / آیپد` : `نصب ${appName} روی اندروید`}
+                {mode === 'ios' ? `نصب اپلیکیشن ${appName} روی آیفون` : `نصب اپلیکیشن ${appName} روی اندروید`}
               </h3>
               <p
                 className={`text-[11px] mt-0.5 ${
                   isEditorial ? 'text-[#7A614E]' : 'text-slate-500 dark:text-zinc-400'
                 }`}
               >
-                اجرای تمام‌صفحه و سریع مانند اپلیکیشن بومی
+                نصب مستقل و تمام‌صفحه به‌صورت اپلیکیشن (بدون نوار مرورگر)
               </p>
             </div>
           </div>
@@ -294,8 +294,7 @@ const InstallGuideModal: React.FC<InstallGuideModalProps> = ({
                 ۲
               </span>
               <div className="flex-1">
-                گزینه <strong>نصب برنامه (Install app)</strong> یا{' '}
-                <strong>افزودن به صفحه اصلی (Add to Home screen)</strong> را انتخاب کنید.
+                گزینه <strong>نصب برنامه (Install app)</strong> را انتخاب کنید (در صورت نمایش گزینه میانبر، حتماً بخش <strong>Install</strong> را بزنید تا به‌صورت اپلیکیشن مستقل نصب شود).
               </div>
             </li>
 
@@ -310,7 +309,7 @@ const InstallGuideModal: React.FC<InstallGuideModalProps> = ({
                 ۳
               </span>
               <div className="flex-1">
-                روی <strong>Install / افزودن</strong> بزنید تا اپلیکیشن <strong>{appName}</strong> روی گوشی شما نصب شود.
+                روی <strong>Install / نصب</strong> بزنید تا اپلیکیشن <strong>{appName}</strong> در لیست برنامه‌های گوشی اندروید شما نصب شود.
               </div>
             </li>
           </ol>
@@ -497,7 +496,7 @@ export const PWAMobileInstallBanner: React.FC<PWAMobileInstallBannerProps> = ({
           }`}
         >
           <img
-            src="/pwa-192x192.png"
+            src={isEditorial ? '/shop-icon-192.png' : '/pwa-192x192.png'}
             alt={resolvedAppName}
             className="w-10 h-10 rounded-xl shadow-xs shrink-0 border border-black/10"
           />

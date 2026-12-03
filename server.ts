@@ -75,6 +75,7 @@ import {
   buildTestPrintHtml,
 } from './src/server/printQueue.ts';
 import { mountOnlineStoreRoutes } from './src/server/onlineStoreRoutes.ts';
+import { reconcileOnlineStoreCustomersInErp } from './src/server/onlineStoreRepo.ts';
 
 interface AuthenticatedRequest extends Request {
   authUser?: PgUserPublic;
@@ -781,6 +782,9 @@ async function startServer() {
         .map((s) => s.trim())
         .filter(Boolean);
       const periodId = typeof req.query.periodId === 'string' ? req.query.periodId.trim() : undefined;
+      if (keys.length === 0 || keys.includes('customers')) {
+        await reconcileOnlineStoreCustomersInErp(req.branchId);
+      }
       const data = await loadCollectionsFromPg(
         req.authUser!,
         keys.length > 0 ? keys : undefined,
@@ -1408,13 +1412,13 @@ export { ErrorOverlay, createHotContext, injectQuery, removeStyle, updateStyle }
         setHeaders: (res, filePath) => {
           if (filePath.endsWith('.webmanifest')) {
             res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
-            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+            res.setHeader('Cache-Control', 'no-cache');
           } else if (
             filePath.endsWith('sw.js') ||
             filePath.endsWith('registerSW.js') ||
             filePath.endsWith('index.html')
           ) {
-            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+            res.setHeader('Cache-Control', 'no-cache');
           }
         },
       })
@@ -1425,7 +1429,7 @@ export { ErrorOverlay, createHotContext, injectQuery, removeStyle, updateStyle }
         res.status(404).end();
         return;
       }
-      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      res.setHeader('Cache-Control', 'no-cache');
       const normalizedPath = req.path.replace(/\/+$/, '') || '/';
       if (
         (normalizedPath === '/erp' || normalizedPath.startsWith('/erp/')) &&
@@ -1435,6 +1439,9 @@ export { ErrorOverlay, createHotContext, injectQuery, removeStyle, updateStyle }
           const html = fs
             .readFileSync(indexHtmlPath, 'utf-8')
             .replace(/href="\/manifest\.webmanifest"/g, 'href="/manifest-erp.webmanifest"')
+            .replace(/href="\/shop-apple-touch-icon\.png"/g, 'href="/apple-touch-icon.png"')
+            .replace(/href="\/shop-icon-192\.png"/g, 'href="/pwa-192x192.png"')
+            .replace(/href="\/shop-icon\.svg"/g, 'href="/icon.svg"')
             .replace(
               /name="apple-mobile-web-app-title" content="[^"]*"/g,
               'name="apple-mobile-web-app-title" content="گاتان ERP"'

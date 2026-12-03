@@ -319,6 +319,14 @@ export function mountOnlineStoreRoutes(
         userAgent: String(req.headers['user-agent'] || ''),
       });
       setCustomerAuthCookie(req, res, result.token);
+      broadcastBranchUpdate(
+        result.customer.defaultBranchId || DEFAULT_BRANCH_ID,
+        {
+          type: 'db_update',
+          keys: ['customers'],
+          actorUsername: result.customer.fullName || result.customer.mobile,
+        }
+      );
       res.json({ ok: true, ...result });
     } catch (err: any) {
       res.status(400).json({ ok: false, error: err?.message || 'خطا در بررسی کد تأیید' });
@@ -374,6 +382,15 @@ export function mountOnlineStoreRoutes(
         },
         typeof body.branchId === 'string' ? body.branchId : undefined
       );
+      const profileSyncBranch =
+        typeof body.branchId === 'string' && body.branchId.trim()
+          ? body.branchId.trim()
+          : updated.defaultBranchId || DEFAULT_BRANCH_ID;
+      broadcastBranchUpdate(profileSyncBranch, {
+        type: 'db_update',
+        keys: ['customers'],
+        actorUsername: updated.fullName || updated.mobile,
+      });
       res.json({ ok: true, customer: updated });
     } catch (err: any) {
       res.status(400).json({ ok: false, error: err?.message || 'خطا در به‌روزرسانی پروفایل' });
@@ -533,7 +550,7 @@ export function mountOnlineStoreRoutes(
 
       broadcastBranchUpdate(result.order.branchId, {
         type: 'online_order_created',
-        keys: ['online_orders'],
+        keys: ['online_orders', 'customers'],
         orderCode: result.order.publicOrderCode,
         actorUsername: result.order.customerName,
       });

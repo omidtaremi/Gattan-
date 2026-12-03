@@ -15,35 +15,50 @@ export default defineConfig(() => {
       tailwindcss(),
       VitePWA({
         registerType: 'autoUpdate',
-        includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png', 'manifest-erp.webmanifest'],
+        includeAssets: [
+          'icon.svg',
+          'apple-touch-icon.png',
+          'pwa-192x192.png',
+          'pwa-512x512.png',
+          'pwa-maskable-512x512.png',
+          'shop-icon.svg',
+          'shop-apple-touch-icon.png',
+          'shop-icon-192.png',
+          'shop-icon-512.png',
+          'shop-icon-maskable-512.png',
+          'manifest-erp.webmanifest',
+        ],
         manifest: {
           id: '/',
           name: 'فروشگاه آنلاین گاتان',
-          short_name: 'گاتان',
+          short_name: 'فروشگاه گاتان',
           description: 'فروشگاه آنلاین نان تازه، شیرینی، فینگرفود و کافه گاتان',
           theme_color: '#24160F',
           background_color: '#FAF6F0',
           display: 'standalone',
+          display_override: ['standalone', 'minimal-ui'],
           orientation: 'portrait-primary',
+          prefer_related_applications: false,
+          categories: ['food', 'shopping'],
           start_url: '/',
           scope: '/',
           lang: 'fa',
           dir: 'rtl',
           icons: [
             {
-              src: '/pwa-192x192.png',
+              src: '/shop-icon-192.png',
               sizes: '192x192',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: '/pwa-512x512.png',
+              src: '/shop-icon-512.png',
               sizes: '512x512',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: '/pwa-maskable-512x512.png',
+              src: '/shop-icon-maskable-512.png',
               sizes: '512x512',
               type: 'image/png',
               purpose: 'maskable',
@@ -51,10 +66,25 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
+          clientsClaim: true,
+          skipWaiting: true,
+          cleanupOutdatedCaches: true,
           maximumFileSizeToCacheInBytes: 20 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
-          navigateFallbackDenylist: [/^\/api\//, /^\/uploads\//],
+          navigateFallbackDenylist: [/^\/api\//, /^\/uploads\//, /^\/erp(\/|$)/],
           runtimeCaching: [
+            {
+              urlPattern: ({ request, url }) =>
+                request.mode === 'navigate' && /^\/erp(\/|$)/.test(url.pathname),
+              handler: 'NetworkFirst',
+              options: {
+                cacheName: 'gatan-erp-html-cache',
+                networkTimeoutSeconds: 5,
+                cacheableResponse: {
+                  statuses: [200],
+                },
+              },
+            },
             {
               urlPattern: /\/api\/(shop|online-store|crm|sms)\/.*/i,
               handler: 'NetworkOnly',
