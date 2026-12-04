@@ -32,6 +32,8 @@ import {
   loadCollectionDeltasFromPg,
   exportFullDatabaseFromPg,
   syncCollectionsDeltaToPg,
+  stageSyncPayloadChunkInPg,
+  commitStagedSyncPayloadInPg,
   importFullDatabaseToPg,
   stageImportChunksInPg,
   commitStagedImportInPg,
@@ -389,6 +391,29 @@ async function startServer() {
   });
 
   app.use(express.json({ limit: '150mb' }));
+
+  // Ensure body-parser errors (413 Payload Too Large / malformed JSON) return clean JSON instead of HTML
+  app.use((err: any, _req: Request, res: Response, next: NextFunction) => {
+    if (!err) {
+      next();
+      return;
+    }
+    if (err.type === 'entity.too.large' || err.status === 413 || err.statusCode === 413) {
+      res.status(413).json({
+        ok: false,
+        error: 'حجم بسته ارسالی بیش از سقف مجاز سرور است.',
+      });
+      return;
+    }
+    if (err.type === 'entity.parse.failed' || (err instanceof SyntaxError && (err as { status?: number }).status === 400)) {
+      res.status(400).json({
+        ok: false,
+        error: 'ساختار JSON ارسالی نامعتبر است.',
+      });
+      return;
+    }
+    next(err);
+  });
 
   // 1. Health & Database Status
   app.get('/api/health', async (_req: Request, res: Response) => {
@@ -879,6 +904,56 @@ async function startServer() {
       res.json(result);
     } catch (err: any) {
       res.status(500).json({ ok: false, error: err?.message || 'خطا در همگام‌سازی داده‌ها' });
+    }
+  });
+
+  app.post('/api/db/sync/stage', requireAuth, requireBranchAccess, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const { syncId, chunkIndex, totalChunks, textPart } = req.body || {};
+      const staged = await stageSyncPayloadChunkInPg(
+        req.authUser!,
+        String(syncId || ''),
+        Number(chunkIndex),
+        Number(totalChunks),
+        typeof textPart === 'string' ? textPart : '',
+        req.branchId
+      );
+      res.json({ ok: true, ...staged });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در ثبت بسته موقت همگام‌سازی' });
+    }
+  });
+
+  app.post('/api/db/sync/commit', requireAuth, requireBranchAccess, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const { syncId } = req.body || {};
+      const result = await commitStagedSyncPayloadInPg(
+        req.authUser!,
+        String(syncId || ''),
+        getClientIp(req),
+        req.branchId
+      );
+      if (result.forbiddenKeys && result.forbiddenKeys.length > 0) {
+        res.status(403).json(result);
+        return;
+      }
+
+      if (result.touchedKeys && result.touchedKeys.length > 0) {
+        broadcastBranchUpdate(req.branchId, {
+          type: 'db_update',
+          keys: result.touchedKeys,
+          versions: result.versions,
+          actorUsername: req.authUser?.username,
+        });
+      }
+
+      if (result.conflicts.length > 0) {
+        res.status(409).json(result);
+        return;
+      }
+      res.json(result);
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err?.message || 'خطا در نهایی‌سازی همگام‌سازی تکه‌ای داده‌ها' });
     }
   });
 

@@ -179,17 +179,13 @@ export function setPeriodPayrollRules(
 
 export function getPeriodBarcodeSettings(db: AppDatabase, periodId: string): BarcodeSettings {
   const map = db.barcodeSettingsByPeriod;
-  if (map && map[periodId]) {
+  if (map && map[periodId] && Array.isArray(map[periodId].profiles) && map[periodId].profiles.length > 0) {
     return map[periodId];
   }
-  return {
-    defaultWeightedPrefix: '20',
-    defaultCountPrefix: '22',
-    defaultSimpleLength: 13,
-    autoParseOnScan: true,
-    enableSoundOnScan: true,
-    profiles: [],
-  };
+  if (db.barcodeSettings && Array.isArray(db.barcodeSettings.profiles) && db.barcodeSettings.profiles.length > 0) {
+    return db.barcodeSettings;
+  }
+  return createDefaultBarcodeSettings();
 }
 
 export function setPeriodBarcodeSettings(

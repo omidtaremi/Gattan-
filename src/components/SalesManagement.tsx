@@ -2258,6 +2258,8 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId }: Sale
       pList = pList.filter(p => 
         matchPersianString(p.name, prodSearch) || 
         matchPersianString(p.barcode, prodSearch) || 
+        matchPersianString(p.itemIdentifierCode || '', prodSearch) ||
+        matchPersianString(p.code || '', prodSearch) ||
         matchPersianString(p.accountId, prodSearch)
       );
     }
@@ -2459,8 +2461,8 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId }: Sale
       }
     }
 
-    // Standard EAN-13 variable barcode fallback: 2-digit prefix + 5-digit item code + 5-digit value + check digit
-    if (digitsOnly.length >= 12) {
+    // Standard EAN-13 variable barcode fallback: 2-digit prefix + 5-digit item code (+ 5-digit value + check digit)
+    if (digitsOnly.length >= 12 || (digitsOnly.length === 7 && /^2\d/.test(digitsOnly))) {
       return digitsOnly.slice(2, 7);
     }
 
@@ -4729,7 +4731,7 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId }: Sale
                         className="w-full px-3 py-2 bg-slate-900 border border-slate-800 rounded-lg text-rose-400 text-xs font-mono font-bold focus:outline-none focus:border-rose-500"
                         value={editingProduct ? (editingProduct.itemIdentifierCode || '') : (newProduct.itemIdentifierCode || '')}
                         onChange={(e) => {
-                          const val = e.target.value.replace(/\D/g, '');
+                          const val = toEnglishDigits(e.target.value).replace(/\D/g, '');
                           if (editingProduct) setEditingProduct({ ...editingProduct, itemIdentifierCode: val });
                           else setNewProduct({ ...newProduct, itemIdentifierCode: val });
                         }}

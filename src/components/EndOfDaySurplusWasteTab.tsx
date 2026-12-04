@@ -578,7 +578,7 @@ function EndOfDaySurplusWasteTabInner({
         return {
           value: p.id,
           label: `${p.name} (${unitLabel}) — ${dept.departmentName}`,
-          searchText: `${p.name || ''} ${p.code || ''} ${p.sku || ''} ${p.barcode || ''} ${p.dibalPluCode || ''} ${dept.departmentName}`,
+          searchText: `${p.name || ''} ${p.code || ''} ${p.sku || ''} ${p.barcode || ''} ${p.itemIdentifierCode || ''} ${p.dibalPluCode || ''} ${dept.departmentName}`,
         };
       }),
     [periodProducts, db.productCategories, db.departments, activePeriodId]
@@ -713,9 +713,13 @@ function EndOfDaySurplusWasteTabInner({
           });
         }
       } else {
+        const extractedHint =
+          parsed.isVariable && parsed.itemCode
+            ? ` (کد کالای استخراج‌شده: ${toPersianDigits(parsed.itemCode)})`
+            : '';
         setLastScanFeedback({
           tone: 'error',
-          message: `بارکد «${toPersianDigits(normalized)}» در فهرست محصولات یافت نشد. می‌توانید از بخش افزودن دستی محصول را انتخاب کنید.`,
+          message: `بارکد «${toPersianDigits(normalized)}»${extractedHint} در فهرست محصولات یافت نشد. می‌توانید از بخش افزودن دستی محصول را انتخاب کنید.`,
           unknownRawBarcode: normalized,
         });
       }
@@ -860,7 +864,12 @@ function EndOfDaySurplusWasteTabInner({
           recordedBy: cleanRecorder,
           productId: item.product.id,
           productName: item.product.name,
-          productCode: item.product.sku || item.product.barcode || undefined,
+          productCode:
+            item.product.code ||
+            item.product.itemIdentifierCode ||
+            item.product.sku ||
+            item.product.barcode ||
+            undefined,
           departmentId: item.departmentId,
           departmentName: item.departmentName,
           rawBarcode: item.rawBarcode || undefined,

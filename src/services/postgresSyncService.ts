@@ -168,12 +168,18 @@ export interface RecordPatchPayload {
 const GZIP_MIN_BYTES = 2048;
 
 async function buildCompressedJsonBody(
-  payload: unknown
-): Promise<{ body: BodyInit; headers: Record<string, string> }> {
-  const jsonText = JSON.stringify(payload);
-  if (jsonText.length >= GZIP_MIN_BYTES && typeof CompressionStream !== 'undefined') {
+  payload: unknown,
+  preSerializedJson?: string
+): Promise<{
+  body: BodyInit;
+  headers: Record<string, string>;
+  wireByteLength: number;
+  jsonText: string;
+}> {
+  const jsonText = preSerializedJson !== undefined ? preSerializedJson : JSON.stringify(payload);
+  const encoded = new TextEncoder().encode(jsonText);
+  if (encoded.byteLength >= GZIP_MIN_BYTES && typeof CompressionStream !== 'undefined') {
     try {
-      const encoded = new TextEncoder().encode(jsonText);
       const stream = new Blob([encoded]).stream().pipeThrough(new CompressionStream('gzip'));
       const compressedBuffer = await new Response(stream).arrayBuffer();
       if (compressedBuffer.byteLength > 0 && compressedBuffer.byteLength < encoded.byteLength) {
@@ -183,6 +189,8 @@ async function buildCompressedJsonBody(
             'Content-Type': 'application/json',
             'Content-Encoding': 'gzip',
           }),
+          wireByteLength: compressedBuffer.byteLength,
+          jsonText,
         };
       }
     } catch {
@@ -192,7 +200,34 @@ async function buildCompressedJsonBody(
   return {
     body: jsonText,
     headers: authHeaders({ 'Content-Type': 'application/json' }),
+    wireByteLength: encoded.byteLength,
+    jsonText,
   };
+}
+
+/**
+ * Slices a UTF-16 string into parts of at most `maxChars` without splitting surrogate pairs.
+ */
+function sliceStringSafely(text: string, maxChars: number): string[] {
+  const step = Math.max(16_384, Math.floor(maxChars));
+  const parts: string[] = [];
+  let offset = 0;
+  while (offset < text.length) {
+    let end = Math.min(offset + step, text.length);
+    if (end < text.length) {
+      const code = text.charCodeAt(end - 1);
+      // Avoid cutting between a high surrogate (0xD800-0xDBFF) and its low surrogate
+      if (code >= 0xd800 && code <= 0xdbff) {
+        end -= 1;
+      }
+    }
+    if (end <= offset) {
+      end = Math.min(offset + step, text.length);
+    }
+    parts.push(text.slice(offset, end));
+    offset = end;
+  }
+  return parts;
 }
 
 export async function fetchPostgresStatus(
@@ -730,11 +765,7 @@ export async function fetchPostgresVersions(): Promise<{
   return { ok: true, versions: data.versions || {} };
 }
 
-export async function syncDeltaToPostgres(
-  changes: Record<string, unknown>,
-  baseVersions: Record<string, number>,
-  recordPatches?: Record<string, RecordPatchPayload>
-): Promise<{
+export interface SyncDeltaResult {
   ok: boolean;
   status: number;
   versions: Record<string, number>;
@@ -742,18 +773,23 @@ export async function syncDeltaToPostgres(
   mergedKeys?: string[];
   conflictedCollections: Record<string, unknown>;
   error?: string;
-}> {
-  const payload: Record<string, unknown> = { changes, baseVersions };
-  if (recordPatches && Object.keys(recordPatches).length > 0) {
-    payload.recordPatches = recordPatches;
-  }
+}
 
+// Keep every single HTTP request well below typical reverse-proxy defaults (e.g. Nginx 1MB client_max_body_size)
+const DIRECT_SYNC_MAX_WIRE_BYTES = 450_000;
+const DEFAULT_SYNC_STAGE_CHUNK_CHARS = 240_000;
+const MIN_SYNC_STAGE_CHUNK_CHARS = 48_000;
+
+async function postSyncDirectOnce(
+  payload: Record<string, unknown>,
+  preSerializedJson?: string
+): Promise<SyncDeltaResult> {
   let lastError = 'خطای موقت در ارتباط با سرور پایگاه داده';
   for (let attempt = 0; attempt < 2; attempt++) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 25_000);
     try {
-      const { body, headers } = await buildCompressedJsonBody(payload);
+      const { body, headers } = await buildCompressedJsonBody(payload, preSerializedJson);
       const res = await fetch('/api/db/sync', {
         method: 'POST',
         headers,
@@ -804,6 +840,319 @@ export async function syncDeltaToPostgres(
   };
 }
 
+/**
+ * Compatibility fallback if an older backend does not expose /api/db/sync/stage yet:
+ * splits collections and large recordPatch upserts into small sequential /api/db/sync requests.
+ */
+async function syncSplitByCollectionFallback(
+  changes: Record<string, unknown>,
+  baseVersions: Record<string, number>,
+  recordPatches?: Record<string, RecordPatchPayload>
+): Promise<SyncDeltaResult> {
+  const workingVersions: Record<string, number> = { ...(baseVersions || {}) };
+  const mergedVersions: Record<string, number> = {};
+  const allConflicts = new Set<string>();
+  const allMergedKeys = new Set<string>();
+  const conflictedCollections: Record<string, unknown> = {};
+
+  const applyStepResult = (res: SyncDeltaResult) => {
+    Object.assign(mergedVersions, res.versions || {});
+    Object.assign(workingVersions, res.versions || {});
+    for (const c of res.conflicts || []) allConflicts.add(c);
+    for (const m of res.mergedKeys || []) allMergedKeys.add(m);
+    Object.assign(conflictedCollections, res.conflictedCollections || {});
+  };
+
+  for (const [key, patch] of Object.entries(recordPatches || {})) {
+    const upserts = Array.isArray(patch?.upserts) ? patch.upserts : [];
+    const deletes = Array.isArray(patch?.deletes) ? patch.deletes : [];
+
+    // Group upserts into ~200KB batches
+    const upsertBatches: RecordPatchUpsertPayload[][] = [];
+    let currentBatch: RecordPatchUpsertPayload[] = [];
+    let currentBytes = 0;
+    for (const item of upserts) {
+      const est = JSON.stringify(item).length + 8;
+      if (currentBatch.length > 0 && currentBytes + est > 200_000) {
+        upsertBatches.push(currentBatch);
+        currentBatch = [item];
+        currentBytes = est;
+      } else {
+        currentBatch.push(item);
+        currentBytes += est;
+      }
+    }
+    if (currentBatch.length > 0) upsertBatches.push(currentBatch);
+
+    if (upsertBatches.length === 0 && deletes.length > 0) {
+      const stepRes = await postSyncDirectOnce({
+        changes: {},
+        baseVersions: workingVersions[key] ? { [key]: workingVersions[key] } : {},
+        recordPatches: { [key]: { upserts: [], deletes } },
+      });
+      applyStepResult(stepRes);
+      if (!stepRes.ok && stepRes.status !== 409) return stepRes;
+    } else {
+      for (let i = 0; i < upsertBatches.length; i++) {
+        const isLast = i === upsertBatches.length - 1;
+        const stepRes = await postSyncDirectOnce({
+          changes: {},
+          baseVersions: workingVersions[key] ? { [key]: workingVersions[key] } : {},
+          recordPatches: {
+            [key]: {
+              upserts: upsertBatches[i],
+              deletes: isLast ? deletes : [],
+            },
+          },
+        });
+        applyStepResult(stepRes);
+        if (!stepRes.ok && stepRes.status !== 409) return stepRes;
+      }
+    }
+  }
+
+  for (const [key, val] of Object.entries(changes || {})) {
+    const stepRes = await postSyncDirectOnce({
+      changes: { [key]: val },
+      baseVersions: workingVersions[key] ? { [key]: workingVersions[key] } : {},
+    });
+    applyStepResult(stepRes);
+    if (!stepRes.ok && stepRes.status !== 409) return stepRes;
+  }
+
+  const conflicts = Array.from(allConflicts);
+  return {
+    ok: conflicts.length === 0,
+    status: conflicts.length > 0 ? 409 : 200,
+    versions: mergedVersions,
+    conflicts,
+    mergedKeys: Array.from(allMergedKeys),
+    conflictedCollections,
+  };
+}
+
+/**
+ * Uploads an arbitrarily large sync JSON payload in small chunks via /api/db/sync/stage
+ * and commits atomically via /api/db/sync/commit. Automatically halves chunk size if a strict
+ * reverse proxy returns HTTP 413.
+ */
+async function syncStagedDeltaToPostgres(
+  jsonText: string,
+  initialChunkChars: number
+): Promise<SyncDeltaResult & { stageUnsupported?: boolean }> {
+  let chunkChars = Math.max(MIN_SYNC_STAGE_CHUNK_CHARS, Math.floor(initialChunkChars));
+
+  while (true) {
+    const parts = sliceStringSafely(jsonText, chunkChars);
+    const syncId = `sy-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    let hit413 = false;
+
+    for (let idx = 0; idx < parts.length; idx++) {
+      let stagedOk = false;
+      let lastStatus = 503;
+      let lastError = 'خطا در ارسال بسته تکه‌ای همگام‌سازی به سرور';
+
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 25_000);
+        try {
+          const { body, headers } = await buildCompressedJsonBody({
+            syncId,
+            chunkIndex: idx,
+            totalChunks: parts.length,
+            textPart: parts[idx],
+          });
+          const res = await fetch('/api/db/sync/stage', {
+            method: 'POST',
+            headers,
+            body,
+            signal: controller.signal,
+          });
+          clearTimeout(timer);
+          lastStatus = res.status;
+
+          if (res.status === 404) {
+            return {
+              ok: false,
+              status: 404,
+              versions: {},
+              conflicts: [],
+              mergedKeys: [],
+              conflictedCollections: {},
+              stageUnsupported: true,
+            };
+          }
+          if (res.status === 413) {
+            hit413 = true;
+            break;
+          }
+          if (res.status === 401 || res.status === 403) {
+            const data = await res.json().catch(() => ({}));
+            return {
+              ok: false,
+              status: res.status,
+              versions: {},
+              conflicts: [],
+              mergedKeys: [],
+              conflictedCollections: {},
+              error: data.error || `خطای دسترسی هنگام همگام‌سازی (کد ${res.status})`,
+            };
+          }
+
+          const data = await res.json().catch(() => ({}));
+          if (res.ok && data.ok) {
+            stagedOk = true;
+            break;
+          }
+          lastError = data.error || `خطای سرور هنگام ارسال بسته همگام‌سازی (کد ${res.status})`;
+          if (attempt === 0 && (res.status === 502 || res.status === 503 || res.status === 504)) {
+            await new Promise((r) => setTimeout(r, 600));
+            continue;
+          }
+          break;
+        } catch (err: any) {
+          clearTimeout(timer);
+          lastError =
+            err?.name === 'AbortError'
+              ? 'زمان ارسال بسته همگام‌سازی به پایان رسید؛ تلاش مجدد انجام می‌شود.'
+              : err?.message || 'خطای شبکه در ارسال بسته همگام‌سازی';
+          if (attempt === 0) {
+            await new Promise((r) => setTimeout(r, 600));
+            continue;
+          }
+          throw new Error(lastError);
+        }
+      }
+
+      if (hit413) {
+        break;
+      }
+      if (!stagedOk) {
+        return {
+          ok: false,
+          status: lastStatus,
+          versions: {},
+          conflicts: [],
+          mergedKeys: [],
+          conflictedCollections: {},
+          error: lastError,
+        };
+      }
+    }
+
+    if (hit413) {
+      if (chunkChars <= MIN_SYNC_STAGE_CHUNK_CHARS) {
+        return {
+          ok: false,
+          status: 413,
+          versions: {},
+          conflicts: [],
+          mergedKeys: [],
+          conflictedCollections: {},
+          error:
+            'سقف حجم درخواست وب‌سرور (Nginx) بسیار محدود است؛ لطفاً client_max_body_size را افزایش دهید.',
+        };
+      }
+      chunkChars = Math.max(MIN_SYNC_STAGE_CHUNK_CHARS, Math.floor(chunkChars / 2));
+      continue;
+    }
+
+    // All chunks staged successfully -> commit atomically
+    let commitError = 'خطا در نهایی‌سازی همگام‌سازی تکه‌ای در سرور';
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 35_000);
+      try {
+        const res = await fetch('/api/db/sync/commit', {
+          method: 'POST',
+          headers: authHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ syncId }),
+          signal: controller.signal,
+        });
+        clearTimeout(timer);
+        const data = await res.json().catch(() => ({}));
+        if (attempt === 0 && (res.status === 502 || res.status === 503 || res.status === 504)) {
+          commitError = data.error || `خطای موقت سرور (${res.status})`;
+          await new Promise((r) => setTimeout(r, 600));
+          continue;
+        }
+        return {
+          ok: Boolean(data.ok),
+          status: res.status,
+          versions: data.versions || {},
+          conflicts: Array.isArray(data.conflicts) ? data.conflicts : [],
+          mergedKeys: Array.isArray(data.mergedKeys) ? data.mergedKeys : [],
+          conflictedCollections: data.conflictedCollections || {},
+          error:
+            data.error ||
+            (!res.ok ? `خطای سرور هنگام همگام‌سازی (کد ${res.status})` : undefined),
+        };
+      } catch (err: any) {
+        clearTimeout(timer);
+        commitError =
+          err?.name === 'AbortError'
+            ? 'زمان پاسخ‌گویی سرور هنگام نهایی‌سازی همگام‌سازی به پایان رسید.'
+            : err?.message || 'خطای شبکه در نهایی‌سازی همگام‌سازی';
+        if (attempt === 0) {
+          await new Promise((r) => setTimeout(r, 600));
+          continue;
+        }
+        throw new Error(commitError);
+      }
+    }
+
+    return {
+      ok: false,
+      status: 503,
+      versions: {},
+      conflicts: [],
+      mergedKeys: [],
+      conflictedCollections: {},
+      error: commitError,
+    };
+  }
+}
+
+export async function syncDeltaToPostgres(
+  changes: Record<string, unknown>,
+  baseVersions: Record<string, number>,
+  recordPatches?: Record<string, RecordPatchPayload>
+): Promise<SyncDeltaResult> {
+  const payload: Record<string, unknown> = { changes, baseVersions };
+  if (recordPatches && Object.keys(recordPatches).length > 0) {
+    payload.recordPatches = recordPatches;
+  }
+
+  const prepared = await buildCompressedJsonBody(payload);
+
+  // Small payload fast path: 1 fast request to /api/db/sync
+  if (prepared.wireByteLength <= DIRECT_SYNC_MAX_WIRE_BYTES) {
+    const directRes = await postSyncDirectOnce(payload, prepared.jsonText);
+    if (directRes.status !== 413) {
+      return directRes;
+    }
+    // Proxy returned 413 despite small wire size -> automatically switch to smaller staged chunks
+    const stagedRetry = await syncStagedDeltaToPostgres(
+      prepared.jsonText,
+      Math.min(120_000, Math.max(MIN_SYNC_STAGE_CHUNK_CHARS, Math.floor(prepared.jsonText.length / 3)))
+    );
+    if (stagedRetry.stageUnsupported) {
+      return syncSplitByCollectionFallback(changes, baseVersions, recordPatches);
+    }
+    return stagedRetry;
+  }
+
+  // Large payload path: upload in proxy-safe chunks and commit atomically on server
+  const stagedRes = await syncStagedDeltaToPostgres(
+    prepared.jsonText,
+    DEFAULT_SYNC_STAGE_CHUNK_CHARS
+  );
+  if (stagedRes.stageUnsupported) {
+    return syncSplitByCollectionFallback(changes, baseVersions, recordPatches);
+  }
+  return stagedRes;
+}
+
 interface StagedChunkPayload {
   collectionKey: string;
   chunkIndex: number;
@@ -811,7 +1160,8 @@ interface StagedChunkPayload {
   data: unknown;
 }
 
-const MAX_STAGE_BATCH_BYTES = 1_200_000;
+// Keep staged import batches well below default Nginx 1MB body limit (even with incompressible base64 images)
+const MAX_STAGE_BATCH_BYTES = 350_000;
 
 export async function importDatabaseToPostgres(
   database: AppDatabase,
@@ -840,47 +1190,71 @@ export async function importDatabaseToPostgres(
 
     for (const key of keys) {
       const val = dbRecord[key];
-      let serializedLen = 0;
+      let serialized = '';
       try {
-        serializedLen = JSON.stringify(val).length;
+        serialized = JSON.stringify(val);
       } catch {
         return { ok: false, error: `خطا در آماده‌سازی داده‌های بخش ${key} برای ارسال به سرور.` };
       }
+      const serializedLen = serialized.length;
 
-      if (Array.isArray(val) && val.length > 0 && serializedLen > MAX_STAGE_BATCH_BYTES) {
-        // Dynamically slice array into chunks under MAX_STAGE_BATCH_BYTES
-        const slices: unknown[][] = [];
-        let currentSlice: unknown[] = [];
-        let currentBytes = 2;
+      if (serializedLen > MAX_STAGE_BATCH_BYTES) {
+        let canSliceAsArray = Array.isArray(val) && val.length > 1;
+        if (canSliceAsArray) {
+          // Verify no single array element exceeds MAX_STAGE_BATCH_BYTES; otherwise use text-part slicing
+          const arr = val as unknown[];
+          const slices: unknown[][] = [];
+          let currentSlice: unknown[] = [];
+          let currentBytes = 2;
 
-        for (let i = 0; i < val.length; i++) {
-          const item = val[i];
-          const itemLen = JSON.stringify(item).length + 1;
-          if (currentSlice.length > 0 && currentBytes + itemLen > MAX_STAGE_BATCH_BYTES) {
-            slices.push(currentSlice);
-            currentSlice = [item];
-            currentBytes = 2 + itemLen;
-          } else {
-            currentSlice.push(item);
-            currentBytes += itemLen;
+          for (let i = 0; i < arr.length; i++) {
+            const item = arr[i];
+            const itemLen = JSON.stringify(item).length + 1;
+            if (itemLen > MAX_STAGE_BATCH_BYTES) {
+              canSliceAsArray = false;
+              break;
+            }
+            if (currentSlice.length > 0 && currentBytes + itemLen > MAX_STAGE_BATCH_BYTES) {
+              slices.push(currentSlice);
+              currentSlice = [item];
+              currentBytes = 2 + itemLen;
+            } else {
+              currentSlice.push(item);
+              currentBytes += itemLen;
+            }
+          }
+          if (canSliceAsArray) {
+            if (currentSlice.length > 0) slices.push(currentSlice);
+            const totalChunks = slices.length;
+            slices.forEach((sliceData, idx) => {
+              chunks.push({
+                payload: {
+                  collectionKey: key,
+                  chunkIndex: idx,
+                  totalChunks,
+                  data: sliceData,
+                },
+                byteEstimate: MAX_STAGE_BATCH_BYTES,
+              });
+            });
           }
         }
-        if (currentSlice.length > 0) {
-          slices.push(currentSlice);
-        }
 
-        const totalChunks = slices.length;
-        slices.forEach((sliceData, idx) => {
-          chunks.push({
-            payload: {
-              collectionKey: key,
-              chunkIndex: idx,
-              totalChunks,
-              data: sliceData,
-            },
-            byteEstimate: MAX_STAGE_BATCH_BYTES,
+        if (!canSliceAsArray) {
+          // Large non-array object or single oversized array item -> text-part slice safely
+          const textParts = sliceStringSafely(serialized, 240_000);
+          textParts.forEach((part, idx) => {
+            chunks.push({
+              payload: {
+                collectionKey: key,
+                chunkIndex: idx,
+                totalChunks: textParts.length,
+                data: { __textPart: part },
+              },
+              byteEstimate: part.length + 128,
+            });
           });
-        });
+        }
       } else {
         chunks.push({
           payload: {
@@ -894,24 +1268,32 @@ export async function importDatabaseToPostgres(
       }
     }
 
-    // Estimate total JSON size: if small (< 1MB uncompressed, ~100KB gzipped), single /api/db/import works immediately
+    // Try single /api/db/import only when compressed wire size is safely small (< 350KB)
     const totalEstimatedBytes = chunks.reduce((sum, c) => sum + c.byteEstimate, 0);
-    if (totalEstimatedBytes < 1_000_000) {
-      const { body, headers } = await buildCompressedJsonBody({ database, source });
-      const res = await fetch('/api/db/import', {
-        method: 'POST',
-        headers,
-        body,
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        return { ok: false, error: data.error || `خطای سرور (${res.status}) در انتقال داده‌ها به PostgreSQL` };
+    if (totalEstimatedBytes < 450_000) {
+      const prepared = await buildCompressedJsonBody({ database, source });
+      if (prepared.wireByteLength <= 350_000) {
+        const res = await fetch('/api/db/import', {
+          method: 'POST',
+          headers: prepared.headers,
+          body: prepared.body,
+        });
+        if (res.status !== 413) {
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            return {
+              ok: false,
+              error: data.error || `خطای سرور (${res.status}) در انتقال داده‌ها به PostgreSQL`,
+            };
+          }
+          return {
+            ok: true,
+            versions: data.versions,
+            importedCollections: data.importedCollections,
+          };
+        }
+        // On 413, fall through transparently to staged chunked upload below
       }
-      return {
-        ok: true,
-        versions: data.versions,
-        importedCollections: data.importedCollections,
-      };
     }
 
     // Large payload path: send gzipped batches via /api/db/import/stage then /api/db/import/commit
@@ -927,6 +1309,13 @@ export async function importDatabaseToPostgres(
         headers,
         body,
       });
+      if (stageRes.status === 413 && batch.length > 1) {
+        // Bisect batch if proxy limit is tighter than expected
+        const mid = Math.ceil(batch.length / 2);
+        await flushBatch(batch.slice(0, mid));
+        await flushBatch(batch.slice(mid));
+        return;
+      }
       const stageData = await stageRes.json().catch(() => ({}));
       if (!stageRes.ok) {
         throw new Error(stageData.error || `خطای سرور (${stageRes.status}) در ارسال بسته داده به PostgreSQL`);

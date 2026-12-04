@@ -109,6 +109,36 @@ export function generateSampleDibalBarcode(
   return `${base12}${checkDigit}`;
 }
 
+const normalizeBarcodeDigits = (val: unknown): string => {
+  if (val === null || val === undefined) return '';
+  return String(val)
+    .replace(/[\x00-\x1F\x7F]/g, '')
+    .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+    .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+    .replace(/\D/g, '');
+};
+
+const isWeightUnitLabel = (unit?: string): boolean => {
+  const u = String(unit || '')
+    .replace(/\u200C/g, '')
+    .replace(/ي/g, 'ی')
+    .replace(/ك/g, 'ک')
+    .trim()
+    .toLowerCase();
+  if (!u) return false;
+  return (
+    u === 'کیلو' ||
+    u === 'کیلوگرم' ||
+    u === 'گرم' ||
+    u === 'kg' ||
+    u === 'g' ||
+    u === 'gr' ||
+    u === 'gram' ||
+    u.includes('کیلو') ||
+    u.includes('گرم')
+  );
+};
+
 // تابع آنالیزور و دیکودر جامع بارکد ورودی با تطبیق کاتالوگ محصولات
 export function parseScannedBarcode(
   rawInput: string,
@@ -141,7 +171,11 @@ export function parseScannedBarcode(
 
   // ۱. بررسی تطابق دقیق با بارکد ثابت محصولات
   const exactMatch = safeProducts.find((p) => {
-    const pBarcode = safeStr(p.barcode).trim();
+    const pBarcode = safeStr(p.barcode)
+      .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+      .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+      .trim()
+      .replace(/[\s\-_]/g, '');
     return Boolean(pBarcode) && pBarcode === cleanCode;
   });
   if (
@@ -153,94 +187,225 @@ export function parseScannedBarcode(
       rawBarcode: cleanCode,
       isVariable: false,
       type: 'simple',
-      itemCode: safeStr(exactMatch.sku || exactMatch.id),
+      itemCode: safeStr(exactMatch.sku || exactMatch.code || exactMatch.id),
       matchedProduct: exactMatch
     };
   }
 
-  // ۲. بررسی بارکدهای متغیر وزنی یا تعدادی بر اساس پروفایل‌ها
-  const profiles =
-    Array.isArray(settings?.profiles) && settings.profiles.length > 0
-      ? settings.profiles.filter(Boolean)
-      : DEFAULT_BARCODE_PROFILES;
+  // ۲. آماده‌سازی کاندیداهای کد (پشتیبانی از بارکدخوان‌هایی که صفر پیشوند به EAN-13 اضافه می‌کنند)
+  const codeCandidates: string[] = [cleanCode];
+  if (cleanCode.length === 14 && /^02\d{12}$/.test(cleanCode)) {
+    codeCandidates.push(cleanCode.slice(1));
+  }
 
-  for (const prof of profiles) {
-    if (!prof || prof.type === 'simple') continue;
+  // ترکیب پروفایل‌های تنظیم‌شده دوره + پروفایل‌های پیش‌فرض + الگوی استاندارد GS1 پیش‌کدهای ۲۰ تا ۲۹
+  const configuredProfiles = Array.isArray(settings?.profiles)
+    ? settings.profiles.filter((p): p is BarcodeProfile => Boolean(p && p.type !== 'simple'))
+    : [];
+  const candidateProfiles: BarcodeProfile[] = [];
+  const seenSig = new Set<string>();
 
-    const prefix = safeStr(prof.prefix).trim();
-    if (prefix && cleanCode.startsWith(prefix)) {
+  const pushProfileUnique = (prof: BarcodeProfile) => {
+    const prefix = normalizeBarcodeDigits(prof.prefix);
+    if (!prefix) return;
+    const codeLen = Math.max(1, Number(prof.itemCodeLength) || 5);
+    const valLen = Math.max(1, Number(prof.valueLength) || 5);
+    const sig = `${prefix}:${codeLen}:${valLen}:${prof.type}`;
+    if (seenSig.has(sig)) return;
+    seenSig.add(sig);
+    candidateProfiles.push({
+      ...prof,
+      prefix,
+      itemCodeLength: codeLen,
+      valueLength: valLen,
+    });
+  };
+
+  for (const prof of configuredProfiles) pushProfileUnique(prof);
+  for (const prof of DEFAULT_BARCODE_PROFILES) {
+    if (prof.type !== 'simple') pushProfileUnique(prof);
+  }
+
+  // پشتیبانی خودکار از تمام پیش‌کدهای استاندارد فروشگاهی/ترازویی ۲۰ تا ۲۹ (EAN-13: 2+5+5+1)
+  for (const pfx of ['20', '21', '22', '23', '24', '25', '26', '27', '28', '29']) {
+    pushProfileUnique({
+      id: `auto-gs1-${pfx}`,
+      name: `الگوی استاندارد ترازو (پیش‌کد ${pfx})`,
+      type: pfx === '22' || pfx === '23' ? 'count' : 'weighted',
+      symbology: 'EAN-13',
+      prefix: pfx,
+      itemCodeLength: 5,
+      valueLength: 5,
+      hasCheckDigit: true,
+      unitMultiplier: pfx === '22' || pfx === '23' ? 1 : 1000,
+      description: 'الگوی خودکار EAN-13 فروشگاهی',
+      isDefault: false,
+      patternSample: `${pfx}CCCCCWWWWWC`,
+    });
+  }
+
+  const doesCodeFieldMatch = (
+    rawField: unknown,
+    itemCodePart: string,
+    itemCodeNum: number,
+    prefix: string,
+    codeLen: number
+  ): boolean => {
+    const digits = normalizeBarcodeDigits(rawField);
+    if (!digits) return false;
+    if (digits === itemCodePart) return true;
+    if (digits.length <= codeLen && Number.isFinite(itemCodeNum) && parseInt(digits, 10) === itemCodeNum) {
+      return true;
+    }
+    // مثلاً بارکد ثبت‌شده به صورت 2200125 یا 2000125 (پیش‌کد + ۵ رقم کد کالا)
+    if (digits.length === prefix.length + codeLen && /^2\d/.test(digits)) {
+      const sliced = digits.slice(prefix.length, prefix.length + codeLen);
+      if (sliced === itemCodePart || (Number.isFinite(itemCodeNum) && parseInt(sliced, 10) === itemCodeNum)) {
+        return true;
+      }
+    }
+    // مثلاً بارکد ثبت‌شده به صورت نمونه کامل ۱۲ یا ۱۳ رقمی ترازو (2200125000000)
+    if (digits.length >= 12 && /^2\d/.test(digits)) {
+      const sliced = digits.slice(2, 2 + codeLen);
+      if (sliced === itemCodePart || (Number.isFinite(itemCodeNum) && parseInt(sliced, 10) === itemCodeNum)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const findMatchedProductForVariableCode = (
+    itemCodePart: string,
+    itemCodeNum: number,
+    prefix: string,
+    codeLen: number
+  ): Product | undefined => {
+    const isCompositeProduct = (p: Product) =>
+      p.barcodeType === 'weighted_composite' || p.barcodeType === 'count_composite';
+
+    // اولویت ۱: محصولات دارای بارکد متغیر (وزنی/تعدادی) با تطابق کد شناسایی، PLU یا بارکد
+    const rank1 = safeProducts.find((p) => {
+      if (!isCompositeProduct(p)) return false;
+      if (doesCodeFieldMatch(p.itemIdentifierCode, itemCodePart, itemCodeNum, prefix, codeLen)) return true;
+      const pluNum = Number(p.dibalPluCode);
+      if (Number.isFinite(pluNum) && pluNum > 0 && Number.isFinite(itemCodeNum) && pluNum === itemCodeNum) return true;
+      if (doesCodeFieldMatch(p.barcode, itemCodePart, itemCodeNum, prefix, codeLen)) return true;
+      return false;
+    });
+    if (rank1) return rank1;
+
+    // اولویت ۲: هر محصولی با تطابق مستقیم itemIdentifierCode یا dibalPluCode
+    const rank2 = safeProducts.find((p) => {
+      if (doesCodeFieldMatch(p.itemIdentifierCode, itemCodePart, itemCodeNum, prefix, codeLen)) return true;
+      const pluNum = Number(p.dibalPluCode);
+      if (Number.isFinite(pluNum) && pluNum > 0 && Number.isFinite(itemCodeNum) && pluNum === itemCodeNum) return true;
+      return false;
+    });
+    if (rank2) return rank2;
+
+    // اولویت ۳: تطابق با فیلد barcode، sku یا code (برای کالاهای وزنی یا ساده دارای کد ترازو)
+    const rank3 = safeProducts.find((p) => {
+      if (doesCodeFieldMatch(p.barcode, itemCodePart, itemCodeNum, prefix, codeLen)) return true;
+      const skuDigits = normalizeBarcodeDigits(p.sku);
+      if (skuDigits && (skuDigits === itemCodePart || (skuDigits.length <= codeLen && Number.isFinite(itemCodeNum) && parseInt(skuDigits, 10) === itemCodeNum))) {
+        return true;
+      }
+      if (isCompositeProduct(p) || isWeightUnitLabel(p.unit)) {
+        const codeDigits = normalizeBarcodeDigits(p.code);
+        if (codeDigits && (codeDigits === itemCodePart || (codeDigits.length <= codeLen && Number.isFinite(itemCodeNum) && parseInt(codeDigits, 10) === itemCodeNum))) {
+          return true;
+        }
+      }
+      return false;
+    });
+    return rank3;
+  };
+
+  let firstUnmatchedVariableResult: ParsedBarcodeResult | null = null;
+
+  for (const candidateCode of codeCandidates) {
+    for (const prof of candidateProfiles) {
+      const prefix = safeStr(prof.prefix).trim();
+      if (!prefix || !candidateCode.startsWith(prefix)) continue;
+
       const pLen = prefix.length;
       const codeLen = Math.max(1, Number(prof.itemCodeLength) || 5);
       const valLen = Math.max(1, Number(prof.valueLength) || 5);
 
-      // اگر طول بارکد منطبق با الگوی متغیر باشد
-      if (cleanCode.length >= pLen + codeLen + valLen) {
-        const itemCodePart = cleanCode.slice(pLen, pLen + codeLen);
-        const itemCodeNum = parseInt(itemCodePart, 10);
-        const valuePart = cleanCode.slice(pLen + codeLen, pLen + codeLen + valLen);
-        const rawValueNum = parseInt(valuePart, 10);
-        const safeRawValue = Number.isFinite(rawValueNum) ? rawValueNum : 0;
-        const checkDigit = prof.hasCheckDigit
-          ? cleanCode.slice(pLen + codeLen + valLen, pLen + codeLen + valLen + 1)
-          : undefined;
+      if (candidateCode.length < pLen + codeLen + valLen) continue;
 
-        // جستجوی کالا بر اساس فیلدهای مختلف (همه با تبدیل امن به رشته)
-        const matched = safeProducts.find((p) => {
-          const idCode = safeStr(p.itemIdentifierCode).trim();
-          if (idCode && idCode === itemCodePart) return true;
-          if (idCode && Number.isFinite(itemCodeNum) && parseInt(idCode, 10) === itemCodeNum) return true;
+      const itemCodePart = candidateCode.slice(pLen, pLen + codeLen);
+      const itemCodeNum = parseInt(itemCodePart, 10);
+      const valuePart = candidateCode.slice(pLen + codeLen, pLen + codeLen + valLen);
+      const rawValueNum = parseInt(valuePart, 10);
+      const safeRawValue = Number.isFinite(rawValueNum) ? rawValueNum : 0;
+      const checkDigit = prof.hasCheckDigit
+        ? candidateCode.slice(pLen + codeLen + valLen, pLen + codeLen + valLen + 1)
+        : undefined;
 
-          const pluNum = Number(p.dibalPluCode);
-          if (Number.isFinite(pluNum) && pluNum > 0 && Number.isFinite(itemCodeNum) && pluNum === itemCodeNum) {
-            return true;
-          }
+      const matched = findMatchedProductForVariableCode(itemCodePart, itemCodeNum, prefix, codeLen);
 
-          const skuDigits = safeStr(p.sku).replace(/\D/g, '');
-          if (skuDigits && Number.isFinite(itemCodeNum) && skuDigits === String(itemCodeNum)) return true;
-
-          const barcodeDigits = safeStr(p.barcode).replace(/\D/g, '');
-          if (barcodeDigits && barcodeDigits === itemCodePart) return true;
-
-          return false;
-        });
-
-        if (prof.type === 'weighted') {
-          const weightGram = safeRawValue;
-          const mult = Number(prof.unitMultiplier);
-          const safeMultiplier = Number.isFinite(mult) && mult > 0 ? mult : 1000;
-          const weightKg = Number((weightGram / safeMultiplier).toFixed(3));
-          return {
-            rawBarcode: cleanCode,
-            isVariable: true,
-            type: 'weighted',
-            prefix,
-            itemCode: itemCodePart,
-            extractedWeightGram: weightGram,
-            extractedWeightKg: Number.isFinite(weightKg) ? weightKg : 0,
-            checkDigit,
-            matchedProduct: matched,
-            matchedProfile: prof
-          };
-        } else if (prof.type === 'count') {
-          return {
-            rawBarcode: cleanCode,
-            isVariable: true,
-            type: 'count',
-            prefix,
-            itemCode: itemCodePart,
-            extractedCount: safeRawValue,
-            checkDigit,
-            matchedProduct: matched,
-            matchedProfile: prof
-          };
+      // نوع بارکد ثبت‌شده روی خود محصول (وزنی یا تعدادی) نسبت به پیش‌فرض پیش‌کد (مثلاً پیش‌کد ۲۲) اولویت دارد
+      let effectiveType: 'weighted' | 'count' = prof.type === 'count' ? 'count' : 'weighted';
+      if (matched) {
+        if (matched.barcodeType === 'weighted_composite') {
+          effectiveType = 'weighted';
+        } else if (matched.barcodeType === 'count_composite') {
+          effectiveType = 'count';
+        } else if (isWeightUnitLabel(matched.unit)) {
+          effectiveType = 'weighted';
         }
+      }
+
+      const parsedResult: ParsedBarcodeResult =
+        effectiveType === 'weighted'
+          ? (() => {
+              const weightGram = safeRawValue;
+              const mult = Number(prof.unitMultiplier);
+              const safeMultiplier =
+                prof.type === 'weighted' && Number.isFinite(mult) && mult > 1 ? mult : 1000;
+              const weightKg = Number((weightGram / safeMultiplier).toFixed(3));
+              return {
+                rawBarcode: candidateCode,
+                isVariable: true,
+                type: 'weighted',
+                prefix,
+                itemCode: itemCodePart,
+                extractedWeightGram: weightGram,
+                extractedWeightKg: Number.isFinite(weightKg) ? weightKg : 0,
+                checkDigit,
+                matchedProduct: matched,
+                matchedProfile: prof
+              };
+            })()
+          : {
+              rawBarcode: candidateCode,
+              isVariable: true,
+              type: 'count',
+              prefix,
+              itemCode: itemCodePart,
+              extractedCount: safeRawValue,
+              checkDigit,
+              matchedProduct: matched,
+              matchedProfile: prof
+            };
+
+      if (matched) {
+        return parsedResult;
+      }
+      if (!firstUnmatchedVariableResult) {
+        firstUnmatchedVariableResult = parsedResult;
       }
     }
   }
 
+  if (firstUnmatchedVariableResult) {
+    return firstUnmatchedVariableResult;
+  }
+
   // ۳. اگر الگوی متغیری یافت نشد، تلاش مجدد برای پیدا کردن در کالاهای ثبت شده
   const fallbackProduct = safeProducts.find((p) => {
-    const bc = safeStr(p.barcode).trim();
+    const bc = normalizeBarcodeDigits(p.barcode);
     const sk = safeStr(p.sku).trim();
     const cd = safeStr(p.code).trim();
     return (bc && bc === cleanCode) || (sk && sk === cleanCode) || (cd && cd === cleanCode);

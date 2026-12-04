@@ -2693,7 +2693,30 @@ export async function commitStagedImportInPg(
       );
 
       let assembledValue: unknown;
-      if (chunkRows.length === 1 && Number(chunkRows[0].total_chunks || 1) <= 1) {
+      const isTextPartSeries =
+        chunkRows.length > 0 &&
+        chunkRows.every(
+          (ch) =>
+            ch.data &&
+            typeof ch.data === 'object' &&
+            !Array.isArray(ch.data) &&
+            typeof (ch.data as Record<string, unknown>).__textPart === 'string'
+        );
+
+      if (isTextPartSeries) {
+        let combinedJson = '';
+        for (const ch of chunkRows) {
+          combinedJson += String((ch.data as Record<string, unknown>).__textPart || '');
+          if (combinedJson.length > 150 * 1024 * 1024) {
+            throw new Error('حجم داده بازسازی‌شده بیش از سقف مجاز است.');
+          }
+        }
+        try {
+          assembledValue = JSON.parse(combinedJson);
+        } catch {
+          throw new Error(`ساختار JSON بازسازی‌شده برای بخش ${key} نامعتبر است.`);
+        }
+      } else if (chunkRows.length === 1 && Number(chunkRows[0].total_chunks || 1) <= 1) {
         assembledValue = chunkRows[0].data;
       } else {
         const mergedArr: unknown[] = [];
@@ -2711,7 +2734,8 @@ export async function commitStagedImportInPg(
         client,
         key,
         assembledValue,
-        actor.username || 'admin'
+        actor.username || 'admin',
+        branch.id
       );
     }
 
@@ -2751,6 +2775,184 @@ export async function commitStagedImportInPg(
   } finally {
     client.release();
   }
+}
+
+const SYNC_STAGING_KEY = '__sync_payload__';
+const VALID_SYNC_ID_RE = /^[a-zA-Z0-9_-]{4,80}$/;
+
+function buildScopedSyncId(actor: AuthUserLike, syncId: string): string {
+  const cleanId = String(syncId || '').trim();
+  if (!VALID_SYNC_ID_RE.test(cleanId)) {
+    throw new Error('شناسه همگام‌سازی (syncId) نامعتبر است.');
+  }
+  const actorScope = String(actor.id || actor.username || 'u')
+    .replace(/[^a-zA-Z0-9_-]/g, '_')
+    .slice(0, 64);
+  return `sync:${actorScope}:${cleanId}`;
+}
+
+export async function stageSyncPayloadChunkInPg(
+  actor: AuthUserLike,
+  syncId: string,
+  chunkIndex: number,
+  totalChunks: number,
+  textPart: string,
+  branchId?: string
+): Promise<{ stagedChunkIndex: number; totalChunks: number }> {
+  if (!pool) throw new Error('پایگاه داده PostgreSQL متصل نیست.');
+  const scopedSyncId = buildScopedSyncId(actor, syncId);
+
+  const safeTotal = Math.floor(Number(totalChunks));
+  const safeIndex = Math.floor(Number(chunkIndex));
+  if (!Number.isFinite(safeTotal) || safeTotal < 1 || safeTotal > 2000) {
+    throw new Error('تعداد بسته‌های همگام‌سازی نامعتبر است.');
+  }
+  if (!Number.isFinite(safeIndex) || safeIndex < 0 || safeIndex >= safeTotal) {
+    throw new Error('شماره بسته همگام‌سازی نامعتبر است.');
+  }
+  if (typeof textPart !== 'string' || textPart.length === 0 || textPart.length > 2_000_000) {
+    throw new Error('اندازه بسته همگام‌سازی نامعتبر است.');
+  }
+
+  const { targetPool } = await getBranchContext(branchId);
+  const client = await targetPool.connect();
+  try {
+    await client.query('BEGIN');
+    // Clean expired staging rows older than 3 hours
+    await client.query(
+      "DELETE FROM app_import_staging WHERE created_at < NOW() - INTERVAL '3 hours'"
+    );
+    await client.query(
+      `INSERT INTO app_import_staging (import_id, collection_key, chunk_index, total_chunks, data, created_at)
+       VALUES ($1, $2, $3, $4, $5::jsonb, NOW())
+       ON CONFLICT (import_id, collection_key, chunk_index) DO UPDATE
+       SET total_chunks = EXCLUDED.total_chunks,
+           data = EXCLUDED.data,
+           created_at = NOW()`,
+      [scopedSyncId, SYNC_STAGING_KEY, safeIndex, safeTotal, safePgJsonStringify({ textPart })]
+    );
+    await client.query('COMMIT');
+    return { stagedChunkIndex: safeIndex, totalChunks: safeTotal };
+  } catch (err: any) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+export async function commitStagedSyncPayloadInPg(
+  actor: AuthUserLike,
+  syncId: string,
+  ipAddress?: string,
+  branchId?: string
+): Promise<{
+  ok: boolean;
+  versions: Record<string, number>;
+  conflicts: string[];
+  mergedKeys?: string[];
+  conflictedCollections: Record<string, unknown>;
+  touchedKeys: string[];
+  error?: string;
+  forbiddenKeys?: string[];
+}> {
+  if (!pool) {
+    return {
+      ok: false,
+      versions: {},
+      conflicts: [],
+      conflictedCollections: {},
+      touchedKeys: [],
+      error: 'پایگاه داده PostgreSQL متصل نیست.',
+    };
+  }
+  const scopedSyncId = buildScopedSyncId(actor, syncId);
+  const { targetPool, branch } = await getBranchContext(branchId);
+
+  const { rows: chunkRows } = await targetPool.query<{
+    chunk_index: number;
+    total_chunks: number;
+    data: { textPart?: string };
+  }>(
+    `SELECT chunk_index, total_chunks, data
+     FROM app_import_staging
+     WHERE import_id = $1 AND collection_key = $2
+     ORDER BY chunk_index ASC`,
+    [scopedSyncId, SYNC_STAGING_KEY]
+  );
+
+  // Immediately clean up staged rows once read
+  await targetPool
+    .query('DELETE FROM app_import_staging WHERE import_id = $1', [scopedSyncId])
+    .catch(() => {});
+
+  if (chunkRows.length === 0) {
+    throw new Error('بسته‌های همگام‌سازی در سرور یافت نشدند؛ لطفاً دوباره تلاش کنید.');
+  }
+
+  const expectedTotal = Number(chunkRows[0].total_chunks || 0);
+  if (expectedTotal < 1 || chunkRows.length !== expectedTotal) {
+    throw new Error('دریافت بسته‌های همگام‌سازی ناقص بود؛ لطفاً دوباره تلاش کنید.');
+  }
+
+  let combinedText = '';
+  for (let i = 0; i < chunkRows.length; i++) {
+    const row = chunkRows[i];
+    if (Number(row.chunk_index) !== i) {
+      throw new Error('ترتیب بسته‌های همگام‌سازی ناقص است.');
+    }
+    const part = typeof row.data?.textPart === 'string' ? row.data.textPart : '';
+    combinedText += part;
+    if (combinedText.length > 150 * 1024 * 1024) {
+      throw new Error('حجم کل بسته همگام‌سازی بیش از سقف مجاز سرور است.');
+    }
+  }
+
+  let parsed: Record<string, unknown>;
+  try {
+    const raw = JSON.parse(combinedText);
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new Error('invalid');
+    }
+    parsed = raw as Record<string, unknown>;
+  } catch {
+    throw new Error('ساختار داده همگام‌سازی پس از تجمیع نامعتبر است.');
+  }
+
+  const safeChanges =
+    parsed.changes && typeof parsed.changes === 'object' && !Array.isArray(parsed.changes)
+      ? (parsed.changes as Record<string, unknown>)
+      : {};
+  const safePatches =
+    parsed.recordPatches &&
+    typeof parsed.recordPatches === 'object' &&
+    !Array.isArray(parsed.recordPatches)
+      ? (parsed.recordPatches as Record<string, RecordPatchInput>)
+      : undefined;
+  const safeBaseVersions =
+    parsed.baseVersions &&
+    typeof parsed.baseVersions === 'object' &&
+    !Array.isArray(parsed.baseVersions)
+      ? (parsed.baseVersions as Record<string, number>)
+      : {};
+
+  const result = await syncCollectionsDeltaToPg(
+    actor,
+    safeChanges,
+    safeBaseVersions,
+    ipAddress,
+    safePatches,
+    branch.id
+  );
+
+  const touchedKeys = Array.from(
+    new Set([...Object.keys(safeChanges), ...Object.keys(safePatches || {})])
+  ).filter((k) => !result.conflicts.includes(k));
+
+  return {
+    ...result,
+    touchedKeys,
+  };
 }
 
 export async function getAuditLogsFromPg(limit = 100, branchId?: string): Promise<AuditLogEntry[]> {
