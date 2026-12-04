@@ -1672,18 +1672,131 @@ export function invalidateCustomerReconcileCache(branchId?: string): void {
   }
 }
 
-function resolveTargetPeriodId(periods: any[], preferredPeriodId?: string): string {
+function normalizeJalaliYmd(raw?: unknown): string {
+  const s = String(raw || '')
+    .trim()
+    .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+    .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+    .replace(/[-.]/g, '/');
+  const m = /^(\d{4})\/(\d{1,2})\/(\d{1,2})$/.exec(s);
+  if (!m) return '';
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const day = Number(m[3]);
+  if (y < 1300 || y > 1500 || mo < 1 || mo > 12 || day < 1 || day > 31) return '';
+  return `${String(y).padStart(4, '0')}/${String(mo).padStart(2, '0')}/${String(day).padStart(2, '0')}`;
+}
+
+function jalaliYmdToOrdinal(ymd: string): number {
+  if (!ymd) return 0;
+  const parts = ymd.split('/');
+  if (parts.length !== 3) return 0;
+  return Number(parts[0]) * 10000 + Number(parts[1]) * 100 + Number(parts[2]);
+}
+
+function getJalaliYmdForDate(dateInput?: Date | string | number): string {
+  const parsed = dateInput !== undefined && dateInput !== null ? new Date(dateInput) : new Date();
+  const safeDate = Number.isNaN(parsed.getTime()) ? new Date() : parsed;
+  const parts = new Intl.DateTimeFormat('fa-IR-u-ca-persian', {
+    timeZone: 'Asia/Tehran',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(safeDate);
+  const y = parts.find((p) => p.type === 'year')?.value || '';
+  const m = parts.find((p) => p.type === 'month')?.value || '';
+  const d = parts.find((p) => p.type === 'day')?.value || '';
+  return normalizeJalaliYmd(`${y}/${m}/${d}`);
+}
+
+function extractNumericIdSuffix(id: unknown): number {
+  const m = /(\d+)\s*$/.exec(String(id || ''));
+  return m ? Number(m[1]) : 0;
+}
+
+export function resolveTargetPeriodId(
+  periods: any[],
+  preferredPeriodId?: string,
+  referenceDate?: Date | string | number
+): string {
+  const safePeriods = (Array.isArray(periods) ? periods : []).filter((p) => p && p.id);
   const pref = String(preferredPeriodId || '').trim();
-  if (pref && periods.some((p) => p && String(p.id) === pref)) {
+  if (pref && safePeriods.some((p) => String(p.id) === pref)) {
     return pref;
   }
-  const explicitActive = [...periods].reverse().find((p) => p && p.isActive === true);
-  if (explicitActive?.id) return String(explicitActive.id);
-  const nonInactive = [...periods].reverse().find((p) => p && p.isActive !== false);
-  if (nonInactive?.id) return String(nonInactive.id);
-  const last = periods[periods.length - 1];
-  if (last?.id) return String(last.id);
-  return pref || 'p-1';
+  if (safePeriods.length === 0) {
+    return pref || 'p-1';
+  }
+
+  const refYmd = getJalaliYmdForDate(referenceDate);
+  const refOrd = jalaliYmdToOrdinal(refYmd);
+
+  const enriched = safePeriods.map((p, idx) => {
+    const startYmd = normalizeJalaliYmd(p.startDate);
+    const endYmd = normalizeJalaliYmd(p.endDate);
+    const startOrd = jalaliYmdToOrdinal(startYmd);
+    const endOrd = jalaliYmdToOrdinal(endYmd);
+    const createdMs = p.createdAt ? new Date(p.createdAt).getTime() || 0 : 0;
+    const isActive = p.isActive !== false;
+    return {
+      id: String(p.id),
+      isActive,
+      startOrd,
+      endOrd,
+      span: startOrd > 0 && endOrd >= startOrd ? endOrd - startOrd : Number.MAX_SAFE_INTEGER,
+      createdMs,
+      numId: extractNumericIdSuffix(p.id),
+      idx,
+    };
+  });
+
+  // 1) Exact date-range match: period whose [startDate, endDate] contains the registration/event date
+  if (refOrd > 0) {
+    const containing = enriched.filter(
+      (e) => e.startOrd > 0 && e.endOrd >= e.startOrd && refOrd >= e.startOrd && refOrd <= e.endOrd
+    );
+    if (containing.length > 0) {
+      const activeContaining = containing.filter((e) => e.isActive);
+      const pool = activeContaining.length > 0 ? activeContaining : containing;
+      pool.sort(
+        (a, b) =>
+          a.span - b.span ||
+          b.startOrd - a.startOrd ||
+          b.createdMs - a.createdMs ||
+          b.numId - a.numId ||
+          b.idx - a.idx
+      );
+      return pool[0].id;
+    }
+
+    // 2) Open-ended period whose startDate <= registration/event date (when endDate is omitted)
+    const openEnded = enriched.filter((e) => e.startOrd > 0 && e.endOrd === 0 && refOrd >= e.startOrd);
+    if (openEnded.length > 0) {
+      const activeOpen = openEnded.filter((e) => e.isActive);
+      const pool = activeOpen.length > 0 ? activeOpen : openEnded;
+      pool.sort(
+        (a, b) =>
+          b.startOrd - a.startOrd ||
+          b.createdMs - a.createdMs ||
+          b.numId - a.numId ||
+          b.idx - a.idx
+      );
+      return pool[0].id;
+    }
+  }
+
+  // 3) Chronological fallback: pick the latest active period by endDate, startDate, createdAt, then numeric id
+  const activePool = enriched.filter((e) => e.isActive);
+  const fallbackPool = activePool.length > 0 ? activePool : enriched;
+  fallbackPool.sort(
+    (a, b) =>
+      b.endOrd - a.endOrd ||
+      b.startOrd - a.startOrd ||
+      b.createdMs - a.createdMs ||
+      b.numId - a.numId ||
+      b.idx - a.idx
+  );
+  return fallbackPool[0].id;
 }
 
 function mergeErpCustomerAddresses(
@@ -2238,6 +2351,7 @@ export async function reconcileOnlineStoreCustomersInErp(
           savedAddresses: any[];
           hasOnlineAccount: boolean;
           acquiredOnline: boolean;
+          latestActivityAt?: string;
         }
       >();
 
@@ -2249,6 +2363,7 @@ export async function reconcileOnlineStoreCustomersInErp(
           savedAddresses?: any[];
           hasOnlineAccount?: boolean;
           acquiredOnline?: boolean;
+          activityAt?: string;
         }
       ) => {
         const norm = normalizeIranianMobile(String(rawMobile || ''));
@@ -2259,6 +2374,7 @@ export async function reconcileOnlineStoreCustomersInErp(
           savedAddresses: [],
           hasOnlineAccount: false,
           acquiredOnline: false,
+          latestActivityAt: undefined,
         };
         const candidateName = String(entry.name || '').trim();
         const isGoodName =
@@ -2278,12 +2394,17 @@ export async function reconcileOnlineStoreCustomersInErp(
           entry.savedAddresses,
           entry.address
         );
+        const nextLatest =
+          entry.activityAt && (!prev.latestActivityAt || entry.activityAt > prev.latestActivityAt)
+            ? entry.activityAt
+            : prev.latestActivityAt;
         onlineMap.set(norm, {
           name: nextName,
           address: nextAddress,
           savedAddresses: nextSavedAddresses,
           hasOnlineAccount: prev.hasOnlineAccount || Boolean(entry.hasOnlineAccount),
           acquiredOnline: prev.acquiredOnline || Boolean(entry.acquiredOnline),
+          latestActivityAt: nextLatest,
         });
       };
 
@@ -2292,7 +2413,7 @@ export async function reconcileOnlineStoreCustomersInErp(
         const { pool: branchPool } = await getReadyPool(safeBranch);
         if (branchPool) {
           const ordRes = await branchPool.query(
-            `SELECT customer_mobile, customer_name, delivery_address
+            `SELECT customer_mobile, customer_name, delivery_address, created_at
              FROM online_orders
              WHERE branch_id = $1
              ORDER BY created_at DESC`,
@@ -2304,11 +2425,12 @@ export async function reconcileOnlineStoreCustomersInErp(
               address: String(r.delivery_address || '').trim(),
               hasOnlineAccount: true,
               acquiredOnline: true,
+              activityAt: r.created_at ? new Date(r.created_at).toISOString() : undefined,
             });
           }
 
           const crmRes = await branchPool.query(
-            `SELECT mobile, acquisition_channel, saved_addresses_json
+            `SELECT mobile, acquisition_channel, saved_addresses_json, updated_at
              FROM crm_customer_extensions
              WHERE branch_id = $1 AND acquisition_channel = 'online_shop'`,
             [safeBranch]
@@ -2321,6 +2443,7 @@ export async function reconcileOnlineStoreCustomersInErp(
               savedAddresses: addrs,
               hasOnlineAccount: true,
               acquiredOnline: true,
+              activityAt: r.updated_at ? new Date(r.updated_at).toISOString() : undefined,
             });
           }
         }
@@ -2340,8 +2463,6 @@ export async function reconcileOnlineStoreCustomersInErp(
       const prodOrders = Array.isArray(loaded.collections.customerProductionOrders)
         ? (loaded.collections.customerProductionOrders as any[])
         : [];
-
-      const activePeriodId = resolveTargetPeriodId(periods, preferredPeriodId);
 
       const inStoreOrderCustomerIds = new Set<string>();
       for (const po of prodOrders) {
@@ -2369,9 +2490,10 @@ export async function reconcileOnlineStoreCustomersInErp(
       let maxCodeNum = numericCodes.length > 0 ? Math.max(...numericCodes) : 1000;
 
       for (const [normMobile, info] of onlineMap.entries()) {
+        const entryPeriodId = resolveTargetPeriodId(periods, undefined, info.latestActivityAt);
         const matchedList = customersByMobile.get(normMobile) || [];
         const hasRecordInTargetPeriod = matchedList.some(
-          (m) => String(m.periodId || '') === activePeriodId
+          (m) => String(m.periodId || '') === entryPeriodId
         );
 
         for (const matched of matchedList) {
@@ -2484,7 +2606,7 @@ export async function reconcileOnlineStoreCustomersInErp(
             id: newId,
             data: {
               id: newId,
-              periodId: activePeriodId,
+              periodId: entryPeriodId,
               code: carry?.code || `C-${maxCodeNum}`,
               name: resolvedName,
               type: carry?.type || 'حقیقی',
@@ -2570,8 +2692,7 @@ async function createLinkedTreasuryReceipt(
     const loaded = await loadCollectionsFromPg(systemActor, ['periods', 'posTerminals', 'treasuryReceipts'], branchId);
     const periods = Array.isArray(loaded.collections.periods) ? (loaded.collections.periods as any[]) : [];
     const posTerminals = Array.isArray(loaded.collections.posTerminals) ? (loaded.collections.posTerminals as any[]) : [];
-    const activePeriod = periods.find((p) => p && p.isActive !== false) || periods[0];
-    const activePeriodId = String(activePeriod?.id || 'period-1');
+    const activePeriodId = resolveTargetPeriodId(periods, undefined, order.createdAt || undefined);
 
     const matchedTerminal = params.posTerminalId
       ? posTerminals.find((t) => t && t.id === params.posTerminalId)
@@ -4803,8 +4924,7 @@ export async function linkOnlineOrderToProductionOrder(
     };
     const loaded = await loadCollectionsFromPg(systemActor, ['periods', 'customerProductionOrders'], branchId);
     const periods = Array.isArray(loaded.collections.periods) ? (loaded.collections.periods as any[]) : [];
-    const activePeriod = periods.find((p) => p && p.isActive !== false) || periods[0];
-    const activePeriodId = String(activePeriod?.id || 'period-1');
+    const activePeriodId = resolveTargetPeriodId(periods, undefined, existing.createdAt || undefined);
 
     const now = new Date();
     const jalaliDate = new Intl.DateTimeFormat('fa-IR-u-ca-persian', {

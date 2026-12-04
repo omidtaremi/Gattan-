@@ -56,6 +56,7 @@ import {
   localCustomerOtps,
   localCustomerSessions,
   resolveSmsCredentials,
+  resolveTargetPeriodId,
   upsertCanonicalErpCustomerRecord,
 } from './onlineStoreRepo.ts';
 import {
@@ -1394,8 +1395,7 @@ async function createLinkedTreasuryPaymentForCourier(
     };
     const loaded = await loadCollectionsFromPg(systemActor, ['periods', 'treasuryPayments'], branchId);
     const periods = Array.isArray(loaded.collections.periods) ? (loaded.collections.periods as any[]) : [];
-    const activePeriod = periods.find((p) => p && p.isActive !== false) || periods[0];
-    const activePeriodId = String(activePeriod?.id || 'period-1');
+    const activePeriodId = resolveTargetPeriodId(periods, undefined, settlement.createdAt || undefined);
 
     const now = new Date();
     const jalaliDate = new Intl.DateTimeFormat('fa-IR-u-ca-persian', {
