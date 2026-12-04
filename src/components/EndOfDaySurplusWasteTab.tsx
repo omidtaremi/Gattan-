@@ -206,6 +206,28 @@ function getSingleTapDeltaForUnit(unit: string): number {
 }
 
 const COMMON_PACK_SIZES = [2, 3, 4, 6, 8, 10];
+const COMMON_KG_PACK_WEIGHTS = [0.2, 0.25, 0.3, 0.4, 0.5, 0.75, 1];
+const COMMON_GRAM_PACK_WEIGHTS = [100, 200, 250, 300, 500, 750, 1000];
+
+function sumPackBreakdownCount(
+  breakdown?: EndOfDaySurplusPackBreakdownItem[] | null
+): number {
+  if (!Array.isArray(breakdown) || breakdown.length === 0) return 0;
+  let total = 0;
+  for (const item of breakdown) {
+    if (!item) continue;
+    const count = Number(item.packCount) || 0;
+    if (count > 0) total += count;
+  }
+  return roundSurplusQty(total, 3);
+}
+
+function formatPackSizeLabel(packSize: number, unit: string): string {
+  if (isWeightBasedUnit(unit)) {
+    return `بسته ${toPersianDigits(formatWithCommas(packSize))} ${unit}`;
+  }
+  return `بسته ${toPersianDigits(formatWithCommas(packSize))}تایی`;
+}
 
 // ============================================================================
 // Local ErrorBoundary so hardware scanner anomalies can NEVER white-screen UI
@@ -322,18 +344,31 @@ function PackBreakdownEditor({
     );
   };
 
+  const isWeight = isWeightBasedUnit(unit);
+  const quickPackSizes = isWeight
+    ? isKilogramUnit(unit)
+      ? COMMON_KG_PACK_WEIGHTS
+      : COMMON_GRAM_PACK_WEIGHTS
+    : COMMON_PACK_SIZES;
+
   const totalUnits = sumPackBreakdownQty(breakdown);
+  const totalPacks = sumPackBreakdownCount(breakdown);
 
   return (
     <div className="p-3 rounded-xl bg-sky-50/50 dark:bg-sky-950/20 border border-sky-200/80 dark:border-sky-800/60 space-y-2.5">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="text-[11px] font-black text-sky-900 dark:text-sky-200 flex items-center gap-1.5">
           <Boxes className="w-3.5 h-3.5 text-sky-600" />
-          <span>تفکیک بسته‌بندی (تعداد بسته × تعداد در هر بسته)</span>
+          <span>
+            {isWeight
+              ? `تفکیک بسته‌بندی وزنی (تعداد بسته × وزن هر بسته بر حسب ${unit})`
+              : 'تفکیک بسته‌بندی (تعداد بسته × تعداد در هر بسته)'}
+          </span>
         </div>
         {totalUnits > 0 && (
           <span className="text-[11px] font-black text-sky-700 dark:text-sky-300 tabular-nums">
-            جمع تفکیک: {toPersianDigits(formatWithCommas(totalUnits))} {unit}
+            جمع تفکیک: {toPersianDigits(formatWithCommas(totalPacks))} بسته ·{' '}
+            {toPersianDigits(formatWithCommas(totalUnits))} {unit}
           </span>
         )}
       </div>
@@ -341,16 +376,16 @@ function PackBreakdownEditor({
       {/* Quick Pack Size Chips */}
       <div className="flex flex-wrap items-center gap-1.5">
         <span className="text-[10.5px] font-bold text-slate-500 dark:text-slate-400">
-          افزودن سریع بسته:
+          {isWeight ? 'افزودن سریع وزن بسته:' : 'افزودن سریع بسته:'}
         </span>
-        {COMMON_PACK_SIZES.map((sz) => (
+        {quickPackSizes.map((sz) => (
           <button
             key={sz}
             type="button"
             onClick={() => handleQuickAddPack(sz)}
             className="px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-sky-200 dark:border-sky-700 hover:bg-sky-600 hover:text-white text-sky-800 dark:text-sky-200 text-[11px] font-black transition-colors cursor-pointer"
           >
-            + بسته {toPersianDigits(sz)}تایی
+            + {formatPackSizeLabel(sz, unit)}
           </button>
         ))}
       </div>
@@ -359,11 +394,15 @@ function PackBreakdownEditor({
       <div className="grid grid-cols-12 gap-2 items-center">
         <input
           type="number"
-          min={1}
+          min={isWeight ? 0.001 : 1}
           step="any"
           value={customSize}
           onChange={(e) => setCustomSize(e.target.value)}
-          placeholder="تعداد در بسته (مثلاً ۵)"
+          placeholder={
+            isWeight
+              ? `وزن هر بسته (${unit} - مثلاً ${isKilogramUnit(unit) ? '۰.۳' : '۳۰۰'})`
+              : 'تعداد در بسته (مثلاً ۵)'
+          }
           className="col-span-5 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs text-slate-900 dark:text-white outline-none focus:border-sky-500"
         />
         <input
@@ -395,7 +434,7 @@ function PackBreakdownEditor({
                 className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs"
               >
                 <div className="font-black text-slate-800 dark:text-slate-100">
-                  بسته {toPersianDigits(item.packSize)}تایی
+                  {formatPackSizeLabel(item.packSize, unit)}
                 </div>
 
                 <div className="flex items-center gap-1.5">
@@ -431,7 +470,7 @@ function PackBreakdownEditor({
                       onChange(breakdown.filter((b) => b.packSize !== item.packSize))
                     }
                     className="p-1 rounded text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
-                    title="حذف این سایز بسته"
+                    title={isWeight ? 'حذف این وزن بسته' : 'حذف این سایز بسته'}
                   >
                     <X className="w-3.5 h-3.5" />
                   </button>
@@ -661,7 +700,7 @@ function EndOfDaySurplusWasteTabInner({
     setLastScanFeedback({
       tone: 'success',
       message: `«${product.name}» (+${toPersianDigits(formatWithCommas(safeDelta))} ${unit}${
-        packToAdd ? ` · بسته ${toPersianDigits(packToAdd.packSize)}تایی` : ''
+        packToAdd ? ` · ${formatPackSizeLabel(packToAdd.packSize, unit)}` : ''
       }) به لیست اضافه شد — جمع: ${toPersianDigits(formatWithCommas(finalTotal))} ${unit}`,
     });
   };
@@ -691,9 +730,14 @@ function EndOfDaySurplusWasteTabInner({
 
         const qtyToAdd = converted.suggestedQty > 0 ? converted.suggestedQty : 1;
 
-        // For count-based composite barcodes (e.g., 2-pack, 3-pack, 4-pack), auto-track packBreakdown!
+        // Auto-track packBreakdown for BOTH weighted/kg products (weight per pack × pack count)
+        // and count-based composite barcodes (units per pack × pack count)
         let packToAdd: EndOfDaySurplusPackBreakdownItem | undefined;
-        if (parsed.type === 'count' && !isWeightBasedUnit(converted.unit) && qtyToAdd >= 1) {
+        if (parsed.type === 'weighted' || isWeightBasedUnit(converted.unit)) {
+          if (qtyToAdd > 0) {
+            packToAdd = { packSize: qtyToAdd, packCount: 1 };
+          }
+        } else if (parsed.type === 'count' && qtyToAdd >= 1) {
           packToAdd = { packSize: qtyToAdd, packCount: 1 };
         }
 
@@ -748,10 +792,16 @@ function EndOfDaySurplusWasteTabInner({
       Number(toEnglishDigits(manualPackSizeInput).replace(/,/g, '')) || 0,
       3
     );
-    const packCount = roundSurplusQty(
+    const rawPackCount = roundSurplusQty(
       Number(toEnglishDigits(manualPackCountInput).replace(/,/g, '')) || 0,
       3
     );
+    const packCount =
+      rawPackCount > 0
+        ? rawPackCount
+        : packSize > 0 && !manualPackCountInput.trim()
+        ? 1
+        : 0;
 
     let qty = roundSurplusQty(
       Number(toEnglishDigits(manualQtyInput).replace(/,/g, '')) || 0,
@@ -2688,20 +2738,35 @@ function EndOfDaySurplusWasteTabInner({
                   className="w-full px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-black text-center text-slate-900 dark:text-white outline-none"
                 />
               </div>
-              <div className="sm:col-span-2">
-                <label className="block text-[10.5px] font-bold text-slate-500 mb-1">
-                  سایز بسته (اختیاری)
-                </label>
-                <input
-                  type="number"
-                  min={1}
-                  step="any"
-                  value={manualPackSizeInput}
-                  onChange={(e) => setManualPackSizeInput(e.target.value)}
-                  placeholder="مثلاً ۲ یا ۳"
-                  className="w-full px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs text-center text-slate-900 dark:text-white outline-none"
-                />
-              </div>
+              {(() => {
+                const selectedManualProduct = periodProducts.find((p) => p.id === manualProductId);
+                const selectedUnit = String(selectedManualProduct?.unit || '').trim();
+                const isSelectedWeight = isWeightBasedUnit(selectedUnit);
+                return (
+                  <div className="sm:col-span-2">
+                    <label className="block text-[10.5px] font-bold text-slate-500 mb-1">
+                      {isSelectedWeight
+                        ? `وزن هر بسته (${selectedUnit})`
+                        : 'سایز بسته (اختیاری)'}
+                    </label>
+                    <input
+                      type="number"
+                      min={isSelectedWeight ? 0.001 : 1}
+                      step="any"
+                      value={manualPackSizeInput}
+                      onChange={(e) => setManualPackSizeInput(e.target.value)}
+                      placeholder={
+                        isSelectedWeight
+                          ? isKilogramUnit(selectedUnit)
+                            ? 'مثلاً ۰.۳ یا ۰.۵'
+                            : 'مثلاً ۳۰۰ یا ۵۰۰'
+                          : 'مثلاً ۲ یا ۳'
+                      }
+                      className="w-full px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs text-center text-slate-900 dark:text-white outline-none"
+                    />
+                  </div>
+                );
+              })()}
               <div className="sm:col-span-1">
                 <label className="block text-[10.5px] font-bold text-slate-500 mb-1">
                   تعداد بسته
@@ -2744,6 +2809,7 @@ function EndOfDaySurplusWasteTabInner({
               <div className="space-y-2 max-h-[340px] overflow-y-auto pl-1">
                 {sessionItems.map((item) => {
                   const isPackOpen = expandedPackItemKey === item.key;
+                  const totalSessionPacks = sumPackBreakdownCount(item.packBreakdown);
                   return (
                     <div
                       key={item.key}
@@ -2765,7 +2831,12 @@ function EndOfDaySurplusWasteTabInner({
                             )}
                             {item.packBreakdown.length > 0 && (
                               <span className="px-1.5 py-0.5 rounded bg-sky-50 dark:bg-sky-500/15 text-[10px] font-bold text-sky-700 dark:text-sky-300">
-                                {toPersianDigits(item.packBreakdown.length)} نوع بسته
+                                {toPersianDigits(formatWithCommas(totalSessionPacks))} بسته
+                                {item.packBreakdown.length > 1
+                                  ? ` (${toPersianDigits(item.packBreakdown.length)} ${
+                                      isWeightBasedUnit(item.unit) ? 'وزن مختلف' : 'سایز'
+                                    })`
+                                  : ''}
                               </span>
                             )}
                           </div>
@@ -2858,53 +2929,81 @@ function EndOfDaySurplusWasteTabInner({
           </div>
         }
       >
-        {viewingBreakdownRecord && (
-          <div className="space-y-3 text-right" dir="rtl">
-            <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 flex items-center justify-between text-xs">
-              <span>سرجمع کل مازاد ثبت‌شده:</span>
-              <strong className="text-sm font-black text-rose-700 dark:text-rose-300 tabular-nums">
-                {toPersianDigits(
-                  formatWithCommas(
-                    viewingBreakdownRecord.status === 'approved'
-                      ? viewingBreakdownRecord.approvedQty ?? viewingBreakdownRecord.recordedQty
-                      : viewingBreakdownRecord.recordedQty
-                  )
-                )}{' '}
-                {viewingBreakdownRecord.unit}
-              </strong>
-            </div>
+        {viewingBreakdownRecord && (() => {
+          const isWeightRec = isWeightBasedUnit(viewingBreakdownRecord.unit);
+          const breakdownList = viewingBreakdownRecord.packBreakdown || [];
+          const totalPacks = sumPackBreakdownCount(breakdownList);
+          const totalBreakdownQty = sumPackBreakdownQty(breakdownList);
+          return (
+            <div className="space-y-3 text-right" dir="rtl">
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 flex items-center justify-between text-xs">
+                <span>سرجمع کل مازاد ثبت‌شده:</span>
+                <strong className="text-sm font-black text-rose-700 dark:text-rose-300 tabular-nums">
+                  {toPersianDigits(
+                    formatWithCommas(
+                      viewingBreakdownRecord.status === 'approved'
+                        ? viewingBreakdownRecord.approvedQty ?? viewingBreakdownRecord.recordedQty
+                        : viewingBreakdownRecord.recordedQty
+                    )
+                  )}{' '}
+                  {viewingBreakdownRecord.unit}
+                </strong>
+              </div>
 
-            <div className="rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden">
-              <table className="w-full text-xs">
-                <thead className="bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
-                  <tr>
-                    <th className="py-2 px-3 text-right">نوع بسته‌بندی</th>
-                    <th className="py-2 px-3 text-center">تعداد بسته</th>
-                    <th className="py-2 px-3 text-center">جمع عددی</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {(viewingBreakdownRecord.packBreakdown || []).map((b) => (
-                    <tr key={b.packSize}>
-                      <td className="py-2.5 px-3 font-black text-slate-900 dark:text-white">
-                        بسته {toPersianDigits(b.packSize)}تایی
-                      </td>
-                      <td className="py-2.5 px-3 text-center font-bold tabular-nums">
-                        {toPersianDigits(formatWithCommas(b.packCount))} بسته
-                      </td>
-                      <td className="py-2.5 px-3 text-center font-black text-sky-700 dark:text-sky-300 tabular-nums">
-                        {toPersianDigits(
-                          formatWithCommas(roundSurplusQty(b.packSize * b.packCount, 3))
-                        )}{' '}
-                        {viewingBreakdownRecord.unit}
-                      </td>
+              <div className="rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden">
+                <table className="w-full text-xs">
+                  <thead className="bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                    <tr>
+                      <th className="py-2 px-3 text-right">
+                        {isWeightRec ? 'وزن هر بسته' : 'نوع بسته‌بندی'}
+                      </th>
+                      <th className="py-2 px-3 text-center">تعداد بسته</th>
+                      <th className="py-2 px-3 text-center">
+                        {isWeightRec ? 'وزن کل' : 'جمع عددی'}
+                      </th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {breakdownList.map((b) => (
+                      <tr key={b.packSize}>
+                        <td className="py-2.5 px-3 font-black text-slate-900 dark:text-white">
+                          {isWeightRec
+                            ? `${toPersianDigits(formatWithCommas(b.packSize))} ${viewingBreakdownRecord.unit}`
+                            : formatPackSizeLabel(b.packSize, viewingBreakdownRecord.unit)}
+                        </td>
+                        <td className="py-2.5 px-3 text-center font-bold tabular-nums">
+                          {toPersianDigits(formatWithCommas(b.packCount))} بسته
+                        </td>
+                        <td className="py-2.5 px-3 text-center font-black text-sky-700 dark:text-sky-300 tabular-nums">
+                          {toPersianDigits(
+                            formatWithCommas(roundSurplusQty(b.packSize * b.packCount, 3))
+                          )}{' '}
+                          {viewingBreakdownRecord.unit}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                  {breakdownList.length > 0 && (
+                    <tfoot className="bg-sky-50/70 dark:bg-sky-950/30 border-t border-slate-200 dark:border-slate-700 font-black">
+                      <tr>
+                        <td className="py-2 px-3 text-slate-700 dark:text-slate-200">
+                          جمع کل تفکیک
+                        </td>
+                        <td className="py-2 px-3 text-center text-sky-800 dark:text-sky-200 tabular-nums">
+                          {toPersianDigits(formatWithCommas(totalPacks))} بسته
+                        </td>
+                        <td className="py-2 px-3 text-center text-sky-700 dark:text-sky-300 tabular-nums">
+                          {toPersianDigits(formatWithCommas(totalBreakdownQty))}{' '}
+                          {viewingBreakdownRecord.unit}
+                        </td>
+                      </tr>
+                    </tfoot>
+                  )}
+                </table>
+              </div>
             </div>
-          </div>
-        )}
+          );
+        })()}
       </UnifiedModal>
 
       {/* =================================================================== */}
