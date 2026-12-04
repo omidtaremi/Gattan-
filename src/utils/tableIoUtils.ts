@@ -87,22 +87,69 @@ export async function readSpreadsheetRows(file: File): Promise<Record<string, st
     .filter(row => Object.values(row).some(v => v !== ''));
 }
 
+export function normalizeSpreadsheetHeader(key: string): string {
+  return String(key || '')
+    .replace(/\uFEFF/g, '')
+    .replace(/\u200C/g, '')
+    .replace(/ي/g, 'ی')
+    .replace(/ك/g, 'ک')
+    .replace(/ة/g, 'ه')
+    .replace(/[أإآ]/g, 'ا')
+    .replace(/\s+/g, '')
+    .toLowerCase();
+}
+
+/**
+ * Checks whether a spreadsheet row contains any of the candidate column headers (even if cell is empty).
+ */
+export function hasRowHeader(row: Record<string, string>, keys: string[]): boolean {
+  const normalizedKeys = Object.keys(row).map(normalizeSpreadsheetHeader);
+  for (const key of keys) {
+    if (Object.prototype.hasOwnProperty.call(row, key)) return true;
+    const target = normalizeSpreadsheetHeader(key);
+    if (target && normalizedKeys.some(k => k === target || k.includes(target))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Picks the first non-empty string value from a row using multiple candidate column headers.
  */
 export function pickRowField(row: Record<string, string>, keys: string[]): string {
+  const normalizedEntries = Object.entries(row).map(([k, v]) => [normalizeSpreadsheetHeader(k), v] as const);
+
+  // Pass 1: Exact normalized header matches (strict precedence so empty exact cells don't steal from unrelated columns)
+  let foundExactHeader = false;
   for (const key of keys) {
-    if (row[key] !== undefined && String(row[key]).trim() !== '') {
-      return String(row[key]).trim();
+    if (Object.prototype.hasOwnProperty.call(row, key)) {
+      foundExactHeader = true;
+      const val = String(row[key] ?? '').trim();
+      if (val !== '') return val;
+      continue;
+    }
+    const target = normalizeSpreadsheetHeader(key);
+    if (!target) continue;
+    const exactHit = normalizedEntries.find(([k]) => k === target);
+    if (exactHit) {
+      foundExactHeader = true;
+      const val = String(exactHit[1] ?? '').trim();
+      if (val !== '') return val;
     }
   }
-  const normalizedEntries = Object.entries(row).map(([k, v]) => [k.replace(/\s+/g, '').toLowerCase(), v] as const);
+
+  if (foundExactHeader) return '';
+
+  // Pass 2: Partial header fallback only when no exact header existed in the sheet
   for (const key of keys) {
-    const target = key.replace(/\s+/g, '').toLowerCase();
-    const hit = normalizedEntries.find(([k]) => k === target || k.includes(target));
-    if (hit && String(hit[1]).trim() !== '') {
-      return String(hit[1]).trim();
+    const target = normalizeSpreadsheetHeader(key);
+    if (!target) continue;
+    const partialHit = normalizedEntries.find(([k]) => k.includes(target));
+    if (partialHit && String(partialHit[1] ?? '').trim() !== '') {
+      return String(partialHit[1]).trim();
     }
   }
   return '';
 }
+

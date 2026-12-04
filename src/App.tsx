@@ -3110,7 +3110,7 @@ function ErpApplication({
 
 
       {confirmModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4 animate-fadeIn animate-duration-200 font-sans text-right" dir="rtl">
+        <div className="fixed inset-0 z-[150] flex items-center justify-center bg-black/70 backdrop-blur-sm p-4 animate-fadeIn animate-duration-200 font-sans text-right" dir="rtl">
           <div className="bg-zinc-900 border border-zinc-800 rounded-3xl p-6 max-w-sm w-full shadow-2xl">
             <div className="flex items-center gap-3 text-rose-500 mb-4">
               <div className="p-2.5 bg-rose-500/10 border border-rose-500/20 rounded-2xl">

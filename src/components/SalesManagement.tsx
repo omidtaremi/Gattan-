@@ -22,7 +22,7 @@ import * as XLSX from 'xlsx';
 import SearchableSelect from './SearchableSelect';
 import SalesAnalysisDashboard from './SalesAnalysisDashboard';
 import { BarcodeManagement } from './BarcodeManagement';
-import { parseScannedBarcode } from '../utils/barcodeParser';
+import { parseScannedBarcode, DEFAULT_BARCODE_PROFILES } from '../utils/barcodeParser';
 import {
   resolveProductSupplyType,
   resolveCategorySupplyType,
@@ -52,6 +52,7 @@ import {
   downloadTemplateExcel,
   readSpreadsheetRows,
   pickRowField,
+  hasRowHeader,
 } from '../utils/tableIoUtils';
 
 interface SalesManagementProps {
@@ -2394,38 +2395,175 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId }: Sale
     );
   };
 
+  const BARCODE_TYPE_HEADER_ALIASES = [
+    'عنوان الگوی بارکد دو بعدی',
+    'عنوان الگوي باركد دو بعدي',
+    'عنوان الگوی بارکد دوبعدی',
+    'عنوان الگوي باركد دوبعدي',
+    'الگوی بارکد دو بعدی',
+    'الگوی بارکد دوبعدی',
+    'الگوي باركد دو بعدي',
+    'الگوي باركد دوبعدي',
+    'نوع بارکد',
+    'نوع باركد',
+    'ساختار بارکد',
+    'barcodeType',
+    'barcode_type',
+  ];
+
+  const formatBarcodeTypeExcelLabel = (barcodeType?: Product['barcodeType']): string => {
+    if (barcodeType === 'weighted_composite') return 'بارکد وزنی';
+    if (barcodeType === 'count_composite') return 'بارکد تعدادی';
+    return '';
+  };
+
+  const parseBarcodeTypeFromExcel = (raw: unknown): 'simple' | 'weighted_composite' | 'count_composite' => {
+    const normalized = String(raw ?? '')
+      .replace(/\u200C/g, '')
+      .replace(/ي/g, 'ی')
+      .replace(/ك/g, 'ک')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase();
+    if (!normalized) return 'simple';
+    if (normalized.includes('وزن') || normalized.includes('weight')) return 'weighted_composite';
+    if (normalized.includes('تعداد') || normalized.includes('عدد') || normalized.includes('count')) return 'count_composite';
+    return 'simple';
+  };
+
+  const extractVariableItemIdentifierCode = (
+    rawBarcode: string,
+    targetType: 'weighted_composite' | 'count_composite'
+  ): string => {
+    const digitsOnly = toEnglishDigits(String(rawBarcode || '')).replace(/\D/g, '');
+    if (!digitsOnly) return '';
+    if (digitsOnly.length <= 5) {
+      return digitsOnly.padStart(5, '0');
+    }
+
+    const profiles =
+      db.barcodeSettings?.profiles && db.barcodeSettings.profiles.length > 0
+        ? db.barcodeSettings.profiles
+        : DEFAULT_BARCODE_PROFILES;
+    const expectedProfType = targetType === 'weighted_composite' ? 'weighted' : 'count';
+
+    const matchedProfile =
+      profiles.find(p => p.type === expectedProfType && p.prefix && digitsOnly.startsWith(p.prefix)) ||
+      profiles.find(p => p.type !== 'simple' && p.prefix && digitsOnly.startsWith(p.prefix));
+
+    if (matchedProfile && matchedProfile.prefix) {
+      const pLen = matchedProfile.prefix.length;
+      const codeLen = matchedProfile.itemCodeLength || 5;
+      if (digitsOnly.length >= pLen + codeLen) {
+        return digitsOnly.slice(pLen, pLen + codeLen);
+      }
+    }
+
+    // Standard EAN-13 variable barcode fallback: 2-digit prefix + 5-digit item code + 5-digit value + check digit
+    if (digitsOnly.length >= 12) {
+      return digitsOnly.slice(2, 7);
+    }
+
+    return digitsOnly.slice(0, 5);
+  };
+
   const exportProductsCSV = () => {
-    const headers = ['کد محصول', 'کد حسابداری ردیف', 'نام محصول', 'دسته‌بندی', 'واحد قیاسی', 'وزن محصول (گرم)', 'بارکد', 'سنجش بسته‌بندی', 'تعداد بسته', 'وزن بسته', 'قیمت فروش ریال', 'قیمت تمام شده ریال', 'نوع کالا (تولیدی/خریداری)'];
     const rows = products.map(p => {
       const catObj = categories.find(c => c.id === p.categoryId);
       const effectivePurchased = p.isPurchased !== undefined ? Boolean(p.isPurchased) : Boolean(catObj?.isPurchased);
-      return [
-        p.code,
-        p.accountId,
-        p.name,
-        catMap[p.categoryId] || 'مشترک',
-        p.unit,
-        p.weight || 0,
-        p.barcode,
-        p.packageType,
-        p.qtyPerPackage,
-        p.weightPerPackage,
-        p.salePrice,
-        p.cogsPrice,
-        effectivePurchased ? 'خریداری' : 'تولیدی'
-      ];
+      return {
+        'کد محصول': p.code || '',
+        'کد حسابداری ردیف': p.accountId || '',
+        'نام محصول': p.name || '',
+        'دسته‌بندی': catMap[p.categoryId] || 'مشترک',
+        'واحد قیاسی': p.unit || 'عدد',
+        'وزن محصول (گرم)': p.weight || 0,
+        'بارکد': p.barcode || '',
+        'عنوان الگوی بارکد دو بعدی': formatBarcodeTypeExcelLabel(p.barcodeType),
+        'کد کالا در بارکد ترازو': p.itemIdentifierCode || '',
+        'سنجش بسته‌بندی': p.packageType || 'سلفون',
+        'تعداد بسته': p.qtyPerPackage || 1,
+        'وزن بسته': p.weightPerPackage || 1,
+        'قیمت فروش ریال': p.salePrice || 0,
+        'قیمت تمام شده ریال': p.cogsPrice || 0,
+        'نوع کالا (تولیدی/خریداری)': effectivePurchased ? 'خریداری' : 'تولیدی',
+      };
     });
-    downloadCSV('Gatan_Final_Products', headers, rows);
+    exportRowsToExcel(rows, 'محصولات_نهایی', 'Gatan_Final_Products');
   };
 
   const downloadSampleProductsCSV = () => {
-    const headers = ['کد محصول', 'کد حسابداری معین', 'نام محصول نهایی', 'گروه محصول', 'واحد فروش', 'وزن محصول (گرم)', 'بارکد', 'نوع بسته‌بندی', 'تعداد در بسته', 'وزن هر بسته', 'نرخ فروش (ریال)', 'بهای کالا cogs (ریال)', 'نوع کالا (تولیدی/خریداری)'];
-    const rows = [
-      ['P-101', '901010', 'کلوچه کنجدی مینی', 'کلوچه و بیسکوئیت', 'عدد', '50', '987654320011', 'سلفون', '30', '1.5', '120000', '78000', 'تولیدی'],
-      ['P-102', '901011', 'بیسکوئیت رژیمی جو', 'کلوچه و بیسکوئیت', 'عدد', '300', '987654320012', 'کارتن', '12', '3.6', '240000', '165000', 'تولیدی'],
-      ['P-103', '901012', 'آب معدنی کوچک', 'نوشیدنی آماده', 'عدد', '500', '987654320013', 'شیرینک', '12', '6', '150000', '95000', 'خریداری']
+    const headers = [
+      'کد محصول',
+      'کد حسابداری معین',
+      'نام محصول نهایی',
+      'گروه محصول',
+      'واحد فروش',
+      'وزن محصول (گرم)',
+      'بارکد',
+      'عنوان الگوی بارکد دو بعدی',
+      'کد کالا در بارکد ترازو',
+      'نوع بسته‌بندی',
+      'تعداد در بسته',
+      'وزن هر بسته',
+      'نرخ فروش (ریال)',
+      'بهای کالا cogs (ریال)',
+      'نوع کالا (تولیدی/خریداری)',
     ];
-    downloadCSV('Sample_Gatan_Products', headers, rows);
+    const sampleRows = [
+      {
+        'کد محصول': 'P-101',
+        'کد حسابداری معین': '901010',
+        'نام محصول نهایی': 'کلوچه کنجدی مینی',
+        'گروه محصول': 'کلوچه و بیسکوئیت',
+        'واحد فروش': 'عدد',
+        'وزن محصول (گرم)': 50,
+        'بارکد': '6260123456789',
+        'عنوان الگوی بارکد دو بعدی': '',
+        'کد کالا در بارکد ترازو': '',
+        'نوع بسته‌بندی': 'سلفون',
+        'تعداد در بسته': 30,
+        'وزن هر بسته': 1.5,
+        'نرخ فروش (ریال)': 120000,
+        'بهای کالا cogs (ریال)': 78000,
+        'نوع کالا (تولیدی/خریداری)': 'تولیدی',
+      },
+      {
+        'کد محصول': 'P-102',
+        'کد حسابداری معین': '901011',
+        'نام محصول نهایی': 'شیرینی خشک مخلوط',
+        'گروه محصول': 'شیرینی خشک',
+        'واحد فروش': 'کیلو',
+        'وزن محصول (گرم)': 1000,
+        'بارکد': '00123',
+        'عنوان الگوی بارکد دو بعدی': 'بارکد وزنی',
+        'کد کالا در بارکد ترازو': '00123',
+        'نوع بسته‌بندی': 'جعبه',
+        'تعداد در بسته': 1,
+        'وزن هر بسته': 1,
+        'نرخ فروش (ریال)': 2400000,
+        'بهای کالا cogs (ریال)': 1650000,
+        'نوع کالا (تولیدی/خریداری)': 'تولیدی',
+      },
+      {
+        'کد محصول': 'P-103',
+        'کد حسابداری معین': '901012',
+        'نام محصول نهایی': 'نان باگت فرانسوی',
+        'گروه محصول': 'نان فانتزی',
+        'واحد فروش': 'عدد',
+        'وزن محصول (گرم)': 250,
+        'بارکد': '00245',
+        'عنوان الگوی بارکد دو بعدی': 'بارکد تعدادی',
+        'کد کالا در بارکد ترازو': '00245',
+        'نوع بسته‌بندی': 'سلفون',
+        'تعداد در بسته': 1,
+        'وزن هر بسته': 0.25,
+        'نرخ فروش (ریال)': 180000,
+        'بهای کالا cogs (ریال)': 95000,
+        'نوع کالا (تولیدی/خریداری)': 'تولیدی',
+      },
+    ];
+    downloadTemplateExcel(headers, sampleRows, 'نمونه_محصولات_نهایی', 'Sample_Gatan_Products');
   };
 
   const downloadSampleProductCategoriesCSV = () => {
@@ -2447,37 +2585,199 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId }: Sale
     downloadCSV('Sample_Gatan_Periodic_Sales', headers, rows);
   };
 
-  const importProductsCSV = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+  const importProductsCSV = async (fileOrEvent: File | React.ChangeEvent<HTMLInputElement>) => {
+    const isFile = typeof File !== 'undefined' && fileOrEvent instanceof File;
+    const file = isFile ? fileOrEvent : fileOrEvent?.target?.files?.[0];
+    if (!isFile && fileOrEvent?.target) {
+      fileOrEvent.target.value = '';
+    }
     if (!file) return;
 
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      const buffer = event.target?.result as ArrayBuffer;
-      if (!buffer) return;
+    setBarcodeExcelNotice(null);
 
-      const text = decodeFileBuffer(buffer);
-      const rows = parseCSVText(text);
+    try {
+      const buffer = await file.arrayBuffer();
+      const lower = file.name.toLowerCase();
+
+      const cleanCodeCell = (raw: unknown): string => {
+        const str = toEnglishDigits(String(raw ?? '')).trim();
+        if (!str) return '';
+        return str.replace(/\.0+$/, '').trim();
+      };
+
+      interface ParsedProductExcelRow {
+        rec: Record<string, string>;
+        cols: string[];
+        rowNum: number;
+      }
+
+      let parsedRows: ParsedProductExcelRow[] = [];
+
+      if (lower.endsWith('.csv') || lower.endsWith('.txt')) {
+        const text = decodeFileBuffer(buffer);
+        const matrix = parseCSVText(text);
+        if (matrix.length < 2) {
+          setBarcodeExcelNotice({
+            type: 'error',
+            title: 'فایل انتخاب‌شده فاقد ردیف محصول است',
+            details: ['لطفاً فایل اکسل یا CSV معتبر (خروجی همین فرم یا فایل نمونه) را انتخاب نمایید.'],
+          });
+          return;
+        }
+        const headers = matrix[0].map(h => String(h ?? '').replace(/\uFEFF/g, '').trim());
+        parsedRows = matrix.slice(1).map((cols, idx) => {
+          const rec: Record<string, string> = {};
+          headers.forEach((h, cIdx) => {
+            if (h) rec[h] = String(cols[cIdx] ?? '').trim();
+          });
+          return {
+            rec,
+            cols: cols.map(c => String(c ?? '').trim()),
+            rowNum: idx + 2,
+          };
+        });
+      } else {
+        const workbook = XLSX.read(buffer, { type: 'array' });
+        const firstSheetName = workbook.SheetNames[0];
+        if (!firstSheetName) {
+          setBarcodeExcelNotice({
+            type: 'error',
+            title: 'شیت معتبری در فایل اکسل یافت نشد',
+            details: ['لطفاً فایل اکسل معتبر (.xlsx یا .xls) انتخاب نمایید.'],
+          });
+          return;
+        }
+        const sheet = workbook.Sheets[firstSheetName];
+        const rawObjects = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, { defval: '', raw: false });
+        const rawMatrix = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: '', raw: false });
+
+        parsedRows = rawObjects.map((rawObj, idx) => {
+          const rec: Record<string, string> = {};
+          Object.entries(rawObj).forEach(([k, v]) => {
+            const cleanK = String(k).replace(/\uFEFF/g, '').trim();
+            if (cleanK) rec[cleanK] = String(v ?? '').trim();
+          });
+          const fallbackCols = (rawMatrix[idx + 1] || []).map(c => String(c ?? '').trim());
+          return { rec, cols: fallbackCols, rowNum: idx + 2 };
+        });
+      }
+
+      const nonEmptyRows = parsedRows.filter(
+        r => Object.values(r.rec).some(v => v !== '') || r.cols.some(v => v !== '')
+      );
+
+      if (nonEmptyRows.length === 0) {
+        setBarcodeExcelNotice({
+          type: 'error',
+          title: 'هیچ ردیف قابل پردازشی در فایل محصولات یافت نشد',
+          details: ['لطفاً از وجود ردیف‌های محصول در فایل اکسل یا CSV اطمینان حاصل کنید.'],
+        });
+        return;
+      }
+
       const updated = [...db.products];
+      const updatedCategories = [...(db.productCategories || [])];
+      const periodCategories = updatedCategories.filter(c => c.periodId === activePeriodId);
       const nextCsvProdId = createSimpleIdGenerator(updated, 'prod');
+      const nextCatId = createSimpleIdGenerator(updatedCategories, 'pcat');
+
       let importedCount = 0;
       let updatedCount = 0;
+      let createdCategoriesCount = 0;
+      let skippedCount = 0;
 
-      rows.forEach((row, index) => {
-        if (index === 0 || row.length === 0) return;
-        const codeVal = (row[0] || '').toString().trim();
-        const accountIdVal = (row[1] || '').toString().trim();
-        if (!codeVal && !accountIdVal) return;
+      const knownProductHeaderKeys = [
+        'کد محصول', 'کد کالا', 'کد حسابداری ردیف', 'کد حسابداری معین', 'کد حسابداری',
+        'نام محصول', 'نام محصول نهایی', 'نام کالا', 'شرح کالا', 'عنوان محصول',
+        'دسته‌بندی', 'دسته بندی', 'گروه محصول', 'واحد قیاسی', 'واحد فروش', 'واحد',
+        'قیمت فروش ریال', 'نرخ فروش (ریال)', 'قیمت تمام شده ریال', 'بهای کالا cogs (ریال)',
+      ];
+      const hasRecognizedHeaders = nonEmptyRows.some(r => hasRowHeader(r.rec, knownProductHeaderKeys));
 
-        // Map Category or default (using normalized Persian comparison)
-        const rawCatName = (row[3] || '').toString().trim();
-        let matchedCat = rawCatName ? categories.find(c => normCatName(c.name) === normCatName(rawCatName)) : undefined;
-        if (!matchedCat) {
-          matchedCat = categories.find(c => c.id === defaultProductCategoryId) || categories[0];
+      nonEmptyRows.forEach(({ rec, cols }, rowIdx) => {
+        const usePositional = !hasRecognizedHeaders;
+
+        const codeVal = cleanCodeCell(
+          pickRowField(rec, ['کد محصول', 'کد کالا', 'کد', 'code', 'sku']) ||
+          (usePositional ? cols[0] : '')
+        );
+        const accountIdVal = cleanCodeCell(
+          pickRowField(rec, ['کد حسابداری ردیف', 'کد حسابداری معین', 'کد حسابداری', 'کدحسابداری', 'کد معین', 'accountId']) ||
+          (usePositional ? cols[1] : '')
+        );
+        const nameVal = (
+          pickRowField(rec, ['نام محصول نهایی', 'نام محصول', 'نام کالا', 'شرح کالا', 'عنوان محصول', 'نام', 'name']) ||
+          (usePositional ? cols[2] : '')
+        ).trim();
+
+        if (!codeVal && !accountIdVal && !nameVal) {
+          skippedCount++;
+          return;
         }
 
-        const cogsPriceVal = parseNumber(row[11]) || 0;
-        const rawTypeStr = (row[12] || '').toString().trim().toLowerCase();
+        const rawCatName = (
+          pickRowField(rec, ['دسته‌بندی', 'دسته بندی', 'گروه محصول', 'گروه کالا', 'دسته', 'category']) ||
+          (usePositional ? cols[3] : '')
+        ).trim();
+
+        let matchedCat = rawCatName && normCatName(rawCatName) !== normCatName('مشترک')
+          ? periodCategories.find(c => normCatName(c.name) === normCatName(rawCatName))
+          : undefined;
+
+        if (!matchedCat && rawCatName && normCatName(rawCatName) !== normCatName('مشترک')) {
+          const newCat: ProductCategory = {
+            id: nextCatId(),
+            periodId: activePeriodId,
+            name: rawCatName,
+          };
+          updatedCategories.push(newCat);
+          periodCategories.push(newCat);
+          matchedCat = newCat;
+          createdCategoriesCount++;
+        }
+
+        if (!matchedCat) {
+          matchedCat = periodCategories.find(c => c.id === defaultProductCategoryId) || periodCategories[0];
+        }
+
+        const rawUnit = (
+          pickRowField(rec, ['واحد قیاسی', 'واحد فروش', 'واحد سنجش', 'واحد', 'unit']) ||
+          (usePositional ? cols[4] : '')
+        ).trim();
+        const unitVal: 'عدد' | 'کیلو' = rawUnit.includes('کیلو') || rawUnit.toLowerCase().includes('kg') ? 'کیلو' : 'عدد';
+
+        const weightRaw = pickRowField(rec, ['وزن محصول (گرم)', 'وزن محصول', 'وزن (گرم)', 'وزن واحد', 'weight']) || (usePositional ? cols[5] : '');
+        const weightVal = weightRaw !== '' ? parseNumber(weightRaw) || 0 : undefined;
+
+        const barcodeVal = cleanCodeCell(
+          pickRowField(rec, ['بارکد محصول', 'بارکد کالا', 'بارکد', 'کد بارکد', 'barcode']) ||
+          (usePositional ? cols[6] : '')
+        );
+
+        const hasBarcodeTypeCol = hasRowHeader(rec, BARCODE_TYPE_HEADER_ALIASES);
+        const barcodeTypeRaw = pickRowField(rec, BARCODE_TYPE_HEADER_ALIASES);
+        const parsedBarcodeType = hasBarcodeTypeCol || barcodeTypeRaw
+          ? parseBarcodeTypeFromExcel(barcodeTypeRaw)
+          : undefined;
+
+        const explicitItemIdCode = cleanCodeCell(
+          pickRowField(rec, ['کد کالا در بارکد ترازو', 'کد شناسایی بارکد متغیر', 'کد شناسایی', 'itemIdentifierCode'])
+        );
+
+        const rawPkgType = (
+          pickRowField(rec, ['سنجش بسته‌بندی', 'نوع بسته‌بندی', 'نوع بسته بندی', 'بسته‌بندی', 'بسته بندی', 'packageType']) ||
+          (usePositional ? cols[7] : '')
+        ).trim();
+
+        const qtyPerPkgRaw = pickRowField(rec, ['تعداد بسته', 'تعداد در بسته', 'qtyPerPackage']) || (usePositional ? cols[8] : '');
+        const weightPerPkgRaw = pickRowField(rec, ['وزن بسته', 'وزن هر بسته', 'weightPerPackage']) || (usePositional ? cols[9] : '');
+        const salePriceRaw = pickRowField(rec, ['قیمت فروش ریال', 'نرخ فروش (ریال)', 'قیمت فروش', 'نرخ فروش', 'salePrice']) || (usePositional ? cols[10] : '');
+        const cogsPriceRaw = pickRowField(rec, ['قیمت تمام شده ریال', 'بهای کالا cogs (ریال)', 'قیمت تمام شده', 'بهای تمام شده', 'بهای کالا', 'cogsPrice']) || (usePositional ? cols[11] : '');
+        const rawTypeStr = (
+          pickRowField(rec, ['نوع کالا (تولیدی/خریداری)', 'نوع تامین', 'نوع کالا', 'supplyType', 'isPurchased']) ||
+          (usePositional ? cols[12] : '')
+        ).trim().toLowerCase();
+
         const parsedIsPurchased: boolean | undefined =
           rawTypeStr.includes('خرید') || rawTypeStr.includes('بازرگان') || rawTypeStr === 'purchased' || rawTypeStr === 'true' || rawTypeStr === '1'
             ? true
@@ -2485,68 +2785,148 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId }: Sale
                 ? false
                 : undefined);
 
-        // Compare using accountId (if present). If empty, fall back to code.
-        const dupIdx = updated.findIndex(ui => 
-          ui.periodId === activePeriodId && 
-          (
-            (accountIdVal && ui.accountId && ui.accountId.trim() === accountIdVal) ||
-            (!accountIdVal && ui.code === codeVal)
-          )
-        );
+        const normAcc = normalizeAccountingCode(accountIdVal);
+        const normCode = normalizeAccountingCode(codeVal);
+        const normName = normalizePersianString(nameVal);
+
+        let dupIdx = -1;
+        if (normAcc) {
+          dupIdx = updated.findIndex(
+            ui => ui.periodId === activePeriodId && normalizeAccountingCode(ui.accountId) === normAcc
+          );
+        }
+        if (dupIdx < 0 && normCode) {
+          dupIdx = updated.findIndex(
+            ui => ui.periodId === activePeriodId && normalizeAccountingCode(ui.code) === normCode
+          );
+        }
+        if (dupIdx < 0 && !normAcc && !normCode && normName) {
+          dupIdx = updated.findIndex(
+            ui => ui.periodId === activePeriodId && normalizePersianString(ui.name) === normName
+          );
+        }
+
+        const resolvedItemIdentifierCode = (() => {
+          if (parsedBarcodeType === 'simple') return '';
+          if (explicitItemIdCode) return explicitItemIdCode.replace(/\D/g, '').padStart(5, '0').slice(-5);
+          if (parsedBarcodeType === 'weighted_composite' || parsedBarcodeType === 'count_composite') {
+            return extractVariableItemIdentifierCode(barcodeVal, parsedBarcodeType);
+          }
+          return undefined;
+        })();
 
         if (dupIdx >= 0) {
-          // If already registered, update cost price (& purchased type if explicitly specified in CSV)
+          const existing = updated[dupIdx];
+          const nextCogs = cogsPriceRaw !== '' ? parseNumber(cogsPriceRaw) || 0 : existing.cogsPrice;
+          const nextSale = salePriceRaw !== '' ? parseNumber(salePriceRaw) || 0 : existing.salePrice;
           updated[dupIdx] = {
-            ...updated[dupIdx],
-            cogsPrice: cogsPriceVal,
-            purchaseCost: cogsPriceVal,
-            ...(parsedIsPurchased !== undefined ? { isPurchased: parsedIsPurchased } : {})
+            ...existing,
+            ...(codeVal ? { code: codeVal } : {}),
+            ...(accountIdVal ? { accountId: accountIdVal } : {}),
+            ...(nameVal ? { name: nameVal } : {}),
+            ...(rawCatName && matchedCat ? { categoryId: matchedCat.id } : {}),
+            ...(rawUnit ? { unit: unitVal } : {}),
+            ...(weightVal !== undefined ? { weight: weightVal } : {}),
+            ...(barcodeVal ? { barcode: barcodeVal } : {}),
+            ...(parsedBarcodeType !== undefined ? { barcodeType: parsedBarcodeType } : {}),
+            ...(resolvedItemIdentifierCode !== undefined ? { itemIdentifierCode: resolvedItemIdentifierCode } : {}),
+            ...(rawPkgType ? { packageType: rawPkgType as any } : {}),
+            ...(qtyPerPkgRaw !== '' ? { qtyPerPackage: parseNumber(qtyPerPkgRaw) || 1 } : {}),
+            ...(weightPerPkgRaw !== '' ? { weightPerPackage: parseNumber(weightPerPkgRaw) || 1 } : {}),
+            salePrice: nextSale,
+            cogsPrice: nextCogs,
+            purchaseCost: nextCogs,
+            ...(parsedIsPurchased !== undefined ? { isPurchased: parsedIsPurchased } : {}),
           };
           updatedCount++;
         } else {
+          const cogsPriceVal = cogsPriceRaw !== '' ? parseNumber(cogsPriceRaw) || 0 : 0;
+          const salePriceVal = salePriceRaw !== '' ? parseNumber(salePriceRaw) || 0 : 0;
+          const generatedCode = codeVal || accountIdVal || `P-${100 + updated.length + rowIdx + 1}`;
           const productRow: Product = {
             id: nextCsvProdId(),
             periodId: activePeriodId,
-            code: codeVal,
+            code: generatedCode,
             accountId: accountIdVal,
-            name: row[2] || 'محصول وارداتی اکسل',
+            name: nameVal || `محصول وارداتی ${generatedCode}`,
             categoryId: matchedCat?.id || '',
-            unit: row[4]?.includes('کیلو') ? 'کیلو' : 'عدد',
-            weight: parseNumber(row[5]) || 0,
-            barcode: row[6] || '',
-            packageType: (row[7] || 'سلفون') as any,
-            qtyPerPackage: parseNumber(row[8]) || 1,
-            weightPerPackage: parseNumber(row[9]) || 1,
-            salePrice: parseNumber(row[10]) || 0,
+            unit: unitVal,
+            weight: weightVal ?? 0,
+            barcode: barcodeVal,
+            barcodeType: parsedBarcodeType || 'simple',
+            ...(resolvedItemIdentifierCode ? { itemIdentifierCode: resolvedItemIdentifierCode } : {}),
+            packageType: (rawPkgType || 'سلفون') as any,
+            qtyPerPackage: qtyPerPkgRaw !== '' ? parseNumber(qtyPerPkgRaw) || 1 : 1,
+            weightPerPackage: weightPerPkgRaw !== '' ? parseNumber(weightPerPkgRaw) || 1 : 1,
+            salePrice: salePriceVal,
             cogsPrice: cogsPriceVal,
             purchaseCost: cogsPriceVal,
-            ...(parsedIsPurchased !== undefined ? { isPurchased: parsedIsPurchased } : {})
+            ...(parsedIsPurchased !== undefined ? { isPurchased: parsedIsPurchased } : {}),
           };
           updated.push(productRow);
           importedCount++;
         }
       });
 
-      onUpdateDb({ ...db, products: updated });
-      alert(`بارگذاری اکسل محصولات پایان یافت:\nتعداد ${toPersianDigits(updatedCount)} محصول (به علت تشابه کد حسابداری) بهای تمام شده (COGS) بروزرسانی شد.\nتعداد ${toPersianDigits(importedCount)} محصول جدید به سیستم افزوده شد.`);
-    };
-    reader.readAsArrayBuffer(file);
-    e.target.value = '';
+      if (importedCount === 0 && updatedCount === 0) {
+        setBarcodeExcelNotice({
+          type: 'warning',
+          title: 'هیچ محصولی از فایل انتخاب‌شده اضافه یا بروزرسانی نشد',
+          details: ['لطفاً اطمینان حاصل کنید فایل شامل ستون‌های معتبر (نام محصول، کد محصول یا کد حسابداری) و ردیف‌های پر باشد.'],
+        });
+        return;
+      }
+
+      onUpdateDb({
+        ...db,
+        products: updated,
+        ...(createdCategoriesCount > 0 ? { productCategories: updatedCategories } : {}),
+      });
+
+      const details: string[] = [];
+      if (importedCount > 0) {
+        details.push(`${toPersianDigits(importedCount)} محصول جدید به کاتالوگ دوره فعلی اضافه شد.`);
+      }
+      if (updatedCount > 0) {
+        details.push(`${toPersianDigits(updatedCount)} محصول موجود (بر اساس کد حسابداری/کد محصول) بروزرسانی شد.`);
+      }
+      if (createdCategoriesCount > 0) {
+        details.push(`${toPersianDigits(createdCategoriesCount)} دسته‌بندی محصول جدید نیز به‌صورت خودکار ایجاد شد.`);
+      }
+      if (skippedCount > 0) {
+        details.push(`${toPersianDigits(skippedCount)} ردیف خالی نادیده گرفته شد.`);
+      }
+
+      setBarcodeExcelNotice({
+        type: 'success',
+        title: `دریافت محصولات از اکسل با موفقیت انجام شد (${toPersianDigits(importedCount)} جدید، ${toPersianDigits(updatedCount)} بروزرسانی).`,
+        details,
+      });
+    } catch (err) {
+      console.error('Error importing products excel/csv:', err);
+      setBarcodeExcelNotice({
+        type: 'error',
+        title: 'خطا در خواندن فایل اکسل محصولات نهایی',
+        details: ['لطفاً از سالم بودن فایل (.xlsx / .xls / .csv) اطمینان حاصل کنید و مجدداً تلاش نمایید.'],
+      });
+    }
   };
 
   const handleDownloadBarcodeUpdateTemplate = () => {
     const sampleRows = products.length > 0
-      ? products.slice(0, 5).map(p => ({
+      ? products.slice(0, 6).map(p => ({
           'کد حسابداری': p.accountId || p.code || '',
           'نام محصول': p.name || '',
-          'بارکد محصول': p.barcode || ''
+          'بارکد محصول': p.barcode || p.itemIdentifierCode || '',
+          'عنوان الگوی بارکد دو بعدی': formatBarcodeTypeExcelLabel(p.barcodeType),
         }))
       : [
-          { 'کد حسابداری': '901010', 'نام محصول': 'کلوچه کنجدی مینی', 'بارکد محصول': '6260123456789' },
-          { 'کد حسابداری': '901011', 'نام محصول': 'بیسکوئیت رژیمی جو', 'بارکد محصول': '6260123456796' }
+          { 'کد حسابداری': '901010', 'نام محصول': 'کلوچه کنجدی مینی', 'بارکد محصول': '6260123456789', 'عنوان الگوی بارکد دو بعدی': '' },
+          { 'کد حسابداری': '901011', 'نام محصول': 'شیرینی خشک مخلوط', 'بارکد محصول': '00123', 'عنوان الگوی بارکد دو بعدی': 'بارکد وزنی' },
+          { 'کد حسابداری': '901012', 'نام محصول': 'نان باگت فرانسوی', 'بارکد محصول': '00245', 'عنوان الگوی بارکد دو بعدی': 'بارکد تعدادی' },
         ];
     downloadTemplateExcel(
-      ['کد حسابداری', 'نام محصول', 'بارکد محصول'],
+      ['کد حسابداری', 'نام محصول', 'بارکد محصول', 'عنوان الگوی بارکد دو بعدی'],
       sampleRows,
       'بروزرسانی_بارکد_محصولات',
       'Template_Product_Barcodes'
@@ -2562,7 +2942,14 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId }: Sale
     try {
       const buffer = await file.arrayBuffer();
       const lower = file.name.toLowerCase();
-      let parsedRows: Array<{ accountCode: string; name: string; barcode: string; rowNum: number }> = [];
+      let parsedRows: Array<{
+        accountCode: string;
+        name: string;
+        barcode: string;
+        hasBarcodeTypeCol: boolean;
+        barcodeTypeRaw: string;
+        rowNum: number;
+      }> = [];
 
       const cleanBarcodeCell = (raw: unknown): string => {
         const str = toEnglishDigits(String(raw ?? '')).trim();
@@ -2577,22 +2964,33 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId }: Sale
           setBarcodeExcelNotice({
             type: 'error',
             title: 'فایل انتخاب‌شده فاقد ردیف اطلاعاتی است',
-            details: ['لطفاً فایل اکسل یا CSV شامل ستون‌های «کد حسابداری»، «نام محصول» و «بارکد محصول» را انتخاب کنید.']
+            details: ['لطفاً فایل اکسل یا CSV شامل ستون‌های «کد حسابداری»، «نام محصول»، «بارکد محصول» و در صورت نیاز «عنوان الگوی بارکد دو بعدی» را انتخاب کنید.']
           });
           return;
         }
-        const headers = matrix[0].map(h => h.trim());
+        const headers = matrix[0].map(h => h.replace(/\uFEFF/g, '').trim());
         parsedRows = matrix.slice(1).map((cols, idx) => {
           const rec: Record<string, string> = {};
           headers.forEach((h, cIdx) => {
             if (h) rec[h] = String(cols[cIdx] ?? '').trim();
           });
-          const accountCode = pickRowField(rec, ['کد حسابداری', 'کد حسابداری معین', 'کدحسابداری', 'کد معین', 'کد کالا', 'کد محصول', 'accountId', 'code']) || String(cols[0] ?? '').trim();
+          const accountCode = pickRowField(rec, ['کد حسابداری', 'کد حسابداری معین', 'کد حسابداری ردیف', 'کدحسابداری', 'کد معین', 'کد کالا', 'کد محصول', 'accountId', 'code']) || String(cols[0] ?? '').trim();
           const name = pickRowField(rec, ['نام محصول', 'نام محصول نهایی', 'نام کالا', 'شرح کالا', 'عنوان محصول', 'نام', 'name']) || String(cols[1] ?? '').trim();
           const barcode = cleanBarcodeCell(
             pickRowField(rec, ['بارکد محصول', 'بارکد', 'کد بارکد', 'بارکد کالا', 'barcode']) || String(cols[2] ?? '').trim()
           );
-          return { accountCode, name, barcode, rowNum: idx + 2 };
+          const hasTypeHeader = hasRowHeader(rec, BARCODE_TYPE_HEADER_ALIASES);
+          const barcodeTypeRaw = hasTypeHeader
+            ? pickRowField(rec, BARCODE_TYPE_HEADER_ALIASES)
+            : (cols.length >= 4 && !headers[3] ? String(cols[3] ?? '').trim() : '');
+          return {
+            accountCode,
+            name,
+            barcode,
+            hasBarcodeTypeCol: hasTypeHeader || Boolean(barcodeTypeRaw),
+            barcodeTypeRaw,
+            rowNum: idx + 2,
+          };
         });
       } else {
         const workbook = XLSX.read(buffer, { type: 'array' });
@@ -2612,12 +3010,12 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId }: Sale
         parsedRows = rawObjects.map((rawObj, idx) => {
           const rec: Record<string, string> = {};
           Object.entries(rawObj).forEach(([k, v]) => {
-            const cleanK = String(k).trim();
+            const cleanK = String(k).replace(/\uFEFF/g, '').trim();
             if (cleanK) rec[cleanK] = String(v ?? '').trim();
           });
           const fallbackCols = rawMatrix[idx + 1] || [];
           const accountCode =
-            pickRowField(rec, ['کد حسابداری', 'کد حسابداری معین', 'کدحسابداری', 'کد معین', 'کد کالا', 'کد محصول', 'accountId', 'code'])
+            pickRowField(rec, ['کد حسابداری', 'کد حسابداری معین', 'کد حسابداری ردیف', 'کدحسابداری', 'کد معین', 'کد کالا', 'کد محصول', 'accountId', 'code'])
             || String(fallbackCols[0] ?? '').trim();
           const name =
             pickRowField(rec, ['نام محصول', 'نام محصول نهایی', 'نام کالا', 'شرح کالا', 'عنوان محصول', 'نام', 'name'])
@@ -2626,16 +3024,27 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId }: Sale
             pickRowField(rec, ['بارکد محصول', 'بارکد', 'کد بارکد', 'بارکد کالا', 'barcode'])
             || String(fallbackCols[2] ?? '').trim()
           );
-          return { accountCode, name, barcode, rowNum: idx + 2 };
+          const hasTypeHeader = hasRowHeader(rec, BARCODE_TYPE_HEADER_ALIASES);
+          const barcodeTypeRaw = hasTypeHeader
+            ? pickRowField(rec, BARCODE_TYPE_HEADER_ALIASES)
+            : '';
+          return {
+            accountCode,
+            name,
+            barcode,
+            hasBarcodeTypeCol: hasTypeHeader,
+            barcodeTypeRaw,
+            rowNum: idx + 2,
+          };
         });
       }
 
-      const validRows = parsedRows.filter(r => r.accountCode || r.name || r.barcode);
+      const validRows = parsedRows.filter(r => r.accountCode || r.name || r.barcode || r.barcodeTypeRaw);
       if (validRows.length === 0) {
         setBarcodeExcelNotice({
           type: 'error',
           title: 'هیچ ردیف قابل پردازشی در فایل یافت نشد',
-          details: ['ستون‌های مورد انتظار: «کد حسابداری»، «نام محصول» و «بارکد محصول».']
+          details: ['ستون‌های مورد انتظار: «کد حسابداری»، «نام محصول»، «بارکد محصول» و «عنوان الگوی بارکد دو بعدی».']
         });
         return;
       }
@@ -2644,10 +3053,13 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId }: Sale
       let updatedCount = 0;
       let unchangedCount = 0;
       let emptyBarcodeCount = 0;
+      let simpleUpdatedCount = 0;
+      let weightedUpdatedCount = 0;
+      let countUpdatedCount = 0;
       const notFoundLabels: string[] = [];
 
       validRows.forEach(row => {
-        if (!row.barcode) {
+        if (!row.barcode && !row.hasBarcodeTypeCol) {
           emptyBarcodeCount += 1;
           return;
         }
@@ -2678,15 +3090,45 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId }: Sale
           return;
         }
 
-        const currentBarcode = cleanBarcodeCell(updatedProducts[matchIdx].barcode);
-        if (currentBarcode === row.barcode) {
+        const targetProd = updatedProducts[matchIdx];
+        const currentBarcode = cleanBarcodeCell(targetProd.barcode);
+        const currentBarcodeType: 'simple' | 'weighted_composite' | 'count_composite' =
+          targetProd.barcodeType || 'simple';
+        const currentItemIdentifierCode = String(targetProd.itemIdentifierCode || '').trim();
+
+        const nextBarcode = row.barcode || currentBarcode;
+        const nextBarcodeType: 'simple' | 'weighted_composite' | 'count_composite' = row.hasBarcodeTypeCol
+          ? parseBarcodeTypeFromExcel(row.barcodeTypeRaw)
+          : currentBarcodeType;
+
+        let nextItemIdentifierCode = currentItemIdentifierCode;
+        if (nextBarcodeType === 'weighted_composite' || nextBarcodeType === 'count_composite') {
+          const extracted = extractVariableItemIdentifierCode(nextBarcode, nextBarcodeType);
+          if (extracted) {
+            nextItemIdentifierCode = extracted;
+          }
+        } else if (row.hasBarcodeTypeCol) {
+          nextItemIdentifierCode = '';
+        }
+
+        const hasChanged =
+          currentBarcode !== nextBarcode ||
+          currentBarcodeType !== nextBarcodeType ||
+          currentItemIdentifierCode !== nextItemIdentifierCode;
+
+        if (!hasChanged) {
           unchangedCount += 1;
         } else {
           updatedProducts[matchIdx] = {
-            ...updatedProducts[matchIdx],
-            barcode: row.barcode
+            ...targetProd,
+            barcode: nextBarcode,
+            barcodeType: nextBarcodeType,
+            itemIdentifierCode: nextItemIdentifierCode,
           };
           updatedCount += 1;
+          if (nextBarcodeType === 'weighted_composite') weightedUpdatedCount += 1;
+          else if (nextBarcodeType === 'count_composite') countUpdatedCount += 1;
+          else simpleUpdatedCount += 1;
         }
       });
 
@@ -2699,8 +3141,17 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId }: Sale
       }
 
       const details: string[] = [];
+      if (updatedCount > 0) {
+        const typeParts: string[] = [];
+        if (simpleUpdatedCount > 0) typeParts.push(`${toPersianDigits(simpleUpdatedCount)} بارکد معمولی`);
+        if (weightedUpdatedCount > 0) typeParts.push(`${toPersianDigits(weightedUpdatedCount)} بارکد وزنی`);
+        if (countUpdatedCount > 0) typeParts.push(`${toPersianDigits(countUpdatedCount)} بارکد تعدادی`);
+        if (typeParts.length > 0) {
+          details.push(`تفکیک نوع بارکد بروزرسانی‌شده: ${typeParts.join('، ')}.`);
+        }
+      }
       if (unchangedCount > 0) {
-        details.push(`${toPersianDigits(unchangedCount)} محصول قبلاً همین بارکد را داشتند (بدون تغییر).`);
+        details.push(`${toPersianDigits(unchangedCount)} محصول قبلاً همین بارکد و نوع را داشتند (بدون تغییر).`);
       }
       if (emptyBarcodeCount > 0) {
         details.push(`${toPersianDigits(emptyBarcodeCount)} ردیف فاقد مقدار بارکد بود و نادیده گرفته شد.`);
@@ -3735,7 +4186,7 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId }: Sale
                     size="sm"
                     onClick={() => barcodeExcelInputRef.current?.click()}
                     icon={<BarcodeIcon className="h-3.5 w-3.5 text-cyan-400" />}
-                    title="بارگذاری فایل اکسل شامل کد حسابداری، نام محصول و بارکد جهت بروزرسانی بارکد محصولات نهایی"
+                    title="بارگذاری فایل اکسل شامل کد حسابداری، نام محصول، بارکد و عنوان الگوی بارکد دو بعدی جهت بروزرسانی بارکد و نوع بارکد محصولات نهایی"
                   >
                     بروزرسانی بارکد (اکسل)
                   </ErpButton>
@@ -6697,7 +7148,7 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId }: Sale
       })()}
 
       {confirmModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 animate-fadeIn animate-duration-200" dir="rtl">
+        <div className="fixed inset-0 z-[150] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 animate-fadeIn animate-duration-200" dir="rtl">
           <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 max-w-sm w-full shadow-2xl text-right animate-scaleIn">
             <div className="flex items-center gap-3 text-rose-500 mb-4">
               <div className="p-2.5 bg-rose-500/10 border border-rose-500/20 rounded-2xl">
