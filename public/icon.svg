@@ -1,14 +1,24 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
-  <defs>
-    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#059669" />
-      <stop offset="100%" stop-color="#065f46" />
-    </linearGradient>
-  </defs>
-  <rect width="512" height="512" rx="112" fill="url(#bg)" />
-  <g fill="none" stroke="#ffffff" stroke-width="24" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M256 118l114 66v144l-114 66-114-66V184l114-66z" />
-    <path d="M142 184l114 66 114-66" />
-    <path d="M256 250v144" />
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 64 64" fill="none">
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="#F7F1E7" stroke="#D7C5B0" stroke-width="2" />
+  <g transform="translate(32 32) scale(0.86) translate(-28 -32)">
+    <path
+      d="M48 16H24C15.1634 16 8 23.1634 8 32C8 40.8366 15.1634 48 24 48H48V32H30"
+      stroke="#493126"
+      stroke-width="4.5"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+    <path
+      d="M20 26H42"
+      stroke="#B98250"
+      stroke-width="3.8"
+      stroke-linecap="round"
+    />
+    <path
+      d="M20 38H38"
+      stroke="#85866C"
+      stroke-width="3.8"
+      stroke-linecap="round"
+    />
   </g>
 </svg>

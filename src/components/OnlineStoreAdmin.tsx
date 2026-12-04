@@ -40,11 +40,14 @@ import {
   Download,
   Tag,
   MessageSquare,
+  Receipt,
 } from 'lucide-react';
 import { OnlinePromoCodesAdminPanel, OnlineReviewsAdminPanel } from './OnlineStoreEngagementAdminPanel';
 import type { AppDatabase } from '../types';
 import { exportRowsToExcel } from '../utils/tableIoUtils';
 import { formatMoneyFa, toFaDigits } from '../shared/currency';
+import { matchPersianString, printThermalReceipt } from '../utils/persianUtils';
+import SearchableSelect from './SearchableSelect';
 import {
   ALLOWED_ORDER_TRANSITIONS,
   COURIER_AVAILABILITY_LABELS,
@@ -275,10 +278,10 @@ export default function OnlineStoreAdmin({
       })
       .filter((row) => {
         if (!invSearch.trim()) return true;
-        const q = invSearch.trim().toLowerCase();
+        const q = invSearch.trim();
         return (
-          row.product.name.toLowerCase().includes(q) ||
-          String(row.product.code || '').toLowerCase().includes(q)
+          matchPersianString(row.product.name, q) ||
+          matchPersianString(String(row.product.code || ''), q)
         );
       })
       .sort(
@@ -413,16 +416,26 @@ export default function OnlineStoreAdmin({
     }
   };
 
-  const handlePrintOrder = async (orderId: string, kind: 'receipt' | 'workshop') => {
+  const handlePrintOrder = async (
+    orderId: string,
+    kind: 'receipt' | 'workshop' | 'courier',
+    mode: 'enqueue' | 'direct' = 'enqueue'
+  ) => {
     try {
-      await enqueueOnlineOrderPrintApi(orderId, kind);
+      const res = await enqueueOnlineOrderPrintApi(orderId, kind, mode);
+      if (mode === 'direct') {
+        printThermalReceipt(res.title || 'فیش سفارش آنلاین', res.bodyHtml, 80);
+        return;
+      }
       toast.success(
         kind === 'workshop'
           ? 'تیکت آماده‌سازی به صف چاپ صندوق ارسال شد.'
+          : kind === 'courier'
+          ? 'فیش ارسال پیک به صف چاپ صندوق ارسال شد.'
           : 'رسید مشتری به صف چاپ صندوق ارسال شد.'
       );
     } catch (err: any) {
-      toast.error(err?.message || 'خطا در ارسال به صف چاپ');
+      toast.error(err?.message || 'خطا در آماده‌سازی چاپ فیش');
     }
   };
 
@@ -713,30 +726,40 @@ export default function OnlineStoreAdmin({
             }}
             filters={
               <>
-                <select
-                  value={statusFilter}
-                  onChange={(e) => setStatusFilter(e.target.value)}
-                  className="px-3 py-2 text-xs rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950"
-                >
-                  <option value="all">همه وضعیت‌های سفارش</option>
-                  {Object.entries(ORDER_STATUS_LABELS).map(([k, v]) => (
-                    <option key={k} value={k}>
-                      {v}
-                    </option>
-                  ))}
-                </select>
-                <select
-                  value={paymentFilter}
-                  onChange={(e) => setPaymentFilter(e.target.value)}
-                  className="px-3 py-2 text-xs rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950"
-                >
-                  <option value="all">همه وضعیت‌های پرداخت</option>
-                  {Object.entries(PAYMENT_STATUS_LABELS).map(([k, v]) => (
-                    <option key={k} value={k}>
-                      {v}
-                    </option>
-                  ))}
-                </select>
+                <div className="min-w-[175px]">
+                  <SearchableSelect
+                    value={statusFilter}
+                    onChange={setStatusFilter}
+                    options={[
+                      { value: 'all', label: 'همه وضعیت‌های سفارش', searchText: 'همه وضعیت سفارش' },
+                      ...Object.entries(ORDER_STATUS_LABELS).map(([k, v]) => ({
+                        value: k,
+                        label: v,
+                        searchText: `${v} ${k}`,
+                      })),
+                    ]}
+                    placeholder="همه وضعیت‌های سفارش"
+                    searchPlaceholder="جستجوی وضعیت سفارش..."
+                    emptyText="وضعیتی یافت نشد."
+                  />
+                </div>
+                <div className="min-w-[175px]">
+                  <SearchableSelect
+                    value={paymentFilter}
+                    onChange={setPaymentFilter}
+                    options={[
+                      { value: 'all', label: 'همه وضعیت‌های پرداخت', searchText: 'همه وضعیت پرداخت' },
+                      ...Object.entries(PAYMENT_STATUS_LABELS).map(([k, v]) => ({
+                        value: k,
+                        label: v,
+                        searchText: `${v} ${k}`,
+                      })),
+                    ]}
+                    placeholder="همه وضعیت‌های پرداخت"
+                    searchPlaceholder="جستجوی وضعیت پرداخت..."
+                    emptyText="وضعیتی یافت نشد."
+                  />
+                </div>
                 <button
                   type="button"
                   onClick={() => {
@@ -1804,24 +1827,78 @@ export default function OnlineStoreAdmin({
               </button>
             </div>
 
-            {/* Quick Action Bar: Print & Production Link */}
+            {/* Professional 80mm Thermal Print Panel (Direct Browser Print + POS Queue) */}
+            <div className="p-3 rounded-xl bg-slate-50 dark:bg-zinc-800/50 border border-slate-200 dark:border-zinc-800 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] font-black text-slate-700 dark:text-zinc-200 flex items-center gap-1.5">
+                  <Receipt className="w-3.5 h-3.5 text-emerald-600" />
+                  <span>چاپ حرفه‌ای فیش‌پرینتر (۸۰ میلیمتر)</span>
+                </span>
+                <span className="text-[10.5px] text-slate-500 dark:text-zinc-400">
+                  چاپ مستقیم مرورگر یا ارسال خودکار به صف چاپ صندوق
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <ErpButton
+                  variant="primary"
+                  size="sm"
+                  onClick={() => handlePrintOrder(selectedOrder.id, 'receipt', 'direct')}
+                  title="چاپ مستقیم رسید مشتری با QR کد پیگیری روی فیش‌پرینتر ۸۰ میلیمتری"
+                >
+                  <Receipt className="w-3.5 h-3.5" />
+                  <span>چاپ فیش مشتری (۸۰mm)</span>
+                </ErpButton>
+                <ErpButton
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => handlePrintOrder(selectedOrder.id, 'workshop', 'direct')}
+                  title="چاپ مستقیم تیکت آماده‌سازی کارگاه"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  <span>چاپ تیکت آماده‌سازی</span>
+                </ErpButton>
+                <ErpButton
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => handlePrintOrder(selectedOrder.id, 'courier', 'direct')}
+                  title="چاپ مستقیم فیش ارسال پیک با آدرس درشت و QR لوکیشن"
+                >
+                  <Bike className="w-3.5 h-3.5" />
+                  <span>چاپ فیش ارسال پیک</span>
+                </ErpButton>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-200/80 dark:border-zinc-700/70">
+                <span className="text-[10.5px] font-bold text-slate-500 dark:text-zinc-400 ml-1">
+                  ارسال به صف چاپ صندوق:
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handlePrintOrder(selectedOrder.id, 'receipt', 'enqueue')}
+                  className="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-[11px] font-bold text-slate-700 dark:text-zinc-200 hover:border-emerald-500 cursor-pointer"
+                >
+                  صف رسید مشتری
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handlePrintOrder(selectedOrder.id, 'workshop', 'enqueue')}
+                  className="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-[11px] font-bold text-slate-700 dark:text-zinc-200 hover:border-emerald-500 cursor-pointer"
+                >
+                  صف تیکت کارگاه
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handlePrintOrder(selectedOrder.id, 'courier', 'enqueue')}
+                  className="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-[11px] font-bold text-slate-700 dark:text-zinc-200 hover:border-emerald-500 cursor-pointer"
+                >
+                  صف فیش پیک
+                </button>
+              </div>
+            </div>
+
+            {/* Quick Action Bar: Production Link, POS Confirm & Delete */}
             <div className="flex flex-wrap items-center gap-2">
-              <ErpButton
-                variant="secondary"
-                size="sm"
-                onClick={() => handlePrintOrder(selectedOrder.id, 'receipt')}
-              >
-                <Printer className="w-3.5 h-3.5" />
-                <span>چاپ رسید مشتری</span>
-              </ErpButton>
-              <ErpButton
-                variant="secondary"
-                size="sm"
-                onClick={() => handlePrintOrder(selectedOrder.id, 'workshop')}
-              >
-                <Printer className="w-3.5 h-3.5" />
-                <span>چاپ تیکت آماده‌سازی</span>
-              </ErpButton>
               {!selectedOrder.linkedProductionOrderId ? (
                 <ErpButton
                   variant="secondary"
@@ -1871,18 +1948,22 @@ export default function OnlineStoreAdmin({
                   </select>
                   {posChannel === 'pos' && (
                     <>
-                      <select
+                      <SearchableSelect
                         value={posTerminalId}
-                        onChange={(e) => setPosTerminalId(e.target.value)}
-                        className="px-2.5 py-2 rounded-lg border border-emerald-300 bg-white dark:bg-zinc-900"
-                      >
-                        <option value="">انتخاب دستگاه کارت‌خوان...</option>
-                        {activePosTerminals.map((t) => (
-                          <option key={t.id} value={t.id}>
-                            {t.pspName} — {t.model} ({t.terminalId})
-                          </option>
-                        ))}
-                      </select>
+                        onChange={setPosTerminalId}
+                        options={[
+                          { value: '', label: 'انتخاب دستگاه کارت‌خوان...' },
+                          ...activePosTerminals.map((t) => ({
+                            value: t.id,
+                            label: `${t.pspName} — ${t.model} (${t.terminalId})`,
+                            searchText: `${t.pspName} ${t.model} ${t.terminalId}`,
+                          })),
+                        ]}
+                        placeholder="انتخاب دستگاه کارت‌خوان..."
+                        searchPlaceholder="جستجوی کارت‌خوان..."
+                        emptyText="دستگاهی یافت نشد."
+                        usePortal
+                      />
                       <input
                         type="text"
                         dir="ltr"
@@ -1989,20 +2070,24 @@ export default function OnlineStoreAdmin({
                         <label className="block text-[11px] text-zinc-500 mb-1">
                           انتخاب سریع از ناوگان پیک‌های ثبت‌شده (محاسبه خودکار دستمزد)
                         </label>
-                        <select
+                        <SearchableSelect
                           value={selectedCourierId}
-                          onChange={(e) => handleSelectRegisteredCourier(e.target.value)}
-                          className="w-full"
-                        >
-                          <option value="">انتخاب پیک ثبت‌شده یا ورود دستی...</option>
-                          {registeredCouriers
-                            .filter((c) => c.isActive)
-                            .map((c) => (
-                              <option key={c.id} value={c.id}>
-                                {c.fullName} — {COURIER_AVAILABILITY_LABELS[c.availability]} ({c.mobile})
-                              </option>
-                            ))}
-                        </select>
+                          onChange={handleSelectRegisteredCourier}
+                          options={[
+                            { value: '', label: 'انتخاب پیک ثبت‌شده یا ورود دستی...' },
+                            ...registeredCouriers
+                              .filter((c) => c.isActive)
+                              .map((c) => ({
+                                value: c.id,
+                                label: `${c.fullName} — ${COURIER_AVAILABILITY_LABELS[c.availability]} (${toFaDigits(c.mobile)})`,
+                                searchText: `${c.fullName} ${c.mobile} ${COURIER_AVAILABILITY_LABELS[c.availability]}`,
+                              })),
+                          ]}
+                          placeholder="انتخاب پیک ثبت‌شده یا ورود دستی..."
+                          searchPlaceholder="جستجوی نام یا موبایل پیک..."
+                          emptyText="پیکی یافت نشد."
+                          usePortal
+                        />
                       </div>
                     )}
 

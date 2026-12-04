@@ -48,6 +48,7 @@ interface PrintQueueModalProps {
 const JOB_TYPE_LABELS: Record<string, string> = {
   customer_receipt: 'رسید مشتری',
   workshop_ticket: 'برگه کارگاه',
+  courier_slip: 'فیش ارسال پیک',
   test_print: 'فیش تست چاپگر',
 };
 

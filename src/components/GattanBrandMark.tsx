@@ -37,25 +37,27 @@ export const GattanBrandMark: React.FC<GattanBrandMarkProps> = ({
       aria-hidden="true"
       className={className}
     >
-      <path
-        d="M48 16H24C15.1634 16 8 23.1634 8 32C8 40.8366 15.1634 48 24 48H48V32H30"
-        stroke={outerStroke}
-        strokeWidth="3.5"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-      <path
-        d="M20 26H42"
-        stroke={upperFoldStroke}
-        strokeWidth="3"
-        strokeLinecap="round"
-      />
-      <path
-        d="M20 38H38"
-        stroke={lowerFoldStroke}
-        strokeWidth="3"
-        strokeLinecap="round"
-      />
+      <g transform="translate(4 0)">
+        <path
+          d="M48 16H24C15.1634 16 8 23.1634 8 32C8 40.8366 15.1634 48 24 48H48V32H30"
+          stroke={outerStroke}
+          strokeWidth="3.5"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+        <path
+          d="M20 26H42"
+          stroke={upperFoldStroke}
+          strokeWidth="3"
+          strokeLinecap="round"
+        />
+        <path
+          d="M20 38H38"
+          stroke={lowerFoldStroke}
+          strokeWidth="3"
+          strokeLinecap="round"
+        />
+      </g>
     </svg>
   );
 };

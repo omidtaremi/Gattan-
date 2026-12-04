@@ -64,8 +64,9 @@ import {
   UnifiedToolbar,
   ErpButton,
 } from './ui/UnifiedErpUi';
-import { printElement } from '../utils/persianUtils';
+import { printElement, toPersianDigits, matchPersianString } from '../utils/persianUtils';
 import { exportRowsToExcel } from '../utils/tableIoUtils';
+import SearchableSelect from './SearchableSelect';
 import {
   ALLERGEN_OPTIONS,
   DEFAULT_DIGITAL_MENU_CATEGORIES,
@@ -89,7 +90,6 @@ import {
   saveDigitalMenuConfigToServer,
   uploadImageToServer,
 } from '../services/postgresSyncService';
-import { toPersianDigits } from '../utils/persianUtils';
 import { nextSimpleId } from '../utils/simpleId';
 
 interface DigitalMenuAdminProps {
@@ -946,15 +946,15 @@ export default function DigitalMenuAdmin({
 
   // Filtered ERP products inside the Add Products Modal
   const modalFilteredErpProducts = useMemo(() => {
-    const q = modalSearch.trim().toLowerCase();
+    const q = modalSearch.trim();
     return erpProductsInPeriod.filter((p) => {
       const alreadyInMenu = Boolean(config.products[p.id]);
       if (modalHideAlreadyAdded && alreadyInMenu) return false;
       if (modalErpGroupFilter !== 'all' && p.categoryId !== modalErpGroupFilter) return false;
       if (!q) return true;
       return (
-        p.name.toLowerCase().includes(q) ||
-        String(p.code || '').toLowerCase().includes(q)
+        matchPersianString(p.name, q) ||
+        matchPersianString(String(p.code || ''), q)
       );
     });
   }, [
@@ -1014,7 +1014,7 @@ export default function DigitalMenuAdmin({
 
   // Filtered Menu Products list
   const filteredMenuProducts = useMemo(() => {
-    const q = productSearch.trim().toLowerCase();
+    const q = productSearch.trim();
     return menuProductEntries.filter(({ product, setting }) => {
       const hasValidCat = Boolean(
         setting.menuCategoryId &&
@@ -1053,10 +1053,10 @@ export default function DigitalMenuAdmin({
 
       if (!q) return true;
       return (
-        product.name.toLowerCase().includes(q) ||
-        String(product.code || '').toLowerCase().includes(q) ||
-        (setting.nameFaOverride || '').toLowerCase().includes(q) ||
-        (setting.nameEn || '').toLowerCase().includes(q)
+        matchPersianString(product.name, q) ||
+        matchPersianString(String(product.code || ''), q) ||
+        matchPersianString(setting.nameFaOverride || '', q) ||
+        matchPersianString(setting.nameEn || '', q)
       );
     });
   }, [
@@ -1071,14 +1071,14 @@ export default function DigitalMenuAdmin({
 
   // Filtered Translation list (ONLY opt-in menu products!)
   const filteredTranslationEntries = useMemo(() => {
-    const q = translationSearch.trim().toLowerCase();
+    const q = translationSearch.trim();
     return menuProductEntries.filter(({ product, setting }) => {
       if (onlyMissingEn && setting.nameEn?.trim()) return false;
       if (!q) return true;
       return (
-        product.name.toLowerCase().includes(q) ||
-        (setting.nameEn || '').toLowerCase().includes(q) ||
-        (setting.nameFaOverride || '').toLowerCase().includes(q)
+        matchPersianString(product.name, q) ||
+        matchPersianString(setting.nameEn || '', q) ||
+        matchPersianString(setting.nameFaOverride || '', q)
       );
     });
   }, [menuProductEntries, translationSearch, onlyMissingEn]);
@@ -2671,79 +2671,100 @@ export default function DigitalMenuAdmin({
                     />
                   </div>
 
-                  <select
+                  <SearchableSelect
                     value={productMenuCategoryFilter}
-                    onChange={(e) => {
-                      setProductMenuCategoryFilter(e.target.value);
+                    onChange={(val) => {
+                      setProductMenuCategoryFilter(val);
                       setProductSubcategoryFilter('all');
                     }}
-                    className="px-3 py-2 rounded-xl border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs font-bold"
-                  >
-                    <option value="all">
-                      همه دسته‌های اصلی ({toPersianDigits(mainCategories.length)})
-                    </option>
-                    {mainCategories.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.nameFa} ({toPersianDigits(productCountByMenuCategory.get(c.id) || 0)})
-                      </option>
-                    ))}
-                    {overviewStats.unassignedProducts > 0 && (
-                      <option value="__unassigned__">
-                        بدون دسته‌بندی ({toPersianDigits(overviewStats.unassignedProducts)})
-                      </option>
-                    )}
-                  </select>
+                    options={[
+                      {
+                        value: 'all',
+                        label: `همه دسته‌های اصلی (${toPersianDigits(mainCategories.length)})`,
+                        searchText: 'همه دسته های اصلی کل all',
+                      },
+                      ...mainCategories.map((c) => ({
+                        value: c.id,
+                        label: `${c.nameFa} (${toPersianDigits(productCountByMenuCategory.get(c.id) || 0)})`,
+                        searchText: `${c.nameFa} ${c.nameEn || ''}`,
+                      })),
+                      ...(overviewStats.unassignedProducts > 0
+                        ? [
+                            {
+                              value: '__unassigned__',
+                              label: `بدون دسته‌بندی (${toPersianDigits(overviewStats.unassignedProducts)})`,
+                              searchText: 'بدون دسته بندی نامشخص',
+                            },
+                          ]
+                        : []),
+                    ]}
+                    placeholder="همه دسته‌های اصلی"
+                    searchPlaceholder="جستجوی دسته اصلی..."
+                    emptyText="دسته‌ای یافت نشد."
+                  />
 
                   {productMenuCategoryFilter !== 'all' &&
                   productMenuCategoryFilter !== '__unassigned__' &&
                   (subcategoriesByParent.get(productMenuCategoryFilter)?.length || 0) > 0 ? (
-                    <select
+                    <SearchableSelect
                       value={productSubcategoryFilter}
-                      onChange={(e) => setProductSubcategoryFilter(e.target.value)}
-                      className="px-3 py-2 rounded-xl border border-sky-300 dark:border-sky-700 bg-white dark:bg-zinc-900 text-xs font-bold"
-                    >
-                      <option value="all">همه زیر‌دسته‌ها</option>
-                      <option value="__none__">فقط بدون زیر‌دسته</option>
-                      {(subcategoriesByParent.get(productMenuCategoryFilter) || []).map((sub) => (
-                        <option key={sub.id} value={sub.id}>
-                          ↳ {sub.nameFa} ({toPersianDigits(productCountByMenuCategory.get(sub.id) || 0)})
-                        </option>
-                      ))}
-                    </select>
+                      onChange={setProductSubcategoryFilter}
+                      options={[
+                        { value: 'all', label: 'همه زیر‌دسته‌ها', searchText: 'همه زیر دسته ها' },
+                        { value: '__none__', label: 'فقط بدون زیر‌دسته', searchText: 'بدون زیر دسته' },
+                        ...(subcategoriesByParent.get(productMenuCategoryFilter) || []).map((sub) => ({
+                          value: sub.id,
+                          label: `↳ ${sub.nameFa} (${toPersianDigits(productCountByMenuCategory.get(sub.id) || 0)})`,
+                          searchText: `${sub.nameFa} ${sub.nameEn || ''}`,
+                        })),
+                      ]}
+                      placeholder="همه زیر‌دسته‌ها"
+                      searchPlaceholder="جستجوی زیر‌دسته..."
+                      emptyText="زیر‌دسته‌ای یافت نشد."
+                    />
                   ) : (
-                    <select
+                    <SearchableSelect
                       value={productAttributeFilter}
-                      onChange={(e) => setProductAttributeFilter(e.target.value)}
-                      className="px-3 py-2 rounded-xl border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs font-bold"
-                    >
-                      <option value="all">همه ویژگی‌ها و فیلترهای سلامت</option>
-                      {configuredAttributes.map((attr) => (
-                        <option key={attr.id} value={attr.id}>
-                          {attr.kind === 'health' ? '🌿 ' : '★ '}
-                          {attr.labelFa}
-                        </option>
-                      ))}
-                    </select>
+                      onChange={setProductAttributeFilter}
+                      options={[
+                        {
+                          value: 'all',
+                          label: 'همه ویژگی‌ها و فیلترهای سلامت',
+                          searchText: 'همه ویژگی ها فیلتر سلامت',
+                        },
+                        ...configuredAttributes.map((attr) => ({
+                          value: attr.id,
+                          label: `${attr.kind === 'health' ? '🌿 ' : '★ '}${attr.labelFa}`,
+                          searchText: `${attr.labelFa} ${attr.labelEn || ''}`,
+                        })),
+                      ]}
+                      placeholder="همه ویژگی‌ها و فیلترهای سلامت"
+                      searchPlaceholder="جستجوی ویژگی یا فیلتر سلامت..."
+                      emptyText="ویژگی‌ای یافت نشد."
+                    />
                   )}
 
-                  <select
+                  <SearchableSelect
                     value={productStatusFilter}
-                    onChange={(e) => setProductStatusFilter(e.target.value as any)}
-                    className="px-3 py-2 rounded-xl border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs font-bold"
-                  >
-                    <option value="all">همه کانال‌ها و وضعیت‌ها</option>
-                    <option value="cafe_active">فعال در منوی کافه (QR)</option>
-                    <option value="online_active">فعال در فروشگاه آنلاین</option>
-                    <option value="both_channels">مشترک در هر دو کانال</option>
-                    <option value="cafe_only">فقط منوی کافه (غیرفعال در فروشگاه)</option>
-                    <option value="online_only">فقط فروشگاه آنلاین (خارج از منوی کافه)</option>
-                    <option value="hidden">مخفی در هر دو کانال</option>
-                    <option value="featured">فقط پیشنهاد ویژه</option>
-                    <option value="available">فقط موجود</option>
-                    <option value="unavailable">فقط ناموجود</option>
-                    <option value="has_image">فقط دارای عکس</option>
-                    <option value="no_image">فقط فاقد تصویر</option>
-                  </select>
+                    onChange={(val) => setProductStatusFilter(val as any)}
+                    options={[
+                      { value: 'all', label: 'همه کانال‌ها و وضعیت‌ها' },
+                      { value: 'cafe_active', label: 'فعال در منوی کافه (QR)' },
+                      { value: 'online_active', label: 'فعال در فروشگاه آنلاین' },
+                      { value: 'both_channels', label: 'مشترک در هر دو کانال' },
+                      { value: 'cafe_only', label: 'فقط منوی کافه (غیرفعال در فروشگاه)' },
+                      { value: 'online_only', label: 'فقط فروشگاه آنلاین (خارج از منوی کافه)' },
+                      { value: 'hidden', label: 'مخفی در هر دو کانال' },
+                      { value: 'featured', label: 'فقط پیشنهاد ویژه' },
+                      { value: 'available', label: 'فقط موجود' },
+                      { value: 'unavailable', label: 'فقط ناموجود' },
+                      { value: 'has_image', label: 'فقط دارای عکس' },
+                      { value: 'no_image', label: 'فقط فاقد تصویر' },
+                    ]}
+                    placeholder="همه کانال‌ها و وضعیت‌ها"
+                    searchPlaceholder="جستجوی وضعیت..."
+                    emptyText="وضعیتی یافت نشد."
+                  />
                 </div>
 
                 {/* Bulk Actions */}
@@ -2754,37 +2775,49 @@ export default function DigitalMenuAdmin({
                   <div className="flex flex-wrap items-center gap-2">
                     {mainCategories.length > 0 && filteredMenuProducts.length > 0 && (
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <select
-                          value={bulkMoveTargetCategoryId}
-                          onChange={(e) => {
-                            setBulkMoveTargetCategoryId(e.target.value);
-                            setBulkMoveTargetSubcategoryId('');
-                          }}
-                          className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-[11px] font-bold"
-                        >
-                          <option value="">انتقال گروهی نتایج به دسته اصلی...</option>
-                          {mainCategories.map((c) => (
-                            <option key={c.id} value={c.id}>
-                              {c.nameFa}
-                            </option>
-                          ))}
-                        </select>
+                        <div className="min-w-[210px]">
+                          <SearchableSelect
+                            value={bulkMoveTargetCategoryId}
+                            onChange={(val) => {
+                              setBulkMoveTargetCategoryId(val);
+                              setBulkMoveTargetSubcategoryId('');
+                            }}
+                            options={[
+                              { value: '', label: 'انتقال گروهی نتایج به دسته اصلی...' },
+                              ...mainCategories.map((c) => ({
+                                value: c.id,
+                                label: c.nameFa,
+                                searchText: `${c.nameFa} ${c.nameEn || ''}`,
+                              })),
+                            ]}
+                            placeholder="انتقال گروهی به دسته اصلی..."
+                            searchPlaceholder="جستجوی دسته مقصد..."
+                            emptyText="دسته‌ای یافت نشد."
+                            usePortal
+                          />
+                        </div>
                         {bulkMoveTargetCategoryId &&
                           (subcategoriesByParent.get(bulkMoveTargetCategoryId)?.length || 0) > 0 && (
-                            <select
-                              value={bulkMoveTargetSubcategoryId}
-                              onChange={(e) => setBulkMoveTargetSubcategoryId(e.target.value)}
-                              className="px-2.5 py-1.5 rounded-lg border border-sky-300 dark:border-sky-700 bg-white dark:bg-zinc-900 text-[11px] font-bold"
-                            >
-                              <option value="">بدون زیر‌دسته</option>
-                              {(subcategoriesByParent.get(bulkMoveTargetCategoryId) || []).map(
-                                (sub) => (
-                                  <option key={sub.id} value={sub.id}>
-                                    ↳ {sub.nameFa}
-                                  </option>
-                                )
-                              )}
-                            </select>
+                            <div className="min-w-[165px]">
+                              <SearchableSelect
+                                value={bulkMoveTargetSubcategoryId}
+                                onChange={setBulkMoveTargetSubcategoryId}
+                                options={[
+                                  { value: '', label: 'بدون زیر‌دسته' },
+                                  ...(subcategoriesByParent.get(bulkMoveTargetCategoryId) || []).map(
+                                    (sub) => ({
+                                      value: sub.id,
+                                      label: `↳ ${sub.nameFa}`,
+                                      searchText: `${sub.nameFa} ${sub.nameEn || ''}`,
+                                    })
+                                  ),
+                                ]}
+                                placeholder="بدون زیر‌دسته"
+                                searchPlaceholder="جستجوی زیر‌دسته..."
+                                emptyText="زیر‌دسته‌ای یافت نشد."
+                                usePortal
+                              />
+                            </div>
                           )}
                         {bulkMoveTargetCategoryId && (
                           <button
@@ -2942,52 +2975,58 @@ export default function DigitalMenuAdmin({
 
                           <div className="flex flex-wrap items-center gap-2 text-[11px]">
                             {/* Main Category Assignment Selector (1 main category per product) */}
-                            <select
-                              value={hasValidCategory ? setting.menuCategoryId : ''}
-                              onChange={(e) =>
-                                patchProductSetting(product.id, {
-                                  menuCategoryId: e.target.value,
-                                  menuSubcategoryId: undefined,
-                                })
-                              }
-                              aria-label="دسته اصلی محصول"
-                              className={`px-2.5 py-1 rounded-lg border text-[11px] font-bold outline-none ${
-                                hasValidCategory
-                                  ? 'border-emerald-300 dark:border-emerald-700/50 bg-emerald-50/60 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-300'
-                                  : 'border-amber-400 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300'
-                              }`}
-                            >
-                              <option value="">-- انتخاب دسته اصلی --</option>
-                              {mainCategories.map((cat) => (
-                                <option key={cat.id} value={cat.id}>
-                                  {cat.nameFa}
-                                </option>
-                              ))}
-                            </select>
+                            <div className="min-w-[160px]">
+                              <SearchableSelect
+                                value={hasValidCategory ? setting.menuCategoryId : ''}
+                                onChange={(val) =>
+                                  patchProductSetting(product.id, {
+                                    menuCategoryId: val,
+                                    menuSubcategoryId: undefined,
+                                  })
+                                }
+                                options={[
+                                  { value: '', label: '-- انتخاب دسته اصلی --' },
+                                  ...mainCategories.map((cat) => ({
+                                    value: cat.id,
+                                    label: cat.nameFa,
+                                    searchText: `${cat.nameFa} ${cat.nameEn || ''}`,
+                                  })),
+                                ]}
+                                placeholder="-- انتخاب دسته اصلی --"
+                                searchPlaceholder="جستجوی دسته اصلی..."
+                                emptyText="دسته‌ای یافت نشد."
+                                usePortal
+                              />
+                            </div>
 
                             {/* Optional Subcategory Selector (filtered to selected Main Category) */}
                             {hasValidCategory &&
                               (subcategoriesByParent.get(setting.menuCategoryId)?.length || 0) >
                                 0 && (
-                                <select
-                                  value={setting.menuSubcategoryId || ''}
-                                  onChange={(e) =>
-                                    patchProductSetting(product.id, {
-                                      menuSubcategoryId: e.target.value || undefined,
-                                    })
-                                  }
-                                  aria-label="زیر‌دسته محصول"
-                                  className="px-2.5 py-1 rounded-lg border border-sky-300 dark:border-sky-700/50 bg-sky-50/60 dark:bg-sky-950/30 text-sky-800 dark:text-sky-300 text-[11px] font-bold outline-none"
-                                >
-                                  <option value="">بدون زیر‌دسته</option>
-                                  {(
-                                    subcategoriesByParent.get(setting.menuCategoryId) || []
-                                  ).map((sub) => (
-                                    <option key={sub.id} value={sub.id}>
-                                      ↳ {sub.nameFa}
-                                    </option>
-                                  ))}
-                                </select>
+                                <div className="min-w-[150px]">
+                                  <SearchableSelect
+                                    value={setting.menuSubcategoryId || ''}
+                                    onChange={(val) =>
+                                      patchProductSetting(product.id, {
+                                        menuSubcategoryId: val || undefined,
+                                      })
+                                    }
+                                    options={[
+                                      { value: '', label: 'بدون زیر‌دسته' },
+                                      ...(
+                                        subcategoriesByParent.get(setting.menuCategoryId) || []
+                                      ).map((sub) => ({
+                                        value: sub.id,
+                                        label: `↳ ${sub.nameFa}`,
+                                        searchText: `${sub.nameFa} ${sub.nameEn || ''}`,
+                                      })),
+                                    ]}
+                                    placeholder="بدون زیر‌دسته"
+                                    searchPlaceholder="جستجوی زیر‌دسته..."
+                                    emptyText="زیر‌دسته‌ای یافت نشد."
+                                    usePortal
+                                  />
+                                </div>
                               )}
 
                             <span className="text-slate-300 dark:text-zinc-700">·</span>
@@ -4821,61 +4860,73 @@ export default function DigitalMenuAdmin({
                   <label className="block text-[11px] font-bold text-emerald-700 dark:text-emerald-400 mb-1">
                     دسته اصلی مقصد *
                   </label>
-                  <select
+                  <SearchableSelect
                     value={modalTargetMenuCategoryId}
-                    onChange={(e) => {
-                      setModalTargetMenuCategoryId(e.target.value);
+                    onChange={(val) => {
+                      setModalTargetMenuCategoryId(val);
                       setModalTargetMenuSubcategoryId('');
                     }}
-                    className="w-full px-3 py-2 rounded-xl border border-emerald-400 dark:border-emerald-700 bg-white dark:bg-zinc-900 text-xs font-bold"
-                  >
-                    <option value="">-- انتخاب دسته اصلی --</option>
-                    {mainCategories.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.nameFa} {c.nameEn ? `(${c.nameEn})` : ''}
-                      </option>
-                    ))}
-                  </select>
+                    options={[
+                      { value: '', label: '-- انتخاب دسته اصلی --' },
+                      ...mainCategories.map((c) => ({
+                        value: c.id,
+                        label: `${c.nameFa} ${c.nameEn ? `(${c.nameEn})` : ''}`,
+                        searchText: `${c.nameFa} ${c.nameEn || ''}`,
+                      })),
+                    ]}
+                    placeholder="-- انتخاب دسته اصلی --"
+                    searchPlaceholder="جستجوی دسته اصلی..."
+                    emptyText="دسته‌ای یافت نشد."
+                    usePortal
+                  />
                 </div>
 
                 <div>
                   <label className="block text-[11px] font-bold text-sky-700 dark:text-sky-400 mb-1">
                     زیر‌دسته مقصد (اختیاری)
                   </label>
-                  <select
+                  <SearchableSelect
                     value={modalTargetMenuSubcategoryId}
                     disabled={
                       !modalTargetMenuCategoryId ||
                       (subcategoriesByParent.get(modalTargetMenuCategoryId)?.length || 0) === 0
                     }
-                    onChange={(e) => setModalTargetMenuSubcategoryId(e.target.value)}
-                    className="w-full px-3 py-2 rounded-xl border border-sky-300 dark:border-sky-700 bg-white dark:bg-zinc-900 text-xs font-bold disabled:opacity-50"
-                  >
-                    <option value="">بدون زیر‌دسته</option>
-                    {(subcategoriesByParent.get(modalTargetMenuCategoryId) || []).map((sub) => (
-                      <option key={sub.id} value={sub.id}>
-                        ↳ {sub.nameFa}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={setModalTargetMenuSubcategoryId}
+                    options={[
+                      { value: '', label: 'بدون زیر‌دسته' },
+                      ...(subcategoriesByParent.get(modalTargetMenuCategoryId) || []).map((sub) => ({
+                        value: sub.id,
+                        label: `↳ ${sub.nameFa}`,
+                        searchText: `${sub.nameFa} ${sub.nameEn || ''}`,
+                      })),
+                    ]}
+                    placeholder="بدون زیر‌دسته"
+                    searchPlaceholder="جستجوی زیر‌دسته..."
+                    emptyText="زیر‌دسته‌ای یافت نشد."
+                    usePortal
+                  />
                 </div>
 
                 <div>
                   <label className="block text-[11px] font-bold text-slate-500 dark:text-zinc-400 mb-1">
                     فیلتر کمکی بر اساس گروه ERP
                   </label>
-                  <select
+                  <SearchableSelect
                     value={modalErpGroupFilter}
-                    onChange={(e) => setModalErpGroupFilter(e.target.value)}
-                    className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs font-bold"
-                  >
-                    <option value="all">همه گروه‌های ERP</option>
-                    {erpHelperGroups.map((g) => (
-                      <option key={g.id} value={g.id}>
-                        {g.name}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={setModalErpGroupFilter}
+                    options={[
+                      { value: 'all', label: 'همه گروه‌های ERP', searchText: 'همه گروه های ERP' },
+                      ...erpHelperGroups.map((g) => ({
+                        value: g.id,
+                        label: g.name,
+                        searchText: g.name,
+                      })),
+                    ]}
+                    placeholder="همه گروه‌های ERP"
+                    searchPlaceholder="جستجوی گروه ERP..."
+                    emptyText="گروهی یافت نشد."
+                    usePortal
+                  />
                 </div>
               </div>
 

@@ -33,7 +33,7 @@ import {
   type ErpProductLike,
 } from '../shared/digitalMenu.ts';
 import { DEFAULT_BRANCH_ID } from '../shared/branches.ts';
-import { formatMoneyFa, rialToToman, toSafeIntegerRial, type CurrencyDisplayMode } from '../shared/currency.ts';
+import { formatMoneyFa, rialToToman, toFaDigits, toSafeIntegerRial, type CurrencyDisplayMode } from '../shared/currency.ts';
 import {
   DEFAULT_DELIVERY_TIERS,
   DEFAULT_ONLINE_BRANCH_SETTINGS,
@@ -4554,51 +4554,177 @@ export async function linkOnlineOrderToProductionOrder(
 }
 
 // ---------------------------------------------------------------------------
-// 9. Thermal Receipt & Workshop Ticket Builders (reusing existing app_print_jobs)
+// 9. Professional 80mm Thermal Prints: Receipt, Workshop Ticket & Courier Slip
 // ---------------------------------------------------------------------------
 
-export function buildOnlineOrderReceiptHtml(
+export type OnlineOrderPrintKind = 'receipt' | 'workshop' | 'courier';
+
+export interface OnlineOrderPrintMeta {
+  branchName: string;
+  currencyMode?: CurrencyDisplayMode;
+  branchPhone?: string;
+  branchAddress?: string;
+  trackingUrl?: string;
+  qrDataUrl?: string;
+  mapQrDataUrl?: string;
+}
+
+function formatOrderDateTimeFa(iso?: string): string {
+  if (!iso) return '—';
+  try {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return toFaDigits(iso);
+    const formatted = d.toLocaleString('fa-IR', {
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+    return toFaDigits(formatted);
+  } catch {
+    return toFaDigits(iso);
+  }
+}
+
+function wrapThermal80Document(title: string, bodyHtml: string): string {
+  return `<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="utf-8" />
+  <title>${escapeHtml(title)}</title>
+  <link href="https://fonts.googleapis.com/css2?family=Vazirmatn:wght@400;600;700;800;900&display=swap" rel="stylesheet">
+  <style>
+    @page { size: 72mm auto; margin: 0mm; }
+    * { box-sizing: border-box; -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
+    html, body {
+      width: 72mm;
+      margin: 0;
+      padding: 0;
+      background: #ffffff;
+      color: #000000;
+      font-family: 'Vazirmatn', Tahoma, Arial, sans-serif;
+      direction: rtl;
+      text-align: right;
+      font-size: 10px;
+      line-height: 1.42;
+      font-feature-settings: "tnum";
+    }
+    .t-wrap { width: 68mm; margin: 0 auto; padding: 2.5mm 0 4.5mm 0; }
+    .t-center { text-align: center; }
+    .t-left { text-align: left; }
+    .t-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; direction: ltr; unicode-bidi: embed; }
+    .t-bar {
+      background: #000000;
+      color: #ffffff;
+      font-weight: 900;
+      text-align: center;
+      padding: 4px 6px;
+      margin: 5px 0;
+      border-radius: 3px;
+      font-size: 11px;
+    }
+    .t-box { border: 1.2px solid #000000; border-radius: 4px; padding: 4.5px 6px; margin: 4.5px 0; }
+    .t-box-double { border: 2px solid #000000; border-radius: 4px; padding: 5px 6px; margin: 5px 0; }
+    .t-box-dashed { border: 1px dashed #000000; border-radius: 4px; padding: 4px 6px; margin: 4.5px 0; }
+    .t-divider-solid { border-top: 1.4px solid #000000; margin: 5px 0; }
+    .t-divider-double { border-top: 2px solid #000000; margin: 6px 0; }
+    .t-divider-dashed { border-top: 1px dashed #000000; margin: 5px 0; }
+    .t-kv { display: flex; justify-content: space-between; align-items: baseline; gap: 6px; margin: 2px 0; }
+    .t-kv-val { font-weight: 800; text-align: left; }
+    table.t-table { width: 100%; border-collapse: collapse; margin: 4px 0; }
+    table.t-table th {
+      border-top: 1.4px solid #000000;
+      border-bottom: 1.4px solid #000000;
+      padding: 3.5px 2px;
+      font-size: 9px;
+      font-weight: 900;
+      text-align: right;
+    }
+    table.t-table td {
+      border-bottom: 1px dashed #666666;
+      padding: 4px 2px;
+      font-size: 9.5px;
+      vertical-align: top;
+    }
+    table.t-table tr:last-child td { border-bottom: 1.4px solid #000000; }
+    .t-badge {
+      display: inline-block;
+      border: 1.2px solid #000000;
+      border-radius: 3px;
+      padding: 1px 5px;
+      font-size: 8.8px;
+      font-weight: 900;
+    }
+    .t-badge-dark {
+      display: inline-block;
+      background: #000000;
+      color: #ffffff;
+      border-radius: 3px;
+      padding: 1.5px 6px;
+      font-size: 9px;
+      font-weight: 900;
+    }
+    .t-qr { display: block; margin: 4px auto 2px; width: 92px; height: 92px; image-rendering: pixelated; }
+    .t-avoid-break { page-break-inside: avoid; break-inside: avoid; }
+  </style>
+</head>
+<body>
+  <div class="t-wrap">${bodyHtml}</div>
+</body>
+</html>`;
+}
+
+export function buildOnlineOrderReceiptBodyHtml(
   order: OnlineOrderRecord,
-  branchName: string,
-  currencyMode: CurrencyDisplayMode = 'toman'
+  meta: OnlineOrderPrintMeta
 ): string {
+  const currencyMode: CurrencyDisplayMode = meta.currencyMode || 'toman';
+  const currencyUnit = currencyMode === 'toman' ? 'تومان' : 'ریال';
+  const createdFa = formatOrderDateTimeFa(order.createdAt);
+  const totalItemsQty = order.items.reduce((sum, it) => sum + (Number(it.quantity) || 0), 0);
+  const isPaid = order.paymentStatus === 'paid';
+
   const rowsHtml = order.items
-    .map((it) => {
+    .map((it, idx) => {
       const saleTypeLine = it.saleTypeTitle
-        ? `<div style="font-size:10px;color:#222;">نوع فروش: <strong>${escapeHtml(it.saleTypeTitle)}</strong>${
+        ? `<div style="font-size:8.4px;font-weight:700;">نوع فروش: ${escapeHtml(it.saleTypeTitle)}${
             it.baseEquivalentTotal !== undefined
-              ? ` • معادل پایه: ${escapeHtml(formatBaseQtyFa(it.baseEquivalentTotal, it.unit))}`
+              ? ` (${escapeHtml(formatBaseQtyFa(it.baseEquivalentTotal, it.unit))})`
               : ''
           }</div>`
         : '';
       const pkgLine =
         it.packagingTitle || (it.packagingTotalRial && it.packagingTotalRial > 0)
-          ? `<div style="font-size:10px;color:#333;">بسته‌بندی: ${escapeHtml(it.packagingTitle || 'استاندارد')}${
+          ? `<div style="font-size:8.4px;">بسته‌بندی: ${escapeHtml(it.packagingTitle || 'استاندارد')}${
               it.packagingTotalRial && it.packagingTotalRial > 0
                 ? ` (+${escapeHtml(formatMoneyFa(it.packagingTotalRial, currencyMode))})`
                 : ' (رایگان)'
             }</div>`
           : '';
       const opts = it.selectedOptions.length
-        ? `<div style="font-size:10px;color:#444;">${it.selectedOptions
+        ? `<div style="font-size:8.4px;">${it.selectedOptions
             .map((o) => `${escapeHtml(o.groupTitle)}: ${escapeHtml(o.choiceLabel)}`)
             .join(' • ')}</div>`
         : '';
       const note = it.itemNote
-        ? `<div style="font-size:10px;color:#333;">توضیح: ${escapeHtml(it.itemNote)}</div>`
+        ? `<div style="font-size:8.4px;font-weight:800;">▸ ${escapeHtml(it.itemNote)}</div>`
         : '';
       const lineBase = it.lineBaseTotalRial ?? Math.max(0, it.lineTotalRial - (it.packagingTotalRial || 0));
+
       return `
         <tr>
-          <td style="padding:4px 0;border-bottom:1px dashed #999;">
-            <strong>${escapeHtml(it.productName)}</strong>${saleTypeLine}${pkgLine}${opts}${note}
+          <td style="text-align:center;width:14px;font-weight:800;">${toFaDigits(idx + 1)}</td>
+          <td>
+            <div style="font-weight:900;font-size:10px;line-height:1.35;">${escapeHtml(it.productName)}</div>
+            ${saleTypeLine}${pkgLine}${opts}${note}
           </td>
-          <td style="padding:4px 4px;text-align:center;border-bottom:1px dashed #999;">${it.quantity}</td>
-          <td style="padding:4px 0;text-align:left;border-bottom:1px dashed #999;white-space:nowrap;">
+          <td style="text-align:center;font-weight:900;font-size:10.5px;white-space:nowrap;">${toFaDigits(it.quantity)}</td>
+          <td style="text-align:left;font-weight:800;white-space:nowrap;">
             <div>${escapeHtml(formatMoneyFa(it.lineTotalRial, currencyMode, false))}</div>
             ${
               it.packagingTotalRial && it.packagingTotalRial > 0
-                ? `<div style="font-size:9px;color:#555;">پایه: ${escapeHtml(formatMoneyFa(lineBase, currencyMode, false))}</div>`
+                ? `<div style="font-size:7.8px;font-weight:600;">پایه: ${escapeHtml(formatMoneyFa(lineBase, currencyMode, false))}</div>`
                 : ''
             }
           </td>
@@ -4606,93 +4732,326 @@ export function buildOnlineOrderReceiptHtml(
     })
     .join('');
 
-  return `<!doctype html>
-<html lang="fa" dir="rtl">
-<head><meta charset="utf-8" />
-<style>
-  body { font-family: Tahoma, sans-serif; font-size: 12px; color: #000; margin: 0; padding: 6px; }
-  h2 { margin: 0 0 4px; font-size: 15px; text-align: center; }
-  .sub { text-align: center; font-size: 11px; margin-bottom: 8px; }
-  .box { border-top: 1px solid #000; border-bottom: 1px solid #000; padding: 6px 0; margin: 6px 0; }
-  table { width: 100%; border-collapse: collapse; font-size: 11px; }
-  .sum-row { display: flex; justify-content: space-between; margin: 3px 0; }
-  .total { font-size: 14px; font-weight: bold; border-top: 1px solid #000; padding-top: 5px; margin-top: 5px; }
-</style>
-</head>
-<body>
-  <h2>${escapeHtml(branchName || 'نان و شیرینی گاتان')}</h2>
-  <div class="sub">رسید سفارش آنلاین • کد: <strong>${escapeHtml(order.publicOrderCode)}</strong></div>
-  <div class="box">
-    <div>مشتری: <strong>${escapeHtml(order.customerName)}</strong></div>
-    <div>موبایل: ${escapeHtml(order.customerMobile)}</div>
-    <div>تحویل: ${order.fulfillmentType === 'delivery' ? 'ارسال با پیک' : 'تحویل حضوری'} ${order.requestedSlot ? `(${escapeHtml(order.requestedSlot)})` : ''}</div>
-    ${order.deliveryAddress ? `<div>آدرس: ${escapeHtml(order.deliveryAddress)}</div>` : ''}
-    <div>پرداخت: ${escapeHtml(PAYMENT_METHOD_LABELS[order.paymentMethod])} — <strong>${escapeHtml(PAYMENT_STATUS_LABELS[order.paymentStatus])}</strong></div>
-  </div>
-  <table>
-    <thead>
-      <tr style="border-bottom:1px solid #000;">
-        <th style="text-align:right;padding-bottom:4px;">محصول</th>
-        <th style="text-align:center;padding-bottom:4px;">تعداد</th>
-        <th style="text-align:left;padding-bottom:4px;">مبلغ (${currencyMode === 'toman' ? 'تومان' : 'ریال'})</th>
-      </tr>
-    </thead>
-    <tbody>${rowsHtml}</tbody>
-  </table>
-  <div style="margin-top:8px;">
-    <div class="sum-row"><span>جمع پایه اقلام:</span><span>${escapeHtml(formatMoneyFa(order.subtotalRial, currencyMode))}</span></div>
-    ${order.packagingFeeRial > 0 ? `<div class="sum-row"><span>جمع هزینه بسته‌بندی:</span><span>${escapeHtml(formatMoneyFa(order.packagingFeeRial, currencyMode))}</span></div>` : ''}
-    ${order.deliveryFeeRial > 0 ? `<div class="sum-row"><span>هزینه ارسال پیک:</span><span>${escapeHtml(formatMoneyFa(order.deliveryFeeRial, currencyMode))}</span></div>` : ''}
-    <div class="sum-row total"><span>مبلغ کل:</span><span>${escapeHtml(formatMoneyFa(order.totalRial, currencyMode))}</span></div>
-  </div>
-  ${order.deliveryNotes ? `<div style="margin-top:8px;font-size:11px;border-top:1px dashed #000;padding-top:4px;">یادداشت: ${escapeHtml(order.deliveryNotes)}</div>` : ''}
-</body>
-</html>`;
+  return `
+    <div class="t-center">
+      <div style="font-size:15px;font-weight:900;letter-spacing:0.6px;">گاتان · GATTAN</div>
+      <div style="font-size:9.8px;font-weight:800;margin-top:1px;">${escapeHtml(meta.branchName || 'نان، شیرینی، فینگرفود و کافه گاتان')}</div>
+      ${meta.branchPhone ? `<div style="font-size:8.8px;margin-top:1px;">تلفن شعبه: <strong class="t-mono">${escapeHtml(toFaDigits(meta.branchPhone))}</strong></div>` : ''}
+      ${meta.branchAddress ? `<div style="font-size:8.2px;margin-top:1px;">${escapeHtml(meta.branchAddress)}</div>` : ''}
+    </div>
+
+    <div class="t-bar" style="font-size:11px;">رسید رسمی سفارش آنلاین</div>
+
+    <div class="t-box-double t-center" style="padding:4px 6px;">
+      <div style="font-size:8.5px;font-weight:700;">کد پیگیری سفارش</div>
+      <div class="t-mono" style="font-size:15px;font-weight:900;letter-spacing:0.8px;margin-top:1px;">${escapeHtml(order.publicOrderCode)}</div>
+      <div style="font-size:8.5px;margin-top:2px;">ثبت سفارش: <strong>${escapeHtml(createdFa)}</strong></div>
+    </div>
+
+    <div class="t-box" style="font-size:9.3px;">
+      <div class="t-kv"><span>مشتری:</span><span class="t-kv-val">${escapeHtml(order.customerName)}</span></div>
+      <div class="t-kv"><span>موبایل:</span><span class="t-kv-val t-mono">${escapeHtml(toFaDigits(order.customerMobile))}</span></div>
+      <div class="t-kv">
+        <span>روش تحویل:</span>
+        <span class="t-kv-val">${order.fulfillmentType === 'delivery' ? 'ارسال با پیک' : 'تحویل حضوری'}</span>
+      </div>
+      ${order.requestedSlot ? `<div class="t-kv"><span>بازه تحویل:</span><span class="t-kv-val">${escapeHtml(toFaDigits(order.requestedSlot))}</span></div>` : ''}
+      ${order.deliveryZoneName ? `<div class="t-kv"><span>محدوده:</span><span class="t-kv-val">${escapeHtml(order.deliveryZoneName)}</span></div>` : ''}
+      ${order.deliveryAddress ? `<div style="margin-top:3px;padding-top:3px;border-top:1px dashed #666;font-size:8.9px;"><strong>آدرس:</strong> ${escapeHtml(order.deliveryAddress)}</div>` : ''}
+      <div class="t-kv" style="margin-top:3px;padding-top:3px;border-top:1px dashed #666;">
+        <span>پرداخت (${escapeHtml(PAYMENT_METHOD_LABELS[order.paymentMethod])}):</span>
+        <span class="${isPaid ? 't-badge-dark' : 't-badge'}">${escapeHtml(PAYMENT_STATUS_LABELS[order.paymentStatus])}</span>
+      </div>
+    </div>
+
+    <table class="t-table">
+      <thead>
+        <tr>
+          <th style="text-align:center;width:14px;">#</th>
+          <th>شرح محصول</th>
+          <th style="text-align:center;">تعداد</th>
+          <th style="text-align:left;">مبلغ (${currencyUnit})</th>
+        </tr>
+      </thead>
+      <tbody>${rowsHtml}</tbody>
+    </table>
+
+    <div class="t-box" style="font-size:9.5px;">
+      <div class="t-kv"><span>تعداد کل اقلام:</span><span class="t-kv-val">${toFaDigits(order.items.length)} ردیف (${toFaDigits(totalItemsQty)} عدد)</span></div>
+      <div class="t-kv"><span>جمع پایه اقلام:</span><span class="t-kv-val">${escapeHtml(formatMoneyFa(order.subtotalRial, currencyMode))}</span></div>
+      ${order.packagingFeeRial > 0 ? `<div class="t-kv"><span>هزینه بسته‌بندی:</span><span class="t-kv-val">${escapeHtml(formatMoneyFa(order.packagingFeeRial, currencyMode))}</span></div>` : ''}
+      ${order.deliveryFeeRial > 0 ? `<div class="t-kv"><span>هزینه ارسال پیک:</span><span class="t-kv-val">${escapeHtml(formatMoneyFa(order.deliveryFeeRial, currencyMode))}</span></div>` : ''}
+      ${
+        order.discountRial > 0
+          ? `<div class="t-kv"><span>تخفیف${order.promoCode ? ` (کد ${escapeHtml(order.promoCode)})` : ''}:</span><span class="t-kv-val">− ${escapeHtml(formatMoneyFa(order.discountRial, currencyMode))}</span></div>`
+          : ''
+      }
+      <div class="t-divider-double" style="margin:4px 0;"></div>
+      <div class="t-kv" style="font-size:12px;font-weight:900;">
+        <span>${isPaid ? 'جمع کل (پرداخت‌شده):' : 'مبلغ قابل پرداخت:'}</span>
+        <span>${escapeHtml(formatMoneyFa(order.totalRial, currencyMode))}</span>
+      </div>
+    </div>
+
+    ${
+      order.deliveryNotes
+        ? `<div class="t-box-dashed" style="font-size:9px;"><strong>یادداشت مشتری:</strong> ${escapeHtml(order.deliveryNotes)}</div>`
+        : ''
+    }
+
+    ${
+      meta.qrDataUrl
+        ? `<div class="t-center t-avoid-break" style="margin-top:5px;">
+            <img src="${meta.qrDataUrl}" alt="QR" class="t-qr" />
+            <div style="font-size:8.4px;font-weight:800;">برای پیگیری لحظه‌ای سفارش اسکن کنید</div>
+          </div>`
+        : ''
+    }
+
+    <div class="t-divider-dashed"></div>
+    <div class="t-center" style="font-size:8.8px;font-weight:800;">
+      از همراهی و اعتماد شما به گاتان سپاسگزاریم ✦
+    </div>
+    <div class="t-center" style="font-size:7.8px;margin-top:2px;">
+      نوش جان! تازه پخته‌شده در کارگاه اختصاصی گاتان
+    </div>
+  `;
 }
 
-export function buildOnlineOrderWorkshopHtml(order: OnlineOrderRecord, branchName: string): string {
+export function buildOnlineOrderWorkshopBodyHtml(
+  order: OnlineOrderRecord,
+  meta: OnlineOrderPrintMeta
+): string {
+  const createdFa = formatOrderDateTimeFa(order.createdAt);
+  const totalQty = order.items.reduce((s, i) => s + (Number(i.quantity) || 0), 0);
+
   const itemsHtml = order.items
-    .map((it) => {
+    .map((it, idx) => {
       const baseTotal = roundBaseQty(Number(it.baseEquivalentTotal ?? it.quantity), 3);
       return `
-      <div style="padding:6px 0;border-bottom:1px dashed #000;">
-        <div style="font-size:14px;font-weight:bold;">${it.quantity} × ${escapeHtml(it.productName)}${
-          it.saleTypeTitle ? ` — [${escapeHtml(it.saleTypeTitle)}]` : ''
-        }</div>
-        ${
-          it.packagingTitle
-            ? `<div style="font-size:12px;font-weight:bold;margin-top:2px;">بسته‌بندی: ${escapeHtml(it.packagingTitle)}</div>`
-            : ''
-        }
-        <div style="font-size:11px;margin-top:2px;">معادل تولید / موجودی پایه: <strong>${escapeHtml(formatBaseQtyFa(baseTotal, it.unit))}</strong></div>
-        ${
-          it.selectedOptions.length
-            ? `<div style="font-size:11px;margin-top:2px;">${it.selectedOptions
-                .map((o) => `• ${escapeHtml(o.groupTitle)}: ${escapeHtml(o.choiceLabel)}`)
-                .join('<br/>')}</div>`
-            : ''
-        }
-        ${it.itemNote ? `<div style="font-size:11px;font-weight:bold;margin-top:2px;">توضیح: ${escapeHtml(it.itemNote)}</div>` : ''}
-      </div>`;
+        <div class="t-avoid-break" style="padding:5px 0;border-bottom:1.2px dashed #000;">
+          <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:5px;">
+            <div style="font-size:11.5px;font-weight:900;line-height:1.35;">
+              ☐ ${toFaDigits(idx + 1)}. ${escapeHtml(it.productName)}
+            </div>
+            <div class="t-badge-dark" style="font-size:12px;white-space:nowrap;flex-shrink:0;">
+              × ${toFaDigits(it.quantity)}
+            </div>
+          </div>
+          ${
+            it.saleTypeTitle
+              ? `<div style="font-size:9.3px;font-weight:800;margin-top:2px;">نوع فروش: ${escapeHtml(it.saleTypeTitle)}</div>`
+              : ''
+          }
+          <div style="font-size:9px;margin-top:1.5px;">
+            معادل پایه تولید: <strong>${escapeHtml(formatBaseQtyFa(baseTotal, it.unit))}</strong>
+          </div>
+          ${
+            it.packagingTitle
+              ? `<div class="t-box-dashed" style="margin:3px 0 1px;padding:2.5px 5px;font-size:9.3px;font-weight:900;">بسته‌بندی: ${escapeHtml(it.packagingTitle)}</div>`
+              : ''
+          }
+          ${
+            it.selectedOptions.length
+              ? `<div style="font-size:9.2px;font-weight:700;margin-top:2px;">${it.selectedOptions
+                  .map((o) => `▸ ${escapeHtml(o.groupTitle)}: ${escapeHtml(o.choiceLabel)}`)
+                  .join('<br/>')}</div>`
+              : ''
+          }
+          ${
+            it.itemNote
+              ? `<div class="t-box" style="margin:3px 0 0;padding:3px 5px;font-size:9.5px;font-weight:900;">نکته مهم: ${escapeHtml(it.itemNote)}</div>`
+              : ''
+          }
+        </div>`;
     })
     .join('');
 
-  return `<!doctype html>
-<html lang="fa" dir="rtl">
-<head><meta charset="utf-8" />
-<style>body{font-family:Tahoma,sans-serif;font-size:12px;margin:0;padding:6px;color:#000;}</style>
-</head>
-<body>
-  <div style="text-align:center;border-bottom:2px solid #000;padding-bottom:6px;margin-bottom:6px;">
-    <div style="font-size:15px;font-weight:bold;">تیکت آماده‌سازی سفارش آنلاین</div>
-    <div style="font-size:18px;font-weight:bold;margin-top:2px;">${escapeHtml(order.publicOrderCode)}</div>
-    <div style="font-size:11px;">${escapeHtml(branchName)} • ${order.fulfillmentType === 'delivery' ? 'پیک' : 'حضوری'} ${order.requestedSlot ? `• ${escapeHtml(order.requestedSlot)}` : ''}</div>
-  </div>
-  <div>مشتری: <strong>${escapeHtml(order.customerName)}</strong> (${escapeHtml(order.customerMobile)})</div>
-  ${order.deliveryNotes ? `<div style="margin:4px 0;padding:4px;border:1px solid #000;font-weight:bold;">توضیح سفارش: ${escapeHtml(order.deliveryNotes)}</div>` : ''}
-  <div style="margin-top:6px;">${itemsHtml}</div>
-</body>
-</html>`;
+  return `
+    <div class="t-center">
+      <div style="font-size:12px;font-weight:900;">گاتان · ${escapeHtml(meta.branchName || 'شعبه مرکزی')}</div>
+    </div>
+
+    <div class="t-bar" style="font-size:12px;padding:5px 6px;">تیکت آماده‌سازی سفارش آنلاین</div>
+
+    <div class="t-box-double t-center">
+      <div class="t-mono" style="font-size:17px;font-weight:900;letter-spacing:0.8px;">${escapeHtml(order.publicOrderCode)}</div>
+      <div style="margin-top:3px;display:flex;justify-content:center;gap:6px;flex-wrap:wrap;">
+        <span class="t-badge-dark">${order.fulfillmentType === 'delivery' ? 'ارسال با پیک' : 'تحویل حضوری'}</span>
+        ${order.requestedSlot ? `<span class="t-badge">ساعت تحویل: ${escapeHtml(toFaDigits(order.requestedSlot))}</span>` : ''}
+      </div>
+      <div style="font-size:8.5px;margin-top:3px;">زمان ثبت: <strong>${escapeHtml(createdFa)}</strong></div>
+    </div>
+
+    <div class="t-box" style="font-size:9.3px;">
+      <div class="t-kv"><span>مشتری:</span><span class="t-kv-val">${escapeHtml(order.customerName)}</span></div>
+      <div class="t-kv"><span>تلفن تماس:</span><span class="t-kv-val t-mono">${escapeHtml(toFaDigits(order.customerMobile))}</span></div>
+      <div class="t-kv"><span>تعداد اقلام:</span><span class="t-kv-val">${toFaDigits(order.items.length)} قلم (مجموع ${toFaDigits(totalQty)} عدد)</span></div>
+    </div>
+
+    ${
+      order.deliveryNotes
+        ? `<div class="t-box-double" style="font-size:9.8px;font-weight:900;">⚠ یادداشت سفارش: ${escapeHtml(order.deliveryNotes)}</div>`
+        : ''
+    }
+
+    <div style="margin-top:4px;border-top:1.5px solid #000;">${itemsHtml}</div>
+
+    <div class="t-box t-avoid-break" style="margin-top:6px;font-size:9.3px;">
+      <div style="font-weight:900;text-align:center;">چک‌لیست کنترل کیفیت و تحویل به صندوق</div>
+      <div style="display:flex;justify-content:space-around;margin-top:5px;font-weight:800;">
+        <span>☐ آماده شد</span>
+        <span>☐ بسته‌بندی شد</span>
+        <span>☐ تحویل صندوق</span>
+      </div>
+      <div class="t-kv" style="margin-top:6px;font-size:8.6px;">
+        <span>آماده‌ساز: ................</span>
+        <span>ساعت تکمیل: ........</span>
+      </div>
+    </div>
+  `;
+}
+
+export function buildOnlineOrderCourierBodyHtml(
+  order: OnlineOrderRecord,
+  meta: OnlineOrderPrintMeta
+): string {
+  const currencyMode: CurrencyDisplayMode = meta.currencyMode || 'toman';
+  const createdFa = formatOrderDateTimeFa(order.createdAt);
+  const isPaid = order.paymentStatus === 'paid';
+  const totalQty = order.items.reduce((s, i) => s + (Number(i.quantity) || 0), 0);
+
+  const itemsBriefHtml = order.items
+    .map(
+      (it, idx) => `
+        <div class="t-kv" style="font-size:9.2px;border-bottom:1px dashed #888;padding:2.5px 0;">
+          <span style="font-weight:800;">${toFaDigits(idx + 1)}. ${escapeHtml(it.productName)}${it.packagingTitle ? ` (${escapeHtml(it.packagingTitle)})` : ''}</span>
+          <span class="t-kv-val" style="white-space:nowrap;">× ${toFaDigits(it.quantity)}</span>
+        </div>`
+    )
+    .join('');
+
+  return `
+    <div class="t-center">
+      <div style="font-size:13.5px;font-weight:900;">گاتان · GATTAN</div>
+      <div style="font-size:9px;font-weight:700;">${escapeHtml(meta.branchName || 'شعبه مرکزی گاتان')}${meta.branchPhone ? ` · ${escapeHtml(toFaDigits(meta.branchPhone))}` : ''}</div>
+    </div>
+
+    <div class="t-bar" style="font-size:12.5px;padding:5px 6px;">فیش ارسال پیک</div>
+
+    <div class="t-box-double t-center">
+      <div class="t-mono" style="font-size:16px;font-weight:900;">${escapeHtml(order.publicOrderCode)}</div>
+      <div style="font-size:9.5px;font-weight:800;margin-top:2px;">
+        ${order.requestedSlot ? `بازه تحویل: ${escapeHtml(toFaDigits(order.requestedSlot))}` : `زمان ثبت: ${escapeHtml(createdFa)}`}
+      </div>
+      ${
+        order.deliveryDistanceKm
+          ? `<div style="font-size:8.6px;margin-top:1px;">مسافت تقریبی: ${toFaDigits(order.deliveryDistanceKm)} کیلومتر${order.deliveryZoneName ? ` • ${escapeHtml(order.deliveryZoneName)}` : ''}</div>`
+          : order.deliveryZoneName
+          ? `<div style="font-size:8.6px;margin-top:1px;">محدوده: ${escapeHtml(order.deliveryZoneName)}</div>`
+          : ''
+      }
+    </div>
+
+    <div class="t-box-double" style="padding:6px;">
+      <div style="font-size:8.5px;font-weight:700;">گیرنده سفارش:</div>
+      <div style="font-size:13px;font-weight:900;margin-top:1px;">${escapeHtml(order.customerName)}</div>
+      <div class="t-mono" style="font-size:13.5px;font-weight:900;margin-top:2px;letter-spacing:0.5px;">${escapeHtml(toFaDigits(order.customerMobile))}</div>
+      <div class="t-divider-dashed" style="margin:4px 0;"></div>
+      <div style="font-size:8.5px;font-weight:700;">آدرس دقیق تحویل:</div>
+      <div style="font-size:10.5px;font-weight:800;line-height:1.5;margin-top:2px;">
+        ${escapeHtml(order.deliveryAddress || 'تحویل حضوری / آدرس ثبت نشده')}
+      </div>
+      ${
+        order.deliveryNotes
+          ? `<div class="t-box-dashed" style="margin-top:4px;font-size:9.3px;font-weight:800;">توضیح ارسال: ${escapeHtml(order.deliveryNotes)}</div>`
+          : ''
+      }
+    </div>
+
+    <div class="${isPaid ? 't-box' : 't-box-double'}" style="text-align:center;padding:6px;">
+      ${
+        isPaid
+          ? `<div class="t-badge-dark" style="font-size:10.5px;padding:2.5px 8px;">تسویه‌شده آنلاین — بدون دریافت وجه</div>
+             <div style="font-size:8.5px;margin-top:3px;">مبلغ کل سفارش: ${escapeHtml(formatMoneyFa(order.totalRial, currencyMode))}</div>`
+          : `<div style="font-size:10px;font-weight:900;">⚠ نیاز به دریافت وجه در محل (${escapeHtml(PAYMENT_METHOD_LABELS[order.paymentMethod])})</div>
+             <div style="font-size:14px;font-weight:900;margin-top:3px;">${escapeHtml(formatMoneyFa(order.totalRial, currencyMode))}</div>`
+      }
+    </div>
+
+    ${
+      order.delivery?.courierName
+        ? `<div class="t-box" style="font-size:9.2px;">
+            <div class="t-kv"><span>پیک اعزامی:</span><span class="t-kv-val">${escapeHtml(order.delivery.courierName)}</span></div>
+            ${order.delivery.courierPhone ? `<div class="t-kv"><span>موبایل پیک:</span><span class="t-kv-val t-mono">${escapeHtml(toFaDigits(order.delivery.courierPhone))}</span></div>` : ''}
+          </div>`
+        : ''
+    }
+
+    <div class="t-box" style="font-size:9.2px;">
+      <div style="font-weight:900;border-bottom:1px solid #000;padding-bottom:2px;margin-bottom:2px;">
+        خلاصه بسته (${toFaDigits(order.items.length)} قلم · ${toFaDigits(totalQty)} عدد)
+      </div>
+      ${itemsBriefHtml}
+    </div>
+
+    ${
+      meta.mapQrDataUrl
+        ? `<div class="t-center t-avoid-break" style="margin-top:4px;">
+            <img src="${meta.mapQrDataUrl}" alt="Map QR" class="t-qr" />
+            <div style="font-size:8.5px;font-weight:900;">اسکن برای مسیریابی مستقیم لوکیشن مشتری</div>
+          </div>`
+        : ''
+    }
+
+    <div class="t-box t-avoid-break" style="margin-top:6px;font-size:9px;">
+      <div class="t-kv"><span>ساعت خروج از شعبه:</span><span>..............</span></div>
+      <div class="t-kv" style="margin-top:4px;"><span>ساعت تحویل به مشتری:</span><span>..............</span></div>
+      <div style="margin-top:8px;text-align:center;font-size:8.6px;font-weight:800;">
+        امضای تحویل‌گیرنده: .................................
+      </div>
+    </div>
+  `;
+}
+
+export function buildOnlineOrderReceiptHtml(
+  order: OnlineOrderRecord,
+  branchName: string,
+  currencyMode: CurrencyDisplayMode = 'toman',
+  extraMeta?: Partial<OnlineOrderPrintMeta>
+): string {
+  const bodyHtml = buildOnlineOrderReceiptBodyHtml(order, {
+    branchName,
+    currencyMode,
+    ...extraMeta,
+  });
+  return wrapThermal80Document(`رسید سفارش آنلاین ${order.publicOrderCode}`, bodyHtml);
+}
+
+export function buildOnlineOrderWorkshopHtml(
+  order: OnlineOrderRecord,
+  branchName: string,
+  extraMeta?: Partial<OnlineOrderPrintMeta>
+): string {
+  const bodyHtml = buildOnlineOrderWorkshopBodyHtml(order, {
+    branchName,
+    ...extraMeta,
+  });
+  return wrapThermal80Document(`تیکت آماده‌سازی سفارش آنلاین ${order.publicOrderCode}`, bodyHtml);
+}
+
+export function buildOnlineOrderCourierHtml(
+  order: OnlineOrderRecord,
+  branchName: string,
+  currencyMode: CurrencyDisplayMode = 'toman',
+  extraMeta?: Partial<OnlineOrderPrintMeta>
+): string {
+  const bodyHtml = buildOnlineOrderCourierBodyHtml(order, {
+    branchName,
+    currencyMode,
+    ...extraMeta,
+  });
+  return wrapThermal80Document(`فیش ارسال پیک ${order.publicOrderCode}`, bodyHtml);
 }
 
 // ---------------------------------------------------------------------------

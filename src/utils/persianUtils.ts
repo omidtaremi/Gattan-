@@ -422,7 +422,7 @@ export function buildThermalReceiptDocumentHtml(
     }
     .t-center { text-align: center; }
     .t-left { text-align: left; }
-    .t-mono { font-family: ui-monospace, 'Cascadia Mono', 'Courier New', monospace; }
+    .t-mono { font-family: ui-monospace, 'Cascadia Mono', 'Courier New', monospace; direction: ltr; unicode-bidi: embed; }
     .t-divider-solid { border-top: 1.5px solid #000000; margin: 5px 0; }
     .t-divider-double { border-top: 3px double #000000; margin: 6px 0; }
     .t-divider-dashed { border-top: 1px dashed #000000; margin: 5px 0; }
@@ -442,6 +442,10 @@ export function buildThermalReceiptDocumentHtml(
       gap: 4px;
       margin: 2px 0;
     }
+    .t-kv-val {
+      font-weight: 800;
+      text-align: left;
+    }
     .t-box {
       border: 1.5px solid #000000;
       border-radius: 4px;
@@ -460,12 +464,36 @@ export function buildThermalReceiptDocumentHtml(
       padding: 4px 6px;
       margin: 4px 0;
     }
+    .t-badge {
+      display: inline-block;
+      border: 1.2px solid #000000;
+      border-radius: 3px;
+      padding: 1px 5px;
+      font-size: 8.8px;
+      font-weight: 900;
+    }
+    .t-badge-dark {
+      display: inline-block;
+      background: #000000;
+      color: #ffffff;
+      border-radius: 3px;
+      padding: 1.5px 6px;
+      font-size: 9px;
+      font-weight: 900;
+    }
+    .t-qr {
+      display: block;
+      margin: 4px auto 2px;
+      width: 92px;
+      height: 92px;
+      image-rendering: pixelated;
+    }
     table.t-table {
       width: 100%;
       border-collapse: collapse;
       margin: 4px 0;
-      font-size: 10px;
-      table-layout: fixed;
+      font-size: 9.8px;
+      table-layout: auto;
     }
     table.t-table th {
       border-top: 1.5px solid #000000;
@@ -627,9 +655,9 @@ export function printThermalReceipt(title: string, bodyHtml: string, paperWidthM
 
 /**
  * Normalizes Persian and Arabic text for reliable, case-insensitive, character-agnostic searching.
- * Standardizes Arabic 'ك' and 'ي/ى' to Persian 'ک' and 'ی'.
- * Converts all numbers (Persian/Arabic) to English digits.
- * Replaces Zero-Width Non-Joiner (نیم‌فاصله) with a space and collapses multiple spaces.
+ * Standardizes Arabic 'ك', 'ي/ى/ئ', 'آ/أ/إ/ٱ', 'ة/ۀ', 'ؤ', strips diacritics/tatweel,
+ * converts Persian/Arabic digits to English digits, replaces ZWNJ (نیم‌فاصله) with a space,
+ * and collapses multiple whitespace characters.
  */
 export function normalizePersianString(str: any): string {
   if (str === undefined || str === null) return '';
@@ -638,25 +666,53 @@ export function normalizePersianString(str: any): string {
   // Convert Persian & Arabic numbers to English numbers
   normalized = toEnglishDigits(normalized);
 
-  // Convert Arabic letters to Persian equivalents
+  // Remove Arabic diacritics (tashkeel), tatweel (کشیـده), and invisible bidi/BOM characters
   normalized = normalized
-    .replace(/[\u064A\u0649]/g, '\u06CC') // ي and ى -> ی
-    .replace(/\u0643/g, '\u06A9')       // ك -> ک
-    .replace(/\u200C/g, ' ')            // ZWNJ to space for comparison compatibility
-    .replace(/\s+/g, ' ')               // Collapse multiple spaces
+    .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
+    .replace(/[\u200B\u200D\u200E\u200F\u202A-\u202E\uFEFF]/g, '');
+
+  // Standardize Arabic/Persian letter variants
+  normalized = normalized
+    .replace(/[\u064A\u0649\u0626\u06CD\u06CE]/g, '\u06CC') // ي، ى، ئ -> ی
+    .replace(/[\u0643\u06AB\u06AA]/g, '\u06A9')             // ك -> ک
+    .replace(/[\u0622\u0623\u0625\u0671]/g, '\u0627')       // آ، أ، إ، ٱ -> ا
+    .replace(/[\u0629\u06C0\u06D5]/g, '\u0647')             // ة، ۀ، ە -> ه
+    .replace(/\u0624/g, '\u0648')                           // ؤ -> و
+    .replace(/\u200C/g, ' ')                                // ZWNJ (نیم‌فاصله) -> space
+    .replace(/[\u060C,،؛;]+/g, ' ')                         // Persian/Arabic punctuation -> space
+    .replace(/\s+/g, ' ')                                   // Collapse multiple spaces
     .trim();
 
   return normalized;
 }
 
 /**
- * Checks if search query is contained within a target text after normalizing both strings.
+ * Checks if search query matches a target Persian/English text after full normalization.
+ * Supports:
+ *  - Persian/Arabic character variants (ی/ي، ک/ك، آ/ا، ه/ة/ۀ)
+ *  - Persian/Arabic/English digits
+ *  - Space / ZWNJ tolerance (e.g. "چیزکیک" matches "چیز کیک" and vice versa)
+ *  - Multi-word unordered search (e.g. "کیک شکلاتی" matches "کیک دبل شکلاتی گاتان")
  */
 export function matchPersianString(text: any, query: any): boolean {
   if (query === undefined || query === null || query === '') return true;
-  const normalizedText = normalizePersianString(text);
   const normalizedQuery = normalizePersianString(query);
-  return normalizedText.includes(normalizedQuery);
+  if (!normalizedQuery) return true;
+  const normalizedText = normalizePersianString(text);
+  if (!normalizedText) return false;
+
+  if (normalizedText.includes(normalizedQuery)) return true;
+
+  const compactText = normalizedText.replace(/\s+/g, '');
+  const compactQuery = normalizedQuery.replace(/\s+/g, '');
+  if (compactQuery && compactText.includes(compactQuery)) return true;
+
+  const tokens = normalizedQuery.split(' ').filter(Boolean);
+  if (tokens.length > 1) {
+    return tokens.every((tok) => normalizedText.includes(tok) || compactText.includes(tok));
+  }
+
+  return false;
 }
 
 /**

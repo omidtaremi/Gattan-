@@ -7,7 +7,7 @@ import crypto from 'node:crypto';
 import { getPgPoolAsync, isPostgresModeActive } from './pgDb.ts';
 import { DEFAULT_BRANCH_ID } from '../shared/branches.ts';
 
-export type PrintJobType = 'customer_receipt' | 'workshop_ticket' | 'test_print';
+export type PrintJobType = 'customer_receipt' | 'workshop_ticket' | 'courier_slip' | 'test_print';
 export type PrintJobStatus = 'pending' | 'printing' | 'printed' | 'failed' | 'cancelled';
 
 export interface PrintJobRecord {
@@ -396,7 +396,7 @@ export async function enqueuePrintJob(
   branchId?: string
 ): Promise<PrintJobRecord> {
   const branchKey = resolveBranchKey(branchId);
-  const allowedTypes: PrintJobType[] = ['customer_receipt', 'workshop_ticket', 'test_print'];
+  const allowedTypes: PrintJobType[] = ['customer_receipt', 'workshop_ticket', 'courier_slip', 'test_print'];
   const jobType: PrintJobType = allowedTypes.includes(input.jobType as PrintJobType)
     ? (input.jobType as PrintJobType)
     : 'customer_receipt';

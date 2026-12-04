@@ -1417,16 +1417,16 @@ async function startServer() {
         .replace(/<link\s+[^>]*rel="canonical"[^>]*>\s*/i, '')
         .replace(/<script\s+type="application\/ld\+json"\s+id="gatan-seo-jsonld">[\s\S]*?<\/script>\s*/i, '')
         .replace(/href="\/manifest\.webmanifest"/g, 'href="/manifest-erp.webmanifest"')
-        .replace(/href="\/shop-apple-touch-icon\.png"/g, 'href="/apple-touch-icon.png"')
-        .replace(/href="\/shop-icon-192\.png"/g, 'href="/pwa-192x192.png"')
-        .replace(/href="\/shop-icon\.svg"/g, 'href="/icon.svg"')
+        .replace(/href="\/shop-apple-touch-icon\.png[^"]*"/g, 'href="/apple-touch-icon.png?v=3"')
+        .replace(/href="\/shop-icon-192\.png[^"]*"/g, 'href="/pwa-192x192.png?v=3"')
+        .replace(/href="\/shop-icon\.svg[^"]*"/g, 'href="/icon.svg?v=3"')
         .replace(
           /name="apple-mobile-web-app-title" content="[^"]*"/g,
           'name="apple-mobile-web-app-title" content="گاتان ERP"'
         )
         .replace(
           /name="theme-color" content="[^"]*"/g,
-          'name="theme-color" content="#059669"'
+          'name="theme-color" content="#493126"'
         );
       html = replaceMeta(html, 'name', 'description', 'پنل مدیریت یکپارچه و سامانه ERP داخلی گاتان.');
       html = replaceMeta(html, 'name', 'robots', 'noindex, nofollow, noarchive');

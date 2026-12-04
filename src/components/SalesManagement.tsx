@@ -3811,17 +3811,27 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId }: Sale
             <UnifiedFilterBar columnsClass="grid-cols-1 sm:grid-cols-2 lg:grid-cols-3">
               <div>
                 <label className={UNIFIED_FILTER_LABEL_CLASS}>گروه و دسته‌بندی محصول</label>
-                <select
+                <SearchableSelect
                   id="filter-cat"
-                  className={UNIFIED_FILTER_SELECT_CLASS}
+                  variant="dark"
                   value={selectedCatFilter}
-                  onChange={(e) => setSelectedCatFilter(e.target.value)}
-                >
-                  <option value="ALL">همه گروه‌های کالا ({toPersianDigits(products.length)})</option>
-                  {categories.map(c => (
-                    <option key={c.id} value={c.id}>{c.name}</option>
-                  ))}
-                </select>
+                  onChange={setSelectedCatFilter}
+                  options={[
+                    {
+                      value: 'ALL',
+                      label: `همه گروه‌های کالا (${toPersianDigits(products.length)})`,
+                      searchText: 'همه گروه های کالا کل',
+                    },
+                    ...categories.map((c) => ({
+                      value: c.id,
+                      label: c.name,
+                      searchText: c.name,
+                    })),
+                  ]}
+                  placeholder="همه گروه‌های کالا"
+                  searchPlaceholder="جستجوی گروه کالا..."
+                  emptyText="گروه کالایی یافت نشد."
+                />
               </div>
             </UnifiedFilterBar>
           </div>
@@ -3901,17 +3911,22 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId }: Sale
 
                 <div className="lg:col-span-2">
                   <label htmlFor="p-cat" className="block text-[11px] font-bold text-slate-300 mb-1.5">گروه کالا</label>
-                  <select
+                  <SearchableSelect
                     id="p-cat"
-                    className="w-full px-3.5 py-2.5 bg-slate-950 border border-slate-800 rounded-xl text-slate-100 text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 cursor-pointer font-bold"
+                    variant="dark"
                     value={editingProduct
                       ? (categories.some(c => c.id === editingProduct.categoryId) ? editingProduct.categoryId : '')
                       : (categories.some(c => c.id === newProduct.categoryId) ? (newProduct.categoryId || '') : '')}
-                    onChange={(e) => editingProduct ? setEditingProduct({...editingProduct, categoryId: e.target.value}) : setNewProduct({...newProduct, categoryId: e.target.value})}
-                  >
-                    <option value="" className="bg-slate-950 text-slate-400">-- انتخاب گروه کالا --</option>
-                    {categories.map(c => <option key={c.id} value={c.id} className="bg-slate-950 text-slate-100">{c.name}</option>)}
-                  </select>
+                    onChange={(val) => editingProduct ? setEditingProduct({...editingProduct, categoryId: val}) : setNewProduct({...newProduct, categoryId: val})}
+                    options={[
+                      { value: '', label: '-- انتخاب گروه کالا --' },
+                      ...categories.map((c) => ({ value: c.id, label: c.name, searchText: c.name })),
+                    ]}
+                    placeholder="-- انتخاب گروه کالا --"
+                    searchPlaceholder="جستجوی گروه کالا..."
+                    emptyText="گروه کالایی یافت نشد."
+                    usePortal
+                  />
                 </div>
 
                 <div className="lg:col-span-2">
@@ -4396,16 +4411,19 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId }: Sale
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 items-end">
                 <div>
                   <label className="block text-[11px] font-bold text-zinc-300 mb-1">تغییر گروه کالاهای انتخابی</label>
-                  <select
+                  <SearchableSelect
+                    variant="dark"
                     value={bulkEditCategoryId}
-                    onChange={(e) => setBulkEditCategoryId(e.target.value)}
-                    className="w-full bg-zinc-950 border border-zinc-700 text-zinc-100 text-xs px-3 py-2 rounded-xl focus:outline-none focus:border-sky-500 cursor-pointer font-bold"
-                  >
-                    <option value="__keep__">-- بدون تغییر گروه کالا --</option>
-                    {categories.map(cat => (
-                      <option key={cat.id} value={cat.id}>{cat.name}</option>
-                    ))}
-                  </select>
+                    onChange={setBulkEditCategoryId}
+                    options={[
+                      { value: '__keep__', label: '-- بدون تغییر گروه کالا --' },
+                      ...categories.map((cat) => ({ value: cat.id, label: cat.name, searchText: cat.name })),
+                    ]}
+                    placeholder="-- بدون تغییر گروه کالا --"
+                    searchPlaceholder="جستجوی گروه کالا..."
+                    emptyText="گروه کالایی یافت نشد."
+                    usePortal
+                  />
                 </div>
 
                 <div>
@@ -4831,16 +4849,19 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId }: Sale
                 </div>
                 <div className="space-y-1.5">
                   <label className="block text-[11px] font-bold text-zinc-400">تخصیص به دپارتمان تولیدی (اختیاری)</label>
-                  <select
+                  <SearchableSelect
+                    variant="dark"
                     value={newPcatDeptId}
-                    onChange={(e) => setNewPcatDeptId(e.target.value)}
-                    className="w-full px-3.5 py-2.5 bg-zinc-950 border border-zinc-800 rounded-xl text-zinc-100 text-xs focus:outline-none focus:border-rose-500 cursor-pointer"
-                  >
-                    <option value="">-- تخصیص‌نیافته (تعیین بعدی) --</option>
-                    {departments.map(d => (
-                      <option key={d.id} value={d.id}>{d.name}</option>
-                    ))}
-                  </select>
+                    onChange={setNewPcatDeptId}
+                    options={[
+                      { value: '', label: '-- تخصیص‌نیافته (تعیین بعدی) --' },
+                      ...departments.map((d) => ({ value: d.id, label: d.name, searchText: d.name })),
+                    ]}
+                    placeholder="-- تخصیص‌نیافته (تعیین بعدی) --"
+                    searchPlaceholder="جستجوی دپارتمان..."
+                    emptyText="دپارتمانی یافت نشد."
+                    usePortal
+                  />
                 </div>
                 <div className="space-y-1.5">
                   <label htmlFor="new-pcat-supply-type" className="block text-[11px] font-bold text-zinc-400">
@@ -4943,21 +4964,28 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId }: Sale
                     <label className="block text-[10.5px] font-bold text-slate-400 mb-1">
                       انتخاب سریع دسته‌های یک دپارتمان
                     </label>
-                    <select
+                    <SearchableSelect
+                      variant="dark"
                       value={bulkDeptSupplyTarget}
-                      onChange={(e) => handleSelectCategoriesByDepartment(e.target.value)}
-                      className="w-full px-3 py-2 rounded-xl bg-slate-950 border border-slate-700 text-xs font-bold text-slate-200 focus:outline-none focus:border-sky-500 cursor-pointer"
-                    >
-                      <option value="">-- انتخاب دستی از جدول --</option>
-                      {departments.map(d => (
-                        <option key={d.id} value={d.id}>
-                          دپارتمان {d.name} ({toPersianDigits(categories.filter(c => c.departmentId === d.id).length)} دسته)
-                        </option>
-                      ))}
-                      <option value="__unassigned__">
-                        دسته‌های بدون دپارتمان ({toPersianDigits(categories.filter(c => !c.departmentId || !deptMap[c.departmentId]).length)} دسته)
-                      </option>
-                    </select>
+                      onChange={handleSelectCategoriesByDepartment}
+                      options={[
+                        { value: '', label: '-- انتخاب دستی از جدول --' },
+                        ...departments.map((d) => ({
+                          value: d.id,
+                          label: `دپارتمان ${d.name} (${toPersianDigits(categories.filter(c => c.departmentId === d.id).length)} دسته)`,
+                          searchText: d.name,
+                        })),
+                        {
+                          value: '__unassigned__',
+                          label: `دسته‌های بدون دپارتمان (${toPersianDigits(categories.filter(c => !c.departmentId || !deptMap[c.departmentId]).length)} دسته)`,
+                          searchText: 'بدون دپارتمان تخصیص نیافته',
+                        },
+                      ]}
+                      placeholder="-- انتخاب دستی از جدول --"
+                      searchPlaceholder="جستجوی دپارتمان..."
+                      emptyText="دپارتمانی یافت نشد."
+                      usePortal
+                    />
                   </div>
 
                   <div className="sm:col-span-4">
@@ -5101,28 +5129,25 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId }: Sale
                             )}
                           </td>
                           <td className="px-4 py-3">
-                            <select
+                            <SearchableSelect
+                              variant="dark"
                               value={editingPcatId === c.id ? pcatDeptIdInput : (hasValidDept ? c.departmentId! : '')}
-                              onChange={(e) => {
+                              onChange={(val) => {
                                 if (editingPcatId === c.id) {
-                                  setPcatDeptIdInput(e.target.value);
+                                  setPcatDeptIdInput(val);
                                 } else {
-                                  handleAssignCategoryDepartment(c.id, e.target.value);
+                                  handleAssignCategoryDepartment(c.id, val);
                                 }
                               }}
-                              className={`w-full px-3 py-2 rounded-xl text-xs font-bold cursor-pointer focus:outline-none border transition-colors ${
-                                hasValidDept
-                                  ? 'bg-slate-900 border-slate-700 text-emerald-300 focus:border-indigo-500'
-                                  : catSupplyType !== 'produced'
-                                    ? 'bg-slate-900/70 border-slate-800 text-slate-400 focus:border-sky-500'
-                                    : 'bg-amber-950/35 border-amber-500/50 text-amber-200 focus:border-amber-400'
-                              }`}
-                            >
-                              <option value="">-- بدون دپارتمان (تخصیص‌نیافته) --</option>
-                              {departments.map(d => (
-                                <option key={d.id} value={d.id}>{d.name}</option>
-                              ))}
-                            </select>
+                              options={[
+                                { value: '', label: '-- بدون دپارتمان (تخصیص‌نیافته) --' },
+                                ...departments.map((d) => ({ value: d.id, label: d.name, searchText: d.name })),
+                              ]}
+                              placeholder="-- بدون دپارتمان --"
+                              searchPlaceholder="جستجوی دپارتمان..."
+                              emptyText="دپارتمانی یافت نشد."
+                              usePortal
+                            />
                           </td>
                           <td className="px-4 py-3 text-center">
                             <select
@@ -5494,10 +5519,10 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId }: Sale
                                   <div className="grid grid-cols-2 gap-3 pt-1">
                                     <div className="text-right">
                                       <label className="block text-[10px] text-zinc-400 font-bold mb-1">دسته‌بندی نهایی: <span className="text-rose-500">*</span></label>
-                                      <select
+                                      <SearchableSelect
+                                        variant="dark"
                                         value={item.categoryId}
-                                        onChange={(e) => {
-                                          const val = e.target.value;
+                                        onChange={(val) => {
                                           setUnregisteredProductsToDefine(prev => {
                                             if (!prev) return prev;
                                             const copy = [...prev];
@@ -5505,18 +5530,24 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId }: Sale
                                             return copy;
                                           });
                                         }}
-                                        className={`w-full bg-slate-900 border rounded-lg p-2 text-xs text-white focus:border-indigo-500 font-sans cursor-pointer ${!item.categoryId ? 'border-amber-500/70' : 'border-slate-800'}`}
-                                      >
-                                        <option value="">-- انتخاب دسته‌بندی --</option>
-                                        {item.categoryName && item.categoryName.trim() && !matchProductCategoryInList(item.categoryName, categories) && (
-                                          <option value={`__CREATE__:${item.categoryName.trim()}`}>
-                                            ✨ ایجاد و انتخاب گروه «{item.categoryName.trim()}» از اکسل
-                                          </option>
-                                        )}
-                                        {categories.map(c => (
-                                          <option key={c.id} value={c.id}>{c.name}</option>
-                                        ))}
-                                      </select>
+                                        options={[
+                                          { value: '', label: '-- انتخاب دسته‌بندی --' },
+                                          ...(item.categoryName && item.categoryName.trim() && !matchProductCategoryInList(item.categoryName, categories)
+                                            ? [
+                                                {
+                                                  value: `__CREATE__:${item.categoryName.trim()}`,
+                                                  label: `✨ ایجاد و انتخاب گروه «${item.categoryName.trim()}» از اکسل`,
+                                                  searchText: item.categoryName.trim(),
+                                                },
+                                              ]
+                                            : []),
+                                          ...categories.map((c) => ({ value: c.id, label: c.name, searchText: c.name })),
+                                        ]}
+                                        placeholder="-- انتخاب دسته‌بندی --"
+                                        searchPlaceholder="جستجوی دسته‌بندی..."
+                                        emptyText="دسته‌بندی‌ای یافت نشد."
+                                        usePortal
+                                      />
                                     </div>
 
                                     <div className="text-right">
@@ -6036,30 +6067,34 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId }: Sale
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 bg-slate-950/70 border border-slate-800/80 rounded-2xl p-4">
             <div>
               <label className="block text-[11px] font-bold text-slate-300 mb-1.5">فیلتر دپارتمان تولیدی</label>
-              <select
+              <SearchableSelect
+                variant="dark"
                 value={tagDeptFilter}
-                onChange={(e) => setTagDeptFilter(e.target.value)}
-                className="w-full bg-slate-900 border border-slate-800 text-slate-200 text-xs rounded-xl px-3 py-2.5 focus:outline-none focus:border-indigo-500 font-medium"
-              >
-                <option value="all">همه دپارتمان‌ها ({departments.length})</option>
-                {departments.map(d => (
-                  <option key={d.id} value={d.id}>{d.name}</option>
-                ))}
-              </select>
+                onChange={setTagDeptFilter}
+                options={[
+                  { value: 'all', label: `همه دپارتمان‌ها (${toPersianDigits(departments.length)})`, searchText: 'همه دپارتمان ها' },
+                  ...departments.map((d) => ({ value: d.id, label: d.name, searchText: d.name })),
+                ]}
+                placeholder="همه دپارتمان‌ها"
+                searchPlaceholder="جستجوی دپارتمان..."
+                emptyText="دپارتمانی یافت نشد."
+              />
             </div>
 
             <div>
               <label className="block text-[11px] font-bold text-slate-300 mb-1.5">فیلتر دسته‌بندی کالا</label>
-              <select
+              <SearchableSelect
+                variant="dark"
                 value={tagCatFilter}
-                onChange={(e) => setTagCatFilter(e.target.value)}
-                className="w-full bg-slate-900 border border-slate-800 text-slate-200 text-xs rounded-xl px-3 py-2.5 focus:outline-none focus:border-indigo-500 font-medium"
-              >
-                <option value="all">همه دسته‌بندی‌ها ({categories.length})</option>
-                {categories.map(c => (
-                  <option key={c.id} value={c.id}>{c.name}</option>
-                ))}
-              </select>
+                onChange={setTagCatFilter}
+                options={[
+                  { value: 'all', label: `همه دسته‌بندی‌ها (${toPersianDigits(categories.length)})`, searchText: 'همه دسته بندی ها' },
+                  ...categories.map((c) => ({ value: c.id, label: c.name, searchText: c.name })),
+                ]}
+                placeholder="همه دسته‌بندی‌ها"
+                searchPlaceholder="جستجوی دسته‌بندی..."
+                emptyText="دسته‌بندی‌ای یافت نشد."
+              />
             </div>
           </div>
 

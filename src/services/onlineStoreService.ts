@@ -469,12 +469,13 @@ export async function linkOrderToProductionApi(
 
 export async function enqueueOnlineOrderPrintApi(
   orderId: string,
-  kind: 'receipt' | 'workshop'
-): Promise<{ job: { id: string; title: string } }> {
+  kind: 'receipt' | 'workshop' | 'courier',
+  mode: 'enqueue' | 'direct' = 'enqueue'
+): Promise<{ job?: { id: string; title: string }; title: string; bodyHtml: string }> {
   const resp = await fetch(`/api/online-store/orders/${encodeURIComponent(orderId)}/print`, {
     method: 'POST',
     headers: buildStaffHeaders(),
-    body: JSON.stringify({ kind }),
+    body: JSON.stringify({ kind, mode }),
   });
   return parseJsonResponse(resp);
 }

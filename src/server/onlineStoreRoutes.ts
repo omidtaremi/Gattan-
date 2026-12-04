@@ -7,6 +7,7 @@
  */
 
 import type { Express, Request, Response, NextFunction } from 'express';
+import QRCode from 'qrcode';
 import {
   canAccessSubTabOrModule,
   canAccessTab,
@@ -21,8 +22,14 @@ import { broadcastBranchUpdate } from './realtimeHub.ts';
 import { enqueuePrintJob } from './printQueue.ts';
 import {
   assignOnlineOrderDelivery,
+  buildOnlineOrderCourierBodyHtml,
+  buildOnlineOrderCourierHtml,
+  buildOnlineOrderReceiptBodyHtml,
   buildOnlineOrderReceiptHtml,
+  buildOnlineOrderWorkshopBodyHtml,
   buildOnlineOrderWorkshopHtml,
+  type OnlineOrderPrintKind,
+  type OnlineOrderPrintMeta,
   buildPublicShopCatalog,
   confirmPosOrInPersonPayment,
   createCrmFollowup,
@@ -999,22 +1006,94 @@ export function mountOnlineStoreRoutes(
       const branch = isPostgresModeActive()
         ? await resolveBranchRecord(branchId)
         : { name: 'شعبه مرکزی گاتان' };
-      const kind = req.body?.kind === 'workshop' ? 'workshop' : 'receipt';
+      const rawKind = String(req.body?.kind || 'receipt');
+      const kind: OnlineOrderPrintKind =
+        rawKind === 'workshop' ? 'workshop' : rawKind === 'courier' ? 'courier' : 'receipt';
+      const mode: 'enqueue' | 'direct' = req.body?.mode === 'direct' ? 'direct' : 'enqueue';
+
+      const protoHeader = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+      const hostHeader = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+      const baseOrigin = hostHeader ? `${protoHeader}://${hostHeader}` : '';
+      const trackingUrl = baseOrigin
+        ? `${baseOrigin}/shop?track=${encodeURIComponent(order.publicOrderCode)}`
+        : order.publicOrderCode;
+
+      let qrDataUrl: string | undefined;
+      let mapQrDataUrl: string | undefined;
+      try {
+        if (kind === 'receipt') {
+          qrDataUrl = await QRCode.toDataURL(trackingUrl, {
+            width: 140,
+            margin: 1,
+            color: { dark: '#000000', light: '#ffffff' },
+          });
+        } else if (kind === 'courier' && order.customerLat && order.customerLng) {
+          const navUrl = `https://nshn.ir/?lat=${order.customerLat}&lng=${order.customerLng}`;
+          mapQrDataUrl = await QRCode.toDataURL(navUrl, {
+            width: 140,
+            margin: 1,
+            color: { dark: '#000000', light: '#ffffff' },
+          });
+        }
+      } catch {
+        // Non-fatal: continue printing without QR code if generation fails
+      }
+
+      const printMeta: OnlineOrderPrintMeta = {
+        branchName: branch.name,
+        currencyMode: settings.currencyMode,
+        branchPhone: settings.supportPhone || undefined,
+        branchAddress: settings.pickupAddressFa || undefined,
+        trackingUrl,
+        qrDataUrl,
+        mapQrDataUrl,
+      };
+
+      const title =
+        kind === 'workshop'
+          ? `تیکت آماده‌سازی سفارش آنلاین ${order.publicOrderCode}`
+          : kind === 'courier'
+          ? `فیش ارسال پیک سفارش ${order.publicOrderCode}`
+          : `رسید سفارش آنلاین ${order.publicOrderCode}`;
+
+      const bodyHtml =
+        kind === 'workshop'
+          ? buildOnlineOrderWorkshopBodyHtml(order, printMeta)
+          : kind === 'courier'
+          ? buildOnlineOrderCourierBodyHtml(order, printMeta)
+          : buildOnlineOrderReceiptBodyHtml(order, printMeta);
+
       const htmlContent =
         kind === 'workshop'
-          ? buildOnlineOrderWorkshopHtml(order, branch.name)
-          : buildOnlineOrderReceiptHtml(order, branch.name, settings.currencyMode);
+          ? buildOnlineOrderWorkshopHtml(order, branch.name, printMeta)
+          : kind === 'courier'
+          ? buildOnlineOrderCourierHtml(order, branch.name, settings.currencyMode, printMeta)
+          : buildOnlineOrderReceiptHtml(order, branch.name, settings.currencyMode, printMeta);
+
+      if (mode === 'direct') {
+        res.status(200).json({ ok: true, title, bodyHtml, htmlContent });
+        return;
+      }
+
+      const jobType =
+        kind === 'workshop'
+          ? 'workshop_ticket'
+          : kind === 'courier'
+          ? 'courier_slip'
+          : 'customer_receipt';
 
       const job = await enqueuePrintJob(
         {
-          jobType: kind === 'workshop' ? 'workshop_ticket' : 'customer_receipt',
-          title:
-            kind === 'workshop'
-              ? `تیکت آماده‌سازی سفارش آنلاین ${order.publicOrderCode}`
-              : `رسید سفارش آنلاین ${order.publicOrderCode}`,
+          jobType,
+          title,
           orderId: order.id,
           orderNumber: order.publicOrderCode,
-          departmentName: kind === 'workshop' ? 'فروشگاه آنلاین / آماده‌سازی' : undefined,
+          departmentName:
+            kind === 'workshop'
+              ? 'فروشگاه آنلاین / آماده‌سازی'
+              : kind === 'courier'
+              ? 'ارسال پیک'
+              : undefined,
           paperWidthMm: 72,
           copies: 1,
           htmlContent,
@@ -1022,7 +1101,7 @@ export function mountOnlineStoreRoutes(
         },
         branchId
       );
-      res.status(201).json({ ok: true, job });
+      res.status(201).json({ ok: true, job, title, bodyHtml });
     } catch (err: any) {
       res.status(400).json({ ok: false, error: err?.message || 'خطا در ارسال به صف چاپ' });
     }

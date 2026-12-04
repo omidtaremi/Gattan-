@@ -10,8 +10,8 @@
   "orientation": "portrait-primary",
   "prefer_related_applications": false,
   "categories": ["business", "productivity"],
-  "theme_color": "#059669",
-  "background_color": "#09090b",
+  "theme_color": "#493126",
+  "background_color": "#1B110B",
   "lang": "fa",
   "dir": "rtl",
   "icons": [

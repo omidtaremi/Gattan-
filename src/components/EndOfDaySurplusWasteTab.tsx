@@ -68,7 +68,7 @@ import {
   roundSurplusQty,
 } from '../utils/surplusWastePosting';
 import ShamsiDatePicker from './ShamsiDatePicker';
-import MobileBarcodeCameraScanner from './MobileBarcodeCameraScanner';
+import SearchableSelect from './SearchableSelect';
 import { ErpButton, KpiStrip } from './ui/UnifiedErpUi';
 import { useErpFeedback } from './ui/ToastContext';
 
@@ -86,7 +86,7 @@ interface EndOfDaySurplusWasteTabProps {
 type SubViewId = 'entry' | 'approval' | 'history';
 
 interface ActiveScanDraft {
-  source: 'camera' | 'scanner_or_manual' | 'product_search';
+  source: 'scanner_or_manual' | 'product_search';
   rawBarcode?: string;
   parsed?: ParsedBarcodeResult;
   barcodeType: EndOfDaySurplusBarcodeType;
@@ -277,16 +277,17 @@ export default function EndOfDaySurplusWasteTab({
   // Filtered products for manual search fallback
   const filteredManualProducts = useMemo(() => {
     const q = productSearchQuery.trim();
-    if (!q) return periodProducts.slice(0, 12);
+    if (!q) return periodProducts.slice(0, 15);
     return periodProducts
       .filter(
         (p) =>
           matchPersianString(p.name || '', q) ||
+          matchPersianString(p.code || '', q) ||
           matchPersianString(p.sku || '', q) ||
           matchPersianString(p.barcode || '', q) ||
           (p.dibalPluCode && String(p.dibalPluCode).includes(toEnglishDigits(q)))
       )
-      .slice(0, 20);
+      .slice(0, 25);
   }, [periodProducts, productSearchQuery]);
 
   // ==================== SUPERVISOR APPROVAL STATE ====================
@@ -436,7 +437,7 @@ export default function EndOfDaySurplusWasteTab({
   }, [pendingRecordsAll, approvedRecordsAll, todayJalali, entryDatePendingRecords]);
 
   // ==================== BARCODE PARSING & ENTRY HANDLERS ====================
-  const processBarcodeCode = (rawInput: string, source: 'camera' | 'scanner_or_manual') => {
+  const processBarcodeCode = (rawInput: string, source: 'scanner_or_manual') => {
     const normalized = toEnglishDigits(rawInput).trim();
     if (!normalized) {
       toast.warning('لطفاً بارکد معتبر وارد یا اسکن کنید.');
@@ -1071,15 +1072,8 @@ export default function EndOfDaySurplusWasteTab({
 
           {/* Main 2-Column Responsive Workspace (Scanner + Active Scan / List) */}
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-            {/* Right/Top Column (Mobile First): Camera Scanner + Hardware/Manual Input + Active Scan Confirmation */}
+            {/* Right/Top Column (Mobile First): Hardware/Manual Input + Active Scan Confirmation */}
             <div className="lg:col-span-6 space-y-4">
-              {/* Mobile Camera Barcode Scanner */}
-              <MobileBarcodeCameraScanner
-                onScan={(code) => processBarcodeCode(code, 'camera')}
-                suspendDetection={Boolean(activeScan)}
-                defaultSoundEnabled={barcodeSettings?.enableSoundOnScan !== false}
-              />
-
               {/* Hardware Scanner / Manual Barcode Entry + Manual Product Search */}
               <div className="p-3.5 sm:p-4 rounded-2xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 space-y-3">
                 <form onSubmit={handleManualBarcodeSubmit} className="space-y-1.5">
@@ -1487,7 +1481,7 @@ export default function EndOfDaySurplusWasteTab({
                     هنوز کالای مازادی برای تاریخ {toPersianDigits(normalizedEntryDate)} ثبت نشده است
                   </div>
                   <p className="text-xs text-slate-500 dark:text-slate-400">
-                    دوربین موبایل را فعال کنید، بارکدخوان بزنید یا محصول را از کادر جستجو انتخاب نمایید.
+                    بارکد کالا را با بارکدخوان سخت‌افزاری اسکن کنید، به‌صورت دستی وارد نمایید یا محصول را از کادر جستجو انتخاب کنید.
                   </p>
                 </div>
               ) : (
@@ -1740,18 +1734,19 @@ export default function EndOfDaySurplusWasteTab({
                 <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
                   دپارتمان تولید
                 </label>
-                <select
+                <SearchableSelect
                   value={approvalDeptFilter}
-                  onChange={(e) => setApprovalDeptFilter(e.target.value)}
-                  className="w-full px-3 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white text-xs font-bold outline-none focus:border-emerald-500"
-                >
-                  <option value="all">همه دپارتمان‌ها</option>
-                  {departmentFilterOptions.map((d) => (
-                    <option key={d.id} value={d.id}>
-                      {d.name}
-                    </option>
-                  ))}
-                </select>
+                  onChange={setApprovalDeptFilter}
+                  options={[
+                    { value: 'all', label: 'همه دپارتمان‌ها' },
+                    ...departmentFilterOptions.map((d) => ({
+                      value: d.id,
+                      label: d.name,
+                    })),
+                  ]}
+                  placeholder="همه دپارتمان‌ها"
+                  searchPlaceholder="جستجوی دپارتمان..."
+                />
               </div>
 
               <div className="sm:col-span-2">
@@ -2059,18 +2054,19 @@ export default function EndOfDaySurplusWasteTab({
                 <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
                   دپارتمان
                 </label>
-                <select
+                <SearchableSelect
                   value={historyDeptFilter}
-                  onChange={(e) => setHistoryDeptFilter(e.target.value)}
-                  className="w-full px-3 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white text-xs font-bold outline-none"
-                >
-                  <option value="all">همه دپارتمان‌ها</option>
-                  {departmentFilterOptions.map((d) => (
-                    <option key={d.id} value={d.id}>
-                      {d.name}
-                    </option>
-                  ))}
-                </select>
+                  onChange={setHistoryDeptFilter}
+                  options={[
+                    { value: 'all', label: 'همه دپارتمان‌ها' },
+                    ...departmentFilterOptions.map((d) => ({
+                      value: d.id,
+                      label: d.name,
+                    })),
+                  ]}
+                  placeholder="همه دپارتمان‌ها"
+                  searchPlaceholder="جستجوی دپارتمان..."
+                />
               </div>
 
               <div>

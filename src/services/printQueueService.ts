@@ -5,7 +5,7 @@
 
 import { getAuthToken, getSyncBranchId } from './postgresSyncService';
 
-export type PrintJobType = 'customer_receipt' | 'workshop_ticket' | 'test_print';
+export type PrintJobType = 'customer_receipt' | 'workshop_ticket' | 'courier_slip' | 'test_print';
 export type PrintJobStatus = 'pending' | 'printing' | 'printed' | 'failed' | 'cancelled';
 
 export interface PrintJobSummary {

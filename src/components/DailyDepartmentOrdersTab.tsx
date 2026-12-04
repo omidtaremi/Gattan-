@@ -33,9 +33,9 @@ import {
   ClipboardList,
   ChevronDown,
   ChevronUp,
-  Search,
   AlertTriangle,
   Building2,
+  Receipt,
 } from 'lucide-react';
 import type {
   AppDatabase,
@@ -52,10 +52,12 @@ import {
   formatWithCommas,
   getTodayJalali,
   printElement,
+  printThermalReceipt,
   matchPersianString,
 } from '../utils/persianUtils';
 import { nextSimpleId } from '../utils/simpleId';
 import ShamsiDatePicker from './ShamsiDatePicker';
+import SearchableSelect from './SearchableSelect';
 import {
   KpiStrip,
   UnifiedToolbar,
@@ -547,7 +549,45 @@ export default function DailyDepartmentOrdersTab({
   const [formNotes, setFormNotes] = useState<string>('');
   const [formRows, setFormRows] = useState<DraftOrderRow[]>([]);
   const [formError, setFormError] = useState<string | null>(null);
-  const [openProductDropdownRowId, setOpenProductDropdownRowId] = useState<string | null>(null);
+
+  const productSelectOptions = useMemo(
+    () =>
+      periodProducts.map((prod) => {
+        const dInfo = resolveProductDepartment(prod);
+        const codePart = prod.code ? ` · کد ${toPersianDigits(prod.code)}` : '';
+        const unitPart = prod.unit ? ` (${prod.unit})` : '';
+        return {
+          value: prod.id,
+          label: `${prod.name}${unitPart} — ${dInfo.departmentName}`,
+          searchText: `${prod.name} ${prod.code || ''} ${dInfo.departmentName} ${prod.unit || ''} ${codePart}`,
+        };
+      }),
+    [periodProducts, categoryMap, departmentMap]
+  );
+
+  const departmentFilterSelectOptions = useMemo(
+    () => [
+      { value: 'all', label: 'همه دپارتمان‌ها', searchText: 'همه دپارتمان ها کل all' },
+      ...filterDepartmentOptions.map((d) => ({
+        value: d.id,
+        label: d.name,
+        searchText: d.name,
+      })),
+    ],
+    [filterDepartmentOptions]
+  );
+
+  const overrideDepartmentSelectOptions = useMemo(
+    () => [
+      { value: UNASSIGNED_DEPT_ID, label: UNASSIGNED_DEPT_NAME, searchText: UNASSIGNED_DEPT_NAME },
+      ...periodDepartments.map((d) => ({
+        value: d.id,
+        label: d.name,
+        searchText: d.name,
+      })),
+    ],
+    [periodDepartments]
+  );
 
   const openCreateModal = () => {
     setEditingOrderId(null);
@@ -555,7 +595,6 @@ export default function DailyDepartmentOrdersTab({
     setFormNotes('');
     setFormRows([{ lineId: makeLineId(), productId: '', requiredQty: '', productionNotes: '', searchQuery: '' }]);
     setFormError(null);
-    setOpenProductDropdownRowId(null);
     setFormOpen(true);
   };
 
@@ -578,7 +617,6 @@ export default function DailyDepartmentOrdersTab({
       }))
     );
     setFormError(null);
-    setOpenProductDropdownRowId(null);
     setFormOpen(true);
   };
 
@@ -1163,6 +1201,238 @@ export default function DailyDepartmentOrdersTab({
     printElement(`برگه تولید دپارتمان ${deptName} — ${toPersianDigits(order.orderNumber)}`, html);
   };
 
+  // 3) Print Full Daily Order Summary for 80mm Thermal Receipt Printer (72mm printable width)
+  const handlePrintFullOrderThermal = (order: DailyDepartmentOrder) => {
+    const deptGroups = groupOrderItemsByDepartment(order);
+    const overallLabel = OVERALL_STATUS_META[order.status]?.label || order.status;
+    const totalPlannedAll = order.items.reduce((s, i) => s + (Number(i.requiredQty) || 0), 0);
+    const nowPrintTs = getNowJalaliTimestamp();
+
+    const sectionsHtml = deptGroups
+      .map((group) => {
+        const tr = order.departmentTracking?.[group.departmentId];
+        const trWasteTotals = computeDepartmentWasteTotals(tr);
+        const deptStatusLabel = DEPT_STATUS_META[tr?.status || 'pending'].label;
+
+        const rowsHtml = group.items
+          .map((item, idx) => {
+            const lineProg = tr?.itemProgress?.[item.lineId];
+            const lineRetEntries = getLineReturnedWasteEntries(tr, item.lineId, item.productId);
+            const lineRetQty = roundSurplusQty(
+              lineRetEntries.reduce((s, e) => s + (Number(e.qty) || 0), 0),
+              3
+            );
+            const actualCell =
+              lineProg && lineProg.producedQty > 0
+                ? toPersianDigits(formatWithCommas(lineProg.producedQty))
+                : '___';
+            const wasteVal =
+              lineProg && lineProg.wasteQty > 0
+                ? toPersianDigits(formatWithCommas(lineProg.wasteQty))
+                : '___';
+            const subNotes: string[] = [];
+            if (item.productionNotes) subNotes.push(`نکته: ${escapeHtml(item.productionNotes)}`);
+            if (item.isReturnedSurplusLine) subNotes.push('برگشتی مازاد پایان روز');
+            if (lineRetQty > 0) {
+              subNotes.push(`برگشتی مازاد: ${toPersianDigits(formatWithCommas(lineRetQty))}`);
+            }
+
+            return `
+              <tr>
+                <td style="text-align:center; width:14px; font-weight:800;">${toPersianDigits(idx + 1)}</td>
+                <td>
+                  <div style="font-weight:800; font-size:10px; line-height:1.35;">${escapeHtml(item.productName)}</div>
+                  ${subNotes.length > 0 ? `<div style="font-size:8.2px; font-weight:700; margin-top:1px;">${subNotes.join(' · ')}</div>` : ''}
+                </td>
+                <td style="text-align:center; font-weight:900; font-size:10.5px; white-space:nowrap;">
+                  ${toPersianDigits(formatWithCommas(item.requiredQty))}${item.unit ? `<div style="font-size:7.8px; font-weight:700;">${escapeHtml(item.unit)}</div>` : ''}
+                </td>
+                <td style="text-align:center; font-size:9px; white-space:nowrap;">${actualCell}</td>
+                <td style="text-align:center; font-size:9px; white-space:nowrap;">${wasteVal}</td>
+              </tr>
+            `;
+          })
+          .join('');
+
+        return `
+          <div class="t-avoid-break" style="margin-top:6px;">
+            <div class="t-bar" style="font-size:10.5px; display:flex; justify-content:space-between; padding:3.5px 6px;">
+              <span>${escapeHtml(group.departmentName)}</span>
+              <span>${toPersianDigits(group.items.length)} قلم · ${escapeHtml(deptStatusLabel)}</span>
+            </div>
+            <table class="t-table" style="margin:3px 0 2px 0;">
+              <thead>
+                <tr>
+                  <th style="text-align:center; width:14px;">#</th>
+                  <th>محصول</th>
+                  <th style="text-align:center;">برنامه</th>
+                  <th style="text-align:center;">واقعی</th>
+                  <th style="text-align:center;">ضایعات</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${rowsHtml}
+              </tbody>
+            </table>
+            <div class="t-kv" style="font-size:9px; margin-top:2px;">
+              <span>جمع برنامه: <strong>${toPersianDigits(formatWithCommas(group.plannedTotal))}</strong></span>
+              <span>واقعی: <strong>${tr?.producedQty ? toPersianDigits(formatWithCommas(tr.producedQty)) : '.....'}</strong> | ضایعات: <strong>${trWasteTotals.totalWasteQty ? toPersianDigits(formatWithCommas(trWasteTotals.totalWasteQty)) : '.....'}</strong></span>
+            </div>
+            ${
+              tr?.stopReason
+                ? `<div class="t-box-dashed" style="font-size:8.8px; font-weight:800; margin-top:2px;">علت توقف: ${escapeHtml(tr.stopReason)}</div>`
+                : tr?.notes
+                ? `<div style="font-size:8.5px; margin-top:1px;">توضیح: ${escapeHtml(tr.notes)}</div>`
+                : ''
+            }
+          </div>
+        `;
+      })
+      .join('');
+
+    const thermalHtml = `
+      <div class="t-center">
+        <div style="font-size:13px; font-weight:900; letter-spacing:0.3px;">گاتان · GATTAN</div>
+        <div style="font-size:9.5px; font-weight:700; margin-top:1px;">${escapeHtml(organizationTitle)}</div>
+      </div>
+      <div class="t-bar" style="font-size:11px; margin-top:5px;">گزارش کامل سفارش روزانه تولید</div>
+
+      <div class="t-box" style="margin-top:4px; font-size:9.5px;">
+        <div class="t-kv"><span>شماره سفارش:</span><strong class="t-mono" style="font-size:10.5px;">${escapeHtml(toPersianDigits(order.orderNumber))}</strong></div>
+        <div class="t-kv"><span>تاریخ سفارش:</span><strong>${toPersianDigits(order.date)}</strong></div>
+        <div class="t-kv"><span>وضعیت کلی:</span><strong>${escapeHtml(overallLabel)}</strong></div>
+        <div class="t-kv"><span>دپارتمان / اقلام:</span><strong>${toPersianDigits(deptGroups.length)} دپارتمان · ${toPersianDigits(order.items.length)} قلم</strong></div>
+        <div class="t-kv"><span>جمع کل برنامه:</span><strong style="font-size:10.5px;">${toPersianDigits(formatWithCommas(totalPlannedAll))}</strong></div>
+        ${order.createdBy ? `<div class="t-kv"><span>ثبت‌کننده:</span><strong>${escapeHtml(order.createdBy)}</strong></div>` : ''}
+      </div>
+
+      ${
+        order.notes
+          ? `<div class="t-box-dashed" style="margin-top:4px; font-size:9.2px;"><strong>توضیحات سفارش:</strong> ${escapeHtml(order.notes)}</div>`
+          : ''
+      }
+
+      ${sectionsHtml}
+
+      <div class="t-divider-double" style="margin-top:7px;"></div>
+      <div class="t-kv" style="font-size:9px; margin-top:4px;">
+        <span>سرپرست تولید: ..............</span>
+        <span>مدیریت کارگاه: ..............</span>
+      </div>
+      <div class="t-center" style="font-size:8.2px; margin-top:5px;">
+        چاپ: ${toPersianDigits(nowPrintTs)}
+      </div>
+    `;
+
+    printThermalReceipt(`فیش سفارش روزانه — ${toPersianDigits(order.orderNumber)}`, thermalHtml, 80);
+  };
+
+  // 4) Print Dedicated Single Department Workshop Ticket for 80mm Thermal Printer
+  const handlePrintDepartmentThermal = (order: DailyDepartmentOrder, deptId: string) => {
+    const deptItems = (order.items || []).filter((it) => (it.departmentId || UNASSIGNED_DEPT_ID) === deptId);
+    if (deptItems.length === 0) return;
+
+    const deptName = deptItems[0].departmentName || UNASSIGNED_DEPT_NAME;
+    const tr = order.departmentTracking?.[deptId];
+    const trWasteTotals = computeDepartmentWasteTotals(tr);
+    const deptStatusLabel = DEPT_STATUS_META[tr?.status || 'pending'].label;
+    const totalPlanned = deptItems.reduce((s, i) => s + (Number(i.requiredQty) || 0), 0);
+    const nowPrintTs = getNowJalaliTimestamp();
+
+    const rowsHtml = deptItems
+      .map((item, idx) => {
+        const lineProg = tr?.itemProgress?.[item.lineId];
+        const lineRetEntries = getLineReturnedWasteEntries(tr, item.lineId, item.productId);
+        const lineRetQty = roundSurplusQty(
+          lineRetEntries.reduce((s, e) => s + (Number(e.qty) || 0), 0),
+          3
+        );
+        const actualText =
+          lineProg && lineProg.producedQty > 0 ? toPersianDigits(formatWithCommas(lineProg.producedQty)) : '';
+        const wasteText =
+          lineProg && lineProg.wasteQty > 0 ? toPersianDigits(formatWithCommas(lineProg.wasteQty)) : '';
+
+        return `
+          <tr>
+            <td style="text-align:center; width:16px; font-weight:900; font-size:10px;">☐</td>
+            <td>
+              <div style="font-weight:900; font-size:10.5px; line-height:1.35;">${toPersianDigits(idx + 1)}. ${escapeHtml(item.productName)}</div>
+              ${item.productCode ? `<div style="font-size:8px; font-weight:700;">کد: ${escapeHtml(toPersianDigits(item.productCode))}</div>` : ''}
+              ${item.productionNotes ? `<div style="font-size:8.6px; font-weight:800; margin-top:1px;">▸ ${escapeHtml(item.productionNotes)}</div>` : ''}
+              ${item.isReturnedSurplusLine ? `<div style="font-size:8.2px; font-weight:800;">★ برگشتی مازاد پایان روز</div>` : ''}
+              ${lineRetQty > 0 ? `<div style="font-size:8.2px; font-weight:800;">برگشتی مازاد: ${toPersianDigits(formatWithCommas(lineRetQty))}</div>` : ''}
+            </td>
+            <td style="text-align:center; font-weight:900; font-size:12px; white-space:nowrap;">
+              ${toPersianDigits(formatWithCommas(item.requiredQty))}${item.unit ? `<div style="font-size:8px; font-weight:700;">${escapeHtml(item.unit)}</div>` : ''}
+            </td>
+            <td style="text-align:center; width:34px; font-size:9px;">${actualText || '&nbsp;'}</td>
+            <td style="text-align:center; width:32px; font-size:9px;">${wasteText || '&nbsp;'}</td>
+          </tr>
+        `;
+      })
+      .join('');
+
+    const thermalHtml = `
+      <div class="t-center">
+        <div style="font-size:12.5px; font-weight:900;">گاتان · فیش تولید دپارتمان</div>
+        <div style="font-size:9px; font-weight:700;">${escapeHtml(organizationTitle)}</div>
+      </div>
+
+      <div class="t-bar" style="font-size:12.5px; padding:5px 6px; margin-top:4px;">
+        دپارتمان: ${escapeHtml(deptName)}
+      </div>
+
+      <div class="t-box" style="margin-top:4px; font-size:9.5px;">
+        <div class="t-kv"><span>شماره سفارش:</span><strong class="t-mono" style="font-size:10.5px;">${escapeHtml(toPersianDigits(order.orderNumber))}</strong></div>
+        <div class="t-kv"><span>تاریخ تولید:</span><strong style="font-size:10.5px;">${toPersianDigits(order.date)}</strong></div>
+        <div class="t-kv"><span>تعداد اقلام / جمع:</span><strong>${toPersianDigits(deptItems.length)} قلم · ${toPersianDigits(formatWithCommas(totalPlanned))}</strong></div>
+        <div class="t-kv"><span>وضعیت فعلی:</span><strong>${escapeHtml(deptStatusLabel)}</strong></div>
+      </div>
+
+      ${
+        order.notes
+          ? `<div class="t-box-dashed" style="margin-top:4px; font-size:9.2px;"><strong>یادداشت سفارش:</strong> ${escapeHtml(order.notes)}</div>`
+          : ''
+      }
+
+      <table class="t-table" style="margin-top:5px;">
+        <thead>
+          <tr>
+            <th style="text-align:center; width:16px;">تیک</th>
+            <th>نام محصول و نکته تولید</th>
+            <th style="text-align:center;">تعداد</th>
+            <th style="text-align:center; width:34px;">واقعی</th>
+            <th style="text-align:center; width:32px;">ضایعات</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${rowsHtml}
+        </tbody>
+      </table>
+
+      <div class="t-box" style="margin-top:5px; font-size:9.2px;">
+        <div class="t-kv"><span>جمع واقعی تولید:</span><strong>${tr?.producedQty ? toPersianDigits(formatWithCommas(tr.producedQty)) : '...............'}</strong></div>
+        <div class="t-kv"><span>جمع ضایعات:</span><strong>${trWasteTotals.totalWasteQty ? toPersianDigits(formatWithCommas(trWasteTotals.totalWasteQty)) : '...............'}</strong></div>
+        <div style="margin-top:3px; font-weight:800; text-align:center;">☐ تکمیل شد &nbsp;&nbsp; ☐ در حال تولید &nbsp;&nbsp; ☐ متوقف</div>
+        ${
+          tr?.stopReason || tr?.notes
+            ? `<div style="margin-top:3px; border-top:1px dashed #000; padding-top:2px;">توضیح: ${escapeHtml(tr.stopReason || tr.notes || '')}</div>`
+            : `<div style="margin-top:4px; border-top:1px dashed #000; padding-top:3px;">یادداشت مسئول: .................................</div>`
+        }
+      </div>
+
+      <div class="t-kv" style="font-size:8.8px; margin-top:6px;">
+        <span>مسئول ${escapeHtml(deptName)}: ............</span>
+        <span>کنترل کیفیت: ............</span>
+      </div>
+      <div class="t-center" style="font-size:8px; margin-top:5px;">
+        چاپ: ${toPersianDigits(nowPrintTs)}
+      </div>
+    `;
+
+    printThermalReceipt(`فیش تولید ${deptName} — ${toPersianDigits(order.orderNumber)}`, thermalHtml, 80);
+  };
+
   // ==================== RENDER ====================
   return (
     <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-sm p-4 sm:p-6 space-y-5 font-sans text-right" dir="rtl">
@@ -1235,18 +1505,17 @@ export default function DailyDepartmentOrdersTab({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <select
-              value={departmentFilter}
-              onChange={(e) => setDepartmentFilter(e.target.value)}
-              className="h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-bold text-slate-700 dark:text-slate-200 outline-none focus:border-emerald-500"
-            >
-              <option value="all">همه دپارتمان‌ها</option>
-              {filterDepartmentOptions.map((d) => (
-                <option key={d.id} value={d.id}>
-                  {d.name}
-                </option>
-              ))}
-            </select>
+            <div className="min-w-[190px]">
+              <SearchableSelect
+                value={departmentFilter}
+                onChange={setDepartmentFilter}
+                options={departmentFilterSelectOptions}
+                placeholder="همه دپارتمان‌ها"
+                searchPlaceholder="جستجوی دپارتمان..."
+                emptyText="دپارتمانی یافت نشد."
+                className="h-9 text-xs"
+              />
+            </div>
 
             <select
               value={statusFilter}
@@ -1455,11 +1724,20 @@ export default function DailyDepartmentOrdersTab({
                       <ErpButton
                         variant="secondary"
                         size="sm"
+                        onClick={() => handlePrintFullOrderThermal(order)}
+                        icon={<Receipt className="w-3.5 h-3.5" />}
+                        title="چاپ فیش کامل سفارش روی فیش‌پرینتر ۸۰ میلیمتری"
+                      >
+                        چاپ فیش (۸۰mm)
+                      </ErpButton>
+                      <ErpButton
+                        variant="secondary"
+                        size="sm"
                         onClick={() => handlePrintFullOrderSummary(order)}
                         icon={<Printer className="w-3.5 h-3.5" />}
-                        title="چاپ خلاصه کامل سفارش"
+                        title="چاپ کامل سفارش در قالب A4"
                       >
-                        چاپ کامل
+                        چاپ A4
                       </ErpButton>
                       {order.status !== 'cancelled' && (
                         <>
@@ -1595,14 +1873,24 @@ export default function DailyDepartmentOrdersTab({
                                 </span>
                               </div>
 
-                              <div className="flex items-center gap-2">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <ErpButton
+                                  variant="secondary"
+                                  size="sm"
+                                  onClick={() => handlePrintDepartmentThermal(order, group.departmentId)}
+                                  icon={<Receipt className="w-3.5 h-3.5" />}
+                                  title="چاپ فیش اختصاصی این دپارتمان برای فیش‌پرینتر ۸۰ میلیمتری"
+                                >
+                                  چاپ فیش دپارتمان (۸۰mm)
+                                </ErpButton>
                                 <ErpButton
                                   variant="secondary"
                                   size="sm"
                                   onClick={() => handlePrintDepartmentSheet(order, group.departmentId)}
                                   icon={<Printer className="w-3.5 h-3.5" />}
+                                  title="چاپ برگه این دپارتمان در قالب A4"
                                 >
-                                  چاپ برگه این دپارتمان
+                                  برگه A4
                                 </ErpButton>
                               </div>
                             </div>
@@ -2007,14 +2295,6 @@ export default function DailyDepartmentOrdersTab({
               {formRows.map((row, idx) => {
                 const selectedProduct = row.productId ? productMap.get(row.productId) : undefined;
                 const resolvedDept = resolveProductDepartment(selectedProduct, row.departmentIdOverride);
-                const dropdownOpen = openProductDropdownRowId === row.lineId;
-                const filteredProducts = periodProducts.filter((p) => {
-                  if (!row.searchQuery?.trim()) return true;
-                  return (
-                    matchPersianString(p.name, row.searchQuery) ||
-                    matchPersianString(p.code || '', row.searchQuery)
-                  );
-                });
 
                 return (
                   <div
@@ -2038,74 +2318,29 @@ export default function DailyDepartmentOrdersTab({
                     </div>
 
                     <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-start">
-                      {/* Searchable Product Selector */}
-                      <div className="sm:col-span-5 relative">
+                      {/* Searchable Product Selector (Persian RTL Combobox) */}
+                      <div className="sm:col-span-5">
                         <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
                           محصول *
                         </label>
-                        <div className="relative">
-                          <Search className="w-3.5 h-3.5 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                          <input
-                            type="text"
-                            value={row.searchQuery ?? selectedProduct?.name ?? ''}
-                            onFocus={() => setOpenProductDropdownRowId(row.lineId)}
-                            onChange={(e) => {
-                              updateFormRow(row.lineId, {
-                                searchQuery: e.target.value,
-                                productId: '',
-                                departmentIdOverride: undefined,
-                              });
-                              setOpenProductDropdownRowId(row.lineId);
-                              setFormError(null);
-                            }}
-                            placeholder="جستجو و انتخاب محصول..."
-                            className="w-full pr-8 pl-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-bold text-slate-900 dark:text-white outline-none focus:border-emerald-500"
-                          />
-                        </div>
-                        {dropdownOpen && (
-                          <div className="absolute z-30 mt-1 w-full max-h-52 overflow-y-auto rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-xl divide-y divide-slate-100 dark:divide-slate-800">
-                            {filteredProducts.length === 0 ? (
-                              <div className="p-3 text-center text-[11px] text-slate-400">
-                                محصولی یافت نشد
-                              </div>
-                            ) : (
-                              filteredProducts.slice(0, 60).map((prod) => {
-                                const dInfo = resolveProductDepartment(prod);
-                                return (
-                                  <button
-                                    key={prod.id}
-                                    type="button"
-                                    onClick={() => {
-                                      updateFormRow(row.lineId, {
-                                        productId: prod.id,
-                                        searchQuery: prod.name,
-                                        departmentIdOverride: dInfo.departmentId,
-                                      });
-                                      setOpenProductDropdownRowId(null);
-                                      setFormError(null);
-                                    }}
-                                    className="w-full text-right px-3 py-2 hover:bg-emerald-50 dark:hover:bg-emerald-500/10 transition-colors cursor-pointer flex items-center justify-between gap-2"
-                                  >
-                                    <div className="min-w-0">
-                                      <div className="text-xs font-bold text-slate-900 dark:text-white truncate">
-                                        {prod.name}
-                                      </div>
-                                      <div className="text-[10px] text-slate-500 dark:text-slate-400">
-                                        {dInfo.departmentName}
-                                        {prod.code ? ` · کد ${toPersianDigits(prod.code)}` : ''}
-                                      </div>
-                                    </div>
-                                    {prod.unit && (
-                                      <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 shrink-0">
-                                        {prod.unit}
-                                      </span>
-                                    )}
-                                  </button>
-                                );
-                              })
-                            )}
-                          </div>
-                        )}
+                        <SearchableSelect
+                          value={row.productId}
+                          onChange={(val) => {
+                            const prod = productMap.get(val);
+                            const dInfo = resolveProductDepartment(prod);
+                            updateFormRow(row.lineId, {
+                              productId: val,
+                              searchQuery: prod?.name || '',
+                              departmentIdOverride: prod ? dInfo.departmentId : undefined,
+                            });
+                            setFormError(null);
+                          }}
+                          options={productSelectOptions}
+                          placeholder="جستجو و انتخاب محصول..."
+                          searchPlaceholder="جستجوی نام، کد یا دپارتمان محصول..."
+                          emptyText="محصولی با این مشخصات یافت نشد."
+                          usePortal
+                        />
                       </div>
 
                       {/* Resolved Department */}
@@ -2118,21 +2353,17 @@ export default function DailyDepartmentOrdersTab({
                             {selectedProduct ? resolvedDept.departmentName : 'خودکار پس از انتخاب محصول'}
                           </div>
                         ) : (
-                          <select
+                          <SearchableSelect
                             value={row.departmentIdOverride || UNASSIGNED_DEPT_ID}
-                            onChange={(e) =>
-                              updateFormRow(row.lineId, { departmentIdOverride: e.target.value })
+                            onChange={(val) =>
+                              updateFormRow(row.lineId, { departmentIdOverride: val })
                             }
-                            className="w-full px-2.5 py-2 rounded-xl border border-amber-300 dark:border-amber-600/60 bg-white dark:bg-slate-900 text-xs font-bold text-slate-800 dark:text-slate-100 outline-none focus:border-emerald-500"
-                            title="دسته‌بندی این محصول هنوز به دپارتمانی متصل نشده است"
-                          >
-                            <option value={UNASSIGNED_DEPT_ID}>{UNASSIGNED_DEPT_NAME}</option>
-                            {periodDepartments.map((d) => (
-                              <option key={d.id} value={d.id}>
-                                {d.name}
-                              </option>
-                            ))}
-                          </select>
+                            options={overrideDepartmentSelectOptions}
+                            placeholder={UNASSIGNED_DEPT_NAME}
+                            searchPlaceholder="جستجوی دپارتمان..."
+                            emptyText="دپارتمانی یافت نشد."
+                            usePortal
+                          />
                         )}
                       </div>
 
