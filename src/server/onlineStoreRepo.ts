@@ -21,6 +21,11 @@ import {
   type PgUserPublic,
 } from './pgDb.ts';
 import {
+  getProductRatingSummaries,
+  recordPromoRedemption,
+  validatePromoCodeForBranch,
+} from './storefrontEngagementRepo.ts';
+import {
   buildPublicDigitalMenuPayload,
   type DigitalMenuConfig,
   type ErpCategoryLike,
@@ -391,6 +396,7 @@ ALTER TABLE online_branch_settings ADD COLUMN IF NOT EXISTS delivery_peak_multip
 ALTER TABLE online_branch_settings ADD COLUMN IF NOT EXISTS delivery_avg_speed_kmh DOUBLE PRECISION NOT NULL DEFAULT 24;
 ALTER TABLE online_branch_settings ADD COLUMN IF NOT EXISTS delivery_tiers_json JSONB NOT NULL DEFAULT '[]'::jsonb;
 ALTER TABLE online_branch_settings ADD COLUMN IF NOT EXISTS require_customer_login BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE online_branch_settings ADD COLUMN IF NOT EXISTS allow_promo_codes BOOLEAN NOT NULL DEFAULT TRUE;
 
 ALTER TABLE online_orders ADD COLUMN IF NOT EXISTS customer_lat DOUBLE PRECISION;
 ALTER TABLE online_orders ADD COLUMN IF NOT EXISTS customer_lng DOUBLE PRECISION;
@@ -771,6 +777,7 @@ function mapSettingsRow(branchId: string, row: any): OnlineBranchSettings {
     deliveryAvgSpeedKmh: Number(row.delivery_avg_speed_kmh ?? DEFAULT_ONLINE_BRANCH_SETTINGS.deliveryAvgSpeedKmh),
     deliveryTiers: tiers,
     requireCustomerLogin: row.require_customer_login !== false,
+    allowPromoCodes: row.allow_promo_codes !== false,
     updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : undefined,
   };
 }
@@ -875,6 +882,7 @@ export async function saveBranchStoreSettings(
     deliveryAvgSpeedKmh: input.deliveryAvgSpeedKmh !== undefined ? Math.max(8, Math.min(60, Number(input.deliveryAvgSpeedKmh))) : current.deliveryAvgSpeedKmh,
     deliveryTiers: sanitizedTiers.length > 0 ? sanitizedTiers : DEFAULT_DELIVERY_TIERS,
     requireCustomerLogin: input.requireCustomerLogin !== undefined ? Boolean(input.requireCustomerLogin) : current.requireCustomerLogin,
+    allowPromoCodes: input.allowPromoCodes !== undefined ? Boolean(input.allowPromoCodes) : current.allowPromoCodes,
     updatedAt: new Date().toISOString(),
   };
 
@@ -895,10 +903,10 @@ export async function saveBranchStoreSettings(
        delivery_included_km, delivery_per_km_rial, delivery_road_factor,
        delivery_max_radius_km, delivery_free_above_rial, delivery_rounding_step_rial,
        delivery_peak_multiplier, delivery_avg_speed_kmh, delivery_tiers_json,
-       require_customer_login, updated_by, updated_at
+       require_customer_login, allow_promo_codes, updated_by, updated_at
      ) VALUES (
        $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20::jsonb,$21::jsonb,
-       $22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34::jsonb,$35,$36,NOW()
+       $22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34::jsonb,$35,$36,$37,NOW()
      )
      ON CONFLICT (branch_id) DO UPDATE SET
        enabled = EXCLUDED.enabled,
@@ -935,6 +943,7 @@ export async function saveBranchStoreSettings(
        delivery_avg_speed_kmh = EXCLUDED.delivery_avg_speed_kmh,
        delivery_tiers_json = EXCLUDED.delivery_tiers_json,
        require_customer_login = EXCLUDED.require_customer_login,
+       allow_promo_codes = EXCLUDED.allow_promo_codes,
        updated_by = EXCLUDED.updated_by,
        updated_at = NOW()`,
     [
@@ -973,6 +982,7 @@ export async function saveBranchStoreSettings(
       next.deliveryAvgSpeedKmh,
       JSON.stringify(next.deliveryTiers),
       next.requireCustomerLogin,
+      next.allowPromoCodes,
       actorUsername,
     ]
   );
@@ -1486,6 +1496,7 @@ export async function buildPublicShopCatalog(
     shopProducts.push({
       id: mp.id,
       categoryId: mp.categoryId,
+      subcategoryId: mp.subcategoryId || null,
       code: mp.code,
       nameFa: mp.nameFa,
       nameEn: mp.nameEn,
@@ -1505,15 +1516,54 @@ export async function buildPublicShopCatalog(
       isCustomOrder: Boolean(inv?.isCustomOrder),
       allergens: mp.allergens,
       dietaryLabels: mp.dietaryLabels,
+      collectionIds: [],
       options: inv?.options || [],
       saleTypes,
       displayOrder: mp.displayOrder,
     });
   }
 
+  const shopProductIdSet = new Set(shopProducts.map((p) => p.id));
+  const productCollectionMap = new Map<string, string[]>();
+  const collections = (menuPayload.collections || [])
+    .map((col) => {
+      const validIds = col.productIds.filter((pid) => shopProductIdSet.has(pid));
+      return {
+        ...col,
+        productIds: validIds,
+        productCount: validIds.length,
+      };
+    })
+    .filter((col) => col.productCount > 0);
+
+  for (const col of collections) {
+    for (const pid of col.productIds) {
+      const list = productCollectionMap.get(pid) || [];
+      list.push(col.id);
+      productCollectionMap.set(pid, list);
+    }
+  }
+
   const countByCat = new Map<string, number>();
+  const countBySub = new Map<string, number>();
+  const countByAttr = new Map<string, number>();
+
+  const ratingSummaries = await getProductRatingSummaries(safeBranch).catch(() => ({} as Record<string, { avgRating: number; reviewCount: number }>));
+
   for (const p of shopProducts) {
     countByCat.set(p.categoryId, (countByCat.get(p.categoryId) || 0) + 1);
+    if (p.subcategoryId) {
+      countBySub.set(p.subcategoryId, (countBySub.get(p.subcategoryId) || 0) + 1);
+    }
+    for (const attrId of p.dietaryLabels) {
+      countByAttr.set(attrId, (countByAttr.get(attrId) || 0) + 1);
+    }
+    p.collectionIds = productCollectionMap.get(p.id) || [];
+    const rs = ratingSummaries[p.id];
+    if (rs && rs.reviewCount > 0) {
+      p.ratingAvg = rs.avgRating;
+      p.reviewCount = rs.reviewCount;
+    }
   }
 
   const categories = menuPayload.categories
@@ -1523,8 +1573,22 @@ export async function buildPublicShopCatalog(
       nameFa: c.nameFa,
       nameEn: c.nameEn,
       descriptionFa: c.descriptionFa,
+      imageUrl: c.imageUrl || undefined,
       productCount: countByCat.get(c.id) || 0,
+      subcategories: (c.subcategories || [])
+        .map((sub) => ({
+          ...sub,
+          productCount: countBySub.get(sub.id) || 0,
+        }))
+        .filter((sub) => sub.productCount > 0),
     }));
+
+  const attributes = (menuPayload.attributes || [])
+    .map((attr) => ({
+      ...attr,
+      productCount: countByAttr.get(attr.id) || 0,
+    }))
+    .filter((attr) => attr.productCount > 0);
 
   const availablePaymentMethods: PublicShopCatalogPayload['availablePaymentMethods'] = [];
 
@@ -1574,18 +1638,31 @@ export async function buildPublicShopCatalog(
       cafeNameFa: menuPayload.appearance.cafeNameFa,
       cafeNameEn: menuPayload.appearance.cafeNameEn,
       taglineFa: menuPayload.appearance.taglineFa,
+      taglineEn: menuPayload.appearance.taglineEn || '',
+      heroTitleFa: menuPayload.appearance.heroTitleFa || '',
+      heroTitleEn: menuPayload.appearance.heroTitleEn || '',
+      storyTitleFa: menuPayload.appearance.storyTitleFa || '',
+      storyTitleEn: menuPayload.appearance.storyTitleEn || '',
+      storyBodyFa: menuPayload.appearance.storyBodyFa || '',
+      storyBodyEn: menuPayload.appearance.storyBodyEn || '',
+      storyImageUrl: menuPayload.appearance.storyImageUrl || '',
+      galleryImages: menuPayload.appearance.galleryImages || [],
       logoUrl: menuPayload.appearance.logoUrl,
       coverImageUrl: menuPayload.appearance.coverImageUrl,
       backgroundColor: menuPayload.appearance.backgroundColor,
       primaryColor: menuPayload.appearance.primaryColor,
       secondaryColor: menuPayload.appearance.secondaryColor,
       addressFa: settings.pickupAddressFa || menuPayload.appearance.addressFa,
+      addressEn: menuPayload.appearance.addressEn || '',
       hoursFa: menuPayload.appearance.hoursFa,
+      hoursEn: menuPayload.appearance.hoursEn || '',
       phoneDisplay: settings.supportPhone || menuPayload.appearance.phoneDisplay,
       instagramHandle: menuPayload.appearance.instagramHandle,
     },
     availablePaymentMethods,
     categories,
+    attributes,
+    collections,
     products: shopProducts,
     generatedAt: new Date().toISOString(),
   };
@@ -1595,6 +1672,33 @@ export async function buildPublicShopCatalog(
 // 5. ERP Customer Sync Helper (Zero Duplicate Customer Directory)
 // ---------------------------------------------------------------------------
 
+export function invalidateCustomerReconcileCache(branchId?: string): void {
+  const safe = String(branchId || '').trim();
+  if (safe) {
+    for (const key of Array.from(reconcileLastRunByBranch.keys())) {
+      if (key === safe || key.startsWith(`${safe}::`)) {
+        reconcileLastRunByBranch.delete(key);
+      }
+    }
+  } else {
+    reconcileLastRunByBranch.clear();
+  }
+}
+
+function resolveTargetPeriodId(periods: any[], preferredPeriodId?: string): string {
+  const pref = String(preferredPeriodId || '').trim();
+  if (pref && periods.some((p) => p && String(p.id) === pref)) {
+    return pref;
+  }
+  const explicitActive = [...periods].reverse().find((p) => p && p.isActive === true);
+  if (explicitActive?.id) return String(explicitActive.id);
+  const nonInactive = [...periods].reverse().find((p) => p && p.isActive !== false);
+  if (nonInactive?.id) return String(nonInactive.id);
+  const last = periods[periods.length - 1];
+  if (last?.id) return String(last.id);
+  return pref || 'p-1';
+}
+
 export async function upsertCanonicalErpCustomer(
   branchId: string,
   params: {
@@ -1603,10 +1707,13 @@ export async function upsertCanonicalErpCustomer(
     address?: string;
     source?: 'online_store' | 'in_store';
     hasOnlineAccount?: boolean;
+    preferredPeriodId?: string;
   }
 ): Promise<string | undefined> {
   if (!isPostgresModeActive()) return undefined;
   try {
+    const resolvedBranch = await resolveBranchRecord(branchId);
+    const safeBranch = resolvedBranch.id;
     const systemActor = {
       id: 'system-online-store',
       username: 'online_store',
@@ -1618,13 +1725,10 @@ export async function upsertCanonicalErpCustomer(
       is2FA: false,
       isActive: true,
     };
-    const loaded = await loadCollectionsFromPg(systemActor, ['periods', 'customers'], branchId);
+    const loaded = await loadCollectionsFromPg(systemActor, ['periods', 'customers'], safeBranch);
     const periods = Array.isArray(loaded.collections.periods) ? (loaded.collections.periods as any[]) : [];
     const customers = Array.isArray(loaded.collections.customers) ? (loaded.collections.customers as any[]) : [];
-    const activePeriod =
-      [...periods].reverse().find((p) => p && p.isActive !== false) ||
-      periods[periods.length - 1];
-    const activePeriodId = String(activePeriod?.id || 'period-1');
+    const activePeriodId = resolveTargetPeriodId(periods, params.preferredPeriodId);
 
     const normMobile = normalizeIranianMobile(params.mobile);
     if (!normMobile) return undefined;
@@ -1636,18 +1740,20 @@ export async function upsertCanonicalErpCustomer(
     const matchingCustomers = customers.filter(
       (c) => c && normalizeIranianMobile(c.phone) === normMobile
     );
-    const matched =
-      matchingCustomers.find((c) => c.periodId === activePeriodId) ||
-      matchingCustomers[matchingCustomers.length - 1];
+    const matchedInActive = matchingCustomers.find((c) => String(c.periodId || '') === activePeriodId);
+    const matchedAny = matchingCustomers[matchingCustomers.length - 1];
 
-    if (matched) {
+    const upserts: Array<{ id: string; data: any }> = [];
+    let primaryCustomerId: string | undefined;
+
+    if (matchedInActive) {
       const existingSource: 'in_store' | 'online_store' | 'both' =
-        matched.customerSource ||
-        (String(matched.id || '').startsWith('cust-onl-') ||
-        String(matched.notes || '').includes('فروشگاه آنلاین') ||
-        String(matched.notes || '').includes('آنلاین') ||
-        String(matched.name || '').startsWith('مشتری آنلاین') ||
-        matched.hasOnlineAccount
+        matchedInActive.customerSource ||
+        (String(matchedInActive.id || '').startsWith('cust-onl-') ||
+        String(matchedInActive.notes || '').includes('فروشگاه آنلاین') ||
+        String(matchedInActive.notes || '').includes('آنلاین') ||
+        String(matchedInActive.name || '').startsWith('مشتری آنلاین') ||
+        matchedInActive.hasOnlineAccount
           ? 'online_store'
           : 'in_store');
 
@@ -1658,7 +1764,7 @@ export async function upsertCanonicalErpCustomer(
         nextSource = 'both';
       }
 
-      const curName = String(matched.name || '').trim();
+      const curName = String(matchedInActive.name || '').trim();
       const curNameIsPlaceholder =
         !curName ||
         normalizeIranianMobile(curName) === normMobile ||
@@ -1667,108 +1773,130 @@ export async function upsertCanonicalErpCustomer(
       const nextName =
         curNameIsPlaceholder && incomingName.length >= 2 && normalizeIranianMobile(incomingName) !== normMobile
           ? incomingName
-          : curName || incomingName || normMobile;
+          : curName || incomingName || `مشتری آنلاین ${normMobile}`;
 
-      const nextAddress = String(matched.address || '').trim() || incomingAddr;
-      const nextHasOnline = Boolean(matched.hasOnlineAccount || markOnlineAccount);
+      const nextAddress = String(matchedInActive.address || '').trim() || incomingAddr;
+      const nextHasOnline = Boolean(matchedInActive.hasOnlineAccount || markOnlineAccount);
 
       const changed =
-        matched.customerSource !== nextSource ||
-        Boolean(matched.hasOnlineAccount) !== nextHasOnline ||
+        matchedInActive.customerSource !== nextSource ||
+        Boolean(matchedInActive.hasOnlineAccount) !== nextHasOnline ||
         nextName !== curName ||
-        nextAddress !== String(matched.address || '').trim();
+        nextAddress !== String(matchedInActive.address || '').trim();
 
       if (changed) {
-        const updatedCustomer = {
-          ...matched,
-          name: nextName,
-          address: nextAddress,
-          customerSource: nextSource,
-          hasOnlineAccount: nextHasOnline,
-        };
-        await syncCollectionsDeltaToPg(
-          systemActor,
-          {},
-          loaded.versions,
-          undefined,
-          {
-            customers: {
-              upserts: [{ id: String(matched.id), data: updatedCustomer }],
-              deletes: [],
-            },
+        upserts.push({
+          id: String(matchedInActive.id),
+          data: {
+            ...matchedInActive,
+            name: nextName,
+            address: nextAddress,
+            customerSource: nextSource,
+            hasOnlineAccount: nextHasOnline,
           },
-          branchId
-        );
+        });
       }
-      return String(matched.id);
+      primaryCustomerId = String(matchedInActive.id);
+    } else {
+      // Create a record specifically in the active fiscal period (even if customer existed in an older period)
+      const numericCodes = customers
+        .map((c) => parseInt(String(c?.code || '').replace(/\D/g, ''), 10))
+        .filter((n) => Number.isFinite(n) && n > 0);
+      const nextCode = matchedAny?.code || `C-${(numericCodes.length > 0 ? Math.max(...numericCodes) : 1000) + 1}`;
+      const newId = `cust-onl-${crypto.randomUUID().slice(0, 8)}`;
+
+      const carryName = String(matchedAny?.name || '').trim();
+      const carryIsPlaceholder =
+        !carryName ||
+        normalizeIranianMobile(carryName) === normMobile ||
+        carryName.startsWith('مشتری آنلاین') ||
+        carryName === 'مشتری فروشگاه آنلاین';
+      const resolvedNewName =
+        incomingName.length >= 2 && normalizeIranianMobile(incomingName) !== normMobile
+          ? incomingName
+          : !carryIsPlaceholder
+            ? carryName
+            : `مشتری آنلاین ${normMobile}`;
+
+      const existingSource: 'in_store' | 'online_store' | 'both' =
+        matchedAny?.customerSource === 'in_store' && incomingSource === 'online_store'
+          ? 'both'
+          : matchedAny?.customerSource === 'both'
+            ? 'both'
+            : incomingSource;
+
+      const newCustomer = {
+        id: newId,
+        periodId: activePeriodId,
+        code: nextCode,
+        name: resolvedNewName,
+        type: matchedAny?.type || 'حقیقی',
+        customerSource: existingSource,
+        hasOnlineAccount: markOnlineAccount || Boolean(matchedAny?.hasOnlineAccount),
+        phone: normMobile,
+        address: incomingAddr || String(matchedAny?.address || '').trim(),
+        creditLimit: Number(matchedAny?.creditLimit || 0),
+        discountPercent: Number(matchedAny?.discountPercent || 0),
+        isActive: true,
+        status: 'active',
+        notes: matchedAny?.notes || 'ثبت‌شده به‌صورت خودکار از فروشگاه آنلاین گاتان',
+        createdAt: new Date().toISOString(),
+      };
+
+      upserts.push({ id: newId, data: newCustomer });
+      primaryCustomerId = newId;
     }
 
-    const numericCodes = customers
-      .map((c) => parseInt(String(c?.code || '').replace(/\D/g, ''), 10))
-      .filter((n) => Number.isFinite(n) && n > 0);
-    const nextCode = `C-${(numericCodes.length > 0 ? Math.max(...numericCodes) : 1000) + 1}`;
-    const newId = `cust-onl-${crypto.randomUUID().slice(0, 8)}`;
-
-    const resolvedNewName =
-      incomingName && normalizeIranianMobile(incomingName) !== normMobile
-        ? incomingName
-        : `مشتری آنلاین ${normMobile}`;
-
-    const newCustomer = {
-      id: newId,
-      periodId: activePeriodId,
-      code: nextCode,
-      name: resolvedNewName,
-      type: 'حقیقی',
-      customerSource: incomingSource,
-      hasOnlineAccount: markOnlineAccount,
-      phone: normMobile,
-      address: incomingAddr,
-      creditLimit: 0,
-      discountPercent: 0,
-      isActive: true,
-      status: 'active',
-      notes: 'ثبت‌شده به‌صورت خودکار از فروشگاه آنلاین گاتان',
-      createdAt: new Date().toISOString(),
-    };
-
-    await syncCollectionsDeltaToPg(
-      systemActor,
-      {},
-      loaded.versions,
-      undefined,
-      {
-        customers: {
-          upserts: [{ id: newId, data: newCustomer }],
-          deletes: [],
+    if (upserts.length > 0) {
+      await syncCollectionsDeltaToPg(
+        systemActor,
+        {},
+        loaded.versions,
+        undefined,
+        {
+          customers: {
+            upserts,
+            deletes: [],
+          },
         },
-      },
-      branchId
-    );
+        safeBranch
+      );
+      invalidateCustomerReconcileCache(safeBranch);
+    }
 
-    return newId;
-  } catch {
+    return primaryCustomerId;
+  } catch (err) {
+    console.error('[OnlineStore] upsertCanonicalErpCustomer failed:', err);
     return undefined;
   }
 }
 
 const reconcileLastRunByBranch = new Map<string, number>();
 const reconcileInFlightByBranch = new Map<string, Promise<void>>();
-const RECONCILE_TTL_MS = 20_000;
+const RECONCILE_TTL_MS = 15_000;
 
 /**
  * Ensures all verified online store accounts, online orders, and CRM online-shop records
- * are present in ERP `customers` and accurately tagged with `customerSource: 'online_store'`
- * (or `'both'` only when the customer also has genuine in-store activity).
+ * are present in ERP `customers` for the active/requested period and accurately tagged
+ * with `customerSource: 'online_store'` (or `'both'` when also active in-store).
  */
-export async function reconcileOnlineStoreCustomersInErp(branchId?: string): Promise<void> {
+export async function reconcileOnlineStoreCustomersInErp(
+  branchId?: string,
+  preferredPeriodId?: string
+): Promise<void> {
   if (!isPostgresModeActive()) return;
-  const safeBranch = String(branchId || DEFAULT_BRANCH_ID).trim() || DEFAULT_BRANCH_ID;
+  let safeBranch = String(branchId || DEFAULT_BRANCH_ID).trim() || DEFAULT_BRANCH_ID;
+  try {
+    safeBranch = (await resolveBranchRecord(safeBranch)).id;
+  } catch {
+    // fallback to provided id
+  }
+  const cacheKey = `${safeBranch}::${String(preferredPeriodId || '').trim()}`;
   const now = Date.now();
-  const lastRun = reconcileLastRunByBranch.get(safeBranch) || 0;
+  const lastRun = reconcileLastRunByBranch.get(cacheKey) || 0;
   if (now - lastRun < RECONCILE_TTL_MS) return;
 
-  const existingPromise = reconcileInFlightByBranch.get(safeBranch);
+  const existingPromise = reconcileInFlightByBranch.get(cacheKey);
   if (existingPromise) {
     await existingPromise;
     return;
@@ -1776,7 +1904,7 @@ export async function reconcileOnlineStoreCustomersInErp(branchId?: string): Pro
 
   const runPromise = (async () => {
     try {
-      reconcileLastRunByBranch.set(safeBranch, Date.now());
+      reconcileLastRunByBranch.set(cacheKey, Date.now());
 
       const onlineMap = new Map<
         string,
@@ -1836,8 +1964,16 @@ export async function reconcileOnlineStoreCustomersInErp(branchId?: string): Pro
              WHERE mobile_verified = TRUE`
           );
           for (const r of accRes.rows) {
-            const defBranch = String(r.default_branch_id || '').trim();
-            if (defBranch && defBranch !== safeBranch && safeBranch !== DEFAULT_BRANCH_ID) {
+            const rawDefBranch = String(r.default_branch_id || '').trim();
+            let resolvedDefBranch = rawDefBranch;
+            if (rawDefBranch && rawDefBranch !== safeBranch) {
+              try {
+                resolvedDefBranch = (await resolveBranchRecord(rawDefBranch)).id;
+              } catch {
+                // ignore
+              }
+            }
+            if (resolvedDefBranch && resolvedDefBranch !== safeBranch && safeBranch !== DEFAULT_BRANCH_ID) {
               continue;
             }
             const addrs = Array.isArray(r.saved_addresses_json) ? r.saved_addresses_json : [];
@@ -1918,12 +2054,8 @@ export async function reconcileOnlineStoreCustomersInErp(branchId?: string): Pro
         ? (loaded.collections.customerProductionOrders as any[])
         : [];
 
-      const activePeriod =
-        [...periods].reverse().find((p) => p && p.isActive !== false) ||
-        periods[periods.length - 1];
-      const activePeriodId = String(activePeriod?.id || 'period-1');
+      const activePeriodId = resolveTargetPeriodId(periods, preferredPeriodId);
 
-      // Identify customer IDs with genuine non-online in-store production orders
       const inStoreOrderCustomerIds = new Set<string>();
       for (const po of prodOrders) {
         if (!po || !po.customerId) continue;
@@ -1951,85 +2083,99 @@ export async function reconcileOnlineStoreCustomersInErp(branchId?: string): Pro
 
       for (const [normMobile, info] of onlineMap.entries()) {
         const matchedList = customersByMobile.get(normMobile) || [];
-        if (matchedList.length > 0) {
-          for (const matched of matchedList) {
-            const isOnlineOriginated =
-              String(matched.id || '').startsWith('cust-onl-') ||
-              String(matched.notes || '').includes('فروشگاه آنلاین') ||
-              String(matched.notes || '').includes('آنلاین') ||
-              String(matched.name || '').startsWith('مشتری آنلاین') ||
-              Boolean(matched.hasOnlineAccount);
+        const hasRecordInTargetPeriod = matchedList.some(
+          (m) => String(m.periodId || '') === activePeriodId
+        );
 
-            const hasInStoreActivity =
-              inStoreOrderCustomerIds.has(String(matched.id)) ||
-              Boolean(matched.accountingCode) ||
-              Number(matched.creditLimit || 0) > 0;
+        for (const matched of matchedList) {
+          const isOnlineOriginated =
+            String(matched.id || '').startsWith('cust-onl-') ||
+            String(matched.notes || '').includes('فروشگاه آنلاین') ||
+            String(matched.notes || '').includes('آنلاین') ||
+            String(matched.name || '').startsWith('مشتری آنلاین') ||
+            Boolean(matched.hasOnlineAccount);
 
-            let nextSource: 'in_store' | 'online_store' | 'both';
-            if (matched.customerSource === 'online_store' || matched.customerSource === 'both') {
-              nextSource = matched.customerSource;
-            } else if (isOnlineOriginated || !hasInStoreActivity) {
-              nextSource = 'online_store';
-            } else {
-              nextSource = 'both';
-            }
+          const hasInStoreActivity =
+            inStoreOrderCustomerIds.has(String(matched.id)) ||
+            Boolean(matched.accountingCode) ||
+            Number(matched.creditLimit || 0) > 0;
 
-            const curName = String(matched.name || '').trim();
-            const curNameIsPlaceholder =
-              !curName ||
-              normalizeIranianMobile(curName) === normMobile ||
-              curName === 'مشتری فروشگاه آنلاین' ||
-              curName.startsWith('مشتری آنلاین');
-            const nextName =
-              curNameIsPlaceholder && info.name.length >= 2 && normalizeIranianMobile(info.name) !== normMobile
-                ? info.name
-                : curName || info.name || `مشتری آنلاین ${normMobile}`;
-            const nextAddress = String(matched.address || '').trim() || info.address;
-            const nextHasOnline = Boolean(matched.hasOnlineAccount || info.hasOnlineAccount);
-
-            const changed =
-              matched.customerSource !== nextSource ||
-              Boolean(matched.hasOnlineAccount) !== nextHasOnline ||
-              nextName !== curName ||
-              nextAddress !== String(matched.address || '').trim();
-
-            if (changed) {
-              upserts.push({
-                id: String(matched.id),
-                data: {
-                  ...matched,
-                  name: nextName,
-                  address: nextAddress,
-                  customerSource: nextSource,
-                  hasOnlineAccount: nextHasOnline,
-                },
-              });
-            }
+          let nextSource: 'in_store' | 'online_store' | 'both';
+          if (matched.customerSource === 'online_store' || matched.customerSource === 'both') {
+            nextSource = matched.customerSource;
+          } else if (isOnlineOriginated || !hasInStoreActivity) {
+            nextSource = 'online_store';
+          } else {
+            nextSource = 'both';
           }
-        } else {
+
+          const curName = String(matched.name || '').trim();
+          const curNameIsPlaceholder =
+            !curName ||
+            normalizeIranianMobile(curName) === normMobile ||
+            curName === 'مشتری فروشگاه آنلاین' ||
+            curName.startsWith('مشتری آنلاین');
+          const nextName =
+            curNameIsPlaceholder && info.name.length >= 2 && normalizeIranianMobile(info.name) !== normMobile
+              ? info.name
+              : curName || info.name || `مشتری آنلاین ${normMobile}`;
+          const nextAddress = String(matched.address || '').trim() || info.address;
+          const nextHasOnline = Boolean(matched.hasOnlineAccount || info.hasOnlineAccount);
+
+          const changed =
+            matched.customerSource !== nextSource ||
+            Boolean(matched.hasOnlineAccount) !== nextHasOnline ||
+            nextName !== curName ||
+            nextAddress !== String(matched.address || '').trim();
+
+          if (changed) {
+            upserts.push({
+              id: String(matched.id),
+              data: {
+                ...matched,
+                name: nextName,
+                address: nextAddress,
+                customerSource: nextSource,
+                hasOnlineAccount: nextHasOnline,
+              },
+            });
+          }
+        }
+
+        // Always guarantee a customer record exists in the active/requested fiscal period
+        if (!hasRecordInTargetPeriod) {
+          const carry = matchedList[matchedList.length - 1];
           maxCodeNum += 1;
           const newId = `cust-onl-${crypto.randomUUID().slice(0, 8)}`;
+          const carryName = String(carry?.name || '').trim();
+          const carryIsPlaceholder =
+            !carryName ||
+            normalizeIranianMobile(carryName) === normMobile ||
+            carryName.startsWith('مشتری آنلاین') ||
+            carryName === 'مشتری فروشگاه آنلاین';
           const resolvedName =
             info.name && normalizeIranianMobile(info.name) !== normMobile
               ? info.name
-              : `مشتری آنلاین ${normMobile}`;
+              : !carryIsPlaceholder
+                ? carryName
+                : `مشتری آنلاین ${normMobile}`;
           upserts.push({
             id: newId,
             data: {
               id: newId,
               periodId: activePeriodId,
-              code: `C-${maxCodeNum}`,
+              code: carry?.code || `C-${maxCodeNum}`,
               name: resolvedName,
-              type: 'حقیقی',
-              customerSource: 'online_store',
-              hasOnlineAccount: info.hasOnlineAccount,
+              type: carry?.type || 'حقیقی',
+              customerSource: carry?.customerSource === 'in_store' ? 'both' : carry?.customerSource || 'online_store',
+              hasOnlineAccount: info.hasOnlineAccount || Boolean(carry?.hasOnlineAccount),
               phone: normMobile,
-              address: info.address,
-              creditLimit: 0,
-              discountPercent: 0,
+              address: info.address || String(carry?.address || '').trim(),
+              creditLimit: Number(carry?.creditLimit || 0),
+              discountPercent: Number(carry?.discountPercent || 0),
               isActive: true,
               status: 'active',
-              notes: 'ثبت‌شده به‌صورت خودکار از فروشگاه آنلاین گاتان',
+              notes: carry?.notes || 'ثبت‌شده به‌صورت خودکار از فروشگاه آنلاین گاتان',
               createdAt: new Date().toISOString(),
             },
           });
@@ -2051,14 +2197,14 @@ export async function reconcileOnlineStoreCustomersInErp(branchId?: string): Pro
           safeBranch
         );
       }
-    } catch {
-      // Non-fatal: never interrupt ERP database loading
+    } catch (err) {
+      console.error('[OnlineStore] reconcileOnlineStoreCustomersInErp failed:', err);
     } finally {
-      reconcileInFlightByBranch.delete(safeBranch);
+      reconcileInFlightByBranch.delete(cacheKey);
     }
   })();
 
-  reconcileInFlightByBranch.set(safeBranch, runPromise);
+  reconcileInFlightByBranch.set(cacheKey, runPromise);
   await runPromise;
 }
 
@@ -2178,6 +2324,7 @@ export interface CreateOnlineOrderInput {
   customerLat?: number | null;
   customerLng?: number | null;
   requestedSlot?: string;
+  promoCode?: string;
   marketingSmsOptIn?: boolean;
   items: Array<{
     productId: string;
@@ -2422,7 +2569,30 @@ export async function createOnlineOrder(
   }
 
   const packagingFeeRial = toSafeIntegerRial(settings.packagingFeeRial) + itemsPackagingFeeRial;
-  const totalRial = subtotalRial + deliveryFeeRial + packagingFeeRial;
+
+  // Authoritative server-side promo code validation (never trust client-computed discounts)
+  let appliedPromoId = '';
+  let appliedPromoCode = '';
+  let discountRial = 0;
+  if (input.promoCode && String(input.promoCode).trim()) {
+    if (settings.allowPromoCodes === false) {
+      throw new Error('استفاده از کد تخفیف در حال حاضر برای این شعبه غیرفعال است.');
+    }
+    const promoCheck = await validatePromoCodeForBranch(
+      safeBranch,
+      String(input.promoCode),
+      subtotalRial,
+      customerMobile
+    );
+    if (!promoCheck.valid || !promoCheck.promo) {
+      throw new Error(promoCheck.messageFa || 'کد تخفیف واردشده معتبر نیست.');
+    }
+    appliedPromoId = promoCheck.promo.id;
+    appliedPromoCode = promoCheck.code;
+    discountRial = toSafeIntegerRial(promoCheck.discountRial);
+  }
+
+  const totalRial = Math.max(0, subtotalRial + deliveryFeeRial + packagingFeeRial - discountRial);
 
   const isGatewayMethod = input.paymentMethod === 'zarinpal' || input.paymentMethod === 'idpay';
   const initialOrderStatus: OnlineOrderStatus = isGatewayMethod ? 'pending_payment' : 'new';
@@ -2536,7 +2706,8 @@ export async function createOnlineOrder(
       subtotalRial,
       deliveryFeeRial,
       packagingFeeRial,
-      discountRial: 0,
+      discountRial,
+      promoCode: appliedPromoCode || undefined,
       totalRial,
       stockReserved: true,
       reservationExpiresAt,
@@ -2583,6 +2754,15 @@ export async function createOnlineOrder(
     store.orders.set(orderId, { ...createdOrder, trackingTokenHash, idempotencyKey });
     if (createdOrder.delivery) {
       store.deliveries.set(orderId, createdOrder.delivery);
+    }
+    if (appliedPromoId && appliedPromoCode && discountRial > 0) {
+      await recordPromoRedemption(safeBranch, {
+        promoId: appliedPromoId,
+        code: appliedPromoCode,
+        orderId,
+        customerMobile,
+        discountRial,
+      }).catch(() => {});
     }
 
     // Update CRM extension
@@ -2694,10 +2874,10 @@ export async function createOnlineOrder(
            delivery_zone_id, delivery_zone_name, delivery_address, delivery_notes,
            customer_lat, customer_lng, delivery_distance_km, delivery_estimated_minutes,
            requested_slot,
-           subtotal_rial, delivery_fee_rial, packaging_fee_rial, discount_rial, total_rial,
+           subtotal_rial, delivery_fee_rial, packaging_fee_rial, discount_rial, promo_code, total_rial,
            stock_reserved, reservation_expires_at
          ) VALUES (
-           $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,0,$28,TRUE,$29
+           $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,TRUE,$31
          )`,
         [
           orderId,
@@ -2727,10 +2907,26 @@ export async function createOnlineOrder(
           subtotalRial,
           deliveryFeeRial,
           packagingFeeRial,
+          discountRial,
+          appliedPromoCode || null,
           totalRial,
           reservationExpiresAt || null,
         ]
       );
+
+      if (appliedPromoId && discountRial > 0) {
+        await recordPromoRedemption(
+          safeBranch,
+          {
+            promoId: appliedPromoId,
+            code: appliedPromoCode,
+            orderId,
+            customerMobile,
+            discountRial,
+          },
+          client
+        );
+      }
 
       for (let i = 0; i < builtItems.length; i++) {
         const bi = builtItems[i];

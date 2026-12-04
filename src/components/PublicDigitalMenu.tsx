@@ -9,15 +9,18 @@
 
 import React, { useEffect, useMemo, useState, useCallback, useRef } from 'react';
 import { motion, AnimatePresence, MotionConfig } from 'motion/react';
-import { Search, X, RefreshCw, ArrowUpLeft, ArrowUpRight, ShoppingBag } from 'lucide-react';
+import { Search, X, RefreshCw, ArrowUpLeft, ArrowUpRight, ShoppingBag, Leaf, Sparkles, RotateCcw } from 'lucide-react';
 import {
   ALLERGEN_OPTIONS,
   DIETARY_OPTIONS,
   buildPublicDigitalMenuPayload,
   type DigitalMenuLanguage,
+  type PublicCatalogAttribute,
+  type PublicCatalogCollection,
   type PublicDigitalMenuPayload,
   type PublicMenuCategory,
   type PublicMenuProduct,
+  type PublicMenuSubcategory,
 } from '../shared/digitalMenu';
 import { fetchPublicDigitalMenu } from '../services/postgresSyncService';
 import { getLocalBranches, loadDatabaseAsync } from '../db';
@@ -31,6 +34,7 @@ import {
   deriveEditorialTheme,
   resolveCategoryStudioArtwork,
 } from './PublicEditorialVisuals';
+import { GattanBrandLockup, GattanBrandMark } from './GattanBrandMark';
 import { OfflineStatusBanner, PWAInstallButton } from './ui/PWAInstallButton';
 import {
   ROUTE_SEO_DEFAULTS,
@@ -80,6 +84,11 @@ const UI_COPY = {
     viewDetails: 'جزئیات',
     itemsCountSuffix: 'محصول',
     exploreMenu: 'مشاهده منو',
+    allInCategoryPrefix: 'همه محصولات',
+    collectionsHeading: 'مجموعه‌ها و پیشنهادهای مصرف',
+    allCollections: 'همه مجموعه‌ها',
+    clearFilters: 'پاک کردن فیلترها',
+    collectionsTitle: 'مجموعه‌ها',
   },
   en: {
     allCategories: 'All',
@@ -117,6 +126,11 @@ const UI_COPY = {
     viewDetails: 'Details',
     itemsCountSuffix: 'items',
     exploreMenu: 'Explore Menu',
+    allInCategoryPrefix: 'All in',
+    collectionsHeading: 'Curated Selections',
+    allCollections: 'All selections',
+    clearFilters: 'Clear filters',
+    collectionsTitle: 'Collections',
   },
 } as const;
 
@@ -155,13 +169,31 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [lang, setLang] = useState<DigitalMenuLanguage>(() => getSavedLanguage() || 'fa');
-  const [selectedCategoryId, setSelectedCategoryId] = useState<string>('all');
+  const initialQueryParams = useMemo(() => {
+    const raw = typeof window !== 'undefined' ? window.location.search : '';
+    const sp = new URLSearchParams(raw);
+    const readSafe = (key: string) => (sp.get(key) || '').trim().slice(0, 80);
+    const cat = readSafe('cat') || 'all';
+    const sub = cat !== 'all' ? readSafe('sub') || 'all' : 'all';
+    const col = readSafe('col') || 'all';
+    const attrs = (sp.get('attr') || '')
+      .split(',')
+      .map((s) => s.trim().slice(0, 80))
+      .filter(Boolean)
+      .slice(0, 12);
+    return { cat, sub, col, attrs };
+  }, []);
+
+  const [selectedCategoryId, setSelectedCategoryId] = useState<string>(initialQueryParams.cat);
+  const [selectedSubcategoryId, setSelectedSubcategoryId] = useState<string>(initialQueryParams.sub);
+  const [selectedCollectionId, setSelectedCollectionId] = useState<string>(initialQueryParams.col);
+  const [selectedAttributeIds, setSelectedAttributeIds] = useState<string[]>(initialQueryParams.attrs);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [activeProduct, setActiveProduct] = useState<PublicMenuProduct | null>(null);
-  const [coverFailed, setCoverFailed] = useState(false);
-  const [logoFailed, setLogoFailed] = useState(false);
+  const [coverStage, setCoverStage] = useState<'custom' | 'stitch' | 'local'>('custom');
   const [failedProductImages, setFailedProductImages] = useState<Record<string, boolean>>({});
+  const [failedStitchImages, setFailedStitchImages] = useState<Record<string, boolean>>({});
   const [failedFallbackImages, setFailedFallbackImages] = useState<Record<string, boolean>>({});
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -213,17 +245,8 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
   }, [loadMenu]);
 
   const theme = useMemo(
-    () =>
-      deriveEditorialTheme(
-        menu?.appearance.backgroundColor || '#F7F3EC',
-        menu?.appearance.primaryColor || '#2D1F17',
-        menu?.appearance.secondaryColor || '#A9713D'
-      ),
-    [
-      menu?.appearance.backgroundColor,
-      menu?.appearance.primaryColor,
-      menu?.appearance.secondaryColor,
-    ]
+    () => deriveEditorialTheme('#F7F1E7', '#493126', '#B98250'),
+    []
   );
 
   // Isolate /menu completely from ERP dark/light global overrides & sync document body canvas
@@ -267,7 +290,7 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
         items: catItems.map((item) => ({
           name: item.nameFa || item.nameEn,
           description: item.descriptionFa || undefined,
-          priceRial: menu?.appearance.showPrices ? item.priceRial : undefined,
+          priceRial: menu?.appearance.showPrices ? item.priceRials : undefined,
           isAvailable: item.isAvailable,
         })),
       };
@@ -330,11 +353,26 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
 
   const handleSelectCategory = (catId: string) => {
     setSelectedCategoryId(catId);
+    setSelectedSubcategoryId('all');
     const btn = tabButtonRefs.current[catId];
     if (btn) {
       btn.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
     }
   };
+
+  const handleToggleAttribute = useCallback((attrId: string) => {
+    setSelectedAttributeIds((prev) =>
+      prev.includes(attrId) ? prev.filter((id) => id !== attrId) : [...prev, attrId]
+    );
+  }, []);
+
+  const resetAllFilters = useCallback(() => {
+    setSearchQuery('');
+    setSelectedCategoryId('all');
+    setSelectedSubcategoryId('all');
+    setSelectedCollectionId('all');
+    setSelectedAttributeIds([]);
+  }, []);
 
   const t = UI_COPY[lang];
   const isRtl = lang === 'fa';
@@ -400,14 +438,187 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
     return map;
   }, [menu]);
 
+  const subcategoryMap = useMemo(() => {
+    const map = new Map<string, PublicMenuSubcategory>();
+    if (menu) {
+      for (const c of menu.categories) {
+        for (const s of c.subcategories || []) map.set(s.id, s);
+      }
+    }
+    return map;
+  }, [menu]);
+
+  const attributeMap = useMemo(() => {
+    const map = new Map<string, PublicCatalogAttribute>();
+    if (menu) {
+      for (const a of menu.attributes || []) map.set(a.id, a);
+    }
+    return map;
+  }, [menu]);
+
+  const collectionMap = useMemo(() => {
+    const map = new Map<string, PublicCatalogCollection>();
+    if (menu) {
+      for (const col of menu.collections || []) map.set(col.id, col);
+    }
+    return map;
+  }, [menu]);
+
+  const getSubcategoryTitle = useCallback(
+    (sub: PublicMenuSubcategory) => (lang === 'en' ? sub.nameEn || sub.nameFa : sub.nameFa),
+    [lang]
+  );
+
+  const getSubcategoryDesc = useCallback(
+    (sub: PublicMenuSubcategory) => (lang === 'en' ? sub.descriptionEn || '' : sub.descriptionFa || ''),
+    [lang]
+  );
+
+  const getAttributeTitle = useCallback(
+    (attrId: string) => {
+      const def = attributeMap.get(attrId);
+      if (def) return lang === 'en' ? def.labelEn || def.labelFa : def.labelFa;
+      return getDietaryLabel(attrId, lang);
+    },
+    [attributeMap, lang]
+  );
+
+  const getAttributeDesc = useCallback(
+    (attr: PublicCatalogAttribute) =>
+      lang === 'en' ? attr.descriptionEn || attr.descriptionFa || '' : attr.descriptionFa || '',
+    [lang]
+  );
+
+  const getCollectionTitle = useCallback(
+    (col: PublicCatalogCollection) => (lang === 'en' ? col.titleEn || col.titleFa : col.titleFa),
+    [lang]
+  );
+
+  const getCollectionDesc = useCallback(
+    (col: PublicCatalogCollection) =>
+      lang === 'en' ? col.descriptionEn || col.descriptionFa || '' : col.descriptionFa || '',
+    [lang]
+  );
+
+  // Sanitize filter IDs when menu payload loads
+  useEffect(() => {
+    if (!menu) return;
+    if (selectedCategoryId !== 'all') {
+      const cat = menu.categories.find((c) => c.id === selectedCategoryId);
+      if (!cat) {
+        setSelectedCategoryId('all');
+        setSelectedSubcategoryId('all');
+      } else if (
+        selectedSubcategoryId !== 'all' &&
+        !(cat.subcategories || []).some((s) => s.id === selectedSubcategoryId)
+      ) {
+        setSelectedSubcategoryId('all');
+      }
+    } else if (selectedSubcategoryId !== 'all') {
+      setSelectedSubcategoryId('all');
+    }
+    if (
+      selectedCollectionId !== 'all' &&
+      !(menu.collections || []).some((c) => c.id === selectedCollectionId)
+    ) {
+      setSelectedCollectionId('all');
+    }
+    const validAttrs = new Set((menu.attributes || []).map((a) => a.id));
+    setSelectedAttributeIds((prev) => {
+      const next = prev.filter((id) => validAttrs.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [menu, selectedCategoryId, selectedSubcategoryId, selectedCollectionId]);
+
+  // Gently reflect active menu filters into URL query string
+  useEffect(() => {
+    if (typeof window === 'undefined' || !menu) return;
+    try {
+      const url = new URL(window.location.href);
+      if (selectedCategoryId !== 'all') url.searchParams.set('cat', selectedCategoryId);
+      else url.searchParams.delete('cat');
+      if (selectedCategoryId !== 'all' && selectedSubcategoryId !== 'all') {
+        url.searchParams.set('sub', selectedSubcategoryId);
+      } else {
+        url.searchParams.delete('sub');
+      }
+      if (selectedCollectionId !== 'all') url.searchParams.set('col', selectedCollectionId);
+      else url.searchParams.delete('col');
+      if (selectedAttributeIds.length > 0) {
+        url.searchParams.set('attr', selectedAttributeIds.join(','));
+      } else {
+        url.searchParams.delete('attr');
+      }
+      const nextHref = `${url.pathname}${url.search}${url.hash}`;
+      const currHref = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+      if (nextHref !== currHref) {
+        window.history.replaceState(window.history.state, '', nextHref);
+      }
+    } catch {
+      // ignore history errors
+    }
+  }, [menu, selectedCategoryId, selectedSubcategoryId, selectedCollectionId, selectedAttributeIds]);
+
   const normalizedQuery = searchQuery.trim().toLowerCase();
+
+  const hasActiveFilters = useMemo(
+    () =>
+      Boolean(normalizedQuery) ||
+      selectedCategoryId !== 'all' ||
+      selectedSubcategoryId !== 'all' ||
+      selectedCollectionId !== 'all' ||
+      selectedAttributeIds.length > 0,
+    [
+      normalizedQuery,
+      selectedCategoryId,
+      selectedSubcategoryId,
+      selectedCollectionId,
+      selectedAttributeIds,
+    ]
+  );
+
+  const selectedMainCategory = useMemo(
+    () => (selectedCategoryId !== 'all' ? categoryMap.get(selectedCategoryId) || null : null),
+    [selectedCategoryId, categoryMap]
+  );
+
+  // Single-subcategory simplification: hide redundant sub-bar if 0 subs or all products live in 1 sub
+  const visibleSubcategoryBar = useMemo(() => {
+    if (!selectedMainCategory) return null;
+    const subs = selectedMainCategory.subcategories || [];
+    if (subs.length === 0) return null;
+    if (subs.length === 1 && subs[0].productCount >= selectedMainCategory.productCount) {
+      return null;
+    }
+    return {
+      parent: selectedMainCategory,
+      subcategories: subs,
+    };
+  }, [selectedMainCategory]);
+
+  const activeCollectionObj = useMemo(
+    () => (selectedCollectionId !== 'all' ? collectionMap.get(selectedCollectionId) || null : null),
+    [selectedCollectionId, collectionMap]
+  );
 
   const filteredProducts = useMemo(() => {
     if (!menu) return [];
     return menu.products.filter((prod) => {
       if (selectedCategoryId !== 'all' && prod.categoryId !== selectedCategoryId) return false;
+      if (selectedSubcategoryId !== 'all' && prod.subcategoryId !== selectedSubcategoryId) return false;
+      if (selectedCollectionId !== 'all' && !(prod.collectionIds || []).includes(selectedCollectionId)) {
+        return false;
+      }
+      if (
+        selectedAttributeIds.length > 0 &&
+        !selectedAttributeIds.every((attrId) => prod.dietaryLabels.includes(attrId))
+      ) {
+        return false;
+      }
       if (!normalizedQuery) return true;
       const cat = categoryMap.get(prod.categoryId);
+      const sub = prod.subcategoryId ? subcategoryMap.get(prod.subcategoryId) : undefined;
+      const attrTexts = prod.dietaryLabels.map((id) => getAttributeTitle(id)).join(' ');
       const haystack = [
         prod.nameFa,
         prod.nameEn,
@@ -415,21 +626,48 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
         prod.descriptionEn,
         cat?.nameFa || '',
         cat?.nameEn || '',
+        sub?.nameFa || '',
+        sub?.nameEn || '',
+        attrTexts,
       ]
         .join(' ')
         .toLowerCase();
       return haystack.includes(normalizedQuery);
     });
-  }, [menu, selectedCategoryId, normalizedQuery, categoryMap]);
+  }, [
+    menu,
+    selectedCategoryId,
+    selectedSubcategoryId,
+    selectedCollectionId,
+    selectedAttributeIds,
+    normalizedQuery,
+    categoryMap,
+    subcategoryMap,
+    getAttributeTitle,
+  ]);
 
   const featuredProducts = useMemo(() => {
     if (!menu || !menu.appearance.showFeaturedSection) return [];
-    if (normalizedQuery || selectedCategoryId !== 'all') return [];
+    if (hasActiveFilters) return [];
     return menu.products.filter((p) => p.featured);
-  }, [menu, normalizedQuery, selectedCategoryId]);
+  }, [menu, hasActiveFilters]);
 
   const groupedSections = useMemo(() => {
     if (!menu) return [];
+    if (selectedMainCategory && selectedSubcategoryId !== 'all') {
+      const sub = subcategoryMap.get(selectedSubcategoryId);
+      if (sub && filteredProducts.length > 0) {
+        return [
+          {
+            id: `${selectedMainCategory.id}:${sub.id}`,
+            title: `${getCategoryTitle(selectedMainCategory)} › ${getSubcategoryTitle(sub)}`,
+            description: getSubcategoryDesc(sub) || getCategoryDesc(selectedMainCategory),
+            products: filteredProducts,
+          },
+        ];
+      }
+    }
+
     const byCat = new Map<string, PublicMenuProduct[]>();
     for (const p of filteredProducts) {
       const key = p.categoryId || '__uncategorized__';
@@ -470,7 +708,18 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
     }
 
     return sections;
-  }, [menu, filteredProducts, getCategoryTitle, getCategoryDesc, lang]);
+  }, [
+    menu,
+    filteredProducts,
+    selectedMainCategory,
+    selectedSubcategoryId,
+    subcategoryMap,
+    getCategoryTitle,
+    getCategoryDesc,
+    getSubcategoryTitle,
+    getSubcategoryDesc,
+    lang,
+  ]);
 
   // Loading Skeleton
   if (loading) {
@@ -589,9 +838,18 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
   const cafeAddress = lang === 'en' ? menu.appearance.addressEn : menu.appearance.addressFa;
   const waiterNotice = lang === 'en' ? menu.appearance.waiterNoticeEn : menu.appearance.waiterNoticeFa;
   const resolvedCoverSrc =
-    menu.appearance.coverImageUrl && !coverFailed
+    coverStage === 'custom' && menu.appearance.coverImageUrl
       ? menu.appearance.coverImageUrl
-      : GATAN_STUDIO_ASSETS.shopHero;
+      : coverStage !== 'local'
+      ? GATAN_STUDIO_ASSETS.shopHero
+      : GATAN_STUDIO_ASSETS.shopHeroLocalFallback;
+
+  const handleCoverError = () => {
+    setCoverStage((prev) => {
+      if (prev === 'custom' && menu.appearance.coverImageUrl) return 'stitch';
+      return 'local';
+    });
+  };
 
   const renderProductVisual = (
     product: PublicMenuProduct,
@@ -604,19 +862,20 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
       `${product.nameFa} ${product.nameEn}`,
       `${cat?.nameFa || ''} ${cat?.nameEn || ''}`
     );
+    const stitchFailed = Boolean(failedStitchImages[product.id]);
     const fallbackFailed = Boolean(failedFallbackImages[product.id]);
 
     return (
       <div
         className={`relative ${aspectClass} w-full overflow-hidden`}
-        style={{ backgroundColor: theme.surfaceSoft }}
+        style={{ backgroundColor: '#F2E9DC' }}
       >
         {hasUploaded ? (
           <img
             src={product.imageUrl}
             alt={
               lang === 'en'
-                ? `${title} | Gatan Cafe Shiraz Menu`
+                ? `${title} | GATTAN Cafe Shiraz Menu`
                 : `${title} | منوی دیجیتال کافه گاتان شیراز`
             }
             loading="lazy"
@@ -625,65 +884,69 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
             onError={() =>
               setFailedProductImages((prev) => ({ ...prev, [product.id]: true }))
             }
-            className={`w-full h-full object-cover transition-transform duration-700 ease-out group-hover:scale-[1.055] ${
+            className={`w-full h-full object-cover transition-transform duration-700 ease-out group-hover:scale-[1.05] ${
+              !product.isAvailable ? 'grayscale-[45%]' : ''
+            }`}
+          />
+        ) : !stitchFailed ? (
+          <img
+            src={studioFallback.src}
+            alt={
+              lang === 'en'
+                ? `${title} | GATTAN Cafe Shiraz Menu`
+                : `${title} | منوی دیجیتال کافه گاتان شیراز`
+            }
+            loading="lazy"
+            decoding="async"
+            referrerPolicy="no-referrer"
+            onError={() =>
+              setFailedStitchImages((prev) => ({ ...prev, [product.id]: true }))
+            }
+            className={`w-full h-full object-cover transition-transform duration-700 ease-out group-hover:scale-[1.05] ${
               !product.isAvailable ? 'grayscale-[45%]' : ''
             }`}
           />
         ) : !fallbackFailed ? (
-          <>
-            <img
-              src={studioFallback.src}
-              alt={
-                lang === 'en'
-                  ? `${title} | Gatan Cafe Shiraz Menu`
-                  : `${title} | منوی دیجیتال کافه گاتان شیراز`
-              }
-              loading="lazy"
-              decoding="async"
-              referrerPolicy="no-referrer"
-              onError={() =>
-                setFailedFallbackImages((prev) => ({ ...prev, [product.id]: true }))
-              }
-              className={`w-full h-full object-cover transition-transform duration-700 ease-out group-hover:scale-[1.055] ${
-                !product.isAvailable ? 'grayscale-[45%]' : 'brightness-[0.96] contrast-[0.98]'
-              }`}
-            />
-            <div
-              className="absolute inset-0 pointer-events-none"
-              style={{
-                background:
-                  'linear-gradient(180deg, rgba(28,19,14,0.03) 0%, rgba(28,19,14,0.28) 100%)',
-              }}
-            />
-          </>
+          <img
+            src={studioFallback.fallbackSrc}
+            alt={
+              lang === 'en'
+                ? `${title} | GATTAN Cafe Shiraz Menu`
+                : `${title} | منوی دیجیتال کافه گاتان شیراز`
+            }
+            loading="lazy"
+            decoding="async"
+            referrerPolicy="no-referrer"
+            onError={() =>
+              setFailedFallbackImages((prev) => ({ ...prev, [product.id]: true }))
+            }
+            className={`w-full h-full object-cover transition-transform duration-700 ease-out group-hover:scale-[1.05] ${
+              !product.isAvailable ? 'grayscale-[45%]' : ''
+            }`}
+          />
         ) : (
-          <div
-            className="w-full h-full flex flex-col items-center justify-center px-6 text-center select-none"
-            style={{
-              background: `linear-gradient(145deg, ${theme.placeholderStart} 0%, ${theme.placeholderEnd} 100%)`,
-            }}
-          >
-            <GatanWheatEmblem className="w-9 h-9 opacity-40" color={theme.accent} />
+          <div className="w-full h-full flex flex-col items-center justify-center px-6 text-center select-none bg-[#E8D8C3]">
+            <GattanBrandMark size={38} variant="light" />
             <span
-              className={`mt-2 text-xs opacity-50 line-clamp-1 ${
+              className={`mt-2 text-xs opacity-65 line-clamp-1 ${
                 lang === 'en' ? 'menu-display-en text-sm italic tracking-wide' : 'font-medium'
               }`}
-              style={{ color: theme.ink }}
+              style={{ color: '#493126' }}
             >
               {title}
             </span>
           </div>
         )}
 
-        {/* Quiet frosted indicator strictly for unavailable state */}
+        {/* Crisp solid indicator strictly for unavailable state (zero glassmorphism) */}
         {!product.isAvailable && (
           <div
             className={`absolute top-3 ${
               isRtl ? 'right-3' : 'left-3'
-            } px-2.5 py-1 rounded-lg text-[11px] font-medium backdrop-blur-md`}
+            } px-2.5 py-1 rounded-md text-[11px] font-semibold`}
             style={{
-              backgroundColor: 'rgba(24, 16, 11, 0.78)',
-              color: '#FAF6F0',
+              backgroundColor: '#493126',
+              color: '#F7F1E7',
             }}
           >
             {t.unavailableLabel}
@@ -697,9 +960,18 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
     const title = getProductTitle(product);
     const description = getProductDesc(product);
     const price = formatPrice(product);
-    const dietaryTexts = product.dietaryLabels
-      .slice(0, 2)
-      .map((id) => getDietaryLabel(id, lang));
+    const subObj = product.subcategoryId ? subcategoryMap.get(product.subcategoryId) : undefined;
+    const subLabel = subObj ? getSubcategoryTitle(subObj) : '';
+    const cardAttrIds = [...product.dietaryLabels]
+      .sort((a, b) => {
+        const aSel = selectedAttributeIds.includes(a) ? 0 : 1;
+        const bSel = selectedAttributeIds.includes(b) ? 0 : 1;
+        if (aSel !== bSel) return aSel - bSel;
+        const aHealth = attributeMap.get(a)?.kind === 'health' ? 0 : 1;
+        const bHealth = attributeMap.get(b)?.kind === 'health' ? 0 : 1;
+        return aHealth - bHealth;
+      })
+      .slice(0, 2);
     const cardKey = `${compactFeatured ? 'feat-' : ''}${product.id}`;
 
     return (
@@ -723,24 +995,29 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
             setActiveProduct(product);
           }
         }}
-        className={`group rounded-[20px] overflow-hidden cursor-pointer focus-visible:outline-none flex flex-col transition-shadow duration-300 ${
+        className={`group rounded-xl overflow-hidden cursor-pointer focus-visible:outline-none flex flex-col border transition-colors duration-200 ${
           !product.isAvailable ? 'opacity-70' : ''
         } ${compactFeatured ? 'w-[282px] sm:w-[318px] shrink-0' : 'w-full'}`}
         style={{
-          backgroundColor: theme.surface,
-          boxShadow: theme.cardShadow,
+          backgroundColor: '#FFFFFF',
+          borderColor: '#D7C5B0',
         }}
       >
         {renderProductVisual(product, title, 'aspect-[4/3]')}
 
         <div className="p-4 sm:p-5 flex-1 flex flex-col justify-between gap-4">
           <div className="space-y-1.5">
-            {product.featured && !compactFeatured && product.isAvailable && (
+            {((product.featured && !compactFeatured && product.isAvailable) || subLabel) && (
               <div
-                className="text-[11px] font-medium tracking-wide"
-                style={{ color: theme.accent }}
+                className="text-[11px] font-semibold tracking-wide truncate"
+                style={{ color: '#835426' }}
               >
-                {t.featuredLabel}
+                {[
+                  product.featured && !compactFeatured && product.isAvailable ? t.featuredLabel : null,
+                  subLabel || null,
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
               </div>
             )}
 
@@ -748,9 +1025,9 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
               className={`leading-snug line-clamp-2 ${
                 lang === 'en'
                   ? 'text-[17px] font-semibold tracking-[-0.015em]'
-                  : 'text-[15.5px] sm:text-[16px] font-semibold'
+                  : 'text-[15.5px] sm:text-[16px] font-bold'
               }`}
-              style={{ color: theme.ink }}
+              style={{ color: '#493126' }}
             >
               {title}
             </h3>
@@ -758,16 +1035,38 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
             {description && (
               <p
                 className="text-[12.5px] sm:text-[13px] leading-[1.7] line-clamp-2"
-                style={{ color: theme.inkMuted }}
+                style={{ color: '#5B4135' }}
               >
                 {description}
               </p>
             )}
 
-            {dietaryTexts.length > 0 && (
-              <p className="text-[11px] font-medium pt-0.5" style={{ color: theme.accent }}>
-                {dietaryTexts.join(' · ')}
-              </p>
+            {cardAttrIds.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                {cardAttrIds.map((attrId) => {
+                  const isHealth = attributeMap.get(attrId)?.kind === 'health';
+                  return (
+                    <span
+                      key={attrId}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10.5px] font-medium"
+                      style={
+                        isHealth
+                          ? {
+                              backgroundColor: '#EEF0E6',
+                              color: '#5E6148',
+                            }
+                          : {
+                              backgroundColor: '#E8D8C3',
+                              color: '#493126',
+                            }
+                      }
+                    >
+                      {isHealth && <Leaf className="w-2.5 h-2.5 shrink-0" />}
+                      <span>{getAttributeTitle(attrId)}</span>
+                    </span>
+                  );
+                })}
+              </div>
             )}
           </div>
 
@@ -851,30 +1150,18 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
         {/* Offline PWA Status Indicator */}
         <OfflineStatusBanner variant="editorial" />
 
-        {/* ================= 3-ZONE EDITORIAL HEADER ================= */}
-        <header className="relative z-20 w-full">
-          <div className="max-w-6xl mx-auto h-16 sm:h-[74px] px-5 sm:px-8 flex items-center justify-between gap-6">
-            {/* Zone 1: Single-line Brand Wordmark */}
+        {/* ================= GATTAN STITCH EDITORIAL HEADER (ZERO BLUR) ================= */}
+        <header
+          className="relative z-20 w-full border-b"
+          style={{ backgroundColor: '#F7F1E7', borderColor: '#D7C5B0' }}
+        >
+          <div className="max-w-6xl mx-auto h-16 sm:h-20 px-4 sm:px-8 flex items-center justify-between gap-4">
+            {/* Zone 1: Direction 02 Brand Mark & Wordmark */}
             <div className="flex items-center gap-3 min-w-0 shrink-0">
-              {menu.appearance.logoUrl && !logoFailed && (
-                <img
-                  src={menu.appearance.logoUrl}
-                  alt={cafeTitle}
-                  referrerPolicy="no-referrer"
-                  onError={() => setLogoFailed(true)}
-                  className="h-9 w-9 rounded-full object-cover shrink-0"
-                />
-              )}
-              <span
-                className={`whitespace-nowrap truncate max-w-[180px] sm:max-w-none ${
-                  lang === 'en'
-                    ? 'menu-display-en text-2xl sm:text-[26px] font-semibold tracking-wide'
-                    : 'menu-display-fa text-[16px] sm:text-lg font-bold tracking-tight'
-                }`}
-                style={{ color: theme.ink }}
-              >
-                {cafeTitle}
-              </span>
+              <GattanBrandLockup
+                size="sm"
+                subtitle={lang === 'en' ? 'Digital Menu' : 'منوی دیجیتال کافه'}
+              />
             </div>
 
             {/* Zone 2: Clean Typographic Navigation Utilities */}
@@ -999,8 +1286,8 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
           </AnimatePresence>
         </header>
 
-        {/* ================= CINEMATIC PARALLAX EDITORIAL HERO ================= */}
-        <section className="relative z-10 max-w-6xl w-full mx-auto px-4 sm:px-8 pt-1 pb-7 sm:pb-9">
+        {/* ================= STITCH EDITORIAL HERO ================= */}
+        <section className="relative z-10 max-w-6xl w-full mx-auto px-4 sm:px-8 pt-4 pb-7 sm:pb-9">
           <ParallaxHeroFrame
             src={resolvedCoverSrc}
             alt={
@@ -1008,9 +1295,9 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
                 ? `${cafeTitle} — Digital Cafe & Bakery Menu`
                 : 'منوی دیجیتال کافه گاتان شیراز — انواع نوشیدنی، نان و شیرینی تازه'
             }
-            onError={() => setCoverFailed(true)}
-            overlayGradient="linear-gradient(180deg, rgba(24, 16, 11, 0.08) 0%, rgba(24, 16, 11, 0.34) 48%, rgba(20, 13, 9, 0.86) 100%)"
-            className="relative rounded-[26px] overflow-hidden min-h-[270px] sm:min-h-[370px] lg:min-h-[410px] flex items-end"
+            onError={handleCoverError}
+            overlayGradient="linear-gradient(180deg, rgba(43, 23, 13, 0.08) 0%, rgba(43, 23, 13, 0.36) 48%, rgba(43, 23, 13, 0.86) 100%)"
+            className="relative rounded-2xl border border-[#D7C5B0] overflow-hidden min-h-[270px] sm:min-h-[360px] lg:min-h-[400px] flex items-end"
           >
 
             <div className="relative z-10 w-full p-6 sm:p-10 lg:p-12 text-[#FAF6F0] flex flex-col md:flex-row md:items-end justify-between gap-6">
@@ -1062,11 +1349,11 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
                   onClick={() =>
                     menuSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
                   }
-                  className="px-5 py-2.5 rounded-xl text-xs font-semibold backdrop-blur-md cursor-pointer transition-colors hover:bg-white/25 whitespace-nowrap"
+                  className="px-5 py-2.5 rounded-lg text-xs font-semibold cursor-pointer transition-colors hover:bg-[#E8D8C3] whitespace-nowrap"
                   style={{
-                    backgroundColor: 'rgba(250, 246, 240, 0.16)',
-                    border: '1px solid rgba(250, 246, 240, 0.28)',
-                    color: '#FAF6F0',
+                    backgroundColor: '#F7F1E7',
+                    border: '1px solid #D7C5B0',
+                    color: '#493126',
                   }}
                 >
                   {t.exploreMenu}
@@ -1076,14 +1363,14 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
           </ParallaxHeroFrame>
         </section>
 
-        {/* ================= STICKY SPRING-SLIDING CATEGORY BAR (<= 52px) ================= */}
+        {/* ================= STICKY SPRING-SLIDING CATEGORY BAR (SOLID IVORY, ZERO BLUR) ================= */}
         {menu.categories.length > 0 && (
           <nav
             aria-label="Menu categories"
-            className="sticky top-0 z-30 backdrop-blur-xl"
+            className="sticky top-0 z-30"
             style={{
-              backgroundColor: theme.canvasFrosted,
-              borderBottom: `1px solid ${theme.hairline}`,
+              backgroundColor: '#F7F1E7',
+              borderBottom: '1px solid #D7C5B0',
             }}
           >
             <div className="max-w-6xl mx-auto px-5 sm:px-8">
@@ -1125,14 +1412,198 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
                 )}
               </div>
             </div>
+
+            {/* Conditional Secondary Subcategory Bar (single-subcategory simplified) */}
+            {visibleSubcategoryBar && (
+              <div style={{ borderTop: `1px solid ${theme.hairline}` }}>
+                <div className="max-w-6xl mx-auto px-5 sm:px-8 py-2 flex items-center gap-2 overflow-x-auto no-scrollbar">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedSubcategoryId('all')}
+                    className="shrink-0 px-3 py-1.5 rounded-lg text-[11.5px] font-medium transition-colors cursor-pointer whitespace-nowrap"
+                    style={
+                      selectedSubcategoryId === 'all'
+                        ? {
+                            backgroundColor: theme.ink,
+                            color: theme.buttonText,
+                          }
+                        : {
+                            backgroundColor: theme.surface,
+                            color: theme.inkMuted,
+                            border: `1px solid ${theme.hairline}`,
+                          }
+                    }
+                  >
+                    {t.allInCategoryPrefix} {getCategoryTitle(visibleSubcategoryBar.parent)}
+                  </button>
+                  {visibleSubcategoryBar.subcategories.map((sub) => {
+                    const active = selectedSubcategoryId === sub.id;
+                    return (
+                      <button
+                        key={sub.id}
+                        type="button"
+                        onClick={() => setSelectedSubcategoryId(sub.id)}
+                        className="shrink-0 px-3 py-1.5 rounded-lg text-[11.5px] font-medium transition-colors cursor-pointer whitespace-nowrap inline-flex items-center gap-1.5"
+                        style={
+                          active
+                            ? {
+                                backgroundColor: theme.accent,
+                                color: '#FFFDF9',
+                              }
+                            : {
+                                backgroundColor: theme.surface,
+                                color: theme.inkMuted,
+                                border: `1px solid ${theme.hairline}`,
+                              }
+                        }
+                      >
+                        <span>{getSubcategoryTitle(sub)}</span>
+                        <span className="text-[10.5px] opacity-75 tabular-nums">
+                          ({lang === 'fa' ? toPersianDigits(sub.productCount) : sub.productCount})
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </nav>
         )}
 
         {/* ================= MAIN MENU GALLERY ================= */}
         <main
           ref={menuSectionRef}
-          className="relative z-10 flex-1 max-w-6xl w-full mx-auto px-4 sm:px-8 pt-8 sm:pt-12 pb-6 space-y-14 sm:space-y-16"
+          className="relative z-10 flex-1 max-w-6xl w-full mx-auto px-4 sm:px-8 pt-6 sm:pt-10 pb-6 space-y-10 sm:space-y-14"
         >
+          {/* Curated Collections & Configurable Attribute Filters (shown only when non-empty) */}
+          {((menu.collections || []).length > 0 ||
+            (menu.attributes || []).length > 0 ||
+            hasActiveFilters) && (
+            <section className="space-y-3.5">
+              {(menu.collections || []).length > 0 && (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2 px-1">
+                    <div
+                      className="inline-flex items-center gap-1.5 text-[11.5px] font-semibold"
+                      style={{ color: theme.inkMuted }}
+                    >
+                      <Sparkles className="w-3.5 h-3.5" style={{ color: theme.accent }} />
+                      <span>{t.collectionsHeading}</span>
+                    </div>
+                    {activeCollectionObj && (
+                      <button
+                        type="button"
+                        onClick={() => setSelectedCollectionId('all')}
+                        className="text-[11px] font-medium underline underline-offset-4 cursor-pointer"
+                        style={{ color: theme.accent }}
+                      >
+                        {t.allCollections}
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-1 px-1">
+                    {(menu.collections || []).map((col) => {
+                      const active = selectedCollectionId === col.id;
+                      return (
+                        <button
+                          key={col.id}
+                          type="button"
+                          onClick={() =>
+                            setSelectedCollectionId((prev) => (prev === col.id ? 'all' : col.id))
+                          }
+                          className="shrink-0 px-3.5 py-2 rounded-xl text-xs font-semibold transition-all cursor-pointer whitespace-nowrap inline-flex items-center gap-2 border"
+                          style={
+                            active
+                              ? {
+                                  backgroundColor: theme.ink,
+                                  borderColor: theme.ink,
+                                  color: theme.buttonText,
+                                }
+                              : {
+                                  backgroundColor: theme.surface,
+                                  borderColor: theme.hairline,
+                                  color: theme.ink,
+                                }
+                          }
+                        >
+                          <span>{getCollectionTitle(col)}</span>
+                          <span className="text-[10.5px] opacity-70 tabular-nums">
+                            {lang === 'fa' ? toPersianDigits(col.productCount) : col.productCount}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {activeCollectionObj && getCollectionDesc(activeCollectionObj) && (
+                    <p
+                      className="text-xs leading-relaxed px-3.5 py-2 rounded-xl border"
+                      style={{
+                        backgroundColor: theme.surface,
+                        borderColor: theme.hairline,
+                        color: theme.inkMuted,
+                      }}
+                    >
+                      {getCollectionDesc(activeCollectionObj)}
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {((menu.attributes || []).length > 0 || hasActiveFilters) && (
+                <div className="flex flex-wrap items-center gap-2 px-1">
+                  {(menu.attributes || []).map((attr) => {
+                    const active = selectedAttributeIds.includes(attr.id);
+                    const isHealth = attr.kind === 'health';
+                    return (
+                      <button
+                        key={attr.id}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => handleToggleAttribute(attr.id)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[11.5px] font-medium border transition-colors cursor-pointer"
+                        style={
+                          active
+                            ? isHealth
+                              ? {
+                                  backgroundColor: '#474832',
+                                  borderColor: '#474832',
+                                  color: '#F7F1E7',
+                                }
+                              : {
+                                  backgroundColor: '#835426',
+                                  borderColor: '#835426',
+                                  color: '#FFFFFF',
+                                }
+                            : {
+                                backgroundColor: '#FFFFFF',
+                                borderColor: '#D7C5B0',
+                                color: '#5B4135',
+                              }
+                        }
+                      >
+                        {isHealth && <Leaf className="w-3 h-3 shrink-0" />}
+                        <span>{lang === 'en' ? attr.labelEn || attr.labelFa : attr.labelFa}</span>
+                        {active && <X className="w-3 h-3 opacity-80" />}
+                      </button>
+                    );
+                  })}
+
+                  {hasActiveFilters && (
+                    <button
+                      type="button"
+                      onClick={resetAllFilters}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-[11.5px] font-semibold cursor-pointer transition-opacity hover:opacity-80"
+                      style={{ color: theme.accent }}
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      <span>{t.clearFilters}</span>
+                    </button>
+                  )}
+                </div>
+              )}
+            </section>
+          )}
+
           {/* 1. Chef's Selection Horizontal Editorial Showcase */}
           {featuredProducts.length > 0 && (
             <section className="space-y-5">
@@ -1185,14 +1656,12 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
               </p>
               <button
                 type="button"
-                onClick={() => {
-                  setSearchQuery('');
-                  setSelectedCategoryId('all');
-                }}
-                className="mt-2 px-5 py-2.5 rounded-xl text-xs font-medium cursor-pointer transition-opacity hover:opacity-85"
+                onClick={resetAllFilters}
+                className="mt-2 inline-flex items-center gap-1.5 px-5 py-2.5 rounded-xl text-xs font-medium cursor-pointer transition-opacity hover:opacity-85"
                 style={{ backgroundColor: theme.ink, color: theme.buttonText }}
               >
-                {t.resetFilters}
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>{t.resetFilters}</span>
               </button>
             </motion.div>
           ) : (
@@ -1259,7 +1728,9 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
                       : 'menu-display-fa text-xl sm:text-2xl font-bold'
                   }`}
                 >
-                  {t.craftTitle}
+                  {(lang === 'en'
+                    ? menu.appearance.storyTitleEn?.trim()
+                    : menu.appearance.storyTitleFa?.trim()) || t.craftTitle}
                 </h2>
               </div>
               <a
@@ -1272,73 +1743,92 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
               </a>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-6 sm:gap-7">
-              {GATAN_CRAFT_PILLARS.map((pillar, idx) => (
-                <motion.div
-                  key={pillar.id}
-                  initial={{ opacity: 0, y: 18 }}
-                  whileInView={{ opacity: 1, y: 0 }}
-                  viewport={{ once: true, amount: 0.2 }}
-                  transition={{ duration: 0.48, delay: idx * 0.08, ease: EASE_EDITORIAL }}
-                  className="group space-y-3.5"
-                >
-                  <div className="aspect-[4/3] rounded-[20px] overflow-hidden" style={{ backgroundColor: theme.surfaceSoft }}>
-                    <img
-                      src={pillar.image}
-                      alt={lang === 'en' ? pillar.titleEn : pillar.titleFa}
-                      loading="lazy"
-                      referrerPolicy="no-referrer"
-                      className="w-full h-full object-cover transition-transform duration-700 ease-out group-hover:scale-[1.045]"
-                    />
-                  </div>
-                  <div className="space-y-1 px-0.5">
-                    <div className="text-[11px] font-medium" style={{ color: theme.accent }}>
-                      {lang === 'en' ? pillar.eyebrowEn : pillar.eyebrowFa}
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-5 sm:gap-6">
+              {GATAN_CRAFT_PILLARS.map((pillar, idx) => {
+                const customSlot = menu.appearance.galleryImages?.[idx];
+                const pillarImgSrc =
+                  customSlot?.imageUrl ||
+                  (idx === 0 && menu.appearance.storyImageUrl ? menu.appearance.storyImageUrl : '') ||
+                  pillar.image;
+                const pillarTitle =
+                  (lang === 'en' ? customSlot?.captionEn?.trim() : customSlot?.captionFa?.trim()) ||
+                  (lang === 'en' ? pillar.titleEn : pillar.titleFa);
+                return (
+                  <motion.div
+                    key={pillar.id}
+                    initial={{ opacity: 0, y: 18 }}
+                    whileInView={{ opacity: 1, y: 0 }}
+                    viewport={{ once: true, amount: 0.2 }}
+                    transition={{ duration: 0.48, delay: idx * 0.08, ease: EASE_EDITORIAL }}
+                    className="group rounded-2xl bg-[#FFFFFF] border border-[#D7C5B0] overflow-hidden flex flex-col"
+                  >
+                    <div className="aspect-[4/3] overflow-hidden bg-[#F2E9DC]">
+                      <img
+                        src={pillarImgSrc}
+                        alt={pillarTitle}
+                        loading="lazy"
+                        referrerPolicy="no-referrer"
+                        onError={(e) => {
+                          const img = e.currentTarget;
+                          if (img.dataset.fallbackApplied) return;
+                          img.dataset.fallbackApplied = '1';
+                          img.src = pillar.fallbackImage;
+                        }}
+                        className="w-full h-full object-cover transition-transform duration-700 ease-out group-hover:scale-[1.045]"
+                      />
                     </div>
-                    <h3 className="text-sm sm:text-[15px] font-bold leading-snug">
-                      {lang === 'en' ? pillar.titleEn : pillar.titleFa}
-                    </h3>
-                    <p className="text-xs leading-[1.75]" style={{ color: theme.inkMuted }}>
-                      {lang === 'en' ? pillar.descEn : pillar.descFa}
-                    </p>
-                  </div>
-                </motion.div>
-              ))}
+                    <div className="p-4 sm:p-5 space-y-1.5">
+                      <div className="text-[11px] font-semibold tracking-wider text-[#835426]">
+                        {lang === 'en' ? pillar.eyebrowEn : pillar.eyebrowFa}
+                      </div>
+                      <h3 className="text-sm sm:text-[15.5px] font-bold leading-snug text-[#493126]">
+                        {pillarTitle}
+                      </h3>
+                      <p className="text-xs leading-[1.75] text-[#5B4135]">
+                        {lang === 'en' ? pillar.descEn : pillar.descFa}
+                      </p>
+                    </div>
+                  </motion.div>
+                );
+              })}
             </div>
           </section>
         </main>
 
-        {/* ================= QUIET MINIMAL EDITORIAL FOOTER ================= */}
-        <footer className="relative z-10 mt-14 sm:mt-20" style={{ borderTop: `1px solid ${theme.hairline}` }}>
+        {/* ================= GATTAN DARK CHOCOLATE EDITORIAL FOOTER ================= */}
+        <footer
+          className="relative z-10 mt-14 sm:mt-20 border-t"
+          style={{ backgroundColor: '#493126', borderColor: '#5B4135', color: '#F7F1E7' }}
+        >
           <div className="max-w-6xl mx-auto px-5 sm:px-8 py-10 sm:py-12 space-y-5 text-center sm:text-start">
             <div className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-4">
-              <div className="space-y-1.5">
-                <div
-                  className={`${
-                    lang === 'en'
-                      ? 'menu-display-en text-2xl font-semibold'
-                      : 'menu-display-fa text-base font-bold'
-                  }`}
-                  style={{ color: theme.ink }}
-                >
-                  {cafeTitle}
+              <div className="space-y-2">
+                <div className="inline-flex items-center gap-2.5">
+                  <GattanBrandMark size={34} variant="dark" />
+                  <span
+                    className={`${
+                      lang === 'en'
+                        ? 'gattan-brand-serif text-xl font-semibold tracking-[0.14em]'
+                        : 'text-base font-bold'
+                    }`}
+                    style={{ color: '#F7F1E7' }}
+                  >
+                    {cafeTitle}
+                  </span>
                 </div>
                 {waiterNotice && (
-                  <p className="text-xs leading-relaxed max-w-md mx-auto sm:mx-0" style={{ color: theme.inkMuted }}>
+                  <p className="text-xs leading-relaxed max-w-md mx-auto sm:mx-0 text-[#E8D8C3]">
                     {waiterNotice}
                   </p>
                 )}
               </div>
 
               {footerMetaItems.length > 0 && (
-                <div
-                  className="flex flex-wrap items-center justify-center sm:justify-end gap-x-2.5 gap-y-1.5 text-xs"
-                  style={{ color: theme.inkMuted }}
-                >
+                <div className="flex flex-wrap items-center justify-center sm:justify-end gap-x-2.5 gap-y-1.5 text-xs text-[#E8D8C3]">
                   {footerMetaItems.map((item, idx) => (
                     <React.Fragment key={item.key}>
                       {idx > 0 && (
-                        <span aria-hidden="true" style={{ color: theme.accent }}>
+                        <span aria-hidden="true" className="text-[#B98250]">
                           ·
                         </span>
                       )}
@@ -1350,39 +1840,31 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
             </div>
 
             {cafeAddress && (
-              <p className="text-xs leading-relaxed" style={{ color: theme.inkSubtle }}>
+              <p className="text-xs leading-relaxed text-[#E8D8C3]/85">
                 {cafeAddress}
               </p>
             )}
 
-            <div
-              className="pt-4 flex flex-col sm:flex-row items-center justify-center sm:justify-between gap-3 text-[11.5px]"
-              style={{
-                borderTop: `1px solid ${theme.hairline}`,
-                color: theme.inkSubtle,
-              }}
-            >
+            <div className="pt-4 flex flex-col sm:flex-row items-center justify-center sm:justify-between gap-3 text-[11.5px] border-t border-[#E8D8C3]/20 text-[#E8D8C3]/80">
               <span className="truncate max-w-xl">
                 {lang === 'en'
-                  ? cafeTagline || 'Gatan Cafe & Bakery Shiraz — Digital Menu'
+                  ? cafeTagline || 'GATTAN Cafe & Artisan Bakery Shiraz — Digital Menu'
                   : cafeTagline || 'منوی دیجیتال کافه گاتان شیراز؛ مشاهده قیمت نوشیدنی، نان و شیرینی تازه'}
               </span>
               <div className="flex items-center gap-4">
                 <a
                   href={shopHref}
-                  className="font-medium hover:underline underline-offset-4"
-                  style={{ color: theme.ink }}
+                  className="font-semibold hover:underline underline-offset-4 text-[#F7F1E7]"
                 >
                   {t.orderOnline}
                 </a>
-                <span aria-hidden="true" style={{ color: theme.hairline }}>
+                <span aria-hidden="true" className="text-[#E8D8C3]/40">
                   ·
                 </span>
                 <button
                   type="button"
                   onClick={() => handleLanguageChange(lang === 'fa' ? 'en' : 'fa')}
-                  className="cursor-pointer transition-opacity hover:opacity-75 font-medium"
-                  style={{ color: theme.accent }}
+                  className="cursor-pointer transition-opacity hover:opacity-80 font-semibold text-[#E8D8C3]"
                 >
                   {lang === 'fa' ? 'English Menu' : 'منوی فارسی'}
                 </button>
@@ -1401,7 +1883,7 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
               exit={{ opacity: 0 }}
               transition={{ duration: 0.2 }}
               className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-6"
-              style={{ backgroundColor: 'rgba(20, 14, 10, 0.58)', backdropFilter: 'blur(6px)' }}
+              style={{ backgroundColor: 'rgba(43, 23, 13, 0.56)' }}
               onClick={() => setActiveProduct(null)}
               role="dialog"
               aria-modal="true"
@@ -1414,11 +1896,12 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
                 exit={{ opacity: 0, y: 28, scale: 0.98 }}
                 transition={{ type: 'spring', stiffness: 360, damping: 32 }}
                 onClick={(e) => e.stopPropagation()}
-                className="w-full sm:max-w-[520px] max-h-[90vh] overflow-y-auto rounded-t-[28px] sm:rounded-[26px] flex flex-col"
+                className="w-full sm:max-w-[520px] max-h-[90vh] overflow-y-auto rounded-t-2xl sm:rounded-2xl flex flex-col border"
                 style={{
-                  backgroundColor: theme.canvas,
-                  color: theme.ink,
-                  boxShadow: '0 28px 72px -20px rgba(15, 10, 6, 0.5)',
+                  backgroundColor: '#F7F1E7',
+                  borderColor: '#D7C5B0',
+                  color: '#2B170D',
+                  boxShadow: '0 24px 60px -20px rgba(43, 23, 13, 0.45)',
                 }}
               >
                 <div className="relative">
@@ -1430,10 +1913,10 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
                     aria-label={t.closeModal}
                     className={`absolute top-4 ${
                       isRtl ? 'left-4' : 'right-4'
-                    } h-10 w-10 rounded-full flex items-center justify-center backdrop-blur-md cursor-pointer transition-transform active:scale-95`}
+                    } h-10 w-10 rounded-full flex items-center justify-center cursor-pointer transition-transform active:scale-95`}
                     style={{
-                      backgroundColor: 'rgba(24, 16, 11, 0.62)',
-                      color: '#FAF6F0',
+                      backgroundColor: '#493126',
+                      color: '#F7F1E7',
                     }}
                   >
                     <X className="h-5 w-5" />
@@ -1443,9 +1926,16 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
                 <div className="p-6 sm:p-7 space-y-5">
                   <div className="flex items-center justify-between gap-3 text-xs">
                     <span className="font-medium tracking-wide" style={{ color: theme.accent }}>
-                      {categoryMap.get(activeProduct.categoryId)
-                        ? getCategoryTitle(categoryMap.get(activeProduct.categoryId)!)
-                        : ''}
+                      {[
+                        categoryMap.get(activeProduct.categoryId)
+                          ? getCategoryTitle(categoryMap.get(activeProduct.categoryId)!)
+                          : '',
+                        activeProduct.subcategoryId && subcategoryMap.get(activeProduct.subcategoryId)
+                          ? getSubcategoryTitle(subcategoryMap.get(activeProduct.subcategoryId)!)
+                          : '',
+                      ]
+                        .filter(Boolean)
+                        .join(' › ')}
                     </span>
                     {!activeProduct.isAvailable && (
                       <span className="font-medium" style={{ color: theme.inkMuted }}>
@@ -1510,15 +2000,74 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
                     </p>
                   )}
 
-                  {(activeProduct.dietaryLabels.length > 0 || activeProduct.allergens.length > 0) && (
+                  {(activeProduct.dietaryLabels.length > 0 ||
+                    activeProduct.allergens.length > 0 ||
+                    (activeProduct.collectionIds || []).some((cid) => collectionMap.has(cid))) && (
                     <div className="space-y-3 pt-1">
                       {activeProduct.dietaryLabels.length > 0 && (
-                        <div className="space-y-1">
+                        <div className="space-y-1.5">
                           <div className="text-[11px] font-medium" style={{ color: theme.inkSubtle }}>
                             {t.dietaryTitle}
                           </div>
-                          <p className="text-xs font-medium" style={{ color: theme.accent }}>
-                            {activeProduct.dietaryLabels.map((id) => getDietaryLabel(id, lang)).join(' · ')}
+                          <div className="flex flex-wrap gap-1.5">
+                            {activeProduct.dietaryLabels.map((id) => {
+                              const def = attributeMap.get(id);
+                              const isHealth = def?.kind === 'health';
+                              return (
+                                <span
+                                  key={id}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium"
+                                  style={
+                                    isHealth
+                                      ? {
+                                          backgroundColor: '#E4E4C6',
+                                          color: '#30321D',
+                                        }
+                                      : {
+                                          backgroundColor: '#E8D8C3',
+                                          color: '#493126',
+                                        }
+                                  }
+                                >
+                                  {isHealth && <Leaf className="w-3 h-3 shrink-0" />}
+                                  <span>{getAttributeTitle(id)}</span>
+                                </span>
+                              );
+                            })}
+                          </div>
+                          {activeProduct.dietaryLabels
+                            .map((id) => attributeMap.get(id))
+                            .filter((def): def is PublicCatalogAttribute =>
+                              Boolean(def && getAttributeDesc(def))
+                            )
+                            .map((def) => (
+                              <p
+                                key={`desc-${def.id}`}
+                                className="text-[11.5px] leading-relaxed"
+                                style={{ color: theme.inkMuted }}
+                              >
+                                <span className="font-semibold" style={{ color: theme.ink }}>
+                                  {getAttributeTitle(def.id)}:{' '}
+                                </span>
+                                {getAttributeDesc(def)}
+                              </p>
+                            ))}
+                        </div>
+                      )}
+
+                      {(activeProduct.collectionIds || []).some((cid) => collectionMap.has(cid)) && (
+                        <div className="space-y-1">
+                          <div className="text-[11px] font-medium" style={{ color: theme.inkSubtle }}>
+                            {t.collectionsTitle}
+                          </div>
+                          <p className="text-xs" style={{ color: theme.inkMuted }}>
+                            {(activeProduct.collectionIds || [])
+                              .map((cid) => {
+                                const col = collectionMap.get(cid);
+                                return col ? getCollectionTitle(col) : null;
+                              })
+                              .filter(Boolean)
+                              .join(' · ')}
                           </p>
                         </div>
                       )}
@@ -1538,9 +2087,11 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
 
                   <div className="pt-2">
                     <a
-                      href={shopHref}
-                      className="w-full py-3.5 px-5 rounded-xl text-xs sm:text-sm font-bold flex items-center justify-center gap-2 transition-opacity hover:opacity-92"
-                      style={{ backgroundColor: theme.ink, color: theme.buttonText }}
+                      href={`${shopHref}${shopHref.includes('?') ? '&' : '?'}product=${encodeURIComponent(
+                        activeProduct.id
+                      )}`}
+                      className="w-full py-3.5 px-5 rounded-xl text-xs sm:text-sm font-bold flex items-center justify-center gap-2 transition-colors hover:bg-[#3A261D]"
+                      style={{ backgroundColor: '#493126', color: '#F7F1E7' }}
                     >
                       <ShoppingBag className="w-4 h-4" />
                       <span>{t.orderOnlineFromDetail}</span>

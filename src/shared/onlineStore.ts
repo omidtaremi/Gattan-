@@ -11,11 +11,15 @@
 
 import type { CurrencyDisplayMode } from './currency.ts';
 import type {
+  DigitalMenuGalleryItem,
   PackagingCapacityUnit,
   ProductPackagingOption,
   ProductSaleTypeConfig,
   ProductSaleTypeMode,
   ProductSaleUnit,
+  PublicCatalogAttribute,
+  PublicCatalogCollection,
+  PublicMenuSubcategory,
 } from './digitalMenu.ts';
 
 export {
@@ -29,11 +33,15 @@ export {
   roundBaseQty,
   sanitizeProductPackagingOptions,
   sanitizeProductSaleTypes,
+  type DigitalMenuGalleryItem,
   type PackagingCapacityUnit,
   type ProductPackagingOption,
   type ProductSaleTypeConfig,
   type ProductSaleTypeMode,
   type ProductSaleUnit,
+  type PublicCatalogAttribute,
+  type PublicCatalogCollection,
+  type PublicMenuSubcategory,
   type SaleTypeLinePricingResult,
 } from './digitalMenu.ts';
 
@@ -164,6 +172,7 @@ export interface OnlineBranchSettings {
   deliveryAvgSpeedKmh: number;
   deliveryTiers: DeliveryDistanceTier[];
   requireCustomerLogin: boolean;
+  allowPromoCodes: boolean;
   updatedAt?: string;
 }
 
@@ -305,6 +314,7 @@ export interface OnlineProductInventoryRecord {
 export interface PublicShopProduct {
   id: string;
   categoryId: string;
+  subcategoryId?: string | null;
   code: string;
   nameFa: string;
   nameEn: string;
@@ -324,9 +334,12 @@ export interface PublicShopProduct {
   isCustomOrder: boolean;
   allergens: string[];
   dietaryLabels: string[];
+  collectionIds?: string[];
   options: ProductOptionGroup[];
   saleTypes: ProductSaleTypeConfig[];
   displayOrder: number;
+  ratingAvg?: number;
+  reviewCount?: number;
 }
 
 export interface PublicShopCatalogPayload {
@@ -341,13 +354,24 @@ export interface PublicShopCatalogPayload {
     cafeNameFa: string;
     cafeNameEn: string;
     taglineFa: string;
+    taglineEn?: string;
+    heroTitleFa?: string;
+    heroTitleEn?: string;
+    storyTitleFa?: string;
+    storyTitleEn?: string;
+    storyBodyFa?: string;
+    storyBodyEn?: string;
+    storyImageUrl?: string;
+    galleryImages?: DigitalMenuGalleryItem[];
     logoUrl: string;
     coverImageUrl: string;
     backgroundColor: string;
     primaryColor: string;
     secondaryColor: string;
     addressFa: string;
+    addressEn?: string;
     hoursFa: string;
+    hoursEn?: string;
     phoneDisplay: string;
     instagramHandle: string;
   };
@@ -363,8 +387,12 @@ export interface PublicShopCatalogPayload {
     nameFa: string;
     nameEn: string;
     descriptionFa: string;
+    imageUrl?: string;
     productCount: number;
+    subcategories?: PublicMenuSubcategory[];
   }>;
+  attributes?: PublicCatalogAttribute[];
+  collections?: PublicCatalogCollection[];
   products: PublicShopProduct[];
   generatedAt: string;
 }
@@ -491,6 +519,7 @@ export interface OnlineOrderRecord {
   deliveryFeeRial: number;
   packagingFeeRial: number;
   discountRial: number;
+  promoCode?: string;
   totalRial: number;
   stockReserved: boolean;
   reservationExpiresAt?: string;
@@ -502,6 +531,60 @@ export interface OnlineOrderRecord {
   events?: OnlineOrderEventRecord[];
   delivery?: OnlineDeliveryRecord | null;
   payments?: OnlinePaymentTxRecord[];
+}
+
+export type PromoDiscountType = 'percent' | 'fixed_rial';
+
+export interface OnlinePromoCodeRecord {
+  id: string;
+  branchId: string;
+  code: string;
+  titleFa: string;
+  discountType: PromoDiscountType;
+  discountValue: number; // percent (1-100) or fixed Rials
+  maxDiscountRial: number; // 0 = unlimited (used for percent)
+  minOrderRial: number;
+  maxUsesTotal: number; // 0 = unlimited
+  maxUsesPerCustomer: number; // 0 = unlimited
+  usedCount: number;
+  startsAt?: string | null;
+  expiresAt?: string | null;
+  isActive: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PromoValidationResult {
+  valid: boolean;
+  code: string;
+  titleFa?: string;
+  discountType?: PromoDiscountType;
+  discountValue?: number;
+  discountRial: number;
+  messageFa: string;
+}
+
+export type ProductReviewStatus = 'pending' | 'approved' | 'rejected';
+
+export interface OnlineProductReviewRecord {
+  id: string;
+  branchId: string;
+  productId: string;
+  productName?: string;
+  authorName: string;
+  rating: number; // 1..5
+  comment: string;
+  isVerifiedBuyer: boolean;
+  status: ProductReviewStatus;
+  adminReply?: string;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export interface ProductRatingSummary {
+  productId: string;
+  avgRating: number;
+  reviewCount: number;
 }
 
 export interface PaymentGatewayPublicConfig {
@@ -747,6 +830,7 @@ export const DEFAULT_ONLINE_BRANCH_SETTINGS: Omit<OnlineBranchSettings, 'branchI
   deliveryAvgSpeedKmh: 24,
   deliveryTiers: DEFAULT_DELIVERY_TIERS,
   requireCustomerLogin: true,
+  allowPromoCodes: true,
 };
 
 export const DEFAULT_SMS_TEMPLATES: Array<Omit<SmsTemplateRecord, 'id' | 'branchId'>> = [

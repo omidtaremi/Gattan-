@@ -1,0 +1,487 @@
+<!DOCTYPE html><html lang="fa" dir="rtl"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>گاتان — نانوایی و کافه دست‌ساز شیراز | GATTAN</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'warm-ivory': '#F7F1E7',
+        'soft-beige': '#E8D8C3',
+        'chocolate-brown': '#493126',
+        'caramel': '#B98250',
+        'muted-olive': '#85866C',
+        'light-primary': '#493126',
+        'light-on-primary': '#F7F1E7',
+        'light-primary-container': '#E8D8C3',
+        'light-on-primary-container': '#493126',
+        'light-secondary': '#835426',
+        'light-on-secondary': '#FFFFFF',
+        'light-secondary-container': '#F3E4D2',
+        'light-on-secondary-container': '#493126',
+        'light-tertiary': '#474832',
+        'light-on-tertiary': '#FFFFFF',
+        'light-tertiary-container': '#E4E4C6',
+        'light-on-tertiary-container': '#30321D',
+        'light-error': '#BA1A1A',
+        'light-on-error': '#FFFFFF',
+        'light-error-container': '#FFDAD6',
+        'light-on-error-container': '#93000A',
+        'light-background': '#F7F1E7',
+        'light-on-background': '#2B170D',
+        'light-surface': '#F7F1E7',
+        'light-surface-dim': '#E8D8C3',
+        'light-surface-bright': '#FFFBF5',
+        'light-surface-container-lowest': '#FFFFFF',
+        'light-surface-container-low': '#FBF7F0',
+        'light-surface-container': '#F2E9DC',
+        'light-surface-container-high': '#E8D8C3',
+        'light-surface-container-highest': '#DECBB3',
+        'light-on-surface': '#2B170D',
+        'light-surface-variant': '#E8D8C3',
+        'light-on-surface-variant': '#5B4135',
+        'light-outline': '#85866C',
+        'light-outline-variant': '#D7C5B0',
+        'light-inverse-surface': '#493126',
+        'light-inverse-on-surface': '#F7F1E7',
+        'light-inverse-primary': '#E8D8C3',
+      },
+      borderRadius: {
+        'sm': '4px',
+        'DEFAULT': '8px',
+        'md': '12px',
+        'lg': '16px',
+        'xl': '24px',
+        'full': '9999px',
+      },
+      spacing: {
+        'gutter-xs': '4px',
+        'gutter-sm': '8px',
+        'gutter-md': '16px',
+        'gutter-lg': '24px',
+        'gutter-xl': '32px',
+        'section': '64px',
+        'page-margin': '20px',
+      },
+      fontFamily: {
+        'brand': ['"Playfair Display"', 'sans-serif'],
+        'display': ['"Vazirmatn"', 'sans-serif'],
+        'headline': ['"Vazirmatn"', 'sans-serif'],
+        'title': ['"Vazirmatn"', 'sans-serif'],
+        'body': ['"Vazirmatn"', 'sans-serif'],
+        'label': ['"Vazirmatn"', 'sans-serif'],
+        'mono': ['"Spline Sans Mono"', 'monospace'],
+      },
+      fontSize: {
+        'brand-lg': ['40px', { lineHeight: '48px', letterSpacing: '1.5px', fontWeight: '600' }],
+        'brand-lg-mobile': ['28px', { lineHeight: '34px', letterSpacing: '1px', fontWeight: '600' }],
+        'brand-sm': ['20px', { lineHeight: '24px', letterSpacing: '2px', fontWeight: '600' }],
+        'display-lg': ['52px', { lineHeight: '68px', letterSpacing: '0px', fontWeight: '700' }],
+        'display-lg-mobile': ['32px', { lineHeight: '44px', letterSpacing: '0px', fontWeight: '700' }],
+        'headline-lg': ['36px', { lineHeight: '48px', letterSpacing: '0px', fontWeight: '700' }],
+        'headline-lg-mobile': ['26px', { lineHeight: '36px', letterSpacing: '0px', fontWeight: '700' }],
+        'headline-md': ['28px', { lineHeight: '38px', letterSpacing: '0px', fontWeight: '600' }],
+        'title-lg': ['20px', { lineHeight: '30px', letterSpacing: '0px', fontWeight: '600' }],
+        'title-md': ['17px', { lineHeight: '26px', letterSpacing: '0px', fontWeight: '600' }],
+        'body-lg': ['16px', { lineHeight: '28px', letterSpacing: '0px', fontWeight: '400' }],
+        'body-md': ['14px', { lineHeight: '24px', letterSpacing: '0px', fontWeight: '400' }],
+        'label-lg': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '600' }],
+        'label-sm': ['12px', { lineHeight: '18px', letterSpacing: '0px', fontWeight: '500' }],
+        'mono-sm': ['12px', { lineHeight: '18px', letterSpacing: '0.5px', fontWeight: '400' }],
+      },
+      transitionDuration: {
+        'state-change': '150ms',
+        'surface-enter': '280ms',
+        'image-zoom': '350ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'surface-enter': '0ms',
+        'image-zoom': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'ease-out',
+        'surface-enter': 'cubic-bezier(0.2, 0, 0, 1)',
+        'image-zoom': 'cubic-bezier(0.25, 0.1, 0.25, 1)',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=Playfair+Display:wght@500;600;700&amp;family=Spline+Sans+Mono:wght@400;500&amp;family=Vazirmatn:wght@300;400;500;600;700&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>.material-symbols-outlined, .material-symbols-rounded, .material-symbols-sharp, .material-icons { display: inline-block; width: 1em; height: 1em; line-height: 1 !important; box-sizing: content-box; overflow: hidden; white-space: nowrap; direction: ltr; vertical-align: middle; }</style>
+</head>
+<body class="bg-light-surface text-light-on-surface font-body antialiased min-h-[1024px] flex flex-col" data-stitch-vh="min-h-[1024px]===min-h-screen">
+
+  <!-- Luxury Service Announcement Bar -->
+  <div class="bg-light-primary text-light-on-primary py-2 px-gutter-lg text-center">
+    <p data-design-text-token="label-sm" class="font-label text-label-sm text-light-primary-container">
+      پخت تازه صبحگاهی از ساعت ۷:۰۰ در شیراز · ارسال رایگان برای سفارش‌های بالای ۵۰۰,۰۰۰ تومان
+    </p>
+  </div>
+
+  <!-- Shared Desktop Header -->
+  <header class="sticky top-0 z-30 bg-light-surface border-b border-light-outline-variant">
+    <div class="max-w-[1280px] mx-auto px-gutter-lg h-20 flex items-center justify-between gap-gutter-lg">
+      <a href="#top" class="flex items-center gap-3 shrink-0">
+        <svg width="52" height="52" viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+          <path d="M48 16H24C15.1634 16 8 23.1634 8 32C8 40.8366 15.1634 48 24 48H48V32H30" stroke="#493126" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"></path>
+          <path d="M20 26H42" stroke="#B98250" stroke-width="3" stroke-linecap="round"></path>
+          <path d="M20 38H38" stroke="#85866C" stroke-width="3" stroke-linecap="round"></path>
+        </svg>
+        <div class="flex flex-col">
+          <span data-design-text-token="title-lg" class="font-title text-title-lg text-light-primary leading-none">گاتان</span>
+          <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-secondary tracking-widest uppercase">GATTAN</span>
+        </div>
+      </a>
+
+      <nav aria-label="منوی اصلی" class="hidden lg:flex items-center gap-gutter-xl">
+        <a href="#bread" data-design-text-token="label-lg" class="font-label text-label-lg text-light-on-surface hover:text-light-secondary transition-colors duration-state-change">نان</a>
+        <a href="#pastry" data-design-text-token="label-lg" class="font-label text-label-lg text-light-on-surface hover:text-light-secondary transition-colors duration-state-change">شیرینی</a>
+        <a href="#cake" data-design-text-token="label-lg" class="font-label text-label-lg text-light-on-surface hover:text-light-secondary transition-colors duration-state-change">کیک</a>
+        <a href="#fingerfood" data-design-text-token="label-lg" class="font-label text-label-lg text-light-on-surface hover:text-light-secondary transition-colors duration-state-change">فینگر فود</a>
+        <a href="#sandwich" data-design-text-token="label-lg" class="font-label text-label-lg text-light-on-surface hover:text-light-secondary transition-colors duration-state-change">ساندویچ</a>
+        <a href="#cafe" data-design-text-token="label-lg" class="font-label text-label-lg text-light-on-surface hover:text-light-secondary transition-colors duration-state-change">کافه</a>
+      </nav>
+
+      <div class="flex items-center gap-gutter-sm">
+        <label data-component-id="input-field-icon" data-component-type="input-field" data-component-variant="with-icon" class="relative hidden md:flex items-center w-60">
+          <span class="sr-only font-label text-label-sm" data-design-text-token="label-sm">جستجوی محصولات</span>
+          <span class="material-symbols-outlined absolute right-3 text-light-on-surface-variant text-[20px] pointer-events-none" aria-hidden="true">search</span>
+          <input type="search" placeholder="جستجوی نان، کروسان، کیک..." class="w-full bg-light-surface-container-low border border-light-outline-variant rounded-full pr-10 pl-4 py-2 font-body text-body-md text-light-on-surface placeholder:text-light-on-surface-variant focus:border-caramel focus:ring-1 focus:ring-caramel">
+        </label>
+
+        <a href="#wishlist" aria-label="علاقه‌مندی‌ها" class="inline-flex items-center justify-center w-11 h-11 rounded-full bg-light-surface-container-low border border-light-outline-variant text-light-primary hover:bg-light-surface-container-high transition-colors duration-state-change">
+          <span class="material-symbols-outlined text-[20px]" aria-hidden="true">favorite</span>
+        </a>
+
+        <a href="#cart" aria-label="سبد خرید با ۳ کالا" class="relative inline-flex items-center gap-2 h-11 px-4 rounded-full bg-light-primary text-light-on-primary hover:bg-light-secondary transition-colors duration-state-change">
+          <span class="material-symbols-outlined text-[20px]" aria-hidden="true">shopping_bag</span>
+          <span data-design-text-token="label-lg" class="font-label text-label-lg">سبد خرید</span>
+          <span data-component-id="badge-numeric" data-component-type="badge" data-component-variant="numeric" aria-hidden="true" class="inline-flex items-center justify-center min-w-5 h-5 px-1.5 rounded-full bg-light-secondary text-light-on-secondary tabular-nums">
+            <span data-design-text-token="label-sm" class="font-label text-label-sm">۳</span>
+          </span>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main class="flex-1 flex flex-col gap-section pb-section">
+
+    <!-- Editorial Luxury Hero Section -->
+    <section class="max-w-[1280px] mx-auto w-full px-gutter-lg pt-gutter-xl">
+      <div class="grid grid-cols-1 lg:grid-cols-12 items-stretch bg-light-surface-container-low border border-light-outline-variant rounded-lg overflow-hidden">
+        <div class="lg:col-span-5 p-10 lg:p-12 flex flex-col justify-between gap-gutter-xl">
+          <div class="flex flex-col items-start gap-gutter-md">
+            <span data-design-text-token="label-sm" class="font-label text-label-sm px-3 py-1 rounded-full bg-light-tertiary-container text-light-on-tertiary-container">شعبه ستارخان · شیراز</span>
+            <h1 data-component-id="typography-display" data-component-type="typography" data-component-variant="display" data-design-text-token="display-lg" class="font-display text-display-lg text-light-primary text-balance">
+              گاتان آواز خوش طعم ها
+            </h1>
+            <p data-component-id="typography-body" data-component-type="typography" data-component-variant="body" data-design-text-token="body-lg" class="font-body text-body-lg text-light-on-surface-variant text-pretty max-w-prose">
+              تجربه‌ای تازه از نان، شیرینی و طعم‌های دوست‌داشتنی
+            </p>
+            <div class="flex flex-wrap items-center gap-gutter-md pt-2">
+              <button data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="button" class="inline-flex items-center justify-center gap-gutter-sm bg-light-primary text-light-on-primary px-gutter-xl py-3.5 rounded hover:bg-light-secondary transition-colors duration-state-change">
+                <span data-design-text-token="label-lg" class="font-label text-label-lg">مشاهده محصولات</span>
+                <span class="material-symbols-outlined text-[18px]" aria-hidden="true">arrow_back</span>
+              </button>
+              <a href="#seasonal" data-design-text-token="label-lg" class="font-label text-label-lg text-light-secondary hover:text-light-primary px-2 py-2">
+                کالکشن ویژه پاییز
+              </a>
+            </div>
+          </div>
+
+          <div class="border-t border-light-outline-variant pt-4 grid grid-cols-3 gap-gutter-sm">
+            <div class="flex flex-col">
+              <span data-design-text-token="label-lg" class="font-label text-label-lg text-light-primary tabular-nums">۲۴ ساعت</span>
+              <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-variant">تخمیر طبیعی</span>
+            </div>
+            <div class="flex flex-col">
+              <span data-design-text-token="label-lg" class="font-label text-label-lg text-light-primary">کره اصیل</span>
+              <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-variant">پخت روزانه</span>
+            </div>
+            <div class="flex flex-col">
+              <span data-design-text-token="label-lg" class="font-label text-label-lg text-light-primary tabular-nums">۴۵ دقیقه</span>
+              <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-variant">ارسال در شیراز</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="lg:col-span-7 min-h-[500px] overflow-hidden">
+          <img src="https://lh3.googleusercontent.com/aida/ALJJyrCRREisPr6r05M0admqenZBuLkBusPljTop4baDFqQKYB4v57r6AJfX6vOhaMHuMaFXsAeifcDPFSxNd3RxZP1k7SYeiyO8Nc5aSzA8A-UNmYLKVVT8NYLRU_bWGsvHJ_7EPW-0tph0GX-tI7OuYWMvG5Ho7370Kcu7oiFU2E72UQX_CTN9qeieUxjQDpXeCRZlBIf6Q-2q30uIhe4pNuCScQuKjRPrG3FjtBppuBzOuSpEihiGrmMrMnQe" alt="میز صبحانه نان دست‌ساز و کروسان گاتان" class="w-full h-full object-cover">
+        </div>
+      </div>
+    </section>
+
+    <!-- Visual Category Navigation -->
+    <section class="max-w-[1280px] mx-auto w-full px-gutter-lg flex flex-col gap-gutter-lg">
+      <div class="flex items-end justify-between border-b border-light-outline-variant pb-4">
+        <div class="flex flex-col gap-1">
+          <h2 data-design-text-token="headline-md" class="font-headline text-headline-md text-light-primary">دسته‌بندی‌های گاتان</h2>
+          <p data-design-text-token="body-md" class="font-body text-body-md text-light-on-surface-variant text-pretty">انتخابی دست‌چین از تنور صبحگاهی تا میز عصرانه</p>
+        </div>
+        <a href="#all" data-design-text-token="label-lg" class="font-label text-label-lg text-light-secondary hover:text-light-primary">مرور کامل منو</a>
+      </div>
+
+      <div class="grid grid-cols-2 md:grid-cols-5 gap-gutter-md items-stretch">
+        <a href="#bread" class="group bg-light-surface-container-low border border-light-outline-variant rounded-md overflow-hidden flex flex-col hover:border-caramel transition-colors duration-state-change">
+          <div class="aspect-[4/5] overflow-hidden">
+            <img src="https://lh3.googleusercontent.com/aida/ALJJyrB7NDz_saWwpcU-KbKqjGaIdwuzvA829X0Mlu4C1DgP0wNUceq4r0Etv52zhgZyQQNHcz-XJ1b-LVRno3F-ZkLPdue1dU1W9_0XcpWqDaKPjidVf1DnBYarEShWKS8zazLYEMiuGEm5yuaWIiVpGSSP4Uo-bAxeF1afp4UQEHm9dReInX8oC8M6S4Gphs_nFUzdrovjFj1CerOnhnygpgv0lpazcAVPKQgM8q1_Y77Li4oQ" alt="نان‌های دست‌ساز" class="w-full h-full object-cover group-hover:scale-105 transition-transform duration-image-zoom">
+          </div>
+          <div class="p-gutter-md flex items-center justify-between">
+            <div class="flex flex-col">
+              <span data-design-text-token="title-md" class="font-title text-title-md text-light-on-surface">نان</span>
+              <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-variant">خمیرترش تنوری</span>
+            </div>
+            <span class="material-symbols-outlined text-light-on-surface-variant text-[18px]" aria-hidden="true">arrow_back</span>
+          </div>
+        </a>
+
+        <a href="#pastry" class="group bg-light-surface-container-low border border-light-outline-variant rounded-md overflow-hidden flex flex-col hover:border-caramel transition-colors duration-state-change">
+          <div class="aspect-[4/5] overflow-hidden">
+            <img src="https://lh3.googleusercontent.com/aida/ALJJyrCbA-L2ur0px9KcCqpfRPX-w1ThrBMjj5hKhHB9YuuI1sHyglWYh-kh6P34GyEJBN_rtfvC2qj3h-xMa5gm2UCW5tPlgPCRHg-XvSOeoISz0fzP5D3lPYP2u8TyGhledYfT0fz2EmkYRXU9sQuUrR6xoP6WvtbCp8s0Y_8_gv7fiKTotbjdVPdLDFyajN_9poLbCHNTf7Jv23Uw5mf8DvvqZlHiFwoOtMtsmhoEVXHKESRVBg" alt="شیرینی و کروسان فرانسوی" class="w-full h-full object-cover group-hover:scale-105 transition-transform duration-image-zoom">
+          </div>
+          <div class="p-gutter-md flex items-center justify-between">
+            <div class="flex flex-col">
+              <span data-design-text-token="title-md" class="font-title text-title-md text-light-on-surface">شیرینی</span>
+              <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-variant">کروسان و وینوازری</span>
+            </div>
+            <span class="material-symbols-outlined text-light-on-surface-variant text-[18px]" aria-hidden="true">arrow_back</span>
+          </div>
+        </a>
+
+        <a href="#cake" class="group bg-light-surface-container-low border border-light-outline-variant rounded-md overflow-hidden flex flex-col hover:border-caramel transition-colors duration-state-change">
+          <div class="aspect-[4/5] overflow-hidden">
+            <img src="https://lh3.googleusercontent.com/aida/ALJJyrB3eKyQNXaqmpsuigwikEgM1BVrkOjtEDTB5jhArVDHVTufP_T_eC1lt7QhVu1dt_G-6kdGPpUyaEuCDIKwHHwXlp1dBpFI7n-ZkpDb8jDvh4gLNZruHAf_km_o5q0s2e1qjrFhD5twIsLO7e2HYwsS0ClFhT34TnpuCm1hktFmgUHowqADVfjLAaEK23pOaZlk_7ZFXY6JJqm6-uQgyGukJ3NjaD_7JcTROEIcUoXTzA" alt="کیک و دسر" class="w-full h-full object-cover group-hover:scale-105 transition-transform duration-image-zoom">
+          </div>
+          <div class="p-gutter-md flex items-center justify-between">
+            <div class="flex flex-col">
+              <span data-design-text-token="title-md" class="font-title text-title-md text-light-on-surface">کیک</span>
+              <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-variant">تارت و دسر مجلسی</span>
+            </div>
+            <span class="material-symbols-outlined text-light-on-surface-variant text-[18px]" aria-hidden="true">arrow_back</span>
+          </div>
+        </a>
+
+        <a href="#fingerfood" class="group bg-light-surface-container-low border border-light-outline-variant rounded-md overflow-hidden flex flex-col hover:border-caramel transition-colors duration-state-change">
+          <div class="aspect-[4/5] overflow-hidden">
+            <img src="https://lh3.googleusercontent.com/aida/ALJJyrA7s7PcB6p-Z27-XvPYt2F6s0VOZ-20aNGjRZtwr3hCOI3AHVryYJsXUcwhlVNp5bK0NW1vlDefF0eIxh_vZCUfbZ_uo_Zxf6tDqaM-lsZ6n0lpLdEahTtWdnVGej6L-tQsBmxquNc4WelZGBFLfGwdXav-10X8XYpz9vvQeCJFGsOwIAaLVj0IPl0dyZnleF7oLzYXoqt-wnOHWjuyeE2ngErTRYMrJ84TxD263yk8hzAObNi-C0fI" alt="فینگر فود" class="w-full h-full object-cover group-hover:scale-105 transition-transform duration-image-zoom">
+          </div>
+          <div class="p-gutter-md flex items-center justify-between">
+            <div class="flex flex-col">
+              <span data-design-text-token="title-md" class="font-title text-title-md text-light-on-surface">فینگر فود</span>
+              <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-variant">سینی پذیرایی</span>
+            </div>
+            <span class="material-symbols-outlined text-light-on-surface-variant text-[18px]" aria-hidden="true">arrow_back</span>
+          </div>
+        </a>
+
+        <a href="#sandwich" class="group bg-light-surface-container-low border border-light-outline-variant rounded-md overflow-hidden flex flex-col hover:border-caramel transition-colors duration-state-change">
+          <div class="aspect-[4/5] overflow-hidden">
+            <img src="https://lh3.googleusercontent.com/aida/ALJJyrCTiZuU4mp1utEPUeXbm6d3zmH9wVZsCHej41sMqmVbUrW2o2eHq-XO4wfkE4mWLwfyFZO2Dtw11ftiaVFq2OP9qqfIhrykbaJZEn0eEbJPxv9_ntApNz3rKwB4lswY0YHjxaL_eLretEj2HwdynkXBBgWY_Ya7QJxBUuTaZl7s-RNIkQ5806R_JmWP-TELgL6vekazG1ieSqKOwFQIlh2qpU-GDGfpz_J1IzSJoylFCRD7FiE" alt="ساندویچ گورمه" class="w-full h-full object-cover group-hover:scale-105 transition-transform duration-image-zoom">
+          </div>
+          <div class="p-gutter-md flex items-center justify-between">
+            <div class="flex flex-col">
+              <span data-design-text-token="title-md" class="font-title text-title-md text-light-on-surface">ساندویچ</span>
+              <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-on-surface-variant">نان فوکاچیا گورمه</span>
+            </div>
+            <span class="material-symbols-outlined text-light-on-surface-variant text-[18px]" aria-hidden="true">arrow_back</span>
+          </div>
+        </a>
+      </div>
+    </section>
+
+    <!-- Best-Selling Products -->
+    <section class="max-w-[1280px] mx-auto w-full px-gutter-lg flex flex-col gap-gutter-lg">
+      <div class="flex items-end justify-between border-b border-light-outline-variant pb-4">
+        <div class="flex flex-col gap-1">
+          <h2 data-design-text-token="headline-md" class="font-headline text-headline-md text-light-primary">پرفروش‌های امروز</h2>
+          <p data-design-text-token="body-md" class="font-body text-body-md text-light-on-surface-variant text-balance">محبوب‌ترین انتخاب‌های مهمانان گاتان</p>
+        </div>
+        <a href="#all-products" data-design-text-token="label-lg" class="font-label text-label-lg text-light-secondary hover:text-light-primary flex items-center gap-1">
+          <span>مشاهده همه</span>
+          <span class="material-symbols-outlined text-[18px]" aria-hidden="true">chevron_left</span>
+        </a>
+      </div>
+
+      <div class="grid grid-cols-1 md:grid-cols-3 gap-gutter-lg items-stretch">
+        <article data-component-id="card-action" data-component-type="card" data-component-variant="action" class="h-full bg-light-surface-container-lowest border border-light-outline-variant rounded-md overflow-hidden flex flex-col justify-between group">
+          <div class="relative aspect-[4/3] overflow-hidden">
+            <img src="https://lh3.googleusercontent.com/aida/ALJJyrDeCvFlajwZkAoR3HGuIF7VHwpBdcGviAEXDGs5FU7bavwyQCpdzwi8SqeYTj4KMg4n7fFWDdiBcf5qLdw4kDy0KShvfLCgTaPfTb4KqC6JxnXtETOj6u8JL71DeHCiCP4U-sYbDbHyOFj6wVPtwaeiLlZ6rZYWSQ7AoPpAXRMS3umOy5Gq12xASaG7ceYHDWwpOygZvfpLHN1BDZvRWBOnj6PVR_GztnSwiWm23OBU5d_dnxFg3aKcbpFAOX3Yqg" alt="کروسان بادام و کارامل" class="w-full h-full object-cover group-hover:scale-105 transition-transform duration-image-zoom">
+            <span data-design-text-token="label-sm" class="font-label text-label-sm absolute top-3 right-3 px-3 py-1 rounded-full bg-light-surface/95 text-light-primary">محبوب‌ترین</span>
+            <button type="button" aria-label="افزودن به علاقه‌مندی‌ها" class="absolute top-3 left-3 w-10 h-10 rounded-full bg-light-surface/95 text-light-primary border border-light-outline-variant flex items-center justify-center hover:bg-light-primary hover:text-light-on-primary transition-colors duration-state-change">
+              <span class="material-symbols-outlined text-[18px]" aria-hidden="true">favorite</span>
+            </button>
+          </div>
+          <div class="p-gutter-lg flex flex-col gap-gutter-sm flex-1">
+            <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-secondary">شیرینی کره‌ای · ۱۲۰ گرم</span>
+            <header class="flex items-start justify-between gap-gutter-sm">
+              <h3 data-design-text-token="title-lg" class="font-title text-title-lg text-light-on-surface">کروسان بادام و کارامل</h3>
+              <span data-design-text-token="label-lg" class="font-label text-label-lg text-light-primary tabular-nums whitespace-nowrap">۱۴۵,۰۰۰ تومان</span>
+            </header>
+            <p data-design-text-token="body-md" class="font-body text-body-md text-light-on-surface-variant text-pretty">خمیر لایه‌ای با کره نیوزلندی، مغز پرالین بادام بوداده و لایه کاراملی.</p>
+          </div>
+          <footer class="p-gutter-lg pt-0">
+            <button type="button" class="w-full inline-flex items-center justify-center gap-gutter-sm bg-light-primary text-light-on-primary px-gutter-md py-3 rounded hover:bg-light-secondary transition-colors duration-state-change">
+              <span class="material-symbols-outlined text-[18px]" aria-hidden="true">add_shopping_cart</span>
+              <span data-design-text-token="label-lg" class="font-label text-label-lg">افزودن به سبد خرید</span>
+            </button>
+          </footer>
+        </article>
+
+        <article data-component-id="card-action" data-component-type="card" data-component-variant="action" class="h-full bg-light-surface-container-lowest border border-light-outline-variant rounded-md overflow-hidden flex flex-col justify-between group">
+          <div class="relative aspect-[4/3] overflow-hidden">
+            <img src="https://lh3.googleusercontent.com/aida/ALJJyrDS8CX-DjH2iDc46Cx1SO0ZBEK7BmfTRf_vNXKmCra7jrHmtpVXjao7eZxXGUjnCzBWMdr12iKVBt3TZyRydzSzoIXCKaAui9HMTUsjPrfRDmEZO20VeYsXt0pFgadDzceRAqnauu9sC_YdDGHxISzlaw7_1dKSxJI9m5X3qrbinF0impQkVz92HGrv5FbJfRbm00ugfCJSbJQL4mLTwEbcPGufZYEXH8fzd5ba3cTdreldy39qcXhFsK1IC2WCQjA" alt="نان خمیرترش روستایی" class="w-full h-full object-cover group-hover:scale-105 transition-transform duration-image-zoom">
+            <span data-design-text-token="label-sm" class="font-label text-label-sm absolute top-3 right-3 px-3 py-1 rounded-full bg-light-surface/95 text-light-primary">پخت تازه</span>
+            <button type="button" aria-label="افزودن به علاقه‌مندی‌ها" class="absolute top-3 left-3 w-10 h-10 rounded-full bg-light-surface/95 text-light-primary border border-light-outline-variant flex items-center justify-center hover:bg-light-primary hover:text-light-on-primary transition-colors duration-state-change">
+              <span class="material-symbols-outlined text-[18px]" aria-hidden="true">favorite</span>
+            </button>
+          </div>
+          <div class="p-gutter-lg flex flex-col gap-gutter-sm flex-1">
+            <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-secondary">نان دست‌ساز · ۸۰۰ گرم</span>
+            <header class="flex items-start justify-between gap-gutter-sm">
+              <h3 data-design-text-token="title-lg" class="font-title text-title-lg text-light-on-surface">نان خمیرترش روستایی</h3>
+              <span data-design-text-token="label-lg" class="font-label text-label-lg text-light-primary tabular-nums whitespace-nowrap">۱۲۰,۰۰۰ تومان</span>
+            </header>
+            <p data-design-text-token="body-md" class="font-body text-body-md text-light-on-surface-variant text-pretty">تخمیر طبیعی ۲۴ ساعته با آرد کامل آسیاب سنگی، پوسته برشته و بافت ابری.</p>
+          </div>
+          <footer class="p-gutter-lg pt-0">
+            <button type="button" class="w-full inline-flex items-center justify-center gap-gutter-sm bg-light-primary text-light-on-primary px-gutter-md py-3 rounded hover:bg-light-secondary transition-colors duration-state-change">
+              <span class="material-symbols-outlined text-[18px]" aria-hidden="true">add_shopping_cart</span>
+              <span data-design-text-token="label-lg" class="font-label text-label-lg">افزودن به سبد خرید</span>
+            </button>
+          </footer>
+        </article>
+
+        <article data-component-id="card-action" data-component-type="card" data-component-variant="action" class="h-full bg-light-surface-container-lowest border border-light-outline-variant rounded-md overflow-hidden flex flex-col justify-between group">
+          <div class="relative aspect-[4/3] overflow-hidden">
+            <img src="https://lh3.googleusercontent.com/aida/ALJJyrAPCuBCupIEt6IHelk3dCZWn1x4BdZrgtzU_jfHv9xi8uqLloHuqMSdNZsmOj2wqDR4-bxlDG0Bn12-EWxLwvkUWReg5QNbdGRymlRkRX-v1cX9MNKHBDXME8bOpk21lDdg8fbVX_AY3l4A5sjrqquFFpABexy-1QWwjm73PLihrzPJr64bGg2cJsQV3dS2-QzkVJCk7_JWaSvytnYyYuTTO1tjAmYSU3YR_bb5lc2C1fX4wCGTxK4lCpyGi-aO" alt="اکلر پسته و هل" class="w-full h-full object-cover group-hover:scale-105 transition-transform duration-image-zoom">
+            <span data-design-text-token="label-sm" class="font-label text-label-sm absolute top-3 right-3 px-3 py-1 rounded-full bg-light-surface/95 text-light-primary">ویژه کافه</span>
+            <button type="button" aria-label="افزودن به علاقه‌مندی‌ها" class="absolute top-3 left-3 w-10 h-10 rounded-full bg-light-surface/95 text-light-primary border border-light-outline-variant flex items-center justify-center hover:bg-light-primary hover:text-light-on-primary transition-colors duration-state-change">
+              <span class="material-symbols-outlined text-[18px]" aria-hidden="true">favorite</span>
+            </button>
+          </div>
+          <div class="p-gutter-lg flex flex-col gap-gutter-sm flex-1">
+            <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-secondary">پاتیسری · ۲ عدد</span>
+            <header class="flex items-start justify-between gap-gutter-sm">
+              <h3 data-design-text-token="title-lg" class="font-title text-title-lg text-light-on-surface">اکلر پسته و هل</h3>
+              <span data-design-text-token="label-lg" class="font-label text-label-lg text-light-primary tabular-nums whitespace-nowrap">۱۶۵,۰۰۰ تومان</span>
+            </header>
+            <p data-design-text-token="body-md" class="font-body text-body-md text-light-on-surface-variant text-pretty">خمیر شو فرانسوی با کرم پاتیسیر پسته سبز و عطر لطیف هل سبز.</p>
+          </div>
+          <footer class="p-gutter-lg pt-0">
+            <button type="button" class="w-full inline-flex items-center justify-center gap-gutter-sm bg-light-primary text-light-on-primary px-gutter-md py-3 rounded hover:bg-light-secondary transition-colors duration-state-change">
+              <span class="material-symbols-outlined text-[18px]" aria-hidden="true">add_shopping_cart</span>
+              <span data-design-text-token="label-lg" class="font-label text-label-lg">افزودن به سبد خرید</span>
+            </button>
+          </footer>
+        </article>
+      </div>
+    </section>
+
+    <!-- Special Seasonal Collection -->
+    <section id="seasonal" class="max-w-[1280px] mx-auto w-full px-gutter-lg">
+      <div class="bg-light-surface-container-high border border-light-outline-variant rounded-lg p-10 grid grid-cols-1 md:grid-cols-12 gap-gutter-xl items-center">
+        <div class="md:col-span-6 flex flex-col gap-gutter-md items-start">
+          <span data-design-text-token="label-sm" class="font-label text-label-sm px-3 py-1 rounded-full bg-light-primary text-light-on-primary">کالکشن ویژه پاییز</span>
+          <h2 data-design-text-token="headline-lg" class="font-headline text-headline-lg text-light-primary text-balance">تارت انجیر کبابی و عسل کوهستان</h2>
+          <p data-design-text-token="body-lg" class="font-body text-body-lg text-light-on-surface-variant max-w-prose text-pretty">
+            تهیه شده از انجیر تازه استهبان، کرم بادام فرانسوی و خمیر ترد کره‌ای — عرضه محدود برای دورهمی‌های پاییزی شما.
+          </p>
+          <div class="flex items-center gap-gutter-lg pt-1">
+            <button type="button" class="inline-flex items-center justify-center gap-gutter-sm bg-light-primary text-light-on-primary px-gutter-lg py-3 rounded hover:bg-light-secondary transition-colors duration-state-change">
+              <span data-design-text-token="label-lg" class="font-label text-label-lg">سفارش کالکشن فصلی</span>
+            </button>
+            <span data-design-text-token="title-md" class="font-title text-title-md text-light-secondary tabular-nums">۲۹۰,۰۰۰ تومان · ۶ نفره</span>
+          </div>
+        </div>
+        <div class="md:col-span-6 rounded-md overflow-hidden aspect-[4/3]">
+          <img src="https://lh3.googleusercontent.com/aida/ALJJyrCpmnYA5mNXhi2Bz6GESTIuPdPxXozdGW6ukXqezlBZ5zYiBuYYqoDOBCkLYxtuGJl6sc3Vj8MbTgZvvq4dHXStIIjhDkcbmpHtWIFRMg187JGk8FdzeQkHdA_-w4IK8W9tjmxuD_Rp6JSUgd6E--OJQfzQWJ_5QJgdoPsPz6FNW21leC_W6WqH5VSyZlh1sXY15og03Prm5R3ZjUji3xf0OEAEVzI4lsbDyAJwMqNLHV_LmC1Ehg" alt="تارت انجیر و عسل گاتان" class="w-full h-full object-cover">
+        </div>
+      </div>
+    </section>
+
+    <!-- Brand Story Section -->
+    <section class="max-w-[1280px] mx-auto w-full px-gutter-lg grid grid-cols-1 md:grid-cols-12 gap-gutter-xl items-center">
+      <div class="md:col-span-6 rounded-lg overflow-hidden aspect-[4/3] border border-light-outline-variant">
+        <img src="https://lh3.googleusercontent.com/aida/ALJJyrBWdUtGtdX5kjQEIVaz3YXk11eq0GD-2gtDdoNrLbIfzcsxMZLY1CVwRnRBscIo_0JMQujhadZTsYXDAjah0Mdlr8-Qmop0grVcYmb-2_BYYIbJ8sz5nqaVyACnVw6zxXSiXO2jVxrBm-BfId9rMXo4oioHQdVlawTNWn9W51ZhdMW6gBH9W8NtBxnpcHRaL95Ihn5I9yX1aiiIlafzzMeMmFpl1g5hnfN4VYexu8HvneyYHS71e1JOvQ" alt="هنر دست نانوایان گاتان" class="w-full h-full object-cover">
+      </div>
+      <div class="md:col-span-6 flex flex-col gap-gutter-md">
+        <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-secondary">داستان گاتان · شیراز</span>
+        <h2 data-design-text-token="headline-lg" class="font-headline text-headline-lg text-light-primary text-balance">اصالت تنور سنگی، ظرافت قنادی اروپا</h2>
+        <p data-design-text-token="body-lg" class="font-body text-body-lg text-light-on-surface-variant text-pretty">
+          در گاتان، هر روز پیش از طلوع آفتاب شیراز با آرد آسیاب سنگی، کره طبیعی و خمیرترش ۲۴ ساعته آغاز می‌شود. ما باور داریم نان و شیرینی خوب تنها یک خوراکی نیست، بلکه بهانه‌ای گرم برای کنار هم نشستن و ساختن لحظه‌های ماندگار است.
+        </p>
+      </div>
+    </section>
+
+    <!-- Customer Testimonials & Instagram Gallery -->
+    <section class="max-w-[1280px] mx-auto w-full px-gutter-lg grid grid-cols-1 lg:grid-cols-12 gap-gutter-xl">
+      <div class="lg:col-span-5 flex flex-col gap-gutter-md">
+        <h2 data-design-text-token="headline-md" class="font-headline text-headline-md text-light-primary">صدای مشتریان گاتان</h2>
+        <div class="bg-light-surface-container-low border border-light-outline-variant rounded-md p-6 flex flex-col gap-3">
+          <p data-design-text-token="body-md" class="font-body text-body-md text-light-on-surface text-pretty">
+            «کروسان بادام گاتان بهترین تجربه‌ای بود که در شیراز داشتم؛ ترد، سبک و با عطر واقعی کره فرانسوی.»
+          </p>
+          <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-secondary">نگار جمشیدی · مشتری ثابت شعبه ستارخان</span>
+        </div>
+        <div class="bg-light-surface-container-low border border-light-outline-variant rounded-md p-6 flex flex-col gap-3">
+          <p data-design-text-token="body-md" class="font-body text-body-md text-light-on-surface text-pretty">
+            «بسته‌بندی فینگر فودها برای مهمانی ما بی‌نقص بود؛ دقیقاً سر ساعت و کاملاً تازه تحویل شد.»
+          </p>
+          <span data-design-text-token="label-sm" class="font-label text-label-sm text-light-secondary">امیرحسین راد · سفارش سازمانی</span>
+        </div>
+      </div>
+
+      <div class="lg:col-span-7 flex flex-col gap-gutter-md">
+        <div class="flex items-center justify-between">
+          <h2 data-design-text-token="headline-md" class="font-headline text-headline-md text-light-primary">لحظه‌های گاتان در اینستاگرام</h2>
+          <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-secondary" dir="ltr">@gattan.bakery</span>
+        </div>
+        <div class="grid grid-cols-3 gap-gutter-md">
+          <img src="https://lh3.googleusercontent.com/aida/ALJJyrDV8Qjl7qYBojBu77C8Y6ahPuTjJRP0Ryxigb5o3bmMTKEDmDaAGF0Tk2RJesKp0WQEjHp7ne81ebZp--FzNOUUtH1cX8BqOztDzETpYWW9jeYRQ7ttd2t38U2loBM5seigS2OTQ34vfOAJ3BQyXH6zbqdPSqRVELHDAGmgMhbG_WUgmcrLi6jzpkH4h0wiUwT8X1qKqOl-4PYfCJB_z92sAmXDbTcdNPI2iJaeA4sqiNQHxH4A7AL_SWM" alt="کافه گاتان" class="aspect-square w-full object-cover rounded-md border border-light-outline-variant">
+          <img src="https://lh3.googleusercontent.com/aida/ALJJyrCbA-L2ur0px9KcCqpfRPX-w1ThrBMjj5hKhHB9YuuI1sHyglWYh-kh6P34GyEJBN_rtfvC2qj3h-xMa5gm2UCW5tPlgPCRHg-XvSOeoISz0fzP5D3lPYP2u8TyGhledYfT0fz2EmkYRXU9sQuUrR6xoP6WvtbCp8s0Y_8_gv7fiKTotbjdVPdLDFyajN_9poLbCHNTf7Jv23Uw5mf8DvvqZlHiFwoOtMtsmhoEVXHKESRVBg" alt="کروسان تازه" class="aspect-square w-full object-cover rounded-md border border-light-outline-variant">
+          <img src="https://lh3.googleusercontent.com/aida/ALJJyrCpcsFH1kgmxvYebVBdH3Ikk0kFtfTDUDyabEmSyX6Y5YmQEF5gJNRBPP8e7uwq7nPZXHVu9o--qIVSWYBLv2eGIDHkkQCV3jeIEf4RpD7Gf5Luj7SG40T-7pIXukOqZ8htlfaF_fEsj4kKnEvmct3hZyN6LZuGvvoEPgqYyasqynAuO1nZDV54ZFAGNbrN8eIYOJSiThZEgP4CvyJAvc0TkSMooqhbJ432CnCOupKplscSx0hvFy52MinVqUQ" alt="بسته‌بندی گاتان" class="aspect-square w-full object-cover rounded-md border border-light-outline-variant">
+        </div>
+      </div>
+    </section>
+
+  </main>
+
+  <!-- Shared Desktop Footer -->
+  <footer class="bg-light-primary text-light-on-primary border-t border-light-outline-variant mt-auto">
+    <div class="max-w-[1280px] mx-auto px-gutter-lg py-12 grid grid-cols-1 md:grid-cols-4 gap-gutter-xl">
+      <div class="md:col-span-2 flex flex-col gap-3">
+        <div class="flex items-center gap-3">
+          <svg width="36" height="36" viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+            <path d="M48 16H24C15.1634 16 8 23.1634 8 32C8 40.8366 15.1634 48 24 48H48V32H30" stroke="#F7F1E7" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"></path>
+            <path d="M20 26H42" stroke="#B98250" stroke-width="3" stroke-linecap="round"></path>
+            <path d="M20 38H38" stroke="#E8D8C3" stroke-width="3" stroke-linecap="round"></path>
+          </svg>
+          <span data-design-text-token="brand-sm" class="font-brand text-brand-sm tracking-widest">GATTAN · گاتان</span>
+        </div>
+        <p data-design-text-token="body-md" class="font-body text-body-md text-light-primary-container max-w-md text-balance">
+          نانوایی دست‌ساز، قنادی فرانسوی و کافه تخصصی در قلب شیراز.
+        </p>
+      </div>
+      <div class="flex flex-col gap-2">
+        <span data-design-text-token="label-lg" class="font-label text-label-lg text-light-primary-container">نشانی و ساعات کاری</span>
+        <p data-design-text-token="body-md" class="font-body text-body-md text-light-on-primary">شیراز، بلوار ستارخان، نبش کوچه ۱۲</p>
+        <p data-design-text-token="body-md" class="font-body text-body-md text-light-on-primary">همه‌روزه از ۷:۰۰ تا ۲۲:۳۰</p>
+      </div>
+      <div class="flex flex-col gap-2">
+        <span data-design-text-token="label-lg" class="font-label text-label-lg text-light-primary-container">تماس با ما</span>
+        <p data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-primary" dir="ltr">+98 71 3628 4410</p>
+        <p data-design-text-token="mono-sm" class="font-mono text-mono-sm text-light-on-primary" dir="ltr">hello@gattan.ir</p>
+      </div>
+    </div>
+  </footer>
+
+
+</body></html>

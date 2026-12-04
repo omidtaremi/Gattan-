@@ -38,7 +38,10 @@ import {
   MapPin,
   BarChart3,
   Download,
+  Tag,
+  MessageSquare,
 } from 'lucide-react';
+import { OnlinePromoCodesAdminPanel, OnlineReviewsAdminPanel } from './OnlineStoreEngagementAdminPanel';
 import type { AppDatabase } from '../types';
 import { exportRowsToExcel } from '../utils/tableIoUtils';
 import { formatMoneyFa, toFaDigits } from '../shared/currency';
@@ -103,7 +106,7 @@ interface OnlineStoreAdminProps {
   embeddedSection?: 'orders' | 'couriers' | 'inventory' | 'store_settings';
 }
 
-type AdminSubTab = 'orders' | 'couriers' | 'inventory' | 'delivery' | 'payments';
+type AdminSubTab = 'orders' | 'couriers' | 'inventory' | 'delivery' | 'payments' | 'promos' | 'reviews';
 
 const STATUS_BADGE_CLASS: Record<OnlineOrderStatus, string> = {
   pending_payment: 'bg-amber-100 text-amber-900 dark:bg-amber-900/30 dark:text-amber-300',
@@ -137,7 +140,11 @@ export default function OnlineStoreAdmin({
   useEffect(() => {
     if (!embeddedSection) return;
     if (embeddedSection === 'store_settings') {
-      setActiveTab((prev) => (prev === 'delivery' || prev === 'payments' ? prev : 'delivery'));
+      setActiveTab((prev) =>
+        prev === 'delivery' || prev === 'payments' || prev === 'promos' || prev === 'reviews'
+          ? prev
+          : 'delivery'
+      );
     } else {
       setActiveTab(embeddedSection);
     }
@@ -590,6 +597,8 @@ export default function OnlineStoreAdmin({
               { id: 'inventory', label: 'موجودی و سقف فروش روزانه', icon: Package },
               { id: 'delivery', label: 'موقعیت شعبه و تعرفه خودکار پیک', icon: Truck },
               { id: 'payments', label: 'درگاه‌های پرداخت و تراکنش‌ها', icon: CreditCard },
+              { id: 'promos', label: 'کدهای تخفیف', icon: Tag },
+              { id: 'reviews', label: 'دیدگاه مشتریان', icon: MessageSquare },
             ]}
           />
         </>
@@ -621,7 +630,39 @@ export default function OnlineStoreAdmin({
             <CreditCard className="w-3.5 h-3.5" />
             <span>درگاه‌های پرداخت و تراکنش‌ها</span>
           </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('promos')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+              activeTab === 'promos'
+                ? 'bg-amber-600 text-white shadow-xs'
+                : 'text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+            }`}
+          >
+            <Tag className="w-3.5 h-3.5" />
+            <span>کدهای تخفیف</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('reviews')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+              activeTab === 'reviews'
+                ? 'bg-amber-600 text-white shadow-xs'
+                : 'text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800'
+            }`}
+          >
+            <MessageSquare className="w-3.5 h-3.5" />
+            <span>دیدگاه مشتریان</span>
+          </button>
         </div>
+      )}
+
+      {activeTab === 'promos' && (
+        <OnlinePromoCodesAdminPanel currencyMode={currencyMode} />
+      )}
+
+      {activeTab === 'reviews' && (
+        <OnlineReviewsAdminPanel />
       )}
 
       {/* ===================== TAB 1B: COURIERS & COURIER FINANCE ===================== */}
@@ -1140,6 +1181,14 @@ export default function OnlineStoreAdmin({
                     onChange={(e) => setSettings({ ...settings, requireCustomerLogin: e.target.checked })}
                   />
                   <span>الزام ورود و تأیید پیامکی موبایل مشتری برای ثبت سفارش آنلاین</span>
+                </label>
+                <label className="flex items-center gap-2 cursor-pointer col-span-2 text-amber-700 dark:text-amber-400 font-semibold">
+                  <input
+                    type="checkbox"
+                    checked={settings.allowPromoCodes !== false}
+                    onChange={(e) => setSettings({ ...settings, allowPromoCodes: e.target.checked })}
+                  />
+                  <span>فعال بودن استفاده از کد تخفیف در فروشگاه آنلاین (در صورت غیرفعال‌سازی، کادر کد تخفیف نمایش داده نمی‌شود)</span>
                 </label>
               </div>
 

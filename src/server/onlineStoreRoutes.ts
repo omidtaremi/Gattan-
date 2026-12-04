@@ -73,6 +73,22 @@ import {
   updateDeliveryFinancialsAdmin,
   verifyCustomerOtp,
 } from './onlineStoreExtended.ts';
+import {
+  addCustomerWishlistItem,
+  deletePromoCodeAdmin,
+  deleteReviewAdmin,
+  getApprovedProductReviews,
+  getCustomerWishlist,
+  getFeaturedApprovedReviews,
+  listPromoCodesAdmin,
+  listReviewsAdmin,
+  mergeCustomerWishlistItems,
+  moderateReviewAdmin,
+  removeCustomerWishlistItem,
+  submitProductReview,
+  upsertPromoCodeAdmin,
+  validatePromoCodeForBranch,
+} from './storefrontEngagementRepo.ts';
 import type {
   CourierAvailability,
   OnlineOrderStatus,
@@ -319,14 +335,18 @@ export function mountOnlineStoreRoutes(
         userAgent: String(req.headers['user-agent'] || ''),
       });
       setCustomerAuthCookie(req, res, result.token);
-      broadcastBranchUpdate(
-        result.customer.defaultBranchId || DEFAULT_BRANCH_ID,
-        {
-          type: 'db_update',
-          keys: ['customers'],
-          actorUsername: result.customer.fullName || result.customer.mobile,
-        }
-      );
+      const rawSyncBranch =
+        (typeof body.defaultBranchId === 'string' && body.defaultBranchId.trim()) ||
+        result.customer.defaultBranchId ||
+        DEFAULT_BRANCH_ID;
+      const broadcastBranchId = isPostgresModeActive()
+        ? (await resolveBranchRecord(rawSyncBranch).catch(() => ({ id: DEFAULT_BRANCH_ID }))).id
+        : rawSyncBranch;
+      broadcastBranchUpdate(broadcastBranchId, {
+        type: 'db_update',
+        keys: ['customers'],
+        actorUsername: result.customer.fullName || result.customer.mobile,
+      });
       res.json({ ok: true, ...result });
     } catch (err: any) {
       res.status(400).json({ ok: false, error: err?.message || 'خطا در بررسی کد تأیید' });
@@ -382,10 +402,13 @@ export function mountOnlineStoreRoutes(
         },
         typeof body.branchId === 'string' ? body.branchId : undefined
       );
-      const profileSyncBranch =
+      const rawProfileSyncBranch =
         typeof body.branchId === 'string' && body.branchId.trim()
           ? body.branchId.trim()
           : updated.defaultBranchId || DEFAULT_BRANCH_ID;
+      const profileSyncBranch = isPostgresModeActive()
+        ? (await resolveBranchRecord(rawProfileSyncBranch).catch(() => ({ id: DEFAULT_BRANCH_ID }))).id
+        : rawProfileSyncBranch;
       broadcastBranchUpdate(profileSyncBranch, {
         type: 'db_update',
         keys: ['customers'],
@@ -539,6 +562,7 @@ export function mountOnlineStoreRoutes(
             ? Number(body.customerLng)
             : null,
         requestedSlot: body.requestedSlot,
+        promoCode: typeof body.promoCode === 'string' ? body.promoCode : undefined,
         marketingSmsOptIn:
           body.marketingSmsOptIn !== undefined
             ? Boolean(body.marketingSmsOptIn)
@@ -1387,6 +1411,289 @@ export function mountOnlineStoreRoutes(
       res.status(201).json({ ok: true, campaign });
     } catch (err: any) {
       res.status(400).json({ ok: false, error: err?.message || 'خطا در اجرای کمپین پیامکی' });
+    }
+  });
+
+  // ==========================================================================
+  // 5. Public & Staff Promo Codes, Customer Wishlists, and Product Reviews
+  // ==========================================================================
+
+  app.post('/api/shop/promo/validate', publicOrderLimiter, async (req: Request, res: Response) => {
+    try {
+      const body = req.body || {};
+      const branchRef = body.branchId || body.branchSlug || DEFAULT_BRANCH_ID;
+      const resolvedBranchId = isPostgresModeActive()
+        ? (await resolveBranchRecord(branchRef)).id
+        : String(branchRef);
+      const branchSettings = await getBranchStoreSettings(resolvedBranchId);
+      if (branchSettings.allowPromoCodes === false) {
+        res.json({
+          ok: true,
+          valid: false,
+          code: String(body.code || '').trim().toUpperCase(),
+          discountRial: 0,
+          messageFa: 'استفاده از کد تخفیف در حال حاضر برای این شعبه غیرفعال است.',
+        });
+        return;
+      }
+      const { token } = extractCustomerToken(req);
+      const authCustomer = token ? await getAuthenticatedCustomerByToken(token) : null;
+      const result = await validatePromoCodeForBranch(
+        resolvedBranchId,
+        String(body.code || ''),
+        Number(body.subtotalRial || 0),
+        authCustomer?.mobile || (typeof body.customerMobile === 'string' ? body.customerMobile : undefined)
+      );
+      res.json({
+        ok: true,
+        valid: result.valid,
+        code: result.code,
+        titleFa: result.titleFa,
+        discountType: result.discountType,
+        discountValue: result.discountValue,
+        discountRial: result.discountRial,
+        messageFa: result.messageFa,
+      });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در بررسی کد تخفیف' });
+    }
+  });
+
+  app.get('/api/shop/wishlist', async (req: Request, res: Response) => {
+    try {
+      const { token } = extractCustomerToken(req);
+      const authCustomer = token ? await getAuthenticatedCustomerByToken(token) : null;
+      if (!authCustomer) {
+        res.json({ ok: true, authenticated: false, productIds: [] });
+        return;
+      }
+      const branchRef = String(req.query.branch || DEFAULT_BRANCH_ID);
+      const resolvedBranchId = isPostgresModeActive()
+        ? (await resolveBranchRecord(branchRef)).id
+        : branchRef;
+      const productIds = await getCustomerWishlist(resolvedBranchId, authCustomer.id);
+      res.json({ ok: true, authenticated: true, productIds });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت لیست علاقه‌مندی‌ها' });
+    }
+  });
+
+  app.post('/api/shop/wishlist', async (req: Request, res: Response) => {
+    try {
+      const { token, source } = extractCustomerToken(req);
+      if (source === 'cookie' && !isCsrfSafeForCookieMutation(req)) {
+        res.status(403).json({ ok: false, error: 'درخواست نامعتبر است.' });
+        return;
+      }
+      const authCustomer = token ? await getAuthenticatedCustomerByToken(token) : null;
+      if (!authCustomer) {
+        res.status(401).json({ ok: false, error: 'برای ذخیره در حساب کاربری، وارد شوید.' });
+        return;
+      }
+      const branchRef = req.body?.branchId || req.body?.branchSlug || DEFAULT_BRANCH_ID;
+      const resolvedBranchId = isPostgresModeActive()
+        ? (await resolveBranchRecord(branchRef)).id
+        : String(branchRef);
+      const productIds = await addCustomerWishlistItem(
+        resolvedBranchId,
+        authCustomer.id,
+        String(req.body?.productId || '')
+      );
+      res.json({ ok: true, productIds });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در افزودن به علاقه‌مندی‌ها' });
+    }
+  });
+
+  app.delete('/api/shop/wishlist/:productId', async (req: Request, res: Response) => {
+    try {
+      const { token, source } = extractCustomerToken(req);
+      if (source === 'cookie' && !isCsrfSafeForCookieMutation(req)) {
+        res.status(403).json({ ok: false, error: 'درخواست نامعتبر است.' });
+        return;
+      }
+      const authCustomer = token ? await getAuthenticatedCustomerByToken(token) : null;
+      if (!authCustomer) {
+        res.status(401).json({ ok: false, error: 'برای مدیریت علاقه‌مندی‌ها وارد شوید.' });
+        return;
+      }
+      const branchRef = String(req.query.branch || DEFAULT_BRANCH_ID);
+      const resolvedBranchId = isPostgresModeActive()
+        ? (await resolveBranchRecord(branchRef)).id
+        : branchRef;
+      const productIds = await removeCustomerWishlistItem(
+        resolvedBranchId,
+        authCustomer.id,
+        String(req.params.productId || '')
+      );
+      res.json({ ok: true, productIds });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در حذف از علاقه‌مندی‌ها' });
+    }
+  });
+
+  app.post('/api/shop/wishlist/merge', async (req: Request, res: Response) => {
+    try {
+      const { token, source } = extractCustomerToken(req);
+      if (source === 'cookie' && !isCsrfSafeForCookieMutation(req)) {
+        res.status(403).json({ ok: false, error: 'درخواست نامعتبر است.' });
+        return;
+      }
+      const authCustomer = token ? await getAuthenticatedCustomerByToken(token) : null;
+      if (!authCustomer) {
+        res.status(401).json({ ok: false, error: 'احراز هویت الزامی است.' });
+        return;
+      }
+      const branchRef = req.body?.branchId || req.body?.branchSlug || DEFAULT_BRANCH_ID;
+      const resolvedBranchId = isPostgresModeActive()
+        ? (await resolveBranchRecord(branchRef)).id
+        : String(branchRef);
+      const productIds = await mergeCustomerWishlistItems(
+        resolvedBranchId,
+        authCustomer.id,
+        Array.isArray(req.body?.productIds) ? req.body.productIds : []
+      );
+      res.json({ ok: true, productIds });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در همگام‌سازی علاقه‌مندی‌ها' });
+    }
+  });
+
+  app.get('/api/shop/reviews/featured', async (req: Request, res: Response) => {
+    try {
+      const branchRef = String(req.query.branch || DEFAULT_BRANCH_ID);
+      const resolvedBranchId = isPostgresModeActive()
+        ? (await resolveBranchRecord(branchRef)).id
+        : branchRef;
+      const reviews = await getFeaturedApprovedReviews(resolvedBranchId, Number(req.query.limit || 6));
+      res.json({ ok: true, reviews });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت دیدگاه‌های منتخب' });
+    }
+  });
+
+  app.get('/api/shop/products/:productId/reviews', async (req: Request, res: Response) => {
+    try {
+      const branchRef = String(req.query.branch || DEFAULT_BRANCH_ID);
+      const resolvedBranchId = isPostgresModeActive()
+        ? (await resolveBranchRecord(branchRef)).id
+        : branchRef;
+      const data = await getApprovedProductReviews(resolvedBranchId, String(req.params.productId || ''));
+      res.json({ ok: true, ...data });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت دیدگاه‌های محصول' });
+    }
+  });
+
+  app.post('/api/shop/products/:productId/reviews', publicOrderLimiter, async (req: Request, res: Response) => {
+    try {
+      const { token, source } = extractCustomerToken(req);
+      if (source === 'cookie' && !isCsrfSafeForCookieMutation(req)) {
+        res.status(403).json({ ok: false, error: 'درخواست نامعتبر است.' });
+        return;
+      }
+      const authCustomer = token ? await getAuthenticatedCustomerByToken(token) : null;
+      if (!authCustomer) {
+        res.status(401).json({
+          ok: false,
+          requiresAuth: true,
+          error: 'برای ثبت دیدگاه و امتیاز، ابتدا با شماره موبایل وارد حساب کاربری خود شوید.',
+        });
+        return;
+      }
+      const branchRef = req.body?.branchId || req.body?.branchSlug || DEFAULT_BRANCH_ID;
+      const resolvedBranchId = isPostgresModeActive()
+        ? (await resolveBranchRecord(branchRef)).id
+        : String(branchRef);
+      const review = await submitProductReview(resolvedBranchId, {
+        productId: String(req.params.productId || ''),
+        productName: String(req.body?.productName || ''),
+        customerAccountId: authCustomer.id,
+        customerMobile: authCustomer.mobile,
+        authorName: String(req.body?.authorName || authCustomer.fullName || 'مشتری گاتان'),
+        rating: Number(req.body?.rating || 5),
+        comment: String(req.body?.comment || ''),
+      });
+      res.status(201).json({
+        ok: true,
+        review,
+        messageFa: 'دیدگاه شما با موفقیت ثبت شد و پس از بررسی مدیر در صفحه محصول نمایش داده می‌شود.',
+      });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در ثبت دیدگاه' });
+    }
+  });
+
+  // Staff Admin Promo Codes & Review Moderation (RBAC + Branch Protected)
+  app.get('/api/online-store/promo-codes', requireOnlineStoreView, async (req: AuthReq, res: Response) => {
+    try {
+      const promoCodes = await listPromoCodesAdmin(req.branchId || DEFAULT_BRANCH_ID);
+      res.json({ ok: true, promoCodes });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت کدهای تخفیف' });
+    }
+  });
+
+  app.post('/api/online-store/promo-codes', requireOnlineSettingsAccess, async (req: AuthReq, res: Response) => {
+    try {
+      const promo = await upsertPromoCodeAdmin(req.branchId || DEFAULT_BRANCH_ID, req.body || {});
+      res.status(201).json({ ok: true, promoCode: promo });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در ثبت کد تخفیف' });
+    }
+  });
+
+  app.put('/api/online-store/promo-codes/:id', requireOnlineSettingsAccess, async (req: AuthReq, res: Response) => {
+    try {
+      const promo = await upsertPromoCodeAdmin(req.branchId || DEFAULT_BRANCH_ID, {
+        ...(req.body || {}),
+        id: String(req.params.id || ''),
+      });
+      res.json({ ok: true, promoCode: promo });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در ویرایش کد تخفیف' });
+    }
+  });
+
+  app.delete('/api/online-store/promo-codes/:id', requireOnlineSettingsAccess, async (req: AuthReq, res: Response) => {
+    try {
+      await deletePromoCodeAdmin(req.branchId || DEFAULT_BRANCH_ID, String(req.params.id || ''));
+      res.json({ ok: true });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در حذف کد تخفیف' });
+    }
+  });
+
+  app.get('/api/online-store/reviews', requireOnlineStoreView, async (req: AuthReq, res: Response) => {
+    try {
+      const status = typeof req.query.status === 'string' ? (req.query.status as any) : 'all';
+      const reviews = await listReviewsAdmin(req.branchId || DEFAULT_BRANCH_ID, status);
+      res.json({ ok: true, reviews });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت دیدگاه‌های مشتریان' });
+    }
+  });
+
+  app.patch('/api/online-store/reviews/:id', requireOnlineOrdersAccess, async (req: AuthReq, res: Response) => {
+    try {
+      const review = await moderateReviewAdmin(
+        req.branchId || DEFAULT_BRANCH_ID,
+        String(req.params.id || ''),
+        req.body?.status,
+        req.body?.adminReply
+      );
+      res.json({ ok: true, review });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در تغییر وضعیت دیدگاه' });
+    }
+  });
+
+  app.delete('/api/online-store/reviews/:id', requireOnlineOrdersAccess, async (req: AuthReq, res: Response) => {
+    try {
+      await deleteReviewAdmin(req.branchId || DEFAULT_BRANCH_ID, String(req.params.id || ''));
+      res.json({ ok: true });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در حذف دیدگاه' });
     }
   });
 }

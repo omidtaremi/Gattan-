@@ -43,9 +43,13 @@ import {
   Layers,
   Box,
   ShieldCheck,
+  Tag,
+  CornerDownLeft,
 } from 'lucide-react';
 import { OnlineSalePackagingManagerModal } from './OnlineSalePackagingManagerModal';
+import { CatalogAttributesCollectionsPanel } from './CatalogAttributesCollectionsPanel';
 import defaultCafeCover from '../assets/images/gatan_cafe_menu_cover_1795330536825.jpg';
+import { GATAN_STITCH_GALLERY, GATAN_STUDIO_ASSETS } from './PublicEditorialVisuals';
 import {
   AppDatabase,
   DigitalMenuCategory,
@@ -64,7 +68,6 @@ import { printElement } from '../utils/persianUtils';
 import { exportRowsToExcel } from '../utils/tableIoUtils';
 import {
   ALLERGEN_OPTIONS,
-  DIETARY_OPTIONS,
   DEFAULT_DIGITAL_MENU_CATEGORIES,
   DEFAULT_DIGITAL_MENU_CONFIG,
   sanitizeDigitalMenuConfig,
@@ -73,7 +76,13 @@ import {
   convertPriceForDisplay,
   isCategoryEnabledForChannel,
   isProductEnabledForChannel,
+  isMainCategory,
+  isSubcategory,
+  getMainCategories,
+  getSubcategoriesForParent,
+  getCategoryFullLabelFa,
   getActiveSaleTypes,
+  type DigitalMenuGalleryItem,
   type ProductSaleTypeConfig,
 } from '../shared/digitalMenu';
 import {
@@ -90,11 +99,18 @@ interface DigitalMenuAdminProps {
   serverMode: 'postgres' | 'local';
   activeBranch?: { id: string; slug: string; name: string; isDefault?: boolean };
   onOpenPublicPreview?: () => void;
-  /** When embedded inside unified OnlineChannelsHub: 'catalog' renders shared categories/products/translations; 'cafe_settings' renders cafe status/appearance/QR */
+  /** When embedded inside unified OnlineChannelsHub: 'catalog' renders shared categories/products/taxonomy/translations; 'cafe_settings' renders cafe status/appearance/QR */
   embeddedMode?: 'catalog' | 'cafe_settings';
 }
 
-type AdminSubTab = 'overview' | 'products' | 'categories' | 'translations' | 'appearance' | 'qr';
+type AdminSubTab =
+  | 'overview'
+  | 'products'
+  | 'categories'
+  | 'taxonomy'
+  | 'translations'
+  | 'appearance'
+  | 'qr';
 
 const THEME_PRESETS = [
   {
@@ -248,7 +264,10 @@ export default function DigitalMenuAdmin({
     Record<string, ImageUploadProgressState>
   >({});
   const [appearanceImageUploads, setAppearanceImageUploads] = useState<
-    Partial<Record<'logoUrl' | 'coverImageUrl', ImageUploadProgressState>>
+    Record<string, ImageUploadProgressState>
+  >({});
+  const [categoryImageUploads, setCategoryImageUploads] = useState<
+    Record<string, ImageUploadProgressState>
   >({});
 
   const activeImageUploadCount = useMemo(() => {
@@ -257,16 +276,20 @@ export default function DigitalMenuAdmin({
       const st = productImageUploads[k];
       if (st && (st.status === 'preparing' || st.status === 'uploading')) count++;
     }
-    for (const k of ['logoUrl', 'coverImageUrl'] as const) {
+    for (const k of Object.keys(appearanceImageUploads)) {
       const st = appearanceImageUploads[k];
       if (st && (st.status === 'preparing' || st.status === 'uploading')) count++;
     }
+    for (const k of Object.keys(categoryImageUploads)) {
+      const st = categoryImageUploads[k];
+      if (st && (st.status === 'preparing' || st.status === 'uploading')) count++;
+    }
     return count;
-  }, [productImageUploads, appearanceImageUploads]);
+  }, [productImageUploads, appearanceImageUploads, categoryImageUploads]);
 
   useEffect(() => {
     if (embeddedMode === 'catalog') {
-      if (!['products', 'categories', 'translations'].includes(subTab)) {
+      if (!['products', 'categories', 'taxonomy', 'translations'].includes(subTab)) {
         setSubTab('products');
       }
     } else if (embeddedMode === 'cafe_settings') {
@@ -279,6 +302,8 @@ export default function DigitalMenuAdmin({
   // Filters for Menu Products & Translations
   const [productSearch, setProductSearch] = useState('');
   const [productMenuCategoryFilter, setProductMenuCategoryFilter] = useState<string>('all');
+  const [productSubcategoryFilter, setProductSubcategoryFilter] = useState<string>('all');
+  const [productAttributeFilter, setProductAttributeFilter] = useState<string>('all');
   const [productStatusFilter, setProductStatusFilter] = useState<
     | 'all'
     | 'cafe_active'
@@ -295,6 +320,7 @@ export default function DigitalMenuAdmin({
   >('all');
   const [expandedProductId, setExpandedProductId] = useState<string | null>(null);
   const [bulkMoveTargetCategoryId, setBulkMoveTargetCategoryId] = useState<string>('');
+  const [bulkMoveTargetSubcategoryId, setBulkMoveTargetSubcategoryId] = useState<string>('');
 
   const [translationSearch, setTranslationSearch] = useState('');
   const [onlyMissingEn, setOnlyMissingEn] = useState(false);
@@ -305,17 +331,23 @@ export default function DigitalMenuAdmin({
   const [modalErpGroupFilter, setModalErpGroupFilter] = useState<string>('all');
   const [modalHideAlreadyAdded, setModalHideAlreadyAdded] = useState(true);
   const [modalTargetMenuCategoryId, setModalTargetMenuCategoryId] = useState<string>('');
+  const [modalTargetMenuSubcategoryId, setModalTargetMenuSubcategoryId] = useState<string>('');
   const [modalSelectedProductIds, setModalSelectedProductIds] = useState<Set<string>>(new Set());
 
-  // New Standalone Digital Menu Category Form states
+  // New Standalone Digital Menu Category / Subcategory Form states (strictly 2 levels)
+  const [newCatParentId, setNewCatParentId] = useState<string>('');
   const [newCatNameFa, setNewCatNameFa] = useState('');
   const [newCatNameEn, setNewCatNameEn] = useState('');
   const [newCatDescFa, setNewCatDescFa] = useState('');
   const [newCatDescEn, setNewCatDescEn] = useState('');
+  const [quickSubParentId, setQuickSubParentId] = useState<string | null>(null);
+  const [quickSubNameFa, setQuickSubNameFa] = useState('');
+  const [quickSubNameEn, setQuickSubNameEn] = useState('');
 
-  // Safe Category Delete Modal state (when category has assigned products)
+  // Safe Category Delete Modal state (handles both main categories and subcategories safely)
   const [deleteCategoryTarget, setDeleteCategoryTarget] = useState<DigitalMenuCategory | null>(null);
   const [reassignCategoryId, setReassignCategoryId] = useState<string>('');
+  const [migrateChildSubcategories, setMigrateChildSubcategories] = useState<boolean>(true);
 
   // Online Sale Types & Packaging Manager modal + bulk selection state
   const [saleModalState, setSaleModalState] = useState<{
@@ -400,16 +432,36 @@ export default function DigitalMenuAdmin({
     return m;
   }, [erpHelperGroups]);
 
-  // Standalone Digital Menu Categories (sorted by displayOrder)
+  // Standalone Digital Menu Categories (strict 2-level hierarchy: main categories + subcategories)
   const menuCategories = useMemo(() => {
     return [...(config.menuCategories || [])].sort((a, b) => a.displayOrder - b.displayOrder);
   }, [config.menuCategories]);
+
+  const mainCategories = useMemo(() => getMainCategories(menuCategories), [menuCategories]);
+
+  const subcategoriesByParent = useMemo(() => {
+    const map = new Map<string, DigitalMenuCategory[]>();
+    for (const main of mainCategories) {
+      map.set(main.id, getSubcategoriesForParent(menuCategories, main.id));
+    }
+    return map;
+  }, [menuCategories, mainCategories]);
 
   const menuCategoryMap = useMemo(() => {
     const map = new Map<string, DigitalMenuCategory>();
     for (const c of menuCategories) map.set(c.id, c);
     return map;
   }, [menuCategories]);
+
+  const configuredAttributes = useMemo(
+    () => [...(config.attributes || [])].sort((a, b) => a.displayOrder - b.displayOrder),
+    [config.attributes]
+  );
+
+  const configuredCollections = useMemo(
+    () => [...(config.collections || [])].sort((a, b) => a.displayOrder - b.displayOrder),
+    [config.collections]
+  );
 
   // Opt-in products explicitly added to the Digital Menu, joined with live ERP product data
   const menuProductEntries = useMemo(() => {
@@ -430,6 +482,10 @@ export default function DigitalMenuAdmin({
     for (const entry of menuProductEntries) {
       const cid = entry.setting.menuCategoryId || '';
       counts.set(cid, (counts.get(cid) || 0) + 1);
+      const subId = entry.setting.menuSubcategoryId || '';
+      if (subId) {
+        counts.set(subId, (counts.get(subId) || 0) + 1);
+      }
     }
     return counts;
   }, [menuProductEntries]);
@@ -493,9 +549,9 @@ export default function DigitalMenuAdmin({
     [updateConfig, expandedProductId]
   );
 
-  // Add 1 or multiple ERP products into Digital Menu with target menuCategoryId
+  // Add 1 or multiple ERP products into Digital Menu with target main category + optional subcategory
   const addErpProductsToMenu = useCallback(
-    (productIds: string[], targetMenuCategoryId: string) => {
+    (productIds: string[], targetMenuCategoryId: string, targetMenuSubcategoryId = '') => {
       if (productIds.length === 0) return;
       updateConfig((prev) => {
         const nextProducts: Record<string, DigitalMenuProductSetting> = { ...prev.products };
@@ -507,11 +563,11 @@ export default function DigitalMenuAdmin({
 
         for (const pid of productIds) {
           if (nextProducts[pid]) {
-            // Already in menu: update its category if a target category was explicitly chosen
             if (targetMenuCategoryId) {
               nextProducts[pid] = {
                 ...nextProducts[pid],
                 menuCategoryId: targetMenuCategoryId,
+                menuSubcategoryId: targetMenuSubcategoryId || undefined,
               };
             }
           } else {
@@ -519,6 +575,7 @@ export default function DigitalMenuAdmin({
             nextProducts[pid] = {
               productId: pid,
               menuCategoryId: targetMenuCategoryId,
+              menuSubcategoryId: targetMenuSubcategoryId || undefined,
               visible: true,
               showInCafeMenu: true,
               showInOnlineStore: true,
@@ -542,7 +599,7 @@ export default function DigitalMenuAdmin({
     [updateConfig]
   );
 
-  // Standalone Menu Category CRUD helpers
+  // Standalone Menu Category / Subcategory CRUD helpers (strictly 2 levels)
   const handleAddMenuCategory = (e: React.FormEvent) => {
     e.preventDefault();
     const fa = newCatNameFa.trim();
@@ -551,9 +608,16 @@ export default function DigitalMenuAdmin({
       showToast('error', 'لطفاً عنوان فارسی دسته‌بندی را وارد نمایید.');
       return;
     }
-    const maxOrder = menuCategories.reduce((m, c) => Math.max(m, c.displayOrder), 0);
+    const parentId = newCatParentId && mainCategories.some((m) => m.id === newCatParentId)
+      ? newCatParentId
+      : null;
+    const siblings = parentId
+      ? subcategoriesByParent.get(parentId) || []
+      : mainCategories;
+    const maxOrder = siblings.reduce((m, c) => Math.max(m, c.displayOrder), 0);
     const newCat: DigitalMenuCategory = {
-      id: nextSimpleId(config.menuCategories || [], 'dmcat'),
+      id: nextSimpleId(config.menuCategories || [], parentId ? 'dmsub' : 'dmcat'),
+      parentId,
       nameFa: fa,
       nameEn: en,
       descriptionFa: newCatDescFa.trim(),
@@ -571,7 +635,42 @@ export default function DigitalMenuAdmin({
     setNewCatNameEn('');
     setNewCatDescFa('');
     setNewCatDescEn('');
-    showToast('success', `دسته‌بندی مشترک «${fa}» اضافه شد.`);
+    showToast(
+      'success',
+      parentId
+        ? `زیر‌دسته «${fa}» زیر مجموعه «${menuCategoryMap.get(parentId)?.nameFa || ''}» اضافه شد.`
+        : `دسته اصلی «${fa}» اضافه شد.`
+    );
+  };
+
+  const handleQuickAddSubcategory = (parentId: string) => {
+    const fa = quickSubNameFa.trim();
+    if (!fa) {
+      showToast('error', 'عنوان فارسی زیر‌دسته را وارد نمایید.');
+      return;
+    }
+    const siblings = subcategoriesByParent.get(parentId) || [];
+    const maxOrder = siblings.reduce((m, c) => Math.max(m, c.displayOrder), 0);
+    const newSub: DigitalMenuCategory = {
+      id: nextSimpleId(config.menuCategories || [], 'dmsub'),
+      parentId,
+      nameFa: fa,
+      nameEn: quickSubNameEn.trim(),
+      descriptionFa: '',
+      descriptionEn: '',
+      visible: true,
+      showInCafeMenu: true,
+      showInOnlineStore: true,
+      displayOrder: maxOrder + 10,
+    };
+    updateConfig((prev) => ({
+      ...prev,
+      menuCategories: [...prev.menuCategories, newSub],
+    }));
+    setQuickSubNameFa('');
+    setQuickSubNameEn('');
+    setQuickSubParentId(null);
+    showToast('success', `زیر‌دسته «${fa}» اضافه شد.`);
   };
 
   const patchMenuCategory = useCallback(
@@ -604,34 +703,67 @@ export default function DigitalMenuAdmin({
     [updateConfig]
   );
 
-  const handleMoveMenuCategory = (idx: number, direction: -1 | 1) => {
-    const swapIdx = idx + direction;
-    if (swapIdx < 0 || swapIdx >= menuCategories.length) return;
-    const reordered = [...menuCategories];
-    const [moved] = reordered.splice(idx, 1);
-    reordered.splice(swapIdx, 0, moved);
-    const normalized = reordered.map((c, i) => ({
-      ...c,
-      displayOrder: (i + 1) * 10,
-    }));
+  // Independent ordering for main categories
+  const handleMoveMainCategory = (mainIdx: number, direction: -1 | 1) => {
+    const swapIdx = mainIdx + direction;
+    if (swapIdx < 0 || swapIdx >= mainCategories.length) return;
+    const reorderedMains = [...mainCategories];
+    const [moved] = reorderedMains.splice(mainIdx, 1);
+    reorderedMains.splice(swapIdx, 0, moved);
+    const orderMap = new Map<string, number>();
+    reorderedMains.forEach((m, i) => orderMap.set(m.id, (i + 1) * 10));
     updateConfig((prev) => ({
       ...prev,
-      menuCategories: normalized,
+      menuCategories: prev.menuCategories.map((c) =>
+        orderMap.has(c.id) ? { ...c, displayOrder: orderMap.get(c.id)! } : c
+      ),
+    }));
+  };
+
+  // Independent ordering for subcategories within their parent main category
+  const handleMoveSubcategory = (parentId: string, subIdx: number, direction: -1 | 1) => {
+    const subs = subcategoriesByParent.get(parentId) || [];
+    const swapIdx = subIdx + direction;
+    if (swapIdx < 0 || swapIdx >= subs.length) return;
+    const reorderedSubs = [...subs];
+    const [moved] = reorderedSubs.splice(subIdx, 1);
+    reorderedSubs.splice(swapIdx, 0, moved);
+    const orderMap = new Map<string, number>();
+    reorderedSubs.forEach((s, i) => orderMap.set(s.id, (i + 1) * 10));
+    updateConfig((prev) => ({
+      ...prev,
+      menuCategories: prev.menuCategories.map((c) =>
+        orderMap.has(c.id) ? { ...c, displayOrder: orderMap.get(c.id)! } : c
+      ),
     }));
   };
 
   const handleRequestDeleteCategory = (cat: DigitalMenuCategory) => {
     const assignedCount = productCountByMenuCategory.get(cat.id) || 0;
-    if (assignedCount === 0) {
+    const childSubs = isMainCategory(cat) ? subcategoriesByParent.get(cat.id) || [] : [];
+
+    if (assignedCount === 0 && childSubs.length === 0) {
       updateConfig((prev) => ({
         ...prev,
         menuCategories: prev.menuCategories.filter((c) => c.id !== cat.id),
       }));
-      showToast('success', `دسته‌بندی «${cat.nameFa}» حذف شد.`);
+      showToast(
+        'success',
+        isSubcategory(cat)
+          ? `زیر‌دسته «${cat.nameFa}» حذف شد.`
+          : `دسته اصلی «${cat.nameFa}» حذف شد.`
+      );
       return;
     }
-    const otherCat = menuCategories.find((c) => c.id !== cat.id);
-    setReassignCategoryId(otherCat ? otherCat.id : '');
+
+    if (isSubcategory(cat)) {
+      // Default safe action for subcategory: keep products in parent main category without subcategory
+      setReassignCategoryId('__keep_parent__');
+    } else {
+      const otherMain = mainCategories.find((c) => c.id !== cat.id);
+      setReassignCategoryId(otherMain ? otherMain.id : '');
+      setMigrateChildSubcategories(childSubs.length > 0 && Boolean(otherMain));
+    }
     setDeleteCategoryTarget(cat);
   };
 
@@ -639,39 +771,135 @@ export default function DigitalMenuAdmin({
     if (!deleteCategoryTarget) return;
     const deletedId = deleteCategoryTarget.id;
     const deletedName = deleteCategoryTarget.nameFa;
-    const nextTargetId = reassignCategoryId;
+    const isSub = isSubcategory(deleteCategoryTarget);
+    const parentId = deleteCategoryTarget.parentId || '';
+    const choice = reassignCategoryId;
+
+    if (isSub) {
+      updateConfig((prev) => {
+        const nextProducts: Record<string, DigitalMenuProductSetting> = {};
+        for (const [pid, setting] of Object.entries(prev.products) as Array<
+          [string, DigitalMenuProductSetting]
+        >) {
+          if (setting.menuSubcategoryId !== deletedId) {
+            nextProducts[pid] = setting;
+            continue;
+          }
+          if (choice === '__keep_parent__') {
+            nextProducts[pid] = { ...setting, menuSubcategoryId: undefined };
+          } else if (choice.startsWith('sub:')) {
+            const targetSubId = choice.slice(4);
+            const targetSub = prev.menuCategories.find((c) => c.id === targetSubId);
+            nextProducts[pid] = {
+              ...setting,
+              menuCategoryId: targetSub?.parentId || parentId,
+              menuSubcategoryId: targetSubId,
+            };
+          } else if (choice.startsWith('main:')) {
+            const targetMainId = choice.slice(5);
+            nextProducts[pid] = {
+              ...setting,
+              menuCategoryId: targetMainId,
+              menuSubcategoryId: undefined,
+            };
+          } else {
+            nextProducts[pid] = {
+              ...setting,
+              menuCategoryId: '',
+              menuSubcategoryId: undefined,
+            };
+          }
+        }
+        return {
+          ...prev,
+          menuCategories: prev.menuCategories.filter((c) => c.id !== deletedId),
+          products: nextProducts,
+        };
+      });
+      setDeleteCategoryTarget(null);
+      showToast(
+        'success',
+        `زیر‌دسته «${deletedName}» حذف شد و محصولات آن بدون حذف از ERP به‌روزرسانی شدند.`
+      );
+      return;
+    }
+
+    // Deleting a Main Category (may have products and/or child subcategories)
+    const targetMainId = choice;
+    const shouldMoveSubs = Boolean(targetMainId) && migrateChildSubcategories;
 
     updateConfig((prev) => {
-      const nextProducts: Record<string, DigitalMenuProductSetting> = {};
-      for (const [pid, setting] of Object.entries(prev.products) as Array<[string, DigitalMenuProductSetting]>) {
-        nextProducts[pid] =
-          setting.menuCategoryId === deletedId
-            ? { ...setting, menuCategoryId: nextTargetId }
-            : setting;
+      const childSubIdSet = new Set(
+        prev.menuCategories.filter((c) => c.parentId === deletedId).map((c) => c.id)
+      );
+
+      let nextCategories: DigitalMenuCategory[];
+      if (shouldMoveSubs) {
+        const existingTargetSubs = prev.menuCategories.filter(
+          (c) => c.parentId === targetMainId
+        );
+        let nextOrder = existingTargetSubs.reduce((m, c) => Math.max(m, c.displayOrder), 0);
+        nextCategories = prev.menuCategories
+          .filter((c) => c.id !== deletedId)
+          .map((c) => {
+            if (c.parentId !== deletedId) return c;
+            nextOrder += 10;
+            return { ...c, parentId: targetMainId, displayOrder: nextOrder };
+          });
+      } else {
+        nextCategories = prev.menuCategories.filter(
+          (c) => c.id !== deletedId && !childSubIdSet.has(c.id)
+        );
       }
+
+      const nextProducts: Record<string, DigitalMenuProductSetting> = {};
+      for (const [pid, setting] of Object.entries(prev.products) as Array<
+        [string, DigitalMenuProductSetting]
+      >) {
+        if (setting.menuCategoryId !== deletedId) {
+          nextProducts[pid] = setting;
+          continue;
+        }
+        nextProducts[pid] = {
+          ...setting,
+          menuCategoryId: targetMainId,
+          menuSubcategoryId:
+            shouldMoveSubs && setting.menuSubcategoryId && childSubIdSet.has(setting.menuSubcategoryId)
+              ? setting.menuSubcategoryId
+              : undefined,
+        };
+      }
+
       return {
         ...prev,
-        menuCategories: prev.menuCategories.filter((c) => c.id !== deletedId),
+        menuCategories: nextCategories,
         products: nextProducts,
       };
     });
+
     setDeleteCategoryTarget(null);
     showToast(
       'success',
-      nextTargetId
-        ? `دسته‌بندی «${deletedName}» حذف و محصولات آن به دسته انتخاب‌شده منتقل شدند.`
-        : `دسته‌بندی «${deletedName}» حذف شد و محصولات آن به حالت بدون دسته‌بندی رفتند.`
+      targetMainId
+        ? `دسته اصلی «${deletedName}» حذف و محصولات آن با حفظ داده‌های ERP به دسته مقصد منتقل شدند.`
+        : `دسته اصلی «${deletedName}» حذف شد و محصولات آن بدون حذف از ERP به حالت بدون دسته‌بندی رفتند.`
     );
   };
 
   const handleRestoreDefaultCategories = () => {
     updateConfig((prev) => {
       const existingIds = new Set(prev.menuCategories.map((c) => c.id));
-      const maxOrder = prev.menuCategories.reduce((m, c) => Math.max(m, c.displayOrder), 0);
+      const maxOrder = getMainCategories(prev.menuCategories).reduce(
+        (m, c) => Math.max(m, c.displayOrder),
+        0
+      );
       const missingDefaults = DEFAULT_DIGITAL_MENU_CATEGORIES.filter(
         (d) => !existingIds.has(d.id)
       ).map((d, i) => ({
         ...d,
+        parentId: null,
+        showInCafeMenu: true,
+        showInOnlineStore: true,
         displayOrder: maxOrder + (i + 1) * 10,
       }));
       return {
@@ -682,14 +910,34 @@ export default function DigitalMenuAdmin({
     showToast('success', 'دسته‌بندی‌های پیش‌فرض کافه به لیست اضافه شدند.');
   };
 
-  // Open Add ERP Products modal
-  const openAddProductsModal = (preferredMenuCatId?: string) => {
-    const defaultCat =
-      preferredMenuCatId ||
-      (productMenuCategoryFilter !== 'all' && productMenuCategoryFilter !== '__unassigned__'
-        ? productMenuCategoryFilter
-        : menuCategories[0]?.id || '');
-    setModalTargetMenuCategoryId(defaultCat);
+  // Open Add ERP Products modal (supports pre-selecting a main category or subcategory)
+  const openAddProductsModal = (preferredCatId?: string) => {
+    let defaultMain = '';
+    let defaultSub = '';
+    if (preferredCatId) {
+      const cat = menuCategoryMap.get(preferredCatId);
+      if (cat?.parentId) {
+        defaultMain = cat.parentId;
+        defaultSub = cat.id;
+      } else if (cat) {
+        defaultMain = cat.id;
+      }
+    } else if (
+      productMenuCategoryFilter !== 'all' &&
+      productMenuCategoryFilter !== '__unassigned__'
+    ) {
+      defaultMain = productMenuCategoryFilter;
+      if (
+        productSubcategoryFilter !== 'all' &&
+        productSubcategoryFilter !== '__none__'
+      ) {
+        defaultSub = productSubcategoryFilter;
+      }
+    } else {
+      defaultMain = mainCategories[0]?.id || '';
+    }
+    setModalTargetMenuCategoryId(defaultMain);
+    setModalTargetMenuSubcategoryId(defaultSub);
     setModalSelectedProductIds(new Set());
     setModalSearch('');
     setModalErpGroupFilter('all');
@@ -768,11 +1016,24 @@ export default function DigitalMenuAdmin({
   const filteredMenuProducts = useMemo(() => {
     const q = productSearch.trim().toLowerCase();
     return menuProductEntries.filter(({ product, setting }) => {
-      const hasValidCat = Boolean(setting.menuCategoryId && menuCategoryMap.has(setting.menuCategoryId));
+      const hasValidCat = Boolean(
+        setting.menuCategoryId &&
+          menuCategoryMap.has(setting.menuCategoryId) &&
+          isMainCategory(menuCategoryMap.get(setting.menuCategoryId)!)
+      );
       if (productMenuCategoryFilter === '__unassigned__') {
         if (hasValidCat) return false;
       } else if (productMenuCategoryFilter !== 'all') {
         if (setting.menuCategoryId !== productMenuCategoryFilter) return false;
+        if (productSubcategoryFilter === '__none__') {
+          if (setting.menuSubcategoryId) return false;
+        } else if (productSubcategoryFilter !== 'all') {
+          if (setting.menuSubcategoryId !== productSubcategoryFilter) return false;
+        }
+      }
+
+      if (productAttributeFilter !== 'all') {
+        if (!(setting.dietaryLabels || []).includes(productAttributeFilter)) return false;
       }
 
       const inCafe = isProductEnabledForChannel(setting, 'cafe');
@@ -802,6 +1063,8 @@ export default function DigitalMenuAdmin({
     menuProductEntries,
     menuCategoryMap,
     productMenuCategoryFilter,
+    productSubcategoryFilter,
+    productAttributeFilter,
     productStatusFilter,
     productSearch,
   ]);
@@ -963,17 +1226,23 @@ export default function DigitalMenuAdmin({
           nextProducts[pid] = {
             ...nextProducts[pid],
             menuCategoryId: bulkMoveTargetCategoryId,
+            menuSubcategoryId: bulkMoveTargetSubcategoryId || undefined,
           };
         }
       }
       return { ...prev, products: nextProducts };
     });
-    const catName = menuCategoryMap.get(bulkMoveTargetCategoryId)?.nameFa || '';
+    const catLabel = getCategoryFullLabelFa(
+      menuCategories,
+      bulkMoveTargetCategoryId,
+      bulkMoveTargetSubcategoryId
+    );
     showToast(
       'success',
-      `${toPersianDigits(ids.length)} محصول به دسته «${catName}» منتقل شدند.`
+      `${toPersianDigits(ids.length)} محصول به دسته «${catLabel}» منتقل شدند.`
     );
     setBulkMoveTargetCategoryId('');
+    setBulkMoveTargetSubcategoryId('');
   };
 
   const clearProductUploadError = (productId: string) => {
@@ -1036,7 +1305,7 @@ export default function DigitalMenuAdmin({
     }
   };
 
-  const clearAppearanceUploadError = (field: 'logoUrl' | 'coverImageUrl') => {
+  const clearAppearanceUploadError = (field: string) => {
     setAppearanceImageUploads((prev) => {
       if (!prev[field]) return prev;
       const next = { ...prev };
@@ -1045,7 +1314,10 @@ export default function DigitalMenuAdmin({
     });
   };
 
-  const handleUploadAppearanceImage = async (field: 'logoUrl' | 'coverImageUrl', file?: File) => {
+  const handleUploadAppearanceImage = async (
+    field: 'logoUrl' | 'coverImageUrl' | 'storyImageUrl',
+    file?: File
+  ) => {
     if (!file) return;
     setAppearanceImageUploads((prev) => ({
       ...prev,
@@ -1056,6 +1328,8 @@ export default function DigitalMenuAdmin({
       const dataUrl =
         field === 'logoUrl'
           ? await compressImageFileToDataUrl(file, 360, 360, 0.86, true)
+          : field === 'storyImageUrl'
+          ? await compressImageFileToDataUrl(file, 1200, 1400, 0.82, false)
           : await compressImageFileToDataUrl(file, 1440, 720, 0.8, false);
 
       if (serverMode === 'postgres') {
@@ -1094,6 +1368,122 @@ export default function DigitalMenuAdmin({
       setAppearanceImageUploads((prev) => ({
         ...prev,
         [field]: { status: 'error', error: errMsg, lastFile: file },
+      }));
+      showToast('error', errMsg);
+    }
+  };
+
+  const updateGallerySlot = (slotIdx: number, patch: Partial<DigitalMenuGalleryItem>) => {
+    updateConfig((prev) => {
+      const defaults = GATAN_STITCH_GALLERY;
+      const existing = Array.isArray(prev.appearance.galleryImages)
+        ? [...prev.appearance.galleryImages]
+        : [];
+      const next: DigitalMenuGalleryItem[] = defaults.map((def, i) => {
+        const cur = existing[i];
+        return {
+          id: cur?.id || def.id || `gallery-${i + 1}`,
+          imageUrl: cur?.imageUrl || '',
+          captionFa: cur?.captionFa ?? '',
+          captionEn: cur?.captionEn ?? '',
+        };
+      });
+      if (next[slotIdx]) {
+        next[slotIdx] = { ...next[slotIdx], ...patch };
+      }
+      return {
+        ...prev,
+        appearance: { ...prev.appearance, galleryImages: next },
+      };
+    });
+  };
+
+  const handleUploadGalleryImage = async (slotIdx: number, file?: File) => {
+    if (!file) return;
+    const key = `gallery_${slotIdx}`;
+    setAppearanceImageUploads((prev) => ({
+      ...prev,
+      [key]: { status: 'preparing', lastFile: file },
+    }));
+    try {
+      const dataUrl = await compressImageFileToDataUrl(file, 1080, 1080, 0.82, false);
+      if (serverMode === 'postgres') {
+        setAppearanceImageUploads((prev) => ({
+          ...prev,
+          [key]: { status: 'uploading', lastFile: file },
+        }));
+        const uploaded = await uploadImageToServer(dataUrl);
+        if (!uploaded.ok || !uploaded.url) {
+          const errMsg = uploaded.error || 'خطا در آپلود تصویر روی سرور.';
+          setAppearanceImageUploads((prev) => ({
+            ...prev,
+            [key]: { status: 'error', error: errMsg, lastFile: file },
+          }));
+          showToast('error', errMsg);
+          return;
+        }
+        clearAppearanceUploadError(key);
+        updateGallerySlot(slotIdx, { imageUrl: uploaded.url });
+        showToast('success', 'تصویر گالری آپلود شد. برای ثبت نهایی دکمه ذخیره را بزنید.');
+      } else {
+        clearAppearanceUploadError(key);
+        updateGallerySlot(slotIdx, { imageUrl: dataUrl });
+        showToast('success', 'تصویر گالری بارگذاری شد.');
+      }
+    } catch (err: any) {
+      const errMsg = err?.message || 'خطا در آماده‌سازی تصویر.';
+      setAppearanceImageUploads((prev) => ({
+        ...prev,
+        [key]: { status: 'error', error: errMsg, lastFile: file },
+      }));
+      showToast('error', errMsg);
+    }
+  };
+
+  const handleUploadCategoryImage = async (catId: string, file?: File) => {
+    if (!file) return;
+    setCategoryImageUploads((prev) => ({
+      ...prev,
+      [catId]: { status: 'preparing', lastFile: file },
+    }));
+    try {
+      const dataUrl = await compressImageFileToDataUrl(file, 900, 900, 0.82, false);
+      if (serverMode === 'postgres') {
+        setCategoryImageUploads((prev) => ({
+          ...prev,
+          [catId]: { status: 'uploading', lastFile: file },
+        }));
+        const uploaded = await uploadImageToServer(dataUrl);
+        if (!uploaded.ok || !uploaded.url) {
+          const errMsg = uploaded.error || 'خطا در آپلود تصویر دسته.';
+          setCategoryImageUploads((prev) => ({
+            ...prev,
+            [catId]: { status: 'error', error: errMsg, lastFile: file },
+          }));
+          showToast('error', errMsg);
+          return;
+        }
+        setCategoryImageUploads((prev) => {
+          const next = { ...prev };
+          delete next[catId];
+          return next;
+        });
+        patchMenuCategory(catId, { imageUrl: uploaded.url });
+        showToast('success', 'تصویر دسته آپلود شد. برای ثبت نهایی دکمه ذخیره را بزنید.');
+      } else {
+        setCategoryImageUploads((prev) => {
+          const next = { ...prev };
+          delete next[catId];
+          return next;
+        });
+        patchMenuCategory(catId, { imageUrl: dataUrl });
+        showToast('success', 'تصویر دسته بارگذاری شد.');
+      }
+    } catch (err: any) {
+      const errMsg = err?.message || 'خطا در آماده‌سازی تصویر دسته.';
+      setCategoryImageUploads((prev) => ({
+        ...prev,
+        [catId]: { status: 'error', error: errMsg, lastFile: file },
       }));
       showToast('error', errMsg);
     }
@@ -1243,9 +1633,15 @@ export default function DigitalMenuAdmin({
     },
     {
       id: 'categories',
-      label: 'دسته‌بندی‌های مشترک',
+      label: 'دسته‌ها و زیر‌دسته‌ها',
       icon: <FolderTree className="h-4 w-4" />,
       badge: menuCategories.length,
+    },
+    {
+      id: 'taxonomy',
+      label: 'ویژگی‌ها و مجموعه‌ها',
+      icon: <Tag className="h-4 w-4" />,
+      badge: configuredAttributes.length + configuredCollections.length,
     },
     { id: 'translations', label: 'ترجمه‌های دوزبانه', icon: <Languages className="h-4 w-4" /> },
     { id: 'appearance', label: 'ظاهر و برندینگ کافه', icon: <Palette className="h-4 w-4" /> },
@@ -1254,13 +1650,21 @@ export default function DigitalMenuAdmin({
 
   const subTabs = useMemo(() => {
     if (embeddedMode === 'catalog') {
-      return allSubTabs.filter((t) => ['products', 'categories', 'translations'].includes(t.id));
+      return allSubTabs.filter((t) =>
+        ['products', 'categories', 'taxonomy', 'translations'].includes(t.id)
+      );
     }
     if (embeddedMode === 'cafe_settings') {
       return allSubTabs.filter((t) => ['overview', 'appearance', 'qr'].includes(t.id));
     }
     return allSubTabs;
-  }, [embeddedMode, menuCategories.length, menuProductEntries.length]);
+  }, [
+    embeddedMode,
+    menuCategories.length,
+    menuProductEntries.length,
+    configuredAttributes.length,
+    configuredCollections.length,
+  ]);
 
   const formatDisplayPriceAdmin = (priceRials: number) => {
     const val = convertPriceForDisplay(priceRials, config.appearance.currencyMode);
@@ -1269,16 +1673,28 @@ export default function DigitalMenuAdmin({
   };
 
   const handleExportDigitalMenuExcel = () => {
-    const catMap = new Map<string, string>(menuCategories.map(c => [c.id, c.nameFa]));
+    const catMap = new Map<string, string>(menuCategories.map((c) => [c.id, c.nameFa]));
+    const attrMap = new Map<string, string>(configuredAttributes.map((a) => [a.id, a.labelFa]));
     const rows = Object.entries(config.products || {}).map(([prodId, setting], idx) => {
-      const p = erpProductsInPeriod.find(pr => pr.id === prodId);
+      const p = erpProductsInPeriod.find((pr) => pr.id === prodId);
       const s = setting as DigitalMenuProductSetting;
+      const attrLabels = (s.dietaryLabels || [])
+        .map((id) => attrMap.get(id))
+        .filter(Boolean)
+        .join('، ');
+      const colLabels = configuredCollections
+        .filter((col) => col.productIds.includes(prodId))
+        .map((col) => col.titleFa)
+        .join('، ');
       return {
         'ردیف': idx + 1,
         'کد محصول': p?.code || prodId,
         'نام فارسی': s.nameFaOverride || p?.name || '',
         'نام انگلیسی': s.nameEn || '',
-        'دسته‌بندی مشترک': s.menuCategoryId ? (catMap.get(s.menuCategoryId) || '') : '',
+        'دسته اصلی': s.menuCategoryId ? catMap.get(s.menuCategoryId) || '' : '',
+        'زیر‌دسته': s.menuSubcategoryId ? catMap.get(s.menuSubcategoryId) || '' : '',
+        'ویژگی‌ها و فیلترهای سلامت': attrLabels,
+        'مجموعه‌های پیشنهادی': colLabels,
         'قیمت پایه ERP (ریال)': p ? resolveLiveErpPriceRials(p) : 0,
         'منوی کافه': isProductEnabledForChannel(s, 'cafe') ? 'فعال' : 'غیرفعال',
         'فروشگاه آنلاین': isProductEnabledForChannel(s, 'online') ? 'فعال' : 'غیرفعال',
@@ -1643,11 +2059,11 @@ export default function DigitalMenuAdmin({
       )}
 
       {/* ===================================================================== */}
-      {/* TAB 2: STANDALONE DIGITAL MENU CATEGORIES (CRUD)                       */}
+      {/* TAB 2: TWO-LEVEL CATEGORIES & SUBCATEGORIES (STRICTLY 2 LEVELS)        */}
       {/* ===================================================================== */}
       {subTab === 'categories' && (
         <div id="digital-menu-admin-printable" className="space-y-4">
-          {/* Add New Category Form */}
+          {/* Add New Main Category or Subcategory Form */}
           <form
             onSubmit={handleAddMenuCategory}
             className="bg-white dark:bg-[#11131a] border border-slate-200 dark:border-zinc-800 rounded-2xl p-4 sm:p-5 space-y-3"
@@ -1656,13 +2072,13 @@ export default function DigitalMenuAdmin({
               <div>
                 <h3 className="text-sm font-black text-slate-900 dark:text-white flex items-center gap-1.5">
                   <FolderPlus className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
-                  <span>افزودن دسته‌بندی اختصاصی جدید برای منوی دیجیتال</span>
+                  <span>افزودن دسته اصلی یا زیر‌دسته جدید (ساختار دو سطحی)</span>
                 </h3>
-                <p className="text-[11px] text-slate-500 dark:text-zinc-400 mt-0.5">
-                  این دسته‌بندی‌ها مستقل از گروه‌های تولید و حسابداری ERP هستند و صرفاً برای نمایش حرفه‌ای منو به مشتریان کافه استفاده می‌شوند.
+                <p className="text-[11px] text-slate-500 dark:text-zinc-400 mt-0.5 leading-relaxed">
+                  در نمای عمومی فروشگاه و منو ابتدا فقط دسته‌های اصلی نمایش داده می‌شوند و با انتخاب هر دسته، زیر‌دسته‌های آن باز می‌شود. برای جلوگیری از شلوغی، حداکثر دو سطح (دسته اصلی و زیر‌دسته) پشتیبانی می‌شود.
                 </p>
               </div>
-              {menuCategories.length < DEFAULT_DIGITAL_MENU_CATEGORIES.length && (
+              {mainCategories.length < DEFAULT_DIGITAL_MENU_CATEGORIES.length && (
                 <button
                   type="button"
                   onClick={handleRestoreDefaultCategories}
@@ -1674,12 +2090,28 @@ export default function DigitalMenuAdmin({
               )}
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3">
+              <select
+                value={newCatParentId}
+                onChange={(e) => setNewCatParentId(e.target.value)}
+                className="px-3 py-2 rounded-xl border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs font-bold"
+              >
+                <option value="">سطح ۱: دسته اصلی جدید</option>
+                {mainCategories.map((mc) => (
+                  <option key={mc.id} value={mc.id}>
+                    زیر‌دسته برای: {mc.nameFa}
+                  </option>
+                ))}
+              </select>
               <input
                 type="text"
                 value={newCatNameFa}
                 onChange={(e) => setNewCatNameFa(e.target.value)}
-                placeholder="نام فارسی دسته * (مثلاً: نوشیدنی‌های فصلی)"
+                placeholder={
+                  newCatParentId
+                    ? 'نام فارسی زیر‌دسته * (مثلاً: نان‌های سبوس‌دار)'
+                    : 'نام فارسی دسته اصلی * (مثلاً: نان‌ها)'
+                }
                 className="px-3 py-2 rounded-xl border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs font-bold"
               />
               <input
@@ -1687,7 +2119,7 @@ export default function DigitalMenuAdmin({
                 dir="ltr"
                 value={newCatNameEn}
                 onChange={(e) => setNewCatNameEn(e.target.value)}
-                placeholder="English Title (e.g., Seasonal Drinks)"
+                placeholder="English Title (optional)"
                 className="px-3 py-2 rounded-xl border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs"
               />
               <input
@@ -1702,7 +2134,7 @@ export default function DigitalMenuAdmin({
                 dir="ltr"
                 value={newCatDescEn}
                 onChange={(e) => setNewCatDescEn(e.target.value)}
-                placeholder="Short EN description (optional)"
+                placeholder="Short EN description"
                 className="px-3 py-2 rounded-xl border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs"
               />
               <button
@@ -1710,16 +2142,16 @@ export default function DigitalMenuAdmin({
                 className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
               >
                 <Plus className="h-4 w-4" />
-                <span>افزودن دسته‌بندی</span>
+                <span>{newCatParentId ? 'افزودن زیر‌دسته' : 'افزودن دسته اصلی'}</span>
               </button>
             </div>
           </form>
 
-          {/* Existing Standalone Digital Menu Categories List */}
-          {menuCategories.length === 0 ? (
+          {/* Existing 2-Level Categories Tree */}
+          {mainCategories.length === 0 ? (
             <div className="bg-white dark:bg-[#11131a] border border-slate-200 dark:border-zinc-800 rounded-2xl p-8 text-center space-y-3">
               <p className="text-xs text-slate-500 dark:text-zinc-400">
-                هیچ دسته‌بندی برای منوی دیجیتال تعریف نشده است. از فرم بالا دسته جدید بسازید یا ۹ دسته پیش‌فرض کافه را بازیابی کنید.
+                هیچ دسته‌بندی برای کاتالوگ تعریف نشده است. از فرم بالا دسته جدید بسازید یا دسته‌های پیش‌فرض کافه را بازیابی کنید.
               </p>
               <button
                 type="button"
@@ -1730,11 +2162,12 @@ export default function DigitalMenuAdmin({
               </button>
             </div>
           ) : (
-            <div className="space-y-3">
-              {menuCategories.map((cat, idx) => {
+            <div className="space-y-3.5">
+              {mainCategories.map((cat, idx) => {
                 const assignedCount = productCountByMenuCategory.get(cat.id) || 0;
                 const catInCafe = isCategoryEnabledForChannel(cat, 'cafe');
                 const catInOnline = isCategoryEnabledForChannel(cat, 'online');
+                const childSubs = subcategoriesByParent.get(cat.id) || [];
 
                 return (
                   <div
@@ -1745,24 +2178,25 @@ export default function DigitalMenuAdmin({
                         : 'border-slate-200/60 dark:border-zinc-800/50 opacity-70'
                     }`}
                   >
+                    {/* Main Category Header */}
                     <div className="flex flex-wrap items-center justify-between gap-3">
                       <div className="flex items-center gap-2.5">
                         <div className="flex flex-col gap-0.5">
                           <button
                             type="button"
                             disabled={idx === 0}
-                            onClick={() => handleMoveMenuCategory(idx, -1)}
+                            onClick={() => handleMoveMainCategory(idx, -1)}
                             className="p-1 rounded border border-slate-200 dark:border-zinc-700 disabled:opacity-30 cursor-pointer hover:bg-slate-100 dark:hover:bg-zinc-800"
-                            title="انتقال به بالا"
+                            title="انتقال دسته اصلی به بالا"
                           >
                             <ArrowUp className="h-3 w-3" />
                           </button>
                           <button
                             type="button"
-                            disabled={idx === menuCategories.length - 1}
-                            onClick={() => handleMoveMenuCategory(idx, 1)}
+                            disabled={idx === mainCategories.length - 1}
+                            onClick={() => handleMoveMainCategory(idx, 1)}
                             className="p-1 rounded border border-slate-200 dark:border-zinc-700 disabled:opacity-30 cursor-pointer hover:bg-slate-100 dark:hover:bg-zinc-800"
-                            title="انتقال به پایین"
+                            title="انتقال دسته اصلی به پایین"
                           >
                             <ArrowDown className="h-3 w-3" />
                           </button>
@@ -1770,7 +2204,10 @@ export default function DigitalMenuAdmin({
 
                         <div>
                           <div className="text-sm font-black text-slate-900 dark:text-white flex flex-wrap items-center gap-2">
-                            <span>{toPersianDigits(idx + 1)}. {cat.nameFa}</span>
+                            <span className="px-2 py-0.5 rounded-md bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 text-[10px] font-extrabold">
+                              دسته اصلی {toPersianDigits(idx + 1)}
+                            </span>
+                            <span>{cat.nameFa}</span>
                             {cat.nameEn && (
                               <span dir="ltr" className="text-xs font-semibold text-slate-500 dark:text-zinc-400">
                                 ({cat.nameEn})
@@ -1778,12 +2215,25 @@ export default function DigitalMenuAdmin({
                             )}
                           </div>
                           <div className="text-[11px] text-slate-500 dark:text-zinc-400 mt-0.5">
-                            {toPersianDigits(assignedCount)} محصول منتسب‌شده به این دسته
+                            {toPersianDigits(assignedCount)} محصول · {toPersianDigits(childSubs.length)} زیر‌دسته
                           </div>
                         </div>
                       </div>
 
                       <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setQuickSubParentId(quickSubParentId === cat.id ? null : cat.id);
+                            setQuickSubNameFa('');
+                            setQuickSubNameEn('');
+                          }}
+                          className="px-2.5 py-1.5 rounded-xl border border-sky-200 dark:border-sky-700/50 bg-sky-50/70 dark:bg-sky-950/30 text-sky-700 dark:text-sky-300 text-[11px] font-bold flex items-center gap-1 cursor-pointer hover:opacity-90"
+                        >
+                          <FolderPlus className="h-3.5 w-3.5" />
+                          <span>+ زیر‌دسته</span>
+                        </button>
+
                         <button
                           type="button"
                           onClick={() => {
@@ -1813,7 +2263,7 @@ export default function DigitalMenuAdmin({
                         <button
                           type="button"
                           onClick={() => patchMenuCategory(cat.id, { showInOnlineStore: !catInOnline })}
-                          title="نمایش این دسته در فروشگاه آنلاین (ارسال بیرون‌بر)"
+                          title="نمایش این دسته در فروشگاه آنلاین"
                           className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-bold flex items-center gap-1.5 cursor-pointer transition-colors ${
                             catInOnline
                               ? 'bg-amber-50 dark:bg-amber-950/50 border-amber-300 dark:border-amber-700/50 text-amber-700 dark:text-amber-300'
@@ -1827,7 +2277,7 @@ export default function DigitalMenuAdmin({
                         <button
                           type="button"
                           onClick={() => handleRequestDeleteCategory(cat)}
-                          title="حذف دسته‌بندی"
+                          title="حذف دسته اصلی"
                           className="p-2 rounded-xl border border-rose-200 dark:border-rose-800/50 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
                         >
                           <Trash2 className="h-4 w-4" />
@@ -1835,10 +2285,11 @@ export default function DigitalMenuAdmin({
                       </div>
                     </div>
 
+                    {/* Main Category Inline Edit Fields */}
                     <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3 pt-2 border-t border-slate-100 dark:border-zinc-800">
                       <div>
                         <label className="block text-[11px] font-bold text-slate-500 dark:text-zinc-400 mb-1">
-                          عنوان فارسی
+                          عنوان فارسی دسته اصلی
                         </label>
                         <input
                           type="text"
@@ -1889,12 +2340,295 @@ export default function DigitalMenuAdmin({
                         />
                       </div>
                     </div>
+
+                    {/* Main Category Cover Image (Online Storefront Showcase) */}
+                    <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100 dark:border-zinc-800/70">
+                      <div className="flex items-center gap-3">
+                        <div className="relative h-12 w-12 rounded-xl border border-slate-200 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-900 overflow-hidden flex items-center justify-center shrink-0">
+                          {cat.imageUrl ? (
+                            <img
+                              src={cat.imageUrl}
+                              alt={cat.nameFa}
+                              className="h-full w-full object-cover"
+                            />
+                          ) : (
+                            <ImageIcon className="h-4 w-4 text-slate-400" />
+                          )}
+                          {(categoryImageUploads[cat.id]?.status === 'preparing' ||
+                            categoryImageUploads[cat.id]?.status === 'uploading') && (
+                            <div className="absolute inset-0 bg-slate-950/60 flex items-center justify-center">
+                              <RefreshCw className="h-3.5 w-3.5 text-amber-300 animate-spin" />
+                            </div>
+                          )}
+                        </div>
+                        <div className="space-y-0.5">
+                          <div className="text-[11px] font-bold text-slate-700 dark:text-zinc-200">
+                            تصویر اختصاصی کارت دسته‌بندی (ویترین فروشگاه آنلاین)
+                          </div>
+                          <div className="text-[10.5px] text-slate-400">
+                            {cat.imageUrl
+                              ? 'تصویر اختصاصی تنظیم شده است.'
+                              : 'در صورت خالی بودن، تصویر پیش‌فرض متناسب با دسته نمایش داده می‌شود.'}
+                          </div>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <label
+                          className={`px-3 py-1.5 rounded-lg border text-[11px] font-bold inline-flex items-center gap-1.5 ${
+                            categoryImageUploads[cat.id]?.status === 'preparing' ||
+                            categoryImageUploads[cat.id]?.status === 'uploading'
+                              ? 'border-amber-300 bg-amber-50 text-amber-800 cursor-wait pointer-events-none'
+                              : 'border-slate-300 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-900 cursor-pointer hover:bg-slate-100 dark:hover:bg-zinc-800'
+                          }`}
+                        >
+                          <Upload className="h-3 w-3" />
+                          <span>
+                            {categoryImageUploads[cat.id]?.status === 'preparing' ||
+                            categoryImageUploads[cat.id]?.status === 'uploading'
+                              ? 'در حال آپلود...'
+                              : cat.imageUrl
+                              ? 'تغییر تصویر دسته'
+                              : 'بارگذاری تصویر دسته'}
+                          </span>
+                          <input
+                            type="file"
+                            accept="image/jpeg,image/png,image/webp"
+                            className="hidden"
+                            onChange={(e) => {
+                              const f = e.target.files?.[0];
+                              e.target.value = '';
+                              handleUploadCategoryImage(cat.id, f);
+                            }}
+                          />
+                        </label>
+                        {cat.imageUrl && (
+                          <button
+                            type="button"
+                            onClick={() => patchMenuCategory(cat.id, { imageUrl: '' })}
+                            className="px-2.5 py-1.5 rounded-lg border border-rose-200 dark:border-rose-800/50 text-[11px] font-bold text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
+                          >
+                            حذف
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Inline Quick-Add Subcategory Row */}
+                    {quickSubParentId === cat.id && (
+                      <div className="p-3 rounded-xl bg-sky-50/70 dark:bg-sky-950/25 border border-sky-200 dark:border-sky-800/50 flex flex-wrap items-center gap-2">
+                        <input
+                          type="text"
+                          value={quickSubNameFa}
+                          onChange={(e) => setQuickSubNameFa(e.target.value)}
+                          placeholder={`نام فارسی زیر‌دسته جدید برای «${cat.nameFa}»...`}
+                          className="flex-1 min-w-[180px] px-3 py-1.5 rounded-lg border border-sky-300 dark:border-sky-700 bg-white dark:bg-zinc-900 text-xs font-bold"
+                        />
+                        <input
+                          type="text"
+                          dir="ltr"
+                          value={quickSubNameEn}
+                          onChange={(e) => setQuickSubNameEn(e.target.value)}
+                          placeholder="English (optional)"
+                          className="w-44 px-3 py-1.5 rounded-lg border border-sky-300 dark:border-sky-700 bg-white dark:bg-zinc-900 text-xs"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => handleQuickAddSubcategory(cat.id)}
+                          className="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold cursor-pointer"
+                        >
+                          ثبت زیر‌دسته
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setQuickSubParentId(null)}
+                          className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-zinc-700 text-xs text-slate-600 dark:text-zinc-300 cursor-pointer"
+                        >
+                          بستن
+                        </button>
+                      </div>
+                    )}
+
+                    {/* Child Subcategories List (Level 2) */}
+                    {childSubs.length > 0 && (
+                      <div className="pt-2.5 border-t border-dashed border-slate-200 dark:border-zinc-800 space-y-2 pr-2 sm:pr-5">
+                        <div className="text-[11px] font-bold text-slate-500 dark:text-zinc-400 flex items-center gap-1.5">
+                          <CornerDownLeft className="h-3.5 w-3.5 text-sky-500" />
+                          <span>زیر‌دسته‌های «{cat.nameFa}» ({toPersianDigits(childSubs.length)} مورد)</span>
+                        </div>
+                        {childSubs.map((sub, subIdx) => {
+                          const subAssignedCount = productCountByMenuCategory.get(sub.id) || 0;
+                          const subInCafe = isCategoryEnabledForChannel(sub, 'cafe');
+                          const subInOnline = isCategoryEnabledForChannel(sub, 'online');
+
+                          return (
+                            <div
+                              key={sub.id}
+                              className={`rounded-xl border p-3 space-y-2.5 transition-opacity ${
+                                subInCafe || subInOnline
+                                  ? 'bg-slate-50/70 dark:bg-zinc-900/50 border-slate-200 dark:border-zinc-800'
+                                  : 'bg-slate-100/60 dark:bg-zinc-900/30 border-slate-200/60 dark:border-zinc-800/50 opacity-65'
+                              }`}
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex items-center gap-2">
+                                  <div className="flex items-center gap-0.5">
+                                    <button
+                                      type="button"
+                                      disabled={subIdx === 0}
+                                      onClick={() => handleMoveSubcategory(cat.id, subIdx, -1)}
+                                      className="p-1 rounded border border-slate-200 dark:border-zinc-700 disabled:opacity-30 cursor-pointer hover:bg-white dark:hover:bg-zinc-800"
+                                      title="انتقال زیر‌دسته به بالا"
+                                    >
+                                      <ArrowUp className="h-3 w-3" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={subIdx === childSubs.length - 1}
+                                      onClick={() => handleMoveSubcategory(cat.id, subIdx, 1)}
+                                      className="p-1 rounded border border-slate-200 dark:border-zinc-700 disabled:opacity-30 cursor-pointer hover:bg-white dark:hover:bg-zinc-800"
+                                      title="انتقال زیر‌دسته به پایین"
+                                    >
+                                      <ArrowDown className="h-3 w-3" />
+                                    </button>
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="px-1.5 py-0.5 rounded bg-sky-100 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 text-[10px] font-bold">
+                                      زیر‌دسته
+                                    </span>
+                                    <span className="text-xs font-black text-slate-900 dark:text-white">
+                                      {sub.nameFa}
+                                    </span>
+                                    {sub.nameEn && (
+                                      <span dir="ltr" className="text-[11px] text-slate-500">
+                                        ({sub.nameEn})
+                                      </span>
+                                    )}
+                                    <span className="text-[10.5px] text-slate-500 dark:text-zinc-400">
+                                      · {toPersianDigits(subAssignedCount)} محصول
+                                    </span>
+                                  </div>
+                                </div>
+
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setSubTab('products');
+                                      openAddProductsModal(sub.id);
+                                    }}
+                                    className="px-2 py-1 rounded-lg border border-emerald-200 dark:border-emerald-700/40 bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 text-[10.5px] font-bold flex items-center gap-1 cursor-pointer"
+                                  >
+                                    <Plus className="h-3 w-3" />
+                                    <span>محصول</span>
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      patchMenuCategory(sub.id, { showInCafeMenu: !subInCafe })
+                                    }
+                                    className={`px-2 py-1 rounded-lg border text-[10.5px] font-bold flex items-center gap-1 cursor-pointer ${
+                                      subInCafe
+                                        ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-700/50 text-emerald-700 dark:text-emerald-300'
+                                        : 'bg-slate-100 dark:bg-zinc-900 border-slate-300 dark:border-zinc-700 text-slate-500'
+                                    }`}
+                                  >
+                                    <Coffee className="h-3 w-3" />
+                                    <span>کافه</span>
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      patchMenuCategory(sub.id, {
+                                        showInOnlineStore: !subInOnline,
+                                      })
+                                    }
+                                    className={`px-2 py-1 rounded-lg border text-[10.5px] font-bold flex items-center gap-1 cursor-pointer ${
+                                      subInOnline
+                                        ? 'bg-amber-50 dark:bg-amber-950/50 border-amber-300 dark:border-amber-700/50 text-amber-700 dark:text-amber-300'
+                                        : 'bg-slate-100 dark:bg-zinc-900 border-slate-300 dark:border-zinc-700 text-slate-500'
+                                    }`}
+                                  >
+                                    <ShoppingBag className="h-3 w-3" />
+                                    <span>فروشگاه</span>
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRequestDeleteCategory(sub)}
+                                    title="حذف زیر‌دسته"
+                                    className="p-1.5 rounded-lg border border-rose-200 dark:border-rose-800/50 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" />
+                                  </button>
+                                </div>
+                              </div>
+
+                              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+                                <input
+                                  type="text"
+                                  value={sub.nameFa}
+                                  onChange={(e) =>
+                                    patchMenuCategory(sub.id, { nameFa: e.target.value })
+                                  }
+                                  placeholder="عنوان فارسی زیر‌دسته"
+                                  className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-xs font-bold"
+                                />
+                                <input
+                                  type="text"
+                                  dir="ltr"
+                                  value={sub.nameEn}
+                                  onChange={(e) =>
+                                    patchMenuCategory(sub.id, { nameEn: e.target.value })
+                                  }
+                                  placeholder="English Subcategory"
+                                  className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-xs"
+                                />
+                                <input
+                                  type="text"
+                                  value={sub.descriptionFa || ''}
+                                  onChange={(e) =>
+                                    patchMenuCategory(sub.id, { descriptionFa: e.target.value })
+                                  }
+                                  placeholder="توضیح فارسی (اختیاری)"
+                                  className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-xs"
+                                />
+                                <input
+                                  type="text"
+                                  dir="ltr"
+                                  value={sub.descriptionEn || ''}
+                                  onChange={(e) =>
+                                    patchMenuCategory(sub.id, { descriptionEn: e.target.value })
+                                  }
+                                  placeholder="EN Description"
+                                  className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-xs"
+                                />
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
                 );
               })}
             </div>
           )}
         </div>
+      )}
+
+      {/* ===================================================================== */}
+      {/* TAB 2.5: PRODUCT ATTRIBUTES / HEALTH FILTERS & CURATED COLLECTIONS     */}
+      {/* ===================================================================== */}
+      {subTab === 'taxonomy' && (
+        <CatalogAttributesCollectionsPanel
+          config={config}
+          menuCategories={menuCategories}
+          menuProductEntries={menuProductEntries}
+          onUpdateConfig={updateConfig}
+          onShowToast={showToast}
+        />
       )}
 
       {/* ===================================================================== */}
@@ -1925,7 +2659,7 @@ export default function DigitalMenuAdmin({
 
             {menuProductEntries.length > 0 && (
               <>
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-2 border-t border-slate-100 dark:border-zinc-800/80">
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3 pt-2 border-t border-slate-100 dark:border-zinc-800/80">
                   <div className="relative">
                     <Search className="h-4 w-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                     <input
@@ -1939,13 +2673,16 @@ export default function DigitalMenuAdmin({
 
                   <select
                     value={productMenuCategoryFilter}
-                    onChange={(e) => setProductMenuCategoryFilter(e.target.value)}
+                    onChange={(e) => {
+                      setProductMenuCategoryFilter(e.target.value);
+                      setProductSubcategoryFilter('all');
+                    }}
                     className="px-3 py-2 rounded-xl border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs font-bold"
                   >
                     <option value="all">
-                      همه دسته‌بندی‌های منو ({toPersianDigits(menuCategories.length)})
+                      همه دسته‌های اصلی ({toPersianDigits(mainCategories.length)})
                     </option>
-                    {menuCategories.map((c) => (
+                    {mainCategories.map((c) => (
                       <option key={c.id} value={c.id}>
                         {c.nameFa} ({toPersianDigits(productCountByMenuCategory.get(c.id) || 0)})
                       </option>
@@ -1956,6 +2693,38 @@ export default function DigitalMenuAdmin({
                       </option>
                     )}
                   </select>
+
+                  {productMenuCategoryFilter !== 'all' &&
+                  productMenuCategoryFilter !== '__unassigned__' &&
+                  (subcategoriesByParent.get(productMenuCategoryFilter)?.length || 0) > 0 ? (
+                    <select
+                      value={productSubcategoryFilter}
+                      onChange={(e) => setProductSubcategoryFilter(e.target.value)}
+                      className="px-3 py-2 rounded-xl border border-sky-300 dark:border-sky-700 bg-white dark:bg-zinc-900 text-xs font-bold"
+                    >
+                      <option value="all">همه زیر‌دسته‌ها</option>
+                      <option value="__none__">فقط بدون زیر‌دسته</option>
+                      {(subcategoriesByParent.get(productMenuCategoryFilter) || []).map((sub) => (
+                        <option key={sub.id} value={sub.id}>
+                          ↳ {sub.nameFa} ({toPersianDigits(productCountByMenuCategory.get(sub.id) || 0)})
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <select
+                      value={productAttributeFilter}
+                      onChange={(e) => setProductAttributeFilter(e.target.value)}
+                      className="px-3 py-2 rounded-xl border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs font-bold"
+                    >
+                      <option value="all">همه ویژگی‌ها و فیلترهای سلامت</option>
+                      {configuredAttributes.map((attr) => (
+                        <option key={attr.id} value={attr.id}>
+                          {attr.kind === 'health' ? '🌿 ' : '★ '}
+                          {attr.labelFa}
+                        </option>
+                      ))}
+                    </select>
+                  )}
 
                   <select
                     value={productStatusFilter}
@@ -1983,20 +2752,40 @@ export default function DigitalMenuAdmin({
                     نتایج فیلترشده: {toPersianDigits(filteredMenuProducts.length)} محصول
                   </span>
                   <div className="flex flex-wrap items-center gap-2">
-                    {menuCategories.length > 0 && filteredMenuProducts.length > 0 && (
-                      <div className="flex items-center gap-1.5">
+                    {mainCategories.length > 0 && filteredMenuProducts.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <select
                           value={bulkMoveTargetCategoryId}
-                          onChange={(e) => setBulkMoveTargetCategoryId(e.target.value)}
+                          onChange={(e) => {
+                            setBulkMoveTargetCategoryId(e.target.value);
+                            setBulkMoveTargetSubcategoryId('');
+                          }}
                           className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-[11px] font-bold"
                         >
-                          <option value="">انتقال گروهی نتایج به دسته...</option>
-                          {menuCategories.map((c) => (
+                          <option value="">انتقال گروهی نتایج به دسته اصلی...</option>
+                          {mainCategories.map((c) => (
                             <option key={c.id} value={c.id}>
                               {c.nameFa}
                             </option>
                           ))}
                         </select>
+                        {bulkMoveTargetCategoryId &&
+                          (subcategoriesByParent.get(bulkMoveTargetCategoryId)?.length || 0) > 0 && (
+                            <select
+                              value={bulkMoveTargetSubcategoryId}
+                              onChange={(e) => setBulkMoveTargetSubcategoryId(e.target.value)}
+                              className="px-2.5 py-1.5 rounded-lg border border-sky-300 dark:border-sky-700 bg-white dark:bg-zinc-900 text-[11px] font-bold"
+                            >
+                              <option value="">بدون زیر‌دسته</option>
+                              {(subcategoriesByParent.get(bulkMoveTargetCategoryId) || []).map(
+                                (sub) => (
+                                  <option key={sub.id} value={sub.id}>
+                                    ↳ {sub.nameFa}
+                                  </option>
+                                )
+                              )}
+                            </select>
+                          )}
                         {bulkMoveTargetCategoryId && (
                           <button
                             type="button"
@@ -2152,26 +2941,54 @@ export default function DigitalMenuAdmin({
                           </div>
 
                           <div className="flex flex-wrap items-center gap-2 text-[11px]">
-                            {/* Shared Category Assignment Selector */}
+                            {/* Main Category Assignment Selector (1 main category per product) */}
                             <select
                               value={hasValidCategory ? setting.menuCategoryId : ''}
                               onChange={(e) =>
-                                patchProductSetting(product.id, { menuCategoryId: e.target.value })
+                                patchProductSetting(product.id, {
+                                  menuCategoryId: e.target.value,
+                                  menuSubcategoryId: undefined,
+                                })
                               }
-                              aria-label="دسته‌بندی مشترک"
+                              aria-label="دسته اصلی محصول"
                               className={`px-2.5 py-1 rounded-lg border text-[11px] font-bold outline-none ${
                                 hasValidCategory
                                   ? 'border-emerald-300 dark:border-emerald-700/50 bg-emerald-50/60 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-300'
                                   : 'border-amber-400 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300'
                               }`}
                             >
-                              <option value="">-- انتخاب دسته‌بندی مشترک --</option>
-                              {menuCategories.map((cat) => (
+                              <option value="">-- انتخاب دسته اصلی --</option>
+                              {mainCategories.map((cat) => (
                                 <option key={cat.id} value={cat.id}>
                                   {cat.nameFa}
                                 </option>
                               ))}
                             </select>
+
+                            {/* Optional Subcategory Selector (filtered to selected Main Category) */}
+                            {hasValidCategory &&
+                              (subcategoriesByParent.get(setting.menuCategoryId)?.length || 0) >
+                                0 && (
+                                <select
+                                  value={setting.menuSubcategoryId || ''}
+                                  onChange={(e) =>
+                                    patchProductSetting(product.id, {
+                                      menuSubcategoryId: e.target.value || undefined,
+                                    })
+                                  }
+                                  aria-label="زیر‌دسته محصول"
+                                  className="px-2.5 py-1 rounded-lg border border-sky-300 dark:border-sky-700/50 bg-sky-50/60 dark:bg-sky-950/30 text-sky-800 dark:text-sky-300 text-[11px] font-bold outline-none"
+                                >
+                                  <option value="">بدون زیر‌دسته</option>
+                                  {(
+                                    subcategoriesByParent.get(setting.menuCategoryId) || []
+                                  ).map((sub) => (
+                                    <option key={sub.id} value={sub.id}>
+                                      ↳ {sub.nameFa}
+                                    </option>
+                                  ))}
+                                </select>
+                              )}
 
                             <span className="text-slate-300 dark:text-zinc-700">·</span>
 
@@ -2471,65 +3288,191 @@ export default function DigitalMenuAdmin({
                         </div>
 
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                          <div className="space-y-1.5">
-                            <div className="text-[11px] font-bold text-slate-600 dark:text-zinc-400">
-                              ویژگی‌های غذایی و معرفی محصول
+                          <div className="space-y-2.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="text-[11px] font-bold text-slate-600 dark:text-zinc-400">
+                                ویژگی‌های محصول و فیلترهای سلامت‌محور (چندانتخابی)
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => setSubTab('taxonomy')}
+                                className="text-[10.5px] font-bold text-emerald-600 dark:text-emerald-400 hover:underline cursor-pointer"
+                              >
+                                مدیریت ویژگی‌ها ←
+                              </button>
                             </div>
-                            <div className="flex flex-wrap gap-2">
-                              {DIETARY_OPTIONS.map((opt) => {
-                                const checked = (setting.dietaryLabels || []).includes(opt.id);
-                                return (
-                                  <button
-                                    key={opt.id}
-                                    type="button"
-                                    onClick={() => {
-                                      const current = setting.dietaryLabels || [];
-                                      const next = checked
-                                        ? current.filter((x) => x !== opt.id)
-                                        : [...current, opt.id];
-                                      patchProductSetting(product.id, { dietaryLabels: next });
-                                    }}
-                                    className={`px-2.5 py-1 rounded-lg border text-[11px] font-bold cursor-pointer transition-colors ${
-                                      checked
-                                        ? 'bg-emerald-600 text-white border-emerald-600'
-                                        : 'border-slate-300 dark:border-zinc-700 text-slate-600 dark:text-zinc-300'
-                                    }`}
-                                  >
-                                    {opt.labelFa}
-                                  </button>
-                                );
-                              })}
-                            </div>
+                            {configuredAttributes.length === 0 ? (
+                              <div className="text-[11px] text-slate-400">
+                                ویژگی‌ای تعریف نشده است.
+                              </div>
+                            ) : (
+                              <div className="space-y-2">
+                                {configuredAttributes.some((a) => a.kind === 'health') && (
+                                  <div className="space-y-1">
+                                    <div className="text-[10px] font-bold text-emerald-600 dark:text-emerald-400">
+                                      ویژگی‌های سلامت‌محور:
+                                    </div>
+                                    <div className="flex flex-wrap gap-1.5">
+                                      {configuredAttributes
+                                        .filter((a) => a.kind === 'health')
+                                        .map((opt) => {
+                                          const checked = (setting.dietaryLabels || []).includes(
+                                            opt.id
+                                          );
+                                          return (
+                                            <button
+                                              key={opt.id}
+                                              type="button"
+                                              onClick={() => {
+                                                const current = setting.dietaryLabels || [];
+                                                const next = checked
+                                                  ? current.filter((x) => x !== opt.id)
+                                                  : [...current, opt.id];
+                                                patchProductSetting(product.id, {
+                                                  dietaryLabels: next,
+                                                });
+                                              }}
+                                              className={`px-2.5 py-1 rounded-lg border text-[11px] font-bold cursor-pointer transition-colors ${
+                                                checked
+                                                  ? 'bg-emerald-600 text-white border-emerald-600'
+                                                  : 'border-slate-300 dark:border-zinc-700 text-slate-600 dark:text-zinc-300 hover:border-emerald-400'
+                                              }`}
+                                            >
+                                              {opt.labelFa}
+                                              {!opt.isActive && ' (غیرفعال)'}
+                                            </button>
+                                          );
+                                        })}
+                                    </div>
+                                  </div>
+                                )}
+
+                                {configuredAttributes.some((a) => a.kind !== 'health') && (
+                                  <div className="space-y-1">
+                                    <div className="text-[10px] font-bold text-sky-600 dark:text-sky-400">
+                                      سایر ویژگی‌ها:
+                                    </div>
+                                    <div className="flex flex-wrap gap-1.5">
+                                      {configuredAttributes
+                                        .filter((a) => a.kind !== 'health')
+                                        .map((opt) => {
+                                          const checked = (setting.dietaryLabels || []).includes(
+                                            opt.id
+                                          );
+                                          return (
+                                            <button
+                                              key={opt.id}
+                                              type="button"
+                                              onClick={() => {
+                                                const current = setting.dietaryLabels || [];
+                                                const next = checked
+                                                  ? current.filter((x) => x !== opt.id)
+                                                  : [...current, opt.id];
+                                                patchProductSetting(product.id, {
+                                                  dietaryLabels: next,
+                                                });
+                                              }}
+                                              className={`px-2.5 py-1 rounded-lg border text-[11px] font-bold cursor-pointer transition-colors ${
+                                                checked
+                                                  ? 'bg-sky-600 text-white border-sky-600'
+                                                  : 'border-slate-300 dark:border-zinc-700 text-slate-600 dark:text-zinc-300 hover:border-sky-400'
+                                              }`}
+                                            >
+                                              {opt.labelFa}
+                                              {!opt.isActive && ' (غیرفعال)'}
+                                            </button>
+                                          );
+                                        })}
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+                            )}
                           </div>
 
-                          <div className="space-y-1.5">
-                            <div className="text-[11px] font-bold text-slate-600 dark:text-zinc-400">
-                              مواد حساسیت‌زا (Allergens)
+                          <div className="space-y-3">
+                            <div className="space-y-1.5">
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="text-[11px] font-bold text-slate-600 dark:text-zinc-400">
+                                  عضویت در مجموعه‌های پیشنهادی (مستقل از دسته‌بندی)
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => setSubTab('taxonomy')}
+                                  className="text-[10.5px] font-bold text-amber-600 dark:text-amber-400 hover:underline cursor-pointer"
+                                >
+                                  مدیریت مجموعه‌ها ←
+                                </button>
+                              </div>
+                              {configuredCollections.length === 0 ? (
+                                <div className="text-[11px] text-slate-400">
+                                  هنوز مجموعه پیشنهادی ساخته نشده است.
+                                </div>
+                              ) : (
+                                <div className="flex flex-wrap gap-1.5">
+                                  {configuredCollections.map((col) => {
+                                    const inCol = col.productIds.includes(product.id);
+                                    return (
+                                      <button
+                                        key={col.id}
+                                        type="button"
+                                        onClick={() =>
+                                          updateConfig((prev) => ({
+                                            ...prev,
+                                            collections: (prev.collections || []).map((c) => {
+                                              if (c.id !== col.id) return c;
+                                              return {
+                                                ...c,
+                                                productIds: inCol
+                                                  ? c.productIds.filter((id) => id !== product.id)
+                                                  : [...c.productIds, product.id],
+                                              };
+                                            }),
+                                          }))
+                                        }
+                                        className={`px-2.5 py-1 rounded-lg border text-[11px] font-bold cursor-pointer transition-colors ${
+                                          inCol
+                                            ? 'bg-amber-600 text-white border-amber-600'
+                                            : 'border-slate-300 dark:border-zinc-700 text-slate-600 dark:text-zinc-300 hover:border-amber-400'
+                                        }`}
+                                      >
+                                        {col.titleFa}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              )}
                             </div>
-                            <div className="flex flex-wrap gap-2">
-                              {ALLERGEN_OPTIONS.map((opt) => {
-                                const checked = (setting.allergens || []).includes(opt.id);
-                                return (
-                                  <button
-                                    key={opt.id}
-                                    type="button"
-                                    onClick={() => {
-                                      const current = setting.allergens || [];
-                                      const next = checked
-                                        ? current.filter((x) => x !== opt.id)
-                                        : [...current, opt.id];
-                                      patchProductSetting(product.id, { allergens: next });
-                                    }}
-                                    className={`px-2.5 py-1 rounded-lg border text-[11px] font-bold cursor-pointer transition-colors ${
-                                      checked
-                                        ? 'bg-amber-600 text-white border-amber-600'
-                                        : 'border-slate-300 dark:border-zinc-700 text-slate-600 dark:text-zinc-300'
-                                    }`}
-                                  >
-                                    {opt.labelFa}
-                                  </button>
-                                );
-                              })}
+
+                            <div className="space-y-1.5">
+                              <div className="text-[11px] font-bold text-slate-600 dark:text-zinc-400">
+                                مواد حساسیت‌زا (Allergens)
+                              </div>
+                              <div className="flex flex-wrap gap-1.5">
+                                {ALLERGEN_OPTIONS.map((opt) => {
+                                  const checked = (setting.allergens || []).includes(opt.id);
+                                  return (
+                                    <button
+                                      key={opt.id}
+                                      type="button"
+                                      onClick={() => {
+                                        const current = setting.allergens || [];
+                                        const next = checked
+                                          ? current.filter((x) => x !== opt.id)
+                                          : [...current, opt.id];
+                                        patchProductSetting(product.id, { allergens: next });
+                                      }}
+                                      className={`px-2.5 py-1 rounded-lg border text-[11px] font-bold cursor-pointer transition-colors ${
+                                        checked
+                                          ? 'bg-rose-600 text-white border-rose-600'
+                                          : 'border-slate-300 dark:border-zinc-700 text-slate-600 dark:text-zinc-300'
+                                      }`}
+                                    >
+                                      {opt.labelFa}
+                                    </button>
+                                  );
+                                })}
+                              </div>
                             </div>
                           </div>
                         </div>
@@ -2593,8 +3536,11 @@ export default function DigitalMenuAdmin({
 
               <div className="space-y-3">
                 {filteredTranslationEntries.map(({ product, setting }) => {
-                  const menuCatName =
-                    menuCategoryMap.get(setting.menuCategoryId)?.nameFa || 'بدون دسته‌بندی';
+                  const menuCatName = getCategoryFullLabelFa(
+                    menuCategories,
+                    setting.menuCategoryId,
+                    setting.menuSubcategoryId
+                  );
                   return (
                     <div
                       key={product.id}
@@ -2752,6 +3698,126 @@ export default function DigitalMenuAdmin({
                 }
                 className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs"
               />
+            </div>
+
+            {/* Hero Headline & Brand Story Slogans (Storefront + Digital Menu) */}
+            <div className="space-y-3 pt-3 border-t border-slate-100 dark:border-zinc-800">
+              <div className="text-[11px] font-black text-slate-700 dark:text-zinc-200">
+                تیتر اصلی صفحه و متن داستان برند (نمایش در فروشگاه آنلاین و منو)
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-500 dark:text-zinc-400 mb-1">
+                    تیتر اصلی بخش اول (فارسی)
+                  </label>
+                  <input
+                    type="text"
+                    value={config.appearance.heroTitleFa || ''}
+                    onChange={(e) =>
+                      updateConfig((prev) => ({
+                        ...prev,
+                        appearance: { ...prev.appearance, heroTitleFa: e.target.value },
+                      }))
+                    }
+                    placeholder="تازگی و اصالت در هر لقمه..."
+                    className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs font-bold"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-500 dark:text-zinc-400 mb-1">
+                    تیتر اصلی بخش اول (English Hero Title)
+                  </label>
+                  <input
+                    type="text"
+                    dir="ltr"
+                    value={config.appearance.heroTitleEn || ''}
+                    onChange={(e) =>
+                      updateConfig((prev) => ({
+                        ...prev,
+                        appearance: { ...prev.appearance, heroTitleEn: e.target.value },
+                      }))
+                    }
+                    placeholder="Freshness & Craft in Every Bite..."
+                    className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-500 dark:text-zinc-400 mb-1">
+                    عنوان بخش داستان برند (فارسی)
+                  </label>
+                  <input
+                    type="text"
+                    value={config.appearance.storyTitleFa || ''}
+                    onChange={(e) =>
+                      updateConfig((prev) => ({
+                        ...prev,
+                        appearance: { ...prev.appearance, storyTitleFa: e.target.value },
+                      }))
+                    }
+                    placeholder="هنر نانوایی و شیرینی‌پزی دست‌ساز..."
+                    className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-500 dark:text-zinc-400 mb-1">
+                    عنوان بخش داستان برند (English Story Title)
+                  </label>
+                  <input
+                    type="text"
+                    dir="ltr"
+                    value={config.appearance.storyTitleEn || ''}
+                    onChange={(e) =>
+                      updateConfig((prev) => ({
+                        ...prev,
+                        appearance: { ...prev.appearance, storyTitleEn: e.target.value },
+                      }))
+                    }
+                    placeholder="The Art of Handcrafted Baking..."
+                    className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-500 dark:text-zinc-400 mb-1">
+                    متن معرفی و داستان برند (فارسی)
+                  </label>
+                  <textarea
+                    rows={3}
+                    value={config.appearance.storyBodyFa || ''}
+                    onChange={(e) =>
+                      updateConfig((prev) => ({
+                        ...prev,
+                        appearance: { ...prev.appearance, storyBodyFa: e.target.value },
+                      }))
+                    }
+                    placeholder="در گاتان، هر صبح پیش از طلوع آفتاب..."
+                    className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs leading-relaxed"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-500 dark:text-zinc-400 mb-1">
+                    متن معرفی و داستان برند (English Story Body)
+                  </label>
+                  <textarea
+                    rows={3}
+                    dir="ltr"
+                    value={config.appearance.storyBodyEn || ''}
+                    onChange={(e) =>
+                      updateConfig((prev) => ({
+                        ...prev,
+                        appearance: { ...prev.appearance, storyBodyEn: e.target.value },
+                      }))
+                    }
+                    placeholder="At GATTAN, every morning begins before dawn..."
+                    className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs leading-relaxed"
+                  />
+                </div>
+              </div>
             </div>
 
             {/* Logo & Cover Upload */}
@@ -2961,6 +4027,183 @@ export default function DigitalMenuAdmin({
                     </div>
                   </div>
                 )}
+              </div>
+            </div>
+
+            {/* Non-Product Editorial & Gallery Images (Story + 4 Gallery Slots) */}
+            <div className="space-y-4 pt-3 border-t border-slate-100 dark:border-zinc-800">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="text-[12px] font-black text-slate-800 dark:text-zinc-100">
+                    مدیریت تصاویر بخش‌های سایت (غیر از محصولات)
+                  </div>
+                  <div className="text-[11px] text-slate-500 dark:text-zinc-400">
+                    تصویر بخش داستان برند و ۴ تصویر گالری ویترین در فروشگاه آنلاین و منوی دیجیتال
+                  </div>
+                </div>
+              </div>
+
+              {/* Brand Story Image */}
+              <div className="p-3 rounded-xl border border-slate-200 dark:border-zinc-800 bg-slate-50/60 dark:bg-zinc-900/40 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-3">
+                  <div className="relative h-16 w-16 rounded-xl overflow-hidden border border-slate-200 dark:border-zinc-700 shrink-0">
+                    <img
+                      src={config.appearance.storyImageUrl || GATAN_STUDIO_ASSETS.breadCraft}
+                      alt="Story preview"
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover"
+                    />
+                    {(appearanceImageUploads.storyImageUrl?.status === 'preparing' ||
+                      appearanceImageUploads.storyImageUrl?.status === 'uploading') && (
+                      <div className="absolute inset-0 bg-slate-950/65 flex items-center justify-center">
+                        <RefreshCw className="h-4 w-4 text-amber-300 animate-spin" />
+                      </div>
+                    )}
+                  </div>
+                  <div className="space-y-0.5">
+                    <div className="text-xs font-bold text-slate-800 dark:text-white">
+                      تصویر بخش داستان برند (Brand Story)
+                    </div>
+                    <div className="text-[11px] text-slate-500 dark:text-zinc-400">
+                      {config.appearance.storyImageUrl
+                        ? 'تصویر اختصاصی فعال است.'
+                        : 'تصویر پیش‌فرض طراحی گاتان نمایش داده می‌شود.'}
+                    </div>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <label
+                    className={`px-3 py-1.5 rounded-lg border text-[11px] font-bold inline-flex items-center gap-1.5 ${
+                      appearanceImageUploads.storyImageUrl?.status === 'preparing' ||
+                      appearanceImageUploads.storyImageUrl?.status === 'uploading'
+                        ? 'border-amber-300 bg-amber-50 text-amber-800 cursor-wait pointer-events-none'
+                        : 'border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 cursor-pointer'
+                    }`}
+                  >
+                    <Upload className="h-3 w-3" />
+                    <span>
+                      {appearanceImageUploads.storyImageUrl?.status === 'preparing' ||
+                      appearanceImageUploads.storyImageUrl?.status === 'uploading'
+                        ? 'در حال آپلود...'
+                        : 'بارگذاری تصویر داستان برند'}
+                    </span>
+                    <input
+                      type="file"
+                      accept="image/jpeg,image/png,image/webp"
+                      className="hidden"
+                      onChange={(e) => {
+                        const f = e.target.files?.[0];
+                        e.target.value = '';
+                        handleUploadAppearanceImage('storyImageUrl', f);
+                      }}
+                    />
+                  </label>
+                  {config.appearance.storyImageUrl && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        clearAppearanceUploadError('storyImageUrl');
+                        updateConfig((prev) => ({
+                          ...prev,
+                          appearance: { ...prev.appearance, storyImageUrl: '' },
+                        }));
+                      }}
+                      className="text-[11px] text-rose-500 hover:underline cursor-pointer"
+                    >
+                      بازگشت به پیش‌فرض
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* 4-Slot Gallery Images */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {GATAN_STITCH_GALLERY.map((defItem, idx) => {
+                  const savedSlot = config.appearance.galleryImages?.[idx];
+                  const uploadKey = `gallery_${idx}`;
+                  const uploadState = appearanceImageUploads[uploadKey];
+                  const previewSrc = savedSlot?.imageUrl || defItem.src;
+                  return (
+                    <div
+                      key={defItem.id}
+                      className="p-3 rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/40 space-y-2.5"
+                    >
+                      <div className="flex items-center gap-3">
+                        <div className="relative h-14 w-14 rounded-xl overflow-hidden border border-slate-200 dark:border-zinc-700 shrink-0">
+                          <img
+                            src={previewSrc}
+                            alt={savedSlot?.captionFa || defItem.captionFa}
+                            referrerPolicy="no-referrer"
+                            className="w-full h-full object-cover"
+                          />
+                          {(uploadState?.status === 'preparing' ||
+                            uploadState?.status === 'uploading') && (
+                            <div className="absolute inset-0 bg-slate-950/65 flex items-center justify-center">
+                              <RefreshCw className="h-3.5 w-3.5 text-amber-300 animate-spin" />
+                            </div>
+                          )}
+                        </div>
+                        <div className="flex-1 min-w-0 space-y-1">
+                          <div className="text-[11px] font-black text-slate-700 dark:text-zinc-200">
+                            تصویر گالری #{toPersianDigits(idx + 1)}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <label
+                              className={`px-2.5 py-1 rounded-lg border text-[10.5px] font-bold inline-flex items-center gap-1 ${
+                                uploadState?.status === 'preparing' ||
+                                uploadState?.status === 'uploading'
+                                  ? 'border-amber-300 bg-amber-50 text-amber-800 cursor-wait pointer-events-none'
+                                  : 'border-slate-300 dark:border-zinc-700 bg-slate-50 dark:bg-zinc-900 cursor-pointer'
+                              }`}
+                            >
+                              <Upload className="h-3 w-3" />
+                              <span>
+                                {uploadState?.status === 'preparing' ||
+                                uploadState?.status === 'uploading'
+                                  ? 'آپلود...'
+                                  : 'تغییر تصویر'}
+                              </span>
+                              <input
+                                type="file"
+                                accept="image/jpeg,image/png,image/webp"
+                                className="hidden"
+                                onChange={(e) => {
+                                  const f = e.target.files?.[0];
+                                  e.target.value = '';
+                                  handleUploadGalleryImage(idx, f);
+                                }}
+                              />
+                            </label>
+                            {savedSlot?.imageUrl && (
+                              <button
+                                type="button"
+                                onClick={() => updateGallerySlot(idx, { imageUrl: '' })}
+                                className="text-[10.5px] text-rose-500 hover:underline cursor-pointer"
+                              >
+                                پیش‌فرض
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                      <input
+                        type="text"
+                        value={savedSlot?.captionFa ?? ''}
+                        onChange={(e) => updateGallerySlot(idx, { captionFa: e.target.value })}
+                        placeholder={defItem.captionFa}
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-zinc-700 bg-slate-50/60 dark:bg-zinc-900 text-[11px]"
+                      />
+                      <input
+                        type="text"
+                        dir="ltr"
+                        value={savedSlot?.captionEn ?? ''}
+                        onChange={(e) => updateGallerySlot(idx, { captionEn: e.target.value })}
+                        placeholder={defItem.captionEn}
+                        className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-zinc-700 bg-slate-50/60 dark:bg-zinc-900 text-[11px]"
+                      />
+                    </div>
+                  );
+                })}
               </div>
             </div>
 
@@ -3299,7 +4542,7 @@ export default function DigitalMenuAdmin({
 
               <div className="sm:col-span-2">
                 <label className="block text-[11px] font-bold text-slate-500 dark:text-zinc-400 mb-1">
-                  نشانی کافه (فارسی)
+                  نشانی فروشگاه و کافه (فارسی)
                 </label>
                 <input
                   type="text"
@@ -3317,6 +4560,25 @@ export default function DigitalMenuAdmin({
 
               <div className="sm:col-span-2">
                 <label className="block text-[11px] font-bold text-slate-500 dark:text-zinc-400 mb-1">
+                  نشانی فروشگاه و کافه (English Address)
+                </label>
+                <input
+                  type="text"
+                  dir="ltr"
+                  value={config.appearance.addressEn || ''}
+                  onChange={(e) =>
+                    updateConfig((prev) => ({
+                      ...prev,
+                      appearance: { ...prev.appearance, addressEn: e.target.value },
+                    }))
+                  }
+                  placeholder="GATTAN Bakery & Café address in English..."
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs"
+                />
+              </div>
+
+              <div className="sm:col-span-2">
+                <label className="block text-[11px] font-bold text-slate-500 dark:text-zinc-400 mb-1">
                   پیام راهنمای سفارش به سالن‌دار (فارسی)
                 </label>
                 <input
@@ -3326,6 +4588,24 @@ export default function DigitalMenuAdmin({
                     updateConfig((prev) => ({
                       ...prev,
                       appearance: { ...prev.appearance, waiterNoticeFa: e.target.value },
+                    }))
+                  }
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs"
+                />
+              </div>
+
+              <div className="sm:col-span-2">
+                <label className="block text-[11px] font-bold text-slate-500 dark:text-zinc-400 mb-1">
+                  پیام راهنمای سفارش به سالن‌دار (English Notice)
+                </label>
+                <input
+                  type="text"
+                  dir="ltr"
+                  value={config.appearance.waiterNoticeEn || ''}
+                  onChange={(e) =>
+                    updateConfig((prev) => ({
+                      ...prev,
+                      appearance: { ...prev.appearance, waiterNoticeEn: e.target.value },
                     }))
                   }
                   className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs"
@@ -3534,20 +4814,23 @@ export default function DigitalMenuAdmin({
               </button>
             </div>
 
-            {/* Target Digital Menu Category + Search & Filter */}
+            {/* Target Main Category + Optional Subcategory + Search & Filter */}
             <div className="p-4 border-b border-slate-100 dark:border-zinc-800/80 space-y-3 bg-slate-50/70 dark:bg-zinc-900/40">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="block text-[11px] font-bold text-emerald-700 dark:text-emerald-400 mb-1">
-                    دسته‌بندی مقصد در منوی دیجیتال *
+                    دسته اصلی مقصد *
                   </label>
                   <select
                     value={modalTargetMenuCategoryId}
-                    onChange={(e) => setModalTargetMenuCategoryId(e.target.value)}
+                    onChange={(e) => {
+                      setModalTargetMenuCategoryId(e.target.value);
+                      setModalTargetMenuSubcategoryId('');
+                    }}
                     className="w-full px-3 py-2 rounded-xl border border-emerald-400 dark:border-emerald-700 bg-white dark:bg-zinc-900 text-xs font-bold"
                   >
-                    <option value="">-- انتخاب دسته‌بندی منوی دیجیتال --</option>
-                    {menuCategories.map((c) => (
+                    <option value="">-- انتخاب دسته اصلی --</option>
+                    {mainCategories.map((c) => (
                       <option key={c.id} value={c.id}>
                         {c.nameFa} {c.nameEn ? `(${c.nameEn})` : ''}
                       </option>
@@ -3556,8 +4839,30 @@ export default function DigitalMenuAdmin({
                 </div>
 
                 <div>
+                  <label className="block text-[11px] font-bold text-sky-700 dark:text-sky-400 mb-1">
+                    زیر‌دسته مقصد (اختیاری)
+                  </label>
+                  <select
+                    value={modalTargetMenuSubcategoryId}
+                    disabled={
+                      !modalTargetMenuCategoryId ||
+                      (subcategoriesByParent.get(modalTargetMenuCategoryId)?.length || 0) === 0
+                    }
+                    onChange={(e) => setModalTargetMenuSubcategoryId(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl border border-sky-300 dark:border-sky-700 bg-white dark:bg-zinc-900 text-xs font-bold disabled:opacity-50"
+                  >
+                    <option value="">بدون زیر‌دسته</option>
+                    {(subcategoriesByParent.get(modalTargetMenuCategoryId) || []).map((sub) => (
+                      <option key={sub.id} value={sub.id}>
+                        ↳ {sub.nameFa}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
                   <label className="block text-[11px] font-bold text-slate-500 dark:text-zinc-400 mb-1">
-                    فیلتر کمکی بر اساس گروه ERP (فقط جهت جستجوی سریع‌تر)
+                    فیلتر کمکی بر اساس گروه ERP
                   </label>
                   <select
                     value={modalErpGroupFilter}
@@ -3703,16 +5008,20 @@ export default function DigitalMenuAdmin({
                         onClick={(e) => {
                           e.stopPropagation();
                           if (!modalTargetMenuCategoryId) {
-                            showToast('error', 'ابتدا دسته‌بندی مقصد منوی دیجیتال را در بالا انتخاب کنید.');
+                            showToast('error', 'ابتدا دسته اصلی مقصد را در بالا انتخاب کنید.');
                             return;
                           }
-                          addErpProductsToMenu([prod.id], modalTargetMenuCategoryId);
-                          showToast(
-                            'success',
-                            `«${prod.name}» به دسته «${
-                              menuCategoryMap.get(modalTargetMenuCategoryId)?.nameFa || ''
-                            }» اضافه شد.`
+                          addErpProductsToMenu(
+                            [prod.id],
+                            modalTargetMenuCategoryId,
+                            modalTargetMenuSubcategoryId
                           );
+                          const targetLabel = getCategoryFullLabelFa(
+                            menuCategories,
+                            modalTargetMenuCategoryId,
+                            modalTargetMenuSubcategoryId
+                          );
+                          showToast('success', `«${prod.name}» به دسته «${targetLabel}» اضافه شد.`);
                         }}
                         className="px-2.5 py-1.5 rounded-lg border border-emerald-300 dark:border-emerald-700/60 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 text-[11px] font-bold shrink-0 cursor-pointer hover:bg-emerald-600 hover:text-white transition-colors"
                       >
@@ -3742,8 +5051,16 @@ export default function DigitalMenuAdmin({
                   disabled={modalSelectedProductIds.size === 0 || !modalTargetMenuCategoryId}
                   onClick={() => {
                     const ids = Array.from(modalSelectedProductIds);
-                    addErpProductsToMenu(ids, modalTargetMenuCategoryId);
-                    const targetName = menuCategoryMap.get(modalTargetMenuCategoryId)?.nameFa || '';
+                    addErpProductsToMenu(
+                      ids,
+                      modalTargetMenuCategoryId,
+                      modalTargetMenuSubcategoryId
+                    );
+                    const targetName = getCategoryFullLabelFa(
+                      menuCategories,
+                      modalTargetMenuCategoryId,
+                      modalTargetMenuSubcategoryId
+                    );
                     showToast(
                       'success',
                       `${toPersianDigits(ids.length)} محصول با موفقیت به دسته «${targetName}» اضافه شدند.`
@@ -3762,63 +5079,126 @@ export default function DigitalMenuAdmin({
       )}
 
       {/* ===================================================================== */}
-      {/* MODAL B: SAFE CATEGORY DELETE & PRODUCT REASSIGNMENT                   */}
+      {/* MODAL B: SAFE 2-LEVEL CATEGORY / SUBCATEGORY DELETE & REASSIGNMENT     */}
       {/* ===================================================================== */}
-      {deleteCategoryTarget && (
-        <div
-          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4"
-          onClick={() => setDeleteCategoryTarget(null)}
-        >
+      {deleteCategoryTarget && (() => {
+        const isTargetSub = isSubcategory(deleteCategoryTarget);
+        const assignedCount = productCountByMenuCategory.get(deleteCategoryTarget.id) || 0;
+        const childSubs = !isTargetSub
+          ? subcategoriesByParent.get(deleteCategoryTarget.id) || []
+          : [];
+        const parentMain = isTargetSub
+          ? menuCategoryMap.get(deleteCategoryTarget.parentId || '')
+          : null;
+
+        return (
           <div
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-md bg-white dark:bg-[#11131a] border border-slate-200 dark:border-zinc-800 rounded-2xl p-5 space-y-4 shadow-2xl"
-            dir="rtl"
+            className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4"
+            onClick={() => setDeleteCategoryTarget(null)}
           >
-            <h3 className="text-sm font-black text-slate-900 dark:text-white">
-              حذف دسته‌بندی «{deleteCategoryTarget.nameFa}»
-            </h3>
-            <p className="text-xs text-slate-600 dark:text-zinc-400 leading-relaxed">
-              هم‌اکنون{' '}
-              <strong>
-                {toPersianDigits(productCountByMenuCategory.get(deleteCategoryTarget.id) || 0)} محصول
-              </strong>{' '}
-              به این دسته‌بندی منتسب هستند. محصولات از ERP حذف نمی‌شوند؛ مشخص کنید این محصولات به کدام دسته منتقل شوند:
-            </p>
-
-            <select
-              value={reassignCategoryId}
-              onChange={(e) => setReassignCategoryId(e.target.value)}
-              className="w-full px-3 py-2.5 rounded-xl border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs font-bold"
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-md bg-white dark:bg-[#11131a] border border-slate-200 dark:border-zinc-800 rounded-2xl p-5 space-y-4 shadow-2xl"
+              dir="rtl"
             >
-              <option value="">بدون دسته‌بندی (مخفی تا انتساب مجدد)</option>
-              {menuCategories
-                .filter((c) => c.id !== deleteCategoryTarget.id)
-                .map((c) => (
-                  <option key={c.id} value={c.id}>
-                    انتقال به: {c.nameFa}
-                  </option>
-                ))}
-            </select>
+              <h3 className="text-sm font-black text-slate-900 dark:text-white">
+                {isTargetSub
+                  ? `حذف زیر‌دسته «${deleteCategoryTarget.nameFa}»`
+                  : `حذف دسته اصلی «${deleteCategoryTarget.nameFa}»`}
+              </h3>
 
-            <div className="flex items-center justify-end gap-2 pt-2">
-              <button
-                type="button"
-                onClick={() => setDeleteCategoryTarget(null)}
-                className="px-4 py-2 rounded-xl border border-slate-300 dark:border-zinc-700 text-xs font-bold cursor-pointer"
-              >
-                انصراف
-              </button>
-              <button
-                type="button"
-                onClick={handleConfirmDeleteCategory}
-                className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold cursor-pointer"
-              >
-                تایید حذف دسته‌بندی
-              </button>
+              <p className="text-xs text-slate-600 dark:text-zinc-400 leading-relaxed">
+                هم‌اکنون{' '}
+                <strong>{toPersianDigits(assignedCount)} محصول</strong>
+                {childSubs.length > 0 && (
+                  <>
+                    {' '}و <strong>{toPersianDigits(childSubs.length)} زیر‌دسته</strong>
+                  </>
+                )}{' '}
+                متصل به این {isTargetSub ? 'زیر‌دسته' : 'دسته اصلی'} هستند. هیچ محصولی از ERP حذف نمی‌شود؛ لطفاً وضعیت انتقال را مشخص کنید:
+              </p>
+
+              {isTargetSub ? (
+                <select
+                  value={reassignCategoryId}
+                  onChange={(e) => setReassignCategoryId(e.target.value)}
+                  className="w-full px-3 py-2.5 rounded-xl border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs font-bold"
+                >
+                  <option value="__keep_parent__">
+                    حفظ محصولات در دسته اصلی «{parentMain?.nameFa || ''}» بدون زیر‌دسته
+                  </option>
+                  {mainCategories.map((mc) => {
+                    const subs = (subcategoriesByParent.get(mc.id) || []).filter(
+                      (s) => s.id !== deleteCategoryTarget.id
+                    );
+                    return (
+                      <React.Fragment key={mc.id}>
+                        <option value={`main:${mc.id}`}>
+                          انتقال به دسته اصلی: {mc.nameFa}
+                        </option>
+                        {subs.map((s) => (
+                          <option key={s.id} value={`sub:${s.id}`}>
+                            انتقال به زیر‌دسته: {mc.nameFa} › {s.nameFa}
+                          </option>
+                        ))}
+                      </React.Fragment>
+                    );
+                  })}
+                  <option value="">بدون دسته‌بندی (مخفی تا انتساب مجدد)</option>
+                </select>
+              ) : (
+                <div className="space-y-3">
+                  <select
+                    value={reassignCategoryId}
+                    onChange={(e) => setReassignCategoryId(e.target.value)}
+                    className="w-full px-3 py-2.5 rounded-xl border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs font-bold"
+                  >
+                    <option value="">بدون دسته‌بندی (مخفی تا انتساب مجدد)</option>
+                    {mainCategories
+                      .filter((c) => c.id !== deleteCategoryTarget.id)
+                      .map((c) => (
+                        <option key={c.id} value={c.id}>
+                          انتقال محصولات به دسته اصلی: {c.nameFa}
+                        </option>
+                      ))}
+                  </select>
+
+                  {childSubs.length > 0 && reassignCategoryId && (
+                    <label className="flex items-start gap-2 text-xs text-slate-700 dark:text-zinc-300 cursor-pointer bg-slate-50 dark:bg-zinc-900/60 p-3 rounded-xl border border-slate-200 dark:border-zinc-800">
+                      <input
+                        type="checkbox"
+                        checked={migrateChildSubcategories}
+                        onChange={(e) => setMigrateChildSubcategories(e.target.checked)}
+                        className="mt-0.5 h-4 w-4 accent-emerald-600 rounded"
+                      />
+                      <span>
+                        زیر‌دسته‌های این دسته ({toPersianDigits(childSubs.length)} مورد) نیز به دسته اصلی مقصد منتقل شوند (در غیر این صورت زیر‌دسته‌ها حذف و محصولات مستقیم به دسته مقصد منتقل می‌شوند).
+                      </span>
+                    </label>
+                  )}
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setDeleteCategoryTarget(null)}
+                  className="px-4 py-2 rounded-xl border border-slate-300 dark:border-zinc-700 text-xs font-bold cursor-pointer"
+                >
+                  انصراف
+                </button>
+                <button
+                  type="button"
+                  onClick={handleConfirmDeleteCategory}
+                  className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold cursor-pointer"
+                >
+                  تایید حذف امن
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* ===================================================================== */}
       {/* MODAL C: ONLINE SALE TYPES & PACKAGING MANAGER (PRODUCT + BULK/COPY)  */}

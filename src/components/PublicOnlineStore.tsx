@@ -11,14 +11,8 @@
 import React, { useEffect, useMemo, useState, useCallback, useRef } from 'react';
 import { motion, AnimatePresence, MotionConfig } from 'motion/react';
 import {
-  ShoppingBag,
-  Search,
-  X,
-  Plus,
-  Minus,
   Truck,
   Store,
-  Clock,
   CheckCircle2,
   AlertCircle,
   Copy,
@@ -26,23 +20,17 @@ import {
   MapPin,
   CreditCard,
   ArrowRight,
-  Phone,
   RefreshCw,
-  User,
   Navigation,
   Crosshair,
   ShieldCheck,
   Calendar,
   Loader2,
   BookmarkPlus,
-  Trash2,
-  ChevronLeft,
-  ChevronRight,
-  ChevronDown,
-  Package,
+  Tag,
+  X,
 } from 'lucide-react';
 import {
-  ALLERGEN_OPTIONS,
   DIETARY_OPTIONS,
   buildPublicDigitalMenuPayload,
 } from '../shared/digitalMenu';
@@ -54,10 +42,8 @@ import {
   PAYMENT_STATUS_LABELS,
   calculateAutoDeliveryQuote,
   calculateSaleTypeLinePricing,
-  findNearestBranch,
   formatBaseQtyFa,
   getActiveSaleTypes,
-  getProductStartingPriceRial,
   isValidGeoCoord,
   isValidIranianMobile,
   normalizeIranianMobile,
@@ -67,8 +53,12 @@ import {
   type FulfillmentType,
   type OnlineOrderRecord,
   type OnlinePaymentMethod,
+  type OnlineProductReviewRecord,
   type ProductPackagingOption,
   type ProductSaleTypeConfig,
+  type PromoValidationResult,
+  type PublicCatalogAttribute,
+  type PublicMenuSubcategory,
   type PublicShopCatalogPayload,
   type PublicShopProduct,
   type ShopBranchGeoInfo,
@@ -76,32 +66,54 @@ import {
   type ShopCustomerProfile,
 } from '../shared/onlineStore';
 import {
+  addCustomerWishlistApi,
   fetchAutoDeliveryQuoteApi,
+  fetchCustomerWishlistApi,
+  fetchFeaturedReviewsApi,
   fetchPublicBranchesGeoApi,
   fetchPublicShopCatalog,
   fetchShopCustomerMeApi,
+  mergeCustomerWishlistApi,
+  removeCustomerWishlistApi,
   submitPublicOnlineOrder,
   trackPublicOrderApi,
   updateShopCustomerProfileApi,
+  validatePromoCodeApi,
 } from '../services/onlineStoreService';
 import { fetchPublicBranches } from '../services/postgresSyncService';
 import { getLocalBranches, loadDatabaseAsync } from '../db';
 import { DEFAULT_BRANCH_ID } from '../shared/branches';
 import {
   AnimatedRollingValue,
-  GATAN_STUDIO_ASSETS,
-  GATAN_CRAFT_PILLARS,
-  GatanMinimalDivider,
   GatanOrderStatusStepper,
   GatanWheatEmblem,
-  ParallaxHeroFrame,
   deriveEditorialTheme,
   resolveCategoryStudioArtwork,
 } from './PublicEditorialVisuals';
 import { LocationMapPicker } from './LocationMapPicker';
 import { ShopCustomerAccountModal } from './ShopCustomerAccountModal';
 import { ShopNearestBranchModal } from './ShopNearestBranchModal';
-import { OfflineStatusBanner, PWAInstallButton, PWAMobileInstallBanner } from './ui/PWAInstallButton';
+import { OfflineStatusBanner, PWAMobileInstallBanner } from './ui/PWAInstallButton';
+import {
+  StorefrontFooter,
+  StorefrontHeader,
+  StorefrontMobileBottomNav,
+  type StorefrontViewMode,
+} from './storefront/StorefrontHeaderFooter';
+import { StorefrontSinglePageView } from './storefront/StorefrontSinglePageView';
+import {
+  StorefrontProductDetailModal,
+  type ProductDetailModalAddPayload,
+} from './storefront/StorefrontProductDetailModal';
+import { StorefrontCartDrawer } from './storefront/StorefrontCartDrawer';
+import {
+  SHOP_COPY,
+  formatShopDigits,
+  formatShopMoney,
+  readSavedShopLang,
+  saveShopLang,
+  type ShopLang,
+} from './storefront/shopI18n';
 import {
   ROUTE_SEO_DEFAULTS,
   applyPageSeo,
@@ -132,7 +144,29 @@ interface PublicOnlineStoreProps {
 }
 
 const CART_STORAGE_KEY = 'gatan_online_shop_cart_v1';
+const WISHLIST_STORAGE_KEY = 'gatan_online_wishlist_v1';
 const EASE_EDITORIAL = [0.16, 1, 0.3, 1] as const;
+
+function readGuestWishlist(): string[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(WISHLIST_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeGuestWishlist(ids: string[]): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(WISHLIST_STORAGE_KEY, JSON.stringify(ids.slice(0, 100)));
+  } catch {
+    // ignore storage quota
+  }
+}
 
 function buildCartKey(
   productId: string,
@@ -197,28 +231,67 @@ export default function PublicOnlineStore({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  // Catalog Filters
-  const [activeCategoryId, setActiveCategoryId] = useState<string>('all');
+  // Bilingual FA/EN state (persisted in localStorage, shared with digital menu)
+  const [lang, setLang] = useState<ShopLang>(() => readSavedShopLang());
+  const handleToggleLang = useCallback(() => {
+    setLang((prev) => {
+      const next: ShopLang = prev === 'fa' ? 'en' : 'fa';
+      saveShopLang(next);
+      return next;
+    });
+  }, []);
+  const tShop = SHOP_COPY[lang];
+
+  // Catalog Filters (initialized from URL query params product/cat/sub/col/attr/view)
+  const initialQueryParams = useMemo(() => {
+    const raw = searchStr || (typeof window !== 'undefined' ? window.location.search : '');
+    const sp = new URLSearchParams(raw);
+    const readSafe = (key: string) => (sp.get(key) || '').trim().slice(0, 80);
+    const cat = readSafe('cat') || 'all';
+    const sub = cat !== 'all' ? readSafe('sub') || 'all' : 'all';
+    const col = readSafe('col') || 'all';
+    const attrs = (sp.get('attr') || '')
+      .split(',')
+      .map((s) => s.trim().slice(0, 80))
+      .filter(Boolean)
+      .slice(0, 12);
+    const prodId = readSafe('product');
+    const qView = readSafe('view');
+    return {
+      cat,
+      sub,
+      col,
+      attrs,
+      prodId,
+      initWishlist: qView === 'wishlist',
+      initCartOpen: qView === 'cart',
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const [activeCategoryId, setActiveCategoryId] = useState<string>(initialQueryParams.cat);
+  const [activeSubcategoryId, setActiveSubcategoryId] = useState<string>(initialQueryParams.sub);
+  const [activeCollectionId, setActiveCollectionId] = useState<string>(initialQueryParams.col);
+  const [selectedAttributeIds, setSelectedAttributeIds] = useState<string[]>(initialQueryParams.attrs);
   const [searchQuery, setSearchQuery] = useState('');
   const [onlyAvailable, setOnlyAvailable] = useState(false);
+  const [onlyWishlisted, setOnlyWishlisted] = useState<boolean>(initialQueryParams.initWishlist);
+  const initialProductAppliedRef = useRef(false);
 
-  // Cart & Modals
+  // Wishlist, Promo Code & Featured Reviews (Real Backend Synced)
+  const [wishlistIds, setWishlistIds] = useState<Set<string>>(() => new Set(readGuestWishlist()));
+  const [appliedPromo, setAppliedPromo] = useState<PromoValidationResult | null>(null);
+  const [promoLoading, setPromoLoading] = useState(false);
+  const [promoError, setPromoError] = useState<string | null>(null);
+  const [checkoutPromoInput, setCheckoutPromoInput] = useState('');
+  const [featuredReviews, setFeaturedReviews] = useState<OnlineProductReviewRecord[]>([]);
+
+  // Cart & Product Detail Modal Box (Req #14)
   const [cart, setCart] = useState<CartEntry[]>([]);
-  const [cartOpen, setCartOpen] = useState(false);
+  const [cartOpen, setCartOpen] = useState<boolean>(initialQueryParams.initCartOpen);
   const [cartToast, setCartToast] = useState<{ text: string; thumbSrc: string } | null>(null);
-  const [bagPulseCount, setBagPulseCount] = useState(0);
   const [detailProduct, setDetailProduct] = useState<PublicShopProduct | null>(null);
-  const [detailQty, setDetailQty] = useState(1);
-  const [detailSaleTypeId, setDetailSaleTypeId] = useState<string>('');
-  const [detailPackagingId, setDetailPackagingId] = useState<string>('');
-  const [detailOptions, setDetailOptions] = useState<Record<string, string>>({});
-  const [detailNote, setDetailNote] = useState('');
-
-  // Image error state
-  const [coverFailed, setCoverFailed] = useState(false);
-  const [logoFailed, setLogoFailed] = useState(false);
-  const [failedProductImages, setFailedProductImages] = useState<Record<string, boolean>>({});
-  const [failedFallbackImages, setFailedFallbackImages] = useState<Record<string, boolean>>({});
+  const [failedProductImages] = useState<Record<string, boolean>>({});
 
   // Customer Account (SMS OTP Auth)
   const [customer, setCustomer] = useState<ShopCustomerProfile | null>(null);
@@ -276,22 +349,11 @@ export default function PublicOnlineStore({
   const [trackLoading, setTrackLoading] = useState(false);
   const [trackError, setTrackError] = useState<string | null>(null);
 
-  const catalogSectionRef = useRef<HTMLElement | null>(null);
-  const featuredCarouselRef = useRef<HTMLDivElement | null>(null);
   const cartToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const theme = useMemo(
-    () =>
-      deriveEditorialTheme(
-        catalog?.appearance.backgroundColor || '#F7F3EC',
-        catalog?.appearance.primaryColor || '#2D1F17',
-        catalog?.appearance.secondaryColor || '#A9713D'
-      ),
-    [
-      catalog?.appearance.backgroundColor,
-      catalog?.appearance.primaryColor,
-      catalog?.appearance.secondaryColor,
-    ]
+    () => deriveEditorialTheme('#F7F1E7', '#493126', '#B98250'),
+    []
   );
 
   // Isolate /shop completely from ERP dark/light global CSS overrides
@@ -306,8 +368,6 @@ export default function PublicOnlineStore({
 
     html.classList.remove('dark', 'light');
     html.classList.add('public-menu-mode');
-    html.setAttribute('dir', 'rtl');
-    html.setAttribute('lang', 'fa');
 
     return () => {
       html.className = prevClasses;
@@ -318,6 +378,12 @@ export default function PublicOnlineStore({
       document.body.style.color = prevBodyColor;
     };
   }, []);
+
+  useEffect(() => {
+    const html = document.documentElement;
+    html.setAttribute('dir', lang === 'fa' ? 'rtl' : 'ltr');
+    html.setAttribute('lang', lang);
+  }, [lang]);
 
   useEffect(() => {
     document.body.style.backgroundColor = theme.canvas;
@@ -335,8 +401,8 @@ export default function PublicOnlineStore({
         description: ROUTE_SEO_DEFAULTS.track.description,
         canonical: null,
         robots: ROUTE_SEO_DEFAULTS.track.robots,
-        lang: 'fa',
-        dir: 'rtl',
+        lang,
+        dir: lang === 'fa' ? 'rtl' : 'ltr',
         jsonLd: null,
       });
       return;
@@ -378,11 +444,11 @@ export default function PublicOnlineStore({
       robots: ROUTE_SEO_DEFAULTS.store.robots,
       ogUrl: ROUTE_SEO_DEFAULTS.store.canonical,
       ogImage: catalog?.appearance.coverImageUrl || undefined,
-      lang: 'fa',
-      dir: 'rtl',
+      lang,
+      dir: lang === 'fa' ? 'rtl' : 'ltr',
       jsonLd,
     });
-  }, [view, catalog, branchesGeo]);
+  }, [view, catalog, branchesGeo, lang]);
 
   // Escape closes modals/drawers
   useEffect(() => {
@@ -522,6 +588,8 @@ export default function PublicOnlineStore({
             .map((mp) => ({
               id: mp.id,
               categoryId: mp.categoryId,
+              subcategoryId: mp.subcategoryId || null,
+              collectionIds: mp.collectionIds || [],
               code: mp.code,
               nameFa: mp.nameFa,
               nameEn: mp.nameEn,
@@ -546,6 +614,14 @@ export default function PublicOnlineStore({
               displayOrder: mp.displayOrder,
             }));
 
+          const localProductIds = new Set(localProducts.map((p) => p.id));
+          const localAttrCounts = new Map<string, number>();
+          for (const p of localProducts) {
+            for (const aid of p.dietaryLabels) {
+              localAttrCounts.set(aid, (localAttrCounts.get(aid) || 0) + 1);
+            }
+          }
+
           finalCatalog = {
             ...finalCatalog,
             appearance: {
@@ -553,21 +629,53 @@ export default function PublicOnlineStore({
               cafeNameFa: menuPayload.appearance.cafeNameFa,
               cafeNameEn: menuPayload.appearance.cafeNameEn,
               taglineFa: menuPayload.appearance.taglineFa,
+              taglineEn: menuPayload.appearance.taglineEn,
+              heroTitleFa: menuPayload.appearance.heroTitleFa,
+              heroTitleEn: menuPayload.appearance.heroTitleEn,
+              storyTitleFa: menuPayload.appearance.storyTitleFa,
+              storyTitleEn: menuPayload.appearance.storyTitleEn,
+              storyBodyFa: menuPayload.appearance.storyBodyFa,
+              storyBodyEn: menuPayload.appearance.storyBodyEn,
               logoUrl: menuPayload.appearance.logoUrl,
               coverImageUrl: menuPayload.appearance.coverImageUrl,
+              storyImageUrl: menuPayload.appearance.storyImageUrl,
+              galleryImages: menuPayload.appearance.galleryImages,
               addressFa: finalCatalog.settings.pickupAddressFa || menuPayload.appearance.addressFa,
+              addressEn: menuPayload.appearance.addressEn,
               hoursFa: menuPayload.appearance.hoursFa,
+              hoursEn: menuPayload.appearance.hoursEn,
               phoneDisplay: finalCatalog.settings.supportPhone || menuPayload.appearance.phoneDisplay,
             },
             categories: menuPayload.categories
-              .map((c) => ({
-                id: c.id,
-                nameFa: c.nameFa,
-                nameEn: c.nameEn,
-                descriptionFa: c.descriptionFa,
-                productCount: localProducts.filter((p) => p.categoryId === c.id).length,
-              }))
+              .map((c) => {
+                const subcats: PublicMenuSubcategory[] = (c.subcategories || [])
+                  .map((sub) => ({
+                    ...sub,
+                    productCount: localProducts.filter(
+                      (p) => p.categoryId === c.id && p.subcategoryId === sub.id
+                    ).length,
+                  }))
+                  .filter((sub) => sub.productCount > 0);
+                return {
+                  id: c.id,
+                  nameFa: c.nameFa,
+                  nameEn: c.nameEn,
+                  descriptionFa: c.descriptionFa,
+                  imageUrl: c.imageUrl,
+                  productCount: localProducts.filter((p) => p.categoryId === c.id).length,
+                  subcategories: subcats,
+                };
+              })
               .filter((c) => c.productCount > 0),
+            attributes: (menuPayload.attributes || [])
+              .map((a) => ({ ...a, productCount: localAttrCounts.get(a.id) || 0 }))
+              .filter((a) => a.productCount > 0),
+            collections: (menuPayload.collections || [])
+              .map((col) => {
+                const validIds = col.productIds.filter((pid) => localProductIds.has(pid));
+                return { ...col, productIds: validIds, productCount: validIds.length };
+              })
+              .filter((col) => col.productCount > 0),
             products: localProducts,
           };
         } catch {
@@ -597,6 +705,85 @@ export default function PublicOnlineStore({
   useEffect(() => {
     loadCatalog();
   }, [loadCatalog]);
+
+  // Open product detail modal if URL contains ?product=<id> on initial load
+  useEffect(() => {
+    if (!catalog || initialProductAppliedRef.current || !initialQueryParams.prodId) return;
+    initialProductAppliedRef.current = true;
+    const found = catalog.products.find((p) => p.id === initialQueryParams.prodId);
+    if (found) setDetailProduct(found);
+  }, [catalog, initialQueryParams.prodId]);
+
+  // Clear applied promo immediately if branch admin disables promo codes
+  useEffect(() => {
+    if (catalog?.settings?.allowPromoCodes === false && (appliedPromo || promoError)) {
+      setAppliedPromo(null);
+      setPromoError(null);
+    }
+  }, [catalog?.settings?.allowPromoCodes, appliedPromo, promoError]);
+
+  // Fetch approved featured customer reviews for homepage
+  useEffect(() => {
+    if (!catalog?.branchId) return;
+    let cancelled = false;
+    fetchFeaturedReviewsApi(catalog.branchId, 6)
+      .then((res) => {
+        if (!cancelled && Array.isArray(res.reviews)) {
+          setFeaturedReviews(res.reviews);
+        }
+      })
+      .catch(() => {
+        // non-blocking
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [catalog?.branchId]);
+
+  // Sync wishlist with backend when customer is authenticated (merges guest favorites on login)
+  useEffect(() => {
+    if (!customer) return;
+    let cancelled = false;
+    const guestIds = readGuestWishlist();
+    const syncPromise =
+      guestIds.length > 0
+        ? mergeCustomerWishlistApi(guestIds)
+        : fetchCustomerWishlistApi();
+    syncPromise
+      .then((res) => {
+        if (cancelled) return;
+        const nextIds = Array.isArray(res.productIds) ? res.productIds : [];
+        setWishlistIds(new Set(nextIds));
+        writeGuestWishlist(nextIds);
+      })
+      .catch(() => {
+        // fallback to guest list silently
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [customer?.id]);
+
+  const handleToggleWishlist = useCallback(
+    (productId: string) => {
+      setWishlistIds((prev) => {
+        const next = new Set<string>(prev);
+        const existed = next.has(productId);
+        if (existed) next.delete(productId);
+        else next.add(productId);
+        const arr = Array.from(next);
+        writeGuestWishlist(arr);
+        if (customer) {
+          (existed
+            ? removeCustomerWishlistApi(productId)
+            : addCustomerWishlistApi(productId)
+          ).catch(() => {});
+        }
+        return next;
+      });
+    },
+    [customer]
+  );
 
   // Persist lightweight cart in localStorage per branch
   useEffect(() => {
@@ -727,6 +914,129 @@ export default function PublicOnlineStore({
     return map;
   }, [catalog?.categories]);
 
+  const subcategoryNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const c of catalog?.categories || []) {
+      for (const s of c.subcategories || []) {
+        map.set(s.id, s.nameFa);
+      }
+    }
+    return map;
+  }, [catalog?.categories]);
+
+  const attributeMap = useMemo(() => {
+    const map = new Map<string, PublicCatalogAttribute>();
+    for (const attr of catalog?.attributes || []) map.set(attr.id, attr);
+    return map;
+  }, [catalog?.attributes]);
+
+  const resolveAttributeLabel = useCallback(
+    (attrId: string) =>
+      attributeMap.get(attrId)?.labelFa ||
+      DIETARY_OPTIONS.find((d) => d.id === attrId)?.labelFa ||
+      attrId,
+    [attributeMap]
+  );
+
+  // Sanitize filter state whenever catalog changes (guards against stale URL params)
+  useEffect(() => {
+    if (!catalog) return;
+    if (activeCategoryId !== 'all') {
+      const cat = catalog.categories.find((c) => c.id === activeCategoryId);
+      if (!cat) {
+        setActiveCategoryId('all');
+        setActiveSubcategoryId('all');
+      } else if (
+        activeSubcategoryId !== 'all' &&
+        !(cat.subcategories || []).some((s) => s.id === activeSubcategoryId)
+      ) {
+        setActiveSubcategoryId('all');
+      }
+    } else if (activeSubcategoryId !== 'all') {
+      setActiveSubcategoryId('all');
+    }
+    if (
+      activeCollectionId !== 'all' &&
+      !(catalog.collections || []).some((c) => c.id === activeCollectionId)
+    ) {
+      setActiveCollectionId('all');
+    }
+    const validAttrIds = new Set((catalog.attributes || []).map((a) => a.id));
+    setSelectedAttributeIds((prev) => {
+      const next = prev.filter((id) => validAttrIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [catalog, activeCategoryId, activeSubcategoryId, activeCollectionId]);
+
+  // Gently reflect active storefront filters & open modal product into URL query string
+  useEffect(() => {
+    if (view !== 'shop' || typeof window === 'undefined' || !catalog) return;
+    try {
+      const url = new URL(window.location.href);
+      if (detailProduct?.id) {
+        url.searchParams.set('product', detailProduct.id);
+      } else {
+        url.searchParams.delete('product');
+      }
+      if (onlyWishlisted) {
+        url.searchParams.set('view', 'wishlist');
+      } else {
+        url.searchParams.delete('view');
+      }
+      if (activeCategoryId !== 'all') url.searchParams.set('cat', activeCategoryId);
+      else url.searchParams.delete('cat');
+      if (activeCategoryId !== 'all' && activeSubcategoryId !== 'all') {
+        url.searchParams.set('sub', activeSubcategoryId);
+      } else {
+        url.searchParams.delete('sub');
+      }
+      if (activeCollectionId !== 'all') url.searchParams.set('col', activeCollectionId);
+      else url.searchParams.delete('col');
+      if (selectedAttributeIds.length > 0) {
+        url.searchParams.set('attr', selectedAttributeIds.join(','));
+      } else {
+        url.searchParams.delete('attr');
+      }
+      const nextHref = `${url.pathname}${url.search}${url.hash}`;
+      const currHref = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+      if (nextHref !== currHref) {
+        window.history.replaceState(window.history.state, '', nextHref);
+      }
+    } catch {
+      // ignore history errors in sandboxed iframes
+    }
+  }, [
+    view,
+    detailProduct?.id,
+    onlyWishlisted,
+    catalog,
+    activeCategoryId,
+    activeSubcategoryId,
+    activeCollectionId,
+    selectedAttributeIds,
+  ]);
+
+  const handleSelectMainCategory = useCallback((catId: string) => {
+    setActiveCategoryId(catId);
+    setActiveSubcategoryId('all');
+  }, []);
+
+  const handleToggleAttribute = useCallback((attrId: string) => {
+    setSelectedAttributeIds((prev) =>
+      prev.includes(attrId) ? prev.filter((id) => id !== attrId) : [...prev, attrId]
+    );
+  }, []);
+
+  const resetCatalogFilters = useCallback(() => {
+    setActiveCategoryId('all');
+    setActiveSubcategoryId('all');
+    setActiveCollectionId('all');
+    setSelectedAttributeIds([]);
+    setSearchQuery('');
+    setOnlyAvailable(false);
+    setOnlyWishlisted(false);
+  }, []);
+
   const resolveProductThumbSrc = useCallback(
     (product: PublicShopProduct) => {
       if (product.imageUrl && !failedProductImages[product.id]) return product.imageUrl;
@@ -737,116 +1047,20 @@ export default function PublicOnlineStore({
   );
 
   const showCartFeedback = (product: PublicShopProduct, suffix?: string) => {
+    const title = lang === 'en' ? product.nameEn || product.nameFa : product.nameFa;
     setCartToast({
-      text: suffix
-        ? `«${product.nameFa} — ${suffix}» به سبد اضافه شد`
-        : `«${product.nameFa}» به سبد اضافه شد`,
+      text:
+        lang === 'en'
+          ? suffix
+            ? `Added "${title} — ${suffix}"`
+            : `Added "${title}" to bag`
+          : suffix
+          ? `«${title} — ${suffix}» به سبد اضافه شد`
+          : `«${title}» به سبد اضافه شد`,
       thumbSrc: resolveProductThumbSrc(product),
     });
-    setBagPulseCount((n) => n + 1);
     if (cartToastTimerRef.current) clearTimeout(cartToastTimerRef.current);
-    cartToastTimerRef.current = setTimeout(() => setCartToast(null), 2400);
-  };
-
-  const detailSelection = useMemo(() => {
-    if (!detailProduct) return null;
-    const activeSaleTypes = getActiveSaleTypes(detailProduct.saleTypes);
-    const hasSaleTypes = activeSaleTypes.length > 0;
-    const saleType = hasSaleTypes
-      ? activeSaleTypes.find((s) => s.id === detailSaleTypeId) ||
-        resolveDefaultSaleSelection(activeSaleTypes).saleType
-      : null;
-    const activePkgs = saleType ? saleType.packagingOptions : [];
-    const packagingOption =
-      activePkgs.length === 1
-        ? activePkgs[0]
-        : activePkgs.length > 1
-        ? activePkgs.find((p) => p.id === detailPackagingId) ||
-          activePkgs.find((p) => p.isDefault) ||
-          activePkgs[0] ||
-          null
-        : null;
-
-    let optSum = 0;
-    for (const grp of detailProduct.options) {
-      const chId = detailOptions[grp.id];
-      const ch = grp.choices.find((c) => c.id === chId);
-      if (ch) optSum += ch.priceDeltaRial;
-    }
-
-    const pricing = calculateSaleTypeLinePricing({
-      baseUnitPriceRial: detailProduct.priceRial,
-      saleType,
-      packagingOption,
-      optionsDeltaRial: optSum,
-      quantity: detailQty,
-      legacyPackagingFeeRial: detailProduct.packagingFeeRial || 0,
-    });
-
-    const otherBaseQtyInCart = getCartBaseQtyForProduct(cart, detailProduct.id);
-    const maxQtyAllowed = getMaxQtyAllowedForProduct(
-      detailProduct,
-      pricing.baseEquivalentPerUnit,
-      otherBaseQtyInCart
-    );
-    const remainingBaseAfterCart =
-      detailProduct.trackInventory && detailProduct.remainingQty !== null
-        ? Math.max(0, roundBaseQty(detailProduct.remainingQty - otherBaseQtyInCart, 3))
-        : null;
-
-    return {
-      activeSaleTypes,
-      hasSaleTypes,
-      saleType,
-      activePkgs,
-      packagingOption,
-      pricing,
-      maxQtyAllowed,
-      remainingBaseAfterCart,
-    };
-  }, [detailProduct, detailSaleTypeId, detailPackagingId, detailOptions, detailQty, cart]);
-
-  const openProductDetail = (prod: PublicShopProduct) => {
-    setDetailProduct(prod);
-    setDetailQty(1);
-    setDetailNote('');
-
-    const { activeSaleTypes, saleType: defSt, packagingOption: defPkg } =
-      resolveDefaultSaleSelection(prod.saleTypes);
-    let chosenSt = defSt;
-    if (
-      chosenSt &&
-      prod.trackInventory &&
-      prod.remainingQty !== null
-    ) {
-      const usedBase = getCartBaseQtyForProduct(cart, prod.id);
-      const availBase = Math.max(0, roundBaseQty(prod.remainingQty - usedBase, 3));
-      if (chosenSt.baseEquivalentQty > availBase + 1e-6) {
-        const affordable = activeSaleTypes.find((s) => s.baseEquivalentQty <= availBase + 1e-6);
-        if (affordable) chosenSt = affordable;
-      }
-    }
-    const chosenPkg = chosenSt
-      ? chosenSt.packagingOptions.find((p) => p.isDefault) || chosenSt.packagingOptions[0] || null
-      : defPkg;
-
-    setDetailSaleTypeId(chosenSt?.id || '');
-    setDetailPackagingId(chosenPkg?.id || '');
-
-    const initOpts: Record<string, string> = {};
-    for (const grp of prod.options) {
-      if (grp.required && grp.choices.length > 0) {
-        initOpts[grp.id] = grp.choices[0].id;
-      }
-    }
-    setDetailOptions(initOpts);
-  };
-
-  const handleSelectDetailSaleType = (st: ProductSaleTypeConfig) => {
-    setDetailSaleTypeId(st.id);
-    const nextPkg = st.packagingOptions.find((p) => p.isDefault) || st.packagingOptions[0] || null;
-    setDetailPackagingId(nextPkg?.id || '');
-    setDetailQty(1);
+    cartToastTimerRef.current = setTimeout(() => setCartToast(null), 2600);
   };
 
   const addToCart = (
@@ -978,25 +1192,46 @@ export default function PublicOnlineStore({
   const getProductCartCount = (productId: string) =>
     cart.filter((c) => c.product.id === productId).reduce((s, c) => s + c.quantity, 0);
 
-  const featuredProducts = useMemo(() => {
-    if (!catalog) return [];
-    if (activeCategoryId !== 'all' || searchQuery.trim() || onlyAvailable) return [];
-    return catalog.products.filter((p) => p.featured && p.isAvailable).slice(0, 6);
-  }, [catalog, activeCategoryId, searchQuery, onlyAvailable]);
-
   const filteredProducts = useMemo(() => {
     if (!catalog) return [];
     const q = searchQuery.trim().toLowerCase();
     return catalog.products.filter((p) => {
+      if (onlyWishlisted && !wishlistIds.has(p.id)) return false;
       if (activeCategoryId !== 'all' && p.categoryId !== activeCategoryId) return false;
+      if (activeSubcategoryId !== 'all' && p.subcategoryId !== activeSubcategoryId) return false;
+      if (activeCollectionId !== 'all' && !(p.collectionIds || []).includes(activeCollectionId)) {
+        return false;
+      }
+      if (
+        selectedAttributeIds.length > 0 &&
+        !selectedAttributeIds.every((attrId) => p.dietaryLabels.includes(attrId))
+      ) {
+        return false;
+      }
       if (onlyAvailable && !p.isAvailable) return false;
       if (q) {
-        const hay = `${p.nameFa} ${p.nameEn} ${p.descriptionFa} ${p.code}`.toLowerCase();
+        const catName = categoryNameMap.get(p.categoryId) || '';
+        const subName = p.subcategoryId ? subcategoryNameMap.get(p.subcategoryId) || '' : '';
+        const attrNames = p.dietaryLabels.map((id) => resolveAttributeLabel(id)).join(' ');
+        const hay = `${p.nameFa} ${p.nameEn} ${p.descriptionFa} ${p.descriptionEn || ''} ${p.code} ${catName} ${subName} ${attrNames}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [catalog, activeCategoryId, onlyAvailable, searchQuery]);
+  }, [
+    catalog,
+    onlyWishlisted,
+    wishlistIds,
+    activeCategoryId,
+    activeSubcategoryId,
+    activeCollectionId,
+    selectedAttributeIds,
+    onlyAvailable,
+    searchQuery,
+    categoryNameMap,
+    subcategoryNameMap,
+    resolveAttributeLabel,
+  ]);
 
   const activeBranchCoords = useMemo(() => {
     if (catalog && isValidGeoCoord(catalog.settings.branchLat, catalog.settings.branchLng)) {
@@ -1018,13 +1253,6 @@ export default function PublicOnlineStore({
     }
     return null;
   }, [catalog, branchesGeo, selectedBranch]);
-
-  const activeBranchDistanceKm = useMemo(() => {
-    if (!isValidGeoCoord(customerLat, customerLng) || branchesGeo.length === 0) return null;
-    const ranked = findNearestBranch(branchesGeo, Number(customerLat), Number(customerLng));
-    const current = ranked.find((r) => r.id === catalog?.branchId);
-    return current?.roadDistanceKm ?? null;
-  }, [customerLat, customerLng, branchesGeo, catalog?.branchId]);
 
   const cartItemsStats = useMemo(() => {
     let itemsCount = 0;
@@ -1087,12 +1315,101 @@ export default function PublicOnlineStore({
     };
   }, [fulfillmentType, catalog, customerLat, customerLng, cartItemsStats.subtotalRial]);
 
+  // Re-validate applied promo code whenever cart subtotal changes
+  useEffect(() => {
+    if (!appliedPromo?.valid || !appliedPromo.code || !catalog) return;
+    if (catalog.settings.allowPromoCodes === false || cartItemsStats.subtotalRial <= 0) {
+      setAppliedPromo(null);
+      setPromoError(null);
+      return;
+    }
+    let cancelled = false;
+    validatePromoCodeApi({
+      branchId: catalog.branchId,
+      code: appliedPromo.code,
+      subtotalRial: cartItemsStats.subtotalRial,
+      customerMobile: customer?.mobile || customerMobile || undefined,
+    })
+      .then((res) => {
+        if (cancelled) return;
+        if (res.valid) {
+          setAppliedPromo(res);
+          setPromoError(null);
+        } else {
+          setAppliedPromo(null);
+          setPromoError(res.messageFa || 'کد تخفیف دیگر برای این مبلغ سبد معتبر نیست.');
+        }
+      })
+      .catch(() => {
+        // keep current until user re-validates or checkout verifies server-side
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cartItemsStats.subtotalRial, catalog?.branchId, catalog?.settings?.allowPromoCodes]);
+
+  const handleValidatePromo = useCallback(
+    async (rawCode: string) => {
+      if (!catalog) return;
+      if (catalog.settings.allowPromoCodes === false) {
+        setAppliedPromo(null);
+        setPromoError(
+          lang === 'en'
+            ? 'Promo codes are currently disabled for this branch.'
+            : 'استفاده از کد تخفیف در حال حاضر برای این شعبه غیرفعال است.'
+        );
+        return;
+      }
+      const trimmed = rawCode.trim();
+      if (!trimmed) {
+        setPromoError(lang === 'en' ? 'Please enter a promo code.' : 'لطفاً کد تخفیف را وارد کنید.');
+        return;
+      }
+      setPromoLoading(true);
+      setPromoError(null);
+      try {
+        const res = await validatePromoCodeApi({
+          branchId: catalog.branchId,
+          code: trimmed,
+          subtotalRial: cartItemsStats.subtotalRial,
+          customerMobile: customer?.mobile || customerMobile || undefined,
+        });
+        if (res.valid) {
+          setAppliedPromo(res);
+          setPromoError(null);
+        } else {
+          setAppliedPromo(null);
+          setPromoError(res.messageFa || (lang === 'en' ? 'Invalid promo code.' : 'کد تخفیف معتبر نیست.'));
+        }
+      } catch (err: any) {
+        setAppliedPromo(null);
+        setPromoError(
+          err?.message || (lang === 'en' ? 'Failed to verify promo code.' : 'خطا در بررسی کد تخفیف.')
+        );
+      } finally {
+        setPromoLoading(false);
+      }
+    },
+    [catalog, cartItemsStats.subtotalRial, customer?.mobile, customerMobile, lang]
+  );
+
+  const handleClearPromo = useCallback(() => {
+    setAppliedPromo(null);
+    setPromoError(null);
+  }, []);
+
   const cartSummary = useMemo(() => {
     const { itemsCount, subtotalRial, itemsPackagingFeeRial } = cartItemsStats;
     const deliveryFeeRial =
       fulfillmentType === 'delivery' && autoQuote?.deliverable ? autoQuote.feeRial : 0;
     const packagingFeeRial = (catalog?.settings.packagingFeeRial || 0) + itemsPackagingFeeRial;
-    const totalRial = subtotalRial + deliveryFeeRial + packagingFeeRial;
+    const promoEnabled = catalog?.settings.allowPromoCodes !== false;
+    const discountRial =
+      promoEnabled && appliedPromo?.valid && appliedPromo.discountRial > 0
+        ? Math.min(appliedPromo.discountRial, subtotalRial)
+        : 0;
+    const totalRial = Math.max(0, subtotalRial - discountRial + deliveryFeeRial + packagingFeeRial);
 
     const freeThresholdRial =
       fulfillmentType === 'delivery' &&
@@ -1106,13 +1423,14 @@ export default function PublicOnlineStore({
     return {
       itemsCount,
       subtotalRial,
+      discountRial,
       deliveryFeeRial,
       packagingFeeRial,
       totalRial,
       freeThresholdRial,
       remainingForFreeDelivery,
     };
-  }, [cartItemsStats, catalog, fulfillmentType, autoQuote]);
+  }, [cartItemsStats, catalog, fulfillmentType, autoQuote, appliedPromo]);
 
   const handleCustomerAuthChange = (nextCustomer: ShopCustomerProfile | null) => {
     setCustomer(nextCustomer);
@@ -1239,6 +1557,10 @@ export default function PublicOnlineStore({
         customerLng: fulfillmentType === 'delivery' ? Number(customerLng) : undefined,
         requestedSlot,
         marketingSmsOptIn,
+        promoCode:
+          catalog.settings.allowPromoCodes !== false && appliedPromo?.valid
+            ? appliedPromo.code
+            : undefined,
         items: cart.map((c) => ({
           productId: c.product.id,
           quantity: c.quantity,
@@ -1284,6 +1606,8 @@ export default function PublicOnlineStore({
       }
 
       setCart([]);
+      setAppliedPromo(null);
+      setPromoError(null);
       setCheckoutIdempotencyKey(generateIdempotencyKey());
 
       if (resp.paymentRedirectUrl) {
@@ -1350,471 +1674,213 @@ export default function PublicOnlineStore({
     }
   };
 
-  const resolvedHeroSrc =
-    catalog?.appearance.coverImageUrl && !coverFailed
-      ? catalog.appearance.coverImageUrl
-      : GATAN_STUDIO_ASSETS.shopHero;
+  const handleScrollToSection = useCallback((sectionId: 'top' | 'catalog' | 'story' | 'gallery') => {
+    setView('shop');
+    if (typeof window === 'undefined') return;
+    if (sectionId === 'top') {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
+    }
+    const domId =
+      sectionId === 'catalog'
+        ? 'gattan-catalog-section'
+        : sectionId === 'story'
+        ? 'gattan-story-section'
+        : 'gattan-gallery-section';
+    window.setTimeout(() => {
+      const el = document.getElementById(domId);
+      if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 60);
+  }, []);
 
-  const renderProductVisual = (
-    product: PublicShopProduct,
-    aspectClass = 'aspect-[4/3]'
-  ) => {
-    const catName = categoryNameMap.get(product.categoryId) || '';
-    const hasUploaded = Boolean(product.imageUrl) && !failedProductImages[product.id];
-    const studioFallback = resolveCategoryStudioArtwork(
-      `${product.nameFa} ${product.nameEn}`,
-      catName
-    );
-    const fallbackFailed = Boolean(failedFallbackImages[product.id]);
+  const handleNavigateStorefrontView = useCallback(
+    (next: StorefrontViewMode) => {
+      if (next === 'track') {
+        navigateTo('track');
+        return;
+      }
+      if (next === 'checkout') {
+        handleProceedToCheckout();
+        return;
+      }
+      if (next === 'confirmation') {
+        setView('confirmation');
+        return;
+      }
+      if (next === 'cart') {
+        setCartOpen(true);
+        return;
+      }
+      if (next === 'wishlist') {
+        setView('shop');
+        setOnlyWishlisted(true);
+        handleScrollToSection('catalog');
+        return;
+      }
+      if (next === 'catalog') {
+        handleScrollToSection('catalog');
+        return;
+      }
+      handleScrollToSection('top');
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [selectedBranch, customer, catalog, handleScrollToSection]
+  );
 
-    const descriptiveAlt = `${product.nameFa}${catName ? ` - ${catName}` : ''} | کافه نان و شیرینی گاتان شیراز`;
+  const handleOpenProductModal = useCallback((prod: PublicShopProduct) => {
+    setDetailProduct(prod);
+  }, []);
 
-    return (
-      <div
-        className={`relative ${aspectClass} w-full overflow-hidden`}
-        style={{ backgroundColor: theme.surfaceSoft }}
-      >
-        {hasUploaded ? (
-          <img
-            src={product.imageUrl}
-            alt={descriptiveAlt}
-            loading="lazy"
-            decoding="async"
-            referrerPolicy="no-referrer"
-            onError={() => setFailedProductImages((prev) => ({ ...prev, [product.id]: true }))}
-            className={`w-full h-full object-cover transition-transform duration-700 ease-out group-hover:scale-[1.055] ${
-              !product.isAvailable ? 'grayscale-[45%]' : ''
-            }`}
-          />
-        ) : !fallbackFailed ? (
-          <>
-            <img
-              src={studioFallback.src}
-              alt={descriptiveAlt}
-              loading="lazy"
-              decoding="async"
-              referrerPolicy="no-referrer"
-              onError={() => setFailedFallbackImages((prev) => ({ ...prev, [product.id]: true }))}
-              className={`w-full h-full object-cover transition-transform duration-700 ease-out group-hover:scale-[1.055] ${
-                !product.isAvailable ? 'grayscale-[45%]' : 'brightness-[0.96] contrast-[0.98]'
-              }`}
-            />
-            <div
-              className="absolute inset-0 pointer-events-none"
-              style={{
-                background:
-                  'linear-gradient(180deg, rgba(28,19,14,0.03) 0%, rgba(28,19,14,0.28) 100%)',
-              }}
-            />
-          </>
-        ) : (
-          <div
-            className="w-full h-full flex flex-col items-center justify-center px-5 text-center select-none"
-            style={{
-              background: `linear-gradient(145deg, ${theme.placeholderStart} 0%, ${theme.placeholderEnd} 100%)`,
-            }}
-          >
-            <GatanWheatEmblem className="w-9 h-9 opacity-40" color={theme.accent} />
-            <span className="mt-2 text-xs opacity-50 line-clamp-1 font-medium">
-              {product.nameFa}
-            </span>
-          </div>
-        )}
+  const handleQuickAddProduct = useCallback(
+    (prod: PublicShopProduct) => {
+      if (!prod.isAvailable) return;
+      const activeSaleTypes = getActiveSaleTypes(prod.saleTypes);
+      const hasConfigurable =
+        activeSaleTypes.length > 0 || (prod.options && prod.options.length > 0);
+      if (hasConfigurable) {
+        setDetailProduct(prod);
+        return;
+      }
+      addToCart(prod, 1, [], '');
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    []
+  );
 
-        {!product.isAvailable && (
-          <div className="absolute inset-0 bg-stone-950/45 backdrop-blur-[1.5px] flex items-center justify-center">
-            <span className="px-3.5 py-1.5 rounded-lg bg-[#FAF6EF]/95 text-[#2D1F17] text-xs font-bold">
-              اتمام موجودی امروز
-            </span>
-          </div>
-        )}
-      </div>
-    );
-  };
+  const handleDecrementSimpleProduct = useCallback(
+    (productId: string) => {
+      const entry = cart.find((c) => c.product.id === productId);
+      if (entry) updateCartQty(entry.key, -1);
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [cart]
+  );
 
-  const renderShopCard = (product: PublicShopProduct, idx: number, compact = false) => {
-    const qtyInCart = getProductCartCount(product.id);
-    const hasRequiredOptions = product.options.some((g) => g.required);
-    const activeSaleTypes = getActiveSaleTypes(product.saleTypes);
-    const hasSaleTypes = activeSaleTypes.length > 0;
-    const startPrice = hasSaleTypes
-      ? getProductStartingPriceRial(product.priceRial, activeSaleTypes, product.packagingFeeRial)
-      : null;
-    const catName = categoryNameMap.get(product.categoryId);
+  const handleDetailAddToCart = useCallback(
+    (payload: ProductDetailModalAddPayload) => {
+      addToCart(
+        payload.product,
+        payload.quantity,
+        payload.selectedOptionIds,
+        payload.itemNote,
+        payload.saleTypeId,
+        payload.packagingOptionId
+      );
+      setDetailProduct(null);
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    []
+  );
 
-    return (
-      <motion.article
-        key={`${compact ? 'feat-' : ''}${product.id}`}
-        initial={{ opacity: 0, y: 14 }}
-        whileInView={{ opacity: 1, y: 0 }}
-        viewport={{ once: true, amount: 0.08 }}
-        transition={{
-          duration: 0.36,
-          delay: Math.min(idx, 5) * 0.035,
-          ease: EASE_EDITORIAL,
-        }}
-        whileHover={{ y: -3 }}
-        className={`group rounded-[20px] overflow-hidden flex flex-col transition-shadow duration-200 ${
-          !product.isAvailable ? 'opacity-70' : ''
-        } ${compact ? 'w-[min(260px,78vw)] sm:w-[310px] shrink-0 snap-start' : 'w-full min-w-0'}`}
-        style={{
-          backgroundColor: theme.surface,
-          boxShadow:
-            qtyInCart > 0
-              ? `0 0 0 1.5px ${theme.accent}, ${theme.cardShadow}`
-              : theme.cardShadow,
-        }}
-      >
-        <div
-          onClick={() => openProductDetail(product)}
-          className="cursor-pointer relative"
-          role="button"
-          tabIndex={0}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter' || e.key === ' ') {
-              e.preventDefault();
-              openProductDetail(product);
-            }
-          }}
-        >
-          {renderProductVisual(product, 'aspect-[4/3]')}
-        </div>
+  const handleRemoveCartItem = useCallback((key: string) => {
+    setCart((prev) => prev.filter((c) => c.key !== key));
+  }, []);
 
-        <div className="p-4 sm:p-5 flex-1 flex flex-col justify-between gap-4">
-          <div onClick={() => openProductDetail(product)} className="cursor-pointer space-y-1.5">
-            {(catName ||
-              (product.featured && !compact) ||
-              (product.trackInventory && product.remainingQty !== null && product.isAvailable)) && (
-              <div className="flex items-center justify-between gap-2 text-[11px]">
-                <span className="font-medium truncate" style={{ color: theme.accent }}>
-                  {[
-                    product.featured && !compact ? 'پیشنهاد گاتان' : null,
-                    catName || null,
-                  ]
-                    .filter(Boolean)
-                    .join(' · ')}
-                </span>
-                {product.trackInventory && product.remainingQty !== null && product.isAvailable && (
-                  <span className="shrink-0 tabular-nums" style={{ color: theme.inkSubtle }}>
-                    مانده {formatBaseQtyFa(product.remainingQty, product.unit)}
-                  </span>
-                )}
-              </div>
-            )}
+  const handleClearCart = useCallback(() => {
+    setCart([]);
+    setAppliedPromo(null);
+    setPromoError(null);
+  }, []);
 
-            <h3 className="font-bold text-[15px] sm:text-[16px] leading-snug line-clamp-2 group-hover:opacity-90 transition-opacity">
-              {product.nameFa}
-            </h3>
+  const handleToggleWishlistFilter = useCallback(() => {
+    setView('shop');
+    setOnlyWishlisted((prev) => {
+      const next = !prev;
+      if (next) {
+        window.setTimeout(() => {
+          document.getElementById('gattan-catalog-section')?.scrollIntoView({
+            behavior: 'smooth',
+            block: 'start',
+          });
+        }, 60);
+      }
+      return next;
+    });
+  }, []);
 
-            {product.descriptionFa && (
-              <p className="text-[12.5px] leading-[1.68] line-clamp-2" style={{ color: theme.inkMuted }}>
-                {product.descriptionFa}
-              </p>
-            )}
+  const handleSelectBranchFromHeader = useCallback(
+    (slugOrId: string) => {
+      if (slugOrId === selectedBranch) return;
+      setSelectedBranch(slugOrId);
+      setCart([]);
+      setAppliedPromo(null);
+      setPromoError(null);
+      setActiveCategoryId('all');
+      setActiveSubcategoryId('all');
+      setActiveCollectionId('all');
+      setSelectedAttributeIds([]);
+      setOnlyWishlisted(false);
+      setDetailProduct(null);
+      setView('shop');
+      if (typeof window !== 'undefined') {
+        window.history.pushState({}, '', `/?branch=${encodeURIComponent(slugOrId)}`);
+      }
+    },
+    [selectedBranch]
+  );
 
-            {hasSaleTypes && (
-              <div className="flex flex-wrap items-center gap-1 pt-1">
-                {activeSaleTypes.slice(0, 3).map((st) => (
-                  <span
-                    key={st.id}
-                    className="inline-flex items-center px-2 py-0.5 rounded-md text-[10.5px] font-medium border"
-                    style={{
-                      borderColor: theme.hairline,
-                      backgroundColor: theme.canvas,
-                      color: theme.inkMuted,
-                    }}
-                  >
-                    {st.title}
-                  </span>
-                ))}
-                {activeSaleTypes.length > 3 && (
-                  <span
-                    className="text-[10.5px] font-medium px-1"
-                    style={{ color: theme.accent }}
-                  >
-                    +{toFaDigits(activeSaleTypes.length - 3)}
-                  </span>
-                )}
-              </div>
-            )}
-          </div>
+  const activeStorefrontView: StorefrontViewMode = view === 'shop' ? 'home' : view;
 
-          <div
-            className="flex items-center justify-between gap-2 pt-3"
-            style={{ borderTop: `1px solid ${theme.hairline}` }}
-          >
-            <div className="min-w-0">
-              {hasSaleTypes && startPrice ? (
-                <>
-                  <div className="text-[15px] font-bold tabular-nums tracking-tight whitespace-nowrap">
-                    {startPrice.hasMultipleVariants ? 'از ' : ''}
-                    {formatMoneyFa(startPrice.minBaseRial, currencyMode)}
-                  </div>
-                  <div className="text-[10.5px] truncate" style={{ color: theme.inkSubtle }}>
-                    پایه {formatMoneyFa(product.priceRial, currencyMode)} / {product.unit}
-                  </div>
-                </>
-              ) : (
-                <>
-                  <div className="text-[15.5px] font-bold tabular-nums tracking-tight whitespace-nowrap">
-                    {formatMoneyFa(product.priceRial, currencyMode)}
-                  </div>
-                  <div className="text-[10.5px]" style={{ color: theme.inkSubtle }}>
-                    هر {product.unit}
-                    {(product.packagingFeeRial || 0) > 0 && (
-                      <span className="mr-1.5 font-medium" style={{ color: theme.accent }}>
-                        · +{formatMoneyFa(product.packagingFeeRial || 0, currencyMode)} بسته‌بندی
-                      </span>
-                    )}
-                  </div>
-                </>
-              )}
-            </div>
+  const openDigitalMenuPage = useCallback(() => {
+    if (typeof window !== 'undefined') {
+      window.location.href = selectedBranch
+        ? `/menu/${encodeURIComponent(selectedBranch)}`
+        : '/menu';
+    }
+  }, [selectedBranch]);
 
-            {!product.isAvailable ? (
-              <span className="text-xs font-medium shrink-0" style={{ color: theme.inkSubtle }}>
-                ناموجود
-              </span>
-            ) : (
-              <AnimatePresence mode="popLayout" initial={false}>
-                {qtyInCart > 0 && !hasRequiredOptions && !hasSaleTypes ? (
-                  <motion.div
-                    key="stepper"
-                    initial={{ opacity: 0, scale: 0.88 }}
-                    animate={{ opacity: 1, scale: 1 }}
-                    exit={{ opacity: 0, scale: 0.88 }}
-                    transition={{ type: 'spring', stiffness: 500, damping: 32 }}
-                    className="flex items-center gap-1 rounded-xl p-1 border shrink-0"
-                    style={{
-                      borderColor: theme.hairline,
-                      backgroundColor: theme.canvas,
-                    }}
-                  >
-                    <motion.button
-                      type="button"
-                      whileTap={{ scale: 0.86 }}
-                      onClick={() => addToCart(product, 1)}
-                      className="w-7 h-7 rounded-lg flex items-center justify-center cursor-pointer"
-                      style={{ backgroundColor: theme.ink, color: theme.buttonText }}
-                      aria-label="افزایش تعداد"
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                    </motion.button>
-                    <AnimatedRollingValue
-                      valueKey={qtyInCart}
-                      className="text-xs font-bold min-w-[24px] justify-center"
-                    >
-                      {toFaDigits(qtyInCart)}
-                    </AnimatedRollingValue>
-                    <motion.button
-                      type="button"
-                      whileTap={{ scale: 0.86 }}
-                      onClick={() => {
-                        const entry = cart.find((c) => c.product.id === product.id);
-                        if (entry) updateCartQty(entry.key, -1);
-                      }}
-                      className="w-7 h-7 rounded-lg flex items-center justify-center cursor-pointer transition-opacity hover:opacity-75"
-                      aria-label={qtyInCart === 1 ? 'حذف از سبد' : 'کاهش تعداد'}
-                    >
-                      {qtyInCart === 1 ? (
-                        <Trash2 className="w-3.5 h-3.5 opacity-75" />
-                      ) : (
-                        <Minus className="w-3.5 h-3.5" />
-                      )}
-                    </motion.button>
-                  </motion.div>
-                ) : (
-                  <motion.button
-                    key="add-btn"
-                    type="button"
-                    initial={{ opacity: 0, scale: 0.92 }}
-                    animate={{ opacity: 1, scale: 1 }}
-                    exit={{ opacity: 0, scale: 0.92 }}
-                    whileHover={{ scale: 1.03 }}
-                    whileTap={{ scale: 0.93 }}
-                    transition={{ type: 'spring', stiffness: 500, damping: 30 }}
-                    onClick={() =>
-                      hasSaleTypes || hasRequiredOptions || product.options.length > 0
-                        ? openProductDetail(product)
-                        : addToCart(product, 1)
-                    }
-                    className="px-3 sm:px-3.5 py-2 rounded-xl text-[11.5px] sm:text-xs font-bold cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
-                    style={{ backgroundColor: theme.ink, color: theme.buttonText }}
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>
-                      {hasSaleTypes
-                        ? qtyInCart > 0
-                          ? `انتخاب (${toFaDigits(qtyInCart)})`
-                          : 'انتخاب وزن / بسته'
-                        : product.options.length > 0
-                        ? 'انتخاب'
-                        : 'افزودن'}
-                    </span>
-                  </motion.button>
-                )}
-              </AnimatePresence>
-            )}
-          </div>
-        </div>
-      </motion.article>
-    );
-  };
+  const openErpPortalPage = useCallback(() => {
+    if (typeof window !== 'undefined') {
+      window.location.href = '/erp';
+    }
+  }, []);
 
   return (
     <MotionConfig reducedMotion="user">
       <div
-        dir="rtl"
-        className="min-h-screen w-full max-w-full overflow-x-clip flex flex-col font-sans relative selection:bg-amber-200/60"
+        dir={lang === 'fa' ? 'rtl' : 'ltr'}
+        className="min-h-screen w-full max-w-full overflow-x-clip flex flex-col font-sans relative selection:bg-[#E8D8C3] selection:text-[#2B170D]"
         style={{ backgroundColor: theme.canvas, color: theme.ink }}
       >
-        {/* Subtle Warm Paper Grain */}
-        <div
-          className="pointer-events-none fixed inset-0 gatan-editorial-grain opacity-45 z-0"
-          aria-hidden="true"
-        />
-
         {/* Offline PWA Banner */}
         <OfflineStatusBanner variant="editorial" />
 
-        {/* ================= CALM 3-ZONE EDITORIAL TOP BAR ================= */}
-        <header
-          className="sticky top-0 z-30 w-full backdrop-blur-xl"
-          style={{
-            backgroundColor: theme.canvasFrosted,
-            borderBottom: `1px solid ${theme.hairline}`,
+        {/* ================= GATTAN STITCH SINGLE-PAGE BILINGUAL HEADER ================= */}
+        <StorefrontHeader
+          catalog={catalog}
+          lang={lang}
+          onToggleLang={handleToggleLang}
+          view={activeStorefrontView}
+          activeCategoryId={activeCategoryId}
+          onlyWishlisted={onlyWishlisted}
+          searchQuery={searchQuery}
+          onSearchChange={(q) => setSearchQuery(q)}
+          onSubmitSearch={() => handleScrollToSection('catalog')}
+          cartCount={cartSummary.itemsCount}
+          wishlistCount={wishlistIds.size}
+          customer={customer}
+          branches={branches}
+          selectedBranch={selectedBranch}
+          onSelectBranch={handleSelectBranchFromHeader}
+          onOpenNearestBranch={() => setNearestBranchModalOpen(true)}
+          onNavigateView={handleNavigateStorefrontView}
+          onOpenCartDrawer={() => setCartOpen(true)}
+          onToggleWishlistFilter={handleToggleWishlistFilter}
+          onSelectCategoryNav={(catId) => {
+            setActiveCategoryId(catId);
+            setActiveSubcategoryId('all');
+            setOnlyWishlisted(false);
+            handleScrollToSection('catalog');
           }}
-        >
-          <div className="max-w-6xl w-full mx-auto px-3 sm:px-8 h-14 sm:h-16 flex items-center justify-between gap-2 sm:gap-8 min-w-0">
-            {/* Zone 1: Single-line Brand Wordmark */}
-            <button
-              type="button"
-              onClick={() => navigateTo('shop')}
-              className="flex items-center gap-2 sm:gap-2.5 text-right cursor-pointer min-w-0 shrink"
-            >
-              {catalog?.appearance.logoUrl && !logoFailed ? (
-                <img
-                  src={catalog.appearance.logoUrl}
-                  alt={catalog.appearance.cafeNameFa}
-                  referrerPolicy="no-referrer"
-                  onError={() => setLogoFailed(true)}
-                  className="w-7 h-7 sm:w-8 sm:h-8 rounded-full object-cover shrink-0"
-                />
-              ) : null}
-              <span className="font-bold text-[13.5px] sm:text-[17px] tracking-tight whitespace-nowrap truncate max-w-[115px] sm:max-w-none">
-                {catalog?.appearance.cafeNameFa || 'فروشگاه آنلاین گاتان'}
-              </span>
-            </button>
-
-            {/* Zone 2: Clean Typographic Nav Links with Spring Underline */}
-            <nav className="flex items-center gap-2.5 sm:gap-7 text-[11.5px] sm:text-[13px] font-medium shrink-0">
-              <button
-                type="button"
-                onClick={() => navigateTo('shop')}
-                className="relative py-1 cursor-pointer transition-opacity whitespace-nowrap shrink-0 hover:opacity-100"
-                style={{
-                  color: view === 'shop' ? theme.ink : theme.inkSubtle,
-                  fontWeight: view === 'shop' ? 700 : 500,
-                }}
-              >
-                <span>فروشگاه</span>
-                {view === 'shop' && (
-                  <motion.span
-                    layoutId="shop-header-nav-line"
-                    transition={{ type: 'spring', stiffness: 480, damping: 34 }}
-                    className="absolute -bottom-0.5 inset-x-0 h-[2px] rounded-full"
-                    style={{ backgroundColor: theme.accent }}
-                  />
-                )}
-              </button>
-              <button
-                type="button"
-                onClick={() => navigateTo('track')}
-                className="relative py-1 cursor-pointer transition-opacity whitespace-nowrap shrink-0 hover:opacity-100"
-                style={{
-                  color: view === 'track' ? theme.ink : theme.inkSubtle,
-                  fontWeight: view === 'track' ? 700 : 500,
-                }}
-              >
-                <span className="sm:hidden">پیگیری</span>
-                <span className="hidden sm:inline">پیگیری سفارش</span>
-                {view === 'track' && (
-                  <motion.span
-                    layoutId="shop-header-nav-line"
-                    transition={{ type: 'spring', stiffness: 480, damping: 34 }}
-                    className="absolute -bottom-0.5 inset-x-0 h-[2px] rounded-full"
-                    style={{ backgroundColor: theme.accent }}
-                  />
-                )}
-              </button>
-              <a
-                href={selectedBranch ? `/menu/${encodeURIComponent(selectedBranch)}` : '/menu'}
-                className="hidden md:inline-block py-1 transition-opacity whitespace-nowrap shrink-0 hover:opacity-100"
-                style={{ color: theme.inkSubtle }}
-              >
-                منوی دیجیتال
-              </a>
-              <button
-                type="button"
-                onClick={() => {
-                  setAuthReasonBanner(null);
-                  setPendingCheckoutAfterAuth(false);
-                  setAuthModalOpen(true);
-                }}
-                className="inline-flex items-center gap-1 sm:gap-1.5 py-1 cursor-pointer transition-opacity whitespace-nowrap shrink-0 hover:opacity-100"
-                style={{
-                  color: customer ? theme.ink : theme.inkSubtle,
-                  fontWeight: customer ? 600 : 500,
-                }}
-                title={customer ? 'حساب کاربری و سفارش‌ها' : 'ورود یا ثبت‌نام با پیامک'}
-              >
-                <User className="w-4 h-4 sm:w-3.5 sm:h-3.5 shrink-0" style={{ color: theme.accent }} />
-                <span className="hidden sm:inline max-w-[96px] truncate">
-                  {customer ? customer.fullName.split(' ')[0] || 'حساب من' : 'ورود'}
-                </span>
-              </button>
-            </nav>
-
-            {/* Zone 3: Single Primary Action (Shopping Bag with Spring Pulse) */}
-            <div className="shrink-0">
-              <motion.button
-                key={`bag-btn-${bagPulseCount}`}
-                type="button"
-                initial={bagPulseCount > 0 ? { scale: 1 } : false}
-                animate={bagPulseCount > 0 ? { scale: [1, 1.07, 1] } : undefined}
-                transition={{ duration: 0.28, ease: EASE_EDITORIAL }}
-                whileHover={{ y: -1 }}
-                whileTap={{ scale: 0.96 }}
-                onClick={() => {
-                  if (view !== 'shop') navigateTo('shop');
-                  setCartOpen(true);
-                }}
-                className="relative flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-xl text-xs font-bold cursor-pointer whitespace-nowrap shrink-0"
-                style={{ backgroundColor: theme.ink, color: theme.buttonText }}
-              >
-                <ShoppingBag className="w-4 h-4 shrink-0" />
-                <span className="hidden sm:inline">سبد خرید</span>
-                <AnimatePresence mode="popLayout">
-                  {cartSummary.itemsCount > 0 && (
-                    <motion.span
-                      key="bag-count-badge"
-                      initial={{ scale: 0.5, opacity: 0 }}
-                      animate={{ scale: 1, opacity: 1 }}
-                      exit={{ scale: 0.5, opacity: 0 }}
-                      transition={{ type: 'spring', stiffness: 520, damping: 24 }}
-                      className="px-1.5 py-0.5 rounded-md text-[11px] font-bold"
-                      style={{ backgroundColor: theme.accent, color: '#FFFDF9' }}
-                    >
-                      <AnimatedRollingValue valueKey={cartSummary.itemsCount}>
-                        {toFaDigits(cartSummary.itemsCount)}
-                      </AnimatedRollingValue>
-                    </motion.span>
-                  )}
-                </AnimatePresence>
-              </motion.button>
-            </div>
-          </div>
-        </header>
+          onScrollToSection={handleScrollToSection}
+          onOpenCustomerModal={() => {
+            setAuthReasonBanner(null);
+            setPendingCheckoutAfterAuth(false);
+            setAuthModalOpen(true);
+          }}
+          onOpenDigitalMenu={openDigitalMenuPage}
+          onOpenErpPortal={openErpPortalPage}
+        />
 
         {/* ================= MAIN VIEW ROUTER ================= */}
         <main className="relative z-10 flex-1 w-full min-w-0">
@@ -2872,6 +2938,61 @@ export default function PublicOnlineStore({
                             </span>
                           </div>
                         )}
+                        {catalog.settings.allowPromoCodes !== false && (
+                          <div className="pt-2 space-y-1.5">
+                            {appliedPromo?.valid ? (
+                              <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[#E4E4C6]/65 border border-[#85866C]/40 text-[#30321D]">
+                                <span className="text-[11.5px] font-bold flex items-center gap-1.5">
+                                  <Tag className="w-3.5 h-3.5" />
+                                  <span>
+                                    {appliedPromo.code} (−{formatMoneyFa(cartSummary.discountRial, currencyMode)})
+                                  </span>
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    handleClearPromo();
+                                    setCheckoutPromoInput('');
+                                  }}
+                                  className="w-6 h-6 rounded-md hover:bg-[#D7C5B0]/40 flex items-center justify-center cursor-pointer"
+                                  aria-label="حذف کد تخفیف"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            ) : (
+                              <div className="flex items-center gap-2">
+                                <input
+                                  type="text"
+                                  dir="ltr"
+                                  value={checkoutPromoInput}
+                                  onChange={(e) => setCheckoutPromoInput(e.target.value.toUpperCase())}
+                                  placeholder={tShop.promoPlaceholder}
+                                  className="flex-1 h-9 px-3 rounded-lg bg-[#F7F1E7] border border-[#D7C5B0] text-xs font-mono text-[#2B170D] focus:outline-none focus:border-[#493126]"
+                                />
+                                <button
+                                  type="button"
+                                  disabled={promoLoading || !checkoutPromoInput.trim()}
+                                  onClick={() => handleValidatePromo(checkoutPromoInput)}
+                                  className="h-9 px-3.5 rounded-lg bg-[#493126] text-[#F7F1E7] text-xs font-bold hover:bg-[#3A261D] disabled:opacity-50 cursor-pointer"
+                                >
+                                  {promoLoading ? '...' : tShop.promoApply}
+                                </button>
+                              </div>
+                            )}
+                            {promoError && (
+                              <p className="text-[11px] text-[#9E2A2B] font-medium">{promoError}</p>
+                            )}
+                          </div>
+                        )}
+                        {cartSummary.discountRial > 0 && appliedPromo?.valid && (
+                          <div className="flex justify-between font-semibold text-[#5E6148]">
+                            <span>کد تخفیف ({appliedPromo.code})</span>
+                            <span className="tabular-nums">
+                              − {formatMoneyFa(cartSummary.discountRial, currencyMode)}
+                            </span>
+                          </div>
+                        )}
                         <div
                           className="flex justify-between text-sm font-bold pt-2.5"
                           style={{ borderTop: `1px solid ${theme.hairline}` }}
@@ -2906,410 +3027,46 @@ export default function PublicOnlineStore({
                   </form>
                 </motion.section>
               ) : catalog ? (
-                /* ================= EDITORIAL STOREFRONT CATALOG VIEW ================= */
+                /* ================= GATTAN STITCH UNIFIED SINGLE-PAGE STOREFRONT ================= */
                 <motion.div
-                  key="view-shop"
+                  key="view-shop-single-page"
                   initial={{ opacity: 0 }}
                   animate={{ opacity: 1 }}
                   exit={{ opacity: 0 }}
-                  transition={{ duration: 0.24 }}
+                  transition={{ duration: 0.2 }}
                 >
-                  {/* 1. Cinematic Parallax Storefront Hero + Food-App Ordering Utility Strip */}
-                  <section className="max-w-6xl w-full mx-auto px-3 sm:px-8 pt-3.5 sm:pt-5 pb-5 space-y-3.5">
-                    <ParallaxHeroFrame
-                      src={resolvedHeroSrc}
-                      alt={`${catalog.appearance.cafeNameFa || 'کافه نان و شیرینی گاتان شیراز'} — سفارش آنلاین نان تازه و شیرینی`}
-                      onError={() => setCoverFailed(true)}
-                      overlayGradient="linear-gradient(105deg, rgba(20,13,9,0.22) 0%, rgba(20,13,9,0.68) 54%, rgba(16,10,7,0.92) 100%)"
-                      className="relative rounded-[22px] sm:rounded-[28px] overflow-hidden min-h-[235px] sm:min-h-[340px] lg:min-h-[385px] flex items-end"
-                    >
-
-                      <div className="relative z-10 w-full min-w-0 p-4 sm:p-10 lg:p-12 text-[#FAF6EF] flex flex-col md:flex-row md:items-end justify-between gap-4 sm:gap-6">
-                        <div className="max-w-2xl min-w-0 space-y-2.5">
-                          <motion.div
-                            initial={{ opacity: 0, y: 10 }}
-                            animate={{ opacity: 1, y: 0 }}
-                            transition={{ duration: 0.42, ease: EASE_EDITORIAL }}
-                            className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11.5px] sm:text-xs text-[#E8D5BC]"
-                          >
-                            <span>
-                              {catalog.acceptingOrders
-                                ? catalog.settings.openHour === catalog.settings.closeHour
-                                  ? 'سفارش‌گیری آنلاین فعال'
-                                  : `سفارش‌گیری فعال (${toFaDigits(catalog.settings.openHour)} تا ${toFaDigits(catalog.settings.closeHour)})`
-                                : 'سفارش‌گیری موقتاً بسته است'}
-                            </span>
-                            <span aria-hidden="true" className="opacity-45">·</span>
-                            <span>آماده‌سازی حدود {toFaDigits(catalog.settings.defaultPrepMinutes)} دقیقه</span>
-                            {catalog.branchName && (
-                              <>
-                                <span aria-hidden="true" className="opacity-45">·</span>
-                                <span>{catalog.branchName}</span>
-                              </>
-                            )}
-                          </motion.div>
-
-                          <motion.h1
-                            initial={{ opacity: 0, y: 14 }}
-                            animate={{ opacity: 1, y: 0 }}
-                            transition={{ duration: 0.5, delay: 0.05, ease: EASE_EDITORIAL }}
-                            className="text-2xl sm:text-4xl lg:text-[42px] font-bold leading-[1.2] [text-wrap:balance]"
-                          >
-                            {catalog.appearance.cafeNameFa}
-                          </motion.h1>
-
-                          <motion.p
-                            initial={{ opacity: 0, y: 12 }}
-                            animate={{ opacity: 1, y: 0 }}
-                            transition={{ duration: 0.5, delay: 0.12, ease: EASE_EDITORIAL }}
-                            className="text-xs sm:text-[15px] text-amber-50/85 leading-relaxed max-w-xl"
-                          >
-                            {catalog.settings.storeNoticeFa || catalog.appearance.taglineFa}
-                          </motion.p>
-                        </div>
-
-                        <motion.div
-                          initial={{ opacity: 0, y: 10 }}
-                          animate={{ opacity: 1, y: 0 }}
-                          transition={{ duration: 0.45, delay: 0.18, ease: EASE_EDITORIAL }}
-                          className="shrink-0"
-                        >
-                          <motion.button
-                            type="button"
-                            whileHover={{ y: -1 }}
-                            whileTap={{ scale: 0.97 }}
-                            onClick={() =>
-                              catalogSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-                            }
-                            className="px-6 py-3 rounded-xl text-xs sm:text-[13px] font-bold cursor-pointer whitespace-nowrap"
-                            style={{ backgroundColor: '#FAF6EF', color: '#2D1F17' }}
-                          >
-                            مشاهده منو و سفارش
-                          </motion.button>
-                        </motion.div>
-                      </div>
-                    </ParallaxHeroFrame>
-
-                    {/* Minimalist App-Style Delivery/Pickup & Nearest Branch Utility Bar */}
-                    <motion.div
-                      initial={{ opacity: 0, y: 8 }}
-                      animate={{ opacity: 1, y: 0 }}
-                      transition={{ duration: 0.35, delay: 0.15, ease: EASE_EDITORIAL }}
-                      className="rounded-2xl px-3 py-2.5 sm:px-5 sm:py-3 flex flex-wrap items-center justify-between gap-2.5 sm:gap-3 min-w-0 max-w-full"
-                      style={{ backgroundColor: theme.surface, boxShadow: theme.cardShadow }}
-                    >
-                      <div className="flex flex-wrap items-center gap-2.5 sm:gap-3 min-w-0 max-w-full">
-                        {/* Spring Segmented Switch: Delivery vs Pickup */}
-                        {catalog.settings.allowDelivery && catalog.settings.allowPickup && (
-                          <div
-                            className="inline-flex items-center p-1 rounded-xl max-w-full"
-                            style={{ backgroundColor: theme.surfaceSoft }}
-                            role="tablist"
-                            aria-label="روش دریافت سفارش"
-                          >
-                            {(
-                              [
-                                { id: 'delivery', label: 'ارسال با پیک', Icon: Truck },
-                                { id: 'pickup', label: 'تحویل حضوری', Icon: Store },
-                              ] as const
-                            ).map((mode) => {
-                              const active = fulfillmentType === mode.id;
-                              return (
-                                <button
-                                  key={mode.id}
-                                  type="button"
-                                  role="tab"
-                                  aria-selected={active}
-                                  onClick={() => setFulfillmentType(mode.id)}
-                                  className="relative px-2.5 sm:px-3 py-1.5 rounded-lg text-[11.5px] sm:text-xs font-semibold cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
-                                  style={{ color: active ? theme.ink : theme.inkSubtle }}
-                                >
-                                  {active && (
-                                    <motion.span
-                                      layoutId="shop-fulfillment-slider"
-                                      transition={{ type: 'spring', stiffness: 480, damping: 34 }}
-                                      className="absolute inset-0 rounded-lg shadow-xs"
-                                      style={{ backgroundColor: theme.surface }}
-                                    />
-                                  )}
-                                  <mode.Icon className="relative z-10 w-3.5 h-3.5" style={{ color: active ? theme.accent : 'currentColor' }} />
-                                  <span className="relative z-10">{mode.label}</span>
-                                </button>
-                              );
-                            })}
-                          </div>
-                        )}
-
-                        {/* Nearest Branch Locator Trigger */}
-                        <button
-                          type="button"
-                          onClick={() => setNearestBranchModalOpen(true)}
-                          className="inline-flex items-center gap-1.5 text-xs font-semibold cursor-pointer transition-opacity hover:opacity-80 min-w-0 max-w-full"
-                          style={{ color: theme.ink }}
-                        >
-                          <Navigation className="w-3.5 h-3.5 shrink-0" style={{ color: theme.accent }} />
-                          <span className="max-w-[140px] sm:max-w-[220px] truncate">
-                            {catalog.branchName || 'انتخاب نزدیک‌ترین شعبه'}
-                          </span>
-                          {activeBranchDistanceKm !== null && (
-                            <span className="text-[11px] font-normal tabular-nums shrink-0" style={{ color: theme.inkMuted }}>
-                              · {toFaDigits(activeBranchDistanceKm)} کیلومتر
-                            </span>
-                          )}
-                          <ChevronDown className="w-3.5 h-3.5 opacity-60 shrink-0" />
-                        </button>
-                      </div>
-
-                      <div className="flex items-center gap-4 text-[11.5px]" style={{ color: theme.inkMuted }}>
-                        {catalog.settings.deliveryFreeAboveRial > 0 && fulfillmentType === 'delivery' && (
-                          <span className="hidden lg:inline tabular-nums">
-                            ارسال رایگان بالای {formatMoneyFa(catalog.settings.deliveryFreeAboveRial, currencyMode)}
-                          </span>
-                        )}
-                        <PWAInstallButton variant="editorial" compact label="نصب اپلیکیشن" />
-                      </div>
-                    </motion.div>
-
-                    {!catalog.acceptingOrders && (
-                      <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-950 text-xs flex items-center gap-2">
-                        <AlertCircle className="w-4 h-4 shrink-0 text-amber-700" />
-                        <span>{catalog.settings.closedMessageFa}</span>
-                      </div>
-                    )}
-                  </section>
-
-                  {/* 2. Sticky Category & Search Utility Bar with Spring Sliding Indicator */}
-                  <section
-                    ref={catalogSectionRef}
-                    className="sticky top-14 sm:top-16 z-20 w-full backdrop-blur-xl"
-                    style={{
-                      backgroundColor: theme.canvasFrosted,
-                      borderTop: `1px solid ${theme.hairline}`,
-                      borderBottom: `1px solid ${theme.hairline}`,
-                    }}
-                  >
-                    <div className="max-w-6xl w-full mx-auto px-3 sm:px-8 flex flex-col md:flex-row md:items-center justify-between gap-2 md:gap-4 min-w-0">
-                      <div className="flex items-center gap-4 sm:gap-7 overflow-x-auto no-scrollbar w-full min-w-0 max-w-full">
-                        {[
-                          { id: 'all', label: `همه (${toFaDigits(catalog.products.length)})` },
-                          ...catalog.categories.map((cat) => ({ id: cat.id, label: cat.nameFa })),
-                        ].map((tab) => {
-                          const active = activeCategoryId === tab.id;
-                          return (
-                            <button
-                              key={tab.id}
-                              type="button"
-                              onClick={() => setActiveCategoryId(tab.id)}
-                              className="relative shrink-0 h-[46px] sm:h-[48px] inline-flex items-center text-xs sm:text-[13.5px] whitespace-nowrap cursor-pointer transition-colors"
-                              style={{
-                                color: active ? theme.ink : theme.inkSubtle,
-                                fontWeight: active ? 700 : 400,
-                              }}
-                            >
-                              <span>{tab.label}</span>
-                              {active && (
-                                <motion.span
-                                  layoutId="shop-cat-indicator"
-                                  transition={{ type: 'spring', stiffness: 480, damping: 34 }}
-                                  className="absolute bottom-0 inset-x-0 h-[2.5px] rounded-full"
-                                  style={{ backgroundColor: theme.accent }}
-                                />
-                              )}
-                            </button>
-                          );
-                        })}
-                      </div>
-
-                      <div className="flex items-center gap-2.5 sm:gap-3 pb-2.5 md:pb-0 w-full md:w-auto min-w-0 md:shrink-0">
-                        <div className="relative flex-1 min-w-0 md:w-56">
-                          <Search
-                            className="w-4 h-4 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none"
-                            style={{ color: theme.inkSubtle }}
-                          />
-                          <input
-                            type="text"
-                            value={searchQuery}
-                            onChange={(e) => setSearchQuery(e.target.value)}
-                            placeholder="جستجو در محصولات..."
-                            className="w-full pr-9 pl-7 py-2 rounded-xl border text-xs focus:outline-none transition-colors"
-                            style={{
-                              borderColor: theme.hairline,
-                              backgroundColor: theme.surface,
-                              color: theme.ink,
-                            }}
-                          />
-                          {searchQuery && (
-                            <button
-                              type="button"
-                              onClick={() => setSearchQuery('')}
-                              aria-label="پاک کردن جستجو"
-                              className="absolute left-2 top-1/2 -translate-y-1/2 opacity-55 hover:opacity-100 cursor-pointer"
-                            >
-                              <X className="w-3.5 h-3.5" />
-                            </button>
-                          )}
-                        </div>
-
-                        {/* Minimalist Spring Switch for Available Only */}
-                        <button
-                          type="button"
-                          role="switch"
-                          aria-checked={onlyAvailable}
-                          onClick={() => setOnlyAvailable((v) => !v)}
-                          className="inline-flex items-center gap-2 text-xs cursor-pointer select-none whitespace-nowrap shrink-0"
-                        >
-                          <span
-                            className="w-8 h-[18px] rounded-full p-0.5 flex items-center transition-colors"
-                            style={{
-                              backgroundColor: onlyAvailable ? theme.accent : theme.surfaceSoft,
-                              justifyContent: onlyAvailable ? 'flex-start' : 'flex-end',
-                            }}
-                          >
-                            <motion.span
-                              layout
-                              transition={{ type: 'spring', stiffness: 520, damping: 32 }}
-                              className="w-3.5 h-3.5 rounded-full bg-white shadow-xs"
-                            />
-                          </span>
-                          <span style={{ color: onlyAvailable ? theme.ink : theme.inkMuted }}>
-                            فقط موجود
-                          </span>
-                        </button>
-                      </div>
-                    </div>
-                  </section>
-
-                  {/* 3. Featured Signature Showcase + Full Catalog Grid */}
-                  <section className="max-w-6xl w-full mx-auto px-3 sm:px-8 py-6 sm:py-10 space-y-10 sm:space-y-12 pb-24 min-w-0">
-                    {featuredProducts.length > 0 && (
-                      <div className="space-y-4 sm:space-y-5 min-w-0">
-                        <div className="flex items-end justify-between gap-4">
-                          <div className="space-y-1 min-w-0">
-                            <div className="text-[11px] font-medium" style={{ color: theme.accent }}>
-                              تازه از فر گاتان
-                            </div>
-                            <h2 className="text-xl sm:text-2xl font-bold">منتخب روز گاتان</h2>
-                          </div>
-                          <div className="hidden sm:flex items-center gap-1.5">
-                            <motion.button
-                              type="button"
-                              whileTap={{ scale: 0.9 }}
-                              onClick={() =>
-                                featuredCarouselRef.current?.scrollBy({ left: 320, behavior: 'smooth' })
-                              }
-                              aria-label="اسکرول به راست"
-                              className="w-8 h-8 rounded-full border flex items-center justify-center cursor-pointer transition-opacity hover:opacity-80"
-                              style={{ borderColor: theme.hairline, backgroundColor: theme.surface }}
-                            >
-                              <ChevronRight className="w-4 h-4" />
-                            </motion.button>
-                            <motion.button
-                              type="button"
-                              whileTap={{ scale: 0.9 }}
-                              onClick={() =>
-                                featuredCarouselRef.current?.scrollBy({ left: -320, behavior: 'smooth' })
-                              }
-                              aria-label="اسکرول به چپ"
-                              className="w-8 h-8 rounded-full border flex items-center justify-center cursor-pointer transition-opacity hover:opacity-80"
-                              style={{ borderColor: theme.hairline, backgroundColor: theme.surface }}
-                            >
-                              <ChevronLeft className="w-4 h-4" />
-                            </motion.button>
-                          </div>
-                        </div>
-                        <div
-                          ref={featuredCarouselRef}
-                          className="flex gap-3.5 sm:gap-6 overflow-x-auto no-scrollbar snap-x snap-mandatory pb-3 w-full max-w-full"
-                        >
-                          {featuredProducts.map((prod, idx) => renderShopCard(prod, idx, true))}
-                        </div>
-                      </div>
-                    )}
-
-                    <div className="space-y-5">
-                      {featuredProducts.length > 0 && (
-                        <div className="flex items-center gap-4">
-                          <h2 className="text-xl sm:text-2xl font-bold">تمام محصولات</h2>
-                          <span className="flex-1 h-[1px]" style={{ backgroundColor: theme.hairline }} />
-                          <span className="text-xs tabular-nums" style={{ color: theme.inkSubtle }}>
-                            {toFaDigits(filteredProducts.length)} محصول
-                          </span>
-                        </div>
-                      )}
-
-                      {filteredProducts.length === 0 ? (
-                        <motion.div
-                          initial={{ opacity: 0, y: 10 }}
-                          animate={{ opacity: 1, y: 0 }}
-                          className="rounded-[22px] p-12 text-center space-y-3"
-                          style={{ backgroundColor: theme.surface, boxShadow: theme.cardShadow }}
-                        >
-                          <GatanWheatEmblem className="w-8 h-8 mx-auto opacity-50" color={theme.accent} />
-                          <p className="text-sm font-bold">محصولی برای نمایش یافت نشد</p>
-                          <p className="text-xs" style={{ color: theme.inkMuted }}>
-                            {catalog.products.length === 0
-                              ? 'هنوز محصولی با قیمت معتبر از طریق منوی دیجیتال / فروشگاه آنلاین فعال نشده است.'
-                              : 'عبارت جستجو یا دسته‌بندی را تغییر دهید.'}
-                          </p>
-                        </motion.div>
-                      ) : (
-                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6 sm:gap-7">
-                          {filteredProducts.map((product, idx) => renderShopCard(product, idx, false))}
-                        </div>
-                      )}
-                    </div>
-
-                    <GatanMinimalDivider hairlineColor={theme.hairline} accentColor={theme.accent} />
-
-                    {/* 4. Craftsmanship & Freshness Editorial Section */}
-                    <div className="pt-2 space-y-6">
-                      <div className="space-y-1">
-                        <div className="text-[11px] font-medium" style={{ color: theme.accent }}>
-                          استاندارد آشپزخانه و کافه گاتان
-                        </div>
-                        <h2 className="text-xl sm:text-2xl font-bold [text-wrap:balance]">
-                          پخت تازه هر صبح، ارسال دقیق تا درب منزل
-                        </h2>
-                      </div>
-
-                      <div className="grid grid-cols-1 md:grid-cols-3 gap-6 sm:gap-7">
-                        {GATAN_CRAFT_PILLARS.map((pillar, idx) => (
-                          <motion.div
-                            key={pillar.id}
-                            initial={{ opacity: 0, y: 18 }}
-                            whileInView={{ opacity: 1, y: 0 }}
-                            viewport={{ once: true, amount: 0.2 }}
-                            transition={{ duration: 0.48, delay: idx * 0.08, ease: EASE_EDITORIAL }}
-                            className="group space-y-3.5"
-                          >
-                            <div
-                              className="aspect-[4/3] rounded-[20px] overflow-hidden"
-                              style={{ backgroundColor: theme.surfaceSoft }}
-                            >
-                              <img
-                                src={pillar.image}
-                                alt={pillar.titleFa}
-                                loading="lazy"
-                                referrerPolicy="no-referrer"
-                                className="w-full h-full object-cover transition-transform duration-700 ease-out group-hover:scale-[1.045]"
-                              />
-                            </div>
-                            <div className="space-y-1 px-0.5">
-                              <div className="text-[11px] font-medium" style={{ color: theme.accent }}>
-                                {pillar.eyebrowFa}
-                              </div>
-                              <h3 className="text-sm sm:text-[15px] font-bold leading-snug">
-                                {pillar.titleFa}
-                              </h3>
-                              <p className="text-xs leading-[1.75]" style={{ color: theme.inkMuted }}>
-                                {pillar.descFa}
-                              </p>
-                            </div>
-                          </motion.div>
-                        ))}
-                      </div>
-                    </div>
-                  </section>
+                  <StorefrontSinglePageView
+                    catalog={catalog}
+                    lang={lang}
+                    currencyMode={currencyMode}
+                    attributesMap={attributeMap}
+                    wishlistIds={wishlistIds}
+                    featuredReviews={featuredReviews}
+                    activeCategoryId={activeCategoryId}
+                    activeSubcategoryId={activeSubcategoryId}
+                    activeCollectionId={activeCollectionId}
+                    selectedAttributeIds={selectedAttributeIds}
+                    searchQuery={searchQuery}
+                    onlyAvailable={onlyAvailable}
+                    onlyWishlisted={onlyWishlisted}
+                    filteredProducts={filteredProducts}
+                    getProductCartCount={getProductCartCount}
+                    onSelectCategory={handleSelectMainCategory}
+                    onSelectSubcategory={(subId) => setActiveSubcategoryId(subId)}
+                    onSelectCollection={(colId) => setActiveCollectionId(colId)}
+                    onToggleAttribute={handleToggleAttribute}
+                    onSearchChange={(q) => setSearchQuery(q)}
+                    onToggleOnlyAvailable={() => setOnlyAvailable((prev) => !prev)}
+                    onToggleOnlyWishlisted={() => setOnlyWishlisted((prev) => !prev)}
+                    onResetFilters={resetCatalogFilters}
+                    onToggleWishlist={handleToggleWishlist}
+                    onOpenProduct={handleOpenProductModal}
+                    onQuickAdd={handleQuickAddProduct}
+                    onDecrementSimple={handleDecrementSimpleProduct}
+                    onOpenDigitalMenu={openDigitalMenuPage}
+                    onOpenNearestBranch={() => setNearestBranchModalOpen(true)}
+                    onScrollToCatalog={() => handleScrollToSection('catalog')}
+                  />
                 </motion.div>
               ) : null}
             </AnimatePresence>
@@ -3318,881 +3075,124 @@ export default function PublicOnlineStore({
 
         {/* ================= QUIET FLOATING ADD-TO-CART CONFIRMATION (DESKTOP) ================= */}
         <AnimatePresence>
-          {cartToast && !cartOpen && view === 'shop' && (
+          {cartToast && view === 'shop' && !cartOpen && (
             <motion.div
               key={cartToast.text}
               initial={{ opacity: 0, y: 18, scale: 0.95 }}
               animate={{ opacity: 1, y: 0, scale: 1 }}
               exit={{ opacity: 0, y: 10, scale: 0.95 }}
               transition={{ type: 'spring', stiffness: 460, damping: 32 }}
-              className="hidden md:flex fixed bottom-6 left-6 z-40 items-center gap-3 p-2.5 pl-4 rounded-2xl shadow-xl text-xs font-medium"
-              style={{ backgroundColor: theme.ink, color: theme.buttonText }}
+              className={`hidden lg:flex fixed bottom-6 ${
+                lang === 'fa' ? 'left-6' : 'right-6'
+              } z-40 items-center gap-3 p-2.5 px-4 rounded-xl border border-[#B98250]/45 shadow-lg text-xs font-medium bg-[#493126] text-[#F7F1E7]`}
             >
               <img
                 src={cartToast.thumbSrc}
                 alt=""
                 referrerPolicy="no-referrer"
-                className="w-9 h-9 rounded-xl object-cover shrink-0"
+                className="w-9 h-9 rounded-lg object-cover shrink-0"
               />
               <div className="space-y-0.5">
                 <div className="font-semibold">{cartToast.text}</div>
-                <div className="text-[11px] opacity-75 tabular-nums">
-                  {toFaDigits(cartSummary.itemsCount)} قلم · {formatMoneyFa(cartSummary.subtotalRial, currencyMode)}
+                <div className="text-[11px] text-[#E8D8C3] tabular-nums">
+                  {formatShopDigits(cartSummary.itemsCount, lang)} {tShop.items} ·{' '}
+                  {formatShopMoney(cartSummary.subtotalRial, currencyMode, lang)}
                 </div>
               </div>
               <button
                 type="button"
                 onClick={() => setCartOpen(true)}
-                className="underline underline-offset-4 font-bold cursor-pointer pr-2 whitespace-nowrap"
-                style={{ color: '#F0CFA0' }}
+                className="underline underline-offset-4 font-bold cursor-pointer px-2 whitespace-nowrap text-[#E8D8C3] hover:text-white"
               >
-                مشاهده سبد
+                {tShop.viewBag}
               </button>
             </motion.div>
           )}
         </AnimatePresence>
 
-        {/* ================= STICKY MOBILE CART BAR (<= 52px, respects 15% cap) ================= */}
-        <AnimatePresence>
-          {view === 'shop' && cartSummary.itemsCount > 0 && !cartOpen && (
-            <motion.div
-              initial={{ opacity: 0, y: 24 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: 24 }}
-              transition={{ type: 'spring', stiffness: 420, damping: 32 }}
-              className="fixed bottom-3.5 inset-x-4 z-30 md:hidden"
-            >
-              <motion.button
-                type="button"
-                whileTap={{ scale: 0.98 }}
-                onClick={() => setCartOpen(true)}
-                className="w-full h-[50px] px-4 rounded-2xl shadow-xl flex items-center justify-between text-xs font-bold cursor-pointer"
-                style={{ backgroundColor: theme.ink, color: theme.buttonText }}
-              >
-                <span className="flex items-center gap-2">
-                  <span
-                    className="w-6 h-6 rounded-lg flex items-center justify-center text-[11px] font-bold"
-                    style={{ backgroundColor: theme.accent, color: '#FFFDF9' }}
-                  >
-                    <AnimatedRollingValue valueKey={cartSummary.itemsCount}>
-                      {toFaDigits(cartSummary.itemsCount)}
-                    </AnimatedRollingValue>
-                  </span>
-                  <span>مشاهده سبد خرید</span>
-                </span>
-                <AnimatedRollingValue valueKey={cartSummary.subtotalRial + cartSummary.packagingFeeRial}>
-                  {formatMoneyFa(cartSummary.subtotalRial + cartSummary.packagingFeeRial, currencyMode)}
-                </AnimatedRollingValue>
-              </motion.button>
-            </motion.div>
-          )}
-        </AnimatePresence>
+        {/* ================= PRODUCT DETAIL & ADD-TO-CART MODAL BOX (REQ #14) ================= */}
+        {catalog && (
+          <StorefrontProductDetailModal
+            catalog={catalog}
+            product={detailProduct}
+            lang={lang}
+            currencyMode={currencyMode}
+            attributesMap={attributeMap}
+            existingCartBaseQty={
+              detailProduct ? getCartBaseQtyForProduct(cart, detailProduct.id) : 0
+            }
+            isWishlisted={detailProduct ? wishlistIds.has(detailProduct.id) : false}
+            customer={customer}
+            onClose={() => setDetailProduct(null)}
+            onToggleWishlist={handleToggleWishlist}
+            onAddToCart={handleDetailAddToCart}
+            onRequireLoginForReview={() => {
+              setAuthReasonBanner(
+                lang === 'en'
+                  ? 'Please verify your mobile number to submit a product review.'
+                  : 'برای ثبت دیدگاه درباره این محصول، لطفاً با شماره موبایل خود وارد شوید.'
+              );
+              setPendingCheckoutAfterAuth(false);
+              setAuthModalOpen(true);
+            }}
+          />
+        )}
 
-        {/* ================= NATIVE-FEEL PRODUCT DETAIL BOTTOM SHEET / MODAL ================= */}
-        <AnimatePresence>
-          {detailProduct && (
-            <motion.div
-              key="shop-detail-backdrop"
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              transition={{ duration: 0.2 }}
-              className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-5"
-              style={{ backgroundColor: 'rgba(20, 14, 10, 0.58)', backdropFilter: 'blur(6px)' }}
-              onClick={() => setDetailProduct(null)}
-            >
-              <motion.div
-                key="shop-detail-sheet"
-                initial={{ opacity: 0, y: 44, scale: 0.97 }}
-                animate={{ opacity: 1, y: 0, scale: 1 }}
-                exit={{ opacity: 0, y: 30, scale: 0.98 }}
-                transition={{ type: 'spring', stiffness: 380, damping: 34 }}
-                className="w-full sm:max-w-lg rounded-t-[28px] sm:rounded-[24px] max-h-[92vh] flex flex-col overflow-hidden"
-                style={{
-                  backgroundColor: theme.canvas,
-                  color: theme.ink,
-                  boxShadow: '0 28px 72px -20px rgba(15, 10, 6, 0.5)',
-                }}
-                onClick={(e) => e.stopPropagation()}
-              >
-                <div className="flex-1 overflow-y-auto">
-                  <div className="relative">
-                    {/* Mobile grab indicator overlay */}
-                    <div className="sm:hidden absolute top-2.5 inset-x-0 z-10 flex justify-center pointer-events-none">
-                      <span className="w-10 h-1 rounded-full bg-white/75" aria-hidden="true" />
-                    </div>
-                    {renderProductVisual(detailProduct, 'aspect-[16/10]')}
-                    <button
-                      type="button"
-                      onClick={() => setDetailProduct(null)}
-                      aria-label="بستن"
-                      className="absolute top-4 left-4 w-9 h-9 rounded-full flex items-center justify-center cursor-pointer backdrop-blur-md transition-transform active:scale-95"
-                      style={{ backgroundColor: 'rgba(24, 16, 11, 0.62)', color: '#FAF6F0' }}
-                    >
-                      <X className="w-4 h-4" />
-                    </button>
-                  </div>
+        {/* ================= SLIDE-OVER SHOPPING CART DRAWER ================= */}
+        <StorefrontCartDrawer
+          open={cartOpen}
+          onClose={() => setCartOpen(false)}
+          catalog={catalog}
+          lang={lang}
+          currencyMode={currencyMode}
+          items={cart}
+          subtotalRial={cartSummary.subtotalRial}
+          packagingFeeRial={cartSummary.packagingFeeRial}
+          discountRial={cartSummary.discountRial}
+          remainingForFreeDelivery={cartSummary.remainingForFreeDelivery}
+          appliedPromo={appliedPromo}
+          promoLoading={promoLoading}
+          promoError={promoError}
+          onValidatePromo={handleValidatePromo}
+          onClearPromo={handleClearPromo}
+          onUpdateQty={updateCartQty}
+          onRemoveItem={handleRemoveCartItem}
+          onClearCart={handleClearCart}
+          onOpenProduct={(prod) => {
+            setCartOpen(false);
+            setDetailProduct(prod);
+          }}
+          onProceedCheckout={handleProceedToCheckout}
+        />
 
-                  <div className="p-5 sm:p-6 space-y-4">
-                    <div>
-                      {categoryNameMap.get(detailProduct.categoryId) && (
-                        <div className="text-[11px] font-medium mb-1" style={{ color: theme.accent }}>
-                          {categoryNameMap.get(detailProduct.categoryId)}
-                        </div>
-                      )}
-                      <h2 className="text-lg sm:text-xl font-bold [text-wrap:balance]">
-                        {detailProduct.nameFa}
-                      </h2>
-                      <div className="flex flex-wrap items-center justify-between gap-2 mt-1.5">
-                        <div className="text-sm sm:text-base font-bold tabular-nums" style={{ color: theme.accent }}>
-                          {detailSelection?.hasSaleTypes ? 'قیمت پایه: ' : ''}
-                          {formatMoneyFa(detailProduct.priceRial, currencyMode)} / {detailProduct.unit}
-                        </div>
-                        {detailProduct.trackInventory && detailSelection?.remainingBaseAfterCart !== null && detailSelection && (
-                          <span className="text-[11px] font-medium tabular-nums" style={{ color: theme.inkSubtle }}>
-                            موجودی قابل سفارش: {formatBaseQtyFa(detailSelection.remainingBaseAfterCart, detailProduct.unit)}
-                          </span>
-                        )}
-                      </div>
-                      {!detailSelection?.hasSaleTypes && (detailProduct.packagingFeeRial || 0) > 0 && (
-                        <div className="text-[11px] font-medium mt-0.5" style={{ color: theme.inkMuted }}>
-                          + {formatMoneyFa(detailProduct.packagingFeeRial || 0, currencyMode)} هزینه بسته‌بندی ارسال (به ازای هر {detailProduct.unit})
-                        </div>
-                      )}
-                      {detailProduct.descriptionFa && (
-                        <p className="text-xs sm:text-[13px] mt-2 leading-relaxed" style={{ color: theme.inkMuted }}>
-                          {detailProduct.descriptionFa}
-                        </p>
-                      )}
-                    </div>
+        {/* ================= GATTAN DARK CHOCOLATE EDITORIAL FOOTER ================= */}
+        <StorefrontFooter
+          catalog={catalog}
+          lang={lang}
+          onScrollToCatalog={() => handleScrollToSection('catalog')}
+          onNavigateTrack={() => navigateTo('track')}
+          onOpenDigitalMenu={openDigitalMenuPage}
+          onOpenErpPortal={openErpPortalPage}
+        />
 
-                    {(detailProduct.allergens.length > 0 || detailProduct.dietaryLabels.length > 0) && (
-                      <div
-                        className="text-[11.5px] space-y-1.5 pt-3"
-                        style={{ borderTop: `1px solid ${theme.hairline}` }}
-                      >
-                        {detailProduct.dietaryLabels.length > 0 && (
-                          <div>
-                            <span style={{ color: theme.inkSubtle }}>ویژگی‌ها: </span>
-                            <span className="font-medium" style={{ color: theme.accent }}>
-                              {detailProduct.dietaryLabels
-                                .map((id) => DIETARY_OPTIONS.find((d) => d.id === id)?.labelFa || id)
-                                .join(' · ')}
-                            </span>
-                          </div>
-                        )}
-                        {detailProduct.allergens.length > 0 && (
-                          <div style={{ color: theme.inkMuted }}>
-                            <span style={{ color: theme.inkSubtle }}>مواد حساسیت‌زا: </span>
-                            {detailProduct.allergens
-                              .map((id) => ALLERGEN_OPTIONS.find((a) => a.id === id)?.labelFa || id)
-                              .join(' · ')}
-                          </div>
-                        )}
-                      </div>
-                    )}
-
-                    {/* Step 1: Sale Types Selection */}
-                    {detailSelection?.hasSaleTypes && (
-                      <div
-                        className="space-y-2.5 pt-3"
-                        style={{ borderTop: `1px solid ${theme.hairline}` }}
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-xs font-bold">
-                            انتخاب نوع فروش <span className="text-rose-600">*</span>
-                          </span>
-                          <span className="text-[10.5px]" style={{ color: theme.inkSubtle }}>
-                            محاسبه خودکار از قیمت پایه
-                          </span>
-                        </div>
-                        <div className="grid grid-cols-2 gap-2">
-                          {detailSelection.activeSaleTypes.map((st) => {
-                            const active = detailSelection.saleType?.id === st.id;
-                            const stBasePrice = Math.round(detailProduct.priceRial * st.baseEquivalentQty);
-                            const outOfStock =
-                              detailProduct.trackInventory &&
-                              detailSelection.remainingBaseAfterCart !== null &&
-                              st.baseEquivalentQty > detailSelection.remainingBaseAfterCart + 1e-6;
-                            return (
-                              <motion.button
-                                key={st.id}
-                                type="button"
-                                disabled={outOfStock}
-                                whileTap={outOfStock ? undefined : { scale: 0.97 }}
-                                onClick={() => handleSelectDetailSaleType(st)}
-                                className="p-3 rounded-xl border text-right text-xs cursor-pointer transition-colors flex items-start justify-between gap-2 disabled:opacity-45 disabled:cursor-not-allowed"
-                                style={{
-                                  borderColor: active ? theme.accent : theme.hairline,
-                                  backgroundColor: active ? theme.accentSoft : theme.surface,
-                                }}
-                              >
-                                <div className="min-w-0 space-y-0.5">
-                                  <div className="font-bold truncate">{st.title}</div>
-                                  <div className="text-[11px] font-semibold tabular-nums" style={{ color: theme.accent }}>
-                                    {formatMoneyFa(stBasePrice, currencyMode)}
-                                  </div>
-                                  <div className="text-[10px]" style={{ color: theme.inkSubtle }}>
-                                    {outOfStock
-                                      ? 'موجودی ناکافی'
-                                      : `معادل ${formatBaseQtyFa(st.baseEquivalentQty, detailProduct.unit)}`}
-                                  </div>
-                                </div>
-                                <AnimatePresence>
-                                  {active && (
-                                    <motion.span
-                                      initial={{ scale: 0, opacity: 0 }}
-                                      animate={{ scale: 1, opacity: 1 }}
-                                      exit={{ scale: 0, opacity: 0 }}
-                                      transition={{ type: 'spring', stiffness: 520, damping: 28 }}
-                                      className="w-4 h-4 rounded-full flex items-center justify-center shrink-0 mt-0.5"
-                                      style={{ backgroundColor: theme.accent, color: '#FFFDF9' }}
-                                    >
-                                      <Check className="w-2.5 h-2.5" />
-                                    </motion.span>
-                                  )}
-                                </AnimatePresence>
-                              </motion.button>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Step 2: Allowed Packaging Options for Selected Sale Type */}
-                    {detailSelection?.saleType && detailSelection.activePkgs.length > 0 && (
-                      <div
-                        className="space-y-2.5 pt-3"
-                        style={{ borderTop: `1px solid ${theme.hairline}` }}
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-xs font-bold flex items-center gap-1.5">
-                            <Package className="w-3.5 h-3.5" style={{ color: theme.accent }} />
-                            <span>بسته‌بندی</span>
-                            {detailSelection.activePkgs.length > 1 && <span className="text-rose-600">*</span>}
-                          </span>
-                          {detailSelection.activePkgs.length === 1 && (
-                            <span className="text-[10.5px]" style={{ color: theme.inkSubtle }}>
-                              انتخاب خودکار
-                            </span>
-                          )}
-                        </div>
-
-                        {detailSelection.activePkgs.length === 1 ? (
-                          <div
-                            className="p-3 rounded-xl border flex items-center justify-between gap-2 text-xs"
-                            style={{
-                              borderColor: theme.accent,
-                              backgroundColor: theme.accentSoft,
-                            }}
-                          >
-                            <div className="min-w-0">
-                              <div className="font-bold">{detailSelection.activePkgs[0].title}</div>
-                              {detailSelection.activePkgs[0].capacityValue ? (
-                                <div className="text-[10.5px]" style={{ color: theme.inkMuted }}>
-                                  ظرفیت تا {toFaDigits(detailSelection.activePkgs[0].capacityValue)}{' '}
-                                  {detailSelection.activePkgs[0].capacityUnit || detailProduct.unit}
-                                </div>
-                              ) : null}
-                            </div>
-                            <span className="font-bold tabular-nums shrink-0" style={{ color: theme.accent }}>
-                              {detailSelection.activePkgs[0].feeRial > 0
-                                ? `+ ${formatMoneyFa(detailSelection.activePkgs[0].feeRial, currencyMode)}`
-                                : 'رایگان'}
-                            </span>
-                          </div>
-                        ) : (
-                          <div className="grid grid-cols-2 gap-2">
-                            {detailSelection.activePkgs.map((pkg) => {
-                              const active = detailSelection.packagingOption?.id === pkg.id;
-                              return (
-                                <motion.button
-                                  key={pkg.id}
-                                  type="button"
-                                  whileTap={{ scale: 0.97 }}
-                                  onClick={() => setDetailPackagingId(pkg.id)}
-                                  className="p-3 rounded-xl border text-right text-xs cursor-pointer transition-colors flex items-start justify-between gap-2"
-                                  style={{
-                                    borderColor: active ? theme.accent : theme.hairline,
-                                    backgroundColor: active ? theme.accentSoft : theme.surface,
-                                  }}
-                                >
-                                  <div className="min-w-0 space-y-0.5">
-                                    <div className="font-bold truncate">{pkg.title}</div>
-                                    <div
-                                      className="text-[11px] font-medium tabular-nums"
-                                      style={{ color: pkg.feeRial > 0 ? theme.accent : theme.inkMuted }}
-                                    >
-                                      {pkg.feeRial > 0
-                                        ? `+ ${formatMoneyFa(pkg.feeRial, currencyMode)}`
-                                        : 'رایگان'}
-                                    </div>
-                                    {pkg.capacityValue ? (
-                                      <div className="text-[10px]" style={{ color: theme.inkSubtle }}>
-                                        ظرفیت تا {toFaDigits(pkg.capacityValue)}{' '}
-                                        {pkg.capacityUnit || detailProduct.unit}
-                                      </div>
-                                    ) : null}
-                                  </div>
-                                  <AnimatePresence>
-                                    {active && (
-                                      <motion.span
-                                        initial={{ scale: 0, opacity: 0 }}
-                                        animate={{ scale: 1, opacity: 1 }}
-                                        exit={{ scale: 0, opacity: 0 }}
-                                        transition={{ type: 'spring', stiffness: 520, damping: 28 }}
-                                        className="w-4 h-4 rounded-full flex items-center justify-center shrink-0 mt-0.5"
-                                        style={{ backgroundColor: theme.accent, color: '#FFFDF9' }}
-                                      >
-                                        <Check className="w-2.5 h-2.5" />
-                                      </motion.span>
-                                    )}
-                                  </AnimatePresence>
-                                </motion.button>
-                              );
-                            })}
-                          </div>
-                        )}
-                      </div>
-                    )}
-
-                    {detailProduct.options.map((grp) => (
-                      <div
-                        key={grp.id}
-                        className="space-y-2.5 pt-3"
-                        style={{ borderTop: `1px solid ${theme.hairline}` }}
-                      >
-                        <div className="text-xs font-bold">
-                          {grp.title} {grp.required && <span className="text-rose-600">*</span>}
-                        </div>
-                        <div className="grid grid-cols-2 gap-2">
-                          {grp.choices.map((ch) => {
-                            const active = detailOptions[grp.id] === ch.id;
-                            return (
-                              <motion.button
-                                key={ch.id}
-                                type="button"
-                                whileTap={{ scale: 0.97 }}
-                                onClick={() => setDetailOptions((prev) => ({ ...prev, [grp.id]: ch.id }))}
-                                className="p-3 rounded-xl border text-right text-xs cursor-pointer transition-colors flex items-start justify-between gap-2"
-                                style={{
-                                  borderColor: active ? theme.accent : theme.hairline,
-                                  backgroundColor: active ? theme.accentSoft : theme.surface,
-                                  fontWeight: active ? 700 : 500,
-                                }}
-                              >
-                                <div className="min-w-0">
-                                  <div className="truncate">{ch.label}</div>
-                                  {ch.priceDeltaRial > 0 && (
-                                    <div className="text-[10.5px] mt-0.5 tabular-nums" style={{ color: theme.inkMuted }}>
-                                      + {formatMoneyFa(ch.priceDeltaRial, currencyMode)}
-                                    </div>
-                                  )}
-                                </div>
-                                <AnimatePresence>
-                                  {active && (
-                                    <motion.span
-                                      initial={{ scale: 0, opacity: 0 }}
-                                      animate={{ scale: 1, opacity: 1 }}
-                                      exit={{ scale: 0, opacity: 0 }}
-                                      transition={{ type: 'spring', stiffness: 520, damping: 28 }}
-                                      className="w-4 h-4 rounded-full flex items-center justify-center shrink-0 mt-0.5"
-                                      style={{ backgroundColor: theme.accent, color: '#FFFDF9' }}
-                                    >
-                                      <Check className="w-2.5 h-2.5" />
-                                    </motion.span>
-                                  )}
-                                </AnimatePresence>
-                              </motion.button>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    ))}
-
-                    {/* Transparent Price Breakdown */}
-                    {detailSelection && (detailSelection.hasSaleTypes || detailSelection.pricing.packagingFeeRial > 0 || detailSelection.pricing.optionsDeltaRial > 0) && (
-                      <div
-                        className="p-3.5 rounded-2xl space-y-1.5 text-xs"
-                        style={{ backgroundColor: theme.surface, border: `1px solid ${theme.hairline}` }}
-                      >
-                        <div className="flex justify-between" style={{ color: theme.inkMuted }}>
-                          <span>
-                            قیمت پایه ({detailSelection.saleType?.title || detailProduct.unit}) × {toFaDigits(detailQty)}
-                          </span>
-                          <span className="tabular-nums font-medium">
-                            {formatMoneyFa(detailSelection.pricing.saleTypeBasePriceRial * detailQty, currencyMode)}
-                          </span>
-                        </div>
-                        {detailSelection.pricing.optionsDeltaRial > 0 && (
-                          <div className="flex justify-between" style={{ color: theme.inkMuted }}>
-                            <span>افزودنی‌ها × {toFaDigits(detailQty)}</span>
-                            <span className="tabular-nums font-medium">
-                              + {formatMoneyFa(detailSelection.pricing.optionsDeltaRial * detailQty, currencyMode)}
-                            </span>
-                          </div>
-                        )}
-                        {(detailSelection.packagingOption || detailSelection.pricing.packagingFeeRial > 0) && (
-                          <div className="flex justify-between" style={{ color: theme.inkMuted }}>
-                            <span>
-                              هزینه بسته‌بندی
-                              {detailSelection.packagingOption ? ` (${detailSelection.packagingOption.title})` : ''}
-                              {detailQty > 1 ? ` × ${toFaDigits(detailQty)}` : ''}
-                            </span>
-                            <span className="tabular-nums font-medium">
-                              {detailSelection.pricing.packagingTotalRial > 0
-                                ? `+ ${formatMoneyFa(detailSelection.pricing.packagingTotalRial, currencyMode)}`
-                                : 'رایگان'}
-                            </span>
-                          </div>
-                        )}
-                        <div
-                          className="flex items-center justify-between pt-1.5 font-bold"
-                          style={{ borderTop: `1px solid ${theme.hairline}` }}
-                        >
-                          <span className="flex flex-col">
-                            <span>جمع این ردیف</span>
-                            {detailSelection.hasSaleTypes && (
-                              <span className="text-[10px] font-normal" style={{ color: theme.inkSubtle }}>
-                                معادل {formatBaseQtyFa(detailSelection.pricing.baseEquivalentTotal, detailProduct.unit)}
-                              </span>
-                            )}
-                          </span>
-                          <span className="tabular-nums text-sm" style={{ color: theme.accent }}>
-                            {formatMoneyFa(detailSelection.pricing.lineTotalRial, currencyMode)}
-                          </span>
-                        </div>
-                      </div>
-                    )}
-
-                    <div>
-                      <label className="block text-xs font-medium mb-1.5">یادداشت این محصول (اختیاری)</label>
-                      <input
-                        type="text"
-                        value={detailNote}
-                        onChange={(e) => setDetailNote(e.target.value)}
-                        placeholder="مثلاً نوشته روی کیک یا درخواست بسته‌بندی..."
-                        className="w-full px-3.5 py-2.5 rounded-xl border text-xs focus:outline-none"
-                        style={{ borderColor: theme.hairline, backgroundColor: theme.surface, color: theme.ink }}
-                      />
-                    </div>
-                  </div>
-                </div>
-
-                {/* Contiguous Sticky Purchase Footer */}
-                <div
-                  className="p-4 sm:px-6 flex items-center gap-3 shrink-0"
-                  style={{
-                    backgroundColor: theme.surface,
-                    borderTop: `1px solid ${theme.hairline}`,
-                  }}
-                >
-                  <div
-                    className="flex items-center gap-1.5 border rounded-xl p-1 shrink-0"
-                    style={{ borderColor: theme.hairline, backgroundColor: theme.canvas }}
-                  >
-                    <motion.button
-                      type="button"
-                      whileTap={{ scale: 0.86 }}
-                      disabled={!detailSelection || detailQty >= Math.max(1, detailSelection.maxQtyAllowed)}
-                      onClick={() =>
-                        setDetailQty((q) =>
-                          Math.min(Math.max(1, detailSelection?.maxQtyAllowed || detailProduct.maxPerOrder), q + 1)
-                        )
-                      }
-                      className="w-8 h-8 rounded-lg flex items-center justify-center cursor-pointer disabled:opacity-40"
-                      style={{ backgroundColor: theme.ink, color: theme.buttonText }}
-                      aria-label="افزایش تعداد"
-                    >
-                      <Plus className="w-4 h-4" />
-                    </motion.button>
-                    <AnimatedRollingValue
-                      valueKey={detailQty}
-                      className="text-sm font-bold min-w-[26px] justify-center"
-                    >
-                      {toFaDigits(detailQty)}
-                    </AnimatedRollingValue>
-                    <motion.button
-                      type="button"
-                      whileTap={{ scale: 0.86 }}
-                      onClick={() => setDetailQty((q) => Math.max(1, q - 1))}
-                      className="w-8 h-8 rounded-lg flex items-center justify-center cursor-pointer"
-                      aria-label="کاهش تعداد"
-                    >
-                      <Minus className="w-4 h-4" />
-                    </motion.button>
-                  </div>
-
-                  <motion.button
-                    type="button"
-                    whileTap={{ scale: 0.97 }}
-                    disabled={!detailProduct.isAvailable || !detailSelection || detailSelection.maxQtyAllowed <= 0}
-                    onClick={() => {
-                      const selectedOptionIds = (Object.entries(detailOptions) as Array<[string, string]>)
-                        .filter(([, choiceId]) => Boolean(choiceId))
-                        .map(([groupId, choiceId]) => ({ groupId, choiceId }));
-                      addToCart(
-                        detailProduct,
-                        detailQty,
-                        selectedOptionIds,
-                        detailNote,
-                        detailSelection?.saleType?.id,
-                        detailSelection?.packagingOption?.id
-                      );
-                      setDetailProduct(null);
-                    }}
-                    className="flex-1 py-3.5 px-4 rounded-xl text-xs sm:text-sm font-bold cursor-pointer disabled:opacity-50 flex items-center justify-between gap-2"
-                    style={{ backgroundColor: theme.ink, color: theme.buttonText }}
-                  >
-                    <span>
-                      {detailSelection && detailSelection.maxQtyAllowed <= 0
-                        ? 'موجودی ناکافی'
-                        : 'افزودن به سبد'}
-                    </span>
-                    <AnimatedRollingValue
-                      valueKey={detailSelection?.pricing.lineTotalRial || 0}
-                      className="text-xs sm:text-[13px] opacity-95"
-                    >
-                      {formatMoneyFa(detailSelection?.pricing.lineTotalRial || 0, currencyMode)}
-                    </AnimatedRollingValue>
-                  </motion.button>
-                </div>
-              </motion.div>
-            </motion.div>
-          )}
-        </AnimatePresence>
-
-        {/* ================= SPRING SLIDE-OVER CART DRAWER ================= */}
-        <AnimatePresence>
-          {cartOpen && (
-            <motion.div
-              key="cart-backdrop"
-              initial={{ opacity: 0 }}
-              animate={{ opacity: 1 }}
-              exit={{ opacity: 0 }}
-              transition={{ duration: 0.22 }}
-              className="fixed inset-0 z-50 flex justify-end"
-              style={{ backgroundColor: 'rgba(20, 14, 10, 0.54)', backdropFilter: 'blur(5px)' }}
-              onClick={() => setCartOpen(false)}
-            >
-              <motion.div
-                key="cart-drawer"
-                initial={{ x: '-100%' }}
-                animate={{ x: 0 }}
-                exit={{ x: '-100%' }}
-                transition={{ type: 'spring', stiffness: 370, damping: 36 }}
-                className="w-full max-w-md h-full flex flex-col shadow-2xl"
-                style={{ backgroundColor: theme.canvas, color: theme.ink }}
-                onClick={(e) => e.stopPropagation()}
-              >
-                <div
-                  className="px-5 py-4 flex items-center justify-between"
-                  style={{ borderBottom: `1px solid ${theme.hairline}` }}
-                >
-                  <div className="flex items-center gap-2 font-bold text-sm">
-                    <ShoppingBag className="w-4 h-4" style={{ color: theme.accent }} />
-                    <span>سبد خرید شما</span>
-                    <span className="text-xs font-medium" style={{ color: theme.inkSubtle }}>
-                      ({toFaDigits(cartSummary.itemsCount)} قلم)
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setCartOpen(false)}
-                    aria-label="بستن سبد خرید"
-                    className="w-8 h-8 rounded-lg flex items-center justify-center cursor-pointer transition-opacity hover:opacity-70"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                </div>
-
-                {/* Compositor-Only (scaleX) Free Delivery Progress Indicator */}
-                {cart.length > 0 && cartSummary.freeThresholdRial > 0 && (
-                  <div
-                    className="px-5 py-3 text-[11.5px] space-y-2"
-                    style={{ backgroundColor: theme.surface, borderBottom: `1px solid ${theme.hairline}` }}
-                  >
-                    <div className="flex items-center justify-between">
-                      {cartSummary.remainingForFreeDelivery > 0 ? (
-                        <span style={{ color: theme.inkMuted }}>
-                          تا ارسال رایگان:{' '}
-                          <strong className="tabular-nums" style={{ color: theme.ink }}>
-                            {formatMoneyFa(cartSummary.remainingForFreeDelivery, currencyMode)}
-                          </strong>
-                        </span>
-                      ) : (
-                        <span className="font-bold text-emerald-700 inline-flex items-center gap-1.5">
-                          <Check className="w-3.5 h-3.5" />
-                          <span>ارسال سفارش شما رایگان شد</span>
-                        </span>
-                      )}
-                    </div>
-                    <div className="h-1.5 rounded-full overflow-hidden" style={{ backgroundColor: theme.surfaceSoft }}>
-                      <motion.div
-                        className="h-full w-full rounded-full origin-right"
-                        style={{
-                          backgroundColor:
-                            cartSummary.remainingForFreeDelivery === 0 ? '#15803d' : theme.accent,
-                        }}
-                        initial={false}
-                        animate={{
-                          scaleX: Math.min(1, cartSummary.subtotalRial / cartSummary.freeThresholdRial),
-                        }}
-                        transition={{ duration: 0.35, ease: EASE_EDITORIAL }}
-                      />
-                    </div>
-                  </div>
-                )}
-
-                <div className="flex-1 overflow-y-auto p-5 space-y-3">
-                  {cart.length === 0 ? (
-                    <div className="py-20 text-center space-y-3">
-                      <GatanWheatEmblem className="w-10 h-10 mx-auto opacity-45" color={theme.accent} />
-                      <p className="text-sm font-medium" style={{ color: theme.inkMuted }}>
-                        سبد خرید شما خالی است
-                      </p>
-                      <button
-                        type="button"
-                        onClick={() => setCartOpen(false)}
-                        className="px-4 py-2 rounded-xl text-xs font-semibold border cursor-pointer"
-                        style={{ borderColor: theme.hairline, backgroundColor: theme.surface }}
-                      >
-                        بازگشت به منو
-                      </button>
-                    </div>
-                  ) : (
-                    <AnimatePresence initial={false}>
-                      {cart.map((c) => {
-                        const optDelta = c.selectedOptionLabels.reduce((s, o) => s + o.priceDeltaRial, 0);
-                        const lineBase = (c.saleTypeBasePriceRial + optDelta) * c.quantity;
-                        const linePkg = (c.packagingFeeRial || 0) * c.quantity;
-                        const lineTotal = lineBase + linePkg;
-                        const otherBase = getCartBaseQtyForProduct(cart, c.product.id, c.key);
-                        const maxQty = getMaxQtyAllowedForProduct(
-                          c.product,
-                          c.baseEquivalentPerUnit || 1,
-                          otherBase
-                        );
-                        return (
-                          <motion.div
-                            key={c.key}
-                            layout
-                            initial={{ opacity: 0, y: 10 }}
-                            animate={{ opacity: 1, y: 0 }}
-                            exit={{ opacity: 0, x: 24, scale: 0.96 }}
-                            transition={{ duration: 0.22, ease: EASE_EDITORIAL }}
-                            className="p-3 rounded-2xl flex items-center gap-3"
-                            style={{ backgroundColor: theme.surface, boxShadow: theme.cardShadow }}
-                          >
-                            <img
-                              src={resolveProductThumbSrc(c.product)}
-                              alt={c.product.nameFa}
-                              referrerPolicy="no-referrer"
-                              className="w-14 h-14 rounded-xl object-cover shrink-0"
-                              style={{ backgroundColor: theme.surfaceSoft }}
-                            />
-                            <div className="flex-1 min-w-0 space-y-0.5">
-                              <div className="text-xs font-bold truncate">{c.product.nameFa}</div>
-                              {(c.saleTypeTitle || c.packagingTitle) && (
-                                <div className="flex flex-wrap items-center gap-1 pt-0.5">
-                                  {c.saleTypeTitle && (
-                                    <span
-                                      className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold"
-                                      style={{ backgroundColor: theme.accentSoft, color: theme.accent }}
-                                    >
-                                      {c.saleTypeTitle}
-                                    </span>
-                                  )}
-                                  {c.packagingTitle && (
-                                    <span
-                                      className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium border"
-                                      style={{
-                                        borderColor: theme.hairline,
-                                        backgroundColor: theme.canvas,
-                                        color: theme.inkMuted,
-                                      }}
-                                    >
-                                      {c.packagingTitle}
-                                      {linePkg > 0 ? ` (+${formatMoneyFa(linePkg, currencyMode)})` : ''}
-                                    </span>
-                                  )}
-                                </div>
-                              )}
-                              {c.selectedOptionLabels.length > 0 && (
-                                <div className="text-[11px] truncate" style={{ color: theme.inkMuted }}>
-                                  {c.selectedOptionLabels.map((o) => o.choiceLabel).join(' · ')}
-                                </div>
-                              )}
-                              {c.itemNote && (
-                                <div className="text-[11px] truncate" style={{ color: theme.accent }}>
-                                  یادداشت: {c.itemNote}
-                                </div>
-                              )}
-                              <div className="flex flex-wrap items-baseline gap-x-2 pt-1">
-                                <span className="text-xs font-bold">
-                                  <AnimatedRollingValue valueKey={lineTotal}>
-                                    {formatMoneyFa(lineTotal, currencyMode)}
-                                  </AnimatedRollingValue>
-                                </span>
-                                {linePkg > 0 && (
-                                  <span className="text-[10px] tabular-nums" style={{ color: theme.inkSubtle }}>
-                                    (پایه {formatMoneyFa(lineBase, currencyMode)})
-                                  </span>
-                                )}
-                              </div>
-                            </div>
-
-                            <div
-                              className="flex items-center gap-1 border rounded-xl p-1 shrink-0"
-                              style={{ borderColor: theme.hairline, backgroundColor: theme.canvas }}
-                            >
-                              <motion.button
-                                type="button"
-                                whileTap={{ scale: 0.85 }}
-                                disabled={c.quantity >= maxQty}
-                                onClick={() => updateCartQty(c.key, 1)}
-                                aria-label="افزایش"
-                                className="w-6 h-6 rounded-lg flex items-center justify-center cursor-pointer disabled:opacity-40"
-                                style={{ backgroundColor: theme.ink, color: theme.buttonText }}
-                              >
-                                <Plus className="w-3 h-3" />
-                              </motion.button>
-                              <AnimatedRollingValue
-                                valueKey={c.quantity}
-                                className="text-xs font-bold min-w-[20px] justify-center"
-                              >
-                                {toFaDigits(c.quantity)}
-                              </AnimatedRollingValue>
-                              <motion.button
-                                type="button"
-                                whileTap={{ scale: 0.85 }}
-                                onClick={() => updateCartQty(c.key, -1)}
-                                aria-label={c.quantity === 1 ? 'حذف' : 'کاهش'}
-                                className="w-6 h-6 rounded-lg flex items-center justify-center cursor-pointer"
-                              >
-                                {c.quantity === 1 ? (
-                                  <Trash2 className="w-3 h-3 opacity-75" />
-                                ) : (
-                                  <Minus className="w-3 h-3" />
-                                )}
-                              </motion.button>
-                            </div>
-                          </motion.div>
-                        );
-                      })}
-                    </AnimatePresence>
-                  )}
-                </div>
-
-                {cart.length > 0 && (
-                  <div
-                    className="p-5 space-y-3"
-                    style={{ backgroundColor: theme.surface, borderTop: `1px solid ${theme.hairline}` }}
-                  >
-                    <div className="space-y-1.5 text-xs">
-                      <div className="flex justify-between" style={{ color: theme.inkMuted }}>
-                        <span>جمع پایه اقلام</span>
-                        <span className="tabular-nums">
-                          {formatMoneyFa(cartSummary.subtotalRial, currencyMode)}
-                        </span>
-                      </div>
-                      {cartSummary.packagingFeeRial > 0 && (
-                        <div className="flex justify-between" style={{ color: theme.inkMuted }}>
-                          <span>هزینه بسته‌بندی</span>
-                          <span className="tabular-nums">
-                            {formatMoneyFa(cartSummary.packagingFeeRial, currencyMode)}
-                          </span>
-                        </div>
-                      )}
-                      <div
-                        className="flex justify-between text-sm font-bold pt-1.5"
-                        style={{ borderTop: `1px solid ${theme.hairline}` }}
-                      >
-                        <span>جمع سبد (بدون ارسال)</span>
-                        <AnimatedRollingValue valueKey={cartSummary.subtotalRial + cartSummary.packagingFeeRial}>
-                          {formatMoneyFa(cartSummary.subtotalRial + cartSummary.packagingFeeRial, currencyMode)}
-                        </AnimatedRollingValue>
-                      </div>
-                    </div>
-                    {catalog && !catalog.acceptingOrders && (
-                      <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-[11px] leading-relaxed">
-                        {catalog.settings.closedMessageFa || 'سفارش‌گیری آنلاین این شعبه در حال حاضر غیرفعال است.'}
-                      </div>
-                    )}
-                    {catalog && catalog.settings.minOrderRial > 0 && cartSummary.subtotalRial < catalog.settings.minOrderRial && (
-                      <p className="text-[11px] text-amber-800">
-                        حداقل مبلغ سفارش {formatMoneyFa(catalog.settings.minOrderRial, currencyMode)} است.
-                      </p>
-                    )}
-                    <motion.button
-                      type="button"
-                      whileTap={{ scale: 0.985 }}
-                      disabled={!catalog?.acceptingOrders}
-                      onClick={handleProceedToCheckout}
-                      className="w-full py-3.5 rounded-xl text-sm font-bold cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-                      style={{ backgroundColor: theme.ink, color: theme.buttonText }}
-                    >
-                      {catalog && !catalog.acceptingOrders
-                        ? 'سفارش‌گیری در حال حاضر بسته است'
-                        : catalog?.settings.requireCustomerLogin !== false && !customer
-                        ? 'تأیید پیامکی و تکمیل سفارش'
-                        : 'ادامه و تکمیل سفارش'}
-                    </motion.button>
-                  </div>
-                )}
-              </motion.div>
-            </motion.div>
-          )}
-        </AnimatePresence>
-
-        {/* ================= QUIET EDITORIAL FOOTER ================= */}
-        <footer className="relative z-10 py-8 text-xs" style={{ borderTop: `1px solid ${theme.hairline}`, color: theme.inkMuted }}>
-          <div className="max-w-6xl mx-auto px-4 sm:px-8 space-y-4">
-            <div className="flex flex-col sm:flex-row items-center justify-between gap-3">
-              <div className="space-y-1 text-center sm:text-right">
-                <div className="font-semibold" style={{ color: theme.ink }}>
-                  {catalog?.appearance.cafeNameFa || 'کافه نان و شیرینی گاتان شیراز'}
-                </div>
-                <p className="text-[11px] leading-relaxed" style={{ color: theme.inkMuted }}>
-                  نان و شیرینی گاتان شیراز؛ خرید نان تازه در شیراز و سفارش آنلاین شیرینی در شیراز با پخت روزانه.
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center justify-center gap-4">
-                {catalog?.appearance.phoneDisplay && (
-                  <a
-                    href={`tel:${catalog.appearance.phoneDisplay.replace(/[^+\d]/g, '')}`}
-                    className="inline-flex items-center gap-1 hover:underline underline-offset-4"
-                    dir="ltr"
-                  >
-                    <Phone className="w-3.5 h-3.5" />
-                    {catalog.appearance.phoneDisplay}
-                  </a>
-                )}
-                <a
-                  href={selectedBranch ? `/menu/${encodeURIComponent(selectedBranch)}` : '/menu'}
-                  className="hover:underline underline-offset-4"
-                >
-                  منوی دیجیتال کافه گاتان
-                </a>
-                <button
-                  type="button"
-                  onClick={() => navigateTo('track')}
-                  className="hover:underline underline-offset-4 cursor-pointer"
-                >
-                  پیگیری سفارش
-                </button>
-                <a
-                  href="/erp"
-                  rel="nofollow"
-                  className="hover:underline underline-offset-4 opacity-75 hover:opacity-100"
-                >
-                  ورود کارکنان
-                </a>
-                <PWAInstallButton variant="editorial" compact label="نصب اپلیکیشن" />
-              </div>
-            </div>
-          </div>
-        </footer>
+        {/* ================= MOBILE 4-ITEM FIXED BOTTOM NAVIGATION ================= */}
+        <StorefrontMobileBottomNav
+          lang={lang}
+          view={activeStorefrontView}
+          onlyWishlisted={onlyWishlisted}
+          cartCount={cartSummary.itemsCount}
+          wishlistCount={wishlistIds.size}
+          onScrollHome={() => {
+            setOnlyWishlisted(false);
+            handleScrollToSection('top');
+          }}
+          onScrollCatalog={() => {
+            setOnlyWishlisted(false);
+            handleScrollToSection('catalog');
+          }}
+          onToggleWishlist={handleToggleWishlistFilter}
+          onOpenCart={() => setCartOpen(true)}
+        />
 
         {/* ================= CUSTOMER SMS OTP LOGIN & ACCOUNT MODAL ================= */}
         <ShopCustomerAccountModal

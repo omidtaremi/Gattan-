@@ -24,8 +24,14 @@ import type {
   OnlinePaymentMethod,
   OnlinePaymentTxRecord,
   OnlineProductInventoryRecord,
+  OnlineProductReviewRecord,
+  OnlinePromoCodeRecord,
   PaymentGatewayProvider,
   PaymentGatewayPublicConfig,
+  ProductRatingSummary,
+  ProductReviewStatus,
+  PromoDiscountType,
+  PromoValidationResult,
   PublicShopCatalogPayload,
   ShopBranchGeoInfo,
   ShopCustomerAddress,
@@ -260,6 +266,7 @@ export async function submitPublicOnlineOrder(payload: {
   customerLat?: number | null;
   customerLng?: number | null;
   requestedSlot?: string;
+  promoCode?: string;
   marketingSmsOptIn?: boolean;
   items: Array<{
     productId: string;
@@ -756,3 +763,201 @@ export async function runSmsCampaignAdmin(payload: {
   });
   return parseJsonResponse(resp);
 }
+
+// ============================================================================
+// Promo Codes, Customer Wishlist & Product Reviews APIs
+// ============================================================================
+
+export async function validatePromoCodeApi(payload: {
+  branchId?: string;
+  branchSlug?: string;
+  code: string;
+  subtotalRial: number;
+  customerMobile?: string;
+}): Promise<PromoValidationResult> {
+  const resp = await fetch('/api/shop/promo/validate', {
+    method: 'POST',
+    credentials: 'include',
+    headers: buildCustomerHeaders(true),
+    body: JSON.stringify(payload),
+  });
+  return parseJsonResponse(resp);
+}
+
+export async function fetchCustomerWishlistApi(branch?: string): Promise<{
+  authenticated: boolean;
+  productIds: string[];
+}> {
+  const qs = branch ? `?branch=${encodeURIComponent(branch)}` : '';
+  const resp = await fetch(`/api/shop/wishlist${qs}`, {
+    method: 'GET',
+    credentials: 'include',
+    headers: buildCustomerHeaders(false),
+    cache: 'no-store',
+  });
+  return parseJsonResponse(resp);
+}
+
+export async function addCustomerWishlistApi(
+  productId: string,
+  branchId?: string
+): Promise<{ productIds: string[] }> {
+  const resp = await fetch('/api/shop/wishlist', {
+    method: 'POST',
+    credentials: 'include',
+    headers: buildCustomerHeaders(true),
+    body: JSON.stringify({ productId, branchId }),
+  });
+  return parseJsonResponse(resp);
+}
+
+export async function removeCustomerWishlistApi(
+  productId: string,
+  branch?: string
+): Promise<{ productIds: string[] }> {
+  const qs = branch ? `?branch=${encodeURIComponent(branch)}` : '';
+  const resp = await fetch(`/api/shop/wishlist/${encodeURIComponent(productId)}${qs}`, {
+    method: 'DELETE',
+    credentials: 'include',
+    headers: buildCustomerHeaders(false),
+  });
+  return parseJsonResponse(resp);
+}
+
+export async function mergeCustomerWishlistApi(
+  productIds: string[],
+  branchId?: string
+): Promise<{ productIds: string[] }> {
+  const resp = await fetch('/api/shop/wishlist/merge', {
+    method: 'POST',
+    credentials: 'include',
+    headers: buildCustomerHeaders(true),
+    body: JSON.stringify({ productIds, branchId }),
+  });
+  return parseJsonResponse(resp);
+}
+
+export async function fetchProductReviewsApi(
+  productId: string,
+  branch?: string
+): Promise<{
+  reviews: OnlineProductReviewRecord[];
+  summary: ProductRatingSummary;
+}> {
+  const qs = branch ? `?branch=${encodeURIComponent(branch)}` : '';
+  const resp = await fetch(`/api/shop/products/${encodeURIComponent(productId)}/reviews${qs}`, {
+    method: 'GET',
+    headers: { Accept: 'application/json' },
+    cache: 'no-store',
+  });
+  return parseJsonResponse(resp);
+}
+
+export async function fetchFeaturedReviewsApi(
+  branch?: string,
+  limit = 6
+): Promise<{ reviews: OnlineProductReviewRecord[] }> {
+  const qs = new URLSearchParams();
+  if (branch) qs.set('branch', branch);
+  qs.set('limit', String(limit));
+  const resp = await fetch(`/api/shop/reviews/featured?${qs.toString()}`, {
+    method: 'GET',
+    headers: { Accept: 'application/json' },
+    cache: 'no-store',
+  });
+  return parseJsonResponse(resp);
+}
+
+export async function submitProductReviewApi(
+  productId: string,
+  payload: {
+    branchId?: string;
+    productName?: string;
+    authorName: string;
+    rating: number;
+    comment: string;
+  }
+): Promise<{ review: OnlineProductReviewRecord; messageFa: string }> {
+  const resp = await fetch(`/api/shop/products/${encodeURIComponent(productId)}/reviews`, {
+    method: 'POST',
+    credentials: 'include',
+    headers: buildCustomerHeaders(true),
+    body: JSON.stringify(payload),
+  });
+  return parseJsonResponse(resp);
+}
+
+export async function fetchPromoCodesAdmin(): Promise<{ promoCodes: OnlinePromoCodeRecord[] }> {
+  const resp = await fetch('/api/online-store/promo-codes', {
+    method: 'GET',
+    headers: buildStaffHeaders(),
+    cache: 'no-store',
+  });
+  return parseJsonResponse(resp);
+}
+
+export async function savePromoCodeAdmin(payload: {
+  id?: string;
+  code: string;
+  titleFa?: string;
+  discountType: PromoDiscountType;
+  discountValue: number;
+  maxDiscountRial?: number;
+  minOrderRial?: number;
+  maxUsesTotal?: number;
+  maxUsesPerCustomer?: number;
+  startsAt?: string | null;
+  expiresAt?: string | null;
+  isActive?: boolean;
+}): Promise<{ promoCode: OnlinePromoCodeRecord }> {
+  const url = payload.id
+    ? `/api/online-store/promo-codes/${encodeURIComponent(payload.id)}`
+    : '/api/online-store/promo-codes';
+  const resp = await fetch(url, {
+    method: payload.id ? 'PUT' : 'POST',
+    headers: buildStaffHeaders(),
+    body: JSON.stringify(payload),
+  });
+  return parseJsonResponse(resp);
+}
+
+export async function deletePromoCodeAdminApi(id: string): Promise<{ ok: boolean }> {
+  const resp = await fetch(`/api/online-store/promo-codes/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    headers: buildStaffHeaders(),
+  });
+  return parseJsonResponse(resp);
+}
+
+export async function fetchReviewsAdminApi(
+  status?: ProductReviewStatus | 'all'
+): Promise<{ reviews: OnlineProductReviewRecord[] }> {
+  const qs = status ? `?status=${encodeURIComponent(status)}` : '';
+  const resp = await fetch(`/api/online-store/reviews${qs}`, {
+    method: 'GET',
+    headers: buildStaffHeaders(),
+    cache: 'no-store',
+  });
+  return parseJsonResponse(resp);
+}
+
+export async function moderateReviewAdminApi(
+  id: string,
+  payload: { status: ProductReviewStatus; adminReply?: string }
+): Promise<{ review: OnlineProductReviewRecord }> {
+  const resp = await fetch(`/api/online-store/reviews/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: buildStaffHeaders(),
+    body: JSON.stringify(payload),
+  });
+  return parseJsonResponse(resp);
+}
+
+export async function deleteReviewAdminApi(id: string): Promise<{ ok: boolean }> {
+  const resp = await fetch(`/api/online-store/reviews/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    headers: buildStaffHeaders(),
+  });
+  return parseJsonResponse(resp);
+}
+

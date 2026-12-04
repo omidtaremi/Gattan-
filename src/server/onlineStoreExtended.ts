@@ -49,6 +49,7 @@ import {
   getBranchStoreSettings,
   getLocalStore,
   getReadyPool,
+  invalidateCustomerReconcileCache,
   listOnlineOrders,
   listSmsTemplates,
   localCustomerAccounts,
@@ -518,7 +519,15 @@ export async function verifyCustomerOtp(params: {
   }
 
   // Immediately sync verified online store customer into canonical ERP customers directory & CRM
-  const syncBranch = params.defaultBranchId || customerProfile.defaultBranchId || DEFAULT_BRANCH_ID;
+  const rawSyncBranch = params.defaultBranchId || customerProfile.defaultBranchId || DEFAULT_BRANCH_ID;
+  let syncBranch = rawSyncBranch;
+  if (isPostgresModeActive()) {
+    try {
+      syncBranch = (await resolveBranchRecord(rawSyncBranch)).id;
+    } catch {
+      syncBranch = DEFAULT_BRANCH_ID;
+    }
+  }
   try {
     const erpCustomerId = await upsertCanonicalErpCustomer(syncBranch, {
       name: customerProfile.fullName || `مشتری آنلاین ${mobile}`,
@@ -526,6 +535,7 @@ export async function verifyCustomerOtp(params: {
       source: 'online_store',
       hasOnlineAccount: true,
     });
+    invalidateCustomerReconcileCache(syncBranch);
 
     const { pool: bPool } = await getReadyPool(syncBranch);
     if (bPool) {
@@ -549,8 +559,8 @@ export async function verifyCustomerOtp(params: {
         ]
       );
     }
-  } catch {
-    // Non-fatal: customer login succeeds even if secondary ERP sync fails temporarily
+  } catch (err) {
+    console.error('[OnlineStore] verifyCustomerOtp ERP customer sync failed:', err);
   }
 
   return {
@@ -679,7 +689,15 @@ export async function updateCustomerProfile(
   }
 
   // Sync name, birthday & addresses cleanly into canonical ERP CRM extension for the active branch
-  const syncBranch = activeBranchId || updated.defaultBranchId || DEFAULT_BRANCH_ID;
+  const rawSyncBranch = activeBranchId || updated.defaultBranchId || DEFAULT_BRANCH_ID;
+  let syncBranch = rawSyncBranch;
+  if (isPostgresModeActive()) {
+    try {
+      syncBranch = (await resolveBranchRecord(rawSyncBranch)).id;
+    } catch {
+      syncBranch = DEFAULT_BRANCH_ID;
+    }
+  }
   try {
     const primaryAddr = updated.savedAddresses.find((a) => a.isDefault) || updated.savedAddresses[0];
     const erpCustomerId = await upsertCanonicalErpCustomer(syncBranch, {
@@ -689,6 +707,7 @@ export async function updateCustomerProfile(
       source: 'online_store',
       hasOnlineAccount: true,
     });
+    invalidateCustomerReconcileCache(syncBranch);
 
     const { pool: bPool } = await getReadyPool(syncBranch);
     if (!bPool) {

@@ -1,0 +1,240 @@
+<!DOCTYPE html><html lang="en"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>GATTAN — Complete Brand Identity Board</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'warm-ivory': '#F7F1E7',
+        'soft-beige': '#E8D8C3',
+        'chocolate-brown': '#493126',
+        'caramel': '#B98250',
+        'muted-olive': '#85866C',
+        'light-primary': '#493126',
+        'light-on-primary': '#F7F1E7',
+        'light-primary-container': '#E8D8C3',
+        'light-on-primary-container': '#493126',
+        'light-secondary': '#835426',
+        'light-on-secondary': '#FFFFFF',
+        'light-secondary-container': '#F3E4D2',
+        'light-on-secondary-container': '#493126',
+        'light-tertiary': '#474832',
+        'light-on-tertiary': '#FFFFFF',
+        'light-tertiary-container': '#E4E4C6',
+        'light-on-tertiary-container': '#30321D',
+        'light-error': '#BA1A1A',
+        'light-on-error': '#FFFFFF',
+        'light-error-container': '#FFDAD6',
+        'light-on-error-container': '#93000A',
+        'light-background': '#F7F1E7',
+        'light-on-background': '#2B170D',
+        'light-surface': '#F7F1E7',
+        'light-surface-dim': '#E8D8C3',
+        'light-surface-bright': '#FFFBF5',
+        'light-surface-container-lowest': '#FFFFFF',
+        'light-surface-container-low': '#FBF7F0',
+        'light-surface-container': '#F2E9DC',
+        'light-surface-container-high': '#E8D8C3',
+        'light-surface-container-highest': '#DECBB3',
+        'light-on-surface': '#2B170D',
+        'light-surface-variant': '#E8D8C3',
+        'light-on-surface-variant': '#5B4135',
+        'light-outline': '#85866C',
+        'light-outline-variant': '#D7C5B0',
+        'light-inverse-surface': '#493126',
+        'light-inverse-on-surface': '#F7F1E7',
+        'light-inverse-primary': '#E8D8C3',
+      },
+      borderRadius: {
+        'sm': '4px',
+        'DEFAULT': '8px',
+        'md': '12px',
+        'lg': '16px',
+        'xl': '24px',
+        'full': '9999px',
+      },
+      spacing: {
+        'gutter-xs': '4px',
+        'gutter-sm': '8px',
+        'gutter-md': '16px',
+        'gutter-lg': '24px',
+        'gutter-xl': '32px',
+        'section': '64px',
+        'page-margin': '20px',
+      },
+      fontFamily: {
+        'brand': ['"Playfair Display"', 'sans-serif'],
+        'display': ['"Vazirmatn"', 'sans-serif'],
+        'headline': ['"Vazirmatn"', 'sans-serif'],
+        'title': ['"Vazirmatn"', 'sans-serif'],
+        'body': ['"Vazirmatn"', 'sans-serif'],
+        'label': ['"Vazirmatn"', 'sans-serif'],
+        'mono': ['"Spline Sans Mono"', 'monospace'],
+      },
+      fontSize: {
+        'brand-lg': ['40px', { lineHeight: '48px', letterSpacing: '1.5px', fontWeight: '600' }],
+        'brand-lg-mobile': ['28px', { lineHeight: '34px', letterSpacing: '1px', fontWeight: '600' }],
+        'brand-sm': ['20px', { lineHeight: '24px', letterSpacing: '2px', fontWeight: '600' }],
+        'display-lg': ['52px', { lineHeight: '68px', letterSpacing: '0px', fontWeight: '700' }],
+        'display-lg-mobile': ['32px', { lineHeight: '44px', letterSpacing: '0px', fontWeight: '700' }],
+        'headline-lg': ['36px', { lineHeight: '48px', letterSpacing: '0px', fontWeight: '700' }],
+        'headline-lg-mobile': ['26px', { lineHeight: '36px', letterSpacing: '0px', fontWeight: '700' }],
+        'headline-md': ['28px', { lineHeight: '38px', letterSpacing: '0px', fontWeight: '600' }],
+        'title-lg': ['20px', { lineHeight: '30px', letterSpacing: '0px', fontWeight: '600' }],
+        'title-md': ['17px', { lineHeight: '26px', letterSpacing: '0px', fontWeight: '600' }],
+        'body-lg': ['16px', { lineHeight: '28px', letterSpacing: '0px', fontWeight: '400' }],
+        'body-md': ['14px', { lineHeight: '24px', letterSpacing: '0px', fontWeight: '400' }],
+        'label-lg': ['14px', { lineHeight: '20px', letterSpacing: '0px', fontWeight: '600' }],
+        'label-sm': ['12px', { lineHeight: '18px', letterSpacing: '0px', fontWeight: '500' }],
+        'mono-sm': ['12px', { lineHeight: '18px', letterSpacing: '0.5px', fontWeight: '400' }],
+      },
+      transitionDuration: {
+        'state-change': '150ms',
+        'surface-enter': '280ms',
+        'image-zoom': '350ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'surface-enter': '0ms',
+        'image-zoom': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'ease-out',
+        'surface-enter': 'cubic-bezier(0.2, 0, 0, 1)',
+        'image-zoom': 'cubic-bezier(0.25, 0.1, 0.25, 1)',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=Playfair+Display:ital,wght@0,500;0,600;0,700;1,500&amp;family=Spline+Sans+Mono:wght@400;500&amp;family=Vazirmatn:wght@300;400;500;600;700&amp;display=swap" rel="stylesheet">
+</head>
+<body class="bg-light-surface text-light-on-surface font-body antialiased p-10">
+
+  <div class="max-w-[1200px] mx-auto flex flex-col gap-10">
+
+    <!-- Identity Header -->
+    <header class="bg-light-primary text-light-on-primary rounded-lg p-10 flex flex-col md:flex-row items-start md:items-center justify-between gap-8">
+      <div class="flex items-center gap-6">
+        <svg width="96" height="96" viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
+          <path d="M48 16H24C15.1634 16 8 23.1634 8 32C8 40.8366 15.1634 48 24 48H48V32H30" stroke="#F7F1E7" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round"></path>
+          <path d="M20 26H42" stroke="#B98250" stroke-width="3" stroke-linecap="round"></path>
+          <path d="M20 38H38" stroke="#E8D8C3" stroke-width="3" stroke-linecap="round"></path>
+        </svg>
+        <div class="flex flex-col">
+          <span class="font-brand text-brand-lg tracking-widest">GATTAN</span>
+          <span class="font-headline text-headline-md text-caramel" dir="rtl">گــــاتــــان </span>
+        </div>
+      </div>
+      <div class="max-w-md flex flex-col gap-2">
+        <span class="font-mono text-mono-sm text-caramel uppercase">Brand Positioning</span>
+        <p class="font-body text-body-md text-light-primary-container">
+          An artisanal European-inspired bakery, French patisserie, and specialty café rooted in the warmth and hospitality of Shiraz.
+        </p>
+      </div>
+    </header>
+
+    <!-- Color Palette & Typography Row -->
+    <div class="grid grid-cols-1 md:grid-cols-12 gap-8">
+
+      <!-- Color Swatches -->
+      <section class="md:col-span-6 bg-light-surface-container-low border border-light-outline-variant rounded-lg p-8 flex flex-col gap-6">
+        <div class="flex items-center justify-between">
+          <h2 class="font-headline text-title-lg text-light-primary">Signature Color System</h2>
+          <span class="font-mono text-mono-sm text-light-outline">5 Core Swatches</span>
+        </div>
+        <div class="grid grid-cols-5 gap-3">
+          <div class="flex flex-col gap-2">
+            <div class="h-24 rounded-md bg-warm-ivory border border-light-outline-variant"></div>
+            <span class="font-label text-label-sm text-light-on-surface">Warm Ivory</span>
+            <span class="font-mono text-mono-sm text-light-outline">#F7F1E7</span>
+          </div>
+          <div class="flex flex-col gap-2">
+            <div class="h-24 rounded-md bg-soft-beige border border-light-outline-variant"></div>
+            <span class="font-label text-label-sm text-light-on-surface">Soft Beige</span>
+            <span class="font-mono text-mono-sm text-light-outline">#E8D8C3</span>
+          </div>
+          <div class="flex flex-col gap-2">
+            <div class="h-24 rounded-md bg-chocolate-brown"></div>
+            <span class="font-label text-label-sm text-light-on-surface">Chocolate</span>
+            <span class="font-mono text-mono-sm text-light-outline">#493126</span>
+          </div>
+          <div class="flex flex-col gap-2">
+            <div class="h-24 rounded-md bg-caramel"></div>
+            <span class="font-label text-label-sm text-light-on-surface">Caramel</span>
+            <span class="font-mono text-mono-sm text-light-outline">#B98250</span>
+          </div>
+          <div class="flex flex-col gap-2">
+            <div class="h-24 rounded-md bg-muted-olive"></div>
+            <span class="font-label text-label-sm text-light-on-surface">Muted Olive</span>
+            <span class="font-mono text-mono-sm text-light-outline">#85866C</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Typography Specimen -->
+      <section class="md:col-span-6 bg-light-surface-container-low border border-light-outline-variant rounded-lg p-8 flex flex-col justify-between gap-6">
+        <div class="flex items-center justify-between">
+          <h2 class="font-headline text-title-lg text-light-primary">Bilingual Typography</h2>
+          <span class="font-mono text-mono-sm text-light-outline">Vazirmatn + Playfair</span>
+        </div>
+        <div class="flex flex-col gap-4 border-t border-light-outline-variant pt-4">
+          <div class="flex items-baseline justify-between gap-4">
+            <span class="font-mono text-mono-sm text-light-outline">Persian Display</span>
+            <span class="font-display text-headline-lg text-light-primary" dir="rtl">گاتان آواز خوش طعم ها</span>
+          </div>
+          <div class="flex items-baseline justify-between gap-4">
+            <span class="font-mono text-mono-sm text-light-outline">Persian Body</span>
+            <span class="font-body text-body-lg text-light-on-surface-variant" dir="rtl">تجربه‌ای تازه از نان، شیرینی و طعم‌های دوست‌داشتنی</span>
+          </div>
+          <div class="flex items-baseline justify-between gap-4">
+            <span class="font-mono text-mono-sm text-light-outline">Brand Serif</span>
+            <span class="font-brand text-brand-sm text-light-primary tracking-widest">GATTAN PATISSERIE</span>
+          </div>
+        </div>
+      </section>
+
+    </div>
+
+    <!-- Photography & Craftsmanship Board -->
+    <section class="bg-light-surface-container-low border border-light-outline-variant rounded-lg p-8 flex flex-col gap-6">
+      <div class="flex items-center justify-between">
+        <h2 class="font-headline text-title-lg text-light-primary">Editorial Photography &amp; Packaging Direction</h2>
+        <span class="font-mono text-mono-sm text-light-outline">Warm Natural Daylight · Authentic Textures</span>
+      </div>
+      <div class="grid grid-cols-1 md:grid-cols-3 gap-6">
+        <div class="rounded-md overflow-hidden border border-light-outline-variant bg-light-surface-container-lowest">
+          <img src="https://lh3.googleusercontent.com/aida/ALJJyrCRREisPr6r05M0admqenZBuLkBusPljTop4baDFqQKYB4v57r6AJfX6vOhaMHuMaFXsAeifcDPFSxNd3RxZP1k7SYeiyO8Nc5aSzA8A-UNmYLKVVT8NYLRU_bWGsvHJ_7EPW-0tph0GX-tI7OuYWMvG5Ho7370Kcu7oiFU2E72UQX_CTN9qeieUxjQDpXeCRZlBIf6Q-2q30uIhe4pNuCScQuKjRPrG3FjtBppuBzOuSpEihiGrmMrMnQe" alt="Morning Bakery Table" class="w-full h-56 object-cover">
+          <div class="p-4">
+            <span class="font-label text-label-lg text-light-primary block">Morning Light &amp; Travertine</span>
+            <span class="font-body text-body-md text-light-on-surface-variant">Unretouched flaky crust &amp; ceramic vessels</span>
+          </div>
+        </div>
+        <div class="rounded-md overflow-hidden border border-light-outline-variant bg-light-surface-container-lowest">
+          <img src="https://lh3.googleusercontent.com/aida/ALJJyrBWdUtGtdX5kjQEIVaz3YXk11eq0GD-2gtDdoNrLbIfzcsxMZLY1CVwRnRBscIo_0JMQujhadZTsYXDAjah0Mdlr8-Qmop0grVcYmb-2_BYYIbJ8sz5nqaVyACnVw6zxXSiXO2jVxrBm-BfId9rMXo4oioHQdVlawTNWn9W51ZhdMW6gBH9W8NtBxnpcHRaL95Ihn5I9yX1aiiIlafzzMeMmFpl1g5hnfN4VYexu8HvneyYHS71e1JOvQ" alt="Artisan Baker Craft" class="w-full h-56 object-cover">
+          <div class="p-4">
+            <span class="font-label text-label-lg text-light-primary block">Artisan Craftsmanship</span>
+            <span class="font-body text-body-md text-light-on-surface-variant">24-hour sourdough fermentation &amp; stone oven</span>
+          </div>
+        </div>
+        <div class="rounded-md overflow-hidden border border-light-outline-variant bg-light-surface-container-lowest">
+          <img src="https://lh3.googleusercontent.com/aida/ALJJyrCpcsFH1kgmxvYebVBdH3Ikk0kFtfTDUDyabEmSyX6Y5YmQEF5gJNRBPP8e7uwq7nPZXHVu9o--qIVSWYBLv2eGIDHkkQCV3jeIEf4RpD7Gf5Luj7SG40T-7pIXukOqZ8htlfaF_fEsj4kKnEvmct3hZyN6LZuGvvoEPgqYyasqynAuO1nZDV54ZFAGNbrN8eIYOJSiThZEgP4CvyJAvc0TkSMooqhbJ432CnCOupKplscSx0hvFy52MinVqUQ" alt="Luxury Packaging" class="w-full h-56 object-cover">
+          <div class="p-4">
+            <span class="font-label text-label-lg text-light-primary block">Tactile Packaging</span>
+            <span class="font-body text-body-md text-light-on-surface-variant">Debossed ivory boxes &amp; chocolate ribbon</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+  </div>
+
+
+
+</body></html>

@@ -20,6 +20,7 @@ import {
   type PublicUserSummary,
 } from '../services/postgresSyncService';
 import { PWAInstallButton, PWAMobileInstallBanner } from './ui/PWAInstallButton';
+import { GattanBrandMark } from './GattanBrandMark';
 
 export interface LoginBranchOption {
   id: string;
@@ -244,6 +245,9 @@ export default function LoginScreen({
         </div>
 
         <div className="sm:mx-auto sm:w-full sm:max-w-md text-center">
+          <div className="mx-auto mb-3 h-14 w-14 rounded-2xl bg-[#F7F1E7] dark:bg-[#493126] border border-[#D7C5B0] dark:border-[#B98250]/40 flex items-center justify-center shadow-sm">
+            <GattanBrandMark size={38} variant={isDark ? 'dark' : 'light'} />
+          </div>
           <div className="flex justify-center text-emerald-600 dark:text-emerald-500 font-bold text-3xl">سامانه جامع گاتان</div>
           <h2 className="mt-6 text-center text-xl font-bold text-slate-900 dark:text-zinc-100 tracking-tight">بازیابی رمز عبور و دسترسی دو مرحله‌ای</h2>
         </div>
@@ -313,6 +317,9 @@ export default function LoginScreen({
       </div>
 
       <div className="sm:mx-auto sm:w-full sm:max-w-md text-center">
+        <div className="mx-auto mb-4 h-16 w-16 rounded-2xl bg-[#F7F1E7] dark:bg-[#493126] border border-[#D7C5B0] dark:border-[#B98250]/40 flex items-center justify-center shadow-sm">
+          <GattanBrandMark size={44} variant={isDark ? 'dark' : 'light'} />
+        </div>
         <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[10px] font-bold bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border border-emerald-500/25 mb-4 font-mono select-none">
           {serverMode === 'postgres' ? (
             <>

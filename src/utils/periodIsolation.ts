@@ -1195,7 +1195,7 @@ export function migrateLegacyKeysAndPeriodIsolation(db: AppDatabase): {
       }));
     }
 
-    // 3.21 Digital menu categorySettings & productSettings keys
+    // 3.21 Digital menu categorySettings, productSettings, products & collections keys
     if (working.digitalMenu && (prodCatMap.size > 0 || productMap.size > 0)) {
       const dm = { ...working.digitalMenu };
       if (prodCatMap.size > 0 && dm.categorySettings && typeof dm.categorySettings === 'object') {
@@ -1212,6 +1212,22 @@ export function migrateLegacyKeysAndPeriodIsolation(db: AppDatabase): {
           nextProdSettings[mapped] = v;
         }
         dm.productSettings = nextProdSettings;
+      }
+      if (productMap.size > 0 && dm.products && typeof dm.products === 'object') {
+        const nextProducts: Record<string, any> = {};
+        for (const [k, v] of Object.entries(dm.products)) {
+          const mapped = productMap.get(k) || k;
+          nextProducts[mapped] = v && typeof v === 'object' ? { ...v, productId: mapped } : v;
+        }
+        dm.products = nextProducts;
+      }
+      if (productMap.size > 0 && Array.isArray(dm.collections)) {
+        dm.collections = dm.collections.map((col: any) => ({
+          ...col,
+          productIds: Array.isArray(col?.productIds)
+            ? Array.from(new Set(col.productIds.map((pid: string) => productMap.get(pid) || pid)))
+            : [],
+        }));
       }
       working.digitalMenu = dm;
     }

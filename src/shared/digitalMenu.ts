@@ -33,11 +33,148 @@ export const DIETARY_OPTIONS: BilingualOption[] = [
   { id: 'gluten_free', labelFa: 'بدون گلوتن', labelEn: 'Gluten-Free' },
 ];
 
+export type ProductAttributeKind = 'health' | 'feature';
+
+export interface ProductAttributeDefinition {
+  id: string;
+  labelFa: string;
+  labelEn: string;
+  descriptionFa?: string;
+  descriptionEn?: string;
+  kind: ProductAttributeKind;
+  isActive: boolean;
+  showInCafeMenu?: boolean;
+  showInOnlineStore?: boolean;
+  displayOrder: number;
+}
+
+export interface CatalogCollection {
+  id: string;
+  titleFa: string;
+  titleEn?: string;
+  descriptionFa?: string;
+  descriptionEn?: string;
+  productIds: string[];
+  isActive: boolean;
+  showInCafeMenu?: boolean;
+  showInOnlineStore?: boolean;
+  displayOrder: number;
+}
+
+export const DEFAULT_PRODUCT_ATTRIBUTES: ProductAttributeDefinition[] = [
+  {
+    id: 'signature',
+    labelFa: 'ویژه گاتان',
+    labelEn: 'House Signature',
+    descriptionFa: '',
+    descriptionEn: '',
+    kind: 'feature',
+    isActive: true,
+    showInCafeMenu: true,
+    showInOnlineStore: true,
+    displayOrder: 10,
+  },
+  {
+    id: 'fresh_daily',
+    labelFa: 'پخت تازه روزانه',
+    labelEn: 'Baked Fresh Daily',
+    descriptionFa: '',
+    descriptionEn: '',
+    kind: 'feature',
+    isActive: true,
+    showInCafeMenu: true,
+    showInOnlineStore: true,
+    displayOrder: 20,
+  },
+  {
+    id: 'vegetarian',
+    labelFa: 'گیاهی',
+    labelEn: 'Vegetarian',
+    descriptionFa: '',
+    descriptionEn: '',
+    kind: 'health',
+    isActive: true,
+    showInCafeMenu: true,
+    showInOnlineStore: true,
+    displayOrder: 30,
+  },
+  {
+    id: 'vegan',
+    labelFa: 'وگان',
+    labelEn: 'Vegan',
+    descriptionFa: '',
+    descriptionEn: '',
+    kind: 'health',
+    isActive: true,
+    showInCafeMenu: true,
+    showInOnlineStore: true,
+    displayOrder: 40,
+  },
+  {
+    id: 'sugar_free',
+    labelFa: 'بدون شکر افزوده',
+    labelEn: 'No Added Sugar',
+    descriptionFa: '',
+    descriptionEn: '',
+    kind: 'health',
+    isActive: true,
+    showInCafeMenu: true,
+    showInOnlineStore: true,
+    displayOrder: 50,
+  },
+  {
+    id: 'gluten_free',
+    labelFa: 'بدون گلوتن',
+    labelEn: 'Gluten-Free',
+    descriptionFa: '',
+    descriptionEn: '',
+    kind: 'health',
+    isActive: true,
+    showInCafeMenu: true,
+    showInOnlineStore: true,
+    displayOrder: 60,
+  },
+];
+
+/**
+ * Optional quick-add presets for admins (NEVER auto-seeded or auto-assigned to products).
+ */
+export const SUGGESTED_HEALTH_ATTRIBUTES: Array<
+  Pick<ProductAttributeDefinition, 'id' | 'labelFa' | 'labelEn' | 'kind'>
+> = [
+  { id: 'low_sugar', labelFa: 'کم‌شکر', labelEn: 'Low Sugar', kind: 'health' },
+  { id: 'sugar_free', labelFa: 'بدون شکر افزوده', labelEn: 'No Added Sugar', kind: 'health' },
+  { id: 'whole_grain', labelFa: 'سبوس‌دار', labelEn: 'Whole Grain', kind: 'health' },
+  { id: 'high_fiber', labelFa: 'پرفیبر', labelEn: 'High Fiber', kind: 'health' },
+  { id: 'gluten_free', labelFa: 'بدون گلوتن', labelEn: 'Gluten-Free', kind: 'health' },
+  { id: 'vegetarian', labelFa: 'گیاهی', labelEn: 'Vegetarian', kind: 'health' },
+  { id: 'high_protein', labelFa: 'پروتئین بالا', labelEn: 'High Protein', kind: 'health' },
+  { id: 'natural_sourdough', labelFa: 'خمیرترش طبیعی', labelEn: 'Natural Sourdough', kind: 'health' },
+];
+
+export interface DigitalMenuGalleryItem {
+  id: string;
+  imageUrl: string;
+  captionFa: string;
+  captionEn: string;
+}
+
 export interface DigitalMenuAppearance {
   cafeNameFa: string;
   cafeNameEn: string;
   taglineFa: string;
   taglineEn: string;
+  /** Optional custom Hero main headline shown on Online Shop (falls back to default Stitch headline) */
+  heroTitleFa?: string;
+  heroTitleEn?: string;
+  /** Optional custom Brand Story section heading, body & editorial photo */
+  storyTitleFa?: string;
+  storyTitleEn?: string;
+  storyBodyFa?: string;
+  storyBodyEn?: string;
+  storyImageUrl?: string;
+  /** Optional up to 4 custom non-product gallery photos with FA/EN captions */
+  galleryImages?: DigitalMenuGalleryItem[];
   logoUrl: string;
   coverImageUrl: string;
   backgroundColor: string;
@@ -61,15 +198,20 @@ export interface DigitalMenuAppearance {
 }
 
 /**
- * Dedicated customer-facing category owned exclusively by the Digital Menu
+ * Dedicated customer-facing category owned exclusively by the shared Digital Menu / Online Store catalog
  * (independent of internal ERP ProductCategory / production departments).
+ * Supports strictly 2 levels: Main Category (`parentId: null | undefined`) and Subcategory (`parentId: string`).
  */
 export interface DigitalMenuCategory {
   id: string;
+  /** Parent main category ID when this record is a subcategory; null/undefined for top-level main categories */
+  parentId?: string | null;
   nameFa: string;
   nameEn: string;
   descriptionFa?: string;
   descriptionEn?: string;
+  /** Optional custom cover image for this category card on the Online Storefront */
+  imageUrl?: string;
   visible: boolean;
   /** Independent channel publishing toggles (legacy records without these fields fall back to `visible`) */
   showInCafeMenu?: boolean;
@@ -126,7 +268,10 @@ export interface ProductSaleTypeConfig {
  */
 export interface DigitalMenuProductSetting {
   productId: string;
+  /** Single primary/main category ID */
   menuCategoryId: string;
+  /** Optional subcategory ID belonging to `menuCategoryId` */
+  menuSubcategoryId?: string;
   visible: boolean;
   /** Independent channel publishing toggles (legacy records without these fields fall back to `visible`) */
   showInCafeMenu?: boolean;
@@ -146,7 +291,46 @@ export interface DigitalMenuProductSetting {
   descriptionFa?: string;
   descriptionEn?: string;
   allergens?: string[];
+  /** Multi-select product attribute & health filter IDs referencing `config.attributes` */
   dietaryLabels?: string[];
+}
+
+export function isMainCategory(cat: Pick<DigitalMenuCategory, 'parentId'>): boolean {
+  return !cat.parentId || !String(cat.parentId).trim();
+}
+
+export function isSubcategory(cat: Pick<DigitalMenuCategory, 'parentId'>): boolean {
+  return Boolean(cat.parentId && String(cat.parentId).trim());
+}
+
+export function getMainCategories(categories: DigitalMenuCategory[]): DigitalMenuCategory[] {
+  return (Array.isArray(categories) ? categories : [])
+    .filter((c) => isMainCategory(c))
+    .sort((a, b) => a.displayOrder - b.displayOrder);
+}
+
+export function getSubcategoriesForParent(
+  categories: DigitalMenuCategory[],
+  parentId: string
+): DigitalMenuCategory[] {
+  if (!parentId) return [];
+  return (Array.isArray(categories) ? categories : [])
+    .filter((c) => c.parentId === parentId)
+    .sort((a, b) => a.displayOrder - b.displayOrder);
+}
+
+export function getCategoryFullLabelFa(
+  categories: DigitalMenuCategory[],
+  mainId?: string | null,
+  subId?: string | null
+): string {
+  const safe = Array.isArray(categories) ? categories : [];
+  const main = mainId ? safe.find((c) => c.id === mainId) : undefined;
+  const sub = subId ? safe.find((c) => c.id === subId) : undefined;
+  if (main && sub) return `${main.nameFa} › ${sub.nameFa}`;
+  if (main) return main.nameFa;
+  if (sub) return sub.nameFa;
+  return 'بدون دسته‌بندی';
 }
 
 export function isCategoryEnabledForChannel(
@@ -169,19 +353,49 @@ export function isProductEnabledForChannel(
   return setting.showInOnlineStore !== undefined ? Boolean(setting.showInOnlineStore) : setting.visible !== false;
 }
 
+export function isAttributeEnabledForChannel(
+  attr: Pick<ProductAttributeDefinition, 'isActive' | 'showInCafeMenu' | 'showInOnlineStore'>,
+  channel: CatalogChannel
+): boolean {
+  if (!attr.isActive) return false;
+  if (channel === 'cafe') {
+    return attr.showInCafeMenu !== undefined ? Boolean(attr.showInCafeMenu) : true;
+  }
+  return attr.showInOnlineStore !== undefined ? Boolean(attr.showInOnlineStore) : true;
+}
+
+export function isCollectionEnabledForChannel(
+  col: Pick<CatalogCollection, 'isActive' | 'showInCafeMenu' | 'showInOnlineStore'>,
+  channel: CatalogChannel
+): boolean {
+  if (!col.isActive) return false;
+  if (channel === 'cafe') {
+    return col.showInCafeMenu !== undefined ? Boolean(col.showInCafeMenu) : true;
+  }
+  return col.showInOnlineStore !== undefined ? Boolean(col.showInOnlineStore) : true;
+}
+
+export const DIGITAL_MENU_SCHEMA_VERSION = 2;
+
 export interface DigitalMenuConfig {
+  schemaVersion?: number;
   enabled: boolean;
   updatedAt?: string;
   appearance: DigitalMenuAppearance;
   menuCategories: DigitalMenuCategory[];
+  /** Admin-managed product attributes & health filters (independent from categories) */
+  attributes?: ProductAttributeDefinition[];
+  /** Admin-managed curated collections & consumption occasions (independent from categories) */
+  collections?: CatalogCollection[];
   /** @deprecated Legacy ERP category overrides (unused in standalone menu-category mode) */
   categories?: Record<string, DigitalMenuCategorySetting>;
   /** Opt-in map of ERP productId -> Digital Menu display settings & assigned menuCategoryId */
   products: Record<string, DigitalMenuProductSetting>;
 }
 
-export interface PublicMenuCategory {
+export interface PublicMenuSubcategory {
   id: string;
+  parentId: string;
   nameFa: string;
   nameEn: string;
   descriptionFa: string;
@@ -190,9 +404,47 @@ export interface PublicMenuCategory {
   productCount: number;
 }
 
+export interface PublicMenuCategory {
+  id: string;
+  parentId: null;
+  nameFa: string;
+  nameEn: string;
+  descriptionFa: string;
+  descriptionEn: string;
+  imageUrl?: string;
+  displayOrder: number;
+  productCount: number;
+  subcategories: PublicMenuSubcategory[];
+}
+
+export interface PublicCatalogAttribute {
+  id: string;
+  labelFa: string;
+  labelEn: string;
+  descriptionFa: string;
+  descriptionEn: string;
+  kind: ProductAttributeKind;
+  displayOrder: number;
+  productCount: number;
+}
+
+export interface PublicCatalogCollection {
+  id: string;
+  titleFa: string;
+  titleEn: string;
+  descriptionFa: string;
+  descriptionEn: string;
+  displayOrder: number;
+  productIds: string[];
+  productCount: number;
+}
+
 export interface PublicMenuProduct {
   id: string;
+  /** Primary (main) category ID */
   categoryId: string;
+  /** Optional subcategory ID belonging to `categoryId` */
+  subcategoryId: string | null;
   code: string;
   nameFa: string;
   nameEn: string;
@@ -207,7 +459,10 @@ export interface PublicMenuProduct {
   isAvailable: boolean;
   displayOrder: number;
   allergens: string[];
+  /** Assigned attribute/health IDs matching `payload.attributes` */
   dietaryLabels: string[];
+  /** IDs of active public collections containing this product */
+  collectionIds: string[];
   onlinePackagingFeeRial?: number;
   saleTypes?: ProductSaleTypeConfig[];
 }
@@ -223,6 +478,14 @@ export interface PublicDigitalMenuPayload {
     cafeNameEn: string;
     taglineFa: string;
     taglineEn: string;
+    heroTitleFa?: string;
+    heroTitleEn?: string;
+    storyTitleFa?: string;
+    storyTitleEn?: string;
+    storyBodyFa?: string;
+    storyBodyEn?: string;
+    storyImageUrl?: string;
+    galleryImages?: DigitalMenuGalleryItem[];
     logoUrl: string;
     coverImageUrl: string;
     backgroundColor: string;
@@ -243,6 +506,8 @@ export interface PublicDigitalMenuPayload {
     waiterNoticeEn: string;
   };
   categories: PublicMenuCategory[];
+  attributes: PublicCatalogAttribute[];
+  collections: PublicCatalogCollection[];
   products: PublicMenuProduct[];
 }
 
@@ -335,6 +600,14 @@ export const DEFAULT_DIGITAL_MENU_APPEARANCE: DigitalMenuAppearance = {
   cafeNameEn: 'Gatan Bakery & Café',
   taglineFa: 'پخت تازه روزانه نان‌های آرتیزان، شیرینی‌های فرانسوی، فینگرفود و قهوه تخصصی',
   taglineEn: 'Daily artisan breads, French patisserie, handcrafted finger food & specialty coffee',
+  heroTitleFa: '',
+  heroTitleEn: '',
+  storyTitleFa: '',
+  storyTitleEn: '',
+  storyBodyFa: '',
+  storyBodyEn: '',
+  storyImageUrl: '',
+  galleryImages: [],
   logoUrl: '',
   coverImageUrl: '',
   backgroundColor: '#F8F3EB',
@@ -358,14 +631,16 @@ export const DEFAULT_DIGITAL_MENU_APPEARANCE: DigitalMenuAppearance = {
 };
 
 export const DEFAULT_DIGITAL_MENU_CONFIG: DigitalMenuConfig = {
+  schemaVersion: DIGITAL_MENU_SCHEMA_VERSION,
   enabled: true,
   appearance: { ...DEFAULT_DIGITAL_MENU_APPEARANCE },
-  menuCategories: DEFAULT_DIGITAL_MENU_CATEGORIES.map((c) => ({ ...c })),
+  menuCategories: DEFAULT_DIGITAL_MENU_CATEGORIES.map((c) => ({ ...c, parentId: null })),
+  attributes: DEFAULT_PRODUCT_ATTRIBUTES.map((a) => ({ ...a })),
+  collections: [],
   products: {},
 };
 
 const VALID_ALLERGEN_IDS = new Set(ALLERGEN_OPTIONS.map((a) => a.id));
-const VALID_DIETARY_IDS = new Set(DIETARY_OPTIONS.map((d) => d.id));
 
 const SAFE_DATA_IMAGE_REGEX = /^data:image\/(jpeg|jpg|png|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i;
 const HEX_COLOR_REGEX = /^#[0-9a-fA-F]{6}$/;
@@ -774,13 +1049,36 @@ export function sanitizeDigitalMenuConfig(input: unknown): DigitalMenuConfig {
 
   const logoCandidate = typeof rawApp.logoUrl === 'string' ? rawApp.logoUrl.trim() : '';
   const coverCandidate = typeof rawApp.coverImageUrl === 'string' ? rawApp.coverImageUrl.trim() : '';
+  const storyImgCandidate = typeof rawApp.storyImageUrl === 'string' ? rawApp.storyImageUrl.trim() : '';
   const baseUrlCandidate = typeof rawApp.publicBaseUrl === 'string' ? rawApp.publicBaseUrl.trim().replace(/\/+$/, '') : '';
+  const sanitizedGallery: DigitalMenuGalleryItem[] = Array.isArray(rawApp.galleryImages)
+    ? rawApp.galleryImages
+        .slice(0, 4)
+        .map((item, idx) => {
+          const obj = (item && typeof item === 'object' ? item : {}) as Partial<DigitalMenuGalleryItem>;
+          const imgCand = typeof obj.imageUrl === 'string' ? obj.imageUrl.trim() : '';
+          return {
+            id: clampString(obj.id, 64, `gallery-${idx + 1}`) || `gallery-${idx + 1}`,
+            imageUrl: isSafeMenuImageUrl(imgCand) ? imgCand : '',
+            captionFa: clampString(obj.captionFa, 140, ''),
+            captionEn: clampString(obj.captionEn, 140, ''),
+          };
+        })
+    : [];
 
   const appearance: DigitalMenuAppearance = {
     cafeNameFa: clampString(rawApp.cafeNameFa, 120, DEFAULT_DIGITAL_MENU_APPEARANCE.cafeNameFa) || DEFAULT_DIGITAL_MENU_APPEARANCE.cafeNameFa,
     cafeNameEn: clampString(rawApp.cafeNameEn, 120, DEFAULT_DIGITAL_MENU_APPEARANCE.cafeNameEn) || DEFAULT_DIGITAL_MENU_APPEARANCE.cafeNameEn,
     taglineFa: clampString(rawApp.taglineFa, 240, DEFAULT_DIGITAL_MENU_APPEARANCE.taglineFa),
     taglineEn: clampString(rawApp.taglineEn, 240, DEFAULT_DIGITAL_MENU_APPEARANCE.taglineEn),
+    heroTitleFa: clampString(rawApp.heroTitleFa, 160, ''),
+    heroTitleEn: clampString(rawApp.heroTitleEn, 160, ''),
+    storyTitleFa: clampString(rawApp.storyTitleFa, 160, ''),
+    storyTitleEn: clampString(rawApp.storyTitleEn, 160, ''),
+    storyBodyFa: clampString(rawApp.storyBodyFa, 600, ''),
+    storyBodyEn: clampString(rawApp.storyBodyEn, 600, ''),
+    storyImageUrl: isSafeMenuImageUrl(storyImgCandidate) ? storyImgCandidate : '',
+    galleryImages: sanitizedGallery,
     logoUrl: isSafeMenuImageUrl(logoCandidate) ? logoCandidate : '',
     coverImageUrl: isSafeMenuImageUrl(coverCandidate) ? coverCandidate : '',
     backgroundColor: isValidHexColor(rawApp.backgroundColor)
@@ -813,11 +1111,12 @@ export function sanitizeDigitalMenuConfig(input: unknown): DigitalMenuConfig {
       DEFAULT_DIGITAL_MENU_APPEARANCE.waiterNoticeEn,
   };
 
-  // Standalone Digital Menu Categories: seed defaults ONLY when undefined (never overwrite an intentional empty list)
+  // Standalone Digital Menu Categories (strict 2-level hierarchy: main categories + subcategories)
+  // Seed defaults ONLY when undefined (never overwrite an intentional empty list or inject unsolicited categories)
   let menuCategories: DigitalMenuCategory[];
   if (Array.isArray(raw.menuCategories)) {
     const seenCatIds = new Set<string>();
-    menuCategories = [];
+    const rawList: Array<DigitalMenuCategory & { _rawParentId: string | null }> = [];
     raw.menuCategories.forEach((cat, idx) => {
       if (!cat || typeof cat !== 'object') return;
       const id = clampString(cat.id, 120) || `dmcat-${idx + 1}`;
@@ -828,26 +1127,123 @@ export function sanitizeDigitalMenuConfig(input: unknown): DigitalMenuConfig {
       seenCatIds.add(id);
       const showInCafeMenu = cat.showInCafeMenu !== undefined ? Boolean(cat.showInCafeMenu) : cat.visible !== false;
       const showInOnlineStore = cat.showInOnlineStore !== undefined ? Boolean(cat.showInOnlineStore) : cat.visible !== false;
-      menuCategories.push({
+      const rawParent = typeof cat.parentId === 'string' ? clampString(cat.parentId, 120, '') : '';
+      const catImgCandidate = typeof cat.imageUrl === 'string' ? cat.imageUrl.trim() : '';
+      rawList.push({
         id,
+        parentId: null,
+        _rawParentId: rawParent && rawParent !== id ? rawParent : null,
         nameFa: nameFa || nameEn,
         nameEn,
         descriptionFa: clampString(cat.descriptionFa, 260, ''),
         descriptionEn: clampString(cat.descriptionEn, 260, ''),
+        imageUrl: isSafeMenuImageUrl(catImgCandidate) ? catImgCandidate : '',
         visible: showInCafeMenu || showInOnlineStore,
         showInCafeMenu,
         showInOnlineStore,
         displayOrder: clampOrder(cat.displayOrder, (idx + 1) * 10),
       });
     });
-    menuCategories.sort((a, b) => a.displayOrder - b.displayOrder);
+
+    // Enforce strict max 2 levels:
+    // 1) Identify top-level main categories (no valid parentId in seenCatIds, or parent itself has a parent)
+    const rawById = new Map(rawList.map((c) => [c.id, c]));
+    const mainIds = new Set<string>();
+    for (const c of rawList) {
+      if (!c._rawParentId || !rawById.has(c._rawParentId)) {
+        mainIds.add(c.id);
+      }
+    }
+    // Resolve valid 2nd-level parentId (clamp any accidental 3rd level to its root main category, or promote to main if cyclic)
+    menuCategories = rawList.map((c) => {
+      let resolvedParentId: string | null = null;
+      if (c._rawParentId && rawById.has(c._rawParentId)) {
+        if (mainIds.has(c._rawParentId)) {
+          resolvedParentId = c._rawParentId;
+        } else {
+          const grandParent = rawById.get(c._rawParentId)?._rawParentId;
+          if (grandParent && mainIds.has(grandParent) && grandParent !== c.id) {
+            resolvedParentId = grandParent;
+          } else {
+            // Cyclic reference fallback: treat as main category
+            mainIds.add(c.id);
+            resolvedParentId = null;
+          }
+        }
+      }
+      const { _rawParentId: _ignored, ...clean } = c;
+      return {
+        ...clean,
+        parentId: resolvedParentId,
+      };
+    });
+
+    // Keep main categories sorted by displayOrder, and subcategories sorted by displayOrder under their parent
+    const mains = menuCategories
+      .filter((c) => !c.parentId)
+      .sort((a, b) => a.displayOrder - b.displayOrder);
+    const subsByParent = new Map<string, DigitalMenuCategory[]>();
+    for (const c of menuCategories) {
+      if (!c.parentId) continue;
+      const list = subsByParent.get(c.parentId) || [];
+      list.push(c);
+      subsByParent.set(c.parentId, list);
+    }
+    const ordered: DigitalMenuCategory[] = [];
+    for (const main of mains) {
+      ordered.push(main);
+      const subs = (subsByParent.get(main.id) || []).sort((a, b) => a.displayOrder - b.displayOrder);
+      ordered.push(...subs);
+    }
+    menuCategories = ordered;
   } else {
     menuCategories = DEFAULT_DIGITAL_MENU_CATEGORIES.map((c) => ({
       ...c,
+      parentId: null,
       showInCafeMenu: true,
       showInOnlineStore: true,
     }));
   }
+
+  const categoryById = new Map(menuCategories.map((c) => [c.id, c]));
+
+  // Configurable Product Attributes & Health Filters:
+  // Idempotent migration: when `raw.attributes === undefined` (v1 legacy data), seed from DEFAULT_PRODUCT_ATTRIBUTES
+  // so every existing product's `dietaryLabels` stays 100% intact without auto-tagging any product.
+  let attributes: ProductAttributeDefinition[];
+  if (Array.isArray(raw.attributes)) {
+    const seenAttrIds = new Set<string>();
+    attributes = [];
+    raw.attributes.forEach((attr, idx) => {
+      if (!attr || typeof attr !== 'object') return;
+      const id = clampString(attr.id, 80) || `attr-${idx + 1}`;
+      if (seenAttrIds.has(id)) return;
+      const labelFa = clampString(attr.labelFa, 80, '');
+      const labelEn = clampString(attr.labelEn, 80, '');
+      if (!labelFa && !labelEn) return;
+      seenAttrIds.add(id);
+      const isActive = attr.isActive !== false;
+      const showInCafeMenu = attr.showInCafeMenu !== undefined ? Boolean(attr.showInCafeMenu) : true;
+      const showInOnlineStore = attr.showInOnlineStore !== undefined ? Boolean(attr.showInOnlineStore) : true;
+      attributes.push({
+        id,
+        labelFa: labelFa || labelEn,
+        labelEn,
+        descriptionFa: clampString(attr.descriptionFa, 260, ''),
+        descriptionEn: clampString(attr.descriptionEn, 260, ''),
+        kind: attr.kind === 'health' ? 'health' : 'feature',
+        isActive,
+        showInCafeMenu,
+        showInOnlineStore,
+        displayOrder: clampOrder(attr.displayOrder, (idx + 1) * 10),
+      });
+    });
+    attributes.sort((a, b) => a.displayOrder - b.displayOrder);
+  } else {
+    attributes = DEFAULT_PRODUCT_ATTRIBUTES.map((a) => ({ ...a }));
+  }
+
+  const validAttributeIds = new Set(attributes.map((a) => a.id));
 
   const products: Record<string, DigitalMenuProductSetting> = {};
   if (raw.products && typeof raw.products === 'object') {
@@ -860,7 +1256,7 @@ export function sanitizeDigitalMenuConfig(input: unknown): DigitalMenuConfig {
         ? Array.from(new Set(entry.allergens.filter((a): a is string => typeof a === 'string' && VALID_ALLERGEN_IDS.has(a))))
         : [];
       const dietaryLabels = Array.isArray(entry.dietaryLabels)
-        ? Array.from(new Set(entry.dietaryLabels.filter((d): d is string => typeof d === 'string' && VALID_DIETARY_IDS.has(d))))
+        ? Array.from(new Set(entry.dietaryLabels.filter((d): d is string => typeof d === 'string' && validAttributeIds.has(d))))
         : [];
       const showInCafeMenu = entry.showInCafeMenu !== undefined ? Boolean(entry.showInCafeMenu) : entry.visible !== false;
       const showInOnlineStore = entry.showInOnlineStore !== undefined ? Boolean(entry.showInOnlineStore) : entry.visible !== false;
@@ -868,9 +1264,31 @@ export function sanitizeDigitalMenuConfig(input: unknown): DigitalMenuConfig {
       const onlinePackagingFeeRial =
         Number.isFinite(rawPkgFee) && rawPkgFee > 0 ? Math.min(50_000_000, Math.round(rawPkgFee)) : 0;
       const onlineSaleTypes = sanitizeProductSaleTypes(entry.onlineSaleTypes);
+
+      // Normalize 2-level category assignment:
+      // - `menuCategoryId` MUST reference a top-level main category (or empty if unassigned)
+      // - `menuSubcategoryId` MUST reference a subcategory whose `parentId === menuCategoryId` (or empty)
+      let menuCategoryId = clampString(entry.menuCategoryId, 120, '');
+      let menuSubcategoryId = clampString(entry.menuSubcategoryId, 120, '');
+
+      const assignedMain = menuCategoryId ? categoryById.get(menuCategoryId) : undefined;
+      if (assignedMain && assignedMain.parentId) {
+        // Legacy or migrated entry pointed directly at a subcategory -> promote parent as main & keep sub
+        menuSubcategoryId = assignedMain.id;
+        menuCategoryId = assignedMain.parentId;
+      }
+
+      if (menuSubcategoryId) {
+        const assignedSub = categoryById.get(menuSubcategoryId);
+        if (!assignedSub || !assignedSub.parentId || assignedSub.parentId !== menuCategoryId) {
+          menuSubcategoryId = '';
+        }
+      }
+
       products[prodId] = {
         productId: prodId,
-        menuCategoryId: clampString(entry.menuCategoryId, 120, ''),
+        menuCategoryId,
+        menuSubcategoryId: menuSubcategoryId || undefined,
         visible: showInCafeMenu || showInOnlineStore,
         showInCafeMenu,
         showInOnlineStore,
@@ -891,11 +1309,53 @@ export function sanitizeDigitalMenuConfig(input: unknown): DigitalMenuConfig {
     }
   }
 
+  // Curated Collections / Consumption Occasions (independent of categories; empty by default)
+  const collections: CatalogCollection[] = [];
+  if (Array.isArray(raw.collections)) {
+    const seenColIds = new Set<string>();
+    raw.collections.forEach((col, idx) => {
+      if (!col || typeof col !== 'object') return;
+      const id = clampString(col.id, 100) || `col-${idx + 1}`;
+      if (seenColIds.has(id)) return;
+      const titleFa = clampString(col.titleFa, 120, '');
+      const titleEn = clampString(col.titleEn, 120, '');
+      if (!titleFa && !titleEn) return;
+      seenColIds.add(id);
+      const rawProductIds = Array.isArray(col.productIds) ? col.productIds : [];
+      const productIds = Array.from(
+        new Set(
+          rawProductIds
+            .map((pid) => clampString(pid, 120, ''))
+            .filter((pid) => Boolean(pid))
+        )
+      ).slice(0, 300);
+      const isActive = col.isActive !== false;
+      const showInCafeMenu = col.showInCafeMenu !== undefined ? Boolean(col.showInCafeMenu) : true;
+      const showInOnlineStore = col.showInOnlineStore !== undefined ? Boolean(col.showInOnlineStore) : true;
+      collections.push({
+        id,
+        titleFa: titleFa || titleEn,
+        titleEn,
+        descriptionFa: clampString(col.descriptionFa, 260, ''),
+        descriptionEn: clampString(col.descriptionEn, 260, ''),
+        productIds,
+        isActive,
+        showInCafeMenu,
+        showInOnlineStore,
+        displayOrder: clampOrder(col.displayOrder, (idx + 1) * 10),
+      });
+    });
+    collections.sort((a, b) => a.displayOrder - b.displayOrder);
+  }
+
   return {
+    schemaVersion: DIGITAL_MENU_SCHEMA_VERSION,
     enabled: raw.enabled !== false,
     updatedAt: typeof raw.updatedAt === 'string' && raw.updatedAt.trim() ? raw.updatedAt : new Date().toISOString(),
     appearance,
     menuCategories,
+    attributes,
+    collections,
     products,
   };
 }
@@ -1018,12 +1478,38 @@ export function buildPublicDigitalMenuPayload(input: {
     }
   }
 
-  // Visible shared categories enabled for the requested channel in configured order
-  const visibleMenuCategories = config.menuCategories
-    .filter((c) => isCategoryEnabledForChannel(c, channel))
+  // Visible top-level main categories enabled for the requested channel in configured order
+  const visibleMainCategories = config.menuCategories
+    .filter((c) => isMainCategory(c) && isCategoryEnabledForChannel(c, channel))
     .sort((a, b) => a.displayOrder - b.displayOrder);
+  const visibleMainIdSet = new Set(visibleMainCategories.map((c) => c.id));
 
-  const visibleCategoryIdSet = new Set(visibleMenuCategories.map((c) => c.id));
+  // All subcategories grouped by parent (keeping track of both all and channel-visible)
+  const subcategoryById = new Map<string, DigitalMenuCategory>();
+  const visibleSubcategoriesByParent = new Map<string, DigitalMenuCategory[]>();
+  for (const c of config.menuCategories) {
+    if (!c.parentId || !visibleMainIdSet.has(c.parentId)) continue;
+    subcategoryById.set(c.id, c);
+    if (isCategoryEnabledForChannel(c, channel)) {
+      const list = visibleSubcategoriesByParent.get(c.parentId) || [];
+      list.push(c);
+      visibleSubcategoriesByParent.set(c.parentId, list);
+    }
+  }
+  for (const list of visibleSubcategoriesByParent.values()) {
+    list.sort((a, b) => a.displayOrder - b.displayOrder);
+  }
+
+  // Channel-active attributes
+  const activeChannelAttributes = (config.attributes || [])
+    .filter((attr) => isAttributeEnabledForChannel(attr, channel))
+    .sort((a, b) => a.displayOrder - b.displayOrder);
+  const activeAttributeIdSet = new Set(activeChannelAttributes.map((a) => a.id));
+
+  // Channel-active curated collections
+  const activeChannelCollections = (config.collections || [])
+    .filter((col) => isCollectionEnabledForChannel(col, channel))
+    .sort((a, b) => a.displayOrder - b.displayOrder);
 
   // Project ONLY opt-in products enabled for the requested channel
   const projectedProducts: Array<PublicMenuProduct & { _origIdx: number }> = [];
@@ -1032,8 +1518,20 @@ export function buildPublicDigitalMenuPayload(input: {
   for (let idx = 0; idx < productSettingsList.length; idx++) {
     const setting = productSettingsList[idx];
     if (!setting || !setting.productId || !isProductEnabledForChannel(setting, channel)) continue;
-    if (!setting.menuCategoryId || !visibleCategoryIdSet.has(setting.menuCategoryId)) {
+    if (!setting.menuCategoryId || !visibleMainIdSet.has(setting.menuCategoryId)) {
       continue;
+    }
+
+    // If product is assigned to a subcategory that is disabled for this channel, respect channel visibility
+    let resolvedSubcategoryId: string | null = null;
+    if (setting.menuSubcategoryId) {
+      const subCat = subcategoryById.get(setting.menuSubcategoryId);
+      if (subCat && subCat.parentId === setting.menuCategoryId) {
+        if (!isCategoryEnabledForChannel(subCat, channel)) {
+          continue;
+        }
+        resolvedSubcategoryId = subCat.id;
+      }
     }
 
     const erpProd = erpProductById.get(setting.productId);
@@ -1049,10 +1547,14 @@ export function buildPublicDigitalMenuPayload(input: {
     const nameFa = (setting.nameFaOverride || '').trim() || erpProd.name;
     const nameEn = (setting.nameEn || '').trim();
     const weightNum = Number(erpProd.weight || 0);
+    const filteredDietaryLabels = (Array.isArray(setting.dietaryLabels) ? setting.dietaryLabels : []).filter((id) =>
+      activeAttributeIdSet.has(id)
+    );
 
     projectedProducts.push({
       id: erpProd.id,
       categoryId: setting.menuCategoryId,
+      subcategoryId: resolvedSubcategoryId,
       code: String(erpProd.code || '').trim(),
       nameFa,
       nameEn,
@@ -1067,7 +1569,8 @@ export function buildPublicDigitalMenuPayload(input: {
       isAvailable,
       displayOrder: setting.displayOrder,
       allergens: Array.isArray(setting.allergens) ? setting.allergens : [],
-      dietaryLabels: Array.isArray(setting.dietaryLabels) ? setting.dietaryLabels : [],
+      dietaryLabels: filteredDietaryLabels,
+      collectionIds: [],
       onlinePackagingFeeRial: setting.onlinePackagingFeeRial || 0,
       saleTypes: channel === 'online' ? getActiveSaleTypes(setting.onlineSaleTypes) : undefined,
       _origIdx: idx,
@@ -1076,22 +1579,87 @@ export function buildPublicDigitalMenuPayload(input: {
 
   projectedProducts.sort((a, b) => a.displayOrder - b.displayOrder || a._origIdx - b._origIdx);
 
-  const countByCategory = new Map<string, number>();
-  for (const p of projectedProducts) {
-    countByCategory.set(p.categoryId, (countByCategory.get(p.categoryId) || 0) + 1);
+  const projectedProductIdSet = new Set(projectedProducts.map((p) => p.id));
+
+  // Build non-empty collections & map collectionIds onto products
+  const productCollectionMap = new Map<string, string[]>();
+  const finalCollections: PublicCatalogCollection[] = [];
+  for (const col of activeChannelCollections) {
+    const matchingIds = col.productIds.filter((pid) => projectedProductIdSet.has(pid));
+    if (matchingIds.length === 0) continue;
+    finalCollections.push({
+      id: col.id,
+      titleFa: col.titleFa,
+      titleEn: (col.titleEn || '').trim(),
+      descriptionFa: (col.descriptionFa || '').trim(),
+      descriptionEn: (col.descriptionEn || '').trim(),
+      displayOrder: col.displayOrder,
+      productIds: matchingIds,
+      productCount: matchingIds.length,
+    });
+    for (const pid of matchingIds) {
+      const list = productCollectionMap.get(pid) || [];
+      list.push(col.id);
+      productCollectionMap.set(pid, list);
+    }
   }
 
-  const finalCategories: PublicMenuCategory[] = visibleMenuCategories
-    .map((c) => ({
-      id: c.id,
-      nameFa: c.nameFa,
-      nameEn: c.nameEn,
-      descriptionFa: (c.descriptionFa || '').trim(),
-      descriptionEn: (c.descriptionEn || '').trim(),
-      displayOrder: c.displayOrder,
-      productCount: countByCategory.get(c.id) || 0,
-    }))
+  const countByCategory = new Map<string, number>();
+  const countBySubcategory = new Map<string, number>();
+  const countByAttribute = new Map<string, number>();
+
+  for (const p of projectedProducts) {
+    countByCategory.set(p.categoryId, (countByCategory.get(p.categoryId) || 0) + 1);
+    if (p.subcategoryId) {
+      countBySubcategory.set(p.subcategoryId, (countBySubcategory.get(p.subcategoryId) || 0) + 1);
+    }
+    for (const attrId of p.dietaryLabels) {
+      countByAttribute.set(attrId, (countByAttribute.get(attrId) || 0) + 1);
+    }
+    p.collectionIds = productCollectionMap.get(p.id) || [];
+  }
+
+  const finalCategories: PublicMenuCategory[] = visibleMainCategories
+    .map((c) => {
+      const subs = (visibleSubcategoriesByParent.get(c.id) || [])
+        .map((sub) => ({
+          id: sub.id,
+          parentId: c.id,
+          nameFa: sub.nameFa,
+          nameEn: sub.nameEn,
+          descriptionFa: (sub.descriptionFa || '').trim(),
+          descriptionEn: (sub.descriptionEn || '').trim(),
+          displayOrder: sub.displayOrder,
+          productCount: countBySubcategory.get(sub.id) || 0,
+        }))
+        .filter((sub) => sub.productCount > 0);
+      return {
+        id: c.id,
+        parentId: null as null,
+        nameFa: c.nameFa,
+        nameEn: c.nameEn,
+        descriptionFa: (c.descriptionFa || '').trim(),
+        descriptionEn: (c.descriptionEn || '').trim(),
+        imageUrl: (c.imageUrl || '').trim() || undefined,
+        displayOrder: c.displayOrder,
+        productCount: countByCategory.get(c.id) || 0,
+        subcategories: subs,
+      };
+    })
     .filter((c) => c.productCount > 0);
+
+  const finalAttributes: PublicCatalogAttribute[] = activeChannelAttributes
+    .map((attr) => ({
+      id: attr.id,
+      labelFa: attr.labelFa,
+      labelEn: attr.labelEn,
+      descriptionFa: (attr.descriptionFa || '').trim(),
+      descriptionEn: (attr.descriptionEn || '').trim(),
+      kind: attr.kind,
+      displayOrder: attr.displayOrder,
+      productCount: countByAttribute.get(attr.id) || 0,
+    }))
+    .filter((attr) => attr.productCount > 0);
 
   const finalProducts: PublicMenuProduct[] = projectedProducts.map(({ _origIdx: _ignored, ...rest }) => rest);
 
@@ -1106,6 +1674,14 @@ export function buildPublicDigitalMenuPayload(input: {
       cafeNameEn: config.appearance.cafeNameEn,
       taglineFa: config.appearance.taglineFa,
       taglineEn: config.appearance.taglineEn,
+      heroTitleFa: config.appearance.heroTitleFa || '',
+      heroTitleEn: config.appearance.heroTitleEn || '',
+      storyTitleFa: config.appearance.storyTitleFa || '',
+      storyTitleEn: config.appearance.storyTitleEn || '',
+      storyBodyFa: config.appearance.storyBodyFa || '',
+      storyBodyEn: config.appearance.storyBodyEn || '',
+      storyImageUrl: config.appearance.storyImageUrl || '',
+      galleryImages: config.appearance.galleryImages || [],
       logoUrl: config.appearance.logoUrl,
       coverImageUrl: config.appearance.coverImageUrl,
       backgroundColor: config.appearance.backgroundColor,
@@ -1126,6 +1702,8 @@ export function buildPublicDigitalMenuPayload(input: {
       waiterNoticeEn: config.appearance.waiterNoticeEn,
     },
     categories: finalCategories,
+    attributes: finalAttributes,
+    collections: finalCollections,
     products: finalProducts,
   };
 }

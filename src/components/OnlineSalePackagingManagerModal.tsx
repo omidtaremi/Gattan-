@@ -404,7 +404,11 @@ export const OnlineSalePackagingManagerModal: React.FC<OnlineSalePackagingManage
     let candidates: CatalogProductEntry[] = [];
     if (bulkScope === 'category') {
       candidates = selectedCategoryId
-        ? allEntries.filter((e) => e.setting.menuCategoryId === selectedCategoryId)
+        ? allEntries.filter(
+            (e) =>
+              e.setting.menuCategoryId === selectedCategoryId ||
+              e.setting.menuSubcategoryId === selectedCategoryId
+          )
         : [];
     } else {
       const idSet = new Set(selectedProductIds);
@@ -1445,10 +1449,18 @@ export const OnlineSalePackagingManagerModal: React.FC<OnlineSalePackagingManage
                   >
                     <option value="">-- انتخاب دسته‌بندی --</option>
                     {categories.map((cat) => {
-                      const cnt = allEntries.filter((e) => e.setting.menuCategoryId === cat.id).length;
+                      const isSub = Boolean(cat.parentId);
+                      const parent = isSub
+                        ? categories.find((c) => c.id === cat.parentId)
+                        : null;
+                      const cnt = allEntries.filter((e) =>
+                        isSub
+                          ? e.setting.menuSubcategoryId === cat.id
+                          : e.setting.menuCategoryId === cat.id
+                      ).length;
                       return (
                         <option key={cat.id} value={cat.id}>
-                          {cat.nameFa} ({cnt} محصول)
+                          {isSub ? `↳ ${parent ? `${parent.nameFa} › ` : ''}${cat.nameFa}` : cat.nameFa} ({cnt} محصول)
                         </option>
                       );
                     })}

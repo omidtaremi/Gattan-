@@ -783,7 +783,7 @@ async function startServer() {
         .filter(Boolean);
       const periodId = typeof req.query.periodId === 'string' ? req.query.periodId.trim() : undefined;
       if (keys.length === 0 || keys.includes('customers')) {
-        await reconcileOnlineStoreCustomersInErp(req.branchId);
+        await reconcileOnlineStoreCustomersInErp(req.branchId, periodId);
       }
       const data = await loadCollectionsFromPg(
         req.authUser!,

@@ -2901,6 +2901,8 @@ export async function saveDigitalMenuConfigInPg(
       {
         enabled: sanitized.enabled,
         menuCategoriesCount: sanitized.menuCategories.length,
+        attributesCount: (sanitized.attributes || []).length,
+        collectionsCount: (sanitized.collections || []).length,
         productsConfigured: Object.keys(sanitized.products).length,
         version,
         branchId: branch.id,

@@ -44,6 +44,7 @@ import DatabaseServerPanel from './components/DatabaseServerPanel';
 import DatabaseBackupModal from './components/DatabaseBackupModal';
 import PublicDigitalMenu from './components/PublicDigitalMenu';
 import PublicOnlineStore from './components/PublicOnlineStore';
+import { GattanBrandMark } from './components/GattanBrandMark';
 import OnlineChannelsHub from './components/OnlineChannelsHub';
 import { performDatabaseBackup } from './services/backupService';
 import { testSqlServerConnection, pushToSqlServer, pullFromSqlServer, downloadSqlServerDDLScript } from './services/sqlServerService';
@@ -2191,8 +2192,8 @@ function ErpApplication({
                 {isMobileMenuOpen ? <X className="h-5 w-5" /> : <MoreVertical className="h-5 w-5" />}
               </button>
 
-              <div className="h-6 w-6 rounded-lg bg-emerald-600/90 flex items-center justify-center shrink-0">
-                <Boxes className="h-3.5 w-3.5 text-white" />
+              <div className="h-7 w-7 rounded-lg bg-[#F7F1E7] dark:bg-[#493126] border border-[#D7C5B0] dark:border-[#B98250]/40 flex items-center justify-center shrink-0">
+                <GattanBrandMark size={20} variant={isDark ? 'dark' : 'light'} />
               </div>
 
               <h1 className="text-[13px] font-black tracking-tight text-slate-900 dark:text-white truncate">
@@ -2316,8 +2317,8 @@ function ErpApplication({
           
           {/* Logo Title */}
           <div className="flex items-center gap-3">
-            <div className="h-10 w-10 rounded-xl bg-gradient-to-tr from-emerald-605 to-emerald-400 flex items-center justify-center shadow-lg transform rotate-3 bg-emerald-600">
-              <Boxes className="h-6 w-6 text-white" />
+            <div className="h-10 w-10 rounded-xl bg-[#F7F1E7] dark:bg-[#493126] border border-[#D7C5B0] dark:border-[#B98250]/40 flex items-center justify-center shadow-sm shrink-0">
+              <GattanBrandMark size={28} variant={isDark ? 'dark' : 'light'} />
             </div>
             <div>
               <h1 className="text-lg font-black tracking-tight text-slate-900 dark:text-white flex items-center gap-1.5 font-sans">

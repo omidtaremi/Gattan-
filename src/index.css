@@ -1,12 +1,12 @@
 @import url('https://fonts.googleapis.com/css2?family=Vazirmatn:wght@300;400;500;600;700;800;900&display=swap');
-@import url('https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,400;0,500;0,600;0,700;1,400;1,500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Playfair+Display:ital,wght@0,500;0,600;0,700;1,400&family=Spline+Sans+Mono:wght@400;500;600&family=Cormorant+Garamond:ital,wght@0,400;0,500;0,600;0,700;1,400;1,500&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap');
 @import url('https://fonts.googleapis.com/css2?family=Libre+Barcode+39&display=swap');
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
   --font-sans: "Vazirmatn", ui-sans-serif, system-ui, sans-serif;
-  --font-mono: "Vazirmatn", "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  --font-mono: "Spline Sans Mono", "Vazirmatn", ui-monospace, SFMono-Regular, monospace;
 }
 
 /* ==========================================================================
@@ -26,9 +26,46 @@ body {
 }
 
 /* ==========================================================================
-   PUBLIC DIGITAL MENU (/menu) — EDITORIAL WARM MINIMALIST ISOLATION
+   PUBLIC STOREFRONT (/) & DIGITAL MENU (/menu) — GATTAN DESIGN.md ISOLATION
+   (Strictly scoped to html.public-menu-mode so ERP light/dark never changes)
    ========================================================================== */
+html.public-menu-mode {
+  --gattan-ivory: #F7F1E7;
+  --gattan-beige: #E8D8C3;
+  --gattan-chocolate: #493126;
+  --gattan-caramel: #B98250;
+  --gattan-olive: #85866C;
+
+  --gattan-primary: #493126;
+  --gattan-on-primary: #F7F1E7;
+  --gattan-primary-container: #E8D8C3;
+  --gattan-on-primary-container: #493126;
+  --gattan-secondary: #835426;
+  --gattan-on-secondary: #FFFFFF;
+  --gattan-secondary-container: #F3E4D2;
+  --gattan-tertiary: #474832;
+  --gattan-tertiary-container: #E4E4C6;
+  --gattan-on-tertiary-container: #30321D;
+  --gattan-error: #BA1A1A;
+  --gattan-error-container: #FFDAD6;
+  --gattan-on-error-container: #93000A;
+
+  --gattan-surface: #F7F1E7;
+  --gattan-surface-bright: #FFFBF5;
+  --gattan-surface-lowest: #FFFFFF;
+  --gattan-surface-low: #FBF7F0;
+  --gattan-surface-container: #F2E9DC;
+  --gattan-surface-high: #E8D8C3;
+  --gattan-surface-highest: #DECBB3;
+  --gattan-on-surface: #2B170D;
+  --gattan-on-surface-variant: #5B4135;
+  --gattan-outline: #85866C;
+  --gattan-outline-variant: #D7C5B0;
+}
+
 html.public-menu-mode body {
+  background-color: var(--gattan-surface);
+  color: var(--gattan-on-surface);
   background-image: none !important;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
@@ -40,8 +77,19 @@ html.public-menu-mode[lang="en"] body {
   font-feature-settings: normal !important;
 }
 
+html.public-menu-mode .gattan-brand-serif,
+.gattan-brand-serif {
+  font-family: 'Playfair Display', 'Cormorant Garamond', Georgia, serif !important;
+}
+
+html.public-menu-mode .gattan-mono,
+.gattan-mono {
+  font-family: 'Spline Sans Mono', ui-monospace, SFMono-Regular, monospace !important;
+  font-feature-settings: normal !important;
+}
+
 html.public-menu-mode .menu-display-en {
-  font-family: 'Cormorant Garamond', Georgia, serif !important;
+  font-family: 'Playfair Display', 'Cormorant Garamond', Georgia, serif !important;
 }
 
 html.public-menu-mode .menu-display-fa {
