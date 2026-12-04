@@ -158,6 +158,19 @@ export interface CustomerCategory {
 
 export type CustomerChannelSource = 'in_store' | 'online_store' | 'both';
 
+export interface CustomerAddress {
+  id: string;
+  label: string; // e.g. 'منزل', 'محل کار', 'فروشگاه', 'انبار'
+  address: string;
+  postalCode?: string;
+  receiverName?: string;
+  receiverPhone?: string;
+  lat?: number;
+  lng?: number;
+  note?: string;
+  isDefault?: boolean;
+}
+
 export interface Customer {
   id: string;
   periodId: string;
@@ -183,6 +196,8 @@ export interface Customer {
   postalCode?: string; // کد پستی ۱۰ رقمی
   address: string; // نشانی دقیق
   deliveryAddress?: string; // نشانی تحویل بار
+  /** لیست آدرس‌های متعدد مشتری (همگام با آدرس‌های فروشگاه آنلاین) */
+  addresses?: CustomerAddress[];
   discountPercent?: number; // درصد تخفیف اختصاصی
   creditLimit?: number; // سقف اعتبار مالی به ریال
   settlementPeriodDays?: number; // مهلت تسویه به روز
@@ -1209,6 +1224,13 @@ export type EndOfDaySurplusStatus = 'pending_approval' | 'approved' | 'rejected'
 
 export type EndOfDaySurplusBarcodeType = 'simple' | 'count' | 'weighted' | 'manual';
 
+export interface EndOfDaySurplusPackBreakdownItem {
+  /** تعداد عدد در هر بسته (مثلاً ۲ تایی، ۳ تایی، ۴ تایی) */
+  packSize: number;
+  /** تعداد بسته برگشتی از این نوع بسته‌بندی */
+  packCount: number;
+}
+
 export interface EndOfDaySurplusRecord {
   id: string;
   periodId: string;
@@ -1232,6 +1254,8 @@ export interface EndOfDaySurplusRecord {
   /** مقدار ثبت‌شده توسط پرسنل به واحد پایه محصول */
   recordedQty: number;
   unit: string;
+  /** تفکیک بسته‌بندی تعدادی برگشتی (مثلاً ۳ بسته ۲تایی + ۲ بسته ۳تایی) */
+  packBreakdown?: EndOfDaySurplusPackBreakdownItem[];
   notes?: string;
   status: EndOfDaySurplusStatus;
   /** مقدار نهایی تأییدشده توسط سرپرست */
@@ -1241,6 +1265,9 @@ export interface EndOfDaySurplusRecord {
   approvedBy?: string;
   approvedAt?: string; // ISO timestamp
   approvedDateShamsi?: string;
+  /** اطلاعات برگشت از تأیید در صورت بازگردانی توسط کاربر مجاز */
+  revertedBy?: string;
+  revertedAt?: string;
   /** پیوند یکتا به سفارش روزانه تولید جهت جلوگیری از ثبت تکراری و دوباره‌شماری */
   linkedDailyOrderId?: string;
   linkedDailyOrderNumber?: string;

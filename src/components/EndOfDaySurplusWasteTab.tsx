@@ -5,14 +5,18 @@
  * ERP Sub-Module: End-of-Day Surplus Registration & Supervisor Returned Production Waste
  * (ثبت مازاد پایان روز قبل و تأیید سرپرست به‌عنوان ضایعات برگشتی به دپارتمان تولید)
  *
- * Reuses existing project infrastructure:
- *  - parseScannedBarcode (src/utils/barcodeParser.ts) + period barcodeSettings
- *  - Products (db.products), Categories (db.productCategories), Departments (db.departments)
- *  - Daily Department Orders (db.dailyDepartmentOrders) via surplusWastePosting.ts
- *  - ShamsiDatePicker, UnifiedErpUi, ToastContext, exportRowsToExcel
+ * Features:
+ *  - Dedicated Fast-Entry Modal («افزودن ثبت مازاد پایان روز») with continuous hardware
+ *    barcode scanning (auto-add & auto-merge without confirmation prompts) + manual product entry
+ *  - Multi-pack count breakdown per product (e.g., 2-pack, 3-pack, 4-pack, custom N-pack)
+ *    with aggregated totals in tables/reports and on-screen «مشاهده تفکیک» button (never printed)
+ *  - Pre-approval edit & delete for staff; post-approval Revert / Edit / Delete gated by
+ *    RBAC permission `production_planning:eod_surplus_manage_approved`
+ *  - 80mm thermal receipt print (`printThermalReceipt`) + A4 print + Excel export
+ *  - Crash-proof local ErrorBoundary + hardened barcode parsing
  */
 
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ScanBarcode,
   ClipboardCheck,
@@ -30,46 +34,60 @@ import {
   Lock,
   User as UserIcon,
   Calendar,
-  Building2,
   Package,
-  Scale,
-  Hash,
   FileSpreadsheet,
   ArrowRight,
   RotateCcw,
   Layers,
+  Receipt,
+  Printer,
+  Boxes,
+  Save,
+  Zap,
 } from 'lucide-react';
 import type {
   AppDatabase,
   EndOfDaySurplusBarcodeType,
+  EndOfDaySurplusPackBreakdownItem,
   EndOfDaySurplusRecord,
   EndOfDaySurplusStatus,
   Product,
+  User,
 } from '../types';
 import {
   formatWithCommas,
   getRelativeJalaliDate,
   getTodayJalali,
   matchPersianString,
+  printElement,
+  printThermalReceipt,
   toEnglishDigits,
   toPersianDigits,
 } from '../utils/persianUtils';
-import { parseScannedBarcode, type ParsedBarcodeResult } from '../utils/barcodeParser';
+import { parseScannedBarcode } from '../utils/barcodeParser';
 import { getPeriodBarcodeSettings } from '../utils/periodIsolation';
 import { nextSimpleId } from '../utils/simpleId';
 import { exportRowsToExcel } from '../utils/tableIoUtils';
 import {
+  deleteSurplusRecordInDb,
+  getNowJalaliTimestampStr,
   isGramUnit,
   isKilogramUnit,
+  isWeightBasedUnit,
+  mergePackBreakdowns,
   normalizeJalaliDateStr,
   postApprovedSurplusToDailyOrders,
   resolveBarcodeQuantityForProduct,
   resolveProductDepartmentForSurplus,
+  revertApprovedSurplusRecord,
   roundSurplusQty,
+  sumPackBreakdownQty,
+  updateSurplusRecordInDb,
 } from '../utils/surplusWastePosting';
+import { canManageApprovedSurplus } from '../shared/rbac';
 import ShamsiDatePicker from './ShamsiDatePicker';
 import SearchableSelect from './SearchableSelect';
-import { ErpButton, KpiStrip } from './ui/UnifiedErpUi';
+import { ErpButton, KpiStrip, UnifiedModal } from './ui/UnifiedErpUi';
 import { useErpFeedback } from './ui/ToastContext';
 
 interface EndOfDaySurplusWasteTabProps {
@@ -77,6 +95,7 @@ interface EndOfDaySurplusWasteTabProps {
   onUpdateDb: (updated: AppDatabase) => void;
   activePeriodId: string;
   activePeriodName?: string;
+  currentUser?: User | null;
   currentUserName?: string;
   activeBranchId?: string;
   activeBranchName?: string;
@@ -85,20 +104,19 @@ interface EndOfDaySurplusWasteTabProps {
 
 type SubViewId = 'entry' | 'approval' | 'history';
 
-interface ActiveScanDraft {
-  source: 'scanner_or_manual' | 'product_search';
-  rawBarcode?: string;
-  parsed?: ParsedBarcodeResult;
-  barcodeType: EndOfDaySurplusBarcodeType;
-  product?: Product;
-  qtyInput: string;
+interface FastEntrySessionItem {
+  key: string;
+  product: Product;
+  departmentId: string;
+  departmentName: string;
   unit: string;
-  extractedBarcodeValue?: number;
-  extractedLabel?: string;
-  conversionNote?: string;
-  warning?: string;
-  error?: string;
+  qty: number;
+  barcodeType: EndOfDaySurplusBarcodeType;
+  rawBarcode?: string;
+  packBreakdown: EndOfDaySurplusPackBreakdownItem[];
   note: string;
+  scanCount: number;
+  lastAddedLabel?: string;
 }
 
 const STATUS_META: Record<
@@ -111,7 +129,7 @@ const STATUS_META: Record<
       'bg-amber-50 dark:bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-500/30',
   },
   approved: {
-    label: 'تأیید و ثبت در ضایعات تولید',
+    label: 'تأیید و ثبت در گزارش تولید',
     badgeClass:
       'bg-emerald-50 dark:bg-emerald-500/15 text-emerald-800 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-500/30',
   },
@@ -148,6 +166,23 @@ const BARCODE_TYPE_META: Record<
   },
 };
 
+function getStatusMeta(status?: string) {
+  return STATUS_META[status as EndOfDaySurplusStatus] || STATUS_META.pending_approval;
+}
+
+function getBarcodeTypeMeta(type?: string) {
+  return BARCODE_TYPE_META[type as EndOfDaySurplusBarcodeType] || BARCODE_TYPE_META.manual;
+}
+
+function escapeHtml(text?: string | number | null): string {
+  return String(text ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 function formatIsoTimeFa(isoStr?: string): string {
   if (!isoStr) return '';
   try {
@@ -164,23 +199,258 @@ function formatIsoTimeFa(isoStr?: string): string {
   }
 }
 
-function getQuickStepsForUnit(unit: string): number[] {
-  if (isKilogramUnit(unit)) return [0.1, 0.25, 0.5, 1];
-  if (isGramUnit(unit)) return [50, 100, 250, 500];
-  return [1, 2, 5];
-}
-
 function getSingleTapDeltaForUnit(unit: string): number {
   if (isKilogramUnit(unit)) return 0.25;
   if (isGramUnit(unit)) return 100;
   return 1;
 }
 
-export default function EndOfDaySurplusWasteTab({
+const COMMON_PACK_SIZES = [2, 3, 4, 6, 8, 10];
+
+// ============================================================================
+// Local ErrorBoundary so hardware scanner anomalies can NEVER white-screen UI
+// ============================================================================
+class SurplusErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  { hasError: boolean; errorMsg: string }
+> {
+  declare props: { children: React.ReactNode };
+  declare state: { hasError: boolean; errorMsg: string };
+  declare setState: (next: { hasError: boolean; errorMsg: string }) => void;
+
+  constructor(props: { children: React.ReactNode }) {
+    super(props);
+    this.state = { hasError: false, errorMsg: '' };
+  }
+
+  static getDerivedStateFromError(error: Error) {
+    return {
+      hasError: true,
+      errorMsg: error?.message || 'خطای غیرمنتظره در پردازش فرم مازاد پایان روز',
+    };
+  }
+
+  componentDidCatch(error: Error) {
+    console.error('[EndOfDaySurplusWasteTab] Caught render error:', error);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div
+          className="p-6 rounded-2xl border border-rose-200 dark:border-rose-800 bg-rose-50/70 dark:bg-rose-950/30 text-center space-y-3"
+          dir="rtl"
+        >
+          <AlertTriangle className="w-8 h-8 text-rose-600 mx-auto" />
+          <div className="text-sm font-black text-rose-900 dark:text-rose-200">
+            خطایی در نمایش بخش مازاد پایان روز رخ داد
+          </div>
+          <p className="text-xs text-rose-700 dark:text-rose-300 max-w-md mx-auto">
+            {this.state.errorMsg}
+          </p>
+          <ErpButton
+            variant="primary"
+            size="sm"
+            onClick={() => this.setState({ hasError: false, errorMsg: '' })}
+            icon={<RotateCcw className="w-3.5 h-3.5" />}
+          >
+            بارگذاری مجدد بخش
+          </ErpButton>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+// ============================================================================
+// Pack Breakdown Editor Subcomponent (Reusable in Fast-Entry & Edit Modal)
+// ============================================================================
+function PackBreakdownEditor({
+  breakdown,
+  unit,
+  onChange,
+}: {
+  breakdown: EndOfDaySurplusPackBreakdownItem[];
+  unit: string;
+  onChange: (next: EndOfDaySurplusPackBreakdownItem[]) => void;
+}) {
+  const [customSize, setCustomSize] = useState<string>('');
+  const [customCount, setCustomCount] = useState<string>('1');
+
+  const handleQuickAddPack = (packSize: number) => {
+    const next = mergePackBreakdowns(breakdown, [{ packSize, packCount: 1 }]);
+    onChange(next);
+  };
+
+  const handleAddCustom = () => {
+    const size = roundSurplusQty(
+      Number(toEnglishDigits(customSize).replace(/,/g, '')) || 0,
+      3
+    );
+    const count = roundSurplusQty(
+      Number(toEnglishDigits(customCount).replace(/,/g, '')) || 0,
+      3
+    );
+    if (size <= 0 || count <= 0) return;
+    onChange(mergePackBreakdowns(breakdown, [{ packSize: size, packCount: count }]));
+    setCustomSize('');
+    setCustomCount('1');
+  };
+
+  const handleAdjustPackCount = (packSize: number, delta: number) => {
+    const next = breakdown
+      .map((item) =>
+        item.packSize === packSize
+          ? { ...item, packCount: roundSurplusQty(item.packCount + delta, 3) }
+          : item
+      )
+      .filter((item) => item.packCount > 0);
+    onChange(next);
+  };
+
+  const handleSetPackCount = (packSize: number, raw: string) => {
+    const val = roundSurplusQty(Number(toEnglishDigits(raw).replace(/,/g, '')) || 0, 3);
+    if (val <= 0) {
+      onChange(breakdown.filter((item) => item.packSize !== packSize));
+      return;
+    }
+    onChange(
+      breakdown.map((item) =>
+        item.packSize === packSize ? { ...item, packCount: val } : item
+      )
+    );
+  };
+
+  const totalUnits = sumPackBreakdownQty(breakdown);
+
+  return (
+    <div className="p-3 rounded-xl bg-sky-50/50 dark:bg-sky-950/20 border border-sky-200/80 dark:border-sky-800/60 space-y-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="text-[11px] font-black text-sky-900 dark:text-sky-200 flex items-center gap-1.5">
+          <Boxes className="w-3.5 h-3.5 text-sky-600" />
+          <span>تفکیک بسته‌بندی (تعداد بسته × تعداد در هر بسته)</span>
+        </div>
+        {totalUnits > 0 && (
+          <span className="text-[11px] font-black text-sky-700 dark:text-sky-300 tabular-nums">
+            جمع تفکیک: {toPersianDigits(formatWithCommas(totalUnits))} {unit}
+          </span>
+        )}
+      </div>
+
+      {/* Quick Pack Size Chips */}
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className="text-[10.5px] font-bold text-slate-500 dark:text-slate-400">
+          افزودن سریع بسته:
+        </span>
+        {COMMON_PACK_SIZES.map((sz) => (
+          <button
+            key={sz}
+            type="button"
+            onClick={() => handleQuickAddPack(sz)}
+            className="px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-sky-200 dark:border-sky-700 hover:bg-sky-600 hover:text-white text-sky-800 dark:text-sky-200 text-[11px] font-black transition-colors cursor-pointer"
+          >
+            + بسته {toPersianDigits(sz)}تایی
+          </button>
+        ))}
+      </div>
+
+      {/* Custom Pack Input */}
+      <div className="grid grid-cols-12 gap-2 items-center">
+        <input
+          type="number"
+          min={1}
+          step="any"
+          value={customSize}
+          onChange={(e) => setCustomSize(e.target.value)}
+          placeholder="تعداد در بسته (مثلاً ۵)"
+          className="col-span-5 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs text-slate-900 dark:text-white outline-none focus:border-sky-500"
+        />
+        <input
+          type="number"
+          min={1}
+          step="any"
+          value={customCount}
+          onChange={(e) => setCustomCount(e.target.value)}
+          placeholder="تعداد بسته"
+          className="col-span-4 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs text-slate-900 dark:text-white outline-none focus:border-sky-500"
+        />
+        <button
+          type="button"
+          onClick={handleAddCustom}
+          className="col-span-3 px-2.5 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-black cursor-pointer"
+        >
+          افزودن
+        </button>
+      </div>
+
+      {/* Current Pack Rows */}
+      {breakdown.length > 0 && (
+        <div className="space-y-1.5 pt-1">
+          {breakdown.map((item) => {
+            const subTotal = roundSurplusQty(item.packSize * item.packCount, 3);
+            return (
+              <div
+                key={item.packSize}
+                className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs"
+              >
+                <div className="font-black text-slate-800 dark:text-slate-100">
+                  بسته {toPersianDigits(item.packSize)}تایی
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => handleAdjustPackCount(item.packSize, -1)}
+                    className="w-6 h-6 rounded-md bg-slate-100 dark:bg-slate-800 hover:bg-rose-100 text-slate-700 dark:text-slate-200 flex items-center justify-center cursor-pointer"
+                  >
+                    <Minus className="w-3 h-3" />
+                  </button>
+                  <input
+                    type="number"
+                    min={0}
+                    step="any"
+                    value={item.packCount}
+                    onChange={(e) => handleSetPackCount(item.packSize, e.target.value)}
+                    className="w-14 px-1.5 py-0.5 rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-center font-black tabular-nums text-slate-900 dark:text-white outline-none"
+                  />
+                  <span className="text-[11px] text-slate-500">بسته</span>
+                  <button
+                    type="button"
+                    onClick={() => handleAdjustPackCount(item.packSize, 1)}
+                    className="w-6 h-6 rounded-md bg-slate-100 dark:bg-slate-800 hover:bg-emerald-100 text-slate-700 dark:text-slate-200 flex items-center justify-center cursor-pointer"
+                  >
+                    <Plus className="w-3 h-3" />
+                  </button>
+                  <span className="text-[11px] font-black text-sky-700 dark:text-sky-300 tabular-nums mr-1">
+                    = {toPersianDigits(formatWithCommas(subTotal))} {unit}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onChange(breakdown.filter((b) => b.packSize !== item.packSize))
+                    }
+                    className="p-1 rounded text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
+                    title="حذف این سایز بسته"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function EndOfDaySurplusWasteTabInner({
   db,
   onUpdateDb,
   activePeriodId,
   activePeriodName,
+  currentUser = null,
   currentUserName = '',
   activeBranchId = '',
   activeBranchName = '',
@@ -191,11 +461,17 @@ export default function EndOfDaySurplusWasteTab({
   const todayJalali = useMemo(() => getTodayJalali(), []);
   const yesterdayJalali = useMemo(() => getRelativeJalaliDate(-1), []);
 
+  const effectiveUser = currentUser || db.currentUser || null;
+  const canManageApproved = useMemo(
+    () => canManageApprovedSurplus(effectiveUser),
+    [effectiveUser]
+  );
+
   const defaultUserName =
     currentUserName.trim() ||
-    db.currentUser?.fullName ||
-    db.currentUser?.name ||
-    db.currentUser?.username ||
+    effectiveUser?.fullName ||
+    effectiveUser?.name ||
+    effectiveUser?.username ||
     'کاربر سامانه';
 
   const [subView, setSubView] = useState<SubViewId>('entry');
@@ -205,7 +481,7 @@ export default function EndOfDaySurplusWasteTab({
     () =>
       (db.products || [])
         .filter((p) => p && !p.isWip && (!p.periodId || p.periodId === activePeriodId))
-        .sort((a, b) => (a.name || '').localeCompare(b.name || '', 'fa')),
+        .sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'fa')),
     [db.products, activePeriodId]
   );
 
@@ -222,7 +498,7 @@ export default function EndOfDaySurplusWasteTab({
   const periodRecords = useMemo(() => {
     return (db.endOfDaySurplusRecords || [])
       .filter((r) => r && (!r.periodId || r.periodId === activePeriodId))
-      .sort((a, b) => (b.recordedAt || '').localeCompare(a.recordedAt || ''));
+      .sort((a, b) => String(b.recordedAt || '').localeCompare(String(a.recordedAt || '')));
   }, [db.endOfDaySurplusRecords, activePeriodId]);
 
   const pendingRecordsAll = useMemo(
@@ -235,26 +511,14 @@ export default function EndOfDaySurplusWasteTab({
     [periodRecords]
   );
 
-  // ==================== ENTRY STATE ====================
+  // ==================== ENTRY CONTEXT ====================
   const [productionDate, setProductionDate] = useState<string>(yesterdayJalali);
   const [recorderName, setRecorderName] = useState<string>(defaultUserName);
-  const [manualBarcodeInput, setManualBarcodeInput] = useState<string>('');
-  const [productSearchQuery, setProductSearchQuery] = useState<string>('');
-  const [showProductSearchDropdown, setShowProductSearchDropdown] = useState<boolean>(false);
-  const [activeScan, setActiveScan] = useState<ActiveScanDraft | null>(null);
-  const [editingRowId, setEditingRowId] = useState<string | null>(null);
-  const [editingRowQty, setEditingRowQty] = useState<string>('');
-  const [editingRowNote, setEditingRowNote] = useState<string>('');
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
-
-  const manualInputRef = useRef<HTMLInputElement | null>(null);
-
   const normalizedEntryDate = useMemo(
     () => normalizeJalaliDateStr(productionDate),
     [productionDate]
   );
 
-  // Records for currently selected production date in Entry view
   const entryDateRecords = useMemo(() => {
     return periodRecords.filter(
       (r) => normalizeJalaliDateStr(r.productionDate) === normalizedEntryDate
@@ -266,29 +530,506 @@ export default function EndOfDaySurplusWasteTab({
     [entryDateRecords]
   );
 
-  // Duplicate check for active scan against pending records of the SAME productionDate
-  const existingDuplicatePending = useMemo(() => {
-    if (!activeScan?.product) return null;
-    return (
-      entryDatePendingRecords.find((r) => r.productId === activeScan.product!.id) || null
-    );
-  }, [activeScan?.product, entryDatePendingRecords]);
+  // ==================== FAST-ENTRY MODAL («افزودن ثبت مازاد پایان روز») ====================
+  const [fastEntryOpen, setFastEntryOpen] = useState<boolean>(false);
+  const [sessionItems, setSessionItems] = useState<FastEntrySessionItem[]>([]);
+  const [fastBarcodeInput, setFastBarcodeInput] = useState<string>('');
+  const [lastScanFeedback, setLastScanFeedback] = useState<{
+    tone: 'success' | 'warning' | 'error';
+    message: string;
+    unknownRawBarcode?: string;
+  } | null>(null);
+  const [expandedPackItemKey, setExpandedPackItemKey] = useState<string | null>(null);
 
-  // Filtered products for manual search fallback
-  const filteredManualProducts = useMemo(() => {
-    const q = productSearchQuery.trim();
-    if (!q) return periodProducts.slice(0, 15);
-    return periodProducts
-      .filter(
-        (p) =>
-          matchPersianString(p.name || '', q) ||
-          matchPersianString(p.code || '', q) ||
-          matchPersianString(p.sku || '', q) ||
-          matchPersianString(p.barcode || '', q) ||
-          (p.dibalPluCode && String(p.dibalPluCode).includes(toEnglishDigits(q)))
-      )
-      .slice(0, 25);
-  }, [periodProducts, productSearchQuery]);
+  // Manual add controls inside Fast-Entry Modal
+  const [manualProductId, setManualProductId] = useState<string>('');
+  const [manualQtyInput, setManualQtyInput] = useState<string>('1');
+  const [manualPackSizeInput, setManualPackSizeInput] = useState<string>('');
+  const [manualPackCountInput, setManualPackCountInput] = useState<string>('');
+
+  const fastScanInputRef = useRef<HTMLInputElement | null>(null);
+
+  const focusScannerInput = () => {
+    window.setTimeout(() => {
+      try {
+        fastScanInputRef.current?.focus();
+      } catch {
+        // ignore focus errors
+      }
+    }, 30);
+  };
+
+  useEffect(() => {
+    if (fastEntryOpen) {
+      focusScannerInput();
+    }
+  }, [fastEntryOpen]);
+
+  const manualProductOptions = useMemo(
+    () =>
+      periodProducts.map((p) => {
+        const dept = resolveProductDepartmentForSurplus(
+          p,
+          db.productCategories || [],
+          db.departments || [],
+          activePeriodId
+        );
+        const unitLabel = String(p.unit || 'عدد');
+        return {
+          value: p.id,
+          label: `${p.name} (${unitLabel}) — ${dept.departmentName}`,
+          searchText: `${p.name || ''} ${p.code || ''} ${p.sku || ''} ${p.barcode || ''} ${p.dibalPluCode || ''} ${dept.departmentName}`,
+        };
+      }),
+    [periodProducts, db.productCategories, db.departments, activePeriodId]
+  );
+
+  const openFastEntryModal = () => {
+    setSessionItems([]);
+    setFastBarcodeInput('');
+    setLastScanFeedback(null);
+    setExpandedPackItemKey(null);
+    setManualProductId('');
+    setManualQtyInput('1');
+    setManualPackSizeInput('');
+    setManualPackCountInput('');
+    setFastEntryOpen(true);
+  };
+
+  const addOrMergeSessionItem = (params: {
+    product: Product;
+    deltaQty: number;
+    unit: string;
+    barcodeType: EndOfDaySurplusBarcodeType;
+    rawBarcode?: string;
+    packToAdd?: EndOfDaySurplusPackBreakdownItem;
+    note?: string;
+  }) => {
+    const { product, deltaQty, unit, barcodeType, rawBarcode, packToAdd, note } = params;
+    const safeDelta = roundSurplusQty(deltaQty, 3);
+    if (safeDelta <= 0) return;
+
+    const dept = resolveProductDepartmentForSurplus(
+      product,
+      db.productCategories || [],
+      db.departments || [],
+      activePeriodId
+    );
+
+    let finalTotal = safeDelta;
+
+    setSessionItems((prev) => {
+      const idx = prev.findIndex((it) => it.product.id === product.id);
+      if (idx !== -1) {
+        const existing = prev[idx];
+        const nextPackBreakdown = packToAdd
+          ? mergePackBreakdowns(existing.packBreakdown, [packToAdd])
+          : existing.packBreakdown;
+        const nextQty = roundSurplusQty(existing.qty + safeDelta, 3);
+        finalTotal = nextQty;
+        const updated: FastEntrySessionItem = {
+          ...existing,
+          qty: nextQty,
+          rawBarcode: rawBarcode || existing.rawBarcode,
+          packBreakdown: nextPackBreakdown,
+          note: note ? [existing.note, note].filter(Boolean).join(' | ') : existing.note,
+          scanCount: existing.scanCount + 1,
+          lastAddedLabel: `+${toPersianDigits(formatWithCommas(safeDelta))} ${unit}`,
+        };
+        // Move most recently scanned item to top so operator sees it immediately
+        const rest = prev.filter((_, i) => i !== idx);
+        return [updated, ...rest];
+      }
+
+      const newItem: FastEntrySessionItem = {
+        key: `${product.id}-${Date.now().toString(36)}`,
+        product,
+        departmentId: dept.departmentId,
+        departmentName: dept.departmentName,
+        unit,
+        qty: safeDelta,
+        barcodeType,
+        rawBarcode,
+        packBreakdown: packToAdd ? mergePackBreakdowns([packToAdd]) : [],
+        note: note || '',
+        scanCount: 1,
+        lastAddedLabel: `+${toPersianDigits(formatWithCommas(safeDelta))} ${unit}`,
+      };
+      return [newItem, ...prev];
+    });
+
+    setLastScanFeedback({
+      tone: 'success',
+      message: `«${product.name}» (+${toPersianDigits(formatWithCommas(safeDelta))} ${unit}${
+        packToAdd ? ` · بسته ${toPersianDigits(packToAdd.packSize)}تایی` : ''
+      }) به لیست اضافه شد — جمع: ${toPersianDigits(formatWithCommas(finalTotal))} ${unit}`,
+    });
+  };
+
+  const handleFastBarcodeScanSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const raw = fastBarcodeInput;
+    setFastBarcodeInput('');
+    focusScannerInput();
+
+    try {
+      const normalized = toEnglishDigits(String(raw || ''))
+        .replace(/[\x00-\x1F\x7F]/g, '')
+        .trim();
+      if (!normalized) return;
+
+      const parsed = parseScannedBarcode(normalized, periodProducts, barcodeSettings);
+
+      if (parsed.matchedProduct) {
+        const converted = resolveBarcodeQuantityForProduct(parsed, parsed.matchedProduct);
+        const barcodeType: EndOfDaySurplusBarcodeType =
+          parsed.type === 'weighted'
+            ? 'weighted'
+            : parsed.type === 'count'
+            ? 'count'
+            : 'simple';
+
+        const qtyToAdd = converted.suggestedQty > 0 ? converted.suggestedQty : 1;
+
+        // For count-based composite barcodes (e.g., 2-pack, 3-pack, 4-pack), auto-track packBreakdown!
+        let packToAdd: EndOfDaySurplusPackBreakdownItem | undefined;
+        if (parsed.type === 'count' && !isWeightBasedUnit(converted.unit) && qtyToAdd >= 1) {
+          packToAdd = { packSize: qtyToAdd, packCount: 1 };
+        }
+
+        addOrMergeSessionItem({
+          product: parsed.matchedProduct,
+          deltaQty: qtyToAdd,
+          unit: converted.unit,
+          barcodeType,
+          rawBarcode: parsed.rawBarcode || normalized,
+          packToAdd,
+        });
+
+        if (converted.warning) {
+          setLastScanFeedback({
+            tone: 'warning',
+            message: `«${parsed.matchedProduct.name}» اضافه شد — توجه: ${converted.warning}`,
+          });
+        }
+      } else {
+        setLastScanFeedback({
+          tone: 'error',
+          message: `بارکد «${toPersianDigits(normalized)}» در فهرست محصولات یافت نشد. می‌توانید از بخش افزودن دستی محصول را انتخاب کنید.`,
+          unknownRawBarcode: normalized,
+        });
+      }
+    } catch (err: any) {
+      console.error('[FastBarcodeScan] Parse error:', err);
+      setLastScanFeedback({
+        tone: 'error',
+        message: 'خطا در خوانش بارکد ورودی. لطفاً مجدداً اسکن کنید یا کالا را دستی انتخاب نمایید.',
+      });
+    }
+  };
+
+  const handleManualAddToSession = () => {
+    if (!manualProductId) {
+      toast.warning('ابتدا محصول را انتخاب کنید.');
+      return;
+    }
+    const product = periodProducts.find((p) => p.id === manualProductId);
+    if (!product) {
+      toast.error('محصول انتخاب‌شده یافت نشد.');
+      return;
+    }
+    const unit = String(product.unit || 'عدد').trim() || 'عدد';
+
+    const packSize = roundSurplusQty(
+      Number(toEnglishDigits(manualPackSizeInput).replace(/,/g, '')) || 0,
+      3
+    );
+    const packCount = roundSurplusQty(
+      Number(toEnglishDigits(manualPackCountInput).replace(/,/g, '')) || 0,
+      3
+    );
+
+    let qty = roundSurplusQty(
+      Number(toEnglishDigits(manualQtyInput).replace(/,/g, '')) || 0,
+      3
+    );
+    let packToAdd: EndOfDaySurplusPackBreakdownItem | undefined;
+
+    if (packSize > 0 && packCount > 0) {
+      packToAdd = { packSize, packCount };
+      qty = roundSurplusQty(packSize * packCount, 3);
+    }
+
+    if (qty <= 0) {
+      toast.error('مقدار باید بزرگ‌تر از صفر باشد.');
+      return;
+    }
+
+    addOrMergeSessionItem({
+      product,
+      deltaQty: qty,
+      unit,
+      barcodeType: 'manual',
+      rawBarcode: lastScanFeedback?.unknownRawBarcode || product.barcode || undefined,
+      packToAdd,
+    });
+
+    setManualProductId('');
+    setManualQtyInput('1');
+    setManualPackSizeInput('');
+    setManualPackCountInput('');
+    focusScannerInput();
+  };
+
+  const handleUpdateSessionItemPackBreakdown = (
+    key: string,
+    nextBreakdown: EndOfDaySurplusPackBreakdownItem[]
+  ) => {
+    setSessionItems((prev) =>
+      prev.map((it) => {
+        if (it.key !== key) return it;
+        const packSum = sumPackBreakdownQty(nextBreakdown);
+        return {
+          ...it,
+          packBreakdown: nextBreakdown,
+          qty: packSum > 0 ? packSum : it.qty,
+        };
+      })
+    );
+  };
+
+  const handleUpdateSessionItemQty = (key: string, rawVal: string) => {
+    const val = roundSurplusQty(Number(toEnglishDigits(rawVal).replace(/,/g, '')) || 0, 3);
+    setSessionItems((prev) =>
+      prev.map((it) => (it.key === key ? { ...it, qty: val } : it))
+    );
+  };
+
+  const handleCommitSessionItems = () => {
+    const validItems = sessionItems.filter((it) => it.qty > 0);
+    if (validItems.length === 0) {
+      toast.warning('حداقل یک محصول با مقدار معتبر در لیست وارد کنید.');
+      return;
+    }
+
+    const cleanRecorder = recorderName.trim() || defaultUserName;
+    const targetDate = normalizeJalaliDateStr(productionDate) || yesterdayJalali;
+    const nowIso = new Date().toISOString();
+
+    let nextRecords = [...(db.endOfDaySurplusRecords || [])];
+    let createdCount = 0;
+    let mergedCount = 0;
+
+    for (const item of validItems) {
+      // Auto-merge with existing pending_approval record for the SAME product + productionDate
+      const existingIdx = nextRecords.findIndex(
+        (r) =>
+          r &&
+          (!r.periodId || r.periodId === activePeriodId) &&
+          r.status === 'pending_approval' &&
+          r.productId === item.product.id &&
+          normalizeJalaliDateStr(r.productionDate) === targetDate
+      );
+
+      if (existingIdx !== -1) {
+        const prevRec = nextRecords[existingIdx];
+        const mergedBreakdown = mergePackBreakdowns(prevRec.packBreakdown, item.packBreakdown);
+        const mergedQty = roundSurplusQty((Number(prevRec.recordedQty) || 0) + item.qty, 3);
+        const mergedNotes = [prevRec.notes, item.note.trim()].filter(Boolean).join(' | ');
+        nextRecords[existingIdx] = {
+          ...prevRec,
+          recordedQty: mergedQty,
+          recordedBy: cleanRecorder,
+          recordedAt: nowIso,
+          rawBarcode: item.rawBarcode || prevRec.rawBarcode,
+          packBreakdown: mergedBreakdown.length > 0 ? mergedBreakdown : undefined,
+          notes: mergedNotes || undefined,
+        };
+        mergedCount += 1;
+      } else {
+        const newId = nextSimpleId(nextRecords, 'endOfDaySurplusRecords');
+        const cleanBreakdown = mergePackBreakdowns(item.packBreakdown);
+        const newRecord: EndOfDaySurplusRecord = {
+          id: newId,
+          periodId: activePeriodId,
+          branchId: activeBranchId || undefined,
+          branchName: activeBranchName || undefined,
+          productionDate: targetDate,
+          recordedDate: todayJalali,
+          recordedAt: nowIso,
+          recordedBy: cleanRecorder,
+          productId: item.product.id,
+          productName: item.product.name,
+          productCode: item.product.sku || item.product.barcode || undefined,
+          departmentId: item.departmentId,
+          departmentName: item.departmentName,
+          rawBarcode: item.rawBarcode || undefined,
+          barcodeType: item.barcodeType,
+          recordedQty: item.qty,
+          unit: item.unit,
+          packBreakdown: cleanBreakdown.length > 0 ? cleanBreakdown : undefined,
+          notes: item.note.trim() || undefined,
+          status: 'pending_approval',
+        };
+        nextRecords = [newRecord, ...nextRecords];
+        createdCount += 1;
+      }
+    }
+
+    onUpdateDb({
+      ...db,
+      endOfDaySurplusRecords: nextRecords,
+    });
+
+    setFastEntryOpen(false);
+    setSessionItems([]);
+    toast.success(
+      `${toPersianDigits(createdCount + mergedCount)} قلم مازاد پایان روز ثبت شد${
+        mergedCount > 0 ? ` (${toPersianDigits(mergedCount)} مورد با ثبت قبلی همان روز جمع شد)` : ''
+      }.`
+    );
+  };
+
+  // ==================== PACK BREAKDOWN VIEWER MODAL (On-screen only, never printed) ====================
+  const [viewingBreakdownRecord, setViewingBreakdownRecord] =
+    useState<EndOfDaySurplusRecord | null>(null);
+
+  // ==================== EDIT RECORD MODAL (Pre-approval OR authorized post-approval) ====================
+  const [editingRecord, setEditingRecord] = useState<EndOfDaySurplusRecord | null>(null);
+  const [editQty, setEditQty] = useState<string>('');
+  const [editApprovedQty, setEditApprovedQty] = useState<string>('');
+  const [editDate, setEditDate] = useState<string>('');
+  const [editNote, setEditNote] = useState<string>('');
+  const [editApprovalNote, setEditApprovalNote] = useState<string>('');
+  const [editPackBreakdown, setEditPackBreakdown] = useState<EndOfDaySurplusPackBreakdownItem[]>(
+    []
+  );
+
+  const openEditRecordModal = (rec: EndOfDaySurplusRecord) => {
+    if (rec.status !== 'pending_approval' && !canManageApproved) {
+      toast.error('شما مجوز ویرایش رکوردهای تأییدشده یا ردشده را ندارید.');
+      return;
+    }
+    setEditingRecord(rec);
+    setEditQty(String(rec.recordedQty));
+    setEditApprovedQty(String(rec.approvedQty ?? rec.recordedQty));
+    setEditDate(rec.productionDate);
+    setEditNote(rec.notes || '');
+    setEditApprovalNote(rec.approvalNote || '');
+    setEditPackBreakdown(
+      Array.isArray(rec.packBreakdown) ? rec.packBreakdown.map((b) => ({ ...b })) : []
+    );
+  };
+
+  const handleSaveEditModal = () => {
+    if (!editingRecord) return;
+    const nextRecordedQty = roundSurplusQty(
+      Number(toEnglishDigits(editQty).replace(/,/g, '')) || 0,
+      3
+    );
+    const nextApprovedQty =
+      editingRecord.status === 'approved'
+        ? roundSurplusQty(
+            Number(toEnglishDigits(editApprovedQty).replace(/,/g, '')) || 0,
+            3
+          )
+        : undefined;
+
+    const res = updateSurplusRecordInDb({
+      db,
+      recordId: editingRecord.id,
+      recordedQty: nextRecordedQty,
+      approvedQty: nextApprovedQty,
+      packBreakdown: editPackBreakdown,
+      productionDate: editDate,
+      notes: editNote,
+      approvalNote: editApprovalNote,
+      actorName: defaultUserName,
+      activePeriodId,
+    });
+
+    if (!res.success) {
+      toast.error(res.error || 'خطا در ویرایش رکورد مازاد.');
+      return;
+    }
+
+    onUpdateDb({
+      ...db,
+      endOfDaySurplusRecords: res.updatedSurplusRecords,
+      dailyDepartmentOrders: res.updatedDailyOrders,
+    });
+    setEditingRecord(null);
+    toast.success(`رکورد «${editingRecord.productName}» با موفقیت بروزرسانی شد.`);
+  };
+
+  // ==================== REVERT / DELETE CONFIRMATION MODALS ====================
+  const [revertingRecord, setRevertingRecord] = useState<EndOfDaySurplusRecord | null>(null);
+  const [deletingRecord, setDeletingRecord] = useState<EndOfDaySurplusRecord | null>(null);
+
+  const handleConfirmRevert = () => {
+    if (!revertingRecord) return;
+    if (!canManageApproved) {
+      toast.error('مجوز برگشت از تأیید برای حساب کاربری شما فعال نیست.');
+      return;
+    }
+    const res = revertApprovedSurplusRecord({
+      db,
+      recordId: revertingRecord.id,
+      revertedBy: defaultUserName,
+    });
+    if (!res.success) {
+      toast.error(res.error || 'خطا در برگشت از تأیید.');
+      return;
+    }
+    onUpdateDb({
+      ...db,
+      endOfDaySurplusRecords: res.updatedSurplusRecords,
+      dailyDepartmentOrders: res.updatedDailyOrders,
+    });
+    toast.success(
+      `رکورد «${revertingRecord.productName}» به وضعیت «در انتظار تأیید» بازگردانده شد و آماده ویرایش یا حذف است.`
+    );
+    setRevertingRecord(null);
+  };
+
+  const handleConfirmDelete = () => {
+    if (!deletingRecord) return;
+    if (deletingRecord.status !== 'pending_approval' && !canManageApproved) {
+      toast.error('مجوز حذف رکوردهای تأییدشده برای شما فعال نیست.');
+      return;
+    }
+    const res = deleteSurplusRecordInDb({
+      db,
+      recordId: deletingRecord.id,
+    });
+    if (!res.success) {
+      toast.error('خطا در حذف رکورد.');
+      return;
+    }
+    onUpdateDb({
+      ...db,
+      endOfDaySurplusRecords: res.updatedSurplusRecords,
+      dailyDepartmentOrders: res.updatedDailyOrders,
+    });
+    toast.success(`رکورد «${deletingRecord.productName}» به‌طور کامل حذف شد.`);
+    setDeletingRecord(null);
+  };
+
+  // Quick +/- increment on existing pending row
+  const handleQuickAdjustPendingRow = (rec: EndOfDaySurplusRecord, delta: number) => {
+    if (rec.status !== 'pending_approval') return;
+    const nextQty = roundSurplusQty((Number(rec.recordedQty) || 0) + delta, 3);
+    if (nextQty <= 0) {
+      toast.warning('مقدار نمی‌تواند صفر یا منفی شود. برای حذف از دکمه حذف استفاده کنید.');
+      return;
+    }
+    const updated = (db.endOfDaySurplusRecords || []).map((r) =>
+      r.id === rec.id
+        ? { ...r, recordedQty: nextQty, recordedAt: new Date().toISOString() }
+        : r
+    );
+    onUpdateDb({ ...db, endOfDaySurplusRecords: updated });
+  };
 
   // ==================== SUPERVISOR APPROVAL STATE ====================
   const [approvalDateFilter, setApprovalDateFilter] = useState<string>('');
@@ -326,7 +1067,9 @@ export default function EndOfDaySurplusWasteTab({
 
   // ==================== HISTORY / REPORT STATE ====================
   const [historyDateFilter, setHistoryDateFilter] = useState<string>('');
-  const [historyStatusFilter, setHistoryStatusFilter] = useState<'all' | EndOfDaySurplusStatus>('all');
+  const [historyStatusFilter, setHistoryStatusFilter] = useState<'all' | EndOfDaySurplusStatus>(
+    'all'
+  );
   const [historyDeptFilter, setHistoryDeptFilter] = useState<string>('all');
   const [historySearch, setHistorySearch] = useState<string>('');
 
@@ -357,7 +1100,6 @@ export default function EndOfDaySurplusWasteTab({
     });
   }, [periodRecords, historyDateFilter, historyStatusFilter, historyDeptFilter, historySearch]);
 
-  // Department-level summary of approved returned waste in History view
   const historyDeptSummaries = useMemo(() => {
     const map = new Map<
       string,
@@ -385,7 +1127,6 @@ export default function EndOfDaySurplusWasteTab({
     return Array.from(map.values()).sort((a, b) => b.count - a.count);
   }, [filteredHistoryRecords]);
 
-  // Department options for filters
   const departmentFilterOptions = useMemo(() => {
     const map = new Map<string, string>();
     periodDepartments.forEach((d) => map.set(d.id, d.name));
@@ -397,7 +1138,6 @@ export default function EndOfDaySurplusWasteTab({
     return Array.from(map.entries()).map(([id, name]) => ({ id, name }));
   }, [periodDepartments, periodRecords]);
 
-  // KPI strip summary
   const kpiSummary = useMemo(() => {
     const todayApproved = approvedRecordsAll.filter(
       (r) => r.approvedDateShamsi === todayJalali
@@ -406,7 +1146,10 @@ export default function EndOfDaySurplusWasteTab({
     const unitTotalsPending: Record<string, number> = {};
     for (const r of pendingRecordsAll) {
       const u = r.unit || 'عدد';
-      unitTotalsPending[u] = roundSurplusQty((unitTotalsPending[u] || 0) + (Number(r.recordedQty) || 0), 3);
+      unitTotalsPending[u] = roundSurplusQty(
+        (unitTotalsPending[u] || 0) + (Number(r.recordedQty) || 0),
+        3
+      );
     }
     const pendingUnitSummary =
       Object.entries(unitTotalsPending)
@@ -436,277 +1179,7 @@ export default function EndOfDaySurplusWasteTab({
     };
   }, [pendingRecordsAll, approvedRecordsAll, todayJalali, entryDatePendingRecords]);
 
-  // ==================== BARCODE PARSING & ENTRY HANDLERS ====================
-  const processBarcodeCode = (rawInput: string, source: 'scanner_or_manual') => {
-    const normalized = toEnglishDigits(rawInput).trim();
-    if (!normalized) {
-      toast.warning('لطفاً بارکد معتبر وارد یا اسکن کنید.');
-      return;
-    }
-
-    const parsed = parseScannedBarcode(normalized, periodProducts, barcodeSettings);
-
-    if (parsed.matchedProduct) {
-      const converted = resolveBarcodeQuantityForProduct(parsed, parsed.matchedProduct);
-      const barcodeType: EndOfDaySurplusBarcodeType =
-        parsed.type === 'weighted'
-          ? 'weighted'
-          : parsed.type === 'count'
-          ? 'count'
-          : 'simple';
-
-      setActiveScan({
-        source,
-        rawBarcode: parsed.rawBarcode,
-        parsed,
-        barcodeType,
-        product: parsed.matchedProduct,
-        qtyInput: String(converted.suggestedQty),
-        unit: converted.unit,
-        extractedBarcodeValue: converted.extractedBarcodeValue,
-        extractedLabel: converted.extractedLabel,
-        conversionNote: converted.conversionNote,
-        warning: converted.warning,
-        note: '',
-      });
-    } else {
-      const variableHint =
-        parsed.type === 'weighted'
-          ? `الگوی بارکد وزنی تشخیص داده شد (${toPersianDigits(parsed.extractedWeightGram || 0)} گرم، کد کالا: ${toPersianDigits(parsed.itemCode || '')}) اما کالای متناظر در فهرست محصولات یافت نشد.`
-          : parsed.type === 'count'
-          ? `الگوی بارکد تعدادی تشخیص داده شد (${toPersianDigits(parsed.extractedCount || 0)} عدد، کد کالا: ${toPersianDigits(parsed.itemCode || '')}) اما کالای متناظر در فهرست محصولات یافت نشد.`
-          : parsed.error || 'کالایی با این بارکد در سیستم یافت نشد.';
-
-      setActiveScan({
-        source,
-        rawBarcode: parsed.rawBarcode || normalized,
-        parsed,
-        barcodeType:
-          parsed.type === 'weighted'
-            ? 'weighted'
-            : parsed.type === 'count'
-            ? 'count'
-            : 'simple',
-        product: undefined,
-        qtyInput:
-          parsed.type === 'weighted' && parsed.extractedWeightKg
-            ? String(parsed.extractedWeightKg)
-            : parsed.type === 'count' && parsed.extractedCount
-            ? String(parsed.extractedCount)
-            : '1',
-        unit: 'عدد',
-        extractedBarcodeValue:
-          parsed.type === 'weighted'
-            ? parsed.extractedWeightKg
-            : parsed.type === 'count'
-            ? parsed.extractedCount
-            : undefined,
-        error: variableHint,
-        note: '',
-      });
-    }
-  };
-
-  const handleManualBarcodeSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!manualBarcodeInput.trim()) return;
-    processBarcodeCode(manualBarcodeInput, 'scanner_or_manual');
-    setManualBarcodeInput('');
-  };
-
-  const handleSelectManualProduct = (product: Product, preserveRawBarcode?: string) => {
-    const unit = (product.unit || 'عدد').trim() || 'عدد';
-
-    // If attaching a product to an unknown variable barcode, apply conversion automatically!
-    if (activeScan && preserveRawBarcode && activeScan.parsed) {
-      const converted = resolveBarcodeQuantityForProduct(activeScan.parsed, product);
-      setActiveScan({
-        ...activeScan,
-        product,
-        unit: converted.unit,
-        qtyInput: String(converted.suggestedQty),
-        extractedBarcodeValue: converted.extractedBarcodeValue,
-        extractedLabel: converted.extractedLabel,
-        conversionNote: converted.conversionNote,
-        warning: converted.warning,
-        error: undefined,
-      });
-    } else {
-      setActiveScan({
-        source: 'product_search',
-        rawBarcode: preserveRawBarcode || product.barcode || undefined,
-        barcodeType: 'manual',
-        product,
-        qtyInput: isKilogramUnit(unit) ? '0.5' : isGramUnit(unit) ? '250' : '1',
-        unit,
-        extractedLabel: 'انتخاب دستی از فهرست کالاها',
-        note: '',
-      });
-    }
-
-    setProductSearchQuery('');
-    setShowProductSearchDropdown(false);
-  };
-
-  const adjustActiveScanQty = (delta: number) => {
-    setActiveScan((prev) => {
-      if (!prev) return null;
-      const cur = Number(toEnglishDigits(prev.qtyInput).replace(/,/g, '')) || 0;
-      const next = roundSurplusQty(Math.max(0, cur + delta), 3);
-      return { ...prev, qtyInput: String(next) };
-    });
-  };
-
-  const commitActiveScan = (mode: 'create' | 'merge' | 'replace') => {
-    if (!activeScan?.product) {
-      toast.error('ابتدا محصول معتبر را انتخاب کنید.');
-      return;
-    }
-    const parsedQty = roundSurplusQty(
-      Number(toEnglishDigits(activeScan.qtyInput).replace(/,/g, '')) || 0,
-      3
-    );
-    if (parsedQty <= 0) {
-      toast.error('مقدار برگشتی باید بزرگ‌تر از صفر باشد.');
-      return;
-    }
-
-    const cleanRecorder = recorderName.trim() || defaultUserName;
-    const targetDate = normalizeJalaliDateStr(productionDate) || yesterdayJalali;
-    const allSurplus = [...(db.endOfDaySurplusRecords || [])];
-
-    if ((mode === 'merge' || mode === 'replace') && existingDuplicatePending) {
-      const idx = allSurplus.findIndex((r) => r.id === existingDuplicatePending.id);
-      if (idx !== -1) {
-        const prevRec = allSurplus[idx];
-        const nextQty =
-          mode === 'merge'
-            ? roundSurplusQty((Number(prevRec.recordedQty) || 0) + parsedQty, 3)
-            : parsedQty;
-        const mergedNote = [prevRec.notes, activeScan.note.trim()].filter(Boolean).join(' | ');
-        allSurplus[idx] = {
-          ...prevRec,
-          recordedQty: nextQty,
-          recordedBy: cleanRecorder,
-          recordedAt: new Date().toISOString(),
-          rawBarcode: activeScan.rawBarcode || prevRec.rawBarcode,
-          notes: mergedNote || undefined,
-        };
-        onUpdateDb({
-          ...db,
-          endOfDaySurplusRecords: allSurplus,
-        });
-        toast.success(
-          mode === 'merge'
-            ? `مقدار «${activeScan.product.name}» با ردیف قبلی جمع شد (جمع جدید: ${toPersianDigits(formatWithCommas(nextQty))} ${prevRec.unit}).`
-            : `مقدار «${activeScan.product.name}» به ${toPersianDigits(formatWithCommas(nextQty))} ${prevRec.unit} جایگزین شد.`
-        );
-        setActiveScan(null);
-        return;
-      }
-    }
-
-    // Create new pending record
-    const dept = resolveProductDepartmentForSurplus(
-      activeScan.product,
-      db.productCategories || [],
-      db.departments || [],
-      activePeriodId
-    );
-    const newId = nextSimpleId(allSurplus, 'endOfDaySurplusRecords');
-    const newRecord: EndOfDaySurplusRecord = {
-      id: newId,
-      periodId: activePeriodId,
-      branchId: activeBranchId || undefined,
-      branchName: activeBranchName || undefined,
-      productionDate: targetDate,
-      recordedDate: todayJalali,
-      recordedAt: new Date().toISOString(),
-      recordedBy: cleanRecorder,
-      productId: activeScan.product.id,
-      productName: activeScan.product.name,
-      productCode: activeScan.product.sku || activeScan.product.barcode || undefined,
-      departmentId: dept.departmentId,
-      departmentName: dept.departmentName,
-      rawBarcode: activeScan.rawBarcode || undefined,
-      barcodeType: activeScan.barcodeType,
-      extractedBarcodeValue: activeScan.extractedBarcodeValue,
-      recordedQty: parsedQty,
-      unit: activeScan.unit || activeScan.product.unit || 'عدد',
-      notes: activeScan.note.trim() || undefined,
-      status: 'pending_approval',
-    };
-
-    onUpdateDb({
-      ...db,
-      endOfDaySurplusRecords: [newRecord, ...allSurplus],
-    });
-    toast.success(
-      `«${newRecord.productName}» (${toPersianDigits(formatWithCommas(newRecord.recordedQty))} ${newRecord.unit}) به فهرست مازاد اضافه شد.`
-    );
-    setActiveScan(null);
-  };
-
-  // Quick +/- increment on existing pending row
-  const handleQuickAdjustPendingRow = (rec: EndOfDaySurplusRecord, delta: number) => {
-    if (rec.status !== 'pending_approval') return;
-    const nextQty = roundSurplusQty((Number(rec.recordedQty) || 0) + delta, 3);
-    if (nextQty <= 0) {
-      toast.warning('مقدار نمی‌تواند صفر یا منفی شود. برای حذف از دکمه حذف استفاده کنید.');
-      return;
-    }
-    const updated = (db.endOfDaySurplusRecords || []).map((r) =>
-      r.id === rec.id
-        ? { ...r, recordedQty: nextQty, recordedAt: new Date().toISOString() }
-        : r
-    );
-    onUpdateDb({ ...db, endOfDaySurplusRecords: updated });
-  };
-
-  const handleStartEditRow = (rec: EndOfDaySurplusRecord) => {
-    if (rec.status !== 'pending_approval') return;
-    setEditingRowId(rec.id);
-    setEditingRowQty(String(rec.recordedQty));
-    setEditingRowNote(rec.notes || '');
-  };
-
-  const handleSaveEditRow = (rec: EndOfDaySurplusRecord) => {
-    const nextQty = roundSurplusQty(
-      Number(toEnglishDigits(editingRowQty).replace(/,/g, '')) || 0,
-      3
-    );
-    if (nextQty <= 0) {
-      toast.error('مقدار باید بزرگ‌تر از صفر باشد.');
-      return;
-    }
-    const updated = (db.endOfDaySurplusRecords || []).map((r) =>
-      r.id === rec.id
-        ? {
-            ...r,
-            recordedQty: nextQty,
-            notes: editingRowNote.trim() || undefined,
-          }
-        : r
-    );
-    onUpdateDb({ ...db, endOfDaySurplusRecords: updated });
-    setEditingRowId(null);
-    toast.success('ردیف مازاد بروزرسانی شد.');
-  };
-
-  const handleDeletePendingRow = (rec: EndOfDaySurplusRecord) => {
-    if (rec.status !== 'pending_approval') {
-      toast.error('رکورد تأییدشده قابل حذف نیست.');
-      return;
-    }
-    onUpdateDb({
-      ...db,
-      endOfDaySurplusRecords: (db.endOfDaySurplusRecords || []).filter((r) => r.id !== rec.id),
-    });
-    setConfirmDeleteId(null);
-    toast.success(`ردیف «${rec.productName}» حذف شد.`);
-  };
-
-  // ==================== SUPERVISOR APPROVAL HANDLERS ====================
+  // ==================== APPROVAL HANDLERS ====================
   const getApprovalDraft = (rec: EndOfDaySurplusRecord) => {
     return (
       approvalDrafts[rec.id] || {
@@ -752,7 +1225,7 @@ export default function EndOfDaySurplusWasteTab({
     });
 
     if (!res.success) {
-      toast.error(res.error || 'خطا در ثبت ضایعات برگشتی به تولید.');
+      toast.error(res.error || 'خطا در تأیید مازاد پایان روز.');
       return;
     }
 
@@ -769,7 +1242,7 @@ export default function EndOfDaySurplusWasteTab({
     });
 
     toast.success(
-      `ضایعات برگشتی «${rec.productName}» (${toPersianDigits(formatWithCommas(finalQty))} ${rec.unit}) تأیید و در سفارش روزانه ${toPersianDigits(res.linkedOrderNumber || '')} (دپارتمان ${rec.departmentName}) ثبت شد.`
+      `مازاد «${rec.productName}» (${toPersianDigits(formatWithCommas(finalQty))} ${rec.unit}) تأیید و در گزارش تولید روزانه (${rec.departmentName}) درج شد.`
     );
   };
 
@@ -826,8 +1299,8 @@ export default function EndOfDaySurplusWasteTab({
       onUpdateDb(workingDb);
       setSelectedPendingIds({});
       toast.success(
-        `${toPersianDigits(approvedCount)} ردیف مازاد تأیید و به‌عنوان ضایعات برگشتی به دپارتمان‌های تولید ثبت شد.${
-          skippedCount > 0 ? ` (${toPersianDigits(skippedCount)} مورد نامعتبر/تکراری رد شد)` : ''
+        `${toPersianDigits(approvedCount)} ردیف مازاد تأیید و در گزارش تولید روزانه ثبت شد.${
+          skippedCount > 0 ? ` (${toPersianDigits(skippedCount)} مورد رد شد)` : ''
         }`
       );
     } else {
@@ -852,7 +1325,213 @@ export default function EndOfDaySurplusWasteTab({
     onUpdateDb({ ...db, endOfDaySurplusRecords: updated });
     setRejectingId(null);
     setRejectReason('');
-    toast.info(`ردیف «${rec.productName}» رد شد و در ضایعات تولید ثبت نگردید.`);
+    toast.info(`ردیف «${rec.productName}» رد شد.`);
+  };
+
+  // ==================== REPORTS: 80mm THERMAL PRINT, A4 PRINT & EXCEL ====================
+  // NOTE: Per user requirement, printed reports show ONLY aggregated totals per product
+  // and NEVER include pack breakdown details.
+  const buildAggregatedReportGroups = (records: EndOfDaySurplusRecord[]) => {
+    const deptMap = new Map<
+      string,
+      {
+        departmentName: string;
+        products: Map<
+          string,
+          { productName: string; unit: string; qty: number; statusLabel: string }
+        >;
+        qtyByUnit: Record<string, number>;
+      }
+    >();
+    const grandByUnit: Record<string, number> = {};
+
+    for (const r of records) {
+      if (r.status === 'rejected') continue;
+      const qty = roundSurplusQty(
+        Number(r.status === 'approved' ? r.approvedQty ?? r.recordedQty : r.recordedQty) || 0,
+        3
+      );
+      if (qty <= 0) continue;
+      const unit = String(r.unit || 'عدد').trim() || 'عدد';
+      const dKey = r.departmentId || 'unassigned';
+      const dName = r.departmentName || 'دپارتمان تعیین‌نشده';
+      const dept = deptMap.get(dKey) || {
+        departmentName: dName,
+        products: new Map(),
+        qtyByUnit: {},
+      };
+      const pKey = `${r.productId}::${unit}`;
+      const existing = dept.products.get(pKey);
+      if (existing) {
+        existing.qty = roundSurplusQty(existing.qty + qty, 3);
+      } else {
+        dept.products.set(pKey, {
+          productName: r.productName,
+          unit,
+          qty,
+          statusLabel: r.status === 'approved' ? 'تأییدشده' : 'در انتظار',
+        });
+      }
+      dept.qtyByUnit[unit] = roundSurplusQty((dept.qtyByUnit[unit] || 0) + qty, 3);
+      grandByUnit[unit] = roundSurplusQty((grandByUnit[unit] || 0) + qty, 3);
+      deptMap.set(dKey, dept);
+    }
+
+    return {
+      groups: Array.from(deptMap.values()).map((g) => ({
+        departmentName: g.departmentName,
+        products: Array.from(g.products.values()).sort((a, b) =>
+          a.productName.localeCompare(b.productName, 'fa')
+        ),
+        qtyByUnit: g.qtyByUnit,
+      })),
+      grandByUnit,
+    };
+  };
+
+  const handlePrintThermalReport = (records: EndOfDaySurplusRecord[], reportDateLabel: string) => {
+    const { groups, grandByUnit } = buildAggregatedReportGroups(records);
+    if (groups.length === 0) {
+      toast.warning('موردی برای چاپ در این فهرست وجود ندارد.');
+      return;
+    }
+
+    const orgTitle = activeBranchName ? `گاتان — ${activeBranchName}` : 'مجموعه گاتان';
+    const nowTs = getNowJalaliTimestampStr();
+
+    const sectionsHtml = groups
+      .map((g) => {
+        const rowsHtml = g.products
+          .map(
+            (p, idx) => `
+            <tr>
+              <td style="text-align:center; width:16px; font-weight:800;">${toPersianDigits(idx + 1)}</td>
+              <td style="font-weight:800; font-size:10px;">${escapeHtml(p.productName)}</td>
+              <td style="text-align:center; font-weight:900; font-size:10.5px; white-space:nowrap;">
+                ${toPersianDigits(formatWithCommas(p.qty))} ${escapeHtml(p.unit)}
+              </td>
+            </tr>`
+          )
+          .join('');
+        const deptSumStr = Object.entries(g.qtyByUnit)
+          .map(([u, q]) => `${toPersianDigits(formatWithCommas(q))} ${escapeHtml(u)}`)
+          .join(' · ');
+        return `
+          <div class="t-avoid-break" style="margin-top:6px;">
+            <div class="t-bar" style="font-size:10.5px; display:flex; justify-content:space-between; padding:3px 6px;">
+              <span>${escapeHtml(g.departmentName)}</span>
+              <span>${toPersianDigits(g.products.length)} قلم</span>
+            </div>
+            <table class="t-table" style="margin:3px 0 2px 0;">
+              <thead>
+                <tr>
+                  <th style="text-align:center; width:16px;">#</th>
+                  <th>نام محصول</th>
+                  <th style="text-align:center;">جمع مازاد</th>
+                </tr>
+              </thead>
+              <tbody>${rowsHtml}</tbody>
+            </table>
+            <div style="font-size:9px; font-weight:800; text-align:left; margin-top:1px;">
+              جمع دپارتمان: ${deptSumStr}
+            </div>
+          </div>
+        `;
+      })
+      .join('');
+
+    const grandStr = Object.entries(grandByUnit)
+      .map(([u, q]) => `${toPersianDigits(formatWithCommas(q))} ${escapeHtml(u)}`)
+      .join(' · ');
+
+    const html = `
+      <div class="t-center">
+        <div style="font-size:13px; font-weight:900;">گاتان · GATTAN</div>
+        <div style="font-size:9.5px; font-weight:700;">${escapeHtml(orgTitle)}</div>
+      </div>
+      <div class="t-bar" style="font-size:11px; margin-top:4px;">گزارش مازاد پایان روز و ضایعات برگشتی</div>
+      <div class="t-box" style="margin-top:4px; font-size:9.5px;">
+        <div class="t-kv"><span>تاریخ تولید:</span><strong>${escapeHtml(toPersianDigits(reportDateLabel))}</strong></div>
+        <div class="t-kv"><span>جمع کل:</span><strong>${grandStr}</strong></div>
+        <div class="t-kv"><span>تهیه‌کننده:</span><strong>${escapeHtml(defaultUserName)}</strong></div>
+      </div>
+      ${sectionsHtml}
+      <div class="t-divider-double" style="margin-top:7px;"></div>
+      <div class="t-kv" style="font-size:8.8px; margin-top:4px;">
+        <span>ثبت‌کننده: ..............</span>
+        <span>سرپرست: ..............</span>
+      </div>
+      <div class="t-center" style="font-size:8px; margin-top:5px;">چاپ: ${toPersianDigits(nowTs)}</div>
+    `;
+
+    printThermalReceipt(`فیش مازاد پایان روز — ${toPersianDigits(reportDateLabel)}`, html, 80);
+  };
+
+  const handlePrintA4Report = (records: EndOfDaySurplusRecord[], reportDateLabel: string) => {
+    const { groups, grandByUnit } = buildAggregatedReportGroups(records);
+    if (groups.length === 0) {
+      toast.warning('موردی برای چاپ در این فهرست وجود ندارد.');
+      return;
+    }
+
+    const orgTitle = activeBranchName ? `مجموعه گاتان — ${activeBranchName}` : 'مجموعه گاتان';
+    const grandStr = Object.entries(grandByUnit)
+      .map(([u, q]) => `${toPersianDigits(formatWithCommas(q))} ${escapeHtml(u)}`)
+      .join(' · ');
+
+    const sectionsHtml = groups
+      .map((g) => {
+        const rowsHtml = g.products
+          .map(
+            (p, idx) => `
+            <tr>
+              <td style="text-align:center; width:36px; font-weight:700;">${toPersianDigits(idx + 1)}</td>
+              <td style="font-weight:800;">${escapeHtml(p.productName)}</td>
+              <td style="text-align:center; font-weight:900;">${toPersianDigits(formatWithCommas(p.qty))} ${escapeHtml(p.unit)}</td>
+              <td style="text-align:center; width:90px;">${escapeHtml(p.statusLabel)}</td>
+            </tr>`
+          )
+          .join('');
+        const deptSumStr = Object.entries(g.qtyByUnit)
+          .map(([u, q]) => `${toPersianDigits(formatWithCommas(q))} ${escapeHtml(u)}`)
+          .join(' · ');
+        return `
+          <div style="margin-bottom:14px; page-break-inside:avoid; border:1px solid #cbd5e1; border-radius:8px; overflow:hidden;">
+            <div style="background:#0f172a; color:#fff; padding:6px 10px; display:flex; justify-content:space-between; font-size:11px; font-weight:800;">
+              <span>دپارتمان: ${escapeHtml(g.departmentName)}</span>
+              <span>جمع: ${deptSumStr}</span>
+            </div>
+            <table style="margin-bottom:0;">
+              <thead>
+                <tr>
+                  <th style="text-align:center; width:36px;">ردیف</th>
+                  <th>نام محصول</th>
+                  <th style="text-align:center; width:130px;">جمع کل مازاد</th>
+                  <th style="text-align:center; width:90px;">وضعیت</th>
+                </tr>
+              </thead>
+              <tbody>${rowsHtml}</tbody>
+            </table>
+          </div>
+        `;
+      })
+      .join('');
+
+    const html = `
+      <div style="margin-bottom:12px; padding:10px 12px; border:1.5px solid #0f172a; border-radius:8px; background:#f8fafc;">
+        <div style="display:flex; justify-content:space-between; align-items:center; border-bottom:1px dashed #cbd5e1; padding-bottom:6px; margin-bottom:6px;">
+          <div style="font-size:13px; font-weight:900;">${escapeHtml(orgTitle)}</div>
+          <div style="font-size:11px; font-weight:800;">گزارش مازاد پایان روز و ضایعات برگشتی</div>
+        </div>
+        <div style="display:flex; justify-content:space-between; font-size:10.5px;">
+          <span>تاریخ تولید: <strong>${escapeHtml(toPersianDigits(reportDateLabel))}</strong></span>
+          <span>جمع کل: <strong>${grandStr}</strong></span>
+        </div>
+      </div>
+      ${sectionsHtml}
+    `;
+
+    printElement(`گزارش مازاد پایان روز — ${toPersianDigits(reportDateLabel)}`, html);
   };
 
   const handleExportHistoryExcel = () => {
@@ -863,16 +1542,15 @@ export default function EndOfDaySurplusWasteTab({
       'محصول': r.productName,
       'کد محصول': r.productCode || '',
       'دپارتمان تولید': r.departmentName,
-      'نوع بارکد': BARCODE_TYPE_META[r.barcodeType]?.label || r.barcodeType,
+      'نوع بارکد': getBarcodeTypeMeta(r.barcodeType).label,
       'بارکد اسکن‌شده': r.rawBarcode || '',
       'مقدار ثبت پرسنل': r.recordedQty,
       'مقدار تأیید سرپرست': r.approvedQty ?? '',
       'واحد': r.unit,
-      'وضعیت': STATUS_META[r.status]?.label || r.status,
+      'وضعیت': getStatusMeta(r.status).label,
       'ثبت‌کننده': r.recordedBy,
       'تأییدکننده': r.approvedBy || '',
       'تاریخ تأیید': r.approvedDateShamsi || '',
-      'شماره سفارش تولید متصل': r.linkedDailyOrderNumber || '',
       'یادداشت پرسنل': r.notes || '',
       'توضیح سرپرست': r.approvalNote || '',
     }));
@@ -926,7 +1604,7 @@ export default function EndOfDaySurplusWasteTab({
             tone: 'info',
           },
           {
-            label: 'تأییدشده در دوره (ضایعات برگشتی)',
+            label: 'تأییدشده در دوره (مازاد برگشتی)',
             value: toPersianDigits(kpiSummary.approvedCount),
             sublabel: kpiSummary.approvedUnitSummary,
             tone: 'default',
@@ -934,13 +1612,15 @@ export default function EndOfDaySurplusWasteTab({
           {
             label: 'تأییدشده امروز',
             value: toPersianDigits(kpiSummary.todayApproved),
-            sublabel: activePeriodName ? `دوره: ${activePeriodName}` : `امروز: ${toPersianDigits(todayJalali)}`,
+            sublabel: activePeriodName
+              ? `دوره: ${activePeriodName}`
+              : `امروز: ${toPersianDigits(todayJalali)}`,
             tone: 'success',
           },
         ]}
       />
 
-      {/* Sub-view Switcher (3 Clear Workflow Steps) */}
+      {/* Sub-view Switcher */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 pb-3.5">
         <div className="grid grid-cols-1 sm:inline-flex gap-2 bg-slate-100 dark:bg-slate-950 p-1.5 rounded-2xl border border-slate-200 dark:border-slate-800">
           <button
@@ -971,7 +1651,7 @@ export default function EndOfDaySurplusWasteTab({
             }`}
           >
             <ClipboardCheck className="w-4 h-4 shrink-0" />
-            <span>تأیید و ثبت ضایعات تولید</span>
+            <span>تأیید و ثبت مازاد تولید</span>
             {pendingRecordsAll.length > 0 && (
               <span className="px-2 py-0.5 text-[10.5px] font-black rounded-md bg-rose-600 text-white tabular-nums">
                 {toPersianDigits(pendingRecordsAll.length)}
@@ -989,7 +1669,7 @@ export default function EndOfDaySurplusWasteTab({
             }`}
           >
             <History className="w-4 h-4 shrink-0" />
-            <span>سوابق و گزارش ضایعات برگشتی</span>
+            <span>سوابق و گزارش مازاد</span>
           </button>
         </div>
 
@@ -1000,19 +1680,19 @@ export default function EndOfDaySurplusWasteTab({
             onClick={onNavigateToDailyOrders}
             icon={<ArrowRight className="w-4 h-4" />}
           >
-            مشاهده فرم سفارش روزانه دپارتمان‌ها
+            مشاهده گزارش سفارش روزانه دپارتمان‌ها
           </ErpButton>
         )}
       </div>
 
       {/* =================================================================== */}
-      {/* SUB-VIEW 1: START-OF-DAY SURPLUS ENTRY (ثبت مازاد پایان روز قبل)   */}
+      {/* SUB-VIEW 1: START-OF-DAY SURPLUS ENTRY                              */}
       {/* =================================================================== */}
       {subView === 'entry' && (
-        <div className="space-y-5">
-          {/* Context Header Bar: Production Date + Recorder */}
+        <div className="space-y-4">
+          {/* Context Header + Primary «افزودن ثبت مازاد پایان روز» Button */}
           <div className="p-3.5 sm:p-4 rounded-2xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 grid grid-cols-1 md:grid-cols-12 gap-3.5 items-end">
-            <div className="md:col-span-5 space-y-1.5">
+            <div className="md:col-span-4 space-y-1.5">
               <div className="flex items-center justify-between gap-2">
                 <label className="text-xs font-black text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
                   <Calendar className="w-3.5 h-3.5 text-rose-500" />
@@ -1028,7 +1708,7 @@ export default function EndOfDaySurplusWasteTab({
                         : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-100'
                     }`}
                   >
-                    دیروز ({toPersianDigits(yesterdayJalali)})
+                    دیروز
                   </button>
                   <button
                     type="button"
@@ -1060,652 +1740,211 @@ export default function EndOfDaySurplusWasteTab({
               />
             </div>
 
-            <div className="md:col-span-3 flex flex-col justify-end text-[11px] text-slate-500 dark:text-slate-400 bg-white dark:bg-slate-900 px-3 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800">
-              <div className="font-bold text-slate-700 dark:text-slate-200">
-                {activeBranchName ? `شعبه: ${activeBranchName}` : 'فروشگاه گاتان'}
-              </div>
-              <div className="mt-0.5">
-                تاریخ ثبت امروز: <strong className="tabular-nums">{toPersianDigits(todayJalali)}</strong>
-              </div>
+            <div className="md:col-span-4 flex flex-wrap items-center justify-end gap-2">
+              <ErpButton
+                variant="primary"
+                size="md"
+                onClick={openFastEntryModal}
+                icon={<Plus className="w-4 h-4" />}
+              >
+                افزودن ثبت مازاد پایان روز
+              </ErpButton>
             </div>
           </div>
 
-          {/* Main 2-Column Responsive Workspace (Scanner + Active Scan / List) */}
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-            {/* Right/Top Column (Mobile First): Hardware/Manual Input + Active Scan Confirmation */}
-            <div className="lg:col-span-6 space-y-4">
-              {/* Hardware Scanner / Manual Barcode Entry + Manual Product Search */}
-              <div className="p-3.5 sm:p-4 rounded-2xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 space-y-3">
-                <form onSubmit={handleManualBarcodeSubmit} className="space-y-1.5">
-                  <label className="text-xs font-black text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
-                    <ScanBarcode className="w-4 h-4 text-rose-500" />
-                    <span>ورود دستی بارکد یا اسکن با بارکدخوان سخت‌افزاری</span>
-                  </label>
-                  <div className="flex gap-2">
-                    <input
-                      ref={manualInputRef}
-                      type="text"
-                      dir="ltr"
-                      value={manualBarcodeInput}
-                      onChange={(e) => setManualBarcodeInput(e.target.value)}
-                      placeholder="بارکد ثابت، وزنی (20...) یا تعدادی (22...) را اسکن/تایپ کنید"
-                      className="flex-1 px-3 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white text-sm font-mono font-bold text-left outline-none focus:border-rose-500"
-                    />
-                    <ErpButton type="submit" variant="primary" size="md">
-                      بررسی کد
-                    </ErpButton>
-                  </div>
-                </form>
-
-                {/* Manual Product Search Fallback */}
-                <div className="relative space-y-1.5 pt-1 border-t border-slate-200/80 dark:border-slate-800">
-                  <label className="text-xs font-bold text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
-                    <Search className="w-3.5 h-3.5 text-slate-400" />
-                    <span>جستجوی دستی محصول (در صورت نداشتن بارکد یا مخدوش بودن لیبل)</span>
-                  </label>
-                  <input
-                    type="text"
-                    value={productSearchQuery}
-                    onFocus={() => setShowProductSearchDropdown(true)}
-                    onBlur={() => window.setTimeout(() => setShowProductSearchDropdown(false), 180)}
-                    onChange={(e) => {
-                      setProductSearchQuery(e.target.value);
-                      setShowProductSearchDropdown(true);
-                    }}
-                    placeholder="نام محصول، کد کالا یا کد PLU را جستجو کنید..."
-                    className="w-full px-3 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white text-xs sm:text-sm outline-none focus:border-emerald-500"
-                  />
-
-                  {showProductSearchDropdown && (
-                    <div className="absolute z-30 left-0 right-0 mt-1 max-h-60 overflow-y-auto rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-xl divide-y divide-slate-100 dark:divide-slate-800">
-                      {filteredManualProducts.length === 0 ? (
-                        <div className="p-3 text-xs text-slate-500 text-center">
-                          محصولی با این عبارت یافت نشد.
-                        </div>
-                      ) : (
-                        filteredManualProducts.map((p) => {
-                          const dept = resolveProductDepartmentForSurplus(
-                            p,
-                            db.productCategories || [],
-                            db.departments || [],
-                            activePeriodId
-                          );
-                          return (
-                            <button
-                              key={p.id}
-                              type="button"
-                              onMouseDown={(e) => {
-                                e.preventDefault();
-                                handleSelectManualProduct(p);
-                              }}
-                              className="w-full px-3 py-2.5 text-right hover:bg-slate-50 dark:hover:bg-slate-800 flex items-center justify-between gap-2 cursor-pointer"
-                            >
-                              <div className="min-w-0">
-                                <div className="text-xs font-black text-slate-900 dark:text-white truncate">
-                                  {p.name}
-                                </div>
-                                <div className="text-[10.5px] text-slate-500 dark:text-slate-400 flex flex-wrap gap-2 mt-0.5">
-                                  <span>دپارتمان: {dept.departmentName}</span>
-                                  {p.barcode && (
-                                    <span className="font-mono">
-                                      بارکد: {toPersianDigits(p.barcode)}
-                                    </span>
-                                  )}
-                                </div>
-                              </div>
-                              <span className="text-[11px] font-bold px-2 py-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 shrink-0">
-                                {p.unit || 'عدد'}
-                              </span>
-                            </button>
-                          );
-                        })
-                      )}
-                    </div>
-                  )}
-                </div>
+          {/* Recorded Items List for Selected Date */}
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Package className="w-4 h-4 text-rose-500" />
+                <h3 className="text-sm font-black text-slate-900 dark:text-white">
+                  فهرست مازاد ثبت‌شده برای تاریخ {toPersianDigits(normalizedEntryDate)}
+                </h3>
+                <span className="px-2 py-0.5 rounded-lg text-[11px] font-bold bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 tabular-nums">
+                  {toPersianDigits(entryDateRecords.length)} قلم
+                </span>
               </div>
 
-              {/* ACTIVE SCAN CONFIRMATION CARD */}
-              {activeScan && (
-                <div className="rounded-2xl border-2 border-emerald-500/70 dark:border-emerald-500/50 bg-emerald-50/40 dark:bg-emerald-950/20 p-4 space-y-4 shadow-md">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="space-y-1 min-w-0">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span
-                          className={`px-2 py-0.5 rounded-lg text-[11px] font-black ${
-                            BARCODE_TYPE_META[activeScan.barcodeType].badgeClass
-                          }`}
-                        >
-                          {BARCODE_TYPE_META[activeScan.barcodeType].label}
-                        </span>
-                        {activeScan.rawBarcode && (
-                          <span
-                            className="px-2 py-0.5 rounded-lg text-[11px] font-mono font-bold bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300"
-                            dir="ltr"
-                          >
-                            {toPersianDigits(activeScan.rawBarcode)}
-                          </span>
-                        )}
-                      </div>
-
-                      {activeScan.product ? (
-                        <h3 className="text-base font-black text-slate-900 dark:text-white">
-                          {activeScan.product.name}
-                        </h3>
-                      ) : (
-                        <h3 className="text-sm font-black text-rose-700 dark:text-rose-400 flex items-center gap-1.5">
-                          <AlertTriangle className="w-4 h-4 shrink-0" />
-                          <span>بارکد در کاتالوگ محصولات شناسایی نشد</span>
-                        </h3>
-                      )}
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={() => setActiveScan(null)}
-                      title="بستن و بازگشت به اسکن"
-                      className="p-1.5 rounded-lg bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-500 cursor-pointer"
-                    >
-                      <X className="w-4 h-4" />
-                    </button>
-                  </div>
-
-                  {/* Unknown barcode error + quick product picker */}
-                  {activeScan.error && !activeScan.product && (
-                    <div className="space-y-3">
-                      <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-xs font-bold text-rose-700 dark:text-rose-300 leading-relaxed">
-                        {activeScan.error}
-                      </div>
-                      <div className="space-y-1.5">
-                        <div className="text-xs font-black text-slate-700 dark:text-slate-200">
-                          انتخاب دستی محصول برای همین بارکد اسکن‌شده:
-                        </div>
-                        <input
-                          type="text"
-                          value={productSearchQuery}
-                          onChange={(e) => setProductSearchQuery(e.target.value)}
-                          placeholder="نام محصول را جستجو و انتخاب کنید..."
-                          className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white text-xs font-bold outline-none focus:border-rose-500"
-                        />
-                        <div className="max-h-44 overflow-y-auto rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 divide-y divide-slate-100 dark:divide-slate-800">
-                          {filteredManualProducts.slice(0, 8).map((p) => (
-                            <button
-                              key={p.id}
-                              type="button"
-                              onClick={() => handleSelectManualProduct(p, activeScan.rawBarcode)}
-                              className="w-full px-3 py-2 text-right hover:bg-emerald-50 dark:hover:bg-emerald-950/30 flex items-center justify-between text-xs cursor-pointer"
-                            >
-                              <span className="font-bold text-slate-900 dark:text-white">
-                                {p.name}
-                              </span>
-                              <span className="text-[11px] text-slate-500">{p.unit || 'عدد'}</span>
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Matched product confirmation controls */}
-                  {activeScan.product && (
-                    <div className="space-y-3.5">
-                      <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
-                        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-bold">
-                          <Building2 className="w-3.5 h-3.5 text-emerald-500" />
-                          دپارتمان:{' '}
-                          {
-                            resolveProductDepartmentForSurplus(
-                              activeScan.product,
-                              db.productCategories || [],
-                              db.departments || [],
-                              activePeriodId
-                            ).departmentName
-                          }
-                        </span>
-                        <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-bold">
-                          {isKilogramUnit(activeScan.unit) || isGramUnit(activeScan.unit) ? (
-                            <Scale className="w-3.5 h-3.5 text-indigo-500" />
-                          ) : (
-                            <Hash className="w-3.5 h-3.5 text-sky-500" />
-                          )}
-                          واحد پایه: {activeScan.unit}
-                        </span>
-                      </div>
-
-                      {activeScan.conversionNote && (
-                        <div className="p-2.5 rounded-xl bg-sky-50 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-800/60 text-[11.5px] font-bold text-sky-800 dark:text-sky-300">
-                          {activeScan.conversionNote}
-                        </div>
-                      )}
-
-                      {activeScan.warning && (
-                        <div className="p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-600/40 text-[11.5px] font-bold text-amber-800 dark:text-amber-300 flex items-start gap-2">
-                          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-                          <span>{activeScan.warning}</span>
-                        </div>
-                      )}
-
-                      {/* Quantity Input + Large Touch Steppers */}
-                      <div className="space-y-2">
-                        <label className="block text-xs font-black text-slate-700 dark:text-slate-200">
-                          مقدار واقعی برگشتی ({activeScan.unit}) *
-                        </label>
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              adjustActiveScanQty(-getSingleTapDeltaForUnit(activeScan.unit))
-                            }
-                            className="w-11 h-11 rounded-xl bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center text-slate-700 dark:text-slate-200 font-black shrink-0 cursor-pointer"
-                          >
-                            <Minus className="w-4 h-4" />
-                          </button>
-                          <input
-                            type="number"
-                            min={0}
-                            step="any"
-                            autoFocus
-                            value={activeScan.qtyInput}
-                            onChange={(e) =>
-                              setActiveScan((prev) =>
-                                prev ? { ...prev, qtyInput: e.target.value } : null
-                              )
-                            }
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter' && !existingDuplicatePending) {
-                                e.preventDefault();
-                                commitActiveScan('create');
-                              }
-                            }}
-                            className="flex-1 h-11 px-3 rounded-xl border-2 border-emerald-500 bg-white dark:bg-slate-900 text-slate-900 dark:text-white text-center text-lg font-black tabular-nums outline-none"
-                          />
-                          <button
-                            type="button"
-                            onClick={() =>
-                              adjustActiveScanQty(getSingleTapDeltaForUnit(activeScan.unit))
-                            }
-                            className="w-11 h-11 rounded-xl bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center text-slate-700 dark:text-slate-200 font-black shrink-0 cursor-pointer"
-                          >
-                            <Plus className="w-4 h-4" />
-                          </button>
-                        </div>
-
-                        {/* Quick increment chips */}
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400">
-                            افزایش سریع:
-                          </span>
-                          {getQuickStepsForUnit(activeScan.unit).map((step) => (
-                            <button
-                              key={step}
-                              type="button"
-                              onClick={() => adjustActiveScanQty(step)}
-                              className="px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 border border-slate-200 dark:border-slate-700 text-xs font-black text-emerald-700 dark:text-emerald-300 tabular-nums cursor-pointer"
-                            >
-                              +{toPersianDigits(step)}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-
-                      {/* Optional Note */}
-                      <div>
-                        <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
-                          یادداشت اختیاری (مانده ویترین، کیفیت، بسته‌بندی...)
-                        </label>
-                        <input
-                          type="text"
-                          value={activeScan.note}
-                          onChange={(e) =>
-                            setActiveScan((prev) =>
-                              prev ? { ...prev, note: e.target.value } : null
-                            )
-                          }
-                          placeholder="مثلاً: مانده قفسه پایان شب..."
-                          className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white text-xs outline-none focus:border-emerald-500"
-                        />
-                      </div>
-
-                      {/* EXPLICIT DUPLICATE SCAN HANDLER */}
-                      {existingDuplicatePending ? (
-                        <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border-2 border-amber-400 dark:border-amber-500/60 space-y-2.5">
-                          <div className="flex items-start gap-2 text-xs font-black text-amber-900 dark:text-amber-200">
-                            <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
-                            <div>
-                              این محصول قبلاً برای تاریخ {toPersianDigits(normalizedEntryDate)} با مقدار{' '}
-                              <span className="underline tabular-nums">
-                                {toPersianDigits(formatWithCommas(existingDuplicatePending.recordedQty))}{' '}
-                                {existingDuplicatePending.unit}
-                              </span>{' '}
-                              در فهرست در انتظار تأیید ثبت شده است. چگونه ثبت شود؟
-                            </div>
-                          </div>
-                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                            <button
-                              type="button"
-                              onClick={() => commitActiveScan('merge')}
-                              className="px-3 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-black transition-colors cursor-pointer"
-                            >
-                              جمع با ردیف قبلی (
-                              {toPersianDigits(
-                                formatWithCommas(
-                                  roundSurplusQty(
-                                    (Number(existingDuplicatePending.recordedQty) || 0) +
-                                      (Number(toEnglishDigits(activeScan.qtyInput)) || 0),
-                                    3
-                                  )
-                                )
-                              )}{' '}
-                              {activeScan.unit})
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => commitActiveScan('replace')}
-                              className="px-3 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-black transition-colors cursor-pointer"
-                            >
-                              جایگزینی مقدار قبلی
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => commitActiveScan('create')}
-                              className="px-3 py-2 rounded-xl bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-700 text-xs font-bold cursor-pointer"
-                            >
-                              ثبت ردیف مجزا
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setActiveScan(null)}
-                              className="px-3 py-2 rounded-xl bg-white dark:bg-slate-900 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-rose-600 dark:text-rose-400 border border-rose-200 dark:border-rose-800 text-xs font-bold cursor-pointer"
-                            >
-                              انصراف
-                            </button>
-                          </div>
-                        </div>
-                      ) : (
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() => commitActiveScan('create')}
-                            className="flex-1 inline-flex items-center justify-center gap-2 py-3 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 active:bg-emerald-700 text-white text-sm font-black shadow-md shadow-emerald-600/20 transition-all cursor-pointer"
-                          >
-                            <CheckCircle2 className="w-4 h-4" />
-                            <span>تأیید و افزودن به فهرست مازاد</span>
-                          </button>
-                          <ErpButton
-                            variant="secondary"
-                            size="md"
-                            onClick={() => setActiveScan(null)}
-                          >
-                            انصراف
-                          </ErpButton>
-                        </div>
-                      )}
-                    </div>
-                  )}
+              {entryDateRecords.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <ErpButton
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => handlePrintThermalReport(entryDateRecords, normalizedEntryDate)}
+                    icon={<Receipt className="w-3.5 h-3.5" />}
+                  >
+                    چاپ فیش (۸۰mm)
+                  </ErpButton>
+                  <ErpButton
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => handlePrintA4Report(entryDateRecords, normalizedEntryDate)}
+                    icon={<Printer className="w-3.5 h-3.5" />}
+                  >
+                    چاپ A4
+                  </ErpButton>
                 </div>
               )}
             </div>
 
-            {/* Left/Bottom Column: Recorded Items List for Selected Production Date */}
-            <div className="lg:col-span-6 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h3 className="text-sm sm:text-base font-black text-slate-900 dark:text-white flex items-center gap-2">
-                    <Package className="w-4 h-4 text-rose-500" />
-                    <span>فهرست مازاد ثبت‌شده تاریخ {toPersianDigits(normalizedEntryDate)}</span>
-                  </h3>
-                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                    تمامی اقلام ثبت‌شده به‌صورت خودکار ذخیره و برای بررسی سرپرست ارسال می‌شوند.
-                  </p>
+            {entryDateRecords.length === 0 ? (
+              <div className="p-10 rounded-2xl border-2 border-dashed border-slate-200 dark:border-slate-800 text-center space-y-3">
+                <ScanBarcode className="w-10 h-10 text-slate-300 dark:text-slate-600 mx-auto" />
+                <div className="text-sm font-black text-slate-800 dark:text-slate-100">
+                  برای تاریخ {toPersianDigits(normalizedEntryDate)} هنوز مازادی ثبت نشده است
                 </div>
-
-                {entryDatePendingRecords.length > 0 && (
+                <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
+                  دکمه «افزودن ثبت مازاد پایان روز» را بزنید تا با بارکدخوان پیوسته (بدون نیاز به تأیید هر قلم) یا انتخاب دستی، اقلام مازاد را با سرعت بالا ثبت کنید.
+                </p>
+                <div className="pt-1">
                   <ErpButton
                     variant="primary"
-                    size="sm"
-                    onClick={() => {
-                      setApprovalDateFilter(normalizedEntryDate);
-                      setSubView('approval');
-                    }}
-                    icon={<ClipboardCheck className="w-3.5 h-3.5" />}
+                    size="md"
+                    onClick={openFastEntryModal}
+                    icon={<Plus className="w-4 h-4" />}
                   >
-                    رفتن به تأیید سرپرست ({toPersianDigits(entryDatePendingRecords.length)})
+                    افزودن ثبت مازاد پایان روز
                   </ErpButton>
-                )}
-              </div>
-
-              {entryDateRecords.length === 0 ? (
-                <div className="p-8 rounded-2xl border-2 border-dashed border-slate-200 dark:border-slate-800 text-center space-y-2">
-                  <ScanBarcode className="w-10 h-10 text-slate-300 dark:text-slate-600 mx-auto" />
-                  <div className="text-sm font-black text-slate-700 dark:text-slate-300">
-                    هنوز کالای مازادی برای تاریخ {toPersianDigits(normalizedEntryDate)} ثبت نشده است
-                  </div>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
-                    بارکد کالا را با بارکدخوان سخت‌افزاری اسکن کنید، به‌صورت دستی وارد نمایید یا محصول را از کادر جستجو انتخاب کنید.
-                  </p>
                 </div>
-              ) : (
-                <div className="space-y-2.5">
-                  {entryDateRecords.map((rec) => {
-                    const isPending = rec.status === 'pending_approval';
-                    const isEditing = editingRowId === rec.id;
-                    const stepDelta = getSingleTapDeltaForUnit(rec.unit);
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {entryDateRecords.map((rec) => {
+                  const isPending = rec.status === 'pending_approval';
+                  const canEditOrDelete = isPending || canManageApproved;
+                  const delta = getSingleTapDeltaForUnit(rec.unit);
+                  const statusMeta = getStatusMeta(rec.status);
+                  const bcMeta = getBarcodeTypeMeta(rec.barcodeType);
+                  const hasBreakdown =
+                    Array.isArray(rec.packBreakdown) && rec.packBreakdown.length > 0;
+                  const displayQty =
+                    rec.status === 'approved' ? rec.approvedQty ?? rec.recordedQty : rec.recordedQty;
 
-                    return (
-                      <div
-                        key={rec.id}
-                        className={`p-3.5 rounded-2xl border transition-all ${
-                          isPending
-                            ? 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800'
-                            : 'bg-slate-50/70 dark:bg-slate-950/50 border-slate-200/80 dark:border-slate-800/80 opacity-90'
-                        }`}
-                      >
-                        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
-                          <div className="space-y-1 min-w-0">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="text-sm font-black text-slate-900 dark:text-white">
-                                {rec.productName}
-                              </span>
-                              <span
-                                className={`px-2 py-0.5 rounded-lg text-[10.5px] font-bold ${
-                                  BARCODE_TYPE_META[rec.barcodeType].badgeClass
-                                }`}
-                              >
-                                {BARCODE_TYPE_META[rec.barcodeType].label}
-                              </span>
-                              <span
-                                className={`px-2 py-0.5 rounded-lg text-[10.5px] font-bold inline-flex items-center gap-1 ${
-                                  STATUS_META[rec.status].badgeClass
-                                }`}
-                              >
-                                {rec.status === 'approved' && <Lock className="w-3 h-3" />}
-                                {STATUS_META[rec.status].label}
-                              </span>
-                            </div>
-
-                            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-500 dark:text-slate-400">
-                              <span className="inline-flex items-center gap-1">
-                                <Building2 className="w-3 h-3" />
-                                {rec.departmentName}
-                              </span>
-                              <span className="inline-flex items-center gap-1">
-                                <UserIcon className="w-3 h-3" />
-                                {rec.recordedBy} ({formatIsoTimeFa(rec.recordedAt)})
-                              </span>
-                              {rec.rawBarcode && (
-                                <span className="font-mono" dir="ltr">
-                                  #{toPersianDigits(rec.rawBarcode)}
-                                </span>
-                              )}
-                            </div>
-
-                            {rec.notes && !isEditing && (
-                              <div className="text-[11px] text-slate-600 dark:text-slate-300 bg-slate-50 dark:bg-slate-800/60 px-2.5 py-1 rounded-lg">
-                                یادداشت: {rec.notes}
-                              </div>
-                            )}
-
-                            {rec.status === 'approved' && rec.linkedDailyOrderNumber && (
-                              <div className="text-[11px] font-bold text-emerald-700 dark:text-emerald-400">
-                                مقدار تأییدشده:{' '}
-                                <span className="tabular-nums">
-                                  {toPersianDigits(formatWithCommas(rec.approvedQty ?? rec.recordedQty))}{' '}
-                                  {rec.unit}
-                                </span>{' '}
-                                · سفارش تولید:{' '}
-                                <span className="font-mono">
-                                  {toPersianDigits(rec.linkedDailyOrderNumber)}
-                                </span>
-                              </div>
-                            )}
-                          </div>
-
-                          {/* Right Side Quantity & Quick Controls */}
-                          {!isEditing && (
-                            <div className="flex items-center justify-between sm:justify-end gap-2 shrink-0">
-                              {isPending && (
-                                <div className="inline-flex items-center rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 p-0.5">
-                                  <button
-                                    type="button"
-                                    onClick={() => handleQuickAdjustPendingRow(rec, -stepDelta)}
-                                    title={`کاهش ${toPersianDigits(stepDelta)}`}
-                                    className="w-8 h-8 rounded-lg hover:bg-white dark:hover:bg-slate-800 flex items-center justify-center text-slate-600 dark:text-slate-300 cursor-pointer"
-                                  >
-                                    <Minus className="w-3.5 h-3.5" />
-                                  </button>
-                                  <span className="px-2.5 text-sm font-black text-slate-900 dark:text-white tabular-nums whitespace-nowrap">
-                                    {toPersianDigits(formatWithCommas(rec.recordedQty))}{' '}
-                                    <span className="text-[11px] font-bold text-slate-500">
-                                      {rec.unit}
-                                    </span>
-                                  </span>
-                                  <button
-                                    type="button"
-                                    onClick={() => handleQuickAdjustPendingRow(rec, stepDelta)}
-                                    title={`افزایش ${toPersianDigits(stepDelta)}`}
-                                    className="w-8 h-8 rounded-lg hover:bg-white dark:hover:bg-slate-800 flex items-center justify-center text-emerald-600 dark:text-emerald-400 cursor-pointer"
-                                  >
-                                    <Plus className="w-3.5 h-3.5" />
-                                  </button>
-                                </div>
-                              )}
-
-                              {!isPending && (
-                                <div className="px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-sm font-black text-slate-800 dark:text-slate-100 tabular-nums">
-                                  {toPersianDigits(
-                                    formatWithCommas(rec.approvedQty ?? rec.recordedQty)
-                                  )}{' '}
-                                  <span className="text-[11px] font-semibold text-slate-500">
-                                    {rec.unit}
-                                  </span>
-                                </div>
-                              )}
-
-                              {isPending && (
-                                <div className="flex items-center gap-1">
-                                  <button
-                                    type="button"
-                                    onClick={() => handleStartEditRow(rec)}
-                                    title="ویرایش دقیق ردیف"
-                                    className="p-2 rounded-lg text-slate-500 hover:text-sky-600 hover:bg-sky-50 dark:hover:bg-sky-950/40 cursor-pointer"
-                                  >
-                                    <Edit3 className="w-4 h-4" />
-                                  </button>
-                                  {confirmDeleteId === rec.id ? (
-                                    <div className="flex items-center gap-1 bg-rose-50 dark:bg-rose-950/50 px-1.5 py-1 rounded-lg border border-rose-200 dark:border-rose-800">
-                                      <button
-                                        type="button"
-                                        onClick={() => handleDeletePendingRow(rec)}
-                                        className="px-2 py-0.5 rounded bg-rose-600 text-white text-[10.5px] font-black cursor-pointer"
-                                      >
-                                        حذف
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => setConfirmDeleteId(null)}
-                                        className="px-1.5 py-0.5 text-[10.5px] font-bold text-slate-600 dark:text-slate-300 cursor-pointer"
-                                      >
-                                        لغو
-                                      </button>
-                                    </div>
-                                  ) : (
-                                    <button
-                                      type="button"
-                                      onClick={() => setConfirmDeleteId(rec.id)}
-                                      title="حذف ردیف"
-                                      className="p-2 rounded-lg text-slate-500 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
-                                    >
-                                      <Trash2 className="w-4 h-4" />
-                                    </button>
-                                  )}
-                                </div>
-                              )}
-                            </div>
-                          )}
+                  return (
+                    <div
+                      key={rec.id}
+                      className="p-3.5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                    >
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-sm font-black text-slate-900 dark:text-white">
+                            {rec.productName}
+                          </span>
+                          <span className="px-2 py-0.5 rounded-md text-[10.5px] font-bold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300">
+                            {rec.departmentName}
+                          </span>
+                          <span
+                            className={`px-2 py-0.5 rounded-md text-[10px] font-bold ${bcMeta.badgeClass}`}
+                          >
+                            {bcMeta.label}
+                          </span>
+                          <span
+                            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-black ${statusMeta.badgeClass}`}
+                          >
+                            {rec.status === 'approved' && <Lock className="w-3 h-3" />}
+                            {statusMeta.label}
+                          </span>
                         </div>
 
-                        {/* Inline Row Editor */}
-                        {isEditing && (
-                          <div className="mt-3 pt-3 border-t border-slate-200 dark:border-slate-800 grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
-                            <div className="sm:col-span-4">
-                              <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
-                                مقدار ({rec.unit})
-                              </label>
-                              <input
-                                type="number"
-                                min={0}
-                                step="any"
-                                value={editingRowQty}
-                                onChange={(e) => setEditingRowQty(e.target.value)}
-                                className="w-full px-3 py-1.5 rounded-xl border border-sky-400 bg-white dark:bg-slate-950 text-slate-900 dark:text-white text-sm font-black text-center tabular-nums outline-none"
-                              />
-                            </div>
-                            <div className="sm:col-span-5">
-                              <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
-                                یادداشت
-                              </label>
-                              <input
-                                type="text"
-                                value={editingRowNote}
-                                onChange={(e) => setEditingRowNote(e.target.value)}
-                                className="w-full px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white text-xs outline-none"
-                              />
-                            </div>
-                            <div className="sm:col-span-3 flex items-center gap-1.5 justify-end">
-                              <ErpButton
-                                variant="primary"
-                                size="sm"
-                                onClick={() => handleSaveEditRow(rec)}
-                                icon={<Check className="w-3.5 h-3.5" />}
-                              >
-                                ذخیره
-                              </ErpButton>
-                              <ErpButton
-                                variant="secondary"
-                                size="sm"
-                                onClick={() => setEditingRowId(null)}
-                              >
-                                لغو
-                              </ErpButton>
-                            </div>
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-500 dark:text-slate-400">
+                          <span>
+                            ثبت: <strong className="text-slate-700 dark:text-slate-300">{rec.recordedBy}</strong> (
+                            {formatIsoTimeFa(rec.recordedAt)})
+                          </span>
+                          {rec.approvedBy && (
+                            <span>
+                              تأیید/بررسی: <strong className="text-slate-700 dark:text-slate-300">{rec.approvedBy}</strong>
+                            </span>
+                          )}
+                          {rec.notes && <span>یادداشت: {rec.notes}</span>}
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-between sm:justify-end gap-2 shrink-0">
+                        {hasBreakdown && (
+                          <button
+                            type="button"
+                            onClick={() => setViewingBreakdownRecord(rec)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-sky-50 dark:bg-sky-500/15 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-500/30 text-[11px] font-black hover:bg-sky-100 transition-colors cursor-pointer"
+                          >
+                            <Boxes className="w-3.5 h-3.5" />
+                            <span>مشاهده تفکیک</span>
+                          </button>
+                        )}
+
+                        {isPending ? (
+                          <div className="flex items-center gap-1 bg-slate-50 dark:bg-slate-800/70 px-1.5 py-1 rounded-xl border border-slate-200 dark:border-slate-700">
+                            <button
+                              type="button"
+                              onClick={() => handleQuickAdjustPendingRow(rec, -delta)}
+                              className="w-7 h-7 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-rose-50 text-slate-700 dark:text-slate-200 flex items-center justify-center cursor-pointer"
+                            >
+                              <Minus className="w-3.5 h-3.5" />
+                            </button>
+                            <span className="px-2.5 text-sm font-black text-slate-900 dark:text-white tabular-nums">
+                              {toPersianDigits(formatWithCommas(rec.recordedQty))} {rec.unit}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => handleQuickAdjustPendingRow(rec, delta)}
+                              className="w-7 h-7 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-emerald-50 text-slate-700 dark:text-slate-200 flex items-center justify-center cursor-pointer"
+                            >
+                              <Plus className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="px-3 py-1.5 rounded-xl bg-emerald-50 dark:bg-emerald-500/15 border border-emerald-200 dark:border-emerald-500/30 text-sm font-black text-emerald-800 dark:text-emerald-200 tabular-nums">
+                            {toPersianDigits(formatWithCommas(displayQty))} {rec.unit}
                           </div>
                         )}
+
+                        <div className="flex items-center gap-1">
+                          {!isPending && canManageApproved && (
+                            <button
+                              type="button"
+                              onClick={() => setRevertingRecord(rec)}
+                              title="برگشت از تأیید / بازگردانی به حالت در انتظار"
+                              className="p-2 rounded-lg text-amber-600 hover:bg-amber-50 dark:hover:bg-amber-950/40 cursor-pointer"
+                            >
+                              <RotateCcw className="w-4 h-4" />
+                            </button>
+                          )}
+                          {canEditOrDelete && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => openEditRecordModal(rec)}
+                                title="ویرایش شمارش و تفکیک بسته‌ها"
+                                className="p-2 rounded-lg text-slate-500 hover:text-sky-600 hover:bg-sky-50 dark:hover:bg-sky-950/40 cursor-pointer"
+                              >
+                                <Edit3 className="w-4 h-4" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setDeletingRecord(rec)}
+                                title="حذف شمارش"
+                                className="p-2 rounded-lg text-slate-500 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            </>
+                          )}
+                        </div>
                       </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         </div>
       )}
 
       {/* =================================================================== */}
-      {/* SUB-VIEW 2: SUPERVISOR APPROVAL (تأیید و ثبت ضایعات)              */}
+      {/* SUB-VIEW 2: SUPERVISOR APPROVAL                                     */}
       {/* =================================================================== */}
       {subView === 'approval' && (
         <div className="space-y-4">
-          {/* Filters & Bulk Approval Bar */}
           <div className="p-3.5 sm:p-4 rounded-2xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 space-y-3">
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 items-end">
               <div>
@@ -1782,7 +2021,7 @@ export default function EndOfDaySurplusWasteTab({
 
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                    سرپرست تأییدکننده: <strong className="text-slate-800 dark:text-slate-200">{defaultUserName}</strong>
+                    سرپرست: <strong className="text-slate-800 dark:text-slate-200">{defaultUserName}</strong>
                   </span>
                   <button
                     type="button"
@@ -1791,25 +2030,19 @@ export default function EndOfDaySurplusWasteTab({
                     className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-45 disabled:pointer-events-none text-white text-xs font-black shadow-sm transition-colors cursor-pointer"
                   >
                     <CheckCircle2 className="w-4 h-4" />
-                    <span>
-                      تأیید گروهی انتخاب‌شده‌ها ({toPersianDigits(selectedCount)}) و ثبت ضایعات تولید
-                    </span>
+                    <span>تأیید گروهی ({toPersianDigits(selectedCount)}) و ثبت در گزارش تولید</span>
                   </button>
                 </div>
               </div>
             )}
           </div>
 
-          {/* Pending Records List */}
           {filteredPendingRecords.length === 0 ? (
             <div className="p-10 rounded-2xl border-2 border-dashed border-slate-200 dark:border-slate-800 text-center space-y-2">
               <CheckCircle2 className="w-10 h-10 text-emerald-500 mx-auto" />
               <div className="text-sm font-black text-slate-800 dark:text-slate-100">
                 هیچ رکورد مازادی در انتظار تأیید نیست
               </div>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                اقلام ثبت‌شده توسط پرسنل در بخش «ثبت مازاد پایان روز قبل» برای بررسی و تأیید سرپرست اینجا نمایش داده می‌شوند.
-              </p>
             </div>
           ) : (
             <div className="space-y-3">
@@ -1819,9 +2052,11 @@ export default function EndOfDaySurplusWasteTab({
                   Number(toEnglishDigits(draft.qty).replace(/,/g, '')) || 0,
                   3
                 );
-                const diff = roundSurplusQty(Math.abs(draftNum - rec.recordedQty), 3);
-                const isModified = diff > 0;
+                const isModified = roundSurplusQty(Math.abs(draftNum - rec.recordedQty), 3) > 0;
                 const isChecked = Boolean(selectedPendingIds[rec.id]);
+                const bcMeta = getBarcodeTypeMeta(rec.barcodeType);
+                const hasBreakdown =
+                  Array.isArray(rec.packBreakdown) && rec.packBreakdown.length > 0;
 
                 return (
                   <div
@@ -1832,7 +2067,6 @@ export default function EndOfDaySurplusWasteTab({
                         : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900'
                     }`}
                   >
-                    {/* Header Row */}
                     <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2.5">
                       <div className="flex items-start gap-2.5 min-w-0">
                         <input
@@ -1855,12 +2089,20 @@ export default function EndOfDaySurplusWasteTab({
                               دپارتمان {rec.departmentName}
                             </span>
                             <span
-                              className={`px-2 py-0.5 rounded-lg text-[10.5px] font-bold ${
-                                BARCODE_TYPE_META[rec.barcodeType].badgeClass
-                              }`}
+                              className={`px-2 py-0.5 rounded-lg text-[10.5px] font-bold ${bcMeta.badgeClass}`}
                             >
-                              {BARCODE_TYPE_META[rec.barcodeType].label}
+                              {bcMeta.label}
                             </span>
+                            {hasBreakdown && (
+                              <button
+                                type="button"
+                                onClick={() => setViewingBreakdownRecord(rec)}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-sky-50 dark:bg-sky-500/15 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-500/30 text-[10.5px] font-black cursor-pointer"
+                              >
+                                <Boxes className="w-3 h-3" />
+                                <span>مشاهده تفکیک</span>
+                              </button>
+                            )}
                           </div>
 
                           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-500 dark:text-slate-400">
@@ -1877,13 +2119,7 @@ export default function EndOfDaySurplusWasteTab({
                               </strong>{' '}
                               ({toPersianDigits(rec.recordedDate)} - {formatIsoTimeFa(rec.recordedAt)})
                             </span>
-                            {rec.rawBarcode && (
-                              <span className="font-mono" dir="ltr">
-                                بارکد: {toPersianDigits(rec.rawBarcode)}
-                              </span>
-                            )}
                           </div>
-
                           {rec.notes && (
                             <div className="text-xs text-slate-600 dark:text-slate-300 bg-slate-50 dark:bg-slate-800/60 px-2.5 py-1 rounded-lg">
                               یادداشت پرسنل: {rec.notes}
@@ -1892,17 +2128,34 @@ export default function EndOfDaySurplusWasteTab({
                         </div>
                       </div>
 
-                      <div className="px-3 py-1.5 rounded-xl bg-amber-50 dark:bg-amber-500/15 border border-amber-200 dark:border-amber-500/30 text-right shrink-0">
-                        <div className="text-[10px] font-bold text-amber-700 dark:text-amber-300">
-                          مقدار ثبت‌شده پرسنل
+                      <div className="flex items-center gap-2 shrink-0">
+                        <div className="px-3 py-1.5 rounded-xl bg-amber-50 dark:bg-amber-500/15 border border-amber-200 dark:border-amber-500/30 text-right">
+                          <div className="text-[10px] font-bold text-amber-700 dark:text-amber-300">
+                            مقدار ثبت‌شده پرسنل
+                          </div>
+                          <div className="text-sm font-black text-amber-900 dark:text-amber-200 tabular-nums">
+                            {toPersianDigits(formatWithCommas(rec.recordedQty))} {rec.unit}
+                          </div>
                         </div>
-                        <div className="text-sm font-black text-amber-900 dark:text-amber-200 tabular-nums">
-                          {toPersianDigits(formatWithCommas(rec.recordedQty))} {rec.unit}
-                        </div>
+                        <button
+                          type="button"
+                          onClick={() => openEditRecordModal(rec)}
+                          title="ویرایش"
+                          className="p-2 rounded-lg text-slate-500 hover:text-sky-600 hover:bg-sky-50 dark:hover:bg-sky-950/40 cursor-pointer"
+                        >
+                          <Edit3 className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setDeletingRecord(rec)}
+                          title="حذف"
+                          className="p-2 rounded-lg text-slate-500 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
                       </div>
                     </div>
 
-                    {/* Supervisor Review Controls */}
                     <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end pt-2 border-t border-slate-100 dark:border-slate-800">
                       <div className="sm:col-span-3">
                         <div className="flex items-center justify-between mb-1">
@@ -1921,23 +2174,19 @@ export default function EndOfDaySurplusWasteTab({
                           step="any"
                           value={draft.qty}
                           onChange={(e) => setApprovalDraftField(rec, 'qty', e.target.value)}
-                          className={`w-full px-3 py-2 rounded-xl border text-center text-sm font-black tabular-nums outline-none ${
-                            isModified
-                              ? 'border-amber-400 bg-amber-50/40 dark:bg-amber-950/20 text-amber-900 dark:text-amber-200'
-                              : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white focus:border-emerald-500'
-                          }`}
+                          className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white text-center text-sm font-black tabular-nums outline-none focus:border-emerald-500"
                         />
                       </div>
 
                       <div className="sm:col-span-5">
                         <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
-                          توضیح یا علت اصلاح سرپرست (اختیاری)
+                          توضیح سرپرست (اختیاری)
                         </label>
                         <input
                           type="text"
                           value={draft.note}
                           onChange={(e) => setApprovalDraftField(rec, 'note', e.target.value)}
-                          placeholder="مثلاً: پس از شمارش مجدد تأیید شد..."
+                          placeholder="توضیحات بررسی سرپرست..."
                           className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white text-xs outline-none focus:border-emerald-500"
                         />
                       </div>
@@ -1946,10 +2195,10 @@ export default function EndOfDaySurplusWasteTab({
                         <button
                           type="button"
                           onClick={() => handleApproveSingle(rec)}
-                          className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 active:bg-emerald-700 text-white text-xs font-black shadow-xs transition-colors cursor-pointer"
+                          className="flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-black shadow-xs transition-colors cursor-pointer"
                         >
                           <CheckCircle2 className="w-4 h-4" />
-                          <span>تأیید و ثبت ضایعات برگشتی به تولید</span>
+                          <span>تأیید و ثبت در گزارش تولید</span>
                         </button>
 
                         <button
@@ -1966,14 +2215,13 @@ export default function EndOfDaySurplusWasteTab({
                       </div>
                     </div>
 
-                    {/* Inline Reject Confirmation */}
                     {rejectingId === rec.id && (
                       <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
                         <input
                           type="text"
                           value={rejectReason}
                           onChange={(e) => setRejectReason(e.target.value)}
-                          placeholder="علت رد کردن این ردیف (مثلاً: ثبت اشتباه، کالای قابل فروش...)"
+                          placeholder="علت رد کردن این ردیف..."
                           className="flex-1 px-3 py-1.5 rounded-lg border border-rose-300 dark:border-rose-700 bg-white dark:bg-slate-900 text-xs text-slate-900 dark:text-white outline-none"
                         />
                         <div className="flex items-center gap-1.5 justify-end">
@@ -2003,13 +2251,12 @@ export default function EndOfDaySurplusWasteTab({
       )}
 
       {/* =================================================================== */}
-      {/* SUB-VIEW 3: HISTORY & AUDIT REPORT (سوابق و گزارش ضایعات برگشتی)   */}
+      {/* SUB-VIEW 3: HISTORY & AUDIT REPORT                                  */}
       {/* =================================================================== */}
       {subView === 'history' && (
         <div className="space-y-4">
-          {/* Filters & Export */}
           <div className="p-3.5 sm:p-4 rounded-2xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 space-y-3">
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 items-end">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 items-end">
               <div>
                 <div className="flex items-center justify-between mb-1">
                   <label className="text-[11px] font-bold text-slate-600 dark:text-slate-300">
@@ -2044,7 +2291,7 @@ export default function EndOfDaySurplusWasteTab({
                   className="w-full px-3 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white text-xs font-bold outline-none"
                 >
                   <option value="all">همه وضعیت‌ها</option>
-                  <option value="approved">تأیید و ثبت در ضایعات تولید</option>
+                  <option value="approved">تأیید و ثبت در گزارش تولید</option>
                   <option value="pending_approval">در انتظار تأیید</option>
                   <option value="rejected">ردشده</option>
                 </select>
@@ -2077,30 +2324,48 @@ export default function EndOfDaySurplusWasteTab({
                   type="text"
                   value={historySearch}
                   onChange={(e) => setHistorySearch(e.target.value)}
-                  placeholder="محصول، کاربر، شماره سفارش..."
+                  placeholder="محصول، کاربر..."
                   className="w-full px-3 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white text-xs outline-none"
                 />
               </div>
+            </div>
 
-              <div className="flex items-center gap-2 justify-end">
-                {(historyDateFilter ||
-                  historyStatusFilter !== 'all' ||
-                  historyDeptFilter !== 'all' ||
-                  historySearch) && (
-                  <ErpButton
-                    variant="secondary"
-                    size="sm"
-                    onClick={() => {
-                      setHistoryDateFilter('');
-                      setHistoryStatusFilter('all');
-                      setHistoryDeptFilter('all');
-                      setHistorySearch('');
-                    }}
-                    icon={<RotateCcw className="w-3.5 h-3.5" />}
-                  >
-                    پاک‌سازی
-                  </ErpButton>
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                نمایش <strong>{toPersianDigits(filteredHistoryRecords.length)}</strong> رکورد
+                {canManageApproved && (
+                  <span className="mr-2 px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-bold">
+                    مجوز برگشت از تأیید / ویرایش / حذف فعال است
+                  </span>
                 )}
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <ErpButton
+                  variant="secondary"
+                  size="sm"
+                  onClick={() =>
+                    handlePrintThermalReport(
+                      filteredHistoryRecords,
+                      historyDateFilter || activePeriodName || 'کل دوره'
+                    )
+                  }
+                  icon={<Receipt className="w-3.5 h-3.5" />}
+                >
+                  چاپ فیش (۸۰mm)
+                </ErpButton>
+                <ErpButton
+                  variant="secondary"
+                  size="sm"
+                  onClick={() =>
+                    handlePrintA4Report(
+                      filteredHistoryRecords,
+                      historyDateFilter || activePeriodName || 'کل دوره'
+                    )
+                  }
+                  icon={<Printer className="w-3.5 h-3.5" />}
+                >
+                  چاپ A4
+                </ErpButton>
                 <ErpButton
                   variant="secondary"
                   size="sm"
@@ -2113,7 +2378,6 @@ export default function EndOfDaySurplusWasteTab({
             </div>
           </div>
 
-          {/* Department Summary Cards (Approved Returned Waste) */}
           {historyDeptSummaries.length > 0 && (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
               {historyDeptSummaries.map((dep) => (
@@ -2153,29 +2417,29 @@ export default function EndOfDaySurplusWasteTab({
                   <tr>
                     <th className="py-3 px-3 text-right">تاریخ تولید</th>
                     <th className="py-3 px-3 text-right">محصول و دپارتمان</th>
-                    <th className="py-3 px-3 text-center">مقدار ثبت پرسنل</th>
-                    <th className="py-3 px-3 text-center">مقدار نهایی سرپرست</th>
+                    <th className="py-3 px-3 text-center">جمع ثبت پرسنل</th>
+                    <th className="py-3 px-3 text-center">جمع نهایی سرپرست</th>
                     <th className="py-3 px-3 text-right">ثبت‌کننده / تأییدکننده</th>
-                    <th className="py-3 px-3 text-center">سفارش تولید متصل</th>
                     <th className="py-3 px-3 text-center">وضعیت</th>
+                    <th className="py-3 px-3 text-center">عملیات</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                   {filteredHistoryRecords.length === 0 ? (
                     <tr>
-                      <td
-                        colSpan={7}
-                        className="py-10 text-center text-slate-400 font-bold"
-                      >
+                      <td colSpan={7} className="py-10 text-center text-slate-400 font-bold">
                         رکوردی مطابق با فیلترهای انتخاب‌شده یافت نشد.
                       </td>
                     </tr>
                   ) : (
                     filteredHistoryRecords.map((rec) => {
-                      const hasVariance =
-                        rec.status === 'approved' &&
-                        typeof rec.approvedQty === 'number' &&
-                        roundSurplusQty(Math.abs(rec.approvedQty - rec.recordedQty), 3) > 0;
+                      const statusMeta = getStatusMeta(rec.status);
+                      const bcMeta = getBarcodeTypeMeta(rec.barcodeType);
+                      const isPending = rec.status === 'pending_approval';
+                      const canEditOrDelete = isPending || canManageApproved;
+                      const hasBreakdown =
+                        Array.isArray(rec.packBreakdown) && rec.packBreakdown.length > 0;
+
                       return (
                         <tr
                           key={rec.id}
@@ -2188,18 +2452,25 @@ export default function EndOfDaySurplusWasteTab({
                             </div>
                           </td>
                           <td className="py-3 px-3">
-                            <div className="font-black text-slate-900 dark:text-white">
-                              {rec.productName}
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-black text-slate-900 dark:text-white">
+                                {rec.productName}
+                              </span>
+                              {hasBreakdown && (
+                                <button
+                                  type="button"
+                                  onClick={() => setViewingBreakdownRecord(rec)}
+                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-sky-50 dark:bg-sky-500/15 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-500/30 text-[10px] font-black cursor-pointer"
+                                >
+                                  <Boxes className="w-3 h-3" />
+                                  <span>تفکیک بسته‌ها</span>
+                                </button>
+                              )}
                             </div>
                             <div className="flex flex-wrap items-center gap-1.5 mt-0.5 text-[10.5px] text-slate-500">
                               <span>{rec.departmentName}</span>
                               <span>·</span>
-                              <span>{BARCODE_TYPE_META[rec.barcodeType].label}</span>
-                              {rec.rawBarcode && (
-                                <span className="font-mono" dir="ltr">
-                                  ({toPersianDigits(rec.rawBarcode)})
-                                </span>
-                              )}
+                              <span>{bcMeta.label}</span>
                             </div>
                             {(rec.notes || rec.approvalNote) && (
                               <div className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-1 space-y-0.5">
@@ -2217,59 +2488,68 @@ export default function EndOfDaySurplusWasteTab({
                           </td>
                           <td className="py-3 px-3 text-center whitespace-nowrap">
                             {rec.status === 'approved' ? (
-                              <div className="space-y-0.5">
-                                <span className="font-black text-rose-700 dark:text-rose-300 tabular-nums">
-                                  {toPersianDigits(
-                                    formatWithCommas(rec.approvedQty ?? rec.recordedQty)
-                                  )}{' '}
-                                  {rec.unit}
-                                </span>
-                                {hasVariance && (
-                                  <div className="text-[10px] font-bold text-amber-600 dark:text-amber-400">
-                                    اصلاح‌شده
-                                  </div>
-                                )}
-                              </div>
+                              <span className="font-black text-rose-700 dark:text-rose-300 tabular-nums">
+                                {toPersianDigits(
+                                  formatWithCommas(rec.approvedQty ?? rec.recordedQty)
+                                )}{' '}
+                                {rec.unit}
+                              </span>
                             ) : (
                               <span className="text-slate-400">—</span>
                             )}
                           </td>
                           <td className="py-3 px-3 text-[11px] text-slate-600 dark:text-slate-300">
                             <div>
-                              ثبت: <strong>{rec.recordedBy}</strong>{' '}
-                              <span className="text-slate-400">
-                                ({formatIsoTimeFa(rec.recordedAt)})
-                              </span>
+                              ثبت: <strong>{rec.recordedBy}</strong>
                             </div>
                             {rec.approvedBy && (
                               <div className="mt-0.5">
                                 {rec.status === 'rejected' ? 'رد:' : 'تأیید:'}{' '}
-                                <strong>{rec.approvedBy}</strong>{' '}
-                                <span className="text-slate-400">
-                                  ({toPersianDigits(rec.approvedDateShamsi || '')} -{' '}
-                                  {formatIsoTimeFa(rec.approvedAt)})
-                                </span>
+                                <strong>{rec.approvedBy}</strong>
                               </div>
                             )}
                           </td>
                           <td className="py-3 px-3 text-center whitespace-nowrap">
-                            {rec.linkedDailyOrderNumber ? (
-                              <span className="px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 font-mono text-[11px] font-black text-slate-800 dark:text-slate-200">
-                                {toPersianDigits(rec.linkedDailyOrderNumber)}
-                              </span>
-                            ) : (
-                              <span className="text-slate-400">—</span>
-                            )}
-                          </td>
-                          <td className="py-3 px-3 text-center whitespace-nowrap">
                             <span
-                              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[10.5px] font-black ${
-                                STATUS_META[rec.status].badgeClass
-                              }`}
+                              className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[10.5px] font-black ${statusMeta.badgeClass}`}
                             >
                               {rec.status === 'approved' && <Lock className="w-3 h-3" />}
-                              {STATUS_META[rec.status].label}
+                              {statusMeta.label}
                             </span>
+                          </td>
+                          <td className="py-3 px-3">
+                            <div className="flex items-center justify-center gap-1">
+                              {!isPending && canManageApproved && (
+                                <button
+                                  type="button"
+                                  onClick={() => setRevertingRecord(rec)}
+                                  title="برگشت از تأیید"
+                                  className="p-1.5 rounded-lg text-amber-600 hover:bg-amber-50 dark:hover:bg-amber-950/40 cursor-pointer"
+                                >
+                                  <RotateCcw className="w-4 h-4" />
+                                </button>
+                              )}
+                              {canEditOrDelete && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => openEditRecordModal(rec)}
+                                    title="ویرایش"
+                                    className="p-1.5 rounded-lg text-slate-500 hover:text-sky-600 hover:bg-sky-50 dark:hover:bg-sky-950/40 cursor-pointer"
+                                  >
+                                    <Edit3 className="w-4 h-4" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setDeletingRecord(rec)}
+                                    title="حذف"
+                                    className="p-1.5 rounded-lg text-slate-500 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
+                                  >
+                                    <Trash2 className="w-4 h-4" />
+                                  </button>
+                                </>
+                              )}
+                            </div>
                           </td>
                         </tr>
                       );
@@ -2281,6 +2561,525 @@ export default function EndOfDaySurplusWasteTab({
           </div>
         </div>
       )}
+
+      {/* =================================================================== */}
+      {/* MODAL 1: FAST CONTINUOUS SURPLUS ENTRY («افزودن ثبت مازاد پایان روز») */}
+      {/* =================================================================== */}
+      <UnifiedModal
+        open={fastEntryOpen}
+        onClose={() => setFastEntryOpen(false)}
+        title={`ثبت سریع مازاد پایان روز — ${toPersianDigits(normalizedEntryDate)}`}
+        subtitle="اسکن پیوسته با بارکدخوان بدون نیاز به تأیید هر قلم + ورود دستی و تفکیک بسته‌بندی"
+        icon={ScanBarcode}
+        maxWidthClass="max-w-4xl"
+        footer={
+          <div className="flex flex-wrap items-center justify-between gap-2 w-full">
+            <div className="text-xs font-bold text-slate-600 dark:text-slate-300">
+              اقلام آماده ثبت: <strong className="text-rose-600">{toPersianDigits(sessionItems.length)}</strong> محصول
+            </div>
+            <div className="flex items-center gap-2">
+              <ErpButton
+                variant="secondary"
+                size="sm"
+                onClick={() => setFastEntryOpen(false)}
+              >
+                انصراف
+              </ErpButton>
+              <ErpButton
+                variant="primary"
+                size="sm"
+                disabled={sessionItems.length === 0}
+                onClick={handleCommitSessionItems}
+                icon={<Check className="w-4 h-4" />}
+              >
+                ثبت نهایی اقلام مازاد ({toPersianDigits(sessionItems.length)})
+              </ErpButton>
+            </div>
+          </div>
+        }
+      >
+        <div className="space-y-4 text-right" dir="rtl">
+          {/* Hardware Barcode Scanner Box (Auto-add & stay focused!) */}
+          <div className="p-3.5 rounded-2xl bg-emerald-50/60 dark:bg-emerald-950/20 border-2 border-emerald-300 dark:border-emerald-700/60 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <label className="text-xs font-black text-emerald-900 dark:text-emerald-200 flex items-center gap-1.5">
+                <Zap className="w-4 h-4 text-emerald-600" />
+                <span>اسکن پیوسته بارکدخوان (ورود خودکار بدون نیاز به تأیید)</span>
+              </label>
+              <span className="text-[10.5px] font-bold text-emerald-700 dark:text-emerald-300">
+                تکرار اسکن هر کالا به‌صورت خودکار جمع می‌شود
+              </span>
+            </div>
+            <form onSubmit={handleFastBarcodeScanSubmit} className="flex gap-2">
+              <input
+                ref={fastScanInputRef}
+                type="text"
+                dir="ltr"
+                autoComplete="off"
+                value={fastBarcodeInput}
+                onChange={(e) => setFastBarcodeInput(e.target.value)}
+                placeholder="بارکد را با بارکدخوان اسکن کنید (بلافاصله ثبت و آماده اسکن بعدی می‌شود)..."
+                className="flex-1 px-3.5 py-2.5 rounded-xl border border-emerald-400 dark:border-emerald-600 bg-white dark:bg-slate-950 text-slate-900 dark:text-white text-sm font-mono font-bold text-left outline-none focus:ring-2 focus:ring-emerald-500/30"
+              />
+              <ErpButton type="submit" variant="primary" size="md">
+                ثبت بارکد
+              </ErpButton>
+            </form>
+
+            {lastScanFeedback && (
+              <div
+                className={`px-3 py-2 rounded-xl text-xs font-bold flex items-center gap-2 ${
+                  lastScanFeedback.tone === 'success'
+                    ? 'bg-emerald-100/80 dark:bg-emerald-900/40 text-emerald-900 dark:text-emerald-200'
+                    : lastScanFeedback.tone === 'warning'
+                    ? 'bg-amber-100/80 dark:bg-amber-900/40 text-amber-900 dark:text-amber-200'
+                    : 'bg-rose-100/80 dark:bg-rose-900/40 text-rose-900 dark:text-rose-200'
+                }`}
+              >
+                {lastScanFeedback.tone === 'success' ? (
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                ) : (
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                )}
+                <span>{lastScanFeedback.message}</span>
+              </div>
+            )}
+          </div>
+
+          {/* Manual Product Entry Bar */}
+          <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 space-y-2.5">
+            <div className="text-xs font-black text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
+              <Search className="w-3.5 h-3.5 text-slate-500" />
+              <span>افزودن دستی محصول (مستقیم یا بر اساس بسته)</span>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-end">
+              <div className="sm:col-span-5">
+                <label className="block text-[10.5px] font-bold text-slate-500 mb-1">
+                  انتخاب محصول
+                </label>
+                <SearchableSelect
+                  value={manualProductId}
+                  onChange={setManualProductId}
+                  options={manualProductOptions}
+                  placeholder="جستجو و انتخاب محصول..."
+                  searchPlaceholder="نام، کد یا PLU محصول..."
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <label className="block text-[10.5px] font-bold text-slate-500 mb-1">
+                  مقدار کل
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  step="any"
+                  value={manualQtyInput}
+                  onChange={(e) => setManualQtyInput(e.target.value)}
+                  placeholder="تعداد/وزن"
+                  className="w-full px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-black text-center text-slate-900 dark:text-white outline-none"
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <label className="block text-[10.5px] font-bold text-slate-500 mb-1">
+                  سایز بسته (اختیاری)
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  step="any"
+                  value={manualPackSizeInput}
+                  onChange={(e) => setManualPackSizeInput(e.target.value)}
+                  placeholder="مثلاً ۲ یا ۳"
+                  className="w-full px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs text-center text-slate-900 dark:text-white outline-none"
+                />
+              </div>
+              <div className="sm:col-span-1">
+                <label className="block text-[10.5px] font-bold text-slate-500 mb-1">
+                  تعداد بسته
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  step="any"
+                  value={manualPackCountInput}
+                  onChange={(e) => setManualPackCountInput(e.target.value)}
+                  placeholder="۱"
+                  className="w-full px-2 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs text-center text-slate-900 dark:text-white outline-none"
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <ErpButton
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  onClick={handleManualAddToSession}
+                  icon={<Plus className="w-3.5 h-3.5" />}
+                >
+                  افزودن
+                </ErpButton>
+              </div>
+            </div>
+          </div>
+
+          {/* Session Items List */}
+          <div className="space-y-2">
+            <div className="text-xs font-black text-slate-800 dark:text-slate-100">
+              لیست اقلام مازاد واردشده ({toPersianDigits(sessionItems.length)})
+            </div>
+
+            {sessionItems.length === 0 ? (
+              <div className="py-8 rounded-2xl border border-dashed border-slate-200 dark:border-slate-800 text-center text-xs text-slate-400">
+                هنوز کالایی اسکن یا انتخاب نشده است — اولین بارکد را اسکن کنید.
+              </div>
+            ) : (
+              <div className="space-y-2 max-h-[340px] overflow-y-auto pl-1">
+                {sessionItems.map((item) => {
+                  const isPackOpen = expandedPackItemKey === item.key;
+                  return (
+                    <div
+                      key={item.key}
+                      className="p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 space-y-2.5"
+                    >
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-xs sm:text-sm font-black text-slate-900 dark:text-white">
+                              {item.product.name}
+                            </span>
+                            <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[10px] font-bold text-slate-600 dark:text-slate-300">
+                              {item.departmentName}
+                            </span>
+                            {item.scanCount > 1 && (
+                              <span className="px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-500/15 text-[10px] font-bold text-emerald-700 dark:text-emerald-300">
+                                {toPersianDigits(item.scanCount)} اسکن
+                              </span>
+                            )}
+                            {item.packBreakdown.length > 0 && (
+                              <span className="px-1.5 py-0.5 rounded bg-sky-50 dark:bg-sky-500/15 text-[10px] font-bold text-sky-700 dark:text-sky-300">
+                                {toPersianDigits(item.packBreakdown.length)} نوع بسته
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedPackItemKey(isPackOpen ? null : item.key)
+                            }
+                            className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11px] font-black border cursor-pointer ${
+                              isPackOpen || item.packBreakdown.length > 0
+                                ? 'bg-sky-50 dark:bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-300 dark:border-sky-700'
+                                : 'bg-white dark:bg-slate-950 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                            }`}
+                          >
+                            <Boxes className="w-3.5 h-3.5" />
+                            <span>تفکیک بسته</span>
+                          </button>
+
+                          <div className="flex items-center gap-1">
+                            <input
+                              type="number"
+                              min={0}
+                              step="any"
+                              value={item.qty}
+                              onChange={(e) =>
+                                handleUpdateSessionItemQty(item.key, e.target.value)
+                              }
+                              className="w-20 px-2 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-center text-xs font-black tabular-nums text-slate-900 dark:text-white outline-none focus:border-emerald-500"
+                            />
+                            <span className="text-xs font-bold text-slate-600 dark:text-slate-300">
+                              {item.unit}
+                            </span>
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setSessionItems((prev) =>
+                                prev.filter((x) => x.key !== item.key)
+                              )
+                            }
+                            className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
+                            title="حذف از لیست"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
+                      </div>
+
+                      {isPackOpen && (
+                        <PackBreakdownEditor
+                          breakdown={item.packBreakdown}
+                          unit={item.unit}
+                          onChange={(next) =>
+                            handleUpdateSessionItemPackBreakdown(item.key, next)
+                          }
+                        />
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      </UnifiedModal>
+
+      {/* =================================================================== */}
+      {/* MODAL 2: PACK BREAKDOWN VIEWER (On-Screen Only — Never Printed)     */}
+      {/* =================================================================== */}
+      <UnifiedModal
+        open={Boolean(viewingBreakdownRecord)}
+        onClose={() => setViewingBreakdownRecord(null)}
+        title={`تفکیک بسته‌بندی مازاد — ${viewingBreakdownRecord?.productName || ''}`}
+        subtitle="این تفکیک فقط جهت بررسی درون‌برنامه‌ای است و در گزارش‌های چاپی درج نمی‌شود."
+        icon={Boxes}
+        maxWidthClass="max-w-md"
+        footer={
+          <div className="flex justify-end w-full">
+            <ErpButton
+              variant="secondary"
+              size="sm"
+              onClick={() => setViewingBreakdownRecord(null)}
+            >
+              بستن
+            </ErpButton>
+          </div>
+        }
+      >
+        {viewingBreakdownRecord && (
+          <div className="space-y-3 text-right" dir="rtl">
+            <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 flex items-center justify-between text-xs">
+              <span>سرجمع کل مازاد ثبت‌شده:</span>
+              <strong className="text-sm font-black text-rose-700 dark:text-rose-300 tabular-nums">
+                {toPersianDigits(
+                  formatWithCommas(
+                    viewingBreakdownRecord.status === 'approved'
+                      ? viewingBreakdownRecord.approvedQty ?? viewingBreakdownRecord.recordedQty
+                      : viewingBreakdownRecord.recordedQty
+                  )
+                )}{' '}
+                {viewingBreakdownRecord.unit}
+              </strong>
+            </div>
+
+            <div className="rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden">
+              <table className="w-full text-xs">
+                <thead className="bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                  <tr>
+                    <th className="py-2 px-3 text-right">نوع بسته‌بندی</th>
+                    <th className="py-2 px-3 text-center">تعداد بسته</th>
+                    <th className="py-2 px-3 text-center">جمع عددی</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                  {(viewingBreakdownRecord.packBreakdown || []).map((b) => (
+                    <tr key={b.packSize}>
+                      <td className="py-2.5 px-3 font-black text-slate-900 dark:text-white">
+                        بسته {toPersianDigits(b.packSize)}تایی
+                      </td>
+                      <td className="py-2.5 px-3 text-center font-bold tabular-nums">
+                        {toPersianDigits(formatWithCommas(b.packCount))} بسته
+                      </td>
+                      <td className="py-2.5 px-3 text-center font-black text-sky-700 dark:text-sky-300 tabular-nums">
+                        {toPersianDigits(
+                          formatWithCommas(roundSurplusQty(b.packSize * b.packCount, 3))
+                        )}{' '}
+                        {viewingBreakdownRecord.unit}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+      </UnifiedModal>
+
+      {/* =================================================================== */}
+      {/* MODAL 3: EDIT RECORD MODAL (Pre-Approval & Authorized Post-Approval) */}
+      {/* =================================================================== */}
+      <UnifiedModal
+        open={Boolean(editingRecord)}
+        onClose={() => setEditingRecord(null)}
+        title={`ویرایش شمارش مازاد — ${editingRecord?.productName || ''}`}
+        subtitle="ویرایش مقدار، تاریخ، یادداشت و تفکیک بسته‌بندی"
+        icon={Edit3}
+        maxWidthClass="max-w-xl"
+        footer={
+          <div className="flex items-center justify-end gap-2 w-full">
+            <ErpButton variant="secondary" size="sm" onClick={() => setEditingRecord(null)}>
+              انصراف
+            </ErpButton>
+            <ErpButton
+              variant="primary"
+              size="sm"
+              onClick={handleSaveEditModal}
+              icon={<Save className="w-3.5 h-3.5" />}
+            >
+              ذخیره تغییرات
+            </ErpButton>
+          </div>
+        }
+      >
+        {editingRecord && (
+          <div className="space-y-4 text-right" dir="rtl">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 mb-1">
+                  تاریخ تولید
+                </label>
+                <ShamsiDatePicker value={editDate} onChange={setEditDate} />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 mb-1">
+                  مقدار ثبت پرسنل ({editingRecord.unit})
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  step="any"
+                  value={editQty}
+                  onChange={(e) => setEditQty(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm font-black text-center tabular-nums text-slate-900 dark:text-white outline-none focus:border-emerald-500"
+                />
+              </div>
+
+              {editingRecord.status === 'approved' && (
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-bold text-emerald-700 dark:text-emerald-300 mb-1">
+                    مقدار نهایی تأییدشده سرپرست ({editingRecord.unit})
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    step="any"
+                    value={editApprovedQty}
+                    onChange={(e) => setEditApprovedQty(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl border border-emerald-300 dark:border-emerald-700 bg-emerald-50/40 dark:bg-emerald-950/20 text-sm font-black text-center tabular-nums text-emerald-900 dark:text-emerald-200 outline-none"
+                  />
+                </div>
+              )}
+            </div>
+
+            <PackBreakdownEditor
+              breakdown={editPackBreakdown}
+              unit={editingRecord.unit}
+              onChange={(next) => {
+                setEditPackBreakdown(next);
+                const sum = sumPackBreakdownQty(next);
+                if (sum > 0) {
+                  setEditQty(String(sum));
+                  if (editingRecord.status === 'approved') {
+                    setEditApprovedQty(String(sum));
+                  }
+                }
+              }}
+            />
+
+            <div className="space-y-2">
+              <div>
+                <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 mb-1">
+                  یادداشت پرسنل
+                </label>
+                <input
+                  type="text"
+                  value={editNote}
+                  onChange={(e) => setEditNote(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs text-slate-900 dark:text-white outline-none"
+                />
+              </div>
+              {editingRecord.status !== 'pending_approval' && (
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 mb-1">
+                    توضیح سرپرست
+                  </label>
+                  <input
+                    type="text"
+                    value={editApprovalNote}
+                    onChange={(e) => setEditApprovalNote(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs text-slate-900 dark:text-white outline-none"
+                  />
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </UnifiedModal>
+
+      {/* =================================================================== */}
+      {/* MODAL 4: REVERT APPROVAL CONFIRMATION                               */}
+      {/* =================================================================== */}
+      <UnifiedModal
+        open={Boolean(revertingRecord)}
+        onClose={() => setRevertingRecord(null)}
+        title="تأیید برگشت از تأیید شمارش مازاد"
+        icon={RotateCcw}
+        maxWidthClass="max-w-md"
+        footer={
+          <div className="flex items-center justify-end gap-2 w-full">
+            <ErpButton variant="secondary" size="sm" onClick={() => setRevertingRecord(null)}>
+              انصراف
+            </ErpButton>
+            <ErpButton
+              variant="primary"
+              size="sm"
+              onClick={handleConfirmRevert}
+              icon={<RotateCcw className="w-3.5 h-3.5" />}
+            >
+              برگشت به حالت در انتظار تأیید
+            </ErpButton>
+          </div>
+        }
+      >
+        <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200 leading-relaxed text-right" dir="rtl">
+          آیا مطمئن هستید که می‌خواهید تأیید رکورد{' '}
+          <strong>«{revertingRecord?.productName}»</strong> را برگردانید؟ با این کار، رکورد به وضعیت
+          «در انتظار تأیید» برمی‌گردد و امکان ویرایش یا حذف آن فراهم می‌شود.
+        </div>
+      </UnifiedModal>
+
+      {/* =================================================================== */}
+      {/* MODAL 5: DELETE RECORD CONFIRMATION                                 */}
+      {/* =================================================================== */}
+      <UnifiedModal
+        open={Boolean(deletingRecord)}
+        onClose={() => setDeletingRecord(null)}
+        title="تأیید حذف شمارش مازاد"
+        icon={Trash2}
+        maxWidthClass="max-w-md"
+        footer={
+          <div className="flex items-center justify-end gap-2 w-full">
+            <ErpButton variant="secondary" size="sm" onClick={() => setDeletingRecord(null)}>
+              انصراف
+            </ErpButton>
+            <ErpButton
+              variant="danger"
+              size="sm"
+              onClick={handleConfirmDelete}
+              icon={<Trash2 className="w-3.5 h-3.5" />}
+            >
+              حذف نهایی
+            </ErpButton>
+          </div>
+        }
+      >
+        <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 text-xs text-rose-900 dark:text-rose-200 leading-relaxed text-right" dir="rtl">
+          آیا از حذف کامل شمارش مازاد <strong>«{deletingRecord?.productName}»</strong> (تاریخ{' '}
+          {toPersianDigits(deletingRecord?.productionDate || '')}) مطمئن هستید؟ این عملیات قابل بازگشت نیست.
+        </div>
+      </UnifiedModal>
     </div>
+  );
+}
+
+export default function EndOfDaySurplusWasteTab(props: EndOfDaySurplusWasteTabProps) {
+  return (
+    <SurplusErrorBoundary>
+      <EndOfDaySurplusWasteTabInner {...props} />
+    </SurplusErrorBoundary>
   );
 }

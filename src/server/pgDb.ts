@@ -194,7 +194,9 @@ function createPgPool(overrideDbName?: string): Pool {
       connectionString: connStr,
       max: overrideDbName ? 12 : 20,
       idleTimeoutMillis: 30_000,
-      connectionTimeoutMillis: 5_000,
+      connectionTimeoutMillis: 8_000,
+      keepAlive: true,
+      keepAliveInitialDelayMillis: 10_000,
       ssl: sslEnabled ? { rejectUnauthorized: false } : undefined,
     });
   }
@@ -207,7 +209,9 @@ function createPgPool(overrideDbName?: string): Pool {
     database: overrideDbName || process.env.PGDATABASE || 'gatan_db',
     max: overrideDbName ? 12 : 20,
     idleTimeoutMillis: 30_000,
-    connectionTimeoutMillis: 5_000,
+    connectionTimeoutMillis: 8_000,
+    keepAlive: true,
+    keepAliveInitialDelayMillis: 10_000,
     ssl: sslEnabled ? { rejectUnauthorized: false } : undefined,
   });
 }
@@ -412,9 +416,10 @@ export async function initPostgres(): Promise<void> {
   try {
     pool = createPgPool();
     pool.on('error', (poolErr) => {
-      isPgReady = false;
+      // Idle client disconnects are normal on VPS/NAT networks; pg.Pool automatically
+      // opens fresh connections on the next query. Never flip isPgReady=false here!
       lastPgError = poolErr?.message || String(poolErr);
-      console.warn('[PostgreSQL] Pool background notice:', lastPgError);
+      console.warn('[PostgreSQL] Idle pool client notice (auto-recovering):', lastPgError);
     });
     const client = await pool.connect();
     try {
@@ -1625,8 +1630,8 @@ async function applyRecordPatchInTx(
   username: string,
   branchId?: string
 ): Promise<{ version: number; itemCount: number; upsertsCount: number; deletesCount: number }> {
-  const { rows: metaRows } = await client.query<{ data: unknown; is_chunked: boolean; version: string }>(
-    'SELECT data, is_chunked, version::text AS version FROM app_collections WHERE collection_key = $1',
+  let { rows: metaRows } = await client.query<{ data: unknown; is_chunked: boolean; version: string }>(
+    'SELECT data, is_chunked, version::text AS version FROM app_collections WHERE collection_key = $1 FOR UPDATE',
     [collectionKey]
   );
 
@@ -1635,11 +1640,18 @@ async function applyRecordPatchInTx(
   if (metaRows.length === 0) {
     await client.query(
       `INSERT INTO app_collections (collection_key, data, item_count, is_chunked, version, updated_by, updated_at)
-       VALUES ($1, $2::jsonb, 0, FALSE, 0, $3, NOW())`,
+       VALUES ($1, $2::jsonb, 0, FALSE, 0, $3, NOW())
+       ON CONFLICT (collection_key) DO NOTHING`,
       [collectionKey, JSON.stringify({ __recordStore: true, fullResetVersion: 1 }), username]
     );
-    currentVersion = 0;
-  } else if (!isRecordStoreMarker(metaRows[0].data)) {
+    const reloaded = await client.query<{ data: unknown; is_chunked: boolean; version: string }>(
+      'SELECT data, is_chunked, version::text AS version FROM app_collections WHERE collection_key = $1 FOR UPDATE',
+      [collectionKey]
+    );
+    metaRows = reloaded.rows;
+    currentVersion = Number(metaRows[0]?.version || 0);
+  }
+  if (metaRows.length > 0 && !isRecordStoreMarker(metaRows[0].data)) {
     // One-time transparent migration of existing collection into app_collection_records
     let legacyItems: unknown[] = [];
     if (metaRows[0].is_chunked) {
@@ -2135,7 +2147,8 @@ export async function syncCollectionsDeltaToPg(
     }
   }
 
-  const candidateKeys = Array.from(candidateKeySet);
+  // Sort candidate keys deterministically so FOR UPDATE locks never deadlock across concurrent syncs
+  const candidateKeys = Array.from(candidateKeySet).sort();
 
   if (candidateKeys.length === 0) {
     const versions = await getCollectionVersionsFromPg(branch.id);
@@ -2155,17 +2168,36 @@ export async function syncCollectionsDeltaToPg(
     };
   }
 
-  const client = await targetPool.connect();
-  try {
-    await client.query('BEGIN');
-
-    const { rows: existingRows } = await client.query<{
-      collection_key: string;
-      version: string;
-    }>(
-      'SELECT collection_key, version::text AS version FROM app_collections WHERE collection_key = ANY($1) FOR UPDATE',
-      [candidateKeys]
+  const isTransientPgError = (err: any): boolean => {
+    const code = String(err?.code || '');
+    const msg = String(err?.message || '').toLowerCase();
+    return (
+      code === '40P01' || // deadlock_detected
+      code === '40001' || // serialization_failure
+      code === '57P01' || // admin_shutdown
+      code === '57P03' || // cannot_connect_now
+      code === '08006' || // connection_failure
+      code === '08003' || // connection_does_not_exist
+      msg.includes('connection terminated') ||
+      msg.includes('econnreset') ||
+      msg.includes('etimedout') ||
+      msg.includes('deadlock')
     );
+  };
+
+  let lastTxErr: any = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const client = await targetPool.connect();
+    try {
+      await client.query('BEGIN');
+
+      const { rows: existingRows } = await client.query<{
+        collection_key: string;
+        version: string;
+      }>(
+        'SELECT collection_key, version::text AS version FROM app_collections WHERE collection_key = ANY($1) ORDER BY collection_key ASC FOR UPDATE',
+        [candidateKeys]
+      );
 
     const serverVersions = new Map<string, number>();
     for (const r of existingRows) {
@@ -2269,19 +2301,28 @@ export async function syncCollectionsDeltaToPg(
     }
 
     const allVersions = await getCollectionVersionsFromPg(branch.id);
-    return {
-      ok: conflicts.length === 0,
-      versions: { ...allVersions, ...updatedVersions },
-      conflicts,
-      mergedKeys,
-      conflictedCollections,
-    };
-  } catch (err: any) {
-    await client.query('ROLLBACK').catch(() => {});
-    throw err;
-  } finally {
-    client.release();
+      return {
+        ok: conflicts.length === 0,
+        versions: { ...allVersions, ...updatedVersions },
+        conflicts,
+        mergedKeys,
+        conflictedCollections,
+      };
+    } catch (err: any) {
+      await client.query('ROLLBACK').catch(() => {});
+      lastTxErr = err;
+      if (attempt < 2 && isTransientPgError(err)) {
+        const delayMs = 80 * (attempt + 1) + Math.floor(Math.random() * 80);
+        console.warn(`[PostgreSQL] Transient sync error (${err?.code || err?.message}), retrying attempt ${attempt + 2}...`);
+        await new Promise((r) => setTimeout(r, delayMs));
+        continue;
+      }
+      throw err;
+    } finally {
+      client.release();
+    }
   }
+  throw lastTxErr || new Error('خطا در همگام‌سازی پایگاه داده');
 }
 
 async function upsertImportedUsersInTx(

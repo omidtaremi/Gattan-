@@ -529,9 +529,12 @@ export async function verifyCustomerOtp(params: {
     }
   }
   try {
+    const primaryAddr = customerProfile.savedAddresses.find((a) => a.isDefault) || customerProfile.savedAddresses[0];
     const erpCustomerId = await upsertCanonicalErpCustomer(syncBranch, {
       name: customerProfile.fullName || `مشتری آنلاین ${mobile}`,
       mobile,
+      address: primaryAddr?.address || '',
+      savedAddresses: customerProfile.savedAddresses,
       source: 'online_store',
       hasOnlineAccount: true,
     });
@@ -704,6 +707,7 @@ export async function updateCustomerProfile(
       name: updated.fullName || mobile,
       mobile,
       address: primaryAddr?.address || '',
+      savedAddresses: updated.savedAddresses,
       source: 'online_store',
       hasOnlineAccount: true,
     });
@@ -1648,3 +1652,193 @@ export async function createCourierSettlementAdmin(
 
   return created;
 }
+
+// ============================================================================
+// ADMIN: ONLINE STORE REGISTERED CUSTOMERS DIRECTORY & MANAGEMENT
+// ============================================================================
+
+export interface OnlineStoreAdminCustomerRecord extends ShopCustomerProfile {
+  ordersCount: number;
+  totalSpentRial: number;
+  lastOrderAt?: string | null;
+  erpCustomerId?: string | null;
+  erpCustomerCode?: string | null;
+}
+
+export async function listOnlineStoreCustomersAdmin(
+  branchId: string,
+  options?: { search?: string }
+): Promise<OnlineStoreAdminCustomerRecord[]> {
+  const safeBranch = isPostgresModeActive()
+    ? (await resolveBranchRecord(branchId).catch(() => ({ id: branchId || DEFAULT_BRANCH_ID }))).id
+    : branchId || DEFAULT_BRANCH_ID;
+  const searchClean = String(options?.search || '').trim().toLowerCase();
+
+  const { pool: authPool } = await getReadyPool(DEFAULT_BRANCH_ID);
+  const { pool: branchPool } = await getReadyPool(safeBranch);
+
+  let baseAccounts: ShopCustomerProfile[] = [];
+  if (!authPool) {
+    baseAccounts = Array.from(localCustomerAccounts.values());
+  } else {
+    const { rows } = await authPool.query(
+      `SELECT * FROM online_customer_accounts ORDER BY created_at DESC LIMIT 2000`
+    );
+    baseAccounts = rows.map(mapCustomerAccountRow);
+  }
+
+  // Order stats by normalized mobile in current branch
+  const orderStatsMap = new Map<
+    string,
+    { ordersCount: number; totalSpentRial: number; lastOrderAt: string | null }
+  >();
+  if (branchPool) {
+    try {
+      const { rows: ordStats } = await branchPool.query(
+        `SELECT customer_mobile,
+                COUNT(*)::int AS orders_count,
+                COALESCE(SUM(CASE WHEN order_status <> 'cancelled' THEN total_rial ELSE 0 END), 0)::bigint AS total_spent,
+                MAX(created_at) AS last_order_at
+         FROM online_orders
+         WHERE branch_id = $1
+         GROUP BY customer_mobile`,
+        [safeBranch]
+      );
+      for (const r of ordStats) {
+        const norm = normalizeIranianMobile(String(r.customer_mobile || ''));
+        if (!norm) continue;
+        orderStatsMap.set(norm, {
+          ordersCount: Number(r.orders_count || 0),
+          totalSpentRial: Number(r.total_spent || 0),
+          lastOrderAt: r.last_order_at instanceof Date ? r.last_order_at.toISOString() : r.last_order_at ? String(r.last_order_at) : null,
+        });
+      }
+    } catch {
+      // non-fatal
+    }
+  } else {
+    const store = getLocalStore(safeBranch);
+    for (const ord of store.orders.values()) {
+      const norm = normalizeIranianMobile(ord.customerMobile);
+      if (!norm) continue;
+      const cur = orderStatsMap.get(norm) || { ordersCount: 0, totalSpentRial: 0, lastOrderAt: null };
+      cur.ordersCount += 1;
+      if (ord.orderStatus !== 'cancelled') cur.totalSpentRial += Number(ord.totalRial || 0);
+      if (!cur.lastOrderAt || (ord.createdAt && ord.createdAt > cur.lastOrderAt)) {
+        cur.lastOrderAt = ord.createdAt || cur.lastOrderAt;
+      }
+      orderStatsMap.set(norm, cur);
+    }
+  }
+
+  // Linked ERP customer lookup
+  const erpMap = new Map<string, { id: string; code: string }>();
+  if (isPostgresModeActive()) {
+    try {
+      const systemActor = {
+        id: 'system-online-store',
+        username: 'online_store',
+        fullName: 'فروشگاه آنلاین گاتان',
+        name: 'فروشگاه آنلاین گاتان',
+        role: 'مدیر ارشد',
+        permissions: ['*'],
+        allowedBranches: ['*'],
+        is2FA: false,
+        isActive: true,
+      };
+      const loaded = await loadCollectionsFromPg(systemActor, ['customers'], safeBranch);
+      const erpCustomers = Array.isArray(loaded.collections.customers)
+        ? (loaded.collections.customers as any[])
+        : [];
+      for (const c of erpCustomers) {
+        if (!c) continue;
+        const norm = normalizeIranianMobile(c.phone);
+        if (!norm) continue;
+        if (!erpMap.has(norm)) {
+          erpMap.set(norm, { id: String(c.id), code: String(c.code || '') });
+        }
+      }
+    } catch {
+      // non-fatal
+    }
+  }
+
+  let results: OnlineStoreAdminCustomerRecord[] = baseAccounts.map((acc) => {
+    const norm = normalizeIranianMobile(acc.mobile);
+    const stats = orderStatsMap.get(norm);
+    const erp = erpMap.get(norm);
+    return {
+      ...acc,
+      ordersCount: stats?.ordersCount || 0,
+      totalSpentRial: stats?.totalSpentRial || 0,
+      lastOrderAt: stats?.lastOrderAt || null,
+      erpCustomerId: erp?.id || null,
+      erpCustomerCode: erp?.code || null,
+    };
+  });
+
+  if (searchClean) {
+    results = results.filter((c) => {
+      const haystack = [
+        c.fullName,
+        c.mobile,
+        c.erpCustomerCode || '',
+        ...(c.savedAddresses || []).map((a) => `${a.label || ''} ${a.address || ''}`),
+      ]
+        .join(' ')
+        .toLowerCase();
+      return haystack.includes(searchClean);
+    });
+  }
+
+  return results;
+}
+
+export async function updateOnlineStoreCustomerAdmin(
+  branchId: string,
+  customerId: string,
+  input: {
+    fullName?: string;
+    birthdayJalali?: string;
+    defaultBranchId?: string | null;
+    savedAddresses?: ShopCustomerAddress[];
+    marketingSmsOptIn?: boolean;
+  }
+): Promise<ShopCustomerProfile> {
+  const { pool: authPool } = await getReadyPool(DEFAULT_BRANCH_ID);
+  let targetMobile = '';
+  if (!authPool) {
+    const found = Array.from(localCustomerAccounts.values()).find((c) => c.id === customerId);
+    if (!found) throw new Error('مشتری آنلاین مورد نظر یافت نشد.');
+    targetMobile = found.mobile;
+  } else {
+    const { rows } = await authPool.query(
+      `SELECT mobile FROM online_customer_accounts WHERE id = $1 LIMIT 1`,
+      [customerId]
+    );
+    if (!rows[0]) throw new Error('مشتری آنلاین مورد نظر یافت نشد.');
+    targetMobile = String(rows[0].mobile);
+  }
+  return updateCustomerProfile(customerId, targetMobile, input, branchId);
+}
+
+export async function deleteOnlineStoreCustomerAdmin(customerId: string): Promise<void> {
+  const { pool: authPool } = await getReadyPool(DEFAULT_BRANCH_ID);
+  if (!authPool) {
+    for (const [mobile, acc] of localCustomerAccounts.entries()) {
+      if (acc.id === customerId) {
+        localCustomerAccounts.delete(mobile);
+        return;
+      }
+    }
+    throw new Error('مشتری آنلاین مورد نظر یافت نشد.');
+  }
+  const { rowCount } = await authPool.query(
+    `DELETE FROM online_customer_accounts WHERE id = $1`,
+    [customerId]
+  );
+  if (!rowCount) {
+    throw new Error('مشتری آنلاین مورد نظر یافت نشد.');
+  }
+}
+

@@ -962,3 +962,71 @@ export async function deleteReviewAdminApi(id: string): Promise<{ ok: boolean }>
   return parseJsonResponse(resp);
 }
 
+// ============================================================================
+// Online Store Registered Customers Admin APIs
+// ============================================================================
+
+export interface OnlineStoreAdminCustomerRecord extends ShopCustomerProfile {
+  ordersCount: number;
+  totalSpentRial: number;
+  lastOrderAt?: string | null;
+  erpCustomerId?: string | null;
+  erpCustomerCode?: string | null;
+}
+
+export async function fetchOnlineStoreCustomersApi(
+  search?: string,
+  branchOverride?: string
+): Promise<{ customers: OnlineStoreAdminCustomerRecord[] }> {
+  const qs = search && search.trim() ? `?search=${encodeURIComponent(search.trim())}` : '';
+  const resp = await fetch(`/api/online-store/customers${qs}`, {
+    method: 'GET',
+    headers: buildStaffHeaders(branchOverride),
+    cache: 'no-store',
+  });
+  return parseJsonResponse(resp);
+}
+
+export async function updateOnlineStoreCustomerApi(
+  customerId: string,
+  payload: {
+    fullName?: string;
+    birthdayJalali?: string;
+    defaultBranchId?: string | null;
+    savedAddresses?: ShopCustomerAddress[];
+    marketingSmsOptIn?: boolean;
+  },
+  branchOverride?: string
+): Promise<{ customer: ShopCustomerProfile }> {
+  const resp = await fetch(`/api/online-store/customers/${encodeURIComponent(customerId)}`, {
+    method: 'PUT',
+    headers: buildStaffHeaders(branchOverride),
+    body: JSON.stringify(payload),
+  });
+  return parseJsonResponse(resp);
+}
+
+export async function deleteOnlineStoreCustomerApi(
+  customerId: string,
+  branchOverride?: string
+): Promise<{ ok: boolean }> {
+  const resp = await fetch(`/api/online-store/customers/${encodeURIComponent(customerId)}`, {
+    method: 'DELETE',
+    headers: buildStaffHeaders(branchOverride),
+  });
+  return parseJsonResponse(resp);
+}
+
+export async function syncOnlineStoreCustomersToErpApi(
+  periodId?: string,
+  branchOverride?: string
+): Promise<{ customers: OnlineStoreAdminCustomerRecord[] }> {
+  const resp = await fetch('/api/online-store/customers/sync-erp', {
+    method: 'POST',
+    headers: buildStaffHeaders(branchOverride),
+    body: JSON.stringify({ periodId }),
+  });
+  return parseJsonResponse(resp);
+}
+
+

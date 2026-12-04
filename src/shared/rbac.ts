@@ -90,6 +90,7 @@ export const SYSTEM_TABS: SystemTabDefinition[] = [
     subTabs: [
       { id: 'daily_orders', label: 'سفارش روزانه' },
       { id: 'eod_surplus', label: 'مازاد پایان روز و ضایعات برگشتی' },
+      { id: 'eod_surplus_manage_approved', label: 'برگشت از تأیید، ویرایش و حذف شمارش مازاد تأییدشده' },
       { id: 'planning', label: 'برنامه‌ریزی و تایم‌لاین' },
       { id: 'optimization', label: 'بهینه‌سازی تولید' },
       { id: 'settings', label: 'تنظیمات ظرفیت فر، راک و سینی‌ها' },
@@ -157,6 +158,7 @@ export const SYSTEM_TABS: SystemTabDefinition[] = [
     subTabs: [
       { id: 'catalog', label: 'کاتالوگ و دسته‌بندی مشترک' },
       { id: 'orders', label: 'سفارش‌های آنلاین و پیک' },
+      { id: 'customers', label: 'مشتریان آنلاین' },
       { id: 'couriers', label: 'مدیریت پیک و مالی پیک‌ها' },
       { id: 'inventory', label: 'موجودی و سقف فروش روزانه' },
       { id: 'cafe_settings', label: 'منوی کافه (ظاهر و QR)' },
@@ -608,4 +610,12 @@ export function canManageSmsAndCampaigns(user: AuthUserLike | null | undefined):
 export function canExportCrmData(user: AuthUserLike | null | undefined): boolean {
   return isAdminUser(user) || canAccessSubTabOrModule(user, 'customers', 'crm');
 }
+
+export function canManageApprovedSurplus(user: AuthUserLike | null | undefined): boolean {
+  return (
+    isAdminUser(user) ||
+    canAccessSubTabOrModule(user, 'production_planning', 'eod_surplus_manage_approved')
+  );
+}
+
 

@@ -747,21 +747,60 @@ export async function syncDeltaToPostgres(
   if (recordPatches && Object.keys(recordPatches).length > 0) {
     payload.recordPatches = recordPatches;
   }
-  const { body, headers } = await buildCompressedJsonBody(payload);
-  const res = await fetch('/api/db/sync', {
-    method: 'POST',
-    headers,
-    body,
-  });
-  const data = await res.json().catch(() => ({}));
+
+  let lastError = 'خطای موقت در ارتباط با سرور پایگاه داده';
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 25_000);
+    try {
+      const { body, headers } = await buildCompressedJsonBody(payload);
+      const res = await fetch('/api/db/sync', {
+        method: 'POST',
+        headers,
+        body,
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+
+      const data = await res.json().catch(() => ({}));
+      if (attempt === 0 && (res.status === 502 || res.status === 503 || res.status === 504)) {
+        lastError = data.error || `خطای موقت سرور (${res.status})`;
+        await new Promise((r) => setTimeout(r, 600));
+        continue;
+      }
+      return {
+        ok: Boolean(data.ok),
+        status: res.status,
+        versions: data.versions || {},
+        conflicts: Array.isArray(data.conflicts) ? data.conflicts : [],
+        mergedKeys: Array.isArray(data.mergedKeys) ? data.mergedKeys : [],
+        conflictedCollections: data.conflictedCollections || {},
+        error:
+          data.error ||
+          (!res.ok ? `خطای سرور هنگام همگام‌سازی (کد ${res.status})` : undefined),
+      };
+    } catch (err: any) {
+      clearTimeout(timer);
+      lastError =
+        err?.name === 'AbortError'
+          ? 'زمان پاسخ‌گویی سرور به پایان رسید؛ تلاش مجدد خودکار انجام می‌شود.'
+          : err?.message || 'خطای شبکه در همگام‌سازی پایگاه داده';
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 600));
+        continue;
+      }
+      throw new Error(lastError);
+    }
+  }
+
   return {
-    ok: Boolean(data.ok),
-    status: res.status,
-    versions: data.versions || {},
-    conflicts: Array.isArray(data.conflicts) ? data.conflicts : [],
-    mergedKeys: Array.isArray(data.mergedKeys) ? data.mergedKeys : [],
-    conflictedCollections: data.conflictedCollections || {},
-    error: data.error,
+    ok: false,
+    status: 503,
+    versions: {},
+    conflicts: [],
+    mergedKeys: [],
+    conflictedCollections: {},
+    error: lastError,
   };
 }
 

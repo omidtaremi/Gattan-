@@ -298,6 +298,8 @@ function ErpApplication({
   const pendingResyncRef = useRef(false);
   const pendingRemotePullRef = useRef(false);
   const isPullInFlightRef = useRef(false);
+  const outboxFlushPromiseRef = useRef<Promise<{ ok: boolean; flushed: boolean; mergedKeys: string[] }> | null>(null);
+  const autoRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const bgArchiveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const currentUserRef = useRef<User | null>(null);
   const serverMode: 'postgres' | 'local' =
@@ -810,80 +812,118 @@ function ErpApplication({
   const flushOfflineOutboxNow = async (
     branchIdOverride?: string
   ): Promise<{ ok: boolean; flushed: boolean; mergedKeys: string[] }> => {
-    const branchId = branchIdOverride || activeBranchIdRef.current || DEFAULT_BRANCH_ID;
-    const outbox = await loadOfflineOutboxFromIDB(branchId);
-    const pendingCount = countOutboxPendingOperations(outbox);
-    setPendingOutboxCount(pendingCount);
-    if (!outbox || pendingCount === 0) {
-      return { ok: true, flushed: false, mergedKeys: [] };
+    if (outboxFlushPromiseRef.current) {
+      return outboxFlushPromiseRef.current;
     }
 
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-      setPgSyncState('offline');
-      return { ok: false, flushed: false, mergedKeys: [] };
-    }
+    const run = async (): Promise<{ ok: boolean; flushed: boolean; mergedKeys: string[] }> => {
+      const branchId = branchIdOverride || activeBranchIdRef.current || DEFAULT_BRANCH_ID;
+      const outbox = await loadOfflineOutboxFromIDB(branchId);
+      const pendingCount = countOutboxPendingOperations(outbox);
+      setPendingOutboxCount(pendingCount);
+      if (!outbox || pendingCount === 0) {
+        return { ok: true, flushed: false, mergedKeys: [] };
+      }
 
-    const { changes, recordPatches, baseVersions, touchedKeys } = buildSyncPayloadsFromOutbox(outbox);
-    if (touchedKeys.length === 0) {
-      await clearOfflineOutboxInIDB(branchId);
-      setPendingOutboxCount(0);
-      return { ok: true, flushed: false, mergedKeys: [] };
-    }
-
-    setPgSyncState('syncing');
-    try {
-      const res = await syncDeltaToPostgres(changes, baseVersions, recordPatches);
-      if (res.status === 401) {
-        setCurrentUser(null);
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
         setPgSyncState('offline');
         return { ok: false, flushed: false, mergedKeys: [] };
       }
 
-      if (res.versions && Object.keys(res.versions).length > 0) {
-        collectionVersionsRef.current = {
-          ...collectionVersionsRef.current,
-          ...res.versions,
-        };
-      }
-
-      if (res.ok) {
+      const { changes, recordPatches, baseVersions, touchedKeys } = buildSyncPayloadsFromOutbox(outbox);
+      if (touchedKeys.length === 0) {
         await clearOfflineOutboxInIDB(branchId);
         setPendingOutboxCount(0);
-        persistBranchSyncMeta(branchId, collectionVersionsRef.current, true);
-        setPgSyncState('synced');
-        setLastPgSyncTime(new Date().toLocaleTimeString('fa-IR'));
-        setSyncNotice(null);
-        return { ok: true, flushed: true, mergedKeys: res.mergedKeys || [] };
+        return { ok: true, flushed: false, mergedKeys: [] };
       }
 
-      if (res.status === 409 && res.conflicts.length > 0) {
-        const currentLatest = latestDbRef.current;
-        if (currentLatest) {
-          const reconciled = sanitizeChangedCollections(currentLatest, {
-            ...currentLatest,
-            ...res.conflictedCollections,
-          } as AppDatabase);
-          lastSyncedDbRef.current = reconciled;
-          latestDbRef.current = reconciled;
-          setDb(reconciled);
-          saveDatabase(reconciled, { skipLocalStorage: true, branchId });
+      setPgSyncState('syncing');
+      try {
+        const res = await syncDeltaToPostgres(changes, baseVersions, recordPatches);
+        if (res.status === 401) {
+          setCurrentUser(null);
+          setPgSyncState('offline');
+          return { ok: false, flushed: false, mergedKeys: [] };
         }
-        await clearOfflineOutboxInIDB(branchId);
-        setPendingOutboxCount(0);
-        persistBranchSyncMeta(branchId, collectionVersionsRef.current, true);
-        setPgSyncState('synced');
-        setSyncNotice('تغییرات هم‌زمان کاربر دیگر از سرور بارگیری و ادغام شد.');
-        return { ok: true, flushed: true, mergedKeys: [] };
-      }
 
-      setPgSyncState('error');
-      if (res.error) setSyncNotice(res.error);
-      return { ok: false, flushed: false, mergedKeys: [] };
-    } catch {
-      setPgSyncState(typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'error');
-      return { ok: false, flushed: false, mergedKeys: [] };
-    }
+        if (res.versions && Object.keys(res.versions).length > 0) {
+          collectionVersionsRef.current = {
+            ...collectionVersionsRef.current,
+            ...res.versions,
+          };
+        }
+
+        if (res.ok) {
+          await clearOfflineOutboxInIDB(branchId);
+          setPendingOutboxCount(0);
+          persistBranchSyncMeta(branchId, collectionVersionsRef.current, true);
+          setPgSyncState('synced');
+          setLastPgSyncTime(new Date().toLocaleTimeString('fa-IR'));
+          setSyncNotice(null);
+          return { ok: true, flushed: true, mergedKeys: res.mergedKeys || [] };
+        }
+
+        if (res.status === 409 && res.conflicts.length > 0) {
+          const currentLatest = latestDbRef.current;
+          if (currentLatest) {
+            const reconciled = sanitizeChangedCollections(currentLatest, {
+              ...currentLatest,
+              ...res.conflictedCollections,
+            } as AppDatabase);
+            lastSyncedDbRef.current = reconciled;
+            latestDbRef.current = reconciled;
+            setDb(reconciled);
+            saveDatabase(reconciled, { skipLocalStorage: true, branchId });
+          }
+          await clearOfflineOutboxInIDB(branchId);
+          setPendingOutboxCount(0);
+          persistBranchSyncMeta(branchId, collectionVersionsRef.current, true);
+          setPgSyncState('synced');
+          setSyncNotice('تغییرات هم‌زمان کاربر دیگر از سرور بارگیری و ادغام شد.');
+          return { ok: true, flushed: true, mergedKeys: [] };
+        }
+
+        setPgSyncState('error');
+        if (res.error) setSyncNotice(res.error);
+        return { ok: false, flushed: false, mergedKeys: [] };
+      } catch (err: any) {
+        const offline = typeof navigator !== 'undefined' && !navigator.onLine;
+        setPgSyncState(offline ? 'offline' : 'error');
+        if (!offline && err?.message) {
+          setSyncNotice(String(err.message));
+        }
+        return { ok: false, flushed: false, mergedKeys: [] };
+      }
+    };
+
+    const p = run().finally(() => {
+      outboxFlushPromiseRef.current = null;
+    });
+    outboxFlushPromiseRef.current = p;
+    return p;
   };
+
+  // Automatic background recovery when a transient sync error occurs while outbox has pending edits
+  useEffect(() => {
+    if (autoRetryTimerRef.current) {
+      clearTimeout(autoRetryTimerRef.current);
+      autoRetryTimerRef.current = null;
+    }
+    if (pgSyncState !== 'error' || serverMode !== 'postgres' || !currentUser || !browserOnline) {
+      return;
+    }
+    autoRetryTimerRef.current = setTimeout(() => {
+      autoRetryTimerRef.current = null;
+      if (isPgSyncInFlightRef.current || outboxFlushPromiseRef.current) return;
+      flushOfflineOutboxNow(activeBranchIdRef.current || DEFAULT_BRANCH_ID).catch(() => {});
+    }, 8_000);
+    return () => {
+      if (autoRetryTimerRef.current) {
+        clearTimeout(autoRetryTimerRef.current);
+        autoRetryTimerRef.current = null;
+      }
+    };
+  }, [pgSyncState, serverMode, currentUser?.id, browserOnline, pendingOutboxCount]);
 
   const hydrateFromPostgres = async (
     user: User,
@@ -2836,6 +2876,7 @@ function ErpApplication({
               db={db}
               onUpdateDb={handleUpdateDatabase}
               activePeriodId={activePeriodId}
+              currentUser={currentUser}
               currentUserName={currentUser?.fullName || currentUser?.name || currentUser?.username || ''}
               activeBranchId={activeBranch?.id || ''}
               activeBranchName={activeBranch?.name || ''}

@@ -68,8 +68,10 @@ import {
 } from './ui/UnifiedErpUi';
 import { useErpFeedback } from './ui/ToastContext';
 import {
+  computeApprovedSurplusByDepartment,
   computeDepartmentWasteTotals,
   getLineReturnedWasteEntries,
+  getRealOrderItems,
   roundSurplusQty,
 } from '../utils/surplusWastePosting';
 
@@ -381,12 +383,22 @@ export default function DailyDepartmentOrdersTab({
 
   const periodOrders = useMemo(() => {
     return (db.dailyDepartmentOrders || [])
-      .filter((o) => o && o.periodId === activePeriodId)
+      .filter((o) => {
+        if (!o || o.periodId !== activePeriodId) return false;
+        const realItems = getRealOrderItems(o.items);
+        // Hide legacy phantom orders that ONLY contained synthetic zero-qty returned-surplus lines
+        if (realItems.length === 0 && (o.items || []).some((it) => it?.isReturnedSurplusLine)) {
+          return false;
+        }
+        return true;
+      })
       .map((o) => {
-        const syncedTracking = syncDepartmentTracking(o.items || [], o.departmentTracking);
-        const derivedStatus = deriveDailyOrderOverallStatus(o.items || [], syncedTracking, o.status);
+        const realItems = getRealOrderItems(o.items);
+        const syncedTracking = syncDepartmentTracking(realItems, o.departmentTracking);
+        const derivedStatus = deriveDailyOrderOverallStatus(realItems, syncedTracking, o.status);
         return {
           ...o,
+          items: realItems,
           departmentTracking: syncedTracking,
           status: derivedStatus,
         };
@@ -398,6 +410,18 @@ export default function DailyDepartmentOrdersTab({
         return (b.orderNumber || b.id).localeCompare(a.orderNumber || a.id);
       });
   }, [db.dailyDepartmentOrders, activePeriodId]);
+
+  // Approved End-of-Day Surplus for the active date scope & department filter (shown as separate report section, never as zero-qty order line)
+  const dailyApprovedSurplus = useMemo(
+    () =>
+      computeApprovedSurplusByDepartment({
+        records: db.endOfDaySurplusRecords,
+        periodId: activePeriodId,
+        date: dateScope === 'day' ? selectedDate : undefined,
+        departmentId: departmentFilter,
+      }),
+    [db.endOfDaySurplusRecords, activePeriodId, dateScope, selectedDate, departmentFilter]
+  );
 
   const filterDepartmentOptions = useMemo(() => {
     const map = new Map<string, string>();
@@ -607,7 +631,7 @@ export default function DailyDepartmentOrdersTab({
     setFormDate(order.date || todayJalali);
     setFormNotes(order.notes || '');
     setFormRows(
-      (order.items || []).map((it) => ({
+      getRealOrderItems(order.items).map((it) => ({
         lineId: it.lineId || makeLineId(),
         productId: it.productId,
         departmentIdOverride: it.departmentId,
@@ -936,7 +960,7 @@ export default function DailyDepartmentOrdersTab({
         plannedTotal: number;
       }
     >();
-    for (const item of order.items || []) {
+    for (const item of getRealOrderItems(order.items)) {
       const deptId = item.departmentId || UNASSIGNED_DEPT_ID;
       const g = groups.get(deptId) || {
         departmentId: deptId,
@@ -949,6 +973,100 @@ export default function DailyDepartmentOrdersTab({
       groups.set(deptId, g);
     }
     return Array.from(groups.values());
+  };
+
+  // Helper to build dedicated Approved Surplus HTML for A4 production reports (NO pack breakdown)
+  const buildA4SurplusSectionHtml = (dateStr: string, deptId?: string): string => {
+    const agg = computeApprovedSurplusByDepartment({
+      records: db.endOfDaySurplusRecords,
+      periodId: activePeriodId,
+      date: dateStr,
+      departmentId: deptId,
+    });
+    if (agg.groups.length === 0) return '';
+
+    const rowsHtml = agg.groups
+      .flatMap((g) =>
+        g.products.map(
+          (p) => `
+          <tr>
+            <td style="font-weight:800;">${escapeHtml(p.productName)}</td>
+            <td style="text-align:center;">${escapeHtml(g.departmentName)}</td>
+            <td style="text-align:center; font-weight:900; color:#be123c; white-space:nowrap;">
+              ${toPersianDigits(formatWithCommas(p.totalQty))} ${escapeHtml(p.unit)}
+            </td>
+          </tr>`
+        )
+      )
+      .join('');
+
+    const totalStr = Object.entries(agg.totalQtyByUnit)
+      .map(([u, q]) => `${toPersianDigits(formatWithCommas(q))} ${escapeHtml(u)}`)
+      .join(' · ');
+
+    return `
+      <div style="margin-top:14px; page-break-inside:avoid; border:1.5px solid #be123c; border-radius:8px; overflow:hidden;">
+        <div style="background:#fff1f2; color:#9f1239; padding:6px 10px; display:flex; justify-content:space-between; align-items:center; font-size:11px; font-weight:900; border-bottom:1px solid #fecdd3;">
+          <span>مازاد برگشتی پایان روز (${toPersianDigits(dateStr)})</span>
+          <span>جمع کل مازاد: ${totalStr}</span>
+        </div>
+        <table style="margin-bottom:0;">
+          <thead>
+            <tr>
+              <th>نام محصول</th>
+              <th style="text-align:center; width:140px;">دپارتمان</th>
+              <th style="text-align:center; width:120px;">جمع مازاد برگشتی</th>
+            </tr>
+          </thead>
+          <tbody>${rowsHtml}</tbody>
+        </table>
+      </div>
+    `;
+  };
+
+  // Helper to build dedicated Approved Surplus HTML for 80mm thermal production tickets (NO pack breakdown)
+  const buildThermalSurplusSectionHtml = (dateStr: string, deptId?: string): string => {
+    const agg = computeApprovedSurplusByDepartment({
+      records: db.endOfDaySurplusRecords,
+      periodId: activePeriodId,
+      date: dateStr,
+      departmentId: deptId,
+    });
+    if (agg.groups.length === 0) return '';
+
+    const rowsHtml = agg.groups
+      .flatMap((g) =>
+        g.products.map(
+          (p) => `
+          <tr>
+            <td style="font-weight:800; font-size:9.5px;">${escapeHtml(p.productName)}${!deptId ? ` <span style="font-size:8px; font-weight:600;">(${escapeHtml(g.departmentName)})</span>` : ''}</td>
+            <td style="text-align:center; font-weight:900; font-size:10px; white-space:nowrap;">
+              ${toPersianDigits(formatWithCommas(p.totalQty))} ${escapeHtml(p.unit)}
+            </td>
+          </tr>`
+        )
+      )
+      .join('');
+
+    const totalStr = Object.entries(agg.totalQtyByUnit)
+      .map(([u, q]) => `${toPersianDigits(formatWithCommas(q))} ${escapeHtml(u)}`)
+      .join(' · ');
+
+    return `
+      <div class="t-avoid-break" style="margin-top:6px;">
+        <div class="t-bar" style="font-size:10px; padding:3px 6px;">مازاد برگشتی پایان روز (${toPersianDigits(dateStr)})</div>
+        <table class="t-table" style="margin:3px 0 2px 0;">
+          <thead>
+            <tr>
+              <th>محصول</th>
+              <th style="text-align:center;">جمع مازاد</th>
+            </tr>
+          </thead>
+          <tbody>${rowsHtml}</tbody>
+        </table>
+        <div style="font-size:9px; font-weight:800; text-align:left;">جمع مازاد: ${totalStr}</div>
+      </div>
+    `;
   };
 
   // 1) Print Full Daily Order Summary (All products & all departments)
@@ -1055,6 +1173,8 @@ export default function DailyDepartmentOrdersTab({
       </div>
 
       ${sectionsHtml}
+
+      ${buildA4SurplusSectionHtml(order.date)}
 
       <div style="margin-top:14px; display:grid; grid-template-columns:repeat(3, 1fr); gap:10px; page-break-inside:avoid;">
         <div style="border:1px solid #94a3b8; border-radius:6px; padding:8px; min-height:68px; text-align:center;">
@@ -1181,6 +1301,8 @@ export default function DailyDepartmentOrdersTab({
           }
         </div>
       </div>
+
+      ${buildA4SurplusSectionHtml(order.date, deptId)}
 
       <div style="margin-top:16px; display:grid; grid-template-columns:repeat(3, 1fr); gap:12px; page-break-inside:avoid;">
         <div style="border:1px solid #94a3b8; border-radius:6px; padding:10px; min-height:74px; text-align:center;">
@@ -1314,6 +1436,8 @@ export default function DailyDepartmentOrdersTab({
 
       ${sectionsHtml}
 
+      ${buildThermalSurplusSectionHtml(order.date)}
+
       <div class="t-divider-double" style="margin-top:7px;"></div>
       <div class="t-kv" style="font-size:9px; margin-top:4px;">
         <span>سرپرست تولید: ..............</span>
@@ -1420,6 +1544,8 @@ export default function DailyDepartmentOrdersTab({
             : `<div style="margin-top:4px; border-top:1px dashed #000; padding-top:3px;">یادداشت مسئول: .................................</div>`
         }
       </div>
+
+      ${buildThermalSurplusSectionHtml(order.date, deptId)}
 
       <div class="t-kv" style="font-size:8.8px; margin-top:6px;">
         <span>مسئول ${escapeHtml(deptName)}: ............</span>
@@ -1623,6 +1749,82 @@ export default function DailyDepartmentOrdersTab({
                 </button>
               );
             })}
+          </div>
+        </div>
+      )}
+
+      {/* Dedicated End-of-Day Returned Surplus Summary Section (Never mixed as zero-qty orders) */}
+      {dailyApprovedSurplus.groups.length > 0 && (
+        <div className="p-3.5 sm:p-4 rounded-2xl border border-rose-200 dark:border-rose-500/30 bg-rose-50/40 dark:bg-rose-950/15 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-400" />
+              <h3 className="text-xs sm:text-sm font-black text-rose-900 dark:text-rose-200">
+                مازاد برگشتی پایان روز ({dateScope === 'day' ? `تاریخ ${toPersianDigits(selectedDate)}` : 'کل دوره'})
+              </h3>
+              <span className="px-2 py-0.5 rounded-md bg-rose-100 dark:bg-rose-500/20 text-rose-700 dark:text-rose-300 text-[10.5px] font-black tabular-nums">
+                {(Object.entries(dailyApprovedSurplus.totalQtyByUnit) as [string, number][])
+                  .map(([u, q]) => `${toPersianDigits(formatWithCommas(q))} ${u}`)
+                  .join(' · ')}
+              </span>
+            </div>
+            <ErpButton
+              variant="secondary"
+              size="sm"
+              onClick={() => {
+                const label = dateScope === 'day' ? selectedDate : activePeriodName || 'کل دوره';
+                const body = `
+                  <div class="t-center">
+                    <div style="font-size:12.5px; font-weight:900;">گاتان · مازاد برگشتی تولید</div>
+                    <div style="font-size:9px; font-weight:700;">${escapeHtml(organizationTitle)}</div>
+                  </div>
+                  ${buildThermalSurplusSectionHtml(
+                    dateScope === 'day' ? selectedDate : '',
+                    departmentFilter !== 'all' ? departmentFilter : undefined
+                  )}
+                  <div class="t-center" style="font-size:8px; margin-top:6px;">چاپ: ${toPersianDigits(getNowJalaliTimestamp())}</div>
+                `;
+                printThermalReceipt(`فیش مازاد تولید — ${toPersianDigits(label)}`, body, 80);
+              }}
+              icon={<Receipt className="w-3.5 h-3.5" />}
+            >
+              چاپ فیش مازاد (۸۰mm)
+            </ErpButton>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
+            {dailyApprovedSurplus.groups.map((grp) => (
+              <div
+                key={grp.departmentId}
+                className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-rose-200/70 dark:border-rose-800/40 space-y-2"
+              >
+                <div className="flex items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-1.5">
+                  <span className="text-xs font-black text-slate-900 dark:text-white">
+                    دپارتمان {grp.departmentName}
+                  </span>
+                  <span className="text-[10.5px] font-black text-rose-700 dark:text-rose-300 tabular-nums">
+                    {(Object.entries(grp.qtyByUnit) as [string, number][])
+                      .map(([u, q]) => `${toPersianDigits(formatWithCommas(q))} ${u}`)
+                      .join(' · ')}
+                  </span>
+                </div>
+                <div className="space-y-1">
+                  {grp.products.map((p) => (
+                    <div
+                      key={`${p.productId}-${p.unit}`}
+                      className="flex items-center justify-between gap-2 text-[11px]"
+                    >
+                      <span className="font-bold text-slate-700 dark:text-slate-200 truncate">
+                        {p.productName}
+                      </span>
+                      <span className="font-black text-rose-600 dark:text-rose-400 tabular-nums shrink-0">
+                        {toPersianDigits(formatWithCommas(p.totalQty))} {p.unit}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ))}
           </div>
         </div>
       )}

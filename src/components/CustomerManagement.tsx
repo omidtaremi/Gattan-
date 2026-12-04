@@ -4,7 +4,7 @@
  */
 
 import React, { useState, useMemo } from 'react';
-import { AppDatabase, Customer, CustomerCategory, CustomerBankAccount, CustomerChannelSource, Product } from '../types';
+import { AppDatabase, Customer, CustomerAddress, CustomerCategory, CustomerBankAccount, CustomerChannelSource, Product } from '../types';
 import { 
   Users, Plus, Search, Edit2, Trash2, CheckCircle, XCircle, FileSpreadsheet, 
   Printer, Save, Phone, MapPin, CreditCard, Banknote, ListPlus, X, AlertTriangle, 
@@ -187,7 +187,14 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
             matchPersianString(c.nationalId || '', searchQuery) ||
             matchPersianString(c.economicCode || '', searchQuery) ||
             matchPersianString(c.city || '', searchQuery) ||
-            matchPersianString(c.address, searchQuery);
+            matchPersianString(c.address, searchQuery) ||
+            (Array.isArray(c.addresses) &&
+              c.addresses.some(
+                (a) =>
+                  matchPersianString(a.label || '', searchQuery) ||
+                  matchPersianString(a.address || '', searchQuery) ||
+                  matchPersianString(a.receiverName || '', searchQuery)
+              ));
           if (!matches) return false;
         }
 
@@ -267,6 +274,7 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
     postalCode: '',
     address: '',
     deliveryAddress: '',
+    addresses: [],
     discountPercent: 0,
     creditLimit: 0,
     settlementPeriodDays: 30,
@@ -318,6 +326,123 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
     });
   };
 
+  // Draft Multi-Address builder
+  const [draftAddress, setDraftAddress] = useState<Omit<CustomerAddress, 'id'>>({
+    label: 'منزل',
+    address: '',
+    postalCode: '',
+    receiverName: '',
+    receiverPhone: '',
+    note: '',
+    isDefault: false,
+  });
+  const [editingAddressId, setEditingAddressId] = useState<string | null>(null);
+
+  const handleSaveDraftAddress = () => {
+    const cleanAddr = (draftAddress.address || '').trim();
+    if (!cleanAddr) {
+      toast('لطفاً متن نشانی را وارد کنید.', 'warning');
+      return;
+    }
+    const cleanLabel = (draftAddress.label || '').trim() || 'نشانی';
+    const current = Array.isArray(formData.addresses) ? [...formData.addresses] : [];
+    const makeDefault = Boolean(draftAddress.isDefault) || current.length === 0;
+
+    let nextList: CustomerAddress[];
+    if (editingAddressId) {
+      nextList = current.map((a) =>
+        a.id === editingAddressId
+          ? {
+              ...a,
+              label: cleanLabel,
+              address: cleanAddr,
+              postalCode: (draftAddress.postalCode || '').trim() || undefined,
+              receiverName: (draftAddress.receiverName || '').trim() || undefined,
+              receiverPhone: (draftAddress.receiverPhone || '').trim() || undefined,
+              note: (draftAddress.note || '').trim() || undefined,
+              isDefault: makeDefault ? true : a.isDefault,
+            }
+          : makeDefault
+          ? { ...a, isDefault: false }
+          : a
+      );
+    } else {
+      const newAddr: CustomerAddress = {
+        id: `addr-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        label: cleanLabel,
+        address: cleanAddr,
+        postalCode: (draftAddress.postalCode || '').trim() || undefined,
+        receiverName: (draftAddress.receiverName || '').trim() || undefined,
+        receiverPhone: (draftAddress.receiverPhone || '').trim() || undefined,
+        note: (draftAddress.note || '').trim() || undefined,
+        isDefault: makeDefault,
+      };
+      nextList = makeDefault
+        ? [...current.map((a) => ({ ...a, isDefault: false })), newAddr]
+        : [...current, newAddr];
+    }
+
+    const defaultEntry = nextList.find((a) => a.isDefault) || nextList[0];
+    setFormData((prev) => ({
+      ...prev,
+      addresses: nextList,
+      address: defaultEntry?.address || prev.address || '',
+      postalCode: defaultEntry?.postalCode || prev.postalCode || '',
+    }));
+    setEditingAddressId(null);
+    setDraftAddress({
+      label: 'محل کار',
+      address: '',
+      postalCode: '',
+      receiverName: '',
+      receiverPhone: '',
+      note: '',
+      isDefault: false,
+    });
+  };
+
+  const handleSetDefaultAddress = (addrId: string) => {
+    const current = Array.isArray(formData.addresses) ? formData.addresses : [];
+    const nextList = current.map((a) => ({ ...a, isDefault: a.id === addrId }));
+    const def = nextList.find((a) => a.isDefault);
+    setFormData((prev) => ({
+      ...prev,
+      addresses: nextList,
+      address: def?.address || prev.address || '',
+      postalCode: def?.postalCode || prev.postalCode || '',
+    }));
+  };
+
+  const handleRemoveAddress = (addrId: string) => {
+    const current = Array.isArray(formData.addresses) ? formData.addresses : [];
+    const remaining = current.filter((a) => a.id !== addrId);
+    if (remaining.length > 0 && !remaining.some((a) => a.isDefault)) {
+      remaining[0] = { ...remaining[0], isDefault: true };
+    }
+    const def = remaining.find((a) => a.isDefault) || remaining[0];
+    setFormData((prev) => ({
+      ...prev,
+      addresses: remaining,
+      address: def ? def.address : prev.address || '',
+    }));
+    if (editingAddressId === addrId) {
+      setEditingAddressId(null);
+    }
+  };
+
+  const handleEditAddress = (addr: CustomerAddress) => {
+    setEditingAddressId(addr.id);
+    setDraftAddress({
+      label: addr.label || 'نشانی',
+      address: addr.address || '',
+      postalCode: addr.postalCode || '',
+      receiverName: addr.receiverName || '',
+      receiverPhone: addr.receiverPhone || '',
+      note: addr.note || '',
+      isDefault: Boolean(addr.isDefault),
+    });
+  };
+
   const handleRemoveBankAccount = (index: number) => {
     const updated = (formData.bankAccounts || []).filter((_, i) => i !== index);
     setFormData({ ...formData, bankAccounts: updated });
@@ -336,9 +461,33 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
   // Prepare Edit
   const handleStartEdit = (cust: Customer) => {
     setEditingCustomer(cust);
+    const existingAddresses: CustomerAddress[] = Array.isArray(cust.addresses) && cust.addresses.length > 0
+      ? cust.addresses.map((a) => ({ ...a }))
+      : cust.address?.trim()
+      ? [
+          {
+            id: `addr-primary-${cust.id}`,
+            label: 'نشانی اصلی',
+            address: cust.address.trim(),
+            postalCode: cust.postalCode || undefined,
+            isDefault: true,
+          },
+        ]
+      : [];
+    setEditingAddressId(null);
+    setDraftAddress({
+      label: 'منزل',
+      address: '',
+      postalCode: '',
+      receiverName: '',
+      receiverPhone: '',
+      note: '',
+      isDefault: false,
+    });
     setFormData({
       ...cust,
       customerSource: resolveCustomerSource(cust),
+      addresses: existingAddresses,
       bankAccounts: cust.bankAccounts ? [...cust.bankAccounts] : [],
       preferredProductIds: cust.preferredProductIds ? [...cust.preferredProductIds] : []
     });
@@ -348,6 +497,16 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
   // Reset Form for New Customer
   const handleStartNew = () => {
     setEditingCustomer(null);
+    setEditingAddressId(null);
+    setDraftAddress({
+      label: 'منزل',
+      address: '',
+      postalCode: '',
+      receiverName: '',
+      receiverPhone: '',
+      note: '',
+      isDefault: true,
+    });
     setFormData({
       code: nextCustomerCode,
       accountingCode: '',
@@ -368,6 +527,7 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
       postalCode: '',
       address: '',
       deliveryAddress: '',
+      addresses: [],
       discountPercent: 0,
       creditLimit: 0,
       settlementPeriodDays: 30,
@@ -424,8 +584,28 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
       province: formData.province?.trim() || '',
       city: formData.city?.trim() || '',
       postalCode: formData.postalCode?.trim() || '',
-      address: formData.address?.trim() || '',
+      address:
+        formData.address?.trim() ||
+        (formData.addresses || []).find((a) => a.isDefault)?.address ||
+        (formData.addresses || [])[0]?.address ||
+        '',
       deliveryAddress: formData.deliveryAddress?.trim() || '',
+      addresses: (() => {
+        const list = Array.isArray(formData.addresses) ? formData.addresses.filter((a) => a.address?.trim()) : [];
+        if (list.length > 0) return list;
+        if (formData.address?.trim()) {
+          return [
+            {
+              id: `addr-primary-${Date.now().toString(36)}`,
+              label: 'نشانی اصلی',
+              address: formData.address.trim(),
+              postalCode: formData.postalCode?.trim() || undefined,
+              isDefault: true,
+            },
+          ];
+        }
+        return [];
+      })(),
       discountPercent: Number(formData.discountPercent) || 0,
       creditLimit: Number(formData.creditLimit) || 0,
       settlementPeriodDays: Number(formData.settlementPeriodDays) || 0,
@@ -1066,9 +1246,15 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
                               <Phone className="h-3 w-3 text-rose-400 shrink-0" />
                               <span dir="ltr">{cust.phone}</span>
                             </div>
-                            <div className="text-[10px] text-slate-400 mt-0.5 truncate max-w-[200px]" title={cust.address}>
+                            <div className="text-[10px] text-slate-400 mt-0.5 truncate max-w-[220px]" title={cust.address}>
                               {cust.city ? `${cust.city}، ` : ''}{cust.address || '-'}
                             </div>
+                            {Array.isArray(cust.addresses) && cust.addresses.length > 1 && (
+                              <span className="inline-flex items-center gap-1 mt-1 px-1.5 py-0.5 rounded bg-cyan-500/10 border border-cyan-500/30 text-[9.5px] font-bold text-cyan-300">
+                                <MapPin className="h-2.5 w-2.5" />
+                                {toPersianDigits(cust.addresses.length)} نشانی ثبت‌شده
+                              </span>
+                            )}
                           </td>
 
                           {/* Credit Limit */}
@@ -1431,6 +1617,178 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
                     placeholder="تهران، انبار مرکزی، خیابان رجایی، درب جنوبی تخلیه بار..."
                     className="w-full px-3 py-2 bg-slate-900 border border-slate-800 rounded-xl text-xs text-slate-200 focus:outline-none focus:border-rose-500"
                   />
+                </div>
+
+                {/* Multiple Addresses Manager (Synced with Online Store addresses) */}
+                <div className="sm:col-span-4 pt-3 border-t border-slate-800/80 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-xs font-black text-cyan-300">
+                      <MapPin className="h-4 w-4" />
+                      <span>دفترچه نشانی‌های متعدد مشتری ({toPersianDigits((formData.addresses || []).length)} نشانی)</span>
+                    </div>
+                    <span className="text-[10px] text-slate-400">
+                      همگام با آدرس‌های متعدد ثبت‌شده در فروشگاه آنلاین
+                    </span>
+                  </div>
+
+                  {/* Add / Edit Address Inline Builder */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5 p-3 bg-slate-900/90 rounded-xl border border-slate-800">
+                    <div>
+                      <label className="block text-[10px] font-bold text-slate-400 mb-1">عنوان نشانی</label>
+                      <input
+                        type="text"
+                        value={draftAddress.label}
+                        onChange={(e) => setDraftAddress({ ...draftAddress, label: e.target.value })}
+                        placeholder="منزل، محل کار، انبار..."
+                        className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-200"
+                      />
+                    </div>
+                    <div className="sm:col-span-2 lg:col-span-3">
+                      <label className="block text-[10px] font-bold text-slate-400 mb-1">متن کامل نشانی *</label>
+                      <input
+                        type="text"
+                        value={draftAddress.address}
+                        onChange={(e) => setDraftAddress({ ...draftAddress, address: e.target.value })}
+                        placeholder="خیابان، کوچه، پلاک، واحد..."
+                        className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-200"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-bold text-slate-400 mb-1">کد پستی / گیرنده</label>
+                      <input
+                        type="text"
+                        value={draftAddress.receiverName || ''}
+                        onChange={(e) => setDraftAddress({ ...draftAddress, receiverName: e.target.value })}
+                        placeholder="نام تحویل‌گیرنده"
+                        className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs text-slate-200"
+                      />
+                    </div>
+                    <div className="flex items-end gap-1.5">
+                      <div className="flex-1">
+                        <label className="block text-[10px] font-bold text-slate-400 mb-1">تلفن گیرنده</label>
+                        <input
+                          type="text"
+                          value={draftAddress.receiverPhone || ''}
+                          onChange={(e) => setDraftAddress({ ...draftAddress, receiverPhone: e.target.value })}
+                          placeholder="09..."
+                          className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-xs font-mono text-slate-200"
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        onClick={handleSaveDraftAddress}
+                        className="px-3 py-1.5 bg-cyan-600 hover:bg-cyan-500 text-white rounded-lg text-xs font-bold transition-all cursor-pointer shrink-0"
+                      >
+                        {editingAddressId ? 'ذخیره' : '+ افزودن'}
+                      </button>
+                      {editingAddressId && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingAddressId(null);
+                            setDraftAddress({
+                              label: 'منزل',
+                              address: '',
+                              postalCode: '',
+                              receiverName: '',
+                              receiverPhone: '',
+                              note: '',
+                              isDefault: false,
+                            });
+                          }}
+                          className="px-2 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-xs font-bold cursor-pointer"
+                        >
+                          لغو
+                        </button>
+                      )}
+                    </div>
+                    <div className="sm:col-span-2 lg:col-span-4">
+                      <input
+                        type="text"
+                        value={draftAddress.note || ''}
+                        onChange={(e) => setDraftAddress({ ...draftAddress, note: e.target.value })}
+                        placeholder="توضیحات تکمیلی تحویل (زنگ، طبقه، ساعت حضور...)"
+                        className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-[11px] text-slate-300"
+                      />
+                    </div>
+                    <div className="sm:col-span-2 lg:col-span-2 flex items-center justify-end">
+                      <label className="inline-flex items-center gap-2 text-[11px] font-bold text-slate-300 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(draftAddress.isDefault)}
+                          onChange={(e) => setDraftAddress({ ...draftAddress, isDefault: e.target.checked })}
+                          className="rounded border-slate-700 bg-slate-950 text-cyan-500"
+                        />
+                        <span>تنظیم به‌عنوان نشانی پیش‌فرض</span>
+                      </label>
+                    </div>
+                  </div>
+
+                  {/* Saved Multi-Addresses List */}
+                  {(formData.addresses || []).length > 0 && (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                      {(formData.addresses || []).map((addr) => (
+                        <div
+                          key={addr.id}
+                          className={`p-3 rounded-xl border transition-all ${
+                            addr.isDefault
+                              ? 'bg-cyan-950/25 border-cyan-500/40'
+                              : 'bg-slate-900 border-slate-800'
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="space-y-1 min-w-0">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="text-xs font-black text-slate-100">{addr.label || 'نشانی'}</span>
+                                {addr.isDefault && (
+                                  <span className="px-1.5 py-0.5 rounded bg-cyan-500/20 border border-cyan-500/40 text-[9.5px] font-bold text-cyan-300">
+                                    پیش‌فرض
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-[11px] text-slate-300 leading-relaxed break-words">{addr.address}</p>
+                              {(addr.receiverName || addr.receiverPhone || addr.postalCode || addr.note) && (
+                                <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[10px] text-slate-400">
+                                  {addr.receiverName && <span>گیرنده: {addr.receiverName}</span>}
+                                  {addr.receiverPhone && <span className="font-mono" dir="ltr">{addr.receiverPhone}</span>}
+                                  {addr.postalCode && <span className="font-mono">کد پستی: {addr.postalCode}</span>}
+                                  {addr.note && <span>توضیح: {addr.note}</span>}
+                                </div>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-1 shrink-0">
+                              {!addr.isDefault && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleSetDefaultAddress(addr.id)}
+                                  title="تنظیم به‌عنوان نشانی پیش‌فرض"
+                                  className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-cyan-600/20 text-[10px] font-bold text-cyan-300 cursor-pointer"
+                                >
+                                  پیش‌فرض
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => handleEditAddress(addr)}
+                                title="ویرایش نشانی"
+                                className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-400 cursor-pointer"
+                              >
+                                <Edit2 className="h-3 w-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveAddress(addr.id)}
+                                title="حذف نشانی"
+                                className="p-1.5 rounded-lg bg-slate-800 hover:bg-rose-950/60 text-rose-400 cursor-pointer"
+                              >
+                                <Trash2 className="h-3 w-3" />
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
@@ -2021,12 +2379,12 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
                 </div>
               </div>
 
-              {/* Address */}
-              <div className="bg-slate-950/70 p-4 rounded-2xl border border-slate-800/80 space-y-2 text-xs">
+              {/* Addresses */}
+              <div className="bg-slate-950/70 p-4 rounded-2xl border border-slate-800/80 space-y-2.5 text-xs">
                 <div className="flex items-start gap-2">
                   <MapPin className="h-4 w-4 text-rose-400 shrink-0 mt-0.5" />
                   <div>
-                    <span className="text-slate-500 block text-[10px]">نشانی پستی:</span>
+                    <span className="text-slate-500 block text-[10px]">نشانی اصلی:</span>
                     <p className="text-slate-200 leading-relaxed">{viewingCustomer.address || 'ثبت نشده'}</p>
                   </div>
                 </div>
@@ -2035,6 +2393,43 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
                   <div className="pt-2 border-t border-slate-800 text-[11px] text-slate-300">
                     <span className="text-amber-400 font-bold block mb-0.5">نشانی انبار تخلیه بار:</span>
                     {viewingCustomer.deliveryAddress}
+                  </div>
+                )}
+
+                {Array.isArray(viewingCustomer.addresses) && viewingCustomer.addresses.length > 0 && (
+                  <div className="pt-2.5 border-t border-slate-800 space-y-2">
+                    <span className="text-cyan-400 font-black block text-[11px]">
+                      نشانی‌های ثبت‌شده ({toPersianDigits(viewingCustomer.addresses.length)} مورد):
+                    </span>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      {viewingCustomer.addresses.map((addr) => (
+                        <div
+                          key={addr.id}
+                          className={`p-2.5 rounded-xl border text-[11px] ${
+                            addr.isDefault
+                              ? 'bg-cyan-950/25 border-cyan-500/40'
+                              : 'bg-slate-900 border-slate-800'
+                          }`}
+                        >
+                          <div className="flex items-center gap-1.5 font-bold text-slate-100 mb-0.5">
+                            <span>{addr.label || 'نشانی'}</span>
+                            {addr.isDefault && (
+                              <span className="px-1.5 py-0.5 rounded bg-cyan-500/20 text-[9px] text-cyan-300">
+                                پیش‌فرض
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-slate-300 leading-relaxed">{addr.address}</div>
+                          {(addr.receiverName || addr.receiverPhone || addr.note) && (
+                            <div className="mt-1 text-[10px] text-slate-400 flex flex-wrap gap-2">
+                              {addr.receiverName && <span>گیرنده: {addr.receiverName}</span>}
+                              {addr.receiverPhone && <span className="font-mono" dir="ltr">{addr.receiverPhone}</span>}
+                              {addr.note && <span>({addr.note})</span>}
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
                   </div>
                 )}
               </div>

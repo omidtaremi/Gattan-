@@ -115,11 +115,24 @@ export function parseScannedBarcode(
   products: Product[] = [],
   settings: BarcodeSettings = DEFAULT_BARCODE_SETTINGS
 ): ParsedBarcodeResult {
-  const cleanCode = (rawInput || '').trim().replace(/[\s\-_]/g, '');
+  const safeStr = (val: unknown): string => {
+    if (val === null || val === undefined) return '';
+    return String(val);
+  };
+
+  // Strip ASCII control characters injected by some HID hardware scanners (STX/ETX/CR/LF/TAB)
+  const cleanCode = safeStr(rawInput)
+    .replace(/[\x00-\x1F\x7F]/g, '')
+    .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+    .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+    .trim()
+    .replace(/[\s\-_]/g, '');
+
+  const safeProducts = Array.isArray(products) ? products.filter(Boolean) : [];
 
   if (!cleanCode) {
     return {
-      rawBarcode: rawInput,
+      rawBarcode: safeStr(rawInput),
       isVariable: false,
       type: 'unknown',
       error: 'بارکد وارد شده خالی است.'
@@ -127,29 +140,38 @@ export function parseScannedBarcode(
   }
 
   // ۱. بررسی تطابق دقیق با بارکد ثابت محصولات
-  const exactMatch = products.find(p => p.barcode && p.barcode.trim() === cleanCode);
-  if (exactMatch && exactMatch.barcodeType !== 'weighted_composite' && exactMatch.barcodeType !== 'count_composite') {
+  const exactMatch = safeProducts.find((p) => {
+    const pBarcode = safeStr(p.barcode).trim();
+    return Boolean(pBarcode) && pBarcode === cleanCode;
+  });
+  if (
+    exactMatch &&
+    exactMatch.barcodeType !== 'weighted_composite' &&
+    exactMatch.barcodeType !== 'count_composite'
+  ) {
     return {
       rawBarcode: cleanCode,
       isVariable: false,
       type: 'simple',
-      itemCode: exactMatch.sku || exactMatch.id,
+      itemCode: safeStr(exactMatch.sku || exactMatch.id),
       matchedProduct: exactMatch
     };
   }
 
   // ۲. بررسی بارکدهای متغیر وزنی یا تعدادی بر اساس پروفایل‌ها
-  const profiles = settings?.profiles && settings.profiles.length > 0 ? settings.profiles : DEFAULT_BARCODE_PROFILES;
+  const profiles =
+    Array.isArray(settings?.profiles) && settings.profiles.length > 0
+      ? settings.profiles.filter(Boolean)
+      : DEFAULT_BARCODE_PROFILES;
 
   for (const prof of profiles) {
-    if (prof.type === 'simple') continue;
+    if (!prof || prof.type === 'simple') continue;
 
-    const prefix = prof.prefix;
+    const prefix = safeStr(prof.prefix).trim();
     if (prefix && cleanCode.startsWith(prefix)) {
       const pLen = prefix.length;
-      const codeLen = prof.itemCodeLength || 5;
-      const valLen = prof.valueLength || 5;
-      const expectedTotal = pLen + codeLen + valLen + (prof.hasCheckDigit ? 1 : 0);
+      const codeLen = Math.max(1, Number(prof.itemCodeLength) || 5);
+      const valLen = Math.max(1, Number(prof.valueLength) || 5);
 
       // اگر طول بارکد منطبق با الگوی متغیر باشد
       if (cleanCode.length >= pLen + codeLen + valLen) {
@@ -157,25 +179,36 @@ export function parseScannedBarcode(
         const itemCodeNum = parseInt(itemCodePart, 10);
         const valuePart = cleanCode.slice(pLen + codeLen, pLen + codeLen + valLen);
         const rawValueNum = parseInt(valuePart, 10);
-        const checkDigit = prof.hasCheckDigit ? cleanCode.slice(pLen + codeLen + valLen, pLen + codeLen + valLen + 1) : undefined;
+        const safeRawValue = Number.isFinite(rawValueNum) ? rawValueNum : 0;
+        const checkDigit = prof.hasCheckDigit
+          ? cleanCode.slice(pLen + codeLen + valLen, pLen + codeLen + valLen + 1)
+          : undefined;
 
-        // جستجوی کالا بر اساس فیلدهای مختلف
-        const matched = products.find(p => {
-          // تطابق با کد شناسایی اختصاصی بارکد متغیر
-          if (p.itemIdentifierCode && p.itemIdentifierCode.trim() === itemCodePart) return true;
-          if (p.itemIdentifierCode && parseInt(p.itemIdentifierCode, 10) === itemCodeNum) return true;
-          // تطابق با کد PLU ترازوی دیبال
-          if (p.dibalPluCode && p.dibalPluCode === itemCodeNum) return true;
-          // تطابق با کد کالا (SKU)
-          if (p.sku && p.sku.replace(/\D/g, '') === String(itemCodeNum)) return true;
-          // تطابق با بخشی از فیلد بارکد ثبت شده
-          if (p.barcode && p.barcode.replace(/\D/g, '') === itemCodePart) return true;
+        // جستجوی کالا بر اساس فیلدهای مختلف (همه با تبدیل امن به رشته)
+        const matched = safeProducts.find((p) => {
+          const idCode = safeStr(p.itemIdentifierCode).trim();
+          if (idCode && idCode === itemCodePart) return true;
+          if (idCode && Number.isFinite(itemCodeNum) && parseInt(idCode, 10) === itemCodeNum) return true;
+
+          const pluNum = Number(p.dibalPluCode);
+          if (Number.isFinite(pluNum) && pluNum > 0 && Number.isFinite(itemCodeNum) && pluNum === itemCodeNum) {
+            return true;
+          }
+
+          const skuDigits = safeStr(p.sku).replace(/\D/g, '');
+          if (skuDigits && Number.isFinite(itemCodeNum) && skuDigits === String(itemCodeNum)) return true;
+
+          const barcodeDigits = safeStr(p.barcode).replace(/\D/g, '');
+          if (barcodeDigits && barcodeDigits === itemCodePart) return true;
+
           return false;
         });
 
         if (prof.type === 'weighted') {
-          const weightGram = rawValueNum;
-          const weightKg = Number((weightGram / (prof.unitMultiplier || 1000)).toFixed(3));
+          const weightGram = safeRawValue;
+          const mult = Number(prof.unitMultiplier);
+          const safeMultiplier = Number.isFinite(mult) && mult > 0 ? mult : 1000;
+          const weightKg = Number((weightGram / safeMultiplier).toFixed(3));
           return {
             rawBarcode: cleanCode,
             isVariable: true,
@@ -183,7 +216,7 @@ export function parseScannedBarcode(
             prefix,
             itemCode: itemCodePart,
             extractedWeightGram: weightGram,
-            extractedWeightKg: weightKg,
+            extractedWeightKg: Number.isFinite(weightKg) ? weightKg : 0,
             checkDigit,
             matchedProduct: matched,
             matchedProfile: prof
@@ -195,7 +228,7 @@ export function parseScannedBarcode(
             type: 'count',
             prefix,
             itemCode: itemCodePart,
-            extractedCount: rawValueNum,
+            extractedCount: safeRawValue,
             checkDigit,
             matchedProduct: matched,
             matchedProfile: prof
@@ -206,7 +239,12 @@ export function parseScannedBarcode(
   }
 
   // ۳. اگر الگوی متغیری یافت نشد، تلاش مجدد برای پیدا کردن در کالاهای ثبت شده
-  const fallbackProduct = products.find(p => p.barcode === cleanCode || p.sku === cleanCode);
+  const fallbackProduct = safeProducts.find((p) => {
+    const bc = safeStr(p.barcode).trim();
+    const sk = safeStr(p.sku).trim();
+    const cd = safeStr(p.code).trim();
+    return (bc && bc === cleanCode) || (sk && sk === cleanCode) || (cd && cd === cleanCode);
+  });
   return {
     rawBarcode: cleanCode,
     isVariable: false,

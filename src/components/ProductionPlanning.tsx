@@ -7,7 +7,7 @@ import {
   Sliders, Shuffle, Sparkles, Printer, FileSpreadsheet, ChevronDown, Check, X, Search,
   ClipboardList, ScanBarcode
 } from 'lucide-react';
-import { AppDatabase, Product, ProductionOven, ProductionTray, ProductTrayAssignment, ProductionPlanningSettings, ProductionPlanningOrder, ProductionRackDefinition } from '../types';
+import { AppDatabase, Product, ProductionOven, ProductionTray, ProductTrayAssignment, ProductionPlanningSettings, ProductionPlanningOrder, ProductionRackDefinition, User } from '../types';
 import { toPersianDigits, formatWithCommas, getTodayJalali, printElement, getDefaultYearMonthFromPeriod } from '../utils/persianUtils';
 import * as XLSX from 'xlsx';
 import { getPeriodProductionSettings, setPeriodProductionSettings } from '../utils/periodIsolation';
@@ -30,6 +30,7 @@ interface ProductionPlanningProps {
   db: AppDatabase;
   onUpdateDb: (updated: AppDatabase) => void;
   activePeriodId: string;
+  currentUser?: User | null;
   currentUserName?: string;
   activeBranchId?: string;
   activeBranchName?: string;
@@ -39,6 +40,7 @@ export default function ProductionPlanning({
   db,
   onUpdateDb,
   activePeriodId,
+  currentUser = null,
   currentUserName = '',
   activeBranchId = '',
   activeBranchName = '',
@@ -2390,6 +2392,7 @@ export default function ProductionPlanning({
           onUpdateDb={onUpdateDb}
           activePeriodId={activePeriodId}
           activePeriodName={activePeriodObj?.name}
+          currentUser={currentUser}
           currentUserName={currentUserName}
           activeBranchId={activeBranchId}
           activeBranchName={activeBranchName}
