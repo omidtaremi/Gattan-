@@ -3401,8 +3401,8 @@ export default function ProductionPlanning({
 
             {/* --- 7. EDIT RACK MODAL / SLIDE-IN PANEL --- */}
             {editingRackOrder && (
-              <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4 overflow-y-auto animate-fade-in font-sans" dir="rtl">
-                <div className="bg-[#0e0e11] border border-zinc-800 rounded-3xl p-6 max-w-2xl w-full shadow-2xl space-y-6 max-h-[90vh] overflow-y-auto">
+              <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-[200] flex items-center justify-center p-3 sm:p-4 overflow-y-auto animate-fade-in font-sans" dir="rtl">
+                <div className="bg-[#0e0e11] border border-zinc-800 rounded-3xl p-6 max-w-2xl w-full shadow-2xl space-y-6 max-h-[calc(100dvh-2rem)] my-auto overflow-y-auto">
                   
                   <div className="flex items-center justify-between border-b border-zinc-850 pb-3">
                     <h3 className="text-sm font-black text-white flex items-center gap-2">
@@ -4366,8 +4366,8 @@ export default function ProductionPlanning({
 
             {/* 3. Product Tray Assignment Edit Modal */}
             {editingAssignment && (
-              <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4 overflow-y-auto animate-fade-in font-sans" dir="rtl">
-                <form onSubmit={handleSaveAssignment} className="bg-[#0e0e11] border border-zinc-800 rounded-3xl p-6 max-w-xl w-full shadow-2xl space-y-4 max-h-[90vh] overflow-y-auto">
+              <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-[200] flex items-center justify-center p-3 sm:p-4 overflow-y-auto animate-fade-in font-sans" dir="rtl">
+                <form onSubmit={handleSaveAssignment} className="bg-[#0e0e11] border border-zinc-800 rounded-3xl p-6 max-w-xl w-full shadow-2xl space-y-4 max-h-[calc(100dvh-2rem)] my-auto overflow-y-auto">
                   <h3 className="text-xs font-black text-white border-b border-zinc-900 pb-2">
                     انتساب سینی، زمان‌بندی و پخت فر اختصاصی محصول
                   </h3>
@@ -4836,8 +4836,8 @@ export default function ProductionPlanning({
 
             {/* 4. Rack Edit Modal */}
             {editingRack && (
-              <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-50 flex items-center justify-center p-4 overflow-y-auto animate-fade-in font-sans" dir="rtl">
-                <form onSubmit={handleSaveRack} className="bg-[#0e0e11] border border-zinc-800 rounded-3xl p-6 max-w-sm w-full shadow-2xl space-y-4 max-h-[90vh] overflow-y-auto">
+              <div className="fixed inset-0 bg-black/60 backdrop-blur-sm z-[200] flex items-center justify-center p-3 sm:p-4 overflow-y-auto animate-fade-in font-sans" dir="rtl">
+                <form onSubmit={handleSaveRack} className="bg-[#0e0e11] border border-zinc-800 rounded-3xl p-6 max-w-sm w-full shadow-2xl space-y-4 max-h-[calc(100dvh-2rem)] my-auto overflow-y-auto">
                   <h3 className="text-xs font-black text-white border-b border-zinc-900 pb-2">
                     {editingRack.id ? 'ویرایش مشخصات راک تولیدی' : 'تعریف راک تولیدی جدید'}
                   </h3>

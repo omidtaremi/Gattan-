@@ -1,4 +1,5 @@
 import React, { createContext, useCallback, useContext, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { AlertTriangle, CheckCircle2, Info, X, XCircle } from 'lucide-react';
 
 export type ToastVariant = 'success' | 'error' | 'warning' | 'info';
@@ -72,15 +73,13 @@ export const ToastProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     [toast, success, error, warning, info, confirm]
   );
 
-  return (
-    <ErpFeedbackContext.Provider value={value}>
-      {children}
-
+  const overlays = (
+    <>
       {/* Toast Stack (Bottom-Left in RTL so it never covers header or primary CTAs) */}
       <div
         dir="rtl"
         aria-live="polite"
-        className="fixed bottom-4 left-4 z-[120] flex flex-col gap-2 max-w-sm w-[calc(100vw-2rem)] pointer-events-none"
+        className="fixed bottom-4 left-4 z-[10040] flex flex-col gap-2 max-w-sm w-[calc(100vw-2rem)] pointer-events-none"
       >
         {toasts.map(item => {
           const iconMap = {
@@ -124,14 +123,16 @@ export const ToastProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       {confirmState && (
         <div
           dir="rtl"
-          className="fixed inset-0 z-[130] flex items-center justify-center bg-black/55 backdrop-blur-[2px] p-4"
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-[10050] flex items-center justify-center bg-black/55 backdrop-blur-[2px] p-4 overflow-y-auto"
           onClick={() => handleConfirmChoice(false)}
         >
           <div
-            className="w-full max-w-md rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 shadow-2xl overflow-hidden"
+            className="w-full max-w-md max-h-[calc(100dvh-2rem)] my-auto flex flex-col rounded-xl border border-slate-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 shadow-2xl overflow-hidden"
             onClick={e => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 dark:border-zinc-800">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 dark:border-zinc-800 shrink-0">
               <div className="flex items-center gap-2.5">
                 {confirmState.options.variant === 'danger' ? (
                   <AlertTriangle className="w-5 h-5 text-rose-600 dark:text-rose-400 shrink-0" />
@@ -151,10 +152,10 @@ export const ToastProvider: React.FC<{ children: React.ReactNode }> = ({ childre
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="px-5 py-4 text-sm leading-6 text-slate-600 dark:text-zinc-300 whitespace-pre-line">
+            <div className="px-5 py-4 text-sm leading-6 text-slate-600 dark:text-zinc-300 whitespace-pre-line overflow-y-auto">
               {confirmState.options.message}
             </div>
-            <div className="flex items-center justify-end gap-2 px-5 py-3.5 border-t border-slate-200 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-950/60">
+            <div className="flex items-center justify-end gap-2 px-5 py-3.5 border-t border-slate-200 dark:border-zinc-800 bg-slate-50/70 dark:bg-zinc-950/60 shrink-0">
               <button
                 type="button"
                 onClick={() => handleConfirmChoice(false)}
@@ -177,6 +178,13 @@ export const ToastProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           </div>
         </div>
       )}
+    </>
+  );
+
+  return (
+    <ErpFeedbackContext.Provider value={value}>
+      {children}
+      {typeof document !== 'undefined' ? createPortal(overlays, document.body) : overlays}
     </ErpFeedbackContext.Provider>
   );
 };

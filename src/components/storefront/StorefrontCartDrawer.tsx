@@ -9,6 +9,7 @@
  */
 
 import React, { useState } from 'react';
+import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   ArrowLeft,
@@ -104,11 +105,12 @@ export const StorefrontCartDrawer: React.FC<StorefrontCartDrawerProps> = ({
   const estimatedTotal = Math.max(0, subtotalRial + packagingFeeRial - discountRial);
   const itemsCount = items.reduce((s, c) => s + c.quantity, 0);
 
-  return (
+  const drawerNode = (
     <AnimatePresence>
       {open && (
         <div
-          className="fixed inset-0 z-50 flex justify-end"
+          dir={lang === 'fa' ? 'rtl' : 'ltr'}
+          className="fixed inset-0 z-[220] flex justify-end"
           role="dialog"
           aria-modal="true"
           aria-label={t.cartTitle}
@@ -436,4 +438,6 @@ export const StorefrontCartDrawer: React.FC<StorefrontCartDrawerProps> = ({
       )}
     </AnimatePresence>
   );
+
+  return typeof document !== 'undefined' ? createPortal(drawerNode, document.body) : drawerNode;
 };

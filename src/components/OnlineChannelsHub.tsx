@@ -19,19 +19,16 @@ import {
   ExternalLink,
   Copy,
   Check,
-  Users,
 } from 'lucide-react';
 import type { AppDatabase } from '../types';
 import { ModuleHeader, ModulePrimaryTabs, ErpButton } from './ui/UnifiedErpUi';
 import { useErpFeedback } from './ui/ToastContext';
 import DigitalMenuAdmin from './DigitalMenuAdmin';
 import OnlineStoreAdmin from './OnlineStoreAdmin';
-import OnlineStoreCustomersTab from './OnlineStoreCustomersTab';
 
 export type OnlineHubSection =
   | 'catalog'
   | 'orders'
-  | 'customers'
   | 'couriers'
   | 'inventory'
   | 'cafe_settings'
@@ -156,7 +153,6 @@ export default function OnlineChannelsHub({
         onChange={(id) => setSection(id as OnlineHubSection)}
         tabs={[
           { id: 'orders', label: 'سفارش‌های آنلاین', icon: ShoppingBag },
-          { id: 'customers', label: 'مشتریان آنلاین', icon: Users },
           { id: 'catalog', label: 'کاتالوگ و دسته‌بندی مشترک', icon: Layers },
           { id: 'inventory', label: 'موجودی و سقف روزانه', icon: Package },
           { id: 'couriers', label: 'پیک و مالی پیک‌ها', icon: Bike },
@@ -164,14 +160,6 @@ export default function OnlineChannelsHub({
           { id: 'store_settings', label: 'تنظیمات فروشگاه و درگاه‌ها', icon: Settings2 },
         ]}
       />
-
-      {section === 'customers' && (
-        <OnlineStoreCustomersTab
-          activeBranchId={activeBranchId}
-          activePeriodId={activePeriodId}
-          refreshTrigger={refreshTrigger}
-        />
-      )}
 
       {section === 'catalog' && (
         <DigitalMenuAdmin

@@ -7824,8 +7824,8 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
 
       {/* Online Hardware Connection Modal for XFace 60 N */}
       {isDeviceModalOpen && (
-        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm p-4 overflow-y-auto flex items-center justify-center animate-fadeIn" dir="rtl">
-          <div className="bg-slate-900 border border-slate-700 w-full max-w-5xl rounded-3xl shadow-2xl p-6 space-y-4 my-8">
+        <div className="fixed inset-0 z-[200] bg-black/80 backdrop-blur-sm p-3 sm:p-4 overflow-y-auto flex items-start sm:items-center justify-center animate-fadeIn" dir="rtl">
+          <div className="bg-slate-900 border border-slate-700 w-full max-w-5xl max-h-[calc(100dvh-2rem)] overflow-y-auto rounded-3xl shadow-2xl p-6 space-y-4 my-auto">
             <div className="flex items-center justify-between border-b border-slate-800 pb-4">
               <div className="flex items-center gap-3">
                 <div className="p-2.5 bg-emerald-500/10 text-emerald-400 rounded-2xl">

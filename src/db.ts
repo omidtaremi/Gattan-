@@ -597,12 +597,12 @@ export function getInitialDatabase(): AppDatabase {
       { id: 'ohd-3', periodId: 'p-1', year: 1405, date: '1405/01/03' }
     ],
     customerCategories: [
-      { id: 'ccat-1', periodId: 'p-1', name: 'فروشگاه‌های زنجیره‌ای و هایپرمارکت‌ها', code: 'GRP-01', defaultDiscountPercent: 8, defaultPaymentTerm: 'چک ۳۰ روزه', description: 'مشتریان شبکه توزیع سراسری و هایپرها' },
-      { id: 'ccat-2', periodId: 'p-1', name: 'عمده‌فروشان و بنکداران', code: 'GRP-02', defaultDiscountPercent: 12, defaultPaymentTerm: 'چک ۶۰ روزه', description: 'خریداران عمده کارتن و پالتی' },
+      { id: 'ccat-1', periodId: 'p-1', name: 'فروشگاه‌های زنجیره‌ای و هایپرمارکت‌ها', code: 'GRP-01', defaultDiscountPercent: 8, defaultPaymentTerm: 'نقدی', description: 'مشتریان شبکه توزیع سراسری و هایپرها' },
+      { id: 'ccat-2', periodId: 'p-1', name: 'عمده‌فروشان و بنکداران', code: 'GRP-02', defaultDiscountPercent: 12, defaultPaymentTerm: 'نقدی', description: 'خریداران عمده کارتن و پالتی' },
       { id: 'ccat-3', periodId: 'p-1', name: 'کافه‌ها، رستوران‌ها و هتل‌ها (HoReCa)', code: 'GRP-03', defaultDiscountPercent: 5, defaultPaymentTerm: 'نقدی', description: 'تامین روزانه شیرینی و نان کافه‌ای' },
-      { id: 'ccat-4', periodId: 'p-1', name: 'مشتریان سازمانی و ارگانی', code: 'GRP-04', defaultDiscountPercent: 7, defaultPaymentTerm: 'اعتباری', description: 'پک‌های پذیرایی همایش و سازمانی' },
+      { id: 'ccat-4', periodId: 'p-1', name: 'مشتریان سازمانی و ارگانی', code: 'GRP-04', defaultDiscountPercent: 7, defaultPaymentTerm: 'نقدی', description: 'پک‌های پذیرایی همایش و سازمانی' },
       { id: 'ccat-5', periodId: 'p-1', name: 'خرده‌فروشان و قنادی‌های محلی', code: 'GRP-05', defaultDiscountPercent: 3, defaultPaymentTerm: 'نقدی', description: 'مشتریان خرد فروشگاهی' },
-      { id: 'ccat-6', periodId: 'p-1', name: 'مشتریان ویژه (VIP)', code: 'GRP-06', defaultDiscountPercent: 10, defaultPaymentTerm: 'چک ۳۰ روزه', description: 'شرکای تجاری کلیدی و برتر' }
+      { id: 'ccat-6', periodId: 'p-1', name: 'مشتریان ویژه (VIP)', code: 'GRP-06', defaultDiscountPercent: 10, defaultPaymentTerm: 'نقدی', description: 'شرکای تجاری کلیدی و برتر' }
     ],
     customers: [
       {
@@ -627,8 +627,8 @@ export function getInitialDatabase(): AppDatabase {
         deliveryAddress: 'تهران، زعفرانیه، خیابان الف، انبار تخلیه بار هایپرمارکت',
         discountPercent: 8,
         creditLimit: 500000000,
-        settlementPeriodDays: 30,
-        paymentTerms: 'چک ۳۰ روزه',
+        settlementPeriodDays: 0,
+        paymentTerms: 'نقدی',
         salesAgent: 'امیرحسین تهرانی',
         isActive: true,
         status: 'active',
@@ -665,8 +665,8 @@ export function getInitialDatabase(): AppDatabase {
         address: 'تهران، خیابان خیام، بازار بزرگ، سرای حاج حسن، پلاک ۴۲',
         discountPercent: 12,
         creditLimit: 1200000000,
-        settlementPeriodDays: 60,
-        paymentTerms: 'چک ۶۰ روزه',
+        settlementPeriodDays: 0,
+        paymentTerms: 'نقدی',
         salesAgent: 'محسن کریمی',
         isActive: true,
         status: 'active',
@@ -702,8 +702,8 @@ export function getInitialDatabase(): AppDatabase {
         address: 'تهران، سعادت آباد، میدان بهرود، خیابان عابدی، کوچه ۳۳، هتل اسپیناس پالاس',
         discountPercent: 10,
         creditLimit: 850000000,
-        settlementPeriodDays: 45,
-        paymentTerms: 'اعتباری',
+        settlementPeriodDays: 0,
+        paymentTerms: 'نقدی',
         salesAgent: 'امیرحسین تهرانی',
         isActive: true,
         status: 'active',

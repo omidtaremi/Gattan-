@@ -162,6 +162,9 @@ export interface CustomerAddress {
   id: string;
   label: string; // e.g. 'منزل', 'محل کار', 'فروشگاه', 'انبار'
   address: string;
+  plaque?: string; // پلاک
+  unit?: string; // واحد
+  floor?: string; // طبقه
   postalCode?: string;
   receiverName?: string;
   receiverPhone?: string;
@@ -182,6 +185,16 @@ export interface Customer {
   customerSource?: CustomerChannelSource;
   /** آیا حساب تاییدشده در فروشگاه آنلاین دارد */
   hasOnlineAccount?: boolean;
+  /** وضعیت تایید شماره موبایل با پیامک */
+  mobileVerified?: boolean;
+  /** تاریخ تایید شماره موبایل */
+  verifiedAt?: string;
+  /** تاریخ تولد شمسی (مثال: 1370/05/15) */
+  birthdayJalali?: string;
+  /** تایید دریافت پیامک اطلاع‌رسانی و تخفیف */
+  marketingSmsOptIn?: boolean;
+  /** شناسه شعبه پیش‌فرض در فروشگاه آنلاین */
+  defaultBranchId?: string;
   categoryId?: string; // شناسه گروه مشتری
   contactPerson?: string; // نام رابط / مدیر خرید
   nationalId?: string; // کد ملی شخص یا شناسه ملی شرکت
@@ -200,7 +213,7 @@ export interface Customer {
   addresses?: CustomerAddress[];
   discountPercent?: number; // درصد تخفیف اختصاصی
   creditLimit?: number; // سقف اعتبار مالی به ریال
-  settlementPeriodDays?: number; // مهلت تسویه به روز
+  settlementPeriodDays?: number; // مهلت تسویه به روز (پیش‌فرض ۰)
   paymentTerms?: 'نقدی' | 'چک ۳۰ روزه' | 'چک ۶۰ روزه' | 'چک ۹۰ روزه' | 'اعتباری'; // نحوه تسویه پیش‌فرض
   salesAgent?: string; // بازاریاب یا کارشناس فروش
   bankAccounts?: CustomerBankAccount[]; // اطلاعات حساب‌های بانکی
@@ -210,6 +223,7 @@ export interface Customer {
   notes?: string; // یادداشت‌ها و مشخصات اعتباری
   preferredProductIds?: string[]; // محصولات پرتکرار / مورد علاقه
   createdAt?: string;
+  updatedAt?: string;
 }
 
 export interface Department {

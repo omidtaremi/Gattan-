@@ -205,10 +205,6 @@ function getSingleTapDeltaForUnit(unit: string): number {
   return 1;
 }
 
-const COMMON_PACK_SIZES = [2, 3, 4, 6, 8, 10];
-const COMMON_KG_PACK_WEIGHTS = [0.2, 0.25, 0.3, 0.4, 0.5, 0.75, 1];
-const COMMON_GRAM_PACK_WEIGHTS = [100, 200, 250, 300, 500, 750, 1000];
-
 function sumPackBreakdownCount(
   breakdown?: EndOfDaySurplusPackBreakdownItem[] | null
 ): number {
@@ -300,11 +296,6 @@ function PackBreakdownEditor({
   const [customSize, setCustomSize] = useState<string>('');
   const [customCount, setCustomCount] = useState<string>('1');
 
-  const handleQuickAddPack = (packSize: number) => {
-    const next = mergePackBreakdowns(breakdown, [{ packSize, packCount: 1 }]);
-    onChange(next);
-  };
-
   const handleAddCustom = () => {
     const size = roundSurplusQty(
       Number(toEnglishDigits(customSize).replace(/,/g, '')) || 0,
@@ -345,12 +336,6 @@ function PackBreakdownEditor({
   };
 
   const isWeight = isWeightBasedUnit(unit);
-  const quickPackSizes = isWeight
-    ? isKilogramUnit(unit)
-      ? COMMON_KG_PACK_WEIGHTS
-      : COMMON_GRAM_PACK_WEIGHTS
-    : COMMON_PACK_SIZES;
-
   const totalUnits = sumPackBreakdownQty(breakdown);
   const totalPacks = sumPackBreakdownCount(breakdown);
 
@@ -371,23 +356,6 @@ function PackBreakdownEditor({
             {toPersianDigits(formatWithCommas(totalUnits))} {unit}
           </span>
         )}
-      </div>
-
-      {/* Quick Pack Size Chips */}
-      <div className="flex flex-wrap items-center gap-1.5">
-        <span className="text-[10.5px] font-bold text-slate-500 dark:text-slate-400">
-          {isWeight ? 'افزودن سریع وزن بسته:' : 'افزودن سریع بسته:'}
-        </span>
-        {quickPackSizes.map((sz) => (
-          <button
-            key={sz}
-            type="button"
-            onClick={() => handleQuickAddPack(sz)}
-            className="px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-sky-200 dark:border-sky-700 hover:bg-sky-600 hover:text-white text-sky-800 dark:text-sky-200 text-[11px] font-black transition-colors cursor-pointer"
-          >
-            + {formatPackSizeLabel(sz, unit)}
-          </button>
-        ))}
       </div>
 
       {/* Custom Pack Input */}

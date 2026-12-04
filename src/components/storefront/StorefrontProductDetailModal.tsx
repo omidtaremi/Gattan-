@@ -10,6 +10,7 @@
  */
 
 import React, { useEffect, useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   AlertCircle,
@@ -379,9 +380,13 @@ export const StorefrontProductDetailModal: React.FC<StorefrontProductDetailModal
     (product.collectionIds || []).includes(col.id) || (col.productIds || []).includes(product.id)
   );
 
-  const weightLabelText = product.weightGrams
-    ? `${formatShopDigits(product.weightGrams, lang)} ${lang === 'fa' ? 'گرم' : 'g'}`
-    : product.unit || '';
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [onClose]);
 
   const handleConfirmAdd = () => {
     if (!canAdd) return;
@@ -399,10 +404,11 @@ export const StorefrontProductDetailModal: React.FC<StorefrontProductDetailModal
     onClose();
   };
 
-  return (
+  const modalNode = (
     <AnimatePresence>
       <div
-        className="fixed inset-0 z-50 flex items-end sm:items-center justify-center sm:p-4"
+        dir={lang === 'fa' ? 'rtl' : 'ltr'}
+        className="fixed inset-0 z-[220] flex items-end sm:items-center justify-center sm:p-4"
         role="dialog"
         aria-modal="true"
         aria-label={productTitle}
@@ -420,7 +426,7 @@ export const StorefrontProductDetailModal: React.FC<StorefrontProductDetailModal
           animate={{ opacity: 1, y: 0, scale: 1 }}
           exit={{ opacity: 0, y: 20, scale: 0.985 }}
           transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
-          className="relative z-10 w-full sm:max-w-2xl max-h-[92vh] bg-[#F7F1E7] border border-[#D7C5B0] rounded-t-2xl sm:rounded-2xl overflow-hidden flex flex-col text-[#2B170D]"
+          className="relative z-10 w-full sm:max-w-2xl max-h-[90dvh] bg-[#F7F1E7] border border-[#D7C5B0] rounded-t-2xl sm:rounded-2xl overflow-hidden flex flex-col text-[#2B170D]"
         >
           {/* Top Visual + Close & Wishlist Controls */}
           <div className="relative h-52 sm:h-64 w-full bg-[#F2E9DC] shrink-0 overflow-hidden border-b border-[#D7C5B0]">
@@ -442,11 +448,19 @@ export const StorefrontProductDetailModal: React.FC<StorefrontProductDetailModal
               </div>
             )}
 
-            <div className="absolute top-3 inset-x-3 flex items-center justify-between gap-2">
+            {!product.isAvailable && (
+              <div className="absolute inset-0 z-10 pointer-events-none bg-[#2B170D]/45 flex items-center justify-center">
+                <span className="px-4 py-1.5 rounded-lg bg-[#F7F1E7] text-[#493126] text-xs font-bold border border-[#D7C5B0]">
+                  {t.unavailable}
+                </span>
+              </div>
+            )}
+
+            <div className="absolute top-3 inset-x-3 z-20 flex items-center justify-between gap-2">
               <button
                 type="button"
                 onClick={onClose}
-                className="w-10 h-10 rounded-full bg-[#F7F1E7] border border-[#D7C5B0] text-[#493126] hover:bg-[#E8D8C3] flex items-center justify-center cursor-pointer"
+                className="w-10 h-10 rounded-full bg-[#F7F1E7] border border-[#D7C5B0] text-[#493126] hover:bg-[#E8D8C3] flex items-center justify-center cursor-pointer shadow-sm"
                 aria-label="Close"
               >
                 <X className="w-5 h-5" />
@@ -455,7 +469,7 @@ export const StorefrontProductDetailModal: React.FC<StorefrontProductDetailModal
               <button
                 type="button"
                 onClick={() => onToggleWishlist(product.id)}
-                className={`w-10 h-10 rounded-full bg-[#F7F1E7] border border-[#D7C5B0] flex items-center justify-center cursor-pointer transition-colors ${
+                className={`w-10 h-10 rounded-full bg-[#F7F1E7] border border-[#D7C5B0] flex items-center justify-center cursor-pointer transition-colors shadow-sm ${
                   isWishlisted ? 'text-[#BA1A1A] border-[#BA1A1A]/40' : 'text-[#493126] hover:bg-[#E8D8C3]'
                 }`}
                 aria-label={t.wishlist}
@@ -463,28 +477,16 @@ export const StorefrontProductDetailModal: React.FC<StorefrontProductDetailModal
                 <Heart className={`w-4 h-4 ${isWishlisted ? 'fill-current' : ''}`} />
               </button>
             </div>
-
-            {!product.isAvailable && (
-              <div className="absolute inset-0 bg-[#2B170D]/45 flex items-center justify-center">
-                <span className="px-4 py-1.5 rounded-lg bg-[#F7F1E7] text-[#493126] text-xs font-bold border border-[#D7C5B0]">
-                  {t.unavailable}
-                </span>
-              </div>
-            )}
           </div>
 
           {/* Scrollable Details Body */}
           <div className="flex-1 overflow-y-auto p-5 sm:p-6 space-y-5">
-            {/* Title, Category, Rating & SKU */}
+            {/* Title, Category & Rating */}
             <div className="space-y-2">
+              {(categoryName || ratingSummary.reviewCount > 0) && (
               <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
                 <div className="flex items-center gap-2 font-semibold text-[#835426]">
                   {categoryName && <span>{categoryName}</span>}
-                  {product.code && (
-                    <span className="gattan-mono text-[11px] text-[#5B4135]" dir="ltr">
-                      #{product.code}
-                    </span>
-                  )}
                 </div>
                 {ratingSummary.reviewCount > 0 && (
                   <button
@@ -500,6 +502,7 @@ export const StorefrontProductDetailModal: React.FC<StorefrontProductDetailModal
                   </button>
                 )}
               </div>
+              )}
 
               <div className="space-y-1">
                 <h2 className="text-[20px] sm:text-[22px] font-bold text-[#493126] leading-snug">
@@ -517,25 +520,15 @@ export const StorefrontProductDetailModal: React.FC<StorefrontProductDetailModal
                 )}
               </div>
 
-              {/* Weight & Prep Time Facts */}
-              {(weightLabelText || (product.prepMinutes && product.prepMinutes > 0)) && (
+              {/* Prep Time Fact */}
+              {product.prepMinutes && product.prepMinutes > 0 && (
                 <div className="flex flex-wrap items-center gap-3 text-[11.5px] font-medium text-[#5B4135]">
-                  {weightLabelText && (
-                    <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#FBF7F0] border border-[#D7C5B0]">
-                      <Package className="w-3 h-3 text-[#835426]" />
-                      <span>
-                        {t.weightLabel}: {weightLabelText}
-                      </span>
+                  <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#FBF7F0] border border-[#D7C5B0] tabular-nums">
+                    <Clock className="w-3 h-3 text-[#835426]" />
+                    <span>
+                      {t.prepTimeLabel}: {formatShopDigits(product.prepMinutes, lang)} {t.minutes}
                     </span>
-                  )}
-                  {product.prepMinutes && product.prepMinutes > 0 && (
-                    <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#FBF7F0] border border-[#D7C5B0] tabular-nums">
-                      <Clock className="w-3 h-3 text-[#835426]" />
-                      <span>
-                        {t.prepTimeLabel}: {formatShopDigits(product.prepMinutes, lang)} {t.minutes}
-                      </span>
-                    </span>
-                  )}
+                  </span>
                 </div>
               )}
 
@@ -1042,4 +1035,6 @@ export const StorefrontProductDetailModal: React.FC<StorefrontProductDetailModal
       </div>
     </AnimatePresence>
   );
+
+  return typeof document !== 'undefined' ? createPortal(modalNode, document.body) : modalNode;
 };

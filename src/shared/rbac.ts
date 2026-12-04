@@ -158,7 +158,6 @@ export const SYSTEM_TABS: SystemTabDefinition[] = [
     subTabs: [
       { id: 'catalog', label: 'کاتالوگ و دسته‌بندی مشترک' },
       { id: 'orders', label: 'سفارش‌های آنلاین و پیک' },
-      { id: 'customers', label: 'مشتریان آنلاین' },
       { id: 'couriers', label: 'مدیریت پیک و مالی پیک‌ها' },
       { id: 'inventory', label: 'موجودی و سقف فروش روزانه' },
       { id: 'cafe_settings', label: 'منوی کافه (ظاهر و QR)' },

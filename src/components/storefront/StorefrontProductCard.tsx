@@ -165,10 +165,6 @@ export const StorefrontProductCard: React.FC<StorefrontProductCardProps> = ({
     ? t.gattanPick
     : null;
 
-  const weightOrUnitLabel = product.weightGrams
-    ? `${formatShopDigits(product.weightGrams, lang)} ${lang === 'fa' ? 'گرم' : 'g'}`
-    : product.unit || '';
-
   return (
     <article
       className={`group bg-[#FFFFFF] border rounded-xl overflow-hidden flex flex-col justify-between transition-colors duration-150 ${
@@ -260,18 +256,17 @@ export const StorefrontProductCard: React.FC<StorefrontProductCardProps> = ({
           onClick={() => onOpenProduct(product)}
           className={`${compact ? 'p-3 space-y-1.5' : 'p-4 lg:p-5 space-y-2'} cursor-pointer`}
         >
-          <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-[#835426]">
-            <span className="truncate">{categoryName || weightOrUnitLabel}</span>
-            {product.reviewCount && product.reviewCount > 0 && product.ratingAvg ? (
-              <span className="inline-flex items-center gap-0.5 text-[#493126] tabular-nums shrink-0">
-                <Star className="w-3 h-3 fill-[#B98250] text-[#B98250]" />
-                <span>{formatShopDigits(product.ratingAvg.toFixed(1), lang)}</span>
-              </span>
-            ) : (
-              weightOrUnitLabel &&
-              categoryName && <span className="text-[#5B4135] truncate">{weightOrUnitLabel}</span>
-            )}
-          </div>
+          {(categoryName || (product.reviewCount && product.reviewCount > 0 && product.ratingAvg)) && (
+            <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-[#835426]">
+              <span className="truncate">{categoryName || ''}</span>
+              {product.reviewCount && product.reviewCount > 0 && product.ratingAvg ? (
+                <span className="inline-flex items-center gap-0.5 text-[#493126] tabular-nums shrink-0">
+                  <Star className="w-3 h-3 fill-[#B98250] text-[#B98250]" />
+                  <span>{formatShopDigits(product.ratingAvg.toFixed(1), lang)}</span>
+                </span>
+              ) : null}
+            </div>
+          )}
 
           <h3
             className={`${

@@ -1,4 +1,5 @@
 import React, { createContext, useContext, useEffect, useMemo, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import type { User } from '../../types';
 import { canAccessSubTab, type SystemTabId } from '../../shared/rbac';
 import {
@@ -846,16 +847,27 @@ export const UnifiedModal: React.FC<UnifiedModalProps> = ({
   saveDisabled,
   cancelLabel = ERP_BUTTON_LABELS.cancel,
 }) => {
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
+
   if (!open) return null;
 
-  return (
+  const modalNode = (
     <div
       dir="rtl"
-      className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-950/75 backdrop-blur-sm p-3 sm:p-4"
+      role="dialog"
+      aria-modal="true"
+      className="fixed inset-0 z-[200] flex items-center justify-center bg-slate-950/75 backdrop-blur-sm p-3 sm:p-5 overflow-y-auto"
       onClick={onClose}
     >
       <div
-        className={`w-full ${maxWidthClass} max-h-[90vh] flex flex-col rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden`}
+        className={`w-full ${maxWidthClass} max-h-[calc(100dvh-2rem)] my-auto flex flex-col rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden`}
         onClick={e => e.stopPropagation()}
       >
         <div className="flex items-center justify-between gap-3 px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 shrink-0">
@@ -904,6 +916,8 @@ export const UnifiedModal: React.FC<UnifiedModalProps> = ({
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(modalNode, document.body) : modalNode;
 };
 
 /* -------------------------------------------------------------------------- */

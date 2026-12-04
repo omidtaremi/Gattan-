@@ -14,6 +14,7 @@ import crypto from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import {
   getPgPoolAsync,
+  getPublicBranchesFromPg,
   isPostgresModeActive,
   loadCollectionsFromPg,
   resolveBranchRecord,
@@ -79,7 +80,6 @@ import {
   type ProductSaleTypeMode,
   type PublicShopCatalogPayload,
   type PublicShopProduct,
-  type ShopCustomerProfile,
   type SmsCampaignRecord,
   type SmsCategory,
   type SmsLogRecord,
@@ -435,23 +435,6 @@ ALTER TABLE online_order_items ADD COLUMN IF NOT EXISTS base_equivalent_total NU
 ALTER TABLE online_order_items ADD COLUMN IF NOT EXISTS packaging_option_id TEXT;
 ALTER TABLE online_order_items ADD COLUMN IF NOT EXISTS packaging_title TEXT;
 
-CREATE TABLE IF NOT EXISTS online_customer_accounts (
-  id TEXT PRIMARY KEY,
-  mobile TEXT NOT NULL UNIQUE,
-  full_name TEXT NOT NULL DEFAULT '',
-  birthday_jalali TEXT NOT NULL DEFAULT '',
-  default_branch_id TEXT,
-  saved_addresses_json JSONB NOT NULL DEFAULT '[]'::jsonb,
-  marketing_sms_opt_in BOOLEAN NOT NULL DEFAULT FALSE,
-  mobile_verified BOOLEAN NOT NULL DEFAULT FALSE,
-  verified_at TIMESTAMPTZ,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
-CREATE INDEX IF NOT EXISTS idx_online_customer_accounts_mobile
-  ON online_customer_accounts (mobile);
-
 CREATE TABLE IF NOT EXISTS online_customer_otps (
   id TEXT PRIMARY KEY,
   mobile TEXT NOT NULL,
@@ -468,13 +451,16 @@ CREATE INDEX IF NOT EXISTS idx_online_customer_otps_mobile
 
 CREATE TABLE IF NOT EXISTS online_customer_sessions (
   token_hash TEXT PRIMARY KEY,
-  customer_id TEXT NOT NULL REFERENCES online_customer_accounts(id) ON DELETE CASCADE,
+  customer_id TEXT NOT NULL,
   mobile TEXT NOT NULL,
   expires_at TIMESTAMPTZ NOT NULL,
   ip_address TEXT,
   user_agent TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE online_customer_sessions DROP CONSTRAINT IF EXISTS online_customer_sessions_customer_id_fkey;
+DROP TABLE IF EXISTS online_customer_accounts CASCADE;
 
 CREATE INDEX IF NOT EXISTS idx_online_customer_sessions_customer
   ON online_customer_sessions (customer_id);
@@ -590,7 +576,7 @@ export interface LocalBranchStore {
   smsLogs: SmsLogRecord[];
 }
 
-export const localCustomerAccounts = new Map<string, ShopCustomerProfile>();
+export const localErpCustomersByMobile = new Map<string, any>();
 export const localCustomerOtps = new Map<
   string,
   { id: string; mobile: string; otpHash: string; attempts: number; expiresAt: number; consumedAt?: number; createdAt: number }
@@ -1703,11 +1689,15 @@ function resolveTargetPeriodId(periods: any[], preferredPeriodId?: string): stri
 function mergeErpCustomerAddresses(
   existingAddresses: unknown,
   incomingAddresses: unknown,
-  fallbackSingleAddress?: string
+  fallbackSingleAddress?: string,
+  replaceExisting = false
 ): Array<{
   id: string;
   label: string;
   address: string;
+  plaque?: string;
+  unit?: string;
+  floor?: string;
   postalCode?: string;
   receiverName?: string;
   receiverPhone?: string;
@@ -1716,7 +1706,7 @@ function mergeErpCustomerAddresses(
   note?: string;
   isDefault?: boolean;
 }> {
-  const existing = Array.isArray(existingAddresses) ? existingAddresses : [];
+  const existing = !replaceExisting && Array.isArray(existingAddresses) ? existingAddresses : [];
   const incoming = Array.isArray(incomingAddresses) ? incomingAddresses : [];
   const result: Array<any> = [];
   const seenText = new Set<string>();
@@ -1732,6 +1722,9 @@ function mergeErpCustomerAddresses(
       id: String(raw.id || `addr-${crypto.randomUUID().slice(0, 8)}`),
       label: String(raw.label || 'نشانی').trim().slice(0, 40) || 'نشانی',
       address: text.slice(0, 400),
+      ...(raw.plaque ? { plaque: String(raw.plaque).trim().slice(0, 24) } : {}),
+      ...(raw.unit ? { unit: String(raw.unit).trim().slice(0, 24) } : {}),
+      ...(raw.floor ? { floor: String(raw.floor).trim().slice(0, 24) } : {}),
       ...(raw.postalCode ? { postalCode: String(raw.postalCode).trim().slice(0, 20) } : {}),
       ...(raw.receiverName ? { receiverName: String(raw.receiverName).trim().slice(0, 80) } : {}),
       ...(raw.receiverPhone ? { receiverPhone: String(raw.receiverPhone).trim().slice(0, 20) } : {}),
@@ -1744,7 +1737,7 @@ function mergeErpCustomerAddresses(
 
   for (const a of incoming) pushClean(a);
   for (const a of existing) pushClean(a);
-  if (fallbackSingleAddress && fallbackSingleAddress.trim()) {
+  if (!replaceExisting && fallbackSingleAddress && fallbackSingleAddress.trim()) {
     pushClean({
       id: `addr-primary-${crypto.randomUUID().slice(0, 6)}`,
       label: 'نشانی اصلی',
@@ -1758,44 +1751,186 @@ function mergeErpCustomerAddresses(
   return result;
 }
 
-export async function upsertCanonicalErpCustomer(
+const SYSTEM_ONLINE_ACTOR: PgUserPublic = {
+  id: 'system-online-store',
+  username: 'online_store',
+  fullName: 'فروشگاه آنلاین گاتان',
+  name: 'فروشگاه آنلاین گاتان',
+  role: 'مدیر ارشد',
+  permissions: ['*'],
+  allowedBranches: ['*'],
+  is2FA: false,
+  isActive: true,
+};
+
+export async function findCanonicalErpCustomerByMobile(
+  mobileRaw: string,
+  preferredBranchId?: string
+): Promise<{ customer: any; branchId: string } | null> {
+  const normMobile = normalizeIranianMobile(mobileRaw);
+  if (!normMobile) return null;
+
+  if (!isPostgresModeActive()) {
+    const localRec = localErpCustomersByMobile.get(normMobile);
+    if (!localRec) return null;
+    return {
+      customer: localRec,
+      branchId: String(localRec.defaultBranchId || preferredBranchId || DEFAULT_BRANCH_ID),
+    };
+  }
+
+  const candidateBranches: string[] = [];
+  const pushBranch = (id?: string) => {
+    const clean = String(id || '').trim();
+    if (clean && !candidateBranches.includes(clean)) candidateBranches.push(clean);
+  };
+
+  if (preferredBranchId) {
+    try {
+      pushBranch((await resolveBranchRecord(preferredBranchId)).id);
+    } catch {
+      pushBranch(preferredBranchId);
+    }
+  }
+  pushBranch(DEFAULT_BRANCH_ID);
+  try {
+    const allBranches = await getPublicBranchesFromPg();
+    for (const b of allBranches) pushBranch(b.id);
+  } catch {
+    // fallback to already queued branches
+  }
+
+  for (const bId of candidateBranches) {
+    try {
+      const loaded = await loadCollectionsFromPg(SYSTEM_ONLINE_ACTOR, ['periods', 'customers'], bId);
+      const periods = Array.isArray(loaded.collections.periods) ? (loaded.collections.periods as any[]) : [];
+      const customers = Array.isArray(loaded.collections.customers) ? (loaded.collections.customers as any[]) : [];
+      const activePeriodId = resolveTargetPeriodId(periods);
+      const matches = customers.filter((c) => c && normalizeIranianMobile(c.phone) === normMobile);
+      if (matches.length > 0) {
+        const inActive = matches.find((c) => String(c.periodId || '') === activePeriodId);
+        return { customer: inActive || matches[matches.length - 1], branchId: bId };
+      }
+    } catch {
+      // continue to next branch
+    }
+  }
+  return null;
+}
+
+export async function upsertCanonicalErpCustomerRecord(
   branchId: string,
   params: {
-    name: string;
+    name?: string;
+    forceNameUpdate?: boolean;
     mobile: string;
     address?: string;
     savedAddresses?: Array<Record<string, any>>;
+    replaceAddresses?: boolean;
     source?: 'online_store' | 'in_store';
     hasOnlineAccount?: boolean;
+    mobileVerified?: boolean;
+    verifiedAt?: string;
+    birthdayJalali?: string;
+    marketingSmsOptIn?: boolean;
+    defaultBranchId?: string;
     preferredPeriodId?: string;
   }
-): Promise<string | undefined> {
-  if (!isPostgresModeActive()) return undefined;
+): Promise<any | undefined> {
+  const normMobile = normalizeIranianMobile(params.mobile);
+  if (!normMobile) return undefined;
+  const nowIso = new Date().toISOString();
+  const incomingSource = params.source || 'online_store';
+  const incomingName = String(params.name || '').trim();
+  const incomingAddr = String(params.address || '').trim();
+  const markOnlineAccount = params.hasOnlineAccount === true || incomingSource === 'online_store';
+
+  if (!isPostgresModeActive()) {
+    const safeBranch = String(branchId || DEFAULT_BRANCH_ID).trim() || DEFAULT_BRANCH_ID;
+    const existing = localErpCustomersByMobile.get(normMobile);
+    const nextSource: 'in_store' | 'online_store' | 'both' =
+      existing?.customerSource === 'in_store' && incomingSource === 'online_store'
+        ? 'both'
+        : existing?.customerSource === 'both'
+          ? 'both'
+          : existing?.customerSource || incomingSource;
+
+    const curName = String(existing?.name || '').trim();
+    const curNameIsPlaceholder =
+      !curName ||
+      normalizeIranianMobile(curName) === normMobile ||
+      curName === 'مشتری فروشگاه آنلاین' ||
+      curName.startsWith('مشتری آنلاین');
+    const nextName =
+      (params.forceNameUpdate || curNameIsPlaceholder) &&
+      incomingName.length >= 2 &&
+      normalizeIranianMobile(incomingName) !== normMobile
+        ? incomingName
+        : curName || incomingName || `مشتری آنلاین ${normMobile}`;
+
+    const nextAddresses = mergeErpCustomerAddresses(
+      existing?.addresses,
+      params.savedAddresses,
+      params.replaceAddresses ? undefined : incomingAddr || String(existing?.address || '').trim(),
+      Boolean(params.replaceAddresses)
+    );
+    const defaultAddrText =
+      nextAddresses.find((a) => a.isDefault)?.address || nextAddresses[0]?.address || '';
+    const nextAddress = params.replaceAddresses
+      ? defaultAddrText || incomingAddr
+      : String(existing?.address || '').trim() || incomingAddr || defaultAddrText;
+
+    const isOnlineOnly = nextSource === 'online_store';
+    const saved = {
+      ...(existing || {}),
+      id: existing?.id || `cust-onl-${crypto.randomUUID().slice(0, 8)}`,
+      periodId: existing?.periodId || params.preferredPeriodId || 'p-1',
+      code: existing?.code || `C-${1000 + localErpCustomersByMobile.size + 1}`,
+      name: nextName,
+      type: existing?.type || 'حقیقی',
+      customerSource: nextSource,
+      hasOnlineAccount: Boolean(existing?.hasOnlineAccount || markOnlineAccount),
+      mobileVerified:
+        params.mobileVerified !== undefined
+          ? Boolean(params.mobileVerified)
+          : Boolean(existing?.mobileVerified),
+      verifiedAt: params.verifiedAt || existing?.verifiedAt,
+      birthdayJalali:
+        params.birthdayJalali !== undefined
+          ? String(params.birthdayJalali || '').trim()
+          : String(existing?.birthdayJalali || ''),
+      marketingSmsOptIn:
+        params.marketingSmsOptIn !== undefined
+          ? Boolean(params.marketingSmsOptIn)
+          : Boolean(existing?.marketingSmsOptIn),
+      defaultBranchId:
+        params.defaultBranchId !== undefined
+          ? params.defaultBranchId || undefined
+          : existing?.defaultBranchId || safeBranch,
+      phone: normMobile,
+      address: nextAddress,
+      addresses: nextAddresses,
+      creditLimit: isOnlineOnly ? 0 : Number(existing?.creditLimit || 0),
+      paymentTerms: isOnlineOnly ? 'نقدی' : existing?.paymentTerms || 'نقدی',
+      settlementPeriodDays: isOnlineOnly ? 0 : Number(existing?.settlementPeriodDays ?? 0),
+      discountPercent: Number(existing?.discountPercent || 0),
+      isActive: existing?.isActive !== undefined ? existing.isActive : true,
+      status: existing?.status || 'active',
+      notes: existing?.notes || 'ثبت‌شده به‌صورت خودکار از فروشگاه آنلاین گاتان',
+      createdAt: existing?.createdAt || nowIso,
+      updatedAt: nowIso,
+    };
+    localErpCustomersByMobile.set(normMobile, saved);
+    return saved;
+  }
+
   try {
     const resolvedBranch = await resolveBranchRecord(branchId);
     const safeBranch = resolvedBranch.id;
-    const systemActor = {
-      id: 'system-online-store',
-      username: 'online_store',
-      fullName: 'فروشگاه آنلاین گاتان',
-      name: 'فروشگاه آنلاین گاتان',
-      role: 'مدیر ارشد',
-      permissions: ['*'],
-      allowedBranches: ['*'],
-      is2FA: false,
-      isActive: true,
-    };
-    const loaded = await loadCollectionsFromPg(systemActor, ['periods', 'customers'], safeBranch);
+    const loaded = await loadCollectionsFromPg(SYSTEM_ONLINE_ACTOR, ['periods', 'customers'], safeBranch);
     const periods = Array.isArray(loaded.collections.periods) ? (loaded.collections.periods as any[]) : [];
     const customers = Array.isArray(loaded.collections.customers) ? (loaded.collections.customers as any[]) : [];
     const activePeriodId = resolveTargetPeriodId(periods, params.preferredPeriodId);
-
-    const normMobile = normalizeIranianMobile(params.mobile);
-    if (!normMobile) return undefined;
-    const incomingSource = params.source || 'online_store';
-    const incomingName = (params.name || '').trim();
-    const incomingAddr = (params.address || '').trim();
-    const markOnlineAccount = params.hasOnlineAccount === true || incomingSource === 'online_store';
 
     const matchingCustomers = customers.filter(
       (c) => c && normalizeIranianMobile(c.phone) === normMobile
@@ -1804,7 +1939,7 @@ export async function upsertCanonicalErpCustomer(
     const matchedAny = matchingCustomers[matchingCustomers.length - 1];
 
     const upserts: Array<{ id: string; data: any }> = [];
-    let primaryCustomerId: string | undefined;
+    let savedRecord: any | undefined;
 
     if (matchedInActive) {
       const existingSource: 'in_store' | 'online_store' | 'both' =
@@ -1831,19 +1966,52 @@ export async function upsertCanonicalErpCustomer(
         curName === 'مشتری فروشگاه آنلاین' ||
         curName.startsWith('مشتری آنلاین');
       const nextName =
-        curNameIsPlaceholder && incomingName.length >= 2 && normalizeIranianMobile(incomingName) !== normMobile
+        (params.forceNameUpdate || curNameIsPlaceholder) &&
+        incomingName.length >= 2 &&
+        normalizeIranianMobile(incomingName) !== normMobile
           ? incomingName
           : curName || incomingName || `مشتری آنلاین ${normMobile}`;
 
       const nextAddresses = mergeErpCustomerAddresses(
         matchedInActive.addresses,
         params.savedAddresses,
-        String(matchedInActive.address || '').trim() || incomingAddr
+        params.replaceAddresses
+          ? undefined
+          : String(matchedInActive.address || '').trim() || incomingAddr,
+        Boolean(params.replaceAddresses)
       );
       const defaultAddrText =
         nextAddresses.find((a) => a.isDefault)?.address || nextAddresses[0]?.address || '';
-      const nextAddress = String(matchedInActive.address || '').trim() || incomingAddr || defaultAddrText;
+      const nextAddress = params.replaceAddresses
+        ? defaultAddrText || incomingAddr
+        : String(matchedInActive.address || '').trim() || incomingAddr || defaultAddrText;
       const nextHasOnline = Boolean(matchedInActive.hasOnlineAccount || markOnlineAccount);
+      const nextMobileVerified =
+        params.mobileVerified !== undefined
+          ? Boolean(params.mobileVerified)
+          : Boolean(matchedInActive.mobileVerified);
+      const nextVerifiedAt =
+        matchedInActive.verifiedAt || params.verifiedAt || (nextMobileVerified ? nowIso : undefined);
+      const nextBirthday =
+        params.birthdayJalali !== undefined
+          ? String(params.birthdayJalali || '').trim()
+          : String(matchedInActive.birthdayJalali || '');
+      const nextMarketingOptIn =
+        params.marketingSmsOptIn !== undefined
+          ? Boolean(params.marketingSmsOptIn)
+          : Boolean(matchedInActive.marketingSmsOptIn);
+      const nextDefaultBranchId =
+        params.defaultBranchId !== undefined
+          ? params.defaultBranchId || undefined
+          : matchedInActive.defaultBranchId || safeBranch;
+
+      const isOnlineOnly = nextSource === 'online_store';
+      const nextCreditLimit = isOnlineOnly ? 0 : Number(matchedInActive.creditLimit || 0);
+      const nextPaymentTerms = isOnlineOnly ? 'نقدی' : matchedInActive.paymentTerms || 'نقدی';
+      const nextSettlementDays = isOnlineOnly
+        ? 0
+        : Number(matchedInActive.settlementPeriodDays ?? 0);
+
       const addressesChanged =
         JSON.stringify(Array.isArray(matchedInActive.addresses) ? matchedInActive.addresses : []) !==
         JSON.stringify(nextAddresses);
@@ -1851,26 +2019,43 @@ export async function upsertCanonicalErpCustomer(
       const changed =
         matchedInActive.customerSource !== nextSource ||
         Boolean(matchedInActive.hasOnlineAccount) !== nextHasOnline ||
+        Boolean(matchedInActive.mobileVerified) !== nextMobileVerified ||
+        String(matchedInActive.birthdayJalali || '') !== nextBirthday ||
+        Boolean(matchedInActive.marketingSmsOptIn) !== nextMarketingOptIn ||
+        String(matchedInActive.defaultBranchId || '') !== String(nextDefaultBranchId || '') ||
+        Number(matchedInActive.creditLimit || 0) !== nextCreditLimit ||
+        String(matchedInActive.paymentTerms || '') !== nextPaymentTerms ||
+        Number(matchedInActive.settlementPeriodDays ?? 0) !== nextSettlementDays ||
         nextName !== curName ||
         nextAddress !== String(matchedInActive.address || '').trim() ||
         addressesChanged;
 
+      const updatedData = {
+        ...matchedInActive,
+        name: nextName,
+        address: nextAddress,
+        addresses: nextAddresses,
+        customerSource: nextSource,
+        hasOnlineAccount: nextHasOnline,
+        mobileVerified: nextMobileVerified,
+        ...(nextVerifiedAt ? { verifiedAt: nextVerifiedAt } : {}),
+        birthdayJalali: nextBirthday,
+        marketingSmsOptIn: nextMarketingOptIn,
+        ...(nextDefaultBranchId ? { defaultBranchId: nextDefaultBranchId } : {}),
+        creditLimit: nextCreditLimit,
+        paymentTerms: nextPaymentTerms,
+        settlementPeriodDays: nextSettlementDays,
+        updatedAt: nowIso,
+      };
+
       if (changed) {
         upserts.push({
           id: String(matchedInActive.id),
-          data: {
-            ...matchedInActive,
-            name: nextName,
-            address: nextAddress,
-            addresses: nextAddresses,
-            customerSource: nextSource,
-            hasOnlineAccount: nextHasOnline,
-          },
+          data: updatedData,
         });
       }
-      primaryCustomerId = String(matchedInActive.id);
+      savedRecord = changed ? updatedData : matchedInActive;
     } else {
-      // Create a record specifically in the active fiscal period (even if customer existed in an older period)
       const numericCodes = customers
         .map((c) => parseInt(String(c?.code || '').replace(/\D/g, ''), 10))
         .filter((n) => Number.isFinite(n) && n > 0);
@@ -1900,13 +2085,22 @@ export async function upsertCanonicalErpCustomer(
       const mergedAddresses = mergeErpCustomerAddresses(
         matchedAny?.addresses,
         params.savedAddresses,
-        incomingAddr || String(matchedAny?.address || '').trim()
+        params.replaceAddresses
+          ? undefined
+          : incomingAddr || String(matchedAny?.address || '').trim(),
+        Boolean(params.replaceAddresses)
       );
       const primaryAddrText =
         mergedAddresses.find((a) => a.isDefault)?.address ||
         mergedAddresses[0]?.address ||
         incomingAddr ||
         String(matchedAny?.address || '').trim();
+
+      const isOnlineOnly = existingSource === 'online_store';
+      const nextMobileVerified =
+        params.mobileVerified !== undefined
+          ? Boolean(params.mobileVerified)
+          : Boolean(matchedAny?.mobileVerified);
 
       const newCustomer = {
         id: newId,
@@ -1916,24 +2110,40 @@ export async function upsertCanonicalErpCustomer(
         type: matchedAny?.type || 'حقیقی',
         customerSource: existingSource,
         hasOnlineAccount: markOnlineAccount || Boolean(matchedAny?.hasOnlineAccount),
+        mobileVerified: nextMobileVerified,
+        ...(params.verifiedAt || matchedAny?.verifiedAt || nextMobileVerified
+          ? { verifiedAt: params.verifiedAt || matchedAny?.verifiedAt || nowIso }
+          : {}),
+        birthdayJalali:
+          params.birthdayJalali !== undefined
+            ? String(params.birthdayJalali || '').trim()
+            : String(matchedAny?.birthdayJalali || ''),
+        marketingSmsOptIn:
+          params.marketingSmsOptIn !== undefined
+            ? Boolean(params.marketingSmsOptIn)
+            : Boolean(matchedAny?.marketingSmsOptIn),
+        defaultBranchId: params.defaultBranchId || matchedAny?.defaultBranchId || safeBranch,
         phone: normMobile,
         address: primaryAddrText,
         addresses: mergedAddresses,
-        creditLimit: Number(matchedAny?.creditLimit || 0),
+        creditLimit: isOnlineOnly ? 0 : Number(matchedAny?.creditLimit || 0),
+        paymentTerms: isOnlineOnly ? 'نقدی' : matchedAny?.paymentTerms || 'نقدی',
+        settlementPeriodDays: isOnlineOnly ? 0 : Number(matchedAny?.settlementPeriodDays ?? 0),
         discountPercent: Number(matchedAny?.discountPercent || 0),
         isActive: true,
         status: 'active',
         notes: matchedAny?.notes || 'ثبت‌شده به‌صورت خودکار از فروشگاه آنلاین گاتان',
-        createdAt: new Date().toISOString(),
+        createdAt: matchedAny?.createdAt || nowIso,
+        updatedAt: nowIso,
       };
 
       upserts.push({ id: newId, data: newCustomer });
-      primaryCustomerId = newId;
+      savedRecord = newCustomer;
     }
 
     if (upserts.length > 0) {
       const syncRes = await syncCollectionsDeltaToPg(
-        systemActor,
+        SYSTEM_ONLINE_ACTOR,
         {},
         loaded.versions,
         undefined,
@@ -1956,11 +2166,33 @@ export async function upsertCanonicalErpCustomer(
       }
     }
 
-    return primaryCustomerId;
+    return savedRecord;
   } catch (err) {
-    console.error('[OnlineStore] upsertCanonicalErpCustomer failed:', err);
+    console.error('[OnlineStore] upsertCanonicalErpCustomerRecord failed:', err);
     return undefined;
   }
+}
+
+export async function upsertCanonicalErpCustomer(
+  branchId: string,
+  params: {
+    name: string;
+    mobile: string;
+    address?: string;
+    savedAddresses?: Array<Record<string, any>>;
+    replaceAddresses?: boolean;
+    source?: 'online_store' | 'in_store';
+    hasOnlineAccount?: boolean;
+    mobileVerified?: boolean;
+    verifiedAt?: string;
+    birthdayJalali?: string;
+    marketingSmsOptIn?: boolean;
+    defaultBranchId?: string;
+    preferredPeriodId?: string;
+  }
+): Promise<string | undefined> {
+  const saved = await upsertCanonicalErpCustomerRecord(branchId, params);
+  return saved?.id ? String(saved.id) : undefined;
 }
 
 const reconcileLastRunByBranch = new Map<string, number>();
@@ -1968,7 +2200,7 @@ const reconcileInFlightByBranch = new Map<string, Promise<void>>();
 const RECONCILE_TTL_MS = 15_000;
 
 /**
- * Ensures all verified online store accounts, online orders, and CRM online-shop records
+ * Ensures customers from online orders and CRM online-shop records
  * are present in ERP `customers` for the active/requested period and accurately tagged
  * with `customerSource: 'online_store'` (or `'both'` when also active in-store).
  */
@@ -2055,44 +2287,7 @@ export async function reconcileOnlineStoreCustomersInErp(
         });
       };
 
-      // 1) Verified online customer accounts (stored in default branch pool)
-      try {
-        const { pool: authPool } = await getReadyPool(DEFAULT_BRANCH_ID);
-        if (authPool) {
-          const accRes = await authPool.query(
-            `SELECT mobile, full_name, default_branch_id, saved_addresses_json
-             FROM online_customer_accounts
-             WHERE mobile_verified = TRUE`
-          );
-          for (const r of accRes.rows) {
-            const rawDefBranch = String(r.default_branch_id || '').trim();
-            let resolvedDefBranch = rawDefBranch;
-            if (rawDefBranch && rawDefBranch !== safeBranch) {
-              try {
-                resolvedDefBranch = (await resolveBranchRecord(rawDefBranch)).id;
-              } catch {
-                // ignore
-              }
-            }
-            if (resolvedDefBranch && resolvedDefBranch !== safeBranch && safeBranch !== DEFAULT_BRANCH_ID) {
-              continue;
-            }
-            const addrs = Array.isArray(r.saved_addresses_json) ? r.saved_addresses_json : [];
-            const primary = addrs.find((a: any) => a?.isDefault) || addrs[0];
-            mergeOnlineEntry(r.mobile, {
-              name: String(r.full_name || '').trim(),
-              address: primary?.address ? String(primary.address) : '',
-              savedAddresses: addrs,
-              hasOnlineAccount: true,
-              acquiredOnline: true,
-            });
-          }
-        }
-      } catch {
-        // non-fatal if table not initialized yet
-      }
-
-      // 2) Online orders & CRM extensions in this branch pool
+      // Online orders & CRM extensions in this branch pool
       try {
         const { pool: branchPool } = await getReadyPool(safeBranch);
         if (branchPool) {
@@ -2135,19 +2330,8 @@ export async function reconcileOnlineStoreCustomersInErp(
 
       if (onlineMap.size === 0) return;
 
-      const systemActor = {
-        id: 'system-online-store',
-        username: 'online_store',
-        fullName: 'فروشگاه آنلاین گاتان',
-        name: 'فروشگاه آنلاین گاتان',
-        role: 'مدیر ارشد',
-        permissions: ['*'],
-        allowedBranches: ['*'],
-        is2FA: false,
-        isActive: true,
-      };
       const loaded = await loadCollectionsFromPg(
-        systemActor,
+        SYSTEM_ONLINE_ACTOR,
         ['periods', 'customers', 'customerProductionOrders'],
         safeBranch
       );
@@ -2234,6 +2418,11 @@ export async function reconcileOnlineStoreCustomersInErp(
             nextAddresses[0]?.address ||
             '';
           const nextHasOnline = Boolean(matched.hasOnlineAccount || info.hasOnlineAccount);
+          const isOnlineOnly = nextSource === 'online_store';
+          const nextCreditLimit = isOnlineOnly ? 0 : Number(matched.creditLimit || 0);
+          const nextPaymentTerms = isOnlineOnly ? 'نقدی' : matched.paymentTerms || 'نقدی';
+          const nextSettlementDays = isOnlineOnly ? 0 : Number(matched.settlementPeriodDays ?? 0);
+
           const addressesChanged =
             JSON.stringify(Array.isArray(matched.addresses) ? matched.addresses : []) !==
             JSON.stringify(nextAddresses);
@@ -2241,6 +2430,9 @@ export async function reconcileOnlineStoreCustomersInErp(
           const changed =
             matched.customerSource !== nextSource ||
             Boolean(matched.hasOnlineAccount) !== nextHasOnline ||
+            Number(matched.creditLimit || 0) !== nextCreditLimit ||
+            String(matched.paymentTerms || '') !== nextPaymentTerms ||
+            Number(matched.settlementPeriodDays ?? 0) !== nextSettlementDays ||
             nextName !== curName ||
             nextAddress !== String(matched.address || '').trim() ||
             addressesChanged;
@@ -2255,6 +2447,9 @@ export async function reconcileOnlineStoreCustomersInErp(
                 addresses: nextAddresses,
                 customerSource: nextSource,
                 hasOnlineAccount: nextHasOnline,
+                creditLimit: nextCreditLimit,
+                paymentTerms: nextPaymentTerms,
+                settlementPeriodDays: nextSettlementDays,
               },
             });
           }
@@ -2282,6 +2477,9 @@ export async function reconcileOnlineStoreCustomersInErp(
             info.savedAddresses,
             info.address || String(carry?.address || '').trim()
           );
+          const resolvedSource =
+            carry?.customerSource === 'in_store' ? 'both' : carry?.customerSource || 'online_store';
+          const isOnlineOnly = resolvedSource === 'online_store';
           upserts.push({
             id: newId,
             data: {
@@ -2290,7 +2488,7 @@ export async function reconcileOnlineStoreCustomersInErp(
               code: carry?.code || `C-${maxCodeNum}`,
               name: resolvedName,
               type: carry?.type || 'حقیقی',
-              customerSource: carry?.customerSource === 'in_store' ? 'both' : carry?.customerSource || 'online_store',
+              customerSource: resolvedSource,
               hasOnlineAccount: info.hasOnlineAccount || Boolean(carry?.hasOnlineAccount),
               phone: normMobile,
               address:
@@ -2298,7 +2496,9 @@ export async function reconcileOnlineStoreCustomersInErp(
                 newAddresses.find((a) => a.isDefault)?.address ||
                 String(carry?.address || '').trim(),
               addresses: newAddresses,
-              creditLimit: Number(carry?.creditLimit || 0),
+              creditLimit: isOnlineOnly ? 0 : Number(carry?.creditLimit || 0),
+              paymentTerms: isOnlineOnly ? 'نقدی' : carry?.paymentTerms || 'نقدی',
+              settlementPeriodDays: isOnlineOnly ? 0 : Number(carry?.settlementPeriodDays ?? 0),
               discountPercent: Number(carry?.discountPercent || 0),
               isActive: true,
               status: 'active',
@@ -2311,7 +2511,7 @@ export async function reconcileOnlineStoreCustomersInErp(
 
       if (upserts.length > 0) {
         const syncRes = await syncCollectionsDeltaToPg(
-          systemActor,
+          SYSTEM_ONLINE_ACTOR,
           {},
           loaded.versions,
           undefined,
@@ -5283,40 +5483,6 @@ export async function getUnifiedCrmData(
     }));
   }
 
-  // Load verified online customer accounts (centrally stored in DEFAULT_BRANCH_ID) so OTP-registered users immediately show in CRM
-  const onlineAccounts: Array<{
-    mobile: string;
-    fullName: string;
-    birthdayJalali?: string;
-    marketingSmsOptIn: boolean;
-    address?: string;
-  }> = [];
-  try {
-    const { pool: authPool } = await getReadyPool(DEFAULT_BRANCH_ID);
-    if (authPool) {
-      const accRes = await authPool.query(
-        `SELECT mobile, full_name, birthday_jalali, marketing_sms_opt_in, saved_addresses_json
-         FROM online_customer_accounts
-         WHERE mobile_verified = TRUE`
-      );
-      for (const r of accRes.rows) {
-        const norm = normalizeIranianMobile(String(r.mobile || ''));
-        if (!norm) continue;
-        const addrs = Array.isArray(r.saved_addresses_json) ? r.saved_addresses_json : [];
-        const primary = addrs.find((a: any) => a?.isDefault) || addrs[0];
-        onlineAccounts.push({
-          mobile: norm,
-          fullName: String(r.full_name || '').trim(),
-          birthdayJalali: r.birthday_jalali ? String(r.birthday_jalali) : undefined,
-          marketingSmsOptIn: Boolean(r.marketing_sms_opt_in),
-          address: primary?.address ? String(primary.address) : undefined,
-        });
-      }
-    }
-  } catch {
-    // Non-fatal if auth table not yet initialized
-  }
-
   // Merge all customers into a single unified map keyed by normalized mobile (or customerId if no mobile)
   const profileMap = new Map<string, UnifiedCrmCustomerProfile>();
   const erpSourceByKey = new Map<string, 'in_store' | 'online_store' | 'both'>();
@@ -5400,7 +5566,7 @@ export async function getUnifiedCrmData(
         ? 'online_store'
         : 'in_store');
     erpSourceByKey.set(key, inferredSource);
-    getOrCreate(key, {
+    const prof = getOrCreate(key, {
       mobile: norm,
       name: String(c.name || ''),
       customerId: c.id ? String(c.id) : undefined,
@@ -5410,23 +5576,20 @@ export async function getUnifiedCrmData(
       defaultChannel: inferredSource === 'online_store' ? 'online_shop' : 'in_store',
       hasOnlineAccount: Boolean(c.hasOnlineAccount || inferredSource === 'online_store' || inferredSource === 'both'),
     });
-  }
-
-  // Merge all verified online store customer accounts (even before first order)
-  for (const acc of onlineAccounts) {
-    const prof = getOrCreate(acc.mobile, {
-      mobile: acc.mobile,
-      name: acc.fullName || `مشتری آنلاین ${acc.mobile}`,
-      address: acc.address,
-      defaultChannel: 'online_shop',
-      hasOnlineAccount: true,
-    });
-    prof.hasOnlineAccount = true;
-    if (!prof.extension.birthdayJalali && acc.birthdayJalali) {
-      prof.extension = { ...prof.extension, birthdayJalali: acc.birthdayJalali };
+    // Hydrate birthday, marketing consent & addresses directly from canonical ERP customer record
+    const erpBirthday = String(c.birthdayJalali || '').trim();
+    if (!prof.extension.birthdayJalali && erpBirthday) {
+      prof.extension = { ...prof.extension, birthdayJalali: erpBirthday };
     }
-    if (!prof.extension.marketingSmsOptIn && acc.marketingSmsOptIn) {
+    if (!prof.extension.marketingSmsOptIn && Boolean(c.marketingSmsOptIn)) {
       prof.extension = { ...prof.extension, marketingSmsOptIn: true };
+    }
+    if (
+      (!prof.extension.savedAddresses || prof.extension.savedAddresses.length === 0) &&
+      Array.isArray(c.addresses) &&
+      c.addresses.length > 0
+    ) {
+      prof.extension = { ...prof.extension, savedAddresses: c.addresses };
     }
   }
 
@@ -5689,6 +5852,31 @@ export async function updateCrmCustomerExtension(
       nextNotes,
     ]
   );
+
+  // Sync birthday & SMS consent updates back to canonical ERP customer if present
+  if (
+    input.birthdayJalali !== undefined ||
+    input.marketingSmsOptIn !== undefined ||
+    input.savedAddresses !== undefined
+  ) {
+    try {
+      const existingErp = await findCanonicalErpCustomerByMobile(mobile, safeBranch);
+      if (existingErp) {
+        await upsertCanonicalErpCustomerRecord(existingErp.branchId, {
+          mobile,
+          source: existingErp.customer?.customerSource === 'online_store' ? 'online_store' : 'in_store',
+          hasOnlineAccount: Boolean(existingErp.customer?.hasOnlineAccount),
+          ...(input.birthdayJalali !== undefined ? { birthdayJalali: nextBirthday || '' } : {}),
+          ...(input.marketingSmsOptIn !== undefined ? { marketingSmsOptIn: nextOptIn } : {}),
+          ...(input.savedAddresses !== undefined
+            ? { savedAddresses: nextAddrs, replaceAddresses: true }
+            : {}),
+        });
+      }
+    } catch {
+      // non-fatal sync
+    }
+  }
 
   return {
     branchId: safeBranch,

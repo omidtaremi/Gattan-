@@ -265,6 +265,9 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
     nationalId: '',
     economicCode: '',
     registrationNo: '',
+    birthdayJalali: '',
+    marketingSmsOptIn: false,
+    mobileVerified: false,
     phone: '',
     tel: '',
     fax: '',
@@ -277,7 +280,7 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
     addresses: [],
     discountPercent: 0,
     creditLimit: 0,
-    settlementPeriodDays: 30,
+    settlementPeriodDays: 0,
     paymentTerms: 'نقدی',
     salesAgent: '',
     isActive: true,
@@ -330,6 +333,9 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
   const [draftAddress, setDraftAddress] = useState<Omit<CustomerAddress, 'id'>>({
     label: 'منزل',
     address: '',
+    plaque: '',
+    unit: '',
+    floor: '',
     postalCode: '',
     receiverName: '',
     receiverPhone: '',
@@ -356,6 +362,9 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
               ...a,
               label: cleanLabel,
               address: cleanAddr,
+              plaque: (draftAddress.plaque || '').trim() || undefined,
+              unit: (draftAddress.unit || '').trim() || undefined,
+              floor: (draftAddress.floor || '').trim() || undefined,
               postalCode: (draftAddress.postalCode || '').trim() || undefined,
               receiverName: (draftAddress.receiverName || '').trim() || undefined,
               receiverPhone: (draftAddress.receiverPhone || '').trim() || undefined,
@@ -371,6 +380,9 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
         id: `addr-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
         label: cleanLabel,
         address: cleanAddr,
+        plaque: (draftAddress.plaque || '').trim() || undefined,
+        unit: (draftAddress.unit || '').trim() || undefined,
+        floor: (draftAddress.floor || '').trim() || undefined,
         postalCode: (draftAddress.postalCode || '').trim() || undefined,
         receiverName: (draftAddress.receiverName || '').trim() || undefined,
         receiverPhone: (draftAddress.receiverPhone || '').trim() || undefined,
@@ -393,6 +405,9 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
     setDraftAddress({
       label: 'محل کار',
       address: '',
+      plaque: '',
+      unit: '',
+      floor: '',
       postalCode: '',
       receiverName: '',
       receiverPhone: '',
@@ -435,6 +450,9 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
     setDraftAddress({
       label: addr.label || 'نشانی',
       address: addr.address || '',
+      plaque: addr.plaque || '',
+      unit: addr.unit || '',
+      floor: addr.floor || '',
       postalCode: addr.postalCode || '',
       receiverName: addr.receiverName || '',
       receiverPhone: addr.receiverPhone || '',
@@ -474,10 +492,15 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
           },
         ]
       : [];
+    const resolvedSource = resolveCustomerSource(cust);
+    const isOnlineOnly = resolvedSource === 'online_store';
     setEditingAddressId(null);
     setDraftAddress({
       label: 'منزل',
       address: '',
+      plaque: '',
+      unit: '',
+      floor: '',
       postalCode: '',
       receiverName: '',
       receiverPhone: '',
@@ -486,7 +509,13 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
     });
     setFormData({
       ...cust,
-      customerSource: resolveCustomerSource(cust),
+      customerSource: resolvedSource,
+      birthdayJalali: cust.birthdayJalali || '',
+      marketingSmsOptIn: Boolean(cust.marketingSmsOptIn),
+      mobileVerified: Boolean(cust.mobileVerified),
+      creditLimit: isOnlineOnly ? 0 : Number(cust.creditLimit || 0),
+      settlementPeriodDays: isOnlineOnly ? 0 : Number(cust.settlementPeriodDays ?? 0),
+      paymentTerms: isOnlineOnly ? 'نقدی' : (cust.paymentTerms || 'نقدی'),
       addresses: existingAddresses,
       bankAccounts: cust.bankAccounts ? [...cust.bankAccounts] : [],
       preferredProductIds: cust.preferredProductIds ? [...cust.preferredProductIds] : []
@@ -501,6 +530,9 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
     setDraftAddress({
       label: 'منزل',
       address: '',
+      plaque: '',
+      unit: '',
+      floor: '',
       postalCode: '',
       receiverName: '',
       receiverPhone: '',
@@ -518,6 +550,9 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
       nationalId: '',
       economicCode: '',
       registrationNo: '',
+      birthdayJalali: '',
+      marketingSmsOptIn: false,
+      mobileVerified: false,
       phone: '',
       tel: '',
       fax: '',
@@ -530,7 +565,7 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
       addresses: [],
       discountPercent: 0,
       creditLimit: 0,
-      settlementPeriodDays: 30,
+      settlementPeriodDays: 0,
       paymentTerms: 'نقدی',
       salesAgent: '',
       isActive: true,
@@ -558,6 +593,11 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
     }
 
     const isEdit = !!editingCustomer;
+    const resolvedSource: CustomerChannelSource =
+      formData.customerSource || (isEdit ? resolveCustomerSource(editingCustomer) : 'in_store');
+    const isOnlineOnly = resolvedSource === 'online_store';
+    const nowIso = new Date().toISOString();
+
     const finalCustomer: Customer = {
       id: isEdit ? editingCustomer.id : nextSimpleId(db.customers || [], 'cust'),
       periodId: activePeriodId,
@@ -565,13 +605,18 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
       accountingCode: formData.accountingCode?.trim() || '',
       name: formData.name.trim(),
       type: formData.type || 'حقیقی',
-      customerSource: formData.customerSource || (isEdit ? resolveCustomerSource(editingCustomer) : 'in_store'),
+      customerSource: resolvedSource,
       hasOnlineAccount:
-        formData.customerSource === 'online_store' || formData.customerSource === 'both'
+        resolvedSource === 'online_store' || resolvedSource === 'both'
           ? true
           : isEdit
           ? editingCustomer.hasOnlineAccount
           : false,
+      mobileVerified: Boolean(formData.mobileVerified ?? (isEdit ? editingCustomer.mobileVerified : false)),
+      verifiedAt: formData.verifiedAt || (isEdit ? editingCustomer.verifiedAt : undefined),
+      birthdayJalali: (formData.birthdayJalali || '').trim(),
+      marketingSmsOptIn: Boolean(formData.marketingSmsOptIn),
+      defaultBranchId: formData.defaultBranchId || (isEdit ? editingCustomer.defaultBranchId : undefined),
       categoryId: (formData.categoryId && categories.some(c => c.id === formData.categoryId) ? formData.categoryId : categories[0]?.id) || undefined,
       contactPerson: formData.contactPerson?.trim() || '',
       nationalId: formData.nationalId?.trim() || '',
@@ -607,9 +652,9 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
         return [];
       })(),
       discountPercent: Number(formData.discountPercent) || 0,
-      creditLimit: Number(formData.creditLimit) || 0,
-      settlementPeriodDays: Number(formData.settlementPeriodDays) || 0,
-      paymentTerms: formData.paymentTerms || 'نقدی',
+      creditLimit: isOnlineOnly ? 0 : (Number(formData.creditLimit) || 0),
+      settlementPeriodDays: isOnlineOnly ? 0 : (Number(formData.settlementPeriodDays) || 0),
+      paymentTerms: isOnlineOnly ? 'نقدی' : (formData.paymentTerms || 'نقدی'),
       salesAgent: formData.salesAgent?.trim() || '',
       bankAccounts: formData.bankAccounts || [],
       isActive: formData.status === 'blocked' ? false : (formData.isActive ?? true),
@@ -617,7 +662,8 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
       blockReason: formData.status === 'blocked' ? (formData.blockReason?.trim() || '') : '',
       notes: formData.notes?.trim() || '',
       preferredProductIds: formData.preferredProductIds || [],
-      createdAt: isEdit ? editingCustomer.createdAt : new Date().toISOString()
+      createdAt: isEdit ? editingCustomer.createdAt : nowIso,
+      updatedAt: nowIso
     };
 
     const updatedCustomers = isEdit
@@ -655,7 +701,7 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
   const [newCatName, setNewCatName] = useState('');
   const [newCatCode, setNewCatCode] = useState('');
   const [newCatDiscount, setNewCatDiscount] = useState<number>(0);
-  const [newCatPayment, setNewCatPayment] = useState('چک ۳۰ روزه');
+  const [newCatPayment, setNewCatPayment] = useState('نقدی');
   const [newCatDesc, setNewCatDesc] = useState('');
   const [editingCategory, setEditingCategory] = useState<CustomerCategory | null>(null);
 
@@ -706,7 +752,7 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
     setNewCatName('');
     setNewCatCode('');
     setNewCatDiscount(0);
-    setNewCatPayment('چک ۳۰ روزه');
+    setNewCatPayment('نقدی');
     setNewCatDesc('');
     toast('گروه مشتریان با موفقیت ذخیره شد.', 'success');
   };
@@ -744,6 +790,9 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
       'گروه مشتری',
       'مسئول خرید / رابط',
       'تلفن همراه',
+      'تایید موبایل',
+      'تاریخ تولد',
+      'رضایت پیامک تخفیف',
       'تلفن ثابت',
       'کد ملی / شناسه ملی',
       'کد اقتصادی',
@@ -751,6 +800,7 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
       'استان',
       'شهر',
       'نشانی کامل',
+      'تعداد نشانی ثبت‌شده',
       'درصد تخفیف',
       'سقف اعتبار (ریال)',
       'مهلت تسویه (روز)',
@@ -767,6 +817,9 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
       categoryMap[c.categoryId || ''] || '-',
       c.contactPerson || '-',
       c.phone,
+      c.mobileVerified ? 'تاییدشده' : 'خیر',
+      c.birthdayJalali || '-',
+      c.marketingSmsOptIn ? 'بله' : 'خیر',
       c.tel || '-',
       c.nationalId || '-',
       c.economicCode || '-',
@@ -774,6 +827,7 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
       c.province || '-',
       c.city || '-',
       `"${(c.address || '').replace(/"/g, '""')}"`,
+      Array.isArray(c.addresses) ? c.addresses.length : (c.address ? 1 : 0),
       c.discountPercent || 0,
       c.creditLimit || 0,
       c.settlementPeriodDays || 0,
@@ -840,7 +894,7 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
           deliveryAddress: '',
           discountPercent: 0,
           creditLimit: 0,
-          settlementPeriodDays: 30,
+          settlementPeriodDays: 0,
           paymentTerms: 'نقدی',
           salesAgent: '',
           bankAccounts: [],
@@ -871,7 +925,7 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
     <div className="space-y-6 animate-fadeIn pb-12">
       {/* Confirmation Modal */}
       {confirmModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-fadeIn">
+        <div className="fixed inset-0 z-[90] flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-fadeIn">
           <div className="bg-slate-900 border border-slate-800 p-6 rounded-3xl max-w-md w-full shadow-2xl space-y-4 text-right">
             <div className="flex items-center gap-3 text-rose-400">
               <div className="p-3 bg-rose-500/10 rounded-2xl border border-rose-500/20">
@@ -1242,19 +1296,34 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
 
                           {/* Contact & City */}
                           <td className="px-4 py-3.5 text-slate-300">
-                            <div className="font-mono text-slate-200 font-bold flex items-center gap-1">
+                            <div className="font-mono text-slate-200 font-bold flex items-center gap-1.5">
                               <Phone className="h-3 w-3 text-rose-400 shrink-0" />
                               <span dir="ltr">{cust.phone}</span>
+                              {cust.mobileVerified && (
+                                <span
+                                  title="شماره موبایل تاییدشده با پیامک"
+                                  className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-[9px] font-sans font-bold text-emerald-300"
+                                >
+                                  تاییدشده
+                                </span>
+                              )}
                             </div>
                             <div className="text-[10px] text-slate-400 mt-0.5 truncate max-w-[220px]" title={cust.address}>
                               {cust.city ? `${cust.city}، ` : ''}{cust.address || '-'}
                             </div>
-                            {Array.isArray(cust.addresses) && cust.addresses.length > 1 && (
-                              <span className="inline-flex items-center gap-1 mt-1 px-1.5 py-0.5 rounded bg-cyan-500/10 border border-cyan-500/30 text-[9.5px] font-bold text-cyan-300">
-                                <MapPin className="h-2.5 w-2.5" />
-                                {toPersianDigits(cust.addresses.length)} نشانی ثبت‌شده
-                              </span>
-                            )}
+                            <div className="flex flex-wrap items-center gap-1 mt-1">
+                              {Array.isArray(cust.addresses) && cust.addresses.length > 1 && (
+                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-cyan-500/10 border border-cyan-500/30 text-[9.5px] font-bold text-cyan-300">
+                                  <MapPin className="h-2.5 w-2.5" />
+                                  {toPersianDigits(cust.addresses.length)} نشانی
+                                </span>
+                              )}
+                              {cust.birthdayJalali && (
+                                <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-amber-500/10 border border-amber-500/25 text-[9.5px] font-mono text-amber-300">
+                                  تولد: {toPersianDigits(cust.birthdayJalali)}
+                                </span>
+                              )}
+                            </div>
                           </td>
 
                           {/* Credit Limit */}
@@ -1434,12 +1503,16 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
                   <label className="block text-[11px] font-bold text-slate-300 mb-1.5">کانال مشتری</label>
                   <select
                     value={formData.customerSource || 'in_store'}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const nextSrc = e.target.value as CustomerChannelSource;
                       setFormData({
                         ...formData,
-                        customerSource: e.target.value as CustomerChannelSource,
-                      })
-                    }
+                        customerSource: nextSrc,
+                        ...(nextSrc === 'online_store'
+                          ? { paymentTerms: 'نقدی', settlementPeriodDays: 0, creditLimit: 0 }
+                          : {}),
+                      });
+                    }}
                     className="w-full px-3 py-2 bg-slate-900 border border-slate-800 rounded-xl text-xs font-bold text-slate-200 focus:outline-none focus:border-rose-500 cursor-pointer"
                   >
                     <option value="in_store">حضوری فروشگاه</option>
@@ -1455,11 +1528,14 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
                     value={categories.some(c => c.id === (formData.categoryId || '')) ? (formData.categoryId || '') : ''}
                     onChange={(e) => {
                       const selCat = categories.find(c => c.id === e.target.value);
-                      setFormData({ 
-                        ...formData, 
+                      const isOnlineOnly = (formData.customerSource || 'in_store') === 'online_store';
+                      setFormData({
+                        ...formData,
                         categoryId: e.target.value,
                         discountPercent: selCat?.defaultDiscountPercent || formData.discountPercent,
-                        paymentTerms: (selCat?.defaultPaymentTerm as any) || formData.paymentTerms
+                        paymentTerms: isOnlineOnly
+                          ? 'نقدی'
+                          : ((selCat?.defaultPaymentTerm as any) || formData.paymentTerms || 'نقدی'),
                       });
                     }}
                     className="w-full px-3 py-2 bg-slate-900 border border-slate-800 rounded-xl text-xs font-bold text-slate-200 focus:outline-none focus:border-rose-500 cursor-pointer"
@@ -1481,6 +1557,20 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
                     onFocus={handleFocus}
                     placeholder="مثال: آقای مهندس رضایی"
                     className="w-full px-3 py-2 bg-slate-900 border border-slate-800 rounded-xl text-xs text-slate-200 focus:outline-none focus:border-rose-500"
+                  />
+                </div>
+
+                {/* Jalali Birthday */}
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-300 mb-1.5">تاریخ تولد (شمسی)</label>
+                  <input
+                    type="text"
+                    dir="ltr"
+                    value={formData.birthdayJalali || ''}
+                    onChange={(e) => setFormData({ ...formData, birthdayJalali: e.target.value })}
+                    onFocus={handleFocus}
+                    placeholder="1370/05/15"
+                    className="w-full px-3 py-2 bg-slate-900 border border-slate-800 rounded-xl text-xs font-mono text-slate-200 focus:outline-none focus:border-rose-500"
                   />
                 </div>
 
@@ -1508,6 +1598,25 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
                     placeholder="۱۲ رقم"
                     className="w-full px-3 py-2 bg-slate-900 border border-slate-800 rounded-xl text-xs font-mono text-slate-200 focus:outline-none focus:border-rose-500"
                   />
+                </div>
+
+                {/* Marketing SMS Consent & Verified Mobile */}
+                <div className="sm:col-span-2 flex flex-wrap items-center gap-4 pt-1">
+                  <label className="inline-flex items-center gap-2 text-xs font-bold text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(formData.marketingSmsOptIn)}
+                      onChange={(e) => setFormData({ ...formData, marketingSmsOptIn: e.target.checked })}
+                      className="rounded border-slate-700 bg-slate-950 text-emerald-500"
+                    />
+                    <span>رضایت دریافت پیامک تخفیف و اطلاع‌رسانی</span>
+                  </label>
+                  {formData.mobileVerified && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-[10px] font-bold text-emerald-300">
+                      <CheckCircle className="h-3 w-3" />
+                      موبایل تاییدشده با پیامک
+                    </span>
+                  )}
                 </div>
               </div>
             </div>
@@ -1689,6 +1798,9 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
                             setDraftAddress({
                               label: 'منزل',
                               address: '',
+                              plaque: '',
+                              unit: '',
+                              floor: '',
                               postalCode: '',
                               receiverName: '',
                               receiverPhone: '',
@@ -1702,16 +1814,43 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
                         </button>
                       )}
                     </div>
-                    <div className="sm:col-span-2 lg:col-span-4">
+                    <div>
+                      <input
+                        type="text"
+                        value={draftAddress.plaque || ''}
+                        onChange={(e) => setDraftAddress({ ...draftAddress, plaque: e.target.value })}
+                        placeholder="پلاک"
+                        className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-[11px] text-slate-300"
+                      />
+                    </div>
+                    <div>
+                      <input
+                        type="text"
+                        value={draftAddress.floor || ''}
+                        onChange={(e) => setDraftAddress({ ...draftAddress, floor: e.target.value })}
+                        placeholder="طبقه"
+                        className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-[11px] text-slate-300"
+                      />
+                    </div>
+                    <div>
+                      <input
+                        type="text"
+                        value={draftAddress.unit || ''}
+                        onChange={(e) => setDraftAddress({ ...draftAddress, unit: e.target.value })}
+                        placeholder="واحد"
+                        className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-[11px] text-slate-300"
+                      />
+                    </div>
+                    <div className="sm:col-span-2 lg:col-span-2">
                       <input
                         type="text"
                         value={draftAddress.note || ''}
                         onChange={(e) => setDraftAddress({ ...draftAddress, note: e.target.value })}
-                        placeholder="توضیحات تکمیلی تحویل (زنگ، طبقه، ساعت حضور...)"
+                        placeholder="توضیحات تکمیلی تحویل (زنگ، ساعت حضور...)"
                         className="w-full px-2.5 py-1.5 bg-slate-950 border border-slate-800 rounded-lg text-[11px] text-slate-300"
                       />
                     </div>
-                    <div className="sm:col-span-2 lg:col-span-2 flex items-center justify-end">
+                    <div className="flex items-center justify-end">
                       <label className="inline-flex items-center gap-2 text-[11px] font-bold text-slate-300 cursor-pointer">
                         <input
                           type="checkbox"
@@ -1719,7 +1858,7 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
                           onChange={(e) => setDraftAddress({ ...draftAddress, isDefault: e.target.checked })}
                           className="rounded border-slate-700 bg-slate-950 text-cyan-500"
                         />
-                        <span>تنظیم به‌عنوان نشانی پیش‌فرض</span>
+                        <span>نشانی پیش‌فرض</span>
                       </label>
                     </div>
                   </div>
@@ -1747,8 +1886,11 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
                                 )}
                               </div>
                               <p className="text-[11px] text-slate-300 leading-relaxed break-words">{addr.address}</p>
-                              {(addr.receiverName || addr.receiverPhone || addr.postalCode || addr.note) && (
+                              {(addr.plaque || addr.floor || addr.unit || addr.receiverName || addr.receiverPhone || addr.postalCode || addr.note) && (
                                 <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[10px] text-slate-400">
+                                  {addr.plaque && <span>پلاک: {addr.plaque}</span>}
+                                  {addr.floor && <span>طبقه: {addr.floor}</span>}
+                                  {addr.unit && <span>واحد: {addr.unit}</span>}
                                   {addr.receiverName && <span>گیرنده: {addr.receiverName}</span>}
                                   {addr.receiverPhone && <span className="font-mono" dir="ltr">{addr.receiverPhone}</span>}
                                   {addr.postalCode && <span className="font-mono">کد پستی: {addr.postalCode}</span>}
@@ -1800,17 +1942,30 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
                 ۳. شرایط مالی، اعتبارسنجی و تسویه
               </h3>
 
+              {(formData.customerSource || 'in_store') === 'online_store' && (
+                <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-[11px] font-bold text-amber-300">
+                  مشتریان فروشگاه آنلاین مجاز به خرید اعتباری، امانی یا چکی نیستند؛ نحوه تسویه آن‌ها به‌صورت خودکار «نقدی (کارتخوان / حواله آنی)» و مهلت تسویه ۰ روز است.
+                </div>
+              )}
+
               <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-4 bg-slate-950/60 p-4 rounded-2xl border border-slate-800/80">
                 {/* Credit Limit */}
                 <div>
                   <label className="block text-[11px] font-bold text-slate-300 mb-1.5">سقف اعتبار مالی (ریال)</label>
                   <input
                     type="text"
-                    value={formData.creditLimit ? formatWithCommas(formData.creditLimit) : ''}
+                    disabled={(formData.customerSource || 'in_store') === 'online_store'}
+                    value={
+                      (formData.customerSource || 'in_store') === 'online_store'
+                        ? '0'
+                        : formData.creditLimit
+                        ? formatWithCommas(formData.creditLimit)
+                        : ''
+                    }
                     onChange={(e) => setFormData({ ...formData, creditLimit: parseNumber(e.target.value) })}
                     onFocus={handleFocus}
-                    placeholder="مثال: 500,000,000"
-                    className="w-full px-3 py-2 bg-slate-900 border border-slate-800 rounded-xl text-xs font-mono font-bold text-cyan-400 focus:outline-none focus:border-rose-500"
+                    placeholder="0"
+                    className="w-full px-3 py-2 bg-slate-900 border border-slate-800 rounded-xl text-xs font-mono font-bold text-cyan-400 focus:outline-none focus:border-rose-500 disabled:opacity-50 disabled:cursor-not-allowed"
                   />
                 </div>
 
@@ -1833,9 +1988,10 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
                 <div>
                   <label className="block text-[11px] font-bold text-slate-300 mb-1.5">نحوه تسویه پیش‌فرض</label>
                   <select
-                    value={formData.paymentTerms || 'نقدی'}
+                    disabled={(formData.customerSource || 'in_store') === 'online_store'}
+                    value={(formData.customerSource || 'in_store') === 'online_store' ? 'نقدی' : (formData.paymentTerms || 'نقدی')}
                     onChange={(e) => setFormData({ ...formData, paymentTerms: e.target.value as any })}
-                    className="w-full px-3 py-2 bg-slate-900 border border-slate-800 rounded-xl text-xs font-bold text-slate-200 focus:outline-none focus:border-rose-500 cursor-pointer"
+                    className="w-full px-3 py-2 bg-slate-900 border border-slate-800 rounded-xl text-xs font-bold text-slate-200 focus:outline-none focus:border-rose-500 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
                   >
                     <option value="نقدی">نقدی (کارتخوان / حواله آنی)</option>
                     <option value="چک ۳۰ روزه">چک ۳۰ روزه</option>
@@ -1851,10 +2007,11 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
                   <input
                     type="number"
                     min="0"
-                    value={formData.settlementPeriodDays ?? 30}
+                    disabled={(formData.customerSource || 'in_store') === 'online_store'}
+                    value={(formData.customerSource || 'in_store') === 'online_store' ? 0 : (formData.settlementPeriodDays ?? 0)}
                     onChange={(e) => setFormData({ ...formData, settlementPeriodDays: parseInt(e.target.value, 10) || 0 })}
                     onFocus={handleFocus}
-                    className="w-full px-3 py-2 bg-slate-900 border border-slate-800 rounded-xl text-xs font-mono text-slate-200 focus:outline-none focus:border-rose-500"
+                    className="w-full px-3 py-2 bg-slate-900 border border-slate-800 rounded-xl text-xs font-mono text-slate-200 focus:outline-none focus:border-rose-500 disabled:opacity-50 disabled:cursor-not-allowed"
                   />
                 </div>
 
@@ -2197,7 +2354,7 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
                       setNewCatName('');
                       setNewCatCode('');
                       setNewCatDiscount(0);
-                      setNewCatPayment('چک ۳۰ روزه');
+                      setNewCatPayment('نقدی');
                       setNewCatDesc('');
                     }}
                     className="w-1/2 py-2 bg-slate-800 hover:bg-slate-750 text-slate-300 rounded-xl text-xs font-bold transition-all cursor-pointer"
@@ -2267,7 +2424,7 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
                                 setNewCatName(cat.name);
                                 setNewCatCode(cat.code || '');
                                 setNewCatDiscount(cat.defaultDiscountPercent || 0);
-                                setNewCatPayment(cat.defaultPaymentTerm || 'چک ۳۰ روزه');
+                                setNewCatPayment(cat.defaultPaymentTerm || 'نقدی');
                                 setNewCatDesc(cat.description || '');
                               }}
                               className="p-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg transition-all cursor-pointer"
@@ -2300,7 +2457,7 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
       {/* 4. CUSTOMER PROFILE CARD VIEW (MODAL / PRINT TARGET) */}
       {/* ========================================================================= */}
       {viewingCustomer && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-fadeIn">
+        <div className="fixed inset-0 z-[90] flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-fadeIn">
           <div className="bg-slate-900 border border-slate-800 rounded-3xl max-w-2xl w-full max-h-[90vh] overflow-y-auto shadow-2xl space-y-5 text-right p-6 relative">
             <button
               type="button"
@@ -2323,10 +2480,12 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
                       {viewingCustomer.code}
                     </span>
                   </div>
-                  <div className="flex items-center gap-2 text-xs text-slate-400 mt-0.5">
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-slate-400 mt-0.5">
                     <span>گروه: {categoryMap[viewingCustomer.categoryId || ''] || 'عمومی'}</span>
                     <span>•</span>
                     <span>نوع: {viewingCustomer.type}</span>
+                    <span>•</span>
+                    <span>کانال: {CUSTOMER_SOURCE_META[resolveCustomerSource(viewingCustomer)].label}</span>
                   </div>
                 </div>
               </div>
@@ -2340,7 +2499,26 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
 
                 <div>
                   <span className="text-slate-500 block text-[10px]">تلفن همراه:</span>
-                  <span className="font-mono font-bold text-rose-400" dir="ltr">{viewingCustomer.phone}</span>
+                  <div className="flex items-center gap-1.5">
+                    <span className="font-mono font-bold text-rose-400" dir="ltr">{viewingCustomer.phone}</span>
+                    {viewingCustomer.mobileVerified && (
+                      <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-[9px] text-emerald-300 font-bold">
+                        تاییدشده
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <div>
+                  <span className="text-slate-500 block text-[10px]">تاریخ تولد (شمسی):</span>
+                  <span className="font-mono text-slate-200">{viewingCustomer.birthdayJalali ? toPersianDigits(viewingCustomer.birthdayJalali) : '-'}</span>
+                </div>
+
+                <div>
+                  <span className="text-slate-500 block text-[10px]">پیامک تخفیف و اطلاع‌رسانی:</span>
+                  <span className={`font-bold ${viewingCustomer.marketingSmsOptIn ? 'text-emerald-400' : 'text-slate-400'}`}>
+                    {viewingCustomer.marketingSmsOptIn ? 'تاییدشده' : 'غیرفعال'}
+                  </span>
                 </div>
 
                 <div>
@@ -2420,8 +2598,11 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
                             )}
                           </div>
                           <div className="text-slate-300 leading-relaxed">{addr.address}</div>
-                          {(addr.receiverName || addr.receiverPhone || addr.note) && (
+                          {(addr.plaque || addr.floor || addr.unit || addr.receiverName || addr.receiverPhone || addr.note) && (
                             <div className="mt-1 text-[10px] text-slate-400 flex flex-wrap gap-2">
+                              {addr.plaque && <span>پلاک: {addr.plaque}</span>}
+                              {addr.floor && <span>طبقه: {addr.floor}</span>}
+                              {addr.unit && <span>واحد: {addr.unit}</span>}
                               {addr.receiverName && <span>گیرنده: {addr.receiverName}</span>}
                               {addr.receiverPhone && <span className="font-mono" dir="ltr">{addr.receiverPhone}</span>}
                               {addr.note && <span>({addr.note})</span>}

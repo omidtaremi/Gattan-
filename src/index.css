@@ -230,11 +230,10 @@ html.dark .glass-card {
   backdrop-filter: blur(18px);
 }
 
-/* Glassmorphism & High-contrast Graphite Container Panels */
+/* High-contrast Graphite Container Panels (no backdrop-filter so fixed modals never trap under header) */
 html.dark .bg-white {
-  background-color: rgba(17, 19, 26, 0.8) !important;
-  border: 1px solid rgba(255, 255, 255, 0.05) !important;
-  backdrop-filter: blur(16px) !important;
+  background-color: rgba(17, 19, 26, 0.92) !important;
+  border: 1px solid rgba(255, 255, 255, 0.06) !important;
   color: #f3f4f6 !important;
 }
 
@@ -1148,11 +1147,11 @@ select.mobile-compact-select {
 }
 
 .animate-fadeIn {
-  animation: fadeIn 0.2s ease-out forwards;
+  animation: fadeIn 0.2s ease-out;
 }
 
 .animate-scaleIn {
-  animation: scaleIn 0.2s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  animation: scaleIn 0.2s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 /* ==========================================================================

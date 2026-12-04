@@ -48,7 +48,6 @@ import {
   listPaymentTransactions,
   listSmsLogsAndCampaigns,
   listSmsTemplates,
-  reconcileOnlineStoreCustomersInErp,
   resetDailyOnlineInventory,
   resolveCrmFollowup,
   runPromotionalSmsCampaign,
@@ -66,12 +65,10 @@ import {
 import {
   createCourierSettlementAdmin,
   deleteCourierAdmin,
-  deleteOnlineStoreCustomerAdmin,
   getAuthenticatedCustomerByToken,
   getAutoDeliveryQuoteServer,
   getCourierFinanceOverview,
   listCustomerOwnOrders,
-  listOnlineStoreCustomersAdmin,
   listPublicBranchesWithGeo,
   requestCustomerOtp,
   reverseGeocodeCoords,
@@ -81,7 +78,6 @@ import {
   updateCourierAvailabilityAdmin,
   updateCustomerProfile,
   updateDeliveryFinancialsAdmin,
-  updateOnlineStoreCustomerAdmin,
   verifyCustomerOtp,
 } from './onlineStoreExtended.ts';
 import {
@@ -1777,81 +1773,6 @@ export function mountOnlineStoreRoutes(
       res.json({ ok: true });
     } catch (err: any) {
       res.status(400).json({ ok: false, error: err?.message || 'خطا در حذف دیدگاه' });
-    }
-  });
-
-  // ==========================================================================
-  // C. ONLINE STORE REGISTERED CUSTOMERS ADMIN MANAGEMENT
-  // ==========================================================================
-  const requireOnlineCustomersAccess = requireStaffPermission(
-    (u) =>
-      canAccessSubTabOrModule(u, 'online_store', 'customers') ||
-      canAccessSubTabOrModule(u, 'online_store', 'orders') ||
-      canAccessTab(u, 'customers'),
-    'شما مجوز مشاهده یا مدیریت مشتریان آنلاین را ندارید.'
-  );
-
-  app.get('/api/online-store/customers', requireOnlineCustomersAccess, async (req: AuthReq, res: Response) => {
-    try {
-      const search = typeof req.query.search === 'string' ? req.query.search : undefined;
-      const customers = await listOnlineStoreCustomersAdmin(req.branchId || DEFAULT_BRANCH_ID, { search });
-      res.json({ ok: true, customers });
-    } catch (err: any) {
-      res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت لیست مشتریان آنلاین' });
-    }
-  });
-
-  app.put('/api/online-store/customers/:id', requireOnlineCustomersAccess, async (req: AuthReq, res: Response) => {
-    try {
-      const customer = await updateOnlineStoreCustomerAdmin(
-        req.branchId || DEFAULT_BRANCH_ID,
-        String(req.params.id || ''),
-        {
-          fullName: req.body?.fullName,
-          birthdayJalali: req.body?.birthdayJalali,
-          defaultBranchId: req.body?.defaultBranchId,
-          savedAddresses: Array.isArray(req.body?.savedAddresses) ? req.body.savedAddresses : undefined,
-          marketingSmsOptIn: req.body?.marketingSmsOptIn,
-        }
-      );
-      await writeOnlineAuditLog(
-        req.branchId || DEFAULT_BRANCH_ID,
-        req.authUser,
-        'online_customer_updated',
-        { customerId: customer.id, mobile: customer.mobile, fullName: customer.fullName },
-        getClientIp(req)
-      );
-      res.json({ ok: true, customer });
-    } catch (err: any) {
-      res.status(400).json({ ok: false, error: err?.message || 'خطا در ویرایش مشتری آنلاین' });
-    }
-  });
-
-  app.delete('/api/online-store/customers/:id', requireOnlineCustomersAccess, async (req: AuthReq, res: Response) => {
-    try {
-      await deleteOnlineStoreCustomerAdmin(String(req.params.id || ''));
-      await writeOnlineAuditLog(
-        req.branchId || DEFAULT_BRANCH_ID,
-        req.authUser,
-        'online_customer_deleted',
-        { customerId: req.params.id },
-        getClientIp(req)
-      );
-      res.json({ ok: true });
-    } catch (err: any) {
-      res.status(400).json({ ok: false, error: err?.message || 'خطا در حذف حساب مشتری آنلاین' });
-    }
-  });
-
-  app.post('/api/online-store/customers/sync-erp', requireOnlineCustomersAccess, async (req: AuthReq, res: Response) => {
-    try {
-      const branchId = req.branchId || DEFAULT_BRANCH_ID;
-      const periodId = typeof req.body?.periodId === 'string' ? req.body.periodId : undefined;
-      await reconcileOnlineStoreCustomersInErp(branchId, periodId);
-      const customers = await listOnlineStoreCustomersAdmin(branchId);
-      res.json({ ok: true, customers });
-    } catch (err: any) {
-      res.status(500).json({ ok: false, error: err?.message || 'خطا در همگام‌سازی مشتریان آنلاین با ERP' });
     }
   });
 }

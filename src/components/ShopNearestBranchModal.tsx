@@ -8,6 +8,7 @@
  */
 
 import React, { useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { AnimatePresence, motion } from 'motion/react';
 import { CheckCircle2, Crosshair, Loader2, MapPin, Navigation, Store, X } from 'lucide-react';
 import { toFaDigits } from '../shared/currency';
@@ -90,7 +91,7 @@ export const ShopNearestBranchModal: React.FC<ShopNearestBranchModalProps> = ({
     );
   };
 
-  return (
+  const modalNode = (
     <AnimatePresence>
       {open && (
         <motion.div
@@ -100,7 +101,7 @@ export const ShopNearestBranchModal: React.FC<ShopNearestBranchModalProps> = ({
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
           transition={{ duration: 0.2 }}
-          className="fixed inset-0 z-[65] flex items-end sm:items-center justify-center bg-[#1A110C]/60 backdrop-blur-sm p-0 sm:p-4"
+          className="fixed inset-0 z-[230] flex items-end sm:items-center justify-center bg-[#1A110C]/60 backdrop-blur-sm p-0 sm:p-4"
           onClick={onClose}
         >
           <motion.div
@@ -109,7 +110,7 @@ export const ShopNearestBranchModal: React.FC<ShopNearestBranchModalProps> = ({
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: 24, scale: 0.98 }}
             transition={{ type: 'spring', stiffness: 380, damping: 34 }}
-            className="w-full max-w-2xl max-h-[92vh] overflow-y-auto rounded-t-[28px] sm:rounded-[26px] bg-[#FCF8F2] border border-[#E6D7C4] text-[#24160F] shadow-2xl"
+            className="w-full max-w-2xl max-h-[90dvh] overflow-y-auto rounded-t-[28px] sm:rounded-[26px] bg-[#FCF8F2] border border-[#E6D7C4] text-[#24160F] shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
             {/* Mobile Drag Handle */}
@@ -269,4 +270,6 @@ export const ShopNearestBranchModal: React.FC<ShopNearestBranchModalProps> = ({
       )}
     </AnimatePresence>
   );
+
+  return typeof document !== 'undefined' ? createPortal(modalNode, document.body) : modalNode;
 };

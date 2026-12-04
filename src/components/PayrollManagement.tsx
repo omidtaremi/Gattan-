@@ -24167,8 +24167,8 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
       })()}
 
       {showContractSettings && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 backdrop-blur-md p-4 font-sans overflow-y-auto" dir="rtl">
-          <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 max-w-4xl w-full shadow-2xl text-right animate-scaleIn my-8 max-h-[90vh] flex flex-col">
+        <div className="fixed inset-0 z-[200] flex items-start sm:items-center justify-center bg-slate-950/80 backdrop-blur-md p-3 sm:p-4 font-sans overflow-y-auto" dir="rtl">
+          <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 max-w-4xl w-full shadow-2xl text-right animate-scaleIn my-auto max-h-[calc(100dvh-2rem)] flex flex-col">
             <div className="flex items-center justify-between border-b border-slate-800 pb-4 mb-4">
               <div className="flex items-center gap-2">
                 <div className="bg-amber-500/10 p-2 rounded-lg border border-amber-500/20">
@@ -24625,7 +24625,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
           : Math.max(0, totalPayableWithAccruals - calWorkerPremium - calSupplementaryPremium - calTax30);
 
         return (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 backdrop-blur-md p-4 font-sans text-right printable-contract-modal-overlay overflow-y-auto" dir="rtl">
+          <div className="fixed inset-0 z-[200] flex items-start justify-center bg-slate-950/80 backdrop-blur-md p-3 sm:p-4 font-sans text-right printable-contract-modal-overlay overflow-y-auto" dir="rtl">
             <style>{`
               /* Screen-specific high contrast styling to force all texts inside the white contract sheet to be dark */
               #contract-document {

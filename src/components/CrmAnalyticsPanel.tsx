@@ -243,6 +243,7 @@ export default function CrmAnalyticsPanel({ db, activePeriodId }: CrmAnalyticsPa
     const headers = [
       'نام مشتری',
       'موبایل',
+      'تاریخ تولد',
       'نوع مشتری (حضوری/آنلاین)',
       'سگمنت RFM',
       'تعداد سفارش آنلاین',
@@ -254,6 +255,7 @@ export default function CrmAnalyticsPanel({ db, activePeriodId }: CrmAnalyticsPa
     const rows = filteredProfiles.map((p) => [
       p.name,
       p.mobile || '-',
+      p.extension.birthdayJalali || '-',
       CUSTOMER_SOURCE_META[resolveProfileSource(p)].label,
       SEGMENT_META[p.rfmSegment].label,
       String(p.onlineOrdersCount),

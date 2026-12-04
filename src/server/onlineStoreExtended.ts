@@ -46,17 +46,17 @@ import {
   type PgUserPublic,
 } from './pgDb.ts';
 import {
+  findCanonicalErpCustomerByMobile,
   getBranchStoreSettings,
   getLocalStore,
   getReadyPool,
   invalidateCustomerReconcileCache,
   listOnlineOrders,
   listSmsTemplates,
-  localCustomerAccounts,
   localCustomerOtps,
   localCustomerSessions,
   resolveSmsCredentials,
-  upsertCanonicalErpCustomer,
+  upsertCanonicalErpCustomerRecord,
 } from './onlineStoreRepo.ts';
 import {
   hasSmsCredentials,
@@ -125,19 +125,30 @@ function sanitizeSavedAddresses(raw: unknown): ShopCustomerAddress[] {
   return out;
 }
 
-function mapCustomerAccountRow(row: any): ShopCustomerProfile {
+function isPlaceholderOnlineName(name: string, mobile: string): boolean {
+  const clean = String(name || '').trim();
+  if (!clean) return true;
+  if (normalizeIranianMobile(clean) === mobile) return true;
+  if (clean === 'مشتری فروشگاه آنلاین' || clean.startsWith('مشتری آنلاین')) return true;
+  return false;
+}
+
+function mapErpCustomerToShopProfile(customer: any, fallbackBranchId?: string): ShopCustomerProfile {
+  const mobile = normalizeIranianMobile(String(customer?.phone || ''));
+  const rawName = String(customer?.name || '').trim();
+  const fullName = isPlaceholderOnlineName(rawName, mobile) ? '' : rawName;
   return {
-    id: String(row.id),
-    mobile: String(row.mobile),
-    mobileVerified: Boolean(row.mobile_verified),
-    fullName: String(row.full_name || ''),
-    birthdayJalali: String(row.birthday_jalali || ''),
-    defaultBranchId: row.default_branch_id || undefined,
-    savedAddresses: sanitizeSavedAddresses(row.saved_addresses_json),
-    marketingSmsOptIn: Boolean(row.marketing_sms_opt_in),
-    verifiedAt: row.verified_at ? new Date(row.verified_at).toISOString() : undefined,
-    createdAt: row.created_at ? new Date(row.created_at).toISOString() : undefined,
-    updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : undefined,
+    id: String(customer?.id || ''),
+    mobile,
+    mobileVerified: Boolean(customer?.mobileVerified ?? customer?.hasOnlineAccount ?? true),
+    fullName,
+    birthdayJalali: String(customer?.birthdayJalali || ''),
+    defaultBranchId: customer?.defaultBranchId || fallbackBranchId || undefined,
+    savedAddresses: sanitizeSavedAddresses(customer?.addresses),
+    marketingSmsOptIn: Boolean(customer?.marketingSmsOptIn),
+    verifiedAt: customer?.verifiedAt ? String(customer.verifiedAt) : undefined,
+    createdAt: customer?.createdAt ? String(customer.createdAt) : undefined,
+    updatedAt: customer?.updatedAt ? String(customer.updatedAt) : undefined,
   };
 }
 
@@ -182,11 +193,14 @@ export async function requestCustomerOtp(params: {
   const expiresAtIso = new Date(now + OTP_TTL_MS).toISOString();
 
   const { pool } = await getAuthPool();
-  let isExistingCustomer = false;
+  const targetBranchForLookup = params.branchId || DEFAULT_BRANCH_ID;
+  const existingErp = await findCanonicalErpCustomerByMobile(mobile, targetBranchForLookup);
+  const existingName = String(existingErp?.customer?.name || '').trim();
+  const isExistingCustomer = Boolean(
+    existingErp && existingName.length >= 2 && !isPlaceholderOnlineName(existingName, mobile)
+  );
 
   if (!pool) {
-    const existingAcc = localCustomerAccounts.get(mobile);
-    isExistingCustomer = Boolean(existingAcc && existingAcc.fullName.trim().length >= 2);
     localCustomerOtps.set(mobile, {
       id: otpId,
       mobile,
@@ -196,14 +210,6 @@ export async function requestCustomerOtp(params: {
       createdAt: now,
     });
   } else {
-    const accRes = await pool.query(
-      `SELECT id, full_name FROM online_customer_accounts WHERE mobile = $1 LIMIT 1`,
-      [mobile]
-    );
-    isExistingCustomer = Boolean(
-      accRes.rows[0] && String(accRes.rows[0].full_name || '').trim().length >= 2
-    );
-
     // Invalidate any previous unconsumed OTPs for this mobile
     await pool.query(
       `UPDATE online_customer_otps SET consumed_at = NOW()
@@ -352,6 +358,17 @@ export async function verifyCustomerOtp(params: {
   const now = Date.now();
   const nowIso = new Date(now).toISOString();
 
+  const rawSyncBranch = params.defaultBranchId || DEFAULT_BRANCH_ID;
+  let syncBranch = rawSyncBranch;
+  if (isPostgresModeActive()) {
+    try {
+      syncBranch = (await resolveBranchRecord(rawSyncBranch)).id;
+    } catch {
+      syncBranch = DEFAULT_BRANCH_ID;
+    }
+  }
+
+  // 1) Verify & consume OTP atomically
   if (!pool) {
     const rec = localCustomerOtps.get(mobile);
     if (!rec || rec.consumedAt || rec.expiresAt < now) {
@@ -365,139 +382,85 @@ export async function verifyCustomerOtp(params: {
       throw new Error('کد تأیید واردشده نادرست است.');
     }
     rec.consumedAt = now;
+  } else {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const otpRes = await client.query(
+        `SELECT id, otp_hash, attempts, expires_at, consumed_at
+         FROM online_customer_otps
+         WHERE mobile = $1 AND consumed_at IS NULL
+         ORDER BY created_at DESC
+         LIMIT 1
+         FOR UPDATE`,
+        [mobile]
+      );
+      const otpRow = otpRes.rows[0];
+      if (!otpRow || new Date(otpRow.expires_at).getTime() < now) {
+        throw new Error('کد تأیید منقضی شده یا وجود ندارد. لطفاً مجدداً درخواست کد دهید.');
+      }
+      if (Number(otpRow.attempts || 0) >= OTP_MAX_ATTEMPTS) {
+        throw new Error('تعداد تلاش‌های ناموفق بیش از حد مجاز است. لطفاً کد جدید دریافت کنید.');
+      }
+      if (!safeTimingEqual(candidateHash, String(otpRow.otp_hash))) {
+        await client.query(
+          `UPDATE online_customer_otps SET attempts = attempts + 1 WHERE id = $1`,
+          [otpRow.id]
+        );
+        await client.query('COMMIT');
+        throw new Error('کد تأیید واردشده نادرست است.');
+      }
+      await client.query(`UPDATE online_customer_otps SET consumed_at = NOW() WHERE id = $1`, [otpRow.id]);
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
 
-    const existing = localCustomerAccounts.get(mobile);
-    const nextName = String(params.fullName || existing?.fullName || '').trim().slice(0, 120);
-    const nextBirthday = normalizeJalaliBirthday(params.birthdayJalali) || existing?.birthdayJalali || '';
-    const profile: ShopCustomerProfile = {
-      id: existing?.id || `custacc-${crypto.randomUUID()}`,
-      mobile,
-      mobileVerified: true,
-      fullName: nextName,
-      birthdayJalali: nextBirthday,
-      defaultBranchId: params.defaultBranchId || existing?.defaultBranchId,
-      savedAddresses: existing?.savedAddresses || [],
-      marketingSmsOptIn:
-        params.marketingSmsOptIn !== undefined
-          ? Boolean(params.marketingSmsOptIn)
-          : Boolean(existing?.marketingSmsOptIn),
-      verifiedAt: existing?.verifiedAt || nowIso,
-      createdAt: existing?.createdAt || nowIso,
-      updatedAt: nowIso,
-    };
-    localCustomerAccounts.set(mobile, profile);
+  // 2) Directly save/update canonical ERP customer (in existing customer's branch if already registered, else current branch)
+  const existingMatch = await findCanonicalErpCustomerByMobile(mobile, syncBranch);
+  const targetBranch = existingMatch?.branchId || syncBranch;
+  const cleanIncomingName = String(params.fullName || '').trim().slice(0, 120);
+  const cleanIncomingBirthday = normalizeJalaliBirthday(params.birthdayJalali);
 
-    const rawToken = crypto.randomBytes(32).toString('hex');
-    const tokenHash = sha256Hex(rawToken);
+  const savedErpCustomer = await upsertCanonicalErpCustomerRecord(targetBranch, {
+    mobile,
+    name: cleanIncomingName.length >= 2 ? cleanIncomingName : undefined,
+    forceNameUpdate: cleanIncomingName.length >= 2,
+    source: 'online_store',
+    hasOnlineAccount: true,
+    mobileVerified: true,
+    verifiedAt: existingMatch?.customer?.verifiedAt || nowIso,
+    ...(cleanIncomingBirthday ? { birthdayJalali: cleanIncomingBirthday } : {}),
+    ...(params.marketingSmsOptIn !== undefined
+      ? { marketingSmsOptIn: Boolean(params.marketingSmsOptIn) }
+      : {}),
+    defaultBranchId: params.defaultBranchId || existingMatch?.customer?.defaultBranchId || targetBranch,
+  });
+
+  if (!savedErpCustomer) {
+    throw new Error('خطا در ثبت اطلاعات مشتری در سامانه. لطفاً مجدداً تلاش کنید.');
+  }
+
+  const customerProfile = mapErpCustomerToShopProfile(savedErpCustomer, targetBranch);
+
+  // 3) Create secure session token bound to canonical ERP customer ID & verified mobile
+  const rawToken = crypto.randomBytes(32).toString('hex');
+  const tokenHash = sha256Hex(rawToken);
+  const sessionExpires = new Date(now + CUSTOMER_SESSION_TTL_MS).toISOString();
+
+  if (!pool) {
     localCustomerSessions.set(tokenHash, {
       tokenHash,
-      customerId: profile.id,
+      customerId: customerProfile.id,
       mobile,
       expiresAt: now + CUSTOMER_SESSION_TTL_MS,
     });
-
-    // Also reflect immediately in local CRM extension
-    const syncBranchLocal = params.defaultBranchId || DEFAULT_BRANCH_ID;
-    const localStore = getLocalStore(syncBranchLocal);
-    if (!localStore.crmExtensions.has(mobile)) {
-      localStore.crmExtensions.set(mobile, {
-        branchId: syncBranchLocal,
-        mobile,
-        savedAddresses: [],
-        tags: [],
-        marketingSmsOptIn: profile.marketingSmsOptIn,
-        acquisitionChannel: 'online_shop',
-        birthdayJalali: profile.birthdayJalali || undefined,
-        updatedAt: nowIso,
-      });
-    }
-
-    return {
-      token: rawToken,
-      customer: profile,
-      needsProfileCompletion: profile.fullName.trim().length < 2,
-    };
-  }
-
-  // PostgreSQL transactional verification
-  const client = await pool.connect();
-  let customerProfile: ShopCustomerProfile;
-  let rawToken: string;
-
-  try {
-    await client.query('BEGIN');
-    const otpRes = await client.query(
-      `SELECT id, otp_hash, attempts, expires_at, consumed_at
-       FROM online_customer_otps
-       WHERE mobile = $1 AND consumed_at IS NULL
-       ORDER BY created_at DESC
-       LIMIT 1
-       FOR UPDATE`,
-      [mobile]
-    );
-    const otpRow = otpRes.rows[0];
-    if (!otpRow || new Date(otpRow.expires_at).getTime() < now) {
-      throw new Error('کد تأیید منقضی شده یا وجود ندارد. لطفاً مجدداً درخواست کد دهید.');
-    }
-    if (Number(otpRow.attempts || 0) >= OTP_MAX_ATTEMPTS) {
-      throw new Error('تعداد تلاش‌های ناموفق بیش از حد مجاز است. لطفاً کد جدید دریافت کنید.');
-    }
-    if (!safeTimingEqual(candidateHash, String(otpRow.otp_hash))) {
-      await client.query(
-        `UPDATE online_customer_otps SET attempts = attempts + 1 WHERE id = $1`,
-        [otpRow.id]
-      );
-      await client.query('COMMIT');
-      throw new Error('کد تأیید واردشده نادرست است.');
-    }
-
-    await client.query(`UPDATE online_customer_otps SET consumed_at = NOW() WHERE id = $1`, [otpRow.id]);
-
-    const accRes = await client.query(
-      `SELECT * FROM online_customer_accounts WHERE mobile = $1 LIMIT 1`,
-      [mobile]
-    );
-    const existing = accRes.rows[0];
-    const nextName = String(params.fullName || existing?.full_name || '').trim().slice(0, 120);
-    const nextBirthday =
-      normalizeJalaliBirthday(params.birthdayJalali) || String(existing?.birthday_jalali || '');
-    const nextOptIn =
-      params.marketingSmsOptIn !== undefined
-        ? Boolean(params.marketingSmsOptIn)
-        : Boolean(existing?.marketing_sms_opt_in);
-    const accountId = existing?.id || `custacc-${crypto.randomUUID()}`;
-
-    const upserted = await client.query(
-      `INSERT INTO online_customer_accounts (
-         id, mobile, full_name, birthday_jalali, default_branch_id,
-         marketing_sms_opt_in, mobile_verified, verified_at, updated_at
-       ) VALUES ($1,$2,$3,$4,$5,$6,TRUE,NOW(),NOW())
-       ON CONFLICT (mobile) DO UPDATE SET
-         full_name = CASE WHEN LENGTH(EXCLUDED.full_name) >= 2 THEN EXCLUDED.full_name ELSE online_customer_accounts.full_name END,
-         birthday_jalali = CASE WHEN LENGTH(EXCLUDED.birthday_jalali) >= 8 THEN EXCLUDED.birthday_jalali ELSE online_customer_accounts.birthday_jalali END,
-         default_branch_id = COALESCE(EXCLUDED.default_branch_id, online_customer_accounts.default_branch_id),
-         marketing_sms_opt_in = EXCLUDED.marketing_sms_opt_in,
-         mobile_verified = TRUE,
-         verified_at = COALESCE(online_customer_accounts.verified_at, NOW()),
-         updated_at = NOW()
-       RETURNING *`,
-      [
-        accountId,
-        mobile,
-        nextName,
-        nextBirthday,
-        params.defaultBranchId || existing?.default_branch_id || null,
-        nextOptIn,
-      ]
-    );
-
-    customerProfile = mapCustomerAccountRow(upserted.rows[0]);
-
-    rawToken = crypto.randomBytes(32).toString('hex');
-    const tokenHash = sha256Hex(rawToken);
-    const sessionExpires = new Date(now + CUSTOMER_SESSION_TTL_MS).toISOString();
-
-    await client.query(
+  } else {
+    await pool.query(
       `INSERT INTO online_customer_sessions (token_hash, customer_id, mobile, expires_at, ip_address, user_agent)
        VALUES ($1,$2,$3,$4,$5,$6)`,
       [
@@ -509,39 +472,28 @@ export async function verifyCustomerOtp(params: {
         String(params.userAgent || '').slice(0, 240) || null,
       ]
     );
-
-    await client.query('COMMIT');
-  } catch (err) {
-    await client.query('ROLLBACK').catch(() => {});
-    throw err;
-  } finally {
-    client.release();
   }
 
-  // Immediately sync verified online store customer into canonical ERP customers directory & CRM
-  const rawSyncBranch = params.defaultBranchId || customerProfile.defaultBranchId || DEFAULT_BRANCH_ID;
-  let syncBranch = rawSyncBranch;
-  if (isPostgresModeActive()) {
-    try {
-      syncBranch = (await resolveBranchRecord(rawSyncBranch)).id;
-    } catch {
-      syncBranch = DEFAULT_BRANCH_ID;
-    }
-  }
+  // 4) Keep CRM extension in sync for marketing & segmentation
   try {
-    const primaryAddr = customerProfile.savedAddresses.find((a) => a.isDefault) || customerProfile.savedAddresses[0];
-    const erpCustomerId = await upsertCanonicalErpCustomer(syncBranch, {
-      name: customerProfile.fullName || `مشتری آنلاین ${mobile}`,
-      mobile,
-      address: primaryAddr?.address || '',
-      savedAddresses: customerProfile.savedAddresses,
-      source: 'online_store',
-      hasOnlineAccount: true,
-    });
-    invalidateCustomerReconcileCache(syncBranch);
-
-    const { pool: bPool } = await getReadyPool(syncBranch);
-    if (bPool) {
+    invalidateCustomerReconcileCache(targetBranch);
+    const { pool: bPool } = await getReadyPool(targetBranch);
+    if (!bPool) {
+      const localStore = getLocalStore(targetBranch);
+      const prev = localStore.crmExtensions.get(mobile);
+      localStore.crmExtensions.set(mobile, {
+        branchId: targetBranch,
+        mobile,
+        customerId: customerProfile.id,
+        savedAddresses: prev?.savedAddresses || [],
+        tags: prev?.tags || [],
+        marketingSmsOptIn: customerProfile.marketingSmsOptIn,
+        acquisitionChannel: prev?.acquisitionChannel || 'online_shop',
+        birthdayJalali: customerProfile.birthdayJalali || prev?.birthdayJalali,
+        notes: prev?.notes,
+        updatedAt: nowIso,
+      });
+    } else {
       await bPool.query(
         `INSERT INTO crm_customer_extensions (
            branch_id, mobile, customer_id, saved_addresses_json, tags_json,
@@ -554,16 +506,16 @@ export async function verifyCustomerOtp(params: {
            marketing_sms_opt_in = CASE WHEN EXCLUDED.marketing_sms_opt_in THEN TRUE ELSE crm_customer_extensions.marketing_sms_opt_in END,
            updated_at = NOW()`,
         [
-          syncBranch,
+          targetBranch,
           mobile,
-          erpCustomerId || null,
+          customerProfile.id || null,
           Boolean(customerProfile.marketingSmsOptIn),
           customerProfile.birthdayJalali || null,
         ]
       );
     }
   } catch (err) {
-    console.error('[OnlineStore] verifyCustomerOtp ERP customer sync failed:', err);
+    console.error('[OnlineStore] verifyCustomerOtp CRM sync failed:', err);
   }
 
   return {
@@ -582,25 +534,29 @@ export async function getAuthenticatedCustomerByToken(
   const { pool } = await getAuthPool();
   const now = Date.now();
 
+  let sessionMobile = '';
   if (!pool) {
     const sess = localCustomerSessions.get(tokenHash);
     if (!sess || sess.expiresAt < now) {
       if (sess) localCustomerSessions.delete(tokenHash);
       return null;
     }
-    return localCustomerAccounts.get(sess.mobile) || null;
+    sessionMobile = sess.mobile;
+  } else {
+    const res = await pool.query(
+      `SELECT customer_id, mobile
+       FROM online_customer_sessions
+       WHERE token_hash = $1 AND expires_at > NOW()
+       LIMIT 1`,
+      [tokenHash]
+    );
+    if (!res.rows[0]) return null;
+    sessionMobile = String(res.rows[0].mobile || '');
   }
 
-  const res = await pool.query(
-    `SELECT a.*
-     FROM online_customer_sessions s
-     JOIN online_customer_accounts a ON a.id = s.customer_id
-     WHERE s.token_hash = $1 AND s.expires_at > NOW()
-     LIMIT 1`,
-    [tokenHash]
-  );
-  if (!res.rows[0]) return null;
-  return mapCustomerAccountRow(res.rows[0]);
+  const found = await findCanonicalErpCustomerByMobile(sessionMobile);
+  if (!found) return null;
+  return mapErpCustomerToShopProfile(found.customer, found.branchId);
 }
 
 export async function revokeCustomerSession(rawToken: string): Promise<void> {
@@ -616,8 +572,8 @@ export async function revokeCustomerSession(rawToken: string): Promise<void> {
 }
 
 export async function updateCustomerProfile(
-  customerId: string,
-  mobile: string,
+  _customerId: string,
+  mobileRaw: string,
   input: {
     fullName?: string;
     birthdayJalali?: string;
@@ -627,7 +583,11 @@ export async function updateCustomerProfile(
   },
   activeBranchId?: string
 ): Promise<ShopCustomerProfile> {
-  const { pool } = await getAuthPool();
+  const mobile = normalizeIranianMobile(mobileRaw);
+  if (!isValidIranianMobile(mobile)) {
+    throw new Error('شماره موبایل مشتری معتبر نیست.');
+  }
+
   const nowIso = new Date().toISOString();
   const cleanName =
     input.fullName !== undefined ? String(input.fullName || '').trim().slice(0, 120) : undefined;
@@ -641,86 +601,68 @@ export async function updateCustomerProfile(
   const cleanAddresses =
     input.savedAddresses !== undefined ? sanitizeSavedAddresses(input.savedAddresses) : undefined;
 
-  let updated: ShopCustomerProfile;
-
-  if (!pool) {
-    const existing = localCustomerAccounts.get(mobile);
-    if (!existing) throw new Error('حساب مشتری یافت نشد.');
-    updated = {
-      ...existing,
-      fullName: cleanName !== undefined ? cleanName : existing.fullName,
-      birthdayJalali: cleanBirthday !== undefined ? cleanBirthday : existing.birthdayJalali,
-      defaultBranchId:
-        input.defaultBranchId !== undefined ? input.defaultBranchId : existing.defaultBranchId,
-      savedAddresses: cleanAddresses !== undefined ? cleanAddresses : existing.savedAddresses,
-      marketingSmsOptIn:
-        input.marketingSmsOptIn !== undefined
-          ? Boolean(input.marketingSmsOptIn)
-          : existing.marketingSmsOptIn,
-      updatedAt: nowIso,
-    };
-    localCustomerAccounts.set(mobile, updated);
-  } else {
-    const curRes = await pool.query(
-      `SELECT * FROM online_customer_accounts WHERE id = $1 LIMIT 1`,
-      [customerId]
-    );
-    if (!curRes.rows[0]) throw new Error('حساب مشتری یافت نشد.');
-    const cur = mapCustomerAccountRow(curRes.rows[0]);
-
-    const nextName = cleanName !== undefined ? cleanName : cur.fullName;
-    const nextBirthday = cleanBirthday !== undefined ? cleanBirthday : cur.birthdayJalali;
-    const nextBranch =
-      input.defaultBranchId !== undefined ? input.defaultBranchId : cur.defaultBranchId || null;
-    const nextAddresses = cleanAddresses !== undefined ? cleanAddresses : cur.savedAddresses;
-    const nextOptIn =
-      input.marketingSmsOptIn !== undefined ? Boolean(input.marketingSmsOptIn) : cur.marketingSmsOptIn;
-
-    const upRes = await pool.query(
-      `UPDATE online_customer_accounts
-       SET full_name = $2,
-           birthday_jalali = $3,
-           default_branch_id = $4,
-           saved_addresses_json = $5::jsonb,
-           marketing_sms_opt_in = $6,
-           updated_at = NOW()
-       WHERE id = $1
-       RETURNING *`,
-      [customerId, nextName, nextBirthday, nextBranch, JSON.stringify(nextAddresses), nextOptIn]
-    );
-    updated = mapCustomerAccountRow(upRes.rows[0]);
+  const existingMatch = await findCanonicalErpCustomerByMobile(
+    mobile,
+    activeBranchId || input.defaultBranchId || DEFAULT_BRANCH_ID
+  );
+  if (!existingMatch) {
+    throw new Error('حساب مشتری یافت نشد.');
   }
 
-  // Sync name, birthday & addresses cleanly into canonical ERP CRM extension for the active branch
-  const rawSyncBranch = activeBranchId || updated.defaultBranchId || DEFAULT_BRANCH_ID;
-  let syncBranch = rawSyncBranch;
-  if (isPostgresModeActive()) {
-    try {
-      syncBranch = (await resolveBranchRecord(rawSyncBranch)).id;
-    } catch {
-      syncBranch = DEFAULT_BRANCH_ID;
-    }
+  const targetBranch = existingMatch.branchId;
+  // Preserve any ERP-entered manual addresses that lack map coordinates so storefront edits never erase them
+  let mergedSavedAddresses: Array<Record<string, any>> | undefined;
+  if (cleanAddresses !== undefined) {
+    const existingRawAddresses = Array.isArray(existingMatch.customer?.addresses)
+      ? existingMatch.customer.addresses
+      : [];
+    const nonGeoErpAddresses = existingRawAddresses.filter(
+      (a: any) => a && typeof a === 'object' && !isValidGeoCoord(a.lat, a.lng)
+    );
+    mergedSavedAddresses = [...cleanAddresses, ...nonGeoErpAddresses];
   }
+
+  const primaryAddr =
+    cleanAddresses?.find((a) => a.isDefault) || cleanAddresses?.[0];
+
+  // Strict allowlist: storefront customers can ONLY update their own profile fields (never credit/payment/discount/status)
+  const savedErpCustomer = await upsertCanonicalErpCustomerRecord(targetBranch, {
+    mobile,
+    ...(cleanName !== undefined ? { name: cleanName, forceNameUpdate: true } : {}),
+    ...(cleanBirthday !== undefined ? { birthdayJalali: cleanBirthday } : {}),
+    ...(input.defaultBranchId !== undefined ? { defaultBranchId: input.defaultBranchId } : {}),
+    ...(mergedSavedAddresses !== undefined
+      ? {
+          savedAddresses: mergedSavedAddresses,
+          replaceAddresses: true,
+          address: primaryAddr?.address || '',
+        }
+      : {}),
+    ...(input.marketingSmsOptIn !== undefined
+      ? { marketingSmsOptIn: Boolean(input.marketingSmsOptIn) }
+      : {}),
+    source: 'online_store',
+    hasOnlineAccount: true,
+    mobileVerified: true,
+  });
+
+  if (!savedErpCustomer) {
+    throw new Error('ذخیره تغییرات پروفایل مشتری با خطا مواجه شد.');
+  }
+
+  const updated = mapErpCustomerToShopProfile(savedErpCustomer, targetBranch);
+
+  // Sync CRM extension cleanly for the active/customer branch
   try {
-    const primaryAddr = updated.savedAddresses.find((a) => a.isDefault) || updated.savedAddresses[0];
-    const erpCustomerId = await upsertCanonicalErpCustomer(syncBranch, {
-      name: updated.fullName || mobile,
-      mobile,
-      address: primaryAddr?.address || '',
-      savedAddresses: updated.savedAddresses,
-      source: 'online_store',
-      hasOnlineAccount: true,
-    });
-    invalidateCustomerReconcileCache(syncBranch);
-
-    const { pool: bPool } = await getReadyPool(syncBranch);
+    invalidateCustomerReconcileCache(targetBranch);
+    const { pool: bPool } = await getReadyPool(targetBranch);
     if (!bPool) {
-      const store = getLocalStore(syncBranch);
+      const store = getLocalStore(targetBranch);
       const prev = store.crmExtensions.get(mobile);
       store.crmExtensions.set(mobile, {
-        branchId: syncBranch,
+        branchId: targetBranch,
         mobile,
-        customerId: erpCustomerId || prev?.customerId,
+        customerId: updated.id || prev?.customerId,
         savedAddresses: updated.savedAddresses.map((a) => ({
           id: a.id,
           label: a.label,
@@ -749,9 +691,9 @@ export async function updateCustomerProfile(
            birthday_jalali = CASE WHEN LENGTH(COALESCE(EXCLUDED.birthday_jalali,'')) >= 8 THEN EXCLUDED.birthday_jalali ELSE crm_customer_extensions.birthday_jalali END,
            updated_at = NOW()`,
         [
-          syncBranch,
+          targetBranch,
           mobile,
-          erpCustomerId || null,
+          updated.id || null,
           JSON.stringify(updated.savedAddresses),
           updated.marketingSmsOptIn,
           updated.birthdayJalali || null,
@@ -1651,194 +1593,5 @@ export async function createCourierSettlementAdmin(
   }
 
   return created;
-}
-
-// ============================================================================
-// ADMIN: ONLINE STORE REGISTERED CUSTOMERS DIRECTORY & MANAGEMENT
-// ============================================================================
-
-export interface OnlineStoreAdminCustomerRecord extends ShopCustomerProfile {
-  ordersCount: number;
-  totalSpentRial: number;
-  lastOrderAt?: string | null;
-  erpCustomerId?: string | null;
-  erpCustomerCode?: string | null;
-}
-
-export async function listOnlineStoreCustomersAdmin(
-  branchId: string,
-  options?: { search?: string }
-): Promise<OnlineStoreAdminCustomerRecord[]> {
-  const safeBranch = isPostgresModeActive()
-    ? (await resolveBranchRecord(branchId).catch(() => ({ id: branchId || DEFAULT_BRANCH_ID }))).id
-    : branchId || DEFAULT_BRANCH_ID;
-  const searchClean = String(options?.search || '').trim().toLowerCase();
-
-  const { pool: authPool } = await getReadyPool(DEFAULT_BRANCH_ID);
-  const { pool: branchPool } = await getReadyPool(safeBranch);
-
-  let baseAccounts: ShopCustomerProfile[] = [];
-  if (!authPool) {
-    baseAccounts = Array.from(localCustomerAccounts.values());
-  } else {
-    const { rows } = await authPool.query(
-      `SELECT * FROM online_customer_accounts ORDER BY created_at DESC LIMIT 2000`
-    );
-    baseAccounts = rows.map(mapCustomerAccountRow);
-  }
-
-  // Order stats by normalized mobile in current branch
-  const orderStatsMap = new Map<
-    string,
-    { ordersCount: number; totalSpentRial: number; lastOrderAt: string | null }
-  >();
-  if (branchPool) {
-    try {
-      const { rows: ordStats } = await branchPool.query(
-        `SELECT customer_mobile,
-                COUNT(*)::int AS orders_count,
-                COALESCE(SUM(CASE WHEN order_status <> 'cancelled' THEN total_rial ELSE 0 END), 0)::bigint AS total_spent,
-                MAX(created_at) AS last_order_at
-         FROM online_orders
-         WHERE branch_id = $1
-         GROUP BY customer_mobile`,
-        [safeBranch]
-      );
-      for (const r of ordStats) {
-        const norm = normalizeIranianMobile(String(r.customer_mobile || ''));
-        if (!norm) continue;
-        orderStatsMap.set(norm, {
-          ordersCount: Number(r.orders_count || 0),
-          totalSpentRial: Number(r.total_spent || 0),
-          lastOrderAt: r.last_order_at instanceof Date ? r.last_order_at.toISOString() : r.last_order_at ? String(r.last_order_at) : null,
-        });
-      }
-    } catch {
-      // non-fatal
-    }
-  } else {
-    const store = getLocalStore(safeBranch);
-    for (const ord of store.orders.values()) {
-      const norm = normalizeIranianMobile(ord.customerMobile);
-      if (!norm) continue;
-      const cur = orderStatsMap.get(norm) || { ordersCount: 0, totalSpentRial: 0, lastOrderAt: null };
-      cur.ordersCount += 1;
-      if (ord.orderStatus !== 'cancelled') cur.totalSpentRial += Number(ord.totalRial || 0);
-      if (!cur.lastOrderAt || (ord.createdAt && ord.createdAt > cur.lastOrderAt)) {
-        cur.lastOrderAt = ord.createdAt || cur.lastOrderAt;
-      }
-      orderStatsMap.set(norm, cur);
-    }
-  }
-
-  // Linked ERP customer lookup
-  const erpMap = new Map<string, { id: string; code: string }>();
-  if (isPostgresModeActive()) {
-    try {
-      const systemActor = {
-        id: 'system-online-store',
-        username: 'online_store',
-        fullName: 'فروشگاه آنلاین گاتان',
-        name: 'فروشگاه آنلاین گاتان',
-        role: 'مدیر ارشد',
-        permissions: ['*'],
-        allowedBranches: ['*'],
-        is2FA: false,
-        isActive: true,
-      };
-      const loaded = await loadCollectionsFromPg(systemActor, ['customers'], safeBranch);
-      const erpCustomers = Array.isArray(loaded.collections.customers)
-        ? (loaded.collections.customers as any[])
-        : [];
-      for (const c of erpCustomers) {
-        if (!c) continue;
-        const norm = normalizeIranianMobile(c.phone);
-        if (!norm) continue;
-        if (!erpMap.has(norm)) {
-          erpMap.set(norm, { id: String(c.id), code: String(c.code || '') });
-        }
-      }
-    } catch {
-      // non-fatal
-    }
-  }
-
-  let results: OnlineStoreAdminCustomerRecord[] = baseAccounts.map((acc) => {
-    const norm = normalizeIranianMobile(acc.mobile);
-    const stats = orderStatsMap.get(norm);
-    const erp = erpMap.get(norm);
-    return {
-      ...acc,
-      ordersCount: stats?.ordersCount || 0,
-      totalSpentRial: stats?.totalSpentRial || 0,
-      lastOrderAt: stats?.lastOrderAt || null,
-      erpCustomerId: erp?.id || null,
-      erpCustomerCode: erp?.code || null,
-    };
-  });
-
-  if (searchClean) {
-    results = results.filter((c) => {
-      const haystack = [
-        c.fullName,
-        c.mobile,
-        c.erpCustomerCode || '',
-        ...(c.savedAddresses || []).map((a) => `${a.label || ''} ${a.address || ''}`),
-      ]
-        .join(' ')
-        .toLowerCase();
-      return haystack.includes(searchClean);
-    });
-  }
-
-  return results;
-}
-
-export async function updateOnlineStoreCustomerAdmin(
-  branchId: string,
-  customerId: string,
-  input: {
-    fullName?: string;
-    birthdayJalali?: string;
-    defaultBranchId?: string | null;
-    savedAddresses?: ShopCustomerAddress[];
-    marketingSmsOptIn?: boolean;
-  }
-): Promise<ShopCustomerProfile> {
-  const { pool: authPool } = await getReadyPool(DEFAULT_BRANCH_ID);
-  let targetMobile = '';
-  if (!authPool) {
-    const found = Array.from(localCustomerAccounts.values()).find((c) => c.id === customerId);
-    if (!found) throw new Error('مشتری آنلاین مورد نظر یافت نشد.');
-    targetMobile = found.mobile;
-  } else {
-    const { rows } = await authPool.query(
-      `SELECT mobile FROM online_customer_accounts WHERE id = $1 LIMIT 1`,
-      [customerId]
-    );
-    if (!rows[0]) throw new Error('مشتری آنلاین مورد نظر یافت نشد.');
-    targetMobile = String(rows[0].mobile);
-  }
-  return updateCustomerProfile(customerId, targetMobile, input, branchId);
-}
-
-export async function deleteOnlineStoreCustomerAdmin(customerId: string): Promise<void> {
-  const { pool: authPool } = await getReadyPool(DEFAULT_BRANCH_ID);
-  if (!authPool) {
-    for (const [mobile, acc] of localCustomerAccounts.entries()) {
-      if (acc.id === customerId) {
-        localCustomerAccounts.delete(mobile);
-        return;
-      }
-    }
-    throw new Error('مشتری آنلاین مورد نظر یافت نشد.');
-  }
-  const { rowCount } = await authPool.query(
-    `DELETE FROM online_customer_accounts WHERE id = $1`,
-    [customerId]
-  );
-  if (!rowCount) {
-    throw new Error('مشتری آنلاین مورد نظر یافت نشد.');
-  }
 }
 
