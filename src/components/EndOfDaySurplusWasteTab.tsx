@@ -1717,9 +1717,9 @@ function EndOfDaySurplusWasteTabInner({
       {/* =================================================================== */}
       {subView === 'entry' && (
         <div className="space-y-4">
-          {/* Context Header + Primary «افزودن ثبت مازاد پایان روز» Button */}
+          {/* Context Header */}
           <div className="p-3.5 sm:p-4 rounded-2xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 grid grid-cols-1 md:grid-cols-12 gap-3.5 items-end">
-            <div className="md:col-span-4 space-y-1.5">
+            <div className="md:col-span-6 space-y-1.5">
               <div className="flex items-center justify-between gap-2">
                 <label className="text-xs font-black text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
                   <Calendar className="w-3.5 h-3.5 text-rose-500" />
@@ -1753,7 +1753,7 @@ function EndOfDaySurplusWasteTabInner({
               <ShamsiDatePicker value={productionDate} onChange={setProductionDate} />
             </div>
 
-            <div className="md:col-span-4 space-y-1.5">
+            <div className="md:col-span-6 space-y-1.5">
               <label className="text-xs font-black text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
                 <UserIcon className="w-3.5 h-3.5 text-emerald-500" />
                 <span>کاربر ثبت‌کننده مازاد</span>
@@ -1765,17 +1765,6 @@ function EndOfDaySurplusWasteTabInner({
                 placeholder="نام پرسنل ثبت‌کننده..."
                 className="w-full px-3 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white text-xs sm:text-sm font-bold outline-none focus:border-rose-500"
               />
-            </div>
-
-            <div className="md:col-span-4 flex flex-wrap items-center justify-end gap-2">
-              <ErpButton
-                variant="primary"
-                size="md"
-                onClick={openFastEntryModal}
-                icon={<Plus className="w-4 h-4" />}
-              >
-                افزودن ثبت مازاد پایان روز
-              </ErpButton>
             </div>
           </div>
 
@@ -1794,6 +1783,14 @@ function EndOfDaySurplusWasteTabInner({
 
               {entryDateRecords.length > 0 && (
                 <div className="flex flex-wrap items-center gap-1.5">
+                  <ErpButton
+                    variant="primary"
+                    size="sm"
+                    onClick={openFastEntryModal}
+                    icon={<Plus className="w-3.5 h-3.5" />}
+                  >
+                    افزودن ثبت مازاد پایان روز
+                  </ErpButton>
                   <ErpButton
                     variant="secondary"
                     size="sm"

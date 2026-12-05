@@ -380,14 +380,6 @@ export const StorefrontProductDetailModal: React.FC<StorefrontProductDetailModal
     (product.collectionIds || []).includes(col.id) || (col.productIds || []).includes(product.id)
   );
 
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose]);
-
   const handleConfirmAdd = () => {
     if (!canAdd) return;
     const optionEntries = Object.entries(selectedOptions)

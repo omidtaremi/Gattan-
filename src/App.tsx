@@ -28,7 +28,10 @@ import { PWAInstallButton, PWAMobileInstallBanner } from './components/ui/PWAIns
 import { useOnlineStatus } from './hooks/usePWAInstall';
 import { ROUTE_SEO_DEFAULTS, applyPageSeo } from './utils/seo';
 import CopyFromBranchModal from './components/ui/CopyFromBranchModal';
-import LoginScreen from './components/LoginScreen';
+import LoginScreen, {
+  type LoginDatabaseLoadingState,
+  type LoginDatabaseLoadingStep,
+} from './components/LoginScreen';
 import ItemManagement from './components/ItemManagement';
 import SupplierManagement from './components/SupplierManagement';
 import SalesManagement from './components/SalesManagement';
@@ -248,6 +251,7 @@ function ErpApplication({
   const feedback = useErpFeedback();
   const [db, setDb] = useState<AppDatabase | null>(null);
   const [currentUser, setCurrentUser] = useState<User | null>(null);
+  const [postLoginLoading, setPostLoginLoading] = useState<LoginDatabaseLoadingState | null>(null);
   const [onlineStoreRefreshTick, setOnlineStoreRefreshTick] = useState(0);
 
   // Enforce private noindex SEO metadata on /erp and all internal ERP views
@@ -929,16 +933,36 @@ function ErpApplication({
     user: User,
     fallbackLocalDb?: AppDatabase | null,
     branchIdOverride?: string,
-    options?: { forceFull?: boolean }
-  ) => {
+    options?: {
+      forceFull?: boolean;
+      onStage?: (
+        stage: 'cache_outbox' | 'load_data' | 'workspace',
+        detail?: string,
+        progress?: number
+      ) => void;
+    }
+  ): Promise<{
+    ok: boolean;
+    error?: string;
+    statsDetail?: string;
+    mode?: 'delta' | 'full' | 'partial' | 'empty' | 'offline_cache';
+  }> => {
     const targetBranchId = branchIdOverride || activeBranchIdRef.current || DEFAULT_BRANCH_ID;
     if (bgArchiveTimerRef.current) {
       clearTimeout(bgArchiveTimerRef.current);
       bgArchiveTimerRef.current = null;
     }
 
+    const formatDbSummary = (targetDb: AppDatabase): string => {
+      const pCount = Array.isArray(targetDb.products) ? targetDb.products.length : 0;
+      const cCount = Array.isArray(targetDb.customers) ? targetDb.customers.length : 0;
+      const perCount = Array.isArray(targetDb.periods) ? targetDb.periods.length : 0;
+      return `${toPersianDigits(pCount)} کالا · ${toPersianDigits(cCount)} مشتری · ${toPersianDigits(perCount)} دوره مالی`;
+    };
+
     try {
       setPgSyncState('syncing');
+      options?.onStage?.('cache_outbox', 'بررسی حافظه محلی مرورگر و صف تغییرات آفلاین...', 50);
 
       // 1) Read local IDB cache, version metadata, and any pending offline outbox in parallel
       const [cachedLocal, cachedMeta, existingOutbox] = await Promise.all([
@@ -951,6 +975,11 @@ function ErpApplication({
       const outboxPending = countOutboxPendingOperations(existingOutbox);
       setPendingOutboxCount(outboxPending);
       if (outboxPending > 0) {
+        options?.onStage?.(
+          'cache_outbox',
+          `ارسال ${toPersianDigits(outboxPending)} تغییر ذخیره‌شده در صف آفلاین به سرور...`,
+          58
+        );
         if (cachedLocal) {
           latestDbRef.current = cachedLocal;
           lastSyncedDbRef.current = cachedLocal;
@@ -959,7 +988,11 @@ function ErpApplication({
         const flushRes = await flushOfflineOutboxNow(targetBranchId);
         if (!flushRes.ok) {
           // Server still unreachable; keep user seamlessly working on cached local data
-          return;
+          if (cachedLocal) {
+            options?.onStage?.('workspace', 'اتصال ناپایدار بود؛ ادامه با حافظه محلی شعبه', 94);
+            return { ok: true, mode: 'offline_cache', statsDetail: formatDbSummary(cachedLocal) };
+          }
+          return { ok: false, error: 'ارتباط با سرور برای همگام‌سازی صف آفلاین برقرار نشد.' };
         }
       }
 
@@ -971,8 +1004,10 @@ function ErpApplication({
         Object.keys(cachedMeta?.versions || {}).length > 0;
 
       if (hasUsableCache && cachedLocal && cachedMeta) {
+        options?.onStage?.('load_data', 'دریافت تغییرات جدید از سرور PostgreSQL...', 72);
         const deltaRes = await fetchDatabaseDeltasFromPostgres(cachedMeta.versions);
         if (deltaRes.ok && Object.keys(deltaRes.versions || {}).length > 0) {
+          options?.onStage?.('workspace', 'تطبیق نسخه‌ها و آماده‌سازی دوره مالی فعال...', 90);
           const { nextDb, changedKeys } = applyServerDeltasToDb(
             cachedLocal,
             deltaRes.recordDeltas,
@@ -1004,7 +1039,9 @@ function ErpApplication({
               merged.periods[0];
             setActivePeriodId(matched.id);
           }
-          return;
+          const statsDetail = formatDbSummary(merged);
+          options?.onStage?.('workspace', statsDetail, 96);
+          return { ok: true, mode: 'delta', statsDetail };
         }
       }
 
@@ -1016,14 +1053,27 @@ function ErpApplication({
         'p-1';
       const useActivePeriodFirst = !options?.forceFull && Boolean(preferredPeriodId);
 
+      options?.onStage?.(
+        'load_data',
+        useActivePeriodFirst
+          ? 'بارگذاری جداول اصلی، کالاها، مشتریان و دوره مالی فعال...'
+          : 'بارگذاری کامل جداول پایگاه داده از PostgreSQL...',
+        70
+      );
+
       const res = await loadSharedDatabaseFromPostgres(
         undefined,
         useActivePeriodFirst ? { periodId: preferredPeriodId } : undefined
       );
       if (!res.ok) {
         setPgSyncState('error');
-        return;
+        return {
+          ok: false,
+          error: res.error || 'خطا در دریافت اطلاعات از پایگاه داده PostgreSQL.',
+        };
       }
+
+      options?.onStage?.('workspace', 'اعتبارسنجی ساختار جداول و انتخاب دوره مالی فعال...', 90);
 
       if (res.isEmpty) {
         if (targetBranchId === DEFAULT_BRANCH_ID) {
@@ -1037,6 +1087,9 @@ function ErpApplication({
           if (isAdminUser(user)) {
             setShowLocalMigrationBanner(true);
           }
+          const statsDetail = formatDbSummary(sanitizedLocal);
+          options?.onStage?.('workspace', statsDetail, 96);
+          return { ok: true, mode: 'empty', statsDetail };
         } else {
           const blankBranchDb = createBlankBranchDatabase(
             latestDbRef.current?.users || db?.users,
@@ -1054,8 +1107,10 @@ function ErpApplication({
           if (blankBranchDb.periods[0]) {
             setActivePeriodId(blankBranchDb.periods[0].id);
           }
+          const statsDetail = formatDbSummary(blankBranchDb);
+          options?.onStage?.('workspace', statsDetail, 96);
+          return { ok: true, mode: 'empty', statsDetail };
         }
-        return;
       }
 
       const baseScaffold =
@@ -1134,9 +1189,17 @@ function ErpApplication({
           })
           .catch(() => {});
       }
-    } catch (err) {
+
+      const statsDetail = formatDbSummary(merged);
+      options?.onStage?.('workspace', statsDetail, 96);
+      return { ok: true, mode: res.partialPeriodId ? 'partial' : 'full', statsDetail };
+    } catch (err: any) {
       console.warn('Postgres hydration notice:', err);
       setPgSyncState(typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'error');
+      return {
+        ok: false,
+        error: err?.message || 'خطا در برقراری ارتباط با پایگاه داده PostgreSQL.',
+      };
     }
   };
 
@@ -1439,26 +1502,263 @@ function ErpApplication({
     }
   };
 
+  const buildInitialLoginLoadingSteps = (
+    mode: 'postgres' | 'local',
+    userFullName: string
+  ): LoginDatabaseLoadingStep[] => {
+    if (mode === 'postgres') {
+      return [
+        {
+          id: 'auth',
+          label: 'احراز هویت و تایید نشست امنیتی',
+          detail: `ورود تایید شد (${userFullName})`,
+          status: 'done',
+        },
+        {
+          id: 'connect',
+          label: 'اتصال به سرور پایگاه داده و بررسی شعبه',
+          detail: 'در حال بررسی وضعیت سرور و شعب مجاز...',
+          status: 'active',
+        },
+        {
+          id: 'cache_outbox',
+          label: 'بررسی حافظه محلی و صف تغییرات',
+          status: 'pending',
+        },
+        {
+          id: 'load_data',
+          label: 'دریافت جداول کالاها، مشتریان و دوره مالی',
+          status: 'pending',
+        },
+        {
+          id: 'workspace',
+          label: 'آماده‌سازی فضای کاری و داشبورد مدیریتی',
+          status: 'pending',
+        },
+      ];
+    }
+    return [
+      {
+        id: 'auth',
+        label: 'احراز هویت و تایید دسترسی کاربر',
+        detail: `ورود تایید شد (${userFullName})`,
+        status: 'done',
+      },
+      {
+        id: 'connect',
+        label: 'تنظیم نشست شعبه انتخاب‌شده',
+        status: 'active',
+      },
+      {
+        id: 'load_data',
+        label: 'بارگذاری پایگاه داده محلی مرورگر',
+        status: 'pending',
+      },
+      {
+        id: 'workspace',
+        label: 'آماده‌سازی فضای کاری و داشبورد مدیریتی',
+        status: 'pending',
+      },
+    ];
+  };
+
+  const advanceLoadingSteps = (
+    steps: LoginDatabaseLoadingStep[],
+    activeStepId: string,
+    detail?: string,
+    markAsError = false
+  ): LoginDatabaseLoadingStep[] => {
+    const targetIdx = steps.findIndex((s) => s.id === activeStepId);
+    if (targetIdx === -1) return steps;
+    return steps.map((s, idx) => {
+      if (idx < targetIdx) {
+        return { ...s, status: 'done' };
+      }
+      if (idx === targetIdx) {
+        return {
+          ...s,
+          status: markAsError ? 'error' : 'active',
+          detail: detail !== undefined ? detail : s.detail,
+        };
+      }
+      return { ...s, status: 'pending' };
+    });
+  };
+
   const handleLoginSuccess = async (user: User, chosenBranchId: string) => {
     const targetBranch = chosenBranchId || DEFAULT_BRANCH_ID;
-    applyActiveBranchSelection(targetBranch);
-    setCurrentUser(user);
-    setMobileHasSelectedForm(false);
-    setIsMobileMenuOpen(false);
-    if (!canAccessTab(user, activeTab as SystemTabId)) {
-      setActiveTab(getFirstAllowedTab(user));
-    }
-    if (serverStatus?.mode === 'postgres' && serverStatus?.connected) {
-      const [status, bRes] = await Promise.all([
-        fetchPostgresStatus(targetBranch, { light: true }),
-        fetchBranches({ light: true }),
-      ]);
-      setServerStatus(status);
-      if (bRes.ok && bRes.branches.length > 0) {
-        setBranches(bRes.branches);
+    const isPg = serverStatus?.mode === 'postgres' && serverStatus?.connected;
+    const mode: 'postgres' | 'local' = isPg ? 'postgres' : 'local';
+    const userFullName = user.fullName || user.name || user.username;
+    let resolvedBranchName =
+      branches.find((b) => b.id === targetBranch)?.name ||
+      DEFAULT_BRANCHES.find((b) => b.id === targetBranch)?.name ||
+      targetBranch;
+
+    const enterWorkspace = () => {
+      setMobileHasSelectedForm(false);
+      setIsMobileMenuOpen(false);
+      if (!canAccessTab(user, activeTab as SystemTabId)) {
+        setActiveTab(getFirstAllowedTab(user));
       }
-      await hydrateFromPostgres(user, null, targetBranch);
-    } else {
+      setCurrentUser(user);
+      setPostLoginLoading(null);
+    };
+
+    applyActiveBranchSelection(targetBranch);
+    setPostLoginLoading({
+      active: true,
+      userFullName,
+      userRole: user.role,
+      branchName: resolvedBranchName,
+      serverMode: mode,
+      progress: 22,
+      statusLine: isPg
+        ? 'در حال برقراری ارتباط با سرور پایگاه داده...'
+        : 'در حال آماده‌سازی حافظه محلی شعبه...',
+      steps: buildInitialLoginLoadingSteps(mode, userFullName),
+      error: null,
+    });
+
+    if (isPg) {
+      try {
+        const [status, bRes] = await Promise.all([
+          fetchPostgresStatus(targetBranch, { light: true }),
+          fetchBranches({ light: true }),
+        ]);
+        setServerStatus(status);
+        if (bRes.ok && bRes.branches.length > 0) {
+          setBranches(bRes.branches);
+          const matchedBranch = bRes.branches.find((b) => b.id === targetBranch);
+          if (matchedBranch?.name) {
+            resolvedBranchName = matchedBranch.name;
+          }
+        }
+
+        setPostLoginLoading((prev) =>
+          prev
+            ? {
+                ...prev,
+                branchName: resolvedBranchName,
+                progress: 42,
+                statusLine: 'در حال بررسی حافظه محلی و همگام‌سازی پایگاه داده...',
+                steps: advanceLoadingSteps(
+                  prev.steps.map((s) =>
+                    s.id === 'connect'
+                      ? { ...s, status: 'done', detail: `اتصال به «${resolvedBranchName}» برقرار شد` }
+                      : s
+                  ),
+                  'cache_outbox',
+                  'بررسی نسخه‌های ذخیره‌شده و صف آفلاین...'
+                ),
+              }
+            : prev
+        );
+
+        const hydrationRes = await hydrateFromPostgres(user, null, targetBranch, {
+          onStage: (stage, detail, progress) => {
+            setPostLoginLoading((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    progress: Math.max(prev.progress, progress ?? prev.progress),
+                    statusLine: detail || prev.statusLine,
+                    steps: advanceLoadingSteps(prev.steps, stage, detail),
+                  }
+                : prev
+            );
+          },
+        });
+
+        if (!hydrationRes.ok) {
+          const canContinueOffline = Boolean(latestDbRef.current || db);
+          setPostLoginLoading((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  error:
+                    hydrationRes.error ||
+                    'ارتباط با پایگاه داده برقرار نشد. لطفاً مجدداً تلاش کنید.',
+                  statusLine: 'بارگذاری پایگاه داده متوقف شد.',
+                  canContinueOffline,
+                  steps: advanceLoadingSteps(
+                    prev.steps,
+                    'load_data',
+                    hydrationRes.error || 'خطا در دریافت داده‌های پایگاه داده',
+                    true
+                  ),
+                  onRetry: () => {
+                    void handleLoginSuccess(user, targetBranch);
+                  },
+                  onContinueOffline: canContinueOffline ? enterWorkspace : undefined,
+                  onCancel: () => setPostLoginLoading(null),
+                }
+              : prev
+          );
+          return;
+        }
+
+        setPostLoginLoading((prev) =>
+          prev
+            ? {
+                ...prev,
+                progress: 100,
+                statusLine: 'بارگذاری کامل شد. در حال ورود به داشبورد...',
+                steps: prev.steps.map((s) => ({
+                  ...s,
+                  status: 'done',
+                  detail:
+                    s.id === 'workspace' && hydrationRes.statsDetail
+                      ? hydrationRes.statsDetail
+                      : s.detail,
+                })),
+              }
+            : prev
+        );
+        await new Promise((resolve) => setTimeout(resolve, 360));
+        enterWorkspace();
+      } catch (err: any) {
+        const canContinueOffline = Boolean(latestDbRef.current || db);
+        const errMsg = err?.message || 'خطای غیرمنتظره هنگام بارگذاری پایگاه داده رخ داد.';
+        setPostLoginLoading((prev) =>
+          prev
+            ? {
+                ...prev,
+                error: errMsg,
+                statusLine: 'بارگذاری پایگاه داده متوقف شد.',
+                canContinueOffline,
+                steps: advanceLoadingSteps(prev.steps, 'connect', errMsg, true),
+                onRetry: () => {
+                  void handleLoginSuccess(user, targetBranch);
+                },
+                onContinueOffline: canContinueOffline ? enterWorkspace : undefined,
+                onCancel: () => setPostLoginLoading(null),
+              }
+            : prev
+        );
+      }
+      return;
+    }
+
+    // Local / IndexedDB mode loading progression
+    try {
+      setPostLoginLoading((prev) =>
+        prev
+          ? {
+              ...prev,
+              progress: 55,
+              statusLine: `در حال خواندن اطلاعات شعبه «${resolvedBranchName}» از حافظه محلی...`,
+              steps: advanceLoadingSteps(
+                prev.steps.map((s) =>
+                  s.id === 'connect' ? { ...s, status: 'done', detail: resolvedBranchName } : s
+                ),
+                'load_data',
+                'بازیابی کالاها، مشتریان و اسناد دوره مالی...'
+              ),
+            }
+          : prev
+      );
+
       const loadedBranchDb = await loadDatabaseAsync(targetBranch);
       latestDbRef.current = loadedBranchDb;
       lastSyncedDbRef.current = loadedBranchDb;
@@ -1469,6 +1769,43 @@ function ErpApplication({
           loadedBranchDb.periods.find((p) => p.id === preferred) || loadedBranchDb.periods[0];
         setActivePeriodId(matched.id);
       }
+
+      const summary = `${toPersianDigits(loadedBranchDb.products?.length || 0)} کالا · ${toPersianDigits(
+        loadedBranchDb.customers?.length || 0
+      )} مشتری · ${toPersianDigits(loadedBranchDb.periods?.length || 0)} دوره مالی`;
+
+      setPostLoginLoading((prev) =>
+        prev
+          ? {
+              ...prev,
+              progress: 100,
+              statusLine: 'بارگذاری کامل شد. در حال ورود به داشبورد...',
+              steps: prev.steps.map((s) => ({
+                ...s,
+                status: 'done',
+                detail: s.id === 'workspace' ? summary : s.detail,
+              })),
+            }
+          : prev
+      );
+      await new Promise((resolve) => setTimeout(resolve, 320));
+      enterWorkspace();
+    } catch (err: any) {
+      const errMsg = err?.message || 'خطا در خواندن پایگاه داده محلی.';
+      setPostLoginLoading((prev) =>
+        prev
+          ? {
+              ...prev,
+              error: errMsg,
+              statusLine: 'خطا در بارگذاری پایگاه داده محلی.',
+              steps: advanceLoadingSteps(prev.steps, 'load_data', errMsg, true),
+              onRetry: () => {
+                void handleLoginSuccess(user, targetBranch);
+              },
+              onCancel: () => setPostLoginLoading(null),
+            }
+          : prev
+      );
     }
   };
 
@@ -1580,15 +1917,78 @@ function ErpApplication({
             setServerStatus(refreshedStatus);
           }
 
-          setCurrentUser(activeSessionUser);
+          const sessionUserFullName =
+            activeSessionUser.fullName || activeSessionUser.name || activeSessionUser.username;
+          const resolvedBranchTitle =
+            availableList.find((b) => b.id === resolvedBranchId)?.name || resolvedBranchId;
+
+          setPostLoginLoading({
+            active: true,
+            userFullName: sessionUserFullName,
+            userRole: activeSessionUser.role,
+            branchName: resolvedBranchTitle,
+            serverMode: 'postgres',
+            progress: 40,
+            statusLine: 'بازیابی نشست فعال و بارگذاری پایگاه داده...',
+            steps: advanceLoadingSteps(
+              buildInitialLoginLoadingSteps('postgres', sessionUserFullName).map((s) =>
+                s.id === 'connect'
+                  ? { ...s, status: 'done', detail: `اتصال به «${resolvedBranchTitle}» برقرار شد` }
+                  : s
+              ),
+              'cache_outbox',
+              'بررسی حافظه محلی و صف تغییرات...'
+            ),
+            error: null,
+          });
+
+          const hydrationRes = await hydrateFromPostgres(
+            activeSessionUser,
+            resolvedBranchId === initialBranch ? loadedLocal : null,
+            resolvedBranchId,
+            {
+              onStage: (stage, detail, progress) => {
+                if (!isMounted) return;
+                setPostLoginLoading((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        progress: Math.max(prev.progress, progress ?? prev.progress),
+                        statusLine: detail || prev.statusLine,
+                        steps: advanceLoadingSteps(prev.steps, stage, detail),
+                      }
+                    : prev
+                );
+              },
+            }
+          );
+          if (!isMounted) return;
+
+          setPostLoginLoading((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  progress: 100,
+                  statusLine: 'پایگاه داده آماده شد. در حال ورود به داشبورد...',
+                  steps: prev.steps.map((s) => ({
+                    ...s,
+                    status: 'done',
+                    detail:
+                      s.id === 'workspace' && hydrationRes.statsDetail
+                        ? hydrationRes.statsDetail
+                        : s.detail,
+                  })),
+                }
+              : prev
+          );
+          await new Promise((resolve) => setTimeout(resolve, 260));
+          if (!isMounted) return;
+
           if (!canAccessTab(activeSessionUser, activeTab as SystemTabId)) {
             setActiveTab(getFirstAllowedTab(activeSessionUser));
           }
-          await hydrateFromPostgres(
-            activeSessionUser,
-            resolvedBranchId === initialBranch ? loadedLocal : null,
-            resolvedBranchId
-          );
+          setCurrentUser(activeSessionUser);
+          setPostLoginLoading(null);
         }
       } else {
         setBranches(getLocalBranches());
@@ -2125,8 +2525,8 @@ function ErpApplication({
     );
   }
 
-  // Guard: User Login
-  if (!currentUser) {
+  // Guard: User Login & Post-Auth Database Loading
+  if (!currentUser || postLoginLoading?.active) {
     return (
       <LoginScreen 
         users={db.users}
@@ -2134,7 +2534,8 @@ function ErpApplication({
         publicUsers={publicUsers}
         branches={branches}
         initialBranchId={activeBranchId}
-        onLoginSuccess={handleLoginSuccess} 
+        onLoginSuccess={handleLoginSuccess}
+        loadingState={postLoginLoading}
       />
     );
   }
