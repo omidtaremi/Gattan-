@@ -77,6 +77,7 @@ import {
   buildTestPrintHtml,
 } from './src/server/printQueue.ts';
 import { mountOnlineStoreRoutes } from './src/server/onlineStoreRoutes.ts';
+import { mountSepidarPosRoutes } from './src/server/sepidarPosRoutes.ts';
 import { reconcileOnlineStoreCustomersInErp } from './src/server/onlineStoreRepo.ts';
 
 interface AuthenticatedRequest extends Request {
@@ -1384,6 +1385,14 @@ async function startServer() {
   // 4e. Online Storefront, Orders, Iranian Payment Gateways, Unified CRM & SMS Panel
   mountOnlineStoreRoutes(app, {
     requireAuth,
+    requireBranchAccess,
+    extractBranchId,
+  });
+
+  // 4f. Sepidar POS (DbDasht_data) Windows Agent & Isolated Staging Integration
+  mountSepidarPosRoutes(app, {
+    requireAuth,
+    requireAdmin,
     requireBranchAccess,
     extractBranchId,
   });

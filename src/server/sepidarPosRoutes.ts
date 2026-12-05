@@ -1,0 +1,936 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Express Router for Sepidar POS (DbDasht_data) Integration:
+ *  - Windows Agent Ingestion & Heartbeat API (`/api/sepidar-agent/*`)
+ *  - ERP Isolated Staging Review, Master-Data Reconciliation, Document Transfer,
+ *    Monthly Sales Control Report & Audit API (`/api/sepidar/*`)
+ */
+
+import type { Express, NextFunction, Request, Response } from 'express';
+import {
+  canAccessSubTabOrModule,
+  canAccessTab,
+  isAdminUser,
+} from '../shared/rbac.ts';
+import { DEFAULT_BRANCH_ID } from '../shared/branches.ts';
+import {
+  isPostgresModeActive,
+  getPublicBranchesFromPg,
+  type PgUserPublic,
+} from './pgDb.ts';
+import {
+  SEPIDAR_DEFAULT_DB_NAME,
+  SEPIDAR_MAX_BATCH_SIZE,
+  isSepidarEntityType,
+  type SepidarAgentSummary,
+  type SepidarEntityGroup,
+  type SepidarEntityType,
+  type SepidarMappedStatusMeaning,
+  type SepidarStatusCodeGroup,
+} from '../shared/sepidarPos.ts';
+import {
+  applyMasterDataDecision,
+  authenticateSepidarAgent,
+  commitSepidarDocumentTransfer,
+  confirmAgentBranchFromSetup,
+  createSepidarAgent,
+  getSepidarMonthlyReconciliation,
+  getSepidarOverview,
+  ingestSepidarStagingBatch,
+  listErpLinkCandidates,
+  listSepidarErrors,
+  listSepidarStagingRecords,
+  listSepidarStatusMappings,
+  listSepidarTransferHistory,
+  previewSepidarDocumentTransfer,
+  recomputeMatchesForBranch,
+  recordSepidarAgentHeartbeat,
+  rejectSepidarStagingRecord,
+  resolveSepidarError,
+  rotateSepidarAgentKey,
+  saveSepidarMonthlyControlFigures,
+  updateSepidarAgentAdmin,
+  upsertSepidarStatusMapping,
+  writeSepidarErrorLog,
+} from './sepidarPosRepo.ts';
+
+interface AuthenticatedRequest extends Request {
+  authUser?: PgUserPublic;
+  authToken?: string;
+  branchId?: string;
+}
+
+interface AgentAuthenticatedRequest extends Request {
+  sepidarAgent?: SepidarAgentSummary;
+}
+
+export interface MountSepidarPosRoutesDeps {
+  requireAuth: (req: AuthenticatedRequest, res: Response, next: NextFunction) => Promise<void> | void;
+  requireAdmin: (req: AuthenticatedRequest, res: Response, next: NextFunction) => void;
+  requireBranchAccess: (req: AuthenticatedRequest, res: Response, next: NextFunction) => Promise<void> | void;
+  extractBranchId: (req: Request) => string;
+}
+
+const VALID_STATUS_GROUPS = new Set<SepidarStatusCodeGroup>([
+  'sale_state',
+  'sale_type',
+  'purchase_state',
+  'purchase_type',
+  'receipt_state',
+  'receipt_type',
+  'payment_state',
+  'payment_type',
+  'voucher_type',
+]);
+
+const VALID_STATUS_MEANINGS = new Set<SepidarMappedStatusMeaning>([
+  'unmapped',
+  'confirmed',
+  'draft',
+  'cancelled',
+  'returned',
+  'ignored',
+]);
+
+function getClientIp(req: Request): string {
+  const fwd = req.headers['x-forwarded-for'];
+  if (typeof fwd === 'string' && fwd.trim()) {
+    return fwd.split(',')[0].trim().slice(0, 64);
+  }
+  return String(req.socket?.remoteAddress || req.ip || '').slice(0, 64);
+}
+
+function isLocalhostRequest(req: Request): boolean {
+  const host = String(req.hostname || req.headers.host || '').toLowerCase();
+  const ip = String(req.socket?.remoteAddress || req.ip || '');
+  return (
+    host === 'localhost' ||
+    host.startsWith('localhost:') ||
+    host === '127.0.0.1' ||
+    host.startsWith('127.0.0.1:') ||
+    ip === '127.0.0.1' ||
+    ip === '::1' ||
+    ip === '::ffff:127.0.0.1'
+  );
+}
+
+function requirePostgresForSepidar(_req: Request, res: Response, next: NextFunction): void {
+  if (!isPostgresModeActive()) {
+    res.status(503).json({
+      ok: false,
+      postgresRequired: true,
+      error:
+        'ماژول یکپارچه‌سازی صندوق سپیدار نیازمند اتصال فعال به دیتابیس PostgreSQL سرور است (در حالت پیش‌نمایش محلی ذخیره staging انجام نمی‌شود).',
+    });
+    return;
+  }
+  next();
+}
+
+/**
+ * Enforces HTTPS for Windows agent communication in production.
+ * Allows plain HTTP ONLY on localhost when SEPIDAR_ALLOW_HTTP_DEV="true" (or non-production local dev).
+ */
+function requireSepidarHttps(req: Request, res: Response, next: NextFunction): void {
+  const forwardedProto = String(req.headers['x-forwarded-proto'] || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  const isHttps = req.secure || forwardedProto === 'https';
+  if (isHttps) {
+    next();
+    return;
+  }
+  const allowDevHttp =
+    process.env.SEPIDAR_ALLOW_HTTP_DEV === 'true' ||
+    process.env.NODE_ENV !== 'production';
+  if (allowDevHttp && isLocalhostRequest(req)) {
+    next();
+    return;
+  }
+  res.status(426).json({
+    ok: false,
+    error: 'ارتباط عامل صندوق سپیدار در محیط عملیاتی فقط از طریق HTTPS مجاز است.',
+  });
+}
+
+// Sliding-window rate limiter per agentId / IP
+const agentRateBuckets = new Map<string, number[]>();
+
+function sepidarAgentRateLimit(req: Request, res: Response, next: NextFunction): void {
+  const maxPerMin = Math.max(
+    20,
+    Math.min(1000, Number(process.env.SEPIDAR_AGENT_RATE_LIMIT_PER_MIN || 120))
+  );
+  const agentIdHeader = String(req.headers['x-sepidar-agent-id'] || '').trim();
+  const key = agentIdHeader ? `agt:${agentIdHeader}` : `ip:${getClientIp(req)}`;
+  const now = Date.now();
+  const windowStart = now - 60_000;
+  const timestamps = (agentRateBuckets.get(key) || []).filter((t) => t > windowStart);
+  if (timestamps.length >= maxPerMin) {
+    res.status(429).json({
+      ok: false,
+      error: 'تعداد درخواست‌های عامل بیش از حد مجاز در دقیقه است. لطفاً با وقفه مجدداً تلاش کنید.',
+    });
+    return;
+  }
+  timestamps.push(now);
+  agentRateBuckets.set(key, timestamps);
+  if (agentRateBuckets.size > 500) {
+    for (const [k, list] of agentRateBuckets.entries()) {
+      if (list.length === 0 || list[list.length - 1] <= windowStart) {
+        agentRateBuckets.delete(k);
+      }
+    }
+  }
+  next();
+}
+
+function extractAgentCredentials(req: Request): { agentId: string; apiKey: string } {
+  const agentId = String(req.headers['x-sepidar-agent-id'] || '').trim();
+  let apiKey = String(req.headers['x-sepidar-agent-key'] || '').trim();
+  if (!apiKey) {
+    const auth = String(req.headers.authorization || '').trim();
+    if (auth.toLowerCase().startsWith('bearer ')) {
+      apiKey = auth.slice(7).trim();
+    }
+  }
+  return { agentId, apiKey };
+}
+
+async function requireSepidarAgentAuth(
+  req: AgentAuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    const { agentId, apiKey } = extractAgentCredentials(req);
+    const result = await authenticateSepidarAgent(agentId, apiKey);
+    if (!result.ok || !result.agent) {
+      res.status(401).json({ ok: false, error: result.error || 'احراز هویت عامل نامعتبر است.' });
+      return;
+    }
+    req.sepidarAgent = result.agent;
+    next();
+  } catch (err: any) {
+    res.status(500).json({ ok: false, error: err?.message || 'خطا در احراز هویت عامل سپیدار' });
+  }
+}
+
+function requireSepidarUiPermission(subTabId?: string) {
+  return (req: AuthenticatedRequest, res: Response, next: NextFunction): void => {
+    const user = req.authUser;
+    if (!user) {
+      res.status(401).json({ ok: false, error: 'نیاز به ورود به سامانه دارید.' });
+      return;
+    }
+    const allowed = subTabId
+      ? canAccessSubTabOrModule(user, 'sepidar_pos', subTabId)
+      : canAccessTab(user, 'sepidar_pos');
+    if (!allowed) {
+      res.status(403).json({
+        ok: false,
+        error: 'شما مجوز دسترسی به این بخش از مدیریت سرویس صندوق سپیدار را ندارید.',
+      });
+      return;
+    }
+    next();
+  };
+}
+
+export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesDeps): void {
+  const { requireAuth, requireAdmin, requireBranchAccess, extractBranchId } = deps;
+
+  /* ==========================================================================
+   * A. WINDOWS AGENT ENDPOINTS (`/api/sepidar-agent/*`)
+   * ========================================================================== */
+
+  // 1) Fetch active ERP branches for initial Windows setup wizard
+  app.get(
+    '/api/sepidar-agent/branches',
+    requirePostgresForSepidar,
+    requireSepidarHttps,
+    sepidarAgentRateLimit,
+    requireSepidarAgentAuth,
+    async (req: AgentAuthenticatedRequest, res: Response) => {
+      try {
+        const branches = await getPublicBranchesFromPg();
+        const activeBranches = branches
+          .filter((b) => b.isActive !== false)
+          .map((b) => ({
+            id: b.id,
+            code: b.slug,
+            name: b.name,
+            isDefault: Boolean(b.isDefault),
+          }));
+        res.json({
+          ok: true,
+          agent: {
+            agentId: req.sepidarAgent!.agentId,
+            agentName: req.sepidarAgent!.agentName,
+            branchId: req.sepidarAgent!.branchId,
+            branchConfirmed: req.sepidarAgent!.branchConfirmed,
+            sourceDbName: req.sepidarAgent!.sourceDbName,
+            status: req.sepidarAgent!.status,
+          },
+          branches: activeBranches,
+        });
+      } catch (err: any) {
+        res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت فهرست شعب ERP' });
+      }
+    }
+  );
+
+  // 2) Confirm & lock initial ERP Branch ID + optional Stock/Cash mappings from setup wizard
+  app.post(
+    '/api/sepidar-agent/register-branch',
+    requirePostgresForSepidar,
+    requireSepidarHttps,
+    sepidarAgentRateLimit,
+    requireSepidarAgentAuth,
+    async (req: AgentAuthenticatedRequest, res: Response) => {
+      try {
+        const body = req.body || {};
+        const branchId = String(body.branchId || '').trim();
+        if (!branchId) {
+          res.status(400).json({ ok: false, error: 'شناسه شعبه (branchId) الزامی است.' });
+          return;
+        }
+        const sourceDbName = String(body.sourceDbName || SEPIDAR_DEFAULT_DB_NAME).trim();
+        const mappedStocks = Array.isArray(body.mappedStocks)
+          ? body.mappedStocks.slice(0, 100).map((s: any) => ({
+              stockId: String(s?.stockId ?? '').trim(),
+              code: s?.code ? String(s.code).trim().slice(0, 60) : undefined,
+              title: String(s?.title ?? '').trim().slice(0, 120),
+            })).filter((s: any) => s.stockId)
+          : undefined;
+        const mappedCashes = Array.isArray(body.mappedCashes)
+          ? body.mappedCashes.slice(0, 100).map((c: any) => ({
+              cashId: String(c?.cashId ?? '').trim(),
+              title: String(c?.title ?? '').trim().slice(0, 120),
+            })).filter((c: any) => c.cashId)
+          : undefined;
+
+        const updated = await confirmAgentBranchFromSetup({
+          agentId: req.sepidarAgent!.agentId,
+          branchId,
+          sourceDbName,
+          syncStartDate:
+            body.syncStartDate !== undefined
+              ? body.syncStartDate === null
+                ? null
+                : String(body.syncStartDate)
+              : undefined,
+          mappedStocks,
+          mappedCashes,
+          hostname: typeof body.hostname === 'string' ? body.hostname : undefined,
+          agentVersion: typeof body.agentVersion === 'string' ? body.agentVersion : undefined,
+          ipAddress: getClientIp(req),
+        });
+        res.json({ ok: true, agent: updated });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در ثبت و تایید شعبه عامل' });
+      }
+    }
+  );
+
+  // 3) Agent heartbeat & command/checkpoint pull
+  app.post(
+    '/api/sepidar-agent/heartbeat',
+    requirePostgresForSepidar,
+    requireSepidarHttps,
+    sepidarAgentRateLimit,
+    requireSepidarAgentAuth,
+    async (req: AgentAuthenticatedRequest, res: Response) => {
+      try {
+        const body = req.body || {};
+        const sqlServerStatus =
+          body.sqlServerStatus === 'connected' || body.sqlServerStatus === 'error'
+            ? body.sqlServerStatus
+            : 'unknown';
+        const backfillStatusUpdate =
+          body.backfillStatusUpdate &&
+          ['running', 'completed', 'failed'].includes(String(body.backfillStatusUpdate.status))
+            ? {
+                status: body.backfillStatusUpdate.status as 'running' | 'completed' | 'failed',
+                message:
+                  typeof body.backfillStatusUpdate.message === 'string'
+                    ? body.backfillStatusUpdate.message.slice(0, 400)
+                    : undefined,
+              }
+            : undefined;
+
+        const config = await recordSepidarAgentHeartbeat({
+          agent: req.sepidarAgent!,
+          sqlServerStatus,
+          sqlServerMessage: typeof body.sqlServerMessage === 'string' ? body.sqlServerMessage : undefined,
+          hostname: typeof body.hostname === 'string' ? body.hostname : undefined,
+          agentVersion: typeof body.agentVersion === 'string' ? body.agentVersion : undefined,
+          clearForceSync: Boolean(body.clearForceSync),
+          backfillStatusUpdate,
+        });
+        res.json({ ok: true, config });
+      } catch (err: any) {
+        res.status(500).json({ ok: false, error: err?.message || 'خطا در ثبت ضربان عامل سپیدار' });
+      }
+    }
+  );
+
+  // 4) Agent staging batch ingestion (NEVER trusts arbitrary branchId from body!)
+  app.post(
+    '/api/sepidar-agent/ingest',
+    requirePostgresForSepidar,
+    requireSepidarHttps,
+    sepidarAgentRateLimit,
+    requireSepidarAgentAuth,
+    async (req: AgentAuthenticatedRequest, res: Response) => {
+      const agent = req.sepidarAgent!;
+      try {
+        const body = req.body || {};
+        // Strict server-side Branch ID validation — reject spoofing attempts!
+        if (body.branchId !== undefined && String(body.branchId).trim() !== '' && String(body.branchId).trim() !== agent.branchId) {
+          await writeSepidarErrorLog({
+            branchId: agent.branchId,
+            agentId: agent.agentId,
+            entityType: typeof body.entityType === 'string' ? body.entityType : null,
+            severity: 'error',
+            errorCode: 'BRANCH_MISMATCH_REJECTED',
+            errorMessage: `تلاش برای ارسال داده با شناسه شعبه مغایر (${String(body.branchId).slice(0, 64)}) رد شد. شعبه مجاز عامل: ${agent.branchId}`,
+          });
+          res.status(403).json({
+            ok: false,
+            error: 'شناسه شعبه ارسالی با شعبه تاییدشده برای این عامل همخوانی ندارد.',
+          });
+          return;
+        }
+
+        const batchId = String(body.batchId || '').trim();
+        if (!batchId || batchId.length > 120) {
+          res.status(400).json({ ok: false, error: 'شناسه یکتای بسته (batchId) معتبر نیست.' });
+          return;
+        }
+
+        const entityType = String(body.entityType || '').trim();
+        if (!isSepidarEntityType(entityType)) {
+          res.status(400).json({ ok: false, error: `نوع موجودیت سپیدار نامعتبر است: ${entityType}` });
+          return;
+        }
+
+        const maxBatch = Math.min(
+          SEPIDAR_MAX_BATCH_SIZE,
+          Math.max(50, Number(process.env.SEPIDAR_MAX_BATCH_SIZE || SEPIDAR_MAX_BATCH_SIZE))
+        );
+        if (!Array.isArray(body.records) || body.records.length === 0) {
+          res.status(400).json({ ok: false, error: 'آرایه رکوردها خالی یا نامعتبر است.' });
+          return;
+        }
+        if (body.records.length > maxBatch) {
+          res.status(400).json({ ok: false, error: `تعداد رکوردهای هر بسته نباید از ${maxBatch} بیشتر باشد.` });
+          return;
+        }
+
+        const mode =
+          body.mode === 'backfill' || body.mode === 'manual' ? body.mode : 'incremental';
+
+        const result = await ingestSepidarStagingBatch({
+          agent,
+          batchId,
+          entityType,
+          mode,
+          records: body.records,
+          checkpoint:
+            body.checkpoint && typeof body.checkpoint === 'object'
+              ? {
+                  lastModDate: body.checkpoint.lastModDate ? String(body.checkpoint.lastModDate) : null,
+                  lastSourceId: body.checkpoint.lastSourceId ? String(body.checkpoint.lastSourceId) : null,
+                  lastDocDate: body.checkpoint.lastDocDate ? String(body.checkpoint.lastDocDate) : null,
+                }
+              : undefined,
+          sourceDbName: typeof body.sourceDbName === 'string' ? body.sourceDbName : undefined,
+        });
+
+        res.json(result);
+      } catch (err: any) {
+        const msg = err?.message || 'خطا در دریافت بسته staging سپیدار';
+        const status =
+          msg.includes('توقف موقت') || msg.includes('هنوز انتخاب و تایید نشده')
+            ? 403
+            : msg.includes('هم‌زمان')
+            ? 409
+            : 400;
+        res.status(status).json({ ok: false, error: msg });
+      }
+    }
+  );
+
+  /* ==========================================================================
+   * B. ERP UI ENDPOINTS (`/api/sepidar/*`)
+   * ========================================================================== */
+
+  // 1) Overview dashboard: agents, checkpoints, counts, recent runs, unresolved errors
+  app.get(
+    '/api/sepidar/overview',
+    requirePostgresForSepidar,
+    requireAuth,
+    requireBranchAccess,
+    requireSepidarUiPermission(),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = req.branchId || extractBranchId(req) || DEFAULT_BRANCH_ID;
+        const data = await getSepidarOverview(branchId);
+        res.json({ ok: true, ...data });
+      } catch (err: any) {
+        res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت نمای کلی سرویس صندوق سپیدار' });
+      }
+    }
+  );
+
+  // 2) Create new Windows agent registration (Admin only; returns plain API key ONCE)
+  app.post(
+    '/api/sepidar/agents',
+    requirePostgresForSepidar,
+    requireAuth,
+    requireAdmin,
+    requireBranchAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const body = req.body || {};
+        const branchId = String(body.branchId || req.branchId || DEFAULT_BRANCH_ID).trim();
+        const result = await createSepidarAgent({
+          agentName: String(body.agentName || '').trim(),
+          branchId,
+          branchConfirmed: Boolean(body.branchConfirmed),
+          sourceDbName: typeof body.sourceDbName === 'string' ? body.sourceDbName : SEPIDAR_DEFAULT_DB_NAME,
+          syncIntervalSec: body.syncIntervalSec ? Number(body.syncIntervalSec) : 120,
+          syncStartDate:
+            body.syncStartDate !== undefined && body.syncStartDate !== null
+              ? String(body.syncStartDate)
+              : null,
+          actor: req.authUser!,
+          ipAddress: getClientIp(req),
+        });
+        res.json({ ok: true, ...result });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در ایجاد عامل ویندوزی جدید' });
+      }
+    }
+  );
+
+  // 3) Rotate Windows agent API key (Admin only; returns new plain API key ONCE)
+  app.post(
+    '/api/sepidar/agents/:agentId/rotate-key',
+    requirePostgresForSepidar,
+    requireAuth,
+    requireAdmin,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const result = await rotateSepidarAgentKey({
+          agentId: String(req.params.agentId || '').trim(),
+          actor: req.authUser!,
+          ipAddress: getClientIp(req),
+        });
+        res.json({ ok: true, ...result });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در چرخش کلید عامل' });
+      }
+    }
+  );
+
+  // 4) Update agent settings (pause/resume, interval, manual sync, backfill, stock/cash mapping, admin branch change)
+  app.patch(
+    '/api/sepidar/agents/:agentId',
+    requirePostgresForSepidar,
+    requireAuth,
+    requireBranchAccess,
+    requireSepidarUiPermission('connection'),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const body = req.body || {};
+        const user = req.authUser!;
+        const admin = isAdminUser(user);
+        const status =
+          body.status === 'active' || body.status === 'paused' || body.status === 'revoked'
+            ? body.status
+            : undefined;
+        if (status === 'revoked' && !admin) {
+          res.status(403).json({ ok: false, error: 'لغو دائم عامل فقط برای مدیر ارشد مجاز است.' });
+          return;
+        }
+        const updated = await updateSepidarAgentAdmin({
+          agentId: String(req.params.agentId || '').trim(),
+          actor: user,
+          isAdmin: admin,
+          agentName: typeof body.agentName === 'string' ? body.agentName : undefined,
+          status,
+          branchId: typeof body.branchId === 'string' && body.branchId.trim() ? body.branchId.trim() : undefined,
+          confirmBranchChange: Boolean(body.confirmBranchChange),
+          syncIntervalSec: body.syncIntervalSec !== undefined ? Number(body.syncIntervalSec) : undefined,
+          syncStartDate:
+            body.syncStartDate !== undefined
+              ? body.syncStartDate === null
+                ? null
+                : String(body.syncStartDate)
+              : undefined,
+          resetDocumentCheckpoints: Boolean(body.resetDocumentCheckpoints),
+          mappedStocks: Array.isArray(body.mappedStocks) ? body.mappedStocks : undefined,
+          mappedCashes: Array.isArray(body.mappedCashes) ? body.mappedCashes : undefined,
+          requestManualSync: Boolean(body.requestManualSync),
+          backfillRequest: body.backfillRequest === null ? null : body.backfillRequest || undefined,
+          ipAddress: getClientIp(req),
+        });
+        res.json({ ok: true, agent: updated });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در به‌روزرسانی تنظیمات عامل' });
+      }
+    }
+  );
+
+  // 5) List staging records (filtered by group/entity/status/search/month)
+  app.get(
+    '/api/sepidar/staging',
+    requirePostgresForSepidar,
+    requireAuth,
+    requireBranchAccess,
+    requireSepidarUiPermission(),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = req.branchId || extractBranchId(req) || DEFAULT_BRANCH_ID;
+        const entityGroupRaw = String(req.query.entityGroup || '').trim();
+        const entityGroup: SepidarEntityGroup | undefined =
+          entityGroupRaw === 'master' || entityGroupRaw === 'document' ? entityGroupRaw : undefined;
+        const entityTypeRaw = String(req.query.entityType || '').trim();
+        const entityType: SepidarEntityType | undefined = isSepidarEntityType(entityTypeRaw)
+          ? entityTypeRaw
+          : undefined;
+        const matchStatus = String(req.query.matchStatus || '').trim() || undefined;
+        const search = String(req.query.search || '').trim() || undefined;
+        const month = String(req.query.month || '').trim() || undefined;
+        const limit = req.query.limit ? Number(req.query.limit) : 100;
+        const offset = req.query.offset ? Number(req.query.offset) : 0;
+
+        const data = await listSepidarStagingRecords({
+          branchId,
+          entityGroup,
+          entityType,
+          matchStatus,
+          search,
+          month,
+          limit,
+          offset,
+        });
+        res.json({ ok: true, ...data });
+      } catch (err: any) {
+        res.status(500).json({ ok: false, error: err?.message || 'خطا در بارگذاری صف staging صندوق' });
+      }
+    }
+  );
+
+  // 6) Recompute master matching, document readiness & historical Excel duplicate suggestions
+  app.post(
+    '/api/sepidar/staging/recompute-matches',
+    requirePostgresForSepidar,
+    requireAuth,
+    requireBranchAccess,
+    requireSepidarUiPermission(),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = req.branchId || extractBranchId(req) || DEFAULT_BRANCH_ID;
+        const result = await recomputeMatchesForBranch(req.authUser!, branchId);
+        res.json({ ok: true, ...result });
+      } catch (err: any) {
+        res.status(500).json({ ok: false, error: err?.message || 'خطا در محاسبه مجدد تطبیق‌ها' });
+      }
+    }
+  );
+
+  // 7) Fetch existing ERP master candidates for manual linking
+  app.get(
+    '/api/sepidar/erp-candidates',
+    requirePostgresForSepidar,
+    requireAuth,
+    requireBranchAccess,
+    requireSepidarUiPermission('master_reconcile'),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = req.branchId || extractBranchId(req) || DEFAULT_BRANCH_ID;
+        const candidates = await listErpLinkCandidates(req.authUser!, branchId);
+        res.json({ ok: true, candidates });
+      } catch (err: any) {
+        res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت فهرست رکوردهای پایه ERP' });
+      }
+    }
+  );
+
+  // 8) Stage 1: Explicit user approval/link/update/reject for master data
+  app.post(
+    '/api/sepidar/master/decision',
+    requirePostgresForSepidar,
+    requireAuth,
+    requireBranchAccess,
+    requireSepidarUiPermission('master_reconcile'),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = req.branchId || extractBranchId(req) || DEFAULT_BRANCH_ID;
+        const body = req.body || {};
+        const stagingId = String(body.stagingId || '').trim();
+        const action = String(body.action || '').trim();
+        if (!stagingId || !['approve_create', 'approve_update', 'link_existing', 'reject'].includes(action)) {
+          res.status(400).json({ ok: false, error: 'شناسه رکورد یا نوع تصمیم نامعتبر است.' });
+          return;
+        }
+        const result = await applyMasterDataDecision({
+          branchId,
+          stagingId,
+          action: action as 'approve_create' | 'approve_update' | 'link_existing' | 'reject',
+          erpRecordId: typeof body.erpRecordId === 'string' ? body.erpRecordId.trim() : undefined,
+          erpEntityType: typeof body.erpEntityType === 'string' ? body.erpEntityType.trim() : undefined,
+          rejectReason: typeof body.rejectReason === 'string' ? body.rejectReason.trim() : undefined,
+          actor: req.authUser!,
+          ipAddress: getClientIp(req),
+        });
+        res.json(result);
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در اعمال تصمیم اطلاعات پایه' });
+      }
+    }
+  );
+
+  // 9) Stage 2a: Preview document transfer batch (count, Rial totals, prerequisites, duplicate hints)
+  app.post(
+    '/api/sepidar/documents/preview',
+    requirePostgresForSepidar,
+    requireAuth,
+    requireBranchAccess,
+    requireSepidarUiPermission('document_transfer'),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = req.branchId || extractBranchId(req) || DEFAULT_BRANCH_ID;
+        const stagingIds = Array.isArray(req.body?.stagingIds)
+          ? req.body.stagingIds.map((x: unknown) => String(x || '').trim()).filter(Boolean)
+          : [];
+        if (stagingIds.length === 0) {
+          res.status(400).json({ ok: false, error: 'حداقل یک سند برای پیش‌نمایش انتخاب کنید.' });
+          return;
+        }
+        const preview = await previewSepidarDocumentTransfer(branchId, stagingIds.slice(0, 500));
+        res.json({ ok: true, preview });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در تهیه پیش‌نمایش انتقال اسناد' });
+      }
+    }
+  );
+
+  // 10) Stage 2b: Explicit user approval & commit of documents into isolated repository (v1 non-inventory/non-treasury)
+  app.post(
+    '/api/sepidar/documents/approve-transfer',
+    requirePostgresForSepidar,
+    requireAuth,
+    requireBranchAccess,
+    requireSepidarUiPermission('document_transfer'),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = req.branchId || extractBranchId(req) || DEFAULT_BRANCH_ID;
+        const body = req.body || {};
+        const stagingIds = Array.isArray(body.stagingIds)
+          ? body.stagingIds.map((x: unknown) => String(x || '').trim()).filter(Boolean)
+          : [];
+        if (stagingIds.length === 0) {
+          res.status(400).json({ ok: false, error: 'حداقل یک سند برای تایید و انتقال انتخاب کنید.' });
+          return;
+        }
+        const result = await commitSepidarDocumentTransfer({
+          branchId,
+          stagingIds: stagingIds.slice(0, 500),
+          allowDuplicateWarnings: Boolean(body.allowDuplicateWarnings),
+          notes: typeof body.notes === 'string' ? body.notes : undefined,
+          actor: req.authUser!,
+          ipAddress: getClientIp(req),
+        });
+        res.json(result);
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در تایید و انتقال اسناد' });
+      }
+    }
+  );
+
+  // 11) Reject any staging record with reason
+  app.post(
+    '/api/sepidar/staging/:id/reject',
+    requirePostgresForSepidar,
+    requireAuth,
+    requireBranchAccess,
+    requireSepidarUiPermission(),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = req.branchId || extractBranchId(req) || DEFAULT_BRANCH_ID;
+        const record = await rejectSepidarStagingRecord({
+          branchId,
+          stagingId: String(req.params.id || '').trim(),
+          reason: String(req.body?.reason || 'ردشده توسط کاربر').trim(),
+          actor: req.authUser!,
+          ipAddress: getClientIp(req),
+        });
+        res.json({ ok: true, record });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در رد رکورد' });
+      }
+    }
+  );
+
+  // 12) Raw status/type code mappings (list + upsert — never guessed!)
+  app.get(
+    '/api/sepidar/status-mappings',
+    requirePostgresForSepidar,
+    requireAuth,
+    requireBranchAccess,
+    requireSepidarUiPermission(),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = req.branchId || extractBranchId(req) || DEFAULT_BRANCH_ID;
+        const mappings = await listSepidarStatusMappings(branchId);
+        res.json({ ok: true, mappings });
+      } catch (err: any) {
+        res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت جدول نگاشت کدهای وضعیت' });
+      }
+    }
+  );
+
+  app.put(
+    '/api/sepidar/status-mappings',
+    requirePostgresForSepidar,
+    requireAuth,
+    requireBranchAccess,
+    requireSepidarUiPermission('master_reconcile'),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = req.branchId || extractBranchId(req) || DEFAULT_BRANCH_ID;
+        const body = req.body || {};
+        const codeGroup = String(body.codeGroup || '').trim() as SepidarStatusCodeGroup;
+        const mappedMeaning = String(body.mappedMeaning || '').trim() as SepidarMappedStatusMeaning;
+        const rawCode = String(body.rawCode ?? '').trim();
+        if (!VALID_STATUS_GROUPS.has(codeGroup) || !VALID_STATUS_MEANINGS.has(mappedMeaning) || !rawCode) {
+          res.status(400).json({ ok: false, error: 'پارامترهای نگاشت کد وضعیت نامعتبر است.' });
+          return;
+        }
+        const mapping = await upsertSepidarStatusMapping({
+          branchId,
+          codeGroup,
+          rawCode,
+          mappedMeaning,
+          labelFa: typeof body.labelFa === 'string' ? body.labelFa : '',
+          isConfirmed: Boolean(body.isConfirmed),
+          actor: req.authUser!,
+          ipAddress: getClientIp(req),
+        });
+        res.json({ ok: true, mapping });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در ذخیره نگاشت کد وضعیت' });
+      }
+    }
+  );
+
+  // 13) Monthly Sales Reconciliation Report (purely control, Rials) + control figures
+  app.get(
+    '/api/sepidar/monthly-reconciliation',
+    requirePostgresForSepidar,
+    requireAuth,
+    requireBranchAccess,
+    requireSepidarUiPermission('monthly_report'),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = req.branchId || extractBranchId(req) || DEFAULT_BRANCH_ID;
+        const month = typeof req.query.month === 'string' ? req.query.month.trim() : undefined;
+        const report = await getSepidarMonthlyReconciliation(branchId, month);
+        res.json({ ok: true, report });
+      } catch (err: any) {
+        res.status(500).json({ ok: false, error: err?.message || 'خطا در تهیه گزارش ماهانه تطبیق فروش' });
+      }
+    }
+  );
+
+  app.put(
+    '/api/sepidar/monthly-reconciliation/control',
+    requirePostgresForSepidar,
+    requireAuth,
+    requireBranchAccess,
+    requireSepidarUiPermission('monthly_report'),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = req.branchId || extractBranchId(req) || DEFAULT_BRANCH_ID;
+        const body = req.body || {};
+        const jalaliYearMonth = String(body.jalaliYearMonth || '').trim();
+        const report = await saveSepidarMonthlyControlFigures({
+          branchId,
+          jalaliYearMonth,
+          figures: body.figures || {},
+          actor: req.authUser!,
+          ipAddress: getClientIp(req),
+        });
+        res.json({ ok: true, report });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در ذخیره ارقام کنترلی ماهانه' });
+      }
+    }
+  );
+
+  // 14) Operations, errors & discrepancies log
+  app.get(
+    '/api/sepidar/errors',
+    requirePostgresForSepidar,
+    requireAuth,
+    requireBranchAccess,
+    requireSepidarUiPermission('operations_logs'),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = req.branchId || extractBranchId(req) || DEFAULT_BRANCH_ID;
+        const limit = req.query.limit ? Number(req.query.limit) : 150;
+        const errors = await listSepidarErrors(branchId, limit);
+        res.json({ ok: true, errors });
+      } catch (err: any) {
+        res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت گزارش خطاها' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/sepidar/errors/:id/resolve',
+    requirePostgresForSepidar,
+    requireAuth,
+    requireBranchAccess,
+    requireSepidarUiPermission('operations_logs'),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = req.branchId || extractBranchId(req) || DEFAULT_BRANCH_ID;
+        const errorId = Number(req.params.id);
+        if (!Number.isFinite(errorId) || errorId <= 0) {
+          res.status(400).json({ ok: false, error: 'شناسه خطا نامعتبر است.' });
+          return;
+        }
+        await resolveSepidarError(branchId, errorId, req.authUser!, getClientIp(req));
+        res.json({ ok: true });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در بستن هشدار' });
+      }
+    }
+  );
+
+  // 15) Transfer history, imported documents archive & audit log
+  app.get(
+    '/api/sepidar/transfer-history',
+    requirePostgresForSepidar,
+    requireAuth,
+    requireBranchAccess,
+    requireSepidarUiPermission('transfer_history'),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = req.branchId || extractBranchId(req) || DEFAULT_BRANCH_ID;
+        const data = await listSepidarTransferHistory(branchId);
+        res.json({ ok: true, ...data });
+      } catch (err: any) {
+        res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت سابقه انتقال‌ها و ممیزی' });
+      }
+    }
+  );
+}

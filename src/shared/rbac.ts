@@ -17,6 +17,7 @@ export type SystemTabId =
   | 'dibal_scale'
   | 'digital_menu'
   | 'online_store'
+  | 'sepidar_pos'
   | 'cloud_sync';
 
 export interface SystemSubTabDefinition {
@@ -162,6 +163,22 @@ export const SYSTEM_TABS: SystemTabDefinition[] = [
       { id: 'inventory', label: 'موجودی و سقف فروش روزانه' },
       { id: 'cafe_settings', label: 'منوی کافه (ظاهر و QR)' },
       { id: 'store_settings', label: 'تنظیمات فروشگاه و درگاه‌ها' },
+    ],
+  },
+  {
+    id: 'sepidar_pos',
+    label: 'مدیریت سرویس صندوق سپیدار',
+    subTabs: [
+      { id: 'connection', label: 'تنظیم اتصال و وضعیت سرویس' },
+      { id: 'master_queue', label: 'اطلاعات پایه و صف بررسی' },
+      { id: 'sales_docs', label: 'اسناد فروش دریافت‌شده' },
+      { id: 'purchase_docs', label: 'اسناد خرید دریافت‌شده' },
+      { id: 'treasury_docs', label: 'دریافت‌ها و پرداخت‌ها' },
+      { id: 'master_reconcile', label: 'تطبیق و تأیید اطلاعات پایه' },
+      { id: 'document_transfer', label: 'تأیید و انتقال اسناد به ERP' },
+      { id: 'operations_logs', label: 'گزارش عملیات، خطاها و مغایرت‌ها' },
+      { id: 'monthly_report', label: 'گزارش ماهانه تطبیق فروش' },
+      { id: 'transfer_history', label: 'سابقه تأییدها و انتقال به ERP' },
     ],
   },
   {

@@ -49,6 +49,7 @@ import PublicDigitalMenu from './components/PublicDigitalMenu';
 import PublicOnlineStore from './components/PublicOnlineStore';
 import { GattanBrandMark } from './components/GattanBrandMark';
 import OnlineChannelsHub from './components/OnlineChannelsHub';
+import { SepidarPosManagement } from './components/SepidarPosManagement';
 import { performDatabaseBackup } from './services/backupService';
 import { testSqlServerConnection, pushToSqlServer, pullFromSqlServer, downloadSqlServerDDLScript } from './services/sqlServerService';
 import { exportDatabaseToExcel, importExcelToDatabase, exportDibalDataToExcel, importDibalDataFromExcel } from './utils/excelService';
@@ -2569,6 +2570,7 @@ function ErpApplication({
     { id: 'expenses', label: 'هزینه‌ها و مخارج سربار', shortLabel: 'هزینه‌ها و سربار', icon: <Landmark className="h-4.5 w-4.5 shrink-0" /> },
     { id: 'dibal_scale', label: 'مدیریت ترازوی دیبال (Dibal M-525)', shortLabel: 'ترازوی دیبال', icon: <Scale className="h-4.5 w-4.5 shrink-0" /> },
     { id: 'online_store', label: 'فروش و منوی آنلاین', shortLabel: 'فروش و منوی آنلاین', icon: <ShoppingBag className="h-4.5 w-4.5 text-amber-400 shrink-0" /> },
+    { id: 'sepidar_pos', label: 'مدیریت سرویس صندوق سپیدار', shortLabel: 'سرویس صندوق سپیدار', icon: <Database className="h-4.5 w-4.5 text-cyan-400 shrink-0" /> },
     { id: 'cloud_sync', label: 'دیتابیس، کاربران و PostgreSQL', shortLabel: 'دیتابیس و کاربران', icon: <Server className="h-4.5 w-4.5 text-emerald-400 shrink-0" /> },
   ];
 
@@ -3345,6 +3347,17 @@ function ErpApplication({
               onOpenPublicShop={onOpenPublicShop}
               refreshTrigger={onlineStoreRefreshTick}
               initialSection={activeTab === 'digital_menu' ? 'cafe_settings' : 'orders'}
+            />
+          )}
+
+          {/* Isolated Sepidar POS (DbDasht_data) Service & Staging Module */}
+          {activeTab === 'sepidar_pos' && db && (
+            <SepidarPosManagement
+              currentUser={currentUser}
+              branches={branches}
+              activeBranchId={activeBranchId}
+              serverMode={serverMode}
+              onRefreshFromServer={handleRefreshStatusAndPull}
             />
           )}
 

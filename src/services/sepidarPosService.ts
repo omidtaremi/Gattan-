@@ -1,0 +1,331 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Frontend API client for the isolated Sepidar POS (DbDasht_data) integration module.
+ */
+
+import { getAuthToken, getSyncBranchId } from './postgresSyncService';
+import type {
+  SepidarAgentCashMapping,
+  SepidarAgentStockMapping,
+  SepidarAgentSummary,
+  SepidarAuditLogItem,
+  SepidarBackfillRequest,
+  SepidarCheckpointSummary,
+  SepidarDocumentTransferPreview,
+  SepidarEntityGroup,
+  SepidarEntityType,
+  SepidarErrorLogItem,
+  SepidarImportedDocumentRecord,
+  SepidarMappedStatusMeaning,
+  SepidarMonthlyControlFigures,
+  SepidarMonthlyReconciliationReport,
+  SepidarStagingRecord,
+  SepidarStatusCodeGroup,
+  SepidarStatusMappingRecord,
+  SepidarSyncRunSummary,
+  SepidarTransferHistoryItem,
+} from '../shared/sepidarPos';
+
+export interface SepidarOverviewResponse {
+  ok: true;
+  branchId: string;
+  branchName: string;
+  agents: SepidarAgentSummary[];
+  checkpoints: SepidarCheckpointSummary[];
+  countsByStatus: Record<string, number>;
+  countsByEntity: Record<string, { total: number; pending: number; transferred: number; needsReview: number }>;
+  recentRuns: SepidarSyncRunSummary[];
+  unresolvedErrorsCount: number;
+  unmappedCodesCount: number;
+}
+
+export interface SepidarErpCandidates {
+  products: Array<{ id: string; label: string; code?: string; barcode?: string }>;
+  items: Array<{ id: string; label: string; code?: string; barcode?: string }>;
+  customers: Array<{ id: string; label: string; code?: string }>;
+  suppliers: Array<{ id: string; label: string }>;
+  bankAccounts: Array<{ id: string; label: string }>;
+  posTerminals: Array<{ id: string; label: string }>;
+  cashDrawers: Array<{ id: string; label: string }>;
+  warehouses: Array<{ id: string; label: string }>;
+}
+
+export class SepidarApiError extends Error {
+  status: number;
+  postgresRequired?: boolean;
+  constructor(message: string, status: number, postgresRequired?: boolean) {
+    super(message);
+    this.status = status;
+    this.postgresRequired = postgresRequired;
+  }
+}
+
+async function sepidarFetch<T>(
+  path: string,
+  options: { method?: string; body?: unknown; branchId?: string } = {}
+): Promise<T> {
+  const token = getAuthToken();
+  const branchId = options.branchId || getSyncBranchId();
+  const headers: Record<string, string> = {
+    'X-Branch-Id': branchId,
+  };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  if (options.body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+  }
+  const res = await fetch(path, {
+    method: options.method || 'GET',
+    headers,
+    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+  });
+  const text = await res.text();
+  let json: any = null;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    throw new SepidarApiError(`پاسخ نامعتبر از سرور (HTTP ${res.status})`, res.status);
+  }
+  if (!res.ok || !json?.ok) {
+    throw new SepidarApiError(
+      json?.error || `خطای سرور (HTTP ${res.status})`,
+      res.status,
+      Boolean(json?.postgresRequired)
+    );
+  }
+  return json as T;
+}
+
+export async function fetchSepidarOverview(branchId?: string): Promise<SepidarOverviewResponse> {
+  return sepidarFetch<SepidarOverviewResponse>('/api/sepidar/overview', { branchId });
+}
+
+export async function createSepidarAgentApi(params: {
+  agentName: string;
+  branchId: string;
+  branchConfirmed?: boolean;
+  syncIntervalSec?: number;
+  syncStartDate?: string | null;
+}): Promise<{ ok: true; agent: SepidarAgentSummary; plainApiKey: string }> {
+  return sepidarFetch('/api/sepidar/agents', {
+    method: 'POST',
+    body: params,
+    branchId: params.branchId,
+  });
+}
+
+export async function rotateSepidarAgentKeyApi(
+  agentId: string,
+  branchId?: string
+): Promise<{ ok: true; agent: SepidarAgentSummary; plainApiKey: string }> {
+  return sepidarFetch(`/api/sepidar/agents/${encodeURIComponent(agentId)}/rotate-key`, {
+    method: 'POST',
+    branchId,
+  });
+}
+
+export async function updateSepidarAgentApi(
+  agentId: string,
+  payload: {
+    agentName?: string;
+    status?: 'active' | 'paused' | 'revoked';
+    branchId?: string;
+    confirmBranchChange?: boolean;
+    syncIntervalSec?: number;
+    syncStartDate?: string | null;
+    resetDocumentCheckpoints?: boolean;
+    mappedStocks?: SepidarAgentStockMapping[];
+    mappedCashes?: SepidarAgentCashMapping[];
+    requestManualSync?: boolean;
+    backfillRequest?: Omit<SepidarBackfillRequest, 'requestedBy' | 'requestedAt' | 'status'> | null;
+  },
+  branchId?: string
+): Promise<{ ok: true; agent: SepidarAgentSummary }> {
+  return sepidarFetch(`/api/sepidar/agents/${encodeURIComponent(agentId)}`, {
+    method: 'PATCH',
+    body: payload,
+    branchId,
+  });
+}
+
+export async function fetchSepidarStagingRecords(params: {
+  branchId?: string;
+  entityGroup?: SepidarEntityGroup;
+  entityType?: SepidarEntityType;
+  matchStatus?: string;
+  search?: string;
+  month?: string;
+  limit?: number;
+  offset?: number;
+}): Promise<{ ok: true; records: SepidarStagingRecord[]; total: number }> {
+  const q = new URLSearchParams();
+  if (params.entityGroup) q.set('entityGroup', params.entityGroup);
+  if (params.entityType) q.set('entityType', params.entityType);
+  if (params.matchStatus) q.set('matchStatus', params.matchStatus);
+  if (params.search) q.set('search', params.search);
+  if (params.month) q.set('month', params.month);
+  if (params.limit) q.set('limit', String(params.limit));
+  if (params.offset) q.set('offset', String(params.offset));
+  return sepidarFetch(`/api/sepidar/staging?${q.toString()}`, { branchId: params.branchId });
+}
+
+export async function recomputeSepidarMatchesApi(
+  branchId?: string
+): Promise<{ ok: true; updatedMasterCount: number; updatedDocCount: number }> {
+  return sepidarFetch('/api/sepidar/staging/recompute-matches', {
+    method: 'POST',
+    branchId,
+  });
+}
+
+export async function fetchSepidarErpCandidates(
+  branchId?: string
+): Promise<{ ok: true; candidates: SepidarErpCandidates }> {
+  return sepidarFetch('/api/sepidar/erp-candidates', { branchId });
+}
+
+export async function applySepidarMasterDecisionApi(params: {
+  stagingId: string;
+  action: 'approve_create' | 'approve_update' | 'link_existing' | 'reject';
+  erpRecordId?: string;
+  erpEntityType?: string;
+  rejectReason?: string;
+  branchId?: string;
+}): Promise<{ ok: true; record: SepidarStagingRecord; erpRecordId?: string; message: string }> {
+  return sepidarFetch('/api/sepidar/master/decision', {
+    method: 'POST',
+    body: {
+      stagingId: params.stagingId,
+      action: params.action,
+      erpRecordId: params.erpRecordId,
+      erpEntityType: params.erpEntityType,
+      rejectReason: params.rejectReason,
+    },
+    branchId: params.branchId,
+  });
+}
+
+export async function previewSepidarDocumentTransferApi(
+  stagingIds: string[],
+  branchId?: string
+): Promise<{ ok: true; preview: SepidarDocumentTransferPreview }> {
+  return sepidarFetch('/api/sepidar/documents/preview', {
+    method: 'POST',
+    body: { stagingIds },
+    branchId,
+  });
+}
+
+export async function approveSepidarDocumentTransferApi(params: {
+  stagingIds: string[];
+  allowDuplicateWarnings?: boolean;
+  notes?: string;
+  branchId?: string;
+}): Promise<{
+  ok: true;
+  transferBatchId: string;
+  transferredCount: number;
+  skippedCount: number;
+  totalNetRial: number;
+  message: string;
+}> {
+  return sepidarFetch('/api/sepidar/documents/approve-transfer', {
+    method: 'POST',
+    body: {
+      stagingIds: params.stagingIds,
+      allowDuplicateWarnings: params.allowDuplicateWarnings,
+      notes: params.notes,
+    },
+    branchId: params.branchId,
+  });
+}
+
+export async function rejectSepidarStagingRecordApi(
+  stagingId: string,
+  reason: string,
+  branchId?: string
+): Promise<{ ok: true; record: SepidarStagingRecord }> {
+  return sepidarFetch(`/api/sepidar/staging/${encodeURIComponent(stagingId)}/reject`, {
+    method: 'POST',
+    body: { reason },
+    branchId,
+  });
+}
+
+export async function fetchSepidarStatusMappings(
+  branchId?: string
+): Promise<{ ok: true; mappings: SepidarStatusMappingRecord[] }> {
+  return sepidarFetch('/api/sepidar/status-mappings', { branchId });
+}
+
+export async function saveSepidarStatusMappingApi(params: {
+  codeGroup: SepidarStatusCodeGroup;
+  rawCode: string;
+  mappedMeaning: SepidarMappedStatusMeaning;
+  labelFa?: string;
+  isConfirmed: boolean;
+  branchId?: string;
+}): Promise<{ ok: true; mapping: SepidarStatusMappingRecord }> {
+  return sepidarFetch('/api/sepidar/status-mappings', {
+    method: 'PUT',
+    body: {
+      codeGroup: params.codeGroup,
+      rawCode: params.rawCode,
+      mappedMeaning: params.mappedMeaning,
+      labelFa: params.labelFa,
+      isConfirmed: params.isConfirmed,
+    },
+    branchId: params.branchId,
+  });
+}
+
+export async function fetchSepidarMonthlyReconciliation(
+  month?: string,
+  branchId?: string
+): Promise<{ ok: true; report: SepidarMonthlyReconciliationReport }> {
+  const q = month ? `?month=${encodeURIComponent(month)}` : '';
+  return sepidarFetch(`/api/sepidar/monthly-reconciliation${q}`, { branchId });
+}
+
+export async function saveSepidarMonthlyControlFiguresApi(params: {
+  jalaliYearMonth: string;
+  figures: Partial<SepidarMonthlyControlFigures>;
+  branchId?: string;
+}): Promise<{ ok: true; report: SepidarMonthlyReconciliationReport }> {
+  return sepidarFetch('/api/sepidar/monthly-reconciliation/control', {
+    method: 'PUT',
+    body: {
+      jalaliYearMonth: params.jalaliYearMonth,
+      figures: params.figures,
+    },
+    branchId: params.branchId,
+  });
+}
+
+export async function fetchSepidarErrors(
+  branchId?: string
+): Promise<{ ok: true; errors: SepidarErrorLogItem[] }> {
+  return sepidarFetch('/api/sepidar/errors', { branchId });
+}
+
+export async function resolveSepidarErrorApi(
+  errorId: number,
+  branchId?: string
+): Promise<{ ok: true }> {
+  return sepidarFetch(`/api/sepidar/errors/${errorId}/resolve`, {
+    method: 'POST',
+    branchId,
+  });
+}
+
+export async function fetchSepidarTransferHistory(branchId?: string): Promise<{
+  ok: true;
+  history: SepidarTransferHistoryItem[];
+  importedDocuments: SepidarImportedDocumentRecord[];
+  auditLogs: SepidarAuditLogItem[];
+}> {
+  return sepidarFetch('/api/sepidar/transfer-history', { branchId });
+}

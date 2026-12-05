@@ -1,0 +1,1296 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Shared Sepidar POS (DbDasht_data) Integration Domain Contract,
+ * Strict Field Allowlists, Sensitive-Field Masking, Status Code Mapping,
+ * and Jalali Calendar Utilities (Zero Rial/Toman Conversion — All Amounts in Rials).
+ */
+
+export const SEPIDAR_SOURCE_SYSTEM = 'sepidar' as const;
+export const SEPIDAR_DEFAULT_DB_NAME = 'DbDasht_data' as const;
+export const SEPIDAR_MAX_BATCH_SIZE = 500;
+
+export type SepidarMasterEntityType =
+  | 'item'
+  | 'party'
+  | 'bank'
+  | 'bank_account'
+  | 'pos'
+  | 'cash'
+  | 'stock'
+  | 'payment_type';
+
+export type SepidarDocumentEntityType =
+  | 'sale_invoice'
+  | 'purchase_invoice'
+  | 'receipt'
+  | 'payment';
+
+export type SepidarEntityType = SepidarMasterEntityType | SepidarDocumentEntityType;
+
+export type SepidarEntityGroup = 'master' | 'document';
+
+export type SepidarMatchStatus =
+  | 'new'
+  | 'matched'
+  | 'conflict'
+  | 'needs_review'
+  | 'rejected'
+  | 'approved'
+  | 'transferred'
+  | 'updated_after_transfer';
+
+export type SepidarSuggestedAction =
+  | 'create_new'
+  | 'link_existing'
+  | 'update_existing'
+  | 'manual_review'
+  | 'reject';
+
+export type SepidarStatusCodeGroup =
+  | 'sale_state'
+  | 'sale_type'
+  | 'purchase_state'
+  | 'purchase_type'
+  | 'receipt_state'
+  | 'receipt_type'
+  | 'payment_state'
+  | 'payment_type'
+  | 'voucher_type';
+
+export type SepidarMappedStatusMeaning =
+  | 'unmapped'
+  | 'draft'
+  | 'confirmed'
+  | 'cancelled'
+  | 'returned'
+  | 'ignored';
+
+export const SEPIDAR_MASTER_ENTITY_TYPES: SepidarMasterEntityType[] = [
+  'item',
+  'party',
+  'bank',
+  'bank_account',
+  'pos',
+  'cash',
+  'stock',
+  'payment_type',
+];
+
+export const SEPIDAR_DOCUMENT_ENTITY_TYPES: SepidarDocumentEntityType[] = [
+  'sale_invoice',
+  'purchase_invoice',
+  'receipt',
+  'payment',
+];
+
+export const SEPIDAR_ALL_ENTITY_TYPES: SepidarEntityType[] = [
+  ...SEPIDAR_MASTER_ENTITY_TYPES,
+  ...SEPIDAR_DOCUMENT_ENTITY_TYPES,
+];
+
+export const SEPIDAR_ENTITY_LABELS_FA: Record<SepidarEntityType, string> = {
+  item: 'کالاها (POS.Item)',
+  party: 'مشتریان و تأمین‌کنندگان (POS.Party)',
+  bank: 'بانک‌ها (POS.Bank)',
+  bank_account: 'حساب‌های بانکی (POS.BankAccount)',
+  pos: 'کارت‌خوان‌ها (POS.POS)',
+  cash: 'صندوق‌های نقدی (POS.Cash)',
+  stock: 'انبارها / Stock (POS.Stock)',
+  payment_type: 'انواع پرداخت سپیدار (POS.PaymentType)',
+  sale_invoice: 'اسناد فروش (POS.SaleInvoice)',
+  purchase_invoice: 'اسناد خرید (POS.PurchaseInvoice)',
+  receipt: 'اسناد دریافت و تسویه (POS.Receipt)',
+  payment: 'اسناد پرداخت (POS.Payment)',
+};
+
+export const SEPIDAR_MATCH_STATUS_LABELS_FA: Record<SepidarMatchStatus, string> = {
+  new: 'جدید',
+  matched: 'تطبیق‌شده',
+  conflict: 'متعارض',
+  needs_review: 'نیازمند بررسی',
+  rejected: 'ردشده',
+  approved: 'تأییدشده',
+  transferred: 'منتقل‌شده به ERP',
+  updated_after_transfer: 'ویرایش جدید پس از انتقال',
+};
+
+export const SEPIDAR_STATUS_GROUP_LABELS_FA: Record<SepidarStatusCodeGroup, string> = {
+  sale_state: 'وضعیت فاکتور فروش (SaleInvoice.State)',
+  sale_type: 'نوع فروش (SaleInvoice.SaleType)',
+  purchase_state: 'وضعیت فاکتور خرید (PurchaseInvoice.State)',
+  purchase_type: 'نوع خرید (PurchaseInvoice.Type)',
+  receipt_state: 'وضعیت سند دریافت (Receipt.State)',
+  receipt_type: 'نوع سند دریافت (Receipt.Type)',
+  payment_state: 'وضعیت سند پرداخت (Payment.State)',
+  payment_type: 'نوع سند پرداخت (Payment.Type)',
+  voucher_type: 'نوع سند تسویه (PartySettlementItem.VoucherType)',
+};
+
+export const SEPIDAR_MAPPED_MEANING_LABELS_FA: Record<SepidarMappedStatusMeaning, string> = {
+  unmapped: 'نگاشت‌نشده (نیازمند بررسی)',
+  draft: 'پیش‌نویس',
+  confirmed: 'قطعی / معتبر',
+  cancelled: 'ابطال‌شده',
+  returned: 'مرجوعی',
+  ignored: 'نادیده گرفته‌شده',
+};
+
+/**
+ * Explicit allowlist of permitted fields per Sepidar entity type.
+ * Any field NOT listed here is strictly stripped before staging persistence.
+ * Sensitive device fields (PassPhrase, IPAddress, COMName, PortNumber) are strictly forbidden.
+ */
+export const SEPIDAR_FORBIDDEN_FIELDS = new Set<string>([
+  'PassPhrase',
+  'passPhrase',
+  'pass_phrase',
+  'IPAddress',
+  'ipAddress',
+  'ip_address',
+  'COMName',
+  'comName',
+  'com_name',
+  'PortNumber',
+  'portNumber',
+  'port_number',
+  'Password',
+  'password',
+  'Secret',
+  'secret',
+  'Creator',
+  'LastModifier',
+  'Version',
+  'RowVersion',
+]);
+
+export const SEPIDAR_ALLOWED_FIELDS: Record<SepidarEntityType, readonly string[]> = {
+  item: [
+    'ItemID',
+    'Code',
+    'Title',
+    'BarCode',
+    'IranCode',
+    'UnitRef',
+    'IsActive',
+    'TaxPercent',
+    'DutyPercent',
+    'Description',
+    'LastModificationDate',
+  ],
+  party: [
+    'PartyId',
+    'Type',
+    'Code',
+    'Name',
+    'LastName',
+    'EconomicCode',
+    'IdentificationCode',
+    'Email',
+    'IsActive',
+    'IsVendor',
+    'IsCustomer',
+    'DLRef',
+    'CustomerCredit',
+    'LastModificationDate',
+    'Phones', // sanitized array of POS.PartyPhone allowlisted fields
+  ],
+  bank: ['BankId', 'Code', 'Title', 'LastModificationDate'],
+  bank_account: [
+    'BankAccountID',
+    'BankRef',
+    'BankBranchCode',
+    'BankBranchTitle',
+    'AccountNumberMasked',
+    'AccountNumberHash',
+    'Owner',
+    'Active',
+    'LastModificationDate',
+  ],
+  pos: [
+    'POSId',
+    'BankAccountRef',
+    'TerminalNumber',
+    'SerialNumber',
+    'AcceptorNumber',
+    'Active',
+    'IsDefault',
+    'LastModificationDate',
+  ],
+  cash: ['CashId', 'Title', 'IsActive', 'LastModificationDate'],
+  stock: ['StockID', 'Code', 'Title', 'IsMain', 'LastModificationDate'],
+  payment_type: ['PaymentTypeId', 'Title', 'Code', 'PaymentTypeCategoryRef', 'AccountSLRef'],
+  sale_invoice: [
+    'SaleInvoiceID',
+    'Date',
+    'Number',
+    'PartyRef',
+    'StockRef',
+    'SaleType',
+    'TotalPrice',
+    'TotalDiscount',
+    'TotalLoyaltyDiscount',
+    'TotalTax',
+    'TotalDuty',
+    'TotalNetPrice',
+    'ChangeReduction',
+    'RemainingPrice',
+    'State',
+    'IsReturn',
+    'FiscalPeriodRef',
+    'SellerPartyRef',
+    'SettlementValue',
+    'IsEdited',
+    'OriginalSaleInvoiceRef',
+    'IsSettled',
+    'Description',
+    'PartyRealName',
+    'PartyPhone',
+    'LastModificationDate',
+    'Guid',
+    'Items',
+  ],
+  purchase_invoice: [
+    'PurchaseInvoiceID',
+    'Date',
+    'Number',
+    'PartyRef',
+    'StockRef',
+    'Type',
+    'TotalPrice',
+    'TotalDiscount',
+    'TotalTax',
+    'TotalDuty',
+    'TotalNetPrice',
+    'RemainingPrice',
+    'State',
+    'IsReturn',
+    'FiscalPeriodRef',
+    'InvoiceNumber',
+    'IsEdited',
+    'OriginalPurchaseInvoiceRef',
+    'IsSettled',
+    'Description',
+    'PartyRealName',
+    'PartyPhone',
+    'LastModificationDate',
+    'Items',
+  ],
+  receipt: [
+    'ReceiptID',
+    'Number',
+    'Type',
+    'State',
+    'PartyRef',
+    'FiscalPeriodRef',
+    'Date',
+    'Cash',
+    'CashDiscount',
+    'Total',
+    'CashRef',
+    'OtherPartyName',
+    'IsSettled',
+    'BankAccountRef',
+    'LastModificationDate',
+    'PosItems',
+    'BankReceiptItems',
+    'Settlements',
+  ],
+  payment: [
+    'PaymentID',
+    'Number',
+    'Type',
+    'State',
+    'FiscalPeriodRef',
+    'PartyRef',
+    'Date',
+    'Cash',
+    'CashDiscount',
+    'Total',
+    'CashRef',
+    'OtherPartyName',
+    'BankAccountRef',
+    'IsSettled',
+    'TransmitReceiptRef',
+    'CashierRef',
+    'LastModificationDate',
+    'ChequeItems',
+    'DraftItems',
+    'HasUnverifiedAuxItems',
+  ],
+};
+
+export const SEPIDAR_CHILD_ALLOWED_FIELDS = {
+  party_phone: ['PartyPhoneId', 'PartyRef', 'Phone', 'Type', 'IsMain'] as const,
+  sale_invoice_item: [
+    'SaleInvoiceItemID',
+    'SaleInvoiceRef',
+    'IsReturn',
+    'RowNumber',
+    'ItemRef',
+    'Quantity',
+    'ScaleQuantity',
+    'Fee',
+    'Price',
+    'Discount',
+    'LoyaltyDiscount',
+    'Tax',
+    'Duty',
+    'NetPrice',
+    'PurchasePrice',
+    'Description',
+    'StockRef',
+    'ItemSubUnitRef',
+    'VoucherItemQuantity',
+    'ScaleInvoiceBarcode',
+    'PercentageDiscount',
+  ] as const,
+  purchase_invoice_item: [
+    'PurchaseInvoiceItemID',
+    'PurchaseInvoiceRef',
+    'IsReturn',
+    'RowNumber',
+    'ItemRef',
+    'Quantity',
+    'Fee',
+    'Price',
+    'Discount',
+    'Tax',
+    'Duty',
+    'Description',
+    'TransportPrice',
+    'TransportTax',
+    'TransportDuty',
+    'StockRef',
+    'ItemSubUnitRef',
+    'VoucherItemQuantity',
+    'MainUnitFee',
+    'NetPrice',
+    'TotalPrice',
+  ] as const,
+  receipt_pos_item: [
+    'ReceiptPOSItemID',
+    'ReceiptRef',
+    'POSRef',
+    'Amount',
+    'TransactionNumber',
+  ] as const,
+  receipt_bank_item: [
+    'ReceiptBankReceiptItemID',
+    'ReceiptRef',
+    'BankAccountRef',
+    'Number',
+    'Date',
+    'Amount',
+  ] as const,
+  party_settlement: [
+    'PartySettlementID',
+    'ReceiptRef',
+    'SaleInvoiceRef',
+    'TotalAmount',
+    'RemainingSettlementAmount',
+    'State',
+    'FiscalPeriodRef',
+    'Items',
+  ] as const,
+  party_settlement_item: [
+    'PartySettlementItemID',
+    'PartySettlementRef',
+    'SaleInvoiceRef',
+    'Amount',
+    'RemainingAmount',
+    'VoucherType',
+  ] as const,
+};
+
+export interface SepidarAgentStockMapping {
+  stockId: string;
+  code?: string;
+  title?: string;
+  isMain?: boolean;
+  erpWarehouseId?: string;
+}
+
+export interface SepidarAgentCashMapping {
+  cashId: string;
+  title?: string;
+  erpCashDrawerId?: string;
+}
+
+export interface SepidarBackfillRequest {
+  fromDate: string; // YYYY-MM-DD (Gregorian)
+  toDate: string;   // YYYY-MM-DD (Gregorian)
+  entityTypes: SepidarDocumentEntityType[];
+  requestedBy: string;
+  requestedAt: string;
+  status: 'pending' | 'running' | 'completed' | 'failed';
+  completedAt?: string;
+  message?: string;
+}
+
+export interface SepidarAgentSummary {
+  agentId: string;
+  agentName: string;
+  branchId: string;
+  branchName?: string;
+  branchConfirmed: boolean;
+  sourceSystem: 'sepidar';
+  sourceDbName: string;
+  apiKeyPrefix: string;
+  keyRotatedAt: string;
+  status: 'active' | 'paused' | 'revoked' | 'pending_branch';
+  mappedStocks: SepidarAgentStockMapping[];
+  mappedCashes: SepidarAgentCashMapping[];
+  sqlServerStatus: 'connected' | 'error' | 'unknown';
+  sqlServerMessage?: string;
+  erpConnectionStatus: 'connected' | 'error' | 'unknown';
+  agentVersion?: string;
+  hostname?: string;
+  syncIntervalSec: number;
+  syncStartDate?: string | null; // YYYY-MM-DD (Gregorian SQL Date) — documents before this date are skipped
+  online: boolean;
+  lastSeenAt?: string | null;
+  lastSuccessfulSyncAt?: string | null;
+  lastError?: string | null;
+  forceSyncRequestedAt?: string | null;
+  backfillRequest?: SepidarBackfillRequest | null;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SepidarCheckpointSummary {
+  agentId: string;
+  branchId: string;
+  entityType: SepidarEntityType;
+  lastModDate?: string | null;
+  lastSourceId?: string | null;
+  lastDocDate?: string | null;
+  lastBatchId?: string | null;
+  totalReceived: number;
+  lastSyncedAt?: string | null;
+}
+
+export interface SepidarSyncRunSummary {
+  runId: string;
+  batchId: string;
+  agentId: string;
+  branchId: string;
+  sourceDbName: string;
+  entityType: SepidarEntityType;
+  mode: 'incremental' | 'backfill' | 'manual';
+  status: 'running' | 'completed' | 'partial' | 'failed';
+  receivedCount: number;
+  insertedCount: number;
+  updatedCount: number;
+  duplicateCount: number;
+  conflictCount: number;
+  errorCount: number;
+  errorSummary?: string | null;
+  startedAt: string;
+  finishedAt?: string | null;
+}
+
+export interface SepidarFieldDiffItem {
+  field: string;
+  labelFa: string;
+  sourceValue: string;
+  erpValue: string;
+}
+
+export interface SepidarDuplicateCandidate {
+  erpRecordId: string;
+  invoiceNumber?: string;
+  dateStr?: string;
+  amountRial?: number;
+  reason: string;
+  confidence: 'high' | 'medium';
+}
+
+export interface SepidarStagingRecord {
+  id: string;
+  sourceSystem: 'sepidar';
+  sourceDbName: string;
+  agentId: string;
+  branchId: string;
+  entityGroup: SepidarEntityGroup;
+  entityType: SepidarEntityType;
+  sourceId: string;
+  sourceParentId?: string | null;
+  sourceModDate?: string | null;
+  docDate?: string | null;
+  jalaliDate?: string | null;
+  jalaliYearMonth?: string | null;
+  docNumber?: string | null;
+  rawStateCode?: string | null;
+  rawTypeCode?: string | null;
+  rawSaleTypeCode?: string | null;
+  rawVoucherTypeCode?: string | null;
+  isReturn: boolean;
+  isActiveInSource?: boolean | null;
+  totalAmountRial: number;
+  netAmountRial: number;
+  payload: Record<string, any>;
+  payloadHash: string;
+  versionNo: number;
+  changeHistory: Array<{
+    versionNo: number;
+    receivedAt: string;
+    payloadHash: string;
+    note?: string;
+  }>;
+  matchStatus: SepidarMatchStatus;
+  matchReason?: string | null;
+  suggestedAction?: SepidarSuggestedAction | null;
+  suggestedErpId?: string | null;
+  suggestedErpLabel?: string | null;
+  erpEntityType?: string | null;
+  erpRecordId?: string | null;
+  diffSummary: SepidarFieldDiffItem[];
+  validationErrors: string[];
+  duplicateCandidates: SepidarDuplicateCandidate[];
+  receivedAt: string;
+  updatedAt: string;
+  approvedAt?: string | null;
+  approvedBy?: string | null;
+  transferredAt?: string | null;
+  transferredBy?: string | null;
+  transferResult?: string | null;
+  rejectedReason?: string | null;
+}
+
+export interface SepidarStatusMappingRecord {
+  branchId: string;
+  codeGroup: SepidarStatusCodeGroup;
+  rawCode: string;
+  mappedMeaning: SepidarMappedStatusMeaning;
+  labelFa: string;
+  isConfirmed: boolean;
+  updatedBy?: string | null;
+  updatedAt?: string | null;
+  observedCount?: number;
+}
+
+export interface SepidarDocumentTransferPreview {
+  branchId: string;
+  totalSelected: number;
+  eligibleCount: number;
+  blockedCount: number;
+  grossAmountRial: number;
+  discountAmountRial: number;
+  taxDutyAmountRial: number;
+  netAmountRial: number;
+  returnAmountRial: number;
+  returnCount: number;
+  duplicateWarningCount: number;
+  affectsInventory: false;
+  affectsTreasury: false;
+  safetyNoticeFa: string;
+  eligibleIds: string[];
+  blockedItems: Array<{
+    id: string;
+    entityType: SepidarDocumentEntityType;
+    sourceId: string;
+    docNumber?: string | null;
+    reasons: string[];
+  }>;
+  duplicateWarnings: Array<{
+    id: string;
+    sourceId: string;
+    docNumber?: string | null;
+    candidates: SepidarDuplicateCandidate[];
+  }>;
+}
+
+export interface SepidarMonthlyControlFigures {
+  branchId: string;
+  jalaliYearMonth: string;
+  posInvoiceCount?: number | null;
+  posGrossSalesRial?: number | null;
+  posDiscountRial?: number | null;
+  posTaxDutyRial?: number | null;
+  posNetSalesRial?: number | null;
+  posReturnsRial?: number | null;
+  posCashReceiptsRial?: number | null;
+  posCardReceiptsRial?: number | null;
+  posBankReceiptsRial?: number | null;
+  notes?: string;
+  updatedBy?: string | null;
+  updatedAt?: string | null;
+}
+
+export interface SepidarMonthlyReconciliationReport {
+  branchId: string;
+  branchName: string;
+  jalaliYearMonth: string;
+  availableMonths: string[];
+  computed: {
+    confirmedInvoiceCount: number;
+    grossSalesRial: number;
+    discountRial: number;
+    taxAndDutyRial: number;
+    netSalesRial: number;
+    returnsCount: number;
+    returnsRial: number;
+    cashReceiptsRial: number;
+    posCardReceiptsRial: number;
+    bankReceiptsRial: number;
+    remainingUnsettledRial: number;
+    needsReviewCount: number;
+    needsReviewAmountRial: number;
+    transferredCount: number;
+  };
+  controlFigures: SepidarMonthlyControlFigures | null;
+  variances: {
+    invoiceCountDiff: number | null;
+    grossSalesDiffRial: number | null;
+    discountDiffRial: number | null;
+    taxDutyDiffRial: number | null;
+    netSalesDiffRial: number | null;
+    returnsDiffRial: number | null;
+    cashReceiptsDiffRial: number | null;
+    cardReceiptsDiffRial: number | null;
+    bankReceiptsDiffRial: number | null;
+  };
+}
+
+export interface SepidarTransferHistoryItem {
+  id: string;
+  branchId: string;
+  transferBatchId: string;
+  transferScope: 'master' | 'document';
+  entityType: string;
+  recordCount: number;
+  totalAmountRial: number;
+  summary: Record<string, any>;
+  approvedBy: string;
+  approvedAt: string;
+  notes: string;
+}
+
+export interface SepidarImportedDocumentRecord {
+  id: string;
+  stagingRecordId: string;
+  branchId: string;
+  agentId: string;
+  sourceSystem: 'sepidar';
+  sourceDbName: string;
+  docType: SepidarDocumentEntityType;
+  sourceId: string;
+  docNumber?: string | null;
+  docDate?: string | null;
+  jalaliDate?: string | null;
+  jalaliYearMonth?: string | null;
+  isReturn: boolean;
+  mappedStatus: string;
+  rawStateCode?: string | null;
+  totalAmountRial: number;
+  netAmountRial: number;
+  resolvedRefs: Record<string, any>;
+  documentSnapshot: Record<string, any>;
+  affectsInventory: boolean;
+  affectsTreasury: boolean;
+  approvedBy: string;
+  approvedAt: string;
+  transferBatchId: string;
+}
+
+export interface SepidarErrorLogItem {
+  id: number;
+  branchId: string;
+  agentId?: string | null;
+  runId?: string | null;
+  entityType?: string | null;
+  sourceId?: string | null;
+  severity: 'info' | 'warning' | 'error';
+  errorCode: string;
+  errorMessage: string;
+  details: Record<string, any>;
+  resolved: boolean;
+  createdAt: string;
+}
+
+export interface SepidarAuditLogItem {
+  id: number;
+  branchId: string;
+  agentId?: string | null;
+  actorUserId?: string | null;
+  actorUsername: string;
+  action: string;
+  entityType?: string | null;
+  targetId?: string | null;
+  details: Record<string, any>;
+  ipAddress?: string | null;
+  createdAt: string;
+}
+
+export function isSepidarEntityType(val: string): val is SepidarEntityType {
+  return (SEPIDAR_ALL_ENTITY_TYPES as string[]).includes(val);
+}
+
+export function getSepidarEntityGroup(entityType: SepidarEntityType): SepidarEntityGroup {
+  return (SEPIDAR_MASTER_ENTITY_TYPES as string[]).includes(entityType) ? 'master' : 'document';
+}
+
+/**
+ * Masks bank account or card numbers so full numbers are never displayed in staging tables, reports, or logs.
+ */
+export function maskSensitiveAccountNumber(raw: unknown): string {
+  const digits = String(raw ?? '').replace(/\s+/g, '').trim();
+  if (!digits) return '';
+  if (digits.length <= 4) return '****';
+  if (digits.length <= 8) {
+    return `${digits.slice(0, 2)}${'*'.repeat(digits.length - 4)}${digits.slice(-2)}`;
+  }
+  return `${digits.slice(0, 4)}${'*'.repeat(Math.max(4, digits.length - 8))}${digits.slice(-4)}`;
+}
+
+/**
+ * Normalizes a monetary value strictly as Rial integer (NO division or multiplication by 10).
+ */
+export function toRialInteger(val: unknown): number {
+  if (val === null || val === undefined || val === '') return 0;
+  const num = Number(val);
+  if (!Number.isFinite(num)) return 0;
+  return Math.round(num);
+}
+
+export function toFiniteNumber(val: unknown, fallback = 0): number {
+  if (val === null || val === undefined || val === '') return fallback;
+  const num = Number(val);
+  return Number.isFinite(num) ? num : fallback;
+}
+
+export function cleanOptionalString(val: unknown, maxLen = 500): string | null {
+  if (val === null || val === undefined) return null;
+  const str = String(val).trim();
+  if (!str) return null;
+  return str.slice(0, maxLen);
+}
+
+/**
+ * Converts a Gregorian ISO date string (e.g. "2026-04-12T10:20:00") to Jalali YYYY/MM/DD & YYYY-MM
+ * using standard Jalali calendar conversion (zero external dependency, works identically on server & browser).
+ */
+export function gregorianToJalali(gy: number, gm: number, gd: number): { jy: number; jm: number; jd: number } {
+  const g_d_m = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+  let jy = gy <= 1600 ? 0 : 979;
+  let gy2 = gy <= 1600 ? gy - 621 : gy - 1600;
+  const gy3 = gm > 2 ? gy2 + 1 : gy2;
+  let days =
+    365 * gy2 +
+    Math.floor((gy3 + 3) / 4) -
+    Math.floor((gy3 + 99) / 100) +
+    Math.floor((gy3 + 399) / 400) -
+    80 +
+    gd +
+    g_d_m[gm - 1];
+  jy += 33 * Math.floor(days / 12053);
+  days %= 12053;
+  jy += 4 * Math.floor(days / 1461);
+  days %= 1461;
+  if (days > 365) {
+    jy += Math.floor((days - 1) / 365);
+    days = (days - 1) % 365;
+  }
+  const jm = days < 186 ? 1 + Math.floor(days / 31) : 7 + Math.floor((days - 186) / 30);
+  const jd = 1 + (days < 186 ? days % 31 : (days - 186) % 30);
+  return { jy, jm, jd };
+}
+
+/**
+ * Converts a Jalali date (e.g. 1405, 1, 1) to Gregorian (2026, 3, 21).
+ */
+export function jalaliToGregorian(jy: number, jm: number, jd: number): { gy: number; gm: number; gd: number } {
+  let gy = jy <= 979 ? 621 : 1600;
+  let jy2 = jy <= 979 ? jy : jy - 979;
+  let days =
+    365 * jy2 +
+    Math.floor(jy2 / 33) * 8 +
+    Math.floor(((jy2 % 33) + 3) / 4) +
+    78 +
+    jd +
+    (jm < 7 ? (jm - 1) * 31 : (jm - 7) * 30 + 186);
+  gy += 400 * Math.floor(days / 146097);
+  days %= 146097;
+  if (days > 36524) {
+    gy += 100 * Math.floor(--days / 36524);
+    days %= 36524;
+    if (days >= 365) days++;
+  }
+  gy += 4 * Math.floor(days / 1461);
+  days %= 1461;
+  if (days > 365) {
+    gy += Math.floor((days - 1) / 365);
+    days = (days - 1) % 365;
+  }
+  let gd = days + 1;
+  const isLeap = (gy % 4 === 0 && gy % 100 !== 0) || gy % 400 === 0;
+  const salA = [0, 31, isLeap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  let gm = 1;
+  while (gm <= 12 && gd > salA[gm]) {
+    gd -= salA[gm];
+    gm++;
+  }
+  return { gy, gm, gd };
+}
+
+function toAsciiDigits(raw: string): string {
+  return raw
+    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660));
+}
+
+/**
+ * Parses either a Jalali date (1405/01/01 or 1405-01-01) or Gregorian date (2026-03-21)
+ * into a canonical Gregorian ISO YYYY-MM-DD string suitable for SQL Server Date filtering.
+ * Returns null if input is empty; throws if malformed.
+ */
+export function normalizeSyncStartDate(raw: unknown): string | null {
+  if (raw === null || raw === undefined) return null;
+  const s = toAsciiDigits(String(raw)).trim();
+  if (!s) return null;
+
+  const jalaliMatch = s.match(/^(1[34]\d{2})[/-](\d{1,2})[/-](\d{1,2})$/);
+  if (jalaliMatch) {
+    const jy = Number(jalaliMatch[1]);
+    const jm = Number(jalaliMatch[2]);
+    const jd = Number(jalaliMatch[3]);
+    if (jm < 1 || jm > 12 || jd < 1 || jd > 31 || (jm > 6 && jd > 30)) {
+      throw new Error('تاریخ شمسی واردشده نامعتبر است (مثال معتبر: 1405/01/01).');
+    }
+    const { gy, gm, gd } = jalaliToGregorian(jy, jm, jd);
+    return `${String(gy).padStart(4, '0')}-${String(gm).padStart(2, '0')}-${String(gd).padStart(2, '0')}`;
+  }
+
+  const gregMatch = s.match(/^(20\d{2}|19\d{2})[/-](\d{1,2})[/-](\d{1,2})$/);
+  if (gregMatch) {
+    const gy = Number(gregMatch[1]);
+    const gm = Number(gregMatch[2]);
+    const gd = Number(gregMatch[3]);
+    const dt = new Date(Date.UTC(gy, gm - 1, gd));
+    if (dt.getUTCFullYear() !== gy || dt.getUTCMonth() !== gm - 1 || dt.getUTCDate() !== gd) {
+      throw new Error('تاریخ میلادی واردشده نامعتبر است (مثال معتبر: 2026-03-21).');
+    }
+    return `${String(gy).padStart(4, '0')}-${String(gm).padStart(2, '0')}-${String(gd).padStart(2, '0')}`;
+  }
+
+  throw new Error('فرمت تاریخ شروع معتبر نیست (مثال شمسی: 1405/01/01 یا میلادی: 2026-03-21).');
+}
+
+export function formatSyncStartDateDualFa(isoDate?: string | null): {
+  jalali: string;
+  gregorian: string;
+} | null {
+  if (!isoDate) return null;
+  const m = String(isoDate).trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!m) return null;
+  const { jy, jm, jd } = gregorianToJalali(Number(m[1]), Number(m[2]), Number(m[3]));
+  return {
+    jalali: `${jy}/${String(jm).padStart(2, '0')}/${String(jd).padStart(2, '0')}`,
+    gregorian: `${m[1]}-${m[2]}-${m[3]}`,
+  };
+}
+
+export function extractJalaliDateInfo(rawDate: unknown): {
+  jalaliDate: string | null;
+  jalaliYearMonth: string | null;
+} {
+  const s = String(rawDate ?? '').trim();
+  if (!s) return { jalaliDate: null, jalaliYearMonth: null };
+  // Already Jalali YYYY/MM/DD or YYYY-MM-DD (13xx or 14xx)
+  const jMatch = s.match(/^(1[34]\d{2})[/-](\d{1,2})[/-](\d{1,2})/);
+  if (jMatch) {
+    const jy = jMatch[1];
+    const jm = jMatch[2].padStart(2, '0');
+    const jd = jMatch[3].padStart(2, '0');
+    return {
+      jalaliDate: `${jy}/${jm}/${jd}`,
+      jalaliYearMonth: `${jy}-${jm}`,
+    };
+  }
+  // Gregorian YYYY-MM-DD...
+  const gMatch = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (gMatch) {
+    const gy = Number(gMatch[1]);
+    const gm = Number(gMatch[2]);
+    const gd = Number(gMatch[3]);
+    if (gy >= 1900 && gm >= 1 && gm <= 12 && gd >= 1 && gd <= 31) {
+      const { jy, jm, jd } = gregorianToJalali(gy, gm, gd);
+      const jmStr = String(jm).padStart(2, '0');
+      const jdStr = String(jd).padStart(2, '0');
+      return {
+        jalaliDate: `${jy}/${jmStr}/${jdStr}`,
+        jalaliYearMonth: `${jy}-${jmStr}`,
+      };
+    }
+  }
+  const parsed = new Date(s);
+  if (!Number.isNaN(parsed.getTime())) {
+    const { jy, jm, jd } = gregorianToJalali(
+      parsed.getUTCFullYear(),
+      parsed.getUTCMonth() + 1,
+      parsed.getUTCDate()
+    );
+    const jmStr = String(jm).padStart(2, '0');
+    const jdStr = String(jd).padStart(2, '0');
+    return {
+      jalaliDate: `${jy}/${jmStr}/${jdStr}`,
+      jalaliYearMonth: `${jy}-${jmStr}`,
+    };
+  }
+  return { jalaliDate: null, jalaliYearMonth: null };
+}
+
+function pickAllowed(
+  raw: Record<string, unknown>,
+  allowedFields: readonly string[]
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const key of allowedFields) {
+    if (SEPIDAR_FORBIDDEN_FIELDS.has(key)) continue;
+    if (Object.prototype.hasOwnProperty.call(raw, key) && raw[key] !== undefined) {
+      out[key] = raw[key];
+    }
+  }
+  return out;
+}
+
+/**
+ * Strictly sanitizes and allowlists a single Sepidar payload record before staging persistence.
+ * Strips all forbidden/technical fields, masks bank account numbers, and keeps all amounts in raw Rials.
+ */
+export function sanitizeSepidarPayload(
+  entityType: SepidarEntityType,
+  rawInput: unknown
+): {
+  sourceId: string;
+  sourceModDate: string | null;
+  docDate: string | null;
+  docNumber: string | null;
+  rawStateCode: string | null;
+  rawTypeCode: string | null;
+  rawSaleTypeCode: string | null;
+  rawVoucherTypeCode: string | null;
+  isReturn: boolean;
+  isActiveInSource: boolean | null;
+  totalAmountRial: number;
+  netAmountRial: number;
+  payload: Record<string, any>;
+} | null {
+  if (!rawInput || typeof rawInput !== 'object' || Array.isArray(rawInput)) {
+    return null;
+  }
+  const raw = rawInput as Record<string, unknown>;
+  const allowed = SEPIDAR_ALLOWED_FIELDS[entityType];
+  const clean = pickAllowed(raw, allowed) as Record<string, any>;
+
+  // Entity-specific child sanitization and metadata extraction
+  let sourceId = '';
+  let sourceModDate: string | null = cleanOptionalString(clean.LastModificationDate, 64);
+  let docDate: string | null = null;
+  let docNumber: string | null = null;
+  let rawStateCode: string | null = null;
+  let rawTypeCode: string | null = null;
+  let rawSaleTypeCode: string | null = null;
+  let rawVoucherTypeCode: string | null = null;
+  let isReturn = false;
+  let isActiveInSource: boolean | null = null;
+  let totalAmountRial = 0;
+  let netAmountRial = 0;
+
+  switch (entityType) {
+    case 'item': {
+      sourceId = String(clean.ItemID ?? '').trim();
+      isActiveInSource = clean.IsActive === undefined ? null : Boolean(clean.IsActive);
+      if (clean.TaxPercent !== undefined) clean.TaxPercent = toFiniteNumber(clean.TaxPercent, 0);
+      if (clean.DutyPercent !== undefined) clean.DutyPercent = toFiniteNumber(clean.DutyPercent, 0);
+      break;
+    }
+    case 'party': {
+      sourceId = String(clean.PartyId ?? '').trim();
+      isActiveInSource = clean.IsActive === undefined ? null : Boolean(clean.IsActive);
+      rawTypeCode = cleanOptionalString(clean.Type, 32);
+      if (clean.CustomerCredit !== undefined) {
+        clean.CustomerCredit = toRialInteger(clean.CustomerCredit);
+      }
+      if (Array.isArray(raw.Phones)) {
+        clean.Phones = raw.Phones.filter((p) => p && typeof p === 'object')
+          .slice(0, 20)
+          .map((p) => pickAllowed(p as Record<string, unknown>, SEPIDAR_CHILD_ALLOWED_FIELDS.party_phone));
+      } else {
+        clean.Phones = [];
+      }
+      break;
+    }
+    case 'bank': {
+      sourceId = String(clean.BankId ?? '').trim();
+      break;
+    }
+    case 'bank_account': {
+      sourceId = String(clean.BankAccountID ?? '').trim();
+      isActiveInSource = clean.Active === undefined ? null : Boolean(clean.Active);
+      // Mask raw AccountNumber if supplied; never persist plaintext full account number in staging/logs
+      const rawAccNo = raw.AccountNumber ?? clean.AccountNumberMasked ?? '';
+      clean.AccountNumberMasked = maskSensitiveAccountNumber(rawAccNo);
+      delete clean.AccountNumber;
+      break;
+    }
+    case 'pos': {
+      sourceId = String(clean.POSId ?? '').trim();
+      isActiveInSource = clean.Active === undefined ? null : Boolean(clean.Active);
+      // Explicitly ensure sensitive device fields are absent
+      delete clean.PassPhrase;
+      delete clean.IPAddress;
+      delete clean.COMName;
+      delete clean.PortNumber;
+      break;
+    }
+    case 'cash': {
+      sourceId = String(clean.CashId ?? '').trim();
+      isActiveInSource = clean.IsActive === undefined ? null : Boolean(clean.IsActive);
+      break;
+    }
+    case 'stock': {
+      sourceId = String(clean.StockID ?? '').trim();
+      break;
+    }
+    case 'payment_type': {
+      sourceId = String(clean.PaymentTypeId ?? '').trim();
+      break;
+    }
+    case 'sale_invoice': {
+      sourceId = String(clean.SaleInvoiceID ?? '').trim();
+      docDate = cleanOptionalString(clean.Date, 64);
+      docNumber = cleanOptionalString(clean.Number, 64);
+      rawStateCode = cleanOptionalString(clean.State, 32);
+      rawSaleTypeCode = cleanOptionalString(clean.SaleType, 32);
+      isReturn = Boolean(clean.IsReturn);
+      clean.TotalPrice = toRialInteger(clean.TotalPrice);
+      clean.TotalDiscount = toRialInteger(clean.TotalDiscount);
+      clean.TotalLoyaltyDiscount = toRialInteger(clean.TotalLoyaltyDiscount);
+      clean.TotalTax = toRialInteger(clean.TotalTax);
+      clean.TotalDuty = toRialInteger(clean.TotalDuty);
+      clean.TotalNetPrice = toRialInteger(clean.TotalNetPrice);
+      clean.ChangeReduction = toRialInteger(clean.ChangeReduction);
+      clean.RemainingPrice = toRialInteger(clean.RemainingPrice);
+      clean.SettlementValue = toRialInteger(clean.SettlementValue);
+      totalAmountRial = clean.TotalPrice;
+      netAmountRial = clean.TotalNetPrice;
+      clean.Items = Array.isArray(raw.Items)
+        ? raw.Items.filter((it) => it && typeof it === 'object')
+            .slice(0, 500)
+            .map((it) => {
+              const c = pickAllowed(
+                it as Record<string, unknown>,
+                SEPIDAR_CHILD_ALLOWED_FIELDS.sale_invoice_item
+              ) as Record<string, any>;
+              c.Quantity = toFiniteNumber(c.Quantity, 0);
+              if (c.ScaleQuantity !== undefined) c.ScaleQuantity = toFiniteNumber(c.ScaleQuantity, 0);
+              c.Fee = toRialInteger(c.Fee);
+              c.Price = toRialInteger(c.Price);
+              c.Discount = toRialInteger(c.Discount);
+              c.LoyaltyDiscount = toRialInteger(c.LoyaltyDiscount);
+              c.Tax = toRialInteger(c.Tax);
+              c.Duty = toRialInteger(c.Duty);
+              c.NetPrice = toRialInteger(c.NetPrice);
+              if (c.PurchasePrice !== undefined) c.PurchasePrice = toRialInteger(c.PurchasePrice);
+              c.IsReturn = Boolean(c.IsReturn);
+              return c;
+            })
+        : [];
+      break;
+    }
+    case 'purchase_invoice': {
+      sourceId = String(clean.PurchaseInvoiceID ?? '').trim();
+      docDate = cleanOptionalString(clean.Date, 64);
+      docNumber = cleanOptionalString(clean.Number ?? clean.InvoiceNumber, 64);
+      rawStateCode = cleanOptionalString(clean.State, 32);
+      rawTypeCode = cleanOptionalString(clean.Type, 32);
+      isReturn = Boolean(clean.IsReturn);
+      clean.TotalPrice = toRialInteger(clean.TotalPrice);
+      clean.TotalDiscount = toRialInteger(clean.TotalDiscount);
+      clean.TotalTax = toRialInteger(clean.TotalTax);
+      clean.TotalDuty = toRialInteger(clean.TotalDuty);
+      clean.TotalNetPrice = toRialInteger(clean.TotalNetPrice);
+      clean.RemainingPrice = toRialInteger(clean.RemainingPrice);
+      totalAmountRial = clean.TotalPrice;
+      netAmountRial = clean.TotalNetPrice;
+      clean.Items = Array.isArray(raw.Items)
+        ? raw.Items.filter((it) => it && typeof it === 'object')
+            .slice(0, 500)
+            .map((it) => {
+              const c = pickAllowed(
+                it as Record<string, unknown>,
+                SEPIDAR_CHILD_ALLOWED_FIELDS.purchase_invoice_item
+              ) as Record<string, any>;
+              c.Quantity = toFiniteNumber(c.Quantity, 0);
+              c.Fee = toRialInteger(c.Fee);
+              c.Price = toRialInteger(c.Price);
+              c.Discount = toRialInteger(c.Discount);
+              c.Tax = toRialInteger(c.Tax);
+              c.Duty = toRialInteger(c.Duty);
+              c.TransportPrice = toRialInteger(c.TransportPrice);
+              c.TransportTax = toRialInteger(c.TransportTax);
+              c.TransportDuty = toRialInteger(c.TransportDuty);
+              c.MainUnitFee = toRialInteger(c.MainUnitFee);
+              c.NetPrice = toRialInteger(c.NetPrice);
+              c.TotalPrice = toRialInteger(c.TotalPrice);
+              c.IsReturn = Boolean(c.IsReturn);
+              return c;
+            })
+        : [];
+      break;
+    }
+    case 'receipt': {
+      sourceId = String(clean.ReceiptID ?? '').trim();
+      docDate = cleanOptionalString(clean.Date, 64);
+      docNumber = cleanOptionalString(clean.Number, 64);
+      rawStateCode = cleanOptionalString(clean.State, 32);
+      rawTypeCode = cleanOptionalString(clean.Type, 32);
+      clean.Cash = toRialInteger(clean.Cash);
+      clean.CashDiscount = toRialInteger(clean.CashDiscount);
+      clean.Total = toRialInteger(clean.Total);
+      totalAmountRial = clean.Total;
+      netAmountRial = clean.Total;
+      clean.PosItems = Array.isArray(raw.PosItems)
+        ? raw.PosItems.filter((x) => x && typeof x === 'object')
+            .slice(0, 100)
+            .map((x) => {
+              const c = pickAllowed(
+                x as Record<string, unknown>,
+                SEPIDAR_CHILD_ALLOWED_FIELDS.receipt_pos_item
+              ) as Record<string, any>;
+              c.Amount = toRialInteger(c.Amount);
+              return c;
+            })
+        : [];
+      clean.BankReceiptItems = Array.isArray(raw.BankReceiptItems)
+        ? raw.BankReceiptItems.filter((x) => x && typeof x === 'object')
+            .slice(0, 100)
+            .map((x) => {
+              const c = pickAllowed(
+                x as Record<string, unknown>,
+                SEPIDAR_CHILD_ALLOWED_FIELDS.receipt_bank_item
+              ) as Record<string, any>;
+              c.Amount = toRialInteger(c.Amount);
+              return c;
+            })
+        : [];
+      clean.Settlements = Array.isArray(raw.Settlements)
+        ? raw.Settlements.filter((s) => s && typeof s === 'object')
+            .slice(0, 100)
+            .map((s) => {
+              const sObj = s as Record<string, unknown>;
+              const sc = pickAllowed(sObj, SEPIDAR_CHILD_ALLOWED_FIELDS.party_settlement) as Record<string, any>;
+              sc.TotalAmount = toRialInteger(sc.TotalAmount);
+              sc.RemainingSettlementAmount = toRialInteger(sc.RemainingSettlementAmount);
+              sc.Items = Array.isArray(sObj.Items)
+                ? sObj.Items.filter((si) => si && typeof si === 'object')
+                    .slice(0, 100)
+                    .map((si) => {
+                      const sic = pickAllowed(
+                        si as Record<string, unknown>,
+                        SEPIDAR_CHILD_ALLOWED_FIELDS.party_settlement_item
+                      ) as Record<string, any>;
+                      sic.Amount = toRialInteger(sic.Amount);
+                      sic.RemainingAmount = toRialInteger(sic.RemainingAmount);
+                      if (!rawVoucherTypeCode && sic.VoucherType !== undefined && sic.VoucherType !== null) {
+                        rawVoucherTypeCode = cleanOptionalString(sic.VoucherType, 32);
+                      }
+                      return sic;
+                    })
+                : [];
+              return sc;
+            })
+        : [];
+      break;
+    }
+    case 'payment': {
+      sourceId = String(clean.PaymentID ?? '').trim();
+      docDate = cleanOptionalString(clean.Date, 64);
+      docNumber = cleanOptionalString(clean.Number, 64);
+      rawStateCode = cleanOptionalString(clean.State, 32);
+      rawTypeCode = cleanOptionalString(clean.Type, 32);
+      clean.Cash = toRialInteger(clean.Cash);
+      clean.CashDiscount = toRialInteger(clean.CashDiscount);
+      clean.Total = toRialInteger(clean.Total);
+      totalAmountRial = clean.Total;
+      netAmountRial = clean.Total;
+      // Aux ChequeItems / DraftItems discovered dynamically at SQL Server runtime — strip any forbidden keys
+      const sanitizeAux = (arr: unknown): Record<string, unknown>[] => {
+        if (!Array.isArray(arr)) return [];
+        return arr
+          .filter((x) => x && typeof x === 'object' && !Array.isArray(x))
+          .slice(0, 50)
+          .map((x) => {
+            const safe: Record<string, unknown> = {};
+            for (const [k, v] of Object.entries(x as Record<string, unknown>)) {
+              if (SEPIDAR_FORBIDDEN_FIELDS.has(k)) continue;
+              if (/account|card|shaba|iban/i.test(k) && typeof v === 'string') {
+                safe[k] = maskSensitiveAccountNumber(v);
+              } else {
+                safe[k] = v;
+              }
+            }
+            return safe;
+          });
+      };
+      clean.ChequeItems = sanitizeAux(raw.ChequeItems);
+      clean.DraftItems = sanitizeAux(raw.DraftItems);
+      clean.HasUnverifiedAuxItems = Boolean(
+        clean.HasUnverifiedAuxItems ||
+          clean.ChequeItems.length > 0 ||
+          clean.DraftItems.length > 0
+      );
+      break;
+    }
+  }
+
+  if (!sourceId) return null;
+
+  return {
+    sourceId,
+    sourceModDate,
+    docDate,
+    docNumber,
+    rawStateCode,
+    rawTypeCode,
+    rawSaleTypeCode,
+    rawVoucherTypeCode,
+    isReturn,
+    isActiveInSource,
+    totalAmountRial,
+    netAmountRial,
+    payload: clean,
+  };
+}
+
+/**
+ * Extracts actual payment channel components from a Sepidar Receipt payload
+ * based on real detail lines (Cash + ReceiptPOSItem + ReceiptBankReceiptItem), never guessing from Type.
+ */
+export function extractReceiptChannelBreakdown(payload: Record<string, any>): {
+  cashRial: number;
+  posCardRial: number;
+  bankTransferRial: number;
+  channels: string[];
+} {
+  const cashRial = toRialInteger(payload?.Cash);
+  const posItems: Array<{ Amount?: number }> = Array.isArray(payload?.PosItems)
+    ? payload.PosItems
+    : [];
+  const bankItems: Array<{ Amount?: number }> = Array.isArray(payload?.BankReceiptItems)
+    ? payload.BankReceiptItems
+    : [];
+  const posCardRial = posItems.reduce((acc, it) => acc + toRialInteger(it?.Amount), 0);
+  const bankTransferRial = bankItems.reduce((acc, it) => acc + toRialInteger(it?.Amount), 0);
+
+  const channels: string[] = [];
+  if (cashRial > 0) channels.push('نقدی');
+  if (posCardRial > 0) channels.push('کارت‌خوان');
+  if (bankTransferRial > 0) channels.push('واریز بانکی');
+  if (channels.length === 0) channels.push('نامشخص / نیازمند بررسی');
+  return { cashRial, posCardRial, bankTransferRial, channels };
+}

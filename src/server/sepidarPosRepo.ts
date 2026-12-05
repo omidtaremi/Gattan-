@@ -1,0 +1,3518 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Sepidar POS (DbDasht_data) Isolated PostgreSQL Staging Repository,
+ * Matching Engine, Controlled Master-Data Transfer, Isolated Document Archive,
+ * Monthly Sales Reconciliation, and Audit Trail.
+ *
+ * STRICT GUARANTEES:
+ * - Automatic ingestion ONLY writes to `sepidar_*` staging tables.
+ * - Operational ERP collections (`app_collections`) are NEVER touched by sync.
+ * - Master data changes in ERP happen ONLY after explicit user approval.
+ * - Approved documents in v1 are committed into `sepidar_imported_documents`
+ *   with `affects_inventory = false` and `affects_treasury = false`.
+ * - Monetary unit is strictly Rials (BIGINT) with zero ÷10 or ×10 conversion.
+ */
+
+import crypto from 'node:crypto';
+import type { Pool } from 'pg';
+import {
+  getPgPool,
+  getPgPoolAsync,
+  isPostgresModeActive,
+  loadCollectionsFromPg,
+  resolveBranchRecord,
+  syncCollectionsDeltaToPg,
+  type PgUserPublic,
+} from './pgDb.ts';
+import { broadcastBranchUpdate } from './realtimeHub.ts';
+import { DEFAULT_BRANCH_ID } from '../shared/branches.ts';
+import {
+  SEPIDAR_ALL_ENTITY_TYPES,
+  SEPIDAR_DEFAULT_DB_NAME,
+  SEPIDAR_DOCUMENT_ENTITY_TYPES,
+  SEPIDAR_MASTER_ENTITY_TYPES,
+  SEPIDAR_MAX_BATCH_SIZE,
+  SEPIDAR_SOURCE_SYSTEM,
+  extractJalaliDateInfo,
+  extractReceiptChannelBreakdown,
+  getSepidarEntityGroup,
+  isSepidarEntityType,
+  maskSensitiveAccountNumber,
+  normalizeSyncStartDate,
+  sanitizeSepidarPayload,
+  toRialInteger,
+  type SepidarAgentCashMapping,
+  type SepidarAgentStockMapping,
+  type SepidarAgentSummary,
+  type SepidarAuditLogItem,
+  type SepidarBackfillRequest,
+  type SepidarCheckpointSummary,
+  type SepidarDocumentEntityType,
+  type SepidarDocumentTransferPreview,
+  type SepidarDuplicateCandidate,
+  type SepidarEntityGroup,
+  type SepidarEntityType,
+  type SepidarErrorLogItem,
+  type SepidarFieldDiffItem,
+  type SepidarImportedDocumentRecord,
+  type SepidarMappedStatusMeaning,
+  type SepidarMatchStatus,
+  type SepidarMonthlyControlFigures,
+  type SepidarMonthlyReconciliationReport,
+  type SepidarStagingRecord,
+  type SepidarStatusCodeGroup,
+  type SepidarStatusMappingRecord,
+  type SepidarSuggestedAction,
+  type SepidarSyncRunSummary,
+  type SepidarTransferHistoryItem,
+} from '../shared/sepidarPos.ts';
+
+const AGENT_ONLINE_WINDOW_MS = 5 * 60 * 1000; // 5 minutes
+const ensuredBranches = new Set<string>();
+const activeIngestLocks = new Set<string>();
+
+function sha256Hex(value: string): string {
+  return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
+}
+
+function timingSafeHexEqual(a: string, b: string): boolean {
+  if (!a || !b || a.length !== b.length) return false;
+  try {
+    const ba = Buffer.from(a, 'hex');
+    const bb = Buffer.from(b, 'hex');
+    if (ba.length !== bb.length || ba.length === 0) return false;
+    return crypto.timingSafeEqual(ba, bb);
+  } catch {
+    return false;
+  }
+}
+
+function stableJsonHash(obj: unknown): string {
+  const canonical = JSON.stringify(obj, (_k, v) => {
+    if (v && typeof v === 'object' && !Array.isArray(v)) {
+      const sorted: Record<string, unknown> = {};
+      for (const key of Object.keys(v).sort()) {
+        sorted[key] = (v as Record<string, unknown>)[key];
+      }
+      return sorted;
+    }
+    return v;
+  });
+  return sha256Hex(canonical || 'null');
+}
+
+function normalizeText(val: unknown): string {
+  return String(val ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/ي/g, 'ی')
+    .replace(/ك/g, 'ک')
+    .replace(/\s+/g, ' ');
+}
+
+function normalizeCode(val: unknown): string {
+  return String(val ?? '')
+    .trim()
+    .replace(/\s+/g, '')
+    .toLowerCase();
+}
+
+function makeStagingId(branchId: string, entityType: SepidarEntityType, sourceId: string): string {
+  return `sep_${branchId}_${entityType}_${sourceId}`.slice(0, 180);
+}
+
+const SEPIDAR_DDL_FALLBACK = `
+CREATE TABLE IF NOT EXISTS sepidar_agents (
+  agent_id TEXT PRIMARY KEY,
+  agent_name TEXT NOT NULL DEFAULT 'صندوق سپیدار',
+  branch_id TEXT NOT NULL,
+  branch_confirmed BOOLEAN NOT NULL DEFAULT FALSE,
+  source_system TEXT NOT NULL DEFAULT 'sepidar',
+  source_db_name TEXT NOT NULL DEFAULT 'DbDasht_data',
+  api_key_hash TEXT NOT NULL,
+  api_key_prefix TEXT NOT NULL DEFAULT '',
+  key_rotated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  status TEXT NOT NULL DEFAULT 'active',
+  mapped_stocks_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  mapped_cashes_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  sql_server_status TEXT NOT NULL DEFAULT 'unknown',
+  sql_server_message TEXT NOT NULL DEFAULT '',
+  erp_connection_status TEXT NOT NULL DEFAULT 'unknown',
+  agent_version TEXT NOT NULL DEFAULT '',
+  hostname TEXT NOT NULL DEFAULT '',
+  sync_interval_sec INTEGER NOT NULL DEFAULT 120,
+  sync_start_date TEXT,
+  last_seen_at TIMESTAMPTZ,
+  last_successful_sync_at TIMESTAMPTZ,
+  last_error TEXT,
+  force_sync_requested_at TIMESTAMPTZ,
+  backfill_request_json JSONB,
+  created_by TEXT NOT NULL DEFAULT 'admin',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+ALTER TABLE sepidar_agents ADD COLUMN IF NOT EXISTS sync_start_date TEXT;
+CREATE INDEX IF NOT EXISTS idx_sepidar_agents_branch ON sepidar_agents (branch_id, status);
+CREATE TABLE IF NOT EXISTS sepidar_sync_checkpoints (
+  agent_id TEXT NOT NULL,
+  branch_id TEXT NOT NULL,
+  entity_type TEXT NOT NULL,
+  last_mod_date TEXT,
+  last_source_id TEXT,
+  last_doc_date TEXT,
+  last_batch_id TEXT,
+  total_received BIGINT NOT NULL DEFAULT 0,
+  last_synced_at TIMESTAMPTZ,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (agent_id, branch_id, entity_type)
+);
+CREATE TABLE IF NOT EXISTS sepidar_sync_runs (
+  run_id TEXT PRIMARY KEY,
+  batch_id TEXT NOT NULL UNIQUE,
+  agent_id TEXT NOT NULL,
+  branch_id TEXT NOT NULL,
+  source_db_name TEXT NOT NULL DEFAULT 'DbDasht_data',
+  entity_type TEXT NOT NULL,
+  mode TEXT NOT NULL DEFAULT 'incremental',
+  status TEXT NOT NULL DEFAULT 'completed',
+  received_count INTEGER NOT NULL DEFAULT 0,
+  inserted_count INTEGER NOT NULL DEFAULT 0,
+  updated_count INTEGER NOT NULL DEFAULT 0,
+  duplicate_count INTEGER NOT NULL DEFAULT 0,
+  conflict_count INTEGER NOT NULL DEFAULT 0,
+  error_count INTEGER NOT NULL DEFAULT 0,
+  error_summary TEXT,
+  started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  finished_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_sepidar_sync_runs_branch_started ON sepidar_sync_runs (branch_id, started_at DESC);
+CREATE TABLE IF NOT EXISTS sepidar_staging_records (
+  id TEXT PRIMARY KEY,
+  source_system TEXT NOT NULL DEFAULT 'sepidar',
+  source_db_name TEXT NOT NULL DEFAULT 'DbDasht_data',
+  agent_id TEXT NOT NULL,
+  branch_id TEXT NOT NULL,
+  entity_group TEXT NOT NULL,
+  entity_type TEXT NOT NULL,
+  source_id TEXT NOT NULL,
+  source_parent_id TEXT,
+  source_mod_date TEXT,
+  doc_date TEXT,
+  jalali_date TEXT,
+  jalali_year_month TEXT,
+  doc_number TEXT,
+  raw_state_code TEXT,
+  raw_type_code TEXT,
+  raw_sale_type_code TEXT,
+  raw_voucher_type_code TEXT,
+  is_return BOOLEAN NOT NULL DEFAULT FALSE,
+  is_active_in_source BOOLEAN,
+  total_amount_rial BIGINT NOT NULL DEFAULT 0,
+  net_amount_rial BIGINT NOT NULL DEFAULT 0,
+  payload_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+  payload_hash TEXT NOT NULL,
+  version_no INTEGER NOT NULL DEFAULT 1,
+  change_history_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  match_status TEXT NOT NULL DEFAULT 'new',
+  match_reason TEXT,
+  suggested_action TEXT,
+  suggested_erp_id TEXT,
+  suggested_erp_label TEXT,
+  erp_entity_type TEXT,
+  erp_record_id TEXT,
+  diff_summary_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  validation_errors_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  duplicate_candidates_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  received_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  approved_at TIMESTAMPTZ,
+  approved_by TEXT,
+  transferred_at TIMESTAMPTZ,
+  transferred_by TEXT,
+  transfer_result TEXT,
+  rejected_reason TEXT,
+  UNIQUE (branch_id, source_system, source_db_name, entity_type, source_id)
+);
+CREATE INDEX IF NOT EXISTS idx_sepidar_staging_branch_group_type ON sepidar_staging_records (branch_id, entity_group, entity_type, match_status);
+CREATE INDEX IF NOT EXISTS idx_sepidar_staging_branch_doc_month ON sepidar_staging_records (branch_id, entity_type, jalali_year_month);
+CREATE INDEX IF NOT EXISTS idx_sepidar_staging_updated ON sepidar_staging_records (branch_id, updated_at DESC);
+CREATE TABLE IF NOT EXISTS sepidar_status_mappings (
+  branch_id TEXT NOT NULL,
+  code_group TEXT NOT NULL,
+  raw_code TEXT NOT NULL,
+  mapped_meaning TEXT NOT NULL DEFAULT 'unmapped',
+  label_fa TEXT NOT NULL DEFAULT '',
+  is_confirmed BOOLEAN NOT NULL DEFAULT FALSE,
+  updated_by TEXT,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (branch_id, code_group, raw_code)
+);
+CREATE TABLE IF NOT EXISTS sepidar_imported_documents (
+  id TEXT PRIMARY KEY,
+  staging_record_id TEXT NOT NULL,
+  branch_id TEXT NOT NULL,
+  agent_id TEXT NOT NULL,
+  source_system TEXT NOT NULL DEFAULT 'sepidar',
+  source_db_name TEXT NOT NULL DEFAULT 'DbDasht_data',
+  doc_type TEXT NOT NULL,
+  source_id TEXT NOT NULL,
+  doc_number TEXT,
+  doc_date TEXT,
+  jalali_date TEXT,
+  jalali_year_month TEXT,
+  is_return BOOLEAN NOT NULL DEFAULT FALSE,
+  mapped_status TEXT NOT NULL DEFAULT 'confirmed',
+  raw_state_code TEXT,
+  total_amount_rial BIGINT NOT NULL DEFAULT 0,
+  net_amount_rial BIGINT NOT NULL DEFAULT 0,
+  resolved_refs_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+  document_snapshot_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+  affects_inventory BOOLEAN NOT NULL DEFAULT FALSE,
+  affects_treasury BOOLEAN NOT NULL DEFAULT FALSE,
+  approved_by TEXT NOT NULL,
+  approved_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  transfer_batch_id TEXT NOT NULL,
+  UNIQUE (branch_id, source_system, source_db_name, doc_type, source_id)
+);
+CREATE INDEX IF NOT EXISTS idx_sepidar_imported_docs_branch_month ON sepidar_imported_documents (branch_id, doc_type, jalali_year_month);
+CREATE TABLE IF NOT EXISTS sepidar_transfer_history (
+  id TEXT PRIMARY KEY,
+  branch_id TEXT NOT NULL,
+  transfer_batch_id TEXT NOT NULL,
+  transfer_scope TEXT NOT NULL,
+  entity_type TEXT NOT NULL,
+  record_count INTEGER NOT NULL DEFAULT 0,
+  total_amount_rial BIGINT NOT NULL DEFAULT 0,
+  summary_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+  approved_by TEXT NOT NULL,
+  approved_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  notes TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_sepidar_transfer_history_branch ON sepidar_transfer_history (branch_id, approved_at DESC);
+CREATE TABLE IF NOT EXISTS sepidar_monthly_control_figures (
+  branch_id TEXT NOT NULL,
+  jalali_year_month TEXT NOT NULL,
+  pos_invoice_count INTEGER,
+  pos_gross_sales_rial BIGINT,
+  pos_discount_rial BIGINT,
+  pos_tax_duty_rial BIGINT,
+  pos_net_sales_rial BIGINT,
+  pos_returns_rial BIGINT,
+  pos_cash_receipts_rial BIGINT,
+  pos_card_receipts_rial BIGINT,
+  pos_bank_receipts_rial BIGINT,
+  notes TEXT NOT NULL DEFAULT '',
+  updated_by TEXT,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (branch_id, jalali_year_month)
+);
+CREATE TABLE IF NOT EXISTS sepidar_error_logs (
+  id BIGSERIAL PRIMARY KEY,
+  branch_id TEXT NOT NULL,
+  agent_id TEXT,
+  run_id TEXT,
+  entity_type TEXT,
+  source_id TEXT,
+  severity TEXT NOT NULL DEFAULT 'error',
+  error_code TEXT NOT NULL DEFAULT 'SYNC_ERROR',
+  error_message TEXT NOT NULL,
+  details_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+  resolved BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_sepidar_error_logs_branch ON sepidar_error_logs (branch_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS sepidar_audit_logs (
+  id BIGSERIAL PRIMARY KEY,
+  branch_id TEXT NOT NULL,
+  agent_id TEXT,
+  actor_user_id TEXT,
+  actor_username TEXT NOT NULL,
+  action TEXT NOT NULL,
+  entity_type TEXT,
+  target_id TEXT,
+  details_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+  ip_address TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_sepidar_audit_logs_branch ON sepidar_audit_logs (branch_id, created_at DESC);
+`;
+
+async function ensureSepidarTables(pool: Pool, key: string): Promise<void> {
+  if (ensuredBranches.has(key)) return;
+  await pool.query(SEPIDAR_DDL_FALLBACK);
+  ensuredBranches.add(key);
+}
+
+async function getPrimarySepidarPool(): Promise<Pool> {
+  const p = getPgPool();
+  if (!p) throw new Error('پایگاه داده PostgreSQL در سرور متصل نیست.');
+  await ensureSepidarTables(p, '__primary__');
+  return p;
+}
+
+async function getBranchSepidarPool(branchId: string): Promise<Pool> {
+  const cleanBranch = String(branchId || '').trim() || DEFAULT_BRANCH_ID;
+  const p = await getPgPoolAsync(cleanBranch);
+  if (!p) throw new Error('پایگاه داده PostgreSQL شعبه در دسترس نیست.');
+  await ensureSepidarTables(p, cleanBranch);
+  return p;
+}
+
+function mapAgentRow(row: any, branchName?: string): SepidarAgentSummary {
+  const lastSeenIso = row.last_seen_at instanceof Date ? row.last_seen_at.toISOString() : row.last_seen_at ? String(row.last_seen_at) : null;
+  const online = Boolean(
+    lastSeenIso &&
+      row.status !== 'revoked' &&
+      Date.now() - new Date(lastSeenIso).getTime() <= AGENT_ONLINE_WINDOW_MS
+  );
+  return {
+    agentId: String(row.agent_id),
+    agentName: String(row.agent_name || 'صندوق سپیدار'),
+    branchId: String(row.branch_id),
+    branchName,
+    branchConfirmed: Boolean(row.branch_confirmed),
+    sourceSystem: 'sepidar',
+    sourceDbName: String(row.source_db_name || SEPIDAR_DEFAULT_DB_NAME),
+    apiKeyPrefix: String(row.api_key_prefix || ''),
+    keyRotatedAt: row.key_rotated_at instanceof Date ? row.key_rotated_at.toISOString() : String(row.key_rotated_at || ''),
+    status: (row.status || 'active') as SepidarAgentSummary['status'],
+    mappedStocks: Array.isArray(row.mapped_stocks_json) ? row.mapped_stocks_json : [],
+    mappedCashes: Array.isArray(row.mapped_cashes_json) ? row.mapped_cashes_json : [],
+    sqlServerStatus: (row.sql_server_status || 'unknown') as SepidarAgentSummary['sqlServerStatus'],
+    sqlServerMessage: row.sql_server_message ? String(row.sql_server_message) : undefined,
+    erpConnectionStatus: (row.erp_connection_status || 'unknown') as SepidarAgentSummary['erpConnectionStatus'],
+    agentVersion: row.agent_version ? String(row.agent_version) : undefined,
+    hostname: row.hostname ? String(row.hostname) : undefined,
+    syncIntervalSec: Number(row.sync_interval_sec || 120),
+    syncStartDate: row.sync_start_date ? String(row.sync_start_date) : null,
+    online,
+    lastSeenAt: lastSeenIso,
+    lastSuccessfulSyncAt:
+      row.last_successful_sync_at instanceof Date
+        ? row.last_successful_sync_at.toISOString()
+        : row.last_successful_sync_at
+        ? String(row.last_successful_sync_at)
+        : null,
+    lastError: row.last_error ? String(row.last_error) : null,
+    forceSyncRequestedAt:
+      row.force_sync_requested_at instanceof Date
+        ? row.force_sync_requested_at.toISOString()
+        : row.force_sync_requested_at
+        ? String(row.force_sync_requested_at)
+        : null,
+    backfillRequest: row.backfill_request_json || null,
+    createdBy: String(row.created_by || 'admin'),
+    createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at || ''),
+    updatedAt: row.updated_at instanceof Date ? row.updated_at.toISOString() : String(row.updated_at || ''),
+  };
+}
+
+function mapStagingRow(row: any): SepidarStagingRecord {
+  return {
+    id: String(row.id),
+    sourceSystem: 'sepidar',
+    sourceDbName: String(row.source_db_name || SEPIDAR_DEFAULT_DB_NAME),
+    agentId: String(row.agent_id),
+    branchId: String(row.branch_id),
+    entityGroup: row.entity_group as SepidarEntityGroup,
+    entityType: row.entity_type as SepidarEntityType,
+    sourceId: String(row.source_id),
+    sourceParentId: row.source_parent_id ? String(row.source_parent_id) : null,
+    sourceModDate: row.source_mod_date ? String(row.source_mod_date) : null,
+    docDate: row.doc_date ? String(row.doc_date) : null,
+    jalaliDate: row.jalali_date ? String(row.jalali_date) : null,
+    jalaliYearMonth: row.jalali_year_month ? String(row.jalali_year_month) : null,
+    docNumber: row.doc_number ? String(row.doc_number) : null,
+    rawStateCode: row.raw_state_code !== null && row.raw_state_code !== undefined ? String(row.raw_state_code) : null,
+    rawTypeCode: row.raw_type_code !== null && row.raw_type_code !== undefined ? String(row.raw_type_code) : null,
+    rawSaleTypeCode: row.raw_sale_type_code !== null && row.raw_sale_type_code !== undefined ? String(row.raw_sale_type_code) : null,
+    rawVoucherTypeCode: row.raw_voucher_type_code !== null && row.raw_voucher_type_code !== undefined ? String(row.raw_voucher_type_code) : null,
+    isReturn: Boolean(row.is_return),
+    isActiveInSource: row.is_active_in_source === null || row.is_active_in_source === undefined ? null : Boolean(row.is_active_in_source),
+    totalAmountRial: Number(row.total_amount_rial || 0),
+    netAmountRial: Number(row.net_amount_rial || 0),
+    payload: row.payload_json && typeof row.payload_json === 'object' ? row.payload_json : {},
+    payloadHash: String(row.payload_hash || ''),
+    versionNo: Number(row.version_no || 1),
+    changeHistory: Array.isArray(row.change_history_json) ? row.change_history_json : [],
+    matchStatus: (row.match_status || 'new') as SepidarMatchStatus,
+    matchReason: row.match_reason ? String(row.match_reason) : null,
+    suggestedAction: (row.suggested_action || null) as SepidarSuggestedAction | null,
+    suggestedErpId: row.suggested_erp_id ? String(row.suggested_erp_id) : null,
+    suggestedErpLabel: row.suggested_erp_label ? String(row.suggested_erp_label) : null,
+    erpEntityType: row.erp_entity_type ? String(row.erp_entity_type) : null,
+    erpRecordId: row.erp_record_id ? String(row.erp_record_id) : null,
+    diffSummary: Array.isArray(row.diff_summary_json) ? row.diff_summary_json : [],
+    validationErrors: Array.isArray(row.validation_errors_json) ? row.validation_errors_json : [],
+    duplicateCandidates: Array.isArray(row.duplicate_candidates_json) ? row.duplicate_candidates_json : [],
+    receivedAt: row.received_at instanceof Date ? row.received_at.toISOString() : String(row.received_at || ''),
+    updatedAt: row.updated_at instanceof Date ? row.updated_at.toISOString() : String(row.updated_at || ''),
+    approvedAt: row.approved_at instanceof Date ? row.approved_at.toISOString() : row.approved_at ? String(row.approved_at) : null,
+    approvedBy: row.approved_by ? String(row.approved_by) : null,
+    transferredAt: row.transferred_at instanceof Date ? row.transferred_at.toISOString() : row.transferred_at ? String(row.transferred_at) : null,
+    transferredBy: row.transferred_by ? String(row.transferred_by) : null,
+    transferResult: row.transfer_result ? String(row.transfer_result) : null,
+    rejectedReason: row.rejected_reason ? String(row.rejected_reason) : null,
+  };
+}
+
+export async function writeSepidarAuditLog(params: {
+  branchId: string;
+  agentId?: string | null;
+  actorUserId?: string | null;
+  actorUsername: string;
+  action: string;
+  entityType?: string | null;
+  targetId?: string | null;
+  details?: Record<string, unknown>;
+  ipAddress?: string | null;
+}): Promise<void> {
+  if (!isPostgresModeActive()) return;
+  try {
+    const pool = await getBranchSepidarPool(params.branchId);
+    // Strip any accidental sensitive key from audit details
+    const safeDetails: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(params.details || {})) {
+      if (/pass|secret|key|token|accountnumber|cardno|shaba|iban/i.test(k)) continue;
+      safeDetails[k] = v;
+    }
+    await pool.query(
+      `INSERT INTO sepidar_audit_logs
+        (branch_id, agent_id, actor_user_id, actor_username, action, entity_type, target_id, details_json, ip_address)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9)`,
+      [
+        params.branchId,
+        params.agentId || null,
+        params.actorUserId || null,
+        params.actorUsername,
+        params.action,
+        params.entityType || null,
+        params.targetId || null,
+        JSON.stringify(safeDetails),
+        params.ipAddress || null,
+      ]
+    );
+  } catch (err) {
+    console.warn('[SepidarAudit] Notice:', (err as Error)?.message || err);
+  }
+}
+
+export async function writeSepidarErrorLog(params: {
+  branchId: string;
+  agentId?: string | null;
+  runId?: string | null;
+  entityType?: string | null;
+  sourceId?: string | null;
+  severity?: 'info' | 'warning' | 'error';
+  errorCode: string;
+  errorMessage: string;
+  details?: Record<string, unknown>;
+}): Promise<void> {
+  if (!isPostgresModeActive()) return;
+  try {
+    const pool = await getBranchSepidarPool(params.branchId);
+    const safeDetails: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(params.details || {})) {
+      if (/pass|secret|key|token|accountnumber|cardno|shaba|iban/i.test(k)) continue;
+      safeDetails[k] = v;
+    }
+    await pool.query(
+      `INSERT INTO sepidar_error_logs
+        (branch_id, agent_id, run_id, entity_type, source_id, severity, error_code, error_message, details_json)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)`,
+      [
+        params.branchId,
+        params.agentId || null,
+        params.runId || null,
+        params.entityType || null,
+        params.sourceId || null,
+        params.severity || 'error',
+        params.errorCode,
+        params.errorMessage.slice(0, 1000),
+        JSON.stringify(safeDetails),
+      ]
+    );
+  } catch (err) {
+    console.warn('[SepidarErrorLog] Notice:', (err as Error)?.message || err);
+  }
+}
+
+/* ============================================================================
+ * 1. AGENT REGISTRY, KEY MANAGEMENT & SERVER-SIDE BRANCH BINDING
+ * ============================================================================ */
+
+export async function createSepidarAgent(params: {
+  agentName: string;
+  branchId: string;
+  branchConfirmed?: boolean;
+  sourceDbName?: string;
+  syncIntervalSec?: number;
+  syncStartDate?: string | null;
+  actor: PgUserPublic;
+  ipAddress?: string;
+}): Promise<{ agent: SepidarAgentSummary; plainApiKey: string }> {
+  const primaryPool = await getPrimarySepidarPool();
+  const branch = await resolveBranchRecord(params.branchId);
+  const agentId = `sep-agt-${crypto.randomBytes(6).toString('hex')}`;
+  const plainApiKey = `sep_live_${crypto.randomBytes(28).toString('hex')}`;
+  const keyHash = sha256Hex(plainApiKey);
+  const keyPrefix = plainApiKey.slice(0, 14);
+  const sourceDbName = String(params.sourceDbName || SEPIDAR_DEFAULT_DB_NAME).trim() || SEPIDAR_DEFAULT_DB_NAME;
+  const syncIntervalSec = Math.max(30, Math.min(3600, Math.floor(Number(params.syncIntervalSec || 120))));
+  const syncStartDate = normalizeSyncStartDate(params.syncStartDate);
+  const branchConfirmed = Boolean(params.branchConfirmed);
+  const status = branchConfirmed ? 'active' : 'pending_branch';
+
+  const { rows } = await primaryPool.query(
+    `INSERT INTO sepidar_agents
+      (agent_id, agent_name, branch_id, branch_confirmed, source_system, source_db_name,
+       api_key_hash, api_key_prefix, status, sync_interval_sec, sync_start_date, created_by)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+     RETURNING *`,
+    [
+      agentId,
+      String(params.agentName || `صندوق سپیدار - ${branch.name}`).trim().slice(0, 120),
+      branch.id,
+      branchConfirmed,
+      SEPIDAR_SOURCE_SYSTEM,
+      sourceDbName,
+      keyHash,
+      keyPrefix,
+      status,
+      syncIntervalSec,
+      syncStartDate,
+      params.actor.username,
+    ]
+  );
+
+  await writeSepidarAuditLog({
+    branchId: branch.id,
+    agentId,
+    actorUserId: params.actor.id,
+    actorUsername: params.actor.username,
+    action: 'agent_created',
+    entityType: 'agent',
+    targetId: agentId,
+    details: { branchId: branch.id, branchConfirmed, sourceDbName, syncIntervalSec, syncStartDate },
+    ipAddress: params.ipAddress,
+  });
+
+  return {
+    agent: mapAgentRow(rows[0], branch.name),
+    plainApiKey,
+  };
+}
+
+export async function rotateSepidarAgentKey(params: {
+  agentId: string;
+  actor: PgUserPublic;
+  ipAddress?: string;
+}): Promise<{ agent: SepidarAgentSummary; plainApiKey: string }> {
+  const primaryPool = await getPrimarySepidarPool();
+  const plainApiKey = `sep_live_${crypto.randomBytes(28).toString('hex')}`;
+  const keyHash = sha256Hex(plainApiKey);
+  const keyPrefix = plainApiKey.slice(0, 14);
+
+  const { rows } = await primaryPool.query(
+    `UPDATE sepidar_agents
+     SET api_key_hash = $2, api_key_prefix = $3, key_rotated_at = NOW(), updated_at = NOW()
+     WHERE agent_id = $1
+     RETURNING *`,
+    [params.agentId, keyHash, keyPrefix]
+  );
+  if (rows.length === 0) {
+    throw new Error('عامل ویندوزی با این شناسه یافت نشد.');
+  }
+  const branch = await resolveBranchRecord(rows[0].branch_id);
+
+  await writeSepidarAuditLog({
+    branchId: branch.id,
+    agentId: params.agentId,
+    actorUserId: params.actor.id,
+    actorUsername: params.actor.username,
+    action: 'agent_key_rotated',
+    entityType: 'agent',
+    targetId: params.agentId,
+    details: { keyPrefix },
+    ipAddress: params.ipAddress,
+  });
+
+  return {
+    agent: mapAgentRow(rows[0], branch.name),
+    plainApiKey,
+  };
+}
+
+export async function authenticateSepidarAgent(
+  agentId: string,
+  providedKey: string
+): Promise<{ ok: boolean; agent?: SepidarAgentSummary; error?: string }> {
+  const cleanId = String(agentId || '').trim();
+  const cleanKey = String(providedKey || '').trim();
+  if (!cleanId || !cleanKey) {
+    return { ok: false, error: 'شناسه عامل یا کلید احراز هویت ارسال نشده است.' };
+  }
+  const primaryPool = await getPrimarySepidarPool();
+  const { rows } = await primaryPool.query(
+    'SELECT * FROM sepidar_agents WHERE agent_id = $1 LIMIT 1',
+    [cleanId]
+  );
+  if (rows.length === 0) {
+    return { ok: false, error: 'عامل ویندوزی در سامانه ثبت نشده است.' };
+  }
+  const row = rows[0];
+  if (row.status === 'revoked') {
+    return { ok: false, error: 'دسترسی این عامل لغو شده است.' };
+  }
+  const expectedHash = String(row.api_key_hash || '');
+  const providedHash = sha256Hex(cleanKey);
+  if (!timingSafeHexEqual(expectedHash, providedHash)) {
+    return { ok: false, error: 'کلید احراز هویت عامل نامعتبر است.' };
+  }
+  const branch = await resolveBranchRecord(row.branch_id);
+  return { ok: true, agent: mapAgentRow(row, branch.name) };
+}
+
+export async function confirmAgentBranchFromSetup(params: {
+  agentId: string;
+  branchId: string;
+  sourceDbName?: string;
+  syncStartDate?: string | null;
+  mappedStocks?: SepidarAgentStockMapping[];
+  mappedCashes?: SepidarAgentCashMapping[];
+  hostname?: string;
+  agentVersion?: string;
+  ipAddress?: string;
+}): Promise<SepidarAgentSummary> {
+  const primaryPool = await getPrimarySepidarPool();
+  const existingRes = await primaryPool.query(
+    'SELECT * FROM sepidar_agents WHERE agent_id = $1 LIMIT 1',
+    [params.agentId]
+  );
+  if (existingRes.rows.length === 0) {
+    throw new Error('عامل ویندوزی یافت نشد.');
+  }
+  const existing = existingRes.rows[0];
+  const targetBranch = await resolveBranchRecord(params.branchId);
+  if (!targetBranch || targetBranch.isActive === false) {
+    throw new Error('شعبه انتخاب‌شده معتبر یا فعال نیست.');
+  }
+
+  // Once branch is confirmed, agent setup cannot silently switch branches — only ERP Admin can!
+  if (existing.branch_confirmed && existing.branch_id !== targetBranch.id) {
+    throw new Error(
+      'شعبه این عامل قبلاً تایید و قفل شده است. تغییر شعبه فقط از پنل مدیریتی ERP با تایید مدیر مجاز است.'
+    );
+  }
+
+  const cleanDbName = String(params.sourceDbName || SEPIDAR_DEFAULT_DB_NAME).trim();
+  if (cleanDbName !== SEPIDAR_DEFAULT_DB_NAME) {
+    throw new Error(`نام دیتابیس مبدأ باید دقیقاً ${SEPIDAR_DEFAULT_DB_NAME} باشد.`);
+  }
+
+  const hasSyncStartInput = params.syncStartDate !== undefined;
+  const normalizedStartDate = hasSyncStartInput
+    ? normalizeSyncStartDate(params.syncStartDate)
+    : existing.sync_start_date || null;
+
+  const nextStatus = existing.status === 'paused' ? 'paused' : 'active';
+  const { rows } = await primaryPool.query(
+    `UPDATE sepidar_agents
+     SET branch_id = $2,
+         branch_confirmed = TRUE,
+         source_db_name = $3,
+         status = $4,
+         mapped_stocks_json = COALESCE($5::jsonb, mapped_stocks_json),
+         mapped_cashes_json = COALESCE($6::jsonb, mapped_cashes_json),
+         hostname = COALESCE(NULLIF($7, ''), hostname),
+         agent_version = COALESCE(NULLIF($8, ''), agent_version),
+         sync_start_date = $9,
+         erp_connection_status = 'connected',
+         last_seen_at = NOW(),
+         updated_at = NOW()
+     WHERE agent_id = $1
+     RETURNING *`,
+    [
+      params.agentId,
+      targetBranch.id,
+      cleanDbName,
+      nextStatus,
+      params.mappedStocks ? JSON.stringify(params.mappedStocks) : null,
+      params.mappedCashes ? JSON.stringify(params.mappedCashes) : null,
+      String(params.hostname || '').slice(0, 120),
+      String(params.agentVersion || '').slice(0, 40),
+      normalizedStartDate,
+    ]
+  );
+
+  await writeSepidarAuditLog({
+    branchId: targetBranch.id,
+    agentId: params.agentId,
+    actorUsername: `agent:${params.agentId}`,
+    action: 'agent_branch_confirmed',
+    entityType: 'agent',
+    targetId: params.agentId,
+    details: {
+      branchId: targetBranch.id,
+      branchName: targetBranch.name,
+      syncStartDate: normalizedStartDate,
+      mappedStocksCount: params.mappedStocks?.length || 0,
+      mappedCashesCount: params.mappedCashes?.length || 0,
+    },
+    ipAddress: params.ipAddress,
+  });
+
+  return mapAgentRow(rows[0], targetBranch.name);
+}
+
+export async function updateSepidarAgentAdmin(params: {
+  agentId: string;
+  actor: PgUserPublic;
+  isAdmin: boolean;
+  agentName?: string;
+  status?: 'active' | 'paused' | 'revoked';
+  branchId?: string;
+  confirmBranchChange?: boolean;
+  syncIntervalSec?: number;
+  syncStartDate?: string | null;
+  resetDocumentCheckpoints?: boolean;
+  mappedStocks?: SepidarAgentStockMapping[];
+  mappedCashes?: SepidarAgentCashMapping[];
+  requestManualSync?: boolean;
+  backfillRequest?: Omit<SepidarBackfillRequest, 'requestedBy' | 'requestedAt' | 'status'> | null;
+  ipAddress?: string;
+}): Promise<SepidarAgentSummary> {
+  const primaryPool = await getPrimarySepidarPool();
+  const existingRes = await primaryPool.query(
+    'SELECT * FROM sepidar_agents WHERE agent_id = $1 LIMIT 1',
+    [params.agentId]
+  );
+  if (existingRes.rows.length === 0) {
+    throw new Error('عامل ویندوزی یافت نشد.');
+  }
+  const existing = existingRes.rows[0];
+  let nextBranchId = String(existing.branch_id);
+  let nextBranchConfirmed = Boolean(existing.branch_confirmed);
+
+  if (params.branchId && params.branchId !== existing.branch_id) {
+    if (!params.isAdmin) {
+      throw new Error('تغییر شعبه متصل به عامل فقط برای مدیر ارشد مجاز است.');
+    }
+    if (!params.confirmBranchChange) {
+      throw new Error('برای تغییر شعبه عامل، تایید صریح کاربر الزامی است.');
+    }
+    const targetBranch = await resolveBranchRecord(params.branchId);
+    if (!targetBranch || targetBranch.isActive === false) {
+      throw new Error('شعبه مقصد معتبر یا فعال نیست.');
+    }
+    nextBranchId = targetBranch.id;
+    nextBranchConfirmed = true;
+  }
+
+  const nextStatus = params.status || existing.status;
+  const nextInterval =
+    params.syncIntervalSec !== undefined
+      ? Math.max(30, Math.min(3600, Math.floor(Number(params.syncIntervalSec))))
+      : Number(existing.sync_interval_sec || 120);
+
+  const hasSyncStartUpdate = params.syncStartDate !== undefined;
+  const nextSyncStartDate = hasSyncStartUpdate
+    ? normalizeSyncStartDate(params.syncStartDate)
+    : existing.sync_start_date
+    ? String(existing.sync_start_date)
+    : null;
+
+  let nextBackfill: SepidarBackfillRequest | null | undefined = undefined;
+  if (params.backfillRequest === null) {
+    nextBackfill = null;
+  } else if (params.backfillRequest) {
+    nextBackfill = {
+      fromDate: String(params.backfillRequest.fromDate).slice(0, 20),
+      toDate: String(params.backfillRequest.toDate).slice(0, 20),
+      entityTypes: (params.backfillRequest.entityTypes || SEPIDAR_DOCUMENT_ENTITY_TYPES).filter(
+        (t): t is SepidarDocumentEntityType => (SEPIDAR_DOCUMENT_ENTITY_TYPES as string[]).includes(t)
+      ),
+      requestedBy: params.actor.username,
+      requestedAt: new Date().toISOString(),
+      status: 'pending',
+    };
+  }
+
+  const { rows } = await primaryPool.query(
+    `UPDATE sepidar_agents
+     SET agent_name = COALESCE(NULLIF($2, ''), agent_name),
+         branch_id = $3,
+         branch_confirmed = $4,
+         status = $5,
+         sync_interval_sec = $6,
+         sync_start_date = $7,
+         mapped_stocks_json = COALESCE($8::jsonb, mapped_stocks_json),
+         mapped_cashes_json = COALESCE($9::jsonb, mapped_cashes_json),
+         force_sync_requested_at = CASE WHEN $10::boolean THEN NOW() ELSE force_sync_requested_at END,
+         backfill_request_json = CASE WHEN $11::boolean THEN $12::jsonb ELSE backfill_request_json END,
+         updated_at = NOW()
+     WHERE agent_id = $1
+     RETURNING *`,
+    [
+      params.agentId,
+      params.agentName ? params.agentName.trim().slice(0, 120) : '',
+      nextBranchId,
+      nextBranchConfirmed,
+      nextStatus,
+      nextInterval,
+      nextSyncStartDate,
+      params.mappedStocks ? JSON.stringify(params.mappedStocks) : null,
+      params.mappedCashes ? JSON.stringify(params.mappedCashes) : null,
+      Boolean(params.requestManualSync || params.resetDocumentCheckpoints),
+      nextBackfill !== undefined,
+      nextBackfill === null ? null : JSON.stringify(nextBackfill),
+    ]
+  );
+
+  // If user requested resetting document checkpoints to re-sync from the chosen start date
+  if (params.resetDocumentCheckpoints) {
+    const branchPool = await getBranchSepidarPool(nextBranchId);
+    await branchPool.query(
+      `DELETE FROM sepidar_sync_checkpoints
+       WHERE agent_id = $1 AND branch_id = $2 AND entity_type = ANY($3::text[])`,
+      [params.agentId, nextBranchId, SEPIDAR_DOCUMENT_ENTITY_TYPES]
+    );
+  }
+
+  const branch = await resolveBranchRecord(nextBranchId);
+  await writeSepidarAuditLog({
+    branchId: nextBranchId,
+    agentId: params.agentId,
+    actorUserId: params.actor.id,
+    actorUsername: params.actor.username,
+    action:
+      params.branchId && params.branchId !== existing.branch_id
+        ? 'agent_branch_changed'
+        : hasSyncStartUpdate
+        ? 'agent_sync_start_date_updated'
+        : params.requestManualSync
+        ? 'agent_manual_sync_requested'
+        : nextBackfill
+        ? 'agent_backfill_requested'
+        : 'agent_updated',
+    entityType: 'agent',
+    targetId: params.agentId,
+    details: {
+      previousBranchId: existing.branch_id,
+      nextBranchId,
+      previousSyncStartDate: existing.sync_start_date || null,
+      nextSyncStartDate,
+      resetDocumentCheckpoints: Boolean(params.resetDocumentCheckpoints),
+      status: nextStatus,
+      syncIntervalSec: nextInterval,
+      requestManualSync: Boolean(params.requestManualSync),
+      backfillRange: nextBackfill ? `${nextBackfill.fromDate}..${nextBackfill.toDate}` : undefined,
+    },
+    ipAddress: params.ipAddress,
+  });
+
+  return mapAgentRow(rows[0], branch.name);
+}
+
+export async function recordSepidarAgentHeartbeat(params: {
+  agent: SepidarAgentSummary;
+  sqlServerStatus: 'connected' | 'error' | 'unknown';
+  sqlServerMessage?: string;
+  hostname?: string;
+  agentVersion?: string;
+  discoveredStocks?: SepidarAgentStockMapping[];
+  discoveredCashes?: SepidarAgentCashMapping[];
+  clearForceSync?: boolean;
+  backfillStatusUpdate?: { status: 'running' | 'completed' | 'failed'; message?: string };
+}): Promise<{
+  agentId: string;
+  branchId: string;
+  branchName?: string;
+  branchConfirmed: boolean;
+  status: string;
+  syncIntervalSec: number;
+  syncStartDate: string | null;
+  forceSyncRequested: boolean;
+  backfillRequest: SepidarBackfillRequest | null;
+  mappedStocks: SepidarAgentStockMapping[];
+  mappedCashes: SepidarAgentCashMapping[];
+  checkpoints: SepidarCheckpointSummary[];
+}> {
+  const primaryPool = await getPrimarySepidarPool();
+  let nextBackfillExpr: SepidarBackfillRequest | null | undefined = undefined;
+  if (params.backfillStatusUpdate && params.agent.backfillRequest) {
+    nextBackfillExpr = {
+      ...params.agent.backfillRequest,
+      status: params.backfillStatusUpdate.status,
+      message: params.backfillStatusUpdate.message,
+      completedAt:
+        params.backfillStatusUpdate.status === 'completed' || params.backfillStatusUpdate.status === 'failed'
+          ? new Date().toISOString()
+          : undefined,
+    };
+  }
+
+  const { rows } = await primaryPool.query(
+    `UPDATE sepidar_agents
+     SET sql_server_status = $2,
+         sql_server_message = $3,
+         erp_connection_status = 'connected',
+         hostname = COALESCE(NULLIF($4, ''), hostname),
+         agent_version = COALESCE(NULLIF($5, ''), agent_version),
+         last_seen_at = NOW(),
+         last_error = CASE WHEN $2 = 'error' THEN $3 ELSE NULL END,
+         force_sync_requested_at = CASE WHEN $6::boolean THEN NULL ELSE force_sync_requested_at END,
+         backfill_request_json = CASE WHEN $7::boolean THEN $8::jsonb ELSE backfill_request_json END,
+         updated_at = NOW()
+     WHERE agent_id = $1
+     RETURNING *`,
+    [
+      params.agent.agentId,
+      params.sqlServerStatus,
+      String(params.sqlServerMessage || '').slice(0, 500),
+      String(params.hostname || '').slice(0, 120),
+      String(params.agentVersion || '').slice(0, 40),
+      Boolean(params.clearForceSync),
+      nextBackfillExpr !== undefined,
+      nextBackfillExpr ? JSON.stringify(nextBackfillExpr) : null,
+    ]
+  );
+  const updated = mapAgentRow(rows[0], params.agent.branchName);
+
+  const branchPool = await getBranchSepidarPool(updated.branchId);
+  const cpRes = await branchPool.query(
+    `SELECT * FROM sepidar_sync_checkpoints WHERE agent_id = $1 AND branch_id = $2`,
+    [updated.agentId, updated.branchId]
+  );
+  const checkpoints: SepidarCheckpointSummary[] = cpRes.rows.map((r) => ({
+    agentId: String(r.agent_id),
+    branchId: String(r.branch_id),
+    entityType: r.entity_type as SepidarEntityType,
+    lastModDate: r.last_mod_date ? String(r.last_mod_date) : null,
+    lastSourceId: r.last_source_id ? String(r.last_source_id) : null,
+    lastDocDate: r.last_doc_date ? String(r.last_doc_date) : null,
+    lastBatchId: r.last_batch_id ? String(r.last_batch_id) : null,
+    totalReceived: Number(r.total_received || 0),
+    lastSyncedAt: r.last_synced_at instanceof Date ? r.last_synced_at.toISOString() : r.last_synced_at ? String(r.last_synced_at) : null,
+  }));
+
+  return {
+    agentId: updated.agentId,
+    branchId: updated.branchId,
+    branchName: updated.branchName,
+    branchConfirmed: updated.branchConfirmed,
+    status: updated.status,
+    syncIntervalSec: updated.syncIntervalSec,
+    syncStartDate: updated.syncStartDate || null,
+    forceSyncRequested: Boolean(updated.forceSyncRequestedAt),
+    backfillRequest: updated.backfillRequest || null,
+    mappedStocks: updated.mappedStocks,
+    mappedCashes: updated.mappedCashes,
+    checkpoints,
+  };
+}
+
+/* ============================================================================
+ * 2. AUTOMATIC STAGING INGESTION (STRICTLY ISOLATED, IDEMPOTENT, NON-OPERATIONAL)
+ * ============================================================================ */
+
+async function registerObservedStatusCode(
+  pool: Pool,
+  branchId: string,
+  codeGroup: SepidarStatusCodeGroup,
+  rawCode: string | null | undefined
+): Promise<void> {
+  if (rawCode === null || rawCode === undefined || String(rawCode).trim() === '') return;
+  await pool.query(
+    `INSERT INTO sepidar_status_mappings (branch_id, code_group, raw_code, mapped_meaning, label_fa, is_confirmed)
+     VALUES ($1, $2, $3, 'unmapped', '', FALSE)
+     ON CONFLICT (branch_id, code_group, raw_code) DO NOTHING`,
+    [branchId, codeGroup, String(rawCode).trim()]
+  );
+}
+
+export async function ingestSepidarStagingBatch(params: {
+  agent: SepidarAgentSummary;
+  batchId: string;
+  entityType: SepidarEntityType;
+  mode?: 'incremental' | 'backfill' | 'manual';
+  records: unknown[];
+  checkpoint?: { lastModDate?: string | null; lastSourceId?: string | null; lastDocDate?: string | null };
+  sourceDbName?: string;
+}): Promise<{
+  ok: boolean;
+  idempotentReplay?: boolean;
+  runId: string;
+  receivedCount: number;
+  insertedCount: number;
+  updatedCount: number;
+  duplicateCount: number;
+  conflictCount: number;
+  errorCount: number;
+  errors: Array<{ index: number; sourceId?: string; reason: string }>;
+}> {
+  if (!params.agent.branchConfirmed) {
+    throw new Error('شعبه این عامل ویندوزی هنوز انتخاب و تایید نشده است. دریافت داده مجاز نیست.');
+  }
+  if (params.agent.status === 'paused') {
+    throw new Error('این عامل ویندوزی در حالت توقف موقت (Paused) قرار دارد.');
+  }
+  if (!isSepidarEntityType(params.entityType)) {
+    throw new Error(`نوع موجودیت سپیدار نامعتبر است: ${params.entityType}`);
+  }
+  if (!Array.isArray(params.records) || params.records.length === 0) {
+    throw new Error('بسته ارسالی فاقد رکورد است.');
+  }
+  if (params.records.length > SEPIDAR_MAX_BATCH_SIZE) {
+    throw new Error(`حداکثر تعداد رکورد در هر بسته ${SEPIDAR_MAX_BATCH_SIZE} عدد است.`);
+  }
+
+  const branchId = params.agent.branchId;
+  const sourceDbName = params.agent.sourceDbName || SEPIDAR_DEFAULT_DB_NAME;
+  const lockKey = `${params.agent.agentId}:${branchId}:${params.entityType}`;
+  if (activeIngestLocks.has(lockKey)) {
+    throw new Error('یک عملیات همگام‌سازی هم‌زمان برای همین عامل و جدول در حال اجرا است.');
+  }
+  activeIngestLocks.add(lockKey);
+
+  try {
+    const branchPool = await getBranchSepidarPool(branchId);
+
+    // Idempotency check by batchId
+    const replayRes = await branchPool.query(
+      'SELECT * FROM sepidar_sync_runs WHERE batch_id = $1 LIMIT 1',
+      [params.batchId]
+    );
+    if (replayRes.rows.length > 0) {
+      const r = replayRes.rows[0];
+      return {
+        ok: true,
+        idempotentReplay: true,
+        runId: String(r.run_id),
+        receivedCount: Number(r.received_count || 0),
+        insertedCount: Number(r.inserted_count || 0),
+        updatedCount: Number(r.updated_count || 0),
+        duplicateCount: Number(r.duplicate_count || 0),
+        conflictCount: Number(r.conflict_count || 0),
+        errorCount: Number(r.error_count || 0),
+        errors: [],
+      };
+    }
+
+    const runId = `seprun_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+    const entityGroup = getSepidarEntityGroup(params.entityType);
+    const mode = params.mode || 'incremental';
+
+    await branchPool.query(
+      `INSERT INTO sepidar_sync_runs (run_id, batch_id, agent_id, branch_id, source_db_name, entity_type, mode, status, received_count)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, 'running', $8)`,
+      [runId, params.batchId, params.agent.agentId, branchId, sourceDbName, params.entityType, mode, params.records.length]
+    );
+
+    let insertedCount = 0;
+    let updatedCount = 0;
+    let duplicateCount = 0;
+    let conflictCount = 0;
+    let errorCount = 0;
+    const errors: Array<{ index: number; sourceId?: string; reason: string }> = [];
+
+    for (let i = 0; i < params.records.length; i++) {
+      try {
+        const sanitized = sanitizeSepidarPayload(params.entityType, params.records[i]);
+        if (!sanitized) {
+          errorCount++;
+          errors.push({ index: i, reason: 'ساختار رکورد یا شناسه مبدأ نامعتبر است.' });
+          await writeSepidarErrorLog({
+            branchId,
+            agentId: params.agent.agentId,
+            runId,
+            entityType: params.entityType,
+            severity: 'error',
+            errorCode: 'INVALID_RECORD_PAYLOAD',
+            errorMessage: `ردیف ${i + 1} فاقد شناسه معتبر مبدأ بود و رد شد.`,
+          });
+          continue;
+        }
+
+        // Defense-in-depth: if agent has syncStartDate configured and this is not an explicit historical backfill,
+        // skip documents dated strictly before syncStartDate (master data is always allowed so refs resolve cleanly).
+        if (
+          entityGroup === 'document' &&
+          mode !== 'backfill' &&
+          params.agent.syncStartDate &&
+          sanitized.docDate
+        ) {
+          const docDay = String(sanitized.docDate).slice(0, 10);
+          if (/^\d{4}-\d{2}-\d{2}$/.test(docDay) && docDay < params.agent.syncStartDate) {
+            duplicateCount++;
+            continue;
+          }
+        }
+
+        const payloadHash = stableJsonHash(sanitized.payload);
+        const { jalaliDate, jalaliYearMonth } = extractJalaliDateInfo(sanitized.docDate);
+        const stagingId = makeStagingId(branchId, params.entityType, sanitized.sourceId);
+
+        // Observe raw status/type codes so user can map them manually (never guessed!)
+        if (params.entityType === 'sale_invoice') {
+          await registerObservedStatusCode(branchPool, branchId, 'sale_state', sanitized.rawStateCode);
+          await registerObservedStatusCode(branchPool, branchId, 'sale_type', sanitized.rawSaleTypeCode);
+        } else if (params.entityType === 'purchase_invoice') {
+          await registerObservedStatusCode(branchPool, branchId, 'purchase_state', sanitized.rawStateCode);
+          await registerObservedStatusCode(branchPool, branchId, 'purchase_type', sanitized.rawTypeCode);
+        } else if (params.entityType === 'receipt') {
+          await registerObservedStatusCode(branchPool, branchId, 'receipt_state', sanitized.rawStateCode);
+          await registerObservedStatusCode(branchPool, branchId, 'receipt_type', sanitized.rawTypeCode);
+          await registerObservedStatusCode(branchPool, branchId, 'voucher_type', sanitized.rawVoucherTypeCode);
+        } else if (params.entityType === 'payment') {
+          await registerObservedStatusCode(branchPool, branchId, 'payment_state', sanitized.rawStateCode);
+          await registerObservedStatusCode(branchPool, branchId, 'payment_type', sanitized.rawTypeCode);
+        }
+
+        // Check existing staging row
+        const existingRes = await branchPool.query(
+          `SELECT id, payload_hash, version_no, change_history_json, match_status, erp_record_id, erp_entity_type, transferred_at
+           FROM sepidar_staging_records
+           WHERE branch_id = $1 AND source_system = $2 AND source_db_name = $3 AND entity_type = $4 AND source_id = $5
+           LIMIT 1`,
+          [branchId, SEPIDAR_SOURCE_SYSTEM, sourceDbName, params.entityType, sanitized.sourceId]
+        );
+
+        if (existingRes.rows.length === 0) {
+          const initialHistory = [
+            {
+              versionNo: 1,
+              receivedAt: new Date().toISOString(),
+              payloadHash,
+              note: mode === 'backfill' ? 'دریافت سابقه تاریخی' : 'دریافت اولیه از صندوق',
+            },
+          ];
+          await branchPool.query(
+            `INSERT INTO sepidar_staging_records
+              (id, source_system, source_db_name, agent_id, branch_id, entity_group, entity_type,
+               source_id, source_mod_date, doc_date, jalali_date, jalali_year_month, doc_number,
+               raw_state_code, raw_type_code, raw_sale_type_code, raw_voucher_type_code,
+               is_return, is_active_in_source, total_amount_rial, net_amount_rial,
+               payload_json, payload_hash, version_no, change_history_json, match_status)
+             VALUES
+              ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
+               $18, $19, $20, $21, $22::jsonb, $23, 1, $24::jsonb, 'new')`,
+            [
+              stagingId,
+              SEPIDAR_SOURCE_SYSTEM,
+              sourceDbName,
+              params.agent.agentId,
+              branchId,
+              entityGroup,
+              params.entityType,
+              sanitized.sourceId,
+              sanitized.sourceModDate,
+              sanitized.docDate,
+              jalaliDate,
+              jalaliYearMonth,
+              sanitized.docNumber,
+              sanitized.rawStateCode,
+              sanitized.rawTypeCode,
+              sanitized.rawSaleTypeCode,
+              sanitized.rawVoucherTypeCode,
+              sanitized.isReturn,
+              sanitized.isActiveInSource,
+              sanitized.totalAmountRial,
+              sanitized.netAmountRial,
+              JSON.stringify(sanitized.payload),
+              payloadHash,
+              JSON.stringify(initialHistory),
+            ]
+          );
+          insertedCount++;
+        } else {
+          const ex = existingRes.rows[0];
+          if (String(ex.payload_hash) === payloadHash) {
+            duplicateCount++;
+            continue;
+          }
+
+          // Changed payload!
+          // Section 12 rule: If already transferred to ERP, NEVER auto-update ERP!
+          // Mark as 'updated_after_transfer' for explicit review & re-approval.
+          const wasTransferred = ex.match_status === 'transferred' || Boolean(ex.transferred_at);
+          const nextMatchStatus: SepidarMatchStatus = wasTransferred
+            ? 'updated_after_transfer'
+            : ex.match_status === 'rejected'
+            ? 'needs_review'
+            : 'new';
+          if (wasTransferred) {
+            conflictCount++;
+          }
+
+          const nextVersion = Number(ex.version_no || 1) + 1;
+          const prevHistory = Array.isArray(ex.change_history_json) ? ex.change_history_json : [];
+          const nextHistory = [
+            ...prevHistory.slice(-19),
+            {
+              versionNo: nextVersion,
+              receivedAt: new Date().toISOString(),
+              payloadHash,
+              note: wasTransferred
+                ? 'ویرایش جدید در صندوق پس از انتقال قبلی به ERP (نیازمند بررسی و تایید مجدد)'
+                : 'به‌روزرسانی نسخه staging پیش از انتقال به ERP',
+            },
+          ];
+
+          await branchPool.query(
+            `UPDATE sepidar_staging_records
+             SET agent_id = $2,
+                 source_mod_date = $3,
+                 doc_date = $4,
+                 jalali_date = $5,
+                 jalali_year_month = $6,
+                 doc_number = $7,
+                 raw_state_code = $8,
+                 raw_type_code = $9,
+                 raw_sale_type_code = $10,
+                 raw_voucher_type_code = $11,
+                 is_return = $12,
+                 is_active_in_source = $13,
+                 total_amount_rial = $14,
+                 net_amount_rial = $15,
+                 payload_json = $16::jsonb,
+                 payload_hash = $17,
+                 version_no = $18,
+                 change_history_json = $19::jsonb,
+                 match_status = $20,
+                 match_reason = CASE WHEN $21::boolean THEN 'رکورد پس از انتقال به ERP در صندوق ویرایش شده و نیازمند بررسی مجدد است.' ELSE match_reason END,
+                 updated_at = NOW()
+             WHERE id = $1`,
+            [
+              ex.id,
+              params.agent.agentId,
+              sanitized.sourceModDate,
+              sanitized.docDate,
+              jalaliDate,
+              jalaliYearMonth,
+              sanitized.docNumber,
+              sanitized.rawStateCode,
+              sanitized.rawTypeCode,
+              sanitized.rawSaleTypeCode,
+              sanitized.rawVoucherTypeCode,
+              sanitized.isReturn,
+              sanitized.isActiveInSource,
+              sanitized.totalAmountRial,
+              sanitized.netAmountRial,
+              JSON.stringify(sanitized.payload),
+              payloadHash,
+              nextVersion,
+              JSON.stringify(nextHistory),
+              nextMatchStatus,
+              wasTransferred,
+            ]
+          );
+          updatedCount++;
+        }
+      } catch (rowErr: any) {
+        // Isolation rule (Section 13): one bad record MUST NOT fail valid records in the batch
+        errorCount++;
+        const reason = rowErr?.message || 'خطا در پردازش رکورد';
+        errors.push({ index: i, reason });
+        await writeSepidarErrorLog({
+          branchId,
+          agentId: params.agent.agentId,
+          runId,
+          entityType: params.entityType,
+          severity: 'error',
+          errorCode: 'RECORD_INGEST_ERROR',
+          errorMessage: reason,
+        });
+      }
+    }
+
+    // Update watermark/checkpoint cleanly if checkpoint provided
+    if (params.checkpoint && errorCount < params.records.length) {
+      await branchPool.query(
+        `INSERT INTO sepidar_sync_checkpoints
+          (agent_id, branch_id, entity_type, last_mod_date, last_source_id, last_doc_date, last_batch_id, total_received, last_synced_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW(), NOW())
+         ON CONFLICT (agent_id, branch_id, entity_type)
+         DO UPDATE SET
+           last_mod_date = COALESCE(EXCLUDED.last_mod_date, sepidar_sync_checkpoints.last_mod_date),
+           last_source_id = COALESCE(EXCLUDED.last_source_id, sepidar_sync_checkpoints.last_source_id),
+           last_doc_date = COALESCE(EXCLUDED.last_doc_date, sepidar_sync_checkpoints.last_doc_date),
+           last_batch_id = EXCLUDED.last_batch_id,
+           total_received = sepidar_sync_checkpoints.total_received + EXCLUDED.total_received,
+           last_synced_at = NOW(),
+           updated_at = NOW()`,
+        [
+          params.agent.agentId,
+          branchId,
+          params.entityType,
+          params.checkpoint.lastModDate || null,
+          params.checkpoint.lastSourceId || null,
+          params.checkpoint.lastDocDate || null,
+          params.batchId,
+          insertedCount + updatedCount,
+        ]
+      );
+    }
+
+    const finalStatus =
+      errorCount === 0 ? 'completed' : errorCount < params.records.length ? 'partial' : 'failed';
+    await branchPool.query(
+      `UPDATE sepidar_sync_runs
+       SET status = $2,
+           inserted_count = $3,
+           updated_count = $4,
+           duplicate_count = $5,
+           conflict_count = $6,
+           error_count = $7,
+           error_summary = $8,
+           finished_at = NOW()
+       WHERE run_id = $1`,
+      [
+        runId,
+        finalStatus,
+        insertedCount,
+        updatedCount,
+        duplicateCount,
+        conflictCount,
+        errorCount,
+        errors.length > 0 ? errors.slice(0, 5).map((e) => e.reason).join(' | ') : null,
+      ]
+    );
+
+    // Update agent last_successful_sync_at in primary registry
+    const primaryPool = await getPrimarySepidarPool();
+    await primaryPool.query(
+      `UPDATE sepidar_agents
+       SET last_seen_at = NOW(),
+           last_successful_sync_at = CASE WHEN $2 <> 'failed' THEN NOW() ELSE last_successful_sync_at END,
+           erp_connection_status = 'connected',
+           updated_at = NOW()
+       WHERE agent_id = $1`,
+      [params.agent.agentId, finalStatus]
+    );
+
+    return {
+      ok: true,
+      runId,
+      receivedCount: params.records.length,
+      insertedCount,
+      updatedCount,
+      duplicateCount,
+      conflictCount,
+      errorCount,
+      errors,
+    };
+  } finally {
+    activeIngestLocks.delete(lockKey);
+  }
+}
+
+/* ============================================================================
+ * 3. MATCHING ENGINE (SECTION 5 & SECTION 17 RULES — READ-ONLY EVALUATION)
+ * ============================================================================ */
+
+interface ErpMasterSnapshot {
+  activePeriodId: string;
+  products: any[];
+  items: any[];
+  customers: any[];
+  suppliers: any[];
+  customBanks: string[];
+  bankAccounts: any[];
+  posTerminals: any[];
+  cashDrawers: any[];
+  warehouses: any[];
+  salesTransactions: any[];
+}
+
+async function loadErpMasterSnapshot(actor: PgUserPublic, branchId: string): Promise<ErpMasterSnapshot> {
+  const keys = [
+    'periods',
+    'products',
+    'items',
+    'customers',
+    'suppliers',
+    'customBanks',
+    'bankAccounts',
+    'posTerminals',
+    'cashDrawers',
+    'warehouses',
+    'salesTransactions',
+  ];
+  const { collections } = await loadCollectionsFromPg(actor, keys, branchId);
+  const periods = Array.isArray(collections.periods) ? (collections.periods as any[]) : [];
+  const activePeriod = periods.find((p) => p?.isActive) || periods[0];
+  return {
+    activePeriodId: activePeriod?.id ? String(activePeriod.id) : 'p-1',
+    products: Array.isArray(collections.products) ? (collections.products as any[]) : [],
+    items: Array.isArray(collections.items) ? (collections.items as any[]) : [],
+    customers: Array.isArray(collections.customers) ? (collections.customers as any[]) : [],
+    suppliers: Array.isArray(collections.suppliers) ? (collections.suppliers as any[]) : [],
+    customBanks: Array.isArray(collections.customBanks) ? (collections.customBanks as string[]) : [],
+    bankAccounts: Array.isArray(collections.bankAccounts) ? (collections.bankAccounts as any[]) : [],
+    posTerminals: Array.isArray(collections.posTerminals) ? (collections.posTerminals as any[]) : [],
+    cashDrawers: Array.isArray(collections.cashDrawers) ? (collections.cashDrawers as any[]) : [],
+    warehouses: Array.isArray(collections.warehouses) ? (collections.warehouses as any[]) : [],
+    salesTransactions: Array.isArray(collections.salesTransactions)
+      ? (collections.salesTransactions as any[])
+      : [],
+  };
+}
+
+function evaluateMasterStagingMatch(
+  rec: SepidarStagingRecord,
+  erp: ErpMasterSnapshot
+): {
+  matchStatus: SepidarMatchStatus;
+  matchReason: string;
+  suggestedAction: SepidarSuggestedAction;
+  suggestedErpId: string | null;
+  suggestedErpLabel: string | null;
+  erpEntityType: string;
+  diffSummary: SepidarFieldDiffItem[];
+} {
+  // Preserve explicit user decisions unless updated after transfer
+  if (rec.matchStatus === 'transferred' || rec.matchStatus === 'rejected') {
+    return {
+      matchStatus: rec.matchStatus,
+      matchReason: rec.matchReason || (rec.matchStatus === 'transferred' ? 'منتقل‌شده به ERP' : 'ردشده توسط کاربر'),
+      suggestedAction: rec.matchStatus === 'transferred' ? 'link_existing' : 'reject',
+      suggestedErpId: rec.erpRecordId || rec.suggestedErpId || null,
+      suggestedErpLabel: rec.suggestedErpLabel || null,
+      erpEntityType: rec.erpEntityType || rec.entityType,
+      diffSummary: rec.diffSummary || [],
+    };
+  }
+
+  const p = rec.payload || {};
+  const diffs: SepidarFieldDiffItem[] = [];
+
+  if (rec.entityType === 'item') {
+    const codeNorm = normalizeCode(p.Code);
+    const barcodeNorm = normalizeCode(p.BarCode);
+    const titleStr = String(p.Title || '').trim();
+    const pool = [
+      ...erp.products.map((x) => ({ kind: 'product', rec: x })),
+      ...erp.items.map((x) => ({ kind: 'item', rec: x })),
+    ];
+
+    // 1) Previously linked ERP record ID
+    if (rec.erpRecordId) {
+      const linked = pool.find((x) => String(x.rec.id) === rec.erpRecordId);
+      if (linked) {
+        if (String(linked.rec.name || '') !== titleStr && titleStr) {
+          diffs.push({ field: 'Title', labelFa: 'عنوان کالا', sourceValue: titleStr, erpValue: String(linked.rec.name || '') });
+        }
+        if (p.IsActive === false && linked.rec.isActive !== false) {
+          diffs.push({ field: 'IsActive', labelFa: 'وضعیت فعال', sourceValue: 'غیرفعال در صندوق', erpValue: 'فعال در ERP' });
+        }
+        return {
+          matchStatus: rec.matchStatus === 'updated_after_transfer' ? 'updated_after_transfer' : 'matched',
+          matchReason: 'تطبیق بر اساس شناسه مبدأ ذخیره‌شده',
+          suggestedAction: diffs.length > 0 ? 'update_existing' : 'link_existing',
+          suggestedErpId: String(linked.rec.id),
+          suggestedErpLabel: `${linked.rec.name} (${linked.rec.code || linked.kind})`,
+          erpEntityType: linked.kind,
+          diffSummary: diffs,
+        };
+      }
+    }
+
+    // 2) Code match
+    const byCode = codeNorm
+      ? pool.filter((x) => normalizeCode(x.rec.code) === codeNorm || normalizeCode(x.rec.sku) === codeNorm)
+      : [];
+    if (byCode.length === 1) {
+      const m = byCode[0];
+      if (String(m.rec.name || '') !== titleStr && titleStr) {
+        diffs.push({ field: 'Title', labelFa: 'عنوان کالا', sourceValue: titleStr, erpValue: String(m.rec.name || '') });
+      }
+      if (barcodeNorm && normalizeCode(m.rec.barcode) && normalizeCode(m.rec.barcode) !== barcodeNorm) {
+        diffs.push({ field: 'BarCode', labelFa: 'بارکد', sourceValue: String(p.BarCode), erpValue: String(m.rec.barcode) });
+        return {
+          matchStatus: 'conflict',
+          matchReason: 'کد کالا یکسان است اما بارکد با ERP متفاوت است (نیازمند بررسی)',
+          suggestedAction: 'manual_review',
+          suggestedErpId: String(m.rec.id),
+          suggestedErpLabel: `${m.rec.name} (${m.rec.code})`,
+          erpEntityType: m.kind,
+          diffSummary: diffs,
+        };
+      }
+      return {
+        matchStatus: 'matched',
+        matchReason: 'تطبیق یکتا بر اساس کد کالا',
+        suggestedAction: 'link_existing',
+        suggestedErpId: String(m.rec.id),
+        suggestedErpLabel: `${m.rec.name} (${m.rec.code})`,
+        erpEntityType: m.kind,
+        diffSummary: diffs,
+      };
+    }
+    if (byCode.length > 1) {
+      return {
+        matchStatus: 'needs_review',
+        matchReason: `چند رکورد ERP (${byCode.length} مورد) با کد کالا یکسان یافت شد؛ انتخاب دستی الزامی است.`,
+        suggestedAction: 'manual_review',
+        suggestedErpId: null,
+        suggestedErpLabel: null,
+        erpEntityType: 'product',
+        diffSummary: [],
+      };
+    }
+
+    // 3) Barcode match
+    const byBarcode = barcodeNorm
+      ? pool.filter((x) => normalizeCode(x.rec.barcode) === barcodeNorm)
+      : [];
+    if (byBarcode.length === 1) {
+      const m = byBarcode[0];
+      if (String(m.rec.name || '') !== titleStr && titleStr) {
+        diffs.push({ field: 'Title', labelFa: 'عنوان کالا', sourceValue: titleStr, erpValue: String(m.rec.name || '') });
+      }
+      return {
+        matchStatus: 'matched',
+        matchReason: 'تطبیق یکتا بر اساس بارکد',
+        suggestedAction: 'link_existing',
+        suggestedErpId: String(m.rec.id),
+        suggestedErpLabel: `${m.rec.name} (${m.rec.barcode})`,
+        erpEntityType: m.kind,
+        diffSummary: diffs,
+      };
+    }
+    if (byBarcode.length > 1) {
+      return {
+        matchStatus: 'needs_review',
+        matchReason: `چند رکورد ERP (${byBarcode.length} مورد) با این بارکد یافت شد.`,
+        suggestedAction: 'manual_review',
+        suggestedErpId: null,
+        suggestedErpLabel: null,
+        erpEntityType: 'product',
+        diffSummary: [],
+      };
+    }
+
+    // Name-only match MUST NOT auto-merge (Section 5)
+    const nameOnly = titleStr ? pool.filter((x) => normalizeText(x.rec.name) === normalizeText(titleStr)) : [];
+    if (nameOnly.length > 0) {
+      return {
+        matchStatus: 'needs_review',
+        matchReason: 'فقط عنوان مشابه در ERP وجود دارد؛ یکسان بودن نام مجوز ادغام خودکار نیست (بررسی دستی الزامی است).',
+        suggestedAction: 'manual_review',
+        suggestedErpId: String(nameOnly[0].rec.id),
+        suggestedErpLabel: `${nameOnly[0].rec.name} (${nameOnly[0].rec.code || 'بدون کد'})`,
+        erpEntityType: nameOnly[0].kind,
+        diffSummary: [],
+      };
+    }
+
+    return {
+      matchStatus: 'new',
+      matchReason: 'کالای جدید؛ آماده بررسی برای ایجاد در ERP پس از تایید کاربر',
+      suggestedAction: titleStr ? 'create_new' : 'manual_review',
+      suggestedErpId: null,
+      suggestedErpLabel: null,
+      erpEntityType: 'product',
+      diffSummary: [],
+    };
+  }
+
+  if (rec.entityType === 'party') {
+    const codeNorm = normalizeCode(p.Code);
+    const fullName = [p.Name, p.LastName].filter(Boolean).join(' ').trim();
+    const isVendorOnly = Boolean(p.IsVendor) && !Boolean(p.IsCustomer);
+    const targetKind = isVendorOnly ? 'supplier' : 'customer';
+    const targetList = isVendorOnly ? erp.suppliers : erp.customers;
+
+    if (rec.erpRecordId) {
+      const linked = targetList.find((x) => String(x.id) === rec.erpRecordId);
+      if (linked) {
+        if (fullName && String(linked.name || '') !== fullName) {
+          diffs.push({ field: 'Name', labelFa: 'نام طرف حساب', sourceValue: fullName, erpValue: String(linked.name || '') });
+        }
+        return {
+          matchStatus: rec.matchStatus === 'updated_after_transfer' ? 'updated_after_transfer' : 'matched',
+          matchReason: 'تطبیق بر اساس شناسه مبدأ ذخیره‌شده',
+          suggestedAction: diffs.length > 0 ? 'update_existing' : 'link_existing',
+          suggestedErpId: String(linked.id),
+          suggestedErpLabel: `${linked.name} (${linked.code || linked.id})`,
+          erpEntityType: targetKind,
+          diffSummary: diffs,
+        };
+      }
+    }
+
+    // Match by counterparty code (customers have `code` & `accountingCode`)
+    const byCode =
+      codeNorm && !isVendorOnly
+        ? erp.customers.filter(
+            (c) => normalizeCode(c.code) === codeNorm || normalizeCode(c.accountingCode) === codeNorm
+          )
+        : [];
+    if (byCode.length === 1) {
+      const c = byCode[0];
+      const ecoConflict =
+        p.EconomicCode && c.economicCode && normalizeCode(p.EconomicCode) !== normalizeCode(c.economicCode);
+      const nidConflict =
+        p.IdentificationCode && c.nationalId && normalizeCode(p.IdentificationCode) !== normalizeCode(c.nationalId);
+      if (ecoConflict || nidConflict) {
+        if (ecoConflict) diffs.push({ field: 'EconomicCode', labelFa: 'کد اقتصادی', sourceValue: String(p.EconomicCode), erpValue: String(c.economicCode) });
+        if (nidConflict) diffs.push({ field: 'IdentificationCode', labelFa: 'شناسه/کد ملی', sourceValue: String(p.IdentificationCode), erpValue: String(c.nationalId) });
+        return {
+          matchStatus: 'conflict',
+          matchReason: 'کد طرف حساب یکسان است اما کد اقتصادی یا شناسه ملی با ERP تعارض دارد.',
+          suggestedAction: 'manual_review',
+          suggestedErpId: String(c.id),
+          suggestedErpLabel: `${c.name} (${c.code})`,
+          erpEntityType: 'customer',
+          diffSummary: diffs,
+        };
+      }
+      return {
+        matchStatus: 'matched',
+        matchReason: 'تطبیق یکتا بر اساس کد طرف حساب',
+        suggestedAction: 'link_existing',
+        suggestedErpId: String(c.id),
+        suggestedErpLabel: `${c.name} (${c.code})`,
+        erpEntityType: 'customer',
+        diffSummary: diffs,
+      };
+    }
+    if (byCode.length > 1) {
+      return {
+        matchStatus: 'needs_review',
+        matchReason: `چند مشتری ERP (${byCode.length} مورد) با کد یکسان یافت شد.`,
+        suggestedAction: 'manual_review',
+        suggestedErpId: null,
+        suggestedErpLabel: null,
+        erpEntityType: 'customer',
+        diffSummary: [],
+      };
+    }
+
+    // Auxiliary check by EconomicCode / IdentificationCode (hint only, never auto-merge!)
+    const auxMatches = !isVendorOnly
+      ? erp.customers.filter(
+          (c) =>
+            (p.EconomicCode && c.economicCode && normalizeCode(p.EconomicCode) === normalizeCode(c.economicCode)) ||
+            (p.IdentificationCode && c.nationalId && normalizeCode(p.IdentificationCode) === normalizeCode(c.nationalId))
+        )
+      : [];
+    if (auxMatches.length > 0) {
+      return {
+        matchStatus: 'needs_review',
+        matchReason: 'تطابق کمکی بر اساس کد اقتصادی/شناسه ملی یافت شد؛ نیاز به تایید دستی برای اتصال.',
+        suggestedAction: 'manual_review',
+        suggestedErpId: String(auxMatches[0].id),
+        suggestedErpLabel: `${auxMatches[0].name} (${auxMatches[0].code || ''})`,
+        erpEntityType: 'customer',
+        diffSummary: [],
+      };
+    }
+
+    const nameMatches = fullName
+      ? targetList.filter((x) => normalizeText(x.name) === normalizeText(fullName))
+      : [];
+    if (nameMatches.length > 0) {
+      return {
+        matchStatus: 'needs_review',
+        matchReason: 'طرف حساب هم‌نام در ERP وجود دارد؛ یکسان بودن نام مجوز ادغام خودکار نیست.',
+        suggestedAction: 'manual_review',
+        suggestedErpId: String(nameMatches[0].id),
+        suggestedErpLabel: String(nameMatches[0].name),
+        erpEntityType: targetKind,
+        diffSummary: [],
+      };
+    }
+
+    return {
+      matchStatus: 'new',
+      matchReason: isVendorOnly
+        ? 'تأمین‌کننده جدید؛ آماده بررسی جهت ثبت در ERP'
+        : 'مشتری جدید؛ آماده بررسی جهت ثبت در ERP',
+      suggestedAction: fullName ? 'create_new' : 'manual_review',
+      suggestedErpId: null,
+      suggestedErpLabel: null,
+      erpEntityType: targetKind,
+      diffSummary: [],
+    };
+  }
+
+  // Bank, BankAccount, POS, Cash, Stock, PaymentType — matched strictly by saved source ID (Section 5)
+  const erpEntityMap: Record<string, string> = {
+    bank: 'customBank',
+    bank_account: 'bankAccount',
+    pos: 'posTerminal',
+    cash: 'cashDrawer',
+    stock: 'warehouse',
+    payment_type: 'sepidarPaymentType',
+  };
+  const erpEntityType = erpEntityMap[rec.entityType] || rec.entityType;
+
+  if (rec.erpRecordId) {
+    return {
+      matchStatus: rec.matchStatus === 'updated_after_transfer' ? 'updated_after_transfer' : 'matched',
+      matchReason: 'متصل به رکورد ERP بر اساس شناسه مبدأ ذخیره‌شده',
+      suggestedAction: 'link_existing',
+      suggestedErpId: rec.erpRecordId,
+      suggestedErpLabel: rec.suggestedErpLabel || rec.erpRecordId,
+      erpEntityType,
+      diffSummary: [],
+    };
+  }
+
+  // Suggest candidate for POS by TerminalNumber or BankAccount by branch/owner ONLY as needs_review hint
+  if (rec.entityType === 'pos' && p.TerminalNumber) {
+    const found = erp.posTerminals.filter(
+      (t) => normalizeCode(t.terminalId) === normalizeCode(p.TerminalNumber)
+    );
+    if (found.length === 1) {
+      return {
+        matchStatus: 'needs_review',
+        matchReason: 'کارت‌خوان با شماره پایانه مشابه در ERP یافت شد (تایید دستی اتصال لازم است).',
+        suggestedAction: 'link_existing',
+        suggestedErpId: String(found[0].id),
+        suggestedErpLabel: `${found[0].pspName || 'POS'} - ${found[0].terminalId}`,
+        erpEntityType,
+        diffSummary: [],
+      };
+    }
+  }
+
+  return {
+    matchStatus: 'new',
+    matchReason: 'رکورد پایه جدید از صندوق؛ آماده تایید جهت ثبت یا اتصال دستی به ERP',
+    suggestedAction: 'create_new',
+    suggestedErpId: null,
+    suggestedErpLabel: null,
+    erpEntityType,
+    diffSummary: [],
+  };
+}
+
+function findHistoricalExcelDuplicateCandidates(
+  doc: SepidarStagingRecord,
+  salesTransactions: any[]
+): SepidarDuplicateCandidate[] {
+  if (doc.entityType !== 'sale_invoice' || salesTransactions.length === 0) return [];
+  const docNo = normalizeCode(doc.docNumber);
+  const jDate = String(doc.jalaliDate || '').trim();
+  const netAmt = Math.abs(doc.netAmountRial || 0);
+  if (!docNo && !jDate) return [];
+
+  // Group legacy ERP salesTransactions by invoiceNumber + dateStr
+  const grouped = new Map<string, { invoiceNumber: string; dateStr: string; sumAmount: number; sampleId: string; count: number }>();
+  for (const tx of salesTransactions) {
+    const txInv = normalizeCode(tx.invoiceNumber);
+    const txDate = String(tx.dateStr || '').trim();
+    if (!txInv && txDate !== jDate) continue;
+    const key = `${txInv || 'noinv'}|${txDate}`;
+    const cur = grouped.get(key) || {
+      invoiceNumber: String(tx.invoiceNumber || ''),
+      dateStr: txDate,
+      sumAmount: 0,
+      sampleId: String(tx.id || ''),
+      count: 0,
+    };
+    cur.sumAmount += toRialInteger(tx.salesAmount);
+    cur.count += 1;
+    grouped.set(key, cur);
+  }
+
+  const candidates: SepidarDuplicateCandidate[] = [];
+  for (const g of grouped.values()) {
+    const invMatch = docNo && normalizeCode(g.invoiceNumber) === docNo;
+    const dateMatch = jDate && g.dateStr === jDate;
+    const amtClose = netAmt > 0 && Math.abs(g.sumAmount - netAmt) <= Math.max(1000, netAmt * 0.01);
+    if (invMatch && dateMatch) {
+      candidates.push({
+        erpRecordId: g.sampleId,
+        invoiceNumber: g.invoiceNumber,
+        dateStr: g.dateStr,
+        amountRial: g.sumAmount,
+        reason: 'شماره فاکتور و تاریخ مشابه با فروش ثبت‌شده قبلی (احتمال ورود قبلی از اکسل)',
+        confidence: amtClose ? 'high' : 'medium',
+      });
+    } else if (dateMatch && amtClose && !docNo) {
+      candidates.push({
+        erpRecordId: g.sampleId,
+        invoiceNumber: g.invoiceNumber,
+        dateStr: g.dateStr,
+        amountRial: g.sumAmount,
+        reason: 'تاریخ و مبلغ خالص مشابه با رکورد فروش قبلی ERP (بررسی دستی لازم است)',
+        confidence: 'medium',
+      });
+    }
+    if (candidates.length >= 3) break;
+  }
+  return candidates;
+}
+
+export async function recomputeMatchesForBranch(
+  actor: PgUserPublic,
+  branchId: string
+): Promise<{ updatedMasterCount: number; updatedDocCount: number }> {
+  const pool = await getBranchSepidarPool(branchId);
+  const erp = await loadErpMasterSnapshot(actor, branchId);
+
+  // 1) Recompute master records
+  const masterRes = await pool.query(
+    `SELECT * FROM sepidar_staging_records WHERE branch_id = $1 AND entity_group = 'master'`,
+    [branchId]
+  );
+  const transferredMasterMap = new Map<string, string>(); // "entityType:sourceId" -> erpRecordId
+
+  let updatedMasterCount = 0;
+  for (const row of masterRes.rows) {
+    const rec = mapStagingRow(row);
+    const evalRes = evaluateMasterStagingMatch(rec, erp);
+    if (rec.matchStatus === 'transferred' && rec.erpRecordId) {
+      transferredMasterMap.set(`${rec.entityType}:${rec.sourceId}`, rec.erpRecordId);
+    } else if (evalRes.matchStatus === 'transferred' && evalRes.suggestedErpId) {
+      transferredMasterMap.set(`${rec.entityType}:${rec.sourceId}`, evalRes.suggestedErpId);
+    }
+
+    if (rec.matchStatus !== 'transferred' && rec.matchStatus !== 'rejected') {
+      await pool.query(
+        `UPDATE sepidar_staging_records
+         SET match_status = $2,
+             match_reason = $3,
+             suggested_action = $4,
+             suggested_erp_id = $5,
+             suggested_erp_label = $6,
+             erp_entity_type = $7,
+             diff_summary_json = $8::jsonb,
+             updated_at = NOW()
+         WHERE id = $1`,
+        [
+          rec.id,
+          evalRes.matchStatus,
+          evalRes.matchReason,
+          evalRes.suggestedAction,
+          evalRes.suggestedErpId,
+          evalRes.suggestedErpLabel,
+          evalRes.erpEntityType,
+          JSON.stringify(evalRes.diffSummary),
+        ]
+      );
+      updatedMasterCount++;
+    }
+  }
+
+  // Load status mappings
+  const mapRes = await pool.query(
+    `SELECT * FROM sepidar_status_mappings WHERE branch_id = $1`,
+    [branchId]
+  );
+  const statusMap = new Map<string, { meaning: SepidarMappedStatusMeaning; isConfirmed: boolean }>();
+  for (const r of mapRes.rows) {
+    statusMap.set(`${r.code_group}:${r.raw_code}`, {
+      meaning: r.mapped_meaning as SepidarMappedStatusMeaning,
+      isConfirmed: Boolean(r.is_confirmed),
+    });
+  }
+
+  // 2) Recompute document readiness & historical Excel duplicate hints
+  const docRes = await pool.query(
+    `SELECT * FROM sepidar_staging_records WHERE branch_id = $1 AND entity_group = 'document'`,
+    [branchId]
+  );
+  let updatedDocCount = 0;
+  for (const row of docRes.rows) {
+    const rec = mapStagingRow(row);
+    if (rec.matchStatus === 'transferred' || rec.matchStatus === 'rejected') continue;
+
+    const validationErrors: string[] = [];
+    const p = rec.payload || {};
+
+    // Check status mapping
+    const stateGroup: SepidarStatusCodeGroup =
+      rec.entityType === 'sale_invoice'
+        ? 'sale_state'
+        : rec.entityType === 'purchase_invoice'
+        ? 'purchase_state'
+        : rec.entityType === 'receipt'
+        ? 'receipt_state'
+        : 'payment_state';
+    if (rec.rawStateCode !== null && rec.rawStateCode !== '') {
+      const m = statusMap.get(`${stateGroup}:${rec.rawStateCode}`);
+      if (!m || !m.isConfirmed || m.meaning === 'unmapped') {
+        validationErrors.push(`کد وضعیت خام State=${rec.rawStateCode} هنوز نگاشت و تایید نشده است.`);
+      }
+    }
+
+    // Check party master transfer if PartyRef exists
+    if (p.PartyRef !== undefined && p.PartyRef !== null && String(p.PartyRef).trim() !== '') {
+      const partyLinked = transferredMasterMap.get(`party:${String(p.PartyRef)}`);
+      if (!partyLinked) {
+        validationErrors.push(`طرف حساب مبدأ (PartyRef=${p.PartyRef}) هنوز در مرحله اطلاعات پایه به ERP متصل نشده است.`);
+      }
+    }
+
+    if (rec.entityType === 'sale_invoice' || rec.entityType === 'purchase_invoice') {
+      const items = Array.isArray(p.Items) ? p.Items : [];
+      if (items.length === 0) {
+        validationErrors.push('سند فاقد ردیف اقلام معتبر است.');
+      } else {
+        const missingItems = new Set<string>();
+        for (const it of items) {
+          const itemRef = String(it?.ItemRef ?? '').trim();
+          if (!itemRef || !transferredMasterMap.get(`item:${itemRef}`)) {
+            missingItems.add(itemRef || 'نامشخص');
+          }
+        }
+        if (missingItems.size > 0) {
+          const sample = Array.from(missingItems).slice(0, 4).join(', ');
+          validationErrors.push(
+            `${missingItems.size} کالای فاکتور هنوز در اطلاعات پایه به ERP متصل نشده‌اند (ItemRef: ${sample}).`
+          );
+        }
+      }
+    }
+
+    if (rec.entityType === 'receipt') {
+      const settlements = Array.isArray(p.Settlements) ? p.Settlements : [];
+      if (settlements.length === 0 && !p.PartyRef) {
+        validationErrors.push('دریافت فاقد ارتباط قابل تشخیص با فاکتور یا طرف حساب است (نیازمند بررسی دستی).');
+      }
+      if (p.CashRef && !transferredMasterMap.get(`cash:${String(p.CashRef)}`)) {
+        validationErrors.push(`صندوق نقدی مبدأ (CashRef=${p.CashRef}) هنوز تایید و متصل نشده است.`);
+      }
+      if (p.BankAccountRef && !transferredMasterMap.get(`bank_account:${String(p.BankAccountRef)}`)) {
+        validationErrors.push(`حساب بانکی مبدأ (BankAccountRef=${p.BankAccountRef}) هنوز تایید و متصل نشده است.`);
+      }
+      for (const posIt of Array.isArray(p.PosItems) ? p.PosItems : []) {
+        if (posIt?.POSRef && !transferredMasterMap.get(`pos:${String(posIt.POSRef)}`)) {
+          validationErrors.push(`کارت‌خوان مبدأ (POSRef=${posIt.POSRef}) هنوز تایید و متصل نشده است.`);
+          break;
+        }
+      }
+    }
+
+    if (rec.entityType === 'payment') {
+      if (p.HasUnverifiedAuxItems) {
+        validationErrors.push('سند پرداخت دارای اقلام چک/حواله است و نیازمند بررسی دستی پیش از انتقال می‌باشد.');
+      }
+      if (p.CashRef && !transferredMasterMap.get(`cash:${String(p.CashRef)}`)) {
+        validationErrors.push(`صندوق نقدی مبدأ (CashRef=${p.CashRef}) هنوز تایید و متصل نشده است.`);
+      }
+      if (p.BankAccountRef && !transferredMasterMap.get(`bank_account:${String(p.BankAccountRef)}`)) {
+        validationErrors.push(`حساب بانکی مبدأ (BankAccountRef=${p.BankAccountRef}) هنوز تایید و متصل نشده است.`);
+      }
+    }
+
+    const dupCandidates = findHistoricalExcelDuplicateCandidates(rec, erp.salesTransactions);
+    if (dupCandidates.length > 0) {
+      validationErrors.push('احتمال تکراری بودن با سابقه فروش قبلی ERP (اکسل)؛ بررسی دستی الزامی است.');
+    }
+
+    const nextStatus: SepidarMatchStatus =
+      rec.matchStatus === 'updated_after_transfer'
+        ? 'updated_after_transfer'
+        : validationErrors.length > 0
+        ? 'needs_review'
+        : 'matched';
+
+    await pool.query(
+      `UPDATE sepidar_staging_records
+       SET match_status = $2,
+           match_reason = $3,
+           validation_errors_json = $4::jsonb,
+           duplicate_candidates_json = $5::jsonb,
+           updated_at = NOW()
+       WHERE id = $1`,
+      [
+        rec.id,
+        nextStatus,
+        validationErrors.length === 0
+          ? 'تمام پیش‌نیازهای اطلاعات پایه و نگاشت وضعیت کامل است؛ آماده تایید و انتقال.'
+          : validationErrors[0],
+        JSON.stringify(validationErrors),
+        JSON.stringify(dupCandidates),
+      ]
+    );
+    updatedDocCount++;
+  }
+
+  return { updatedMasterCount, updatedDocCount };
+}
+
+/* ============================================================================
+ * 4. STAGE 1: EXPLICIT USER APPROVAL & TRANSFER OF MASTER DATA TO ERP
+ * ============================================================================ */
+
+export async function applyMasterDataDecision(params: {
+  branchId: string;
+  stagingId: string;
+  action: 'approve_create' | 'approve_update' | 'link_existing' | 'reject';
+  erpRecordId?: string;
+  erpEntityType?: string;
+  rejectReason?: string;
+  actor: PgUserPublic;
+  ipAddress?: string;
+}): Promise<{ ok: boolean; record: SepidarStagingRecord; erpRecordId?: string; message: string }> {
+  const pool = await getBranchSepidarPool(params.branchId);
+  const { rows } = await pool.query(
+    `SELECT * FROM sepidar_staging_records WHERE id = $1 AND branch_id = $2 AND entity_group = 'master' LIMIT 1`,
+    [params.stagingId, params.branchId]
+  );
+  if (rows.length === 0) {
+    throw new Error('رکورد اطلاعات پایه در staging یافت نشد.');
+  }
+  const rec = mapStagingRow(rows[0]);
+
+  if (params.action === 'reject') {
+    const reason = String(params.rejectReason || 'ردشده توسط کاربر').trim().slice(0, 300);
+    const upd = await pool.query(
+      `UPDATE sepidar_staging_records
+       SET match_status = 'rejected', rejected_reason = $2, approved_by = $3, approved_at = NOW(), updated_at = NOW()
+       WHERE id = $1 RETURNING *`,
+      [rec.id, reason, params.actor.username]
+    );
+    await writeSepidarAuditLog({
+      branchId: params.branchId,
+      agentId: rec.agentId,
+      actorUserId: params.actor.id,
+      actorUsername: params.actor.username,
+      action: 'master_rejected',
+      entityType: rec.entityType,
+      targetId: rec.sourceId,
+      details: { stagingId: rec.id, reason },
+      ipAddress: params.ipAddress,
+    });
+    return { ok: true, record: mapStagingRow(upd.rows[0]), message: 'رکورد پایه رد شد.' };
+  }
+
+  const p = rec.payload || {};
+  const transferBatchId = `sep_m_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+  let resolvedErpId = String(params.erpRecordId || rec.suggestedErpId || '').trim();
+  let resolvedErpType = String(params.erpEntityType || rec.erpEntityType || rec.entityType).trim();
+  let transferResultNote = '';
+
+  if (params.action === 'link_existing') {
+    if (!resolvedErpId) {
+      throw new Error('برای اتصال دستی، انتخاب رکورد متناظر در ERP الزامی است.');
+    }
+    transferResultNote = `اتصال دستی به رکورد موجود ERP (${resolvedErpType}:${resolvedErpId})`;
+  } else {
+    // Explicit user approval to create or update inside existing ERP operational collections
+    const collectionKeyByEntity: Record<string, string> = {
+      item: resolvedErpType === 'item' ? 'items' : 'products',
+      party: resolvedErpType === 'supplier' ? 'suppliers' : 'customers',
+      bank: 'customBanks',
+      bank_account: 'bankAccounts',
+      pos: 'posTerminals',
+      cash: 'cashDrawers',
+      stock: 'warehouses',
+      payment_type: '',
+    };
+    const collectionKey = collectionKeyByEntity[rec.entityType] || '';
+
+    if (!collectionKey) {
+      // POS.PaymentType is kept strictly in Sepidar metadata (Section 9: do not conflate with ERP payment method)
+      resolvedErpId = `sep_pt_${rec.sourceId}`;
+      resolvedErpType = 'sepidarPaymentType';
+      transferResultNote = 'تایید و ثبت مرجع نوع پرداخت سپیدار در مخزن تطبیق (بدون تغییر روش‌های پرداخت ERP)';
+    } else {
+      const { collections, versions } = await loadCollectionsFromPg(
+        params.actor,
+        ['periods', 'productCategories', 'itemCategories', collectionKey],
+        params.branchId
+      );
+      const periods = Array.isArray(collections.periods) ? (collections.periods as any[]) : [];
+      const activePeriodId = (periods.find((x) => x?.isActive) || periods[0])?.id || 'p-1';
+      const nowIso = new Date().toISOString();
+
+      if (collectionKey === 'customBanks') {
+        const bankTitle = String(p.Title || '').trim();
+        if (!bankTitle) throw new Error('عنوان بانک در رکورد سپیدار خالی است.');
+        const list = Array.isArray(collections.customBanks) ? [...(collections.customBanks as string[])] : [];
+        if (!list.includes(bankTitle)) {
+          list.push(bankTitle);
+          const syncRes = await syncCollectionsDeltaToPg(
+            params.actor,
+            { customBanks: list },
+            { customBanks: versions.customBanks || 0 },
+            params.ipAddress,
+            undefined,
+            params.branchId
+          );
+          if (!syncRes.ok) throw new Error(syncRes.error || 'خطا در ثبت بانک در ERP');
+          broadcastBranchUpdate(params.branchId, {
+            type: 'db_update',
+            keys: ['customBanks'],
+            versions: syncRes.versions,
+            actorUsername: params.actor.username,
+          });
+        }
+        resolvedErpId = bankTitle;
+        resolvedErpType = 'customBank';
+        transferResultNote = `ثبت/تایید بانک «${bankTitle}» در فهرست بانک‌های ERP`;
+      } else {
+        const arr = Array.isArray(collections[collectionKey]) ? [...(collections[collectionKey] as any[])] : [];
+        const existingIdx = resolvedErpId ? arr.findIndex((x) => String(x?.id) === resolvedErpId) : -1;
+
+        if (params.action === 'approve_update' && existingIdx >= 0) {
+          const cur = { ...arr[existingIdx] };
+          if (collectionKey === 'products' || collectionKey === 'items') {
+            if (p.Title) cur.name = String(p.Title).trim();
+            if (p.Code) cur.code = String(p.Code).trim();
+            if (p.BarCode) cur.barcode = String(p.BarCode).trim();
+            if (p.IsActive !== undefined && collectionKey === 'items') cur.isActive = Boolean(p.IsActive);
+          } else if (collectionKey === 'customers') {
+            const fullName = [p.Name, p.LastName].filter(Boolean).join(' ').trim();
+            if (fullName) cur.name = fullName;
+            if (p.Code) cur.code = String(p.Code).trim();
+            if (p.EconomicCode) cur.economicCode = String(p.EconomicCode).trim();
+            if (p.IdentificationCode) cur.nationalId = String(p.IdentificationCode).trim();
+            if (p.Email) cur.email = String(p.Email).trim();
+            if (p.IsActive !== undefined) cur.isActive = Boolean(p.IsActive);
+            cur.updatedAt = nowIso;
+          } else if (collectionKey === 'suppliers') {
+            const fullName = [p.Name, p.LastName].filter(Boolean).join(' ').trim();
+            if (fullName) cur.name = fullName;
+            if (p.IsActive !== undefined) cur.isActive = Boolean(p.IsActive);
+          } else if (collectionKey === 'bankAccounts') {
+            if (p.BankBranchTitle) cur.branchName = String(p.BankBranchTitle).trim();
+            if (p.BankBranchCode) cur.branchCode = String(p.BankBranchCode).trim();
+            if (p.Owner) cur.accountHolder = String(p.Owner).trim();
+            if (p.Active !== undefined) cur.isActive = Boolean(p.Active);
+          } else if (collectionKey === 'posTerminals') {
+            if (p.TerminalNumber) cur.terminalId = String(p.TerminalNumber).trim();
+            if (p.AcceptorNumber) cur.merchantId = String(p.AcceptorNumber).trim();
+            if (p.SerialNumber) cur.serialNo = String(p.SerialNumber).trim();
+            if (p.Active !== undefined) cur.isActive = Boolean(p.Active);
+          } else if (collectionKey === 'cashDrawers') {
+            if (p.Title) cur.name = String(p.Title).trim();
+            if (p.IsActive !== undefined) cur.isActive = Boolean(p.IsActive);
+          } else if (collectionKey === 'warehouses') {
+            if (p.Title) cur.name = String(p.Title).trim();
+            if (p.Code) cur.code = String(p.Code).trim();
+          }
+          arr[existingIdx] = cur;
+          resolvedErpId = String(cur.id);
+          transferResultNote = `به‌روزرسانی رکورد ERP پس از تایید صریح (${collectionKey}:${resolvedErpId})`;
+        } else {
+          const newId = `sep-${rec.entityType}-${rec.sourceId}-${Date.now().toString(36)}`;
+          let newRecord: Record<string, any> = {};
+
+          if (collectionKey === 'products') {
+            const prodCats = Array.isArray(collections.productCategories) ? (collections.productCategories as any[]) : [];
+            const defaultCatId = prodCats[0]?.id || 'cat-1';
+            newRecord = {
+              id: newId,
+              periodId: activePeriodId,
+              code: String(p.Code || `SEP-${rec.sourceId}`).trim(),
+              accountId: String(p.Code || rec.sourceId).trim(),
+              name: String(p.Title || `کالا ${rec.sourceId}`).trim(),
+              categoryId: defaultCatId,
+              unit: 'عدد',
+              barcode: String(p.BarCode || '').trim(),
+              packageType: 'سلفون',
+              qtyPerPackage: 1,
+              weightPerPackage: 1,
+              salePrice: 0,
+              cogsPrice: 0,
+            };
+            resolvedErpType = 'product';
+          } else if (collectionKey === 'items') {
+            const itemCats = Array.isArray(collections.itemCategories) ? (collections.itemCategories as any[]) : [];
+            const defaultItemCatId = itemCats[0]?.id || 'icat-1';
+            newRecord = {
+              id: newId,
+              periodId: activePeriodId,
+              code: String(p.Code || `SEP-${rec.sourceId}`).trim(),
+              accountId: String(p.Code || rec.sourceId).trim(),
+              name: String(p.Title || `کالا ${rec.sourceId}`).trim(),
+              categoryId: defaultItemCatId,
+              unit: 'عددی',
+              barcode: String(p.BarCode || '').trim(),
+              packageType: 'کارتن',
+              qtyPerPackage: 1,
+              weightPerPackage: 1,
+              reorderThreshold: 0,
+              price: 0,
+              isActive: p.IsActive !== false,
+            };
+            resolvedErpType = 'item';
+          } else if (collectionKey === 'customers') {
+            const phones = Array.isArray(p.Phones) ? p.Phones : [];
+            const mainPhone = phones.find((ph: any) => ph?.IsMain)?.Phone || phones[0]?.Phone || '';
+            const fullName = [p.Name, p.LastName].filter(Boolean).join(' ').trim() || `مشتری ${rec.sourceId}`;
+            newRecord = {
+              id: newId,
+              periodId: activePeriodId,
+              code: String(p.Code || `C-SEP-${rec.sourceId}`).trim(),
+              accountingCode: p.DLRef ? String(p.DLRef) : '',
+              name: fullName,
+              type: 'حقیقی',
+              customerSource: 'in_store',
+              phone: String(mainPhone || '').trim(),
+              email: p.Email ? String(p.Email).trim() : '',
+              nationalId: p.IdentificationCode ? String(p.IdentificationCode).trim() : '',
+              economicCode: p.EconomicCode ? String(p.EconomicCode).trim() : '',
+              address: '',
+              creditLimit: toRialInteger(p.CustomerCredit),
+              settlementPeriodDays: 0,
+              paymentTerms: 'نقدی',
+              isActive: p.IsActive !== false,
+              status: p.IsActive === false ? 'inactive' : 'active',
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            };
+            resolvedErpType = 'customer';
+          } else if (collectionKey === 'suppliers') {
+            const phones = Array.isArray(p.Phones) ? p.Phones : [];
+            const mainPhone = phones.find((ph: any) => ph?.IsMain)?.Phone || phones[0]?.Phone || '';
+            const fullName = [p.Name, p.LastName].filter(Boolean).join(' ').trim() || `تأمین‌کننده ${rec.sourceId}`;
+            newRecord = {
+              id: newId,
+              periodId: activePeriodId,
+              name: fullName,
+              phone: String(mainPhone || '').trim(),
+              address: '',
+              bankAccounts: [],
+              isActive: p.IsActive !== false,
+              suppliedItemIds: [],
+            };
+            resolvedErpType = 'supplier';
+          } else if (collectionKey === 'bankAccounts') {
+            newRecord = {
+              id: newId,
+              periodId: activePeriodId,
+              bankName: String(p.BankBranchTitle || 'بانک سپیدار').trim(),
+              branchName: String(p.BankBranchTitle || '').trim(),
+              branchCode: String(p.BankBranchCode || '').trim(),
+              accountNo: String(p.AccountNumberMasked || `MASKED-${rec.sourceId}`),
+              shaba: '',
+              accountType: 'جاری',
+              accountHolder: String(p.Owner || '').trim(),
+              initialBalance: 0,
+              isActive: p.Active !== false,
+              notes: `واردشده از سپیدار (BankAccountID=${rec.sourceId})`,
+              createdAt: nowIso,
+            };
+            resolvedErpType = 'bankAccount';
+          } else if (collectionKey === 'posTerminals') {
+            // Strictly zero sensitive fields (no IPAddress, PassPhrase, COMName, PortNumber)
+            newRecord = {
+              id: newId,
+              periodId: activePeriodId,
+              terminalId: String(p.TerminalNumber || rec.sourceId).trim(),
+              merchantId: String(p.AcceptorNumber || '').trim(),
+              model: 'کارت‌خوان سپیدار',
+              pspName: 'سپیدار',
+              bankAccountId: '',
+              serialNo: String(p.SerialNumber || '').trim(),
+              connectionType: 'LAN',
+              isActive: p.Active !== false,
+              notes: `واردشده از سپیدار (POSId=${rec.sourceId})`,
+              createdAt: nowIso,
+            };
+            resolvedErpType = 'posTerminal';
+          } else if (collectionKey === 'cashDrawers') {
+            newRecord = {
+              id: newId,
+              periodId: activePeriodId,
+              code: `CSH-SEP-${rec.sourceId}`,
+              name: String(p.Title || `صندوق ${rec.sourceId}`).trim(),
+              location: 'فروشگاه',
+              initialBalance: 0,
+              isActive: p.IsActive !== false,
+              notes: `واردشده از سپیدار (CashId=${rec.sourceId})`,
+              createdAt: nowIso,
+            };
+            resolvedErpType = 'cashDrawer';
+          } else if (collectionKey === 'warehouses') {
+            newRecord = {
+              id: newId,
+              periodId: activePeriodId,
+              code: String(p.Code || `WH-SEP-${rec.sourceId}`).trim(),
+              name: String(p.Title || `انبار ${rec.sourceId}`).trim(),
+              isActive: true,
+            };
+            resolvedErpType = 'warehouse';
+          }
+
+          arr.push(newRecord);
+          resolvedErpId = newId;
+          transferResultNote = `ایجاد رکورد جدید در ERP پس از تایید صریح (${collectionKey}:${resolvedErpId})`;
+        }
+
+        const syncRes = await syncCollectionsDeltaToPg(
+          params.actor,
+          { [collectionKey]: arr },
+          { [collectionKey]: versions[collectionKey] || 0 },
+          params.ipAddress,
+          undefined,
+          params.branchId
+        );
+        if (!syncRes.ok) {
+          throw new Error(syncRes.error || 'خطا در ذخیره‌سازی اطلاعات پایه در ERP');
+        }
+        broadcastBranchUpdate(params.branchId, {
+          type: 'db_update',
+          keys: [collectionKey],
+          versions: syncRes.versions,
+          actorUsername: params.actor.username,
+        });
+      }
+    }
+  }
+
+  const upd = await pool.query(
+    `UPDATE sepidar_staging_records
+     SET match_status = 'transferred',
+         erp_entity_type = $2,
+         erp_record_id = $3,
+         approved_at = NOW(),
+         approved_by = $4,
+         transferred_at = NOW(),
+         transferred_by = $4,
+         transfer_result = $5,
+         updated_at = NOW()
+     WHERE id = $1
+     RETURNING *`,
+    [rec.id, resolvedErpType, resolvedErpId, params.actor.username, transferResultNote]
+  );
+
+  await pool.query(
+    `INSERT INTO sepidar_transfer_history
+      (id, branch_id, transfer_batch_id, transfer_scope, entity_type, record_count, total_amount_rial, summary_json, approved_by, notes)
+     VALUES ($1, $2, $3, 'master', $4, 1, 0, $5::jsonb, $6, $7)`,
+    [
+      `th_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+      params.branchId,
+      transferBatchId,
+      rec.entityType,
+      JSON.stringify({
+        stagingId: rec.id,
+        sourceId: rec.sourceId,
+        action: params.action,
+        erpEntityType: resolvedErpType,
+        erpRecordId: resolvedErpId,
+      }),
+      params.actor.username,
+      transferResultNote,
+    ]
+  );
+
+  await writeSepidarAuditLog({
+    branchId: params.branchId,
+    agentId: rec.agentId,
+    actorUserId: params.actor.id,
+    actorUsername: params.actor.username,
+    action: 'master_transferred_to_erp',
+    entityType: rec.entityType,
+    targetId: rec.sourceId,
+    details: { stagingId: rec.id, action: params.action, erpEntityType: resolvedErpType, erpRecordId: resolvedErpId },
+    ipAddress: params.ipAddress,
+  });
+
+  return {
+    ok: true,
+    record: mapStagingRow(upd.rows[0]),
+    erpRecordId: resolvedErpId,
+    message: transferResultNote,
+  };
+}
+
+/* ============================================================================
+ * 5. STAGE 2: DOCUMENT PREVIEW & CONTROLLED TRANSFER TO ISOLATED POS REPOSITORY
+ * ============================================================================ */
+
+async function evaluateDocumentsForTransfer(
+  pool: Pool,
+  branchId: string,
+  stagingIds: string[]
+): Promise<{
+  preview: SepidarDocumentTransferPreview;
+  eligibleDocs: Array<{
+    record: SepidarStagingRecord;
+    mappedStatus: SepidarMappedStatusMeaning;
+    resolvedRefs: Record<string, any>;
+  }>;
+}> {
+  if (!Array.isArray(stagingIds) || stagingIds.length === 0) {
+    throw new Error('هیچ سندی برای پیش‌نمایش انتخاب نشده است.');
+  }
+  const cleanIds = Array.from(new Set(stagingIds.map((x) => String(x || '').trim()).filter(Boolean))).slice(0, 500);
+
+  const [docRes, masterRes, mapRes, importedRes] = await Promise.all([
+    pool.query(
+      `SELECT * FROM sepidar_staging_records WHERE branch_id = $1 AND entity_group = 'document' AND id = ANY($2)`,
+      [branchId, cleanIds]
+    ),
+    pool.query(
+      `SELECT entity_type, source_id, erp_record_id, erp_entity_type FROM sepidar_staging_records
+       WHERE branch_id = $1 AND entity_group = 'master' AND match_status = 'transferred' AND erp_record_id IS NOT NULL`,
+      [branchId]
+    ),
+    pool.query(`SELECT * FROM sepidar_status_mappings WHERE branch_id = $1`, [branchId]),
+    pool.query(
+      `SELECT doc_type, source_id FROM sepidar_imported_documents WHERE branch_id = $1`,
+      [branchId]
+    ),
+  ]);
+
+  const masterLookup = new Map<string, { erpRecordId: string; erpEntityType: string }>();
+  for (const m of masterRes.rows) {
+    masterLookup.set(`${m.entity_type}:${m.source_id}`, {
+      erpRecordId: String(m.erp_record_id),
+      erpEntityType: String(m.erp_entity_type || m.entity_type),
+    });
+  }
+  const statusLookup = new Map<string, { meaning: SepidarMappedStatusMeaning; isConfirmed: boolean }>();
+  for (const r of mapRes.rows) {
+    statusLookup.set(`${r.code_group}:${r.raw_code}`, {
+      meaning: r.mapped_meaning as SepidarMappedStatusMeaning,
+      isConfirmed: Boolean(r.is_confirmed),
+    });
+  }
+  const alreadyImportedSet = new Set<string>(importedRes.rows.map((r) => `${r.doc_type}:${r.source_id}`));
+
+  let grossAmountRial = 0;
+  let discountAmountRial = 0;
+  let taxDutyAmountRial = 0;
+  let netAmountRial = 0;
+  let returnAmountRial = 0;
+  let returnCount = 0;
+  const eligibleIds: string[] = [];
+  const blockedItems: SepidarDocumentTransferPreview['blockedItems'] = [];
+  const duplicateWarnings: SepidarDocumentTransferPreview['duplicateWarnings'] = [];
+  const eligibleDocs: Array<{
+    record: SepidarStagingRecord;
+    mappedStatus: SepidarMappedStatusMeaning;
+    resolvedRefs: Record<string, any>;
+  }> = [];
+
+  for (const row of docRes.rows) {
+    const rec = mapStagingRow(row);
+    const p = rec.payload || {};
+    const reasons: string[] = [];
+    const resolvedRefs: Record<string, any> = { branchId };
+
+    if (rec.matchStatus === 'transferred' || alreadyImportedSet.has(`${rec.entityType}:${rec.sourceId}`)) {
+      reasons.push('این سند قبلاً از همین مبدأ وارد مخزن ERP شده است.');
+    }
+
+    const stateGroup: SepidarStatusCodeGroup =
+      rec.entityType === 'sale_invoice'
+        ? 'sale_state'
+        : rec.entityType === 'purchase_invoice'
+        ? 'purchase_state'
+        : rec.entityType === 'receipt'
+        ? 'receipt_state'
+        : 'payment_state';
+
+    let mappedMeaning: SepidarMappedStatusMeaning = 'confirmed';
+    if (rec.rawStateCode !== null && rec.rawStateCode !== '') {
+      const m = statusLookup.get(`${stateGroup}:${rec.rawStateCode}`);
+      if (!m || !m.isConfirmed || m.meaning === 'unmapped') {
+        reasons.push(`کد وضعیت State=${rec.rawStateCode} نگاشت و تایید نشده است.`);
+      } else {
+        mappedMeaning = m.meaning;
+      }
+    }
+
+    if (p.PartyRef !== undefined && p.PartyRef !== null && String(p.PartyRef).trim() !== '') {
+      const party = masterLookup.get(`party:${String(p.PartyRef)}`);
+      if (!party) {
+        reasons.push(`طرف حساب مبدأ (${p.PartyRef}) هنوز به ERP منتقل نشده است.`);
+      } else {
+        resolvedRefs.party = party;
+      }
+    }
+
+    if (rec.entityType === 'sale_invoice' || rec.entityType === 'purchase_invoice') {
+      const items = Array.isArray(p.Items) ? p.Items : [];
+      if (items.length === 0) {
+        reasons.push('فاکتور بدون ردیف کالا است.');
+      } else {
+        const itemRefMap: Record<string, string> = {};
+        let missingCount = 0;
+        for (const it of items) {
+          const itemRef = String(it?.ItemRef ?? '').trim();
+          const m = itemRef ? masterLookup.get(`item:${itemRef}`) : undefined;
+          if (!m) {
+            missingCount++;
+          } else {
+            itemRefMap[itemRef] = m.erpRecordId;
+          }
+        }
+        if (missingCount > 0) {
+          reasons.push(`${missingCount} ردیف کالای فاکتور هنوز در مرحله اطلاعات پایه به ERP متصل نشده است.`);
+        } else {
+          resolvedRefs.items = itemRefMap;
+        }
+      }
+      if (p.StockRef && masterLookup.get(`stock:${String(p.StockRef)}`)) {
+        resolvedRefs.stock = masterLookup.get(`stock:${String(p.StockRef)}`);
+      }
+    }
+
+    if (rec.entityType === 'receipt' || rec.entityType === 'payment') {
+      if (p.CashRef) {
+        const cash = masterLookup.get(`cash:${String(p.CashRef)}`);
+        if (!cash) reasons.push(`صندوق نقدی (${p.CashRef}) به ERP متصل نشده است.`);
+        else resolvedRefs.cash = cash;
+      }
+      if (p.BankAccountRef) {
+        const ba = masterLookup.get(`bank_account:${String(p.BankAccountRef)}`);
+        if (!ba) reasons.push(`حساب بانکی (${p.BankAccountRef}) به ERP متصل نشده است.`);
+        else resolvedRefs.bankAccount = ba;
+      }
+      if (rec.entityType === 'receipt') {
+        const posRefs: Record<string, string> = {};
+        for (const posIt of Array.isArray(p.PosItems) ? p.PosItems : []) {
+          const pid = String(posIt?.POSRef ?? '').trim();
+          if (pid) {
+            const pm = masterLookup.get(`pos:${pid}`);
+            if (!pm) reasons.push(`کارت‌خوان (${pid}) به ERP متصل نشده است.`);
+            else posRefs[pid] = pm.erpRecordId;
+          }
+        }
+        resolvedRefs.posTerminals = posRefs;
+      }
+    }
+
+    if (rec.duplicateCandidates.length > 0) {
+      duplicateWarnings.push({
+        id: rec.id,
+        sourceId: rec.sourceId,
+        docNumber: rec.docNumber,
+        candidates: rec.duplicateCandidates,
+      });
+    }
+
+    if (reasons.length > 0) {
+      blockedItems.push({
+        id: rec.id,
+        entityType: rec.entityType as SepidarDocumentEntityType,
+        sourceId: rec.sourceId,
+        docNumber: rec.docNumber,
+        reasons,
+      });
+    } else {
+      eligibleIds.push(rec.id);
+      eligibleDocs.push({ record: rec, mappedStatus: mappedMeaning, resolvedRefs });
+      if (rec.isReturn || mappedMeaning === 'returned') {
+        returnCount++;
+        returnAmountRial += Math.abs(rec.netAmountRial);
+      } else {
+        grossAmountRial += rec.totalAmountRial;
+        discountAmountRial += toRialInteger(p.TotalDiscount) + toRialInteger(p.TotalLoyaltyDiscount);
+        taxDutyAmountRial += toRialInteger(p.TotalTax) + toRialInteger(p.TotalDuty);
+        netAmountRial += rec.netAmountRial;
+      }
+    }
+  }
+
+  return {
+    preview: {
+      branchId,
+      totalSelected: docRes.rows.length,
+      eligibleCount: eligibleIds.length,
+      blockedCount: blockedItems.length,
+      grossAmountRial,
+      discountAmountRial,
+      taxDutyAmountRial,
+      netAmountRial,
+      returnAmountRial,
+      returnCount,
+      duplicateWarningCount: duplicateWarnings.length,
+      affectsInventory: false,
+      affectsTreasury: false,
+      safetyNoticeFa:
+        'در نسخه اول، اسناد تاییدشده با ارجاع‌های معتبر در «مخزن اسناد واردشده از صندوق» ذخیره می‌شوند و بدون تایید جداگانه، هیچ تغییری در موجودی انبار، مانده خزانه یا سند حسابداری عملیاتی ERP ایجاد نمی‌کنند.',
+      eligibleIds,
+      blockedItems,
+      duplicateWarnings,
+    },
+    eligibleDocs,
+  };
+}
+
+export async function previewSepidarDocumentTransfer(
+  branchId: string,
+  stagingIds: string[]
+): Promise<SepidarDocumentTransferPreview> {
+  const pool = await getBranchSepidarPool(branchId);
+  const { preview } = await evaluateDocumentsForTransfer(pool, branchId, stagingIds);
+  return preview;
+}
+
+export async function commitSepidarDocumentTransfer(params: {
+  branchId: string;
+  stagingIds: string[];
+  allowDuplicateWarnings?: boolean;
+  notes?: string;
+  actor: PgUserPublic;
+  ipAddress?: string;
+}): Promise<{
+  ok: boolean;
+  transferBatchId: string;
+  transferredCount: number;
+  skippedCount: number;
+  totalNetRial: number;
+  message: string;
+}> {
+  const pool = await getBranchSepidarPool(params.branchId);
+  const { preview, eligibleDocs } = await evaluateDocumentsForTransfer(
+    pool,
+    params.branchId,
+    params.stagingIds
+  );
+
+  if (preview.duplicateWarningCount > 0 && !params.allowDuplicateWarnings) {
+    throw new Error(
+      `${preview.duplicateWarningCount} سند دارای هشدار شباهت با سوابق فروش اکسل است. لطفاً ابتدا آن‌ها را بررسی کرده یا تایید صریح ثبت با وجود هشدار را انتخاب کنید.`
+    );
+  }
+  if (eligibleDocs.length === 0) {
+    throw new Error('هیچ سند واجد شرایطی برای انتقال وجود ندارد (علت‌های مسدودیت را بررسی کنید).');
+  }
+
+  const transferBatchId = `sep_doc_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+  const client = await pool.connect();
+  let transferredCount = 0;
+  let totalNetRial = 0;
+
+  try {
+    await client.query('BEGIN');
+    for (const item of eligibleDocs) {
+      const rec = item.record;
+      const importedId = `imp_${rec.branchId}_${rec.entityType}_${rec.sourceId}`.slice(0, 180);
+      await client.query(
+        `INSERT INTO sepidar_imported_documents
+          (id, staging_record_id, branch_id, agent_id, source_system, source_db_name,
+           doc_type, source_id, doc_number, doc_date, jalali_date, jalali_year_month,
+           is_return, mapped_status, raw_state_code, total_amount_rial, net_amount_rial,
+           resolved_refs_json, document_snapshot_json, affects_inventory, affects_treasury,
+           approved_by, approved_at, transfer_batch_id)
+         VALUES
+          ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
+           $18::jsonb, $19::jsonb, FALSE, FALSE, $20, NOW(), $21)
+         ON CONFLICT (branch_id, source_system, source_db_name, doc_type, source_id) DO NOTHING`,
+        [
+          importedId,
+          rec.id,
+          rec.branchId,
+          rec.agentId,
+          rec.sourceSystem,
+          rec.sourceDbName,
+          rec.entityType,
+          rec.sourceId,
+          rec.docNumber,
+          rec.docDate,
+          rec.jalaliDate,
+          rec.jalaliYearMonth,
+          rec.isReturn,
+          item.mappedStatus,
+          rec.rawStateCode,
+          rec.totalAmountRial,
+          rec.netAmountRial,
+          JSON.stringify(item.resolvedRefs),
+          JSON.stringify(rec.payload),
+          params.actor.username,
+          transferBatchId,
+        ]
+      );
+
+      await client.query(
+        `UPDATE sepidar_staging_records
+         SET match_status = 'transferred',
+             erp_entity_type = 'sepidar_imported_document',
+             erp_record_id = $2,
+             approved_at = NOW(),
+             approved_by = $3,
+             transferred_at = NOW(),
+             transferred_by = $3,
+             transfer_result = $4,
+             updated_at = NOW()
+         WHERE id = $1`,
+        [
+          rec.id,
+          importedId,
+          params.actor.username,
+          `منتقل‌شده به مخزن اسناد تاییدشده صندوق (دسته ${transferBatchId}؛ بدون اثر خودکار روی انبار/خزانه)`,
+        ]
+      );
+
+      transferredCount++;
+      totalNetRial += rec.isReturn ? -Math.abs(rec.netAmountRial) : rec.netAmountRial;
+    }
+
+    await client.query(
+      `INSERT INTO sepidar_transfer_history
+        (id, branch_id, transfer_batch_id, transfer_scope, entity_type, record_count, total_amount_rial, summary_json, approved_by, notes)
+       VALUES ($1, $2, $3, 'document', $4, $5, $6, $7::jsonb, $8, $9)`,
+      [
+        `th_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+        params.branchId,
+        transferBatchId,
+        eligibleDocs.length === 1 ? eligibleDocs[0].record.entityType : 'mixed_documents',
+        transferredCount,
+        totalNetRial,
+        JSON.stringify({
+          grossAmountRial: preview.grossAmountRial,
+          discountAmountRial: preview.discountAmountRial,
+          taxDutyAmountRial: preview.taxDutyAmountRial,
+          netAmountRial: preview.netAmountRial,
+          returnCount: preview.returnCount,
+          returnAmountRial: preview.returnAmountRial,
+          affectsInventory: false,
+          affectsTreasury: false,
+        }),
+        params.actor.username,
+        String(params.notes || 'انتقال تاییدشده اسناد صندوق به مخزن اسناد واردشده ERP').slice(0, 400),
+      ]
+    );
+
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+
+  await writeSepidarAuditLog({
+    branchId: params.branchId,
+    actorUserId: params.actor.id,
+    actorUsername: params.actor.username,
+    action: 'documents_transferred_to_repository',
+    entityType: 'document_batch',
+    targetId: transferBatchId,
+    details: { transferredCount, skippedCount: preview.blockedCount, totalNetRial },
+    ipAddress: params.ipAddress,
+  });
+
+  return {
+    ok: true,
+    transferBatchId,
+    transferredCount,
+    skippedCount: preview.blockedCount,
+    totalNetRial,
+    message: `${transferredCount} سند با موفقیت تایید و در مخزن اسناد واردشده صندوق ثبت شد (بدون تغییر خودکار در انبار و خزانه).`,
+  };
+}
+
+export async function rejectSepidarStagingRecord(params: {
+  branchId: string;
+  stagingId: string;
+  reason: string;
+  actor: PgUserPublic;
+  ipAddress?: string;
+}): Promise<SepidarStagingRecord> {
+  const pool = await getBranchSepidarPool(params.branchId);
+  const { rows } = await pool.query(
+    `UPDATE sepidar_staging_records
+     SET match_status = 'rejected',
+         rejected_reason = $3,
+         approved_by = $4,
+         approved_at = NOW(),
+         updated_at = NOW()
+     WHERE id = $1 AND branch_id = $2
+     RETURNING *`,
+    [params.stagingId, params.branchId, String(params.reason || 'ردشده توسط کاربر').slice(0, 400), params.actor.username]
+  );
+  if (rows.length === 0) throw new Error('رکورد staging یافت نشد.');
+  const rec = mapStagingRow(rows[0]);
+  await writeSepidarAuditLog({
+    branchId: params.branchId,
+    agentId: rec.agentId,
+    actorUserId: params.actor.id,
+    actorUsername: params.actor.username,
+    action: 'staging_record_rejected',
+    entityType: rec.entityType,
+    targetId: rec.sourceId,
+    details: { stagingId: rec.id, reason: params.reason },
+    ipAddress: params.ipAddress,
+  });
+  return rec;
+}
+
+/* ============================================================================
+ * 6. STATUS CODE MAPPINGS, OVERVIEW, STAGING LISTS & MONTHLY RECONCILIATION
+ * ============================================================================ */
+
+export async function listSepidarStatusMappings(branchId: string): Promise<SepidarStatusMappingRecord[]> {
+  const pool = await getBranchSepidarPool(branchId);
+  const { rows } = await pool.query(
+    `SELECT * FROM sepidar_status_mappings WHERE branch_id = $1 ORDER BY code_group ASC, raw_code ASC`,
+    [branchId]
+  );
+  return rows.map((r) => ({
+    branchId: String(r.branch_id),
+    codeGroup: r.code_group as SepidarStatusCodeGroup,
+    rawCode: String(r.raw_code),
+    mappedMeaning: (r.mapped_meaning || 'unmapped') as SepidarMappedStatusMeaning,
+    labelFa: String(r.label_fa || ''),
+    isConfirmed: Boolean(r.is_confirmed),
+    updatedBy: r.updated_by ? String(r.updated_by) : null,
+    updatedAt: r.updated_at instanceof Date ? r.updated_at.toISOString() : r.updated_at ? String(r.updated_at) : null,
+  }));
+}
+
+export async function upsertSepidarStatusMapping(params: {
+  branchId: string;
+  codeGroup: SepidarStatusCodeGroup;
+  rawCode: string;
+  mappedMeaning: SepidarMappedStatusMeaning;
+  labelFa?: string;
+  isConfirmed: boolean;
+  actor: PgUserPublic;
+  ipAddress?: string;
+}): Promise<SepidarStatusMappingRecord> {
+  const pool = await getBranchSepidarPool(params.branchId);
+  const { rows } = await pool.query(
+    `INSERT INTO sepidar_status_mappings
+      (branch_id, code_group, raw_code, mapped_meaning, label_fa, is_confirmed, updated_by, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
+     ON CONFLICT (branch_id, code_group, raw_code)
+     DO UPDATE SET
+       mapped_meaning = EXCLUDED.mapped_meaning,
+       label_fa = EXCLUDED.label_fa,
+       is_confirmed = EXCLUDED.is_confirmed,
+       updated_by = EXCLUDED.updated_by,
+       updated_at = NOW()
+     RETURNING *`,
+    [
+      params.branchId,
+      params.codeGroup,
+      String(params.rawCode).trim(),
+      params.mappedMeaning,
+      String(params.labelFa || '').trim().slice(0, 120),
+      Boolean(params.isConfirmed),
+      params.actor.username,
+    ]
+  );
+
+  await writeSepidarAuditLog({
+    branchId: params.branchId,
+    actorUserId: params.actor.id,
+    actorUsername: params.actor.username,
+    action: 'status_mapping_saved',
+    entityType: params.codeGroup,
+    targetId: String(params.rawCode),
+    details: { mappedMeaning: params.mappedMeaning, isConfirmed: params.isConfirmed },
+    ipAddress: params.ipAddress,
+  });
+
+  const r = rows[0];
+  return {
+    branchId: String(r.branch_id),
+    codeGroup: r.code_group as SepidarStatusCodeGroup,
+    rawCode: String(r.raw_code),
+    mappedMeaning: r.mapped_meaning as SepidarMappedStatusMeaning,
+    labelFa: String(r.label_fa || ''),
+    isConfirmed: Boolean(r.is_confirmed),
+    updatedBy: r.updated_by ? String(r.updated_by) : null,
+    updatedAt: r.updated_at instanceof Date ? r.updated_at.toISOString() : String(r.updated_at || ''),
+  };
+}
+
+export async function getSepidarOverview(branchId: string): Promise<{
+  branchId: string;
+  branchName: string;
+  agents: SepidarAgentSummary[];
+  checkpoints: SepidarCheckpointSummary[];
+  countsByStatus: Record<string, number>;
+  countsByEntity: Record<string, { total: number; pending: number; transferred: number; needsReview: number }>;
+  recentRuns: SepidarSyncRunSummary[];
+  unresolvedErrorsCount: number;
+  unmappedCodesCount: number;
+}> {
+  const primaryPool = await getPrimarySepidarPool();
+  const branchPool = await getBranchSepidarPool(branchId);
+  const branch = await resolveBranchRecord(branchId);
+
+  const [agentsRes, cpRes, statusRes, entityRes, runsRes, errRes, unmappedRes] = await Promise.all([
+    primaryPool.query(
+      `SELECT * FROM sepidar_agents WHERE branch_id = $1 ORDER BY created_at DESC`,
+      [branchId]
+    ),
+    branchPool.query(
+      `SELECT * FROM sepidar_sync_checkpoints WHERE branch_id = $1 ORDER BY entity_type ASC`,
+      [branchId]
+    ),
+    branchPool.query(
+      `SELECT match_status, COUNT(*)::int AS cnt FROM sepidar_staging_records WHERE branch_id = $1 GROUP BY match_status`,
+      [branchId]
+    ),
+    branchPool.query(
+      `SELECT entity_type,
+              COUNT(*)::int AS total,
+              COUNT(*) FILTER (WHERE match_status IN ('new', 'matched', 'approved'))::int AS pending,
+              COUNT(*) FILTER (WHERE match_status = 'transferred')::int AS transferred,
+              COUNT(*) FILTER (WHERE match_status IN ('conflict', 'needs_review', 'updated_after_transfer'))::int AS needs_review
+       FROM sepidar_staging_records
+       WHERE branch_id = $1
+       GROUP BY entity_type`,
+      [branchId]
+    ),
+    branchPool.query(
+      `SELECT * FROM sepidar_sync_runs WHERE branch_id = $1 ORDER BY started_at DESC LIMIT 25`,
+      [branchId]
+    ),
+    branchPool.query(
+      `SELECT COUNT(*)::int AS cnt FROM sepidar_error_logs WHERE branch_id = $1 AND resolved = FALSE`,
+      [branchId]
+    ),
+    branchPool.query(
+      `SELECT COUNT(*)::int AS cnt FROM sepidar_status_mappings WHERE branch_id = $1 AND (is_confirmed = FALSE OR mapped_meaning = 'unmapped')`,
+      [branchId]
+    ),
+  ]);
+
+  const countsByStatus: Record<string, number> = {
+    new: 0,
+    matched: 0,
+    conflict: 0,
+    needs_review: 0,
+    rejected: 0,
+    approved: 0,
+    transferred: 0,
+    updated_after_transfer: 0,
+  };
+  for (const r of statusRes.rows) {
+    countsByStatus[String(r.match_status)] = Number(r.cnt || 0);
+  }
+
+  const countsByEntity: Record<string, { total: number; pending: number; transferred: number; needsReview: number }> = {};
+  for (const et of SEPIDAR_ALL_ENTITY_TYPES) {
+    countsByEntity[et] = { total: 0, pending: 0, transferred: 0, needsReview: 0 };
+  }
+  for (const r of entityRes.rows) {
+    countsByEntity[String(r.entity_type)] = {
+      total: Number(r.total || 0),
+      pending: Number(r.pending || 0),
+      transferred: Number(r.transferred || 0),
+      needsReview: Number(r.needs_review || 0),
+    };
+  }
+
+  return {
+    branchId: branch.id,
+    branchName: branch.name,
+    agents: agentsRes.rows.map((r) => mapAgentRow(r, branch.name)),
+    checkpoints: cpRes.rows.map((r) => ({
+      agentId: String(r.agent_id),
+      branchId: String(r.branch_id),
+      entityType: r.entity_type as SepidarEntityType,
+      lastModDate: r.last_mod_date ? String(r.last_mod_date) : null,
+      lastSourceId: r.last_source_id ? String(r.last_source_id) : null,
+      lastDocDate: r.last_doc_date ? String(r.last_doc_date) : null,
+      lastBatchId: r.last_batch_id ? String(r.last_batch_id) : null,
+      totalReceived: Number(r.total_received || 0),
+      lastSyncedAt: r.last_synced_at instanceof Date ? r.last_synced_at.toISOString() : r.last_synced_at ? String(r.last_synced_at) : null,
+    })),
+    countsByStatus,
+    countsByEntity,
+    recentRuns: runsRes.rows.map((r) => ({
+      runId: String(r.run_id),
+      batchId: String(r.batch_id),
+      agentId: String(r.agent_id),
+      branchId: String(r.branch_id),
+      sourceDbName: String(r.source_db_name || SEPIDAR_DEFAULT_DB_NAME),
+      entityType: r.entity_type as SepidarEntityType,
+      mode: r.mode as SepidarSyncRunSummary['mode'],
+      status: r.status as SepidarSyncRunSummary['status'],
+      receivedCount: Number(r.received_count || 0),
+      insertedCount: Number(r.inserted_count || 0),
+      updatedCount: Number(r.updated_count || 0),
+      duplicateCount: Number(r.duplicate_count || 0),
+      conflictCount: Number(r.conflict_count || 0),
+      errorCount: Number(r.error_count || 0),
+      errorSummary: r.error_summary ? String(r.error_summary) : null,
+      startedAt: r.started_at instanceof Date ? r.started_at.toISOString() : String(r.started_at || ''),
+      finishedAt: r.finished_at instanceof Date ? r.finished_at.toISOString() : r.finished_at ? String(r.finished_at) : null,
+    })),
+    unresolvedErrorsCount: Number(errRes.rows[0]?.cnt || 0),
+    unmappedCodesCount: Number(unmappedRes.rows[0]?.cnt || 0),
+  };
+}
+
+export async function listSepidarStagingRecords(params: {
+  branchId: string;
+  entityGroup?: SepidarEntityGroup;
+  entityType?: SepidarEntityType;
+  matchStatus?: string;
+  search?: string;
+  month?: string;
+  limit?: number;
+  offset?: number;
+}): Promise<{ records: SepidarStagingRecord[]; total: number }> {
+  const pool = await getBranchSepidarPool(params.branchId);
+  const conditions: string[] = ['branch_id = $1'];
+  const values: unknown[] = [params.branchId];
+  let idx = 2;
+
+  if (params.entityGroup) {
+    conditions.push(`entity_group = $${idx++}`);
+    values.push(params.entityGroup);
+  }
+  if (params.entityType) {
+    conditions.push(`entity_type = $${idx++}`);
+    values.push(params.entityType);
+  }
+  if (params.matchStatus && params.matchStatus !== 'all') {
+    conditions.push(`match_status = $${idx++}`);
+    values.push(params.matchStatus);
+  }
+  if (params.month) {
+    conditions.push(`jalali_year_month = $${idx++}`);
+    values.push(params.month);
+  }
+  if (params.search && params.search.trim()) {
+    const q = `%${params.search.trim()}%`;
+    conditions.push(
+      `(source_id ILIKE $${idx} OR COALESCE(doc_number, '') ILIKE $${idx} OR COALESCE(payload_json->>'Title', '') ILIKE $${idx} OR COALESCE(payload_json->>'Code', '') ILIKE $${idx} OR COALESCE(payload_json->>'Name', '') ILIKE $${idx} OR COALESCE(payload_json->>'LastName', '') ILIKE $${idx} OR COALESCE(payload_json->>'PartyRealName', '') ILIKE $${idx})`
+    );
+    values.push(q);
+    idx++;
+  }
+
+  const whereSql = conditions.join(' AND ');
+  const limit = Math.max(1, Math.min(200, Number(params.limit || 100)));
+  const offset = Math.max(0, Number(params.offset || 0));
+
+  const [countRes, rowsRes] = await Promise.all([
+    pool.query(`SELECT COUNT(*)::int AS total FROM sepidar_staging_records WHERE ${whereSql}`, values),
+    pool.query(
+      `SELECT * FROM sepidar_staging_records WHERE ${whereSql} ORDER BY updated_at DESC, source_id DESC LIMIT $${idx} OFFSET $${idx + 1}`,
+      [...values, limit, offset]
+    ),
+  ]);
+
+  return {
+    records: rowsRes.rows.map(mapStagingRow),
+    total: Number(countRes.rows[0]?.total || 0),
+  };
+}
+
+export async function getSepidarMonthlyReconciliation(
+  branchId: string,
+  requestedYearMonth?: string
+): Promise<SepidarMonthlyReconciliationReport> {
+  const pool = await getBranchSepidarPool(branchId);
+  const branch = await resolveBranchRecord(branchId);
+
+  const monthsRes = await pool.query(
+    `SELECT DISTINCT jalali_year_month
+     FROM sepidar_staging_records
+     WHERE branch_id = $1 AND entity_type IN ('sale_invoice', 'receipt') AND jalali_year_month IS NOT NULL
+     ORDER BY jalali_year_month DESC`,
+    [branchId]
+  );
+  const availableMonths = monthsRes.rows.map((r) => String(r.jalali_year_month));
+  const fallbackNow = extractJalaliDateInfo(new Date().toISOString()).jalaliYearMonth || '1405-01';
+  const targetMonth =
+    (requestedYearMonth && /^\d{4}-\d{2}$/.test(requestedYearMonth) ? requestedYearMonth : '') ||
+    availableMonths[0] ||
+    fallbackNow;
+  if (!availableMonths.includes(targetMonth)) {
+    availableMonths.unshift(targetMonth);
+  }
+
+  const [salesRes, receiptsRes, mappingsRes, controlRes] = await Promise.all([
+    pool.query(
+      `SELECT * FROM sepidar_staging_records
+       WHERE branch_id = $1 AND entity_type = 'sale_invoice' AND jalali_year_month = $2`,
+      [branchId, targetMonth]
+    ),
+    pool.query(
+      `SELECT * FROM sepidar_staging_records
+       WHERE branch_id = $1 AND entity_type = 'receipt' AND jalali_year_month = $2`,
+      [branchId, targetMonth]
+    ),
+    pool.query(`SELECT * FROM sepidar_status_mappings WHERE branch_id = $1`, [branchId]),
+    pool.query(
+      `SELECT * FROM sepidar_monthly_control_figures WHERE branch_id = $1 AND jalali_year_month = $2 LIMIT 1`,
+      [branchId, targetMonth]
+    ),
+  ]);
+
+  const statusMap = new Map<string, { meaning: SepidarMappedStatusMeaning; isConfirmed: boolean }>();
+  for (const r of mappingsRes.rows) {
+    statusMap.set(`${r.code_group}:${r.raw_code}`, {
+      meaning: r.mapped_meaning as SepidarMappedStatusMeaning,
+      isConfirmed: Boolean(r.is_confirmed),
+    });
+  }
+
+  let confirmedInvoiceCount = 0;
+  let grossSalesRial = 0;
+  let discountRial = 0;
+  let taxAndDutyRial = 0;
+  let netSalesRial = 0;
+  let returnsCount = 0;
+  let returnsRial = 0;
+  let remainingUnsettledRial = 0;
+  let needsReviewCount = 0;
+  let needsReviewAmountRial = 0;
+  let transferredCount = 0;
+
+  for (const row of salesRes.rows) {
+    const rec = mapStagingRow(row);
+    const p = rec.payload || {};
+    if (rec.matchStatus === 'transferred') transferredCount++;
+
+    const stateMapping =
+      rec.rawStateCode !== null && rec.rawStateCode !== ''
+        ? statusMap.get(`sale_state:${rec.rawStateCode}`)
+        : undefined;
+    const isUnmapped =
+      rec.rawStateCode !== null &&
+      rec.rawStateCode !== '' &&
+      (!stateMapping || !stateMapping.isConfirmed || stateMapping.meaning === 'unmapped');
+
+    if (
+      isUnmapped ||
+      rec.matchStatus === 'conflict' ||
+      rec.matchStatus === 'needs_review' ||
+      rec.matchStatus === 'updated_after_transfer'
+    ) {
+      needsReviewCount++;
+      needsReviewAmountRial += rec.netAmountRial;
+      if (isUnmapped) continue;
+    }
+
+    if (stateMapping?.meaning === 'cancelled' || stateMapping?.meaning === 'draft' || stateMapping?.meaning === 'ignored') {
+      continue;
+    }
+
+    if (rec.isReturn || stateMapping?.meaning === 'returned') {
+      returnsCount++;
+      returnsRial += Math.abs(rec.netAmountRial);
+      continue;
+    }
+
+    confirmedInvoiceCount++;
+    grossSalesRial += toRialInteger(p.TotalPrice);
+    discountRial += toRialInteger(p.TotalDiscount) + toRialInteger(p.TotalLoyaltyDiscount);
+    taxAndDutyRial += toRialInteger(p.TotalTax) + toRialInteger(p.TotalDuty);
+    netSalesRial += toRialInteger(p.TotalNetPrice);
+    remainingUnsettledRial += toRialInteger(p.RemainingPrice);
+  }
+
+  let cashReceiptsRial = 0;
+  let posCardReceiptsRial = 0;
+  let bankReceiptsRial = 0;
+
+  for (const row of receiptsRes.rows) {
+    const rec = mapStagingRow(row);
+    const stateMapping =
+      rec.rawStateCode !== null && rec.rawStateCode !== ''
+        ? statusMap.get(`receipt_state:${rec.rawStateCode}`)
+        : undefined;
+    if (stateMapping?.meaning === 'cancelled' || stateMapping?.meaning === 'draft' || stateMapping?.meaning === 'ignored') {
+      continue;
+    }
+    const breakdown = extractReceiptChannelBreakdown(rec.payload || {});
+    cashReceiptsRial += breakdown.cashRial;
+    posCardReceiptsRial += breakdown.posCardRial;
+    bankReceiptsRial += breakdown.bankTransferRial;
+  }
+
+  const cRow = controlRes.rows[0] || null;
+  const controlFigures: SepidarMonthlyControlFigures | null = cRow
+    ? {
+        branchId,
+        jalaliYearMonth: targetMonth,
+        posInvoiceCount: cRow.pos_invoice_count !== null ? Number(cRow.pos_invoice_count) : null,
+        posGrossSalesRial: cRow.pos_gross_sales_rial !== null ? Number(cRow.pos_gross_sales_rial) : null,
+        posDiscountRial: cRow.pos_discount_rial !== null ? Number(cRow.pos_discount_rial) : null,
+        posTaxDutyRial: cRow.pos_tax_duty_rial !== null ? Number(cRow.pos_tax_duty_rial) : null,
+        posNetSalesRial: cRow.pos_net_sales_rial !== null ? Number(cRow.pos_net_sales_rial) : null,
+        posReturnsRial: cRow.pos_returns_rial !== null ? Number(cRow.pos_returns_rial) : null,
+        posCashReceiptsRial: cRow.pos_cash_receipts_rial !== null ? Number(cRow.pos_cash_receipts_rial) : null,
+        posCardReceiptsRial: cRow.pos_card_receipts_rial !== null ? Number(cRow.pos_card_receipts_rial) : null,
+        posBankReceiptsRial: cRow.pos_bank_receipts_rial !== null ? Number(cRow.pos_bank_receipts_rial) : null,
+        notes: String(cRow.notes || ''),
+        updatedBy: cRow.updated_by ? String(cRow.updated_by) : null,
+        updatedAt: cRow.updated_at instanceof Date ? cRow.updated_at.toISOString() : cRow.updated_at ? String(cRow.updated_at) : null,
+      }
+    : null;
+
+  const diff = (actual: number, expected: number | null | undefined): number | null =>
+    expected === null || expected === undefined ? null : actual - expected;
+
+  return {
+    branchId: branch.id,
+    branchName: branch.name,
+    jalaliYearMonth: targetMonth,
+    availableMonths,
+    computed: {
+      confirmedInvoiceCount,
+      grossSalesRial,
+      discountRial,
+      taxAndDutyRial,
+      netSalesRial,
+      returnsCount,
+      returnsRial,
+      cashReceiptsRial,
+      posCardReceiptsRial,
+      bankReceiptsRial,
+      remainingUnsettledRial,
+      needsReviewCount,
+      needsReviewAmountRial,
+      transferredCount,
+    },
+    controlFigures,
+    variances: {
+      invoiceCountDiff: diff(confirmedInvoiceCount, controlFigures?.posInvoiceCount),
+      grossSalesDiffRial: diff(grossSalesRial, controlFigures?.posGrossSalesRial),
+      discountDiffRial: diff(discountRial, controlFigures?.posDiscountRial),
+      taxDutyDiffRial: diff(taxAndDutyRial, controlFigures?.posTaxDutyRial),
+      netSalesDiffRial: diff(netSalesRial, controlFigures?.posNetSalesRial),
+      returnsDiffRial: diff(returnsRial, controlFigures?.posReturnsRial),
+      cashReceiptsDiffRial: diff(cashReceiptsRial, controlFigures?.posCashReceiptsRial),
+      cardReceiptsDiffRial: diff(posCardReceiptsRial, controlFigures?.posCardReceiptsRial),
+      bankReceiptsDiffRial: diff(bankReceiptsRial, controlFigures?.posBankReceiptsRial),
+    },
+  };
+}
+
+export async function saveSepidarMonthlyControlFigures(params: {
+  branchId: string;
+  jalaliYearMonth: string;
+  figures: Partial<SepidarMonthlyControlFigures>;
+  actor: PgUserPublic;
+  ipAddress?: string;
+}): Promise<SepidarMonthlyReconciliationReport> {
+  if (!/^\d{4}-\d{2}$/.test(params.jalaliYearMonth)) {
+    throw new Error('فرمت ماه شمسی نامعتبر است (مثال معتبر: 1405-01).');
+  }
+  const pool = await getBranchSepidarPool(params.branchId);
+  const optBigInt = (v: unknown): number | null =>
+    v === null || v === undefined || v === '' ? null : toRialInteger(v);
+  const optInt = (v: unknown): number | null =>
+    v === null || v === undefined || v === '' ? null : Math.round(Number(v) || 0);
+
+  await pool.query(
+    `INSERT INTO sepidar_monthly_control_figures
+      (branch_id, jalali_year_month, pos_invoice_count, pos_gross_sales_rial, pos_discount_rial,
+       pos_tax_duty_rial, pos_net_sales_rial, pos_returns_rial, pos_cash_receipts_rial,
+       pos_card_receipts_rial, pos_bank_receipts_rial, notes, updated_by, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW())
+     ON CONFLICT (branch_id, jalali_year_month)
+     DO UPDATE SET
+       pos_invoice_count = EXCLUDED.pos_invoice_count,
+       pos_gross_sales_rial = EXCLUDED.pos_gross_sales_rial,
+       pos_discount_rial = EXCLUDED.pos_discount_rial,
+       pos_tax_duty_rial = EXCLUDED.pos_tax_duty_rial,
+       pos_net_sales_rial = EXCLUDED.pos_net_sales_rial,
+       pos_returns_rial = EXCLUDED.pos_returns_rial,
+       pos_cash_receipts_rial = EXCLUDED.pos_cash_receipts_rial,
+       pos_card_receipts_rial = EXCLUDED.pos_card_receipts_rial,
+       pos_bank_receipts_rial = EXCLUDED.pos_bank_receipts_rial,
+       notes = EXCLUDED.notes,
+       updated_by = EXCLUDED.updated_by,
+       updated_at = NOW()`,
+    [
+      params.branchId,
+      params.jalaliYearMonth,
+      optInt(params.figures.posInvoiceCount),
+      optBigInt(params.figures.posGrossSalesRial),
+      optBigInt(params.figures.posDiscountRial),
+      optBigInt(params.figures.posTaxDutyRial),
+      optBigInt(params.figures.posNetSalesRial),
+      optBigInt(params.figures.posReturnsRial),
+      optBigInt(params.figures.posCashReceiptsRial),
+      optBigInt(params.figures.posCardReceiptsRial),
+      optBigInt(params.figures.posBankReceiptsRial),
+      String(params.figures.notes || '').slice(0, 500),
+      params.actor.username,
+    ]
+  );
+
+  await writeSepidarAuditLog({
+    branchId: params.branchId,
+    actorUserId: params.actor.id,
+    actorUsername: params.actor.username,
+    action: 'monthly_control_figures_saved',
+    entityType: 'monthly_control',
+    targetId: params.jalaliYearMonth,
+    details: { jalaliYearMonth: params.jalaliYearMonth },
+    ipAddress: params.ipAddress,
+  });
+
+  return getSepidarMonthlyReconciliation(params.branchId, params.jalaliYearMonth);
+}
+
+export async function listSepidarErrors(branchId: string, limit = 150): Promise<SepidarErrorLogItem[]> {
+  const pool = await getBranchSepidarPool(branchId);
+  const { rows } = await pool.query(
+    `SELECT * FROM sepidar_error_logs WHERE branch_id = $1 ORDER BY created_at DESC LIMIT $2`,
+    [branchId, Math.max(1, Math.min(500, limit))]
+  );
+  return rows.map((r) => ({
+    id: Number(r.id),
+    branchId: String(r.branch_id),
+    agentId: r.agent_id ? String(r.agent_id) : null,
+    runId: r.run_id ? String(r.run_id) : null,
+    entityType: r.entity_type ? String(r.entity_type) : null,
+    sourceId: r.source_id ? String(r.source_id) : null,
+    severity: (r.severity || 'error') as SepidarErrorLogItem['severity'],
+    errorCode: String(r.error_code || 'SYNC_ERROR'),
+    errorMessage: String(r.error_message || ''),
+    details: r.details_json && typeof r.details_json === 'object' ? r.details_json : {},
+    resolved: Boolean(r.resolved),
+    createdAt: r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at || ''),
+  }));
+}
+
+export async function resolveSepidarError(
+  branchId: string,
+  errorId: number,
+  actor: PgUserPublic,
+  ipAddress?: string
+): Promise<void> {
+  const pool = await getBranchSepidarPool(branchId);
+  await pool.query(
+    `UPDATE sepidar_error_logs SET resolved = TRUE WHERE id = $1 AND branch_id = $2`,
+    [errorId, branchId]
+  );
+  await writeSepidarAuditLog({
+    branchId,
+    actorUserId: actor.id,
+    actorUsername: actor.username,
+    action: 'error_marked_resolved',
+    entityType: 'error_log',
+    targetId: String(errorId),
+    ipAddress,
+  });
+}
+
+export async function listSepidarTransferHistory(branchId: string): Promise<{
+  history: SepidarTransferHistoryItem[];
+  importedDocuments: SepidarImportedDocumentRecord[];
+  auditLogs: SepidarAuditLogItem[];
+}> {
+  const pool = await getBranchSepidarPool(branchId);
+  const [histRes, docsRes, auditRes] = await Promise.all([
+    pool.query(
+      `SELECT * FROM sepidar_transfer_history WHERE branch_id = $1 ORDER BY approved_at DESC LIMIT 150`,
+      [branchId]
+    ),
+    pool.query(
+      `SELECT * FROM sepidar_imported_documents WHERE branch_id = $1 ORDER BY approved_at DESC LIMIT 150`,
+      [branchId]
+    ),
+    pool.query(
+      `SELECT * FROM sepidar_audit_logs WHERE branch_id = $1 ORDER BY created_at DESC LIMIT 150`,
+      [branchId]
+    ),
+  ]);
+
+  return {
+    history: histRes.rows.map((r) => ({
+      id: String(r.id),
+      branchId: String(r.branch_id),
+      transferBatchId: String(r.transfer_batch_id),
+      transferScope: r.transfer_scope as 'master' | 'document',
+      entityType: String(r.entity_type),
+      recordCount: Number(r.record_count || 0),
+      totalAmountRial: Number(r.total_amount_rial || 0),
+      summary: r.summary_json && typeof r.summary_json === 'object' ? r.summary_json : {},
+      approvedBy: String(r.approved_by || ''),
+      approvedAt: r.approved_at instanceof Date ? r.approved_at.toISOString() : String(r.approved_at || ''),
+      notes: String(r.notes || ''),
+    })),
+    importedDocuments: docsRes.rows.map((r) => ({
+      id: String(r.id),
+      stagingRecordId: String(r.staging_record_id),
+      branchId: String(r.branch_id),
+      agentId: String(r.agent_id),
+      sourceSystem: 'sepidar',
+      sourceDbName: String(r.source_db_name || SEPIDAR_DEFAULT_DB_NAME),
+      docType: r.doc_type as SepidarDocumentEntityType,
+      sourceId: String(r.source_id),
+      docNumber: r.doc_number ? String(r.doc_number) : null,
+      docDate: r.doc_date ? String(r.doc_date) : null,
+      jalaliDate: r.jalali_date ? String(r.jalali_date) : null,
+      jalaliYearMonth: r.jalali_year_month ? String(r.jalali_year_month) : null,
+      isReturn: Boolean(r.is_return),
+      mappedStatus: String(r.mapped_status || 'confirmed'),
+      rawStateCode: r.raw_state_code ? String(r.raw_state_code) : null,
+      totalAmountRial: Number(r.total_amount_rial || 0),
+      netAmountRial: Number(r.net_amount_rial || 0),
+      resolvedRefs: r.resolved_refs_json && typeof r.resolved_refs_json === 'object' ? r.resolved_refs_json : {},
+      documentSnapshot: r.document_snapshot_json && typeof r.document_snapshot_json === 'object' ? r.document_snapshot_json : {},
+      affectsInventory: Boolean(r.affects_inventory),
+      affectsTreasury: Boolean(r.affects_treasury),
+      approvedBy: String(r.approved_by || ''),
+      approvedAt: r.approved_at instanceof Date ? r.approved_at.toISOString() : String(r.approved_at || ''),
+      transferBatchId: String(r.transfer_batch_id),
+    })),
+    auditLogs: auditRes.rows.map((r) => ({
+      id: Number(r.id),
+      branchId: String(r.branch_id),
+      agentId: r.agent_id ? String(r.agent_id) : null,
+      actorUserId: r.actor_user_id ? String(r.actor_user_id) : null,
+      actorUsername: String(r.actor_username || ''),
+      action: String(r.action || ''),
+      entityType: r.entity_type ? String(r.entity_type) : null,
+      targetId: r.target_id ? String(r.target_id) : null,
+      details: r.details_json && typeof r.details_json === 'object' ? r.details_json : {},
+      ipAddress: r.ip_address ? String(r.ip_address) : null,
+      createdAt: r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at || ''),
+    })),
+  };
+}
+
+export async function listErpLinkCandidates(actor: PgUserPublic, branchId: string): Promise<{
+  products: Array<{ id: string; label: string; code?: string; barcode?: string }>;
+  items: Array<{ id: string; label: string; code?: string; barcode?: string }>;
+  customers: Array<{ id: string; label: string; code?: string }>;
+  suppliers: Array<{ id: string; label: string }>;
+  bankAccounts: Array<{ id: string; label: string }>;
+  posTerminals: Array<{ id: string; label: string }>;
+  cashDrawers: Array<{ id: string; label: string }>;
+  warehouses: Array<{ id: string; label: string }>;
+}> {
+  const erp = await loadErpMasterSnapshot(actor, branchId);
+  return {
+    products: erp.products.map((x) => ({
+      id: String(x.id),
+      label: `${x.name || ''} (${x.code || 'بدون کد'})`,
+      code: x.code ? String(x.code) : undefined,
+      barcode: x.barcode ? String(x.barcode) : undefined,
+    })),
+    items: erp.items.map((x) => ({
+      id: String(x.id),
+      label: `${x.name || ''} (${x.code || 'بدون کد'})`,
+      code: x.code ? String(x.code) : undefined,
+      barcode: x.barcode ? String(x.barcode) : undefined,
+    })),
+    customers: erp.customers.map((x) => ({
+      id: String(x.id),
+      label: `${x.name || ''} (${x.code || 'بدون کد'})`,
+      code: x.code ? String(x.code) : undefined,
+    })),
+    suppliers: erp.suppliers.map((x) => ({
+      id: String(x.id),
+      label: String(x.name || x.id),
+    })),
+    bankAccounts: erp.bankAccounts.map((x) => ({
+      id: String(x.id),
+      label: `${x.bankName || 'بانک'} - ${x.branchName || ''} (${maskSensitiveAccountNumber(x.accountNo)})`,
+    })),
+    posTerminals: erp.posTerminals.map((x) => ({
+      id: String(x.id),
+      label: `${x.pspName || 'POS'} - پایانه ${x.terminalId || x.id}`,
+    })),
+    cashDrawers: erp.cashDrawers.map((x) => ({
+      id: String(x.id),
+      label: `${x.name || x.id} (${x.code || ''})`,
+    })),
+    warehouses: erp.warehouses.map((x) => ({
+      id: String(x.id),
+      label: `${x.name || x.id} (${x.code || ''})`,
+    })),
+  };
+}

@@ -1,0 +1,16 @@
+{
+  "name": "gatan-sepidar-pos-agent",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Read-only Windows sync agent for Sepidar POS (DbDasht_data) to Gatan ERP isolated staging",
+  "scripts": {
+    "setup": "node setup.mjs",
+    "test-connection": "node setup.mjs --test-only",
+    "start": "node agent.mjs",
+    "sync-once": "node agent.mjs --once"
+  },
+  "dependencies": {
+    "mssql": "^11.0.1"
+  }
+}

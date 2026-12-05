@@ -1,0 +1,589 @@
+/**
+ * Gatan ERP — Sepidar POS (DbDasht_data) Continuous Read-Only Sync Daemon
+ *
+ * Guarantees:
+ * - Strictly read-only SQL Server access (`ApplicationIntent=ReadOnly`, explicit allowlist columns, ZERO `SELECT *`).
+ * - Never sends data before ERP Branch ID is confirmed.
+ * - Sends data ONLY to ERP staging (`/api/sepidar-agent/ingest`) over HTTPS.
+ * - Incremental watermarks (LastModificationDate / PK / Date), chunked idempotent batches,
+ *   exponential backoff retry, pause/resume support, manual sync trigger, and historical date-range backfill.
+ * - Single-instance lockfile (`agent.lock`) + daily masked log rotation.
+ */
+
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import sql from 'mssql';
+import { loadEncryptedSecrets } from './dpapi.mjs';
+import {
+  fetchPaymentAuxChildrenRuntime,
+  resolveAllowedSelectColumns,
+  sanitizeRowForTransport,
+} from './allowlist.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const CONFIG_PATH = path.join(__dirname, 'config.json');
+const LOCK_PATH = path.join(__dirname, 'agent.lock');
+const LOGS_DIR = path.join(__dirname, 'logs');
+const AGENT_VERSION = '1.0.0';
+const REQUIRED_DB_NAME = 'DbDasht_data';
+
+const MASTER_ENTITIES = ['item', 'party', 'bank', 'bank_account', 'pos', 'cash', 'stock', 'payment_type'];
+const DOCUMENT_ENTITIES = ['sale_invoice', 'purchase_invoice', 'receipt', 'payment'];
+const ALL_ENTITIES = [...MASTER_ENTITIES, ...DOCUMENT_ENTITIES];
+
+function ensureLogsDir() {
+  if (!fs.existsSync(LOGS_DIR)) fs.mkdirSync(LOGS_DIR, { recursive: true });
+}
+
+function logLine(level, message) {
+  ensureLogsDir();
+  const now = new Date();
+  const day = now.toISOString().slice(0, 10);
+  const safeMsg = String(message || '')
+    .replace(/sep_live_[a-f0-9]+/gi, 'sep_live_***REDACTED***')
+    .replace(/password\s*=\s*[^;\s]+/gi, 'password=***');
+  const line = `[${now.toISOString()}] [${level}] ${safeMsg}`;
+  console.log(line);
+  try {
+    fs.appendFileSync(path.join(LOGS_DIR, `sepidar-agent-${day}.log`), `${line}\n`, 'utf8');
+  } catch {
+    // ignore file write errors
+  }
+}
+
+function acquireLock() {
+  if (fs.existsSync(LOCK_PATH)) {
+    try {
+      const existingPid = Number(fs.readFileSync(LOCK_PATH, 'utf8').trim());
+      if (existingPid && existingPid !== process.pid) {
+        try {
+          process.kill(existingPid, 0);
+          throw new Error(`یک نمونه دیگر از عامل سپیدار در حال اجرا است (PID=${existingPid}).`);
+        } catch (err) {
+          if (err.code !== 'ESRCH') throw err;
+        }
+      }
+    } catch (err) {
+      if (err.message.includes('نمونه دیگر')) throw err;
+    }
+  }
+  fs.writeFileSync(LOCK_PATH, String(process.pid), 'utf8');
+}
+
+function releaseLock() {
+  try {
+    if (fs.existsSync(LOCK_PATH)) fs.unlinkSync(LOCK_PATH);
+  } catch {
+    // ignore
+  }
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function validateConfig(cfg) {
+  if (!cfg?.erp?.baseUrl || !cfg?.erp?.agentId) {
+    throw new Error('تنظیمات ERP در config.json ناقص است.');
+  }
+  const parsed = new URL(cfg.erp.baseUrl);
+  const isLocal = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
+  if (parsed.protocol !== 'https:' && !(cfg.erp.allowInsecureLocalDev && isLocal && parsed.protocol === 'http:')) {
+    throw new Error('ارسال داده روی HTTP غیرامن مجاز نیست. از HTTPS استفاده کنید.');
+  }
+  if (!cfg.erp.branchConfirmed || !cfg.erp.branchId) {
+    throw new Error('شعبه ERP هنوز انتخاب و تایید نشده است. لطفاً setup-wizard.bat را اجرا کنید.');
+  }
+  if (cfg.sqlServer?.database !== REQUIRED_DB_NAME) {
+    throw new Error(`دیتابیس مبدأ باید دقیقاً ${REQUIRED_DB_NAME} باشد.`);
+  }
+}
+
+async function fetchJsonWithRetry(cfg, apiKey, method, apiPath, body, maxRetries = 4) {
+  let attempt = 0;
+  let lastError;
+  while (attempt <= maxRetries) {
+    try {
+      const res = await fetch(`${cfg.erp.baseUrl}${apiPath}`, {
+        method,
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Sepidar-Agent-Id': cfg.erp.agentId,
+          'X-Sepidar-Agent-Key': apiKey,
+        },
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      const text = await res.text();
+      let json = null;
+      try {
+        json = JSON.parse(text);
+      } catch {
+        throw new Error(`HTTP ${res.status}: پاسخ غیر JSON از سرور ERP`);
+      }
+      if (!res.ok || !json?.ok) {
+        const errMsg = json?.error || `HTTP ${res.status}`;
+        // Do not retry deterministic 400/401/403 errors
+        if (res.status === 400 || res.status === 401 || res.status === 403 || res.status === 426) {
+          throw Object.assign(new Error(errMsg), { noRetry: true });
+        }
+        throw new Error(errMsg);
+      }
+      return json;
+    } catch (err) {
+      lastError = err;
+      if (err?.noRetry || attempt >= maxRetries) throw err;
+      const delayMs = Math.min(30000, 1500 * Math.pow(2, attempt));
+      logLine('WARN', `تلاش مجدد (${attempt + 1}/${maxRetries}) پس از ${delayMs}ms: ${err.message}`);
+      await sleep(delayMs);
+      attempt++;
+    }
+  }
+  throw lastError;
+}
+
+async function connectReadOnlySql(cfg, sqlPassword) {
+  const pool = await sql.connect({
+    server: cfg.sqlServer.host,
+    port: Number(cfg.sqlServer.port || 1433),
+    database: REQUIRED_DB_NAME,
+    user: cfg.sqlServer.user,
+    password: sqlPassword,
+    options: {
+      instanceName: cfg.sqlServer.instanceName || undefined,
+      encrypt: Boolean(cfg.sqlServer.encrypt),
+      trustServerCertificate: Boolean(cfg.sqlServer.trustServerCertificate ?? true),
+      applicationIntent: 'ReadOnly',
+      enableArithAbort: true,
+    },
+    connectionTimeout: 15000,
+    requestTimeout: 45000,
+  });
+  return pool;
+}
+
+async function fetchChildRowsByParentIds(pool, childSpecKey, parentIds, entityLabel) {
+  const map = new Map();
+  if (!parentIds || parentIds.length === 0) return map;
+  const meta = await resolveAllowedSelectColumns(pool, childSpecKey);
+  if (!meta.exists || !meta.parentFk || meta.columns.length === 0) return map;
+
+  const selectCols = meta.columns.map((c) => `[${c}]`).join(', ');
+  const numIds = parentIds.map((x) => Number(x)).filter((n) => Number.isFinite(n));
+  if (numIds.length === 0) return map;
+
+  for (let i = 0; i < numIds.length; i += 100) {
+    const slice = numIds.slice(i, i + 100);
+    const req = pool.request();
+    const placeholders = slice.map((id, idx) => {
+      const p = `id_${idx}`;
+      req.input(p, sql.BigInt, id);
+      return `@${p}`;
+    });
+    const res = await req.query(
+      `SELECT ${selectCols} FROM [${meta.schema}].[${meta.table}] WHERE [${meta.parentFk}] IN (${placeholders.join(', ')})`
+    );
+    for (const row of res.recordset || []) {
+      const key = String(row[meta.parentFk]);
+      const list = map.get(key) || [];
+      list.push(sanitizeRowForTransport(entityLabel, row));
+      map.set(key, list);
+    }
+  }
+  return map;
+}
+
+async function fetchSettlementLinksForReceipts(pool, receiptIds) {
+  const map = new Map();
+  if (!receiptIds || receiptIds.length === 0) return map;
+  const itemMeta = await resolveAllowedSelectColumns(pool, 'party_settlement_item');
+  if (!itemMeta.exists || itemMeta.columns.length === 0) return map;
+  const receiptFk = itemMeta.columns.find((c) => c.toLowerCase() === 'receiptref');
+  if (!receiptFk) return map;
+
+  const selectCols = itemMeta.columns.map((c) => `[${c}]`).join(', ');
+  const numIds = receiptIds.map((x) => Number(x)).filter((n) => Number.isFinite(n));
+  for (let i = 0; i < numIds.length; i += 100) {
+    const slice = numIds.slice(i, i + 100);
+    const req = pool.request();
+    const placeholders = slice.map((id, idx) => {
+      const p = `rid_${idx}`;
+      req.input(p, sql.BigInt, id);
+      return `@${p}`;
+    });
+    const res = await req.query(
+      `SELECT ${selectCols} FROM [POS].[PartySettlementItem] WHERE [${receiptFk}] IN (${placeholders.join(', ')})`
+    );
+    for (const row of res.recordset || []) {
+      const key = String(row[receiptFk]);
+      const list = map.get(key) || [];
+      list.push(sanitizeRowForTransport('party_settlement_item', row));
+      map.set(key, list);
+    }
+  }
+  return map;
+}
+
+async function queryEntityRecords(pool, entityType, checkpoint, options = {}) {
+  const meta = await resolveAllowedSelectColumns(pool, entityType);
+  if (!meta.exists || !meta.pkCol || meta.columns.length === 0) {
+    return [];
+  }
+
+  const batchLimit = Math.max(50, Math.min(500, Number(options.limit || 200)));
+  const selectCols = meta.columns.map((c) => `[${c}]`).join(', ');
+  const req = pool.request();
+  const whereClauses = [];
+  let orderBy = `[${meta.pkCol}] ASC`;
+
+  if (options.backfillFrom && options.backfillTo && meta.dateCol) {
+    req.input('fromDate', sql.NVarChar(30), options.backfillFrom);
+    req.input('toDate', sql.NVarChar(30), `${options.backfillTo} 23:59:59`);
+    whereClauses.push(`[${meta.dateCol}] >= @fromDate AND [${meta.dateCol}] <= @toDate`);
+    if (options.afterPk) {
+      req.input('afterPk', sql.BigInt, Number(options.afterPk));
+      whereClauses.push(`[${meta.pkCol}] > @afterPk`);
+    }
+    orderBy = `[${meta.pkCol}] ASC`;
+  } else if (meta.modCol && checkpoint?.lastModDate) {
+    req.input('lastMod', sql.DateTime2, new Date(checkpoint.lastModDate));
+    if (checkpoint.lastSourceId && Number.isFinite(Number(checkpoint.lastSourceId))) {
+      req.input('lastPk', sql.BigInt, Number(checkpoint.lastSourceId));
+      whereClauses.push(
+        `([${meta.modCol}] > @lastMod OR ([${meta.modCol}] = @lastMod AND [${meta.pkCol}] > @lastPk))`
+      );
+    } else {
+      whereClauses.push(`[${meta.modCol}] >= @lastMod`);
+    }
+    orderBy = `[${meta.modCol}] ASC, [${meta.pkCol}] ASC`;
+  } else if (checkpoint?.lastSourceId && Number.isFinite(Number(checkpoint.lastSourceId))) {
+    req.input('lastPk', sql.BigInt, Number(checkpoint.lastSourceId));
+    whereClauses.push(`[${meta.pkCol}] > @lastPk`);
+    orderBy = `[${meta.pkCol}] ASC`;
+  } else if (meta.modCol) {
+    orderBy = `[${meta.modCol}] ASC, [${meta.pkCol}] ASC`;
+  }
+
+  // Enforce user-configured document start date (YYYY-MM-DD) for incremental/manual sync.
+  // Master data tables do not have dateCol and remain unfiltered so referenced items/parties always resolve.
+  if (!options.backfillFrom && options.syncStartDate && meta.dateCol) {
+    req.input('syncStartDate', sql.NVarChar(30), options.syncStartDate);
+    whereClauses.push(`[${meta.dateCol}] >= @syncStartDate`);
+  }
+
+  // Optional Stock/Cash scoping when explicitly configured for this installation
+  if (
+    Array.isArray(options.mappedStockIds) &&
+    options.mappedStockIds.length > 0 &&
+    meta.columns.some((c) => c.toLowerCase() === 'stockref')
+  ) {
+    const stockParams = options.mappedStockIds
+      .map((id) => Number(id))
+      .filter((n) => Number.isFinite(n))
+      .map((n, idx) => {
+        req.input(`st_${idx}`, sql.BigInt, n);
+        return `@st_${idx}`;
+      });
+    if (stockParams.length > 0) {
+      whereClauses.push(`([StockRef] IS NULL OR [StockRef] IN (${stockParams.join(', ')}))`);
+    }
+  }
+  if (
+    Array.isArray(options.mappedCashIds) &&
+    options.mappedCashIds.length > 0 &&
+    meta.columns.some((c) => c.toLowerCase() === 'cashref')
+  ) {
+    const cashParams = options.mappedCashIds
+      .map((id) => Number(id))
+      .filter((n) => Number.isFinite(n))
+      .map((n, idx) => {
+        req.input(`ca_${idx}`, sql.BigInt, n);
+        return `@ca_${idx}`;
+      });
+    if (cashParams.length > 0) {
+      whereClauses.push(`([CashRef] IS NULL OR [CashRef] IN (${cashParams.join(', ')}))`);
+    }
+  }
+
+  const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
+  const queryText = `SELECT TOP (${batchLimit}) ${selectCols} FROM [${meta.schema}].[${meta.table}] ${whereSql} ORDER BY ${orderBy}`;
+  const res = await req.query(queryText);
+  const rows = (res.recordset || []).map((r) => sanitizeRowForTransport(entityType, r));
+  if (rows.length === 0) return [];
+
+  const ids = rows.map((r) => r[meta.pkCol]).filter((x) => x !== undefined && x !== null);
+
+  // Attach child rows cleanly per entity type
+  if (entityType === 'party') {
+    const phonesMap = await fetchChildRowsByParentIds(pool, 'party_phone', ids, 'party_phone');
+    for (const r of rows) {
+      r.Phones = phonesMap.get(String(r[meta.pkCol])) || [];
+    }
+  } else if (entityType === 'sale_invoice') {
+    const itemsMap = await fetchChildRowsByParentIds(pool, 'sale_invoice_item', ids, 'sale_invoice_item');
+    for (const r of rows) {
+      r.Items = itemsMap.get(String(r[meta.pkCol])) || [];
+    }
+  } else if (entityType === 'purchase_invoice') {
+    const itemsMap = await fetchChildRowsByParentIds(pool, 'purchase_invoice_item', ids, 'purchase_invoice_item');
+    for (const r of rows) {
+      r.Items = itemsMap.get(String(r[meta.pkCol])) || [];
+    }
+  } else if (entityType === 'receipt') {
+    const [posMap, bankMap, settleMap] = await Promise.all([
+      fetchChildRowsByParentIds(pool, 'receipt_pos_item', ids, 'receipt_pos_item'),
+      fetchChildRowsByParentIds(pool, 'receipt_bank_item', ids, 'receipt_bank_item'),
+      fetchSettlementLinksForReceipts(pool, ids),
+    ]);
+    for (const r of rows) {
+      const k = String(r[meta.pkCol]);
+      r.PosItems = posMap.get(k) || [];
+      r.BankItems = bankMap.get(k) || [];
+      r.Settlements = settleMap.get(k) || [];
+    }
+  } else if (entityType === 'payment') {
+    // Runtime-inspected child tables (no guessed column names!)
+    const [chequeMap, draftMap] = await Promise.all([
+      fetchPaymentAuxChildrenRuntime(pool, 'PaymentChequeItem', ids),
+      fetchPaymentAuxChildrenRuntime(pool, 'PaymentDraftItem', ids),
+    ]);
+    for (const r of rows) {
+      const k = String(r[meta.pkCol]);
+      const cheques = chequeMap.get(k) || [];
+      const drafts = draftMap.get(k) || [];
+      r.ChequeItems = cheques;
+      r.DraftItems = drafts;
+      if (cheques.length > 0 || drafts.length > 0) {
+        r.HasUnverifiedAuxItems = true;
+      }
+    }
+  }
+
+  return { rows, meta };
+}
+
+async function runSyncCycle(cfg, secrets) {
+  let pool = null;
+  let sqlStatus = 'unknown';
+  let sqlMessage = '';
+
+  try {
+    pool = await connectReadOnlySql(cfg, secrets.sqlPassword);
+    sqlStatus = 'connected';
+    sqlMessage = `متصل به ${REQUIRED_DB_NAME} (ReadOnly)`;
+  } catch (err) {
+    sqlStatus = 'error';
+    sqlMessage = `خطای اتصال SQL Server: ${err?.message || err}`;
+    logLine('ERROR', sqlMessage);
+  }
+
+  // Heartbeat with ERP first to pull live pause/interval/manual/backfill commands & checkpoints
+  let serverConfig;
+  try {
+    const hbRes = await fetchJsonWithRetry(cfg, secrets.erpApiKey, 'POST', '/api/sepidar-agent/heartbeat', {
+      sqlServerStatus: sqlStatus,
+      sqlServerMessage: sqlMessage,
+      hostname: os.hostname(),
+      agentVersion: AGENT_VERSION,
+    });
+    serverConfig = hbRes.config;
+  } catch (err) {
+    logLine('ERROR', `خطا در ضربان (Heartbeat) با سرور ERP: ${err.message}`);
+    if (pool) await pool.close();
+    return cfg.sync?.defaultIntervalSec || 120;
+  }
+
+  if (!serverConfig.branchConfirmed) {
+    logLine('WARN', 'شعبه این عامل هنوز در ERP تایید نشده است. هیچ داده‌ای ارسال نمی‌شود.');
+    if (pool) await pool.close();
+    return serverConfig.syncIntervalSec || 120;
+  }
+
+  if (serverConfig.status === 'paused' || serverConfig.status === 'revoked') {
+    logLine('INFO', `عامل در وضعیت ${serverConfig.status} است؛ ارسال داده متوقف می‌باشد.`);
+    if (pool) await pool.close();
+    return serverConfig.syncIntervalSec || 120;
+  }
+
+  if (!pool) {
+    return serverConfig.syncIntervalSec || 120;
+  }
+
+  try {
+    const checkpointByEntity = new Map();
+    for (const cp of serverConfig.checkpoints || []) {
+      checkpointByEntity.set(cp.entityType, cp);
+    }
+
+    const mappedStockIds = (serverConfig.mappedStocks || []).map((s) => s.stockId).filter(Boolean);
+    const mappedCashIds = (serverConfig.mappedCashes || []).map((c) => c.cashId).filter(Boolean);
+    const batchSize = Math.max(50, Math.min(500, Number(cfg.sync?.batchSize || 200)));
+    const mode = serverConfig.forceSyncRequested ? 'manual' : 'incremental';
+    const effectiveSyncStartDate = serverConfig.syncStartDate || cfg.sync?.startDate || null;
+
+    // 1) Incremental sync across all allowlisted entities
+    for (const entityType of ALL_ENTITIES) {
+      let currentCp = checkpointByEntity.get(entityType) || null;
+      let loops = 0;
+      while (loops < 25) {
+        loops++;
+        const fetched = await queryEntityRecords(pool, entityType, currentCp, {
+          limit: batchSize,
+          mappedStockIds,
+          mappedCashIds,
+          syncStartDate: DOCUMENT_ENTITIES.includes(entityType) ? effectiveSyncStartDate : null,
+        });
+        if (!fetched || !fetched.rows || fetched.rows.length === 0) break;
+
+        const { rows, meta } = fetched;
+        const lastRow = rows[rows.length - 1];
+        const nextCheckpoint = {
+          lastModDate: meta.modCol && lastRow[meta.modCol] ? String(lastRow[meta.modCol]) : currentCp?.lastModDate || null,
+          lastSourceId: lastRow[meta.pkCol] !== undefined ? String(lastRow[meta.pkCol]) : currentCp?.lastSourceId || null,
+          lastDocDate: meta.dateCol && lastRow[meta.dateCol] ? String(lastRow[meta.dateCol]) : currentCp?.lastDocDate || null,
+        };
+        const batchId = `${cfg.erp.agentId}_${entityType}_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+
+        const res = await fetchJsonWithRetry(cfg, secrets.erpApiKey, 'POST', '/api/sepidar-agent/ingest', {
+          branchId: serverConfig.branchId,
+          batchId,
+          entityType,
+          mode,
+          sourceDbName: REQUIRED_DB_NAME,
+          records: rows,
+          checkpoint: nextCheckpoint,
+        });
+        logLine(
+          'INFO',
+          `[${entityType}] ارسال ${rows.length} رکورد => درج: ${res.insertedCount}, بروزرسانی: ${res.updatedCount}, خطا: ${res.errorCount}`
+        );
+        currentCp = nextCheckpoint;
+        if (rows.length < batchSize) break;
+      }
+    }
+
+    // Clear manual sync flag if set
+    if (serverConfig.forceSyncRequested) {
+      await fetchJsonWithRetry(cfg, secrets.erpApiKey, 'POST', '/api/sepidar-agent/heartbeat', {
+        sqlServerStatus: 'connected',
+        sqlServerMessage: sqlMessage,
+        clearForceSync: true,
+      });
+    }
+
+    // 2) Historical date-range backfill if requested from ERP UI
+    const bf = serverConfig.backfillRequest;
+    if (bf && bf.status === 'pending' && bf.fromDate && bf.toDate) {
+      logLine('INFO', `شروع دریافت تاریخی (Backfill) از ${bf.fromDate} تا ${bf.toDate}...`);
+      await fetchJsonWithRetry(cfg, secrets.erpApiKey, 'POST', '/api/sepidar-agent/heartbeat', {
+        sqlServerStatus: 'connected',
+        sqlServerMessage: sqlMessage,
+        backfillStatusUpdate: { status: 'running', message: 'در حال خواندن اسناد تاریخی...' },
+      });
+      try {
+        let totalSent = 0;
+        const targetTypes = (bf.entityTypes || DOCUMENT_ENTITIES).filter((t) => DOCUMENT_ENTITIES.includes(t));
+        for (const entityType of targetTypes) {
+          let afterPk = null;
+          let loops = 0;
+          while (loops < 100) {
+            loops++;
+            const fetched = await queryEntityRecords(pool, entityType, null, {
+              limit: batchSize,
+              backfillFrom: bf.fromDate,
+              backfillTo: bf.toDate,
+              afterPk,
+              mappedStockIds,
+              mappedCashIds,
+            });
+            if (!fetched || !fetched.rows || fetched.rows.length === 0) break;
+            const { rows, meta } = fetched;
+            const batchId = `${cfg.erp.agentId}_bf_${entityType}_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+            await fetchJsonWithRetry(cfg, secrets.erpApiKey, 'POST', '/api/sepidar-agent/ingest', {
+              branchId: serverConfig.branchId,
+              batchId,
+              entityType,
+              mode: 'backfill',
+              sourceDbName: REQUIRED_DB_NAME,
+              records: rows,
+            });
+            totalSent += rows.length;
+            afterPk = rows[rows.length - 1][meta.pkCol];
+            if (rows.length < batchSize) break;
+          }
+        }
+        await fetchJsonWithRetry(cfg, secrets.erpApiKey, 'POST', '/api/sepidar-agent/heartbeat', {
+          sqlServerStatus: 'connected',
+          sqlServerMessage: sqlMessage,
+          backfillStatusUpdate: {
+            status: 'completed',
+            message: `دریافت تاریخی با موفقیت انجام شد (${totalSent} سند به staging ارسال گردید).`,
+          },
+        });
+        logLine('INFO', `دریافت تاریخی تکمیل شد (${totalSent} سند).`);
+      } catch (bfErr) {
+        await fetchJsonWithRetry(cfg, secrets.erpApiKey, 'POST', '/api/sepidar-agent/heartbeat', {
+          sqlServerStatus: 'connected',
+          sqlServerMessage: sqlMessage,
+          backfillStatusUpdate: {
+            status: 'failed',
+            message: `خطا در دریافت تاریخی: ${bfErr?.message || bfErr}`,
+          },
+        });
+        logLine('ERROR', `خطا در دریافت تاریخی: ${bfErr?.message || bfErr}`);
+      }
+    }
+  } finally {
+    await pool.close();
+  }
+
+  return Math.max(30, Number(serverConfig.syncIntervalSec || cfg.sync?.defaultIntervalSec || 120));
+}
+
+async function main() {
+  if (!fs.existsSync(CONFIG_PATH)) {
+    console.error('❌ فایل config.json وجود ندارد. لطفاً ابتدا setup-wizard.bat را اجرا کنید.');
+    process.exit(1);
+  }
+  const cfg = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
+  validateConfig(cfg);
+  const secrets = loadEncryptedSecrets(__dirname);
+  acquireLock();
+
+  const cleanup = () => {
+    logLine('INFO', 'توقف ایمن سرویس همگام‌سازی صندوق سپیدار...');
+    releaseLock();
+    process.exit(0);
+  };
+  process.on('SIGINT', cleanup);
+  process.on('SIGTERM', cleanup);
+  process.on('exit', releaseLock);
+
+  const runOnce = process.argv.includes('--once');
+  logLine(
+    'INFO',
+    `شروع عامل همگام‌سازی سپیدار v${AGENT_VERSION} | Agent=${cfg.erp.agentId} | Branch=${cfg.erp.branchId} | SourceDB=${REQUIRED_DB_NAME}`
+  );
+
+  while (true) {
+    let nextIntervalSec = cfg.sync?.defaultIntervalSec || 120;
+    try {
+      nextIntervalSec = await runSyncCycle(cfg, secrets);
+    } catch (err) {
+      logLine('ERROR', `خطای غیرمنتظره در چرخه همگام‌سازی: ${err?.message || err}`);
+    }
+    if (runOnce) break;
+    await sleep(nextIntervalSec * 1000);
+  }
+
+  releaseLock();
+}
+
+main().catch((err) => {
+  logLine('ERROR', `توقف به دلیل خطای بحرانی: ${err?.message || err}`);
+  releaseLock();
+  process.exit(1);
+});
