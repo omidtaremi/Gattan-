@@ -28,6 +28,8 @@ import {
 import type { BranchDefinition } from '../../types';
 import {
   SEPIDAR_DEFAULT_DB_NAME,
+  SEPIDAR_DEFAULT_SQL_HOST,
+  SEPIDAR_DEFAULT_SQL_INSTANCE,
   SEPIDAR_DOCUMENT_ENTITY_TYPES,
   SEPIDAR_ENTITY_LABELS_FA,
   formatSyncStartDateDualFa,
@@ -83,6 +85,7 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
   const [createOpen, setCreateOpen] = useState(false);
   const [newName, setNewName] = useState('');
   const [newBranchId, setNewBranchId] = useState(branchId);
+  const [newSourceDbName, setNewSourceDbName] = useState<string>(SEPIDAR_DEFAULT_DB_NAME);
   const [newIntervalSec, setNewIntervalSec] = useState(120);
   const [newStartDateInput, setNewStartDateInput] = useState('');
 
@@ -150,11 +153,13 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
         agentName: newName.trim() || `صندوق سپیدار (${branches.find((b) => b.id === newBranchId)?.name || newBranchId})`,
         branchId: newBranchId || branchId,
         branchConfirmed: false,
+        sourceDbName: newSourceDbName.trim() || SEPIDAR_DEFAULT_DB_NAME,
         syncIntervalSec: newIntervalSec,
         syncStartDate: newStartPreview.iso,
       });
       setCreateOpen(false);
       setNewName('');
+      setNewSourceDbName(SEPIDAR_DEFAULT_DB_NAME);
       setNewStartDateInput('');
       setRevealedKey({
         agentId: res.agent.agentId,
@@ -300,7 +305,7 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
           </div>
           <div className="space-y-1">
             <h3 className="text-sm font-black text-slate-900 dark:text-slate-100">
-              معماری ایزوله و فقط‌خواندنی صندوق سپیدار ({SEPIDAR_DEFAULT_DB_NAME})
+              معماری ایزوله و فقط‌خواندنی صندوق سپیدار ({SEPIDAR_DEFAULT_SQL_HOST}\{SEPIDAR_DEFAULT_SQL_INSTANCE} — {SEPIDAR_DEFAULT_DB_NAME})
             </h3>
             <p className="text-xs text-slate-600 dark:text-slate-400 leading-5">
               سرویس ویندوزی صرفاً ستون‌های مجاز را از SQL Server خوانده و از طریق HTTPS به جداول موقت (staging) همین شعبه ارسال می‌کند. تا پیش از انتخاب و تأیید شعبه داده‌ای پذیرفته نمی‌شود و هیچ تغییری در اطلاعات عملیاتی ERP بدون تأیید صریح کاربر رخ نمی‌دهد.
@@ -716,8 +721,21 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
               </p>
             )}
           </div>
+          <div>
+            <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1.5">
+              نام دیتابیس مبدأ در SQL Server (پیش‌فرض سرور {SEPIDAR_DEFAULT_SQL_HOST}\{SEPIDAR_DEFAULT_SQL_INSTANCE})
+            </label>
+            <input
+              type="text"
+              dir="ltr"
+              value={newSourceDbName}
+              onChange={(e) => setNewSourceDbName(e.target.value)}
+              placeholder={SEPIDAR_DEFAULT_DB_NAME}
+              className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 font-mono"
+            />
+          </div>
           <p className="text-[11px] text-slate-500 leading-5">
-            نام دیتابیس مبدأ به صورت ثابت روی <span className="font-mono font-bold">{SEPIDAR_DEFAULT_DB_NAME}</span> تنظیم می‌شود و تا پیش از تایید شعبه در راه‌اندازی اولیه، هیچ داده‌ای دریافت نخواهد شد.
+            سرور پیش‌فرض سرویس ویندوزی <span className="font-mono font-bold" dir="ltr">{SEPIDAR_DEFAULT_SQL_HOST}\{SEPIDAR_DEFAULT_SQL_INSTANCE}</span> و دیتابیس <span className="font-mono font-bold">{newSourceDbName.trim() || SEPIDAR_DEFAULT_DB_NAME}</span> است و تا پیش از تایید شعبه در راه‌اندازی اولیه، هیچ داده‌ای دریافت نخواهد شد.
           </p>
         </div>
       </UnifiedModal>
@@ -735,7 +753,7 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
       >
         <div className="space-y-4 text-xs">
           <p className="text-slate-600 dark:text-slate-300 leading-5">
-            با تعیین تاریخ شروع، سرویس ویندوزی و سرور ERP صرفاً اسناد فروش، خرید، دریافت و پرداخت از این تاریخ به بعد را از دیتابیس <span className="font-mono font-bold">{SEPIDAR_DEFAULT_DB_NAME}</span> دریافت می‌کنند و اسناد قدیمی‌تر وارد صف بررسی نمی‌شوند.
+            با تعیین تاریخ شروع، سرویس ویندوزی و سرور ERP صرفاً اسناد فروش، خرید، دریافت و پرداخت از این تاریخ به بعد را از دیتابیس <span className="font-mono font-bold">{startDateModalAgent?.sourceDbName || SEPIDAR_DEFAULT_DB_NAME}</span> دریافت می‌کنند و اسناد قدیمی‌تر وارد صف بررسی نمی‌شوند.
           </p>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>

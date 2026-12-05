@@ -1,10 +1,10 @@
 {
   "agentVersion": "1.0.0",
   "sqlServer": {
-    "host": "127.0.0.1",
-    "instanceName": "",
-    "port": 1433,
-    "database": "DbDasht_data",
+    "host": "PC-5",
+    "instanceName": "SEPIDAR",
+    "port": null,
+    "database": "Sepidar01",
     "user": "sepidar_readonly",
     "encrypt": false,
     "trustServerCertificate": true

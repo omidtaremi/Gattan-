@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Read-only Windows sync agent for Sepidar POS (DbDasht_data) to Gatan ERP isolated staging",
+  "description": "Read-only Windows sync agent for Sepidar POS (Sepidar01) to Gatan ERP isolated staging",
   "scripts": {
     "setup": "node setup.mjs",
     "test-connection": "node setup.mjs --test-only",

@@ -2,7 +2,7 @@
 chcp 65001 >nul
 cd /d "%~dp0"
 echo ==================================================================
-echo   Gatan ERP - Sepidar POS Agent Setup Wizard (DbDasht_data)
+echo   Gatan ERP - Sepidar POS Agent Setup Wizard (PC-5\SEPIDAR - Sepidar01)
 echo ==================================================================
 where node >nul 2>nul
 if %errorlevel% neq 0 (

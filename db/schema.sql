@@ -792,7 +792,7 @@ CREATE INDEX IF NOT EXISTS idx_online_courier_settlements_courier
   ON online_courier_settlements (courier_id, created_at DESC);
 
 -- ============================================================================
--- 10. یکپارچه‌سازی صندوق سپیدار (DbDasht_data) - جداول مستقل Staging و ممیزی
+-- 10. یکپارچه‌سازی صندوق سپیدار (Sepidar01) - جداول مستقل Staging و ممیزی
 -- (کاملاً ایزوله از app_collections و جداول عملیاتی ERP؛ واحد مبالغ: ریال)
 -- ============================================================================
 
@@ -802,7 +802,7 @@ CREATE TABLE IF NOT EXISTS sepidar_agents (
   branch_id TEXT NOT NULL,
   branch_confirmed BOOLEAN NOT NULL DEFAULT FALSE,
   source_system TEXT NOT NULL DEFAULT 'sepidar',
-  source_db_name TEXT NOT NULL DEFAULT 'DbDasht_data',
+  source_db_name TEXT NOT NULL DEFAULT 'Sepidar01',
   api_key_hash TEXT NOT NULL,
   api_key_prefix TEXT NOT NULL DEFAULT '',
   key_rotated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -849,7 +849,7 @@ CREATE TABLE IF NOT EXISTS sepidar_sync_runs (
   batch_id TEXT NOT NULL UNIQUE,
   agent_id TEXT NOT NULL,
   branch_id TEXT NOT NULL,
-  source_db_name TEXT NOT NULL DEFAULT 'DbDasht_data',
+  source_db_name TEXT NOT NULL DEFAULT 'Sepidar01',
   entity_type TEXT NOT NULL,
   mode TEXT NOT NULL DEFAULT 'incremental',
   status TEXT NOT NULL DEFAULT 'completed',
@@ -870,7 +870,7 @@ CREATE INDEX IF NOT EXISTS idx_sepidar_sync_runs_branch_started
 CREATE TABLE IF NOT EXISTS sepidar_staging_records (
   id TEXT PRIMARY KEY,
   source_system TEXT NOT NULL DEFAULT 'sepidar',
-  source_db_name TEXT NOT NULL DEFAULT 'DbDasht_data',
+  source_db_name TEXT NOT NULL DEFAULT 'Sepidar01',
   agent_id TEXT NOT NULL,
   branch_id TEXT NOT NULL,
   entity_group TEXT NOT NULL,
@@ -940,7 +940,7 @@ CREATE TABLE IF NOT EXISTS sepidar_imported_documents (
   branch_id TEXT NOT NULL,
   agent_id TEXT NOT NULL,
   source_system TEXT NOT NULL DEFAULT 'sepidar',
-  source_db_name TEXT NOT NULL DEFAULT 'DbDasht_data',
+  source_db_name TEXT NOT NULL DEFAULT 'Sepidar01',
   doc_type TEXT NOT NULL,
   source_id TEXT NOT NULL,
   doc_number TEXT,

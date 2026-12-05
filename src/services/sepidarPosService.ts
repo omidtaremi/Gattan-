@@ -107,6 +107,7 @@ export async function createSepidarAgentApi(params: {
   agentName: string;
   branchId: string;
   branchConfirmed?: boolean;
+  sourceDbName?: string;
   syncIntervalSec?: number;
   syncStartDate?: string | null;
 }): Promise<{ ok: true; agent: SepidarAgentSummary; plainApiKey: string }> {

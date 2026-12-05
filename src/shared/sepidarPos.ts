@@ -2,13 +2,15 @@
  * @license
  * SPDX-License-Identifier: Apache-2.0
  *
- * Shared Sepidar POS (DbDasht_data) Integration Domain Contract,
+ * Shared Sepidar POS (Sepidar01) Integration Domain Contract,
  * Strict Field Allowlists, Sensitive-Field Masking, Status Code Mapping,
  * and Jalali Calendar Utilities (Zero Rial/Toman Conversion — All Amounts in Rials).
  */
 
 export const SEPIDAR_SOURCE_SYSTEM = 'sepidar' as const;
-export const SEPIDAR_DEFAULT_DB_NAME = 'DbDasht_data' as const;
+export const SEPIDAR_DEFAULT_DB_NAME = 'Sepidar01' as const;
+export const SEPIDAR_DEFAULT_SQL_HOST = 'PC-5' as const;
+export const SEPIDAR_DEFAULT_SQL_INSTANCE = 'SEPIDAR' as const;
 export const SEPIDAR_MAX_BATCH_SIZE = 500;
 
 export type SepidarMasterEntityType =

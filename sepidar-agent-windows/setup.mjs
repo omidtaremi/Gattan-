@@ -2,11 +2,11 @@
  * Interactive Setup & Connection Test Wizard for Gatan Sepidar POS Windows Agent
  *
  * Steps:
- *  1. Collect & test read-only SQL Server connection to `DbDasht_data`
+ *  1. Collect & test read-only SQL Server connection to Sepidar POS database (default: `Sepidar01` on `PC-5\SEPIDAR`)
  *  2. Collect ERP HTTPS URL, Agent ID & Agent API Key
  *  3. Fetch active ERP Branches via HTTPS (`GET /api/sepidar-agent/branches`)
  *  4. Require explicit user selection & confirmation of ERP Branch ID
- *  5. Optionally select mapped `POS.Stock` and `POS.Cash` entries from `DbDasht_data`
+ *  5. Optionally select mapped `POS.Stock` and `POS.Cash` entries from Sepidar POS database
  *  6. Register & confirm Branch ID with ERP (`POST /api/sepidar-agent/register-branch`)
  *  7. Store SQL Password & ERP API Key encrypted via Windows DPAPI (`secrets.dpapi.json`)
  *     and write non-secret configuration to `config.json`.
@@ -26,7 +26,9 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const CONFIG_PATH = path.join(__dirname, 'config.json');
 const AGENT_VERSION = '1.0.0';
-const REQUIRED_DB_NAME = 'DbDasht_data';
+const DEFAULT_SQL_HOST = 'PC-5';
+const DEFAULT_SQL_INSTANCE = 'SEPIDAR';
+const DEFAULT_DB_NAME = 'Sepidar01';
 
 function validateErpUrl(rawUrl, allowInsecureLocalDev = false) {
   const trimmed = String(rawUrl || '').trim().replace(/\/+$/, '');
@@ -90,15 +92,37 @@ function parseStartDateInput(raw) {
   throw new Error('فرمت تاریخ شروع معتبر نیست (مثال شمسی: 1405/01/01 یا میلادی: 2026-03-21).');
 }
 
-function buildSqlConfig(cfg, sqlPassword) {
+function parseSqlServerTarget(rawHost, rawInstance) {
+  const cleaned = String(rawHost || '').trim();
+  const explicitInst = String(rawInstance || '').trim();
+  const slashMatch = cleaned.match(/^([^\\/]+)[\\/](.+)$/);
+  if (slashMatch) {
+    return {
+      host: slashMatch[1].trim(),
+      instanceName: explicitInst || slashMatch[2].trim(),
+    };
+  }
   return {
-    server: cfg.sqlServer.host,
-    port: Number(cfg.sqlServer.port || 1433),
-    database: cfg.sqlServer.database || REQUIRED_DB_NAME,
+    host: cleaned || DEFAULT_SQL_HOST,
+    instanceName: explicitInst || '',
+  };
+}
+
+function buildSqlConfig(cfg, sqlPassword) {
+  const { host, instanceName } = parseSqlServerTarget(cfg.sqlServer.host, cfg.sqlServer.instanceName);
+  const targetDb = String(cfg.sqlServer.database || DEFAULT_DB_NAME).trim() || DEFAULT_DB_NAME;
+  const rawPort = cfg.sqlServer.port;
+  const explicitPort =
+    rawPort !== undefined && rawPort !== null && String(rawPort).trim() !== '' && Number(rawPort) > 0
+      ? Number(rawPort)
+      : undefined;
+
+  const sqlConfig = {
+    server: host,
+    database: targetDb,
     user: cfg.sqlServer.user,
     password: sqlPassword,
     options: {
-      instanceName: cfg.sqlServer.instanceName || undefined,
       encrypt: Boolean(cfg.sqlServer.encrypt),
       trustServerCertificate: Boolean(cfg.sqlServer.trustServerCertificate ?? true),
       applicationIntent: 'ReadOnly',
@@ -107,15 +131,26 @@ function buildSqlConfig(cfg, sqlPassword) {
     connectionTimeout: 15000,
     requestTimeout: 30000,
   };
+
+  // tedious/mssql forbids setting both `port` and `options.instanceName` simultaneously.
+  if (explicitPort) {
+    sqlConfig.port = explicitPort;
+  } else if (instanceName) {
+    sqlConfig.options.instanceName = instanceName;
+  } else {
+    sqlConfig.port = 1433;
+  }
+  return sqlConfig;
 }
 
 async function testSqlAndDiscover(cfg, sqlPassword) {
+  const expectedDb = String(cfg.sqlServer.database || DEFAULT_DB_NAME).trim() || DEFAULT_DB_NAME;
   const pool = await sql.connect(buildSqlConfig(cfg, sqlPassword));
   try {
     const dbCheck = await pool.request().query('SELECT DB_NAME() AS CurrentDb');
     const currentDb = String(dbCheck.recordset?.[0]?.CurrentDb || '');
-    if (currentDb !== REQUIRED_DB_NAME) {
-      throw new Error(`دیتابیس متصل‌شده (${currentDb}) با نام مجاز ${REQUIRED_DB_NAME} مطابقت ندارد.`);
+    if (currentDb.toLowerCase() !== expectedDb.toLowerCase()) {
+      throw new Error(`دیتابیس متصل‌شده (${currentDb}) با نام تنظیم‌شده ${expectedDb} مطابقت ندارد.`);
     }
 
     const stocks = [];
@@ -182,7 +217,10 @@ async function runTestOnly() {
   const cfg = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
   const secrets = loadEncryptedSecrets(__dirname);
 
-  console.log('1) آزمایش اتصال فقط‌خواندنی به SQL Server (DbDasht_data)...');
+  const testTarget = parseSqlServerTarget(cfg.sqlServer?.host, cfg.sqlServer?.instanceName);
+  const testDb = String(cfg.sqlServer?.database || DEFAULT_DB_NAME).trim() || DEFAULT_DB_NAME;
+  const testServerLabel = testTarget.instanceName ? `${testTarget.host}\\${testTarget.instanceName}` : testTarget.host;
+  console.log(`1) آزمایش اتصال فقط‌خواندنی به SQL Server (${testServerLabel} / ${testDb})...`);
   const sqlRes = await testSqlAndDiscover(cfg, secrets.sqlPassword);
   console.log(`   ✅ اتصال به ${sqlRes.currentDb} موفق بود (${sqlRes.stocks.length} انبار، ${sqlRes.cashes.length} صندوق).`);
 
@@ -202,10 +240,45 @@ async function runWizard() {
 
     const existing = fs.existsSync(CONFIG_PATH) ? JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')) : {};
 
-    // 1) SQL Server Settings
-    const sqlHost = (await rl.question(`آدرس SQL Server [${existing.sqlServer?.host || '127.0.0.1'}]: `)).trim() || existing.sqlServer?.host || '127.0.0.1';
-    const sqlInstance = (await rl.question(`نام Instance (در صورت وجود، خالی بگذارید) [${existing.sqlServer?.instanceName || ''}]: `)).trim() || existing.sqlServer?.instanceName || '';
-    const sqlPortStr = (await rl.question(`پورت SQL Server [${existing.sqlServer?.port || 1433}]: `)).trim() || String(existing.sqlServer?.port || 1433);
+    // 1) SQL Server Settings (supports both `PC-5\SEPIDAR` and `PC-5/SEPIDAR`)
+    const defaultHost = existing.sqlServer?.host || DEFAULT_SQL_HOST;
+    const defaultInstance =
+      existing.sqlServer?.instanceName !== undefined ? existing.sqlServer.instanceName : DEFAULT_SQL_INSTANCE;
+    const defaultServerDisplay = defaultInstance ? `${defaultHost}\\${defaultInstance}` : defaultHost;
+
+    const rawServerInput = (
+      await rl.question(`آدرس سرور SQL Server (مثال: PC-5\\SEPIDAR) [${defaultServerDisplay}]: `)
+    ).trim();
+    const parsedTarget = parseSqlServerTarget(rawServerInput || defaultServerDisplay, '');
+    const instanceAns = (
+      await rl.question(`نام Instance (برای بدون Instance کاراکتر - وارد کنید) [${parsedTarget.instanceName || '-'}]: `)
+    ).trim();
+    const sqlInstance =
+      instanceAns === '-' || instanceAns.toLowerCase() === 'none'
+        ? ''
+        : instanceAns || parsedTarget.instanceName;
+    const sqlHost = parsedTarget.host;
+
+    const defaultPortPrompt = sqlInstance
+      ? existing.sqlServer?.port
+        ? String(existing.sqlServer.port)
+        : ''
+      : String(existing.sqlServer?.port || 1433);
+    const sqlPortRaw = (
+      await rl.question(
+        sqlInstance
+          ? `پورت ثابت SQL Server (برای Named Instance مثل ${sqlInstance} خالی بگذارید) [${defaultPortPrompt}]: `
+          : `پورت SQL Server [${defaultPortPrompt || '1433'}]: `
+      )
+    ).trim();
+    const sqlPort = sqlPortRaw
+      ? Number(sqlPortRaw) || null
+      : defaultPortPrompt
+      ? Number(defaultPortPrompt) || null
+      : null;
+
+    const defaultDb = existing.sqlServer?.database || DEFAULT_DB_NAME;
+    const sqlDatabase = (await rl.question(`نام دیتابیس صندوق سپیدار [${defaultDb}]: `)).trim() || defaultDb;
     const sqlUser = (await rl.question(`نام کاربری فقط‌خواندنی SQL Server [${existing.sqlServer?.user || 'sepidar_readonly'}]: `)).trim() || existing.sqlServer?.user || 'sepidar_readonly';
     const sqlPassword = (await rl.question('رمز عبور کاربر SQL Server (با Windows DPAPI رمزنگاری می‌شود): ')).trim();
     const sqlEncryptAnswer = (await rl.question('استفاده از رمزنگاری اتصال SQL (y/N) [N]: ')).trim().toLowerCase();
@@ -214,17 +287,18 @@ async function runWizard() {
       sqlServer: {
         host: sqlHost,
         instanceName: sqlInstance || undefined,
-        port: Number(sqlPortStr) || 1433,
-        database: REQUIRED_DB_NAME,
+        port: sqlPort,
+        database: sqlDatabase,
         user: sqlUser,
         encrypt: sqlEncryptAnswer === 'y' || sqlEncryptAnswer === 'yes',
         trustServerCertificate: true,
       },
     };
 
-    console.log(`\nدر حال آزمایش اتصال فقط‌خواندنی به دیتابیس ${REQUIRED_DB_NAME}...`);
+    const serverLabel = sqlInstance ? `${sqlHost}\\${sqlInstance}` : `${sqlHost}:${sqlPort || 1433}`;
+    console.log(`\nدر حال آزمایش اتصال فقط‌خواندنی به سرور ${serverLabel} و دیتابیس ${sqlDatabase}...`);
     const sqlResult = await testSqlAndDiscover(tempCfg, sqlPassword);
-    console.log(`✅ اتصال به SQL Server (${sqlResult.currentDb}) با موفقیت برقرار شد.`);
+    console.log(`✅ اتصال به SQL Server (${serverLabel} / ${sqlResult.currentDb}) با موفقیت برقرار شد.`);
     console.log(`   تعداد انبارهای یافت‌شده در POS.Stock: ${sqlResult.stocks.length}`);
     console.log(`   تعداد صندوق‌های یافت‌شده در POS.Cash: ${sqlResult.cashes.length}\n`);
 
@@ -303,7 +377,7 @@ async function runWizard() {
     console.log('\nدر حال ثبت و قفل کردن شعبه انتخاب‌شده در سرور ERP...');
     await callErpApi(erpBaseUrl, agentId, erpApiKey, 'POST', '/api/sepidar-agent/register-branch', {
       branchId: selectedBranch.id,
-      sourceDbName: REQUIRED_DB_NAME,
+      sourceDbName: sqlResult.currentDb || sqlDatabase,
       syncStartDate,
       mappedStocks,
       mappedCashes,

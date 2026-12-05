@@ -130,7 +130,7 @@ CREATE TABLE IF NOT EXISTS sepidar_agents (
   branch_id TEXT NOT NULL,
   branch_confirmed BOOLEAN NOT NULL DEFAULT FALSE,
   source_system TEXT NOT NULL DEFAULT 'sepidar',
-  source_db_name TEXT NOT NULL DEFAULT 'DbDasht_data',
+  source_db_name TEXT NOT NULL DEFAULT 'Sepidar01',
   api_key_hash TEXT NOT NULL,
   api_key_prefix TEXT NOT NULL DEFAULT '',
   key_rotated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -173,7 +173,7 @@ CREATE TABLE IF NOT EXISTS sepidar_sync_runs (
   batch_id TEXT NOT NULL UNIQUE,
   agent_id TEXT NOT NULL,
   branch_id TEXT NOT NULL,
-  source_db_name TEXT NOT NULL DEFAULT 'DbDasht_data',
+  source_db_name TEXT NOT NULL DEFAULT 'Sepidar01',
   entity_type TEXT NOT NULL,
   mode TEXT NOT NULL DEFAULT 'incremental',
   status TEXT NOT NULL DEFAULT 'completed',
@@ -191,7 +191,7 @@ CREATE INDEX IF NOT EXISTS idx_sepidar_sync_runs_branch_started ON sepidar_sync_
 CREATE TABLE IF NOT EXISTS sepidar_staging_records (
   id TEXT PRIMARY KEY,
   source_system TEXT NOT NULL DEFAULT 'sepidar',
-  source_db_name TEXT NOT NULL DEFAULT 'DbDasht_data',
+  source_db_name TEXT NOT NULL DEFAULT 'Sepidar01',
   agent_id TEXT NOT NULL,
   branch_id TEXT NOT NULL,
   entity_group TEXT NOT NULL,
@@ -255,7 +255,7 @@ CREATE TABLE IF NOT EXISTS sepidar_imported_documents (
   branch_id TEXT NOT NULL,
   agent_id TEXT NOT NULL,
   source_system TEXT NOT NULL DEFAULT 'sepidar',
-  source_db_name TEXT NOT NULL DEFAULT 'DbDasht_data',
+  source_db_name TEXT NOT NULL DEFAULT 'Sepidar01',
   doc_type TEXT NOT NULL,
   source_id TEXT NOT NULL,
   doc_number TEXT,
@@ -707,9 +707,9 @@ export async function confirmAgentBranchFromSetup(params: {
     );
   }
 
-  const cleanDbName = String(params.sourceDbName || SEPIDAR_DEFAULT_DB_NAME).trim();
-  if (cleanDbName !== SEPIDAR_DEFAULT_DB_NAME) {
-    throw new Error(`نام دیتابیس مبدأ باید دقیقاً ${SEPIDAR_DEFAULT_DB_NAME} باشد.`);
+  const cleanDbName = String(params.sourceDbName || existing.source_db_name || SEPIDAR_DEFAULT_DB_NAME).trim();
+  if (!cleanDbName || !/^[A-Za-z0-9_.-]{1,128}$/.test(cleanDbName)) {
+    throw new Error('نام دیتابیس مبدأ نامعتبر است.');
   }
 
   const hasSyncStartInput = params.syncStartDate !== undefined;

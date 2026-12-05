@@ -656,7 +656,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                 حالت پیش‌نمایش محلی فعال است (نیازمند سرور PostgreSQL)
               </h3>
               <p className="text-xs text-amber-800 dark:text-amber-300 leading-6">
-                ذخیره‌سازی جداول ایزوله <span className="font-mono font-bold">sepidar_*</span>، مدیریت کلید عامل‌های ویندوزی، دریافت بسته‌های HTTPS از دیتابیس <span className="font-mono font-bold">DbDasht_data</span> و تایید دو مرحله‌ای روی سرور Ubuntu با اتصال PostgreSQL فعال می‌شود. در حالت پیش‌نمایش محلی هیچ داده جعلی یا تستی به صورت خودکار ساخته نمی‌شود.
+                ذخیره‌سازی جداول ایزوله <span className="font-mono font-bold">sepidar_*</span>، مدیریت کلید عامل‌های ویندوزی، دریافت بسته‌های HTTPS از دیتابیس <span className="font-mono font-bold">{SEPIDAR_DEFAULT_DB_NAME}</span> و تایید دو مرحله‌ای روی سرور Ubuntu با اتصال PostgreSQL فعال می‌شود. در حالت پیش‌نمایش محلی هیچ داده جعلی یا تستی به صورت خودکار ساخته نمی‌شود.
               </p>
               <div className="text-[11px] text-amber-700 dark:text-amber-400 pt-1">
                 برای فعال‌سازی روی سرور: مایگریشن{' '}
@@ -1405,7 +1405,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
 
             <div>
               <div className="font-bold text-slate-700 dark:text-slate-300 mb-1.5">
-                داده پاک‌سازی‌شده دریافتی از DbDasht_data (شماره حساب‌ها ماسک شده و فیلدهای حساس حذف شده‌اند):
+                داده پاک‌سازی‌شده دریافتی از {inspectRecord.sourceDbName || SEPIDAR_DEFAULT_DB_NAME} (شماره حساب‌ها ماسک شده و فیلدهای حساس حذف شده‌اند):
               </div>
               <pre
                 dir="ltr"

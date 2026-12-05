@@ -1,6 +1,6 @@
 -- ============================================================================
 -- Migration 001: Sepidar POS Integration - Isolated Staging & Governance Schema
--- یکپارچه‌سازی صندوق سپیدار (DbDasht_data) - جداول کاملاً ایزوله staging و ممیزی
+-- یکپارچه‌سازی صندوق سپیدار (Sepidar01) - جداول کاملاً ایزوله staging و ممیزی
 -- Incremental & Idempotent (Safe to run on existing PostgreSQL 16+ databases)
 -- Monetary unit: Rial (BIGINT) - Zero Rial/Toman conversion
 -- ============================================================================
@@ -12,7 +12,7 @@ CREATE TABLE IF NOT EXISTS sepidar_agents (
   branch_id TEXT NOT NULL,
   branch_confirmed BOOLEAN NOT NULL DEFAULT FALSE,
   source_system TEXT NOT NULL DEFAULT 'sepidar',
-  source_db_name TEXT NOT NULL DEFAULT 'DbDasht_data',
+  source_db_name TEXT NOT NULL DEFAULT 'Sepidar01',
   api_key_hash TEXT NOT NULL,
   api_key_prefix TEXT NOT NULL DEFAULT '',
   key_rotated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -61,7 +61,7 @@ CREATE TABLE IF NOT EXISTS sepidar_sync_runs (
   batch_id TEXT NOT NULL UNIQUE,
   agent_id TEXT NOT NULL,
   branch_id TEXT NOT NULL,
-  source_db_name TEXT NOT NULL DEFAULT 'DbDasht_data',
+  source_db_name TEXT NOT NULL DEFAULT 'Sepidar01',
   entity_type TEXT NOT NULL,
   mode TEXT NOT NULL DEFAULT 'incremental', -- incremental | backfill | manual
   status TEXT NOT NULL DEFAULT 'completed', -- running | completed | partial | failed
@@ -84,7 +84,7 @@ CREATE INDEX IF NOT EXISTS idx_sepidar_sync_runs_branch_started
 CREATE TABLE IF NOT EXISTS sepidar_staging_records (
   id TEXT PRIMARY KEY,
   source_system TEXT NOT NULL DEFAULT 'sepidar',
-  source_db_name TEXT NOT NULL DEFAULT 'DbDasht_data',
+  source_db_name TEXT NOT NULL DEFAULT 'Sepidar01',
   agent_id TEXT NOT NULL,
   branch_id TEXT NOT NULL,
   entity_group TEXT NOT NULL, -- master | document
@@ -156,7 +156,7 @@ CREATE TABLE IF NOT EXISTS sepidar_imported_documents (
   branch_id TEXT NOT NULL,
   agent_id TEXT NOT NULL,
   source_system TEXT NOT NULL DEFAULT 'sepidar',
-  source_db_name TEXT NOT NULL DEFAULT 'DbDasht_data',
+  source_db_name TEXT NOT NULL DEFAULT 'Sepidar01',
   doc_type TEXT NOT NULL, -- sale_invoice | purchase_invoice | receipt | payment
   source_id TEXT NOT NULL,
   doc_number TEXT,

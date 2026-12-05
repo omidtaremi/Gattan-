@@ -1,5 +1,5 @@
 /**
- * Gatan ERP — Sepidar POS (DbDasht_data) Continuous Read-Only Sync Daemon
+ * Gatan ERP — Sepidar POS (Sepidar01 / PC-5\SEPIDAR) Continuous Read-Only Sync Daemon
  *
  * Guarantees:
  * - Strictly read-only SQL Server access (`ApplicationIntent=ReadOnly`, explicit allowlist columns, ZERO `SELECT *`).
@@ -29,7 +29,8 @@ const CONFIG_PATH = path.join(__dirname, 'config.json');
 const LOCK_PATH = path.join(__dirname, 'agent.lock');
 const LOGS_DIR = path.join(__dirname, 'logs');
 const AGENT_VERSION = '1.0.0';
-const REQUIRED_DB_NAME = 'DbDasht_data';
+const DEFAULT_SQL_HOST = 'PC-5';
+const DEFAULT_DB_NAME = 'Sepidar01';
 
 const MASTER_ENTITIES = ['item', 'party', 'bank', 'bank_account', 'pos', 'cash', 'stock', 'payment_type'];
 const DOCUMENT_ENTITIES = ['sale_invoice', 'purchase_invoice', 'receipt', 'payment'];
@@ -98,9 +99,30 @@ function validateConfig(cfg) {
   if (!cfg.erp.branchConfirmed || !cfg.erp.branchId) {
     throw new Error('شعبه ERP هنوز انتخاب و تایید نشده است. لطفاً setup-wizard.bat را اجرا کنید.');
   }
-  if (cfg.sqlServer?.database !== REQUIRED_DB_NAME) {
-    throw new Error(`دیتابیس مبدأ باید دقیقاً ${REQUIRED_DB_NAME} باشد.`);
+  const dbName = String(cfg.sqlServer?.database || DEFAULT_DB_NAME).trim();
+  if (!dbName) {
+    throw new Error('نام دیتابیس مبدأ در config.json مشخص نشده است.');
   }
+}
+
+function parseSqlServerTarget(rawHost, rawInstance) {
+  const cleaned = String(rawHost || '').trim();
+  const explicitInst = String(rawInstance || '').trim();
+  const slashMatch = cleaned.match(/^([^\\/]+)[\\/](.+)$/);
+  if (slashMatch) {
+    return {
+      host: slashMatch[1].trim(),
+      instanceName: explicitInst || slashMatch[2].trim(),
+    };
+  }
+  return {
+    host: cleaned || DEFAULT_SQL_HOST,
+    instanceName: explicitInst || '',
+  };
+}
+
+function resolveSourceDbName(cfg) {
+  return String(cfg.sqlServer?.database || DEFAULT_DB_NAME).trim() || DEFAULT_DB_NAME;
 }
 
 async function fetchJsonWithRetry(cfg, apiKey, method, apiPath, body, maxRetries = 4) {
@@ -146,14 +168,20 @@ async function fetchJsonWithRetry(cfg, apiKey, method, apiPath, body, maxRetries
 }
 
 async function connectReadOnlySql(cfg, sqlPassword) {
-  const pool = await sql.connect({
-    server: cfg.sqlServer.host,
-    port: Number(cfg.sqlServer.port || 1433),
-    database: REQUIRED_DB_NAME,
+  const { host, instanceName } = parseSqlServerTarget(cfg.sqlServer.host, cfg.sqlServer.instanceName);
+  const targetDb = resolveSourceDbName(cfg);
+  const rawPort = cfg.sqlServer.port;
+  const explicitPort =
+    rawPort !== undefined && rawPort !== null && String(rawPort).trim() !== '' && Number(rawPort) > 0
+      ? Number(rawPort)
+      : undefined;
+
+  const sqlConfig = {
+    server: host,
+    database: targetDb,
     user: cfg.sqlServer.user,
     password: sqlPassword,
     options: {
-      instanceName: cfg.sqlServer.instanceName || undefined,
       encrypt: Boolean(cfg.sqlServer.encrypt),
       trustServerCertificate: Boolean(cfg.sqlServer.trustServerCertificate ?? true),
       applicationIntent: 'ReadOnly',
@@ -161,7 +189,18 @@ async function connectReadOnlySql(cfg, sqlPassword) {
     },
     connectionTimeout: 15000,
     requestTimeout: 45000,
-  });
+  };
+
+  // tedious/mssql forbids setting both `port` and `options.instanceName` simultaneously.
+  if (explicitPort) {
+    sqlConfig.port = explicitPort;
+  } else if (instanceName) {
+    sqlConfig.options.instanceName = instanceName;
+  } else {
+    sqlConfig.port = 1433;
+  }
+
+  const pool = await sql.connect(sqlConfig);
   return pool;
 }
 
@@ -370,13 +409,17 @@ async function runSyncCycle(cfg, secrets) {
   let sqlStatus = 'unknown';
   let sqlMessage = '';
 
+  const sourceDbName = resolveSourceDbName(cfg);
+  const { host: sqlHost, instanceName: sqlInstance } = parseSqlServerTarget(cfg.sqlServer?.host, cfg.sqlServer?.instanceName);
+  const sqlTargetLabel = sqlInstance ? `${sqlHost}\\${sqlInstance}/${sourceDbName}` : `${sqlHost}/${sourceDbName}`;
+
   try {
     pool = await connectReadOnlySql(cfg, secrets.sqlPassword);
     sqlStatus = 'connected';
-    sqlMessage = `متصل به ${REQUIRED_DB_NAME} (ReadOnly)`;
+    sqlMessage = `متصل به ${sqlTargetLabel} (ReadOnly)`;
   } catch (err) {
     sqlStatus = 'error';
-    sqlMessage = `خطای اتصال SQL Server: ${err?.message || err}`;
+    sqlMessage = `خطای اتصال SQL Server (${sqlTargetLabel}): ${err?.message || err}`;
     logLine('ERROR', sqlMessage);
   }
 
@@ -452,7 +495,7 @@ async function runSyncCycle(cfg, secrets) {
           batchId,
           entityType,
           mode,
-          sourceDbName: REQUIRED_DB_NAME,
+          sourceDbName,
           records: rows,
           checkpoint: nextCheckpoint,
         });
@@ -507,7 +550,7 @@ async function runSyncCycle(cfg, secrets) {
               batchId,
               entityType,
               mode: 'backfill',
-              sourceDbName: REQUIRED_DB_NAME,
+              sourceDbName,
               records: rows,
             });
             totalSent += rows.length;
@@ -563,9 +606,12 @@ async function main() {
   process.on('exit', releaseLock);
 
   const runOnce = process.argv.includes('--once');
+  const { host: logHost, instanceName: logInstance } = parseSqlServerTarget(cfg.sqlServer?.host, cfg.sqlServer?.instanceName);
+  const logDb = resolveSourceDbName(cfg);
+  const logServer = logInstance ? `${logHost}\\${logInstance}` : logHost;
   logLine(
     'INFO',
-    `شروع عامل همگام‌سازی سپیدار v${AGENT_VERSION} | Agent=${cfg.erp.agentId} | Branch=${cfg.erp.branchId} | SourceDB=${REQUIRED_DB_NAME}`
+    `شروع عامل همگام‌سازی سپیدار v${AGENT_VERSION} | Agent=${cfg.erp.agentId} | Branch=${cfg.erp.branchId} | Server=${logServer} | SourceDB=${logDb}`
   );
 
   while (true) {
