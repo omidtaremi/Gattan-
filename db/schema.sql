@@ -1035,6 +1035,31 @@ CREATE TABLE IF NOT EXISTS sepidar_audit_logs (
 CREATE INDEX IF NOT EXISTS idx_sepidar_audit_logs_branch
   ON sepidar_audit_logs (branch_id, created_at DESC);
 
+CREATE TABLE IF NOT EXISTS sepidar_cash_box_settings (
+  branch_id TEXT NOT NULL,
+  cash_source_id TEXT NOT NULL,
+  cash_title TEXT NOT NULL DEFAULT '',
+  opening_balance_rial BIGINT NOT NULL DEFAULT 0,
+  opening_balance_date TEXT NOT NULL,
+  notes TEXT NOT NULL DEFAULT '',
+  updated_by TEXT,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (branch_id, cash_source_id)
+);
 
+CREATE TABLE IF NOT EXISTS sepidar_daily_cash_entries (
+  branch_id TEXT NOT NULL,
+  cash_source_id TEXT NOT NULL,
+  entry_date TEXT NOT NULL,
+  handed_over_rial BIGINT NOT NULL DEFAULT 0,
+  actual_count_rial BIGINT,
+  notes TEXT NOT NULL DEFAULT '',
+  updated_by TEXT NOT NULL,
+  updated_by_name TEXT NOT NULL DEFAULT '',
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  history_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  PRIMARY KEY (branch_id, cash_source_id, entry_date)
+);
 
-
+CREATE INDEX IF NOT EXISTS idx_sepidar_daily_cash_entries_branch_date
+  ON sepidar_daily_cash_entries (branch_id, entry_date DESC);

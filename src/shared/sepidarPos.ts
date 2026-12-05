@@ -229,6 +229,7 @@ export const SEPIDAR_ALLOWED_FIELDS: Record<SepidarEntityType, readonly string[]
     'Number',
     'PartyRef',
     'StockRef',
+    'CashRef',
     'SaleType',
     'TotalPrice',
     'TotalDiscount',
@@ -284,16 +285,23 @@ export const SEPIDAR_ALLOWED_FIELDS: Record<SepidarEntityType, readonly string[]
     'Number',
     'Type',
     'State',
+    'VoucherType',
     'PartyRef',
     'FiscalPeriodRef',
     'Date',
+    'Amount',
     'Cash',
+    'CashAmount',
+    'POSAmount',
+    'BankAmount',
+    'DraftAmount',
     'CashDiscount',
     'Total',
     'CashRef',
     'OtherPartyName',
     'IsSettled',
     'BankAccountRef',
+    'Description',
     'LastModificationDate',
     'PosItems',
     'BankReceiptItems',
@@ -304,10 +312,15 @@ export const SEPIDAR_ALLOWED_FIELDS: Record<SepidarEntityType, readonly string[]
     'Number',
     'Type',
     'State',
+    'VoucherType',
     'FiscalPeriodRef',
     'PartyRef',
     'Date',
+    'Amount',
     'Cash',
+    'CashAmount',
+    'DraftAmount',
+    'ChequeAmount',
     'CashDiscount',
     'Total',
     'CashRef',
@@ -316,6 +329,7 @@ export const SEPIDAR_ALLOWED_FIELDS: Record<SepidarEntityType, readonly string[]
     'IsSettled',
     'TransmitReceiptRef',
     'CashierRef',
+    'Description',
     'LastModificationDate',
     'ChequeItems',
     'DraftItems',
@@ -1151,9 +1165,15 @@ export function sanitizeSepidarPayload(
       docNumber = cleanOptionalString(clean.Number, 64);
       rawStateCode = cleanOptionalString(clean.State, 32);
       rawTypeCode = cleanOptionalString(clean.Type, 32);
-      clean.Cash = toRialInteger(clean.Cash);
+      rawVoucherTypeCode = cleanOptionalString(clean.VoucherType, 32);
+      clean.Cash = toRialInteger(clean.Cash ?? clean.CashAmount);
+      if (clean.CashAmount !== undefined) clean.CashAmount = toRialInteger(clean.CashAmount);
+      if (clean.POSAmount !== undefined) clean.POSAmount = toRialInteger(clean.POSAmount);
+      if (clean.BankAmount !== undefined) clean.BankAmount = toRialInteger(clean.BankAmount);
+      if (clean.DraftAmount !== undefined) clean.DraftAmount = toRialInteger(clean.DraftAmount);
       clean.CashDiscount = toRialInteger(clean.CashDiscount);
-      clean.Total = toRialInteger(clean.Total);
+      clean.Total = toRialInteger(clean.Total ?? clean.Amount);
+      if (clean.Amount !== undefined) clean.Amount = toRialInteger(clean.Amount);
       totalAmountRial = clean.Total;
       netAmountRial = clean.Total;
       clean.PosItems = Array.isArray(raw.PosItems)
@@ -1168,18 +1188,22 @@ export function sanitizeSepidarPayload(
               return c;
             })
         : [];
-      clean.BankReceiptItems = Array.isArray(raw.BankReceiptItems)
-        ? raw.BankReceiptItems.filter((x) => x && typeof x === 'object')
-            .slice(0, 100)
-            .map((x) => {
-              const c = pickAllowed(
-                x as Record<string, unknown>,
-                SEPIDAR_CHILD_ALLOWED_FIELDS.receipt_bank_item
-              ) as Record<string, any>;
-              c.Amount = toRialInteger(c.Amount);
-              return c;
-            })
+      const rawBankItems = Array.isArray(raw.BankReceiptItems)
+        ? raw.BankReceiptItems
+        : Array.isArray(raw.BankItems)
+        ? raw.BankItems
         : [];
+      clean.BankReceiptItems = rawBankItems
+        .filter((x) => x && typeof x === 'object')
+        .slice(0, 100)
+        .map((x) => {
+          const c = pickAllowed(
+            x as Record<string, unknown>,
+            SEPIDAR_CHILD_ALLOWED_FIELDS.receipt_bank_item
+          ) as Record<string, any>;
+          c.Amount = toRialInteger(c.Amount);
+          return c;
+        });
       clean.Settlements = Array.isArray(raw.Settlements)
         ? raw.Settlements.filter((s) => s && typeof s === 'object')
             .slice(0, 100)
@@ -1215,9 +1239,14 @@ export function sanitizeSepidarPayload(
       docNumber = cleanOptionalString(clean.Number, 64);
       rawStateCode = cleanOptionalString(clean.State, 32);
       rawTypeCode = cleanOptionalString(clean.Type, 32);
-      clean.Cash = toRialInteger(clean.Cash);
+      rawVoucherTypeCode = cleanOptionalString(clean.VoucherType, 32);
+      clean.Cash = toRialInteger(clean.Cash ?? clean.CashAmount);
+      if (clean.CashAmount !== undefined) clean.CashAmount = toRialInteger(clean.CashAmount);
+      if (clean.DraftAmount !== undefined) clean.DraftAmount = toRialInteger(clean.DraftAmount);
+      if (clean.ChequeAmount !== undefined) clean.ChequeAmount = toRialInteger(clean.ChequeAmount);
       clean.CashDiscount = toRialInteger(clean.CashDiscount);
-      clean.Total = toRialInteger(clean.Total);
+      clean.Total = toRialInteger(clean.Total ?? clean.Amount);
+      if (clean.Amount !== undefined) clean.Amount = toRialInteger(clean.Amount);
       totalAmountRial = clean.Total;
       netAmountRial = clean.Total;
       // Aux ChequeItems / DraftItems discovered dynamically at SQL Server runtime — strip any forbidden keys
@@ -1277,22 +1306,225 @@ export function extractReceiptChannelBreakdown(payload: Record<string, any>): {
   cashRial: number;
   posCardRial: number;
   bankTransferRial: number;
+  otherIdentifiedRial: number;
   channels: string[];
 } {
-  const cashRial = toRialInteger(payload?.Cash);
+  const cashRial = toRialInteger(payload?.Cash ?? payload?.CashAmount);
   const posItems: Array<{ Amount?: number }> = Array.isArray(payload?.PosItems)
     ? payload.PosItems
     : [];
   const bankItems: Array<{ Amount?: number }> = Array.isArray(payload?.BankReceiptItems)
     ? payload.BankReceiptItems
+    : Array.isArray(payload?.BankItems)
+    ? payload.BankItems
     : [];
-  const posCardRial = posItems.reduce((acc, it) => acc + toRialInteger(it?.Amount), 0);
-  const bankTransferRial = bankItems.reduce((acc, it) => acc + toRialInteger(it?.Amount), 0);
+  const posItemsSum = posItems.reduce((acc, it) => acc + toRialInteger(it?.Amount), 0);
+  const bankItemsSum = bankItems.reduce((acc, it) => acc + toRialInteger(it?.Amount), 0);
+  const posCardRial = posItems.length > 0 ? posItemsSum : toRialInteger(payload?.POSAmount);
+  const bankTransferRial = bankItems.length > 0 ? bankItemsSum : toRialInteger(payload?.BankAmount);
+  const otherIdentifiedRial = toRialInteger(payload?.CashDiscount) + toRialInteger(payload?.DraftAmount);
 
   const channels: string[] = [];
   if (cashRial > 0) channels.push('نقدی');
   if (posCardRial > 0) channels.push('کارت‌خوان');
   if (bankTransferRial > 0) channels.push('واریز بانکی');
+  if (otherIdentifiedRial > 0) channels.push('سایر روش‌ها');
   if (channels.length === 0) channels.push('نامشخص / نیازمند بررسی');
-  return { cashRial, posCardRial, bankTransferRial, channels };
+  return { cashRial, posCardRial, bankTransferRial, otherIdentifiedRial, channels };
 }
+
+/* ============================================================================
+ * DAILY SALES & CASH DASHBOARD TYPES (PHASE 1 — STRICTLY READ-ONLY ON ERP)
+ * ============================================================================ */
+
+export type SepidarDailyHealthStatus = 'reconciled' | 'has_discrepancy' | 'needs_review';
+export type SepidarCheckStatus = 'ok' | 'discrepancy' | 'not_checkable';
+
+export interface SepidarDailyDrilldownDoc {
+  stagingId: string;
+  entityType: SepidarEntityType;
+  sourceId: string;
+  docNumber: string | null;
+  docDate: string | null;
+  jalaliDate: string | null;
+  partySourceId: string | null;
+  partyName: string;
+  partyPhone?: string | null;
+  cashSourceId: string | null;
+  cashTitle: string | null;
+  amountRial: number;
+  grossRial?: number;
+  discountRial?: number;
+  taxDutyRial?: number;
+  remainingRial?: number;
+  rawStateCode: string | null;
+  mappedMeaning: SepidarMappedStatusMeaning | null;
+  detailsText?: string;
+}
+
+export interface SepidarDailyCreditDebtor {
+  partySourceId: string;
+  partyName: string;
+  partyPhone: string | null;
+  invoiceCount: number;
+  totalNetRial: number;
+  creditRemainingRial: number;
+  invoices: SepidarDailyDrilldownDoc[];
+}
+
+export interface SepidarDailyPosDeviceBreakdown {
+  posSourceId: string;
+  title: string;
+  terminalNumber: string | null;
+  receiptCount: number;
+  amountRial: number;
+  records: SepidarDailyDrilldownDoc[];
+}
+
+export interface SepidarCashBoxSettingRecord {
+  branchId: string;
+  cashSourceId: string;
+  cashTitle: string;
+  openingBalanceRial: number;
+  openingBalanceDate: string;
+  notes: string;
+  updatedBy: string | null;
+  updatedAt: string | null;
+}
+
+export interface SepidarDailyCashEntryHistoryItem {
+  handedOverRial: number;
+  actualCountRial: number | null;
+  notes: string;
+  updatedBy: string;
+  updatedByName: string;
+  updatedAt: string;
+}
+
+export interface SepidarDailyCashBoxLedger {
+  cashSourceId: string;
+  cashTitle: string;
+  hasOpeningSetting: boolean;
+  openingBalanceDate: string | null;
+  openingBalanceRial: number;
+  openingSourceNote: string;
+  cashReceiptsRial: number;
+  cashReceiptsCount: number;
+  cashPaymentsRial: number;
+  cashPaymentsCount: number;
+  bankDepositIncludedInPaymentsNote: string;
+  handedOverRial: number;
+  computedClosingRial: number;
+  actualCountRial: number | null;
+  countVarianceRial: number | null;
+  notes: string;
+  updatedBy: string | null;
+  updatedByName: string | null;
+  updatedAt: string | null;
+  history: SepidarDailyCashEntryHistoryItem[];
+  cashReceiptDocs: SepidarDailyDrilldownDoc[];
+  cashPaymentDocs: SepidarDailyDrilldownDoc[];
+}
+
+export interface SepidarDailyControlCheckRecord {
+  stagingId?: string;
+  entityType?: SepidarEntityType;
+  sourceId: string;
+  docNumber?: string | null;
+  label: string;
+  expectedRial?: number | null;
+  actualRial?: number | null;
+  diffRial?: number | null;
+  reason: string;
+}
+
+export interface SepidarDailyControlCheck {
+  id:
+    | 'invoice_items_vs_header'
+    | 'receipt_total_vs_parts'
+    | 'pos_item_vs_receipt_pos'
+    | 'bank_item_vs_receipt_bank'
+    | 'cash_computed_vs_actual'
+    | 'invalid_duplicate_or_unmapped';
+  title: string;
+  status: SepidarCheckStatus;
+  discrepancyCount: number;
+  discrepancyAmountRial: number | null;
+  summary: string;
+  probableCause: string;
+  records: SepidarDailyControlCheckRecord[];
+}
+
+export interface SepidarDailyDashboardReport {
+  branchId: string;
+  branchName: string;
+  date: string; // YYYY-MM-DD
+  jalaliDate: string; // YYYY/MM/DD
+  selectedCashId: string; // 'all' or specific cashSourceId
+  selectedCashTitle: string;
+  availableCashes: Array<{
+    cashSourceId: string;
+    title: string;
+    hasOpeningSetting: boolean;
+    openingBalanceRial: number;
+    openingBalanceDate: string | null;
+  }>;
+  syncStatus: {
+    lastSuccessfulSyncAt: string | null;
+    lastSeenAt: string | null;
+    onlineAgentsCount: number;
+    totalAgentsCount: number;
+    isDataFresh: boolean;
+    freshnessReason: string | null;
+    unresolvedSyncErrorsCount: number;
+  };
+  overallStatus: SepidarDailyHealthStatus;
+  overallStatusReasons: string[];
+  salesSummary: {
+    confirmedInvoiceCount: number;
+    grossSalesRial: number;
+    discountRial: number;
+    taxAndDutyRial: number;
+    netSalesRial: number;
+    returnsCount: number;
+    returnsRial: number;
+    cancelledCount: number;
+    cancelledRial: number;
+    creditSalesCount: number;
+    creditSalesRial: number;
+    creditDebtors: SepidarDailyCreditDebtor[];
+    unsettledInvoiceCount: number;
+    unsettledRemainingRial: number;
+    unmappedOrNeedsReviewCount: number;
+    unmappedOrNeedsReviewRial: number;
+    confirmedInvoices: SepidarDailyDrilldownDoc[];
+    returnInvoices: SepidarDailyDrilldownDoc[];
+    cancelledInvoices: SepidarDailyDrilldownDoc[];
+    creditInvoices: SepidarDailyDrilldownDoc[];
+    unsettledInvoices: SepidarDailyDrilldownDoc[];
+    unmappedInvoices: SepidarDailyDrilldownDoc[];
+  };
+  receiptsSummary: {
+    totalConfirmedReceiptsRial: number;
+    totalConfirmedReceiptsCount: number;
+    cashRial: number;
+    cashCount: number;
+    cashDocs: SepidarDailyDrilldownDoc[];
+    posTotalRial: number;
+    posTotalCount: number;
+    posByDevice: SepidarDailyPosDeviceBreakdown[];
+    posDocs: SepidarDailyDrilldownDoc[];
+    bankTransferRial: number;
+    bankTransferCount: number;
+    bankDocs: SepidarDailyDrilldownDoc[];
+    otherIdentifiedRial: number;
+    otherIdentifiedCount: number;
+    otherDocs: SepidarDailyDrilldownDoc[];
+    unlinkedOrNeedsReviewRial: number;
+    unlinkedOrNeedsReviewCount: number;
+    unlinkedOrNeedsReviewDocs: SepidarDailyDrilldownDoc[];
+  };
+  cashBoxes: SepidarDailyCashBoxLedger[];
+  controlChecks: SepidarDailyControlCheck[];
+}
+

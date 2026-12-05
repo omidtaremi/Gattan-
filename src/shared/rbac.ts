@@ -169,6 +169,7 @@ export const SYSTEM_TABS: SystemTabDefinition[] = [
     id: 'sepidar_pos',
     label: 'مدیریت سرویس صندوق سپیدار',
     subTabs: [
+      { id: 'daily_dashboard', label: 'داشبورد روزانه فروش و صندوق' },
       { id: 'connection', label: 'تنظیم اتصال و وضعیت سرویس' },
       { id: 'master_queue', label: 'اطلاعات پایه و صف بررسی' },
       { id: 'sales_docs', label: 'اسناد فروش دریافت‌شده' },

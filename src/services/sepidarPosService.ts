@@ -12,7 +12,9 @@ import type {
   SepidarAgentSummary,
   SepidarAuditLogItem,
   SepidarBackfillRequest,
+  SepidarCashBoxSettingRecord,
   SepidarCheckpointSummary,
+  SepidarDailyDashboardReport,
   SepidarDocumentTransferPreview,
   SepidarEntityGroup,
   SepidarEntityType,
@@ -330,3 +332,62 @@ export async function fetchSepidarTransferHistory(branchId?: string): Promise<{
 }> {
   return sepidarFetch('/api/sepidar/transfer-history', { branchId });
 }
+
+export async function fetchSepidarDailyDashboard(params: {
+  date?: string;
+  cashId?: string;
+  branchId?: string;
+} = {}): Promise<{ ok: true; report: SepidarDailyDashboardReport }> {
+  const q = new URLSearchParams();
+  if (params.date) q.set('date', params.date);
+  if (params.cashId && params.cashId !== 'all') q.set('cashId', params.cashId);
+  const qs = q.toString();
+  return sepidarFetch(`/api/sepidar/daily-dashboard${qs ? `?${qs}` : ''}`, {
+    branchId: params.branchId,
+  });
+}
+
+export async function saveSepidarCashBoxSettingApi(params: {
+  cashSourceId: string;
+  cashTitle?: string;
+  openingBalanceRial: number;
+  openingBalanceDate: string;
+  notes?: string;
+  branchId?: string;
+}): Promise<{ ok: true; setting: SepidarCashBoxSettingRecord }> {
+  return sepidarFetch('/api/sepidar/daily-dashboard/cash-settings', {
+    method: 'PUT',
+    body: {
+      cashSourceId: params.cashSourceId,
+      cashTitle: params.cashTitle,
+      openingBalanceRial: params.openingBalanceRial,
+      openingBalanceDate: params.openingBalanceDate,
+      notes: params.notes,
+    },
+    branchId: params.branchId,
+  });
+}
+
+export async function saveSepidarDailyCashEntryApi(params: {
+  cashSourceId: string;
+  entryDate: string;
+  handedOverRial: number;
+  actualCountRial: number | null;
+  notes?: string;
+  filterCashId?: string;
+  branchId?: string;
+}): Promise<{ ok: true; report: SepidarDailyDashboardReport }> {
+  return sepidarFetch('/api/sepidar/daily-dashboard/cash-entry', {
+    method: 'PUT',
+    body: {
+      cashSourceId: params.cashSourceId,
+      entryDate: params.entryDate,
+      handedOverRial: params.handedOverRial,
+      actualCountRial: params.actualCountRial,
+      notes: params.notes,
+      filterCashId: params.filterCashId,
+    },
+    branchId: params.branchId,
+  });
+}
+

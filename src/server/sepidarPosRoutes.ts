@@ -36,6 +36,7 @@ import {
   commitSepidarDocumentTransfer,
   confirmAgentBranchFromSetup,
   createSepidarAgent,
+  getSepidarDailyDashboard,
   getSepidarMonthlyReconciliation,
   getSepidarOverview,
   ingestSepidarStagingBatch,
@@ -50,6 +51,8 @@ import {
   rejectSepidarStagingRecord,
   resolveSepidarError,
   rotateSepidarAgentKey,
+  saveSepidarCashBoxSetting,
+  saveSepidarDailyCashEntry,
   saveSepidarMonthlyControlFigures,
   updateSepidarAgentAdmin,
   upsertSepidarStatusMapping,
@@ -933,4 +936,97 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
       }
     }
   );
+
+  // 16) Phase 1: Daily Sales & Cash Dashboard (strictly staging-only, Rials, read-only on operational ERP)
+  app.get(
+    '/api/sepidar/daily-dashboard',
+    requirePostgresForSepidar,
+    requireAuth,
+    requireBranchAccess,
+    requireSepidarUiPermission('daily_dashboard'),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = req.branchId || extractBranchId(req) || DEFAULT_BRANCH_ID;
+        const date = typeof req.query.date === 'string' ? req.query.date.trim() : undefined;
+        const cashId = typeof req.query.cashId === 'string' ? req.query.cashId.trim() : undefined;
+        const report = await getSepidarDailyDashboard({ branchId, date, cashId });
+        res.json({ ok: true, report });
+      } catch (err: any) {
+        res.status(500).json({ ok: false, error: err?.message || 'خطا در تهیه داشبورد روزانه فروش و صندوق' });
+      }
+    }
+  );
+
+  app.put(
+    '/api/sepidar/daily-dashboard/cash-settings',
+    requirePostgresForSepidar,
+    requireAuth,
+    requireBranchAccess,
+    requireSepidarUiPermission('daily_dashboard'),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = req.branchId || extractBranchId(req) || DEFAULT_BRANCH_ID;
+        const body = req.body || {};
+        const setting = await saveSepidarCashBoxSetting({
+          branchId,
+          cashSourceId: String(body.cashSourceId || '').trim(),
+          cashTitle: body.cashTitle !== undefined ? String(body.cashTitle) : undefined,
+          openingBalanceRial: Number(body.openingBalanceRial || 0),
+          openingBalanceDate: String(body.openingBalanceDate || '').trim(),
+          notes: body.notes !== undefined ? String(body.notes) : undefined,
+          actor: req.authUser!,
+          ipAddress: getClientIp(req),
+        });
+        res.json({ ok: true, setting });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در ذخیره موجودی اول دوره صندوق' });
+      }
+    }
+  );
+
+  app.put(
+    '/api/sepidar/daily-dashboard/cash-entry',
+    requirePostgresForSepidar,
+    requireAuth,
+    requireBranchAccess,
+    requireSepidarUiPermission('daily_dashboard'),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = req.branchId || extractBranchId(req) || DEFAULT_BRANCH_ID;
+        const body = req.body || {};
+        const rawActual = body.actualCountRial;
+        const actualCountRial =
+          rawActual === null || rawActual === undefined || rawActual === '' ? null : Number(rawActual);
+        if (actualCountRial !== null && !Number.isFinite(actualCountRial)) {
+          res.status(400).json({ ok: false, error: 'مبلغ شمارش واقعی نامعتبر است.' });
+          return;
+        }
+        const handedOverRial = Number(body.handedOverRial || 0);
+        if (!Number.isFinite(handedOverRial) || handedOverRial < 0) {
+          res.status(400).json({ ok: false, error: 'مبلغ تحویل‌شده نامعتبر است.' });
+          return;
+        }
+        await saveSepidarDailyCashEntry({
+          branchId,
+          cashSourceId: String(body.cashSourceId || '').trim(),
+          entryDate: String(body.entryDate || '').trim(),
+          handedOverRial,
+          actualCountRial,
+          notes: body.notes !== undefined ? String(body.notes) : undefined,
+          actor: req.authUser!,
+          ipAddress: getClientIp(req),
+        });
+        const cashId = typeof body.filterCashId === 'string' ? body.filterCashId.trim() : undefined;
+        const report = await getSepidarDailyDashboard({
+          branchId,
+          date: String(body.entryDate || '').trim() || undefined,
+          cashId,
+        });
+        res.json({ ok: true, report });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در ثبت شمارش و تحویل روزانه صندوق' });
+      }
+    }
+  );
 }
+

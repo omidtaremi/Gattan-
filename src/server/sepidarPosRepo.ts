@@ -48,7 +48,18 @@ import {
   type SepidarAgentSummary,
   type SepidarAuditLogItem,
   type SepidarBackfillRequest,
+  type SepidarCashBoxSettingRecord,
+  type SepidarCheckStatus,
   type SepidarCheckpointSummary,
+  type SepidarDailyCashBoxLedger,
+  type SepidarDailyCashEntryHistoryItem,
+  type SepidarDailyControlCheck,
+  type SepidarDailyControlCheckRecord,
+  type SepidarDailyCreditDebtor,
+  type SepidarDailyDashboardReport,
+  type SepidarDailyDrilldownDoc,
+  type SepidarDailyHealthStatus,
+  type SepidarDailyPosDeviceBreakdown,
   type SepidarDocumentEntityType,
   type SepidarDocumentTransferPreview,
   type SepidarDuplicateCandidate,
@@ -337,6 +348,31 @@ CREATE TABLE IF NOT EXISTS sepidar_audit_logs (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_sepidar_audit_logs_branch ON sepidar_audit_logs (branch_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS sepidar_cash_box_settings (
+  branch_id TEXT NOT NULL,
+  cash_source_id TEXT NOT NULL,
+  cash_title TEXT NOT NULL DEFAULT '',
+  opening_balance_rial BIGINT NOT NULL DEFAULT 0,
+  opening_balance_date TEXT NOT NULL,
+  notes TEXT NOT NULL DEFAULT '',
+  updated_by TEXT,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (branch_id, cash_source_id)
+);
+CREATE TABLE IF NOT EXISTS sepidar_daily_cash_entries (
+  branch_id TEXT NOT NULL,
+  cash_source_id TEXT NOT NULL,
+  entry_date TEXT NOT NULL,
+  handed_over_rial BIGINT NOT NULL DEFAULT 0,
+  actual_count_rial BIGINT,
+  notes TEXT NOT NULL DEFAULT '',
+  updated_by TEXT NOT NULL,
+  updated_by_name TEXT NOT NULL DEFAULT '',
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  history_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  PRIMARY KEY (branch_id, cash_source_id, entry_date)
+);
+CREATE INDEX IF NOT EXISTS idx_sepidar_daily_cash_entries_branch_date ON sepidar_daily_cash_entries (branch_id, entry_date DESC);
 `;
 
 async function ensureSepidarTables(pool: Pool, key: string): Promise<void> {
@@ -3516,3 +3552,1788 @@ export async function listErpLinkCandidates(actor: PgUserPublic, branchId: strin
     })),
   };
 }
+
+/* ============================================================================
+ * PHASE 1: DAILY SALES & CASH DASHBOARD (STAGING-ONLY, ZERO ERP SIDE EFFECTS)
+ * ============================================================================ */
+
+function getTodayIsoTehran(): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Tehran',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date());
+  } catch {
+    return new Date().toISOString().slice(0, 10);
+  }
+}
+
+function resolveDocCashId(payload: Record<string, any>): string | null {
+  const raw = payload?.CashRef;
+  if (raw === undefined || raw === null || String(raw).trim() === '') return null;
+  return String(raw).trim();
+}
+
+function resolvePartyDisplay(
+  payload: Record<string, any>,
+  partyLookup: Map<string, { name: string; phone: string | null }>
+): { partySourceId: string | null; partyName: string; partyPhone: string | null } {
+  const ref =
+    payload?.PartyRef !== undefined && payload?.PartyRef !== null && String(payload.PartyRef).trim() !== ''
+      ? String(payload.PartyRef).trim()
+      : null;
+  const master = ref ? partyLookup.get(ref) : undefined;
+  const realName = String(payload?.PartyRealName || payload?.OtherPartyName || '').trim();
+  const realPhone = String(payload?.PartyPhone || '').trim() || null;
+  return {
+    partySourceId: ref,
+    partyName: master?.name || realName || (ref ? `طرف‌حساب #${ref}` : 'مشتری حضوری / بدون طرف‌حساب'),
+    partyPhone: master?.phone || realPhone,
+  };
+}
+
+function getReceiptLinkedInvoiceRefs(payload: Record<string, any>): string[] {
+  const refs: string[] = [];
+  const settlements = Array.isArray(payload?.Settlements) ? payload.Settlements : [];
+  for (const s of settlements) {
+    if (!s || typeof s !== 'object') continue;
+    if (s.SaleInvoiceRef !== undefined && s.SaleInvoiceRef !== null && String(s.SaleInvoiceRef).trim() !== '') {
+      refs.push(String(s.SaleInvoiceRef).trim());
+    }
+    if (s.VoucherRef !== undefined && s.VoucherRef !== null && String(s.VoucherRef).trim() !== '') {
+      refs.push(String(s.VoucherRef).trim());
+    }
+    if (Array.isArray(s.Items)) {
+      for (const it of s.Items) {
+        if (!it || typeof it !== 'object') continue;
+        if (it.SaleInvoiceRef !== undefined && it.SaleInvoiceRef !== null && String(it.SaleInvoiceRef).trim() !== '') {
+          refs.push(String(it.SaleInvoiceRef).trim());
+        }
+        if (it.VoucherRef !== undefined && it.VoucherRef !== null && String(it.VoucherRef).trim() !== '') {
+          refs.push(String(it.VoucherRef).trim());
+        }
+      }
+    }
+  }
+  return Array.from(new Set(refs));
+}
+
+export async function getSepidarDailyDashboard(params: {
+  branchId: string;
+  date?: string;
+  cashId?: string;
+}): Promise<SepidarDailyDashboardReport> {
+  const primaryPool = await getPrimarySepidarPool();
+  const branchPool = await getBranchSepidarPool(params.branchId);
+  const branch = await resolveBranchRecord(params.branchId);
+  const todayIso = getTodayIsoTehran();
+
+  let targetDate = todayIso;
+  if (params.date && params.date.trim()) {
+    const normalized = normalizeSyncStartDate(params.date.trim());
+    if (normalized) targetDate = normalized;
+  }
+  const targetJalali = extractJalaliDateInfo(targetDate).jalaliDate || targetDate;
+  const selectedCashId = String(params.cashId || 'all').trim() || 'all';
+
+  // Fetch metadata, agents, status mappings, settings, and target-day documents in parallel
+  const [agentsRes, errCountRes, mappingsRes, mastersRes, cashSettingsRes, dayDocsRes, allEntriesRes] =
+    await Promise.all([
+      primaryPool.query(
+        `SELECT * FROM sepidar_agents WHERE branch_id = $1 AND status <> 'revoked' ORDER BY created_at DESC`,
+        [branch.id]
+      ),
+      branchPool.query(
+        `SELECT COUNT(*)::int AS cnt FROM sepidar_error_logs WHERE branch_id = $1 AND resolved = FALSE`,
+        [branch.id]
+      ),
+      branchPool.query(`SELECT * FROM sepidar_status_mappings WHERE branch_id = $1`, [branch.id]),
+      branchPool.query(
+        `SELECT entity_type, source_id, payload_json
+         FROM sepidar_staging_records
+         WHERE branch_id = $1 AND entity_type IN ('cash', 'pos', 'party', 'bank_account')`,
+        [branch.id]
+      ),
+      branchPool.query(`SELECT * FROM sepidar_cash_box_settings WHERE branch_id = $1`, [branch.id]),
+      branchPool.query(
+        `SELECT * FROM sepidar_staging_records
+         WHERE branch_id = $1
+           AND entity_type IN ('sale_invoice', 'receipt', 'payment')
+           AND LEFT(COALESCE(doc_date, ''), 10) = $2
+         ORDER BY doc_date ASC, source_id ASC`,
+        [branch.id, targetDate]
+      ),
+      branchPool.query(
+        `SELECT * FROM sepidar_daily_cash_entries
+         WHERE branch_id = $1 AND entry_date <= $2
+         ORDER BY entry_date ASC`,
+        [branch.id, targetDate]
+      ),
+    ]);
+
+  // 1) Sync freshness & agent telemetry
+  const agents = agentsRes.rows.map((r) => mapAgentRow(r, branch.name));
+  const onlineAgentsCount = agents.filter((a) => a.online).length;
+  const unresolvedSyncErrorsCount = Number(errCountRes.rows[0]?.cnt || 0);
+  const lastSuccessfulSyncAt =
+    agents
+      .map((a) => a.lastSuccessfulSyncAt)
+      .filter((x): x is string => Boolean(x))
+      .sort()
+      .pop() || null;
+  const lastSeenAt =
+    agents
+      .map((a) => a.lastSeenAt)
+      .filter((x): x is string => Boolean(x))
+      .sort()
+      .pop() || null;
+
+  let isDataFresh = true;
+  let freshnessReason: string | null = null;
+  if (agents.length === 0) {
+    isDataFresh = false;
+    freshnessReason = 'هنوز هیچ سرویس ویندوزی صندوق برای این شعبه ثبت و متصل نشده است.';
+  } else if (!lastSuccessfulSyncAt) {
+    isDataFresh = false;
+    freshnessReason = 'هنوز هیچ دریافت موفقی از سرویس صندوق ثبت نشده است.';
+  } else {
+    const lastSyncMs = new Date(lastSuccessfulSyncAt).getTime();
+    const ageMinutes = Math.floor((Date.now() - lastSyncMs) / 60000);
+    const lastSyncDayTehran = (() => {
+      try {
+        return new Intl.DateTimeFormat('en-CA', {
+          timeZone: 'Asia/Tehran',
+          year: 'numeric',
+          month: '2-digit',
+          day: '2-digit',
+        }).format(new Date(lastSyncMs));
+      } catch {
+        return lastSuccessfulSyncAt.slice(0, 10);
+      }
+    })();
+    if (targetDate === todayIso && (onlineAgentsCount === 0 || ageMinutes > 30)) {
+      isDataFresh = false;
+      freshnessReason =
+        onlineAgentsCount === 0
+          ? 'سرویس ویندوزی صندوق در حال حاضر آفلاین است و ممکن است آخرین اسناد امروز هنوز دریافت نشده باشند.'
+          : `آخرین دریافت موفق بیش از ${ageMinutes.toLocaleString('fa-IR')} دقیقه قبل بوده است.`;
+    } else if (targetDate < todayIso && lastSyncDayTehran <= targetDate) {
+      isDataFresh = false;
+      freshnessReason =
+        'آخرین دریافت موفق قبل از پایان این روز بوده است؛ ممکن است اسناد پایانی این تاریخ هنوز کامل دریافت نشده باشند.';
+    }
+  }
+  if (unresolvedSyncErrorsCount > 0 && !freshnessReason) {
+    isDataFresh = false;
+    freshnessReason = `${unresolvedSyncErrorsCount.toLocaleString('fa-IR')} خطای همگام‌سازی باز برای این شعبه ثبت شده است.`;
+  }
+
+  // 2) Master lookups (cash, pos, party, bank_account) & status mappings
+  const statusMap = new Map<string, { meaning: SepidarMappedStatusMeaning; isConfirmed: boolean; labelFa: string }>();
+  for (const r of mappingsRes.rows) {
+    statusMap.set(`${r.code_group}:${r.raw_code}`, {
+      meaning: r.mapped_meaning as SepidarMappedStatusMeaning,
+      isConfirmed: Boolean(r.is_confirmed),
+      labelFa: String(r.label_fa || ''),
+    });
+  }
+
+  const cashLookup = new Map<string, string>();
+  const posLookup = new Map<string, { title: string; terminalNumber: string | null }>();
+  const partyLookup = new Map<string, { name: string; phone: string | null }>();
+  const bankAccLookup = new Map<string, string>();
+
+  for (const r of mastersRes.rows) {
+    const sid = String(r.source_id);
+    const p = r.payload_json && typeof r.payload_json === 'object' ? r.payload_json : {};
+    if (r.entity_type === 'cash') {
+      cashLookup.set(sid, String(p.Title || `صندوق #${sid}`).trim());
+    } else if (r.entity_type === 'pos') {
+      const term = p.TerminalNumber || p.TerminalNo ? String(p.TerminalNumber || p.TerminalNo) : null;
+      const title = String(p.Title || (term ? `کارت‌خوان ${term}` : `کارت‌خوان #${sid}`)).trim();
+      posLookup.set(sid, { title, terminalNumber: term });
+    } else if (r.entity_type === 'party') {
+      const fullName = [p.Title, p.Name || p.FirstName, p.LastName]
+        .filter((x) => x && String(x).trim())
+        .join(' ')
+        .trim();
+      const firstPhone =
+        Array.isArray(p.Phones) && p.Phones.length > 0
+          ? String(p.Phones[0]?.Phone || p.Phones[0]?.PhoneNumber || '').trim() || null
+          : null;
+      partyLookup.set(sid, {
+        name: fullName || `طرف‌حساب #${sid}`,
+        phone: firstPhone,
+      });
+    } else if (r.entity_type === 'bank_account') {
+      const label = String(p.Title || p.Owner || p.BankBranchTitle || `حساب #${sid}`).trim();
+      bankAccLookup.set(sid, p.AccountNumberMasked ? `${label} (${p.AccountNumberMasked})` : label);
+    }
+  }
+
+  // Also include agent mapped cashes
+  for (const ag of agents) {
+    for (const c of ag.mappedCashes || []) {
+      if (c.cashId && !cashLookup.has(String(c.cashId))) {
+        cashLookup.set(String(c.cashId), c.title || `صندوق #${c.cashId}`);
+      }
+    }
+  }
+
+  // Cash box settings map
+  const settingsMap = new Map<string, SepidarCashBoxSettingRecord>();
+  let earliestOpeningDate: string | null = null;
+  for (const row of cashSettingsRes.rows) {
+    const cid = String(row.cash_source_id);
+    const openDate = String(row.opening_balance_date || '').slice(0, 10);
+    const setting: SepidarCashBoxSettingRecord = {
+      branchId: branch.id,
+      cashSourceId: cid,
+      cashTitle: String(row.cash_title || cashLookup.get(cid) || `صندوق #${cid}`),
+      openingBalanceRial: Number(row.opening_balance_rial || 0),
+      openingBalanceDate: openDate,
+      notes: String(row.notes || ''),
+      updatedBy: row.updated_by ? String(row.updated_by) : null,
+      updatedAt: row.updated_at instanceof Date ? row.updated_at.toISOString() : row.updated_at ? String(row.updated_at) : null,
+    };
+    settingsMap.set(cid, setting);
+    if (!cashLookup.has(cid)) {
+      cashLookup.set(cid, setting.cashTitle);
+    }
+    if (openDate && openDate < targetDate && (!earliestOpeningDate || openDate < earliestOpeningDate)) {
+      earliestOpeningDate = openDate;
+    }
+  }
+
+  // Map target-day records
+  const allDayRecords = dayDocsRes.rows.map(mapStagingRow);
+  for (const rec of allDayRecords) {
+    const cid = resolveDocCashId(rec.payload || {});
+    if (cid && !cashLookup.has(cid)) {
+      cashLookup.set(cid, `صندوق #${cid}`);
+    }
+  }
+
+  // Track which invoices are linked to which cash via today's receipts (for cash filtering when SaleInvoice lacks CashRef)
+  const invoiceToCashIds = new Map<string, Set<string>>();
+  for (const rec of allDayRecords) {
+    if (rec.entityType !== 'receipt') continue;
+    const cid = resolveDocCashId(rec.payload || {});
+    if (!cid) continue;
+    for (const invRef of getReceiptLinkedInvoiceRefs(rec.payload || {})) {
+      const set = invoiceToCashIds.get(invRef) || new Set<string>();
+      set.add(cid);
+      invoiceToCashIds.set(invRef, set);
+    }
+  }
+
+  const matchesCashFilter = (rec: SepidarStagingRecord): boolean => {
+    if (selectedCashId === 'all') return true;
+    const cid = resolveDocCashId(rec.payload || {});
+    if (cid) return cid === selectedCashId;
+    if (rec.entityType === 'sale_invoice') {
+      const linkedCashes = invoiceToCashIds.get(rec.sourceId);
+      if (linkedCashes && linkedCashes.size > 0) return linkedCashes.has(selectedCashId);
+      // If SaleInvoice in this Sepidar version has no CashRef at all, keep visible when filtering only if cashId === 'unassigned'
+      return selectedCashId === 'unassigned';
+    }
+    return selectedCashId === 'unassigned';
+  };
+
+  const daySales = allDayRecords.filter((r) => r.entityType === 'sale_invoice' && matchesCashFilter(r));
+  const dayReceipts = allDayRecords.filter((r) => r.entityType === 'receipt' && matchesCashFilter(r));
+  const dayPayments = allDayRecords.filter((r) => r.entityType === 'payment' && matchesCashFilter(r));
+
+  const getStatusInfo = (
+    codeGroup: 'sale_state' | 'receipt_state' | 'payment_state',
+    rawCode: string | null
+  ): { meaning: SepidarMappedStatusMeaning | null; isUnmapped: boolean } => {
+    if (rawCode === null || rawCode === '') {
+      // No state code present in source schema -> treat as confirmed unless flagged otherwise
+      return { meaning: 'confirmed', isUnmapped: false };
+    }
+    const mapped = statusMap.get(`${codeGroup}:${rawCode}`);
+    if (!mapped || !mapped.isConfirmed || mapped.meaning === 'unmapped') {
+      return { meaning: null, isUnmapped: true };
+    }
+    return { meaning: mapped.meaning, isUnmapped: false };
+  };
+
+  // ==========================================================================
+  // 3) SALES SUMMARY (Strictly separated: confirmed, returns, cancelled, unmapped)
+  // ==========================================================================
+  let confirmedInvoiceCount = 0;
+  let grossSalesRial = 0;
+  let discountRial = 0;
+  let taxAndDutyRial = 0;
+  let netSalesRial = 0;
+  let returnsCount = 0;
+  let returnsRial = 0;
+  let cancelledCount = 0;
+  let cancelledRial = 0;
+  let creditSalesCount = 0;
+  let creditSalesRial = 0;
+  let unsettledInvoiceCount = 0;
+  let unsettledRemainingRial = 0;
+  let unmappedOrNeedsReviewCount = 0;
+  let unmappedOrNeedsReviewRial = 0;
+
+  const confirmedInvoices: SepidarDailyDrilldownDoc[] = [];
+  const returnInvoices: SepidarDailyDrilldownDoc[] = [];
+  const cancelledInvoices: SepidarDailyDrilldownDoc[] = [];
+  const creditInvoices: SepidarDailyDrilldownDoc[] = [];
+  const unsettledInvoices: SepidarDailyDrilldownDoc[] = [];
+  const unmappedInvoices: SepidarDailyDrilldownDoc[] = [];
+  const debtorsMap = new Map<string, SepidarDailyCreditDebtor>();
+
+  const saleDocNumberCounts = new Map<string, SepidarStagingRecord[]>();
+
+  for (const rec of daySales) {
+    const p = rec.payload || {};
+    if (rec.docNumber) {
+      const list = saleDocNumberCounts.get(rec.docNumber) || [];
+      list.push(rec);
+      saleDocNumberCounts.set(rec.docNumber, list);
+    }
+
+    const partyInfo = resolvePartyDisplay(p, partyLookup);
+    const cid = resolveDocCashId(p);
+    const gross = toRialInteger(p.TotalPrice);
+    const disc = toRialInteger(p.TotalDiscount) + toRialInteger(p.TotalLoyaltyDiscount);
+    const taxDuty = toRialInteger(p.TotalTax) + toRialInteger(p.TotalDuty);
+    const net = toRialInteger(p.TotalNetPrice);
+    const settlementVal = toRialInteger(p.SettlementValue);
+    const remainingRaw = toRialInteger(p.RemainingPrice);
+    const remaining =
+      remainingRaw > 0
+        ? remainingRaw
+        : p.IsSettled === false && net > settlementVal
+        ? Math.max(0, net - settlementVal)
+        : 0;
+
+    const st = getStatusInfo('sale_state', rec.rawStateCode);
+    const docEntry: SepidarDailyDrilldownDoc = {
+      stagingId: rec.id,
+      entityType: 'sale_invoice',
+      sourceId: rec.sourceId,
+      docNumber: rec.docNumber,
+      docDate: rec.docDate,
+      jalaliDate: rec.jalaliDate,
+      partySourceId: partyInfo.partySourceId,
+      partyName: partyInfo.partyName,
+      partyPhone: partyInfo.partyPhone,
+      cashSourceId: cid,
+      cashTitle: cid ? cashLookup.get(cid) || `صندوق #${cid}` : null,
+      amountRial: net,
+      grossRial: gross,
+      discountRial: disc,
+      taxDutyRial: taxDuty,
+      remainingRial: remaining,
+      rawStateCode: rec.rawStateCode,
+      mappedMeaning: st.meaning,
+      detailsText: p.Description ? String(p.Description) : undefined,
+    };
+
+    // Unmapped status MUST NOT enter confirmed sales totals
+    if (st.isUnmapped) {
+      unmappedOrNeedsReviewCount++;
+      unmappedOrNeedsReviewRial += net;
+      unmappedInvoices.push({
+        ...docEntry,
+        detailsText: `کد وضعیت خام (${rec.rawStateCode}) هنوز در تنظیمات نگاشت نشده است`,
+      });
+      continue;
+    }
+
+    if (st.meaning === 'cancelled') {
+      cancelledCount++;
+      cancelledRial += Math.abs(net);
+      cancelledInvoices.push(docEntry);
+      continue;
+    }
+
+    if (st.meaning === 'draft' || st.meaning === 'ignored') {
+      continue;
+    }
+
+    if (rec.isReturn || st.meaning === 'returned') {
+      returnsCount++;
+      returnsRial += Math.abs(net);
+      returnInvoices.push(docEntry);
+      continue;
+    }
+
+    confirmedInvoiceCount++;
+    grossSalesRial += gross;
+    discountRial += disc;
+    taxAndDutyRial += taxDuty;
+    netSalesRial += net;
+    confirmedInvoices.push(docEntry);
+
+    if (remaining > 0 || p.IsSettled === false) {
+      unsettledInvoiceCount++;
+      unsettledRemainingRial += remaining;
+      unsettledInvoices.push(docEntry);
+    }
+
+    if (remaining > 0) {
+      creditSalesCount++;
+      creditSalesRial += remaining;
+      creditInvoices.push(docEntry);
+
+      const debtorKey = partyInfo.partySourceId || `name:${partyInfo.partyName}`;
+      const existingDebtor = debtorsMap.get(debtorKey);
+      if (existingDebtor) {
+        existingDebtor.invoiceCount++;
+        existingDebtor.totalNetRial += net;
+        existingDebtor.creditRemainingRial += remaining;
+        existingDebtor.invoices.push(docEntry);
+      } else {
+        debtorsMap.set(debtorKey, {
+          partySourceId: partyInfo.partySourceId || '—',
+          partyName: partyInfo.partyName,
+          partyPhone: partyInfo.partyPhone,
+          invoiceCount: 1,
+          totalNetRial: net,
+          creditRemainingRial: remaining,
+          invoices: [docEntry],
+        });
+      }
+    }
+  }
+
+  const creditDebtors = Array.from(debtorsMap.values()).sort(
+    (a, b) => b.creditRemainingRial - a.creditRemainingRial
+  );
+
+  // ==========================================================================
+  // 4) RECEIPTS SUMMARY (Strictly separate from Sales — NEVER summed with sales)
+  // ==========================================================================
+  let totalConfirmedReceiptsRial = 0;
+  let totalConfirmedReceiptsCount = 0;
+  let cashRialTotal = 0;
+  let cashCount = 0;
+  const cashDocs: SepidarDailyDrilldownDoc[] = [];
+
+  let posTotalRial = 0;
+  let posTotalCount = 0;
+  const posDocs: SepidarDailyDrilldownDoc[] = [];
+  const posDeviceMap = new Map<string, SepidarDailyPosDeviceBreakdown>();
+
+  let bankTransferRial = 0;
+  let bankTransferCount = 0;
+  const bankDocs: SepidarDailyDrilldownDoc[] = [];
+
+  let otherIdentifiedRial = 0;
+  let otherIdentifiedCount = 0;
+  const otherDocs: SepidarDailyDrilldownDoc[] = [];
+
+  let unlinkedOrNeedsReviewRial = 0;
+  let unlinkedOrNeedsReviewCount = 0;
+  const unlinkedOrNeedsReviewDocs: SepidarDailyDrilldownDoc[] = [];
+
+  const receiptDocNumberCounts = new Map<string, SepidarStagingRecord[]>();
+  const todayCashReceiptsByBox = new Map<string, { total: number; count: number; docs: SepidarDailyDrilldownDoc[] }>();
+
+  for (const rec of dayReceipts) {
+    const p = rec.payload || {};
+    if (rec.docNumber) {
+      const list = receiptDocNumberCounts.get(rec.docNumber) || [];
+      list.push(rec);
+      receiptDocNumberCounts.set(rec.docNumber, list);
+    }
+
+    const partyInfo = resolvePartyDisplay(p, partyLookup);
+    const cid = resolveDocCashId(p);
+    const cashKey = cid || 'unassigned';
+    const cashTitle = cid ? cashLookup.get(cid) || `صندوق #${cid}` : 'صندوق نامشخص';
+    const totalRial = toRialInteger(p.Total ?? p.Amount ?? rec.netAmountRial);
+    const st = getStatusInfo('receipt_state', rec.rawStateCode);
+
+    const baseDoc: SepidarDailyDrilldownDoc = {
+      stagingId: rec.id,
+      entityType: 'receipt',
+      sourceId: rec.sourceId,
+      docNumber: rec.docNumber,
+      docDate: rec.docDate,
+      jalaliDate: rec.jalaliDate,
+      partySourceId: partyInfo.partySourceId,
+      partyName: partyInfo.partyName,
+      partyPhone: partyInfo.partyPhone,
+      cashSourceId: cid,
+      cashTitle,
+      amountRial: totalRial,
+      rawStateCode: rec.rawStateCode,
+      mappedMeaning: st.meaning,
+      detailsText: p.Description ? String(p.Description) : undefined,
+    };
+
+    if (st.isUnmapped) {
+      unlinkedOrNeedsReviewCount++;
+      unlinkedOrNeedsReviewRial += totalRial;
+      unlinkedOrNeedsReviewDocs.push({
+        ...baseDoc,
+        detailsText: `وضعیت خام دریافت (${rec.rawStateCode}) نگاشت نشده است`,
+      });
+      continue;
+    }
+
+    if (st.meaning === 'cancelled' || st.meaning === 'draft' || st.meaning === 'ignored') {
+      continue;
+    }
+
+    totalConfirmedReceiptsCount++;
+    totalConfirmedReceiptsRial += totalRial;
+
+    const breakdown = extractReceiptChannelBreakdown(p);
+    if (breakdown.cashRial > 0) {
+      cashCount++;
+      cashRialTotal += breakdown.cashRial;
+      const cashDoc: SepidarDailyDrilldownDoc = {
+        ...baseDoc,
+        amountRial: breakdown.cashRial,
+        detailsText: `بخش نقدی از کل دریافت ${totalRial.toLocaleString('fa-IR')} ریال`,
+      };
+      cashDocs.push(cashDoc);
+
+      const boxEntry = todayCashReceiptsByBox.get(cashKey) || { total: 0, count: 0, docs: [] };
+      boxEntry.total += breakdown.cashRial;
+      boxEntry.count++;
+      boxEntry.docs.push(cashDoc);
+      todayCashReceiptsByBox.set(cashKey, boxEntry);
+    }
+
+    const posItems: Array<Record<string, any>> = Array.isArray(p.PosItems) ? p.PosItems : [];
+    if (posItems.length > 0) {
+      posTotalCount++;
+      let recPosSum = 0;
+      for (const pi of posItems) {
+        const amt = toRialInteger(pi.Amount);
+        if (amt <= 0) continue;
+        recPosSum += amt;
+        const posRef =
+          pi.POSRef !== undefined && pi.POSRef !== null && String(pi.POSRef).trim() !== ''
+            ? String(pi.POSRef).trim()
+            : 'unknown_pos';
+        const posMeta = posLookup.get(posRef);
+        const posTitle = posMeta?.title || (posRef === 'unknown_pos' ? 'کارت‌خوان نامشخص' : `کارت‌خوان #${posRef}`);
+        const tracking = pi.TrackingNumber || pi.ReferenceNumber ? `پیگیری: ${pi.TrackingNumber || pi.ReferenceNumber}` : '';
+        const itemDoc: SepidarDailyDrilldownDoc = {
+          ...baseDoc,
+          amountRial: amt,
+          detailsText: [posTitle, tracking].filter(Boolean).join(' · '),
+        };
+        const dev = posDeviceMap.get(posRef) || {
+          posSourceId: posRef,
+          title: posTitle,
+          terminalNumber: posMeta?.terminalNumber || null,
+          receiptCount: 0,
+          amountRial: 0,
+          records: [],
+        };
+        dev.receiptCount++;
+        dev.amountRial += amt;
+        dev.records.push(itemDoc);
+        posDeviceMap.set(posRef, dev);
+      }
+      posTotalRial += recPosSum;
+      posDocs.push({ ...baseDoc, amountRial: recPosSum });
+    } else if (breakdown.posCardRial > 0) {
+      posTotalCount++;
+      posTotalRial += breakdown.posCardRial;
+      const itemDoc: SepidarDailyDrilldownDoc = {
+        ...baseDoc,
+        amountRial: breakdown.posCardRial,
+        detailsText: 'کارت‌خوان (بدون تفکیک ردیف دستگاه)',
+      };
+      posDocs.push(itemDoc);
+      const dev = posDeviceMap.get('header_only_pos') || {
+        posSourceId: 'header_only_pos',
+        title: 'کارت‌خوان بدون شناسه دستگاه (سربرگ دریافت)',
+        terminalNumber: null,
+        receiptCount: 0,
+        amountRial: 0,
+        records: [],
+      };
+      dev.receiptCount++;
+      dev.amountRial += breakdown.posCardRial;
+      dev.records.push(itemDoc);
+      posDeviceMap.set('header_only_pos', dev);
+    }
+
+    if (breakdown.bankTransferRial > 0) {
+      bankTransferCount++;
+      bankTransferRial += breakdown.bankTransferRial;
+      const bankItems: Array<Record<string, any>> = Array.isArray(p.BankReceiptItems) ? p.BankReceiptItems : [];
+      const bankLabels = bankItems
+        .map((bi) => {
+          const accRef = bi.BankAccountRef ? String(bi.BankAccountRef) : '';
+          return accRef ? bankAccLookup.get(accRef) || `حساب #${accRef}` : '';
+        })
+        .filter(Boolean);
+      bankDocs.push({
+        ...baseDoc,
+        amountRial: breakdown.bankTransferRial,
+        detailsText: bankLabels.length > 0 ? bankLabels.join('، ') : 'واریز/حواله بانکی',
+      });
+    }
+
+    if (breakdown.otherIdentifiedRial > 0) {
+      otherIdentifiedCount++;
+      otherIdentifiedRial += breakdown.otherIdentifiedRial;
+      const parts: string[] = [];
+      if (toRialInteger(p.CashDiscount) > 0) parts.push(`تخفیف نقدی: ${toRialInteger(p.CashDiscount).toLocaleString('fa-IR')}`);
+      if (toRialInteger(p.DraftAmount) > 0) parts.push(`حواله/سایر: ${toRialInteger(p.DraftAmount).toLocaleString('fa-IR')}`);
+      otherDocs.push({
+        ...baseDoc,
+        amountRial: breakdown.otherIdentifiedRial,
+        detailsText: parts.join(' · '),
+      });
+    }
+
+    const linkedInvRefs = getReceiptLinkedInvoiceRefs(p);
+    const hasNoChannel =
+      breakdown.cashRial === 0 &&
+      breakdown.posCardRial === 0 &&
+      breakdown.bankTransferRial === 0 &&
+      breakdown.otherIdentifiedRial === 0;
+    const flaggedStaging =
+      rec.matchStatus === 'conflict' || rec.matchStatus === 'needs_review' || rec.validationErrors.length > 0;
+
+    if (linkedInvRefs.length === 0 || hasNoChannel || flaggedStaging) {
+      const reasons: string[] = [];
+      if (linkedInvRefs.length === 0) reasons.push('بدون فاکتور مرتبط در تسویه (احتمال دریافت بدهی قبل یا پیش‌دریافت)');
+      if (hasNoChannel) reasons.push('روش پرداخت تفکیک‌نشده');
+      if (flaggedStaging) reasons.push('دارای هشدار در صف بررسی');
+      unlinkedOrNeedsReviewCount++;
+      unlinkedOrNeedsReviewRial += totalRial;
+      unlinkedOrNeedsReviewDocs.push({
+        ...baseDoc,
+        detailsText: reasons.join(' · '),
+      });
+    }
+  }
+
+  const posByDevice = Array.from(posDeviceMap.values()).sort((a, b) => b.amountRial - a.amountRial);
+
+  // ==========================================================================
+  // 5) TODAY CASH PAYMENTS (per Cash Box — no double deduction for bank deposits!)
+  // ==========================================================================
+  const todayCashPaymentsByBox = new Map<
+    string,
+    { total: number; count: number; hasBankDepositPayment: boolean; docs: SepidarDailyDrilldownDoc[] }
+  >();
+  const paymentDocNumberCounts = new Map<string, SepidarStagingRecord[]>();
+
+  for (const rec of dayPayments) {
+    const p = rec.payload || {};
+    if (rec.docNumber) {
+      const list = paymentDocNumberCounts.get(rec.docNumber) || [];
+      list.push(rec);
+      paymentDocNumberCounts.set(rec.docNumber, list);
+    }
+    const st = getStatusInfo('payment_state', rec.rawStateCode);
+    if (st.isUnmapped || st.meaning === 'cancelled' || st.meaning === 'draft' || st.meaning === 'ignored') {
+      continue;
+    }
+
+    const cashOut = toRialInteger(p.Cash ?? p.CashAmount);
+    if (cashOut <= 0) continue;
+
+    const cid = resolveDocCashId(p);
+    const cashKey = cid || 'unassigned';
+    const cashTitle = cid ? cashLookup.get(cid) || `صندوق #${cid}` : 'صندوق نامشخص';
+    const partyInfo = resolvePartyDisplay(p, partyLookup);
+    const isBankDeposit = Boolean(p.BankAccountRef || p.TransmitReceiptRef);
+    const docEntry: SepidarDailyDrilldownDoc = {
+      stagingId: rec.id,
+      entityType: 'payment',
+      sourceId: rec.sourceId,
+      docNumber: rec.docNumber,
+      docDate: rec.docDate,
+      jalaliDate: rec.jalaliDate,
+      partySourceId: partyInfo.partySourceId,
+      partyName: partyInfo.partyName,
+      partyPhone: partyInfo.partyPhone,
+      cashSourceId: cid,
+      cashTitle,
+      amountRial: cashOut,
+      rawStateCode: rec.rawStateCode,
+      mappedMeaning: st.meaning,
+      detailsText: isBankDeposit
+        ? 'پرداخت نقدی مرتبط با واریز به بانک / انتقال (در پرداخت نقدی لحاظ شده و دوباره کسر نمی‌شود)'
+        : p.Description
+        ? String(p.Description)
+        : 'پرداخت نقدی صندوق',
+    };
+
+    const boxEntry = todayCashPaymentsByBox.get(cashKey) || {
+      total: 0,
+      count: 0,
+      hasBankDepositPayment: false,
+      docs: [],
+    };
+    boxEntry.total += cashOut;
+    boxEntry.count++;
+    if (isBankDeposit) boxEntry.hasBankDepositPayment = true;
+    boxEntry.docs.push(docEntry);
+    todayCashPaymentsByBox.set(cashKey, boxEntry);
+  }
+
+  // ==========================================================================
+  // 6) ROLLING OPENING BALANCES & CASH BOX DAILY LEDGERS
+  //    Formula: closing(d) = opening(d) + cashReceipts(d) - cashPayments(d) - handedOver(d)
+  //             opening(d) = closing(d-1) starting from opening_balance_date
+  // ==========================================================================
+  // Load prior-day cash receipts & cash payments only if at least one cash box has opening_balance_date < targetDate
+  const priorCashNetByBox = new Map<string, number>();
+  if (earliestOpeningDate && earliestOpeningDate < targetDate) {
+    const priorDocsRes = await branchPool.query(
+      `SELECT entity_type, raw_state_code, doc_date, payload_json
+       FROM sepidar_staging_records
+       WHERE branch_id = $1
+         AND entity_type IN ('receipt', 'payment')
+         AND LEFT(COALESCE(doc_date, ''), 10) >= $2
+         AND LEFT(COALESCE(doc_date, ''), 10) < $3`,
+      [branch.id, earliestOpeningDate, targetDate]
+    );
+    for (const row of priorDocsRes.rows) {
+      const p = row.payload_json && typeof row.payload_json === 'object' ? row.payload_json : {};
+      const d = String(row.doc_date || '').slice(0, 10);
+      const cid = resolveDocCashId(p) || 'unassigned';
+      const setting = settingsMap.get(cid);
+      if (!setting || !setting.openingBalanceDate || d < setting.openingBalanceDate) continue;
+
+      const codeGroup = row.entity_type === 'receipt' ? 'receipt_state' : 'payment_state';
+      const rawCode = row.raw_state_code ? String(row.raw_state_code) : null;
+      const st = getStatusInfo(codeGroup, rawCode);
+      if (st.isUnmapped || st.meaning === 'cancelled' || st.meaning === 'draft' || st.meaning === 'ignored') {
+        continue;
+      }
+
+      const cashAmt = toRialInteger(p.Cash ?? p.CashAmount);
+      if (cashAmt <= 0) continue;
+      const delta = row.entity_type === 'receipt' ? cashAmt : -cashAmt;
+      priorCashNetByBox.set(cid, (priorCashNetByBox.get(cid) || 0) + delta);
+    }
+  }
+
+  // Index manual daily cash entries (prior handed-over deductions + today's entry)
+  const priorHandedOverByBox = new Map<string, number>();
+  const todayEntryByBox = new Map<
+    string,
+    {
+      handedOverRial: number;
+      actualCountRial: number | null;
+      notes: string;
+      updatedBy: string;
+      updatedByName: string;
+      updatedAt: string;
+      history: SepidarDailyCashEntryHistoryItem[];
+    }
+  >();
+
+  for (const row of allEntriesRes.rows) {
+    const cid = String(row.cash_source_id);
+    const eDate = String(row.entry_date).slice(0, 10);
+    if (eDate === targetDate) {
+      todayEntryByBox.set(cid, {
+        handedOverRial: Number(row.handed_over_rial || 0),
+        actualCountRial: row.actual_count_rial !== null && row.actual_count_rial !== undefined ? Number(row.actual_count_rial) : null,
+        notes: String(row.notes || ''),
+        updatedBy: String(row.updated_by || ''),
+        updatedByName: String(row.updated_by_name || row.updated_by || ''),
+        updatedAt: row.updated_at instanceof Date ? row.updated_at.toISOString() : String(row.updated_at || ''),
+        history: Array.isArray(row.history_json) ? row.history_json : [],
+      });
+    } else if (eDate < targetDate) {
+      const setting = settingsMap.get(cid);
+      if (setting && setting.openingBalanceDate && eDate >= setting.openingBalanceDate) {
+        priorHandedOverByBox.set(cid, (priorHandedOverByBox.get(cid) || 0) + Number(row.handed_over_rial || 0));
+      }
+    }
+  }
+
+  // Collect all cash boxes to show
+  const allCashIds = new Set<string>([
+    ...cashLookup.keys(),
+    ...settingsMap.keys(),
+    ...todayCashReceiptsByBox.keys(),
+    ...todayCashPaymentsByBox.keys(),
+    ...todayEntryByBox.keys(),
+  ]);
+  // Only include 'unassigned' if it actually has movements or settings
+  if (
+    allCashIds.has('unassigned') &&
+    !todayCashReceiptsByBox.has('unassigned') &&
+    !todayCashPaymentsByBox.has('unassigned') &&
+    !settingsMap.has('unassigned') &&
+    !todayEntryByBox.has('unassigned')
+  ) {
+    allCashIds.delete('unassigned');
+  }
+
+  const availableCashes = Array.from(allCashIds)
+    .sort((a, b) => a.localeCompare(b))
+    .map((cid) => {
+      const setting = settingsMap.get(cid);
+      return {
+        cashSourceId: cid,
+        title: cid === 'unassigned' ? 'صندوق نامشخص (بدون CashRef)' : cashLookup.get(cid) || setting?.cashTitle || `صندوق #${cid}`,
+        hasOpeningSetting: Boolean(setting),
+        openingBalanceRial: setting?.openingBalanceRial || 0,
+        openingBalanceDate: setting?.openingBalanceDate || null,
+      };
+    });
+
+  const visibleCashIds =
+    selectedCashId === 'all'
+      ? availableCashes.map((c) => c.cashSourceId)
+      : availableCashes.filter((c) => c.cashSourceId === selectedCashId).map((c) => c.cashSourceId);
+
+  const cashBoxes: SepidarDailyCashBoxLedger[] = visibleCashIds.map((cid) => {
+    const title =
+      cid === 'unassigned'
+        ? 'صندوق نامشخص (بدون CashRef)'
+        : cashLookup.get(cid) || settingsMap.get(cid)?.cashTitle || `صندوق #${cid}`;
+    const setting = settingsMap.get(cid);
+    const hasValidOpening = Boolean(setting && setting.openingBalanceDate && setting.openingBalanceDate <= targetDate);
+    let openingBalanceRial = 0;
+    let openingSourceNote = 'موجودی اول دوره برای این صندوق در تنظیمات ثبت نشده است.';
+
+    if (hasValidOpening && setting) {
+      if (setting.openingBalanceDate === targetDate) {
+        openingBalanceRial = setting.openingBalanceRial;
+        openingSourceNote = `موجودی اول دوره ثبت‌شده برای تاریخ ${extractJalaliDateInfo(setting.openingBalanceDate).jalaliDate || setting.openingBalanceDate}`;
+      } else {
+        const priorNet = priorCashNetByBox.get(cid) || 0;
+        const priorHanded = priorHandedOverByBox.get(cid) || 0;
+        openingBalanceRial = setting.openingBalanceRial + priorNet - priorHanded;
+        openingSourceNote = `محاسبه‌شده از مانده پایان روز قبل (بر مبنای اول دوره ${extractJalaliDateInfo(setting.openingBalanceDate).jalaliDate || setting.openingBalanceDate})`;
+      }
+    } else if (setting && setting.openingBalanceDate > targetDate) {
+      openingSourceNote = `تاریخ موجودی اول دوره ثبت‌شده (${extractJalaliDateInfo(setting.openingBalanceDate).jalaliDate || setting.openingBalanceDate}) پس از این روز است.`;
+    }
+
+    const rBox = todayCashReceiptsByBox.get(cid) || { total: 0, count: 0, docs: [] };
+    const pBox = todayCashPaymentsByBox.get(cid) || {
+      total: 0,
+      count: 0,
+      hasBankDepositPayment: false,
+      docs: [],
+    };
+    const manual = todayEntryByBox.get(cid);
+    const handedOverRial = manual?.handedOverRial || 0;
+    const computedClosingRial = openingBalanceRial + rBox.total - pBox.total - handedOverRial;
+    const actualCountRial = manual?.actualCountRial ?? null;
+    const countVarianceRial = actualCountRial !== null ? actualCountRial - computedClosingRial : null;
+
+    return {
+      cashSourceId: cid,
+      cashTitle: title,
+      hasOpeningSetting: hasValidOpening,
+      openingBalanceDate: setting?.openingBalanceDate || null,
+      openingBalanceRial,
+      openingSourceNote,
+      cashReceiptsRial: rBox.total,
+      cashReceiptsCount: rBox.count,
+      cashPaymentsRial: pBox.total,
+      cashPaymentsCount: pBox.count,
+      bankDepositIncludedInPaymentsNote: pBox.hasBankDepositPayment
+        ? 'واریز نقدی به بانک در پرداخت‌های نقدی روز منظور شده است و مجدداً از مانده کسر نشده است.'
+        : 'در صورت ثبت واریز نقدی به بانک در سند پرداخت نقدی سپیدار، از کسر مضاعف جلوگیری می‌شود.',
+      handedOverRial,
+      computedClosingRial,
+      actualCountRial,
+      countVarianceRial,
+      notes: manual?.notes || '',
+      updatedBy: manual?.updatedBy || null,
+      updatedByName: manual?.updatedByName || null,
+      updatedAt: manual?.updatedAt || null,
+      history: manual?.history || [],
+      cashReceiptDocs: rBox.docs,
+      cashPaymentDocs: pBox.docs,
+    };
+  });
+
+  // ==========================================================================
+  // 7) 6 MANDATORY DISCREPANCY CONTROL CHECKS
+  // ==========================================================================
+  const controlChecks: SepidarDailyControlCheck[] = [];
+
+  // Control 1: جمع اقلام فاکتور در برابر مبلغ سربرگ فاکتور
+  {
+    const invoicesWithItems = daySales.filter((rec) => Array.isArray(rec.payload?.Items) && rec.payload.Items.length > 0);
+    if (daySales.length === 0) {
+      controlChecks.push({
+        id: 'invoice_items_vs_header',
+        title: '۱. جمع اقلام فاکتور در برابر مبلغ سربرگ فاکتور',
+        status: 'not_checkable',
+        discrepancyCount: 0,
+        discrepancyAmountRial: null,
+        summary: 'برای این تاریخ فاکتور فروشی در staging ثبت نشده است.',
+        probableCause: 'سندی در این روز دریافت نشده یا فیلتر صندوق خالی است.',
+        records: [],
+      });
+    } else if (invoicesWithItems.length === 0) {
+      controlChecks.push({
+        id: 'invoice_items_vs_header',
+        title: '۱. جمع اقلام فاکتور در برابر مبلغ سربرگ فاکتور',
+        status: 'not_checkable',
+        discrepancyCount: 0,
+        discrepancyAmountRial: null,
+        summary: 'ردیف اقلام فاکتورها (SaleInvoiceItem) در داده‌های دریافت‌شده موجود نیست.',
+        probableCause: 'احتمال عدم همگام‌سازی جدول ردیف فاکتورها از صندوق سپیدار.',
+        records: [],
+      });
+    } else {
+      const badRows: SepidarDailyControlCheckRecord[] = [];
+      let absDiffSum = 0;
+      for (const rec of invoicesWithItems) {
+        const p = rec.payload || {};
+        const headerNet = toRialInteger(p.TotalNetPrice);
+        const changeRed = toRialInteger(p.ChangeReduction);
+        const items: Array<Record<string, any>> = Array.isArray(p.Items) ? p.Items : [];
+        const itemsNetSum = items.reduce((sum, it) => {
+          const itemNet =
+            it.NetPrice !== undefined && it.NetPrice !== null
+              ? toRialInteger(it.NetPrice)
+              : toRialInteger(it.Price) -
+                toRialInteger(it.Discount) -
+                toRialInteger(it.LoyaltyDiscount) +
+                toRialInteger(it.Tax) +
+                toRialInteger(it.Duty);
+          return sum + itemNet;
+        }, 0);
+        const expectedHeader = itemsNetSum - changeRed;
+        const diff = headerNet - expectedHeader;
+        if (diff !== 0) {
+          absDiffSum += Math.abs(diff);
+          badRows.push({
+            stagingId: rec.id,
+            entityType: 'sale_invoice',
+            sourceId: rec.sourceId,
+            docNumber: rec.docNumber,
+            label: `فاکتور فروش #${rec.docNumber || rec.sourceId}`,
+            expectedRial: expectedHeader,
+            actualRial: headerNet,
+            diffRial: diff,
+            reason: `جمع خالص ردیف‌ها (${itemsNetSum.toLocaleString('fa-IR')}${changeRed ? ` − کسر رند ${changeRed.toLocaleString('fa-IR')}` : ''}) با سربرگ فاکتور (${headerNet.toLocaleString('fa-IR')}) برابر نیست.`,
+          });
+        }
+      }
+      controlChecks.push({
+        id: 'invoice_items_vs_header',
+        title: '۱. جمع اقلام فاکتور در برابر مبلغ سربرگ فاکتور',
+        status: badRows.length > 0 ? 'discrepancy' : 'ok',
+        discrepancyCount: badRows.length,
+        discrepancyAmountRial: badRows.length > 0 ? absDiffSum : 0,
+        summary:
+          badRows.length > 0
+            ? `${badRows.length.toLocaleString('fa-IR')} فاکتور دارای اختلاف بین جمع اقلام و مبلغ سربرگ است.`
+            : `همه ${invoicesWithItems.length.toLocaleString('fa-IR')} فاکتور دارای تطابق کامل بین اقلام و سربرگ هستند.`,
+        probableCause:
+          badRows.length > 0
+            ? 'احتمال وجود تخفیف سربرگ، رندسازی یا دریافت ناقص یکی از ردیف‌های فاکتور از SQL Server.'
+            : 'تطابق کامل برقرار است.',
+        records: badRows,
+      });
+    }
+  }
+
+  // Control 2: مبلغ کل دریافت در برابر مجموع اجزای نقدی، کارت‌خوان و بانکی همان دریافت
+  {
+    if (dayReceipts.length === 0) {
+      controlChecks.push({
+        id: 'receipt_total_vs_parts',
+        title: '۲. مبلغ کل دریافت در برابر مجموع اجزای نقدی، کارت‌خوان و بانکی',
+        status: 'not_checkable',
+        discrepancyCount: 0,
+        discrepancyAmountRial: null,
+        summary: 'برای این تاریخ سند دریافتی در staging ثبت نشده است.',
+        probableCause: 'سند دریافتی برای این روز وجود ندارد یا هنوز همگام‌سازی نشده است.',
+        records: [],
+      });
+    } else {
+      const badRows: SepidarDailyControlCheckRecord[] = [];
+      let absDiffSum = 0;
+      for (const rec of dayReceipts) {
+        const p = rec.payload || {};
+        const headerTotal = toRialInteger(p.Total ?? p.Amount);
+        const bd = extractReceiptChannelBreakdown(p);
+        const partsSum = bd.cashRial + bd.posCardRial + bd.bankTransferRial + bd.otherIdentifiedRial;
+        const diff = headerTotal - partsSum;
+        if (diff !== 0) {
+          absDiffSum += Math.abs(diff);
+          badRows.push({
+            stagingId: rec.id,
+            entityType: 'receipt',
+            sourceId: rec.sourceId,
+            docNumber: rec.docNumber,
+            label: `دریافت #${rec.docNumber || rec.sourceId}`,
+            expectedRial: partsSum,
+            actualRial: headerTotal,
+            diffRial: diff,
+            reason: `مبلغ کل دریافت (${headerTotal.toLocaleString('fa-IR')}) با جمع اجزا (نقد ${bd.cashRial.toLocaleString('fa-IR')} + کارت‌خوان ${bd.posCardRial.toLocaleString('fa-IR')} + بانک ${bd.bankTransferRial.toLocaleString('fa-IR')}${bd.otherIdentifiedRial ? ` + سایر ${bd.otherIdentifiedRial.toLocaleString('fa-IR')}` : ''}) اختلاف دارد.`,
+          });
+        }
+      }
+      controlChecks.push({
+        id: 'receipt_total_vs_parts',
+        title: '۲. مبلغ کل دریافت در برابر مجموع اجزای نقدی، کارت‌خوان و بانکی',
+        status: badRows.length > 0 ? 'discrepancy' : 'ok',
+        discrepancyCount: badRows.length,
+        discrepancyAmountRial: badRows.length > 0 ? absDiffSum : 0,
+        summary:
+          badRows.length > 0
+            ? `${badRows.length.toLocaleString('fa-IR')} سند دریافت دارای اختلاف بین مبلغ کل و مجموع اجزای پرداخت است.`
+            : `همه ${dayReceipts.length.toLocaleString('fa-IR')} سند دریافت با مجموع اجزای خود تطابق دارند.`,
+        probableCause:
+          badRows.length > 0
+            ? 'احتمال وجود روش پرداخت جدید (چک/بن/تخفیف نقدی) خارج از ردیف‌های استاندارد یا دریافت ناقص ردیف‌های زیرمجموعه.'
+            : 'تطابق کامل برقرار است.',
+        records: badRows,
+      });
+    }
+  }
+
+  // Control 3: مبلغ ردیف کارت‌خوان در برابر مبلغ دریافت ثبت‌شده برای آن
+  {
+    const receiptsWithPosHeader = dayReceipts.filter(
+      (r) => r.payload?.POSAmount !== undefined && r.payload?.POSAmount !== null
+    );
+    const receiptsWithPosItems = dayReceipts.filter(
+      (r) => Array.isArray(r.payload?.PosItems) && r.payload.PosItems.length > 0
+    );
+    if (receiptsWithPosHeader.length === 0 && receiptsWithPosItems.length === 0) {
+      controlChecks.push({
+        id: 'pos_item_vs_receipt_pos',
+        title: '۳. مبلغ ردیف کارت‌خوان در برابر مبلغ دریافت کارت‌خوان ثبت‌شده',
+        status: 'not_checkable',
+        discrepancyCount: 0,
+        discrepancyAmountRial: null,
+        summary: 'تراکنش کارت‌خوانی (یا ستون مقایسه مبلغ کارت‌خوان سربرگ) در این روز یافت نشد.',
+        probableCause: 'در این تاریخ دریافت کارت‌خوان ثبت نشده یا جدول ReceiptPOSItem داده ندارد.',
+        records: [],
+      });
+    } else if (receiptsWithPosHeader.length === 0) {
+      // POSAmount header column is not present in this Sepidar schema -> verify PosItems vs non-cash/non-bank remainder when receipt is pure POS or mixed
+      const badRows: SepidarDailyControlCheckRecord[] = [];
+      let absDiffSum = 0;
+      for (const rec of receiptsWithPosItems) {
+        const p = rec.payload || {};
+        const posItemsSum = (p.PosItems as Array<any>).reduce((s, it) => s + toRialInteger(it.Amount), 0);
+        const bankItemsSum = (Array.isArray(p.BankReceiptItems) ? p.BankReceiptItems : []).reduce(
+          (s: number, it: any) => s + toRialInteger(it.Amount),
+          0
+        );
+        const expectedPosFromHeader =
+          toRialInteger(p.Total ?? p.Amount) -
+          toRialInteger(p.Cash ?? p.CashAmount) -
+          bankItemsSum -
+          toRialInteger(p.CashDiscount) -
+          toRialInteger(p.DraftAmount);
+        const diff = posItemsSum - expectedPosFromHeader;
+        if (diff !== 0) {
+          absDiffSum += Math.abs(diff);
+          badRows.push({
+            stagingId: rec.id,
+            entityType: 'receipt',
+            sourceId: rec.sourceId,
+            docNumber: rec.docNumber,
+            label: `دریافت #${rec.docNumber || rec.sourceId}`,
+            expectedRial: expectedPosFromHeader,
+            actualRial: posItemsSum,
+            diffRial: diff,
+            reason: `جمع ردیف‌های کارت‌خوان (${posItemsSum.toLocaleString('fa-IR')}) با سهم کارت‌خوان سند دریافت (${expectedPosFromHeader.toLocaleString('fa-IR')}) برابر نیست.`,
+          });
+        }
+      }
+      controlChecks.push({
+        id: 'pos_item_vs_receipt_pos',
+        title: '۳. مبلغ ردیف کارت‌خوان در برابر مبلغ دریافت کارت‌خوان ثبت‌شده',
+        status: badRows.length > 0 ? 'discrepancy' : 'ok',
+        discrepancyCount: badRows.length,
+        discrepancyAmountRial: badRows.length > 0 ? absDiffSum : 0,
+        summary:
+          badRows.length > 0
+            ? `${badRows.length.toLocaleString('fa-IR')} سند دریافت دارای اختلاف در ردیف کارت‌خوان است.`
+            : `${receiptsWithPosItems.length.toLocaleString('fa-IR')} سند کارت‌خوان با مبلغ دریافت متناظر تطابق دارد.`,
+        probableCause:
+          badRows.length > 0
+            ? 'اختلاف بین ردیف ReceiptPOSItem و مبلغ ثبت‌شده در سربرگ دریافت یا ثبت ناقص ردیف POS.'
+            : 'تطابق کامل برقرار است.',
+        records: badRows,
+      });
+    } else {
+      const badRows: SepidarDailyControlCheckRecord[] = [];
+      let absDiffSum = 0;
+      const targetList = Array.from(new Set([...receiptsWithPosHeader, ...receiptsWithPosItems]));
+      for (const rec of targetList) {
+        const p = rec.payload || {};
+        const headerPos = toRialInteger(p.POSAmount);
+        const itemsPos = (Array.isArray(p.PosItems) ? p.PosItems : []).reduce(
+          (s: number, it: any) => s + toRialInteger(it.Amount),
+          0
+        );
+        if (headerPos === 0 && itemsPos === 0) continue;
+        const diff = itemsPos - headerPos;
+        if (diff !== 0) {
+          absDiffSum += Math.abs(diff);
+          badRows.push({
+            stagingId: rec.id,
+            entityType: 'receipt',
+            sourceId: rec.sourceId,
+            docNumber: rec.docNumber,
+            label: `دریافت #${rec.docNumber || rec.sourceId}`,
+            expectedRial: headerPos,
+            actualRial: itemsPos,
+            diffRial: diff,
+            reason: `جمع ردیف‌های ReceiptPOSItem (${itemsPos.toLocaleString('fa-IR')}) با مبلغ POSAmount سربرگ (${headerPos.toLocaleString('fa-IR')}) برابر نیست.`,
+          });
+        }
+      }
+      controlChecks.push({
+        id: 'pos_item_vs_receipt_pos',
+        title: '۳. مبلغ ردیف کارت‌خوان در برابر مبلغ دریافت کارت‌خوان ثبت‌شده',
+        status: badRows.length > 0 ? 'discrepancy' : 'ok',
+        discrepancyCount: badRows.length,
+        discrepancyAmountRial: badRows.length > 0 ? absDiffSum : 0,
+        summary:
+          badRows.length > 0
+            ? `${badRows.length.toLocaleString('fa-IR')} مورد اختلاف بین ردیف کارت‌خوان و مبلغ کارت‌خوان دریافت یافت شد.`
+            : 'تمام ردیف‌های کارت‌خوان با مبلغ دریافت ثبت‌شده تطابق دارند.',
+        probableCause:
+          badRows.length > 0
+            ? 'ثبت ناقص ردیف کارت‌خوان یا ویرایش سند پس از ثبت اولیه.'
+            : 'تطابق کامل برقرار است.',
+        records: badRows,
+      });
+    }
+  }
+
+  // Control 4: مبلغ ردیف بانکی در برابر مبلغ دریافت بانکی ثبت‌شده
+  {
+    const receiptsWithBankHeader = dayReceipts.filter(
+      (r) => r.payload?.BankAmount !== undefined && r.payload?.BankAmount !== null
+    );
+    const receiptsWithBankItems = dayReceipts.filter(
+      (r) => Array.isArray(r.payload?.BankReceiptItems) && r.payload.BankReceiptItems.length > 0
+    );
+    if (receiptsWithBankHeader.length === 0 && receiptsWithBankItems.length === 0) {
+      controlChecks.push({
+        id: 'bank_item_vs_receipt_bank',
+        title: '۴. مبلغ ردیف بانکی در برابر مبلغ دریافت بانکی ثبت‌شده',
+        status: 'not_checkable',
+        discrepancyCount: 0,
+        discrepancyAmountRial: null,
+        summary: 'دریافت بانکی یا ردیف واریز بانکی (ReceiptBankReceiptItem) در این روز یافت نشد.',
+        probableCause: 'در این روز واریز بانکی ثبت نشده یا ستون متناظر در دیتابیس مقدار ندارد.',
+        records: [],
+      });
+    } else if (receiptsWithBankHeader.length === 0) {
+      const badRows: SepidarDailyControlCheckRecord[] = [];
+      let absDiffSum = 0;
+      for (const rec of receiptsWithBankItems) {
+        const p = rec.payload || {};
+        const bankItemsSum = (p.BankReceiptItems as Array<any>).reduce((s, it) => s + toRialInteger(it.Amount), 0);
+        const posItemsSum = (Array.isArray(p.PosItems) ? p.PosItems : []).reduce(
+          (s: number, it: any) => s + toRialInteger(it.Amount),
+          0
+        );
+        const expectedBankFromHeader =
+          toRialInteger(p.Total ?? p.Amount) -
+          toRialInteger(p.Cash ?? p.CashAmount) -
+          posItemsSum -
+          toRialInteger(p.CashDiscount) -
+          toRialInteger(p.DraftAmount);
+        const diff = bankItemsSum - expectedBankFromHeader;
+        if (diff !== 0) {
+          absDiffSum += Math.abs(diff);
+          badRows.push({
+            stagingId: rec.id,
+            entityType: 'receipt',
+            sourceId: rec.sourceId,
+            docNumber: rec.docNumber,
+            label: `دریافت #${rec.docNumber || rec.sourceId}`,
+            expectedRial: expectedBankFromHeader,
+            actualRial: bankItemsSum,
+            diffRial: diff,
+            reason: `جمع ردیف‌های بانکی (${bankItemsSum.toLocaleString('fa-IR')}) با سهم بانکی سند دریافت (${expectedBankFromHeader.toLocaleString('fa-IR')}) برابر نیست.`,
+          });
+        }
+      }
+      controlChecks.push({
+        id: 'bank_item_vs_receipt_bank',
+        title: '۴. مبلغ ردیف بانکی در برابر مبلغ دریافت بانکی ثبت‌شده',
+        status: badRows.length > 0 ? 'discrepancy' : 'ok',
+        discrepancyCount: badRows.length,
+        discrepancyAmountRial: badRows.length > 0 ? absDiffSum : 0,
+        summary:
+          badRows.length > 0
+            ? `${badRows.length.toLocaleString('fa-IR')} سند دریافت بانکی دارای اختلاف است.`
+            : `${receiptsWithBankItems.length.toLocaleString('fa-IR')} سند دریافت بانکی با مبلغ سربرگ تطابق دارد.`,
+        probableCause:
+          badRows.length > 0
+            ? 'اختلاف بین ردیف ReceiptBankReceiptItem و مبلغ سربرگ دریافت.'
+            : 'تطابق کامل برقرار است.',
+        records: badRows,
+      });
+    } else {
+      const badRows: SepidarDailyControlCheckRecord[] = [];
+      let absDiffSum = 0;
+      const targetList = Array.from(new Set([...receiptsWithBankHeader, ...receiptsWithBankItems]));
+      for (const rec of targetList) {
+        const p = rec.payload || {};
+        const headerBank = toRialInteger(p.BankAmount);
+        const itemsBank = (Array.isArray(p.BankReceiptItems) ? p.BankReceiptItems : []).reduce(
+          (s: number, it: any) => s + toRialInteger(it.Amount),
+          0
+        );
+        if (headerBank === 0 && itemsBank === 0) continue;
+        const diff = itemsBank - headerBank;
+        if (diff !== 0) {
+          absDiffSum += Math.abs(diff);
+          badRows.push({
+            stagingId: rec.id,
+            entityType: 'receipt',
+            sourceId: rec.sourceId,
+            docNumber: rec.docNumber,
+            label: `دریافت #${rec.docNumber || rec.sourceId}`,
+            expectedRial: headerBank,
+            actualRial: itemsBank,
+            diffRial: diff,
+            reason: `جمع ردیف‌های بانکی (${itemsBank.toLocaleString('fa-IR')}) با BankAmount سربرگ (${headerBank.toLocaleString('fa-IR')}) برابر نیست.`,
+          });
+        }
+      }
+      controlChecks.push({
+        id: 'bank_item_vs_receipt_bank',
+        title: '۴. مبلغ ردیف بانکی در برابر مبلغ دریافت بانکی ثبت‌شده',
+        status: badRows.length > 0 ? 'discrepancy' : 'ok',
+        discrepancyCount: badRows.length,
+        discrepancyAmountRial: badRows.length > 0 ? absDiffSum : 0,
+        summary:
+          badRows.length > 0
+            ? `${badRows.length.toLocaleString('fa-IR')} مورد اختلاف در ردیف‌های بانکی یافت شد.`
+            : 'تمام ردیف‌های واریز بانکی با مبلغ دریافت ثبت‌شده تطابق دارند.',
+        probableCause:
+          badRows.length > 0
+            ? 'ثبت ناقص ردیف بانکی یا اختلاف با مبلغ سربرگ دریافت.'
+            : 'تطابق کامل برقرار است.',
+        records: badRows,
+      });
+    }
+  }
+
+  // Control 5: مانده نقدی محاسباتی در برابر شمارش واقعی پایان روز
+  {
+    const countedBoxes = cashBoxes.filter((cb) => cb.actualCountRial !== null);
+    if (cashBoxes.length === 0 || countedBoxes.length === 0) {
+      controlChecks.push({
+        id: 'cash_computed_vs_actual',
+        title: '۵. مانده نقدی محاسباتی در برابر شمارش واقعی پایان روز',
+        status: 'not_checkable',
+        discrepancyCount: 0,
+        discrepancyAmountRial: null,
+        summary:
+          cashBoxes.length === 0
+            ? 'هیچ صندوق نقدی برای این شعبه شناسایی نشده است.'
+            : 'شمارش واقعی پایان روز هنوز برای هیچ صندوقی توسط کاربر ثبت نشده است.',
+        probableCause: 'کاربر باید در بخش «صندوق و مانده روز» مبلغ شمارش واقعی پایان روز را ثبت کند.',
+        records: [],
+      });
+    } else {
+      const badBoxes: SepidarDailyControlCheckRecord[] = [];
+      let absDiffSum = 0;
+      for (const cb of countedBoxes) {
+        const diff = cb.countVarianceRial || 0;
+        if (diff !== 0) {
+          absDiffSum += Math.abs(diff);
+          badBoxes.push({
+            sourceId: cb.cashSourceId,
+            label: cb.cashTitle,
+            expectedRial: cb.computedClosingRial,
+            actualRial: cb.actualCountRial,
+            diffRial: diff,
+            reason:
+              diff < 0
+                ? `کسری صندوق به مبلغ ${Math.abs(diff).toLocaleString('fa-IR')} ریال نسبت به مانده محاسباتی.`
+                : `اضافه صندوق به مبلغ ${diff.toLocaleString('fa-IR')} ریال نسبت به مانده محاسباتی.`,
+          });
+        }
+      }
+      const uncountedCount = cashBoxes.length - countedBoxes.length;
+      const missingOpeningCount = countedBoxes.filter((cb) => !cb.hasOpeningSetting).length;
+      let status: SepidarCheckStatus = badBoxes.length > 0 ? 'discrepancy' : 'ok';
+      if (badBoxes.length === 0 && missingOpeningCount > 0) {
+        status = 'not_checkable';
+      }
+      controlChecks.push({
+        id: 'cash_computed_vs_actual',
+        title: '۵. مانده نقدی محاسباتی در برابر شمارش واقعی پایان روز',
+        status,
+        discrepancyCount: badBoxes.length,
+        discrepancyAmountRial: badBoxes.length > 0 ? absDiffSum : 0,
+        summary:
+          badBoxes.length > 0
+            ? `${badBoxes.length.toLocaleString('fa-IR')} صندوق دارای اختلاف بین شمارش واقعی و مانده محاسباتی است.${uncountedCount > 0 ? ` (${uncountedCount.toLocaleString('fa-IR')} صندوق هنوز شمارش نشده)` : ''}`
+            : missingOpeningCount > 0
+            ? 'موجودی اول دوره برای برخی صندوق‌ها ثبت نشده است؛ برای اطمینان قطعی ابتدا موجودی اول دوره را تنظیم کنید.'
+            : `شمارش واقعی ${countedBoxes.length.toLocaleString('fa-IR')} صندوق با مانده محاسباتی کاملاً تطابق دارد.`,
+        probableCause:
+          badBoxes.length > 0
+            ? 'احتمال ثبت‌نشدن هزینه نقدی، ثبت‌نشدن تحویل وجه به مدیر، اشتباه در شمارش یا خطای موجودی اول دوره.'
+            : 'تطابق کامل برقرار است.',
+        records: badBoxes,
+      });
+    }
+  }
+
+  // Control 6: فاکتور یا دریافت فاقد مرجع معتبر، تکراری یا دارای وضعیت نگاشت‌نشده
+  {
+    const issueRows: SepidarDailyControlCheckRecord[] = [];
+    const seenIssueKeys = new Set<string>();
+    const addIssue = (key: string, item: SepidarDailyControlCheckRecord) => {
+      if (seenIssueKeys.has(key)) return;
+      seenIssueKeys.add(key);
+      issueRows.push(item);
+    };
+
+    // Unmapped status codes (Sales, Receipts, Payments)
+    for (const rec of daySales) {
+      const st = getStatusInfo('sale_state', rec.rawStateCode);
+      if (st.isUnmapped) {
+        addIssue(`unmapped:sale:${rec.id}`, {
+          stagingId: rec.id,
+          entityType: 'sale_invoice',
+          sourceId: rec.sourceId,
+          docNumber: rec.docNumber,
+          label: `فاکتور فروش #${rec.docNumber || rec.sourceId}`,
+          actualRial: rec.netAmountRial,
+          reason: `کد وضعیت خام (${rec.rawStateCode}) هنوز نگاشت نشده و در فروش قطعی لحاظ نشده است.`,
+        });
+      }
+      const p = rec.payload || {};
+      if (p.PartyRef && !partyLookup.has(String(p.PartyRef))) {
+        addIssue(`missing_party:sale:${rec.id}`, {
+          stagingId: rec.id,
+          entityType: 'sale_invoice',
+          sourceId: rec.sourceId,
+          docNumber: rec.docNumber,
+          label: `فاکتور فروش #${rec.docNumber || rec.sourceId}`,
+          actualRial: rec.netAmountRial,
+          reason: `مرجع مشتری (PartyRef=${p.PartyRef}) در اطلاعات پایه دریافت‌شده یافت نشد.`,
+        });
+      }
+      if (rec.duplicateCandidates.length > 0 || rec.validationErrors.length > 0) {
+        addIssue(`val:sale:${rec.id}`, {
+          stagingId: rec.id,
+          entityType: 'sale_invoice',
+          sourceId: rec.sourceId,
+          docNumber: rec.docNumber,
+          label: `فاکتور فروش #${rec.docNumber || rec.sourceId}`,
+          actualRial: rec.netAmountRial,
+          reason:
+            rec.validationErrors[0] || 'دارای هشدار تکراری یا خطای اعتبارسنجی در staging.',
+        });
+      }
+    }
+
+    for (const [docNo, list] of saleDocNumberCounts.entries()) {
+      if (list.length > 1) {
+        for (const rec of list) {
+          addIssue(`dup_no:sale:${rec.id}`, {
+            stagingId: rec.id,
+            entityType: 'sale_invoice',
+            sourceId: rec.sourceId,
+            docNumber: docNo,
+            label: `فاکتور فروش #${docNo} (ID=${rec.sourceId})`,
+            actualRial: rec.netAmountRial,
+            reason: `شماره فاکتور ${docNo} در این روز ${list.length.toLocaleString('fa-IR')} بار تکرار شده است.`,
+          });
+        }
+      }
+    }
+
+    for (const rec of dayReceipts) {
+      const st = getStatusInfo('receipt_state', rec.rawStateCode);
+      const p = rec.payload || {};
+      const totalAmt = toRialInteger(p.Total ?? p.Amount ?? rec.netAmountRial);
+      if (st.isUnmapped) {
+        addIssue(`unmapped:rcp:${rec.id}`, {
+          stagingId: rec.id,
+          entityType: 'receipt',
+          sourceId: rec.sourceId,
+          docNumber: rec.docNumber,
+          label: `دریافت #${rec.docNumber || rec.sourceId}`,
+          actualRial: totalAmt,
+          reason: `کد وضعیت خام دریافت (${rec.rawStateCode}) نگاشت نشده است.`,
+        });
+      }
+      if (p.CashRef && !cashLookup.has(String(p.CashRef))) {
+        addIssue(`missing_cash:rcp:${rec.id}`, {
+          stagingId: rec.id,
+          entityType: 'receipt',
+          sourceId: rec.sourceId,
+          docNumber: rec.docNumber,
+          label: `دریافت #${rec.docNumber || rec.sourceId}`,
+          actualRial: totalAmt,
+          reason: `مرجع صندوق (CashRef=${p.CashRef}) در اطلاعات پایه یافت نشد.`,
+        });
+      }
+      if (Array.isArray(p.PosItems)) {
+        for (const pi of p.PosItems) {
+          if (pi?.POSRef && !posLookup.has(String(pi.POSRef))) {
+            addIssue(`missing_pos:rcp:${rec.id}:${pi.POSRef}`, {
+              stagingId: rec.id,
+              entityType: 'receipt',
+              sourceId: rec.sourceId,
+              docNumber: rec.docNumber,
+              label: `دریافت #${rec.docNumber || rec.sourceId}`,
+              actualRial: toRialInteger(pi.Amount),
+              reason: `مرجع دستگاه کارت‌خوان (POSRef=${pi.POSRef}) در اطلاعات پایه یافت نشد.`,
+            });
+          }
+        }
+      }
+      if (rec.duplicateCandidates.length > 0 || rec.validationErrors.length > 0) {
+        addIssue(`val:rcp:${rec.id}`, {
+          stagingId: rec.id,
+          entityType: 'receipt',
+          sourceId: rec.sourceId,
+          docNumber: rec.docNumber,
+          label: `دریافت #${rec.docNumber || rec.sourceId}`,
+          actualRial: totalAmt,
+          reason: rec.validationErrors[0] || 'دارای هشدار تکراری یا خطای اعتبارسنجی در staging.',
+        });
+      }
+    }
+
+    for (const [docNo, list] of receiptDocNumberCounts.entries()) {
+      if (list.length > 1) {
+        for (const rec of list) {
+          addIssue(`dup_no:rcp:${rec.id}`, {
+            stagingId: rec.id,
+            entityType: 'receipt',
+            sourceId: rec.sourceId,
+            docNumber: docNo,
+            label: `دریافت #${docNo} (ID=${rec.sourceId})`,
+            actualRial: rec.netAmountRial,
+            reason: `شماره سند دریافت ${docNo} در این روز ${list.length.toLocaleString('fa-IR')} بار تکرار شده است.`,
+          });
+        }
+      }
+    }
+
+    for (const rec of dayPayments) {
+      const st = getStatusInfo('payment_state', rec.rawStateCode);
+      if (st.isUnmapped) {
+        addIssue(`unmapped:pay:${rec.id}`, {
+          stagingId: rec.id,
+          entityType: 'payment',
+          sourceId: rec.sourceId,
+          docNumber: rec.docNumber,
+          label: `پرداخت #${rec.docNumber || rec.sourceId}`,
+          actualRial: rec.netAmountRial,
+          reason: `کد وضعیت خام پرداخت (${rec.rawStateCode}) نگاشت نشده است.`,
+        });
+      }
+    }
+
+    const totalIssueAmount = issueRows.reduce((s, r) => s + Math.abs(r.actualRial || 0), 0);
+    const totalDocsChecked = daySales.length + dayReceipts.length + dayPayments.length;
+    controlChecks.push({
+      id: 'invalid_duplicate_or_unmapped',
+      title: '۶. اسناد فاقد مرجع معتبر، تکراری یا دارای وضعیت نگاشت‌نشده',
+      status:
+        totalDocsChecked === 0 ? 'not_checkable' : issueRows.length > 0 ? 'discrepancy' : 'ok',
+      discrepancyCount: issueRows.length,
+      discrepancyAmountRial: totalDocsChecked === 0 ? null : issueRows.length > 0 ? totalIssueAmount : 0,
+      summary:
+        totalDocsChecked === 0
+          ? 'برای این تاریخ هیچ سند فروش، دریافت یا پرداختی دریافت نشده است.'
+          : issueRows.length > 0
+          ? `${issueRows.length.toLocaleString('fa-IR')} سند دارای وضعیت نگاشت‌نشده، شماره تکراری یا مرجع نامعتبر است.`
+          : `همه ${totalDocsChecked.toLocaleString('fa-IR')} سند این روز دارای مراجع معتبر و وضعیت نگاشت‌شده هستند.`,
+      probableCause:
+        issueRows.length > 0
+          ? 'تکمیل‌نشدن نگاشت کدهای وضعیت در تب «تطبیق و تأیید اطلاعات پایه»، عدم دریافت آخرین اطلاعات پایه یا ثبت تکراری شماره سند.'
+          : 'موردی یافت نشد.',
+      records: issueRows,
+    });
+  }
+
+  // ==========================================================================
+  // 8) OVERALL DAY HEALTH STATUS («تطبیق‌شده» / «دارای مغایرت» / «نیازمند بررسی»)
+  // ==========================================================================
+  const overallStatusReasons: string[] = [];
+  const discrepancyChecks = controlChecks.filter((c) => c.status === 'discrepancy');
+  const hasUnmappedOnly =
+    discrepancyChecks.length === 1 &&
+    discrepancyChecks[0].id === 'invalid_duplicate_or_unmapped' &&
+    discrepancyChecks[0].records.every((r) => r.reason.includes('نگاشت نشده'));
+
+  let overallStatus: SepidarDailyHealthStatus = 'reconciled';
+  if (discrepancyChecks.length > 0 && !hasUnmappedOnly) {
+    overallStatus = 'has_discrepancy';
+    for (const c of discrepancyChecks) {
+      overallStatusReasons.push(`${c.title}: ${c.summary}`);
+    }
+  } else {
+    if (!isDataFresh && freshnessReason) {
+      overallStatus = 'needs_review';
+      overallStatusReasons.push(freshnessReason);
+    }
+    if (hasUnmappedOnly) {
+      overallStatus = 'needs_review';
+      overallStatusReasons.push(discrepancyChecks[0].summary);
+    }
+    if (unmappedOrNeedsReviewCount > 0) {
+      overallStatus = 'needs_review';
+      overallStatusReasons.push(
+        `${unmappedOrNeedsReviewCount.toLocaleString('fa-IR')} فاکتور فروش با وضعیت نگاشت‌نشده وجود دارد و در فروش قطعی وارد نشده است.`
+      );
+    }
+    if (cashBoxes.length > 0 && cashBoxes.every((cb) => cb.actualCountRial === null)) {
+      overallStatus = 'needs_review';
+      overallStatusReasons.push('شمارش واقعی پایان روز صندوق هنوز توسط کاربر ثبت نشده است.');
+    }
+    if (cashBoxes.some((cb) => !cb.hasOpeningSetting)) {
+      overallStatus = 'needs_review';
+      overallStatusReasons.push('موجودی اول دوره برای یک یا چند صندوق هنوز در تنظیمات ثبت نشده است.');
+    }
+    if (daySales.length === 0 && dayReceipts.length === 0 && dayPayments.length === 0 && overallStatus === 'reconciled') {
+      overallStatus = 'needs_review';
+      overallStatusReasons.push('در این تاریخ هنوز هیچ سند فروش یا دریافتی در staging ثبت نشده است.');
+    }
+  }
+
+  if (overallStatus === 'reconciled' && overallStatusReasons.length === 0) {
+    overallStatusReasons.push('اطلاعات روز به‌روز است و همه کنترل‌های فعال و شمارش صندوق تطابق کامل دارند.');
+  }
+
+  const selectedCashTitle =
+    selectedCashId === 'all'
+      ? 'همه صندوق‌ها'
+      : availableCashes.find((c) => c.cashSourceId === selectedCashId)?.title || `صندوق #${selectedCashId}`;
+
+  return {
+    branchId: branch.id,
+    branchName: branch.name,
+    date: targetDate,
+    jalaliDate: targetJalali,
+    selectedCashId,
+    selectedCashTitle,
+    availableCashes,
+    syncStatus: {
+      lastSuccessfulSyncAt,
+      lastSeenAt,
+      onlineAgentsCount,
+      totalAgentsCount: agents.length,
+      isDataFresh,
+      freshnessReason,
+      unresolvedSyncErrorsCount,
+    },
+    overallStatus,
+    overallStatusReasons,
+    salesSummary: {
+      confirmedInvoiceCount,
+      grossSalesRial,
+      discountRial,
+      taxAndDutyRial,
+      netSalesRial,
+      returnsCount,
+      returnsRial,
+      cancelledCount,
+      cancelledRial,
+      creditSalesCount,
+      creditSalesRial,
+      creditDebtors,
+      unsettledInvoiceCount,
+      unsettledRemainingRial,
+      unmappedOrNeedsReviewCount,
+      unmappedOrNeedsReviewRial,
+      confirmedInvoices,
+      returnInvoices,
+      cancelledInvoices,
+      creditInvoices,
+      unsettledInvoices,
+      unmappedInvoices,
+    },
+    receiptsSummary: {
+      totalConfirmedReceiptsRial,
+      totalConfirmedReceiptsCount,
+      cashRial: cashRialTotal,
+      cashCount,
+      cashDocs,
+      posTotalRial,
+      posTotalCount,
+      posByDevice,
+      posDocs,
+      bankTransferRial,
+      bankTransferCount,
+      bankDocs,
+      otherIdentifiedRial,
+      otherIdentifiedCount,
+      otherDocs,
+      unlinkedOrNeedsReviewRial,
+      unlinkedOrNeedsReviewCount,
+      unlinkedOrNeedsReviewDocs,
+    },
+    cashBoxes,
+    controlChecks,
+  };
+}
+
+export async function saveSepidarCashBoxSetting(params: {
+  branchId: string;
+  cashSourceId: string;
+  cashTitle?: string;
+  openingBalanceRial: number;
+  openingBalanceDate: string;
+  notes?: string;
+  actor: PgUserPublic;
+  ipAddress?: string;
+}): Promise<SepidarCashBoxSettingRecord> {
+  const pool = await getBranchSepidarPool(params.branchId);
+  const cashSourceId = String(params.cashSourceId || '').trim();
+  if (!cashSourceId) {
+    throw new Error('شناسه صندوق الزامی است.');
+  }
+  const normalizedDate = normalizeSyncStartDate(params.openingBalanceDate);
+  if (!normalizedDate) {
+    throw new Error('تاریخ شروع موجودی اول دوره نامعتبر است.');
+  }
+  const openingBalanceRial = toRialInteger(params.openingBalanceRial);
+  const cashTitle = String(params.cashTitle || '').trim().slice(0, 120) || `صندوق #${cashSourceId}`;
+  const notes = String(params.notes || '').trim().slice(0, 500);
+
+  const { rows } = await pool.query(
+    `INSERT INTO sepidar_cash_box_settings
+      (branch_id, cash_source_id, cash_title, opening_balance_rial, opening_balance_date, notes, updated_by, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
+     ON CONFLICT (branch_id, cash_source_id) DO UPDATE SET
+      cash_title = EXCLUDED.cash_title,
+      opening_balance_rial = EXCLUDED.opening_balance_rial,
+      opening_balance_date = EXCLUDED.opening_balance_date,
+      notes = EXCLUDED.notes,
+      updated_by = EXCLUDED.updated_by,
+      updated_at = NOW()
+     RETURNING *`,
+    [params.branchId, cashSourceId, cashTitle, openingBalanceRial, normalizedDate, notes, params.actor.username]
+  );
+
+  await writeSepidarAuditLog({
+    branchId: params.branchId,
+    actorUserId: params.actor.id,
+    actorUsername: params.actor.username,
+    action: 'cash_box_opening_balance_saved',
+    entityType: 'cash',
+    targetId: cashSourceId,
+    details: { cashTitle, openingBalanceRial, openingBalanceDate: normalizedDate, notes },
+    ipAddress: params.ipAddress,
+  });
+
+  const r = rows[0];
+  return {
+    branchId: params.branchId,
+    cashSourceId: String(r.cash_source_id),
+    cashTitle: String(r.cash_title || cashTitle),
+    openingBalanceRial: Number(r.opening_balance_rial || 0),
+    openingBalanceDate: String(r.opening_balance_date),
+    notes: String(r.notes || ''),
+    updatedBy: r.updated_by ? String(r.updated_by) : null,
+    updatedAt: r.updated_at instanceof Date ? r.updated_at.toISOString() : String(r.updated_at || ''),
+  };
+}
+
+export async function saveSepidarDailyCashEntry(params: {
+  branchId: string;
+  cashSourceId: string;
+  entryDate: string;
+  handedOverRial: number;
+  actualCountRial: number | null;
+  notes?: string;
+  actor: PgUserPublic;
+  ipAddress?: string;
+}): Promise<SepidarDailyDashboardReport> {
+  const pool = await getBranchSepidarPool(params.branchId);
+  const cashSourceId = String(params.cashSourceId || '').trim();
+  if (!cashSourceId) {
+    throw new Error('شناسه صندوق الزامی است.');
+  }
+  const normalizedDate = normalizeSyncStartDate(params.entryDate);
+  if (!normalizedDate) {
+    throw new Error('تاریخ ثبت شمارش صندوق نامعتبر است.');
+  }
+  const handedOverRial = Math.max(0, toRialInteger(params.handedOverRial));
+  const actualCountRial =
+    params.actualCountRial === null || params.actualCountRial === undefined
+      ? null
+      : toRialInteger(params.actualCountRial);
+  const notes = String(params.notes || '').trim().slice(0, 500);
+  const actorName = String(params.actor.fullName || params.actor.username || '').trim();
+  const nowIso = new Date().toISOString();
+
+  const existingRes = await pool.query(
+    `SELECT history_json FROM sepidar_daily_cash_entries
+     WHERE branch_id = $1 AND cash_source_id = $2 AND entry_date = $3 LIMIT 1`,
+    [params.branchId, cashSourceId, normalizedDate]
+  );
+  const prevHistory: SepidarDailyCashEntryHistoryItem[] = Array.isArray(existingRes.rows[0]?.history_json)
+    ? existingRes.rows[0].history_json
+    : [];
+  const nextHistory: SepidarDailyCashEntryHistoryItem[] = [
+    {
+      handedOverRial,
+      actualCountRial,
+      notes,
+      updatedBy: params.actor.username,
+      updatedByName: actorName,
+      updatedAt: nowIso,
+    },
+    ...prevHistory,
+  ].slice(0, 50);
+
+  await pool.query(
+    `INSERT INTO sepidar_daily_cash_entries
+      (branch_id, cash_source_id, entry_date, handed_over_rial, actual_count_rial, notes, updated_by, updated_by_name, updated_at, history_json)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW(), $9::jsonb)
+     ON CONFLICT (branch_id, cash_source_id, entry_date) DO UPDATE SET
+      handed_over_rial = EXCLUDED.handed_over_rial,
+      actual_count_rial = EXCLUDED.actual_count_rial,
+      notes = EXCLUDED.notes,
+      updated_by = EXCLUDED.updated_by,
+      updated_by_name = EXCLUDED.updated_by_name,
+      updated_at = NOW(),
+      history_json = EXCLUDED.history_json`,
+    [
+      params.branchId,
+      cashSourceId,
+      normalizedDate,
+      handedOverRial,
+      actualCountRial,
+      notes,
+      params.actor.username,
+      actorName,
+      JSON.stringify(nextHistory),
+    ]
+  );
+
+  await writeSepidarAuditLog({
+    branchId: params.branchId,
+    actorUserId: params.actor.id,
+    actorUsername: params.actor.username,
+    action: 'daily_cash_count_saved',
+    entityType: 'cash',
+    targetId: `${cashSourceId}:${normalizedDate}`,
+    details: { cashSourceId, entryDate: normalizedDate, handedOverRial, actualCountRial, notes },
+    ipAddress: params.ipAddress,
+  });
+
+  return getSepidarDailyDashboard({ branchId: params.branchId, date: normalizedDate });
+}
+

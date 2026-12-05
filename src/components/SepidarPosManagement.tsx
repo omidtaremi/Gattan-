@@ -19,6 +19,7 @@ import {
   FileCheck2,
   GitCompare,
   History,
+  LayoutDashboard,
   Link2,
   Package,
   Receipt,
@@ -82,9 +83,11 @@ import {
   type TabOption,
 } from './ui/UnifiedErpUi';
 import { SepidarAgentsAndSettingsView } from './sepidar/SepidarAgentsAndSettingsView';
+import { SepidarDailyDashboardView } from './sepidar/SepidarDailyDashboardView';
 import { SepidarMonthlyReconciliationView } from './sepidar/SepidarMonthlyReconciliationView';
 
 type SepidarSubTab =
+  | 'daily_dashboard'
   | 'connection'
   | 'master_queue'
   | 'sales_docs'
@@ -181,7 +184,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
   onRefreshFromServer,
 }) => {
   const isAdmin = isAdminUser(currentUser);
-  const [activeTab, setActiveTab] = useState<SepidarSubTab>('connection');
+  const [activeTab, setActiveTab] = useState<SepidarSubTab>('daily_dashboard');
   const [notice, setNotice] = useState<{ text: string; tone: 'success' | 'error' } | null>(null);
   const [postgresRequired, setPostgresRequired] = useState(serverMode !== 'postgres');
 
@@ -520,6 +523,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
       (c.payment?.pending || 0);
 
     return [
+      { id: 'daily_dashboard', label: 'داشبورد روزانه فروش و صندوق', icon: LayoutDashboard },
       { id: 'connection', label: 'تنظیم اتصال و وضعیت سرویس', icon: Server, count: overview?.agents.length },
       { id: 'master_queue', label: 'اطلاعات پایه و صف بررسی', icon: Package, count: masterPending },
       { id: 'sales_docs', label: 'اسناد فروش', icon: ShoppingCart, count: c.sale_invoice?.total },
@@ -577,7 +581,13 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                 icon={<RefreshCw className={`w-3.5 h-3.5 ${loadingOverview ? 'animate-spin' : ''}`} />}
                 onClick={() => {
                   loadOverview();
-                  if (activeTab !== 'connection' && activeTab !== 'monthly_report') loadTabData();
+                  if (
+                    activeTab !== 'daily_dashboard' &&
+                    activeTab !== 'connection' &&
+                    activeTab !== 'monthly_report'
+                  ) {
+                    loadTabData();
+                  }
                 }}
               >
                 بروزرسانی
@@ -668,6 +678,17 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
         </div>
       ) : (
         <>
+          {/* PHASE 1: DAILY SALES & CASH DASHBOARD (READ-ONLY ON ERP, STAGING-ONLY) */}
+          {activeTab === 'daily_dashboard' && (
+            <SepidarDailyDashboardView
+              branchId={activeBranchId}
+              branches={branches}
+              currentUser={currentUser}
+              onNotify={notify}
+              onJumpToTab={(t) => setActiveTab(t as SepidarSubTab)}
+            />
+          )}
+
           {/* SUBSECTION 1: CONNECTION & AGENT STATUS */}
           {activeTab === 'connection' && (
             <SepidarAgentsAndSettingsView
