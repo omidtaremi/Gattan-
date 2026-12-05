@@ -32,12 +32,22 @@ const DEFAULT_DB_NAME = 'Sepidar01';
 
 function validateErpUrl(rawUrl, allowInsecureLocalDev = false) {
   const trimmed = String(rawUrl || '').trim().replace(/\/+$/, '');
-  const parsed = new URL(trimmed);
+  const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  const parsed = new URL(withScheme);
   const isLocal = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
   if (parsed.protocol !== 'https:' && !(allowInsecureLocalDev && isLocal && parsed.protocol === 'http:')) {
     throw new Error('آدرس سرور ERP در محیط عملیاتی باید با https:// آغاز شود.');
   }
-  return trimmed;
+  // All ERP API routes live at the root origin (`/api/sepidar-agent/...`).
+  // Strip common SPA paths like `/erp`, `/store`, `/menu`, query strings, or hash fragments
+  // so users who paste `https://domain.com/erp` don't hit the SPA HTML fallback (HTTP 200).
+  const normalizedPath = parsed.pathname.replace(/\/+$/, '');
+  if (normalizedPath && normalizedPath !== '/') {
+    console.log(
+      `   ℹ️  مسیر اضافی «${normalizedPath}» از انتهای آدرس حذف شد؛ آدرس API روی ${parsed.origin} تنظیم گردید.`
+    );
+  }
+  return parsed.origin;
 }
 
 function jalaliToGregorian(jy, jm, jd) {
@@ -187,21 +197,35 @@ async function testSqlAndDiscover(cfg, sqlPassword) {
 }
 
 async function callErpApi(erpBaseUrl, agentId, apiKey, method, apiPath, body) {
-  const res = await fetch(`${erpBaseUrl}${apiPath}`, {
+  const fullUrl = `${erpBaseUrl}${apiPath}`;
+  const res = await fetch(fullUrl, {
     method,
     headers: {
+      Accept: 'application/json',
       'Content-Type': 'application/json',
       'X-Sepidar-Agent-Id': agentId,
       'X-Sepidar-Agent-Key': apiKey,
     },
     body: body ? JSON.stringify(body) : undefined,
   });
+  const contentType = res.headers.get('content-type') || '';
   const text = await res.text();
   let json;
   try {
     json = JSON.parse(text);
   } catch {
-    throw new Error(`پاسخ غیرمنتظره از سرور ERP (HTTP ${res.status})`);
+    const looksLikeHtml = /<!doctype\s+html|<html[\s>]/i.test(text) || contentType.includes('text/html');
+    if (looksLikeHtml) {
+      throw new Error(
+        `سرور به جای JSON صفحه HTML برگرداند (HTTP ${res.status} | URL: ${fullUrl}).\n` +
+          `   علت‌های رایج:\n` +
+          `   1) در انتهای آدرس ERP مسیر /erp وارد شده است (فقط دامنه اصلی مثل https://domain.com وارد شود).\n` +
+          `   2) نسخه جدید بک‌اند ERP روی سرور Ubuntu هنوز بیلد/ریستارت نشده یا Nginx مسیر /api/ را به پورت 3000 پروکسی نمی‌کند.\n` +
+          `   3) آدرس واردشده مربوط به صفحه لاگین یا پیش‌نمایش موقت است و نه سرور اصلی ERP.`
+      );
+    }
+    const snippet = text.replace(/\s+/g, ' ').trim().slice(0, 140);
+    throw new Error(`پاسخ غیرمنتظره از سرور ERP (HTTP ${res.status} | ${contentType || 'unknown'}): ${snippet}`);
   }
   if (!res.ok || !json.ok) {
     throw new Error(json.error || `خطا در ارتباط با ERP (HTTP ${res.status})`);
@@ -303,7 +327,14 @@ async function runWizard() {
     console.log(`   تعداد صندوق‌های یافت‌شده در POS.Cash: ${sqlResult.cashes.length}\n`);
 
     // 2) ERP HTTPS Settings
-    const erpUrlRaw = (await rl.question(`آدرس HTTPS سرور ERP (مثال: https://erp.gattan.ir) [${existing.erp?.baseUrl || ''}]: `)).trim() || existing.erp?.baseUrl || '';
+    const erpUrlRaw =
+      (
+        await rl.question(
+          `آدرس ریشه HTTPS سرور ERP بدون /erp (مثال: https://gattan.ir) [${existing.erp?.baseUrl || ''}]: `
+        )
+      ).trim() ||
+      existing.erp?.baseUrl ||
+      '';
     const allowLocalHttp = erpUrlRaw.startsWith('http://localhost') || erpUrlRaw.startsWith('http://127.0.0.1');
     const erpBaseUrl = validateErpUrl(erpUrlRaw, allowLocalHttp);
     const agentId = (await rl.question(`شناسه عامل (Agent ID دریافت‌شده از ERP) [${existing.erp?.agentId || ''}]: `)).trim() || existing.erp?.agentId || '';

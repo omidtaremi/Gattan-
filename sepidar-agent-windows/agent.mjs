@@ -96,6 +96,7 @@ function validateConfig(cfg) {
   if (parsed.protocol !== 'https:' && !(cfg.erp.allowInsecureLocalDev && isLocal && parsed.protocol === 'http:')) {
     throw new Error('ارسال داده روی HTTP غیرامن مجاز نیست. از HTTPS استفاده کنید.');
   }
+  cfg.erp.baseUrl = parsed.origin;
   if (!cfg.erp.branchConfirmed || !cfg.erp.branchId) {
     throw new Error('شعبه ERP هنوز انتخاب و تایید نشده است. لطفاً setup-wizard.bat را اجرا کنید.');
   }
@@ -130,21 +131,26 @@ async function fetchJsonWithRetry(cfg, apiKey, method, apiPath, body, maxRetries
   let lastError;
   while (attempt <= maxRetries) {
     try {
-      const res = await fetch(`${cfg.erp.baseUrl}${apiPath}`, {
+      const fullUrl = `${cfg.erp.baseUrl}${apiPath}`;
+      const res = await fetch(fullUrl, {
         method,
         headers: {
+          Accept: 'application/json',
           'Content-Type': 'application/json',
           'X-Sepidar-Agent-Id': cfg.erp.agentId,
           'X-Sepidar-Agent-Key': apiKey,
         },
         body: body ? JSON.stringify(body) : undefined,
       });
+      const contentType = res.headers.get('content-type') || '';
       const text = await res.text();
       let json = null;
       try {
         json = JSON.parse(text);
       } catch {
-        throw new Error(`HTTP ${res.status}: پاسخ غیر JSON از سرور ERP`);
+        throw new Error(
+          `HTTP ${res.status}: پاسخ غیر JSON (${contentType || 'unknown'}) از ${fullUrl}`
+        );
       }
       if (!res.ok || !json?.ok) {
         const errMsg = json?.error || `HTTP ${res.status}`;

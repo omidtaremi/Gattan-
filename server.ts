@@ -1697,6 +1697,10 @@ export { ErrorOverlay, createHotContext, injectQuery, removeStyle, updateStyle }
     );
     const indexHtmlPath = path.join(distDir, 'index.html');
     app.get('*', (req: Request, res: Response) => {
+      if (req.path.startsWith('/api/')) {
+        res.status(404).json({ ok: false, error: 'مسیر API یافت نشد.' });
+        return;
+      }
       if (/\.(js|mjs|css|png|jpg|jpeg|webp|svg|ico|woff2?|webmanifest|map)$/i.test(req.path)) {
         res.status(404).end();
         return;
