@@ -16,12 +16,15 @@ import { decodeFileBuffer, parseCSVText } from '../utils/csvUtils';
 import { 
   Plus, Search, Edit2, Trash2, CheckCircle, AlertTriangle, FileSpreadsheet, 
   Printer, Save, TrendingUp, TrendingDown, Layers, BarChart3, PieChart, Info, DollarSign, Download,
-  Calendar, Sparkles, RefreshCw, Upload, Clock, Check, CheckSquare, X, Package, Box, Barcode as BarcodeIcon, Scale, Copy, ShoppingBag, Tag, ArrowRight, Link2
+  Calendar, Sparkles, RefreshCw, Upload, Clock, Check, CheckSquare, X, Package, Box, Barcode as BarcodeIcon, Scale, Copy, ShoppingBag, Tag, ArrowRight, Link2, GitMerge
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import SearchableSelect from './SearchableSelect';
 import SalesAnalysisDashboard from './SalesAnalysisDashboard';
 import { BarcodeManagement } from './BarcodeManagement';
+import { ProductDuplicateAuditModal, type ProductDuplicateAuditMergeResult } from './ProductDuplicateAuditModal';
+import { detectDuplicateProducts, type ProductMergeSummary } from '../utils/productDuplicateEngine';
+import { remapSepidarMergedProductsApi } from '../services/sepidarPosService';
 import { parseScannedBarcode, DEFAULT_BARCODE_PROFILES } from '../utils/barcodeParser';
 import {
   resolveProductSupplyType,
@@ -65,6 +68,46 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId }: Sale
   const [activeTab, setActiveTab] = useState<'products' | 'categories' | 'packaging' | 'barcodes' | 'records' | 'analysis' | 'shelf_tags'>('products');
 
   const [showCopyModal, setShowCopyModal] = useState(false);
+  const [isDuplicateAuditOpen, setIsDuplicateAuditOpen] = useState(false);
+
+  const duplicateProductGroups = useMemo(
+    () => detectDuplicateProducts(db, activePeriodId),
+    [db, activePeriodId]
+  );
+
+  const handleApplyDuplicateProductMerge = async (
+    updatedDb: AppDatabase,
+    summary: ProductMergeSummary,
+    mergedProduct: Product
+  ): Promise<ProductDuplicateAuditMergeResult> => {
+    onUpdateDb(updatedDb);
+    const removedSet = new Set(summary.removedProductIds);
+    setSelectedProductIds((prev) => prev.filter((id) => !removedSet.has(id)));
+
+    try {
+      const res = await remapSepidarMergedProductsApi({
+        survivorProductId: summary.survivorId,
+        survivorProductName: mergedProduct.name,
+        survivorAccountId: mergedProduct.accountId,
+        survivorBarcode: mergedProduct.barcode,
+        removedProductIds: summary.removedProductIds,
+      });
+      return {
+        sepidarRemappedCount: res.remappedCount,
+        sepidarRefreshedCount: res.refreshedSurvivorCount,
+      };
+    } catch (err: any) {
+      const msg = String(err?.message || '');
+      if (msg.includes('PostgreSQL') || msg.includes('503') || msg.includes('Failed to fetch')) {
+        return {
+          sepidarSkippedReason: 'اتصال به سرور سپیدار فعال نبود (تغییرات در کل ERP ذخیره شد).',
+        };
+      }
+      return {
+        sepidarSkippedReason: msg || 'همگام‌سازی خودکار سپیدار با خطا مواجه شد (تغییرات ERP ذخیره شد).',
+      };
+    }
+  };
 
   const activeCopySection: CopySectionKey = useMemo(() => {
     switch (activeTab) {
@@ -4186,6 +4229,25 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId }: Sale
                   <ErpButton
                     variant="secondary"
                     size="sm"
+                    onClick={() => setIsDuplicateAuditOpen(true)}
+                    icon={<GitMerge className={`h-3.5 w-3.5 ${duplicateProductGroups.length > 0 ? 'text-amber-500' : 'text-emerald-500'}`} />}
+                    className={
+                      duplicateProductGroups.length > 0
+                        ? 'border-amber-400/60 dark:border-amber-500/45 bg-amber-50/70 dark:bg-amber-950/30 text-amber-800 dark:text-amber-200 hover:bg-amber-100/80 dark:hover:bg-amber-950/50'
+                        : ''
+                    }
+                    title="بررسی و یکسان‌سازی محصولات نهایی تکراری و مرتب‌سازی پشت‌سرهم کد محصول (p1, p2, ...) در دوره مالی فعال"
+                  >
+                    پایش و مرتب‌سازی کالاها
+                    {duplicateProductGroups.length > 0 && (
+                      <span className="px-1.5 py-0.5 rounded-md bg-amber-500/20 text-amber-700 dark:text-amber-200 text-[10px] font-black tabular-nums">
+                        {toPersianDigits(duplicateProductGroups.length)}
+                      </span>
+                    )}
+                  </ErpButton>
+                  <ErpButton
+                    variant="secondary"
+                    size="sm"
                     onClick={() => barcodeExcelInputRef.current?.click()}
                     icon={<BarcodeIcon className="h-3.5 w-3.5 text-cyan-400" />}
                     title="بارگذاری فایل اکسل شامل کد حسابداری، نام محصول، بارکد و عنوان الگوی بارکد دو بعدی جهت بروزرسانی بارکد و نوع بارکد محصولات نهایی"
@@ -7193,6 +7255,15 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId }: Sale
         activePeriodId={activePeriodId}
         sectionKey={activeCopySection}
         onUpdateDb={onUpdateDb}
+      />
+
+      <ProductDuplicateAuditModal
+        open={isDuplicateAuditOpen}
+        onClose={() => setIsDuplicateAuditOpen(false)}
+        db={db}
+        activePeriodId={activePeriodId}
+        onApplyMerge={handleApplyDuplicateProductMerge}
+        onApplyRenumber={(updatedDb) => onUpdateDb(updatedDb)}
       />
 
     </div>

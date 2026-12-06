@@ -2980,6 +2980,137 @@ export async function applyMasterDataDecision(params: {
   };
 }
 
+/**
+ * Remaps Sepidar POS staging item links (erp_record_id / suggested_erp_id) from removed duplicate
+ * Final Products over to the surviving Final Product, refreshing labels and diff summaries.
+ */
+export async function remapSepidarMergedProductLinks(params: {
+  branchId: string;
+  survivorProductId: string;
+  survivorProductName: string;
+  survivorAccountId: string;
+  survivorBarcode?: string;
+  removedProductIds: string[];
+  actor: PgUserPublic;
+  ipAddress?: string;
+}): Promise<{ ok: true; remappedCount: number; refreshedSurvivorCount: number }> {
+  const pool = getPgPool();
+  const survivorId = String(params.survivorProductId || '').trim();
+  const removedIds = Array.from(
+    new Set(
+      (params.removedProductIds || [])
+        .map((id) => String(id || '').trim())
+        .filter((id) => id && id !== survivorId)
+    )
+  );
+  if (!survivorId || removedIds.length === 0) {
+    return { ok: true, remappedCount: 0, refreshedSurvivorCount: 0 };
+  }
+
+  const removedSet = new Set(removedIds);
+  const { rows } = await pool.query(
+    `SELECT id, agent_id, source_id, payload_json, erp_record_id, erp_entity_type, suggested_erp_id, transfer_result
+     FROM sepidar_staging_records
+     WHERE branch_id = $1
+       AND entity_type = 'item'
+       AND (
+         erp_record_id = ANY($2::text[])
+         OR suggested_erp_id = ANY($2::text[])
+         OR erp_record_id = $3
+         OR suggested_erp_id = $3
+       )`,
+    [params.branchId, removedIds, survivorId]
+  );
+
+  if (rows.length === 0) {
+    return { ok: true, remappedCount: 0, refreshedSurvivorCount: 0 };
+  }
+
+  const survivorName = String(params.survivorProductName || '').trim();
+  const survivorAccountId = String(params.survivorAccountId || '').trim();
+  const survivorBarcode = String(params.survivorBarcode || '').trim();
+  const survivorProductObj = {
+    id: survivorId,
+    name: survivorName,
+    accountId: survivorAccountId,
+    barcode: survivorBarcode,
+  };
+  const newErpLabel = `${survivorName || survivorId} (کد حسابداری: ${survivorAccountId || 'ندارد'})`;
+
+  let remappedCount = 0;
+  let refreshedSurvivorCount = 0;
+  const affectedStagingIds: string[] = [];
+
+  for (const row of rows) {
+    const oldErpId = row.erp_record_id ? String(row.erp_record_id) : null;
+    const oldSuggestedId = row.suggested_erp_id ? String(row.suggested_erp_id) : null;
+    const wasRemovedErp = Boolean(oldErpId && removedSet.has(oldErpId));
+    const wasRemovedSuggested = Boolean(oldSuggestedId && removedSet.has(oldSuggestedId));
+    const wasRemapped = wasRemovedErp || wasRemovedSuggested;
+
+    const nextErpId = wasRemovedErp ? survivorId : oldErpId;
+    const nextErpEntityType = nextErpId === survivorId ? 'product' : row.erp_entity_type;
+    const nextSuggestedId = wasRemovedSuggested ? survivorId : oldSuggestedId;
+
+    const itemInfo = analyzeSepidarItemPayload((row.payload_json || {}) as Record<string, any>);
+    const nextDiffs = buildItemDiffsAgainstProduct(itemInfo, survivorProductObj);
+
+    const prevNote = row.transfer_result ? String(row.transfer_result) : '';
+    const remapNote = wasRemapped
+      ? `انتقال خودکار اتصال پس از ادغام کالای تکراری به ${newErpLabel}`
+      : prevNote;
+
+    await pool.query(
+      `UPDATE sepidar_staging_records
+       SET erp_record_id = $2,
+           erp_entity_type = $3,
+           suggested_erp_id = $4,
+           suggested_erp_label = $5,
+           diff_summary_json = $6::jsonb,
+           transfer_result = COALESCE($7, transfer_result),
+           updated_at = NOW()
+       WHERE id = $1`,
+      [
+        row.id,
+        nextErpId,
+        nextErpEntityType,
+        nextSuggestedId,
+        newErpLabel,
+        JSON.stringify(nextDiffs),
+        wasRemapped ? remapNote : null,
+      ]
+    );
+
+    if (wasRemapped) {
+      remappedCount++;
+      affectedStagingIds.push(String(row.id));
+    } else {
+      refreshedSurvivorCount++;
+    }
+  }
+
+  await writeSepidarAuditLog({
+    branchId: params.branchId,
+    actorUserId: params.actor.id,
+    actorUsername: params.actor.username,
+    action: 'product_merge_links_remapped',
+    entityType: 'item',
+    targetId: survivorId,
+    details: {
+      survivorProductId: survivorId,
+      survivorProductName: survivorName,
+      survivorAccountId,
+      removedProductIds: removedIds,
+      remappedCount,
+      refreshedSurvivorCount,
+      affectedStagingIds: affectedStagingIds.slice(0, 50),
+    },
+    ipAddress: params.ipAddress,
+  });
+
+  return { ok: true, remappedCount, refreshedSurvivorCount };
+}
+
 /* ============================================================================
  * 5. STAGE 2: DOCUMENT PREVIEW & CONTROLLED TRANSFER TO ISOLATED POS REPOSITORY
  * ============================================================================ */

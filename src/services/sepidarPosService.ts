@@ -291,6 +291,27 @@ export async function applySepidarMasterDecisionApi(params: {
   });
 }
 
+export async function remapSepidarMergedProductsApi(params: {
+  survivorProductId: string;
+  survivorProductName: string;
+  survivorAccountId: string;
+  survivorBarcode?: string;
+  removedProductIds: string[];
+  branchId?: string;
+}): Promise<{ ok: true; remappedCount: number; refreshedSurvivorCount: number }> {
+  return sepidarFetch('/api/sepidar/products/remap-merged', {
+    method: 'POST',
+    body: {
+      survivorProductId: params.survivorProductId,
+      survivorProductName: params.survivorProductName,
+      survivorAccountId: params.survivorAccountId,
+      survivorBarcode: params.survivorBarcode,
+      removedProductIds: params.removedProductIds,
+    },
+    branchId: params.branchId,
+  });
+}
+
 export async function previewSepidarDocumentTransferApi(
   stagingIds: string[],
   branchId?: string

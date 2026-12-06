@@ -49,6 +49,7 @@ import {
   recomputeMatchesForBranch,
   recordSepidarAgentHeartbeat,
   rejectSepidarStagingRecord,
+  remapSepidarMergedProductLinks,
   resolveSepidarError,
   rotateSepidarAgentKey,
   saveSepidarCashBoxSetting,
@@ -830,6 +831,62 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
         res.json(result);
       } catch (err: any) {
         res.status(400).json({ ok: false, error: err?.message || 'خطا در اعمال تصمیم اطلاعات پایه' });
+      }
+    }
+  );
+
+  // 8b) Remap Sepidar staging links after merging duplicate Final Products in Sales module
+  app.post(
+    '/api/sepidar/products/remap-merged',
+    requirePostgresForSepidar,
+    requireAuth,
+    requireBranchAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const user = req.authUser!;
+        if (!canAccessTab(user, 'sales') && !canAccessTab(user, 'sepidar_pos')) {
+          res.status(403).json({
+            ok: false,
+            error: 'شما مجوز همگام‌سازی اتصال کالاهای ادغام‌شده را ندارید.',
+          });
+          return;
+        }
+        const branchId = req.branchId || extractBranchId(req) || DEFAULT_BRANCH_ID;
+        const body = req.body || {};
+        const survivorProductId = String(body.survivorProductId || '').trim().slice(0, 120);
+        const survivorProductName = String(body.survivorProductName || '').trim().slice(0, 200);
+        const survivorAccountId = String(body.survivorAccountId || '').trim().slice(0, 80);
+        const survivorBarcode =
+          typeof body.survivorBarcode === 'string' ? body.survivorBarcode.trim().slice(0, 80) : '';
+        const removedProductIds = Array.isArray(body.removedProductIds)
+          ? body.removedProductIds
+              .map((x: unknown) => String(x || '').trim().slice(0, 120))
+              .filter((id: string) => id && id !== survivorProductId)
+              .slice(0, 50)
+          : [];
+        if (!survivorProductId || removedProductIds.length === 0) {
+          res.status(400).json({
+            ok: false,
+            error: 'شناسه محصول اصلی و فهرست کالاهای ادغام‌شده الزامی است.',
+          });
+          return;
+        }
+        const result = await remapSepidarMergedProductLinks({
+          branchId,
+          survivorProductId,
+          survivorProductName,
+          survivorAccountId,
+          survivorBarcode,
+          removedProductIds,
+          actor: user,
+          ipAddress: getClientIp(req),
+        });
+        res.json(result);
+      } catch (err: any) {
+        res.status(400).json({
+          ok: false,
+          error: err?.message || 'خطا در همگام‌سازی اتصال‌های صندوق سپیدار پس از ادغام کالا',
+        });
       }
     }
   );
