@@ -511,14 +511,15 @@ export const SepidarDailyDashboardView: React.FC<SepidarDailyDashboardViewProps>
       { بخش: 'اطلاعات روز', شاخص: 'وضعیت کلی روز', مقدار: overallStatusMeta(report.overallStatus).label, واحد: '' },
       { بخش: 'اطلاعات روز', شاخص: 'آخرین دریافت موفق سرویس', مقدار: fmtDateTimeFa(report.syncStatus.lastSuccessfulSyncAt), واحد: '' },
       { بخش: 'خلاصه فروش روز', شاخص: 'تعداد فاکتورهای فروش تاییدشده', مقدار: report.salesSummary.confirmedInvoiceCount, واحد: 'فقره' },
-      { بخش: 'خلاصه فروش روز', شاخص: 'فروش ناخالص', مقدار: report.salesSummary.grossSalesRial, واحد: 'ریال' },
       { بخش: 'خلاصه فروش روز', شاخص: 'تخفیف', مقدار: report.salesSummary.discountRial, واحد: 'ریال' },
-      { بخش: 'خلاصه فروش روز', شاخص: 'مالیات و عوارض', مقدار: report.salesSummary.taxAndDutyRial, واحد: 'ریال' },
       { بخش: 'خلاصه فروش روز', شاخص: 'فروش خالص', مقدار: report.salesSummary.netSalesRial, واحد: 'ریال' },
+      { بخش: 'خلاصه فروش روز', شاخص: 'فروش نقدی', مقدار: report.salesSummary.cashSalesRial ?? Math.max(0, report.salesSummary.netSalesRial - report.salesSummary.creditSalesRial), واحد: 'ریال' },
       { بخش: 'خلاصه فروش روز', شاخص: 'تعداد مرجوعی‌ها', مقدار: report.salesSummary.returnsCount, واحد: 'فقره' },
       { بخش: 'خلاصه فروش روز', شاخص: 'مبلغ مرجوعی‌ها', مقدار: report.salesSummary.returnsRial, واحد: 'ریال' },
       { بخش: 'خلاصه فروش روز', شاخص: 'تعداد فاکتورهای باطل‌شده', مقدار: report.salesSummary.cancelledCount, واحد: 'فقره' },
       { بخش: 'خلاصه فروش روز', شاخص: 'مبلغ فاکتورهای باطل‌شده', مقدار: report.salesSummary.cancelledRial, واحد: 'ریال' },
+      { بخش: 'خلاصه فروش روز', شاخص: 'تعداد فاکتورهای تعلیقی (State 2)', مقدار: report.salesSummary.suspendedCount ?? 0, واحد: 'فقره' },
+      { بخش: 'خلاصه فروش روز', شاخص: 'مبلغ فاکتورهای تعلیقی (State 2)', مقدار: report.salesSummary.suspendedRial ?? 0, واحد: 'ریال' },
       { بخش: 'خلاصه فروش روز', شاخص: 'تعداد فاکتورهای فروش اعتباری روز', مقدار: report.salesSummary.creditSalesCount, واحد: 'فقره' },
       { بخش: 'خلاصه فروش روز', شاخص: 'مبلغ فروش اعتباری ایجادشده در روز', مقدار: report.salesSummary.creditSalesRial, واحد: 'ریال' },
       { بخش: 'خلاصه فروش روز', شاخص: 'تعداد فاکتورهای تسویه‌نشده', مقدار: report.salesSummary.unsettledInvoiceCount, واحد: 'فقره' },
@@ -589,12 +590,12 @@ export const SepidarDailyDashboardView: React.FC<SepidarDailyDashboardViewProps>
     lines.push([esc('بخش'), esc('عنوان'), esc('مقدار / وضعیت'), esc('توضیح / مبلغ (ریال)')].join(','));
     lines.push([esc('وضعیت روز'), esc('شعبه و تاریخ'), esc(`${report.branchName} - ${report.jalaliDate}`), esc(overallStatusMeta(report.overallStatus).label)].join(','));
     lines.push([esc('فروش روز'), esc('تعداد فاکتورهای فروش تاییدشده'), esc(report.salesSummary.confirmedInvoiceCount), esc('')].join(','));
-    lines.push([esc('فروش روز'), esc('فروش ناخالص'), esc(report.salesSummary.grossSalesRial), esc('ریال')].join(','));
     lines.push([esc('فروش روز'), esc('تخفیف'), esc(report.salesSummary.discountRial), esc('ریال')].join(','));
-    lines.push([esc('فروش روز'), esc('مالیات و عوارض'), esc(report.salesSummary.taxAndDutyRial), esc('ریال')].join(','));
     lines.push([esc('فروش روز'), esc('فروش خالص'), esc(report.salesSummary.netSalesRial), esc('ریال')].join(','));
+    lines.push([esc('فروش روز'), esc('فروش نقدی'), esc(report.salesSummary.cashSalesRial ?? Math.max(0, report.salesSummary.netSalesRial - report.salesSummary.creditSalesRial)), esc('ریال')].join(','));
     lines.push([esc('فروش روز'), esc('مرجوعی‌ها'), esc(report.salesSummary.returnsCount), esc(report.salesSummary.returnsRial)].join(','));
     lines.push([esc('فروش روز'), esc('فاکتورهای باطل‌شده'), esc(report.salesSummary.cancelledCount), esc(report.salesSummary.cancelledRial)].join(','));
+    lines.push([esc('فروش روز'), esc('فاکتورهای تعلیقی (State 2)'), esc(report.salesSummary.suspendedCount ?? 0), esc(report.salesSummary.suspendedRial ?? 0)].join(','));
     lines.push([esc('فروش روز'), esc('فروش اعتباری روز'), esc(report.salesSummary.creditSalesCount), esc(report.salesSummary.creditSalesRial)].join(','));
     lines.push([esc('فروش روز'), esc('فاکتورهای تسویه‌نشده'), esc(report.salesSummary.unsettledInvoiceCount), esc(report.salesSummary.unsettledRemainingRial)].join(','));
     lines.push([esc('دریافت وجه روز'), esc('نقدی'), esc(report.receiptsSummary.cashCount), esc(report.receiptsSummary.cashRial)].join(','));
@@ -904,12 +905,12 @@ export const SepidarDailyDashboardView: React.FC<SepidarDailyDashboardViewProps>
                 </span>
               </div>
               <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                فروش عادی، مرجوعی و ابطال به‌صورت جداگانه نمایش داده می‌شوند
+                فروش عادی، مرجوعی، ابطال و تعلیقی به‌صورت جداگانه نمایش داده می‌شوند
               </span>
             </div>
 
-            {/* Primary Sales Figures */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+            {/* Primary Sales Figures: Count, Discount, Net Sales, Cash Sales */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
               <button
                 type="button"
                 onClick={() =>
@@ -930,29 +931,6 @@ export const SepidarDailyDashboardView: React.FC<SepidarDailyDashboardViewProps>
                 </div>
                 <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
                   فروش عادی تاییدشده
-                </div>
-              </button>
-
-              <button
-                type="button"
-                onClick={() =>
-                  setDocDrilldown({
-                    title: 'فروش ناخالص روز (فاکتورهای تاییدشده)',
-                    subtitle: `جمع ناخالص: ${fmtRial(report.salesSummary.grossSalesRial)}`,
-                    docs: report.salesSummary.confirmedInvoices,
-                  })
-                }
-                className="text-right rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/60 hover:border-slate-400 dark:hover:border-slate-600 p-3.5 transition-colors cursor-pointer"
-              >
-                <div className="flex items-center justify-between text-[11px] font-bold text-slate-500 dark:text-slate-400">
-                  <span>فروش ناخالص</span>
-                  <Eye className="w-3.5 h-3.5 opacity-60" />
-                </div>
-                <div className="mt-2 text-base font-black font-mono tabular-nums text-slate-900 dark:text-slate-100">
-                  {fmtRial(report.salesSummary.grossSalesRial)}
-                </div>
-                <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
-                  پیش از تخفیف و مالیات
                 </div>
               </button>
 
@@ -983,29 +961,6 @@ export const SepidarDailyDashboardView: React.FC<SepidarDailyDashboardViewProps>
                 type="button"
                 onClick={() =>
                   setDocDrilldown({
-                    title: 'مالیات و عوارض فاکتورهای فروش روز',
-                    subtitle: `جمع مالیات و عوارض: ${fmtRial(report.salesSummary.taxAndDutyRial)}`,
-                    docs: report.salesSummary.confirmedInvoices.filter((d) => (d.taxDutyRial || 0) > 0),
-                  })
-                }
-                className="text-right rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/60 hover:border-slate-400 dark:hover:border-slate-600 p-3.5 transition-colors cursor-pointer"
-              >
-                <div className="flex items-center justify-between text-[11px] font-bold text-slate-500 dark:text-slate-400">
-                  <span>مالیات و عوارض</span>
-                  <Eye className="w-3.5 h-3.5 opacity-60" />
-                </div>
-                <div className="mt-2 text-base font-black font-mono tabular-nums text-slate-900 dark:text-slate-100">
-                  {fmtRial(report.salesSummary.taxAndDutyRial)}
-                </div>
-                <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
-                  مجموع Tax + Duty
-                </div>
-              </button>
-
-              <button
-                type="button"
-                onClick={() =>
-                  setDocDrilldown({
                     title: 'فروش خالص روز (فاکتورهای تاییدشده)',
                     subtitle: `جمع خالص: ${fmtRial(report.salesSummary.netSalesRial)}`,
                     docs: report.salesSummary.confirmedInvoices,
@@ -1024,9 +979,45 @@ export const SepidarDailyDashboardView: React.FC<SepidarDailyDashboardViewProps>
                   بدون کسر مرجوعی و ابطال
                 </div>
               </button>
+
+              {(() => {
+                const cashSalesRial =
+                  report.salesSummary.cashSalesRial ??
+                  Math.max(0, report.salesSummary.netSalesRial - report.salesSummary.creditSalesRial);
+                const cashSalesCount =
+                  report.salesSummary.cashSalesCount ??
+                  report.salesSummary.confirmedInvoices.filter((d) => Math.max(0, (d.amountRial || 0) - (d.remainingRial || 0)) > 0).length;
+                const cashSalesDocs =
+                  report.salesSummary.cashSalesInvoices ??
+                  report.salesSummary.confirmedInvoices.filter((d) => Math.max(0, (d.amountRial || 0) - (d.remainingRial || 0)) > 0);
+                return (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setDocDrilldown({
+                        title: 'فروش نقدی روز (بخش تسویه‌شده فاکتورهای فروش)',
+                        subtitle: `${fmtCount(cashSalesCount)} فاکتور · جمع ${fmtRial(cashSalesRial)}`,
+                        docs: cashSalesDocs,
+                      })
+                    }
+                    className="text-right rounded-xl border border-emerald-200 dark:border-emerald-500/30 bg-emerald-50/50 dark:bg-emerald-950/20 hover:border-emerald-400 dark:hover:border-emerald-500/60 p-3.5 transition-colors cursor-pointer"
+                  >
+                    <div className="flex items-center justify-between text-[11px] font-bold text-emerald-800 dark:text-emerald-300">
+                      <span>فروش نقدی</span>
+                      <span className="font-mono">{fmtCount(cashSalesCount)} فقره</span>
+                    </div>
+                    <div className="mt-2 text-base font-black font-mono tabular-nums text-emerald-900 dark:text-emerald-100">
+                      {fmtRial(cashSalesRial)}
+                    </div>
+                    <div className="mt-1 text-[11px] text-emerald-700 dark:text-emerald-300">
+                      فروش خالص منهای فروش اعتباری
+                    </div>
+                  </button>
+                );
+              })()}
             </div>
 
-            {/* Secondary Sales Cards: Returns, Cancelled, Credit Sales (with Debtors), Unsettled */}
+            {/* Secondary Sales Cards: Returns, Cancelled, Suspended (State=2), Credit Sales */}
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
               <button
                 type="button"
@@ -1080,6 +1071,31 @@ export const SepidarDailyDashboardView: React.FC<SepidarDailyDashboardViewProps>
 
               <button
                 type="button"
+                onClick={() =>
+                  setDocDrilldown({
+                    title: 'فاکتورهای تعلیقی روز (State = 2)',
+                    subtitle: `${fmtCount(report.salesSummary.suspendedCount ?? 0)} فقره · جمع ${fmtRial(report.salesSummary.suspendedRial ?? 0)}`,
+                    docs: report.salesSummary.suspendedInvoices || [],
+                  })
+                }
+                className="text-right rounded-xl border border-amber-200 dark:border-amber-500/30 bg-amber-50/40 dark:bg-amber-950/15 hover:border-amber-400 dark:hover:border-amber-500/60 p-3.5 transition-colors cursor-pointer"
+              >
+                <div className="flex items-center justify-between text-[11px] font-bold text-amber-800 dark:text-amber-300">
+                  <span>فاکتورهای تعلیقی</span>
+                  <span className="font-mono text-amber-700 dark:text-amber-300">
+                    {fmtCount(report.salesSummary.suspendedCount ?? 0)} فقره
+                  </span>
+                </div>
+                <div className="mt-2 text-base font-black font-mono tabular-nums text-amber-900 dark:text-amber-200">
+                  {fmtRial(report.salesSummary.suspendedRial ?? 0)}
+                </div>
+                <div className="mt-1 text-[11px] text-amber-700 dark:text-amber-400">
+                  فاکتورهای فروش با وضعیت State 2
+                </div>
+              </button>
+
+              <button
+                type="button"
                 onClick={() => {
                   setExpandedDebtorId(null);
                   setDebtorsModalOpen(true);
@@ -1100,7 +1116,10 @@ export const SepidarDailyDashboardView: React.FC<SepidarDailyDashboardViewProps>
                   {fmtCount(report.salesSummary.creditSalesCount)} فاکتور · مشاهده جزئیات بدهکاران
                 </div>
               </button>
+            </div>
 
+            {/* Tertiary Row: Unsettled Invoices, Cash Receipts, Bank Transfers */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <button
                 type="button"
                 onClick={() =>
@@ -1122,6 +1141,62 @@ export const SepidarDailyDashboardView: React.FC<SepidarDailyDashboardViewProps>
                 </div>
                 <div className="mt-1 text-[11px] font-mono text-slate-500 dark:text-slate-400">
                   مانده: {fmtRial(report.salesSummary.unsettledRemainingRial)}
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() =>
+                  setDocDrilldown({
+                    title: 'اسناد دریافت نقدی روز',
+                    subtitle: `${fmtCount(report.receiptsSummary.cashCount)} سند · جمع ${fmtRial(report.receiptsSummary.cashRial)}`,
+                    docs: report.receiptsSummary.cashDocs,
+                  })
+                }
+                className="text-right rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950/40 hover:border-slate-400 dark:hover:border-slate-600 p-3.5 transition-colors cursor-pointer"
+              >
+                <div className="flex items-center justify-between text-[11px] font-bold text-slate-500 dark:text-slate-400">
+                  <span className="inline-flex items-center gap-1">
+                    <Banknote className="w-3.5 h-3.5" />
+                    دریافت نقدی
+                  </span>
+                  <span className="font-mono text-slate-700 dark:text-slate-300">
+                    {fmtCount(report.receiptsSummary.cashCount)} سند
+                  </span>
+                </div>
+                <div className="mt-2 text-base font-black font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                  {fmtRial(report.receiptsSummary.cashRial)}
+                </div>
+                <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                  مشاهده اسناد دریافت نقدی روز
+                </div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() =>
+                  setDocDrilldown({
+                    title: 'اسناد حواله به حساب (واریز بانکی) روز',
+                    subtitle: `${fmtCount(report.receiptsSummary.bankTransferCount)} سند · جمع ${fmtRial(report.receiptsSummary.bankTransferRial)}`,
+                    docs: report.receiptsSummary.bankDocs,
+                  })
+                }
+                className="text-right rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950/40 hover:border-slate-400 dark:hover:border-slate-600 p-3.5 transition-colors cursor-pointer"
+              >
+                <div className="flex items-center justify-between text-[11px] font-bold text-slate-500 dark:text-slate-400">
+                  <span className="inline-flex items-center gap-1">
+                    <Landmark className="w-3.5 h-3.5" />
+                    حواله به حساب
+                  </span>
+                  <span className="font-mono text-slate-700 dark:text-slate-300">
+                    {fmtCount(report.receiptsSummary.bankTransferCount)} سند
+                  </span>
+                </div>
+                <div className="mt-2 text-base font-black font-mono tabular-nums text-slate-900 dark:text-slate-100">
+                  {fmtRial(report.receiptsSummary.bankTransferRial)}
+                </div>
+                <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                  مشاهده اسناد حواله و واریز بانکی
                 </div>
               </button>
             </div>

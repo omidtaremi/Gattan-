@@ -1697,10 +1697,14 @@ export interface SepidarDailyDashboardReport {
     discountRial: number;
     taxAndDutyRial: number;
     netSalesRial: number;
+    cashSalesCount: number;
+    cashSalesRial: number;
     returnsCount: number;
     returnsRial: number;
     cancelledCount: number;
     cancelledRial: number;
+    suspendedCount: number;
+    suspendedRial: number;
     creditSalesCount: number;
     creditSalesRial: number;
     creditDebtors: SepidarDailyCreditDebtor[];
@@ -1709,8 +1713,10 @@ export interface SepidarDailyDashboardReport {
     unmappedOrNeedsReviewCount: number;
     unmappedOrNeedsReviewRial: number;
     confirmedInvoices: SepidarDailyDrilldownDoc[];
+    cashSalesInvoices: SepidarDailyDrilldownDoc[];
     returnInvoices: SepidarDailyDrilldownDoc[];
     cancelledInvoices: SepidarDailyDrilldownDoc[];
+    suspendedInvoices: SepidarDailyDrilldownDoc[];
     creditInvoices: SepidarDailyDrilldownDoc[];
     unsettledInvoices: SepidarDailyDrilldownDoc[];
     unmappedInvoices: SepidarDailyDrilldownDoc[];

@@ -4689,10 +4689,14 @@ export async function getSepidarDailyDashboard(params: {
   let discountRial = 0;
   let taxAndDutyRial = 0;
   let netSalesRial = 0;
+  let cashSalesCount = 0;
+  let cashSalesRial = 0;
   let returnsCount = 0;
   let returnsRial = 0;
   let cancelledCount = 0;
   let cancelledRial = 0;
+  let suspendedCount = 0;
+  let suspendedRial = 0;
   let creditSalesCount = 0;
   let creditSalesRial = 0;
   let unsettledInvoiceCount = 0;
@@ -4701,8 +4705,10 @@ export async function getSepidarDailyDashboard(params: {
   let unmappedOrNeedsReviewRial = 0;
 
   const confirmedInvoices: SepidarDailyDrilldownDoc[] = [];
+  const cashSalesInvoices: SepidarDailyDrilldownDoc[] = [];
   const returnInvoices: SepidarDailyDrilldownDoc[] = [];
   const cancelledInvoices: SepidarDailyDrilldownDoc[] = [];
+  const suspendedInvoices: SepidarDailyDrilldownDoc[] = [];
   const creditInvoices: SepidarDailyDrilldownDoc[] = [];
   const unsettledInvoices: SepidarDailyDrilldownDoc[] = [];
   const unmappedInvoices: SepidarDailyDrilldownDoc[] = [];
@@ -4756,6 +4762,20 @@ export async function getSepidarDailyDashboard(params: {
       detailsText: p.Description ? String(p.Description) : undefined,
     };
 
+    // Suspended / held sale invoices (Sepidar SaleInvoice.State = 2)
+    const rawStateNorm = String(rec.rawStateCode ?? '').trim();
+    if (rawStateNorm === '2') {
+      suspendedCount++;
+      suspendedRial += Math.abs(net);
+      suspendedInvoices.push({
+        ...docEntry,
+        detailsText: docEntry.detailsText
+          ? `${docEntry.detailsText} · فاکتور تعلیقی (State = 2)`
+          : 'فاکتور تعلیقی (State = 2)',
+      });
+      continue;
+    }
+
     // Unmapped status MUST NOT enter confirmed sales totals
     if (st.isUnmapped) {
       unmappedOrNeedsReviewCount++;
@@ -4791,6 +4811,20 @@ export async function getSepidarDailyDashboard(params: {
     taxAndDutyRial += taxDuty;
     netSalesRial += net;
     confirmedInvoices.push(docEntry);
+
+    const settledCashPart = Math.max(0, net - remaining);
+    if (settledCashPart > 0) {
+      cashSalesCount++;
+      cashSalesRial += settledCashPart;
+      cashSalesInvoices.push({
+        ...docEntry,
+        amountRial: settledCashPart,
+        detailsText:
+          remaining > 0
+            ? `بخش فروش نقدی/تسویه‌شده از فاکتور خالص ${net.toLocaleString('fa-IR')} ریال (مانده اعتباری: ${remaining.toLocaleString('fa-IR')} ریال)`
+            : docEntry.detailsText,
+      });
+    }
 
     if (remaining > 0 || p.IsSettled === false) {
       unsettledInvoiceCount++;
@@ -5828,8 +5862,9 @@ export async function getSepidarDailyDashboard(params: {
 
     // Unmapped status codes (Sales, Receipts, Payments)
     for (const rec of daySales) {
+      const rawStateNorm = String(rec.rawStateCode ?? '').trim();
       const st = getStatusInfo('sale_state', rec.rawStateCode);
-      if (st.isUnmapped) {
+      if (st.isUnmapped && rawStateNorm !== '2') {
         addIssue(`unmapped:sale:${rec.id}`, {
           stagingId: rec.id,
           entityType: 'sale_invoice',
@@ -6069,10 +6104,14 @@ export async function getSepidarDailyDashboard(params: {
       discountRial,
       taxAndDutyRial,
       netSalesRial,
+      cashSalesCount,
+      cashSalesRial,
       returnsCount,
       returnsRial,
       cancelledCount,
       cancelledRial,
+      suspendedCount,
+      suspendedRial,
       creditSalesCount,
       creditSalesRial,
       creditDebtors,
@@ -6081,8 +6120,10 @@ export async function getSepidarDailyDashboard(params: {
       unmappedOrNeedsReviewCount,
       unmappedOrNeedsReviewRial,
       confirmedInvoices,
+      cashSalesInvoices,
       returnInvoices,
       cancelledInvoices,
+      suspendedInvoices,
       creditInvoices,
       unsettledInvoices,
       unmappedInvoices,
