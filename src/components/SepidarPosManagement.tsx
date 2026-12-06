@@ -49,6 +49,7 @@ import {
   formatSyncStartDateDualFa,
   gregorianToJalali,
   jalaliToGregorian,
+  matchesSepidarSearchQuery,
   type SepidarAuditLogItem,
   type SepidarDocumentTransferPreview,
   type SepidarEntityType,
@@ -345,6 +346,9 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
 
   // Modals & interactive selection
   const [inspectRecord, setInspectRecord] = useState<SepidarStagingRecord | null>(null);
+  const [inspectSearch, setInspectSearch] = useState('');
+  const [opsSearchText, setOpsSearchText] = useState('');
+  const [historySearchText, setHistorySearchText] = useState('');
   const [linkRecord, setLinkRecord] = useState<SepidarStagingRecord | null>(null);
   const [linkSearch, setLinkSearch] = useState('');
   const [selectedLinkErpId, setSelectedLinkErpId] = useState('');
@@ -367,6 +371,61 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
   const [allowDupWarnings, setAllowDupWarnings] = useState(false);
   const [transferNotes, setTransferNotes] = useState('');
   const [busyAction, setBusyAction] = useState(false);
+
+  useEffect(() => {
+    setInspectSearch('');
+  }, [inspectRecord]);
+
+  const filteredErrorsList = useMemo(() => {
+    if (!opsSearchText.trim()) return errorsList;
+    return errorsList.filter((err) =>
+      matchesSepidarSearchQuery(opsSearchText, [
+        err.errorCode,
+        err.errorMessage,
+        err.entityType,
+        err.sourceId,
+        err.severity,
+      ])
+    );
+  }, [errorsList, opsSearchText]);
+
+  const filteredTransferHistory = useMemo(() => {
+    if (!historySearchText.trim()) return transferData.history;
+    return transferData.history.filter((h) =>
+      matchesSepidarSearchQuery(
+        historySearchText,
+        [h.transferBatchId, h.entityType, h.transferScope, h.approvedBy, h.recordCount],
+        [h.totalAmountRial]
+      )
+    );
+  }, [transferData.history, historySearchText]);
+
+  const filteredImportedDocs = useMemo(() => {
+    if (!historySearchText.trim()) return transferData.importedDocuments;
+    return transferData.importedDocuments.filter((d) =>
+      matchesSepidarSearchQuery(
+        historySearchText,
+        [d.docNumber, d.sourceId, d.jalaliDate, d.docDate, d.approvedBy, SEPIDAR_ENTITY_LABELS_FA[d.docType]],
+        [d.netAmountRial]
+      )
+    );
+  }, [transferData.importedDocuments, historySearchText]);
+
+  const filteredAuditLogs = useMemo(() => {
+    if (!historySearchText.trim()) return transferData.auditLogs;
+    return transferData.auditLogs.filter((a) =>
+      matchesSepidarSearchQuery(historySearchText, [a.action, a.actorUsername, a.targetId])
+    );
+  }, [transferData.auditLogs, historySearchText]);
+
+  const filteredInspectPayloadLines = useMemo(() => {
+    if (!inspectRecord) return '';
+    const fullText = JSON.stringify(inspectRecord.payload, null, 2);
+    if (!inspectSearch.trim()) return fullText;
+    const lines = fullText.split('\n');
+    const matched = lines.filter((line) => matchesSepidarSearchQuery(inspectSearch, [line]));
+    return matched.length > 0 ? matched.join('\n') : '// هیچ فیلد یا مبلغی مطابق جستجو در این رکورد یافت نشد.';
+  }, [inspectRecord, inspectSearch]);
 
   const notify = useCallback((text: string, tone: 'success' | 'error' = 'success') => {
     setNotice({ text, tone });
@@ -1032,7 +1091,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                   <UnifiedSearchInput
                     value={searchText}
                     onChange={setSearchText}
-                    placeholder="جستجو بر اساس عنوان، کد، بارکد، شماره سند یا SourceID..."
+                    placeholder="جستجو بر اساس مبلغ (ریال)، عنوان، کد، بارکد، شماره سند یا SourceID..."
                   />
                   {(activeTab === 'master_queue' || activeTab === 'master_reconcile') && (
                     <select
@@ -1600,18 +1659,27 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
 
               {/* Error Logs */}
               <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
-                <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800">
+                <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
                   <h4 className="text-xs sm:text-sm font-black text-slate-900 dark:text-slate-100">
-                    گزارش خطاها، رکوردهای معیوب و مغایرت‌ها
+                    گزارش خطاها، رکوردهای معیوب و مغایرت‌ها ({filteredErrorsList.length.toLocaleString('fa-IR')})
                   </h4>
+                  <div className="w-full sm:w-80">
+                    <UnifiedSearchInput
+                      value={opsSearchText}
+                      onChange={setOpsSearchText}
+                      placeholder="جستجو بر اساس مبلغ (ریال)، کد خطا، SourceID یا شرح..."
+                    />
+                  </div>
                 </div>
                 <div className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {errorsList.length === 0 ? (
+                  {filteredErrorsList.length === 0 ? (
                     <div className="py-8 text-center text-xs text-slate-400">
-                      هیچ خطا یا مغایرت ثبت‌شده‌ای وجود ندارد.
+                      {opsSearchText.trim()
+                        ? 'هیچ خطا یا مغایرتی مطابق عبارت یا مبلغ جستجو‌شده یافت نشد.'
+                        : 'هیچ خطا یا مغایرت ثبت‌شده‌ای وجود ندارد.'}
                     </div>
                   ) : (
-                    errorsList.map((err) => (
+                    filteredErrorsList.map((err) => (
                       <div key={err.id} className="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
                         <div className="space-y-1">
                           <div className="flex flex-wrap items-center gap-2">
@@ -1657,10 +1725,25 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
           {/* SUBSECTION 10: TRANSFER HISTORY, IMPORTED DOCS & AUDIT LOGS */}
           {activeTab === 'transfer_history' && (
             <div className="space-y-4">
+              <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                <div className="flex-1">
+                  <UnifiedSearchInput
+                    value={historySearchText}
+                    onChange={setHistorySearchText}
+                    placeholder="جستجو بر اساس مبلغ (ریال)، شماره سند، شناسه دسته، SourceID یا تأییدکننده..."
+                  />
+                </div>
+                {historySearchText.trim() && (
+                  <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 shrink-0">
+                    {filteredTransferHistory.length.toLocaleString('fa-IR')} دسته · {filteredImportedDocs.length.toLocaleString('fa-IR')} سند تاییدشده · {filteredAuditLogs.length.toLocaleString('fa-IR')} ممیزی
+                  </div>
+                )}
+              </div>
+
               <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
                 <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800">
                   <h4 className="text-xs sm:text-sm font-black text-slate-900 dark:text-slate-100">
-                    سابقه تأییدها و انتقال به ERP ({transferData.history.length} دسته)
+                    سابقه تأییدها و انتقال به ERP ({filteredTransferHistory.length.toLocaleString('fa-IR')} دسته)
                   </h4>
                 </div>
                 <div className="overflow-x-auto">
@@ -1676,14 +1759,16 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                      {transferData.history.length === 0 ? (
+                      {filteredTransferHistory.length === 0 ? (
                         <tr>
                           <td colSpan={6} className="py-6 text-center text-slate-400">
-                            هنوز هیچ انتقالی تأیید نشده است.
+                            {historySearchText.trim()
+                              ? 'موردی مطابق جستجو در سابقه انتقال‌ها یافت نشد.'
+                              : 'هنوز هیچ انتقالی تأیید نشده است.'}
                           </td>
                         </tr>
                       ) : (
-                        transferData.history.map((h) => (
+                        filteredTransferHistory.map((h) => (
                           <tr key={h.id}>
                             <td className="py-2.5 px-3 font-mono">{h.transferBatchId}</td>
                             <td className="py-2.5 px-3 font-bold">
@@ -1708,7 +1793,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                     مخزن اسناد تاییدشده صندوق (v1 — بدون اثر خودکار روی انبار/خزانه)
                   </h4>
                   <span className="text-[11px] text-slate-500">
-                    {transferData.importedDocuments.length.toLocaleString('fa-IR')} سند
+                    {filteredImportedDocs.length.toLocaleString('fa-IR')} سند
                   </span>
                 </div>
                 <div className="overflow-x-auto">
@@ -1724,14 +1809,16 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                      {transferData.importedDocuments.length === 0 ? (
+                      {filteredImportedDocs.length === 0 ? (
                         <tr>
                           <td colSpan={6} className="py-6 text-center text-slate-400">
-                            سندی در مخزن اسناد تاییدشده ثبت نشده است.
+                            {historySearchText.trim()
+                              ? 'سندی مطابق جستجو در مخزن اسناد تاییدشده یافت نشد.'
+                              : 'سندی در مخزن اسناد تاییدشده ثبت نشده است.'}
                           </td>
                         </tr>
                       ) : (
-                        transferData.importedDocuments.map((d) => (
+                        filteredImportedDocs.map((d) => (
                           <tr key={d.id}>
                             <td className="py-2.5 px-3 font-bold">{SEPIDAR_ENTITY_LABELS_FA[d.docType]}</td>
                             <td className="py-2.5 px-3 font-mono">
@@ -1761,10 +1848,12 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                   </h4>
                 </div>
                 <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-80 overflow-y-auto">
-                  {transferData.auditLogs.length === 0 ? (
-                    <div className="py-6 text-center text-xs text-slate-400">سابقه‌ای ثبت نشده است.</div>
+                  {filteredAuditLogs.length === 0 ? (
+                    <div className="py-6 text-center text-xs text-slate-400">
+                      {historySearchText.trim() ? 'موردی مطابق جستجو در ممیزی یافت نشد.' : 'سابقه‌ای ثبت نشده است.'}
+                    </div>
                   ) : (
-                    transferData.auditLogs.map((a) => (
+                    filteredAuditLogs.map((a) => (
                       <div key={a.id} className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="font-mono font-bold text-slate-800 dark:text-slate-200">{a.action}</span>
@@ -1832,15 +1921,24 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
               </div>
             )}
 
-            <div>
-              <div className="font-bold text-slate-700 dark:text-slate-300 mb-1.5">
-                داده پاک‌سازی‌شده دریافتی از {inspectRecord.sourceDbName || SEPIDAR_DEFAULT_DB_NAME} (شماره حساب‌ها ماسک شده و فیلدهای حساس حذف شده‌اند):
+            <div className="space-y-2">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="font-bold text-slate-700 dark:text-slate-300">
+                  داده پاک‌سازی‌شده دریافتی از {inspectRecord.sourceDbName || SEPIDAR_DEFAULT_DB_NAME} (شماره حساب‌ها ماسک شده و فیلدهای حساس حذف شده‌اند):
+                </div>
+                <div className="w-full sm:w-64">
+                  <UnifiedSearchInput
+                    value={inspectSearch}
+                    onChange={setInspectSearch}
+                    placeholder="جستجوی مبلغ (ریال) یا فیلد..."
+                  />
+                </div>
               </div>
               <pre
                 dir="ltr"
                 className="p-3 rounded-xl bg-slate-950 text-slate-200 text-[11px] font-mono overflow-x-auto max-h-80"
               >
-                {JSON.stringify(inspectRecord.payload, null, 2)}
+                {filteredInspectPayloadLines}
               </pre>
             </div>
           </div>

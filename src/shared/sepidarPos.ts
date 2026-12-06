@@ -1190,16 +1190,24 @@ export function sanitizeSepidarPayload(
       rawStateCode = cleanOptionalString(clean.State, 32);
       rawTypeCode = cleanOptionalString(clean.Type, 32);
       rawVoucherTypeCode = cleanOptionalString(clean.VoucherType, 32);
-      clean.Cash = toRialInteger(clean.Cash ?? clean.CashAmount);
+      const hasCashCol = raw.Cash !== undefined || raw.CashAmount !== undefined;
+      const hasTotalCol = raw.Total !== undefined || raw.Amount !== undefined;
+      if (hasCashCol) {
+        clean.Cash = toRialInteger(clean.Cash ?? clean.CashAmount);
+      } else {
+        delete clean.Cash;
+      }
       if (clean.CashAmount !== undefined) clean.CashAmount = toRialInteger(clean.CashAmount);
       if (clean.POSAmount !== undefined) clean.POSAmount = toRialInteger(clean.POSAmount);
       if (clean.BankAmount !== undefined) clean.BankAmount = toRialInteger(clean.BankAmount);
       if (clean.DraftAmount !== undefined) clean.DraftAmount = toRialInteger(clean.DraftAmount);
       clean.CashDiscount = toRialInteger(clean.CashDiscount);
-      clean.Total = toRialInteger(clean.Total ?? clean.Amount);
+      if (hasTotalCol) {
+        clean.Total = toRialInteger(clean.Total ?? clean.Amount);
+      } else {
+        delete clean.Total;
+      }
       if (clean.Amount !== undefined) clean.Amount = toRialInteger(clean.Amount);
-      totalAmountRial = clean.Total;
-      netAmountRial = clean.Total;
       clean.PosItems = Array.isArray(raw.PosItems)
         ? raw.PosItems.filter((x) => x && typeof x === 'object')
             .slice(0, 100)
@@ -1228,6 +1236,16 @@ export function sanitizeSepidarPayload(
           c.Amount = toRialInteger(c.Amount);
           return c;
         });
+      const posSum = clean.PosItems.reduce((acc: number, it: any) => acc + toRialInteger(it?.Amount), 0);
+      const bankSum = clean.BankReceiptItems.reduce((acc: number, it: any) => acc + toRialInteger(it?.Amount), 0);
+      const derivedPartsSum =
+        toRialInteger(clean.Cash ?? clean.CashAmount) +
+        (clean.PosItems.length > 0 ? posSum : toRialInteger(clean.POSAmount)) +
+        (clean.BankReceiptItems.length > 0 ? bankSum : toRialInteger(clean.BankAmount)) +
+        toRialInteger(clean.DraftAmount);
+      const effectiveTotal = hasTotalCol ? toRialInteger(clean.Total ?? clean.Amount) : derivedPartsSum;
+      totalAmountRial = effectiveTotal;
+      netAmountRial = effectiveTotal;
       clean.Settlements = Array.isArray(raw.Settlements)
         ? raw.Settlements.filter((s) => s && typeof s === 'object')
             .slice(0, 100)
@@ -1264,15 +1282,30 @@ export function sanitizeSepidarPayload(
       rawStateCode = cleanOptionalString(clean.State, 32);
       rawTypeCode = cleanOptionalString(clean.Type, 32);
       rawVoucherTypeCode = cleanOptionalString(clean.VoucherType, 32);
-      clean.Cash = toRialInteger(clean.Cash ?? clean.CashAmount);
+      const hasCashCol = raw.Cash !== undefined || raw.CashAmount !== undefined;
+      const hasTotalCol = raw.Total !== undefined || raw.Amount !== undefined;
+      if (hasCashCol) {
+        clean.Cash = toRialInteger(clean.Cash ?? clean.CashAmount);
+      } else {
+        delete clean.Cash;
+      }
       if (clean.CashAmount !== undefined) clean.CashAmount = toRialInteger(clean.CashAmount);
       if (clean.DraftAmount !== undefined) clean.DraftAmount = toRialInteger(clean.DraftAmount);
       if (clean.ChequeAmount !== undefined) clean.ChequeAmount = toRialInteger(clean.ChequeAmount);
       clean.CashDiscount = toRialInteger(clean.CashDiscount);
-      clean.Total = toRialInteger(clean.Total ?? clean.Amount);
+      if (hasTotalCol) {
+        clean.Total = toRialInteger(clean.Total ?? clean.Amount);
+      } else {
+        delete clean.Total;
+      }
       if (clean.Amount !== undefined) clean.Amount = toRialInteger(clean.Amount);
-      totalAmountRial = clean.Total;
-      netAmountRial = clean.Total;
+      const derivedPayTotal = hasTotalCol
+        ? toRialInteger(clean.Total ?? clean.Amount)
+        : toRialInteger(clean.Cash ?? clean.CashAmount) +
+          toRialInteger(clean.DraftAmount) +
+          toRialInteger(clean.ChequeAmount);
+      totalAmountRial = derivedPayTotal;
+      netAmountRial = derivedPayTotal;
       // Aux ChequeItems / DraftItems discovered dynamically at SQL Server runtime — strip any forbidden keys
       const sanitizeAux = (arr: unknown): Record<string, unknown>[] => {
         if (!Array.isArray(arr)) return [];
@@ -1320,6 +1353,68 @@ export function sanitizeSepidarPayload(
     netAmountRial,
     payload: clean,
   };
+}
+
+/**
+ * Normalizes Persian/Arabic digits and Arabic letters (ي/ك) to canonical search form.
+ */
+export function normalizeSepidarSearchText(input: unknown): string {
+  return String(input ?? '')
+    .replace(/[۰-۹]/g, (ch) => String(ch.charCodeAt(0) - 0x06f0))
+    .replace(/[٠-٩]/g, (ch) => String(ch.charCodeAt(0) - 0x0660))
+    .replace(/ي/g, 'ی')
+    .replace(/ك/g, 'ک')
+    .trim()
+    .toLowerCase();
+}
+
+/**
+ * Extracts a pure digit sequence from a user search query if it looks like an amount
+ * (tolerates Persian/Arabic digits, commas, spaces, +/- signs, and optional "ریال"/"rial").
+ */
+export function extractSearchAmountDigits(query: string): string | null {
+  const normalized = normalizeSepidarSearchText(query)
+    .replace(/ریال|rial/gi, '')
+    .replace(/[,٬،_\s+\-]/g, '');
+  if (!normalized || !/^\d+$/.test(normalized)) return null;
+  return normalized;
+}
+
+/**
+ * Matches a search query against text fields AND Rial numeric amounts (with comma & Persian-digit support).
+ */
+export function matchesSepidarSearchQuery(
+  query: string,
+  texts: Array<string | number | null | undefined>,
+  amountsRial?: Array<number | null | undefined>
+): boolean {
+  const normQ = normalizeSepidarSearchText(query);
+  if (!normQ) return true;
+
+  for (const t of texts) {
+    if (t === null || t === undefined) continue;
+    const normT = normalizeSepidarSearchText(t);
+    if (normT && normT.includes(normQ)) return true;
+  }
+
+  const amountDigits = extractSearchAmountDigits(query);
+  if (amountDigits) {
+    if (Array.isArray(amountsRial)) {
+      for (const amt of amountsRial) {
+        if (amt === null || amt === undefined || !Number.isFinite(amt)) continue;
+        const absStr = String(Math.abs(Math.round(amt)));
+        if (absStr.includes(amountDigits)) return true;
+      }
+    }
+    // Also match numeric substrings inside text values (e.g. formatted amounts in descriptions or doc numbers)
+    for (const t of texts) {
+      if (t === null || t === undefined) continue;
+      const textDigits = normalizeSepidarSearchText(t).replace(/[,٬،_\s]/g, '');
+      if (textDigits.includes(amountDigits)) return true;
+    }
+  }
+
+  return false;
 }
 
 /**

@@ -38,9 +38,11 @@ import {
   analyzeSepidarItemPayload,
   extractJalaliDateInfo,
   extractReceiptChannelBreakdown,
+  extractSearchAmountDigits,
   getSepidarEntityGroup,
   isSepidarEntityType,
   maskSensitiveAccountNumber,
+  normalizeSepidarSearchText,
   normalizeSyncStartDate,
   sanitizeSepidarPayload,
   toRialInteger,
@@ -3420,12 +3422,48 @@ export async function listSepidarStagingRecords(params: {
   }
 
   if (params.search && params.search.trim()) {
-    const q = `%${params.search.trim()}%`;
-    conditions.push(
-      `(source_id ILIKE $${idx} OR COALESCE(doc_number, '') ILIKE $${idx} OR COALESCE(payload_json->>'Title', '') ILIKE $${idx} OR COALESCE(payload_json->>'Code', '') ILIKE $${idx} OR COALESCE(payload_json->>'BarCode', '') ILIKE $${idx} OR COALESCE(payload_json->>'Barcode', '') ILIKE $${idx} OR COALESCE(payload_json->>'Name', '') ILIKE $${idx} OR COALESCE(payload_json->>'LastName', '') ILIKE $${idx} OR COALESCE(payload_json->>'PartyRealName', '') ILIKE $${idx})`
-    );
+    const rawSearch = params.search.trim();
+    const normSearch = normalizeSepidarSearchText(rawSearch);
+    const q = `%${normSearch || rawSearch}%`;
+    const searchClauses: string[] = [
+      `source_id ILIKE $${idx}`,
+      `COALESCE(doc_number, '') ILIKE $${idx}`,
+      `COALESCE(payload_json->>'Title', '') ILIKE $${idx}`,
+      `COALESCE(payload_json->>'Code', '') ILIKE $${idx}`,
+      `COALESCE(payload_json->>'BarCode', '') ILIKE $${idx}`,
+      `COALESCE(payload_json->>'Barcode', '') ILIKE $${idx}`,
+      `COALESCE(payload_json->>'Name', '') ILIKE $${idx}`,
+      `COALESCE(payload_json->>'LastName', '') ILIKE $${idx}`,
+      `COALESCE(payload_json->>'PartyRealName', '') ILIKE $${idx}`,
+      `COALESCE(payload_json->>'OtherPartyName', '') ILIKE $${idx}`,
+      `COALESCE(payload_json->>'PartyPhone', '') ILIKE $${idx}`,
+      `COALESCE(payload_json->>'Description', '') ILIKE $${idx}`,
+    ];
     values.push(q);
     idx++;
+
+    // Also match Rial amounts (supports Persian/English digits, comma separators, and optional "ریال")
+    const amountDigits = extractSearchAmountDigits(rawSearch);
+    if (amountDigits) {
+      const digitPattern = `%${amountDigits}%`;
+      searchClauses.push(
+        `CAST(ABS(COALESCE(net_amount_rial, 0)) AS TEXT) LIKE $${idx}`,
+        `CAST(ABS(COALESCE(total_amount_rial, 0)) AS TEXT) LIKE $${idx}`,
+        `COALESCE(payload_json->>'Total', '') LIKE $${idx}`,
+        `COALESCE(payload_json->>'Cash', '') LIKE $${idx}`,
+        `COALESCE(payload_json->>'TotalNetPrice', '') LIKE $${idx}`,
+        `COALESCE(payload_json->>'TotalPrice', '') LIKE $${idx}`,
+        `COALESCE(payload_json->>'RemainingPrice', '') LIKE $${idx}`,
+        `COALESCE(payload_json->>'SalePrice', '') LIKE $${idx}`,
+        `COALESCE(payload_json->>'PurchasePrice', '') LIKE $${idx}`,
+        `EXISTS (SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(payload_json->'PosItems') = 'array' THEN payload_json->'PosItems' ELSE '[]'::jsonb END) elem WHERE COALESCE(elem->>'Amount', '') LIKE $${idx})`,
+        `EXISTS (SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(payload_json->'BankReceiptItems') = 'array' THEN payload_json->'BankReceiptItems' ELSE '[]'::jsonb END) elem WHERE COALESCE(elem->>'Amount', '') LIKE $${idx})`
+      );
+      values.push(digitPattern);
+      idx++;
+    }
+
+    conditions.push(`(${searchClauses.join(' OR ')})`);
   }
 
   const whereSql = conditions.join(' AND ');
@@ -4443,6 +4481,24 @@ export async function getSepidarDailyDashboard(params: {
   const receiptDocNumberCounts = new Map<string, SepidarStagingRecord[]>();
   const todayCashReceiptsByBox = new Map<string, { total: number; count: number; docs: SepidarDailyDrilldownDoc[] }>();
 
+  const isReceiptHeaderTotalMissing = (p: Record<string, any>, moneyPartsSum: number): boolean => {
+    if (p.Total === undefined && p.Amount === undefined) return true;
+    const rawHeader = toRialInteger(p.Total ?? p.Amount);
+    // Detect rows synced by earlier Windows agent builds where allowlist.mjs omitted Total/Cash
+    if (
+      rawHeader === 0 &&
+      moneyPartsSum > 0 &&
+      p.Amount === undefined &&
+      p.CashAmount === undefined &&
+      p.POSAmount === undefined &&
+      p.BankAmount === undefined &&
+      toRialInteger(p.Cash ?? p.CashAmount) === 0
+    ) {
+      return true;
+    }
+    return false;
+  };
+
   for (const rec of dayReceipts) {
     const p = rec.payload || {};
     if (rec.docNumber) {
@@ -4455,7 +4511,16 @@ export async function getSepidarDailyDashboard(params: {
     const cid = resolveDocCashId(p);
     const cashKey = cid || 'unassigned';
     const cashTitle = cid ? cashLookup.get(cid) || `صندوق #${cid}` : 'صندوق نامشخص';
-    const totalRial = toRialInteger(p.Total ?? p.Amount ?? rec.netAmountRial);
+    const preBreakdown = extractReceiptChannelBreakdown(p);
+    const preMoneyPartsSum =
+      preBreakdown.cashRial +
+      preBreakdown.posCardRial +
+      preBreakdown.bankTransferRial +
+      toRialInteger(p.DraftAmount);
+    const headerMissing = isReceiptHeaderTotalMissing(p, preMoneyPartsSum);
+    const totalRial = headerMissing
+      ? preMoneyPartsSum
+      : toRialInteger(p.Total ?? p.Amount ?? rec.netAmountRial);
     const st = getStatusInfo('receipt_state', rec.rawStateCode);
 
     const baseDoc: SepidarDailyDrilldownDoc = {
@@ -4949,68 +5014,105 @@ export async function getSepidarDailyDashboard(params: {
     }
   }
 
+  // Filter out cancelled/draft/ignored receipts before running receipt integrity checks
+  const activeDayReceipts = dayReceipts.filter((rec) => {
+    const st = getStatusInfo('receipt_state', rec.rawStateCode);
+    return st.meaning !== 'cancelled' && st.meaning !== 'draft' && st.meaning !== 'ignored';
+  });
+  const anyReceiptHasHeaderTotal = activeDayReceipts.some(
+    (rec) => toRialInteger(rec.payload?.Total ?? rec.payload?.Amount) > 0
+  );
+
   // Control 2: مبلغ کل دریافت در برابر مجموع اجزای نقدی، کارت‌خوان و بانکی همان دریافت
   {
-    if (dayReceipts.length === 0) {
+    if (activeDayReceipts.length === 0) {
       controlChecks.push({
         id: 'receipt_total_vs_parts',
         title: '۲. مبلغ کل دریافت در برابر مجموع اجزای نقدی، کارت‌خوان و بانکی',
         status: 'not_checkable',
         discrepancyCount: 0,
         discrepancyAmountRial: null,
-        summary: 'برای این تاریخ سند دریافتی در staging ثبت نشده است.',
+        summary: 'برای این تاریخ سند دریافت فعالی در staging ثبت نشده است.',
         probableCause: 'سند دریافتی برای این روز وجود ندارد یا هنوز همگام‌سازی نشده است.',
         records: [],
       });
     } else {
-      const badRows: SepidarDailyControlCheckRecord[] = [];
-      let absDiffSum = 0;
-      for (const rec of dayReceipts) {
+      const missingHeaderReceipts = activeDayReceipts.filter((rec) => {
         const p = rec.payload || {};
-        const headerTotal = toRialInteger(p.Total ?? p.Amount);
         const bd = extractReceiptChannelBreakdown(p);
-        const partsSum = bd.cashRial + bd.posCardRial + bd.bankTransferRial + bd.otherIdentifiedRial;
-        const diff = headerTotal - partsSum;
-        if (diff !== 0) {
-          absDiffSum += Math.abs(diff);
-          badRows.push({
-            stagingId: rec.id,
-            entityType: 'receipt',
-            sourceId: rec.sourceId,
-            docNumber: rec.docNumber,
-            label: `دریافت #${rec.docNumber || rec.sourceId}`,
-            expectedRial: partsSum,
-            actualRial: headerTotal,
-            diffRial: diff,
-            reason: `مبلغ کل دریافت (${headerTotal.toLocaleString('fa-IR')}) با جمع اجزا (نقد ${bd.cashRial.toLocaleString('fa-IR')} + کارت‌خوان ${bd.posCardRial.toLocaleString('fa-IR')} + بانک ${bd.bankTransferRial.toLocaleString('fa-IR')}${bd.otherIdentifiedRial ? ` + سایر ${bd.otherIdentifiedRial.toLocaleString('fa-IR')}` : ''}) اختلاف دارد.`,
-          });
-        }
-      }
-      controlChecks.push({
-        id: 'receipt_total_vs_parts',
-        title: '۲. مبلغ کل دریافت در برابر مجموع اجزای نقدی، کارت‌خوان و بانکی',
-        status: badRows.length > 0 ? 'discrepancy' : 'ok',
-        discrepancyCount: badRows.length,
-        discrepancyAmountRial: badRows.length > 0 ? absDiffSum : 0,
-        summary:
-          badRows.length > 0
-            ? `${badRows.length.toLocaleString('fa-IR')} سند دریافت دارای اختلاف بین مبلغ کل و مجموع اجزای پرداخت است.`
-            : `همه ${dayReceipts.length.toLocaleString('fa-IR')} سند دریافت با مجموع اجزای خود تطابق دارند.`,
-        probableCause:
-          badRows.length > 0
-            ? 'احتمال وجود روش پرداخت جدید (چک/بن/تخفیف نقدی) خارج از ردیف‌های استاندارد یا دریافت ناقص ردیف‌های زیرمجموعه.'
-            : 'تطابق کامل برقرار است.',
-        records: badRows,
+        const moneyParts = bd.cashRial + bd.posCardRial + bd.bankTransferRial + toRialInteger(p.DraftAmount);
+        return isReceiptHeaderTotalMissing(p, moneyParts);
       });
+
+      if (!anyReceiptHasHeaderTotal && missingHeaderReceipts.length > 0) {
+        controlChecks.push({
+          id: 'receipt_total_vs_parts',
+          title: '۲. مبلغ کل دریافت در برابر مجموع اجزای نقدی، کارت‌خوان و بانکی',
+          status: 'not_checkable',
+          discrepancyCount: 0,
+          discrepancyAmountRial: null,
+          summary: `ستون‌های مبلغ سربرگ (Total / Cash) برای ${missingHeaderReceipts.length.toLocaleString('fa-IR')} سند دریافت در همگام‌سازی قبلی دریافت نشده‌اند؛ این موضوع مغایرت صندوق نیست.`,
+          probableCause:
+            'فایل allowlist.mjs سرویس ویندوز در نسخه قبلی ستون‌های Total و Cash جدول POS.Receipt را نمی‌خواند. پس از به‌روزرسانی allowlist.mjs و اجرای یک همگام‌سازی مجدد (Backfill)، این کنترل به‌صورت خودکار کامل می‌شود.',
+          records: [],
+        });
+      } else {
+        const badRows: SepidarDailyControlCheckRecord[] = [];
+        let absDiffSum = 0;
+        for (const rec of activeDayReceipts) {
+          const p = rec.payload || {};
+          const bd = extractReceiptChannelBreakdown(p);
+          const cashDiscount = toRialInteger(p.CashDiscount);
+          const moneyPartsSum =
+            bd.cashRial + bd.posCardRial + bd.bankTransferRial + toRialInteger(p.DraftAmount);
+          const withDiscountSum = moneyPartsSum + cashDiscount;
+          if (isReceiptHeaderTotalMissing(p, moneyPartsSum)) continue;
+          const headerTotal = toRialInteger(p.Total ?? p.Amount);
+          // Sepidar Total may either equal pure money parts OR money parts + CashDiscount depending on configuration
+          const matchesMoneyParts = headerTotal === moneyPartsSum;
+          const matchesWithDiscount = cashDiscount > 0 && headerTotal === withDiscountSum;
+          if (!matchesMoneyParts && !matchesWithDiscount) {
+            const diff = headerTotal - moneyPartsSum;
+            absDiffSum += Math.abs(diff);
+            badRows.push({
+              stagingId: rec.id,
+              entityType: 'receipt',
+              sourceId: rec.sourceId,
+              docNumber: rec.docNumber,
+              label: `دریافت #${rec.docNumber || rec.sourceId}`,
+              expectedRial: moneyPartsSum,
+              actualRial: headerTotal,
+              diffRial: diff,
+              reason: `مبلغ کل دریافت (${headerTotal.toLocaleString('fa-IR')}) با جمع اجزا (نقد ${bd.cashRial.toLocaleString('fa-IR')} + کارت‌خوان ${bd.posCardRial.toLocaleString('fa-IR')} + بانک ${bd.bankTransferRial.toLocaleString('fa-IR')}${bd.otherIdentifiedRial ? ` + سایر ${bd.otherIdentifiedRial.toLocaleString('fa-IR')}` : ''}) اختلاف دارد.`,
+            });
+          }
+        }
+        controlChecks.push({
+          id: 'receipt_total_vs_parts',
+          title: '۲. مبلغ کل دریافت در برابر مجموع اجزای نقدی، کارت‌خوان و بانکی',
+          status: badRows.length > 0 ? 'discrepancy' : 'ok',
+          discrepancyCount: badRows.length,
+          discrepancyAmountRial: badRows.length > 0 ? absDiffSum : 0,
+          summary:
+            badRows.length > 0
+              ? `${badRows.length.toLocaleString('fa-IR')} سند دریافت دارای اختلاف بین مبلغ کل و مجموع اجزای پرداخت است.`
+              : `همه ${activeDayReceipts.length.toLocaleString('fa-IR')} سند دریافت با مجموع اجزای خود تطابق دارند.`,
+          probableCause:
+            badRows.length > 0
+              ? 'احتمال وجود روش پرداخت خارج از ردیف‌های استاندارد (مانند چک/بن) یا دریافت ناقص یکی از ردیف‌های زیرمجموعه.'
+              : 'تطابق کامل برقرار است.',
+          records: badRows,
+        });
+      }
     }
   }
 
   // Control 3: مبلغ ردیف کارت‌خوان در برابر مبلغ دریافت ثبت‌شده برای آن
   {
-    const receiptsWithPosHeader = dayReceipts.filter(
+    const receiptsWithPosHeader = activeDayReceipts.filter(
       (r) => r.payload?.POSAmount !== undefined && r.payload?.POSAmount !== null
     );
-    const receiptsWithPosItems = dayReceipts.filter(
+    const receiptsWithPosItems = activeDayReceipts.filter(
       (r) => Array.isArray(r.payload?.PosItems) && r.payload.PosItems.length > 0
     );
     if (receiptsWithPosHeader.length === 0 && receiptsWithPosItems.length === 0) {
@@ -5025,54 +5127,74 @@ export async function getSepidarDailyDashboard(params: {
         records: [],
       });
     } else if (receiptsWithPosHeader.length === 0) {
-      // POSAmount header column is not present in this Sepidar schema -> verify PosItems vs non-cash/non-bank remainder when receipt is pure POS or mixed
-      const badRows: SepidarDailyControlCheckRecord[] = [];
-      let absDiffSum = 0;
-      for (const rec of receiptsWithPosItems) {
-        const p = rec.payload || {};
-        const posItemsSum = (p.PosItems as Array<any>).reduce((s, it) => s + toRialInteger(it.Amount), 0);
-        const bankItemsSum = (Array.isArray(p.BankReceiptItems) ? p.BankReceiptItems : []).reduce(
-          (s: number, it: any) => s + toRialInteger(it.Amount),
-          0
-        );
-        const expectedPosFromHeader =
-          toRialInteger(p.Total ?? p.Amount) -
-          toRialInteger(p.Cash ?? p.CashAmount) -
-          bankItemsSum -
-          toRialInteger(p.CashDiscount) -
-          toRialInteger(p.DraftAmount);
-        const diff = posItemsSum - expectedPosFromHeader;
-        if (diff !== 0) {
-          absDiffSum += Math.abs(diff);
-          badRows.push({
-            stagingId: rec.id,
-            entityType: 'receipt',
-            sourceId: rec.sourceId,
-            docNumber: rec.docNumber,
-            label: `دریافت #${rec.docNumber || rec.sourceId}`,
-            expectedRial: expectedPosFromHeader,
-            actualRial: posItemsSum,
-            diffRial: diff,
-            reason: `جمع ردیف‌های کارت‌خوان (${posItemsSum.toLocaleString('fa-IR')}) با سهم کارت‌خوان سند دریافت (${expectedPosFromHeader.toLocaleString('fa-IR')}) برابر نیست.`,
-          });
+      // POSAmount header column does not exist in standard Sepidar POS.Receipt schema
+      if (!anyReceiptHasHeaderTotal) {
+        controlChecks.push({
+          id: 'pos_item_vs_receipt_pos',
+          title: '۳. مبلغ ردیف کارت‌خوان در برابر مبلغ دریافت کارت‌خوان ثبت‌شده',
+          status: 'not_checkable',
+          discrepancyCount: 0,
+          discrepancyAmountRial: null,
+          summary: `${receiptsWithPosItems.length.toLocaleString('fa-IR')} سند کارت‌خوان دریافت شده اما ستون‌های مبلغ سربرگ (Total / Cash) هنوز از POS.Receipt همگام‌سازی نشده‌اند؛ این مورد مغایرت ثبت صندوق نیست.`,
+          probableCause:
+            'در دیتابیس سپیدار ستون مجزای POSAmount در سربرگ وجود ندارد و مبلغ کارت‌خوان از تفاضل Total و سایر اجزا کنترل می‌شود. پس از به‌روزرسانی allowlist.mjs در سرویس ویندوز و همگام‌سازی مجدد، کنترل تطبیق کامل می‌شود.',
+          records: [],
+        });
+      } else {
+        const badRows: SepidarDailyControlCheckRecord[] = [];
+        let absDiffSum = 0;
+        for (const rec of receiptsWithPosItems) {
+          const p = rec.payload || {};
+          const posItemsSum = (p.PosItems as Array<any>).reduce((s, it) => s + toRialInteger(it.Amount), 0);
+          const bankItemsSum = (Array.isArray(p.BankReceiptItems) ? p.BankReceiptItems : []).reduce(
+            (s: number, it: any) => s + toRialInteger(it.Amount),
+            0
+          );
+          const cashVal = toRialInteger(p.Cash ?? p.CashAmount);
+          const draftVal = toRialInteger(p.DraftAmount);
+          const cashDiscount = toRialInteger(p.CashDiscount);
+          const moneyPartsSum = cashVal + posItemsSum + bankItemsSum + draftVal;
+          if (isReceiptHeaderTotalMissing(p, moneyPartsSum)) continue;
+
+          const headerTotal = toRialInteger(p.Total ?? p.Amount);
+          const expectedWithoutDiscount = headerTotal - cashVal - bankItemsSum - draftVal;
+          const expectedWithDiscount = expectedWithoutDiscount - cashDiscount;
+          const matches =
+            posItemsSum === expectedWithoutDiscount ||
+            (cashDiscount > 0 && posItemsSum === expectedWithDiscount);
+          if (!matches) {
+            const diff = posItemsSum - expectedWithoutDiscount;
+            absDiffSum += Math.abs(diff);
+            badRows.push({
+              stagingId: rec.id,
+              entityType: 'receipt',
+              sourceId: rec.sourceId,
+              docNumber: rec.docNumber,
+              label: `دریافت #${rec.docNumber || rec.sourceId}`,
+              expectedRial: expectedWithoutDiscount,
+              actualRial: posItemsSum,
+              diffRial: diff,
+              reason: `جمع ردیف‌های کارت‌خوان (${posItemsSum.toLocaleString('fa-IR')}) با سهم کارت‌خوان سند دریافت (${expectedWithoutDiscount.toLocaleString('fa-IR')}) برابر نیست.`,
+            });
+          }
         }
+        controlChecks.push({
+          id: 'pos_item_vs_receipt_pos',
+          title: '۳. مبلغ ردیف کارت‌خوان در برابر مبلغ دریافت کارت‌خوان ثبت‌شده',
+          status: badRows.length > 0 ? 'discrepancy' : 'ok',
+          discrepancyCount: badRows.length,
+          discrepancyAmountRial: badRows.length > 0 ? absDiffSum : 0,
+          summary:
+            badRows.length > 0
+              ? `${badRows.length.toLocaleString('fa-IR')} سند دریافت دارای اختلاف در ردیف کارت‌خوان است.`
+              : `${receiptsWithPosItems.length.toLocaleString('fa-IR')} سند کارت‌خوان با مبلغ دریافت متناظر تطابق دارد.`,
+          probableCause:
+            badRows.length > 0
+              ? 'اختلاف بین ردیف ReceiptPOSItem و مبلغ ثبت‌شده در سربرگ دریافت یا ثبت ناقص ردیف POS.'
+              : 'تطابق کامل برقرار است.',
+          records: badRows,
+        });
       }
-      controlChecks.push({
-        id: 'pos_item_vs_receipt_pos',
-        title: '۳. مبلغ ردیف کارت‌خوان در برابر مبلغ دریافت کارت‌خوان ثبت‌شده',
-        status: badRows.length > 0 ? 'discrepancy' : 'ok',
-        discrepancyCount: badRows.length,
-        discrepancyAmountRial: badRows.length > 0 ? absDiffSum : 0,
-        summary:
-          badRows.length > 0
-            ? `${badRows.length.toLocaleString('fa-IR')} سند دریافت دارای اختلاف در ردیف کارت‌خوان است.`
-            : `${receiptsWithPosItems.length.toLocaleString('fa-IR')} سند کارت‌خوان با مبلغ دریافت متناظر تطابق دارد.`,
-        probableCause:
-          badRows.length > 0
-            ? 'اختلاف بین ردیف ReceiptPOSItem و مبلغ ثبت‌شده در سربرگ دریافت یا ثبت ناقص ردیف POS.'
-            : 'تطابق کامل برقرار است.',
-        records: badRows,
-      });
     } else {
       const badRows: SepidarDailyControlCheckRecord[] = [];
       let absDiffSum = 0;
@@ -5122,10 +5244,10 @@ export async function getSepidarDailyDashboard(params: {
 
   // Control 4: مبلغ ردیف بانکی در برابر مبلغ دریافت بانکی ثبت‌شده
   {
-    const receiptsWithBankHeader = dayReceipts.filter(
+    const receiptsWithBankHeader = activeDayReceipts.filter(
       (r) => r.payload?.BankAmount !== undefined && r.payload?.BankAmount !== null
     );
-    const receiptsWithBankItems = dayReceipts.filter(
+    const receiptsWithBankItems = activeDayReceipts.filter(
       (r) => Array.isArray(r.payload?.BankReceiptItems) && r.payload.BankReceiptItems.length > 0
     );
     if (receiptsWithBankHeader.length === 0 && receiptsWithBankItems.length === 0) {
@@ -5140,53 +5262,73 @@ export async function getSepidarDailyDashboard(params: {
         records: [],
       });
     } else if (receiptsWithBankHeader.length === 0) {
-      const badRows: SepidarDailyControlCheckRecord[] = [];
-      let absDiffSum = 0;
-      for (const rec of receiptsWithBankItems) {
-        const p = rec.payload || {};
-        const bankItemsSum = (p.BankReceiptItems as Array<any>).reduce((s, it) => s + toRialInteger(it.Amount), 0);
-        const posItemsSum = (Array.isArray(p.PosItems) ? p.PosItems : []).reduce(
-          (s: number, it: any) => s + toRialInteger(it.Amount),
-          0
-        );
-        const expectedBankFromHeader =
-          toRialInteger(p.Total ?? p.Amount) -
-          toRialInteger(p.Cash ?? p.CashAmount) -
-          posItemsSum -
-          toRialInteger(p.CashDiscount) -
-          toRialInteger(p.DraftAmount);
-        const diff = bankItemsSum - expectedBankFromHeader;
-        if (diff !== 0) {
-          absDiffSum += Math.abs(diff);
-          badRows.push({
-            stagingId: rec.id,
-            entityType: 'receipt',
-            sourceId: rec.sourceId,
-            docNumber: rec.docNumber,
-            label: `دریافت #${rec.docNumber || rec.sourceId}`,
-            expectedRial: expectedBankFromHeader,
-            actualRial: bankItemsSum,
-            diffRial: diff,
-            reason: `جمع ردیف‌های بانکی (${bankItemsSum.toLocaleString('fa-IR')}) با سهم بانکی سند دریافت (${expectedBankFromHeader.toLocaleString('fa-IR')}) برابر نیست.`,
-          });
+      if (!anyReceiptHasHeaderTotal) {
+        controlChecks.push({
+          id: 'bank_item_vs_receipt_bank',
+          title: '۴. مبلغ ردیف بانکی در برابر مبلغ دریافت بانکی ثبت‌شده',
+          status: 'not_checkable',
+          discrepancyCount: 0,
+          discrepancyAmountRial: null,
+          summary: `${receiptsWithBankItems.length.toLocaleString('fa-IR')} سند واریز بانکی دریافت شده اما ستون‌های مبلغ سربرگ (Total / Cash) هنوز همگام‌سازی نشده‌اند.`,
+          probableCause:
+            'پس از به‌روزرسانی allowlist.mjs در سرویس ویندوز و همگام‌سازی مجدد، کنترل تطبیق بانکی با سربرگ فعال می‌شود.',
+          records: [],
+        });
+      } else {
+        const badRows: SepidarDailyControlCheckRecord[] = [];
+        let absDiffSum = 0;
+        for (const rec of receiptsWithBankItems) {
+          const p = rec.payload || {};
+          const bankItemsSum = (p.BankReceiptItems as Array<any>).reduce((s, it) => s + toRialInteger(it.Amount), 0);
+          const posItemsSum = (Array.isArray(p.PosItems) ? p.PosItems : []).reduce(
+            (s: number, it: any) => s + toRialInteger(it.Amount),
+            0
+          );
+          const cashVal = toRialInteger(p.Cash ?? p.CashAmount);
+          const draftVal = toRialInteger(p.DraftAmount);
+          const cashDiscount = toRialInteger(p.CashDiscount);
+          const moneyPartsSum = cashVal + posItemsSum + bankItemsSum + draftVal;
+          if (isReceiptHeaderTotalMissing(p, moneyPartsSum)) continue;
+
+          const headerTotal = toRialInteger(p.Total ?? p.Amount);
+          const expectedWithoutDiscount = headerTotal - cashVal - posItemsSum - draftVal;
+          const expectedWithDiscount = expectedWithoutDiscount - cashDiscount;
+          const matches =
+            bankItemsSum === expectedWithoutDiscount ||
+            (cashDiscount > 0 && bankItemsSum === expectedWithDiscount);
+          if (!matches) {
+            const diff = bankItemsSum - expectedWithoutDiscount;
+            absDiffSum += Math.abs(diff);
+            badRows.push({
+              stagingId: rec.id,
+              entityType: 'receipt',
+              sourceId: rec.sourceId,
+              docNumber: rec.docNumber,
+              label: `دریافت #${rec.docNumber || rec.sourceId}`,
+              expectedRial: expectedWithoutDiscount,
+              actualRial: bankItemsSum,
+              diffRial: diff,
+              reason: `جمع ردیف‌های بانکی (${bankItemsSum.toLocaleString('fa-IR')}) با سهم بانکی سند دریافت (${expectedWithoutDiscount.toLocaleString('fa-IR')}) برابر نیست.`,
+            });
+          }
         }
+        controlChecks.push({
+          id: 'bank_item_vs_receipt_bank',
+          title: '۴. مبلغ ردیف بانکی در برابر مبلغ دریافت بانکی ثبت‌شده',
+          status: badRows.length > 0 ? 'discrepancy' : 'ok',
+          discrepancyCount: badRows.length,
+          discrepancyAmountRial: badRows.length > 0 ? absDiffSum : 0,
+          summary:
+            badRows.length > 0
+              ? `${badRows.length.toLocaleString('fa-IR')} سند دریافت بانکی دارای اختلاف است.`
+              : `${receiptsWithBankItems.length.toLocaleString('fa-IR')} سند دریافت بانکی با مبلغ سربرگ تطابق دارد.`,
+          probableCause:
+            badRows.length > 0
+              ? 'اختلاف بین ردیف ReceiptBankReceiptItem و مبلغ سربرگ دریافت.'
+              : 'تطابق کامل برقرار است.',
+          records: badRows,
+        });
       }
-      controlChecks.push({
-        id: 'bank_item_vs_receipt_bank',
-        title: '۴. مبلغ ردیف بانکی در برابر مبلغ دریافت بانکی ثبت‌شده',
-        status: badRows.length > 0 ? 'discrepancy' : 'ok',
-        discrepancyCount: badRows.length,
-        discrepancyAmountRial: badRows.length > 0 ? absDiffSum : 0,
-        summary:
-          badRows.length > 0
-            ? `${badRows.length.toLocaleString('fa-IR')} سند دریافت بانکی دارای اختلاف است.`
-            : `${receiptsWithBankItems.length.toLocaleString('fa-IR')} سند دریافت بانکی با مبلغ سربرگ تطابق دارد.`,
-        probableCause:
-          badRows.length > 0
-            ? 'اختلاف بین ردیف ReceiptBankReceiptItem و مبلغ سربرگ دریافت.'
-            : 'تطابق کامل برقرار است.',
-        records: badRows,
-      });
     } else {
       const badRows: SepidarDailyControlCheckRecord[] = [];
       let absDiffSum = 0;

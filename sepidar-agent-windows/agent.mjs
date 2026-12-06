@@ -386,7 +386,7 @@ async function queryEntityRecords(pool, entityType, checkpoint, options = {}) {
     for (const r of rows) {
       const k = String(r[meta.pkCol]);
       r.PosItems = posMap.get(k) || [];
-      r.BankItems = bankMap.get(k) || [];
+      r.BankReceiptItems = bankMap.get(k) || [];
       r.Settlements = settleMap.get(k) || [];
     }
   } else if (entityType === 'payment') {

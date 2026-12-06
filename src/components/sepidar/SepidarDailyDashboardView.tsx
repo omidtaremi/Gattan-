@@ -45,6 +45,7 @@ import {
   SEPIDAR_ENTITY_LABELS_FA,
   SEPIDAR_MAPPED_MEANING_LABELS_FA,
   formatSyncStartDateDualFa,
+  matchesSepidarSearchQuery,
   normalizeSyncStartDate,
   type SepidarCheckStatus,
   type SepidarDailyCashBoxLedger,
@@ -59,7 +60,7 @@ import {
   saveSepidarCashBoxSettingApi,
   saveSepidarDailyCashEntryApi,
 } from '../../services/sepidarPosService';
-import { ErpButton, UnifiedModal } from '../ui/UnifiedErpUi';
+import { ErpButton, UnifiedModal, UnifiedSearchInput } from '../ui/UnifiedErpUi';
 
 export interface SepidarDailyDashboardViewProps {
   branchId: string;
@@ -223,15 +224,18 @@ export const SepidarDailyDashboardView: React.FC<SepidarDailyDashboardViewProps>
   const [loading, setLoading] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // Drilldown modals
+  // Drilldown modals & modal search filters (supports Rial amount + text search)
   const [docDrilldown, setDocDrilldown] = useState<{
     title: string;
     subtitle?: string;
     docs: SepidarDailyDrilldownDoc[];
   } | null>(null);
+  const [docModalSearch, setDocModalSearch] = useState<string>('');
   const [debtorsModalOpen, setDebtorsModalOpen] = useState<boolean>(false);
+  const [debtorModalSearch, setDebtorModalSearch] = useState<string>('');
   const [expandedDebtorId, setExpandedDebtorId] = useState<string | null>(null);
   const [checkDrilldown, setCheckDrilldown] = useState<SepidarDailyControlCheck | null>(null);
+  const [checkModalSearch, setCheckModalSearch] = useState<string>('');
 
   // Cash daily entry modal (handed over & actual physical count)
   const [entryModalCash, setEntryModalCash] = useState<SepidarDailyCashBoxLedger | null>(null);
@@ -242,6 +246,7 @@ export const SepidarDailyDashboardView: React.FC<SepidarDailyDashboardViewProps>
 
   // Cash box history modal
   const [historyModalCash, setHistoryModalCash] = useState<SepidarDailyCashBoxLedger | null>(null);
+  const [historyModalSearch, setHistoryModalSearch] = useState<string>('');
 
   // Opening balance settings modal
   const [openingModalOpen, setOpeningModalOpen] = useState<boolean>(false);
@@ -251,6 +256,99 @@ export const SepidarDailyDashboardView: React.FC<SepidarDailyDashboardViewProps>
   const [openingDateInput, setOpeningDateInput] = useState<string>('');
   const [openingNotesInput, setOpeningNotesInput] = useState<string>('');
   const [savingOpening, setSavingOpening] = useState<boolean>(false);
+
+  useEffect(() => {
+    setDocModalSearch('');
+  }, [docDrilldown]);
+
+  useEffect(() => {
+    if (!debtorsModalOpen) setDebtorModalSearch('');
+  }, [debtorsModalOpen]);
+
+  useEffect(() => {
+    setCheckModalSearch('');
+  }, [checkDrilldown]);
+
+  useEffect(() => {
+    setHistoryModalSearch('');
+  }, [historyModalCash]);
+
+  const filteredModalDocs = useMemo(() => {
+    const docs = docDrilldown?.docs || [];
+    if (!docModalSearch.trim()) return docs;
+    return docs.filter((doc) =>
+      matchesSepidarSearchQuery(
+        docModalSearch,
+        [
+          doc.docNumber,
+          doc.sourceId,
+          doc.partyName,
+          doc.partyPhone,
+          doc.cashTitle,
+          doc.detailsText,
+          doc.rawStateCode,
+          SEPIDAR_ENTITY_LABELS_FA[doc.entityType],
+          doc.mappedMeaning ? SEPIDAR_MAPPED_MEANING_LABELS_FA[doc.mappedMeaning] : 'نگاشت‌نشده',
+        ],
+        [doc.amountRial, doc.grossRial, doc.discountRial, doc.taxDutyRial, doc.remainingRial]
+      )
+    );
+  }, [docDrilldown, docModalSearch]);
+
+  const filteredModalDocsSum = useMemo(
+    () => filteredModalDocs.reduce((acc, d) => acc + (d.amountRial || 0), 0),
+    [filteredModalDocs]
+  );
+
+  const filteredCreditDebtors = useMemo(() => {
+    const debtors = report?.salesSummary.creditDebtors || [];
+    if (!debtorModalSearch.trim()) return debtors;
+    return debtors.filter((debtor) => {
+      const invTexts: Array<string | number | null | undefined> = [];
+      const invAmounts: Array<number | null | undefined> = [
+        debtor.totalNetRial,
+        debtor.creditRemainingRial,
+      ];
+      for (const inv of debtor.invoices) {
+        invTexts.push(inv.docNumber, inv.sourceId, inv.cashTitle, inv.detailsText);
+        invAmounts.push(inv.amountRial, inv.remainingRial);
+      }
+      return matchesSepidarSearchQuery(
+        debtorModalSearch,
+        [debtor.partyName, debtor.partyPhone, debtor.partySourceId, ...invTexts],
+        invAmounts
+      );
+    });
+  }, [report, debtorModalSearch]);
+
+  const filteredCreditDebtorsSum = useMemo(
+    () => filteredCreditDebtors.reduce((acc, d) => acc + (d.creditRemainingRial || 0), 0),
+    [filteredCreditDebtors]
+  );
+
+  const filteredCheckRecords = useMemo(() => {
+    const recs = checkDrilldown?.records || [];
+    if (!checkModalSearch.trim()) return recs;
+    return recs.filter((rec) =>
+      matchesSepidarSearchQuery(
+        checkModalSearch,
+        [rec.label, rec.docNumber, rec.sourceId, rec.reason],
+        [rec.expectedRial, rec.actualRial, rec.diffRial]
+      )
+    );
+  }, [checkDrilldown, checkModalSearch]);
+
+  const filteredCashHistory = useMemo(() => {
+    const hist = historyModalCash?.history || [];
+    if (!historyModalSearch.trim()) return hist;
+    return hist.filter((h) =>
+      matchesSepidarSearchQuery(
+        historyModalSearch,
+        [h.updatedByName, h.updatedBy, h.notes, fmtDateTimeFa(h.updatedAt)],
+        [h.handedOverRial, h.actualCountRial]
+      )
+    );
+  }, [historyModalCash, historyModalSearch]);
 
   useEffect(() => {
     setSelectedBranchId(branchId);
@@ -1624,67 +1722,89 @@ export const SepidarDailyDashboardView: React.FC<SepidarDailyDashboardViewProps>
             هیچ سندی برای این بخش در تاریخ انتخاب‌شده یافت نشد.
           </div>
         ) : (
-          <div className="overflow-x-auto max-h-[60vh]">
-            <table className="w-full text-xs text-right">
-              <thead className="sticky top-0 bg-slate-50 dark:bg-slate-900 text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800">
-                <tr>
-                  <th className="py-2 px-2.5 font-bold">نوع / شماره سند</th>
-                  <th className="py-2 px-2.5 font-bold">طرف‌حساب</th>
-                  <th className="py-2 px-2.5 font-bold">صندوق</th>
-                  <th className="py-2 px-2.5 font-bold">وضعیت</th>
-                  <th className="py-2 px-2.5 font-bold">مبلغ (ریال)</th>
-                  <th className="py-2 px-2.5 font-bold">جزئیات</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {(docDrilldown?.docs || []).map((doc, idx) => (
-                  <tr key={`${doc.stagingId}-${idx}`} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                    <td className="py-2 px-2.5 align-top">
-                      <div className="font-bold text-slate-900 dark:text-slate-100">
-                        {SEPIDAR_ENTITY_LABELS_FA[doc.entityType] || doc.entityType}
-                      </div>
-                      <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
-                        شماره: {doc.docNumber || '—'} · ID: {doc.sourceId}
-                      </div>
-                    </td>
-                    <td className="py-2 px-2.5 align-top text-slate-800 dark:text-slate-200">
-                      <div>{doc.partyName}</div>
-                      {doc.partyPhone && (
-                        <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
-                          {doc.partyPhone}
-                        </div>
-                      )}
-                    </td>
-                    <td className="py-2 px-2.5 align-top text-slate-600 dark:text-slate-300">
-                      {doc.cashTitle || '—'}
-                    </td>
-                    <td className="py-2 px-2.5 align-top">
-                      <div className="font-bold text-slate-700 dark:text-slate-200">
-                        {doc.mappedMeaning
-                          ? SEPIDAR_MAPPED_MEANING_LABELS_FA[doc.mappedMeaning]
-                          : 'نگاشت‌نشده'}
-                      </div>
-                      {doc.rawStateCode && (
-                        <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
-                          کد خام: {doc.rawStateCode}
-                        </div>
-                      )}
-                    </td>
-                    <td className="py-2 px-2.5 align-top font-mono font-bold tabular-nums text-slate-900 dark:text-slate-100 whitespace-nowrap">
-                      <div>{fmtRial(doc.amountRial)}</div>
-                      {typeof doc.remainingRial === 'number' && doc.remainingRial > 0 && (
-                        <div className="text-[11px] text-amber-700 dark:text-amber-300">
-                          مانده: {fmtRial(doc.remainingRial)}
-                        </div>
-                      )}
-                    </td>
-                    <td className="py-2 px-2.5 align-top text-[11px] text-slate-500 dark:text-slate-400">
-                      {doc.detailsText || '—'}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+          <div className="space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="flex-1">
+                <UnifiedSearchInput
+                  value={docModalSearch}
+                  onChange={setDocModalSearch}
+                  placeholder="جستجو بر اساس مبلغ (ریال)، شماره سند، طرف‌حساب، تلفن، صندوق یا شرح..."
+                />
+              </div>
+              <div className="text-[11px] font-mono text-slate-600 dark:text-slate-300 shrink-0">
+                نمایش {fmtCount(filteredModalDocs.length)} از {fmtCount(docDrilldown?.docs.length || 0)} سند
+                {' · '}جمع: <strong className="font-bold text-slate-900 dark:text-slate-100">{fmtRial(filteredModalDocsSum)}</strong>
+              </div>
+            </div>
+
+            {filteredModalDocs.length === 0 ? (
+              <div className="py-8 text-center text-xs text-slate-500 dark:text-slate-400">
+                سندی مطابق عبارت یا مبلغ جستجو‌شده یافت نشد.
+              </div>
+            ) : (
+              <div className="overflow-x-auto max-h-[56vh]">
+                <table className="w-full text-xs text-right">
+                  <thead className="sticky top-0 bg-slate-50 dark:bg-slate-900 text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800">
+                    <tr>
+                      <th className="py-2 px-2.5 font-bold">نوع / شماره سند</th>
+                      <th className="py-2 px-2.5 font-bold">طرف‌حساب</th>
+                      <th className="py-2 px-2.5 font-bold">صندوق</th>
+                      <th className="py-2 px-2.5 font-bold">وضعیت</th>
+                      <th className="py-2 px-2.5 font-bold">مبلغ (ریال)</th>
+                      <th className="py-2 px-2.5 font-bold">جزئیات</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {filteredModalDocs.map((doc, idx) => (
+                      <tr key={`${doc.stagingId}-${idx}`} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                        <td className="py-2 px-2.5 align-top">
+                          <div className="font-bold text-slate-900 dark:text-slate-100">
+                            {SEPIDAR_ENTITY_LABELS_FA[doc.entityType] || doc.entityType}
+                          </div>
+                          <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                            شماره: {doc.docNumber || '—'} · ID: {doc.sourceId}
+                          </div>
+                        </td>
+                        <td className="py-2 px-2.5 align-top text-slate-800 dark:text-slate-200">
+                          <div>{doc.partyName}</div>
+                          {doc.partyPhone && (
+                            <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                              {doc.partyPhone}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-2 px-2.5 align-top text-slate-600 dark:text-slate-300">
+                          {doc.cashTitle || '—'}
+                        </td>
+                        <td className="py-2 px-2.5 align-top">
+                          <div className="font-bold text-slate-700 dark:text-slate-200">
+                            {doc.mappedMeaning
+                              ? SEPIDAR_MAPPED_MEANING_LABELS_FA[doc.mappedMeaning]
+                              : 'نگاشت‌نشده'}
+                          </div>
+                          {doc.rawStateCode && (
+                            <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                              کد خام: {doc.rawStateCode}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-2 px-2.5 align-top font-mono font-bold tabular-nums text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                          <div>{fmtRial(doc.amountRial)}</div>
+                          {typeof doc.remainingRial === 'number' && doc.remainingRial > 0 && (
+                            <div className="text-[11px] text-amber-700 dark:text-amber-300">
+                              مانده: {fmtRial(doc.remainingRial)}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-2 px-2.5 align-top text-[11px] text-slate-500 dark:text-slate-400">
+                          {doc.detailsText || '—'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
         )}
       </UnifiedModal>
@@ -1712,84 +1832,106 @@ export const SepidarDailyDashboardView: React.FC<SepidarDailyDashboardViewProps>
             هیچ فروش اعتباری (مانده‌دار) برای این تاریخ ثبت نشده است.
           </div>
         ) : (
-          <div className="space-y-2.5 max-h-[62vh] overflow-y-auto">
-            {report.salesSummary.creditDebtors.map((debtor: SepidarDailyCreditDebtor) => {
-              const isOpen = expandedDebtorId === debtor.partySourceId;
-              return (
-                <div
-                  key={debtor.partySourceId}
-                  className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden"
-                >
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setExpandedDebtorId((prev) =>
-                        prev === debtor.partySourceId ? null : debtor.partySourceId
-                      )
-                    }
-                    className="w-full px-4 py-3 bg-slate-50/70 dark:bg-slate-900/70 hover:bg-slate-100/80 dark:hover:bg-slate-800/70 flex flex-wrap items-center justify-between gap-3 text-right cursor-pointer"
-                  >
-                    <div>
-                      <div className="text-xs font-black text-slate-900 dark:text-slate-100">
-                        {debtor.partyName}
-                      </div>
-                      <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                        شناسه طرف‌حساب: <span className="font-mono">{debtor.partySourceId}</span>
-                        {debtor.partyPhone && <> · تلفن: <span className="font-mono">{debtor.partyPhone}</span></>}
-                        {' '}· {fmtCount(debtor.invoiceCount)} فاکتور
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-4 text-xs">
-                      <div className="text-left">
-                        <div className="text-[10px] text-slate-500 dark:text-slate-400">جمع خالص فاکتورها</div>
-                        <div className="font-mono font-bold tabular-nums text-slate-700 dark:text-slate-300">
-                          {fmtRial(debtor.totalNetRial)}
-                        </div>
-                      </div>
-                      <div className="text-left">
-                        <div className="text-[10px] text-sky-700 dark:text-sky-300 font-bold">مبلغ اعتباری (مانده)</div>
-                        <div className="font-mono font-black tabular-nums text-sky-900 dark:text-sky-100">
-                          {fmtRial(debtor.creditRemainingRial)}
-                        </div>
-                      </div>
-                    </div>
-                  </button>
+          <div className="space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="flex-1">
+                <UnifiedSearchInput
+                  value={debtorModalSearch}
+                  onChange={setDebtorModalSearch}
+                  placeholder="جستجو بر اساس مبلغ اعتباری/فاکتور (ریال)، نام بدهکار، تلفن یا شماره فاکتور..."
+                />
+              </div>
+              <div className="text-[11px] font-mono text-slate-600 dark:text-slate-300 shrink-0">
+                {fmtCount(filteredCreditDebtors.length)} از {fmtCount(report.salesSummary.creditDebtors.length)} بدهکار
+                {' · '}مانده: <strong className="font-bold text-sky-900 dark:text-sky-200">{fmtRial(filteredCreditDebtorsSum)}</strong>
+              </div>
+            </div>
 
-                  {isOpen && (
-                    <div className="p-3 bg-white dark:bg-slate-950/60 border-t border-slate-200 dark:border-slate-800 overflow-x-auto">
-                      <table className="w-full text-xs text-right">
-                        <thead className="text-[11px] text-slate-500 dark:text-slate-400 border-b border-slate-100 dark:border-slate-800">
-                          <tr>
-                            <th className="py-1.5 px-2 font-bold">شماره فاکتور</th>
-                            <th className="py-1.5 px-2 font-bold">صندوق</th>
-                            <th className="py-1.5 px-2 font-bold">جمع خالص (ریال)</th>
-                            <th className="py-1.5 px-2 font-bold">مانده اعتباری (ریال)</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
-                          {debtor.invoices.map((inv) => (
-                            <tr key={inv.stagingId}>
-                              <td className="py-1.5 px-2 font-mono font-bold text-slate-800 dark:text-slate-100">
-                                {inv.docNumber || `#${inv.sourceId}`}
-                              </td>
-                              <td className="py-1.5 px-2 text-slate-600 dark:text-slate-300">
-                                {inv.cashTitle || '—'}
-                              </td>
-                              <td className="py-1.5 px-2 font-mono tabular-nums text-slate-700 dark:text-slate-200">
-                                {fmtRial(inv.amountRial)}
-                              </td>
-                              <td className="py-1.5 px-2 font-mono font-bold tabular-nums text-sky-700 dark:text-sky-300">
-                                {fmtRial(inv.remainingRial ?? inv.amountRial)}
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
+            {filteredCreditDebtors.length === 0 ? (
+              <div className="py-8 text-center text-xs text-slate-500 dark:text-slate-400">
+                بدهکاری مطابق عبارت یا مبلغ جستجو‌شده یافت نشد.
+              </div>
+            ) : (
+              <div className="space-y-2.5 max-h-[58vh] overflow-y-auto">
+                {filteredCreditDebtors.map((debtor: SepidarDailyCreditDebtor) => {
+                  const isOpen = expandedDebtorId === debtor.partySourceId;
+                  return (
+                    <div
+                      key={debtor.partySourceId}
+                      className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden"
+                    >
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExpandedDebtorId((prev) =>
+                            prev === debtor.partySourceId ? null : debtor.partySourceId
+                          )
+                        }
+                        className="w-full px-4 py-3 bg-slate-50/70 dark:bg-slate-900/70 hover:bg-slate-100/80 dark:hover:bg-slate-800/70 flex flex-wrap items-center justify-between gap-3 text-right cursor-pointer"
+                      >
+                        <div>
+                          <div className="text-xs font-black text-slate-900 dark:text-slate-100">
+                            {debtor.partyName}
+                          </div>
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                            شناسه طرف‌حساب: <span className="font-mono">{debtor.partySourceId}</span>
+                            {debtor.partyPhone && <> · تلفن: <span className="font-mono">{debtor.partyPhone}</span></>}
+                            {' '}· {fmtCount(debtor.invoiceCount)} فاکتور
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-4 text-xs">
+                          <div className="text-left">
+                            <div className="text-[10px] text-slate-500 dark:text-slate-400">جمع خالص فاکتورها</div>
+                            <div className="font-mono font-bold tabular-nums text-slate-700 dark:text-slate-300">
+                              {fmtRial(debtor.totalNetRial)}
+                            </div>
+                          </div>
+                          <div className="text-left">
+                            <div className="text-[10px] text-sky-700 dark:text-sky-300 font-bold">مبلغ اعتباری (مانده)</div>
+                            <div className="font-mono font-black tabular-nums text-sky-900 dark:text-sky-100">
+                              {fmtRial(debtor.creditRemainingRial)}
+                            </div>
+                          </div>
+                        </div>
+                      </button>
+
+                      {isOpen && (
+                        <div className="p-3 bg-white dark:bg-slate-950/60 border-t border-slate-200 dark:border-slate-800 overflow-x-auto">
+                          <table className="w-full text-xs text-right">
+                            <thead className="text-[11px] text-slate-500 dark:text-slate-400 border-b border-slate-100 dark:border-slate-800">
+                              <tr>
+                                <th className="py-1.5 px-2 font-bold">شماره فاکتور</th>
+                                <th className="py-1.5 px-2 font-bold">صندوق</th>
+                                <th className="py-1.5 px-2 font-bold">جمع خالص (ریال)</th>
+                                <th className="py-1.5 px-2 font-bold">مانده اعتباری (ریال)</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
+                              {debtor.invoices.map((inv) => (
+                                <tr key={inv.stagingId}>
+                                  <td className="py-1.5 px-2 font-mono font-bold text-slate-800 dark:text-slate-100">
+                                    {inv.docNumber || `#${inv.sourceId}`}
+                                  </td>
+                                  <td className="py-1.5 px-2 text-slate-600 dark:text-slate-300">
+                                    {inv.cashTitle || '—'}
+                                  </td>
+                                  <td className="py-1.5 px-2 font-mono tabular-nums text-slate-700 dark:text-slate-200">
+                                    {fmtRial(inv.amountRial)}
+                                  </td>
+                                  <td className="py-1.5 px-2 font-mono font-bold tabular-nums text-sky-700 dark:text-sky-300">
+                                    {fmtRial(inv.remainingRial ?? inv.amountRial)}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
                     </div>
-                  )}
-                </div>
-              );
-            })}
+                  );
+                })}
+              </div>
+            )}
           </div>
         )}
       </UnifiedModal>
@@ -1815,44 +1957,62 @@ export const SepidarDailyDashboardView: React.FC<SepidarDailyDashboardViewProps>
                 <strong className="font-black">علت احتمالی:</strong> {checkDrilldown.probableCause}
               </div>
             )}
-            <div className="overflow-x-auto max-h-[55vh]">
-              <table className="w-full text-xs text-right">
-                <thead className="sticky top-0 bg-slate-50 dark:bg-slate-900 text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800">
-                  <tr>
-                    <th className="py-2 px-2.5 font-bold">سند / صندوق</th>
-                    <th className="py-2 px-2.5 font-bold">مقدار مورد انتظار</th>
-                    <th className="py-2 px-2.5 font-bold">مقدار ثبت‌شده</th>
-                    <th className="py-2 px-2.5 font-bold">اختلاف</th>
-                    <th className="py-2 px-2.5 font-bold">شرح مغایرت</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {checkDrilldown.records.map((rec, i) => (
-                    <tr key={`${rec.sourceId}-${i}`}>
-                      <td className="py-2 px-2.5 align-top font-bold text-slate-900 dark:text-slate-100">
-                        <div>{rec.label}</div>
-                        <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
-                          ID: {rec.sourceId}
-                          {rec.docNumber ? ` · شماره: ${rec.docNumber}` : ''}
-                        </div>
-                      </td>
-                      <td className="py-2 px-2.5 align-top font-mono tabular-nums text-slate-700 dark:text-slate-300 whitespace-nowrap">
-                        {rec.expectedRial !== undefined && rec.expectedRial !== null ? fmtRial(rec.expectedRial) : '—'}
-                      </td>
-                      <td className="py-2 px-2.5 align-top font-mono tabular-nums text-slate-700 dark:text-slate-300 whitespace-nowrap">
-                        {rec.actualRial !== undefined && rec.actualRial !== null ? fmtRial(rec.actualRial) : '—'}
-                      </td>
-                      <td className="py-2 px-2.5 align-top font-mono font-bold tabular-nums text-rose-700 dark:text-rose-300 whitespace-nowrap">
-                        {rec.diffRial !== undefined && rec.diffRial !== null ? fmtSignedRial(rec.diffRial) : '—'}
-                      </td>
-                      <td className="py-2 px-2.5 align-top text-slate-600 dark:text-slate-300 leading-5">
-                        {rec.reason}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="flex-1">
+                <UnifiedSearchInput
+                  value={checkModalSearch}
+                  onChange={setCheckModalSearch}
+                  placeholder="جستجو بر اساس مبلغ (ریال)، میزان اختلاف، شماره سند، شناسه یا شرح مغایرت..."
+                />
+              </div>
+              <div className="text-[11px] font-mono text-slate-600 dark:text-slate-300 shrink-0">
+                نمایش {fmtCount(filteredCheckRecords.length)} از {fmtCount(checkDrilldown.records.length)} مورد
+              </div>
             </div>
+            {filteredCheckRecords.length === 0 ? (
+              <div className="py-8 text-center text-xs text-slate-500 dark:text-slate-400">
+                موردی مطابق عبارت یا مبلغ جستجو‌شده یافت نشد.
+              </div>
+            ) : (
+              <div className="overflow-x-auto max-h-[52vh]">
+                <table className="w-full text-xs text-right">
+                  <thead className="sticky top-0 bg-slate-50 dark:bg-slate-900 text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800">
+                    <tr>
+                      <th className="py-2 px-2.5 font-bold">سند / صندوق</th>
+                      <th className="py-2 px-2.5 font-bold">مقدار مورد انتظار</th>
+                      <th className="py-2 px-2.5 font-bold">مقدار ثبت‌شده</th>
+                      <th className="py-2 px-2.5 font-bold">اختلاف</th>
+                      <th className="py-2 px-2.5 font-bold">شرح مغایرت</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {filteredCheckRecords.map((rec, i) => (
+                      <tr key={`${rec.sourceId}-${i}`}>
+                        <td className="py-2 px-2.5 align-top font-bold text-slate-900 dark:text-slate-100">
+                          <div>{rec.label}</div>
+                          <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                            ID: {rec.sourceId}
+                            {rec.docNumber ? ` · شماره: ${rec.docNumber}` : ''}
+                          </div>
+                        </td>
+                        <td className="py-2 px-2.5 align-top font-mono tabular-nums text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                          {rec.expectedRial !== undefined && rec.expectedRial !== null ? fmtRial(rec.expectedRial) : '—'}
+                        </td>
+                        <td className="py-2 px-2.5 align-top font-mono tabular-nums text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                          {rec.actualRial !== undefined && rec.actualRial !== null ? fmtRial(rec.actualRial) : '—'}
+                        </td>
+                        <td className="py-2 px-2.5 align-top font-mono font-bold tabular-nums text-rose-700 dark:text-rose-300 whitespace-nowrap">
+                          {rec.diffRial !== undefined && rec.diffRial !== null ? fmtSignedRial(rec.diffRial) : '—'}
+                        </td>
+                        <td className="py-2 px-2.5 align-top text-slate-600 dark:text-slate-300 leading-5">
+                          {rec.reason}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
         )}
       </UnifiedModal>
@@ -1951,39 +2111,54 @@ export const SepidarDailyDashboardView: React.FC<SepidarDailyDashboardViewProps>
           </ErpButton>
         }
       >
-        <div className="overflow-x-auto max-h-[55vh]">
-          <table className="w-full text-xs text-right">
-            <thead className="bg-slate-50 dark:bg-slate-900 text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800">
-              <tr>
-                <th className="py-2 px-2.5 font-bold">زمان ثبت</th>
-                <th className="py-2 px-2.5 font-bold">کاربر</th>
-                <th className="py-2 px-2.5 font-bold">تحویل‌شده (ریال)</th>
-                <th className="py-2 px-2.5 font-bold">شمارش واقعی (ریال)</th>
-                <th className="py-2 px-2.5 font-bold">توضیحات</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-              {(historyModalCash?.history || []).map((h, idx) => (
-                <tr key={idx}>
-                  <td className="py-2 px-2.5 font-mono text-[11px] text-slate-600 dark:text-slate-300 whitespace-nowrap">
-                    {fmtDateTimeFa(h.updatedAt)}
-                  </td>
-                  <td className="py-2 px-2.5 font-bold text-slate-900 dark:text-slate-100">
-                    {h.updatedByName || h.updatedBy}
-                  </td>
-                  <td className="py-2 px-2.5 font-mono tabular-nums text-slate-800 dark:text-slate-200">
-                    {fmtRial(h.handedOverRial)}
-                  </td>
-                  <td className="py-2 px-2.5 font-mono tabular-nums text-slate-800 dark:text-slate-200">
-                    {h.actualCountRial !== null ? fmtRial(h.actualCountRial) : 'ثبت نشده'}
-                  </td>
-                  <td className="py-2 px-2.5 text-slate-600 dark:text-slate-300">
-                    {h.notes || '—'}
-                  </td>
+        <div className="space-y-3">
+          <UnifiedSearchInput
+            value={historyModalSearch}
+            onChange={setHistoryModalSearch}
+            placeholder="جستجو بر اساس مبلغ تحویل‌شده، شمارش واقعی (ریال)، کاربر یا توضیحات..."
+          />
+          <div className="overflow-x-auto max-h-[52vh]">
+            <table className="w-full text-xs text-right">
+              <thead className="bg-slate-50 dark:bg-slate-900 text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800">
+                <tr>
+                  <th className="py-2 px-2.5 font-bold">زمان ثبت</th>
+                  <th className="py-2 px-2.5 font-bold">کاربر</th>
+                  <th className="py-2 px-2.5 font-bold">تحویل‌شده (ریال)</th>
+                  <th className="py-2 px-2.5 font-bold">شمارش واقعی (ریال)</th>
+                  <th className="py-2 px-2.5 font-bold">توضیحات</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {filteredCashHistory.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="py-6 text-center text-slate-400">
+                      موردی مطابق جستجو یافت نشد.
+                    </td>
+                  </tr>
+                ) : (
+                  filteredCashHistory.map((h, idx) => (
+                    <tr key={idx}>
+                      <td className="py-2 px-2.5 font-mono text-[11px] text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                        {fmtDateTimeFa(h.updatedAt)}
+                      </td>
+                      <td className="py-2 px-2.5 font-bold text-slate-900 dark:text-slate-100">
+                        {h.updatedByName || h.updatedBy}
+                      </td>
+                      <td className="py-2 px-2.5 font-mono tabular-nums text-slate-800 dark:text-slate-200">
+                        {fmtRial(h.handedOverRial)}
+                      </td>
+                      <td className="py-2 px-2.5 font-mono tabular-nums text-slate-800 dark:text-slate-200">
+                        {h.actualCountRial !== null ? fmtRial(h.actualCountRial) : 'ثبت نشده'}
+                      </td>
+                      <td className="py-2 px-2.5 text-slate-600 dark:text-slate-300">
+                        {h.notes || '—'}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
         </div>
       </UnifiedModal>
 
