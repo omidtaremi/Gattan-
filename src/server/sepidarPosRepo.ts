@@ -27,6 +27,7 @@ import {
   type PgUserPublic,
 } from './pgDb.ts';
 import { broadcastBranchUpdate } from './realtimeHub.ts';
+import { getSepidarAgentReleaseManifest } from './sepidarAgentRelease.ts';
 import { DEFAULT_BRANCH_ID } from '../shared/branches.ts';
 import {
   SEPIDAR_ALL_ENTITY_TYPES,
@@ -47,8 +48,10 @@ import {
   sanitizeSepidarPayload,
   toRialInteger,
   type SepidarAgentCashMapping,
+  type SepidarAgentReleaseInfo,
   type SepidarAgentStockMapping,
   type SepidarAgentSummary,
+  type SepidarAgentUpdateStatus,
   type SepidarAuditLogItem,
   type SepidarBackfillRequest,
   type SepidarCashBoxSettingRecord,
@@ -214,6 +217,12 @@ CREATE TABLE IF NOT EXISTS sepidar_agents (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 ALTER TABLE sepidar_agents ADD COLUMN IF NOT EXISTS sync_start_date TEXT;
+ALTER TABLE sepidar_agents ADD COLUMN IF NOT EXISTS agent_build_hash TEXT NOT NULL DEFAULT '';
+ALTER TABLE sepidar_agents ADD COLUMN IF NOT EXISTS auto_update_enabled BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE sepidar_agents ADD COLUMN IF NOT EXISTS force_update_requested_at TIMESTAMPTZ;
+ALTER TABLE sepidar_agents ADD COLUMN IF NOT EXISTS last_update_status TEXT;
+ALTER TABLE sepidar_agents ADD COLUMN IF NOT EXISTS last_update_message TEXT;
+ALTER TABLE sepidar_agents ADD COLUMN IF NOT EXISTS last_updated_at TIMESTAMPTZ;
 CREATE INDEX IF NOT EXISTS idx_sepidar_agents_branch ON sepidar_agents (branch_id, status);
 CREATE TABLE IF NOT EXISTS sepidar_sync_checkpoints (
   agent_id TEXT NOT NULL,
@@ -469,6 +478,22 @@ function mapAgentRow(row: any, branchName?: string): SepidarAgentSummary {
     sqlServerMessage: row.sql_server_message ? String(row.sql_server_message) : undefined,
     erpConnectionStatus: (row.erp_connection_status || 'unknown') as SepidarAgentSummary['erpConnectionStatus'],
     agentVersion: row.agent_version ? String(row.agent_version) : undefined,
+    agentBuildHash: row.agent_build_hash ? String(row.agent_build_hash) : null,
+    autoUpdateEnabled: row.auto_update_enabled === undefined ? true : Boolean(row.auto_update_enabled),
+    forceUpdateRequestedAt:
+      row.force_update_requested_at instanceof Date
+        ? row.force_update_requested_at.toISOString()
+        : row.force_update_requested_at
+        ? String(row.force_update_requested_at)
+        : null,
+    lastUpdateStatus: row.last_update_status ? (String(row.last_update_status) as SepidarAgentUpdateStatus) : null,
+    lastUpdateMessage: row.last_update_message ? String(row.last_update_message) : null,
+    lastUpdatedAt:
+      row.last_updated_at instanceof Date
+        ? row.last_updated_at.toISOString()
+        : row.last_updated_at
+        ? String(row.last_updated_at)
+        : null,
     hostname: row.hostname ? String(row.hostname) : undefined,
     syncIntervalSec: Number(row.sync_interval_sec || 120),
     syncStartDate: row.sync_start_date ? String(row.sync_start_date) : null,
@@ -924,6 +949,8 @@ export async function updateSepidarAgentAdmin(params: {
   mappedStocks?: SepidarAgentStockMapping[];
   mappedCashes?: SepidarAgentCashMapping[];
   requestManualSync?: boolean;
+  autoUpdateEnabled?: boolean;
+  requestSelfUpdate?: boolean;
   backfillRequest?: Omit<SepidarBackfillRequest, 'requestedBy' | 'requestedAt' | 'status'> | null;
   ipAddress?: string;
 }): Promise<SepidarAgentSummary> {
@@ -954,7 +981,17 @@ export async function updateSepidarAgentAdmin(params: {
     nextBranchConfirmed = true;
   }
 
+  if ((params.autoUpdateEnabled !== undefined || params.requestSelfUpdate) && !params.isAdmin) {
+    throw new Error('مدیریت به‌روزرسانی خودکار سرویس ویندوزی فقط برای مدیر ارشد مجاز است.');
+  }
+
   const nextStatus = params.status || existing.status;
+  const nextAutoUpdateEnabled =
+    params.autoUpdateEnabled !== undefined
+      ? Boolean(params.autoUpdateEnabled)
+      : existing.auto_update_enabled === undefined
+      ? true
+      : Boolean(existing.auto_update_enabled);
   const nextInterval =
     params.syncIntervalSec !== undefined
       ? Math.max(30, Math.min(3600, Math.floor(Number(params.syncIntervalSec))))
@@ -995,6 +1032,8 @@ export async function updateSepidarAgentAdmin(params: {
          mapped_cashes_json = COALESCE($9::jsonb, mapped_cashes_json),
          force_sync_requested_at = CASE WHEN $10::boolean THEN NOW() ELSE force_sync_requested_at END,
          backfill_request_json = CASE WHEN $11::boolean THEN $12::jsonb ELSE backfill_request_json END,
+         auto_update_enabled = $13,
+         force_update_requested_at = CASE WHEN $14::boolean THEN NOW() ELSE force_update_requested_at END,
          updated_at = NOW()
      WHERE agent_id = $1
      RETURNING *`,
@@ -1011,6 +1050,8 @@ export async function updateSepidarAgentAdmin(params: {
       Boolean(params.requestManualSync || params.resetDocumentCheckpoints),
       nextBackfill !== undefined,
       nextBackfill === null ? null : JSON.stringify(nextBackfill),
+      nextAutoUpdateEnabled,
+      Boolean(params.requestSelfUpdate),
     ]
   );
 
@@ -1033,6 +1074,10 @@ export async function updateSepidarAgentAdmin(params: {
     action:
       params.branchId && params.branchId !== existing.branch_id
         ? 'agent_branch_changed'
+        : params.requestSelfUpdate
+        ? 'agent_self_update_requested'
+        : params.autoUpdateEnabled !== undefined
+        ? 'agent_auto_update_toggled'
         : hasSyncStartUpdate
         ? 'agent_sync_start_date_updated'
         : params.requestManualSync
@@ -1050,6 +1095,8 @@ export async function updateSepidarAgentAdmin(params: {
       resetDocumentCheckpoints: Boolean(params.resetDocumentCheckpoints),
       status: nextStatus,
       syncIntervalSec: nextInterval,
+      autoUpdateEnabled: nextAutoUpdateEnabled,
+      requestSelfUpdate: Boolean(params.requestSelfUpdate),
       requestManualSync: Boolean(params.requestManualSync),
       backfillRange: nextBackfill ? `${nextBackfill.fromDate}..${nextBackfill.toDate}` : undefined,
     },
@@ -1065,9 +1112,12 @@ export async function recordSepidarAgentHeartbeat(params: {
   sqlServerMessage?: string;
   hostname?: string;
   agentVersion?: string;
+  agentBuildHash?: string;
   discoveredStocks?: SepidarAgentStockMapping[];
   discoveredCashes?: SepidarAgentCashMapping[];
   clearForceSync?: boolean;
+  clearForceUpdate?: boolean;
+  updateStatusReport?: { status: SepidarAgentUpdateStatus; message?: string };
   backfillStatusUpdate?: { status: 'running' | 'completed' | 'failed'; message?: string };
 }): Promise<{
   agentId: string;
@@ -1078,6 +1128,9 @@ export async function recordSepidarAgentHeartbeat(params: {
   syncIntervalSec: number;
   syncStartDate: string | null;
   forceSyncRequested: boolean;
+  autoUpdateEnabled: boolean;
+  forceUpdateRequested: boolean;
+  latestRelease: { version: string; buildHash: string } | null;
   backfillRequest: SepidarBackfillRequest | null;
   mappedStocks: SepidarAgentStockMapping[];
   mappedCashes: SepidarAgentCashMapping[];
@@ -1097,6 +1150,13 @@ export async function recordSepidarAgentHeartbeat(params: {
     };
   }
 
+  const hasUpdateReport = Boolean(params.updateStatusReport);
+  const updateStatusVal = params.updateStatusReport?.status || null;
+  const updateMsgVal = params.updateStatusReport?.message
+    ? String(params.updateStatusReport.message).slice(0, 400)
+    : null;
+  const markUpdatedNow = updateStatusVal === 'updated' || updateStatusVal === 'rolled_back';
+
   const { rows } = await primaryPool.query(
     `UPDATE sepidar_agents
      SET sql_server_status = $2,
@@ -1104,10 +1164,15 @@ export async function recordSepidarAgentHeartbeat(params: {
          erp_connection_status = 'connected',
          hostname = COALESCE(NULLIF($4, ''), hostname),
          agent_version = COALESCE(NULLIF($5, ''), agent_version),
+         agent_build_hash = COALESCE(NULLIF($9, ''), agent_build_hash),
          last_seen_at = NOW(),
          last_error = CASE WHEN $2 = 'error' THEN $3 ELSE NULL END,
          force_sync_requested_at = CASE WHEN $6::boolean THEN NULL ELSE force_sync_requested_at END,
          backfill_request_json = CASE WHEN $7::boolean THEN $8::jsonb ELSE backfill_request_json END,
+         force_update_requested_at = CASE WHEN $10::boolean THEN NULL ELSE force_update_requested_at END,
+         last_update_status = CASE WHEN $11::boolean THEN $12 ELSE last_update_status END,
+         last_update_message = CASE WHEN $11::boolean THEN $13 ELSE last_update_message END,
+         last_updated_at = CASE WHEN $14::boolean THEN NOW() ELSE last_updated_at END,
          updated_at = NOW()
      WHERE agent_id = $1
      RETURNING *`,
@@ -1120,6 +1185,12 @@ export async function recordSepidarAgentHeartbeat(params: {
       Boolean(params.clearForceSync),
       nextBackfillExpr !== undefined,
       nextBackfillExpr ? JSON.stringify(nextBackfillExpr) : null,
+      String(params.agentBuildHash || '').slice(0, 32),
+      Boolean(params.clearForceUpdate),
+      hasUpdateReport,
+      updateStatusVal,
+      updateMsgVal,
+      markUpdatedNow,
     ]
   );
   const updated = mapAgentRow(rows[0], params.agent.branchName);
@@ -1141,6 +1212,8 @@ export async function recordSepidarAgentHeartbeat(params: {
     lastSyncedAt: r.last_synced_at instanceof Date ? r.last_synced_at.toISOString() : r.last_synced_at ? String(r.last_synced_at) : null,
   }));
 
+  const serverManifest = getSepidarAgentReleaseManifest();
+
   return {
     agentId: updated.agentId,
     branchId: updated.branchId,
@@ -1150,6 +1223,11 @@ export async function recordSepidarAgentHeartbeat(params: {
     syncIntervalSec: updated.syncIntervalSec,
     syncStartDate: updated.syncStartDate || null,
     forceSyncRequested: Boolean(updated.forceSyncRequestedAt),
+    autoUpdateEnabled: updated.autoUpdateEnabled,
+    forceUpdateRequested: Boolean(updated.forceUpdateRequestedAt),
+    latestRelease: serverManifest
+      ? { version: serverManifest.version, buildHash: serverManifest.buildHash }
+      : null,
     backfillRequest: updated.backfillRequest || null,
     mappedStocks: updated.mappedStocks,
     mappedCashes: updated.mappedCashes,
@@ -1606,6 +1684,87 @@ async function loadErpMasterSnapshot(actor: PgUserPublic, branchId: string): Pro
   };
 }
 
+function normalizeTitleForCompare(raw: unknown): string {
+  return String(raw ?? '')
+    .replace(/ي/g, 'ی')
+    .replace(/ك/g, 'ک')
+    .replace(/[\u200c\u200f\u200e]/g, ' ')
+    .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+    .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+function buildItemDiffsAgainstProduct(
+  itemInfo: ReturnType<typeof analyzeSepidarItemPayload>,
+  prod: any
+): SepidarFieldDiffItem[] {
+  const diffs: SepidarFieldDiffItem[] = [];
+  const erpTitle = String(prod?.name || '').trim();
+  const sepidarTitle = itemInfo.cleanTitle || itemInfo.rawTitle;
+  const codeNorm = normalizeCode(itemInfo.code);
+  const barcodeNorm = normalizeCode(itemInfo.effectiveBarcode);
+
+  if (itemInfo.titleIsBarcode) {
+    if (itemInfo.cleanTitle) {
+      if (erpTitle && normalizeTitleForCompare(itemInfo.cleanTitle) !== normalizeTitleForCompare(erpTitle)) {
+        diffs.push({
+          field: 'Title',
+          labelFa: 'عنوان محصول نهایی',
+          sourceValue: itemInfo.cleanTitle,
+          erpValue: erpTitle,
+        });
+      }
+    } else if (erpTitle) {
+      diffs.push({
+        field: 'Title',
+        labelFa: 'عنوان محصول نهایی',
+        sourceValue: `بارکد در Title: ${itemInfo.rawTitle}`,
+        erpValue: erpTitle,
+      });
+    }
+    if (itemInfo.warningFa) {
+      diffs.push({
+        field: 'TitleWarning',
+        labelFa: 'هشدار فیلد Title در سپیدار',
+        sourceValue: itemInfo.rawTitle,
+        erpValue: erpTitle || 'عنوان محصول نهایی در ERP حفظ می‌شود',
+      });
+    }
+  } else if (
+    sepidarTitle &&
+    erpTitle &&
+    normalizeTitleForCompare(sepidarTitle) !== normalizeTitleForCompare(erpTitle)
+  ) {
+    diffs.push({
+      field: 'Title',
+      labelFa: 'عنوان محصول نهایی',
+      sourceValue: sepidarTitle,
+      erpValue: erpTitle,
+    });
+  }
+
+  if (codeNorm && normalizeCode(prod?.accountId) !== codeNorm) {
+    diffs.push({
+      field: 'Code',
+      labelFa: 'کد حسابداری (accountId / Code)',
+      sourceValue: itemInfo.code,
+      erpValue: String(prod?.accountId || 'ندارد'),
+    });
+  }
+  if (barcodeNorm && normalizeCode(prod?.barcode) && normalizeCode(prod?.barcode) !== barcodeNorm) {
+    diffs.push({
+      field: 'BarCode',
+      labelFa: 'بارکد',
+      sourceValue: itemInfo.effectiveBarcode,
+      erpValue: String(prod?.barcode || 'ندارد'),
+    });
+  }
+
+  return diffs;
+}
+
 function evaluateMasterStagingMatch(
   rec: SepidarStagingRecord,
   erp: ErpMasterSnapshot
@@ -1637,7 +1796,9 @@ function evaluateMasterStagingMatch(
   if (rec.entityType === 'item') {
     // STRICT BUSINESS RULE:
     // Sepidar POS items MUST match ONLY against Sales Final Products (`erp.products`)
-    // via Final Product accounting code (`accountId`) === Sepidar `Code` (NEVER against `erp.items`).
+    // within the ACTIVE FINANCIAL PERIOD (`erp.activePeriodId`),
+    // via Final Product accounting code (`accountId`) === Sepidar `Code`.
+    // NEVER match against inventory/warehouse `erp.items` or inactive financial periods.
     const itemInfo = analyzeSepidarItemPayload(p);
     const codeNorm = normalizeCode(itemInfo.code);
     const barcodeNorm = normalizeCode(itemInfo.effectiveBarcode);
@@ -1646,111 +1807,57 @@ function evaluateMasterStagingMatch(
     const periodNameMap = new Map<string, string>(
       erp.periods.map((pr) => [String(pr?.id || ''), String(pr?.name || pr?.id || '')])
     );
+    const activePeriodName = periodNameMap.get(erp.activePeriodId) || erp.activePeriodId;
     const formatProductLabel = (prod: any) => {
       const acc = String(prod?.accountId || '').trim();
       const periodName = prod?.periodId ? periodNameMap.get(String(prod.periodId)) : '';
       return `${prod?.name || 'بدون نام'} (کد حسابداری: ${acc || 'ندارد'}${periodName ? ` · ${periodName}` : ''})`;
     };
 
-    // Prioritize active period final products when multiple periods contain copies of the same product
-    const activePeriodProducts = erp.products.filter((x) => String(x?.periodId || '') === erp.activePeriodId);
-    const pickPreferred = (matches: any[]): any[] => {
-      if (matches.length <= 1) return matches;
-      const inActive = matches.filter((x) => String(x?.periodId || '') === erp.activePeriodId);
-      if (inActive.length === 1) return inActive;
-      // Deduplicate by accountId if the exact same product exists across multiple periods
-      if (inActive.length > 0) return inActive;
-      return [matches[0]];
-    };
+    // Strictly restrict candidate pool to Final Products in the ACTIVE financial period ONLY
+    const activePeriodProducts = erp.products.filter(
+      (x) => String(x?.periodId || '') === erp.activePeriodId
+    );
 
-    // 1) Previously linked ERP Final Product ID (ignore legacy links to inventory `items`)
-    if (rec.erpRecordId && rec.erpEntityType !== 'item') {
-      const linked = erp.products.find((x) => String(x?.id) === rec.erpRecordId);
+    // 1) Previously linked ERP Final Product ID (ONLY if it is a valid active-period Final Product!)
+    if (rec.erpRecordId && rec.erpEntityType === 'product') {
+      const linked = activePeriodProducts.find((x) => String(x?.id) === rec.erpRecordId);
       if (linked) {
-        if (!itemInfo.titleIsBarcode && titleStr && String(linked.name || '').trim() !== titleStr) {
-          diffs.push({
-            field: 'Title',
-            labelFa: 'عنوان محصول نهایی',
-            sourceValue: titleStr,
-            erpValue: String(linked.name || ''),
-          });
-        }
-        if (codeNorm && normalizeCode(linked.accountId) !== codeNorm) {
-          diffs.push({
-            field: 'Code',
-            labelFa: 'کد حسابداری (accountId / Code)',
-            sourceValue: itemInfo.code,
-            erpValue: String(linked.accountId || 'ندارد'),
-          });
-        }
-        if (barcodeNorm && normalizeCode(linked.barcode) !== barcodeNorm) {
-          diffs.push({
-            field: 'BarCode',
-            labelFa: 'بارکد',
-            sourceValue: itemInfo.effectiveBarcode,
-            erpValue: String(linked.barcode || 'ندارد'),
-          });
-        }
-        if (itemInfo.titleIsBarcode && itemInfo.warningFa) {
-          diffs.push({
-            field: 'TitleWarning',
-            labelFa: 'هشدار فیلد Title در سپیدار',
-            sourceValue: itemInfo.rawTitle,
-            erpValue: String(linked.name || 'عنوان محصول نهایی در ERP حفظ می‌شود'),
-          });
-        }
+        const linkedDiffs = buildItemDiffsAgainstProduct(itemInfo, linked);
+        const hasTitleMismatch = linkedDiffs.some((d) => d.field === 'Title' || d.field === 'TitleWarning');
         return {
           matchStatus: rec.matchStatus === 'updated_after_transfer' ? 'updated_after_transfer' : 'matched',
-          matchReason: 'تطبیق بر اساس محصول نهایی متصل‌شده در بخش فروش',
-          suggestedAction: diffs.length > 0 ? 'update_existing' : 'link_existing',
+          matchReason: hasTitleMismatch
+            ? `تطبیق با محصول نهایی دوره فعال (${activePeriodName}) — مغایرت عنوان بین صندوق و ERP`
+            : `تطبیق بر اساس محصول نهایی متصل‌شده در دوره فعال (${activePeriodName})`,
+          suggestedAction: linkedDiffs.length > 0 ? 'update_existing' : 'link_existing',
           suggestedErpId: String(linked.id),
           suggestedErpLabel: formatProductLabel(linked),
           erpEntityType: 'product',
-          diffSummary: diffs,
+          diffSummary: linkedDiffs,
         };
       }
     }
 
-    // 2) Primary Match: Final Product `accountId` (کد حسابداری محصول نهایی) === Sepidar `Code`
-    const allByAccCode = codeNorm
-      ? erp.products.filter((x) => normalizeCode(x?.accountId) === codeNorm)
+    // 2) Primary Match: Active-Period Final Product `accountId` === Sepidar `Code`
+    const byAccCode = codeNorm
+      ? activePeriodProducts.filter((x) => normalizeCode(x?.accountId) === codeNorm)
       : [];
-    const byAccCode = pickPreferred(allByAccCode);
 
     if (byAccCode.length === 1) {
       const m = byAccCode[0];
-      if (!itemInfo.titleIsBarcode && titleStr && String(m.name || '').trim() !== titleStr) {
-        diffs.push({
-          field: 'Title',
-          labelFa: 'عنوان محصول نهایی',
-          sourceValue: titleStr,
-          erpValue: String(m.name || ''),
-        });
-      }
-      if (barcodeNorm && normalizeCode(m.barcode) && normalizeCode(m.barcode) !== barcodeNorm) {
-        diffs.push({
-          field: 'BarCode',
-          labelFa: 'بارکد',
-          sourceValue: itemInfo.effectiveBarcode,
-          erpValue: String(m.barcode),
-        });
-      }
-      if (itemInfo.titleIsBarcode && itemInfo.warningFa) {
-        diffs.push({
-          field: 'TitleWarning',
-          labelFa: 'هشدار فیلد Title در سپیدار',
-          sourceValue: `بارکد در Title: ${itemInfo.rawTitle}`,
-          erpValue: String(m.name || ''),
-        });
-      }
+      const matchedDiffs = buildItemDiffsAgainstProduct(itemInfo, m);
+      const hasTitleMismatch = matchedDiffs.some((d) => d.field === 'Title' || d.field === 'TitleWarning');
       return {
         matchStatus: 'matched',
-        matchReason: 'تطبیق یکتا بین کد حسابداری محصول نهایی در بخش فروش (accountId) و Code در سپیدار',
+        matchReason: hasTitleMismatch
+          ? `تطبیق یکتا بین کد حسابداری دوره فعال (${activePeriodName}) و Code سپیدار — مغایرت عنوان بین صندوق و ERP`
+          : `تطبیق یکتا بین کد حسابداری محصول نهایی در دوره فعال (${activePeriodName}) و Code سپیدار`,
         suggestedAction: 'link_existing',
         suggestedErpId: String(m.id),
         suggestedErpLabel: formatProductLabel(m),
         erpEntityType: 'product',
-        diffSummary: diffs,
+        diffSummary: matchedDiffs,
       };
     }
     if (byAccCode.length > 1) {
@@ -1765,40 +1872,40 @@ function evaluateMasterStagingMatch(
       };
     }
 
-    // 3) Secondary hint ONLY within Final Products (never auto-merge without accountingCode match)
-    const searchPool = activePeriodProducts.length > 0 ? activePeriodProducts : erp.products;
+    // 3) Secondary hint ONLY within Active-Period Final Products (never auto-merge without accountId match)
     const byBarcode = barcodeNorm
-      ? searchPool.filter((x) => normalizeCode(x?.barcode) === barcodeNorm)
+      ? activePeriodProducts.filter((x) => normalizeCode(x?.barcode) === barcodeNorm)
       : [];
     if (byBarcode.length === 1) {
       const m = byBarcode[0];
-      diffs.push({
-        field: 'Code',
-        labelFa: 'کد حسابداری (accountId / Code)',
-        sourceValue: itemInfo.code || 'ندارد',
-        erpValue: String(m.accountId || 'ندارد'),
-      });
+      const barcodeDiffs = buildItemDiffsAgainstProduct(itemInfo, m);
+      if (!barcodeDiffs.some((d) => d.field === 'Code')) {
+        barcodeDiffs.push({
+          field: 'Code',
+          labelFa: 'کد حسابداری (accountId / Code)',
+          sourceValue: itemInfo.code || 'ندارد',
+          erpValue: String(m.accountId || 'ندارد'),
+        });
+      }
       return {
         matchStatus: 'needs_review',
-        matchReason:
-          'کد حسابداری منطبق یافت نشد، اما یک محصول نهایی در بخش فروش با همین بارکد پیدا شد (بررسی و اتصال دستی).',
+        matchReason: `کد حسابداری منطبق در دوره فعال (${activePeriodName}) یافت نشد، اما یک محصول نهایی با همین بارکد پیدا شد (بررسی و اتصال دستی).`,
         suggestedAction: 'manual_review',
         suggestedErpId: String(m.id),
         suggestedErpLabel: formatProductLabel(m),
         erpEntityType: 'product',
-        diffSummary: diffs,
+        diffSummary: barcodeDiffs,
       };
     }
 
-    // 4) Name-only hint within Final Products (never auto-merge)
+    // 4) Name-only hint ONLY within Active-Period Final Products (never auto-merge)
     const nameOnly = titleStr
-      ? searchPool.filter((x) => normalizeText(x?.name) === normalizeText(titleStr))
+      ? activePeriodProducts.filter((x) => normalizeText(x?.name) === normalizeText(titleStr))
       : [];
     if (nameOnly.length > 0) {
       return {
         matchStatus: 'needs_review',
-        matchReason:
-          'کد حسابداری منطبق یافت نشد؛ فقط عنوان مشابه در محصولات نهایی فروش وجود دارد (بررسی دستی الزامی است).',
+        matchReason: `کد حسابداری منطبق در دوره فعال (${activePeriodName}) یافت نشد؛ فقط عنوان مشابه در محصولات نهایی همین دوره وجود دارد (بررسی دستی الزامی است).`,
         suggestedAction: 'manual_review',
         suggestedErpId: String(nameOnly[0].id),
         suggestedErpLabel: formatProductLabel(nameOnly[0]),
@@ -1810,8 +1917,8 @@ function evaluateMasterStagingMatch(
     return {
       matchStatus: 'new',
       matchReason: itemInfo.titleIsBarcode
-        ? 'محصول نهایی با این کد حسابداری در بخش فروش یافت نشد و در سپیدار نیز بارکد در فیلد Title ثبت شده است.'
-        : 'محصول نهایی با کد حسابداری منطبق با Code سپیدار در بخش فروش یافت نشد.',
+        ? `محصول نهایی با این کد حسابداری در دوره فعال (${activePeriodName}) یافت نشد و در سپیدار نیز بارکد در فیلد Title ثبت شده است.`
+        : `محصول نهایی با کد حسابداری منطبق با Code سپیدار در دوره فعال (${activePeriodName}) یافت نشد.`,
       suggestedAction: titleStr ? 'create_new' : 'manual_review',
       suggestedErpId: null,
       suggestedErpLabel: null,
@@ -2054,11 +2161,17 @@ function findHistoricalExcelDuplicateCandidates(
 export async function recomputeMatchesForBranch(
   actor: PgUserPublic,
   branchId: string
-): Promise<{ updatedMasterCount: number; updatedDocCount: number }> {
+): Promise<{ updatedMasterCount: number; updatedDocCount: number; resetInvalidItemLinksCount: number }> {
   const pool = await getBranchSepidarPool(branchId);
   const erp = await loadErpMasterSnapshot(actor, branchId);
+  const activePeriodProductIds = new Set(
+    erp.products
+      .filter((x) => String(x?.periodId || '') === erp.activePeriodId)
+      .map((x) => String(x?.id || ''))
+      .filter(Boolean)
+  );
 
-  // 1) Recompute master records
+  // 1) Recompute master records (and force-reset ALL Sepidar `item` records linked to inventory `items` or inactive periods)
   const masterRes = await pool.query(
     `SELECT * FROM sepidar_staging_records WHERE branch_id = $1 AND entity_group = 'master'`,
     [branchId]
@@ -2066,8 +2179,69 @@ export async function recomputeMatchesForBranch(
   const transferredMasterMap = new Map<string, string>(); // "entityType:sourceId" -> erpRecordId
 
   let updatedMasterCount = 0;
+  let resetInvalidItemLinksCount = 0;
   for (const row of masterRes.rows) {
     const rec = mapStagingRow(row);
+
+    // STRICT CLEANUP: Detect ANY Sepidar `item` record (even if previously transferred!) whose link/suggestion
+    // points to inventory/warehouse `items` (`erp_entity_type = 'item'`) or outside active-period Final Products.
+    const isInvalidLegacyItemLink =
+      rec.entityType === 'item' &&
+      (rec.erpEntityType === 'item' ||
+        (Boolean(rec.erpRecordId) &&
+          (rec.erpEntityType !== 'product' || !activePeriodProductIds.has(rec.erpRecordId))) ||
+        (Boolean(rec.suggestedErpId) && !activePeriodProductIds.has(rec.suggestedErpId)));
+
+    if (isInvalidLegacyItemLink) {
+      const cleanedRec: SepidarStagingRecord = {
+        ...rec,
+        matchStatus: 'new',
+        erpRecordId: null,
+        erpEntityType: 'product',
+        suggestedErpId: null,
+        suggestedErpLabel: null,
+        transferredAt: null,
+        transferredBy: null,
+      };
+      const evalRes = evaluateMasterStagingMatch(cleanedRec, erp);
+      const nextStatus: SepidarMatchStatus =
+        rec.matchStatus === 'transferred' && evalRes.matchStatus === 'new'
+          ? 'needs_review'
+          : evalRes.matchStatus;
+      const resetPrefix =
+        rec.matchStatus === 'transferred'
+          ? 'بازنشانی خودکار اتصال نامعتبر قبلی (انبار/دوره غیرفعال) — '
+          : 'پاک‌سازی پیشنهاد نامعتبر قبلی (انبار/دوره غیرفعال) — ';
+
+      await pool.query(
+        `UPDATE sepidar_staging_records
+         SET match_status = $2,
+             match_reason = $3,
+             suggested_action = $4,
+             suggested_erp_id = $5,
+             suggested_erp_label = $6,
+             erp_record_id = NULL,
+             erp_entity_type = 'product',
+             transferred_at = NULL,
+             transferred_by = NULL,
+             diff_summary_json = $7::jsonb,
+             updated_at = NOW()
+         WHERE id = $1`,
+        [
+          rec.id,
+          nextStatus,
+          `${resetPrefix}${evalRes.matchReason}`,
+          evalRes.suggestedAction,
+          evalRes.suggestedErpId,
+          evalRes.suggestedErpLabel,
+          JSON.stringify(evalRes.diffSummary),
+        ]
+      );
+      resetInvalidItemLinksCount++;
+      updatedMasterCount++;
+      continue;
+    }
+
     const evalRes = evaluateMasterStagingMatch(rec, erp);
     if (rec.matchStatus === 'transferred' && rec.erpRecordId) {
       transferredMasterMap.set(`${rec.entityType}:${rec.sourceId}`, rec.erpRecordId);
@@ -2099,6 +2273,33 @@ export async function recomputeMatchesForBranch(
         ]
       );
       updatedMasterCount++;
+    } else if (
+      rec.matchStatus === 'transferred' &&
+      rec.entityType === 'item' &&
+      rec.erpRecordId &&
+      rec.erpEntityType === 'product'
+    ) {
+      // Refresh title/code/barcode diff_summary_json for already-transferred items without altering their transferred status
+      const linkedProd = erp.products.find(
+        (x) => String(x?.id) === rec.erpRecordId && String(x?.periodId || '') === erp.activePeriodId
+      );
+      if (linkedProd) {
+        const itemInfo = analyzeSepidarItemPayload(rec.payload);
+        const refreshedDiffs = buildItemDiffsAgainstProduct(itemInfo, linkedProd);
+        const periodName =
+          erp.periods.find((pr) => String(pr?.id || '') === String(linkedProd.periodId || ''))?.name ||
+          erp.activePeriodId;
+        const freshLabel = `${linkedProd.name || 'بدون نام'} (کد حسابداری: ${String(linkedProd.accountId || '').trim() || 'ندارد'}${periodName ? ` · ${periodName}` : ''})`;
+        await pool.query(
+          `UPDATE sepidar_staging_records
+           SET suggested_erp_label = $2,
+               diff_summary_json = $3::jsonb,
+               updated_at = NOW()
+           WHERE id = $1`,
+          [rec.id, freshLabel, JSON.stringify(refreshedDiffs)]
+        );
+        updatedMasterCount++;
+      }
     }
   }
 
@@ -2237,7 +2438,7 @@ export async function recomputeMatchesForBranch(
     updatedDocCount++;
   }
 
-  return { updatedMasterCount, updatedDocCount };
+  return { updatedMasterCount, updatedDocCount, resetInvalidItemLinksCount };
 }
 
 /* ============================================================================
@@ -2365,6 +2566,7 @@ export async function applyMasterDataDecision(params: {
       ? 'product'
       : String(params.erpEntityType || rec.erpEntityType || rec.entityType).trim();
   let resolvedErpLabel: string | null = rec.suggestedErpLabel || null;
+  let resolvedDiffSummary: SepidarFieldDiffItem[] | null = null;
   let transferResultNote = '';
 
   if (params.action === 'link_existing') {
@@ -2375,11 +2577,18 @@ export async function applyMasterDataDecision(params: {
     try {
       const erpSnap = await loadErpMasterSnapshot(params.actor, params.branchId);
       if (rec.entityType === 'item') {
-        const prod = erpSnap.products.find((x) => String(x?.id) === resolvedErpId);
+        const prod = erpSnap.products.find(
+          (x) => String(x?.id) === resolvedErpId && String(x?.periodId || '') === erpSnap.activePeriodId
+        );
         if (!prod) {
-          throw new Error('محصول نهایی انتخاب‌شده در بخش فروش یافت نشد.');
+          throw new Error(
+            'محصول نهایی انتخاب‌شده در دوره مالی فعال بخش فروش یافت نشد؛ اتصال کالای صندوق به انبارگردانی یا دوره‌های غیرفعال مجاز نیست.'
+          );
         }
         resolvedErpLabel = `${prod.name} (کد حسابداری: ${prod.accountId || 'ندارد'})`;
+        if (itemInfo) {
+          resolvedDiffSummary = buildItemDiffsAgainstProduct(itemInfo, prod);
+        }
       } else if (rec.entityType === 'party') {
         const c = erpSnap.customers.find((x) => String(x?.id) === resolvedErpId);
         const s = erpSnap.suppliers.find((x) => String(x?.id) === resolvedErpId);
@@ -2462,6 +2671,14 @@ export async function applyMasterDataDecision(params: {
         const arr = Array.isArray(collections[collectionKey]) ? [...(collections[collectionKey] as any[])] : [];
         const existingIdx = resolvedErpId ? arr.findIndex((x) => String(x?.id) === resolvedErpId) : -1;
 
+        if (collectionKey === 'products' && params.action === 'approve_update') {
+          if (existingIdx < 0 || String(arr[existingIdx]?.periodId || '') !== activePeriodId) {
+            throw new Error(
+              'محصول نهایی انتخاب‌شده برای بروزرسانی در دوره مالی فعال بخش فروش یافت نشد. لطفاً ابتدا «بازمحاسبه تطبیق» را بزنید تا اتصال‌های نامعتبر انبار بازنشانی شوند.'
+            );
+          }
+        }
+
         if (params.action === 'approve_update' && existingIdx >= 0) {
           const cur = { ...arr[existingIdx] };
           if (collectionKey === 'products') {
@@ -2475,6 +2692,9 @@ export async function applyMasterDataDecision(params: {
             }
             if (safeBarcode) cur.barcode = safeBarcode;
             resolvedErpLabel = `${cur.name} (کد حسابداری: ${cur.accountId || 'ندارد'})`;
+            if (itemInfo) {
+              resolvedDiffSummary = buildItemDiffsAgainstProduct(itemInfo, cur);
+            }
           } else if (collectionKey === 'customers') {
             const fullName = overrideTitle || [p.Name, p.LastName].filter(Boolean).join(' ').trim();
             if (fullName) cur.name = fullName;
@@ -2548,6 +2768,9 @@ export async function applyMasterDataDecision(params: {
             };
             resolvedErpType = 'product';
             resolvedErpLabel = `${prodName} (کد حسابداری: ${accCode || 'ندارد'})`;
+            if (itemInfo) {
+              resolvedDiffSummary = buildItemDiffsAgainstProduct(itemInfo, newRecord);
+            }
           } else if (collectionKey === 'customers') {
             const phones = Array.isArray(p.Phones) ? p.Phones : [];
             const mainPhone = phones.find((ph: any) => ph?.IsMain)?.Phone || phones[0]?.Phone || '';
@@ -2685,6 +2908,7 @@ export async function applyMasterDataDecision(params: {
          erp_record_id = $3,
          suggested_erp_id = $3,
          suggested_erp_label = COALESCE($6, suggested_erp_label),
+         diff_summary_json = COALESCE($7::jsonb, diff_summary_json),
          rejected_reason = NULL,
          approved_at = NOW(),
          approved_by = $4,
@@ -2694,7 +2918,15 @@ export async function applyMasterDataDecision(params: {
          updated_at = NOW()
      WHERE id = $1
      RETURNING *`,
-    [rec.id, resolvedErpType, resolvedErpId, params.actor.username, transferResultNote, resolvedErpLabel]
+    [
+      rec.id,
+      resolvedErpType,
+      resolvedErpId,
+      params.actor.username,
+      transferResultNote,
+      resolvedErpLabel,
+      resolvedDiffSummary !== null ? JSON.stringify(resolvedDiffSummary) : null,
+    ]
   );
 
   await pool.query(
@@ -3254,6 +3486,7 @@ export async function getSepidarOverview(branchId: string): Promise<{
   recentRuns: SepidarSyncRunSummary[];
   unresolvedErrorsCount: number;
   unmappedCodesCount: number;
+  serverAgentRelease: SepidarAgentReleaseInfo | null;
 }> {
   const primaryPool = await getPrimarySepidarPool();
   const branchPool = await getBranchSepidarPool(branchId);
@@ -3362,6 +3595,7 @@ export async function getSepidarOverview(branchId: string): Promise<{
     })),
     unresolvedErrorsCount: Number(errRes.rows[0]?.cnt || 0),
     unmappedCodesCount: Number(unmappedRes.rows[0]?.cnt || 0),
+    serverAgentRelease: getSepidarAgentReleaseManifest(),
   };
 }
 
@@ -3370,6 +3604,7 @@ export async function listSepidarStagingRecords(params: {
   entityGroup?: SepidarEntityGroup;
   entityType?: SepidarEntityType;
   matchStatus?: string;
+  titleMismatch?: 'mismatch' | 'matched';
   search?: string;
   month?: string;
   jalaliDate?: string;
@@ -3377,7 +3612,7 @@ export async function listSepidarStagingRecords(params: {
   dateTo?: string;
   limit?: number;
   offset?: number;
-}): Promise<{ records: SepidarStagingRecord[]; total: number }> {
+}): Promise<{ records: SepidarStagingRecord[]; total: number; titleMismatchCount: number }> {
   const pool = await getBranchSepidarPool(params.branchId);
   const conditions: string[] = ['branch_id = $1'];
   const values: unknown[] = [params.branchId];
@@ -3428,6 +3663,7 @@ export async function listSepidarStagingRecords(params: {
     const searchClauses: string[] = [
       `source_id ILIKE $${idx}`,
       `COALESCE(doc_number, '') ILIKE $${idx}`,
+      `COALESCE(suggested_erp_label, '') ILIKE $${idx}`,
       `COALESCE(payload_json->>'Title', '') ILIKE $${idx}`,
       `COALESCE(payload_json->>'Code', '') ILIKE $${idx}`,
       `COALESCE(payload_json->>'BarCode', '') ILIKE $${idx}`,
@@ -3466,12 +3702,28 @@ export async function listSepidarStagingRecords(params: {
     conditions.push(`(${searchClauses.join(' OR ')})`);
   }
 
-  const whereSql = conditions.join(' AND ');
+  const hasLinkedErpExpr = `(erp_record_id IS NOT NULL OR suggested_erp_id IS NOT NULL)`;
+  const hasTitleDiffExpr = `EXISTS (SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(diff_summary_json) = 'array' THEN diff_summary_json ELSE '[]'::jsonb END) d WHERE d->>'field' IN ('Title', 'TitleWarning'))`;
+  const titleMismatchClause = `(${hasLinkedErpExpr} AND ${hasTitleDiffExpr})`;
+  const titleMatchedClause = `(${hasLinkedErpExpr} AND NOT ${hasTitleDiffExpr})`;
+
+  const baseWhereSql = conditions.join(' AND ');
+  const filteredConditions = [...conditions];
+  if (params.titleMismatch === 'mismatch') {
+    filteredConditions.push(titleMismatchClause);
+  } else if (params.titleMismatch === 'matched') {
+    filteredConditions.push(titleMatchedClause);
+  }
+  const whereSql = filteredConditions.join(' AND ');
   const limit = Math.max(1, Math.min(200, Number(params.limit || 100)));
   const offset = Math.max(0, Number(params.offset || 0));
 
-  const [countRes, rowsRes] = await Promise.all([
+  const [countRes, mismatchCountRes, rowsRes] = await Promise.all([
     pool.query(`SELECT COUNT(*)::int AS total FROM sepidar_staging_records WHERE ${whereSql}`, values),
+    pool.query(
+      `SELECT COUNT(*)::int AS cnt FROM sepidar_staging_records WHERE ${baseWhereSql} AND ${titleMismatchClause}`,
+      values
+    ),
     pool.query(
       `SELECT * FROM sepidar_staging_records WHERE ${whereSql} ORDER BY updated_at DESC, source_id DESC LIMIT $${idx} OFFSET $${idx + 1}`,
       [...values, limit, offset]
@@ -3481,6 +3733,7 @@ export async function listSepidarStagingRecords(params: {
   return {
     records: rowsRes.rows.map(mapStagingRow),
     total: Number(countRes.rows[0]?.total || 0),
+    titleMismatchCount: Number(mismatchCountRes.rows[0]?.cnt || 0),
   };
 }
 
@@ -3941,13 +4194,10 @@ export async function listErpLinkCandidates(actor: PgUserPublic, branchId: strin
   const periodNameMap = new Map<string, string>(
     erp.periods.map((pr) => [String(pr?.id || ''), String(pr?.name || pr?.id || '')])
   );
-  // Sort final products so active period appears first
-  const sortedProducts = [...erp.products].sort((a, b) => {
-    const aActive = String(a?.periodId || '') === erp.activePeriodId ? 0 : 1;
-    const bActive = String(b?.periodId || '') === erp.activePeriodId ? 0 : 1;
-    if (aActive !== bActive) return aActive - bActive;
-    return String(a?.name || '').localeCompare(String(b?.name || ''), 'fa');
-  });
+  // STRICT RULE: Only active-period Sales Final Products are eligible for Sepidar item linking
+  const sortedProducts = erp.products
+    .filter((x) => String(x?.periodId || '') === erp.activePeriodId)
+    .sort((a, b) => String(a?.name || '').localeCompare(String(b?.name || ''), 'fa'));
 
   return {
     products: sortedProducts.map((x) => {
@@ -3963,12 +4213,7 @@ export async function listErpLinkCandidates(actor: PgUserPublic, branchId: strin
         periodName: pName || undefined,
       };
     }),
-    items: erp.items.map((x) => ({
-      id: String(x.id),
-      label: `${x.name || ''} (${x.code || 'بدون کد'})`,
-      code: x.code ? String(x.code) : undefined,
-      barcode: x.barcode ? String(x.barcode) : undefined,
-    })),
+    items: [], // Intentionally empty — Sepidar POS items must NEVER link to inventory/warehouse items
     customers: erp.customers.map((x) => ({
       id: String(x.id),
       label: `${x.name || ''} (${x.code || 'بدون کد'})`,

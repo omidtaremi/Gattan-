@@ -10,6 +10,7 @@
  * - Single-instance lockfile (`agent.lock`) + daily masked log rotation.
  */
 
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -28,9 +29,19 @@ const __dirname = path.dirname(__filename);
 const CONFIG_PATH = path.join(__dirname, 'config.json');
 const LOCK_PATH = path.join(__dirname, 'agent.lock');
 const LOGS_DIR = path.join(__dirname, 'logs');
-const AGENT_VERSION = '1.0.0';
+const UPDATE_STAGING_DIR = path.join(__dirname, '.update-staging');
+const UPDATE_BACKUP_ROOT = path.join(__dirname, '.update-backup');
+const UPDATE_STATE_PATH = path.join(__dirname, '.update-state.json');
+const UPDATE_ROLLBACK_NOTICE_PATH = path.join(__dirname, '.update-rollback-notice.json');
+const UPDATE_RESTART_EXIT_CODE = 42;
+const AGENT_VERSION = '1.1.0';
 const DEFAULT_SQL_HOST = 'PC-5';
 const DEFAULT_DB_NAME = 'Sepidar01';
+
+// Hardcoded static allowlist of files eligible for remote update.
+// NEVER includes config.json, secrets.dpapi.json, agent.lock, or logs/.
+const UPDATABLE_FILES = ['agent.mjs', 'allowlist.mjs', 'dpapi.mjs', 'setup.mjs'];
+const UPDATABLE_FILES_SET = new Set(UPDATABLE_FILES);
 
 const MASTER_ENTITIES = ['item', 'party', 'bank', 'bank_account', 'pos', 'cash', 'stock', 'payment_type'];
 const DOCUMENT_ENTITIES = ['sale_invoice', 'purchase_invoice', 'receipt', 'payment'];
@@ -85,6 +96,303 @@ function releaseLock() {
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function sha256Hex(content) {
+  return crypto.createHash('sha256').update(content, 'utf8').digest('hex');
+}
+
+function computeBuildHash(entries) {
+  const canonical = [...entries]
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map((e) => `${e.name}:${e.sha256}`)
+    .join('\n');
+  return sha256Hex(canonical).slice(0, 12);
+}
+
+function resolveConfinedPath(baseDir, filename) {
+  if (!filename || typeof filename !== 'string' || filename.includes('/') || filename.includes('\\') || filename.includes('..')) {
+    throw new Error(`نام فایل غیرمجاز در بسته به‌روزرسانی: ${String(filename)}`);
+  }
+  const resolvedBase = path.resolve(baseDir);
+  const fullPath = path.resolve(resolvedBase, filename);
+  if (!fullPath.startsWith(resolvedBase + path.sep)) {
+    throw new Error(`مسیر خارج از پوشه مجاز مسدود شد: ${filename}`);
+  }
+  return fullPath;
+}
+
+function computeLocalBuildHash() {
+  try {
+    const entries = [];
+    for (const name of UPDATABLE_FILES) {
+      const fullPath = resolveConfinedPath(__dirname, name);
+      if (!fs.existsSync(fullPath)) return null;
+      const content = fs.readFileSync(fullPath, 'utf8');
+      entries.push({ name, sha256: sha256Hex(content) });
+    }
+    return computeBuildHash(entries);
+  } catch {
+    return null;
+  }
+}
+
+const LOCAL_BUILD_HASH = computeLocalBuildHash();
+
+function readJsonSafe(filePath) {
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function removeFileSafe(filePath) {
+  try {
+    if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+  } catch {
+    // ignore
+  }
+}
+
+function removeDirSafe(dirPath) {
+  try {
+    if (fs.existsSync(dirPath)) fs.rmSync(dirPath, { recursive: true, force: true });
+  } catch {
+    // ignore
+  }
+}
+
+function restoreFromUpdateBackup(state, reason) {
+  if (!state?.backupDir) return false;
+  try {
+    const backupFolder = resolveConfinedPath(UPDATE_BACKUP_ROOT, state.backupDir);
+    if (!fs.existsSync(backupFolder)) return false;
+    let restoredCount = 0;
+    for (const name of UPDATABLE_FILES) {
+      const backupFile = resolveConfinedPath(backupFolder, name);
+      if (!fs.existsSync(backupFile)) continue;
+      const targetFile = resolveConfinedPath(__dirname, name);
+      fs.copyFileSync(backupFile, targetFile);
+      restoredCount++;
+    }
+    removeFileSafe(UPDATE_STATE_PATH);
+    fs.writeFileSync(
+      UPDATE_ROLLBACK_NOTICE_PATH,
+      JSON.stringify(
+        {
+          rolledBackAt: new Date().toISOString(),
+          fromBuildHash: state.toBuildHash || null,
+          restoredBuildHash: state.fromBuildHash || null,
+          reason: String(reason || 'خطا در راه‌اندازی نسخه جدید').slice(0, 300),
+        },
+        null,
+        2
+      ),
+      'utf8'
+    );
+    logLine('WARN', `بازگشت خودکار (Rollback) به نسخه قبلی انجام شد (${restoredCount} فایل بازیابی شد): ${reason}`);
+    return restoredCount > 0;
+  } catch (err) {
+    logLine('ERROR', `خطا در بازگشت خودکار (Rollback): ${err?.message || err}`);
+    return false;
+  }
+}
+
+function pruneOldUpdateBackups(keepCount = 5) {
+  try {
+    if (!fs.existsSync(UPDATE_BACKUP_ROOT)) return;
+    const dirs = fs
+      .readdirSync(UPDATE_BACKUP_ROOT, { withFileTypes: true })
+      .filter((d) => d.isDirectory())
+      .map((d) => d.name)
+      .sort()
+      .reverse();
+    for (const oldDir of dirs.slice(keepCount)) {
+      removeDirSafe(resolveConfinedPath(UPDATE_BACKUP_ROOT, oldDir));
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function checkPendingUpdateBootGuard() {
+  const state = readJsonSafe(UPDATE_STATE_PATH);
+  if (!state) return;
+  const attempts = Number(state.bootAttempts || 0);
+  if (attempts >= 2) {
+    const restored = restoreFromUpdateBackup(
+      state,
+      'نسخه جدید پس از ۲ بار تلاش موفق به برقراری اولین ضربان (Heartbeat) با سرور نشد.'
+    );
+    if (restored) {
+      releaseLock();
+      process.exit(UPDATE_RESTART_EXIT_CODE);
+    }
+    return;
+  }
+  try {
+    fs.writeFileSync(
+      UPDATE_STATE_PATH,
+      JSON.stringify({ ...state, bootAttempts: attempts + 1 }, null, 2),
+      'utf8'
+    );
+  } catch {
+    // ignore
+  }
+}
+
+async function performSelfUpdate(cfg, secrets, sqlStatus, sqlMessage, targetRelease) {
+  const targetLabel = `v${targetRelease?.version || '?'} (#${targetRelease?.buildHash || '?'})`;
+  logLine('INFO', `شروع دریافت و اعتبارسنجی بسته به‌روزرسانی خودکار ${targetLabel}...`);
+
+  try {
+    const bundleRes = await fetchJsonWithRetry(cfg, secrets.erpApiKey, 'GET', '/api/sepidar-agent/release/bundle');
+    const release = bundleRes?.release;
+    if (!release || !Array.isArray(release.files) || release.files.length !== UPDATABLE_FILES.length) {
+      throw new Error('ساختار بسته به‌روزرسانی سرور ناقص است.');
+    }
+
+    const seenNames = new Set();
+    const verifiedFiles = [];
+    for (const f of release.files) {
+      const name = String(f?.name || '').trim();
+      if (!UPDATABLE_FILES_SET.has(name) || seenNames.has(name)) {
+        throw new Error(`فایل غیرمجاز یا تکراری در بسته به‌روزرسانی: ${name}`);
+      }
+      if (typeof f?.content !== 'string') {
+        throw new Error(`محتوای فایل ${name} معتبر نیست.`);
+      }
+      const actualHash = sha256Hex(f.content);
+      if (actualHash !== String(f.sha256 || '').toLowerCase()) {
+        throw new Error(`عدم تطابق امضای SHA-256 برای فایل ${name}.`);
+      }
+      seenNames.add(name);
+      verifiedFiles.push({ name, sha256: actualHash, content: f.content });
+    }
+
+    if (seenNames.size !== UPDATABLE_FILES.length) {
+      throw new Error('تعداد فایل‌های مجاز در بسته به‌روزرسانی کامل نیست.');
+    }
+
+    const computedBuildHash = computeBuildHash(verifiedFiles);
+    if (computedBuildHash !== String(release.buildHash || '')) {
+      throw new Error(`عدم تطابق شناسه ساخت بسته (انتظار ${release.buildHash}، محاسبه ${computedBuildHash}).`);
+    }
+
+    if (LOCAL_BUILD_HASH && computedBuildHash === LOCAL_BUILD_HASH) {
+      logLine('INFO', `نسخه فعلی (#${LOCAL_BUILD_HASH}) از قبل با سرور همسان است.`);
+      await fetchJsonWithRetry(cfg, secrets.erpApiKey, 'POST', '/api/sepidar-agent/heartbeat', {
+        sqlServerStatus: sqlStatus,
+        sqlServerMessage: sqlMessage,
+        hostname: os.hostname(),
+        agentVersion: AGENT_VERSION,
+        agentBuildHash: LOCAL_BUILD_HASH,
+        clearForceUpdate: true,
+        updateStatusReport: {
+          status: 'updated',
+          message: `سرویس هم‌اکنون روی آخرین نسخه v${AGENT_VERSION} (#${LOCAL_BUILD_HASH}) قرار دارد.`,
+        },
+      }).catch(() => {});
+      return false;
+    }
+
+    // 1) Write verified files into isolated staging directory & run syntax validation (`node --check`)
+    removeDirSafe(UPDATE_STAGING_DIR);
+    fs.mkdirSync(UPDATE_STAGING_DIR, { recursive: true });
+    for (const f of verifiedFiles) {
+      const stagedPath = resolveConfinedPath(UPDATE_STAGING_DIR, f.name);
+      fs.writeFileSync(stagedPath, f.content, 'utf8');
+      if (f.name.endsWith('.mjs')) {
+        execFileSync(process.execPath, ['--check', stagedPath], {
+          shell: false,
+          stdio: 'pipe',
+          timeout: 15000,
+        });
+      }
+    }
+
+    // 2) Back up current allowlisted files (NEVER touching config.json, secrets.dpapi.json, or logs/)
+    const backupDirName = `${Date.now()}_${LOCAL_BUILD_HASH || 'init'}`;
+    const backupFolder = resolveConfinedPath(UPDATE_BACKUP_ROOT, backupDirName);
+    fs.mkdirSync(backupFolder, { recursive: true });
+    for (const name of UPDATABLE_FILES) {
+      const currentPath = resolveConfinedPath(__dirname, name);
+      if (fs.existsSync(currentPath)) {
+        fs.copyFileSync(currentPath, resolveConfinedPath(backupFolder, name));
+      }
+    }
+    pruneOldUpdateBackups(5);
+
+    // 3) Swap staged files into active agent folder
+    for (const f of verifiedFiles) {
+      const stagedPath = resolveConfinedPath(UPDATE_STAGING_DIR, f.name);
+      const targetPath = resolveConfinedPath(__dirname, f.name);
+      try {
+        fs.renameSync(stagedPath, targetPath);
+      } catch {
+        fs.copyFileSync(stagedPath, targetPath);
+        removeFileSafe(stagedPath);
+      }
+    }
+    removeDirSafe(UPDATE_STAGING_DIR);
+
+    // 4) Record pending update verification state for automatic rollback on startup crash
+    fs.writeFileSync(
+      UPDATE_STATE_PATH,
+      JSON.stringify(
+        {
+          backupDir: backupDirName,
+          fromBuildHash: LOCAL_BUILD_HASH,
+          toBuildHash: computedBuildHash,
+          toVersion: release.version,
+          appliedAt: new Date().toISOString(),
+          bootAttempts: 0,
+        },
+        null,
+        2
+      ),
+      'utf8'
+    );
+
+    logLine(
+      'INFO',
+      `به‌روزرسانی به v${release.version} (#${computedBuildHash}) با موفقیت اعمال شد؛ خروج ایمن برای راه‌اندازی مجدد (کد ${UPDATE_RESTART_EXIT_CODE})...`
+    );
+
+    await fetchJsonWithRetry(cfg, secrets.erpApiKey, 'POST', '/api/sepidar-agent/heartbeat', {
+      sqlServerStatus: sqlStatus,
+      sqlServerMessage: sqlMessage,
+      hostname: os.hostname(),
+      agentVersion: AGENT_VERSION,
+      agentBuildHash: LOCAL_BUILD_HASH,
+      clearForceUpdate: true,
+      updateStatusReport: {
+        status: 'restarting',
+        message: `بسته v${release.version} (#${computedBuildHash}) با SHA-256 تأیید و جایگزین شد؛ در حال راه‌اندازی مجدد سرویس...`,
+      },
+    }).catch(() => {});
+
+    return true;
+  } catch (err) {
+    removeDirSafe(UPDATE_STAGING_DIR);
+    const errMsg = `خطا در به‌روزرسانی خودکار: ${err?.message || err}`;
+    logLine('ERROR', errMsg);
+    await fetchJsonWithRetry(cfg, secrets.erpApiKey, 'POST', '/api/sepidar-agent/heartbeat', {
+      sqlServerStatus: sqlStatus,
+      sqlServerMessage: sqlMessage,
+      hostname: os.hostname(),
+      agentVersion: AGENT_VERSION,
+      agentBuildHash: LOCAL_BUILD_HASH,
+      clearForceUpdate: true,
+      updateStatusReport: {
+        status: 'failed',
+        message: errMsg.slice(0, 380),
+      },
+    }).catch(() => {});
+    return false;
+  }
 }
 
 function validateConfig(cfg) {
@@ -410,7 +718,8 @@ async function queryEntityRecords(pool, entityType, checkpoint, options = {}) {
   return { rows, meta };
 }
 
-async function runSyncCycle(cfg, secrets) {
+async function runSyncCycle(cfg, secrets, options = {}) {
+  const { runOnce = false, forceCliSelfUpdate = false } = options;
   let pool = null;
   let sqlStatus = 'unknown';
   let sqlMessage = '';
@@ -419,17 +728,35 @@ async function runSyncCycle(cfg, secrets) {
   const { host: sqlHost, instanceName: sqlInstance } = parseSqlServerTarget(cfg.sqlServer?.host, cfg.sqlServer?.instanceName);
   const sqlTargetLabel = sqlInstance ? `${sqlHost}\\${sqlInstance}/${sourceDbName}` : `${sqlHost}/${sourceDbName}`;
 
-  try {
-    pool = await connectReadOnlySql(cfg, secrets.sqlPassword);
-    sqlStatus = 'connected';
-    sqlMessage = `متصل به ${sqlTargetLabel} (ReadOnly)`;
-  } catch (err) {
-    sqlStatus = 'error';
-    sqlMessage = `خطای اتصال SQL Server (${sqlTargetLabel}): ${err?.message || err}`;
-    logLine('ERROR', sqlMessage);
+  if (!forceCliSelfUpdate) {
+    try {
+      pool = await connectReadOnlySql(cfg, secrets.sqlPassword);
+      sqlStatus = 'connected';
+      sqlMessage = `متصل به ${sqlTargetLabel} (ReadOnly)`;
+    } catch (err) {
+      sqlStatus = 'error';
+      sqlMessage = `خطای اتصال SQL Server (${sqlTargetLabel}): ${err?.message || err}`;
+      logLine('ERROR', sqlMessage);
+    }
   }
 
-  // Heartbeat with ERP first to pull live pause/interval/manual/backfill commands & checkpoints
+  // Detect post-update confirmation or post-rollback notice to report on this heartbeat
+  const pendingUpdateState = readJsonSafe(UPDATE_STATE_PATH);
+  const pendingRollbackNotice = readJsonSafe(UPDATE_ROLLBACK_NOTICE_PATH);
+  let updateStatusReport;
+  if (pendingRollbackNotice) {
+    updateStatusReport = {
+      status: 'rolled_back',
+      message: `بازگشت خودکار به نسخه پایدار v${AGENT_VERSION} (#${LOCAL_BUILD_HASH || '?'}) انجام شد: ${pendingRollbackNotice.reason || ''}`,
+    };
+  } else if (pendingUpdateState) {
+    updateStatusReport = {
+      status: 'updated',
+      message: `نسخه v${AGENT_VERSION} (#${LOCAL_BUILD_HASH || '?'}) با موفقیت راه‌اندازی و تأیید شد.`,
+    };
+  }
+
+  // Heartbeat with ERP first to pull live pause/interval/manual/backfill/auto-update commands & checkpoints
   let serverConfig;
   try {
     const hbRes = await fetchJsonWithRetry(cfg, secrets.erpApiKey, 'POST', '/api/sepidar-agent/heartbeat', {
@@ -437,28 +764,84 @@ async function runSyncCycle(cfg, secrets) {
       sqlServerMessage: sqlMessage,
       hostname: os.hostname(),
       agentVersion: AGENT_VERSION,
+      agentBuildHash: LOCAL_BUILD_HASH || undefined,
+      updateStatusReport,
     });
     serverConfig = hbRes.config;
+    // First heartbeat succeeded -> confirm update / clear rollback notice!
+    if (pendingUpdateState) {
+      removeFileSafe(UPDATE_STATE_PATH);
+      logLine('INFO', `به‌روزرسانی به v${AGENT_VERSION} (#${LOCAL_BUILD_HASH || '?'}) با موفقیت تأیید شد.`);
+    }
+    if (pendingRollbackNotice) {
+      removeFileSafe(UPDATE_ROLLBACK_NOTICE_PATH);
+    }
   } catch (err) {
     logLine('ERROR', `خطا در ضربان (Heartbeat) با سرور ERP: ${err.message}`);
     if (pool) await pool.close();
-    return cfg.sync?.defaultIntervalSec || 120;
+    return { nextIntervalSec: cfg.sync?.defaultIntervalSec || 120, updatedAndExit: false };
+  }
+
+  // Check if a verified self-update should be pulled from ERP server
+  const latestRelease = serverConfig?.latestRelease || null;
+  const hasNewerBuild = Boolean(
+    latestRelease?.buildHash && (!LOCAL_BUILD_HASH || latestRelease.buildHash !== LOCAL_BUILD_HASH)
+  );
+  const shouldUpdate =
+    forceCliSelfUpdate
+      ? hasNewerBuild
+      : !runOnce &&
+        Boolean(serverConfig.autoUpdateEnabled || serverConfig.forceUpdateRequested) &&
+        hasNewerBuild;
+
+  if (shouldUpdate) {
+    if (pool) {
+      await pool.close().catch(() => {});
+      pool = null;
+    }
+    const applied = await performSelfUpdate(cfg, secrets, sqlStatus, sqlMessage, latestRelease);
+    if (applied) {
+      return { nextIntervalSec: 2, updatedAndExit: true };
+    }
+    if (forceCliSelfUpdate) {
+      return { nextIntervalSec: 0, updatedAndExit: false };
+    }
+  } else if (serverConfig.forceUpdateRequested && !hasNewerBuild) {
+    // Already up to date -> clear the pending force-update request cleanly
+    await fetchJsonWithRetry(cfg, secrets.erpApiKey, 'POST', '/api/sepidar-agent/heartbeat', {
+      sqlServerStatus: sqlStatus,
+      sqlServerMessage: sqlMessage,
+      hostname: os.hostname(),
+      agentVersion: AGENT_VERSION,
+      agentBuildHash: LOCAL_BUILD_HASH || undefined,
+      clearForceUpdate: true,
+      updateStatusReport: {
+        status: 'updated',
+        message: `سرویس هم‌اکنون روی آخرین نسخه v${AGENT_VERSION} (#${LOCAL_BUILD_HASH || '?'}) قرار دارد.`,
+      },
+    }).catch(() => {});
+  }
+
+  if (forceCliSelfUpdate) {
+    if (pool) await pool.close().catch(() => {});
+    logLine('INFO', `نسخه فعلی v${AGENT_VERSION} (#${LOCAL_BUILD_HASH || '?'}) با سرور همسان است.`);
+    return { nextIntervalSec: 0, updatedAndExit: false };
   }
 
   if (!serverConfig.branchConfirmed) {
     logLine('WARN', 'شعبه این عامل هنوز در ERP تایید نشده است. هیچ داده‌ای ارسال نمی‌شود.');
     if (pool) await pool.close();
-    return serverConfig.syncIntervalSec || 120;
+    return { nextIntervalSec: serverConfig.syncIntervalSec || 120, updatedAndExit: false };
   }
 
   if (serverConfig.status === 'paused' || serverConfig.status === 'revoked') {
     logLine('INFO', `عامل در وضعیت ${serverConfig.status} است؛ ارسال داده متوقف می‌باشد.`);
     if (pool) await pool.close();
-    return serverConfig.syncIntervalSec || 120;
+    return { nextIntervalSec: serverConfig.syncIntervalSec || 120, updatedAndExit: false };
   }
 
   if (!pool) {
-    return serverConfig.syncIntervalSec || 120;
+    return { nextIntervalSec: serverConfig.syncIntervalSec || 120, updatedAndExit: false };
   }
 
   try {
@@ -589,10 +972,15 @@ async function runSyncCycle(cfg, secrets) {
     await pool.close();
   }
 
-  return Math.max(30, Number(serverConfig.syncIntervalSec || cfg.sync?.defaultIntervalSec || 120));
+  return {
+    nextIntervalSec: Math.max(30, Number(serverConfig.syncIntervalSec || cfg.sync?.defaultIntervalSec || 120)),
+    updatedAndExit: false,
+  };
 }
 
 async function main() {
+  checkPendingUpdateBootGuard();
+
   if (!fs.existsSync(CONFIG_PATH)) {
     console.error('❌ فایل config.json وجود ندارد. لطفاً ابتدا setup-wizard.bat را اجرا کنید.');
     process.exit(1);
@@ -600,42 +988,59 @@ async function main() {
   const cfg = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
   validateConfig(cfg);
   const secrets = loadEncryptedSecrets(__dirname);
-  acquireLock();
+
+  const runOnce = process.argv.includes('--once');
+  const forceCliSelfUpdate = process.argv.includes('--self-update');
+
+  if (!forceCliSelfUpdate) {
+    acquireLock();
+  }
 
   const cleanup = () => {
     logLine('INFO', 'توقف ایمن سرویس همگام‌سازی صندوق سپیدار...');
-    releaseLock();
+    if (!forceCliSelfUpdate) releaseLock();
     process.exit(0);
   };
   process.on('SIGINT', cleanup);
   process.on('SIGTERM', cleanup);
-  process.on('exit', releaseLock);
+  if (!forceCliSelfUpdate) {
+    process.on('exit', releaseLock);
+  }
 
-  const runOnce = process.argv.includes('--once');
   const { host: logHost, instanceName: logInstance } = parseSqlServerTarget(cfg.sqlServer?.host, cfg.sqlServer?.instanceName);
   const logDb = resolveSourceDbName(cfg);
   const logServer = logInstance ? `${logHost}\\${logInstance}` : logHost;
   logLine(
     'INFO',
-    `شروع عامل همگام‌سازی سپیدار v${AGENT_VERSION} | Agent=${cfg.erp.agentId} | Branch=${cfg.erp.branchId} | Server=${logServer} | SourceDB=${logDb}`
+    `شروع عامل همگام‌سازی سپیدار v${AGENT_VERSION} (#${LOCAL_BUILD_HASH || 'dev'}) | Agent=${cfg.erp.agentId} | Branch=${cfg.erp.branchId} | Server=${logServer} | SourceDB=${logDb}`
   );
 
   while (true) {
     let nextIntervalSec = cfg.sync?.defaultIntervalSec || 120;
     try {
-      nextIntervalSec = await runSyncCycle(cfg, secrets);
+      const cycleResult = await runSyncCycle(cfg, secrets, { runOnce, forceCliSelfUpdate });
+      if (cycleResult?.updatedAndExit) {
+        if (!forceCliSelfUpdate) releaseLock();
+        process.exit(UPDATE_RESTART_EXIT_CODE);
+      }
+      nextIntervalSec = cycleResult?.nextIntervalSec ?? nextIntervalSec;
     } catch (err) {
       logLine('ERROR', `خطای غیرمنتظره در چرخه همگام‌سازی: ${err?.message || err}`);
     }
-    if (runOnce) break;
+    if (runOnce || forceCliSelfUpdate) break;
     await sleep(nextIntervalSec * 1000);
   }
 
-  releaseLock();
+  if (!forceCliSelfUpdate) releaseLock();
 }
 
 main().catch((err) => {
-  logLine('ERROR', `توقف به دلیل خطای بحرانی: ${err?.message || err}`);
+  const errMsg = `توقف به دلیل خطای بحرانی: ${err?.message || err}`;
+  logLine('ERROR', errMsg);
+  const pendingState = readJsonSafe(UPDATE_STATE_PATH);
+  if (pendingState) {
+    restoreFromUpdateBackup(pendingState, errMsg);
+  }
   releaseLock();
   process.exit(1);
 });

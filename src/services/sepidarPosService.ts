@@ -8,6 +8,7 @@
 import { getAuthToken, getSyncBranchId } from './postgresSyncService';
 import type {
   SepidarAgentCashMapping,
+  SepidarAgentReleaseInfo,
   SepidarAgentStockMapping,
   SepidarAgentSummary,
   SepidarAuditLogItem,
@@ -41,6 +42,7 @@ export interface SepidarOverviewResponse {
   recentRuns: SepidarSyncRunSummary[];
   unresolvedErrorsCount: number;
   unmappedCodesCount: number;
+  serverAgentRelease?: SepidarAgentReleaseInfo | null;
 }
 
 export interface SepidarDateFilterParams {
@@ -119,6 +121,49 @@ export async function fetchSepidarOverview(branchId?: string): Promise<SepidarOv
   return sepidarFetch<SepidarOverviewResponse>('/api/sepidar/overview', { branchId });
 }
 
+export async function downloadSepidarAgentPackageZipApi(
+  branchId?: string
+): Promise<{ filename: string }> {
+  const token = getAuthToken();
+  const resolvedBranchId = branchId || getSyncBranchId();
+  const headers: Record<string, string> = {
+    'X-Branch-Id': resolvedBranchId,
+  };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  const res = await fetch('/api/sepidar/agent-package/download', {
+    method: 'GET',
+    headers,
+  });
+  if (!res.ok) {
+    let errMsg = `خطا در دانلود بسته سرویس ویندوزی (HTTP ${res.status})`;
+    try {
+      const json = await res.json();
+      if (json?.error) errMsg = String(json.error);
+    } catch {
+      // ignore non-JSON body
+    }
+    throw new SepidarApiError(errMsg, res.status);
+  }
+  const cd = res.headers.get('content-disposition') || '';
+  const match = cd.match(/filename="?([^";\r\n]+)"?/i);
+  const filename = match?.[1]?.trim() || 'sepidar-agent-windows.zip';
+  const blob = await res.blob();
+  const objectUrl = URL.createObjectURL(blob);
+  try {
+    const a = document.createElement('a');
+    a.href = objectUrl;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  } finally {
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
+  }
+  return { filename };
+}
+
 export async function createSepidarAgentApi(params: {
   agentName: string;
   branchId: string;
@@ -157,6 +202,8 @@ export async function updateSepidarAgentApi(
     mappedStocks?: SepidarAgentStockMapping[];
     mappedCashes?: SepidarAgentCashMapping[];
     requestManualSync?: boolean;
+    autoUpdateEnabled?: boolean;
+    requestSelfUpdate?: boolean;
     backfillRequest?: Omit<SepidarBackfillRequest, 'requestedBy' | 'requestedAt' | 'status'> | null;
   },
   branchId?: string
@@ -173,6 +220,7 @@ export async function fetchSepidarStagingRecords(params: {
   entityGroup?: SepidarEntityGroup;
   entityType?: SepidarEntityType;
   matchStatus?: string;
+  titleMismatch?: 'mismatch' | 'matched';
   search?: string;
   month?: string;
   jalaliDate?: string;
@@ -180,11 +228,12 @@ export async function fetchSepidarStagingRecords(params: {
   dateTo?: string;
   limit?: number;
   offset?: number;
-}): Promise<{ ok: true; records: SepidarStagingRecord[]; total: number }> {
+}): Promise<{ ok: true; records: SepidarStagingRecord[]; total: number; titleMismatchCount?: number }> {
   const q = new URLSearchParams();
   if (params.entityGroup) q.set('entityGroup', params.entityGroup);
   if (params.entityType) q.set('entityType', params.entityType);
   if (params.matchStatus) q.set('matchStatus', params.matchStatus);
+  if (params.titleMismatch) q.set('titleMismatch', params.titleMismatch);
   if (params.search) q.set('search', params.search);
   if (params.month) q.set('month', params.month);
   if (params.jalaliDate) q.set('jalaliDate', params.jalaliDate);
@@ -197,7 +246,12 @@ export async function fetchSepidarStagingRecords(params: {
 
 export async function recomputeSepidarMatchesApi(
   branchId?: string
-): Promise<{ ok: true; updatedMasterCount: number; updatedDocCount: number }> {
+): Promise<{
+  ok: true;
+  updatedMasterCount: number;
+  updatedDocCount: number;
+  resetInvalidItemLinksCount?: number;
+}> {
   return sepidarFetch('/api/sepidar/staging/recompute-matches', {
     method: 'POST',
     branchId,

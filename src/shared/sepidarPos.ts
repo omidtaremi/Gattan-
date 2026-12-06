@@ -454,6 +454,27 @@ export interface SepidarBackfillRequest {
   message?: string;
 }
 
+export interface SepidarAgentReleaseFileMeta {
+  name: string;
+  sha256: string;
+  sizeBytes: number;
+}
+
+export interface SepidarAgentReleaseInfo {
+  version: string;
+  buildHash: string;
+  generatedAt: string;
+  files: SepidarAgentReleaseFileMeta[];
+}
+
+export type SepidarAgentUpdateStatus =
+  | 'idle'
+  | 'downloading'
+  | 'restarting'
+  | 'updated'
+  | 'rolled_back'
+  | 'failed';
+
 export interface SepidarAgentSummary {
   agentId: string;
   agentName: string;
@@ -471,6 +492,12 @@ export interface SepidarAgentSummary {
   sqlServerMessage?: string;
   erpConnectionStatus: 'connected' | 'error' | 'unknown';
   agentVersion?: string;
+  agentBuildHash?: string | null;
+  autoUpdateEnabled: boolean;
+  forceUpdateRequestedAt?: string | null;
+  lastUpdateStatus?: SepidarAgentUpdateStatus | null;
+  lastUpdateMessage?: string | null;
+  lastUpdatedAt?: string | null;
   hostname?: string;
   syncIntervalSec: number;
   syncStartDate?: string | null; // YYYY-MM-DD (Gregorian SQL Date) — documents before this date are skipped

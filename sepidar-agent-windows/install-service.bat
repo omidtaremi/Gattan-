@@ -37,13 +37,17 @@ if not exist "%AGENT_DIR%\node_modules" (
   )
 )
 
-REM Create hidden launcher runner script (auto-restarts agent if it exits unexpectedly)
+REM Create hidden launcher runner script (auto-restarts agent; fast 2s restart after self-update exit code 42)
 (
   echo @echo off
   echo cd /d "%AGENT_DIR%"
   echo :loop
   echo node "%AGENT_DIR%\agent.mjs"
-  echo timeout /t 15 /nobreak ^>nul
+  echo if %%errorlevel%% equ 42 ^(
+  echo   timeout /t 2 /nobreak ^>nul
+  echo ^) else ^(
+  echo   timeout /t 15 /nobreak ^>nul
+  echo ^)
   echo goto loop
 ) > "%AGENT_DIR%\run-loop.bat"
 

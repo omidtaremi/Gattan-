@@ -15,6 +15,8 @@ import {
   Clock,
   Copy,
   Database,
+  Download,
+  DownloadCloud,
   History,
   KeyRound,
   Pause,
@@ -34,12 +36,14 @@ import {
   SEPIDAR_ENTITY_LABELS_FA,
   formatSyncStartDateDualFa,
   normalizeSyncStartDate,
+  type SepidarAgentReleaseInfo,
   type SepidarAgentSummary,
   type SepidarCheckpointSummary,
   type SepidarDocumentEntityType,
 } from '../../shared/sepidarPos';
 import {
   createSepidarAgentApi,
+  downloadSepidarAgentPackageZipApi,
   rotateSepidarAgentKeyApi,
   updateSepidarAgentApi,
 } from '../../services/sepidarPosService';
@@ -51,6 +55,7 @@ interface Props {
   isAdmin: boolean;
   agents: SepidarAgentSummary[];
   checkpoints: SepidarCheckpointSummary[];
+  serverAgentRelease?: SepidarAgentReleaseInfo | null;
   onChanged: () => Promise<void>;
   onNotify: (msg: string, tone?: 'success' | 'error') => void;
 }
@@ -76,10 +81,12 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
   isAdmin,
   agents,
   checkpoints,
+  serverAgentRelease,
   onChanged,
   onNotify,
 }) => {
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [downloadingPkg, setDownloadingPkg] = useState(false);
 
   // Create Agent modal
   const [createOpen, setCreateOpen] = useState(false);
@@ -220,6 +227,53 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
     }
   };
 
+  const handleToggleAutoUpdate = async (agent: SepidarAgentSummary) => {
+    setBusyId(agent.agentId);
+    try {
+      const nextEnabled = !agent.autoUpdateEnabled;
+      await updateSepidarAgentApi(agent.agentId, { autoUpdateEnabled: nextEnabled }, branchId);
+      onNotify(
+        nextEnabled
+          ? 'آپدیت خودکار سرویس صندوق فعال شد؛ هر تغییر جدید روی سرور به صورت امن با SHA-256 دریافت و اعمال می‌شود.'
+          : 'آپدیت خودکار سرویس صندوق غیرفعال شد (به‌روزرسانی فقط با دکمه دستی انجام می‌شود).'
+      );
+      await onChanged();
+    } catch (err: any) {
+      onNotify(err?.message || 'خطا در تغییر وضعیت آپدیت خودکار', 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleTriggerSelfUpdate = async (agent: SepidarAgentSummary) => {
+    setBusyId(agent.agentId);
+    try {
+      await updateSepidarAgentApi(agent.agentId, { requestSelfUpdate: true }, branchId);
+      onNotify(
+        'فرمان به‌روزرسانی سرویس صندوق ثبت شد؛ در ضربان بعدی فایل‌ها با امضای SHA-256 دریافت، بررسی و سرویس خودکار ری‌استارت می‌شود.'
+      );
+      await onChanged();
+    } catch (err: any) {
+      onNotify(err?.message || 'خطا در ثبت فرمان به‌روزرسانی سرویس', 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleDownloadAgentPackage = async () => {
+    setDownloadingPkg(true);
+    try {
+      const { filename } = await downloadSepidarAgentPackageZipApi(branchId);
+      onNotify(
+        `بسته سرویس ویندوزی (${filename}) دانلود شد. فایل را روی سیستم صندوق استخراج کنید (در صورت نصب قبلی، فایل‌های جدید را بدون حذف config.json و secrets.dpapi.json جایگزین نمایید).`
+      );
+    } catch (err: any) {
+      onNotify(err?.message || 'خطا در دانلود بسته سرویس ویندوزی', 'error');
+    } finally {
+      setDownloadingPkg(false);
+    }
+  };
+
   const handleSaveBranchChange = async () => {
     if (!branchModalAgent || !targetBranchId || !confirmBranchChecked) return;
     setBusyId(branchModalAgent.agentId);
@@ -310,20 +364,39 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
             <p className="text-xs text-slate-600 dark:text-slate-400 leading-5">
               سرویس ویندوزی صرفاً ستون‌های مجاز را از SQL Server خوانده و از طریق HTTPS به جداول موقت (staging) همین شعبه ارسال می‌کند. تا پیش از انتخاب و تأیید شعبه داده‌ای پذیرفته نمی‌شود و هیچ تغییری در اطلاعات عملیاتی ERP بدون تأیید صریح کاربر رخ نمی‌دهد.
             </p>
+            {serverAgentRelease && (
+              <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                نسخه بسته آماده روی سرور ERP:{' '}
+                <strong className="text-slate-800 dark:text-slate-200">
+                  v{serverAgentRelease.version} (#{serverAgentRelease.buildHash})
+                </strong>{' '}
+                — شامل {serverAgentRelease.files.length} فایل مجاز با تأیید SHA-256 و بازگشت خودکار در صورت خطا
+              </p>
+            )}
           </div>
         </div>
-        {isAdmin && (
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
           <ErpButton
-            variant="primary"
-            icon={<Plus className="w-4 h-4" />}
-            onClick={() => {
-              setNewBranchId(branchId);
-              setCreateOpen(true);
-            }}
+            variant="secondary"
+            disabled={downloadingPkg}
+            icon={<Download className="w-4 h-4" />}
+            onClick={handleDownloadAgentPackage}
           >
-            ایجاد عامل ویندوزی جدید
+            {downloadingPkg ? 'در حال آماده‌سازی ZIP...' : 'دانلود فایل سرویس ویندوزی (.zip)'}
           </ErpButton>
-        )}
+          {isAdmin && (
+            <ErpButton
+              variant="primary"
+              icon={<Plus className="w-4 h-4" />}
+              onClick={() => {
+                setNewBranchId(branchId);
+                setCreateOpen(true);
+              }}
+            >
+              ایجاد عامل ویندوزی جدید
+            </ErpButton>
+          )}
+        </div>
       </div>
 
       {/* Agents List */}
@@ -383,7 +456,12 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
                     <span>Agent ID: {agent.agentId}</span>
                     <span>Key Prefix: {agent.apiKeyPrefix}…</span>
                     {agent.hostname && <span>Host: {agent.hostname}</span>}
-                    {agent.agentVersion && <span>v{agent.agentVersion}</span>}
+                    {agent.agentVersion && (
+                      <span>
+                        v{agent.agentVersion}
+                        {agent.agentBuildHash ? ` (#${agent.agentBuildHash})` : ''}
+                      </span>
+                    )}
                   </div>
                 </div>
 
@@ -540,6 +618,91 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
                   </div>
                 </div>
               </div>
+
+              {/* Remote Secure Auto-Update Strip */}
+              {(() => {
+                const serverHash = serverAgentRelease?.buildHash || null;
+                const agentHash = agent.agentBuildHash || null;
+                const isUpToDate = Boolean(serverHash && agentHash && serverHash === agentHash);
+                const needsUpdate = Boolean(serverHash && (!agentHash || serverHash !== agentHash));
+                const updateTone =
+                  agent.lastUpdateStatus === 'updated'
+                    ? 'success'
+                    : agent.lastUpdateStatus === 'failed' || agent.lastUpdateStatus === 'rolled_back'
+                    ? 'danger'
+                    : agent.lastUpdateStatus === 'restarting' || agent.lastUpdateStatus === 'downloading'
+                    ? 'info'
+                    : 'neutral';
+                const updateLabelFa =
+                  agent.lastUpdateStatus === 'updated'
+                    ? 'به‌روزرسانی موفق'
+                    : agent.lastUpdateStatus === 'restarting'
+                    ? 'در حال راه‌اندازی مجدد'
+                    : agent.lastUpdateStatus === 'downloading'
+                    ? 'در حال دریافت بسته'
+                    : agent.lastUpdateStatus === 'rolled_back'
+                    ? 'بازگشت خودکار (Rollback)'
+                    : agent.lastUpdateStatus === 'failed'
+                    ? 'خطا در به‌روزرسانی'
+                    : null;
+
+                return (
+                  <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-2.5 text-xs">
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <DownloadCloud className="w-4 h-4 text-cyan-600 dark:text-cyan-400 shrink-0" />
+                        <span className="font-bold text-slate-800 dark:text-slate-200">
+                          به‌روزرسانی از راه دور سرویس ویندوزی:
+                        </span>
+                        {isUpToDate ? (
+                          <StatusText tone="success">همگام با آخرین نسخه سرور</StatusText>
+                        ) : needsUpdate ? (
+                          <StatusText tone="warning">
+                            نسخه جدید روی سرور آماده است ({serverAgentRelease?.version} · #{serverHash})
+                          </StatusText>
+                        ) : (
+                          <StatusText tone="neutral">در انتظار گزارش نسخه عامل</StatusText>
+                        )}
+                        <StatusText tone={agent.autoUpdateEnabled ? 'success' : 'neutral'}>
+                          {agent.autoUpdateEnabled ? 'آپدیت خودکار: فعال' : 'آپدیت خودکار: غیرفعال'}
+                        </StatusText>
+                        {agent.forceUpdateRequestedAt && (
+                          <StatusText tone="info">فرمان به‌روزرسانی در صف ضربان بعدی</StatusText>
+                        )}
+                        {updateLabelFa && <StatusText tone={updateTone}>{updateLabelFa}</StatusText>}
+                      </div>
+                      {(agent.lastUpdateMessage || agent.lastUpdatedAt) && (
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                          {agent.lastUpdateMessage || 'آخرین وضعیت به‌روزرسانی ثبت شد.'}
+                          {agent.lastUpdatedAt ? ` (${formatDateTimeFa(agent.lastUpdatedAt)})` : ''}
+                        </p>
+                      )}
+                    </div>
+
+                    {isAdmin && agent.status !== 'revoked' && (
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <ErpButton
+                          size="sm"
+                          variant="secondary"
+                          disabled={busyId === agent.agentId}
+                          onClick={() => handleToggleAutoUpdate(agent)}
+                        >
+                          {agent.autoUpdateEnabled ? 'غیرفعال‌سازی آپدیت خودکار' : 'فعال‌سازی آپدیت خودکار'}
+                        </ErpButton>
+                        <ErpButton
+                          size="sm"
+                          variant={needsUpdate ? 'primary' : 'secondary'}
+                          disabled={busyId === agent.agentId || !serverAgentRelease}
+                          icon={<DownloadCloud className="w-3.5 h-3.5" />}
+                          onClick={() => handleTriggerSelfUpdate(agent)}
+                        >
+                          به‌روزرسانی سرویس صندوق
+                        </ErpButton>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               {/* Active Backfill Status */}
               {agent.backfillRequest && (

@@ -58,6 +58,11 @@ import {
   upsertSepidarStatusMapping,
   writeSepidarErrorLog,
 } from './sepidarPosRepo.ts';
+import {
+  buildSepidarAgentPackageZip,
+  getSepidarAgentReleaseBundle,
+  getSepidarAgentReleaseManifest,
+} from './sepidarAgentRelease.ts';
 
 interface AuthenticatedRequest extends Request {
   authUser?: PgUserPublic;
@@ -365,18 +370,83 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
               }
             : undefined;
 
+        const updateStatusReport =
+          body.updateStatusReport &&
+          ['idle', 'downloading', 'restarting', 'updated', 'rolled_back', 'failed'].includes(
+            String(body.updateStatusReport.status)
+          )
+            ? {
+                status: body.updateStatusReport.status as
+                  | 'idle'
+                  | 'downloading'
+                  | 'restarting'
+                  | 'updated'
+                  | 'rolled_back'
+                  | 'failed',
+                message:
+                  typeof body.updateStatusReport.message === 'string'
+                    ? body.updateStatusReport.message.slice(0, 400)
+                    : undefined,
+              }
+            : undefined;
+
         const config = await recordSepidarAgentHeartbeat({
           agent: req.sepidarAgent!,
           sqlServerStatus,
           sqlServerMessage: typeof body.sqlServerMessage === 'string' ? body.sqlServerMessage : undefined,
           hostname: typeof body.hostname === 'string' ? body.hostname : undefined,
           agentVersion: typeof body.agentVersion === 'string' ? body.agentVersion : undefined,
+          agentBuildHash: typeof body.agentBuildHash === 'string' ? body.agentBuildHash : undefined,
           clearForceSync: Boolean(body.clearForceSync),
+          clearForceUpdate: Boolean(body.clearForceUpdate),
           backfillStatusUpdate,
+          updateStatusReport,
         });
         res.json({ ok: true, config });
       } catch (err: any) {
         res.status(500).json({ ok: false, error: err?.message || 'خطا در ثبت ضربان عامل سپیدار' });
+      }
+    }
+  );
+
+  // 3b) Agent release manifest (lightweight SHA-256 metadata for auto-update check)
+  app.get(
+    '/api/sepidar-agent/release/manifest',
+    requirePostgresForSepidar,
+    requireSepidarHttps,
+    sepidarAgentRateLimit,
+    requireSepidarAgentAuth,
+    async (_req: AgentAuthenticatedRequest, res: Response) => {
+      try {
+        const release = getSepidarAgentReleaseManifest();
+        if (!release) {
+          res.status(404).json({ ok: false, error: 'بسته به‌روزرسانی عامل سپیدار روی سرور یافت نشد.' });
+          return;
+        }
+        res.json({ ok: true, release });
+      } catch (err: any) {
+        res.status(500).json({ ok: false, error: err?.message || 'خطا در خواندن نسخه عامل سپیدار' });
+      }
+    }
+  );
+
+  // 3c) Agent release bundle (allowlisted source files + SHA-256 hashes over authenticated HTTPS)
+  app.get(
+    '/api/sepidar-agent/release/bundle',
+    requirePostgresForSepidar,
+    requireSepidarHttps,
+    sepidarAgentRateLimit,
+    requireSepidarAgentAuth,
+    async (_req: AgentAuthenticatedRequest, res: Response) => {
+      try {
+        const release = getSepidarAgentReleaseBundle();
+        if (!release) {
+          res.status(404).json({ ok: false, error: 'بسته به‌روزرسانی عامل سپیدار روی سرور یافت نشد.' });
+          return;
+        }
+        res.json({ ok: true, release });
+      } catch (err: any) {
+        res.status(500).json({ ok: false, error: err?.message || 'خطا در تهیه بسته به‌روزرسانی عامل سپیدار' });
       }
     }
   );
@@ -490,6 +560,32 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
     }
   );
 
+  // 1b) Download ready-to-install Windows agent ZIP package (strict static allowlist, authenticated UI users)
+  app.get(
+    '/api/sepidar/agent-package/download',
+    requireAuth,
+    requireBranchAccess,
+    requireSepidarUiPermission('connection'),
+    async (_req: AuthenticatedRequest, res: Response) => {
+      try {
+        const pkg = buildSepidarAgentPackageZip();
+        if (!pkg) {
+          res.status(404).json({ ok: false, error: 'فایل‌های بسته سرویس ویندوزی سپیدار روی سرور یافت نشد.' });
+          return;
+        }
+        res.setHeader('Content-Type', 'application/zip');
+        res.setHeader('Content-Disposition', `attachment; filename="${pkg.filename}"`);
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('X-Sepidar-Agent-Version', pkg.version);
+        res.setHeader('X-Sepidar-Agent-Build', pkg.buildHash);
+        res.send(pkg.buffer);
+      } catch (err: any) {
+        res.status(500).json({ ok: false, error: err?.message || 'خطا در تهیه فایل ZIP سرویس ویندوزی سپیدار' });
+      }
+    }
+  );
+
   // 2) Create new Windows agent registration (Admin only; returns plain API key ONCE)
   app.post(
     '/api/sepidar/agents',
@@ -561,6 +657,16 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
           res.status(403).json({ ok: false, error: 'لغو دائم عامل فقط برای مدیر ارشد مجاز است.' });
           return;
         }
+        if (
+          (typeof body.autoUpdateEnabled === 'boolean' || Boolean(body.requestSelfUpdate)) &&
+          !admin
+        ) {
+          res.status(403).json({
+            ok: false,
+            error: 'تنظیم آپدیت خودکار یا صدور فرمان به‌روزرسانی سرویس صندوق فقط برای مدیر ارشد مجاز است.',
+          });
+          return;
+        }
         const updated = await updateSepidarAgentAdmin({
           agentId: String(req.params.agentId || '').trim(),
           actor: user,
@@ -580,6 +686,9 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
           mappedStocks: Array.isArray(body.mappedStocks) ? body.mappedStocks : undefined,
           mappedCashes: Array.isArray(body.mappedCashes) ? body.mappedCashes : undefined,
           requestManualSync: Boolean(body.requestManualSync),
+          autoUpdateEnabled:
+            typeof body.autoUpdateEnabled === 'boolean' ? body.autoUpdateEnabled : undefined,
+          requestSelfUpdate: Boolean(body.requestSelfUpdate),
           backfillRequest: body.backfillRequest === null ? null : body.backfillRequest || undefined,
           ipAddress: getClientIp(req),
         });
@@ -608,6 +717,11 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
           ? entityTypeRaw
           : undefined;
         const matchStatus = String(req.query.matchStatus || '').trim() || undefined;
+        const titleMismatchRaw = String(req.query.titleMismatch || '').trim();
+        const titleMismatch: 'mismatch' | 'matched' | undefined =
+          titleMismatchRaw === 'mismatch' || titleMismatchRaw === 'matched'
+            ? titleMismatchRaw
+            : undefined;
         const search = String(req.query.search || '').trim() || undefined;
         const month = String(req.query.month || '').trim() || undefined;
         const jalaliDate = String(req.query.jalaliDate || '').trim() || undefined;
@@ -621,6 +735,7 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
           entityGroup,
           entityType,
           matchStatus,
+          titleMismatch,
           search,
           month,
           jalaliDate,

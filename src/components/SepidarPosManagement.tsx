@@ -284,10 +284,12 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
   // Staging list state
   const [stagingRecords, setStagingRecords] = useState<SepidarStagingRecord[]>([]);
   const [stagingTotal, setStagingTotal] = useState(0);
+  const [stagingTitleMismatchCount, setStagingTitleMismatchCount] = useState(0);
   const [loadingStaging, setLoadingStaging] = useState(false);
   const [searchText, setSearchText] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
   const [entityFilter, setEntityFilter] = useState<string>('');
+  const [titleMismatchFilter, setTitleMismatchFilter] = useState<'' | 'mismatch' | 'matched'>('');
 
   // Status mappings & ERP candidates
   const [statusMappings, setStatusMappings] = useState<SepidarStatusMappingRecord[]>([]);
@@ -463,6 +465,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
             entityGroup: 'master',
             entityType: (entityFilter || undefined) as SepidarEntityType | undefined,
             matchStatus: statusFilter || undefined,
+            titleMismatch: titleMismatchFilter || undefined,
             search: searchText || undefined,
             jalaliDate: df.jalaliDate,
             dateFrom: df.dateFrom,
@@ -476,6 +479,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
         ]);
         setStagingRecords(stgRes.records);
         setStagingTotal(stgRes.total);
+        setStagingTitleMismatchCount(stgRes.titleMismatchCount || 0);
         setStatusMappings(mapRes.mappings);
         if (candRes) setErpCandidates(candRes.candidates);
       } else if (activeTab === 'sales_docs') {
@@ -586,7 +590,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
     } finally {
       setLoadingStaging(false);
     }
-  }, [activeBranchId, activeDateFilter, activeTab, entityFilter, notify, postgresRequired, searchText, statusFilter]);
+  }, [activeBranchId, activeDateFilter, activeTab, entityFilter, notify, postgresRequired, searchText, statusFilter, titleMismatchFilter]);
 
   useEffect(() => {
     setPostgresRequired(serverMode !== 'postgres');
@@ -596,6 +600,8 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
   useEffect(() => {
     setEntityFilter('');
     setStatusFilter('');
+    setTitleMismatchFilter('');
+    setStagingTitleMismatchCount(0);
     setSearchText('');
     setSelectedDocIds([]);
   }, [activeTab]);
@@ -609,14 +615,18 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
     ) {
       loadTabData();
     }
-  }, [activeTab, entityFilter, statusFilter, searchText, activeDateFilter, postgresRequired, loadTabData]);
+  }, [activeTab, entityFilter, statusFilter, titleMismatchFilter, searchText, activeDateFilter, postgresRequired, loadTabData]);
 
   const handleRecomputeMatches = async () => {
     setBusyAction(true);
     try {
       const res = await recomputeSepidarMatchesApi(activeBranchId);
+      const resetPart =
+        res.resetInvalidItemLinksCount && res.resetInvalidItemLinksCount > 0
+          ? ` — ${res.resetInvalidItemLinksCount.toLocaleString('fa-IR')} اتصال نامعتبر قبلی کالا (انبار یا دوره غیرفعال) بازنشانی شد`
+          : '';
       notify(
-        `تطبیق مجدد انجام شد (${res.updatedMasterCount} رکورد پایه و ${res.updatedDocCount} سند بررسی گردید).`
+        `تطبیق مجدد انجام شد (${res.updatedMasterCount.toLocaleString('fa-IR')} رکورد پایه و ${res.updatedDocCount.toLocaleString('fa-IR')} سند بررسی گردید${resetPart}).`
       );
       await Promise.all([loadOverview(), loadTabData()]);
     } catch (err: any) {
@@ -1072,6 +1082,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
               isAdmin={isAdmin}
               agents={overview?.agents || []}
               checkpoints={overview?.checkpoints || []}
+              serverAgentRelease={overview?.serverAgentRelease || null}
               onChanged={loadOverview}
               onNotify={notify}
             />
@@ -1143,6 +1154,28 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                       </option>
                     ))}
                   </select>
+                  {(activeTab === 'master_queue' || activeTab === 'master_reconcile') && (
+                    <select
+                      value={titleMismatchFilter}
+                      onChange={(e) =>
+                        setTitleMismatchFilter(e.target.value as '' | 'mismatch' | 'matched')
+                      }
+                      className={`h-9 px-3 rounded-xl border text-xs font-bold ${
+                        titleMismatchFilter === 'mismatch'
+                          ? 'border-amber-400 dark:border-amber-500/60 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-200'
+                          : 'border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950'
+                      }`}
+                    >
+                      <option value="">تطابق عنوان با ERP (همه)</option>
+                      <option value="mismatch">
+                        تطبیق‌شده با مغایرت عنوان
+                        {stagingTitleMismatchCount > 0
+                          ? ` (${stagingTitleMismatchCount.toLocaleString('fa-IR')})`
+                          : ''}
+                      </option>
+                      <option value="matched">تطبیق‌شده با عنوان منطبق</option>
+                    </select>
+                  )}
                 </div>
 
                 {activeTab === 'document_transfer' && (
@@ -1167,7 +1200,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
               {(activeTab === 'master_reconcile' || activeTab === 'master_queue') && (
                 <div className="p-3.5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 text-xs text-slate-700 dark:text-slate-300 leading-5">
                   <strong className="font-black text-slate-900 dark:text-slate-100">قاعده تطبیق کالاهای سپیدار:</strong>{' '}
-                  کالاهای دریافتی از سپیدار صرفاً با <strong className="font-black">محصولات نهایی بخش فروش (Products)</strong> و بر اساس <strong className="font-black">کد حسابداری محصول (accountId = Code)</strong> تطبیق داده می‌شوند و هیچ‌گاه به کالاهای انبار/مواد اولیه متصل نمی‌شوند. همچنین پس از تأیید یا رد هر رکورد، امکان ویرایش اتصال، اصلاح عنوان/کد و بازگردانی به صف بررسی وجود دارد.
+                  کالاهای دریافتی از سپیدار صرفاً با <strong className="font-black">محصولات نهایی بخش فروش (Products) در دوره مالی فعال</strong> و بر اساس <strong className="font-black">کد حسابداری محصول (accountId = Code)</strong> تطبیق داده می‌شوند و هیچ‌گاه به کالاهای انبار/مواد اولیه یا دوره‌های مالی غیرفعال متصل نمی‌شوند. با کلیک روی دکمه <strong className="font-black">«بروزرسانی تطبیق‌ها»</strong>، تمام اتصالات نامعتبر قبلی (حتی موارد منتقل‌شده قبلی به انبار) به‌طور خودکار بازنشانی و مجدداً با محصولات نهایی دوره فعال تطبیق داده می‌شوند.
                 </div>
               )}
 
@@ -1180,11 +1213,33 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
 
               {/* Staging Records Table */}
               <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
-                <div className="px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs">
+                <div className="px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
                   <span className="font-bold text-slate-700 dark:text-slate-300">
                     تعداد کل رکوردهای staging مطابق فیلتر: {stagingTotal.toLocaleString('fa-IR')}
                   </span>
-                  {loadingStaging && <span className="text-slate-400">در حال بارگذاری...</span>}
+                  <div className="flex items-center gap-2">
+                    {(activeTab === 'master_queue' || activeTab === 'master_reconcile') &&
+                      stagingTitleMismatchCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setTitleMismatchFilter((prev) => (prev === 'mismatch' ? '' : 'mismatch'))
+                          }
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-bold transition cursor-pointer ${
+                            titleMismatchFilter === 'mismatch'
+                              ? 'bg-amber-500 text-white border-amber-500'
+                              : 'bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border-amber-300 dark:border-amber-500/40 hover:bg-amber-100 dark:hover:bg-amber-950/60'
+                          }`}
+                        >
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                          <span>
+                            {stagingTitleMismatchCount.toLocaleString('fa-IR')} مورد تطبیق‌شده دارای مغایرت عنوان با ERP
+                          </span>
+                          {titleMismatchFilter === 'mismatch' && <X className="w-3 h-3" />}
+                        </button>
+                      )}
+                    {loadingStaging && <span className="text-slate-400">در حال بارگذاری...</span>}
+                  </div>
                 </div>
                 <div className="overflow-x-auto">
                   <table className="w-full text-xs text-right">
@@ -1318,18 +1373,42 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                               </td>
                               <td className="py-2.5 px-3">
                                 {!isDoc ? (
-                                  <div className="text-[11px]">
+                                  <div className="text-[11px] space-y-1.5">
                                     {rec.erpRecordId ? (
-                                      <span className="text-emerald-700 dark:text-emerald-400 font-bold">
+                                      <span className="text-emerald-700 dark:text-emerald-400 font-bold block">
                                         متصل به ERP: {rec.suggestedErpLabel || rec.erpRecordId}
                                       </span>
                                     ) : rec.suggestedErpLabel ? (
-                                      <span className="text-cyan-700 dark:text-cyan-400 font-bold">
+                                      <span className="text-cyan-700 dark:text-cyan-400 font-bold block">
                                         {rec.suggestedErpLabel}
                                       </span>
                                     ) : (
                                       <span className="text-slate-400">ایجاد جدید پیشنهادی</span>
                                     )}
+                                    {(() => {
+                                      const isLinkedOrMatched = Boolean(rec.erpRecordId || rec.suggestedErpId);
+                                      if (!isLinkedOrMatched) return null;
+                                      const titleDiff = (rec.diffSummary || []).find(
+                                        (d) => d.field === 'Title' || d.field === 'TitleWarning'
+                                      );
+                                      if (!titleDiff) return null;
+                                      return (
+                                        <div className="p-2 rounded-lg border border-amber-300 dark:border-amber-500/40 bg-amber-50/90 dark:bg-amber-950/40 text-amber-900 dark:text-amber-200 space-y-0.5 max-w-xs">
+                                          <div className="flex items-center gap-1 font-black text-[10px]">
+                                            <AlertTriangle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                                            <span>مغایرت عنوان بین صندوق و ERP</span>
+                                          </div>
+                                          <div className="text-[10px] leading-4">
+                                            <span className="text-amber-700 dark:text-amber-400">صندوق: </span>
+                                            <span className="font-bold">{titleDiff.sourceValue || '—'}</span>
+                                          </div>
+                                          <div className="text-[10px] leading-4">
+                                            <span className="text-amber-700 dark:text-amber-400">ERP: </span>
+                                            <span className="font-bold">{titleDiff.erpValue || '—'}</span>
+                                          </div>
+                                        </div>
+                                      );
+                                    })()}
                                   </div>
                                 ) : receiptBreakdown ? (
                                   <div className="text-[11px] font-mono space-y-0.5">
