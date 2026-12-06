@@ -12,8 +12,10 @@ import {
   ProductConsumerPriceBatch,
   ProcurementOrder,
   ProcurementOrderItem,
-  ProcurementItemStatus
+  ProcurementItemStatus,
+  User
 } from '../types';
+import { isAdminUser } from '../shared/rbac';
 import {
   toPersianDigits,
   toEnglishDigits,
@@ -37,6 +39,7 @@ import {
   UnifiedFilterBar,
   UNIFIED_FILTER_SELECT_CLASS,
   UNIFIED_FILTER_LABEL_CLASS,
+  useRbacModuleContext,
 } from './ui/UnifiedErpUi';
 import {
   downloadTemplateExcel,
@@ -73,6 +76,7 @@ import {
   LayoutGrid,
   UserCheck,
   Lock,
+  Unlock,
   ChevronDown,
   Tag
 } from 'lucide-react';
@@ -119,6 +123,7 @@ interface ProcurementManagementProps {
   db: AppDatabase;
   onUpdateDb: (updated: AppDatabase) => void;
   activePeriodId: string;
+  currentUser?: User | null;
   currentUserName?: string;
 }
 
@@ -308,8 +313,12 @@ export default function ProcurementManagement({
   db,
   onUpdateDb,
   activePeriodId,
+  currentUser = null,
   currentUserName = ''
 }: ProcurementManagementProps) {
+  const rbacCtx = useRbacModuleContext();
+  const effectiveCurrentUser = currentUser ?? rbacCtx.user ?? null;
+  const isAdmin = useMemo(() => isAdminUser(effectiveCurrentUser), [effectiveCurrentUser]);
   const todayJalali = useMemo(() => getTodayJalali(), []);
 
   // Navigation Tabs (Default: Buyer Workbench)
@@ -401,6 +410,11 @@ export default function ProcurementManagement({
   // In-App Modals (Receipt Confirmation, Delete Confirmation, Quick Edit Item Packaging)
   const [receiptModal, setReceiptModal] = useState<ReceiptModalState | null>(null);
   const [deleteTargetOrder, setDeleteTargetOrder] = useState<ProcurementOrder | null>(null);
+  const [reopenTargetOrder, setReopenTargetOrder] = useState<{
+    order: ProcurementOrder;
+    nextExpectedDate: string;
+    deadlinePassed: boolean;
+  } | null>(null);
   const [quickEditItemModal, setQuickEditItemModal] = useState<{
     id: string;
     isProduct: boolean;
@@ -432,7 +446,14 @@ export default function ProcurementManagement({
   }, [db.suppliers, activePeriodId]);
 
   const rawItems = useMemo(() => {
-    return (db.items || []).filter(i => i.periodId === activePeriodId);
+    const list = (db.items || []).filter(i => i.periodId === activePeriodId);
+    const seen = new Set<string>();
+    return list.filter(i => {
+      const id = String(i.id || '');
+      if (!id || seen.has(id)) return false;
+      seen.add(id);
+      return true;
+    });
   }, [db.items, activePeriodId]);
 
   const supplierMap = useMemo(() => {
@@ -479,28 +500,15 @@ export default function ProcurementManagement({
     return map;
   }, [db.products, activePeriodId]);
 
-  const purchasedProducts = useMemo(() => {
-    const categoriesWithPurchaseKeyword = (db.productCategories || []).filter(
-      cat =>
-        cat.periodId === activePeriodId &&
-        (cat.name.includes('خرید') ||
-          cat.name.includes('خریداری') ||
-          cat.name.includes('پیمانکاری') ||
-          cat.name.includes('آماده'))
-    );
-    const categoryIds = categoriesWithPurchaseKeyword.map(c => c.id);
-    const filtered = (db.products || []).filter(
-      p =>
-        p.periodId === activePeriodId &&
-        (categoryIds.includes(p.categoryId) ||
-          String(p.code || '').toLowerCase().includes('purch') ||
-          p.categoryId === 'purchased')
-    );
-    if (filtered.length === 0) {
-      return (db.products || []).filter(p => p.periodId === activePeriodId);
-    }
-    return filtered;
-  }, [db.products, db.productCategories, activePeriodId]);
+  const itemCategoryMap = useMemo(() => {
+    const map: Record<string, string> = {};
+    (db.itemCategories || [])
+      .filter(c => c.periodId === activePeriodId)
+      .forEach(c => {
+        if (c.id && c.name) map[c.id] = c.name;
+      });
+    return map;
+  }, [db.itemCategories, activePeriodId]);
 
   // Personnel & Users list for quick picker (Requester & Receiver)
   const personnelNames = useMemo(() => {
@@ -702,7 +710,7 @@ export default function ProcurementManagement({
     const activeCandidates = ordersHistory.filter(o => o.isActive !== false);
     if (activeCandidates.length > 0) {
       const sortedActive = [...activeCandidates].sort((a, b) =>
-        String(b.createdAt || b.id).localeCompare(String(a.createdAt || a.id))
+        String(b.reopenedAt || b.createdAt || b.id).localeCompare(String(a.reopenedAt || a.createdAt || a.id))
       );
       return sortedActive[0].id;
     }
@@ -721,16 +729,26 @@ export default function ProcurementManagement({
     return ordersHistory.find(o => orderActiveMap[o.id]?.isActive) || null;
   }, [ordersHistory, orderActiveMap]);
 
-  // ==================== ALL CATALOG ITEMS FOR SEARCH COMBOBOX ====================
+  // ==================== ALL CATALOG ITEMS (تعریف و شناسنامه کالا) FOR SEARCH COMBOBOX ====================
   const allCatalogEntries = useMemo(() => {
-    const rawEntries = rawItems
-      .filter(i => i.isActive !== false)
+    return [...rawItems]
+      .sort((a, b) => {
+        const aActive = a.isActive !== false ? 0 : 1;
+        const bActive = b.isActive !== false ? 0 : 1;
+        if (aActive !== bActive) return aActive - bActive;
+        return String(a.name || '').localeCompare(String(b.name || ''), 'fa');
+      })
       .map(item => ({
         id: item.id,
         isProduct: false as const,
         name: item.name,
         code: item.code || '',
         accountId: item.accountId || '',
+        barcode: item.barcode || '',
+        systemBarcode: item.systemBarcode || '',
+        brandName: item.brandName || '',
+        categoryName: (item.categoryId && itemCategoryMap[item.categoryId]) || '',
+        isActive: item.isActive !== false,
         catalogUnit: item.unit || 'واحد',
         qtyPerPackage: item.qtyPerPackage || 0,
         weightPerPackage: item.weightPerPackage || 0,
@@ -739,22 +757,7 @@ export default function ProcurementManagement({
         price: Number(item.price) || 0,
         warehouse: item.warehouse || ''
       }));
-    const prodEntries = purchasedProducts.map(prod => ({
-      id: prod.id,
-      isProduct: true as const,
-      name: prod.name,
-      code: prod.code || '',
-      accountId: prod.accountId || '',
-      catalogUnit: prod.unit || 'واحد',
-      qtyPerPackage: prod.qtyPerPackage || 0,
-      weightPerPackage: prod.weightPerPackage || 0,
-      packWeight: resolveItemPackWeight(prod),
-      packageType: prod.packageType || '',
-      price: Number(prod.purchaseCost ?? prod.salePrice) || 0,
-      warehouse: ''
-    }));
-    return [...rawEntries, ...prodEntries];
-  }, [rawItems, purchasedProducts]);
+  }, [rawItems, itemCategoryMap]);
 
   // Keep currently selected order-entry item synced with live catalog updates
   useEffect(() => {
@@ -792,17 +795,25 @@ export default function ProcurementManagement({
     }
   }, [entrySelectedItem, rawItemMap, productMap]);
 
-  const filteredComboboxItems = useMemo(() => {
+  const { filteredComboboxItems, totalComboboxMatchCount } = useMemo(() => {
     const q = entryItemQuery.trim();
-    if (!q) return allCatalogEntries.slice(0, 60);
-    return allCatalogEntries
-      .filter(
-        it =>
-          matchPersianString(it.name, q) ||
-          matchPersianString(it.code, q) ||
-          matchPersianString(it.accountId, q)
-      )
-      .slice(0, 60);
+    const matched = !q
+      ? allCatalogEntries
+      : allCatalogEntries.filter(
+          it =>
+            matchPersianString(it.name, q) ||
+            matchPersianString(it.code, q) ||
+            matchPersianString(it.accountId, q) ||
+            matchPersianString(it.barcode, q) ||
+            matchPersianString(it.systemBarcode, q) ||
+            matchPersianString(it.brandName, q) ||
+            matchPersianString(it.categoryName, q) ||
+            matchPersianString(it.warehouse, q)
+        );
+    return {
+      filteredComboboxItems: matched.slice(0, 250),
+      totalComboboxMatchCount: matched.length
+    };
   }, [allCatalogEntries, entryItemQuery]);
 
   // Live read-only price & calculated total for current entry item
@@ -1867,6 +1878,91 @@ export default function ProcurementManagement({
     setDeleteTargetOrder(null);
   };
 
+  // Admin-only: Revert a read-only archived order back to active/editable state
+  const handleOpenReopenOrderModal = (order: ProcurementOrder) => {
+    if (!isAdmin) {
+      showToast('warning', 'امکان برگشت سفارش از حالت فقط‌خواندنی فقط برای مدیر ارشد فعال است.');
+      return;
+    }
+    const deadlinePassed = Boolean(
+      order.expectedDeliveryDate &&
+        normalizeJalaliSortable(todayJalali) > normalizeJalaliSortable(order.expectedDeliveryDate)
+    );
+    const defaultNextDate =
+      deadlinePassed || !order.expectedDeliveryDate
+        ? addDaysToJalaliSimple(todayJalali, 6)
+        : order.expectedDeliveryDate;
+    setReopenTargetOrder({
+      order,
+      nextExpectedDate: defaultNextDate,
+      deadlinePassed
+    });
+  };
+
+  const confirmReopenOrder = () => {
+    if (!reopenTargetOrder) return;
+    if (!isAdmin) {
+      showToast('warning', 'امکان برگشت سفارش از حالت فقط‌خواندنی فقط برای مدیر ارشد فعال است.');
+      setReopenTargetOrder(null);
+      return;
+    }
+    const { order, nextExpectedDate } = reopenTargetOrder;
+    const cleanedDate = toEnglishDigits(nextExpectedDate || '').trim();
+    if (!cleanedDate || normalizeJalaliSortable(todayJalali) > normalizeJalaliSortable(cleanedDate)) {
+      showToast('warning', 'تاریخ مهلت تحویل جدید باید امروز یا پس از امروز باشد تا سفارش از حالت فقط‌خواندنی خارج شود.');
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const actorName =
+      currentUserName ||
+      effectiveCurrentUser?.fullName ||
+      effectiveCurrentUser?.name ||
+      effectiveCurrentUser?.username ||
+      'مدیر ارشد';
+
+    const updatedOrders = (db.procurementOrders || []).map(o => {
+      if (o.periodId !== activePeriodId) return o;
+      if (o.id === order.id) {
+        return {
+          ...o,
+          isActive: true,
+          deactivatedAt: undefined,
+          deactivationReason: undefined,
+          expectedDeliveryDate: cleanedDate,
+          reopenedAt: nowIso,
+          reopenedBy: actorName,
+          updatedAt: nowIso
+        };
+      }
+      if (o.isActive !== false) {
+        return {
+          ...o,
+          isActive: false,
+          deactivatedAt: o.deactivatedAt || todayJalali,
+          deactivationReason: o.deactivationReason || ('new_order' as const),
+          updatedAt: nowIso
+        };
+      }
+      return o;
+    });
+
+    onUpdateDb({
+      ...db,
+      procurementOrders: updatedOrders
+    });
+
+    if (editingOrderId && editingOrderId !== order.id) {
+      setEditingOrderId(null);
+    }
+    setReportOrderFilter('ACTIVE');
+    showToast(
+      'success',
+      `سفارش «${order.title || order.id}» از حالت فقط‌خواندنی خارج شد و اکنون به‌عنوان سفارش فعال قابل ویرایش است.`
+    );
+    setReopenTargetOrder(null);
+  };
+
   // ==================== FLATTENED REPORT & BACKLOG ENGINE ====================
   const allOrderedItemsReport: EnrichedReportRow[] = useMemo(() => {
     const reportList: EnrichedReportRow[] = [];
@@ -2786,31 +2882,33 @@ export default function ProcurementManagement({
         setToast({ type: 'warning', message: 'فایل اکسل خالی است یا سطر معتبری یافت نشد.' });
         return;
       }
-      const periodProducts = (db.products || []).filter(p => p.periodId === activePeriodId);
       const addedLines: ProcurementOrderItem[] = [];
       for (const row of rows) {
         const rawItemName = String(pickRowField(row, ['نام کالا', 'کالا', 'محصول', 'item', 'name']) || '').trim();
         if (!rawItemName) continue;
-        const matchedRaw = rawItems.find(it => matchPersianString(it.name, rawItemName) || it.code === rawItemName);
-        const matchedProd = !matchedRaw
-          ? periodProducts.find(pr => matchPersianString(pr.name, rawItemName) || pr.code === rawItemName)
-          : undefined;
-        if (!matchedRaw && !matchedProd) continue;
+        const matchedRaw = rawItems.find(
+          it =>
+            matchPersianString(it.name, rawItemName) ||
+            it.code === rawItemName ||
+            (it.accountId && it.accountId === rawItemName) ||
+            (it.barcode && it.barcode === rawItemName) ||
+            (it.systemBarcode && it.systemBarcode === rawItemName)
+        );
+        if (!matchedRaw) continue;
         const rawSupName = String(pickRowField(row, ['نام تامین‌کننده', 'تامین‌کننده', 'فروشنده', 'supplier']) || '').trim();
         const matchedSup = rawSupName ? activeSuppliers.find(s => matchPersianString(s.name, rawSupName)) : undefined;
         const qty = parseNumber(String(pickRowField(row, ['تعداد سفارش', 'تعداد', 'مقدار', 'qty']) || '1')) || 1;
         const note = String(pickRowField(row, ['توضیحات', 'یادداشت', 'note']) || '').trim();
-        const isProduct = Boolean(matchedProd);
-        const targetId = matchedRaw ? matchedRaw.id : matchedProd!.id;
-        const priceInfo = getLastPurchaseInfo(targetId, isProduct, matchedSup?.id);
+        const targetId = matchedRaw.id;
+        const priceInfo = getLastPurchaseInfo(targetId, false, matchedSup?.id);
         addedLines.push({
           lineId: generateLineId(),
-          rawMaterialId: isProduct ? undefined : targetId,
-          productId: isProduct ? targetId : undefined,
+          rawMaterialId: targetId,
+          productId: undefined,
           supplierId: matchedSup?.id || priceInfo.supplierId || undefined,
           qtyProposed: qty,
           estimatedCostPerUnit: priceInfo.price,
-          totalEstimatedCost: computeRowOrderTotal(qty, undefined, priceInfo.price),
+          totalEstimatedCost: computeRowOrderTotal(qty, undefined, priceInfo.price, matchedRaw.unit),
           lastPurchasePrice: priceInfo.price,
           lastPurchasePriceSource: priceInfo.source,
           lastPurchaseDate: priceInfo.date,
@@ -2820,7 +2918,7 @@ export default function ProcurementManagement({
         });
       }
       if (addedLines.length === 0) {
-        setToast({ type: 'warning', message: 'هیچ ردیف کالای منطبق با فهرست اقلام/محصولات در فایل یافت نشد.' });
+        setToast({ type: 'warning', message: 'هیچ ردیف کالای منطبق با تعریف و شناسنامه کالا در فایل یافت نشد.' });
         return;
       }
       if (activeWeeklyOrder && editingOrderId !== activeWeeklyOrder.id) {
@@ -3201,7 +3299,7 @@ export default function ProcurementManagement({
                 {/* Row 1: Searchable Item Combobox */}
                 <div ref={itemComboContainerRef} className="relative">
                   <label htmlFor="entry-item-search" className="block text-[11.5px] font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
-                    جستجوی نام کالا *
+                    جستجو و انتخاب از تعریف و شناسنامه کالا *
                   </label>
                   <div className="relative">
                     <span className="absolute inset-y-0 right-0 pr-3.5 flex items-center pointer-events-none">
@@ -3246,7 +3344,7 @@ export default function ProcurementManagement({
                           setEntryDropdownOpen(false);
                         }
                       }}
-                      placeholder="نام کالا، کد کالا یا کد حسابداری را تایپ کنید..."
+                      placeholder="نام کالا، کد کالا، کد حسابداری، بارکد یا گروه کالا را تایپ کنید..."
                       className={`w-full min-h-[46px] pl-16 pr-10 py-2.5 rounded-xl border text-xs sm:text-sm font-bold bg-white dark:bg-slate-900 text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-slate-500 focus:outline-none focus-visible:ring-2 transition-colors ${
                         entrySelectedItem
                           ? 'border-emerald-500 dark:border-emerald-500/70 focus:border-emerald-500 focus-visible:ring-emerald-500/20'
@@ -3311,12 +3409,18 @@ export default function ProcurementManagement({
                               }`}
                             >
                               <div className="min-w-0 flex-1">
-                                <div className="text-xs sm:text-[13px] font-bold leading-relaxed whitespace-normal break-words">
-                                  {catItem.name}
+                                <div className="text-xs sm:text-[13px] font-bold leading-relaxed whitespace-normal break-words flex flex-wrap items-center gap-1.5">
+                                  <span>{catItem.name}</span>
+                                  {!catItem.isActive && (
+                                    <span className="text-[10px] font-semibold text-amber-700 dark:text-amber-400">
+                                      (غیرفعال در شناسنامه)
+                                    </span>
+                                  )}
                                 </div>
                                 <div className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5">
                                   {catItem.code && <span className="font-mono">{toPersianDigits(catItem.code)}</span>}
-                                  <span>{catItem.isProduct ? 'محصول آماده' : 'ماده اولیه'}</span>
+                                  <span>{catItem.categoryName || 'شناسنامه کالا'}</span>
+                                  {catItem.warehouse && <span>· انبار: <strong className="text-slate-700 dark:text-slate-200">{catItem.warehouse}</strong></span>}
                                   <span>· واحد کالا: <strong className="text-slate-700 dark:text-slate-200">{catItem.catalogUnit}</strong></span>
                                   {catItem.packageType && (
                                     <span>· بسته‌بندی: <strong className="text-slate-700 dark:text-slate-200">{catItem.packageType}</strong></span>
@@ -3332,6 +3436,11 @@ export default function ProcurementManagement({
                             </button>
                           );
                         })
+                      )}
+                      {totalComboboxMatchCount > filteredComboboxItems.length && (
+                        <div className="px-3.5 py-2 text-center text-[10.5px] text-slate-500 dark:text-slate-400 bg-slate-50 dark:bg-slate-950/60">
+                          نمایش {toPersianDigits(filteredComboboxItems.length)} از {toPersianDigits(totalComboboxMatchCount)} کالا — برای یافتن سریع‌تر نام، کد یا بارکد کالا را تایپ کنید.
+                        </div>
                       )}
                     </div>
                   )}
@@ -5103,6 +5212,16 @@ export default function ProcurementManagement({
                             <Pencil className="h-3.5 w-3.5" />
                             <span>ویرایش</span>
                           </button>
+                        ) : isAdmin ? (
+                          <button
+                            type="button"
+                            onClick={() => handleOpenReopenOrderModal(order)}
+                            className="px-3 py-2 rounded-xl bg-amber-50 dark:bg-amber-500/10 border border-amber-300 dark:border-amber-500/35 text-amber-800 dark:text-amber-300 hover:bg-amber-600 hover:text-white text-[11px] font-bold flex items-center gap-1 cursor-pointer transition-colors"
+                            title="بازگرداندن سفارش از حالت فقط‌خواندنی به حالت فعال (ویژه مدیر ارشد)"
+                          >
+                            <Unlock className="h-3.5 w-3.5" />
+                            <span>برگشت از فقط‌خواندنی</span>
+                          </button>
                         ) : (
                           <span
                             className="px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-400 dark:text-slate-500 text-[11px] font-bold flex items-center gap-1"
@@ -5553,6 +5672,106 @@ export default function ProcurementManagement({
           </div>
         </div>
       )}
+      {/* ==================== MODAL 2.5: ADMIN REOPEN READ-ONLY ORDER ==================== */}
+      {reopenTargetOrder && isAdmin && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-xs">
+          <div
+            className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-2xl p-5 space-y-4 text-right"
+            dir="rtl"
+          >
+            <div className="flex items-start justify-between gap-3 pb-3 border-b border-slate-200 dark:border-slate-800">
+              <div className="flex items-center gap-2.5">
+                <div className="p-2 rounded-xl bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/30 text-amber-700 dark:text-amber-400 shrink-0">
+                  <Unlock className="h-4 w-4" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-black text-slate-900 dark:text-white">
+                    برگشت سفارش از حالت فقط‌خواندنی
+                  </h3>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                    ویژه مدیر ارشد (Admin)
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setReopenTargetOrder(null)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                aria-label="بستن"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+              سفارش <strong>«{reopenTargetOrder.order.title || reopenTargetOrder.order.id}»</strong> شامل{' '}
+              <strong>{toPersianDigits((reopenTargetOrder.order.items || []).length)} ردیف کالا</strong> دوباره به حالت{' '}
+              <strong className="text-emerald-700 dark:text-emerald-400">فعال و قابل ویرایش</strong> بازمی‌گردد.
+            </p>
+
+            {activeWeeklyOrder && activeWeeklyOrder.id !== reopenTargetOrder.order.id && (
+              <div className="text-[11px] text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/30 rounded-xl px-3 py-2.5 leading-relaxed">
+                سفارش فعال فعلی (<strong>{activeWeeklyOrder.title || activeWeeklyOrder.id}</strong>) به‌صورت موقت فقط‌خواندنی می‌شود تا هم‌زمان دو سفارش فعال وجود نداشته باشد؛ هر زمان می‌توانید دوباره آن را نیز از آرشیو فعال کنید.
+              </div>
+            )}
+
+            <div className="space-y-2">
+              <ShamsiDatePicker
+                id="reopen-order-deadline"
+                label={reopenTargetOrder.deadlinePassed ? 'مهلت تحویل جدید (مهلت قبلی منقضی شده بود)' : 'مهلت تحویل سفارش'}
+                value={reopenTargetOrder.nextExpectedDate}
+                onChange={val =>
+                  setReopenTargetOrder(prev => (prev ? { ...prev, nextExpectedDate: val } : null))
+                }
+              />
+              {reopenTargetOrder.deadlinePassed && (
+                <div className="flex flex-wrap items-center gap-2 text-[10.5px]">
+                  <span className="text-slate-500 dark:text-slate-400">انتخاب سریع:</span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setReopenTargetOrder(prev => (prev ? { ...prev, nextExpectedDate: todayJalali } : null))
+                    }
+                    className="px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-bold cursor-pointer"
+                  >
+                    امروز ({toPersianDigits(todayJalali)})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setReopenTargetOrder(prev =>
+                        prev ? { ...prev, nextExpectedDate: addDaysToJalaliSimple(todayJalali, 6) } : null
+                      )
+                    }
+                    className="px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-bold cursor-pointer"
+                  >
+                    ۶ روز آینده ({toPersianDigits(addDaysToJalaliSimple(todayJalali, 6))})
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+              <button
+                type="button"
+                onClick={() => setReopenTargetOrder(null)}
+                className="px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 text-xs font-bold hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                انصراف
+              </button>
+              <button
+                type="button"
+                onClick={confirmReopenOrder}
+                className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-extrabold flex items-center gap-1.5 cursor-pointer"
+              >
+                <Unlock className="h-3.5 w-3.5" />
+                <span>تایید و خروج از فقط‌خواندنی</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* ==================== MODAL 3: QUICK EDIT ITEM PACKAGING ==================== */}
       {quickEditItemModal && (() => {
         const previewQtyPerPkg = parseNumber(quickEditItemModal.qtyPerPackage) || 1;

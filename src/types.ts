@@ -987,6 +987,8 @@ export interface ProcurementOrder {
   isActive?: boolean; // فعال یا غیرفعال (پس از پایان مهلت تحویل یا ثبت درخواست هفتگی جدید غیرفعال می‌شود)
   deactivatedAt?: string;
   deactivationReason?: 'new_order' | 'deadline_passed';
+  reopenedAt?: string;
+  reopenedBy?: string;
   createdAt?: string;
   updatedAt?: string;
 }
