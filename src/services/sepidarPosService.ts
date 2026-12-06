@@ -43,8 +43,22 @@ export interface SepidarOverviewResponse {
   unmappedCodesCount: number;
 }
 
+export interface SepidarDateFilterParams {
+  jalaliDate?: string;
+  dateFrom?: string;
+  dateTo?: string;
+}
+
 export interface SepidarErpCandidates {
-  products: Array<{ id: string; label: string; code?: string; barcode?: string }>;
+  products: Array<{
+    id: string;
+    label: string;
+    code?: string;
+    accountId?: string;
+    barcode?: string;
+    periodId?: string;
+    periodName?: string;
+  }>;
   items: Array<{ id: string; label: string; code?: string; barcode?: string }>;
   customers: Array<{ id: string; label: string; code?: string }>;
   suppliers: Array<{ id: string; label: string }>;
@@ -161,6 +175,9 @@ export async function fetchSepidarStagingRecords(params: {
   matchStatus?: string;
   search?: string;
   month?: string;
+  jalaliDate?: string;
+  dateFrom?: string;
+  dateTo?: string;
   limit?: number;
   offset?: number;
 }): Promise<{ ok: true; records: SepidarStagingRecord[]; total: number }> {
@@ -170,6 +187,9 @@ export async function fetchSepidarStagingRecords(params: {
   if (params.matchStatus) q.set('matchStatus', params.matchStatus);
   if (params.search) q.set('search', params.search);
   if (params.month) q.set('month', params.month);
+  if (params.jalaliDate) q.set('jalaliDate', params.jalaliDate);
+  if (params.dateFrom) q.set('dateFrom', params.dateFrom);
+  if (params.dateTo) q.set('dateTo', params.dateTo);
   if (params.limit) q.set('limit', String(params.limit));
   if (params.offset) q.set('offset', String(params.offset));
   return sepidarFetch(`/api/sepidar/staging?${q.toString()}`, { branchId: params.branchId });
@@ -192,10 +212,15 @@ export async function fetchSepidarErpCandidates(
 
 export async function applySepidarMasterDecisionApi(params: {
   stagingId: string;
-  action: 'approve_create' | 'approve_update' | 'link_existing' | 'reject';
+  action: 'approve_create' | 'approve_update' | 'link_existing' | 'reject' | 'reset_to_review';
   erpRecordId?: string;
   erpEntityType?: string;
   rejectReason?: string;
+  overrideFields?: {
+    title?: string;
+    accountingCode?: string;
+    barcode?: string;
+  };
   branchId?: string;
 }): Promise<{ ok: true; record: SepidarStagingRecord; erpRecordId?: string; message: string }> {
   return sepidarFetch('/api/sepidar/master/decision', {
@@ -206,6 +231,7 @@ export async function applySepidarMasterDecisionApi(params: {
       erpRecordId: params.erpRecordId,
       erpEntityType: params.erpEntityType,
       rejectReason: params.rejectReason,
+      overrideFields: params.overrideFields,
     },
     branchId: params.branchId,
   });
@@ -287,10 +313,16 @@ export async function saveSepidarStatusMappingApi(params: {
 
 export async function fetchSepidarMonthlyReconciliation(
   month?: string,
-  branchId?: string
+  branchId?: string,
+  dateFilter?: SepidarDateFilterParams
 ): Promise<{ ok: true; report: SepidarMonthlyReconciliationReport }> {
-  const q = month ? `?month=${encodeURIComponent(month)}` : '';
-  return sepidarFetch(`/api/sepidar/monthly-reconciliation${q}`, { branchId });
+  const q = new URLSearchParams();
+  if (month) q.set('month', month);
+  if (dateFilter?.jalaliDate) q.set('jalaliDate', dateFilter.jalaliDate);
+  if (dateFilter?.dateFrom) q.set('dateFrom', dateFilter.dateFrom);
+  if (dateFilter?.dateTo) q.set('dateTo', dateFilter.dateTo);
+  const qs = q.toString();
+  return sepidarFetch(`/api/sepidar/monthly-reconciliation${qs ? `?${qs}` : ''}`, { branchId });
 }
 
 export async function saveSepidarMonthlyControlFiguresApi(params: {
@@ -309,9 +341,15 @@ export async function saveSepidarMonthlyControlFiguresApi(params: {
 }
 
 export async function fetchSepidarErrors(
-  branchId?: string
+  branchId?: string,
+  dateFilter?: SepidarDateFilterParams
 ): Promise<{ ok: true; errors: SepidarErrorLogItem[] }> {
-  return sepidarFetch('/api/sepidar/errors', { branchId });
+  const q = new URLSearchParams();
+  if (dateFilter?.jalaliDate) q.set('jalaliDate', dateFilter.jalaliDate);
+  if (dateFilter?.dateFrom) q.set('dateFrom', dateFilter.dateFrom);
+  if (dateFilter?.dateTo) q.set('dateTo', dateFilter.dateTo);
+  const qs = q.toString();
+  return sepidarFetch(`/api/sepidar/errors${qs ? `?${qs}` : ''}`, { branchId });
 }
 
 export async function resolveSepidarErrorApi(
@@ -324,13 +362,21 @@ export async function resolveSepidarErrorApi(
   });
 }
 
-export async function fetchSepidarTransferHistory(branchId?: string): Promise<{
+export async function fetchSepidarTransferHistory(
+  branchId?: string,
+  dateFilter?: SepidarDateFilterParams
+): Promise<{
   ok: true;
   history: SepidarTransferHistoryItem[];
   importedDocuments: SepidarImportedDocumentRecord[];
   auditLogs: SepidarAuditLogItem[];
 }> {
-  return sepidarFetch('/api/sepidar/transfer-history', { branchId });
+  const q = new URLSearchParams();
+  if (dateFilter?.jalaliDate) q.set('jalaliDate', dateFilter.jalaliDate);
+  if (dateFilter?.dateFrom) q.set('dateFrom', dateFilter.dateFrom);
+  if (dateFilter?.dateTo) q.set('dateTo', dateFilter.dateTo);
+  const qs = q.toString();
+  return sepidarFetch(`/api/sepidar/transfer-history${qs ? `?${qs}` : ''}`, { branchId });
 }
 
 export async function fetchSepidarDailyDashboard(params: {

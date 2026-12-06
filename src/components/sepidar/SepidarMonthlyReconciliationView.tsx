@@ -17,11 +17,13 @@ import type {
 import {
   fetchSepidarMonthlyReconciliation,
   saveSepidarMonthlyControlFiguresApi,
+  type SepidarDateFilterParams,
 } from '../../services/sepidarPosService';
 import { ErpButton, KpiStrip } from '../ui/UnifiedErpUi';
 
 interface Props {
   branchId: string;
+  dateFilter?: SepidarDateFilterParams & { label?: string };
   onNotify: (msg: string, tone?: 'success' | 'error') => void;
 }
 
@@ -44,18 +46,23 @@ function fmtDiff(v: number | null | undefined, isCurrency = true): React.ReactNo
   );
 }
 
-export const SepidarMonthlyReconciliationView: React.FC<Props> = ({ branchId, onNotify }) => {
+export const SepidarMonthlyReconciliationView: React.FC<Props> = ({
+  branchId,
+  dateFilter,
+  onNotify,
+}) => {
   const [selectedMonth, setSelectedMonth] = useState<string>('');
   const [report, setReport] = useState<SepidarMonthlyReconciliationReport | null>(null);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
 
   const [form, setForm] = useState<Record<string, string>>({});
+  const hasActiveDateFilter = Boolean(dateFilter?.jalaliDate || dateFilter?.dateFrom || dateFilter?.dateTo);
 
   const loadReport = async (month?: string) => {
     setLoading(true);
     try {
-      const res = await fetchSepidarMonthlyReconciliation(month, branchId);
+      const res = await fetchSepidarMonthlyReconciliation(month, branchId, dateFilter);
       setReport(res.report);
       setSelectedMonth(res.report.jalaliYearMonth);
       const cf = res.report.controlFigures;
@@ -81,7 +88,7 @@ export const SepidarMonthlyReconciliationView: React.FC<Props> = ({ branchId, on
   useEffect(() => {
     loadReport(selectedMonth || undefined);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [branchId]);
+  }, [branchId, dateFilter?.jalaliDate, dateFilter?.dateFrom, dateFilter?.dateTo]);
 
   const handleSaveControl = async () => {
     if (!report) return;
@@ -293,16 +300,23 @@ export const SepidarMonthlyReconciliationView: React.FC<Props> = ({ branchId, on
           </h3>
           <p className="text-xs text-slate-500 mt-0.5">
             این گزارش برای کنترل و تطبیق مبالغ صندوق با داده‌های دریافت‌شده است و هیچ تغییری در اسناد صندوق یا ERP ایجاد نمی‌کند.
+            {hasActiveDateFilter && (
+              <span className="mr-1.5 font-bold text-cyan-700 dark:text-cyan-400">
+                · بازه فیلتر فعال: {dateFilter?.label || dateFilter?.jalaliDate || `${dateFilter?.dateFrom || ''} تا ${dateFilter?.dateTo || ''}`}
+              </span>
+            )}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <select
             value={selectedMonth}
+            disabled={hasActiveDateFilter}
+            title={hasActiveDateFilter ? 'برای انتخاب ماه دیگر، فیلتر تاریخ یا دوره بالای صفحه را به «همه زمان‌ها» تغییر دهید.' : undefined}
             onChange={(e) => {
               setSelectedMonth(e.target.value);
               loadReport(e.target.value);
             }}
-            className="h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs font-mono font-bold"
+            className="h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs font-mono font-bold disabled:opacity-50"
           >
             {(report?.availableMonths || [selectedMonth || '1405-01']).map((m) => (
               <option key={m} value={m}>

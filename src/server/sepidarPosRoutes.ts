@@ -610,6 +610,9 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
         const matchStatus = String(req.query.matchStatus || '').trim() || undefined;
         const search = String(req.query.search || '').trim() || undefined;
         const month = String(req.query.month || '').trim() || undefined;
+        const jalaliDate = String(req.query.jalaliDate || '').trim() || undefined;
+        const dateFrom = String(req.query.dateFrom || '').trim() || undefined;
+        const dateTo = String(req.query.dateTo || '').trim() || undefined;
         const limit = req.query.limit ? Number(req.query.limit) : 100;
         const offset = req.query.offset ? Number(req.query.offset) : 0;
 
@@ -620,6 +623,9 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
           matchStatus,
           search,
           month,
+          jalaliDate,
+          dateFrom,
+          dateTo,
           limit,
           offset,
         });
@@ -679,17 +685,30 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
         const body = req.body || {};
         const stagingId = String(body.stagingId || '').trim();
         const action = String(body.action || '').trim();
-        if (!stagingId || !['approve_create', 'approve_update', 'link_existing', 'reject'].includes(action)) {
+        if (
+          !stagingId ||
+          !['approve_create', 'approve_update', 'link_existing', 'reject', 'reset_to_review'].includes(action)
+        ) {
           res.status(400).json({ ok: false, error: 'شناسه رکورد یا نوع تصمیم نامعتبر است.' });
           return;
         }
+        const rawOverrides =
+          body.overrideFields && typeof body.overrideFields === 'object' ? body.overrideFields : undefined;
         const result = await applyMasterDataDecision({
           branchId,
           stagingId,
-          action: action as 'approve_create' | 'approve_update' | 'link_existing' | 'reject',
+          action: action as 'approve_create' | 'approve_update' | 'link_existing' | 'reject' | 'reset_to_review',
           erpRecordId: typeof body.erpRecordId === 'string' ? body.erpRecordId.trim() : undefined,
           erpEntityType: typeof body.erpEntityType === 'string' ? body.erpEntityType.trim() : undefined,
           rejectReason: typeof body.rejectReason === 'string' ? body.rejectReason.trim() : undefined,
+          overrideFields: rawOverrides
+            ? {
+                title: typeof rawOverrides.title === 'string' ? rawOverrides.title.trim() : undefined,
+                accountingCode:
+                  typeof rawOverrides.accountingCode === 'string' ? rawOverrides.accountingCode.trim() : undefined,
+                barcode: typeof rawOverrides.barcode === 'string' ? rawOverrides.barcode.trim() : undefined,
+              }
+            : undefined,
           actor: req.authUser!,
           ipAddress: getClientIp(req),
         });
@@ -845,7 +864,14 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
       try {
         const branchId = req.branchId || extractBranchId(req) || DEFAULT_BRANCH_ID;
         const month = typeof req.query.month === 'string' ? req.query.month.trim() : undefined;
-        const report = await getSepidarMonthlyReconciliation(branchId, month);
+        const jalaliDate = typeof req.query.jalaliDate === 'string' ? req.query.jalaliDate.trim() : undefined;
+        const dateFrom = typeof req.query.dateFrom === 'string' ? req.query.dateFrom.trim() : undefined;
+        const dateTo = typeof req.query.dateTo === 'string' ? req.query.dateTo.trim() : undefined;
+        const report = await getSepidarMonthlyReconciliation(branchId, month, {
+          jalaliDate,
+          dateFrom,
+          dateTo,
+        });
         res.json({ ok: true, report });
       } catch (err: any) {
         res.status(500).json({ ok: false, error: err?.message || 'خطا در تهیه گزارش ماهانه تطبیق فروش' });
@@ -889,7 +915,10 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
       try {
         const branchId = req.branchId || extractBranchId(req) || DEFAULT_BRANCH_ID;
         const limit = req.query.limit ? Number(req.query.limit) : 150;
-        const errors = await listSepidarErrors(branchId, limit);
+        const jalaliDate = typeof req.query.jalaliDate === 'string' ? req.query.jalaliDate.trim() : undefined;
+        const dateFrom = typeof req.query.dateFrom === 'string' ? req.query.dateFrom.trim() : undefined;
+        const dateTo = typeof req.query.dateTo === 'string' ? req.query.dateTo.trim() : undefined;
+        const errors = await listSepidarErrors(branchId, limit, { jalaliDate, dateFrom, dateTo });
         res.json({ ok: true, errors });
       } catch (err: any) {
         res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت گزارش خطاها' });
@@ -929,7 +958,10 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
     async (req: AuthenticatedRequest, res: Response) => {
       try {
         const branchId = req.branchId || extractBranchId(req) || DEFAULT_BRANCH_ID;
-        const data = await listSepidarTransferHistory(branchId);
+        const jalaliDate = typeof req.query.jalaliDate === 'string' ? req.query.jalaliDate.trim() : undefined;
+        const dateFrom = typeof req.query.dateFrom === 'string' ? req.query.dateFrom.trim() : undefined;
+        const dateTo = typeof req.query.dateTo === 'string' ? req.query.dateTo.trim() : undefined;
+        const data = await listSepidarTransferHistory(branchId, { jalaliDate, dateFrom, dateTo });
         res.json({ ok: true, ...data });
       } catch (err: any) {
         res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت سابقه انتقال‌ها و ممیزی' });

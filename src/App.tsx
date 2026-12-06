@@ -3356,6 +3356,8 @@ function ErpApplication({
               currentUser={currentUser}
               branches={branches}
               activeBranchId={activeBranchId}
+              periods={db.periods || []}
+              activePeriodId={activePeriodId}
               serverMode={serverMode}
               onRefreshFromServer={handleRefreshStatusAndPull}
             />

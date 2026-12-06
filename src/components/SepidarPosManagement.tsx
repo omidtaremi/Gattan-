@@ -13,8 +13,10 @@ import {
   AlertTriangle,
   ArrowLeftRight,
   BarChart3,
+  Calendar,
   CheckCircle2,
   Database,
+  Edit3,
   Eye,
   FileCheck2,
   GitCompare,
@@ -24,14 +26,16 @@ import {
   Package,
   Receipt,
   RefreshCw,
+  RotateCcw,
   Server,
   ShieldAlert,
   ShoppingBag,
   ShoppingCart,
   Wallet,
+  X,
   XCircle,
 } from 'lucide-react';
-import type { BranchDefinition, User } from '../types';
+import type { BranchDefinition, Period, User } from '../types';
 import { isAdminUser } from '../shared/rbac';
 import {
   SEPIDAR_DEFAULT_DB_NAME,
@@ -40,7 +44,11 @@ import {
   SEPIDAR_MATCH_STATUS_LABELS_FA,
   SEPIDAR_MAPPED_MEANING_LABELS_FA,
   SEPIDAR_STATUS_GROUP_LABELS_FA,
+  analyzeSepidarItemPayload,
   extractReceiptChannelBreakdown,
+  formatSyncStartDateDualFa,
+  gregorianToJalali,
+  jalaliToGregorian,
   type SepidarAuditLogItem,
   type SepidarDocumentTransferPreview,
   type SepidarEntityType,
@@ -68,6 +76,7 @@ import {
   rejectSepidarStagingRecordApi,
   resolveSepidarErrorApi,
   saveSepidarStatusMappingApi,
+  type SepidarDateFilterParams,
   type SepidarErpCandidates,
   type SepidarOverviewResponse,
 } from '../services/sepidarPosService';
@@ -103,8 +112,53 @@ export interface SepidarPosManagementProps {
   currentUser: User | null;
   branches: BranchDefinition[];
   activeBranchId: string;
+  periods?: Period[];
+  activePeriodId?: string;
   serverMode: 'postgres' | 'local';
   onRefreshFromServer?: () => Promise<void> | void;
+}
+
+type SepidarDateFilterMode = 'all' | 'period' | 'single' | 'range';
+
+function getTodayJalaliStr(): string {
+  try {
+    const iso = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Tehran',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date());
+    return formatSyncStartDateDualFa(iso)?.jalali || '';
+  } catch {
+    return '';
+  }
+}
+
+function getPeriodDateRange(period: Period | undefined): { dateFrom?: string; dateTo?: string } {
+  if (!period) return {};
+  if (period.startDate || period.endDate) {
+    return {
+      dateFrom: period.startDate?.trim() || undefined,
+      dateTo: period.endDate?.trim() || undefined,
+    };
+  }
+  const m = String(period.id || '').trim().match(/^(1[34]\d{2})-(\d{2})$/);
+  if (m) {
+    const jy = Number(m[1]);
+    const jm = Number(m[2]);
+    let lastDay = jm <= 6 ? 31 : 30;
+    if (jm === 12) {
+      const g30 = jalaliToGregorian(jy, 12, 30);
+      const back = gregorianToJalali(g30.gy, g30.gm, g30.gd);
+      lastDay = back.jm === 12 && back.jd === 30 ? 30 : 29;
+    }
+    const jmStr = String(jm).padStart(2, '0');
+    return {
+      dateFrom: `${jy}/${jmStr}/01`,
+      dateTo: `${jy}/${jmStr}/${String(lastDay).padStart(2, '0')}`,
+    };
+  }
+  return {};
 }
 
 const CODE_GROUP_LABELS = SEPIDAR_STATUS_GROUP_LABELS_FA;
@@ -150,27 +204,60 @@ function fmtDateFa(iso?: string | null): string {
 function getCandidateListForEntity(
   entityType: SepidarEntityType,
   candidates: SepidarErpCandidates | null
-): Array<{ id: string; label: string; erpEntityType: string }> {
+): Array<{ id: string; label: string; erpEntityType: string; searchBlob: string }> {
   if (!candidates) return [];
   switch (entityType) {
     case 'item':
-      return [
-        ...candidates.products.map((p) => ({ id: p.id, label: `[محصول فروش] ${p.label}`, erpEntityType: 'product' })),
-        ...candidates.items.map((i) => ({ id: i.id, label: `[کالای انبار] ${i.label}`, erpEntityType: 'item' })),
-      ];
+      // STRICT RULE: Sepidar items match ONLY against Final Products in Sales (`products`), NEVER inventory `items`.
+      return candidates.products.map((p) => ({
+        id: p.id,
+        label: `[محصول نهایی فروش] ${p.label}`,
+        erpEntityType: 'product',
+        searchBlob: `${p.label} ${p.accountId || ''} ${p.code || ''} ${p.barcode || ''} ${p.periodName || ''}`.toLowerCase(),
+      }));
     case 'party':
       return [
-        ...candidates.customers.map((c) => ({ id: c.id, label: `[مشتری] ${c.label}`, erpEntityType: 'customer' })),
-        ...candidates.suppliers.map((s) => ({ id: s.id, label: `[تأمین‌کننده] ${s.label}`, erpEntityType: 'supplier' })),
+        ...candidates.customers.map((c) => ({
+          id: c.id,
+          label: `[مشتری] ${c.label}`,
+          erpEntityType: 'customer',
+          searchBlob: `${c.label} ${c.code || ''}`.toLowerCase(),
+        })),
+        ...candidates.suppliers.map((s) => ({
+          id: s.id,
+          label: `[تأمین‌کننده] ${s.label}`,
+          erpEntityType: 'supplier',
+          searchBlob: s.label.toLowerCase(),
+        })),
       ];
     case 'bank_account':
-      return candidates.bankAccounts.map((b) => ({ id: b.id, label: b.label, erpEntityType: 'bankAccount' }));
+      return candidates.bankAccounts.map((b) => ({
+        id: b.id,
+        label: b.label,
+        erpEntityType: 'bankAccount',
+        searchBlob: b.label.toLowerCase(),
+      }));
     case 'pos':
-      return candidates.posTerminals.map((p) => ({ id: p.id, label: p.label, erpEntityType: 'posTerminal' }));
+      return candidates.posTerminals.map((p) => ({
+        id: p.id,
+        label: p.label,
+        erpEntityType: 'posTerminal',
+        searchBlob: p.label.toLowerCase(),
+      }));
     case 'cash':
-      return candidates.cashDrawers.map((c) => ({ id: c.id, label: c.label, erpEntityType: 'cashDrawer' }));
+      return candidates.cashDrawers.map((c) => ({
+        id: c.id,
+        label: c.label,
+        erpEntityType: 'cashDrawer',
+        searchBlob: c.label.toLowerCase(),
+      }));
     case 'stock':
-      return candidates.warehouses.map((w) => ({ id: w.id, label: w.label, erpEntityType: 'warehouse' }));
+      return candidates.warehouses.map((w) => ({
+        id: w.id,
+        label: w.label,
+        erpEntityType: 'warehouse',
+        searchBlob: w.label.toLowerCase(),
+      }));
     default:
       return [];
   }
@@ -180,6 +267,8 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
   currentUser,
   branches,
   activeBranchId,
+  periods = [],
+  activePeriodId,
   serverMode,
   onRefreshFromServer,
 }) => {
@@ -211,11 +300,64 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
     auditLogs: SepidarAuditLogItem[];
   }>({ history: [], importedDocuments: [], auditLogs: [] });
 
+  // Global Date / Financial Period Filter (applied across staging, logs, monthly report & history)
+  const [dateFilterMode, setDateFilterMode] = useState<SepidarDateFilterMode>('all');
+  const [filterPeriodId, setFilterPeriodId] = useState<string>(() => activePeriodId || periods[0]?.id || '');
+  const [filterSingleJalali, setFilterSingleJalali] = useState<string>(() => getTodayJalaliStr());
+  const [filterRangeFrom, setFilterRangeFrom] = useState<string>('');
+  const [filterRangeTo, setFilterRangeTo] = useState<string>('');
+
+  useEffect(() => {
+    if (activePeriodId && !filterPeriodId) {
+      setFilterPeriodId(activePeriodId);
+    }
+  }, [activePeriodId, filterPeriodId]);
+
+  const activeDateFilter = useMemo<SepidarDateFilterParams & { label?: string }>(() => {
+    if (dateFilterMode === 'period') {
+      const p = periods.find((x) => x.id === filterPeriodId) || periods.find((x) => x.id === activePeriodId);
+      const range = getPeriodDateRange(p);
+      if (range.dateFrom || range.dateTo) {
+        return {
+          dateFrom: range.dateFrom,
+          dateTo: range.dateTo,
+          label: p ? `دوره: ${p.name}` : undefined,
+        };
+      }
+      return {};
+    }
+    if (dateFilterMode === 'single') {
+      const d = filterSingleJalali.trim();
+      return d ? { jalaliDate: d, label: `تاریخ ${d}` } : {};
+    }
+    if (dateFilterMode === 'range') {
+      const f = filterRangeFrom.trim();
+      const t = filterRangeTo.trim();
+      if (!f && !t) return {};
+      return {
+        dateFrom: f || undefined,
+        dateTo: t || undefined,
+        label: `${f || '...'} تا ${t || '...'}`,
+      };
+    }
+    return {};
+  }, [dateFilterMode, filterPeriodId, activePeriodId, periods, filterSingleJalali, filterRangeFrom, filterRangeTo]);
+
   // Modals & interactive selection
   const [inspectRecord, setInspectRecord] = useState<SepidarStagingRecord | null>(null);
   const [linkRecord, setLinkRecord] = useState<SepidarStagingRecord | null>(null);
+  const [linkSearch, setLinkSearch] = useState('');
   const [selectedLinkErpId, setSelectedLinkErpId] = useState('');
   const [selectedLinkErpType, setSelectedLinkErpType] = useState('');
+  const [editMasterModal, setEditMasterModal] = useState<{
+    record: SepidarStagingRecord;
+    action: 'approve_create' | 'approve_update';
+    erpRecordId?: string;
+    erpEntityType?: string;
+  } | null>(null);
+  const [overrideTitle, setOverrideTitle] = useState('');
+  const [overrideAccCode, setOverrideAccCode] = useState('');
+  const [overrideBarcode, setOverrideBarcode] = useState('');
   const [rejectTarget, setRejectTarget] = useState<SepidarStagingRecord | null>(null);
   const [rejectReason, setRejectReason] = useState('');
 
@@ -252,6 +394,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
 
   const loadTabData = useCallback(async () => {
     if (postgresRequired) return;
+    const df = activeDateFilter;
     try {
       if (activeTab === 'master_queue' || activeTab === 'master_reconcile') {
         setLoadingStaging(true);
@@ -262,6 +405,9 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
             entityType: (entityFilter || undefined) as SepidarEntityType | undefined,
             matchStatus: statusFilter || undefined,
             search: searchText || undefined,
+            jalaliDate: df.jalaliDate,
+            dateFrom: df.dateFrom,
+            dateTo: df.dateTo,
             limit: 200,
           }),
           fetchSepidarStatusMappings(activeBranchId),
@@ -280,6 +426,9 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
           entityType: 'sale_invoice',
           matchStatus: statusFilter || undefined,
           search: searchText || undefined,
+          jalaliDate: df.jalaliDate,
+          dateFrom: df.dateFrom,
+          dateTo: df.dateTo,
           limit: 200,
         });
         setStagingRecords(stgRes.records);
@@ -291,6 +440,9 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
           entityType: 'purchase_invoice',
           matchStatus: statusFilter || undefined,
           search: searchText || undefined,
+          jalaliDate: df.jalaliDate,
+          dateFrom: df.dateFrom,
+          dateTo: df.dateTo,
           limit: 200,
         });
         setStagingRecords(stgRes.records);
@@ -308,6 +460,9 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                 entityType: targetType,
                 matchStatus: statusFilter || undefined,
                 search: searchText || undefined,
+                jalaliDate: df.jalaliDate,
+                dateFrom: df.dateFrom,
+                dateTo: df.dateTo,
                 limit: 150,
               }),
               null,
@@ -318,6 +473,9 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                 entityType: 'receipt',
                 matchStatus: statusFilter || undefined,
                 search: searchText || undefined,
+                jalaliDate: df.jalaliDate,
+                dateFrom: df.dateFrom,
+                dateTo: df.dateTo,
                 limit: 100,
               }),
               fetchSepidarStagingRecords({
@@ -325,6 +483,9 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                 entityType: 'payment',
                 matchStatus: statusFilter || undefined,
                 search: searchText || undefined,
+                jalaliDate: df.jalaliDate,
+                dateFrom: df.dateFrom,
+                dateTo: df.dateTo,
                 limit: 100,
               }),
             ]);
@@ -339,15 +500,18 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
           entityType: (entityFilter || undefined) as SepidarEntityType | undefined,
           matchStatus: statusFilter || undefined,
           search: searchText || undefined,
+          jalaliDate: df.jalaliDate,
+          dateFrom: df.dateFrom,
+          dateTo: df.dateTo,
           limit: 200,
         });
         setStagingRecords(stgRes.records);
         setStagingTotal(stgRes.total);
       } else if (activeTab === 'operations_logs') {
-        const res = await fetchSepidarErrors(activeBranchId);
+        const res = await fetchSepidarErrors(activeBranchId, df);
         setErrorsList(res.errors);
       } else if (activeTab === 'transfer_history') {
-        const res = await fetchSepidarTransferHistory(activeBranchId);
+        const res = await fetchSepidarTransferHistory(activeBranchId, df);
         setTransferData({
           history: res.history,
           importedDocuments: res.importedDocuments,
@@ -363,7 +527,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
     } finally {
       setLoadingStaging(false);
     }
-  }, [activeBranchId, activeTab, entityFilter, notify, postgresRequired, searchText, statusFilter]);
+  }, [activeBranchId, activeDateFilter, activeTab, entityFilter, notify, postgresRequired, searchText, statusFilter]);
 
   useEffect(() => {
     setPostgresRequired(serverMode !== 'postgres');
@@ -378,10 +542,15 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
   }, [activeTab]);
 
   useEffect(() => {
-    if (!postgresRequired && activeTab !== 'connection' && activeTab !== 'monthly_report') {
+    if (
+      !postgresRequired &&
+      activeTab !== 'daily_dashboard' &&
+      activeTab !== 'connection' &&
+      activeTab !== 'monthly_report'
+    ) {
       loadTabData();
     }
-  }, [activeTab, entityFilter, statusFilter, searchText, postgresRequired, loadTabData]);
+  }, [activeTab, entityFilter, statusFilter, searchText, activeDateFilter, postgresRequired, loadTabData]);
 
   const handleRecomputeMatches = async () => {
     setBusyAction(true);
@@ -398,11 +567,48 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
     }
   };
 
-  const handleMasterDecision = async (
+  const openEditMasterModal = (
     rec: SepidarStagingRecord,
-    action: 'approve_create' | 'approve_update' | 'link_existing',
+    action: 'approve_create' | 'approve_update',
     erpRecordId?: string,
     erpEntityType?: string
+  ) => {
+    const p = rec.payload || {};
+    if (rec.entityType === 'item') {
+      const info = analyzeSepidarItemPayload(p);
+      setOverrideTitle(info.cleanTitle || (info.titleIsBarcode ? '' : info.rawTitle));
+      setOverrideAccCode(info.code || '');
+      setOverrideBarcode(info.effectiveBarcode || '');
+    } else if (rec.entityType === 'party') {
+      const fullName = [p.Title, p.Name || p.FirstName, p.LastName]
+        .map((x) => String(x || '').trim())
+        .filter(Boolean)
+        .join(' ');
+      setOverrideTitle(fullName);
+      setOverrideAccCode(String(p.Code || '').trim());
+      setOverrideBarcode('');
+    } else {
+      setOverrideTitle(String(p.Title || rec.displayTitle || '').trim());
+      setOverrideAccCode(String(p.Code || '').trim());
+      setOverrideBarcode('');
+    }
+    setEditMasterModal({
+      record: rec,
+      action,
+      erpRecordId: erpRecordId || rec.erpRecordId || rec.suggestedErpId || undefined,
+      erpEntityType:
+        rec.entityType === 'item'
+          ? 'product'
+          : erpEntityType || rec.erpEntityType || undefined,
+    });
+  };
+
+  const handleMasterDecision = async (
+    rec: SepidarStagingRecord,
+    action: 'approve_create' | 'approve_update' | 'link_existing' | 'reset_to_review',
+    erpRecordId?: string,
+    erpEntityType?: string,
+    overrideFields?: { title?: string; accountingCode?: string; barcode?: string }
   ) => {
     setBusyAction(true);
     try {
@@ -411,10 +617,12 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
         action,
         erpRecordId,
         erpEntityType,
+        overrideFields,
         branchId: activeBranchId,
       });
       notify(res.message);
       setLinkRecord(null);
+      setEditMasterModal(null);
       await Promise.all([loadOverview(), loadTabData()]);
       if (onRefreshFromServer) await onRefreshFromServer();
     } catch (err: any) {
@@ -656,6 +864,114 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
         onChange={(t) => setActiveTab(t)}
       />
 
+      {/* Global Date / Financial Period Filter Bar (all tabs except Daily Dashboard & Connection) */}
+      {!postgresRequired && activeTab !== 'daily_dashboard' && activeTab !== 'connection' && (
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span className="inline-flex items-center gap-1.5 font-black text-slate-700 dark:text-slate-200">
+              <Calendar className="w-4 h-4 text-slate-500 dark:text-slate-400" />
+              فیلتر تاریخ / دوره:
+            </span>
+            <select
+              value={dateFilterMode}
+              onChange={(e) => {
+                const next = e.target.value as SepidarDateFilterMode;
+                setDateFilterMode(next);
+                if (next === 'period' && !filterPeriodId) {
+                  setFilterPeriodId(activePeriodId || periods[0]?.id || '');
+                }
+              }}
+              className="h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs font-bold text-slate-800 dark:text-slate-100"
+            >
+              <option value="all">همه زمان‌ها</option>
+              {periods.length > 0 && <option value="period">بر اساس دوره مالی</option>}
+              <option value="single">یک روز مشخص (شمسی)</option>
+              <option value="range">بازه تاریخ (از ... تا ...)</option>
+            </select>
+
+            {dateFilterMode === 'period' && periods.length > 0 && (
+              <select
+                value={filterPeriodId}
+                onChange={(e) => setFilterPeriodId(e.target.value)}
+                className="h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs font-bold text-slate-800 dark:text-slate-100"
+              >
+                {periods.map((pr) => (
+                  <option key={pr.id} value={pr.id}>
+                    {pr.name}
+                    {pr.isActive ? ' (فعال)' : ''}
+                  </option>
+                ))}
+              </select>
+            )}
+
+            {dateFilterMode === 'single' && (
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  dir="ltr"
+                  value={filterSingleJalali}
+                  onChange={(e) => setFilterSingleJalali(e.target.value)}
+                  placeholder="1405/01/15"
+                  className="h-9 w-28 px-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs font-mono font-bold text-center text-slate-800 dark:text-slate-100"
+                />
+                <button
+                  type="button"
+                  onClick={() => setFilterSingleJalali(getTodayJalaliStr())}
+                  className="h-9 px-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-bold text-slate-700 dark:text-slate-200 cursor-pointer"
+                >
+                  امروز
+                </button>
+              </div>
+            )}
+
+            {dateFilterMode === 'range' && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] text-slate-500 dark:text-slate-400">از:</span>
+                <input
+                  type="text"
+                  dir="ltr"
+                  value={filterRangeFrom}
+                  onChange={(e) => setFilterRangeFrom(e.target.value)}
+                  placeholder="1405/01/01"
+                  className="h-9 w-28 px-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs font-mono font-bold text-center text-slate-800 dark:text-slate-100"
+                />
+                <span className="text-[11px] text-slate-500 dark:text-slate-400">تا:</span>
+                <input
+                  type="text"
+                  dir="ltr"
+                  value={filterRangeTo}
+                  onChange={(e) => setFilterRangeTo(e.target.value)}
+                  placeholder="1405/01/31"
+                  className="h-9 w-28 px-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs font-mono font-bold text-center text-slate-800 dark:text-slate-100"
+                />
+              </div>
+            )}
+          </div>
+
+          {dateFilterMode !== 'all' && (
+            <div className="flex items-center gap-2 text-xs">
+              {activeDateFilter.label && (
+                <span className="font-bold text-cyan-700 dark:text-cyan-400">
+                  بازه فعال: {activeDateFilter.label}
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setDateFilterMode('all');
+                  setFilterRangeFrom('');
+                  setFilterRangeTo('');
+                }}
+                className="inline-flex items-center gap-1 text-[11px] font-bold text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-100 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+                پاک‌سازی
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Preview / Non-PostgreSQL Mode Safe Notice */}
       {postgresRequired ? (
         <div className="rounded-2xl border border-amber-200 dark:border-amber-500/30 bg-amber-50/70 dark:bg-amber-950/30 p-6 space-y-3">
@@ -788,6 +1104,14 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                 )}
               </div>
 
+              {/* Final Product Matching Rule Notice for Master Reconcile */}
+              {(activeTab === 'master_reconcile' || activeTab === 'master_queue') && (
+                <div className="p-3.5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 text-xs text-slate-700 dark:text-slate-300 leading-5">
+                  <strong className="font-black text-slate-900 dark:text-slate-100">قاعده تطبیق کالاهای سپیدار:</strong>{' '}
+                  کالاهای دریافتی از سپیدار صرفاً با <strong className="font-black">محصولات نهایی بخش فروش (Products)</strong> و بر اساس <strong className="font-black">کد حسابداری محصول (accountId = Code)</strong> تطبیق داده می‌شوند و هیچ‌گاه به کالاهای انبار/مواد اولیه متصل نمی‌شوند. همچنین پس از تأیید یا رد هر رکورد، امکان ویرایش اتصال، اصلاح عنوان/کد و بازگردانی به صف بررسی وجود دارد.
+                </div>
+              )}
+
               {/* Stage 2 V1 Isolation Banner */}
               {activeTab === 'document_transfer' && (
                 <div className="p-3.5 rounded-2xl border border-cyan-200 dark:border-cyan-500/30 bg-cyan-50/70 dark:bg-cyan-950/30 text-xs text-cyan-900 dark:text-cyan-200 leading-5">
@@ -897,6 +1221,14 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                                     </span>
                                   )}
                                 </div>
+                                {rec.titleIsBarcode && (
+                                  <div className="mt-1 inline-flex items-start gap-1 text-[11px] font-bold text-amber-700 dark:text-amber-300">
+                                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                                    <span>
+                                      {rec.titleBarcodeWarning || 'در سپیدار مقدار بارکد در فیلد Title ثبت شده است.'}
+                                    </span>
+                                  </div>
+                                )}
                                 {rec.matchReason && (
                                   <p className="text-[11px] text-slate-500 mt-0.5 max-w-md">{rec.matchReason}</p>
                                 )}
@@ -909,7 +1241,10 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                               <td className="py-2.5 px-3 font-mono text-[11px] text-slate-600 dark:text-slate-300">
                                 {!isDoc ? (
                                   <div>
-                                    <div>کد: {rec.sourceCode || '—'}</div>
+                                    <div>
+                                      {rec.entityType === 'item' ? 'کد حسابداری (Code): ' : 'کد: '}
+                                      {rec.sourceCode || '—'}
+                                    </div>
                                     {rec.sourceBarcode && <div>بارکد: {rec.sourceBarcode}</div>}
                                   </div>
                                 ) : (
@@ -927,7 +1262,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                                   <div className="text-[11px]">
                                     {rec.erpRecordId ? (
                                       <span className="text-emerald-700 dark:text-emerald-400 font-bold">
-                                        متصل به ERP: {rec.erpRecordId}
+                                        متصل به ERP: {rec.suggestedErpLabel || rec.erpRecordId}
                                       </span>
                                     ) : rec.suggestedErpLabel ? (
                                       <span className="text-cyan-700 dark:text-cyan-400 font-bold">
@@ -975,7 +1310,13 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                                             variant="primary"
                                             disabled={busyAction}
                                             icon={<CheckCircle2 className="w-3.5 h-3.5" />}
-                                            onClick={() => handleMasterDecision(rec, 'approve_create')}
+                                            onClick={() => {
+                                              if (rec.entityType === 'item') {
+                                                openEditMasterModal(rec, 'approve_create');
+                                              } else {
+                                                handleMasterDecision(rec, 'approve_create');
+                                              }
+                                            }}
                                           >
                                             تایید ایجاد
                                           </ErpButton>
@@ -985,14 +1326,23 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                                             variant="primary"
                                             disabled={busyAction}
                                             icon={<CheckCircle2 className="w-3.5 h-3.5" />}
-                                            onClick={() =>
-                                              handleMasterDecision(
-                                                rec,
-                                                'approve_update',
-                                                rec.suggestedErpId || undefined,
-                                                rec.erpEntityType || undefined
-                                              )
-                                            }
+                                            onClick={() => {
+                                              if (rec.entityType === 'item') {
+                                                openEditMasterModal(
+                                                  rec,
+                                                  'approve_update',
+                                                  rec.suggestedErpId || undefined,
+                                                  'product'
+                                                );
+                                              } else {
+                                                handleMasterDecision(
+                                                  rec,
+                                                  'approve_update',
+                                                  rec.suggestedErpId || undefined,
+                                                  rec.erpEntityType || undefined
+                                                );
+                                              }
+                                            }}
                                           >
                                             تایید بروزرسانی
                                           </ErpButton>
@@ -1004,8 +1354,11 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                                           icon={<Link2 className="w-3.5 h-3.5" />}
                                           onClick={() => {
                                             setLinkRecord(rec);
+                                            setLinkSearch('');
                                             setSelectedLinkErpId(rec.suggestedErpId || '');
-                                            setSelectedLinkErpType(rec.erpEntityType || '');
+                                            setSelectedLinkErpType(
+                                              rec.entityType === 'item' ? 'product' : rec.erpEntityType || ''
+                                            );
                                           }}
                                         >
                                           اتصال دستی
@@ -1021,6 +1374,57 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                                           }}
                                         >
                                           رد
+                                        </ErpButton>
+                                      </>
+                                    )}
+
+                                  {activeTab === 'master_reconcile' &&
+                                    (rec.matchStatus === 'transferred' ||
+                                      rec.matchStatus === 'approved' ||
+                                      rec.matchStatus === 'rejected') && (
+                                      <>
+                                        <ErpButton
+                                          size="sm"
+                                          variant="secondary"
+                                          disabled={busyAction}
+                                          icon={<Link2 className="w-3.5 h-3.5" />}
+                                          onClick={() => {
+                                            setLinkRecord(rec);
+                                            setLinkSearch('');
+                                            setSelectedLinkErpId(rec.erpRecordId || rec.suggestedErpId || '');
+                                            setSelectedLinkErpType(
+                                              rec.entityType === 'item' ? 'product' : rec.erpEntityType || ''
+                                            );
+                                          }}
+                                        >
+                                          ویرایش اتصال
+                                        </ErpButton>
+                                        {rec.matchStatus !== 'rejected' && rec.erpRecordId && (
+                                          <ErpButton
+                                            size="sm"
+                                            variant="secondary"
+                                            disabled={busyAction}
+                                            icon={<Edit3 className="w-3.5 h-3.5" />}
+                                            onClick={() =>
+                                              openEditMasterModal(
+                                                rec,
+                                                'approve_update',
+                                                rec.erpRecordId || undefined,
+                                                rec.entityType === 'item' ? 'product' : rec.erpEntityType || undefined
+                                              )
+                                            }
+                                          >
+                                            اصلاح و بروزرسانی
+                                          </ErpButton>
+                                        )}
+                                        <ErpButton
+                                          size="sm"
+                                          variant="ghost"
+                                          disabled={busyAction}
+                                          icon={<RotateCcw className="w-3.5 h-3.5" />}
+                                          onClick={() => handleMasterDecision(rec, 'reset_to_review')}
+                                        >
+                                          بازگردانی به بررسی
                                         </ErpButton>
                                       </>
                                     )}
@@ -1175,7 +1579,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                             <td className="py-2.5 px-3">
                               <StatusText
                                 tone={
-                                  run.status === 'success'
+                                  run.status === 'completed'
                                     ? 'success'
                                     : run.status === 'partial'
                                     ? 'warning'
@@ -1211,7 +1615,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                       <div key={err.id} className="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
                         <div className="space-y-1">
                           <div className="flex flex-wrap items-center gap-2">
-                            <StatusText tone={err.resolved ? 'success' : err.severity === 'critical' ? 'danger' : 'warning'}>
+                            <StatusText tone={err.resolved ? 'success' : err.severity === 'error' ? 'danger' : 'warning'}>
                               {err.errorCode}
                             </StatusText>
                             {err.entityType && <span className="font-mono text-slate-500">{err.entityType}</span>}
@@ -1243,7 +1647,11 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
 
           {/* SUBSECTION 9: MONTHLY SALES RECONCILIATION */}
           {activeTab === 'monthly_report' && (
-            <SepidarMonthlyReconciliationView branchId={activeBranchId} onNotify={notify} />
+            <SepidarMonthlyReconciliationView
+              branchId={activeBranchId}
+              dateFilter={activeDateFilter}
+              onNotify={notify}
+            />
           )}
 
           {/* SUBSECTION 10: TRANSFER HISTORY, IMPORTED DOCS & AUDIT LOGS */}
@@ -1413,7 +1821,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                     <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                       {inspectRecord.diffSummary.map((d) => (
                         <tr key={d.field}>
-                          <td className="py-2 px-3 font-bold">{d.label}</td>
+                          <td className="py-2 px-3 font-bold">{d.labelFa}</td>
                           <td className="py-2 px-3 font-mono text-rose-700 dark:text-rose-400">{String(d.sourceValue ?? '—')}</td>
                           <td className="py-2 px-3 font-mono text-slate-600 dark:text-slate-300">{String(d.erpValue ?? '—')}</td>
                         </tr>
@@ -1439,6 +1847,99 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
         )}
       </UnifiedModal>
 
+      {/* Master Create / Update with Field Overrides Modal (Title, Accounting Code, Barcode) */}
+      <UnifiedModal
+        open={Boolean(editMasterModal)}
+        onClose={() => setEditMasterModal(null)}
+        title={
+          editMasterModal?.action === 'approve_create'
+            ? 'بررسی، اصلاح و ایجاد محصول نهایی در ERP'
+            : 'بررسی، اصلاح و بروزرسانی رکورد در ERP'
+        }
+        subtitle={
+          editMasterModal
+            ? `${SEPIDAR_ENTITY_LABELS_FA[editMasterModal.record.entityType]} · SourceID: ${editMasterModal.record.sourceId}`
+            : ''
+        }
+        icon={<Edit3 className="w-5 h-5" />}
+        maxWidthClass="max-w-lg"
+        onSave={() => {
+          if (!editMasterModal) return;
+          if (editMasterModal.record.entityType === 'item' && !overrideTitle.trim()) {
+            notify('وارد کردن نام فارسی/متنی محصول نهایی الزامی است (بارکد در فیلد جداگانه ثبت می‌شود).', 'error');
+            return;
+          }
+          handleMasterDecision(
+            editMasterModal.record,
+            editMasterModal.action,
+            editMasterModal.erpRecordId,
+            editMasterModal.erpEntityType,
+            {
+              title: overrideTitle.trim() || undefined,
+              accountingCode: overrideAccCode.trim() || undefined,
+              barcode: overrideBarcode.trim() || undefined,
+            }
+          );
+        }}
+        saveLabel={editMasterModal?.action === 'approve_create' ? 'تأیید و ایجاد در ERP' : 'تأیید و بروزرسانی در ERP'}
+        saveDisabled={busyAction}
+      >
+        {editMasterModal && (
+          <div className="space-y-3.5 text-xs">
+            {editMasterModal.record.titleIsBarcode && (
+              <div className="p-3 rounded-xl border border-amber-200 dark:border-amber-500/30 bg-amber-50/70 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200 flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                <span>
+                  {editMasterModal.record.titleBarcodeWarning ||
+                    'در سپیدار مقدار بارکد داخل فیلد عنوان (Title) ثبت شده است. بارکد به فیلد بارکد منتقل شد؛ لطفاً نام واقعی محصول نهایی را وارد کنید.'}
+                </span>
+              </div>
+            )}
+
+            <div className="space-y-1">
+              <label className="block font-bold text-slate-700 dark:text-slate-200">
+                {editMasterModal.record.entityType === 'item' ? 'نام محصول نهایی در بخش فروش' : 'عنوان / نام رکورد'}
+              </label>
+              <input
+                type="text"
+                value={overrideTitle}
+                onChange={(e) => setOverrideTitle(e.target.value)}
+                placeholder="مثال: شیرینی تر مخلوط ممتاز"
+                className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-bold text-slate-900 dark:text-slate-100"
+              />
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <label className="block font-bold text-slate-700 dark:text-slate-200">
+                  {editMasterModal.record.entityType === 'item' ? 'کد حسابداری محصول (accountId / Code)' : 'کد'}
+                </label>
+                <input
+                  type="text"
+                  dir="ltr"
+                  value={overrideAccCode}
+                  onChange={(e) => setOverrideAccCode(e.target.value)}
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-mono font-bold text-slate-900 dark:text-slate-100"
+                />
+              </div>
+
+              {editMasterModal.record.entityType === 'item' && (
+                <div className="space-y-1">
+                  <label className="block font-bold text-slate-700 dark:text-slate-200">بارکد محصول</label>
+                  <input
+                    type="text"
+                    dir="ltr"
+                    value={overrideBarcode}
+                    onChange={(e) => setOverrideBarcode(e.target.value)}
+                    className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-mono font-bold text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </UnifiedModal>
+
       {/* Manual Link Existing ERP Record Modal */}
       <UnifiedModal
         open={Boolean(linkRecord)}
@@ -1448,7 +1949,12 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
         icon={<Link2 className="w-5 h-5" />}
         onSave={() => {
           if (!linkRecord || !selectedLinkErpId) return;
-          handleMasterDecision(linkRecord, 'link_existing', selectedLinkErpId, selectedLinkErpType);
+          handleMasterDecision(
+            linkRecord,
+            'link_existing',
+            selectedLinkErpId,
+            linkRecord.entityType === 'item' ? 'product' : selectedLinkErpType
+          );
         }}
         saveLabel="تایید و ثبت اتصال"
         saveDisabled={!selectedLinkErpId || busyAction}
@@ -1456,8 +1962,23 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
         {linkRecord && (
           <div className="space-y-3 text-xs">
             <p className="text-slate-600 dark:text-slate-400">
-              رکورد متناظر در ERP را انتخاب کنید تا نگاشت پایدار بین <span className="font-mono font-bold">{linkRecord.entityType}#{linkRecord.sourceId}</span> و ERP ذخیره شود:
+              {linkRecord.entityType === 'item' ? (
+                <>
+                  محصول نهایی متناظر در <strong className="font-bold text-slate-800 dark:text-slate-200">بخش فروش (Products)</strong> را انتخاب کنید تا نگاشت پایدار بین <span className="font-mono font-bold">item#{linkRecord.sourceId}</span> (کد سپیدار: <span className="font-mono font-bold">{linkRecord.sourceCode || '—'}</span>) و ERP ذخیره شود:
+                </>
+              ) : (
+                <>
+                  رکورد متناظر در ERP را انتخاب کنید تا نگاشت پایدار بین <span className="font-mono font-bold">{linkRecord.entityType}#{linkRecord.sourceId}</span> و ERP ذخیره شود:
+                </>
+              )}
             </p>
+            <input
+              type="text"
+              value={linkSearch}
+              onChange={(e) => setLinkSearch(e.target.value)}
+              placeholder="جستجو بر اساس نام، کد حسابداری (accountId)، بارکد یا دوره..."
+              className="w-full h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs"
+            />
             <select
               value={`${selectedLinkErpType}|${selectedLinkErpId}`}
               onChange={(e) => {
@@ -1468,11 +1989,13 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
               className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
             >
               <option value="|">-- انتخاب رکورد موجود ERP --</option>
-              {getCandidateListForEntity(linkRecord.entityType, erpCandidates).map((c) => (
-                <option key={`${c.erpEntityType}:${c.id}`} value={`${c.erpEntityType}|${c.id}`}>
-                  {c.label}
-                </option>
-              ))}
+              {getCandidateListForEntity(linkRecord.entityType, erpCandidates)
+                .filter((c) => !linkSearch.trim() || c.searchBlob.includes(linkSearch.trim().toLowerCase()))
+                .map((c) => (
+                  <option key={`${c.erpEntityType}:${c.id}`} value={`${c.erpEntityType}|${c.id}`}>
+                    {c.label}
+                  </option>
+                ))}
             </select>
           </div>
         )}
@@ -1530,7 +2053,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
             />
 
             <div className="p-3 rounded-xl bg-cyan-50 dark:bg-cyan-950/30 border border-cyan-200 dark:border-cyan-500/30 text-cyan-900 dark:text-cyan-200 leading-5">
-              {docPreview.v1IsolationNotice}
+              {docPreview.safetyNoticeFa}
             </div>
 
             {docPreview.blockedItems.length > 0 && (
@@ -1540,7 +2063,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                 </div>
                 <ul className="list-disc pr-5 text-rose-700 dark:text-rose-300 max-h-36 overflow-y-auto space-y-0.5">
                   {docPreview.blockedItems.map((b) => (
-                    <li key={b.stagingId}>
+                    <li key={b.id}>
                       <span className="font-mono font-bold">{b.docNumber || b.sourceId}</span>: {b.reasons.join(' | ')}
                     </li>
                   ))}
@@ -1555,7 +2078,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                 </div>
                 <ul className="list-disc pr-5 text-amber-800 dark:text-amber-200 max-h-32 overflow-y-auto space-y-0.5">
                   {docPreview.duplicateWarnings.map((w) => (
-                    <li key={w.stagingId}>
+                    <li key={w.id}>
                       سند <span className="font-mono font-bold">{w.docNumber || w.sourceId}</span> مشابه {w.candidates[0]?.reason}
                     </li>
                   ))}

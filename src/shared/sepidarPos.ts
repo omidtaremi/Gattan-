@@ -172,9 +172,18 @@ export const SEPIDAR_ALLOWED_FIELDS: Record<SepidarEntityType, readonly string[]
     'ItemID',
     'Code',
     'Title',
+    'ShortTitle',
+    'ReceiptTitle',
+    'Title_En',
     'BarCode',
+    'Barcode',
     'IranCode',
+    'Type',
     'UnitRef',
+    'SecondaryUnitRef',
+    'SalePrice',
+    'PurchasePrice',
+    'TaxExempt',
     'IsActive',
     'TaxPercent',
     'DutyPercent',
@@ -574,6 +583,11 @@ export interface SepidarStagingRecord {
   transferredBy?: string | null;
   transferResult?: string | null;
   rejectedReason?: string | null;
+  displayTitle?: string;
+  sourceCode?: string | null;
+  sourceBarcode?: string | null;
+  titleIsBarcode?: boolean;
+  titleBarcodeWarning?: string | null;
 }
 
 export interface SepidarStatusMappingRecord {
@@ -1020,8 +1034,18 @@ export function sanitizeSepidarPayload(
     case 'item': {
       sourceId = String(clean.ItemID ?? '').trim();
       isActiveInSource = clean.IsActive === undefined ? null : Boolean(clean.IsActive);
+      const normalizedBarcode = cleanOptionalString(
+        raw.BarCode ?? raw.Barcode ?? clean.BarCode ?? clean.Barcode,
+        120
+      );
+      if (normalizedBarcode) {
+        clean.BarCode = normalizedBarcode;
+      }
+      delete clean.Barcode;
       if (clean.TaxPercent !== undefined) clean.TaxPercent = toFiniteNumber(clean.TaxPercent, 0);
       if (clean.DutyPercent !== undefined) clean.DutyPercent = toFiniteNumber(clean.DutyPercent, 0);
+      if (clean.SalePrice !== undefined) clean.SalePrice = toRialInteger(clean.SalePrice);
+      if (clean.PurchasePrice !== undefined) clean.PurchasePrice = toRialInteger(clean.PurchasePrice);
       break;
     }
     case 'party': {
@@ -1331,6 +1355,71 @@ export function extractReceiptChannelBreakdown(payload: Record<string, any>): {
   if (otherIdentifiedRial > 0) channels.push('سایر روش‌ها');
   if (channels.length === 0) channels.push('نامشخص / نیازمند بررسی');
   return { cashRial, posCardRial, bankTransferRial, otherIdentifiedRial, channels };
+}
+
+/**
+ * Returns true if a string looks like a pure numeric/symbolic barcode (no Persian/Latin words,
+ * at least 6 digits) — commonly observed when POS operators accidentally scan a barcode into `Title`.
+ */
+export function isLikelyBarcodeString(val: unknown): boolean {
+  const s = toAsciiDigits(String(val ?? '')).trim();
+  if (!s) return false;
+  if (/[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFFa-zA-Z]/.test(s)) {
+    return false;
+  }
+  const digitsOnly = s.replace(/[\s\-_./]/g, '');
+  return /^\d{6,24}$/.test(digitsOnly);
+}
+
+/**
+ * Analyzes a Sepidar POS.Item payload to separate Title vs. BarCode cleanly,
+ * normalizing `BarCode`/`Barcode` and detecting cases where a barcode was entered in `Title`.
+ */
+export function analyzeSepidarItemPayload(payload: Record<string, any> | null | undefined): {
+  code: string;
+  rawTitle: string;
+  cleanTitle: string;
+  rawBarcode: string;
+  effectiveBarcode: string;
+  altTitle: string;
+  titleIsBarcode: boolean;
+  warningFa: string | null;
+} {
+  const p = payload && typeof payload === 'object' ? payload : {};
+  const code = String(p.Code ?? '').trim();
+  const rawTitle = String(p.Title ?? '').trim();
+  const rawBarcode = String(p.BarCode ?? p.Barcode ?? '').trim();
+  const altTitleCandidates = [p.ReceiptTitle, p.ShortTitle, p.Description, p.Title_En]
+    .map((v) => String(v ?? '').trim())
+    .filter((v) => v && !isLikelyBarcodeString(v));
+  const altTitle = altTitleCandidates[0] || '';
+
+  const titleIsBarcode = Boolean(
+    rawTitle &&
+      (isLikelyBarcodeString(rawTitle) ||
+        (rawBarcode &&
+          toAsciiDigits(rawTitle).replace(/\s+/g, '') === toAsciiDigits(rawBarcode).replace(/\s+/g, '') &&
+          isLikelyBarcodeString(rawBarcode)))
+  );
+
+  const effectiveBarcode = rawBarcode || (titleIsBarcode ? rawTitle : '');
+  const cleanTitle = titleIsBarcode ? altTitle : rawTitle;
+  const warningFa = titleIsBarcode
+    ? altTitle
+      ? `در دیتابیس سپیدار مقدار بارکد (${rawTitle}) در فیلد Title ثبت شده است؛ عنوان جایگزین «${altTitle}» شناسایی شد.`
+      : `در دیتابیس سپیدار مقدار بارکد (${rawTitle}) در فیلد Title ثبت شده و عنوان متنی برای این کالا ثبت نشده است.`
+    : null;
+
+  return {
+    code,
+    rawTitle,
+    cleanTitle,
+    rawBarcode,
+    effectiveBarcode,
+    altTitle,
+    titleIsBarcode,
+    warningFa,
+  };
 }
 
 /* ============================================================================
