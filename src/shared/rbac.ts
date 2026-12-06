@@ -104,7 +104,7 @@ export const SYSTEM_TABS: SystemTabDefinition[] = [
       { id: 'report', label: 'کارتابل مسئول خرید و تحویل' },
       { id: 'backlog', label: 'اقلام جامانده از قبل' },
       { id: 'history', label: 'آرشیو سفارش‌ها' },
-      { id: 'create', label: 'ثبت درخواست هفتگی' },
+      { id: 'create', label: 'ثبت سفارش خرید' },
     ],
   },
   {

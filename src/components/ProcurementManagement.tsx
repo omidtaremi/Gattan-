@@ -325,7 +325,7 @@ export default function ProcurementManagement({
   // Order Editor State (2-Step Auto-Save Flow)
   const [editingOrderId, setEditingOrderId] = useState<string | null>(null);
   const [createStep, setCreateStep] = useState<'header' | 'items'>('header');
-  const [orderTitle, setOrderTitle] = useState(`درخواست هفتگی کالا - ${toPersianDigits(todayJalali)}`);
+  const [orderTitle, setOrderTitle] = useState(`سفارش خرید - ${toPersianDigits(todayJalali)}`);
   const [orderDate, setOrderDate] = useState(todayJalali);
   const [expectedDate, setExpectedDate] = useState(() => addDaysToJalaliSimple(todayJalali, 6));
   const [requestedBy, setRequestedBy] = useState(currentUserName);
@@ -879,7 +879,7 @@ export default function ProcurementManagement({
     const today = getTodayJalali();
     setEditingOrderId(null);
     setCreateStep('header');
-    setOrderTitle(`درخواست هفتگی کالا - ${toPersianDigits(today)}`);
+    setOrderTitle(`سفارش خرید - ${toPersianDigits(today)}`);
     setOrderDate(today);
     setExpectedDate(addDaysToJalaliSimple(today, 6));
     setRequestedBy(currentUserName);
@@ -888,6 +888,95 @@ export default function ProcurementManagement({
     setBasketFilterQuery('');
     resetEntryFields();
   }, [currentUserName, resetEntryFields]);
+
+  const markSourceCarryoverLinesInOrders = useCallback(
+    (
+      orders: ProcurementOrder[],
+      targetOrderId: string,
+      carriedItems: ProcurementOrderItem[],
+      nowIso: string
+    ): ProcurementOrder[] => {
+      const carryRefs = carriedItems.filter(it => it.carriedOverFromOrderId);
+      if (carryRefs.length === 0) return orders;
+      return orders.map(prevOrder => {
+        if (prevOrder.id === targetOrderId || prevOrder.periodId !== activePeriodId) return prevOrder;
+        const matchingRefs = carryRefs.filter(r => r.carriedOverFromOrderId === prevOrder.id);
+        if (matchingRefs.length === 0) return prevOrder;
+        let touched = false;
+        const updatedPrevItems = (prevOrder.items || []).map((oldIt, idx) => {
+          const oldLineKey = oldIt.lineId || `idx-${idx}`;
+          const matched = matchingRefs.some(
+            r =>
+              (r.carriedOverFromLineId && r.carriedOverFromLineId === oldLineKey) ||
+              (!r.carriedOverFromLineId &&
+                ((r.rawMaterialId && r.rawMaterialId === oldIt.rawMaterialId) ||
+                  (r.productId && r.productId === oldIt.productId)))
+          );
+          if (!matched) return oldIt;
+          touched = true;
+          return {
+            ...oldIt,
+            itemStatus: 'carried_over' as ProcurementItemStatus,
+            isReceived: false,
+            carriedOverToOrderId: targetOrderId
+          };
+        });
+        if (!touched) return prevOrder;
+        return {
+          ...prevOrder,
+          items: updatedPrevItems,
+          status: computeOrderStatus(updatedPrevItems),
+          updatedAt: nowIso
+        };
+      });
+    },
+    [activePeriodId]
+  );
+
+  const restoreSourceCarryoverLinesInOrders = useCallback(
+    (
+      orders: ProcurementOrder[],
+      sourceTargetOrderId: string,
+      revertedLines: ProcurementOrderItem[],
+      nowIso: string
+    ): ProcurementOrder[] => {
+      const carryRefs = revertedLines.filter(it => it.carriedOverFromOrderId);
+      if (carryRefs.length === 0) return orders;
+      return orders.map(prevOrder => {
+        if (prevOrder.id === sourceTargetOrderId || prevOrder.periodId !== activePeriodId) return prevOrder;
+        const matchingRefs = carryRefs.filter(r => r.carriedOverFromOrderId === prevOrder.id);
+        if (matchingRefs.length === 0) return prevOrder;
+        let touched = false;
+        const updatedPrevItems = (prevOrder.items || []).map((oldIt, idx) => {
+          const oldLineKey = oldIt.lineId || `idx-${idx}`;
+          const matched = matchingRefs.some(
+            r =>
+              (r.carriedOverFromLineId && r.carriedOverFromLineId === oldLineKey) ||
+              (!r.carriedOverFromLineId &&
+                oldIt.carriedOverToOrderId === sourceTargetOrderId &&
+                ((r.rawMaterialId && r.rawMaterialId === oldIt.rawMaterialId) ||
+                  (r.productId && r.productId === oldIt.productId)))
+          );
+          if (!matched) return oldIt;
+          touched = true;
+          return {
+            ...oldIt,
+            itemStatus: 'pending' as ProcurementItemStatus,
+            isReceived: false,
+            carriedOverToOrderId: undefined
+          };
+        });
+        if (!touched) return prevOrder;
+        return {
+          ...prevOrder,
+          items: updatedPrevItems,
+          status: computeOrderStatus(updatedPrevItems),
+          updatedAt: nowIso
+        };
+      });
+    },
+    [activePeriodId]
+  );
 
   const persistOrderDraft = useCallback(
     (
@@ -902,7 +991,7 @@ export default function ProcurementManagement({
       explicitOrderId?: string | null
     ): string | null => {
       const targetOrderId = explicitOrderId !== undefined ? explicitOrderId : editingOrderId;
-      const effTitle = (headerOverrides?.title ?? orderTitle).trim() || `درخواست هفتگی - ${toPersianDigits(headerOverrides?.orderDate ?? orderDate)}`;
+      const effTitle = (headerOverrides?.title ?? orderTitle).trim() || `سفارش خرید - ${toPersianDigits(headerOverrides?.orderDate ?? orderDate)}`;
       const effOrderDate = headerOverrides?.orderDate ?? orderDate ?? todayJalali;
       const effExpectedDate = headerOverrides?.expectedDate ?? expectedDate ?? addDaysToJalaliSimple(effOrderDate, 6);
       const effRequestedBy = (headerOverrides?.requestedBy ?? requestedBy).trim() || currentUserName || undefined;
@@ -943,7 +1032,7 @@ export default function ProcurementManagement({
         : undefined;
 
       if (existingOrder) {
-        const updatedOrders = (db.procurementOrders || []).map(o => {
+        let updatedOrders = (db.procurementOrders || []).map(o => {
           if (o.id !== existingOrder.id) return o;
           return {
             ...o,
@@ -959,11 +1048,25 @@ export default function ProcurementManagement({
             updatedAt: nowIso
           };
         });
+        updatedOrders = markSourceCarryoverLinesInOrders(
+          updatedOrders,
+          existingOrder.id,
+          sanitizedItems,
+          nowIso
+        );
         onUpdateDb({
           ...db,
           procurementOrders: updatedOrders
         });
         return existingOrder.id;
+      }
+
+      if (activeWeeklyOrder) {
+        showToast(
+          'warning',
+          'در حال حاضر یک سفارش خرید فعال وجود دارد؛ تا پایان مهلت یا حذف آن امکان ثبت سفارش جدید نیست.'
+        );
+        return activeWeeklyOrder.id;
       }
 
       if (sanitizedItems.length === 0) {
@@ -989,42 +1092,23 @@ export default function ProcurementManagement({
         updatedAt: nowIso
       };
 
-      const carryRefs = sanitizedItems.filter(it => it.carriedOverFromOrderId);
-      const updatedExistingOrders = (db.procurementOrders || []).map(prevOrder => {
+      const deactivatedExistingOrders = (db.procurementOrders || []).map(prevOrder => {
         if (prevOrder.periodId !== activePeriodId) return prevOrder;
-
-        const matchingRefs = carryRefs.filter(r => r.carriedOverFromOrderId === prevOrder.id);
-        const updatedPrevItems =
-          matchingRefs.length > 0
-            ? prevOrder.items.map((oldIt, idx) => {
-                const oldLineKey = oldIt.lineId || `idx-${idx}`;
-                const matched = matchingRefs.some(
-                  r =>
-                    (r.carriedOverFromLineId && r.carriedOverFromLineId === oldLineKey) ||
-                    (!r.carriedOverFromLineId &&
-                      ((r.rawMaterialId && r.rawMaterialId === oldIt.rawMaterialId) ||
-                        (r.productId && r.productId === oldIt.productId)))
-                );
-                if (!matched) return oldIt;
-                return {
-                  ...oldIt,
-                  itemStatus: 'carried_over' as ProcurementItemStatus,
-                  isReceived: false,
-                  carriedOverToOrderId: newOrderId
-                };
-              })
-            : prevOrder.items;
-
         return {
           ...prevOrder,
-          items: updatedPrevItems,
-          status: computeOrderStatus(updatedPrevItems),
           isActive: false,
           deactivatedAt: prevOrder.deactivatedAt || todayJalali,
           deactivationReason: prevOrder.deactivationReason || ('new_order' as const),
           updatedAt: nowIso
         };
       });
+
+      const updatedExistingOrders = markSourceCarryoverLinesInOrders(
+        deactivatedExistingOrders,
+        newOrderId,
+        sanitizedItems,
+        nowIso
+      );
 
       onUpdateDb({
         ...db,
@@ -1047,6 +1131,9 @@ export default function ProcurementManagement({
       rawItemMap,
       db,
       activePeriodId,
+      activeWeeklyOrder,
+      markSourceCarryoverLinesInOrders,
+      showToast,
       onUpdateDb
     ]
   );
@@ -1055,7 +1142,14 @@ export default function ProcurementManagement({
   const handleProceedToItemsStep = useCallback(
     (e?: React.FormEvent) => {
       if (e) e.preventDefault();
-      const safeTitle = orderTitle.trim() || `درخواست هفتگی کالا - ${toPersianDigits(orderDate || todayJalali)}`;
+      if (!editingOrderId && activeWeeklyOrder) {
+        showToast(
+          'warning',
+          'در حال حاضر یک سفارش خرید فعال وجود دارد و امکان ثبت سفارش جدید نیست.'
+        );
+        return;
+      }
+      const safeTitle = orderTitle.trim() || `سفارش خرید - ${toPersianDigits(orderDate || todayJalali)}`;
       if (!orderTitle.trim()) setOrderTitle(safeTitle);
       if (editingOrderId) {
         persistOrderDraft(basketItems, { title: safeTitle });
@@ -1063,7 +1157,7 @@ export default function ProcurementManagement({
       setCreateStep('items');
       focusItemSearchInput(false);
     },
-    [orderTitle, orderDate, todayJalali, editingOrderId, persistOrderDraft, basketItems, focusItemSearchInput]
+    [orderTitle, orderDate, todayJalali, editingOrderId, activeWeeklyOrder, showToast, persistOrderDraft, basketItems, focusItemSearchInput]
   );
 
   // Select an item from Step 2 searchable combobox
@@ -1490,14 +1584,69 @@ export default function ProcurementManagement({
     }
   };
 
+  const hydrateOrderIntoEditor = useCallback(
+    (order: ProcurementOrder, options?: { showNotice?: boolean; focusSearch?: boolean }) => {
+      setEditingOrderId(order.id);
+      setOrderTitle(order.title || `سفارش خرید - ${toPersianDigits(order.orderDate || todayJalali)}`);
+      setOrderDate(order.orderDate || todayJalali);
+      setExpectedDate(order.expectedDeliveryDate || addDaysToJalaliSimple(order.orderDate || todayJalali, 6));
+      setRequestedBy(order.requestedBy || currentUserName);
+      setNotes(order.notes || '');
+      setBasketFilterQuery('');
+      setBasketItems(
+        (order.items || []).map(it => {
+          const isProduct = !!it.productId;
+          const itemId = isProduct ? it.productId! : it.rawMaterialId!;
+          const refObj = isProduct ? productMap[itemId] : rawItemMap[itemId];
+          const rowSupId = resolveOrderRowSupplierId(order, it);
+          const unitCost = it.estimatedCostPerUnit || it.lastPurchasePrice || 0;
+          return {
+            ...it,
+            lineId: it.lineId || generateLineId(),
+            supplierId: rowSupId || undefined,
+            totalEstimatedCost: computeRowOrderTotal(it.qtyProposed, it.orderWeightKg, unitCost, refObj?.unit),
+            itemStatus: resolveLineStatus(it)
+          };
+        })
+      );
+      resetEntryFields();
+      setCreateStep('items');
+      if (options?.showNotice) {
+        showToast('info', `در حال ویرایش «${order.title || order.id}» — هر تغییر به‌صورت خودکار ذخیره می‌شود.`);
+      }
+      if (options?.focusSearch) {
+        focusItemSearchInput(false);
+      }
+    },
+    [todayJalali, currentUserName, productMap, rawItemMap, resetEntryFields, showToast, focusItemSearchInput]
+  );
+
+  // Automatically open the active weekly order in edit mode whenever the user enters the 'create' tab
+  useEffect(() => {
+    if (activeTab !== 'create') return;
+    if (activeWeeklyOrder && editingOrderId !== activeWeeklyOrder.id) {
+      hydrateOrderIntoEditor(activeWeeklyOrder, { showNotice: false, focusSearch: false });
+    }
+  }, [activeTab, activeWeeklyOrder, editingOrderId, hydrateOrderIntoEditor]);
+
   const handleHeaderAddClick = useCallback(() => {
+    if (activeWeeklyOrder) {
+      if (activeTab !== 'create' || editingOrderId !== activeWeeklyOrder.id) {
+        hydrateOrderIntoEditor(activeWeeklyOrder, { showNotice: true, focusSearch: true });
+        setActiveTab('create');
+        return;
+      }
+      if (createStep === 'header') {
+        handleProceedToItemsStep();
+        return;
+      }
+      focusItemSearchInput(true);
+      return;
+    }
+
     if (activeTab !== 'create') {
       resetOrderForm();
       setActiveTab('create');
-      return;
-    }
-    if (editingOrderId && createStep === 'items') {
-      resetOrderForm();
       return;
     }
     if (createStep === 'header') {
@@ -1505,9 +1654,102 @@ export default function ProcurementManagement({
       return;
     }
     focusItemSearchInput(true);
-  }, [activeTab, editingOrderId, createStep, resetOrderForm, handleProceedToItemsStep, focusItemSearchInput]);
+  }, [
+    activeWeeklyOrder,
+    activeTab,
+    editingOrderId,
+    createStep,
+    hydrateOrderIntoEditor,
+    resetOrderForm,
+    handleProceedToItemsStep,
+    focusItemSearchInput
+  ]);
+
+  // Revert a carried-over leftover item from the active/new order back to its previous order's backlog
+  const handleRevertCarriedOverItem = useCallback(
+    (targetOrderId: string, lineId: string) => {
+      const targetOrder = (db.procurementOrders || []).find(o => o.id === targetOrderId);
+      if (!targetOrder) return;
+
+      const targetLine = (targetOrder.items || []).find((it, idx) => (it.lineId || `idx-${idx}`) === lineId);
+      if (!targetLine || !targetLine.carriedOverFromOrderId) {
+        showToast('warning', 'این ردیف از اقلام جامانده قبلی منتقل نشده است.');
+        return;
+      }
+
+      const lineStatus = resolveLineStatus(targetLine);
+      if (lineStatus !== 'pending') {
+        showToast(
+          'warning',
+          'ابتدا وضعیت این قلم را به «در انتظار خرید» بازگردانید تا امکان برگشت آن به اقلام جامانده فراهم شود.'
+        );
+        return;
+      }
+
+      const nextTargetItems = (targetOrder.items || []).filter(
+        (it, idx) => (it.lineId || `idx-${idx}`) !== lineId
+      );
+      const nowIso = new Date().toISOString();
+      const nextTotalBill = nextTargetItems.reduce((sum, it) => sum + (it.totalEstimatedCost || 0), 0);
+
+      let updatedOrders = (db.procurementOrders || []).map(o => {
+        if (o.id !== targetOrder.id) return o;
+        return {
+          ...o,
+          items: nextTargetItems,
+          totalBill: nextTotalBill,
+          status: computeOrderStatus(nextTargetItems),
+          updatedAt: nowIso
+        };
+      });
+
+      updatedOrders = restoreSourceCarryoverLinesInOrders(
+        updatedOrders,
+        targetOrder.id,
+        [targetLine],
+        nowIso
+      );
+
+      onUpdateDb({
+        ...db,
+        procurementOrders: updatedOrders
+      });
+
+      if (editingOrderId === targetOrder.id) {
+        if (editingBasketLineId === lineId) {
+          resetEntryFields();
+        }
+        setBasketItems(nextTargetItems);
+      }
+
+      const isProd = !!targetLine.productId;
+      const refName = isProd
+        ? productMap[targetLine.productId!]?.name
+        : rawItemMap[targetLine.rawMaterialId!]?.name;
+      showToast(
+        'info',
+        `قلم «${refName || 'کالا'}» از سفارش جاری حذف و به «اقلام جامانده از قبل» بازگردانده شد.`
+      );
+    },
+    [
+      db,
+      editingOrderId,
+      editingBasketLineId,
+      onUpdateDb,
+      productMap,
+      rawItemMap,
+      resetEntryFields,
+      restoreSourceCarryoverLinesInOrders,
+      showToast
+    ]
+  );
 
   const removeBasketRow = (lineId: string) => {
+    const targetRow = basketItems.find(x => x.lineId === lineId);
+    if (targetRow?.carriedOverFromOrderId && editingOrderId) {
+      handleRevertCarriedOverItem(editingOrderId, lineId);
+      return;
+    }
     if (editingBasketLineId === lineId) {
       resetEntryFields();
     }
@@ -1592,46 +1834,28 @@ export default function ProcurementManagement({
   const handleStartEditOrder = (order: ProcurementOrder) => {
     const activeState = orderActiveMap[order.id] || resolveOrderActiveState(order, latestOrderId, todayJalali);
     if (!activeState.isActive) {
-      showToast('warning', 'این درخواست هفتگی غیرفعال (قفل) شده و امکان ویرایش آن وجود ندارد.');
+      showToast('warning', 'این سفارش خرید غیرفعال (قفل) شده و امکان ویرایش آن وجود ندارد.');
       return;
     }
 
-    setEditingOrderId(order.id);
-    setOrderTitle(order.title || `درخواست سفارش ${order.orderDate}`);
-    setOrderDate(order.orderDate || todayJalali);
-    setExpectedDate(order.expectedDeliveryDate || addDaysToJalaliSimple(order.orderDate || todayJalali, 6));
-    setRequestedBy(order.requestedBy || currentUserName);
-    setNotes(order.notes || '');
-    setBasketFilterQuery('');
-    setBasketItems(
-      (order.items || []).map(it => {
-        const isProduct = !!it.productId;
-        const itemId = isProduct ? it.productId! : it.rawMaterialId!;
-        const refObj = isProduct ? productMap[itemId] : rawItemMap[itemId];
-        const rowSupId = resolveOrderRowSupplierId(order, it);
-        const unitCost = it.estimatedCostPerUnit || it.lastPurchasePrice || 0;
-        return {
-          ...it,
-          lineId: it.lineId || generateLineId(),
-          supplierId: rowSupId || undefined,
-          totalEstimatedCost: computeRowOrderTotal(it.qtyProposed, it.orderWeightKg, unitCost, refObj?.unit),
-          itemStatus: resolveLineStatus(it)
-        };
-      })
-    );
-    resetEntryFields();
-    setCreateStep('items');
+    hydrateOrderIntoEditor(order, { showNotice: true, focusSearch: true });
     setActiveTab('create');
-    showToast('info', `در حال ویرایش «${order.title || order.id}» — هر تغییر به‌صورت خودکار ذخیره می‌شود.`);
-    focusItemSearchInput(false);
   };
 
-  // Delete Order (via in-app confirmation modal)
+  // Delete Order (via in-app confirmation modal) — also restores any carried-over lines back to backlog
   const confirmDeleteOrder = () => {
     if (!deleteTargetOrder) return;
+    const nowIso = new Date().toISOString();
+    const remainingOrders = (db.procurementOrders || []).filter(o => o.id !== deleteTargetOrder.id);
+    const restoredOrders = restoreSourceCarryoverLinesInOrders(
+      remainingOrders,
+      deleteTargetOrder.id,
+      deleteTargetOrder.items || [],
+      nowIso
+    );
     onUpdateDb({
       ...db,
-      procurementOrders: (db.procurementOrders || []).filter(o => o.id !== deleteTargetOrder.id)
+      procurementOrders: restoredOrders
     });
     if (editingOrderId === deleteTargetOrder.id) {
       resetOrderForm();
@@ -2101,18 +2325,23 @@ export default function ProcurementManagement({
     setReceiptModal(null);
   };
 
-  // ==================== CARRY OVER BACKLOG ITEMS TO NEW WEEKLY ORDER ====================
+  // ==================== CARRY OVER BACKLOG ITEMS TO ACTIVE OR NEW WEEKLY ORDER ====================
   const handleTransferBacklogToNewOrder = (rowsToTransfer: EnrichedReportRow[]) => {
     if (rowsToTransfer.length === 0) {
       showToast('warning', 'هیچ قلمی برای انتقال انتخاب نشده است.');
       return;
     }
 
-    const defaultTitle = `درخواست هفتگی کالا - ${toPersianDigits(todayJalali)}`;
-    const defaultExpected = addDaysToJalaliSimple(todayJalali, 6);
-    const defaultNotes = 'شامل اقلام منتقل‌شده از لیست‌های درخواست قبلی';
+    const filteredRows = activeWeeklyOrder
+      ? rowsToTransfer.filter(r => r.orderId !== activeWeeklyOrder.id)
+      : rowsToTransfer;
 
-    const newLines: ProcurementOrderItem[] = rowsToTransfer.map(r => {
+    if (filteredRows.length === 0) {
+      showToast('info', 'اقلام انتخاب‌شده هم‌اکنون در سفارش خرید فعال جاری قرار دارند.');
+      return;
+    }
+
+    const newLines: ProcurementOrderItem[] = filteredRows.map(r => {
       const latestPrice = getLastPurchaseInfo(r.itemId, r.isProduct, r.supplierId || undefined);
       const unitCost = latestPrice.price > 0 ? latestPrice.price : r.estimatedCostPerUnit;
       return {
@@ -2136,6 +2365,63 @@ export default function ProcurementManagement({
         rowNotes: r.rawLine.rowNotes
       };
     });
+
+    if (activeWeeklyOrder) {
+      const existingActiveItems = (activeWeeklyOrder.items || []).map(it => ({
+        ...it,
+        lineId: it.lineId || generateLineId()
+      }));
+      const existingOriginKeys = new Set(
+        existingActiveItems
+          .filter(x => x.carriedOverFromOrderId && x.carriedOverFromLineId)
+          .map(x => `${x.carriedOverFromOrderId}::${x.carriedOverFromLineId}`)
+      );
+      const deduped = newLines.filter(
+        nl => !existingOriginKeys.has(`${nl.carriedOverFromOrderId}::${nl.carriedOverFromLineId}`)
+      );
+      if (deduped.length === 0) {
+        showToast('info', 'این اقلام قبلاً به سفارش خرید فعال منتقل شده‌اند.');
+        return;
+      }
+      const mergedItems = [...existingActiveItems, ...deduped];
+      const activeTitle = activeWeeklyOrder.title || `سفارش خرید - ${toPersianDigits(activeWeeklyOrder.orderDate || todayJalali)}`;
+      const activeDate = activeWeeklyOrder.orderDate || todayJalali;
+      const activeExpected = activeWeeklyOrder.expectedDeliveryDate || addDaysToJalaliSimple(activeDate, 6);
+      const activeRequester = activeWeeklyOrder.requestedBy || currentUserName;
+      const activeNotes = activeWeeklyOrder.notes || '';
+
+      setEditingOrderId(activeWeeklyOrder.id);
+      setOrderTitle(activeTitle);
+      setOrderDate(activeDate);
+      setExpectedDate(activeExpected);
+      setRequestedBy(activeRequester);
+      setNotes(activeNotes);
+      setBasketItems(mergedItems);
+      persistOrderDraft(
+        mergedItems,
+        {
+          title: activeTitle,
+          orderDate: activeDate,
+          expectedDate: activeExpected,
+          requestedBy: activeRequester,
+          notes: activeNotes
+        },
+        activeWeeklyOrder.id
+      );
+      setSelectedBacklogKeys({});
+      setCreateStep('items');
+      setActiveTab('create');
+      showToast(
+        'success',
+        `${toPersianDigits(deduped.length)} قلم جامانده به سفارش خرید فعال اضافه و ذخیره شد.`
+      );
+      focusItemSearchInput(false);
+      return;
+    }
+
+    const defaultTitle = `سفارش خرید - ${toPersianDigits(todayJalali)}`;
+    const defaultExpected = addDaysToJalaliSimple(todayJalali, 6);
+    const defaultNotes = 'شامل اقلام منتقل‌شده از لیست‌های سفارش قبلی';
 
     const baseItems = editingOrderId ? [] : basketItems;
     const existingOriginKeys = new Set(
@@ -2170,7 +2456,7 @@ export default function ProcurementManagement({
     setActiveTab('create');
     showToast(
       'success',
-      `${toPersianDigits(deduped.length)} قلم جامانده به درخواست هفتگی جدید منتقل و به‌صورت خودکار ذخیره شد.`
+      `${toPersianDigits(deduped.length)} قلم جامانده به سفارش خرید جدید منتقل و به‌صورت خودکار ذخیره شد.`
     );
     focusItemSearchInput(false);
   };
@@ -2537,12 +2823,24 @@ export default function ProcurementManagement({
         setToast({ type: 'warning', message: 'هیچ ردیف کالای منطبق با فهرست اقلام/محصولات در فایل یافت نشد.' });
         return;
       }
-      const merged = [...basketItems, ...addedLines];
-      setBasketItems(merged);
-      persistOrderDraft(merged);
+      if (activeWeeklyOrder && editingOrderId !== activeWeeklyOrder.id) {
+        const merged = [...(activeWeeklyOrder.items || []), ...addedLines];
+        setEditingOrderId(activeWeeklyOrder.id);
+        setOrderTitle(activeWeeklyOrder.title || `سفارش خرید - ${toPersianDigits(activeWeeklyOrder.orderDate || todayJalali)}`);
+        setOrderDate(activeWeeklyOrder.orderDate || todayJalali);
+        setExpectedDate(activeWeeklyOrder.expectedDeliveryDate || addDaysToJalaliSimple(activeWeeklyOrder.orderDate || todayJalali, 6));
+        setRequestedBy(activeWeeklyOrder.requestedBy || currentUserName);
+        setNotes(activeWeeklyOrder.notes || '');
+        setBasketItems(merged);
+        persistOrderDraft(merged, undefined, activeWeeklyOrder.id);
+      } else {
+        const merged = [...basketItems, ...addedLines];
+        setBasketItems(merged);
+        persistOrderDraft(merged);
+      }
       setCreateStep('items');
       setActiveTab('create');
-      setToast({ type: 'success', message: `${toPersianDigits(addedLines.length)} قلم از فایل اکسل به درخواست هفتگی اضافه و ذخیره شد.` });
+      setToast({ type: 'success', message: `${toPersianDigits(addedLines.length)} قلم از فایل اکسل به سفارش خرید اضافه و ذخیره شد.` });
     } catch {
       setToast({ type: 'warning', message: 'خطا در خواندن فایل اکسل تدارکات.' });
     }
@@ -2581,10 +2879,14 @@ export default function ProcurementManagement({
               <ErpButton
                 variant="primary"
                 size="sm"
-                icon={<Plus className="h-4 w-4" />}
+                icon={activeWeeklyOrder && activeTab !== 'create' ? <Pencil className="h-4 w-4" /> : <Plus className="h-4 w-4" />}
                 onClick={handleHeaderAddClick}
               >
-                {activeTab === 'create' && editingOrderId ? 'درخواست جدید' : ERP_BUTTON_LABELS.add}
+                {activeWeeklyOrder
+                  ? activeTab === 'create'
+                    ? 'افزودن کالا به سفارش'
+                    : 'ویرایش سفارش فعال'
+                  : ERP_BUTTON_LABELS.add}
               </ErpButton>
             </div>
           }
@@ -2593,14 +2895,23 @@ export default function ProcurementManagement({
         <ModulePrimaryTabs
           activeId={activeTab}
           onChange={(id) => {
-            if (id === 'report') setReportOrderFilter('ACTIVE');
+            if (id === 'report') {
+              setReportOrderFilter('ACTIVE');
+              setReportStatusFilter('pending');
+            } else if (id === 'create') {
+              if (activeWeeklyOrder) {
+                hydrateOrderIntoEditor(activeWeeklyOrder, { showNotice: false, focusSearch: false });
+              } else {
+                resetOrderForm();
+              }
+            }
             setActiveTab(id as typeof activeTab);
           }}
           tabs={[
             { id: 'report', label: 'کارتابل مسئول خرید و تحویل', icon: <ClipboardCheck className="h-4 w-4" />, count: reportStats.activePendingCount },
             { id: 'backlog', label: 'اقلام جامانده از قبل', icon: <ArrowRightLeft className="h-4 w-4" />, count: previousBacklogRows.length },
             { id: 'history', label: 'آرشیو سفارش‌ها', icon: <FileText className="h-4 w-4" />, count: ordersHistory.length },
-            { id: 'create', label: editingOrderId ? 'ویرایش درخواست سفارش' : 'ثبت درخواست هفتگی', icon: <Plus className="h-4 w-4" />, count: basketItems.length || undefined },
+            { id: 'create', label: 'ثبت سفارش خرید', icon: <Plus className="h-4 w-4" />, count: (activeWeeklyOrder ? activeWeeklyOrder.items.length : basketItems.length) || undefined },
           ]}
         />
       </div>
@@ -2662,10 +2973,10 @@ export default function ProcurementManagement({
               <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-2 pb-4 border-b border-slate-200 dark:border-slate-800">
                 <div>
                   <h3 className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white tracking-tight">
-                    ۱. مشخصات سربرگ درخواست هفتگی
+                    ۱. مشخصات سربرگ سفارش خرید
                   </h3>
                   <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                    مشخصات کلی درخواست را تنظیم کنید تا وارد صفحه ثبت و ویرایش ردیف‌های کالا شوید.
+                    مشخصات کلی سفارش خرید را تنظیم کنید تا وارد صفحه ثبت و ویرایش ردیف‌های کالا شوید.
                   </p>
                 </div>
                 {editingOrderId && (
@@ -2822,13 +3133,23 @@ export default function ProcurementManagement({
                     <Pencil className="h-3.5 w-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
                     <span>ویرایش سربرگ</span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={resetOrderForm}
-                    className="min-h-[38px] px-3.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 bg-transparent hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 text-xs font-semibold cursor-pointer whitespace-nowrap transition-colors"
-                  >
-                    درخواست جدید
-                  </button>
+                  {!activeWeeklyOrder ? (
+                    <button
+                      type="button"
+                      onClick={resetOrderForm}
+                      className="min-h-[38px] px-3.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 bg-transparent hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 text-xs font-semibold cursor-pointer whitespace-nowrap transition-colors"
+                    >
+                      سفارش جدید
+                    </button>
+                  ) : (
+                    <span
+                      className="min-h-[38px] px-3 py-1.5 rounded-xl border border-emerald-200 dark:border-emerald-500/30 bg-emerald-50/70 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-[11px] font-bold inline-flex items-center gap-1.5 whitespace-nowrap"
+                      title="تا زمان فعال بودن سفارش جاری، امکان ثبت سفارش هفتگی جدید وجود ندارد"
+                    >
+                      <Lock className="h-3.5 w-3.5 shrink-0" />
+                      <span>سفارش فعال جاری</span>
+                    </span>
+                  )}
                 </div>
               </div>
 
@@ -3500,6 +3821,22 @@ export default function ProcurementManagement({
 
                                 <td className="py-2 px-2 text-center">
                                   <div className="inline-flex items-center justify-center gap-1">
+                                    {entry.row.carriedOverFromOrderId && entry.status === 'pending' && (editingOrderId || activeWeeklyOrder?.id) && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          handleRevertCarriedOverItem(
+                                            editingOrderId || activeWeeklyOrder!.id,
+                                            entry.lineId
+                                          )
+                                        }
+                                        className="px-2 py-1 rounded-lg bg-amber-50 dark:bg-amber-500/15 border border-amber-300 dark:border-amber-500/35 text-amber-800 dark:text-amber-300 hover:bg-amber-600 hover:text-white text-[10.5px] font-bold inline-flex items-center gap-1 cursor-pointer whitespace-nowrap transition-colors"
+                                        title="برگشت کالای جامانده به لیست اقلام جامانده قبلی"
+                                      >
+                                        <RotateCcw className="h-3 w-3 shrink-0" />
+                                        <span>برگشت جامانده</span>
+                                      </button>
+                                    )}
                                     <button
                                       type="button"
                                       onClick={() => handleStartEditBasketRow(entry)}
@@ -3517,7 +3854,7 @@ export default function ProcurementManagement({
                                       type="button"
                                       onClick={() => removeBasketRow(entry.lineId)}
                                       className="p-1.5 rounded-lg text-slate-400 dark:text-slate-500 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/10 cursor-pointer transition-colors"
-                                      title="حذف ردیف"
+                                      title={entry.row.carriedOverFromOrderId ? 'حذف از سفارش و برگشت به جاماندگان' : 'حذف ردیف'}
                                       aria-label="حذف ردیف"
                                     >
                                       <Trash2 className="h-3.5 w-3.5" />
@@ -3578,9 +3915,33 @@ export default function ProcurementManagement({
                                       ? `${toPersianDigits(entry.qtyPerPackage)} عدد در بسته`
                                       : `${toPersianDigits(entry.qtyPerPackage)} در بسته × وزن بسته ${toPersianDigits(entry.packWeight)} کیلو`}
                                   </span>
+                                  {entry.row.carriedOverFromTitle && (
+                                    <>
+                                      <span aria-hidden="true">·</span>
+                                      <span className="text-amber-700 dark:text-amber-400 font-semibold">
+                                        انتقالی از {entry.row.carriedOverFromTitle}
+                                      </span>
+                                    </>
+                                  )}
                                 </div>
                               </div>
                               <div className="flex items-center gap-1 shrink-0">
+                                {entry.row.carriedOverFromOrderId && entry.status === 'pending' && (editingOrderId || activeWeeklyOrder?.id) && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleRevertCarriedOverItem(
+                                        editingOrderId || activeWeeklyOrder!.id,
+                                        entry.lineId
+                                      )
+                                    }
+                                    className="p-2 rounded-xl bg-amber-50 dark:bg-amber-500/15 border border-amber-300 dark:border-amber-500/35 text-amber-700 dark:text-amber-300 hover:bg-amber-600 hover:text-white cursor-pointer transition-colors"
+                                    title="برگشت کالای جامانده به لیست قبلی"
+                                    aria-label="برگشت جامانده"
+                                  >
+                                    <RotateCcw className="h-4 w-4" />
+                                  </button>
+                                )}
                                 <button
                                   type="button"
                                   onClick={() => handleStartEditBasketRow(entry)}
@@ -3785,11 +4146,11 @@ export default function ProcurementManagement({
               searchValue={reportSearch}
               onSearchChange={setReportSearch}
               searchPlaceholder="جستجوی نام کالا، تامین‌کننده، عنوان سفارش یا نام تحویل‌گیرنده..."
-              hasActiveFilters={Boolean(reportSearch || reportSupplierFilter !== 'ALL' || reportStatusFilter !== 'all')}
+              hasActiveFilters={Boolean(reportSearch || reportSupplierFilter !== 'ALL' || reportStatusFilter !== 'pending')}
               onClearFilters={() => {
                 setReportSearch('');
                 setReportSupplierFilter('ALL');
-                setReportStatusFilter('all');
+                setReportStatusFilter('pending');
               }}
               onDownloadTemplate={handleDownloadProcurementTemplate}
               onImportExcel={handleImportProcurementExcel}
@@ -3806,11 +4167,15 @@ export default function ProcurementManagement({
                   اکسل خریداری‌نشده‌ها
                 </ErpButton>
               }
-              onAdd={() => {
-                resetOrderForm();
-                setActiveTab('create');
-              }}
-              addLabel="درخواست هفتگی جدید"
+              onAdd={
+                activeWeeklyOrder
+                  ? undefined
+                  : () => {
+                      resetOrderForm();
+                      setActiveTab('create');
+                    }
+              }
+              addLabel="ثبت سفارش خرید جدید"
             />
 
             <UnifiedFilterBar columnsClass="grid-cols-1 sm:grid-cols-3">
@@ -3836,8 +4201,8 @@ export default function ProcurementManagement({
                   onChange={e => setReportStatusFilter(e.target.value as any)}
                   className={UNIFIED_FILTER_SELECT_CLASS}
                 >
-                  <option value="all">همه وضعیت‌ها ({toPersianDigits(reportStats.totalLines)})</option>
                   <option value="pending">در انتظار خرید ({toPersianDigits(reportStats.pendingLines)})</option>
+                  <option value="all">همه وضعیت‌ها ({toPersianDigits(reportStats.totalLines)})</option>
                   <option value="purchased">خریداری شده ({toPersianDigits(reportStats.purchasedLines)})</option>
                   <option value="received">تایید دریافت ({toPersianDigits(reportStats.receivedLines)})</option>
                 </select>
@@ -3977,6 +4342,16 @@ export default function ProcurementManagement({
                                       >
                                         تحویل
                                       </button>
+                                      {row.rawLine.carriedOverFromOrderId && (
+                                        <button
+                                          type="button"
+                                          onClick={() => handleRevertCarriedOverItem(row.orderId, row.lineId)}
+                                          className="p-2 rounded-xl bg-amber-50 dark:bg-amber-500/15 border border-amber-300 dark:border-amber-500/30 text-amber-800 dark:text-amber-300 hover:bg-amber-600 hover:text-white cursor-pointer"
+                                          title="برگشت کالای جامانده به لیست اقلام جامانده قبلی"
+                                        >
+                                          <RotateCcw className="h-3.5 w-3.5" />
+                                        </button>
+                                      )}
                                     </div>
                                   ) : (
                                     <div className="text-center space-y-1">
@@ -3989,7 +4364,7 @@ export default function ProcurementManagement({
                                         onClick={() => handleTransferBacklogToNewOrder([row])}
                                         className="px-2.5 py-1 rounded-lg bg-amber-50 dark:bg-amber-500/10 border border-amber-300 dark:border-amber-500/30 text-amber-800 dark:text-amber-300 hover:bg-amber-100 text-[10px] font-bold cursor-pointer whitespace-nowrap"
                                       >
-                                        انتقال به سفارش جدید
+                                        {activeWeeklyOrder ? 'انتقال به سفارش فعال' : 'انتقال به سفارش جدید'}
                                       </button>
                                     </div>
                                   )
@@ -4155,6 +4530,16 @@ export default function ProcurementManagement({
                               >
                                 تایید دریافت
                               </button>
+                              {row.rawLine.carriedOverFromOrderId && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleRevertCarriedOverItem(row.orderId, row.lineId)}
+                                  className="px-3 py-2 rounded-xl bg-amber-50 dark:bg-amber-500/15 border border-amber-300 dark:border-amber-500/35 text-amber-800 dark:text-amber-300 text-xs font-bold cursor-pointer"
+                                  title="برگشت کالای جامانده به لیست قبلی"
+                                >
+                                  برگشت جامانده
+                                </button>
+                              )}
                             </div>
                           ) : (
                             <div className="flex items-center justify-between gap-2 pt-1">
@@ -4166,7 +4551,7 @@ export default function ProcurementManagement({
                                 onClick={() => handleTransferBacklogToNewOrder([row])}
                                 className="px-3 py-1.5 rounded-xl bg-amber-50 dark:bg-amber-500/10 border border-amber-300 dark:border-amber-500/30 text-amber-800 dark:text-amber-300 text-[11px] font-bold cursor-pointer"
                               >
-                                انتقال به سفارش جدید
+                                {activeWeeklyOrder ? 'انتقال به سفارش فعال' : 'انتقال به سفارش جدید'}
                               </button>
                             </div>
                           )
@@ -4341,6 +4726,17 @@ export default function ProcurementManagement({
                                   >
                                     تایید دریافت
                                   </button>
+                                  {row.rawLine.carriedOverFromOrderId && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleRevertCarriedOverItem(row.orderId, row.lineId)}
+                                      className="px-2.5 py-1.5 rounded-xl bg-amber-50 dark:bg-amber-500/15 border border-amber-300 dark:border-amber-500/35 text-amber-800 dark:text-amber-300 hover:bg-amber-600 hover:text-white text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                                      title="برگشت کالای جامانده به لیست اقلام جامانده قبلی"
+                                    >
+                                      <RotateCcw className="h-3.5 w-3.5 shrink-0" />
+                                      <span>برگشت جامانده</span>
+                                    </button>
+                                  )}
                                 </>
                               ) : (
                                 <button
@@ -4348,7 +4744,7 @@ export default function ProcurementManagement({
                                   onClick={() => handleTransferBacklogToNewOrder([row])}
                                   className="px-3 py-1.5 rounded-xl bg-amber-50 dark:bg-amber-500/10 border border-amber-300 dark:border-amber-500/30 text-amber-800 dark:text-amber-300 text-[11px] font-bold cursor-pointer"
                                 >
-                                  سفارش غیرفعال · انتقال به جدید
+                                  {activeWeeklyOrder ? 'سفارش غیرفعال · انتقال به فعال' : 'سفارش غیرفعال · انتقال به جدید'}
                                 </button>
                               )
                             )}
@@ -4439,8 +4835,8 @@ export default function ProcurementManagement({
                   <ArrowRightLeft className="h-4 w-4 shrink-0" />
                   <span>
                     {selectedBacklogList.length > 0
-                      ? `انتقال ${toPersianDigits(selectedBacklogList.length)} قلم انتخابی به سفارش جدید`
-                      : `انتقال همه (${toPersianDigits(displayedBacklogRows.length)} قلم) به سفارش هفته جدید`}
+                      ? `انتقال ${toPersianDigits(selectedBacklogList.length)} قلم انتخابی به ${activeWeeklyOrder ? 'سفارش فعال' : 'سفارش جدید'}`
+                      : `انتقال همه (${toPersianDigits(displayedBacklogRows.length)} قلم) به ${activeWeeklyOrder ? 'سفارش فعال جاری' : 'سفارش هفته جدید'}`}
                   </span>
                 </button>
               )}
@@ -4567,7 +4963,7 @@ export default function ProcurementManagement({
                             onClick={() => handleTransferBacklogToNewOrder([row])}
                             className="px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-rose-600 text-slate-800 dark:text-slate-200 hover:text-white text-[11px] font-bold cursor-pointer whitespace-nowrap transition-colors"
                           >
-                            انتقال به جدید
+                            {activeWeeklyOrder ? 'انتقال به فعال' : 'انتقال به جدید'}
                           </button>
                         </td>
                       </tr>
@@ -4685,7 +5081,13 @@ export default function ProcurementManagement({
                           type="button"
                           onClick={() => {
                             setReportOrderFilter(order.id);
-                            setReportStatusFilter(!activeState.isActive && purchasedCnt > 0 ? 'purchased' : 'all');
+                            setReportStatusFilter(
+                              activeState.isActive
+                                ? 'pending'
+                                : purchasedCnt > 0
+                                ? 'purchased'
+                                : 'all'
+                            );
                             setActiveTab('report');
                           }}
                           className="px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-bold cursor-pointer"
@@ -5213,25 +5615,7 @@ export default function ProcurementManagement({
                   </select>
                 </div>
 
-                <div className={`grid ${qeIsKg ? 'grid-cols-3' : 'grid-cols-2'} gap-3`}>
-                  <div>
-                    <label htmlFor="qe-proc-factor" className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
-                      ضریب واحد خرید
-                    </label>
-                    <input
-                      id="qe-proc-factor"
-                      type="text"
-                      inputMode="decimal"
-                      onFocus={handleFocus}
-                      value={toPersianDigits(quickEditItemModal.weightPerPackage)}
-                      onChange={e =>
-                        setQuickEditItemModal({ ...quickEditItemModal, weightPerPackage: toEnglishDigits(e.target.value) })
-                      }
-                      className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono font-bold text-center text-xs text-slate-900 dark:text-white focus:outline-none focus:border-rose-500"
-                      required
-                    />
-                  </div>
-
+                <div className={`grid ${qeIsKg ? 'grid-cols-2' : 'grid-cols-1'} gap-3`}>
                   <div>
                     <label htmlFor="qe-proc-qpack" className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
                       تعداد / وزن در بسته
