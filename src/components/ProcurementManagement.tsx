@@ -1755,6 +1755,175 @@ export default function ProcurementManagement({
     ]
   );
 
+  // Revert carried-over leftover items from an archived source order (and remove their pending copies from next order)
+  const handleRevertArchivedOrderCarryovers = useCallback(
+    (sourceOrderId: string, specificSourceLineKey?: string) => {
+      const allOrders = db.procurementOrders || [];
+      const sourceOrder = allOrders.find(o => o.id === sourceOrderId);
+      if (!sourceOrder) return;
+
+      const candidateSourceLines = (sourceOrder.items || [])
+        .map((it, idx) => ({
+          item: it,
+          lineKey: it.lineId || `idx-${idx}`
+        }))
+        .filter(
+          entry =>
+            resolveLineStatus(entry.item) === 'carried_over' &&
+            (!specificSourceLineKey || entry.lineKey === specificSourceLineKey)
+        );
+
+      if (candidateSourceLines.length === 0) {
+        showToast('info', 'هیچ قلم منتقل‌شده‌ای در این سفارش برای بازگرداندن وجود ندارد.');
+        return;
+      }
+
+      const restoredSourceKeys = new Set<string>();
+      const removedDestKeysByOrder: Record<string, Set<string>> = {};
+      let blockedCount = 0;
+
+      for (const src of candidateSourceLines) {
+        const matchedDestEntries: Array<{ orderId: string; lineKey: string; status: ProcurementItemStatus }> = [];
+
+        for (const otherOrder of allOrders) {
+          if (otherOrder.id === sourceOrder.id || otherOrder.periodId !== activePeriodId) continue;
+          if (src.item.carriedOverToOrderId && otherOrder.id !== src.item.carriedOverToOrderId) {
+            // Still inspect if carriedOverFromOrderId explicitly points to sourceOrder
+            const hasExplicitRef = (otherOrder.items || []).some(
+              dIt => dIt.carriedOverFromOrderId === sourceOrder.id
+            );
+            if (!hasExplicitRef) continue;
+          }
+
+          (otherOrder.items || []).forEach((dIt, dIdx) => {
+            if (dIt.carriedOverFromOrderId !== sourceOrder.id) return;
+            const dKey = dIt.lineId || `idx-${dIdx}`;
+            const isMatch = dIt.carriedOverFromLineId
+              ? dIt.carriedOverFromLineId === src.lineKey
+              : (Boolean(dIt.rawMaterialId) && dIt.rawMaterialId === src.item.rawMaterialId) ||
+                (Boolean(dIt.productId) && dIt.productId === src.item.productId);
+            if (isMatch) {
+              matchedDestEntries.push({
+                orderId: otherOrder.id,
+                lineKey: dKey,
+                status: resolveLineStatus(dIt)
+              });
+            }
+          });
+        }
+
+        const hasLockedDest = matchedDestEntries.some(m => m.status !== 'pending');
+        if (hasLockedDest) {
+          blockedCount += 1;
+          continue;
+        }
+
+        restoredSourceKeys.add(src.lineKey);
+        matchedDestEntries.forEach(m => {
+          if (!removedDestKeysByOrder[m.orderId]) {
+            removedDestKeysByOrder[m.orderId] = new Set<string>();
+          }
+          removedDestKeysByOrder[m.orderId].add(m.lineKey);
+        });
+      }
+
+      if (restoredSourceKeys.size === 0) {
+        showToast(
+          'warning',
+          'اقلام منتقل‌شده این سفارش در سفارش مقصد خریداری یا تحویل شده‌اند؛ ابتدا وضعیت آن‌ها را به «در انتظار خرید» بازگردانید.'
+        );
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      let updatedEditingOrderItems: ProcurementOrderItem[] | null = null;
+      let editingLineWasRemoved = false;
+
+      const updatedOrders = allOrders.map(o => {
+        if (o.id === sourceOrder.id) {
+          const nextItems = (o.items || []).map((it, idx) => {
+            const k = it.lineId || `idx-${idx}`;
+            if (!restoredSourceKeys.has(k)) return it;
+            return {
+              ...it,
+              itemStatus: 'pending' as ProcurementItemStatus,
+              isReceived: false,
+              carriedOverToOrderId: undefined
+            };
+          });
+          if (editingOrderId === o.id) {
+            updatedEditingOrderItems = nextItems;
+          }
+          return {
+            ...o,
+            items: nextItems,
+            status: computeOrderStatus(nextItems),
+            updatedAt: nowIso
+          };
+        }
+
+        const destRemovals = removedDestKeysByOrder[o.id];
+        if (destRemovals && destRemovals.size > 0) {
+          const nextItems = (o.items || []).filter((it, idx) => {
+            const k = it.lineId || `idx-${idx}`;
+            const shouldRemove = destRemovals.has(k);
+            if (shouldRemove && editingOrderId === o.id && editingBasketLineId === k) {
+              editingLineWasRemoved = true;
+            }
+            return !shouldRemove;
+          });
+          const nextTotalBill = nextItems.reduce((sum, it) => sum + (it.totalEstimatedCost || 0), 0);
+          if (editingOrderId === o.id) {
+            updatedEditingOrderItems = nextItems;
+          }
+          return {
+            ...o,
+            items: nextItems,
+            totalBill: nextTotalBill,
+            status: computeOrderStatus(nextItems),
+            updatedAt: nowIso
+          };
+        }
+
+        return o;
+      });
+
+      onUpdateDb({
+        ...db,
+        procurementOrders: updatedOrders
+      });
+
+      if (updatedEditingOrderItems !== null) {
+        if (editingLineWasRemoved) {
+          resetEntryFields();
+        }
+        setBasketItems(updatedEditingOrderItems);
+      }
+
+      const restoredCountStr = toPersianDigits(restoredSourceKeys.size);
+      if (blockedCount > 0) {
+        showToast(
+          'success',
+          `${restoredCountStr} قلم منتقل‌شده به جدول «اقلام جامانده از قبل» بازگردانده شد (${toPersianDigits(blockedCount)} قلم به‌دلیل خریداری یا تحویل‌شدن در سفارش مقصد بدون تغییر ماند).`
+        );
+      } else {
+        showToast(
+          'success',
+          `${restoredCountStr} قلم منتقل‌شده از سفارش «${sourceOrder.title || sourceOrder.id}» به جدول «اقلام جامانده از قبل» بازگردانده شد.`
+        );
+      }
+    },
+    [
+      db,
+      activePeriodId,
+      editingOrderId,
+      editingBasketLineId,
+      onUpdateDb,
+      resetEntryFields,
+      showToast
+    ]
+  );
+
   const removeBasketRow = (lineId: string) => {
     const targetRow = basketItems.find(x => x.lineId === lineId);
     if (targetRow?.carriedOverFromOrderId && editingOrderId) {
@@ -5203,6 +5372,17 @@ export default function ProcurementManagement({
                         >
                           {activeState.isActive ? 'پیگیری خرید و تحویل' : purchasedCnt > 0 ? 'تایید تحویل اقلام خریداری‌شده' : 'مشاهده گزارش'}
                         </button>
+                        {carriedCnt > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => handleRevertArchivedOrderCarryovers(order.id)}
+                            className="px-3 py-2 rounded-xl bg-amber-50 dark:bg-amber-500/10 border border-amber-300 dark:border-amber-500/35 text-amber-800 dark:text-amber-300 hover:bg-amber-600 hover:text-white text-[11px] font-bold flex items-center gap-1 cursor-pointer transition-colors"
+                            title="بازگرداندن اقلام منتقل‌شده به درخواست بعد و نمایش مجدد در جدول اقلام جامانده از قبل"
+                          >
+                            <RotateCcw className="h-3.5 w-3.5" />
+                            <span>برگشت جاماندگان ({toPersianDigits(carriedCnt)})</span>
+                          </button>
+                        )}
                         {activeState.isActive ? (
                           <button
                             type="button"
@@ -5372,7 +5552,20 @@ export default function ProcurementManagement({
                                     <span className="text-amber-700 dark:text-amber-400">در انتظار خرید</span>
                                   )}
                                   {st === 'carried_over' && (
-                                    <span className="text-slate-500">منتقل‌شده به سفارش جدید</span>
+                                    <div className="flex flex-col items-center gap-1">
+                                      <span className="text-slate-500">منتقل‌شده به سفارش جدید</span>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          handleRevertArchivedOrderCarryovers(order.id, it.lineId || `idx-${idx}`)
+                                        }
+                                        className="px-2 py-0.5 rounded-lg bg-amber-50 dark:bg-amber-500/10 border border-amber-300/70 dark:border-amber-500/30 text-amber-800 dark:text-amber-300 hover:bg-amber-600 hover:text-white text-[10px] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors"
+                                        title="بازگرداندن این قلم به جدول اقلام جامانده از قبل"
+                                      >
+                                        <RotateCcw className="h-3 w-3" />
+                                        <span>برگشت به جاماندگان</span>
+                                      </button>
+                                    </div>
                                   )}
                                 </td>
                               </tr>
