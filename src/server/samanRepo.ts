@@ -1415,6 +1415,25 @@ async function loadErpMatchingSnapshot(
   suppliers: Supplier[];
   productCategories: ProductCategory[];
 }> {
+  const filterPeriod = <T extends { periodId?: string }>(list: T[]): T[] =>
+    list.filter((x) => !periodId || !x.periodId || x.periodId === periodId);
+
+  const mergeById = <T extends { id: string }>(primary: T[], extra: T[]): T[] => {
+    const seen = new Set<string>();
+    const out: T[] = [];
+    for (const r of primary) {
+      if (!r?.id || seen.has(r.id)) continue;
+      seen.add(r.id);
+      out.push(r);
+    }
+    for (const r of extra) {
+      if (!r?.id || seen.has(r.id)) continue;
+      seen.add(r.id);
+      out.push(r);
+    }
+    return out;
+  };
+
   if (isPostgresModeActive()) {
     const loaded = await loadCollectionsFromPg(
       { id: 'system', username: 'saman_matcher', role: 'مدیر ارشد', permissions: ['*'] },
@@ -1429,17 +1448,17 @@ async function loadErpMatchingSnapshot(
       Array.isArray(loaded.collections.productCategories) ? loaded.collections.productCategories : []
     ) as ProductCategory[];
     return {
-      items: items.filter((i) => !periodId || !i.periodId || i.periodId === periodId),
-      products: products.filter((p) => !periodId || !p.periodId || p.periodId === periodId),
-      suppliers: suppliers.filter((s) => !periodId || !s.periodId || s.periodId === periodId),
-      productCategories: productCategories.filter((c) => !periodId || !c.periodId || c.periodId === periodId),
+      items: mergeById(filterPeriod(items), filterPeriod(fallbackErp?.items || [])),
+      products: mergeById(filterPeriod(products), filterPeriod(fallbackErp?.products || [])),
+      suppliers: mergeById(filterPeriod(suppliers), filterPeriod(fallbackErp?.suppliers || [])),
+      productCategories: mergeById(filterPeriod(productCategories), filterPeriod(fallbackErp?.productCategories || [])),
     };
   }
   return {
-    items: (fallbackErp?.items || []).filter((i) => !periodId || !i.periodId || i.periodId === periodId),
-    products: (fallbackErp?.products || []).filter((p) => !periodId || !p.periodId || p.periodId === periodId),
-    suppliers: (fallbackErp?.suppliers || []).filter((s) => !periodId || !s.periodId || s.periodId === periodId),
-    productCategories: (fallbackErp?.productCategories || []).filter((c) => !periodId || !c.periodId || c.periodId === periodId),
+    items: filterPeriod(fallbackErp?.items || []),
+    products: filterPeriod(fallbackErp?.products || []),
+    suppliers: filterPeriod(fallbackErp?.suppliers || []),
+    productCategories: filterPeriod(fallbackErp?.productCategories || []),
   };
 }
 
@@ -1451,9 +1470,39 @@ function stripLeadingZerosNumeric(code: string): string {
   return code;
 }
 
+function buildAccountingTailKeys(code: string, kol: number, gorooh?: number | null, moin?: number | null): string[] {
+  if (!code) return [];
+  const kStr = String(kol);
+  const gStr = gorooh !== null && gorooh !== undefined ? String(gorooh) : '2';
+  const prefixes: string[] = [];
+  if (moin !== null && moin !== undefined && moin > 0) {
+    const mRaw = String(moin);
+    const mPad2 = mRaw.padStart(2, '0');
+    const mPad3 = mRaw.padStart(3, '0');
+    prefixes.push(`${gStr}${kStr}${mPad3}`, `${gStr}${kStr}${mPad2}`, `${gStr}${kStr}${mRaw}`);
+    prefixes.push(`${kStr}${mPad3}`, `${kStr}${mPad2}`, `${kStr}${mRaw}`);
+  }
+  prefixes.push(`${gStr}${kStr}`, kStr);
+
+  const tails: string[] = [];
+  for (const p of prefixes) {
+    if (code.startsWith(p) && code.length > p.length) {
+      const tail = code.slice(p.length);
+      if (tail) {
+        tails.push(tail);
+        const numTail = stripLeadingZerosNumeric(tail);
+        if (numTail && numTail !== tail) tails.push(numTail);
+      }
+    }
+  }
+  return Array.from(new Set(tails));
+}
+
 /**
  * Deterministic accounting-code matcher for Saman -> ERP Inventory Items (`Item`, for BOTH Kol 112 & Kol 114)
  * and ERP Suppliers (`Supplier`, Group 6). NEVER matches by name alone!
+ * - Disambiguates duplicate codes if exactly one candidate is active (`isActive !== false`).
+ * - Handles leading-zero differences, hidden Unicode marks, Kol/Moin/Gorooh prefixes in both directions, and Item.code fallback.
  */
 function buildErpAccountingMatcher(erpSnap: {
   items: Item[];
@@ -1462,6 +1511,7 @@ function buildErpAccountingMatcher(erpSnap: {
 }) {
   const itemByExactAcc = new Map<string, Item[]>();
   const itemByNumAcc = new Map<string, Item[]>();
+  const itemByKolTail = new Map<string, Item[]>();
   const itemByExactCode = new Map<string, Item[]>();
   const itemByNumCode = new Map<string, Item[]>();
 
@@ -1474,12 +1524,31 @@ function buildErpAccountingMatcher(erpSnap: {
     }
   };
 
+  const resolveUnambiguousItem = (list: Item[]): { hit: boolean; match: Item | null; ambiguousNames: string[] } => {
+    if (list.length === 0) return { hit: false, match: null, ambiguousNames: [] };
+    if (list.length === 1) return { hit: true, match: list[0], ambiguousNames: [] };
+    const activeOnly = list.filter((x) => x.isActive !== false);
+    if (activeOnly.length === 1) return { hit: true, match: activeOnly[0], ambiguousNames: [] };
+    const pool = activeOnly.length > 1 ? activeOnly : list;
+    return { hit: true, match: null, ambiguousNames: pool.map((x) => x.name || x.accountId || x.id) };
+  };
+
   for (const it of erpSnap.items) {
     const acc = normalizeSamanAccountingCode(it.accountId);
     if (acc) {
       pushUnique(itemByExactAcc, acc, it);
       const numAcc = stripLeadingZerosNumeric(acc);
       if (numAcc) pushUnique(itemByNumAcc, numAcc, it);
+      for (const kol of [112, 114]) {
+        for (const tail of buildAccountingTailKeys(acc, kol, 2)) {
+          pushUnique(itemByKolTail, `${kol}:${tail}`, it);
+        }
+        if (numAcc && numAcc !== acc) {
+          for (const tail of buildAccountingTailKeys(numAcc, kol, 2)) {
+            pushUnique(itemByKolTail, `${kol}:${tail}`, it);
+          }
+        }
+      }
     }
     const cd = normalizeSamanAccountingCode(it.code);
     if (cd) {
@@ -1503,40 +1572,59 @@ function buildErpAccountingMatcher(erpSnap: {
     tafsiliCode: string | null | undefined,
     tafsiliId: string | null | undefined,
     kol?: number | null,
-    gorooh?: number | null
-  ): { match: Item | null; ambiguousCount: number } => {
+    gorooh?: number | null,
+    moin?: number | null
+  ): { match: Item | null; ambiguousCount: number; ambiguousNames: string[] } => {
     const normCode = normalizeSamanAccountingCode(tafsiliCode || '');
     const normId = normalizeSamanAccountingCode(tafsiliId || '');
     const numCode = stripLeadingZerosNumeric(normCode);
     const numId = stripLeadingZerosNumeric(normId);
 
-    const tryLookup = (map: Map<string, Item[]>, key: string): { hit: boolean; match: Item | null; count: number } => {
-      if (!key) return { hit: false, match: null, count: 0 };
-      const list = map.get(key) || [];
-      if (list.length === 1) return { hit: true, match: list[0], count: 1 };
-      if (list.length > 1) return { hit: true, match: null, count: list.length };
-      return { hit: false, match: null, count: 0 };
+    const tryLookup = (map: Map<string, Item[]>, key: string) => {
+      if (!key) return { hit: false, match: null as Item | null, ambiguousNames: [] as string[] };
+      return resolveUnambiguousItem(map.get(key) || []);
     };
 
-    // Priority 1: Exact Item.accountId with tafsiliCode
+    const compositeChecks: Array<{ hit: boolean; match: Item | null; ambiguousNames: string[] }> = [];
+    if (kol && normCode) {
+      const kStr = String(kol);
+      const gStr = gorooh !== null && gorooh !== undefined ? String(gorooh) : '2';
+      compositeChecks.push(
+        tryLookup(itemByExactAcc, `${kStr}${normCode}`),
+        tryLookup(itemByNumAcc, stripLeadingZerosNumeric(`${kStr}${normCode}`)),
+        tryLookup(itemByExactAcc, `${gStr}${kStr}${normCode}`),
+        tryLookup(itemByKolTail, `${kStr}:${normCode}`),
+        tryLookup(itemByKolTail, `${kStr}:${numCode}`)
+      );
+      if (moin !== null && moin !== undefined && moin > 0) {
+        const mRaw = String(moin);
+        const mPad2 = mRaw.padStart(2, '0');
+        compositeChecks.push(
+          tryLookup(itemByExactAcc, `${kStr}${mRaw}${normCode}`),
+          tryLookup(itemByExactAcc, `${kStr}${mPad2}${normCode}`),
+          tryLookup(itemByExactAcc, `${gStr}${kStr}${mRaw}${normCode}`),
+          tryLookup(itemByExactAcc, `${gStr}${kStr}${mPad2}${normCode}`),
+          tryLookup(itemByKolTail, `${kStr}:${mRaw}${normCode}`),
+          tryLookup(itemByKolTail, `${kStr}:${mPad2}${normCode}`)
+        );
+      }
+      for (const tail of buildAccountingTailKeys(normCode, kol, gorooh, moin)) {
+        compositeChecks.push(
+          tryLookup(itemByExactAcc, tail),
+          tryLookup(itemByNumAcc, stripLeadingZerosNumeric(tail)),
+          tryLookup(itemByKolTail, `${kStr}:${tail}`),
+          tryLookup(itemByKolTail, `${kStr}:${stripLeadingZerosNumeric(tail)}`)
+        );
+      }
+    }
+
     for (const r of [
+      // Priority 1: Exact Item.accountId with tafsiliCode
       tryLookup(itemByExactAcc, normCode),
       // Priority 2: Leading-zero-stripped numeric Item.accountId with tafsiliCode
       tryLookup(itemByNumAcc, numCode),
-      // Priority 3: Composite codes (e.g. Kol + tafsiliCode, Gorooh + Kol + tafsiliCode, or tafsiliCode stripped of Kol prefix)
-      ...(kol && normCode
-        ? [
-            tryLookup(itemByExactAcc, `${kol}${normCode}`),
-            tryLookup(itemByNumAcc, stripLeadingZerosNumeric(`${kol}${normCode}`)),
-            ...(gorooh ? [tryLookup(itemByExactAcc, `${gorooh}${kol}${normCode}`)] : []),
-            ...(normCode.startsWith(String(kol)) && normCode.length > String(kol).length
-              ? [
-                  tryLookup(itemByExactAcc, normCode.slice(String(kol).length)),
-                  tryLookup(itemByNumAcc, stripLeadingZerosNumeric(normCode.slice(String(kol).length))),
-                ]
-              : []),
-          ]
-        : []),
+      // Priority 3: Composite codes (Kol / Gorooh+Kol / Kol+Moin / normalized tail in both directions)
+      ...compositeChecks,
       // Priority 4: Fallback to Item.code (when Item.accountId didn't match)
       tryLookup(itemByExactCode, normCode),
       tryLookup(itemByNumCode, numCode),
@@ -1545,10 +1633,14 @@ function buildErpAccountingMatcher(erpSnap: {
       tryLookup(itemByNumAcc, numId),
     ]) {
       if (r.hit) {
-        return { match: r.match, ambiguousCount: r.count > 1 ? r.count : 0 };
+        return {
+          match: r.match,
+          ambiguousCount: r.match ? 0 : r.ambiguousNames.length,
+          ambiguousNames: r.ambiguousNames,
+        };
       }
     }
-    return { match: null, ambiguousCount: 0 };
+    return { match: null, ambiguousCount: 0, ambiguousNames: [] };
   };
 
   const matchSupplier = (
@@ -1569,7 +1661,11 @@ function buildErpAccountingMatcher(erpSnap: {
       if (!key) continue;
       const list = map.get(key) || [];
       if (list.length === 1) return { match: list[0], ambiguousCount: 0 };
-      if (list.length > 1) return { match: null, ambiguousCount: list.length };
+      if (list.length > 1) {
+        const activeOnly = list.filter((s) => s.isActive !== false);
+        if (activeOnly.length === 1) return { match: activeOnly[0], ambiguousCount: 0 };
+        return { match: null, ambiguousCount: list.length };
+      }
     }
     return { match: null, ambiguousCount: 0 };
   };
@@ -2088,13 +2184,15 @@ export async function ingestSamanBatch(
           matchedErpEntityId = manualMap.erpTargetId;
           matchedErpEntityName = manualMap.erpTargetName;
         } else {
-          const itemRes = erpMatcher.matchItem(tafsiliCode, tafsiliId, kol, gorooh);
+          const itemRes = erpMatcher.matchItem(tafsiliCode, tafsiliId, kol, gorooh, moin);
           if (itemRes.match) {
             matchedErpEntityType = 'item';
             matchedErpEntityId = itemRes.match.id;
             matchedErpEntityName = itemRes.match.name;
           } else if (itemRes.ambiguousCount > 1) {
-            reviewReasons.push(`کد حسابداری کالا (${tafsiliCode || tafsiliId}) با بیش از یک کالا در شناسنامه کالا تطابق دارد.`);
+            reviewReasons.push(
+              `کد حسابداری کالا (${tafsiliCode || tafsiliId}) با بیش از یک کالا در شناسنامه کالا تطابق دارد (${itemRes.ambiguousNames.slice(0, 3).join('، ')}).`
+            );
           }
         }
       }
@@ -2189,8 +2287,10 @@ export async function ingestSamanBatch(
           source_hash: string;
           status: string;
           revision_count: number;
+          matched_erp_entity_id: string | null;
+          matched_erp_supplier_id: string | null;
         }>(
-          `SELECT id, source_hash, status, revision_count
+          `SELECT id, source_hash, status, revision_count, matched_erp_entity_id, matched_erp_supplier_id
            FROM saman_staging_records
            WHERE unique_source_key = $1
            LIMIT 1`,
@@ -2200,7 +2300,33 @@ export async function ingestSamanBatch(
         if (existingRes.rows.length > 0) {
           const ex = existingRes.rows[0];
           if (ex.source_hash === sourceHash) {
-            summary.duplicatesSkipped++;
+            // Even on unchanged source hash, backfill newly discovered deterministic ERP matches on unmatched rows!
+            if (
+              (!ex.matched_erp_entity_id && matchedErpEntityId) ||
+              (!ex.matched_erp_supplier_id && matchedErpSupplierId)
+            ) {
+              await ctx.branchPool.query(
+                `UPDATE saman_staging_records
+                 SET matched_erp_entity_type = COALESCE(matched_erp_entity_type, $1),
+                     matched_erp_entity_id = COALESCE(matched_erp_entity_id, $2),
+                     matched_erp_entity_name = COALESCE(matched_erp_entity_name, $3),
+                     matched_erp_supplier_id = COALESCE(matched_erp_supplier_id, $4),
+                     matched_erp_supplier_name = COALESCE(matched_erp_supplier_name, $5),
+                     updated_at = NOW()
+                 WHERE id = $6`,
+                [
+                  matchedErpEntityType,
+                  matchedErpEntityId,
+                  matchedErpEntityName,
+                  matchedErpSupplierId,
+                  matchedErpSupplierName,
+                  ex.id,
+                ]
+              );
+              summary.updatedExisting++;
+            } else {
+              summary.duplicatesSkipped++;
+            }
             continue;
           }
           // Source record changed -> update staging with incremented revision_count, NEVER mutate ERP!
@@ -2941,7 +3067,14 @@ export async function rematchSamanStagingRecords(params: {
     suppliers?: Supplier[];
     productCategories?: ProductCategory[];
   };
-}): Promise<{ totalChecked: number; matchedEntitiesCount: number; matchedSuppliersCount: number }> {
+}): Promise<{
+  totalChecked: number;
+  matchedEntitiesCount: number;
+  matchedSuppliersCount: number;
+  erpItemsLoaded: number;
+  stillUnmatchedEntitiesCount: number;
+  ambiguousItems: Array<{ samanCode: string; samanName: string; erpNames: string[] }>;
+}> {
   const ctx = await getPrimaryAndBranchPools(params.branchId);
   const actorName = params.actor.fullName || params.actor.name || params.actor.username || 'admin';
   const erpSnap = await loadErpMatchingSnapshot(ctx.resolvedBranchId, params.periodId, params.fallbackErp);
@@ -2951,6 +3084,7 @@ export async function rematchSamanStagingRecords(params: {
     string,
     { erpTargetType: string; erpTargetId: string; erpTargetName: string }
   >();
+  const ambiguousMap = new Map<string, { samanCode: string; samanName: string; erpNames: string[] }>();
 
   if (ctx.pg && ctx.branchPool) {
     const { rows: mapRows } = await ctx.branchPool.query(
@@ -2978,7 +3112,7 @@ export async function rematchSamanStagingRecords(params: {
     }
 
     const { rows } = await ctx.branchPool.query(
-      `SELECT id, entity_type, gorooh, kol, tafsili_id, tafsili_code,
+      `SELECT id, entity_type, gorooh, kol, moin, tafsili_id, tafsili_code, tafsili_name,
               supplier_tafsili_id, supplier_code, supplier_ambiguous,
               matched_erp_entity_type, matched_erp_entity_id, matched_erp_entity_name,
               matched_erp_supplier_id, matched_erp_supplier_name, status, review_reasons
@@ -2989,14 +3123,17 @@ export async function rematchSamanStagingRecords(params: {
 
     let matchedEntitiesCount = 0;
     let matchedSuppliersCount = 0;
+    let stillUnmatchedEntitiesCount = 0;
 
     for (const r of rows) {
       const entityType = String(r.entity_type);
       const samanKind = entityType === 'purchase_finished_product' ? 'purchased_product' : 'raw_material';
       const tafsiliId = r.tafsili_id ? String(r.tafsili_id) : '';
       const tafsiliCode = r.tafsili_code ? String(r.tafsili_code) : '';
+      const tafsiliName = r.tafsili_name ? String(r.tafsili_name) : '';
       const kol = r.kol !== null && r.kol !== undefined ? Number(r.kol) : null;
       const gorooh = r.gorooh !== null && r.gorooh !== undefined ? Number(r.gorooh) : null;
+      const moin = r.moin !== null && r.moin !== undefined ? Number(r.moin) : null;
       const supplierTafsiliId = r.supplier_tafsili_id ? String(r.supplier_tafsili_id) : '';
       const supplierCode = r.supplier_code ? String(r.supplier_code) : '';
 
@@ -3018,19 +3155,29 @@ export async function rematchSamanStagingRecords(params: {
           matchedEntitiesCount++;
           changed = true;
         } else {
-          const res = matcher.matchItem(tafsiliCode, tafsiliId, kol, gorooh);
+          const res = matcher.matchItem(tafsiliCode, tafsiliId, kol, gorooh, moin);
           if (res.match) {
             nextEntityType = 'item';
             nextEntityId = res.match.id;
             nextEntityName = res.match.name;
             matchedEntitiesCount++;
             changed = true;
+          } else if (res.ambiguousCount > 1) {
+            const key = tafsiliCode || tafsiliId;
+            if (!ambiguousMap.has(key)) {
+              ambiguousMap.set(key, {
+                samanCode: key,
+                samanName: tafsiliName || key,
+                erpNames: res.ambiguousNames.slice(0, 4),
+              });
+            }
           }
         }
         if (nextEntityId) {
           reasons = reasons.filter((msg) => !msg.includes('با بیش از یک کالا در شناسنامه کالا تطابق دارد'));
         }
       }
+      if (!nextEntityId) stillUnmatchedEntitiesCount++;
 
       if (!nextSupplierId && (supplierCode || supplierTafsiliId)) {
         const manualSup = supplierTafsiliId ? manualMappingMap.get(`supplier:${supplierTafsiliId}`) : undefined;
@@ -3091,9 +3238,16 @@ export async function rematchSamanStagingRecords(params: {
       actorUsername: params.actor.username || 'admin',
       actorFullName: actorName,
       status: 'success',
-      message: `تطبیق مجدد خودکار اجرا شد: ${rows.length} ردیف بررسی، ${matchedEntitiesCount} کالا و ${matchedSuppliersCount} تأمین‌کننده منطبق شدند.`,
+      message: `تطبیق مجدد خودکار اجرا شد: ${rows.length} ردیف بررسی (${erpSnap.items.length} کالا در شناسنامه)، ${matchedEntitiesCount} کالا و ${matchedSuppliersCount} تأمین‌کننده منطبق شدند.`,
     });
-    return { totalChecked: rows.length, matchedEntitiesCount, matchedSuppliersCount };
+    return {
+      totalChecked: rows.length,
+      matchedEntitiesCount,
+      matchedSuppliersCount,
+      erpItemsLoaded: erpSnap.items.length,
+      stillUnmatchedEntitiesCount,
+      ambiguousItems: Array.from(ambiguousMap.values()).slice(0, 15),
+    };
   }
 
   // Local store fallback
@@ -3110,6 +3264,7 @@ export async function rematchSamanStagingRecords(params: {
   let totalChecked = 0;
   let matchedEntitiesCount = 0;
   let matchedSuppliersCount = 0;
+  let stillUnmatchedEntitiesCount = 0;
 
   for (const row of localStore.staging) {
     if (row.branchId !== ctx.resolvedBranchId) continue;
@@ -3130,13 +3285,22 @@ export async function rematchSamanStagingRecords(params: {
         matchedEntitiesCount++;
         changed = true;
       } else {
-        const res = matcher.matchItem(row.tafsiliCode, row.tafsiliId, row.kol, row.gorooh);
+        const res = matcher.matchItem(row.tafsiliCode, row.tafsiliId, row.kol, row.gorooh, row.moin);
         if (res.match) {
           row.matchedErpEntityType = 'item';
           row.matchedErpEntityId = res.match.id;
           row.matchedErpEntityName = res.match.name;
           matchedEntitiesCount++;
           changed = true;
+        } else if (res.ambiguousCount > 1) {
+          const key = row.tafsiliCode || row.tafsiliId || '';
+          if (key && !ambiguousMap.has(key)) {
+            ambiguousMap.set(key, {
+              samanCode: key,
+              samanName: row.tafsiliName || key,
+              erpNames: res.ambiguousNames.slice(0, 4),
+            });
+          }
         }
       }
       if (row.matchedErpEntityId) {
@@ -3145,6 +3309,7 @@ export async function rematchSamanStagingRecords(params: {
         );
       }
     }
+    if (!row.matchedErpEntityId) stillUnmatchedEntitiesCount++;
 
     if (!row.matchedErpSupplierId && (row.supplierCode || row.supplierTafsiliId)) {
       const manualSup = row.supplierTafsiliId
@@ -3184,10 +3349,17 @@ export async function rematchSamanStagingRecords(params: {
     actorUsername: params.actor.username || 'admin',
     actorFullName: actorName,
     status: 'success',
-    message: `تطبیق مجدد خودکار اجرا شد: ${totalChecked} ردیف بررسی، ${matchedEntitiesCount} کالا و ${matchedSuppliersCount} تأمین‌کننده منطبق شدند.`,
+    message: `تطبیق مجدد خودکار اجرا شد: ${totalChecked} ردیف بررسی (${erpSnap.items.length} کالا در شناسنامه)، ${matchedEntitiesCount} کالا و ${matchedSuppliersCount} تأمین‌کننده منطبق شدند.`,
   });
 
-  return { totalChecked, matchedEntitiesCount, matchedSuppliersCount };
+  return {
+    totalChecked,
+    matchedEntitiesCount,
+    matchedSuppliersCount,
+    erpItemsLoaded: erpSnap.items.length,
+    stillUnmatchedEntitiesCount,
+    ambiguousItems: Array.from(ambiguousMap.values()).slice(0, 15),
+  };
 }
 
 export async function updateSamanStagingStatus(params: {

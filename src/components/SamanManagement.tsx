@@ -79,6 +79,7 @@ import {
 } from '../services/samanService';
 import {
   getSamanRtypeMeta,
+  normalizeSamanAccountingCode,
   type SamanAgentRecord,
   type SamanAuditLogEntry,
   type SamanDateFormatHint,
@@ -294,23 +295,33 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
     [periodSuppliers]
   );
 
-  const fallbackErpSnapshot = useMemo(
-    () =>
-      serverMode === 'local'
-        ? {
-            items: periodItems,
-            products: periodProducts,
-            suppliers: periodSuppliers,
-            productCategories: periodCategories,
-          }
-        : undefined,
-    [serverMode, periodItems, periodProducts, periodSuppliers, periodCategories]
+  const erpCatalogSnapshot = useMemo(
+    () => ({
+      items: periodItems,
+      products: periodProducts,
+      suppliers: periodSuppliers,
+      productCategories: periodCategories,
+    }),
+    [periodItems, periodProducts, periodSuppliers, periodCategories]
   );
 
-  const loadCurrentTabData = async (targetTab: SamanSubTab = subTab) => {
+  const fallbackErpSnapshot = useMemo(
+    () => (serverMode === 'local' ? erpCatalogSnapshot : undefined),
+    [serverMode, erpCatalogSnapshot]
+  );
+
+  const loadCurrentTabData = async (targetTab: SamanSubTab = subTab, skipAutoRematch = false) => {
     setLoading(true);
     setLoadError(null);
     try {
+      if (targetTab === 'matching' && !skipAutoRematch) {
+        try {
+          await rematchSamanStagingApi(activePeriodId, erpCatalogSnapshot, activeBranchId);
+        } catch {
+          // Non-fatal: still load staging rows even if auto-rematch fails
+        }
+      }
+
       const ov = await fetchSamanOverview(activePeriodId, activeBranchId);
       setOverview(ov);
 
@@ -784,20 +795,52 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
       feedback.success(
         `تطبیق با «${erpTargetName}» ثبت شد و روی ${toPersianDigits(String(res.updatedStagingCount))} ردیف staging اعمال گردید.`
       );
-      await loadCurrentTabData('matching');
+      await loadCurrentTabData('matching', true);
     } catch (err: any) {
       feedback.error(err?.message || 'خطا در ذخیره تطبیق.');
     }
   };
 
+  const diagnoseUnmatchedItem = (samanCode: string, samanTafsiliId: string): string | null => {
+    const normCode = normalizeSamanAccountingCode(samanCode);
+    const numCode = /^\d+$/.test(normCode) ? normCode.replace(/^0+(?=\d)/, '') : normCode;
+    if (!normCode && !samanTafsiliId) return 'کد حسابداری در فایل Saman خالی است.';
+
+    const sameInActive = periodItems.filter((it) => {
+      const a = normalizeSamanAccountingCode(it.accountId);
+      const aNum = /^\d+$/.test(a) ? a.replace(/^0+(?=\d)/, '') : a;
+      const c = normalizeSamanAccountingCode(it.code);
+      const cNum = /^\d+$/.test(c) ? c.replace(/^0+(?=\d)/, '') : c;
+      return Boolean(normCode) && (a === normCode || (numCode && aNum === numCode) || c === normCode || (numCode && cNum === numCode));
+    });
+    const activeMatches = sameInActive.filter((it) => it.isActive !== false);
+    if (activeMatches.length > 1) {
+      return `کد حسابداری تکراری در شناسنامه کالا (${toPersianDigits(String(activeMatches.length))} کالا: ${activeMatches.slice(0, 3).map((x) => x.name).join('، ')}) — لطفاً دستی انتخاب کنید.`;
+    }
+    const otherPeriodMatches = (db.items || []).filter((it) => {
+      if (!it.periodId || it.periodId === activePeriodId) return false;
+      const a = normalizeSamanAccountingCode(it.accountId);
+      const aNum = /^\d+$/.test(a) ? a.replace(/^0+(?=\d)/, '') : a;
+      return Boolean(normCode) && (a === normCode || (numCode && aNum === numCode));
+    });
+    if (sameInActive.length === 0 && otherPeriodMatches.length > 0) {
+      return `این کد حسابداری فقط در دوره مالی دیگری ثبت شده و در دوره فعلی (${activePeriod?.name || activePeriodId}) موجود نیست.`;
+    }
+    return null;
+  };
+
   const handleRematchStaging = async () => {
     setRematching(true);
     try {
-      const res = await rematchSamanStagingApi(activePeriodId, fallbackErpSnapshot, activeBranchId);
+      const res = await rematchSamanStagingApi(activePeriodId, erpCatalogSnapshot, activeBranchId);
+      const ambNote =
+        res.ambiguousItems && res.ambiguousItems.length > 0
+          ? ` (${toPersianDigits(String(res.ambiguousItems.length))} کد تکراری در شناسنامه کالا نیازمند انتخاب دستی)`
+          : '';
       feedback.success(
-        `تطبیق مجدد انجام شد: ${toPersianDigits(String(res.totalChecked))} ردیف بررسی، ${toPersianDigits(String(res.matchedEntitiesCount))} کالا و ${toPersianDigits(String(res.matchedSuppliersCount))} تأمین‌کننده به‌صورت خودکار منطبق شدند.`
+        `تطبیق مجدد انجام شد: ${toPersianDigits(String(res.totalChecked))} ردیف با ${toPersianDigits(String(res.erpItemsLoaded ?? periodItems.length))} کالا بررسی شد؛ ${toPersianDigits(String(res.matchedEntitiesCount))} کالا و ${toPersianDigits(String(res.matchedSuppliersCount))} تأمین‌کننده منطبق شدند.${ambNote}`
       );
-      await loadCurrentTabData('matching');
+      await loadCurrentTabData('matching', true);
     } catch (err: any) {
       feedback.error(err?.message || 'خطا در اجرای تطبیق مجدد.');
     } finally {
@@ -1600,16 +1643,22 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
               <div className="space-y-2">
                 {unmatchedGroups.rawMaterials.map((g) => {
                   const key = `raw_material:${g.tafsiliId}`;
+                  const diag = diagnoseUnmatchedItem(g.code, g.tafsiliId);
                   return (
                     <div
                       key={key}
                       className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60"
                     >
-                      <div className="text-xs">
+                      <div className="text-xs space-y-0.5">
                         <div className="font-black text-slate-900 dark:text-slate-100">{g.name}</div>
                         <div className="text-[11px] text-slate-500 font-mono">
                           تفصیلی ID: {toPersianDigits(g.tafsiliId)} · کد حسابداری Saman: {toPersianDigits(g.code || '—')} · {toPersianDigits(String(g.count))} ردیف
                         </div>
+                        {diag && (
+                          <div className="text-[11px] font-bold text-amber-700 dark:text-amber-400">
+                            {diag}
+                          </div>
+                        )}
                       </div>
                       <div className="flex items-center gap-2">
                         <SearchableSelect
@@ -1646,16 +1695,22 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
               <div className="space-y-2">
                 {unmatchedGroups.purchasedProducts.map((g) => {
                   const key = `purchased_product:${g.tafsiliId}`;
+                  const diag = diagnoseUnmatchedItem(g.code, g.tafsiliId);
                   return (
                     <div
                       key={key}
                       className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60"
                     >
-                      <div className="text-xs">
+                      <div className="text-xs space-y-0.5">
                         <div className="font-black text-slate-900 dark:text-slate-100">{g.name}</div>
                         <div className="text-[11px] text-slate-500 font-mono">
                           تفصیلی ID: {toPersianDigits(g.tafsiliId)} · کد حسابداری Saman: {toPersianDigits(g.code || '—')} · {toPersianDigits(String(g.count))} ردیف
                         </div>
+                        {diag && (
+                          <div className="text-[11px] font-bold text-amber-700 dark:text-amber-400">
+                            {diag}
+                          </div>
+                        )}
                       </div>
                       <div className="flex items-center gap-2">
                         <SearchableSelect

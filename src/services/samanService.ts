@@ -286,7 +286,15 @@ export async function rematchSamanStagingApi(
     productCategories?: ProductCategory[];
   },
   branchId?: string
-): Promise<{ ok: true; totalChecked: number; matchedEntitiesCount: number; matchedSuppliersCount: number }> {
+): Promise<{
+  ok: true;
+  totalChecked: number;
+  matchedEntitiesCount: number;
+  matchedSuppliersCount: number;
+  erpItemsLoaded?: number;
+  stillUnmatchedEntitiesCount?: number;
+  ambiguousItems?: Array<{ samanCode: string; samanName: string; erpNames: string[] }>;
+}> {
   return samanFetch(
     '/api/saman/admin/rematch',
     { method: 'POST', body: JSON.stringify({ periodId, fallbackErp }) },

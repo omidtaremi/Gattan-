@@ -193,8 +193,12 @@ export function normalizeSamanText(input: unknown): string {
 }
 
 export function normalizeSamanAccountingCode(input: unknown): string {
-  return normalizeDigitsToAscii(input)
-    .replace(/[\s\-_./]/g, '')
+  const cleaned = normalizeDigitsToAscii(input)
+    .replace(/[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff\u00a0]/g, '')
+    .trim()
+    .replace(/^(\d+)\.0+$/, '$1');
+  return cleaned
+    .replace(/[\s\-_./\\,:،ـ()[\]]/g, '')
     .toUpperCase();
 }
 
