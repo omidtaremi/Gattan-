@@ -229,9 +229,10 @@ export const StorefrontCartDrawer: React.FC<StorefrontCartDrawerProps> = ({
                           alt={prodName}
                           referrerPolicy="no-referrer"
                           onError={(e) => {
-                            if (e.currentTarget.src !== fallbackArt.fallbackSrc) {
-                              e.currentTarget.src = fallbackArt.fallbackSrc;
-                            }
+                            const img = e.currentTarget;
+                            if (img.dataset.fallbackApplied === '1') return;
+                            img.dataset.fallbackApplied = '1';
+                            img.src = fallbackArt.fallbackSrc;
                           }}
                           onClick={() => {
                             onClose();

@@ -14,7 +14,7 @@ export default defineConfig(() => {
       }),
       tailwindcss(),
       VitePWA({
-        registerType: 'prompt',
+        registerType: 'autoUpdate',
         includeAssets: [
           'favicon.ico',
           'icon.svg',
@@ -67,19 +67,15 @@ export default defineConfig(() => {
           ],
         },
         workbox: {
+          skipWaiting: true,
           clientsClaim: true,
           cleanupOutdatedCaches: true,
           maximumFileSizeToCacheInBytes: 20 * 1024 * 1024,
           // Precache only the lightweight app shell & icons; lazy route chunks (Shop / Menu / ERP) cache on demand
-          globPatterns: ['**/*.{html,ico,png,svg,woff,woff2}', 'assets/index-*.{js,css}'],
-          navigateFallbackDenylist: [
-            /^\/api\//,
-            /^\/uploads\//,
-            /^\/erp(\/|$)/,
-            /^\/menu(\/|$)/,
-            /^\/robots\.txt$/,
-            /^\/sitemap\.xml$/,
-          ],
+          globPatterns: ['**/*.{ico,png,svg,woff,woff2}', 'index.html', 'assets/index-*.{js,css}'],
+          globIgnores: ['assets/aistudio/**'],
+          // Never serve stale Cache-First index.html on navigations; all HTML routes use NetworkFirst below
+          navigateFallback: null,
           runtimeCaching: [
             {
               urlPattern: ({ url }) =>
@@ -87,13 +83,13 @@ export default defineConfig(() => {
                 /\.(js|css|webp|png|jpg|jpeg|svg|woff2?)$/i.test(url.pathname),
               handler: 'CacheFirst',
               options: {
-                cacheName: 'gatan-hashed-assets-cache',
+                cacheName: 'gatan-hashed-assets-v2',
                 expiration: {
-                  maxEntries: 120,
+                  maxEntries: 150,
                   maxAgeSeconds: 60 * 60 * 24 * 90,
                 },
                 cacheableResponse: {
-                  statuses: [0, 200],
+                  statuses: [200],
                 },
               },
             },
@@ -113,7 +109,7 @@ export default defineConfig(() => {
                 request.mode === 'navigate' && /^\/erp(\/|$)/.test(url.pathname),
               handler: 'NetworkFirst',
               options: {
-                cacheName: 'gatan-erp-html-cache',
+                cacheName: 'gatan-erp-html-v2',
                 networkTimeoutSeconds: 5,
                 cacheableResponse: {
                   statuses: [200],
@@ -125,8 +121,21 @@ export default defineConfig(() => {
                 request.mode === 'navigate' && /^\/menu(\/|$)/.test(url.pathname),
               handler: 'NetworkFirst',
               options: {
-                cacheName: 'gatan-menu-html-cache',
-                networkTimeoutSeconds: 5,
+                cacheName: 'gatan-menu-html-v2',
+                networkTimeoutSeconds: 4,
+                cacheableResponse: {
+                  statuses: [200],
+                },
+              },
+            },
+            {
+              urlPattern: ({ request, url }) =>
+                request.mode === 'navigate' &&
+                !/^\/(api|uploads|erp|menu)(\/|$)/.test(url.pathname),
+              handler: 'NetworkFirst',
+              options: {
+                cacheName: 'gatan-shop-html-v2',
+                networkTimeoutSeconds: 4,
                 cacheableResponse: {
                   statuses: [200],
                 },
@@ -140,13 +149,13 @@ export default defineConfig(() => {
               urlPattern: /\/uploads\/.*/i,
               handler: 'CacheFirst',
               options: {
-                cacheName: 'gatan-uploads-cache',
+                cacheName: 'gatan-uploads-v2',
                 expiration: {
                   maxEntries: 300,
                   maxAgeSeconds: 60 * 60 * 24 * 90,
                 },
                 cacheableResponse: {
-                  statuses: [0, 200],
+                  statuses: [200],
                 },
               },
             },

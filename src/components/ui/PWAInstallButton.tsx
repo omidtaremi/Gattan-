@@ -604,10 +604,15 @@ export const PWAMobileInstallBanner: React.FC<PWAMobileInstallBannerProps> = ({
 };
 
 export const PWAUpdateToast: React.FC = () => {
-  const [updateAvailable, setUpdateAvailable] = useState(false);
+  const [updateAvailable, setUpdateAvailable] = useState<boolean>(() =>
+    Boolean((window as unknown as { __gatanSwUpdateReady?: boolean }).__gatanSwUpdateReady)
+  );
 
   useEffect(() => {
     const onReady = () => setUpdateAvailable(true);
+    if ((window as unknown as { __gatanSwUpdateReady?: boolean }).__gatanSwUpdateReady) {
+      setUpdateAvailable(true);
+    }
     window.addEventListener('gatan-pwa-update-ready', onReady);
     return () => window.removeEventListener('gatan-pwa-update-ready', onReady);
   }, []);

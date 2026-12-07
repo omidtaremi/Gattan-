@@ -384,9 +384,10 @@ export const StorefrontSinglePageView: React.FC<StorefrontSinglePageViewProps> =
                         loading="lazy"
                         referrerPolicy="no-referrer"
                         onError={(e) => {
-                          if (e.currentTarget.src !== cat.fallbackSrc) {
-                            e.currentTarget.src = cat.fallbackSrc;
-                          }
+                          const img = e.currentTarget;
+                          if (img.dataset.fallbackApplied === '1') return;
+                          img.dataset.fallbackApplied = '1';
+                          img.src = cat.fallbackSrc;
                         }}
                         className="w-full h-full object-cover transition-transform duration-300 ease-out group-hover:scale-105"
                       />
@@ -854,9 +855,10 @@ export const StorefrontSinglePageView: React.FC<StorefrontSinglePageViewProps> =
                   loading="lazy"
                   referrerPolicy="no-referrer"
                   onError={(e) => {
-                    if (e.currentTarget.src !== item.fallback) {
-                      e.currentTarget.src = item.fallback;
-                    }
+                    const img = e.currentTarget;
+                    if (img.dataset.fallbackApplied === '1') return;
+                    img.dataset.fallbackApplied = '1';
+                    img.src = item.fallback;
                   }}
                   className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105"
                 />

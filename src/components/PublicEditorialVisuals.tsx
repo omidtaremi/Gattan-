@@ -56,17 +56,27 @@ export function sanitizeEditorialImageUrl(rawUrl?: string | null, fallback = '')
   const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : '';
   if (!trimmed) return fallback;
 
-  // Expired temporary Google Stitch URLs always return HTTP 403
-  if (/^https?:\/\/lh3\.googleusercontent\.com\/aida\//i.test(trimmed)) {
+  // Expired temporary Google Stitch / AI Studio signed URLs return HTTP 403
+  if (/^https?:\/\/lh3\.googleusercontent\.com\/(aida|gg-dl|d)\//i.test(trimmed)) {
     return fallback;
   }
 
-  // Legacy pre-WebP Vite hashed asset paths from earlier builds
-  if (/\/assets\/gatan_shop_hero_artisan_[^/]+\.jpe?g$/i.test(trimmed)) return defaultShopHero;
-  if (/\/assets\/gatan_cafe_menu_cover_[^/]+\.jpe?g$/i.test(trimmed)) return defaultMenuCover;
-  if (/\/assets\/gatan_craft_bread_story_[^/]+\.jpe?g$/i.test(trimmed)) return craftBreadPhoto;
-  if (/\/assets\/gatan_pastry_showcase_[^/]+\.jpe?g$/i.test(trimmed)) return pastryShowcasePhoto;
-  if (/\/assets\/gatan_coffee_bar_craft_[^/]+\.jpe?g$/i.test(trimmed)) return coffeeBarPhoto;
+  // Legacy or stale-hash editorial asset paths persisted from earlier builds
+  if (/(?:^|\/)(?:src\/)?assets\/(?:images\/)?gatan_shop_hero_artisan_[^/?#]+\.(?:jpe?g|png|webp)(?:[?#].*)?$/i.test(trimmed)) {
+    return defaultShopHero;
+  }
+  if (/(?:^|\/)(?:src\/)?assets\/(?:images\/)?gatan_cafe_menu_cover_[^/?#]+\.(?:jpe?g|png|webp)(?:[?#].*)?$/i.test(trimmed)) {
+    return defaultMenuCover;
+  }
+  if (/(?:^|\/)(?:src\/)?assets\/(?:images\/)?gatan_craft_bread_story_[^/?#]+\.(?:jpe?g|png|webp)(?:[?#].*)?$/i.test(trimmed)) {
+    return craftBreadPhoto;
+  }
+  if (/(?:^|\/)(?:src\/)?assets\/(?:images\/)?gatan_pastry_showcase_[^/?#]+\.(?:jpe?g|png|webp)(?:[?#].*)?$/i.test(trimmed)) {
+    return pastryShowcasePhoto;
+  }
+  if (/(?:^|\/)(?:src\/)?assets\/(?:images\/)?gatan_coffee_bar_craft_[^/?#]+\.(?:jpe?g|png|webp)(?:[?#].*)?$/i.test(trimmed)) {
+    return coffeeBarPhoto;
+  }
 
   return trimmed;
 }

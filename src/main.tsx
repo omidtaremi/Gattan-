@@ -8,13 +8,67 @@ import './index.css';
 // Capture browser beforeinstallprompt immediately before React mounts
 initPwaInstallCapture();
 
-// Register Progressive Web App Service Worker without mid-session forced reloads
+const isErpPathname = (): boolean => /^\/erp(\/|$)/.test(window.location.pathname);
+
+const notifyErpSwUpdateReady = () => {
+  const win = window as unknown as {
+    __gatanSwUpdateReady?: boolean;
+    __gatanApplySwUpdate?: (reloadPage?: boolean) => Promise<void>;
+  };
+  win.__gatanSwUpdateReady = true;
+  win.__gatanApplySwUpdate = async () => {
+    window.location.reload();
+  };
+  window.dispatchEvent(new CustomEvent('gatan-pwa-update-ready'));
+};
+
+const reloadPublicStorefrontOnce = () => {
+  try {
+    const key = 'gatan_public_sw_reloaded_at';
+    const last = Number(sessionStorage.getItem(key) || '0');
+    if (Date.now() - last < 15_000) return;
+    sessionStorage.setItem(key, String(Date.now()));
+  } catch {
+    // ignore storage errors
+  }
+  window.location.reload();
+};
+
+// Purge legacy runtime caches that could hold opaque/broken image responses from pre-WebP builds
+if (typeof window !== 'undefined' && 'caches' in window) {
+  const LEGACY_CACHE_NAMES = [
+    'gatan-hashed-assets-cache',
+    'gatan-uploads-cache',
+    'gatan-erp-html-cache',
+    'gatan-menu-html-cache',
+  ];
+  void Promise.all(LEGACY_CACHE_NAMES.map((name) => caches.delete(name).catch(() => false)));
+}
+
+// Register Progressive Web App Service Worker:
+// - Public storefront & menu refresh seamlessly once when a new SW activates
+// - ERP never force-reloads mid-session/login; instead shows PWAUpdateToast
 const applySwUpdate = registerSW({
   immediate: true,
+  onNeedReload() {
+    if (isErpPathname()) {
+      notifyErpSwUpdateReady();
+      return;
+    }
+    reloadPublicStorefrontOnce();
+  },
   onNeedRefresh() {
-    (window as unknown as { __gatanApplySwUpdate?: (reloadPage?: boolean) => Promise<void> }).__gatanApplySwUpdate =
-      applySwUpdate;
-    window.dispatchEvent(new CustomEvent('gatan-pwa-update-ready'));
+    if (isErpPathname()) {
+      const win = window as unknown as {
+        __gatanSwUpdateReady?: boolean;
+        __gatanApplySwUpdate?: (reloadPage?: boolean) => Promise<void>;
+      };
+      win.__gatanSwUpdateReady = true;
+      win.__gatanApplySwUpdate = applySwUpdate;
+      window.dispatchEvent(new CustomEvent('gatan-pwa-update-ready'));
+      return;
+    }
+    void applySwUpdate(true);
   },
 });
 
