@@ -1,0 +1,653 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Independent Domain Model, Validation Rules, Numeric Date Parser, and
+ * Purchase/Expense Classification for Saman Accounting (.sda Access/Jet) Integration.
+ *
+ * STRICT ISOLATION:
+ * - Source identifier is strictly `'saman'`.
+ * - Zero dependency on Sepidar POS, SQL Server, or DbDasht_data.
+ * - All monetary values remain strictly in Rials (never divided by 10).
+ * - Units are stored for display/traceability only; never converted or mapped to ERP units.
+ */
+
+export const SAMAN_SOURCE_ID = 'saman' as const;
+
+export type SamanStagingStatus =
+  | 'new'
+  | 'updated'
+  | 'duplicate'
+  | 'needs_review'
+  | 'approved'
+  | 'transferred'
+  | 'rejected';
+
+export const SAMAN_STATUS_META: Record<
+  SamanStagingStatus,
+  { labelFa: string; tone: 'info' | 'warning' | 'success' | 'danger' | 'neutral' }
+> = {
+  new: { labelFa: 'جدید', tone: 'info' },
+  updated: { labelFa: 'ویرایش‌شده', tone: 'info' },
+  duplicate: { labelFa: 'تکراری', tone: 'neutral' },
+  needs_review: { labelFa: 'نیازمند بررسی', tone: 'warning' },
+  approved: { labelFa: 'تأییدشده', tone: 'success' },
+  transferred: { labelFa: 'منتقل‌شده', tone: 'success' },
+  rejected: { labelFa: 'ردشده', tone: 'danger' },
+};
+
+export type SamanEntityType =
+  | 'purchase_raw_material'
+  | 'purchase_finished_product'
+  | 'expense'
+  | 'supplier'
+  | 'inventory_item';
+
+export const SAMAN_ENTITY_LABELS: Record<SamanEntityType, string> = {
+  purchase_raw_material: 'خرید مستقیم مواد اولیه (گروه ۲ / کل ۱۱۲)',
+  purchase_finished_product: 'خرید مستقیم محصول نهایی (گروه ۲ / کل ۱۱۴)',
+  expense: 'هزینه (گروه ۱۲)',
+  supplier: 'تأمین‌کننده (گروه ۶)',
+  inventory_item: 'کالای انبار Saman',
+};
+
+export type SamanDateFormatHint =
+  | 'auto'
+  | 'jalali_yyyymmdd'
+  | 'gregorian_yyyymmdd'
+  | 'ole_serial'
+  | 'jalali_slash';
+
+export type SamanDateConfidence = 'verified' | 'uncertain' | 'missing';
+
+export interface SamanParsedDateResult {
+  rawDate: string;
+  jalaliDate: string | null; // YYYY/MM/DD
+  jalaliYear: number | null;
+  jalaliMonth: number | null; // 1..12
+  jalaliDay: number | null; // 1..31
+  gregorianDate: string | null; // YYYY-MM-DD
+  confidence: SamanDateConfidence;
+  detectedFormat: string;
+  warningFa?: string;
+}
+
+/**
+ * Exact Gregorian -> Jalali conversion (integer algorithm, zero external dependencies).
+ */
+export function gregorianToJalali(gy: number, gm: number, gd: number): { jy: number; jm: number; jd: number } {
+  const g_d_m = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+  let gy2 = gm > 2 ? gy + 1 : gy;
+  let days =
+    355666 +
+    365 * gy +
+    Math.floor((gy2 + 3) / 4) -
+    Math.floor((gy2 + 99) / 100) +
+    Math.floor((gy2 + 399) / 400) +
+    gd +
+    g_d_m[gm - 1];
+  let jy = -1595 + 33 * Math.floor(days / 12053);
+  days %= 12053;
+  jy += 4 * Math.floor(days / 1461);
+  days %= 1461;
+  if (days > 365) {
+    jy += Math.floor((days - 1) / 365);
+    days = (days - 1) % 365;
+  }
+  const jm = days < 186 ? 1 + Math.floor(days / 31) : 7 + Math.floor((days - 186) / 30);
+  const jd = 1 + (days < 186 ? days % 31 : (days - 186) % 30);
+  return { jy, jm, jd };
+}
+
+export function jalaliToGregorian(jy: number, jm: number, jd: number): { gy: number; gm: number; gd: number } {
+  let jy2 = jy + 1595;
+  let days =
+    -355668 +
+    365 * jy2 +
+    Math.floor(jy2 / 33) * 8 +
+    Math.floor(((jy2 % 33) + 3) / 4) +
+    jd +
+    (jm < 7 ? (jm - 1) * 31 : (jm - 7) * 30 + 186);
+  let gy = 400 * Math.floor(days / 146097);
+  days %= 146097;
+  if (days > 36524) {
+    gy += 100 * Math.floor(--days / 36524);
+    days %= 36524;
+    if (days >= 365) days++;
+  }
+  gy += 4 * Math.floor(days / 1461);
+  days %= 1461;
+  if (days > 365) {
+    gy += Math.floor((days - 1) / 365);
+    days = (days - 1) % 365;
+  }
+  let gd = days + 1;
+  const sal_a = [0, 31, (gy % 4 === 0 && gy % 100 !== 0) || gy % 400 === 0 ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  let gm = 0;
+  for (gm = 1; gm <= 12 && gd > sal_a[gm]; gm++) {
+    gd -= sal_a[gm];
+  }
+  return { gy, gm, gd };
+}
+
+function pad2(n: number): string {
+  return String(Math.trunc(n)).padStart(2, '0');
+}
+
+function isValidJalaliYmd(y: number, m: number, d: number): boolean {
+  if (!Number.isInteger(y) || !Number.isInteger(m) || !Number.isInteger(d)) return false;
+  if (y < 1350 || y > 1499) return false;
+  if (m < 1 || m > 12) return false;
+  const maxDay = m <= 6 ? 31 : m <= 11 ? 30 : 30;
+  return d >= 1 && d <= maxDay;
+}
+
+function isValidGregorianYmd(y: number, m: number, d: number): boolean {
+  if (!Number.isInteger(y) || !Number.isInteger(m) || !Number.isInteger(d)) return false;
+  if (y < 1990 || y > 2100) return false;
+  if (m < 1 || m > 12) return false;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+}
+
+export function normalizeDigitsToAscii(input: unknown): string {
+  return String(input ?? '')
+    .replace(/[۰-۹]/g, (c) => String(c.charCodeAt(0) - 0x06f0))
+    .replace(/[٠-٩]/g, (c) => String(c.charCodeAt(0) - 0x0660))
+    .trim();
+}
+
+export function normalizeSamanText(input: unknown): string {
+  return normalizeDigitsToAscii(input)
+    .replace(/ي/g, 'ی')
+    .replace(/ك/g, 'ک')
+    .replace(/\u200c/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function normalizeSamanAccountingCode(input: unknown): string {
+  return normalizeDigitsToAscii(input)
+    .replace(/[\s\-_./]/g, '')
+    .toUpperCase();
+}
+
+/**
+ * Parses `radif.Date` safely without guessing.
+ * - Preserves raw value always.
+ * - Accepts unambiguous 8-digit Jalali (13900101..14991230), 8-digit Gregorian (19900101..21001231),
+ *   slash/dash Jalali (1404/01/15), ISO Gregorian (2025-03-21), or explicit OLE serial date
+ *   when `formatHint === 'ole_serial'`.
+ * - Any ambiguous numeric format (e.g. 6-digit YYMMDD or unknown integer) is preserved raw and
+ *   marked `confidence: 'uncertain'` so the record is flagged `needs_review`.
+ */
+export function parseSamanRadifDate(
+  rawValue: unknown,
+  formatHint: SamanDateFormatHint = 'auto'
+): SamanParsedDateResult {
+  const rawStr = normalizeDigitsToAscii(rawValue);
+  if (!rawStr) {
+    return {
+      rawDate: '',
+      jalaliDate: null,
+      jalaliYear: null,
+      jalaliMonth: null,
+      jalaliDay: null,
+      gregorianDate: null,
+      confidence: 'missing',
+      detectedFormat: 'empty',
+      warningFa: 'تاریخ ردیف در فایل Saman خالی است.',
+    };
+  }
+
+  // 1. Slash or dash Jalali: 1404/01/15 or 1404-1-5
+  const jalaliSlash = rawStr.match(/^(1[34]\d{2})[/\-](\d{1,2})[/\-](\d{1,2})$/);
+  if (jalaliSlash) {
+    const jy = Number(jalaliSlash[1]);
+    const jm = Number(jalaliSlash[2]);
+    const jd = Number(jalaliSlash[3]);
+    if (isValidJalaliYmd(jy, jm, jd)) {
+      const g = jalaliToGregorian(jy, jm, jd);
+      return {
+        rawDate: rawStr,
+        jalaliDate: `${jy}/${pad2(jm)}/${pad2(jd)}`,
+        jalaliYear: jy,
+        jalaliMonth: jm,
+        jalaliDay: jd,
+        gregorianDate: `${g.gy}-${pad2(g.gm)}-${pad2(g.gd)}`,
+        confidence: 'verified',
+        detectedFormat: 'jalali_slash',
+      };
+    }
+  }
+
+  // 2. ISO Gregorian string: 2025-03-21 or 2025-03-21T00:00:00
+  const isoGreg = rawStr.match(/^(20\d{2}|19\d{2})-(\d{1,2})-(\d{1,2})(?:[T\s].*)?$/);
+  if (isoGreg) {
+    const gy = Number(isoGreg[1]);
+    const gm = Number(isoGreg[2]);
+    const gd = Number(isoGreg[3]);
+    if (isValidGregorianYmd(gy, gm, gd)) {
+      const j = gregorianToJalali(gy, gm, gd);
+      return {
+        rawDate: rawStr,
+        jalaliDate: `${j.jy}/${pad2(j.jm)}/${pad2(j.jd)}`,
+        jalaliYear: j.jy,
+        jalaliMonth: j.jm,
+        jalaliDay: j.jd,
+        gregorianDate: `${gy}-${pad2(gm)}-${pad2(gd)}`,
+        confidence: 'verified',
+        detectedFormat: 'gregorian_iso',
+      };
+    }
+  }
+
+  // 3. Pure numeric value (most common for Saman `radif.Date`)
+  if (/^\d+(?:\.\d+)?$/.test(rawStr)) {
+    const numVal = Number(rawStr);
+    const intStr = String(Math.trunc(numVal));
+
+    // 3a. 8-digit integer YYYYMMDD
+    if (intStr.length === 8 && Number.isInteger(numVal)) {
+      const y = Number(intStr.slice(0, 4));
+      const m = Number(intStr.slice(4, 6));
+      const d = Number(intStr.slice(6, 8));
+
+      if ((formatHint === 'auto' || formatHint === 'jalali_yyyymmdd') && isValidJalaliYmd(y, m, d)) {
+        const g = jalaliToGregorian(y, m, d);
+        return {
+          rawDate: rawStr,
+          jalaliDate: `${y}/${pad2(m)}/${pad2(d)}`,
+          jalaliYear: y,
+          jalaliMonth: m,
+          jalaliDay: d,
+          gregorianDate: `${g.gy}-${pad2(g.gm)}-${pad2(g.gd)}`,
+          confidence: 'verified',
+          detectedFormat: 'jalali_yyyymmdd',
+        };
+      }
+
+      if ((formatHint === 'auto' || formatHint === 'gregorian_yyyymmdd') && isValidGregorianYmd(y, m, d)) {
+        const j = gregorianToJalali(y, m, d);
+        return {
+          rawDate: rawStr,
+          jalaliDate: `${j.jy}/${pad2(j.jm)}/${pad2(j.jd)}`,
+          jalaliYear: j.jy,
+          jalaliMonth: j.jm,
+          jalaliDay: j.jd,
+          gregorianDate: `${y}-${pad2(m)}-${pad2(d)}`,
+          confidence: 'verified',
+          detectedFormat: 'gregorian_yyyymmdd',
+        };
+      }
+    }
+
+    // 3b. Access/OLE Automation Serial Date (days since 1899-12-30) — ONLY when explicitly configured
+    if (formatHint === 'ole_serial' && numVal >= 36526 && numVal <= 65000) {
+      const oleEpochMs = Date.UTC(1899, 11, 30);
+      const dt = new Date(oleEpochMs + Math.floor(numVal) * 86_400_000);
+      const gy = dt.getUTCFullYear();
+      const gm = dt.getUTCMonth() + 1;
+      const gd = dt.getUTCDate();
+      if (isValidGregorianYmd(gy, gm, gd)) {
+        const j = gregorianToJalali(gy, gm, gd);
+        return {
+          rawDate: rawStr,
+          jalaliDate: `${j.jy}/${pad2(j.jm)}/${pad2(j.jd)}`,
+          jalaliYear: j.jy,
+          jalaliMonth: j.jm,
+          jalaliDay: j.jd,
+          gregorianDate: `${gy}-${pad2(gm)}-${pad2(gd)}`,
+          confidence: 'verified',
+          detectedFormat: 'ole_serial',
+        };
+      }
+    }
+
+    return {
+      rawDate: rawStr,
+      jalaliDate: null,
+      jalaliYear: null,
+      jalaliMonth: null,
+      jalaliDay: null,
+      gregorianDate: null,
+      confidence: 'uncertain',
+      detectedFormat: `numeric_${intStr.length}d`,
+      warningFa: `قالب عددی تاریخ Saman (${rawStr}) قطعی نبود؛ تاریخ خام حفظ و رکورد برای بررسی علامت‌گذاری شد.`,
+    };
+  }
+
+  return {
+    rawDate: rawStr,
+    jalaliDate: null,
+    jalaliYear: null,
+    jalaliMonth: null,
+    jalaliDay: null,
+    gregorianDate: null,
+    confidence: 'uncertain',
+    detectedFormat: 'unknown',
+    warningFa: `قالب تاریخ Saman (${rawStr}) قابل تشخیص قطعی نبود؛ تاریخ خام حفظ و رکورد نیازمند بررسی است.`,
+  };
+}
+
+/**
+ * Compares two verified Jalali dates (YYYY/MM/DD) lexicographically.
+ * Returns -1 if a < b, 0 if a === b, 1 if a > b, or null if either is invalid.
+ */
+export function compareJalaliDates(a?: string | null, b?: string | null): number | null {
+  const na = normalizeJalaliDateString(a);
+  const nb = normalizeJalaliDateString(b);
+  if (!na || !nb) return null;
+  if (na < nb) return -1;
+  if (na > nb) return 1;
+  return 0;
+}
+
+export function normalizeJalaliDateString(input?: string | null): string | null {
+  if (!input) return null;
+  const s = normalizeDigitsToAscii(input);
+  const m = s.match(/^(1[34]\d{2})[/\-](\d{1,2})[/\-](\d{1,2})$/);
+  if (!m) return null;
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  if (!isValidJalaliYmd(y, mo, d)) return null;
+  return `${y}/${pad2(mo)}/${pad2(d)}`;
+}
+
+/**
+ * Checks whether `sanad.temporary` indicates a temporary (non-final) document.
+ * Preserves raw value elsewhere; returns true when temporary.
+ */
+export function isSamanTemporaryDoc(rawTemporary: unknown): boolean {
+  if (rawTemporary === true) return true;
+  if (rawTemporary === false || rawTemporary === null || rawTemporary === undefined) return false;
+  if (typeof rawTemporary === 'number') return rawTemporary !== 0;
+  const s = normalizeSamanText(rawTemporary).toLowerCase();
+  if (!s || s === '0' || s === 'false' || s === 'no' || s === 'دائم' || s === 'قطعی') return false;
+  return s === '1' || s === '-1' || s === 'true' || s === 'yes' || s.includes('موقت') || s.includes('temp');
+}
+
+/**
+ * Detects direct purchase document via `sanad.ref` starting with `-خ` (e.g., `-خ44398`).
+ */
+export function parseSamanPurchaseRef(rawRef: unknown): {
+  isPurchaseRef: boolean;
+  rawRef: string;
+  purchaseNumber: string | null;
+} {
+  const raw = normalizeDigitsToAscii(rawRef).trim();
+  if (!raw) return { isPurchaseRef: false, rawRef: '', purchaseNumber: null };
+  // Match leading `-خ` (accepting Arabic/Persian dash variants and optional spaces)
+  const match = raw.match(/^[-‐‑–—]\s*خ\s*(.*)$/);
+  if (!match) {
+    return { isPurchaseRef: false, rawRef: raw, purchaseNumber: null };
+  }
+  const rest = (match[1] || '').trim();
+  const numMatch = rest.match(/^\d+/);
+  return {
+    isPurchaseRef: true,
+    rawRef: raw,
+    purchaseNumber: numMatch ? numMatch[0] : rest || null,
+  };
+}
+
+/**
+ * Raw payload shapes sent by the Windows Saman Agent (strictly whitelisted columns — NEVER SELECT *).
+ */
+export interface SamanRawSanad {
+  Code: string | number;
+  number?: string | number | null;
+  temporary?: boolean | number | string | null;
+  ref?: string | null;
+  flags?: string | number | null;
+  ref2?: string | null;
+  ref3?: string | null;
+}
+
+export interface SamanRawRadif {
+  Serial: string | number;
+  Code: string | number; // FK -> sanad.Code
+  Gorooh?: number | string | null;
+  Kol?: number | string | null;
+  Moin?: number | string | null;
+  Id?: number | string | null; // FK -> tafsili.id
+  Sum?: number | string | null;
+  Date?: number | string | null;
+  Sharh?: string | null;
+  Rate?: number | string | null;
+  Count?: number | string | null;
+  Rtype?: number | string | null;
+  Unit?: number | string | null;
+  Anbar?: number | string | null;
+  Link?: number | string | null;
+  Cref?: string | number | null;
+  Cpre?: string | number | null;
+  Cnext?: string | number | null;
+  Count1?: number | string | null;
+  Unit1?: number | string | null;
+  T2?: string | number | null;
+  T3?: string | number | null;
+  Sum2?: number | string | null;
+}
+
+export interface SamanRawTafsili {
+  id: string | number;
+  code?: string | number | null;
+  name?: string | null;
+}
+
+export interface SamanRawInventory {
+  Code: string | number;
+  buyPrice?: number | string | null; // قيمت_خريد
+  fee?: number | string | null; // في
+  lastFee?: number | string | null; // آخرين_في
+  unit?: string | number | null; // واحد
+  unit2?: string | number | null; // واحد2
+  netWeight?: number | string | null; // وزن خالص
+  foroosh?: number | string | null; // Foroosh
+  shomaresh?: number | string | null; // شمارش
+}
+
+export interface SamanRawUnit {
+  type?: string | number | null;
+  Title?: string | null;
+  value?: number | string | null;
+}
+
+export interface SamanIngestBatchPayload {
+  installationId: string;
+  batchId: string;
+  sourceFilePath?: string;
+  dateFormatHint?: SamanDateFormatHint;
+  sanad: SamanRawSanad[];
+  radif: SamanRawRadif[];
+  tafsili?: SamanRawTafsili[];
+  inventory?: SamanRawInventory[];
+  units?: SamanRawUnit[];
+  checkpoint?: {
+    lastSanadCode?: string;
+    lastRadifSerial?: string;
+    entityType?: string;
+  };
+}
+
+export interface SamanAgentRecord {
+  id: string;
+  installationId: string;
+  label: string;
+  branchId: string | null;
+  branchName: string | null;
+  branchConfirmed: boolean;
+  branchConfirmedBy: string | null;
+  branchConfirmedAt: string | null;
+  periodId: string | null;
+  periodName: string | null;
+  periodStartDate: string | null;
+  periodEndDate: string | null;
+  dateFormatHint: SamanDateFormatHint;
+  sdaFilePath: string;
+  isActive: boolean;
+  isPaused: boolean;
+  pendingCommand: 'sync_now' | 'test_connection' | 'pause' | 'resume' | null;
+  pendingCommandAt: string | null;
+  apiKeyPrefix: string;
+  apiKeyRotatedAt: string | null;
+  lastHeartbeatAt: string | null;
+  lastSyncSuccessAt: string | null;
+  lastSyncError: string | null;
+  driverInfo: string | null;
+  agentVersion: string | null;
+  machineName: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SamanStagingRow {
+  id: number;
+  source: 'saman';
+  installationId: string;
+  branchId: string;
+  periodId: string;
+  entityType: SamanEntityType;
+  uniqueSourceKey: string;
+  sanadCode: string;
+  sanadNumber: string | null;
+  sanadRef: string | null;
+  purchaseNumber: string | null;
+  sanadTemporaryRaw: string | null;
+  isTemporary: boolean;
+  sanadFlagsRaw: string | null;
+  radifSerial: string;
+  gorooh: number | null;
+  kol: number | null;
+  moin: number | null;
+  tafsiliId: string | null;
+  tafsiliCode: string | null;
+  tafsiliName: string | null;
+  supplierTafsiliId: string | null;
+  supplierCode: string | null;
+  supplierName: string | null;
+  supplierAmbiguous: boolean;
+  matchedErpEntityType: 'item' | 'product' | null;
+  matchedErpEntityId: string | null;
+  matchedErpEntityName: string | null;
+  matchedErpSupplierId: string | null;
+  matchedErpSupplierName: string | null;
+  rawDate: string | null;
+  jalaliDate: string | null;
+  jalaliYear: number | null;
+  jalaliMonth: number | null;
+  dateConfidence: SamanDateConfidence;
+  quantity: number | null; // radif.Count
+  amountRial: number | null; // radif.Sum (Rial)
+  unitPriceRial: number | null; // Sum / Count (Rial)
+  unitLabel: string | null; // display only, no conversion
+  rtypeRaw: string | null;
+  sharh: string | null;
+  anbar: string | null;
+  sourceHash: string;
+  revisionCount: number;
+  status: SamanStagingStatus;
+  reviewReasons: string[];
+  approvedBy: string | null;
+  approvedAt: string | null;
+  transferResult: string | null;
+  transferError: string | null;
+  receivedAt: string;
+  updatedAt: string;
+}
+
+export interface SamanPriceProposal {
+  stagingId: number;
+  entityType: 'purchase_raw_material' | 'purchase_finished_product';
+  erpTargetType: 'item' | 'product';
+  erpTargetId: string;
+  erpTargetName: string;
+  erpAccountId: string;
+  erpSupplyType?: 'produced' | 'resale' | 'repackaged' | null;
+  linkedItemId?: string | null;
+  currentErpPriceRial: number;
+  currentErpPriceDate: string | null;
+  proposedPriceRial: number;
+  diffRial: number;
+  diffPercent: number | null;
+  jalaliDate: string | null;
+  periodId: string;
+  sanadCode: string;
+  radifSerial: string;
+  purchaseNumber: string | null;
+  sanadRef: string | null;
+  supplierCode: string | null;
+  supplierName: string | null;
+  quantity: number;
+  amountRial: number;
+  unitLabel: string | null;
+  isOlderThanCurrent: boolean;
+  warnings: string[];
+  canAutoApproveCleanly: boolean;
+}
+
+export interface SamanPriceHistoryRecord {
+  id: number;
+  source: 'saman';
+  branchId: string;
+  periodId: string;
+  erpTargetType: 'item' | 'product';
+  erpTargetId: string;
+  erpTargetName: string | null;
+  erpAccountId: string | null;
+  itemKind: 'raw_material' | 'purchased_product';
+  unitPriceRial: number;
+  purchaseDateJalali: string | null;
+  jalaliYear: number | null;
+  jalaliMonth: number | null;
+  sanadCode: string;
+  radifSerial: string;
+  purchaseNumber: string | null;
+  sanadRef: string | null;
+  supplierCode: string | null;
+  supplierName: string | null;
+  matchedErpSupplierId: string | null;
+  quantity: number;
+  amountRial: number;
+  unitLabel: string | null;
+  appliedToCurrentPrice: boolean;
+  approvedBy: string;
+  approvedAt: string;
+  sourceStatus: string;
+  notes: string | null;
+}
+
+export interface SamanMonthlyCogsPriceEntry {
+  erpTargetType: 'item' | 'product';
+  erpTargetId: string;
+  erpAccountId: string | null;
+  weightedAvgPriceRial: number;
+  totalAmountRial: number;
+  totalQuantity: number;
+  purchaseCount: number;
+  sourceMode: 'monthly_weighted_avg' | 'carried_forward';
+  sourceJalaliYear: number | null;
+  sourceJalaliMonth: number | null;
+  lastPurchaseDateJalali: string | null;
+  lastSupplierName: string | null;
+}
+
+export interface SamanAuditLogEntry {
+  id: number;
+  source: 'saman';
+  installationId: string | null;
+  branchId: string | null;
+  periodId: string | null;
+  action: string;
+  actorUsername: string;
+  actorFullName: string | null;
+  sanadCode: string | null;
+  sanadRef: string | null;
+  entityType: string | null;
+  status: 'success' | 'warning' | 'error';
+  message: string;
+  details: Record<string, unknown> | null;
+  createdAt: string;
+}

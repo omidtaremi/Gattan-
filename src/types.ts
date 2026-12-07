@@ -130,6 +130,7 @@ export interface SupplierBankAccount {
 export interface Supplier {
   id: string;
   periodId: string;
+  accountingCode?: string; // کد تفصیلی / حسابداری تأمین‌کننده (جهت تطبیق قطعی با حسابداری Saman)
   name: string;
   phone: string;
   address: string;
@@ -189,6 +190,8 @@ export interface Customer {
   mobileVerified?: boolean;
   /** تاریخ تایید شماره موبایل */
   verifiedAt?: string;
+  /** جنسیت مشتری (مرد / زن) */
+  gender?: 'مرد' | 'زن' | '';
   /** تاریخ تولد شمسی (مثال: 1370/05/15) */
   birthdayJalali?: string;
   /** تایید دریافت پیامک اطلاع‌رسانی و تخفیف */

@@ -18,6 +18,7 @@ export type SystemTabId =
   | 'digital_menu'
   | 'online_store'
   | 'sepidar_pos'
+  | 'saman_accounting'
   | 'cloud_sync';
 
 export interface SystemSubTabDefinition {
@@ -180,6 +181,19 @@ export const SYSTEM_TABS: SystemTabDefinition[] = [
       { id: 'operations_logs', label: 'گزارش عملیات، خطاها و مغایرت‌ها' },
       { id: 'monthly_report', label: 'گزارش ماهانه تطبیق فروش' },
       { id: 'transfer_history', label: 'سابقه تأییدها و انتقال به ERP' },
+    ],
+  },
+  {
+    id: 'saman_accounting',
+    label: 'مدیریت اطلاعات حسابداری Saman',
+    subTabs: [
+      { id: 'overview', label: 'وضعیت اتصال و کنترل سرویس' },
+      { id: 'matching', label: 'صف تطبیق کالا، محصول و تأمین‌کننده' },
+      { id: 'purchases', label: 'گزارش خرید مستقیم (۱۱۲ و ۱۱۴)' },
+      { id: 'price_approval', label: 'پیش‌نمایش و تأیید قیمت خرید' },
+      { id: 'expenses', label: 'گزارش جداگانه هزینه‌ها (گروه ۱۲)' },
+      { id: 'transfer_prep', label: 'آماده‌سازی انتقال به ERP (فاز بعد)' },
+      { id: 'logs', label: 'تاریخچه عملیات و خطاها' },
     ],
   },
   {

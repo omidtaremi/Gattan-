@@ -57,14 +57,16 @@ import {
 } from '../utils/tableIoUtils';
 
 const SalesAnalysisDashboard = lazy(() => import('./SalesAnalysisDashboard'));
+import { PurchasePriceHistorySection } from './saman/PurchasePriceHistorySection';
 
 interface SalesManagementProps {
   db: AppDatabase;
   onUpdateDb: (updated: AppDatabase) => void;
   activePeriodId: string;
+  activeBranchId?: string;
 }
 
-export default function SalesManagement({ db, onUpdateDb, activePeriodId }: SalesManagementProps) {
+export default function SalesManagement({ db, onUpdateDb, activePeriodId, activeBranchId }: SalesManagementProps) {
   const [activeTab, setActiveTab] = useState<'products' | 'categories' | 'packaging' | 'barcodes' | 'records' | 'analysis' | 'shelf_tags'>('products');
 
   const [showCopyModal, setShowCopyModal] = useState(false);
@@ -4846,6 +4848,18 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId }: Sale
                 </button>
               </div>
             </form>
+
+            {editingProduct && (
+              <div className="pt-4 border-t border-slate-800/80">
+                <PurchasePriceHistorySection
+                  targetType="product"
+                  targetId={editingProduct.id}
+                  targetName={editingProduct.name}
+                  periodId={activePeriodId}
+                  branchId={activeBranchId}
+                />
+              </div>
+            )}
           </div>
           )}
 

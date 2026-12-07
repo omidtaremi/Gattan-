@@ -100,7 +100,8 @@ export default function SupplierManagement({ db, onUpdateDb, activePeriodId }: S
         const matches =
           matchPersianString(s.name, searchQuery) ||
           matchPersianString(s.phone, searchQuery) ||
-          matchPersianString(s.address, searchQuery);
+          matchPersianString(s.address, searchQuery) ||
+          matchPersianString(s.accountingCode || '', searchQuery);
         if (!matches) return false;
       }
       if (statusFilter === 'active' && !s.isActive) return false;
@@ -128,6 +129,7 @@ export default function SupplierManagement({ db, onUpdateDb, activePeriodId }: S
 
   // --- SUPPLIER STATE BUILDERS ---
   const [supName, setSupName] = useState('');
+  const [supAccountingCode, setSupAccountingCode] = useState('');
   const [supPhone, setSupPhone] = useState('');
   const [supAddress, setSupAddress] = useState('');
   const [supActive, setSupActive] = useState(true);
@@ -194,6 +196,7 @@ export default function SupplierManagement({ db, onUpdateDb, activePeriodId }: S
       ? {
           ...editingSupplier!,
           name: supName.trim(),
+          accountingCode: supAccountingCode.trim() || undefined,
           phone: supPhone.trim(),
           address: supAddress.trim(),
           isActive: supActive,
@@ -204,6 +207,7 @@ export default function SupplierManagement({ db, onUpdateDb, activePeriodId }: S
           id: nextSimpleId(db.suppliers || [], 'sup'),
           periodId: activePeriodId,
           name: supName.trim(),
+          accountingCode: supAccountingCode.trim() || undefined,
           phone: supPhone.trim(),
           address: supAddress.trim(),
           isActive: supActive,
@@ -228,6 +232,7 @@ export default function SupplierManagement({ db, onUpdateDb, activePeriodId }: S
 
     // Reset Form states
     setSupName('');
+    setSupAccountingCode('');
     setSupPhone('');
     setSupAddress('');
     setSupActive(true);
@@ -240,6 +245,7 @@ export default function SupplierManagement({ db, onUpdateDb, activePeriodId }: S
   const resetSupplierForm = () => {
     setEditingSupplier(null);
     setSupName('');
+    setSupAccountingCode('');
     setSupPhone('');
     setSupAddress('');
     setSupActive(true);
@@ -256,6 +262,7 @@ export default function SupplierManagement({ db, onUpdateDb, activePeriodId }: S
   const startEditSupplier = (supplier: Supplier) => {
     setEditingSupplier(supplier);
     setSupName(supplier.name);
+    setSupAccountingCode(supplier.accountingCode || '');
     setSupPhone(supplier.phone);
     setSupAddress(supplier.address);
     setSupActive(supplier.isActive);
@@ -281,6 +288,7 @@ export default function SupplierManagement({ db, onUpdateDb, activePeriodId }: S
   const exportSuppliersCSV = () => {
     const rows = searchedSuppliers.map(s => ({
       'نام تامین کننده': s.name,
+      'کد حسابداری': s.accountingCode || '',
       'تلفن تماس': s.phone || '',
       'آدرس فیزیکی': s.address || '',
       'وضعیت همکاری': s.isActive ? 'فعال' : 'غیرفعال',
@@ -295,10 +303,10 @@ export default function SupplierManagement({ db, onUpdateDb, activePeriodId }: S
 
   const downloadSampleSuppliersCSV = () => {
     downloadTemplateExcel(
-      ['نام تامین کننده', 'تلفن تماس', 'آدرس فیزیکی', 'وضعیت همکاری'],
+      ['نام تامین کننده', 'کد حسابداری', 'تلفن تماس', 'آدرس فیزیکی', 'وضعیت همکاری'],
       [
-        { 'نام تامین کننده': 'کارخانه آرد سپهر یزد', 'تلفن تماس': '03531234567', 'آدرس فیزیکی': 'یزد، شهرک صنعتی، بلوار گلستان', 'وضعیت همکاری': 'فعال' },
-        { 'نام تامین کننده': 'مجتمع صنایع قند و شکر پیروز', 'تلفن تماس': '02188887777', 'آدرس فیزیکی': 'تهران، خیابان ولیعصر، برج نیلوفر', 'وضعیت همکاری': 'فعال' }
+        { 'نام تامین کننده': 'کارخانه آرد سپهر یزد', 'کد حسابداری': '600101', 'تلفن تماس': '03531234567', 'آدرس فیزیکی': 'یزد، شهرک صنعتی، بلوار گلستان', 'وضعیت همکاری': 'فعال' },
+        { 'نام تامین کننده': 'مجتمع صنایع قند و شکر پیروز', 'کد حسابداری': '600102', 'تلفن تماس': '02188887777', 'آدرس فیزیکی': 'تهران، خیابان ولیعصر، برج نیلوفر', 'وضعیت همکاری': 'فعال' }
       ],
       'تامین‌کنندگان',
       'نمونه_تامین_کنندگان_گاتان.xlsx'
@@ -322,10 +330,12 @@ export default function SupplierManagement({ db, onUpdateDb, activePeriodId }: S
         if (updatedSuppliers.some(s => s.periodId === activePeriodId && s.name === nameVal)) return;
 
         const statusVal = pickRowField(row, ['وضعیت همکاری', 'وضعیت کلاینت فاکتور', 'وضعیت', 'status']);
+        const accCodeVal = pickRowField(row, ['کد حسابداری', 'کد تفصیلی', 'accountingCode', 'accountId']);
         const importedSupplier: Supplier = {
           id: nextSupId(),
           periodId: activePeriodId,
           name: nameVal,
+          accountingCode: accCodeVal || undefined,
           phone: pickRowField(row, ['تلفن تماس', 'تلفن', 'شماره تماس', 'phone']) || '',
           address: pickRowField(row, ['آدرس فیزیکی', 'آدرس', 'نشانی', 'address']) || 'ثبت نشده',
           isActive: statusVal.includes('غیر') ? false : true,
@@ -535,6 +545,13 @@ export default function SupplierManagement({ db, onUpdateDb, activePeriodId }: S
 
                     {/* General details */}
                     <div className="space-y-2 text-xs text-slate-400 mb-4 border-b border-slate-900 pb-3">
+                      {s.accountingCode && (
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-indigo-500/15 text-indigo-300 border border-indigo-500/25 font-mono">
+                            کد حسابداری / تفصیلی: {toPersianDigits(s.accountingCode)}
+                          </span>
+                        </div>
+                      )}
                       <div className="flex items-center gap-1.5">
                         <Phone className="h-3.5 w-3.5 text-slate-500" />
                         <span>شماره تماس: <strong className="font-bold font-mono text-slate-200">{s.phone || '-'}</strong></span>
@@ -640,17 +657,30 @@ export default function SupplierManagement({ db, onUpdateDb, activePeriodId }: S
             </div>
 
             <form onSubmit={handleSaveSupplier} className="space-y-5">
-              <div>
-                <label htmlFor="sup-name" className="block text-[10px] font-semibold text-slate-400 mb-1">نام شخص یا شرکت تامین کننده</label>
-                <input
-                  id="sup-name"
-                  type="text"
-                  className="w-full px-3 py-2.5 bg-slate-900/50 border border-slate-800 rounded-xl text-xs font-bold text-white outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 transition-all"
-                  placeholder="تولیدی جهان آرد"
-                  value={supName}
-                  onChange={(e) => setSupName(e.target.value)}
-                  required
-                />
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="sm:col-span-2">
+                  <label htmlFor="sup-name" className="block text-[10px] font-semibold text-slate-400 mb-1">نام شخص یا شرکت تامین کننده</label>
+                  <input
+                    id="sup-name"
+                    type="text"
+                    className="w-full px-3 py-2.5 bg-slate-900/50 border border-slate-800 rounded-xl text-xs font-bold text-white outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 transition-all"
+                    placeholder="تولیدی جهان آرد"
+                    value={supName}
+                    onChange={(e) => setSupName(e.target.value)}
+                    required
+                  />
+                </div>
+                <div>
+                  <label htmlFor="sup-accounting-code" className="block text-[10px] font-semibold text-slate-400 mb-1">کد حسابداری / تفصیلی (Saman)</label>
+                  <input
+                    id="sup-accounting-code"
+                    type="text"
+                    className="w-full px-3 py-2.5 bg-slate-900/50 border border-slate-800 rounded-xl text-xs font-mono text-white outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition-all"
+                    placeholder="مثلاً 600101"
+                    value={supAccountingCode}
+                    onChange={(e) => setSupAccountingCode(e.target.value)}
+                  />
+                </div>
               </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

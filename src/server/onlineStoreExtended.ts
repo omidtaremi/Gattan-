@@ -21,6 +21,7 @@ import {
   isValidGeoCoord,
   isValidIranianMobile,
   isWithinStoreHours,
+  normalizeCustomerGender,
   normalizeIranianMobile,
   type AutoDeliveryQuote,
   type CourierAvailability,
@@ -30,6 +31,7 @@ import {
   type CourierSettlementRecord,
   type CourierSettlementType,
   type CourierVehicleType,
+  type CustomerGender,
   type OnlineCourierRecord,
   type OnlineDeliveryRecord,
   type OnlineOrderRecord,
@@ -135,14 +137,16 @@ function isPlaceholderOnlineName(name: string, mobile: string): boolean {
 }
 
 function mapErpCustomerToShopProfile(customer: any, fallbackBranchId?: string): ShopCustomerProfile {
-  const mobile = normalizeIranianMobile(String(customer?.phone || ''));
+  const mobile = normalizeIranianMobile(String(customer?.phone || customer?.tel || ''));
   const rawName = String(customer?.name || '').trim();
   const fullName = isPlaceholderOnlineName(rawName, mobile) ? '' : rawName;
+  const gender = normalizeCustomerGender(customer?.gender);
   return {
     id: String(customer?.id || ''),
     mobile,
     mobileVerified: Boolean(customer?.mobileVerified ?? customer?.hasOnlineAccount ?? true),
     fullName,
+    gender,
     birthdayJalali: String(customer?.birthdayJalali || ''),
     defaultBranchId: customer?.defaultBranchId || fallbackBranchId || undefined,
     savedAddresses: sanitizeSavedAddresses(customer?.addresses),
@@ -331,6 +335,7 @@ export async function verifyCustomerOtp(params: {
   mobile: string;
   code: string;
   fullName?: string;
+  gender?: string;
   birthdayJalali?: string;
   defaultBranchId?: string;
   marketingSmsOptIn?: boolean;
@@ -339,6 +344,7 @@ export async function verifyCustomerOtp(params: {
 }): Promise<{
   token: string;
   customer: ShopCustomerProfile;
+  isExistingCustomer: boolean;
   needsProfileCompletion: boolean;
 }> {
   const mobile = normalizeIranianMobile(params.mobile);
@@ -421,42 +427,87 @@ export async function verifyCustomerOtp(params: {
     }
   }
 
-  // 2) Directly save/update canonical ERP customer (in existing customer's branch if already registered, else current branch)
+  // 2) Deduplicate strictly by normalized mobile across ALL branches/periods:
+  //    - If customer already exists -> sign straight into existing account (NEVER create duplicate)
+  //    - If brand-new mobile and fullName not yet entered -> issue verified session and defer ERP creation
+  //      until user completes name + gender + birthday so no "مشتری آنلاین + موبایل" placeholder is created
   const existingMatch = await findCanonicalErpCustomerByMobile(mobile, syncBranch);
   const targetBranch = existingMatch?.branchId || syncBranch;
   const cleanIncomingName = String(params.fullName || '').trim().slice(0, 120);
+  const cleanIncomingGender = normalizeCustomerGender(params.gender);
   const cleanIncomingBirthday = normalizeJalaliBirthday(params.birthdayJalali);
 
-  const savedErpCustomer = await upsertCanonicalErpCustomerRecord(targetBranch, {
-    mobile,
-    name: cleanIncomingName.length >= 2 ? cleanIncomingName : undefined,
-    forceNameUpdate: cleanIncomingName.length >= 2,
-    source: 'online_store',
-    hasOnlineAccount: true,
-    mobileVerified: true,
-    verifiedAt: existingMatch?.customer?.verifiedAt || nowIso,
-    ...(cleanIncomingBirthday ? { birthdayJalali: cleanIncomingBirthday } : {}),
-    ...(params.marketingSmsOptIn !== undefined
-      ? { marketingSmsOptIn: Boolean(params.marketingSmsOptIn) }
-      : {}),
-    defaultBranchId: params.defaultBranchId || existingMatch?.customer?.defaultBranchId || targetBranch,
-  });
+  let customerProfile: ShopCustomerProfile;
+  let isExistingCustomer = false;
 
-  if (!savedErpCustomer) {
-    throw new Error('خطا در ثبت اطلاعات مشتری در سامانه. لطفاً مجدداً تلاش کنید.');
+  if (existingMatch) {
+    const existingName = String(existingMatch.customer?.name || '').trim();
+    isExistingCustomer = existingName.length >= 2 && !isPlaceholderOnlineName(existingName, mobile);
+    const savedErpCustomer = await upsertCanonicalErpCustomerRecord(targetBranch, {
+      mobile,
+      name: cleanIncomingName.length >= 2 ? cleanIncomingName : undefined,
+      forceNameUpdate: cleanIncomingName.length >= 2,
+      ...(cleanIncomingGender ? { gender: cleanIncomingGender } : {}),
+      source: 'online_store',
+      hasOnlineAccount: true,
+      mobileVerified: true,
+      verifiedAt: existingMatch.customer?.verifiedAt || nowIso,
+      ...(cleanIncomingBirthday ? { birthdayJalali: cleanIncomingBirthday } : {}),
+      ...(params.marketingSmsOptIn !== undefined
+        ? { marketingSmsOptIn: Boolean(params.marketingSmsOptIn) }
+        : {}),
+      defaultBranchId: params.defaultBranchId || existingMatch.customer?.defaultBranchId || targetBranch,
+    });
+    if (!savedErpCustomer) {
+      throw new Error('خطا در بازیابی حساب مشتری. لطفاً مجدداً تلاش کنید.');
+    }
+    customerProfile = mapErpCustomerToShopProfile(savedErpCustomer, targetBranch);
+  } else if (cleanIncomingName.length >= 2) {
+    const savedErpCustomer = await upsertCanonicalErpCustomerRecord(targetBranch, {
+      mobile,
+      name: cleanIncomingName,
+      forceNameUpdate: true,
+      ...(cleanIncomingGender ? { gender: cleanIncomingGender } : {}),
+      source: 'online_store',
+      hasOnlineAccount: true,
+      mobileVerified: true,
+      verifiedAt: nowIso,
+      ...(cleanIncomingBirthday ? { birthdayJalali: cleanIncomingBirthday } : {}),
+      ...(params.marketingSmsOptIn !== undefined
+        ? { marketingSmsOptIn: Boolean(params.marketingSmsOptIn) }
+        : {}),
+      defaultBranchId: params.defaultBranchId || targetBranch,
+    });
+    if (!savedErpCustomer) {
+      throw new Error('خطا در ثبت اطلاعات مشتری در سامانه. لطفاً مجدداً تلاش کنید.');
+    }
+    customerProfile = mapErpCustomerToShopProfile(savedErpCustomer, targetBranch);
+  } else {
+    // Brand-new mobile verified via SMS; wait for complete_profile submission before inserting ERP customer
+    customerProfile = {
+      id: '',
+      mobile,
+      mobileVerified: true,
+      fullName: '',
+      gender: cleanIncomingGender,
+      birthdayJalali: cleanIncomingBirthday,
+      defaultBranchId: params.defaultBranchId || targetBranch,
+      savedAddresses: [],
+      marketingSmsOptIn: params.marketingSmsOptIn !== undefined ? Boolean(params.marketingSmsOptIn) : true,
+      verifiedAt: nowIso,
+    };
   }
 
-  const customerProfile = mapErpCustomerToShopProfile(savedErpCustomer, targetBranch);
-
-  // 3) Create secure session token bound to canonical ERP customer ID & verified mobile
+  // 3) Create secure session token bound to canonical ERP customer ID (or pending-profile) & verified mobile
   const rawToken = crypto.randomBytes(32).toString('hex');
   const tokenHash = sha256Hex(rawToken);
   const sessionExpires = new Date(now + CUSTOMER_SESSION_TTL_MS).toISOString();
+  const sessionCustomerId = customerProfile.id || 'pending-profile';
 
   if (!pool) {
     localCustomerSessions.set(tokenHash, {
       tokenHash,
-      customerId: customerProfile.id,
+      customerId: sessionCustomerId,
       mobile,
       expiresAt: now + CUSTOMER_SESSION_TTL_MS,
     });
@@ -466,7 +517,7 @@ export async function verifyCustomerOtp(params: {
        VALUES ($1,$2,$3,$4,$5,$6)`,
       [
         tokenHash,
-        customerProfile.id,
+        sessionCustomerId,
         mobile,
         sessionExpires,
         params.ipAddress || null,
@@ -475,53 +526,58 @@ export async function verifyCustomerOtp(params: {
     );
   }
 
-  // 4) Keep CRM extension in sync for marketing & segmentation
-  try {
-    invalidateCustomerReconcileCache(targetBranch);
-    const { pool: bPool } = await getReadyPool(targetBranch);
-    if (!bPool) {
-      const localStore = getLocalStore(targetBranch);
-      const prev = localStore.crmExtensions.get(mobile);
-      localStore.crmExtensions.set(mobile, {
-        branchId: targetBranch,
-        mobile,
-        customerId: customerProfile.id,
-        savedAddresses: prev?.savedAddresses || [],
-        tags: prev?.tags || [],
-        marketingSmsOptIn: customerProfile.marketingSmsOptIn,
-        acquisitionChannel: prev?.acquisitionChannel || 'online_shop',
-        birthdayJalali: customerProfile.birthdayJalali || prev?.birthdayJalali,
-        notes: prev?.notes,
-        updatedAt: nowIso,
-      });
-    } else {
-      await bPool.query(
-        `INSERT INTO crm_customer_extensions (
-           branch_id, mobile, customer_id, saved_addresses_json, tags_json,
-           marketing_sms_opt_in, marketing_consent_at, marketing_consent_source,
-           acquisition_channel, birthday_jalali, updated_at
-         ) VALUES ($1,$2,$3,'[]'::jsonb,'[]'::jsonb,$4,NOW(),'otp_signup','online_shop',$5,NOW())
-         ON CONFLICT (branch_id, mobile) DO UPDATE SET
-           customer_id = COALESCE(EXCLUDED.customer_id, crm_customer_extensions.customer_id),
-           birthday_jalali = COALESCE(NULLIF(EXCLUDED.birthday_jalali, ''), crm_customer_extensions.birthday_jalali),
-           marketing_sms_opt_in = CASE WHEN EXCLUDED.marketing_sms_opt_in THEN TRUE ELSE crm_customer_extensions.marketing_sms_opt_in END,
-           updated_at = NOW()`,
-        [
-          targetBranch,
+  // 4) Keep CRM extension in sync ONLY when canonical customer exists (prevents phantom placeholder rows)
+  if (customerProfile.id) {
+    try {
+      invalidateCustomerReconcileCache(targetBranch);
+      const { pool: bPool } = await getReadyPool(targetBranch);
+      if (!bPool) {
+        const localStore = getLocalStore(targetBranch);
+        const prev = localStore.crmExtensions.get(mobile);
+        localStore.crmExtensions.set(mobile, {
+          branchId: targetBranch,
           mobile,
-          customerProfile.id || null,
-          Boolean(customerProfile.marketingSmsOptIn),
-          customerProfile.birthdayJalali || null,
-        ]
-      );
+          customerId: customerProfile.id,
+          savedAddresses: prev?.savedAddresses || [],
+          tags: prev?.tags || [],
+          marketingSmsOptIn: customerProfile.marketingSmsOptIn,
+          acquisitionChannel: prev?.acquisitionChannel || 'online_shop',
+          birthdayJalali: customerProfile.birthdayJalali || prev?.birthdayJalali,
+          notes: prev?.notes,
+          updatedAt: nowIso,
+        });
+      } else {
+        await bPool.query(
+          `INSERT INTO crm_customer_extensions (
+             branch_id, mobile, customer_id, saved_addresses_json, tags_json,
+             marketing_sms_opt_in, marketing_consent_at, marketing_consent_source,
+             acquisition_channel, birthday_jalali, gender, updated_at
+           ) VALUES ($1,$2,$3,'[]'::jsonb,'[]'::jsonb,$4,NOW(),'otp_signup','online_shop',$5,$6,NOW())
+           ON CONFLICT (branch_id, mobile) DO UPDATE SET
+             customer_id = COALESCE(EXCLUDED.customer_id, crm_customer_extensions.customer_id),
+             birthday_jalali = COALESCE(NULLIF(EXCLUDED.birthday_jalali, ''), crm_customer_extensions.birthday_jalali),
+             gender = COALESCE(NULLIF(EXCLUDED.gender, ''), crm_customer_extensions.gender),
+             marketing_sms_opt_in = CASE WHEN EXCLUDED.marketing_sms_opt_in THEN TRUE ELSE crm_customer_extensions.marketing_sms_opt_in END,
+             updated_at = NOW()`,
+          [
+            targetBranch,
+            mobile,
+            customerProfile.id || null,
+            Boolean(customerProfile.marketingSmsOptIn),
+            customerProfile.birthdayJalali || null,
+            customerProfile.gender || null,
+          ]
+        );
+      }
+    } catch (err) {
+      console.error('[OnlineStore] verifyCustomerOtp CRM sync failed:', err);
     }
-  } catch (err) {
-    console.error('[OnlineStore] verifyCustomerOtp CRM sync failed:', err);
   }
 
   return {
     token: rawToken,
     customer: customerProfile,
+    isExistingCustomer,
     needsProfileCompletion: customerProfile.fullName.trim().length < 2,
   };
 }
@@ -556,7 +612,19 @@ export async function getAuthenticatedCustomerByToken(
   }
 
   const found = await findCanonicalErpCustomerByMobile(sessionMobile);
-  if (!found) return null;
+  if (!found) {
+    // Verified OTP session awaiting initial profile completion
+    return {
+      id: '',
+      mobile: normalizeIranianMobile(sessionMobile),
+      mobileVerified: true,
+      fullName: '',
+      gender: '',
+      birthdayJalali: '',
+      savedAddresses: [],
+      marketingSmsOptIn: true,
+    };
+  }
   return mapErpCustomerToShopProfile(found.customer, found.branchId);
 }
 
@@ -577,6 +645,7 @@ export async function updateCustomerProfile(
   mobileRaw: string,
   input: {
     fullName?: string;
+    gender?: CustomerGender | '' | string;
     birthdayJalali?: string;
     defaultBranchId?: string;
     savedAddresses?: ShopCustomerAddress[];
@@ -595,6 +664,8 @@ export async function updateCustomerProfile(
   if (cleanName !== undefined && cleanName.length < 2) {
     throw new Error('نام و نام خانوادگی باید حداقل ۲ کاراکتر باشد.');
   }
+  const cleanGender =
+    input.gender !== undefined ? normalizeCustomerGender(input.gender) : undefined;
   const cleanBirthday =
     input.birthdayJalali !== undefined
       ? normalizeJalaliBirthday(input.birthdayJalali)
@@ -602,19 +673,24 @@ export async function updateCustomerProfile(
   const cleanAddresses =
     input.savedAddresses !== undefined ? sanitizeSavedAddresses(input.savedAddresses) : undefined;
 
-  const existingMatch = await findCanonicalErpCustomerByMobile(
-    mobile,
-    activeBranchId || input.defaultBranchId || DEFAULT_BRANCH_ID
-  );
-  if (!existingMatch) {
-    throw new Error('حساب مشتری یافت نشد.');
+  const requestedBranch = activeBranchId || input.defaultBranchId || DEFAULT_BRANCH_ID;
+  const existingMatch = await findCanonicalErpCustomerByMobile(mobile, requestedBranch);
+  if (!existingMatch && (!cleanName || cleanName.length < 2)) {
+    throw new Error('برای تکمیل ثبت‌نام، وارد کردن نام و نام خانوادگی الزامی است.');
   }
 
-  const targetBranch = existingMatch.branchId;
+  let targetBranch = existingMatch?.branchId || requestedBranch;
+  if (!existingMatch && isPostgresModeActive()) {
+    try {
+      targetBranch = (await resolveBranchRecord(requestedBranch)).id;
+    } catch {
+      targetBranch = DEFAULT_BRANCH_ID;
+    }
+  }
   // Preserve any ERP-entered manual addresses that lack map coordinates so storefront edits never erase them
   let mergedSavedAddresses: Array<Record<string, any>> | undefined;
   if (cleanAddresses !== undefined) {
-    const existingRawAddresses = Array.isArray(existingMatch.customer?.addresses)
+    const existingRawAddresses = Array.isArray(existingMatch?.customer?.addresses)
       ? existingMatch.customer.addresses
       : [];
     const nonGeoErpAddresses = existingRawAddresses.filter(
@@ -630,6 +706,7 @@ export async function updateCustomerProfile(
   const savedErpCustomer = await upsertCanonicalErpCustomerRecord(targetBranch, {
     mobile,
     ...(cleanName !== undefined ? { name: cleanName, forceNameUpdate: true } : {}),
+    ...(cleanGender !== undefined ? { gender: cleanGender } : {}),
     ...(cleanBirthday !== undefined ? { birthdayJalali: cleanBirthday } : {}),
     ...(input.defaultBranchId !== undefined ? { defaultBranchId: input.defaultBranchId } : {}),
     ...(mergedSavedAddresses !== undefined
@@ -645,6 +722,7 @@ export async function updateCustomerProfile(
     source: 'online_store',
     hasOnlineAccount: true,
     mobileVerified: true,
+    verifiedAt: existingMatch?.customer?.verifiedAt || nowIso,
   });
 
   if (!savedErpCustomer) {
@@ -652,6 +730,27 @@ export async function updateCustomerProfile(
   }
 
   const updated = mapErpCustomerToShopProfile(savedErpCustomer, targetBranch);
+
+  // Bind any pending OTP sessions for this mobile to the newly created canonical ERP customer ID
+  if (!existingMatch && updated.id) {
+    try {
+      const { pool: authPool } = await getAuthPool();
+      if (authPool) {
+        await authPool.query(
+          `UPDATE online_customer_sessions SET customer_id = $1 WHERE mobile = $2 AND customer_id = 'pending-profile'`,
+          [updated.id, mobile]
+        );
+      } else {
+        for (const sess of localCustomerSessions.values()) {
+          if (sess.mobile === mobile && sess.customerId === 'pending-profile') {
+            sess.customerId = updated.id;
+          }
+        }
+      }
+    } catch {
+      // non-fatal
+    }
+  }
 
   // Sync CRM extension cleanly for the active/customer branch
   try {
@@ -683,13 +782,14 @@ export async function updateCustomerProfile(
         `INSERT INTO crm_customer_extensions (
            branch_id, mobile, customer_id, saved_addresses_json,
            marketing_sms_opt_in, marketing_consent_at, marketing_consent_source,
-           acquisition_channel, birthday_jalali, updated_at
-         ) VALUES ($1,$2,$3,$4::jsonb,$5,NOW(),'customer_profile','online_shop',$6,NOW())
+           acquisition_channel, birthday_jalali, gender, updated_at
+         ) VALUES ($1,$2,$3,$4::jsonb,$5,NOW(),'customer_profile','online_shop',$6,$7,NOW())
          ON CONFLICT (branch_id, mobile) DO UPDATE SET
            customer_id = COALESCE(EXCLUDED.customer_id, crm_customer_extensions.customer_id),
            saved_addresses_json = EXCLUDED.saved_addresses_json,
            marketing_sms_opt_in = EXCLUDED.marketing_sms_opt_in,
            birthday_jalali = CASE WHEN LENGTH(COALESCE(EXCLUDED.birthday_jalali,'')) >= 8 THEN EXCLUDED.birthday_jalali ELSE crm_customer_extensions.birthday_jalali END,
+           gender = COALESCE(NULLIF(EXCLUDED.gender, ''), crm_customer_extensions.gender),
            updated_at = NOW()`,
         [
           targetBranch,
@@ -698,6 +798,7 @@ export async function updateCustomerProfile(
           JSON.stringify(updated.savedAddresses),
           updated.marketingSmsOptIn,
           updated.birthdayJalali || null,
+          updated.gender || null,
         ]
       );
     }

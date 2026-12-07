@@ -79,6 +79,7 @@ import {
 } from './src/server/printQueue.ts';
 import { mountOnlineStoreRoutes } from './src/server/onlineStoreRoutes.ts';
 import { mountSepidarPosRoutes } from './src/server/sepidarPosRoutes.ts';
+import { mountSamanRoutes } from './src/server/samanRoutes.ts';
 import { reconcileOnlineStoreCustomersInErp } from './src/server/onlineStoreRepo.ts';
 
 interface AuthenticatedRequest extends Request {
@@ -1406,6 +1407,14 @@ async function startServer() {
 
   // 4f. Sepidar POS (DbDasht_data) Windows Agent & Isolated Staging Integration
   mountSepidarPosRoutes(app, {
+    requireAuth,
+    requireAdmin,
+    requireBranchAccess,
+    extractBranchId,
+  });
+
+  // 4g. Saman Accounting (.sda) Independent Windows Agent & Isolated Staging Integration
+  mountSamanRoutes(app, {
     requireAuth,
     requireAdmin,
     requireBranchAccess,

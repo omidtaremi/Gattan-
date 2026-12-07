@@ -54,6 +54,9 @@ const OnlineChannelsHub = lazy(() => import('./components/OnlineChannelsHub'));
 const SepidarPosManagement = lazy(() =>
   import('./components/SepidarPosManagement').then((m) => ({ default: m.SepidarPosManagement }))
 );
+const SamanManagement = lazy(() =>
+  import('./components/SamanManagement').then((m) => ({ default: m.SamanManagement }))
+);
 import {
   canAccessTab,
   getFirstAllowedTab,
@@ -2487,6 +2490,7 @@ function ErpApplication({
     { id: 'dibal_scale', label: 'مدیریت ترازوی دیبال (Dibal M-525)', shortLabel: 'ترازوی دیبال', icon: <Scale className="h-4.5 w-4.5 shrink-0" /> },
     { id: 'online_store', label: 'فروش و منوی آنلاین', shortLabel: 'فروش و منوی آنلاین', icon: <ShoppingBag className="h-4.5 w-4.5 text-amber-400 shrink-0" /> },
     { id: 'sepidar_pos', label: 'مدیریت سرویس صندوق سپیدار', shortLabel: 'سرویس صندوق سپیدار', icon: <Database className="h-4.5 w-4.5 text-cyan-400 shrink-0" /> },
+    { id: 'saman_accounting', label: 'مدیریت اطلاعات حسابداری Saman', shortLabel: 'حسابداری Saman', icon: <HardDrive className="h-4.5 w-4.5 text-indigo-400 shrink-0" /> },
     { id: 'cloud_sync', label: 'دیتابیس، کاربران و PostgreSQL', shortLabel: 'دیتابیس و کاربران', icon: <Server className="h-4.5 w-4.5 text-emerald-400 shrink-0" /> },
   ];
 
@@ -3149,7 +3153,8 @@ function ErpApplication({
             <ItemManagement 
               db={db} 
               onUpdateDb={handleUpdateDatabase} 
-              activePeriodId={activePeriodId} 
+              activePeriodId={activePeriodId}
+              activeBranchId={activeBranchId}
             />
           )}
 
@@ -3177,7 +3182,8 @@ function ErpApplication({
             <SalesManagement 
               db={db} 
               onUpdateDb={handleUpdateDatabase} 
-              activePeriodId={activePeriodId} 
+              activePeriodId={activePeriodId}
+              activeBranchId={activeBranchId}
             />
           )}
 
@@ -3186,7 +3192,8 @@ function ErpApplication({
             <CogsManagement 
               db={db} 
               onUpdateDb={handleUpdateDatabase} 
-              activePeriodId={activePeriodId} 
+              activePeriodId={activePeriodId}
+              activeBranchId={activeBranchId}
             />
           )}
 
@@ -3271,6 +3278,21 @@ function ErpApplication({
           {/* Isolated Sepidar POS (DbDasht_data) Service & Staging Module */}
           {activeTab === 'sepidar_pos' && db && (
             <SepidarPosManagement
+              currentUser={currentUser}
+              branches={branches}
+              activeBranchId={activeBranchId}
+              periods={db.periods || []}
+              activePeriodId={activePeriodId}
+              serverMode={serverMode}
+              onRefreshFromServer={handleRefreshStatusAndPull}
+            />
+          )}
+
+          {/* Isolated Saman Accounting (.sda) Service, Staging, Price Approval & Expense Reports Module */}
+          {activeTab === 'saman_accounting' && db && (
+            <SamanManagement
+              db={db}
+              onUpdateDb={handleUpdateDatabase}
               currentUser={currentUser}
               branches={branches}
               activeBranchId={activeBranchId}

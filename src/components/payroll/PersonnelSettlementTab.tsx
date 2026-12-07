@@ -4991,26 +4991,45 @@ export default function PersonnelSettlementTab({
                               (s.totalUsedLeaveHours ?? (s.totalUsedLeaveDays || 0) * 8) * 60
                             );
                       return (
-                        <table className="w-full border-collapse border-2 border-black text-[8px] text-black">
+                        <table className="settlement-monthly-table w-full table-fixed border-collapse border-2 border-black text-[7px] text-black tabular-nums">
+                          <colgroup>
+                            <col style={{ width: '6.4%' }} />
+                            <col style={{ width: '3.3%' }} />
+                            <col style={{ width: '4.4%' }} />
+                            <col style={{ width: '6.5%' }} />
+                            <col style={{ width: '5.6%' }} />
+                            <col style={{ width: '5.4%' }} />
+                            <col style={{ width: '5.3%' }} />
+                            <col style={{ width: '5.1%' }} />
+                            <col style={{ width: '5.3%' }} />
+                            <col style={{ width: '6.4%' }} />
+                            <col style={{ width: '5.9%' }} />
+                            <col style={{ width: '5.9%' }} />
+                            <col style={{ width: '7.0%' }} />
+                            <col style={{ width: '7.0%' }} />
+                            <col style={{ width: '6.2%' }} />
+                            <col style={{ width: '6.5%' }} />
+                            <col style={{ width: '7.8%' }} />
+                          </colgroup>
                           <thead className="bg-white text-black font-black text-center border-b-2 border-black">
                             <tr>
-                              <th className="border border-black p-1">ماه</th>
-                              <th className="border border-black p-1 w-6">کارکرد</th>
-                              <th className="border border-black p-1 w-10">مرخصی استفاده شده (ساعت)</th>
-                              <th className="border border-black p-1">حقوق پایه</th>
-                              <th className="border border-black p-1">بن خواربار</th>
-                              <th className="border border-black p-1">حق مسکن</th>
-                              <th className="border border-black p-1">حق اولاد</th>
-                              <th className="border border-black p-1">حق تاهل</th>
-                              <th className="border border-black p-1">سایر مزایا</th>
-                              <th className="border border-black p-1">اضافه‌کاری</th>
-                              <th className="border border-black p-1">جمعه‌کاری</th>
-                              <th className="border border-black p-1">تعطیل‌کاری</th>
-                              <th className="border border-black p-1 font-black">ناخالص</th>
-                              <th className="border border-black p-1">مشمول بیمه</th>
-                              <th className="border border-black p-1">بیمه ۷٪</th>
-                              <th className="border border-black p-1">مالیات/تکمیلی</th>
-                              <th className="border border-black p-1 font-black">خالص ماه</th>
+                              <th className="border border-black px-0.5 py-1">ماه</th>
+                              <th className="border border-black px-0.5 py-1">کارکرد</th>
+                              <th className="border border-black px-0.5 py-1">مرخصی<br />(ساعت)</th>
+                              <th className="border border-black px-0.5 py-1">حقوق پایه</th>
+                              <th className="border border-black px-0.5 py-1">بن خواربار</th>
+                              <th className="border border-black px-0.5 py-1">حق مسکن</th>
+                              <th className="border border-black px-0.5 py-1">حق اولاد</th>
+                              <th className="border border-black px-0.5 py-1">حق تاهل</th>
+                              <th className="border border-black px-0.5 py-1">سایر مزایا</th>
+                              <th className="border border-black px-0.5 py-1">اضافه‌کاری</th>
+                              <th className="border border-black px-0.5 py-1">جمعه‌کاری</th>
+                              <th className="border border-black px-0.5 py-1">تعطیل‌کاری</th>
+                              <th className="border border-black px-0.5 py-1 font-black">ناخالص</th>
+                              <th className="border border-black px-0.5 py-1">مشمول بیمه</th>
+                              <th className="border border-black px-0.5 py-1">بیمه ۷٪</th>
+                              <th className="border border-black px-0.5 py-1">مالیات/<br />تکمیلی</th>
+                              <th className="border border-black px-0.5 py-1 font-black">خالص ماه</th>
                             </tr>
                           </thead>
                           <tbody className="text-center font-sans text-black font-bold">
@@ -5021,88 +5040,88 @@ export default function PersonnelSettlementTab({
                               const rowTaxAndSupp = (m.payrollTax || 0) + (m.supplementaryInsurance || 0);
                               return (
                                 <tr key={idx} className="bg-white">
-                                  <td className="border border-black p-1 font-sans font-black text-black">{toPersianDigits(m.monthName)}</td>
-                                  <td className="border border-black p-1 font-black text-black">{toPersianDigits(m.workedDays)}</td>
-                                  <td className="border border-black p-1 text-black whitespace-nowrap">{formatMinutesToPersianHM(getMonthlyUsedLeaveMinutes(m))}</td>
-                                  <td className="border border-black p-1 text-left text-black">{formatWithCommas(m.baseSalary)}</td>
-                                  <td className="border border-black p-1 text-left text-black">{formatWithCommas(m.foodAllowance)}</td>
-                                  <td className="border border-black p-1 text-left text-black">{formatWithCommas(m.housingAllowance)}</td>
-                                  <td className="border border-black p-1 text-left text-black">{formatWithCommas(m.childAllowance)}</td>
-                                  <td className="border border-black p-1 text-left text-black">{formatWithCommas(m.marriageAllowance)}</td>
-                                  <td className="border border-black p-1 text-left text-black">{formatWithCommas(rowOtherAllowances)}</td>
-                                  <td className="border border-black p-1 text-center text-black">
+                                  <td className="border border-black px-0.5 py-1 font-sans font-black text-black">{toPersianDigits(m.monthName)}</td>
+                                  <td className="border border-black px-0.5 py-1 font-black text-black">{toPersianDigits(m.workedDays)}</td>
+                                  <td className="border border-black px-0.5 py-1 text-black">{formatMinutesToPersianHM(getMonthlyUsedLeaveMinutes(m))}</td>
+                                  <td className="border border-black px-0.5 py-1 text-left text-black">{formatWithCommas(m.baseSalary)}</td>
+                                  <td className="border border-black px-0.5 py-1 text-left text-black">{formatWithCommas(m.foodAllowance)}</td>
+                                  <td className="border border-black px-0.5 py-1 text-left text-black">{formatWithCommas(m.housingAllowance)}</td>
+                                  <td className="border border-black px-0.5 py-1 text-left text-black">{formatWithCommas(m.childAllowance)}</td>
+                                  <td className="border border-black px-0.5 py-1 text-left text-black">{formatWithCommas(m.marriageAllowance)}</td>
+                                  <td className="border border-black px-0.5 py-1 text-left text-black">{formatWithCommas(rowOtherAllowances)}</td>
+                                  <td className="border border-black px-0.5 py-1 text-center text-black">
                                     {m.overtimeHours > 0 ? (
                                       <div className="leading-tight">
-                                        <span className="font-bold text-[7.5px] block">{toPersianDigits(m.overtimeHours)} ساعت</span>
-                                        <span className="text-[7.5px] block text-left">{formatWithCommas(m.overtimeAmount)}</span>
+                                        <span className="font-bold text-[6.5px] block">{toPersianDigits(m.overtimeHours)} س</span>
+                                        <span className="block text-left">{formatWithCommas(m.overtimeAmount)}</span>
                                       </div>
                                     ) : (
                                       <span className="text-left block">{formatWithCommas(m.overtimeAmount)}</span>
                                     )}
                                   </td>
-                                  <td className="border border-black p-1 text-center text-black">
+                                  <td className="border border-black px-0.5 py-1 text-center text-black">
                                     {m.fridayWorkHours > 0 ? (
                                       <div className="leading-tight">
-                                        <span className="font-bold text-[7.5px] block">{toPersianDigits(m.fridayWorkHours)} ساعت</span>
-                                        <span className="text-[7.5px] block text-left">{formatWithCommas(m.fridayWorkAmount)}</span>
+                                        <span className="font-bold text-[6.5px] block">{toPersianDigits(m.fridayWorkHours)} س</span>
+                                        <span className="block text-left">{formatWithCommas(m.fridayWorkAmount)}</span>
                                       </div>
                                     ) : (
                                       <span className="text-left block">{formatWithCommas(m.fridayWorkAmount)}</span>
                                     )}
                                   </td>
-                                  <td className="border border-black p-1 text-center text-black">
+                                  <td className="border border-black px-0.5 py-1 text-center text-black">
                                     {m.holidayWorkHours > 0 ? (
                                       <div className="leading-tight">
-                                        <span className="font-bold text-[7.5px] block">{toPersianDigits(m.holidayWorkHours)} ساعت</span>
-                                        <span className="text-[7.5px] block text-left">{formatWithCommas(m.holidayWorkAmount)}</span>
+                                        <span className="font-bold text-[6.5px] block">{toPersianDigits(m.holidayWorkHours)} س</span>
+                                        <span className="block text-left">{formatWithCommas(m.holidayWorkAmount)}</span>
                                       </div>
                                     ) : (
                                       <span className="text-left block">{formatWithCommas(m.holidayWorkAmount)}</span>
                                     )}
                                   </td>
-                                  <td className="border border-black p-1 text-left font-black text-black">{formatWithCommas(m.grossSalary)}</td>
-                                  <td className="border border-black p-1 text-left text-black">{formatWithCommas(m.insurableGross || 0)}</td>
-                                  <td className="border border-black p-1 text-left font-black text-black">{formatWithCommas(m.workerInsuranceShare)}</td>
-                                  <td className="border border-black p-1 text-left text-black">{formatWithCommas(rowTaxAndSupp)}</td>
-                                  <td className="border border-black p-1 text-left font-black text-black">{formatWithCommas(m.netSalaryPayable)}</td>
+                                  <td className="border border-black px-0.5 py-1 text-left font-black text-black">{formatWithCommas(m.grossSalary)}</td>
+                                  <td className="border border-black px-0.5 py-1 text-left text-black">{formatWithCommas(m.insurableGross || 0)}</td>
+                                  <td className="border border-black px-0.5 py-1 text-left font-black text-black">{formatWithCommas(m.workerInsuranceShare)}</td>
+                                  <td className="border border-black px-0.5 py-1 text-left text-black">{formatWithCommas(rowTaxAndSupp)}</td>
+                                  <td className="border border-black px-0.5 py-1 text-left font-black text-black">{formatWithCommas(m.netSalaryPayable)}</td>
                                 </tr>
                               );
                             })}
                           </tbody>
                           <tfoot className="total-row font-black font-sans">
                             <tr className="bg-white text-black border-t-2 border-black">
-                              <td className="border border-black p-1 font-sans font-black text-black">جمع کل</td>
-                              <td className="border border-black p-1 font-black text-black">{toPersianDigits(s.totalWorkedDays)}</td>
-                              <td className="border border-black p-1 text-black whitespace-nowrap">{formatMinutesToPersianHM(totalPreviewUsedLeaveMinutes)}</td>
-                              <td className="border border-black p-1 text-left text-black">{formatWithCommas(s.totalBaseSalaries)}</td>
-                              <td className="border border-black p-1 text-left text-black">{formatWithCommas(s.totalFoodAllowances)}</td>
-                              <td className="border border-black p-1 text-left text-black">{formatWithCommas(s.totalHousingAllowances)}</td>
-                              <td className="border border-black p-1 text-left text-black">{formatWithCommas(s.totalChildAllowances)}</td>
-                              <td className="border border-black p-1 text-left text-black">{formatWithCommas(s.totalMarriageAllowances)}</td>
-                              <td className="border border-black p-1 text-left text-black">{formatWithCommas(totalPreviewOtherAllowances)}</td>
-                              <td className="border border-black p-1 text-center text-black">
+                              <td className="border border-black px-0.5 py-1 font-sans font-black text-black">جمع کل</td>
+                              <td className="border border-black px-0.5 py-1 font-black text-black">{toPersianDigits(s.totalWorkedDays)}</td>
+                              <td className="border border-black px-0.5 py-1 text-black">{formatMinutesToPersianHM(totalPreviewUsedLeaveMinutes)}</td>
+                              <td className="border border-black px-0.5 py-1 text-left text-black">{formatWithCommas(s.totalBaseSalaries)}</td>
+                              <td className="border border-black px-0.5 py-1 text-left text-black">{formatWithCommas(s.totalFoodAllowances)}</td>
+                              <td className="border border-black px-0.5 py-1 text-left text-black">{formatWithCommas(s.totalHousingAllowances)}</td>
+                              <td className="border border-black px-0.5 py-1 text-left text-black">{formatWithCommas(s.totalChildAllowances)}</td>
+                              <td className="border border-black px-0.5 py-1 text-left text-black">{formatWithCommas(s.totalMarriageAllowances)}</td>
+                              <td className="border border-black px-0.5 py-1 text-left text-black">{formatWithCommas(totalPreviewOtherAllowances)}</td>
+                              <td className="border border-black px-0.5 py-1 text-center text-black">
                                 {totalPreviewOtHours > 0 && (
-                                  <span className="font-bold text-[7.5px] block">{toPersianDigits(totalPreviewOtHours)} ساعت</span>
+                                  <span className="font-bold text-[6.5px] block">{toPersianDigits(totalPreviewOtHours)} س</span>
                                 )}
-                                <span className="text-[7.5px] block text-left">{formatWithCommas(s.totalOvertimeAmounts)}</span>
+                                <span className="block text-left">{formatWithCommas(s.totalOvertimeAmounts)}</span>
                               </td>
-                              <td className="border border-black p-1 text-center text-black">
+                              <td className="border border-black px-0.5 py-1 text-center text-black">
                                 {totalPreviewFriHours > 0 && (
-                                  <span className="font-bold text-[7.5px] block">{toPersianDigits(totalPreviewFriHours)} ساعت</span>
+                                  <span className="font-bold text-[6.5px] block">{toPersianDigits(totalPreviewFriHours)} س</span>
                                 )}
-                                <span className="text-[7.5px] block text-left">{formatWithCommas(s.totalFridayWorkAmounts)}</span>
+                                <span className="block text-left">{formatWithCommas(s.totalFridayWorkAmounts)}</span>
                               </td>
-                              <td className="border border-black p-1 text-center text-black">
+                              <td className="border border-black px-0.5 py-1 text-center text-black">
                                 {totalPreviewHolHours > 0 && (
-                                  <span className="font-bold text-[7.5px] block">{toPersianDigits(totalPreviewHolHours)} ساعت</span>
+                                  <span className="font-bold text-[6.5px] block">{toPersianDigits(totalPreviewHolHours)} س</span>
                                 )}
-                                <span className="text-[7.5px] block text-left">{formatWithCommas(s.totalHolidayWorkAmounts)}</span>
+                                <span className="block text-left">{formatWithCommas(s.totalHolidayWorkAmounts)}</span>
                               </td>
-                              <td className="border border-black p-1 text-left font-black text-black">{formatWithCommas(s.totalGrossSalaries)}</td>
-                              <td className="border border-black p-1 text-left font-black text-black">{formatWithCommas(s.totalInsurableGross || 0)}</td>
-                              <td className="border border-black p-1 text-left font-black text-black">{formatWithCommas(s.totalWorkerInsurance)}</td>
-                              <td className="border border-black p-1 text-left font-black text-black">{formatWithCommas(totalPreviewTaxAndSupp)}</td>
-                              <td className="border border-black p-1 text-left font-black text-black">{formatWithCommas(s.totalNetSalaries)}</td>
+                              <td className="border border-black px-0.5 py-1 text-left font-black text-black">{formatWithCommas(s.totalGrossSalaries)}</td>
+                              <td className="border border-black px-0.5 py-1 text-left font-black text-black">{formatWithCommas(s.totalInsurableGross || 0)}</td>
+                              <td className="border border-black px-0.5 py-1 text-left font-black text-black">{formatWithCommas(s.totalWorkerInsurance)}</td>
+                              <td className="border border-black px-0.5 py-1 text-left font-black text-black">{formatWithCommas(totalPreviewTaxAndSupp)}</td>
+                              <td className="border border-black px-0.5 py-1 text-left font-black text-black">{formatWithCommas(s.totalNetSalaries)}</td>
                             </tr>
                           </tfoot>
                         </table>
@@ -5133,7 +5152,7 @@ export default function PersonnelSettlementTab({
                 {/* -------------------------------------------------------- */}
                 {/* 4. SECTION 3: LEGAL BENEFITS & DEDUCTIONS BREAKDOWN */}
                 {/* -------------------------------------------------------- */}
-                <div className="grid grid-cols-2 gap-3 mb-3.5">
+                <div className="grid grid-cols-2 gap-3 mb-3.5 print-avoid-break">
                   {/* مطالبات و مزایای پایان خدمت */}
                   <div>
                     <div className="bg-white border-2 border-black text-black px-2.5 py-1 text-[10.5px] font-black flex items-center justify-between border-b-0">
@@ -5218,7 +5237,7 @@ export default function PersonnelSettlementTab({
                 {/* -------------------------------------------------------- */}
                 <div 
                   style={{ backgroundColor: '#ffffff', color: '#000000', borderColor: '#000000' }}
-                  className="border-2 border-black p-3 bg-white mb-3.5 flex flex-col sm:flex-row items-center justify-between gap-3"
+                  className="border-2 border-black p-3 bg-white mb-3.5 flex flex-col sm:flex-row items-center justify-between gap-3 print-avoid-break"
                 >
                   <div className="space-y-0.5 text-right">
                     <span className="text-xs font-black text-black block">
@@ -5247,7 +5266,7 @@ export default function PersonnelSettlementTab({
                 {/* -------------------------------------------------------- */}
                 <div 
                   style={{ backgroundColor: '#ffffff', color: '#000000', borderColor: '#000000' }}
-                  className="border-2 border-black p-3 text-[10px] leading-relaxed mb-3.5 bg-white text-justify text-black font-normal"
+                  className="border-2 border-black p-3 text-[10px] leading-relaxed mb-3.5 bg-white text-justify text-black font-normal print-avoid-break"
                 >
                   <div className="flex items-center gap-1.5 font-black text-black mb-1 border-b border-black pb-1">
                     <FileCheck className="h-4 w-4 text-black" />
@@ -5263,7 +5282,7 @@ export default function PersonnelSettlementTab({
                 {/* -------------------------------------------------------- */}
                 <div 
                   style={{ backgroundColor: '#ffffff', color: '#000000', borderColor: '#000000' }}
-                  className="border-2 border-black bg-white mb-2"
+                  className="border-2 border-black bg-white mb-2 print-avoid-break"
                 >
                   <div className="grid grid-cols-4 divide-x divide-x-reverse divide-black text-center text-[10px]">
                     {/* کارگر با اثر انگشت */}

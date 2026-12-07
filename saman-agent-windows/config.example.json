@@ -1,0 +1,12 @@
+{
+  "installationId": "saman-win-REPLACE_FROM_ERP",
+  "erpBaseUrl": "https://gattan.ir",
+  "sdaFilePath": "C:\\Saman\\Data\\Gattan.sda",
+  "pollIntervalSeconds": 300,
+  "heartbeatIntervalSeconds": 60,
+  "dateFormatHint": "auto",
+  "batchSize": 800,
+  "preferredProvider": "auto",
+  "powershellExe": "powershell.exe",
+  "dpapiScope": "LocalMachine"
+}

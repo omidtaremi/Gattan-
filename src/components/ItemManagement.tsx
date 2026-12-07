@@ -45,6 +45,7 @@ import CopyFromPeriodModal from './ui/CopyFromPeriodModal';
 import { CopySectionKey } from '../utils/periodCopyEngine';
 import { useErpFeedback } from './ui/ToastContext';
 import { ItemExtendedSpecsFields } from './ItemExtendedSpecsFields';
+import { PurchasePriceHistorySection } from './saman/PurchasePriceHistorySection';
 import {
   DEFAULT_PACKAGE_TYPES,
   DEFAULT_PURCHASE_UNITS,
@@ -311,9 +312,10 @@ interface ItemManagementProps {
   db: AppDatabase;
   onUpdateDb: (updated: AppDatabase) => void;
   activePeriodId: string;
+  activeBranchId?: string;
 }
 
-export default function ItemManagement({ db, onUpdateDb, activePeriodId }: ItemManagementProps) {
+export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeBranchId }: ItemManagementProps) {
   const { toast } = useErpFeedback();
   // Navigation tabs under Item Management
   const [activeTab, setActiveTab] = useState<'items' | 'categories' | 'units' | 'purchases' | 'inventory' | 'warehouses'>('items');
@@ -4649,6 +4651,18 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId }: ItemM
                 </div>
               </div>
             </form>
+
+            {editingItem && (
+              <div className="pt-4 border-t border-zinc-800/80">
+                <PurchasePriceHistorySection
+                  targetType="item"
+                  targetId={editingItem.id}
+                  targetName={editingItem.name}
+                  periodId={activePeriodId}
+                  branchId={activeBranchId}
+                />
+              </div>
+            )}
           </div>
           ) : (
           /* List Section */

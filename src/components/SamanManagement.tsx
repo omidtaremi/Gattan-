@@ -1,0 +1,2080 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Independent ERP Module: «مدیریت اطلاعات حسابداری Saman (.sda)»
+ *
+ * Strictly isolated from Sepidar POS (`SepidarPosManagement.tsx`).
+ * Features:
+ * 1. Windows Agent Connection, DPAPI Key Issuance/Rotation, Branch & Period Binding, Service Controls & Safe Staging Test
+ * 2. Manual Matching Queue (Raw Materials 112 -> Item, Purchased Products 114 -> Product, Suppliers Gorooh 6 -> Supplier)
+ * 3. Direct Purchase Reports (Raw Materials vs Purchased Finished Products, strictly in Rials)
+ * 4. Side-by-Side Price Update Preview & Explicit User Confirmation (protects older dates, produced products & linkedItemId)
+ * 5. Separate Expense Report (Gorooh=12, isolated from purchase price & COGS)
+ * 6. Phase-2 ERP Transfer Readiness Preview
+ * 7. Full Audit & Error Trail
+ */
+
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  Activity,
+  AlertTriangle,
+  ArrowRightLeft,
+  CheckCircle2,
+  ClipboardList,
+  Copy,
+  Database,
+  Download,
+  FileSpreadsheet,
+  KeyRound,
+  Link2,
+  Pause,
+  Play,
+  Plus,
+  Receipt,
+  RefreshCw,
+  ShieldCheck,
+  ShoppingCart,
+  TrendingUp,
+  XCircle,
+} from 'lucide-react';
+import type { AppDatabase, Period, User } from '../types';
+import type { BranchStatusItem } from '../services/postgresSyncService';
+import {
+  ModuleHeader,
+  ModulePrimaryTabs,
+  KpiStrip,
+  ErpButton,
+  type TabOption,
+} from './ui/UnifiedErpUi';
+import { useErpFeedback } from './ui/ToastContext';
+import { toPersianDigits } from '../utils/persianUtils';
+import {
+  approveSamanPricesApi,
+  configureSamanAgentBindingApi,
+  createSamanAgentApi,
+  downloadSamanAgentZip,
+  fetchSamanAuditLogs,
+  fetchSamanOverview,
+  fetchSamanPriceProposals,
+  fetchSamanStagingRows,
+  fetchSamanTransferPreview,
+  rotateSamanAgentKeyApi,
+  runSamanTestIngestApi,
+  saveSamanEntityMappingApi,
+  sendSamanAgentCommandApi,
+  updateSamanStagingStatusApi,
+  type SamanOverviewResponse,
+  type SamanTransferPreviewResponse,
+} from '../services/samanService';
+import type {
+  SamanAgentRecord,
+  SamanAuditLogEntry,
+  SamanDateFormatHint,
+  SamanIngestBatchPayload,
+  SamanPriceProposal,
+  SamanStagingRow,
+  SamanStagingStatus,
+} from '../shared/samanAccounting';
+
+type SamanSubTab =
+  | 'overview'
+  | 'matching'
+  | 'purchases'
+  | 'price_approval'
+  | 'expenses'
+  | 'transfer_prep'
+  | 'logs';
+
+interface SamanManagementProps {
+  db: AppDatabase;
+  onUpdateDb: (updated: AppDatabase) => void;
+  currentUser: User | null;
+  branches: BranchStatusItem[];
+  activeBranchId: string;
+  periods: Period[];
+  activePeriodId: string;
+  serverMode: 'local' | 'postgres';
+  onRefreshFromServer?: () => Promise<void> | void;
+}
+
+const STATUS_META: Record<SamanStagingStatus, { label: string; className: string }> = {
+  new: {
+    label: 'جدید',
+    className: 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/30',
+  },
+  updated: {
+    label: 'ویرایش‌شده',
+    className: 'bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border-indigo-500/30',
+  },
+  duplicate: {
+    label: 'تکراری',
+    className: 'bg-slate-500/15 text-slate-700 dark:text-slate-300 border-slate-500/30',
+  },
+  needs_review: {
+    label: 'نیازمند بررسی',
+    className: 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/35',
+  },
+  approved: {
+    label: 'تأییدشده',
+    className: 'bg-emerald-500/15 text-emerald-800 dark:text-emerald-300 border-emerald-500/30',
+  },
+  transferred: {
+    label: 'منتقل‌شده',
+    className: 'bg-teal-500/15 text-teal-800 dark:text-teal-300 border-teal-500/30',
+  },
+  rejected: {
+    label: 'ردشده',
+    className: 'bg-rose-500/15 text-rose-800 dark:text-rose-300 border-rose-500/30',
+  },
+};
+
+const JALALI_MONTH_NAMES = [
+  'فروردین',
+  'اردیبهشت',
+  'خرداد',
+  'تیر',
+  'مرداد',
+  'شهریور',
+  'مهر',
+  'آبان',
+  'آذر',
+  'دی',
+  'بهمن',
+  'اسفند',
+];
+
+function formatRial(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return '—';
+  return `${toPersianDigits(Math.round(value).toLocaleString('en-US'))} ریال`;
+}
+
+export const SamanManagement: React.FC<SamanManagementProps> = ({
+  db,
+  onUpdateDb,
+  branches,
+  activeBranchId,
+  periods,
+  activePeriodId,
+  serverMode,
+  onRefreshFromServer,
+}) => {
+  const feedback = useErpFeedback();
+  const [subTab, setSubTab] = useState<SamanSubTab>('overview');
+  const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  // Core data states
+  const [overview, setOverview] = useState<SamanOverviewResponse | null>(null);
+  const [stagingRows, setStagingRows] = useState<SamanStagingRow[]>([]);
+  const [proposals, setProposals] = useState<SamanPriceProposal[]>([]);
+  const [transferPreview, setTransferPreview] = useState<SamanTransferPreviewResponse | null>(null);
+  const [logs, setLogs] = useState<SamanAuditLogEntry[]>([]);
+
+  // Agent creation & binding states
+  const [newAgentLabel, setNewAgentLabel] = useState('سرور حسابداری Saman شعبه');
+  const [newAgentPath, setNewAgentPath] = useState('C:\\Saman\\Data\\Gattan.sda');
+  const [newAgentDateHint, setNewAgentDateHint] = useState<SamanDateFormatHint>('auto');
+  const [issuedSecret, setIssuedSecret] = useState<{ installationId: string; rawApiKey: string; notice: string } | null>(null);
+
+  const [editingAgentId, setEditingAgentId] = useState<string | null>(null);
+  const [bindBranchId, setBindBranchId] = useState(activeBranchId);
+  const [bindPeriodId, setBindPeriodId] = useState(activePeriodId);
+  const [bindStartDate, setBindStartDate] = useState('');
+  const [bindEndDate, setBindEndDate] = useState('');
+  const [bindSdaPath, setBindSdaPath] = useState('');
+  const [bindDateHint, setBindDateHint] = useState<SamanDateFormatHint>('auto');
+  const [bindConfirmChecked, setBindConfirmChecked] = useState(false);
+
+  // Filters
+  const [purchaseKindFilter, setPurchaseKindFilter] = useState<'purchases_all' | 'purchase_raw_material' | 'purchase_finished_product'>('purchases_all');
+  const [statusFilter, setStatusFilter] = useState<string>('all');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [dateFrom, setDateFrom] = useState('');
+  const [dateTo, setDateTo] = useState('');
+  const [expenseMonthFilter, setExpenseMonthFilter] = useState<number>(0);
+
+  // Manual mapping selections
+  const [mappingSelections, setMappingSelections] = useState<Record<string, string>>({});
+
+  // Price approval selections
+  const [selectedProposals, setSelectedProposals] = useState<
+    Record<
+      number,
+      {
+        selected: boolean;
+        applyToCurrentPrice: boolean;
+        allowOlderOverride: boolean;
+        allowAmbiguousOverride: boolean;
+      }
+    >
+  >({});
+  const [confirmApproveModalOpen, setConfirmApproveModalOpen] = useState(false);
+
+  // Safe test ingest panel
+  const [testJsonText, setTestJsonText] = useState('');
+  const [showTestPanel, setShowTestPanel] = useState(false);
+
+  const activePeriod = useMemo(
+    () => periods.find((p) => p.id === activePeriodId) || periods[0] || null,
+    [periods, activePeriodId]
+  );
+
+  const periodItems = useMemo(
+    () => (db.items || []).filter((i) => i.periodId === activePeriodId),
+    [db.items, activePeriodId]
+  );
+  const periodProducts = useMemo(
+    () => (db.products || []).filter((p) => p.periodId === activePeriodId),
+    [db.products, activePeriodId]
+  );
+  const periodSuppliers = useMemo(
+    () => (db.suppliers || []).filter((s) => s.periodId === activePeriodId),
+    [db.suppliers, activePeriodId]
+  );
+  const periodCategories = useMemo(
+    () => (db.productCategories || []).filter((c) => c.periodId === activePeriodId),
+    [db.productCategories, activePeriodId]
+  );
+
+  const fallbackErpSnapshot = useMemo(
+    () =>
+      serverMode === 'local'
+        ? {
+            items: periodItems,
+            products: periodProducts,
+            suppliers: periodSuppliers,
+            productCategories: periodCategories,
+          }
+        : undefined,
+    [serverMode, periodItems, periodProducts, periodSuppliers, periodCategories]
+  );
+
+  const loadCurrentTabData = async (targetTab: SamanSubTab = subTab) => {
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const ov = await fetchSamanOverview(activePeriodId, activeBranchId);
+      setOverview(ov);
+
+      if (targetTab === 'matching') {
+        const rows = await fetchSamanStagingRows(
+          { periodId: activePeriodId, entityType: 'purchases_all', onlyUnmatched: true, limit: 400 },
+          activeBranchId
+        );
+        setStagingRows(rows);
+      } else if (targetTab === 'purchases') {
+        const rows = await fetchSamanStagingRows(
+          {
+            periodId: activePeriodId,
+            entityType: purchaseKindFilter,
+            status: statusFilter,
+            dateFrom,
+            dateTo,
+            search: searchQuery,
+            limit: 500,
+          },
+          activeBranchId
+        );
+        setStagingRows(rows);
+      } else if (targetTab === 'expenses') {
+        const rows = await fetchSamanStagingRows(
+          {
+            periodId: activePeriodId,
+            entityType: 'expense',
+            status: statusFilter,
+            dateFrom,
+            dateTo,
+            jalaliMonth: expenseMonthFilter > 0 ? expenseMonthFilter : undefined,
+            search: searchQuery,
+            limit: 500,
+          },
+          activeBranchId
+        );
+        setStagingRows(rows);
+      } else if (targetTab === 'price_approval') {
+        const list = await fetchSamanPriceProposals(activePeriodId, fallbackErpSnapshot, activeBranchId);
+        setProposals(list);
+        const initialSel: typeof selectedProposals = {};
+        for (const p of list) {
+          initialSel[p.stagingId] = {
+            selected: p.canAutoApproveCleanly,
+            applyToCurrentPrice: !p.isOlderThanCurrent && p.warnings.length === 0,
+            allowOlderOverride: false,
+            allowAmbiguousOverride: false,
+          };
+        }
+        setSelectedProposals(initialSel);
+      } else if (targetTab === 'transfer_prep') {
+        const prev = await fetchSamanTransferPreview(activePeriodId, activeBranchId);
+        setTransferPreview(prev);
+      } else if (targetTab === 'logs') {
+        const list = await fetchSamanAuditLogs(200, activeBranchId);
+        setLogs(list);
+      }
+    } catch (err: any) {
+      const msg = err?.message || 'خطا در بارگذاری اطلاعات ماژول Saman.';
+      setLoadError(msg);
+      feedback.toast(msg, 'error');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadCurrentTabData(subTab);
+  }, [subTab, activeBranchId, activePeriodId]);
+
+  // Trigger reload when purchase/expense filters change
+  useEffect(() => {
+    if (subTab === 'purchases' || subTab === 'expenses') {
+      void loadCurrentTabData(subTab);
+    }
+  }, [purchaseKindFilter, statusFilter, expenseMonthFilter]);
+
+  const startEditingBinding = (agent: SamanAgentRecord) => {
+    const targetPeriod = periods.find((p) => p.id === (agent.periodId || activePeriodId)) || activePeriod;
+    setEditingAgentId(agent.installationId);
+    setBindBranchId(agent.branchId || activeBranchId);
+    setBindPeriodId(agent.periodId || activePeriodId);
+    setBindStartDate(agent.periodStartDate || targetPeriod?.startDate || '');
+    setBindEndDate(agent.periodEndDate || targetPeriod?.endDate || '');
+    setBindSdaPath(agent.sdaFilePath || 'C:\\Saman\\Data\\Gattan.sda');
+    setBindDateHint(agent.dateFormatHint || 'auto');
+    setBindConfirmChecked(agent.branchConfirmed);
+  };
+
+  const handleCreateAgent = async () => {
+    if (!newAgentLabel.trim()) {
+      feedback.warning('لطفاً عنوان نصب عامل ویندوزی Saman را وارد کنید.');
+      return;
+    }
+    try {
+      const res = await createSamanAgentApi(
+        {
+          label: newAgentLabel.trim(),
+          sdaFilePath: newAgentPath.trim(),
+          dateFormatHint: newAgentDateHint,
+        },
+        activeBranchId
+      );
+      setIssuedSecret({
+        installationId: res.agent.installationId,
+        rawApiKey: res.rawApiKey,
+        notice: res.notice,
+      });
+      feedback.success('نصب جدید عامل Saman ایجاد شد. اکنون شعبه و دوره مالی آن را تأیید کنید.');
+      await loadCurrentTabData('overview');
+    } catch (err: any) {
+      feedback.error(err?.message || 'خطا در ایجاد عامل Saman.');
+    }
+  };
+
+  const handleRotateKey = async (installationId: string) => {
+    try {
+      const res = await rotateSamanAgentKeyApi(installationId, activeBranchId);
+      setIssuedSecret({
+        installationId: res.agent.installationId,
+        rawApiKey: res.rawApiKey,
+        notice: res.notice,
+      });
+      feedback.success('کلید API جدید صادر و کلید قبلی باطل شد.');
+      await loadCurrentTabData('overview');
+    } catch (err: any) {
+      feedback.error(err?.message || 'خطا در چرخش کلید API.');
+    }
+  };
+
+  const handleSaveBinding = async () => {
+    if (!editingAgentId) return;
+    if (!bindConfirmChecked) {
+      feedback.warning('برای فعال‌سازی دریافت داده، تیک «تأیید قطعی انطباق این فایل .sda با شعبه انتخاب‌شده» الزامی است.');
+      return;
+    }
+    const br = branches.find((b) => b.id === bindBranchId);
+    const pr = periods.find((p) => p.id === bindPeriodId);
+    try {
+      await configureSamanAgentBindingApi(
+        editingAgentId,
+        {
+          branchId: bindBranchId,
+          branchName: br?.name || bindBranchId,
+          confirmBranch: bindConfirmChecked,
+          periodId: bindPeriodId,
+          periodName: pr?.name || bindPeriodId,
+          periodStartDate: bindStartDate || pr?.startDate || null,
+          periodEndDate: bindEndDate || pr?.endDate || null,
+          sdaFilePath: bindSdaPath.trim(),
+          dateFormatHint: bindDateHint,
+        },
+        activeBranchId
+      );
+      feedback.success('اتصال ثابت شعبه ERP و دوره مالی برای عامل Saman ذخیره و تأیید شد.');
+      setEditingAgentId(null);
+      await loadCurrentTabData('overview');
+    } catch (err: any) {
+      feedback.error(err?.message || 'خطا در ذخیره تنظیمات شعبه و دوره.');
+    }
+  };
+
+  const handleAgentCommand = async (
+    installationId: string,
+    command: 'sync_now' | 'test_connection' | 'pause' | 'resume'
+  ) => {
+    try {
+      await sendSamanAgentCommandApi(installationId, command, activeBranchId);
+      feedback.success('فرمان برای عامل ویندوزی Saman ثبت شد.');
+      await loadCurrentTabData('overview');
+    } catch (err: any) {
+      feedback.error(err?.message || 'خطا در ثبت فرمان.');
+    }
+  };
+
+  const handleLoadSamplePayload = () => {
+    const sampleItem = periodItems.find((i) => i.accountId) || periodItems[0];
+    const sampleProd = periodProducts.find((p) => p.accountId) || periodProducts[0];
+    const sampleSup = periodSuppliers[0];
+
+    const itemCode = sampleItem?.accountId || sampleItem?.code || '112001';
+    const prodCode = sampleProd?.accountId || sampleProd?.code || '114001';
+    const supCode = sampleSup?.accountingCode || '600101';
+    const dateStart = (activePeriod?.startDate || '1404/01/01').replace(/\//g, '');
+    const numericDate = Number(dateStart) || 14040115;
+
+    const sample: SamanIngestBatchPayload = {
+      installationId: overview?.agents?.[0]?.installationId || 'saman-test',
+      batchId: `test-${Date.now()}`,
+      dateFormatHint: 'jalali_yyyymmdd',
+      sanad: [
+        { Code: 5001, number: 1201, temporary: 0, ref: '-خ44398', flags: 0 },
+        { Code: 5002, number: 1202, temporary: 0, ref: '-ه9001', flags: 0 },
+        { Code: 5003, number: 1203, temporary: 1, ref: '-خ44399', flags: 0 },
+      ],
+      radif: [
+        {
+          Serial: 90001,
+          Code: 5001,
+          Gorooh: 2,
+          Kol: 112,
+          Moin: 1,
+          Id: 701,
+          Sum: 14500000,
+          Count: 50,
+          Date: numericDate,
+          Sharh: 'خرید مستقیم ماده اولیه نمونه از Saman',
+          Unit: 1,
+          Rtype: 0,
+        },
+        {
+          Serial: 90002,
+          Code: 5001,
+          Gorooh: 2,
+          Kol: 114,
+          Moin: 1,
+          Id: 702,
+          Sum: 9600000,
+          Count: 24,
+          Date: numericDate,
+          Sharh: 'خرید مستقیم محصول آماده فروش نمونه',
+          Unit: 2,
+          Rtype: 0,
+        },
+        {
+          Serial: 90003,
+          Code: 5001,
+          Gorooh: 6,
+          Kol: 601,
+          Moin: 1,
+          Id: 801,
+          Sum: 24100000,
+          Count: 0,
+          Date: numericDate,
+          Sharh: 'بستانکار تأمین‌کننده فاکتور -خ44398',
+        },
+        {
+          Serial: 90004,
+          Code: 5002,
+          Gorooh: 12,
+          Kol: 1201,
+          Moin: 10,
+          Id: 901,
+          Sum: 4200000,
+          Count: 0,
+          Date: numericDate,
+          Sharh: 'هزینه حمل و تعمیرات جاری (گروه ۱۲ - جدا از COGS)',
+        },
+        {
+          Serial: 90005,
+          Code: 5003,
+          Gorooh: 2,
+          Kol: 112,
+          Moin: 1,
+          Id: 701,
+          Sum: 5000000,
+          Count: 10,
+          Date: numericDate,
+          Sharh: 'سند موقت که نباید پردازش شود',
+        },
+      ],
+      tafsili: [
+        { id: 701, code: itemCode, name: sampleItem?.name || 'آرد نول نمونه' },
+        { id: 702, code: prodCode, name: sampleProd?.name || 'نوشیدنی بطری آماده نمونه' },
+        { id: 801, code: supCode, name: sampleSup?.name || 'پخش مواد غذایی نمونه' },
+        { id: 901, code: '120101', name: 'هزینه حمل و نقل و نگهداری' },
+      ],
+      units: [
+        { type: 1, Title: 'کیلوگرم', value: 1 },
+        { type: 2, Title: 'عدد', value: 1 },
+      ],
+    };
+    setTestJsonText(JSON.stringify(sample, null, 2));
+  };
+
+  const handleRunTestIngest = async (installationId: string) => {
+    try {
+      const parsed = JSON.parse(testJsonText) as SamanIngestBatchPayload;
+      const res = await runSamanTestIngestApi(installationId, parsed, fallbackErpSnapshot, activeBranchId);
+      const s = res.summary;
+      feedback.success(
+        `بسته آزمایشی در Staging ذخیره شد (جدید: ${toPersianDigits(String(s.insertedNew || 0))}، سند موقت حذف‌شده: ${toPersianDigits(String(s.temporaryExcluded || 0))}، نیازمند بررسی: ${toPersianDigits(String(s.needsReviewCount || 0))}). هیچ تغییری در ERP ایجاد نشد.`
+      );
+      await loadCurrentTabData('overview');
+    } catch (err: any) {
+      feedback.error(err?.message || 'خطا در اجرای دریافت آزمایشی (JSON را بررسی کنید).');
+    }
+  };
+
+  // Deduplicated unmatched groups for the Matching Queue
+  const unmatchedGroups = useMemo(() => {
+    const rawMap = new Map<string, { tafsiliId: string; code: string; name: string; count: number }>();
+    const prodMap = new Map<string, { tafsiliId: string; code: string; name: string; count: number }>();
+    const supMap = new Map<string, { tafsiliId: string; code: string; name: string; count: number }>();
+
+    for (const r of stagingRows) {
+      if (r.entityType === 'purchase_raw_material' && !r.matchedErpEntityId && r.tafsiliId) {
+        const cur = rawMap.get(r.tafsiliId);
+        rawMap.set(r.tafsiliId, {
+          tafsiliId: r.tafsiliId,
+          code: r.tafsiliCode || '',
+          name: r.tafsiliName || 'بدون عنوان',
+          count: (cur?.count || 0) + 1,
+        });
+      }
+      if (r.entityType === 'purchase_finished_product' && !r.matchedErpEntityId && r.tafsiliId) {
+        const cur = prodMap.get(r.tafsiliId);
+        prodMap.set(r.tafsiliId, {
+          tafsiliId: r.tafsiliId,
+          code: r.tafsiliCode || '',
+          name: r.tafsiliName || 'بدون عنوان',
+          count: (cur?.count || 0) + 1,
+        });
+      }
+      if (r.supplierTafsiliId && !r.matchedErpSupplierId) {
+        const cur = supMap.get(r.supplierTafsiliId);
+        supMap.set(r.supplierTafsiliId, {
+          tafsiliId: r.supplierTafsiliId,
+          code: r.supplierCode || '',
+          name: r.supplierName || 'تأمین‌کننده بدون عنوان',
+          count: (cur?.count || 0) + 1,
+        });
+      }
+    }
+
+    return {
+      rawMaterials: Array.from(rawMap.values()),
+      purchasedProducts: Array.from(prodMap.values()),
+      suppliers: Array.from(supMap.values()),
+    };
+  }, [stagingRows]);
+
+  const handleConfirmManualMapping = async (
+    samanKind: 'raw_material' | 'purchased_product' | 'supplier',
+    tafsiliId: string,
+    samanCode: string,
+    samanName: string
+  ) => {
+    const key = `${samanKind}:${tafsiliId}`;
+    const erpId = mappingSelections[key];
+    if (!erpId) {
+      feedback.warning('ابتدا معادل ERP را از لیست انتخاب کنید.');
+      return;
+    }
+
+    let erpTargetType: 'item' | 'product' | 'supplier' = 'item';
+    let erpTargetName = '';
+    let erpAccountCode = '';
+    if (samanKind === 'raw_material') {
+      const it = periodItems.find((i) => i.id === erpId);
+      if (!it) return;
+      erpTargetType = 'item';
+      erpTargetName = it.name;
+      erpAccountCode = it.accountId || it.code || '';
+    } else if (samanKind === 'purchased_product') {
+      const pr = periodProducts.find((p) => p.id === erpId);
+      if (!pr) return;
+      erpTargetType = 'product';
+      erpTargetName = pr.name;
+      erpAccountCode = pr.accountId || pr.code || '';
+    } else {
+      const sp = periodSuppliers.find((s) => s.id === erpId);
+      if (!sp) return;
+      erpTargetType = 'supplier';
+      erpTargetName = sp.name;
+      erpAccountCode = sp.accountingCode || '';
+    }
+
+    try {
+      const res = await saveSamanEntityMappingApi(
+        {
+          samanKind,
+          samanTafsiliId: tafsiliId,
+          samanCode,
+          samanName,
+          erpTargetType,
+          erpTargetId: erpId,
+          erpTargetName,
+          erpAccountCode,
+        },
+        activeBranchId
+      );
+      feedback.success(
+        `تطبیق با «${erpTargetName}» ثبت شد و روی ${toPersianDigits(String(res.updatedStagingCount))} ردیف staging اعمال گردید.`
+      );
+      await loadCurrentTabData('matching');
+    } catch (err: any) {
+      feedback.error(err?.message || 'خطا در ذخیره تطبیق.');
+    }
+  };
+
+  const handleApproveSelectedPrices = async () => {
+    const itemsPayload = proposals
+      .filter((p) => selectedProposals[p.stagingId]?.selected)
+      .map((p) => {
+        const cfg = selectedProposals[p.stagingId];
+        return {
+          stagingId: p.stagingId,
+          applyToCurrentPrice: Boolean(cfg?.applyToCurrentPrice),
+          allowOlderOverride: Boolean(cfg?.allowOlderOverride),
+          allowAmbiguousOverride: Boolean(cfg?.allowAmbiguousOverride),
+        };
+      });
+
+    if (itemsPayload.length === 0) {
+      feedback.warning('حداقل یک ردیف برای تأیید انتخاب کنید.');
+      return;
+    }
+
+    try {
+      const res = await approveSamanPricesApi(
+        {
+          periodId: activePeriodId,
+          items: itemsPayload,
+          fallbackErp: fallbackErpSnapshot,
+        },
+        activeBranchId
+      );
+
+      // Reflect approved current-price updates immediately in local React db state
+      if (res.erpPricesUpdated.length > 0) {
+        const itemUpdates = new Map<string, number>();
+        const prodUpdates = new Map<string, number>();
+        for (const u of res.erpPricesUpdated) {
+          if (u.erpTargetType === 'item') itemUpdates.set(u.erpTargetId, u.newPriceRial);
+          else prodUpdates.set(u.erpTargetId, u.newPriceRial);
+        }
+        onUpdateDb({
+          ...db,
+          items: db.items.map((it) =>
+            itemUpdates.has(it.id) ? { ...it, price: itemUpdates.get(it.id)! } : it
+          ),
+          products: db.products.map((pr) =>
+            prodUpdates.has(pr.id) ? { ...pr, purchaseCost: prodUpdates.get(pr.id)! } : pr
+          ),
+        });
+        if (onRefreshFromServer) {
+          await onRefreshFromServer();
+        }
+      }
+
+      setConfirmApproveModalOpen(false);
+      feedback.success(
+        `${toPersianDigits(String(res.approvedCount))} ردیف در تاریخچه قیمت خرید ثبت شد (${toPersianDigits(String(res.erpPricesUpdated.length))} قیمت جاری ERP به‌روزرسانی شد${res.skipped.length > 0 ? `، ${toPersianDigits(String(res.skipped.length))} مورد دارای هشدار رد شد` : ''}).`
+      );
+      await loadCurrentTabData('price_approval');
+    } catch (err: any) {
+      feedback.error(err?.message || 'خطا در تأیید قیمت‌ها.');
+    }
+  };
+
+  const selectedProposalList = useMemo(
+    () => proposals.filter((p) => selectedProposals[p.stagingId]?.selected),
+    [proposals, selectedProposals]
+  );
+
+  const expensesTotalRial = useMemo(
+    () =>
+      stagingRows
+        .filter((r) => r.entityType === 'expense' && !r.isTemporary && r.status !== 'rejected')
+        .reduce((sum, r) => sum + Number(r.amountRial || 0), 0),
+    [stagingRows]
+  );
+
+  const purchasesTotalRial = useMemo(
+    () =>
+      stagingRows
+        .filter(
+          (r) =>
+            (r.entityType === 'purchase_raw_material' || r.entityType === 'purchase_finished_product') &&
+            !r.isTemporary &&
+            r.status !== 'rejected'
+        )
+        .reduce((sum, r) => sum + Number(r.amountRial || 0), 0),
+    [stagingRows]
+  );
+
+  const tabs: TabOption<SamanSubTab>[] = [
+    { id: 'overview', label: 'وضعیت اتصال و کنترل سرویس', icon: Activity },
+    {
+      id: 'matching',
+      label: 'صف تطبیق',
+      icon: Link2,
+      count: (overview?.counts.unmatchedEntities || 0) + (overview?.counts.unmatchedSuppliers || 0),
+    },
+    {
+      id: 'purchases',
+      label: 'گزارش خرید مستقیم',
+      icon: ShoppingCart,
+      count: (overview?.counts.purchasesRaw || 0) + (overview?.counts.purchasesFinished || 0),
+    },
+    { id: 'price_approval', label: 'تأیید و بروزرسانی قیمت', icon: TrendingUp },
+    {
+      id: 'expenses',
+      label: 'گزارش هزینه‌ها (گروه ۱۲)',
+      icon: Receipt,
+      count: overview?.counts.expenses || 0,
+    },
+    { id: 'transfer_prep', label: 'آماده‌سازی انتقال (فاز بعد)', icon: ArrowRightLeft },
+    { id: 'logs', label: 'تاریخچه عملیات و خطاها', icon: ClipboardList },
+  ];
+
+  const counts = overview?.counts;
+
+  return (
+    <div className="space-y-5 pb-12 text-right font-sans" dir="rtl">
+      <div className="bg-white dark:bg-slate-900 p-4 sm:p-6 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm space-y-4">
+        <ModuleHeader
+          icon={<FileSpreadsheet className="w-5 h-5" />}
+          title="مدیریت اطلاعات حسابداری Saman (.sda)"
+          subtitle="اتصال مستقل فقط‌خواندنی فایل‌های .sda حسابداری Saman · جداسازی کامل از صندوق سپیدار · مبالغ به ریال"
+          periodName={activePeriod?.name || activePeriodId}
+          metaItems={[overview?.branchName || activeBranchId, 'مبدأ: saman']}
+          actions={
+            <ErpButton
+              variant="secondary"
+              size="sm"
+              icon={<RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />}
+              onClick={() => void loadCurrentTabData(subTab)}
+              disabled={loading}
+            >
+              بروزرسانی
+            </ErpButton>
+          }
+        />
+
+        <ModulePrimaryTabs
+          moduleId="saman_accounting"
+          tabs={tabs}
+          activeTab={subTab}
+          onChange={(next) => setSubTab(next)}
+        />
+      </div>
+
+      {loadError && (
+        <div className="rounded-2xl border border-rose-200 dark:border-rose-900/60 bg-rose-50/90 dark:bg-rose-950/30 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="w-5 h-5 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+            <p className="text-xs font-bold text-rose-900 dark:text-rose-200 leading-6">
+              {loadError}
+            </p>
+          </div>
+          <ErpButton
+            variant="secondary"
+            size="sm"
+            icon={<RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />}
+            onClick={() => void loadCurrentTabData(subTab)}
+            disabled={loading}
+          >
+            تلاش مجدد
+          </ErpButton>
+        </div>
+      )}
+
+      {/* KPI SUMMARY STRIP */}
+      <KpiStrip
+        items={[
+          {
+            label: 'خرید مواد اولیه (۱۱۲)',
+            value: toPersianDigits(String(counts?.purchasesRaw || 0)),
+            sublabel: 'ردیف در Staging',
+            tone: 'info',
+          },
+          {
+            label: 'خرید محصولات آماده (۱۱۴)',
+            value: toPersianDigits(String(counts?.purchasesFinished || 0)),
+            sublabel: 'ردیف در Staging',
+            tone: 'default',
+          },
+          {
+            label: 'هزینه‌های جداگانه (گروه ۱۲)',
+            value: toPersianDigits(String(counts?.expenses || 0)),
+            sublabel: 'مجزا از COGS',
+            tone: 'warning',
+          },
+          {
+            label: 'نیازمند بررسی / تطبیق‌نشده',
+            value: toPersianDigits(
+              String((counts?.needsReviewCount || 0) + (counts?.unmatchedEntities || 0))
+            ),
+            sublabel: `تاریخچه تأییدشده: ${toPersianDigits(String(counts?.priceHistoryCount || 0))}`,
+            tone: (counts?.needsReviewCount || 0) > 0 ? 'danger' : 'success',
+          },
+        ]}
+      />
+
+      {/* ==================== TAB 1: OVERVIEW, AGENT & BRANCH/PERIOD BINDING ==================== */}
+      {subTab === 'overview' && (
+        <div className="space-y-5">
+          {/* Isolation & Safety Guarantee Banner */}
+          <div className="rounded-2xl border border-indigo-200 dark:border-indigo-900/60 bg-indigo-50/70 dark:bg-indigo-950/30 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <ShieldCheck className="w-5 h-5 text-indigo-600 dark:text-indigo-400 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <h3 className="text-xs sm:text-sm font-black text-indigo-950 dark:text-indigo-100">
+                  دریافت فقط‌خواندنی و ایزوله (بدون تغییر خودکار در ERP)
+                </h3>
+                <p className="text-[11px] text-indigo-800/90 dark:text-indigo-300 leading-5">
+                  عامل ویندوزی Saman فایل <span className="font-mono font-bold">.sda</span> را فقط‌خواندنی باز کرده و فقط ستون‌های مجاز را با HTTPS خروجی به جداول مستقل Staging می‌فرستد. هیچ قیمت، فاکتور خرید یا بهای تمام‌شده‌ای بدون پیش‌نمایش و تأیید صریح کاربر تغییر نمی‌کند.
+                </p>
+              </div>
+            </div>
+            <ErpButton
+              variant="secondary"
+              size="sm"
+              icon={<Download className="w-4 h-4" />}
+              onClick={async () => {
+                try {
+                  const res = await downloadSamanAgentZip(undefined, activeBranchId);
+                  feedback.toast(`بسته ${res.filename} با موفقیت دانلود شد.`, 'success');
+                } catch (err: any) {
+                  feedback.toast(err?.message || 'خطا در دانلود بسته عامل ویندوزی Saman.', 'error');
+                }
+              }}
+            >
+              دانلود بسته عامل ویندوزی Saman (.zip)
+            </ErpButton>
+          </div>
+
+          {/* One-Time API Key Banner */}
+          {issuedSecret && (
+            <div className="rounded-2xl border-2 border-emerald-400 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/50 p-4 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-emerald-900 dark:text-emerald-200 font-black text-xs sm:text-sm">
+                  <KeyRound className="w-4 h-4" />
+                  <span>کلید API اختصاصی نصب {issuedSecret.installationId} (نمایش یک‌باره)</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setIssuedSecret(null)}
+                  className="text-xs font-bold text-emerald-700 dark:text-emerald-300 underline cursor-pointer"
+                >
+                  بستن
+                </button>
+              </div>
+              <p className="text-[11px] text-emerald-800 dark:text-emerald-300">{issuedSecret.notice}</p>
+              <div className="flex flex-wrap items-center gap-2">
+                <code
+                  className="flex-1 min-w-[240px] px-3 py-2 rounded-xl bg-white dark:bg-slate-950 border border-emerald-300 dark:border-emerald-800 text-xs font-mono text-left select-all text-slate-900 dark:text-emerald-300"
+                  dir="ltr"
+                >
+                  {issuedSecret.rawApiKey}
+                </code>
+                <ErpButton
+                  variant="primary"
+                  size="sm"
+                  icon={<Copy className="w-3.5 h-3.5" />}
+                  onClick={() => {
+                    navigator.clipboard?.writeText(issuedSecret.rawApiKey);
+                    feedback.success('کلید API کپی شد. آن را از طریق set-api-key.bat در DPAPI ویندوز ثبت کنید.');
+                  }}
+                >
+                  کپی کلید
+                </ErpButton>
+              </div>
+            </div>
+          )}
+
+          {/* Create New Installation Card */}
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5 space-y-4">
+            <h3 className="text-sm font-black text-slate-900 dark:text-slate-100 flex items-center gap-2">
+              <Plus className="w-4 h-4 text-rose-500" />
+              تعریف نصب جدید عامل ویندوزی Saman
+            </h3>
+            <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+              <div>
+                <label className="block text-[11px] font-bold text-slate-500 mb-1">عنوان نصب / سیستم</label>
+                <input
+                  type="text"
+                  value={newAgentLabel}
+                  onChange={(e) => setNewAgentLabel(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs"
+                  placeholder="مثلاً: سیستم حسابداری شعبه مرکزی"
+                />
+              </div>
+              <div className="md:col-span-2">
+                <label className="block text-[11px] font-bold text-slate-500 mb-1">مسیر فایل اصلی .sda روی ویندوز</label>
+                <input
+                  type="text"
+                  dir="ltr"
+                  value={newAgentPath}
+                  onChange={(e) => setNewAgentPath(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs font-mono text-left"
+                  placeholder="C:\Saman\Data\Gattan.sda"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-bold text-slate-500 mb-1">قالب عددی تاریخ radif.Date</label>
+                <select
+                  value={newAgentDateHint}
+                  onChange={(e) => setNewAgentDateHint(e.target.value as SamanDateFormatHint)}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs"
+                >
+                  <option value="auto">تشخیص محافظه‌کارانه خودکار (توصیه‌شده)</option>
+                  <option value="jalali_yyyymmdd">عدد شمسی YYYYMMDD (مثلاً 14040115)</option>
+                  <option value="ole_serial">عدد تاریخ OLE/Access (مثلاً 45750)</option>
+                  <option value="gregorian_yyyymmdd">عدد میلادی YYYYMMDD (مثلاً 20250404)</option>
+                  <option value="jalali_slash">متن شمسی YYYY/MM/DD</option>
+                </select>
+              </div>
+            </div>
+            <div className="flex justify-end">
+              <ErpButton variant="primary" size="sm" icon={<Plus className="w-4 h-4" />} onClick={handleCreateAgent}>
+                ایجاد نصب و صدور کلید API
+              </ErpButton>
+            </div>
+          </div>
+
+          {/* Registered Agents List */}
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5 space-y-4">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-sm font-black text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                <Database className="w-4 h-4 text-indigo-500" />
+                عوامل ویندوزی Saman متصل‌شده ({toPersianDigits(String(overview?.agents.length || 0))})
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowTestPanel((prev) => !prev)}
+                className="text-xs font-bold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+              >
+                {showTestPanel ? 'بستن پنل آزمایش Staging' : 'آزمایش دریافت آزمایشی به Staging'}
+              </button>
+            </div>
+
+            {(!overview?.agents || overview.agents.length === 0) ? (
+              <div className="text-center py-8 text-xs text-slate-500 border border-dashed border-slate-300 dark:border-slate-700 rounded-2xl">
+                هنوز عامل ویندوزی Saman ثبت نشده است. از فرم بالا نصب جدید ایجاد کرده و سپس شعبه و دوره مالی آن را تأیید کنید.
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {overview.agents.map((ag) => (
+                  <div
+                    key={ag.installationId}
+                    className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-4 space-y-3"
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-sm font-black text-slate-900 dark:text-slate-100">{ag.label}</span>
+                          <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300">
+                            {ag.installationId}
+                          </span>
+                          {ag.branchConfirmed ? (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30">
+                              <CheckCircle2 className="w-3 h-3" /> شعبه تأییدشده: {ag.branchName || ag.branchId}
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/35">
+                              <AlertTriangle className="w-3 h-3" /> در انتظار تأیید شعبه (دریافت مسدود)
+                            </span>
+                          )}
+                          {ag.isPaused && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-500/30">
+                              متوقف‌شده (Paused)
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[11px] text-slate-600 dark:text-slate-400 flex flex-wrap gap-x-4 gap-y-1">
+                          <span>
+                            فایل .sda: <strong className="font-mono">{ag.sdaFilePath || 'تعیین نشده'}</strong>
+                          </span>
+                          <span>
+                            دوره فعال: <strong>{ag.periodName || ag.periodId || 'انتخاب نشده'}</strong>
+                            {ag.periodStartDate && ag.periodEndDate
+                              ? ` (${toPersianDigits(ag.periodStartDate)} تا ${toPersianDigits(ag.periodEndDate)})`
+                              : ''}
+                          </span>
+                          <span>
+                            درایور: <strong>{ag.driverInfo || 'در انتظار اولین ارتباط'}</strong>
+                          </span>
+                        </div>
+                        <div className="text-[10px] text-slate-500 flex flex-wrap gap-x-4 gap-y-1">
+                          <span>
+                            آخرین Heartbeat:{' '}
+                            {ag.lastHeartbeatAt ? new Date(ag.lastHeartbeatAt).toLocaleString('fa-IR') : 'هنوز متصل نشده'}
+                          </span>
+                          <span>
+                            آخرین دریافت موفق:{' '}
+                            {ag.lastSyncSuccessAt ? new Date(ag.lastSyncSuccessAt).toLocaleString('fa-IR') : '—'}
+                          </span>
+                          <span>پیشوند کلید: {ag.apiKeyPrefix}***</span>
+                        </div>
+                        {ag.lastSyncError && (
+                          <div className="text-[11px] text-rose-700 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800/60 rounded-xl px-3 py-1.5 mt-1">
+                            آخرین خطا: {ag.lastSyncError}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <ErpButton
+                          variant="primary"
+                          size="sm"
+                          onClick={() => startEditingBinding(ag)}
+                        >
+                          تنظیم و تأیید شعبه / دوره
+                        </ErpButton>
+                        <ErpButton
+                          variant="secondary"
+                          size="sm"
+                          icon={<RefreshCw className="w-3.5 h-3.5" />}
+                          onClick={() => void handleAgentCommand(ag.installationId, 'sync_now')}
+                          disabled={!ag.branchConfirmed}
+                        >
+                          اجرای دستی دریافت
+                        </ErpButton>
+                        <ErpButton
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => void handleAgentCommand(ag.installationId, 'test_connection')}
+                        >
+                          آزمایش اتصال
+                        </ErpButton>
+                        <ErpButton
+                          variant="secondary"
+                          size="sm"
+                          icon={ag.isPaused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
+                          onClick={() => void handleAgentCommand(ag.installationId, ag.isPaused ? 'resume' : 'pause')}
+                        >
+                          {ag.isPaused ? 'شروع سرویس' : 'توقف سرویس'}
+                        </ErpButton>
+                        <ErpButton
+                          variant="secondary"
+                          size="sm"
+                          icon={<KeyRound className="w-3.5 h-3.5" />}
+                          onClick={() => void handleRotateKey(ag.installationId)}
+                        >
+                          چرخش کلید
+                        </ErpButton>
+                        <ErpButton
+                          variant="secondary"
+                          size="sm"
+                          icon={<Download className="w-3.5 h-3.5" />}
+                          onClick={async () => {
+                            try {
+                              const res = await downloadSamanAgentZip(
+                                { installationId: ag.installationId, sdaFilePath: ag.sdaFilePath },
+                                activeBranchId
+                              );
+                              feedback.toast(`بسته تنظیم‌شده (${res.filename}) با موفقیت دانلود شد.`, 'success');
+                            } catch (err: any) {
+                              feedback.toast(err?.message || 'خطا در دانلود بسته عامل ویندوزی Saman.', 'error');
+                            }
+                          }}
+                        >
+                          دانلود بسته تنظیم‌شده
+                        </ErpButton>
+                      </div>
+                    </div>
+
+                    {/* Inline Branch & Period Binding Form */}
+                    {editingAgentId === ag.installationId && (
+                      <div className="mt-3 pt-3 border-t border-slate-200 dark:border-slate-800 space-y-3 bg-white dark:bg-slate-900 p-4 rounded-xl">
+                        <h4 className="text-xs font-black text-slate-800 dark:text-slate-100">
+                          اتصال ثابت شعبه ERP و بازه دوره مالی برای {ag.installationId}
+                        </h4>
+                        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                          <div>
+                            <label className="block text-[11px] font-bold text-slate-500 mb-1">شعبه ERP (ثابت سمت سرور)</label>
+                            <select
+                              value={bindBranchId}
+                              onChange={(e) => setBindBranchId(e.target.value)}
+                              className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs"
+                            >
+                              {branches.map((b) => (
+                                <option key={b.id} value={b.id}>
+                                  {b.name} ({b.id})
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-bold text-slate-500 mb-1">دوره مالی ERP</label>
+                            <select
+                              value={bindPeriodId}
+                              onChange={(e) => {
+                                const pid = e.target.value;
+                                setBindPeriodId(pid);
+                                const found = periods.find((p) => p.id === pid);
+                                if (found) {
+                                  setBindStartDate(found.startDate || '');
+                                  setBindEndDate(found.endDate || '');
+                                }
+                              }}
+                              className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs"
+                            >
+                              {periods.map((p) => (
+                                <option key={p.id} value={p.id}>
+                                  {p.name} ({p.id})
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-bold text-slate-500 mb-1">قالب عددی تاریخ radif.Date</label>
+                            <select
+                              value={bindDateHint}
+                              onChange={(e) => setBindDateHint(e.target.value as SamanDateFormatHint)}
+                              className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs"
+                            >
+                              <option value="auto">تشخیص محافظه‌کارانه خودکار</option>
+                              <option value="jalali_yyyymmdd">شمسی عددی YYYYMMDD</option>
+                              <option value="ole_serial">عدد تاریخ OLE / Access</option>
+                              <option value="gregorian_yyyymmdd">میلادی عددی YYYYMMDD</option>
+                              <option value="jalali_slash">متن شمسی YYYY/MM/DD</option>
+                            </select>
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-bold text-slate-500 mb-1">تاریخ شروع دوره (شمسی)</label>
+                            <input
+                              type="text"
+                              value={bindStartDate}
+                              onChange={(e) => setBindStartDate(e.target.value)}
+                              placeholder="1404/01/01"
+                              className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs font-mono"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-bold text-slate-500 mb-1">تاریخ پایان دوره (شمسی)</label>
+                            <input
+                              type="text"
+                              value={bindEndDate}
+                              onChange={(e) => setBindEndDate(e.target.value)}
+                              placeholder="1404/12/29"
+                              className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs font-mono"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-bold text-slate-500 mb-1">مسیر فایل .sda</label>
+                            <input
+                              type="text"
+                              dir="ltr"
+                              value={bindSdaPath}
+                              onChange={(e) => setBindSdaPath(e.target.value)}
+                              className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs font-mono text-left"
+                            />
+                          </div>
+                        </div>
+
+                        <label className="flex items-start gap-2.5 p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/50 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={bindConfirmChecked}
+                            onChange={(e) => setBindConfirmChecked(e.target.checked)}
+                            className="mt-0.5 h-4 w-4 rounded text-rose-600"
+                          />
+                          <span className="text-xs font-bold text-amber-950 dark:text-amber-200 leading-5">
+                            تأیید می‌کنم این نصب Saman و فایل <span className="font-mono">{bindSdaPath || '.sda'}</span> دقیقاً متعلق به شعبه انتخاب‌شده است و سرور باید تمام اسناد این عامل را صرفاً برای همین Branch ID بپذیرد.
+                          </span>
+                        </label>
+
+                        <div className="flex justify-end gap-2">
+                          <ErpButton variant="secondary" size="sm" onClick={() => setEditingAgentId(null)}>
+                            انصراف
+                          </ErpButton>
+                          <ErpButton variant="primary" size="sm" onClick={handleSaveBinding}>
+                            ذخیره و تأیید اتصال شعبه
+                          </ErpButton>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {/* Safe Test Ingest Panel (Staging Only) */}
+            {showTestPanel && overview?.agents && overview.agents.length > 0 && (
+              <div className="mt-4 pt-4 border-t border-slate-200 dark:border-slate-800 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h4 className="text-xs font-black text-slate-800 dark:text-slate-100">
+                      آزمایش امن ورود بسته Saman به Staging (بدون تغییر در ERP)
+                    </h4>
+                    <p className="text-[11px] text-slate-500">
+                      برای بررسی تبدیل تاریخ، حذف اسناد موقت، تفکیک ۱۱۲/۱۱۴ و گروه ۱۲ می‌توانید خروجی JSON اسکریپت reader یا بسته نمونه را در Staging تست کنید.
+                    </p>
+                  </div>
+                  <ErpButton variant="secondary" size="sm" onClick={handleLoadSamplePayload}>
+                    بارگذاری بسته نمونه مطابق کدهای دوره فعلی
+                  </ErpButton>
+                </div>
+                <textarea
+                  dir="ltr"
+                  rows={8}
+                  value={testJsonText}
+                  onChange={(e) => setTestJsonText(e.target.value)}
+                  placeholder='{"sanad":[...],"radif":[...],"tafsili":[...],"units":[...]}'
+                  className="w-full p-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-950 text-emerald-300 font-mono text-[11px]"
+                />
+                <div className="flex justify-end gap-2">
+                  {overview.agents
+                    .filter((a) => a.branchConfirmed)
+                    .map((a) => (
+                      <ErpButton
+                        key={a.installationId}
+                        variant="primary"
+                        size="sm"
+                        onClick={() => void handleRunTestIngest(a.installationId)}
+                        disabled={!testJsonText.trim()}
+                      >
+                        ارسال به Staging برای «{a.label}»
+                      </ErpButton>
+                    ))}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* ==================== TAB 2: MANUAL MATCHING QUEUE ==================== */}
+      {subTab === 'matching' && (
+        <div className="space-y-5">
+          <div className="rounded-2xl border border-amber-200 dark:border-amber-800/50 bg-amber-50/70 dark:bg-amber-950/30 p-4 text-xs text-amber-950 dark:text-amber-200 leading-6">
+            <strong>قاعده تطبیق قطعی:</strong> تطبیق خودکار فقط بر اساس کد حسابداری (<span className="font-mono">Item.accountId</span>، <span className="font-mono">Product.accountId</span> و <span className="font-mono">Supplier.accountingCode</span>) انجام می‌شود و هرگز صرفاً بر اساس شباهت نام، کالا یا تأمین‌کننده متصل نمی‌شود. موارد تطبیق‌نشده را در زیر به‌صورت دستی تأیید کنید.
+          </div>
+
+          {/* 1. Unmatched Raw Materials (112) */}
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5 space-y-3">
+            <h3 className="text-sm font-black text-slate-900 dark:text-slate-100">
+              مواد اولیه تطبیق‌نشده (گروه ۲ / کل ۱۱۲ ← کالاهای ERP) ({toPersianDigits(String(unmatchedGroups.rawMaterials.length))})
+            </h3>
+            {unmatchedGroups.rawMaterials.length === 0 ? (
+              <div className="text-xs text-slate-500 py-4 text-center">ماده اولیه تطبیق‌نشده‌ای در Staging وجود ندارد.</div>
+            ) : (
+              <div className="space-y-2">
+                {unmatchedGroups.rawMaterials.map((g) => {
+                  const key = `raw_material:${g.tafsiliId}`;
+                  return (
+                    <div
+                      key={key}
+                      className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60"
+                    >
+                      <div className="text-xs">
+                        <div className="font-black text-slate-900 dark:text-slate-100">{g.name}</div>
+                        <div className="text-[11px] text-slate-500 font-mono">
+                          تفصیلی ID: {toPersianDigits(g.tafsiliId)} · کد حسابداری Saman: {toPersianDigits(g.code || '—')} · {toPersianDigits(String(g.count))} ردیف
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <select
+                          value={mappingSelections[key] || ''}
+                          onChange={(e) => setMappingSelections((prev) => ({ ...prev, [key]: e.target.value }))}
+                          className="min-w-[220px] px-3 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+                        >
+                          <option value="">انتخاب کالا / ماده اولیه ERP...</option>
+                          {periodItems.map((it) => (
+                            <option key={it.id} value={it.id}>
+                              {it.name} (کد حسابداری: {it.accountId || it.code})
+                            </option>
+                          ))}
+                        </select>
+                        <ErpButton
+                          variant="primary"
+                          size="sm"
+                          onClick={() => void handleConfirmManualMapping('raw_material', g.tafsiliId, g.code, g.name)}
+                        >
+                          تأیید تطبیق
+                        </ErpButton>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* 2. Unmatched Purchased Finished Products (114) */}
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5 space-y-3">
+            <h3 className="text-sm font-black text-slate-900 dark:text-slate-100">
+              محصولات آماده خریداری‌شده تطبیق‌نشده (گروه ۲ / کل ۱۱۴ ← محصولات ERP) ({toPersianDigits(String(unmatchedGroups.purchasedProducts.length))})
+            </h3>
+            {unmatchedGroups.purchasedProducts.length === 0 ? (
+              <div className="text-xs text-slate-500 py-4 text-center">محصول خریداری تطبیق‌نشده‌ای وجود ندارد.</div>
+            ) : (
+              <div className="space-y-2">
+                {unmatchedGroups.purchasedProducts.map((g) => {
+                  const key = `purchased_product:${g.tafsiliId}`;
+                  return (
+                    <div
+                      key={key}
+                      className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60"
+                    >
+                      <div className="text-xs">
+                        <div className="font-black text-slate-900 dark:text-slate-100">{g.name}</div>
+                        <div className="text-[11px] text-slate-500 font-mono">
+                          تفصیلی ID: {toPersianDigits(g.tafsiliId)} · کد حسابداری Saman: {toPersianDigits(g.code || '—')} · {toPersianDigits(String(g.count))} ردیف
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <select
+                          value={mappingSelections[key] || ''}
+                          onChange={(e) => setMappingSelections((prev) => ({ ...prev, [key]: e.target.value }))}
+                          className="min-w-[220px] px-3 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+                        >
+                          <option value="">انتخاب محصول ERP...</option>
+                          {periodProducts.map((pr) => (
+                            <option key={pr.id} value={pr.id}>
+                              {pr.name} (کد حسابداری: {pr.accountId || pr.code})
+                            </option>
+                          ))}
+                        </select>
+                        <ErpButton
+                          variant="primary"
+                          size="sm"
+                          onClick={() => void handleConfirmManualMapping('purchased_product', g.tafsiliId, g.code, g.name)}
+                        >
+                          تأیید تطبیق
+                        </ErpButton>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* 3. Unmatched Suppliers (Gorooh 6) */}
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5 space-y-3">
+            <h3 className="text-sm font-black text-slate-900 dark:text-slate-100">
+              تأمین‌کنندگان تطبیق‌نشده (گروه ۶ ← تأمین‌کنندگان ERP) ({toPersianDigits(String(unmatchedGroups.suppliers.length))})
+            </h3>
+            {unmatchedGroups.suppliers.length === 0 ? (
+              <div className="text-xs text-slate-500 py-4 text-center">تأمین‌کننده تطبیق‌نشده‌ای وجود ندارد.</div>
+            ) : (
+              <div className="space-y-2">
+                {unmatchedGroups.suppliers.map((g) => {
+                  const key = `supplier:${g.tafsiliId}`;
+                  return (
+                    <div
+                      key={key}
+                      className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60"
+                    >
+                      <div className="text-xs">
+                        <div className="font-black text-slate-900 dark:text-slate-100">{g.name}</div>
+                        <div className="text-[11px] text-slate-500 font-mono">
+                          تفصیلی ID: {toPersianDigits(g.tafsiliId)} · کد حسابداری Saman: {toPersianDigits(g.code || '—')} · {toPersianDigits(String(g.count))} ردیف
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <select
+                          value={mappingSelections[key] || ''}
+                          onChange={(e) => setMappingSelections((prev) => ({ ...prev, [key]: e.target.value }))}
+                          className="min-w-[220px] px-3 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
+                        >
+                          <option value="">انتخاب تأمین‌کننده ERP...</option>
+                          {periodSuppliers.map((sp) => (
+                            <option key={sp.id} value={sp.id}>
+                              {sp.name} {sp.accountingCode ? `(کد: ${sp.accountingCode})` : ''}
+                            </option>
+                          ))}
+                        </select>
+                        <ErpButton
+                          variant="primary"
+                          size="sm"
+                          onClick={() => void handleConfirmManualMapping('supplier', g.tafsiliId, g.code, g.name)}
+                        >
+                          تأیید تطبیق
+                        </ErpButton>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* ==================== TAB 3: DIRECT PURCHASE REPORT (112 & 114) ==================== */}
+      {subTab === 'purchases' && (
+        <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5 space-y-4">
+          <div className="flex flex-wrap items-end justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2">
+              {(
+                [
+                  ['purchases_all', 'همه خریدهای مستقیم'],
+                  ['purchase_raw_material', 'مواد اولیه (کل ۱۱۲)'],
+                  ['purchase_finished_product', 'محصولات آماده (کل ۱۱۴)'],
+                ] as const
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setPurchaseKindFilter(id)}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold border cursor-pointer transition-colors ${
+                    purchaseKindFilter === id
+                      ? 'bg-rose-600 text-white border-rose-600'
+                      : 'bg-slate-50 dark:bg-slate-950 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-800'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            <div className="text-xs font-black text-emerald-700 dark:text-emerald-400">
+              جمع مبلغ خریدهای معتبر جدول: {formatRial(purchasesTotalRial)}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="جستجو در کالا، تأمین‌کننده، شماره سند یا شرح..."
+              className="lg:col-span-2 px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs"
+            />
+            <select
+              value={statusFilter}
+              onChange={(e) => setStatusFilter(e.target.value)}
+              className="px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs"
+            >
+              <option value="all">همه وضعیت‌ها</option>
+              <option value="new">جدید</option>
+              <option value="updated">ویرایش‌شده</option>
+              <option value="needs_review">نیازمند بررسی</option>
+              <option value="approved">تأییدشده</option>
+              <option value="rejected">ردشده</option>
+            </select>
+            <input
+              type="text"
+              value={dateFrom}
+              onChange={(e) => setDateFrom(e.target.value)}
+              placeholder="از تاریخ (1404/01/01)"
+              className="px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs font-mono"
+            />
+            <div className="flex gap-1.5">
+              <input
+                type="text"
+                value={dateTo}
+                onChange={(e) => setDateTo(e.target.value)}
+                placeholder="تا تاریخ (1404/12/29)"
+                className="flex-1 px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs font-mono"
+              />
+              <ErpButton variant="secondary" size="sm" onClick={() => void loadCurrentTabData('purchases')}>
+                اعمال
+              </ErpButton>
+            </div>
+          </div>
+
+          <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800">
+            <table className="w-full text-[11px] text-right border-collapse">
+              <thead className="bg-slate-100 dark:bg-slate-950 text-slate-600 dark:text-slate-300 font-bold">
+                <tr>
+                  <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">سند / ردیف</th>
+                  <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">تاریخ</th>
+                  <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">نوع / کالا یا محصول</th>
+                  <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">تأمین‌کننده</th>
+                  <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">مقدار / واحد</th>
+                  <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">مبلغ کل (ریال)</th>
+                  <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">فی خرید (Sum/Count)</th>
+                  <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">وضعیت و بررسی</th>
+                  <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">عملیات</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                {stagingRows.length === 0 ? (
+                  <tr>
+                    <td colSpan={9} className="text-center py-8 text-slate-500">
+                      ردیف خرید مستقیمی با فیلتر انتخاب‌شده یافت نشد.
+                    </td>
+                  </tr>
+                ) : (
+                  stagingRows.map((row) => {
+                    const st = STATUS_META[row.status] || STATUS_META.new;
+                    return (
+                      <tr key={row.id} className="hover:bg-slate-50 dark:hover:bg-slate-950/40">
+                        <td className="px-3 py-2 whitespace-nowrap">
+                          <div className="font-bold text-slate-900 dark:text-slate-100">
+                            {row.sanadRef || `سند ${row.sanadCode}`}
+                          </div>
+                          <div className="text-[10px] text-slate-500 font-mono">
+                            Code: {toPersianDigits(row.sanadCode)} / Serial: {toPersianDigits(row.radifSerial)}
+                          </div>
+                        </td>
+                        <td className="px-3 py-2 whitespace-nowrap font-mono">
+                          <div className="font-bold">{row.jalaliDate ? toPersianDigits(row.jalaliDate) : 'نامشخص'}</div>
+                          {row.dateConfidence !== 'verified' && (
+                            <div className="text-[10px] text-amber-600 dark:text-amber-400">
+                              خام: {row.rawDate || 'خالی'}
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-3 py-2">
+                          <div className="font-bold text-slate-900 dark:text-slate-100">
+                            {row.tafsiliName || 'بدون عنوان'}
+                          </div>
+                          <div className="text-[10px] text-slate-500">
+                            {row.entityType === 'purchase_raw_material' ? 'ماده اولیه (۱۱۲)' : 'محصول آماده (۱۱۴)'} · کد:{' '}
+                            <span className="font-mono">{toPersianDigits(row.tafsiliCode || '—')}</span>
+                          </div>
+                          {row.matchedErpEntityName ? (
+                            <div className="text-[10px] text-emerald-700 dark:text-emerald-400 font-bold">
+                              تطبیق ERP: {row.matchedErpEntityName}
+                            </div>
+                          ) : (
+                            <div className="text-[10px] text-amber-700 dark:text-amber-400 font-bold">
+                              تطبیق‌نشده در ERP
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-3 py-2">
+                          <div className="font-bold">{row.supplierName || '—'}</div>
+                          {row.supplierCode && (
+                            <div className="text-[10px] text-slate-500 font-mono">
+                              کد: {toPersianDigits(row.supplierCode)}
+                            </div>
+                          )}
+                          {row.matchedErpSupplierName && (
+                            <div className="text-[10px] text-emerald-700 dark:text-emerald-400">
+                              ERP: {row.matchedErpSupplierName}
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-3 py-2 whitespace-nowrap">
+                          <strong>{row.quantity !== null ? toPersianDigits(String(row.quantity)) : '—'}</strong>
+                          {row.unitLabel && <span className="text-[10px] text-slate-500 mr-1">({row.unitLabel})</span>}
+                        </td>
+                        <td className="px-3 py-2 whitespace-nowrap font-bold tabular-nums">
+                          {formatRial(row.amountRial)}
+                        </td>
+                        <td className="px-3 py-2 whitespace-nowrap font-black text-emerald-700 dark:text-emerald-400 tabular-nums">
+                          {formatRial(row.unitPriceRial)}
+                        </td>
+                        <td className="px-3 py-2">
+                          <span
+                            className={`inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-bold border ${st.className}`}
+                          >
+                            {st.label}
+                          </span>
+                          {row.reviewReasons.length > 0 && (
+                            <ul className="mt-1 space-y-0.5 text-[10px] text-amber-700 dark:text-amber-400 list-disc pr-3">
+                              {row.reviewReasons.map((rsn, i) => (
+                                <li key={i}>{rsn}</li>
+                              ))}
+                            </ul>
+                          )}
+                        </td>
+                        <td className="px-3 py-2 whitespace-nowrap">
+                          {row.status !== 'rejected' && (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await updateSamanStagingStatusApi(row.id, 'rejected', 'رد دستی توسط کاربر', activeBranchId);
+                                feedback.info('ردیف رد شد.');
+                                await loadCurrentTabData('purchases');
+                              }}
+                              className="text-[10px] font-bold text-rose-600 dark:text-rose-400 hover:underline cursor-pointer"
+                            >
+                              رد کردن
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== TAB 4: PRICE PREVIEW & EXPLICIT USER APPROVAL ==================== */}
+      {subTab === 'price_approval' && (
+        <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 pb-3">
+            <div>
+              <h3 className="text-sm font-black text-slate-900 dark:text-slate-100">
+                پیش‌نمایش و تأیید صریح به‌روزرسانی قیمت خرید (ریال)
+              </h3>
+              <p className="text-[11px] text-slate-500 mt-0.5">
+                مقایسه آخرین قیمت خرید مستقیم Saman (<span className="font-mono">Sum / Count</span>) با قیمت فعلی ERP. تا زمان تأیید نهایی شما هیچ قیمتی در ERP تغییر نمی‌کند.
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <ErpButton
+                variant="primary"
+                size="sm"
+                icon={<CheckCircle2 className="w-4 h-4" />}
+                disabled={selectedProposalList.length === 0}
+                onClick={() => setConfirmApproveModalOpen(true)}
+              >
+                پیش‌نمایش و تأیید نهایی ({toPersianDigits(String(selectedProposalList.length))} مورد)
+              </ErpButton>
+            </div>
+          </div>
+
+          {proposals.length === 0 ? (
+            <div className="text-center py-8 text-xs text-slate-500 border border-dashed border-slate-300 dark:border-slate-700 rounded-2xl">
+              پیشنهاد تغییر قیمتی برای دوره فعال موجود نیست. (اطمینان حاصل کنید ردیف‌های خرید در تب «صف تطبیق» به کالا/محصول ERP متصل شده باشند.)
+            </div>
+          ) : (
+            <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800">
+              <table className="w-full text-[11px] text-right border-collapse">
+                <thead className="bg-slate-100 dark:bg-slate-950 text-slate-600 dark:text-slate-300 font-bold">
+                  <tr>
+                    <th className="px-2.5 py-2.5 border-b border-slate-200 dark:border-slate-800">انتخاب</th>
+                    <th className="px-2.5 py-2.5 border-b border-slate-200 dark:border-slate-800">کالا / محصول ERP</th>
+                    <th className="px-2.5 py-2.5 border-b border-slate-200 dark:border-slate-800">قیمت فعلی ERP</th>
+                    <th className="px-2.5 py-2.5 border-b border-slate-200 dark:border-slate-800">قیمت پیشنهادی Saman</th>
+                    <th className="px-2.5 py-2.5 border-b border-slate-200 dark:border-slate-800">اختلاف (ریال / ٪)</th>
+                    <th className="px-2.5 py-2.5 border-b border-slate-200 dark:border-slate-800">سند / تاریخ / تأمین‌کننده</th>
+                    <th className="px-2.5 py-2.5 border-b border-slate-200 dark:border-slate-800">نحوه اعمال</th>
+                    <th className="px-2.5 py-2.5 border-b border-slate-200 dark:border-slate-800">هشدارها و کنترل‌ها</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                  {proposals.map((p) => {
+                    const sel = selectedProposals[p.stagingId] || {
+                      selected: false,
+                      applyToCurrentPrice: false,
+                      allowOlderOverride: false,
+                      allowAmbiguousOverride: false,
+                    };
+                    const updateSel = (patch: Partial<typeof sel>) =>
+                      setSelectedProposals((prev) => ({
+                        ...prev,
+                        [p.stagingId]: { ...sel, ...patch },
+                      }));
+                    return (
+                      <tr key={p.stagingId} className="hover:bg-slate-50 dark:hover:bg-slate-950/40">
+                        <td className="px-2.5 py-2 text-center">
+                          <input
+                            type="checkbox"
+                            checked={sel.selected}
+                            onChange={(e) => updateSel({ selected: e.target.checked })}
+                            className="h-4 w-4 rounded text-rose-600 cursor-pointer"
+                          />
+                        </td>
+                        <td className="px-2.5 py-2">
+                          <div className="font-black text-slate-900 dark:text-slate-100">{p.erpTargetName}</div>
+                          <div className="text-[10px] text-slate-500">
+                            {p.erpTargetType === 'item'
+                              ? 'ماده اولیه (Item.price)'
+                              : `محصول خریداری (Product.purchaseCost · ${p.erpSupplyType || 'resale'})`}{' '}
+                            · کد: <span className="font-mono">{toPersianDigits(p.erpAccountId || '—')}</span>
+                          </div>
+                        </td>
+                        <td className="px-2.5 py-2 whitespace-nowrap font-bold tabular-nums">
+                          {formatRial(p.currentErpPriceRial)}
+                          {p.currentErpPriceDate && (
+                            <div className="text-[10px] text-slate-500 font-mono">
+                              آخرین تاریخ: {toPersianDigits(p.currentErpPriceDate)}
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-2.5 py-2 whitespace-nowrap font-black text-emerald-700 dark:text-emerald-400 tabular-nums">
+                          {formatRial(p.proposedPriceRial)}
+                          <div className="text-[10px] text-slate-500">
+                            مقدار: {toPersianDigits(String(p.quantity))} {p.unitLabel ? `(${p.unitLabel})` : ''}
+                          </div>
+                        </td>
+                        <td className="px-2.5 py-2 whitespace-nowrap tabular-nums">
+                          <span
+                            className={`font-black ${
+                              p.diffRial > 0
+                                ? 'text-rose-600 dark:text-rose-400'
+                                : p.diffRial < 0
+                                  ? 'text-emerald-600 dark:text-emerald-400'
+                                  : 'text-slate-500'
+                            }`}
+                          >
+                            {p.diffRial > 0 ? '+' : ''}
+                            {formatRial(p.diffRial)}
+                          </span>
+                          {p.diffPercent !== null && (
+                            <div className="text-[10px] text-slate-500 font-mono">
+                              ({p.diffPercent > 0 ? '+' : ''}
+                              {toPersianDigits(String(p.diffPercent))}٪)
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-2.5 py-2 whitespace-nowrap">
+                          <div className="font-bold">{p.sanadRef || `سند ${p.sanadCode}`}</div>
+                          <div className="text-[10px] text-slate-500 font-mono">
+                            تاریخ: {p.jalaliDate ? toPersianDigits(p.jalaliDate) : 'نامشخص'} · {p.supplierName || '—'}
+                          </div>
+                        </td>
+                        <td className="px-2.5 py-2 space-y-1">
+                          <label className="flex items-center gap-1.5 text-[10px] font-bold cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={sel.applyToCurrentPrice}
+                              onChange={(e) => updateSel({ applyToCurrentPrice: e.target.checked })}
+                              className="rounded text-rose-600"
+                            />
+                            <span>ثبت تاریخچه + بروزرسانی قیمت جاری</span>
+                          </label>
+                          {p.isOlderThanCurrent && sel.applyToCurrentPrice && (
+                            <label className="flex items-center gap-1.5 text-[10px] text-amber-700 dark:text-amber-400 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={sel.allowOlderOverride}
+                                onChange={(e) => updateSel({ allowOlderOverride: e.target.checked })}
+                                className="rounded text-amber-600"
+                              />
+                              <span>اجازه بازگشت به سند قدیمی‌تر</span>
+                            </label>
+                          )}
+                          {p.warnings.length > 0 && (
+                            <label className="flex items-center gap-1.5 text-[10px] text-rose-700 dark:text-rose-400 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={sel.allowAmbiguousOverride}
+                                onChange={(e) => updateSel({ allowAmbiguousOverride: e.target.checked })}
+                                className="rounded text-rose-600"
+                              />
+                              <span>تأیید دستی با وجود هشدار</span>
+                            </label>
+                          )}
+                        </td>
+                        <td className="px-2.5 py-2 max-w-[260px]">
+                          {p.warnings.length === 0 ? (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25">
+                              <CheckCircle2 className="w-3 h-3" /> آماده تأیید
+                            </span>
+                          ) : (
+                            <ul className="space-y-1 text-[10px] text-amber-800 dark:text-amber-300 list-disc pr-3">
+                              {p.warnings.map((w, idx) => (
+                                <li key={idx}>{w}</li>
+                              ))}
+                            </ul>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ==================== TAB 5: SEPARATE EXPENSE REPORT (GOROOH = 12) ==================== */}
+      {subTab === 'expenses' && (
+        <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5 space-y-4">
+          <div className="rounded-xl border border-amber-200 dark:border-amber-800/50 bg-amber-50/70 dark:bg-amber-950/30 p-3 text-xs text-amber-950 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2">
+            <span>
+              <strong>گزارش جداگانه هزینه‌ها (گروه ۱۲):</strong> این مبالغ صرفاً جهت گزارش‌گیری مالی و کنترلی هستند و <strong>هرگز</strong> به قیمت خرید کالا یا بهای تمام‌شده (COGS) اضافه نمی‌شوند.
+            </span>
+            <strong className="text-sm text-rose-700 dark:text-rose-400">
+              جمع هزینه‌های فیلترشده: {formatRial(expensesTotalRial)}
+            </strong>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="جستجو در عنوان تفصیلی، شرح یا شماره سند..."
+              className="lg:col-span-2 px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs"
+            />
+            <select
+              value={expenseMonthFilter}
+              onChange={(e) => setExpenseMonthFilter(Number(e.target.value))}
+              className="px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs"
+            >
+              <option value={0}>کل دوره فعال (همه ماه‌ها)</option>
+              {JALALI_MONTH_NAMES.map((m, idx) => (
+                <option key={idx + 1} value={idx + 1}>
+                  ماه {m}
+                </option>
+              ))}
+            </select>
+            <input
+              type="text"
+              value={dateFrom}
+              onChange={(e) => setDateFrom(e.target.value)}
+              placeholder="از تاریخ (1404/01/01)"
+              className="px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs font-mono"
+            />
+            <div className="flex gap-1.5">
+              <input
+                type="text"
+                value={dateTo}
+                onChange={(e) => setDateTo(e.target.value)}
+                placeholder="تا تاریخ (1404/12/29)"
+                className="flex-1 px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs font-mono"
+              />
+              <ErpButton variant="secondary" size="sm" onClick={() => void loadCurrentTabData('expenses')}>
+                فیلتر
+              </ErpButton>
+            </div>
+          </div>
+
+          <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800">
+            <table className="w-full text-[11px] text-right border-collapse">
+              <thead className="bg-slate-100 dark:bg-slate-950 text-slate-600 dark:text-slate-300 font-bold">
+                <tr>
+                  <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">تاریخ</th>
+                  <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">سند / ردیف</th>
+                  <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">حساب (گروه/کل/معین)</th>
+                  <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">تفصیلی هزینه</th>
+                  <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">شرح سند</th>
+                  <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">مبلغ هزینه (ریال)</th>
+                  <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">وضعیت</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                {stagingRows.length === 0 ? (
+                  <tr>
+                    <td colSpan={7} className="text-center py-8 text-slate-500">
+                      رکورد هزینه‌ای (گروه ۱۲) با فیلتر فعلی یافت نشد.
+                    </td>
+                  </tr>
+                ) : (
+                  stagingRows.map((row) => {
+                    const st = STATUS_META[row.status] || STATUS_META.new;
+                    return (
+                      <tr key={row.id} className="hover:bg-slate-50 dark:hover:bg-slate-950/40">
+                        <td className="px-3 py-2 font-mono whitespace-nowrap">
+                          {row.jalaliDate ? toPersianDigits(row.jalaliDate) : `خام: ${row.rawDate || '—'}`}
+                        </td>
+                        <td className="px-3 py-2 whitespace-nowrap font-mono">
+                          سند {toPersianDigits(row.sanadCode)} / {toPersianDigits(row.radifSerial)}
+                          {row.sanadRef && <div className="text-[10px] text-slate-500">{row.sanadRef}</div>}
+                        </td>
+                        <td className="px-3 py-2 font-mono whitespace-nowrap">
+                          ۱۲ / {toPersianDigits(String(row.kol ?? '—'))} / {toPersianDigits(String(row.moin ?? '—'))}
+                        </td>
+                        <td className="px-3 py-2">
+                          <div className="font-bold">{row.tafsiliName || '—'}</div>
+                          {row.tafsiliCode && (
+                            <div className="text-[10px] text-slate-500 font-mono">کد: {toPersianDigits(row.tafsiliCode)}</div>
+                          )}
+                        </td>
+                        <td className="px-3 py-2 max-w-[300px]">{row.sharh || '—'}</td>
+                        <td className="px-3 py-2 font-black text-rose-700 dark:text-rose-400 whitespace-nowrap tabular-nums">
+                          {formatRial(row.amountRial)}
+                        </td>
+                        <td className="px-3 py-2 whitespace-nowrap">
+                          <span className={`inline-flex px-2 py-0.5 rounded-md text-[10px] font-bold border ${st.className}`}>
+                            {st.label}
+                          </span>
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== TAB 6: PHASE 2 TRANSFER PREPARATION ==================== */}
+      {subTab === 'transfer_prep' && (
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-3">
+            <h3 className="text-sm font-black text-slate-900 dark:text-slate-100 flex items-center gap-2">
+              <ShoppingCart className="w-4 h-4 text-emerald-500" />
+              آماده‌سازی انتقال خریدها به ERP (فاز بعد)
+            </h3>
+            <div className="grid grid-cols-2 gap-3 text-xs">
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                <div className="text-slate-500 text-[11px]">اسناد خرید تأییدشده</div>
+                <div className="text-lg font-black mt-1">
+                  {toPersianDigits(String(transferPreview?.purchases.approvedDocumentsCount || 0))} سند
+                </div>
+              </div>
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                <div className="text-slate-500 text-[11px]">جمع کل خریدهای تأییدشده</div>
+                <div className="text-base font-black text-emerald-600 dark:text-emerald-400 mt-1">
+                  {formatRial(transferPreview?.purchases.approvedTotalRial || 0)}
+                </div>
+              </div>
+            </div>
+            <p className="text-xs text-slate-600 dark:text-slate-400 leading-6">
+              {transferPreview?.purchases.inventoryImpactNoticeFa ||
+                'ثبت فاکتور خرید در ERP در فاز بعد مستقل از به‌روزرسانی قیمت انجام می‌شود و پیش از ثبت، اثر آن بر موجودی انبار و خزانه نمایش داده خواهد شد.'}
+            </p>
+            {(transferPreview?.purchases.unmatchedRowsCount || 0) > 0 && (
+              <div className="text-xs text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 rounded-xl p-3">
+                تعداد {toPersianDigits(String(transferPreview?.purchases.unmatchedRowsCount || 0))} ردیف تأییدشده هنوز کالا یا تأمین‌کننده ERP متصل ندارند.
+              </div>
+            )}
+          </div>
+
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-3">
+            <h3 className="text-sm font-black text-slate-900 dark:text-slate-100 flex items-center gap-2">
+              <Receipt className="w-4 h-4 text-amber-500" />
+              آماده‌سازی انتقال هزینه‌ها (گروه ۱۲)
+            </h3>
+            <div className="grid grid-cols-2 gap-3 text-xs">
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                <div className="text-slate-500 text-[11px]">اسناد هزینه در Staging</div>
+                <div className="text-lg font-black mt-1">
+                  {toPersianDigits(String(transferPreview?.expenses.totalStagedRows || 0))} ردیف
+                </div>
+              </div>
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                <div className="text-slate-500 text-[11px]">جمع هزینه‌های تأییدشده</div>
+                <div className="text-base font-black text-rose-600 dark:text-rose-400 mt-1">
+                  {formatRial(transferPreview?.expenses.approvedTotalRial || 0)}
+                </div>
+              </div>
+            </div>
+            <p className="text-xs text-slate-600 dark:text-slate-400 leading-6">
+              {transferPreview?.expenses.cogsIsolationNoticeFa ||
+                'هزینه‌های گروه ۱۲ در فاز فعلی صرفاً گزارش‌گیری می‌شوند و هیچ هزینه‌ای خودکار به بهای تمام‌شده (COGS) اضافه نمی‌شود.'}
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== TAB 7: AUDIT & ERROR LOGS ==================== */}
+      {subTab === 'logs' && (
+        <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5 space-y-3">
+          <h3 className="text-sm font-black text-slate-900 dark:text-slate-100">
+            تاریخچه عملیات و خطاهای مبدأ Saman ({toPersianDigits(String(logs.length))})
+          </h3>
+          <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800">
+            <table className="w-full text-[11px] text-right border-collapse">
+              <thead className="bg-slate-100 dark:bg-slate-950 text-slate-600 dark:text-slate-300 font-bold">
+                <tr>
+                  <th className="px-3 py-2 border-b border-slate-200 dark:border-slate-800">زمان</th>
+                  <th className="px-3 py-2 border-b border-slate-200 dark:border-slate-800">عملیات / مبدأ</th>
+                  <th className="px-3 py-2 border-b border-slate-200 dark:border-slate-800">کاربر / عامل</th>
+                  <th className="px-3 py-2 border-b border-slate-200 dark:border-slate-800">سند مرجع</th>
+                  <th className="px-3 py-2 border-b border-slate-200 dark:border-slate-800">وضعیت</th>
+                  <th className="px-3 py-2 border-b border-slate-200 dark:border-slate-800">شرح رویداد</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                {logs.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="text-center py-8 text-slate-500">
+                      هنوز رویدادی برای Saman ثبت نشده است.
+                    </td>
+                  </tr>
+                ) : (
+                  logs.map((lg) => (
+                    <tr key={lg.id} className="hover:bg-slate-50 dark:hover:bg-slate-950/40">
+                      <td className="px-3 py-2 whitespace-nowrap font-mono">
+                        {new Date(lg.createdAt).toLocaleString('fa-IR')}
+                      </td>
+                      <td className="px-3 py-2 font-mono">{lg.action}</td>
+                      <td className="px-3 py-2">{lg.actorFullName || lg.actorUsername}</td>
+                      <td className="px-3 py-2 font-mono">{lg.sanadRef || lg.sanadCode || '—'}</td>
+                      <td className="px-3 py-2 whitespace-nowrap">
+                        <span
+                          className={`inline-flex px-2 py-0.5 rounded-md text-[10px] font-bold border ${
+                            lg.status === 'error'
+                              ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30'
+                              : lg.status === 'warning'
+                                ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/30'
+                                : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30'
+                          }`}
+                        >
+                          {lg.status === 'error' ? 'خطا' : lg.status === 'warning' ? 'هشدار' : 'موفق'}
+                        </span>
+                      </td>
+                      <td className="px-3 py-2">{lg.message}</td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* ==================== EXPLICIT PRICE CONFIRMATION MODAL ==================== */}
+      {confirmApproveModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4" dir="rtl">
+          <div className="bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 max-w-lg w-full shadow-2xl space-y-4">
+            <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
+              <h3 className="text-sm font-black text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                <CheckCircle2 className="w-5 h-5 text-emerald-500" />
+                تأیید نهایی ثبت تاریخچه و به‌روزرسانی قیمت خرید ERP
+              </h3>
+              <button
+                type="button"
+                onClick={() => setConfirmApproveModalOpen(false)}
+                className="text-slate-400 hover:text-slate-600 cursor-pointer"
+              >
+                <XCircle className="w-5 h-5" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-600 dark:text-slate-300 leading-6">
+              شما در حال تأیید <strong>{toPersianDigits(String(selectedProposalList.length))}</strong> ردیف قیمت خرید از حسابداری Saman هستید:
+            </p>
+            <div className="max-h-56 overflow-y-auto divide-y divide-slate-200 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-xl text-xs">
+              {selectedProposalList.map((p) => {
+                const cfg = selectedProposals[p.stagingId];
+                return (
+                  <div key={p.stagingId} className="p-2.5 flex items-center justify-between gap-2">
+                    <div>
+                      <div className="font-bold">{p.erpTargetName}</div>
+                      <div className="text-[10px] text-slate-500">
+                        {cfg?.applyToCurrentPrice ? 'ثبت در تاریخچه + تغییر قیمت جاری ERP' : 'فقط ثبت در تاریخچه قیمت خرید'}
+                      </div>
+                    </div>
+                    <div className="text-left font-mono">
+                      <div className="text-[10px] text-slate-400 line-through">{formatRial(p.currentErpPriceRial)}</div>
+                      <div className="font-black text-emerald-600 dark:text-emerald-400">{formatRial(p.proposedPriceRial)}</div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <ErpButton variant="secondary" size="sm" onClick={() => setConfirmApproveModalOpen(false)}>
+                انصراف
+              </ErpButton>
+              <ErpButton variant="primary" size="sm" onClick={() => void handleApproveSelectedPrices()}>
+                تأیید قطعی و اعمال
+              </ErpButton>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
+export default SamanManagement;

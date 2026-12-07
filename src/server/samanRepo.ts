@@ -1,0 +1,3062 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Independent PostgreSQL Repository & Business Engine for Saman Accounting (.sda).
+ *
+ * STRICT ARCHITECTURAL GUARANTEES:
+ * - 100% isolated from Sepidar POS (`sepidar_*`, SQL Server, `DbDasht_data`).
+ * - All SQL queries are parameterized (`$1, $2, ...`).
+ * - Agent API keys are NEVER stored in plaintext (only SHA-256 hash + short prefix).
+ * - Installation ID is bound server-side to an explicitly confirmed ERP Branch ID.
+ * - Automatic ingestion ONLY writes to `saman_*` staging tables — NEVER mutates ERP collections.
+ * - Price updates to `Item.price` / `Product.purchaseCost` require explicit user approval.
+ * - All monetary amounts remain strictly in Rials (never divided by 10).
+ * - Units from Saman are preserved for display/traceability only (never converted).
+ */
+
+import crypto from 'node:crypto';
+import type { Pool } from 'pg';
+import {
+  getPgPool,
+  getPgPoolAsync,
+  isPostgresModeActive,
+  loadCollectionsFromPg,
+  resolveBranchRecord,
+  syncCollectionsDeltaToPg,
+} from './pgDb.ts';
+import type { AuthUserLike } from '../shared/rbac.ts';
+import {
+  SAMAN_SOURCE_ID,
+  compareJalaliDates,
+  isSamanTemporaryDoc,
+  normalizeJalaliDateString,
+  normalizeSamanAccountingCode,
+  normalizeSamanText,
+  parseSamanPurchaseRef,
+  parseSamanRadifDate,
+  type SamanAgentRecord,
+  type SamanAuditLogEntry,
+  type SamanDateFormatHint,
+  type SamanEntityType,
+  type SamanIngestBatchPayload,
+  type SamanMonthlyCogsPriceEntry,
+  type SamanPriceHistoryRecord,
+  type SamanPriceProposal,
+  type SamanRawInventory,
+  type SamanRawRadif,
+  type SamanRawSanad,
+  type SamanRawTafsili,
+  type SamanRawUnit,
+  type SamanStagingRow,
+  type SamanStagingStatus,
+} from '../shared/samanAccounting.ts';
+import type { Item, Product, ProductCategory, Supplier } from '../types.ts';
+import { resolveProductSupplyType } from '../shared/itemSpecs.ts';
+
+const MAX_BATCH_SANAD = 1500;
+const MAX_BATCH_RADIF = 5000;
+const SYNC_LOCK_SECONDS = 90;
+
+const primarySchemaInitialized = { ready: false };
+const branchSchemaInitialized = new Set<string>();
+
+// In-memory local preview fallback when PostgreSQL is not connected (NEVER persists plaintext keys to disk)
+interface LocalSamanStore {
+  agents: Array<SamanAgentRecord & { apiKeyHash: string; syncLockUntil?: number }>;
+  staging: SamanStagingRow[];
+  mappings: Array<{
+    id: number;
+    branchId: string;
+    samanKind: 'raw_material' | 'purchased_product' | 'supplier';
+    samanTafsiliId: string;
+    samanCode: string;
+    samanName: string;
+    erpTargetType: 'item' | 'product' | 'supplier';
+    erpTargetId: string;
+    erpTargetName: string;
+    erpAccountCode: string;
+    matchMethod: 'accounting_code' | 'manual';
+    confirmedBy: string;
+    confirmedAt: string;
+  }>;
+  priceHistory: SamanPriceHistoryRecord[];
+  checkpoints: Array<{
+    installationId: string;
+    branchId: string;
+    periodId: string;
+    entityType: string;
+    lastSanadCode: string | null;
+    lastRadifSerial: string | null;
+    lastBatchId: string | null;
+    rowsProcessed: number;
+    updatedAt: string;
+  }>;
+  auditLogs: SamanAuditLogEntry[];
+  seq: number;
+}
+
+const localStore: LocalSamanStore = {
+  agents: [],
+  staging: [],
+  mappings: [],
+  priceHistory: [],
+  checkpoints: [],
+  auditLogs: [],
+  seq: 1,
+};
+
+function nextLocalId(): number {
+  return localStore.seq++;
+}
+
+function hashApiKey(rawKey: string): string {
+  return crypto.createHash('sha256').update(rawKey, 'utf8').digest('hex');
+}
+
+function generateApiKey(): { rawKey: string; keyHash: string; keyPrefix: string } {
+  const token = crypto.randomBytes(28).toString('base64url');
+  const rawKey = `smn_${token}`;
+  return {
+    rawKey,
+    keyHash: hashApiKey(rawKey),
+    keyPrefix: rawKey.slice(0, 12),
+  };
+}
+
+function timingSafeHexEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function computeSourceHash(payload: Record<string, unknown>): string {
+  return crypto.createHash('sha256').update(JSON.stringify(payload), 'utf8').digest('hex').slice(0, 40);
+}
+
+function safeFiniteNumber(val: unknown): number | null {
+  if (val === null || val === undefined || val === '') return null;
+  const cleaned = String(val).replace(/,/g, '').trim();
+  const n = Number(cleaned);
+  return Number.isFinite(n) ? n : null;
+}
+
+function safeInt(val: unknown): number | null {
+  const n = safeFiniteNumber(val);
+  return n !== null ? Math.trunc(n) : null;
+}
+
+function clampStr(val: unknown, maxLen: number): string {
+  const s = String(val ?? '').trim();
+  return s.length > maxLen ? s.slice(0, maxLen) : s;
+}
+
+/**
+ * Provision primary PostgreSQL table for globally unique Saman agent installations & branch binding.
+ */
+async function ensurePrimarySamanSchema(primaryPool: Pool): Promise<void> {
+  if (primarySchemaInitialized.ready) return;
+  await primaryPool.query(`
+    CREATE TABLE IF NOT EXISTS saman_agents (
+      id TEXT PRIMARY KEY,
+      source TEXT NOT NULL DEFAULT 'saman',
+      installation_id TEXT NOT NULL UNIQUE,
+      label TEXT NOT NULL,
+      branch_id TEXT,
+      branch_name TEXT,
+      branch_confirmed BOOLEAN NOT NULL DEFAULT FALSE,
+      branch_confirmed_by TEXT,
+      branch_confirmed_at TIMESTAMPTZ,
+      period_id TEXT,
+      period_name TEXT,
+      period_start_date TEXT,
+      period_end_date TEXT,
+      date_format_hint TEXT NOT NULL DEFAULT 'auto',
+      sda_file_path TEXT NOT NULL DEFAULT '',
+      is_active BOOLEAN NOT NULL DEFAULT TRUE,
+      is_paused BOOLEAN NOT NULL DEFAULT FALSE,
+      pending_command TEXT,
+      pending_command_at TIMESTAMPTZ,
+      api_key_hash TEXT NOT NULL,
+      api_key_prefix TEXT NOT NULL,
+      api_key_rotated_at TIMESTAMPTZ,
+      last_heartbeat_at TIMESTAMPTZ,
+      last_sync_success_at TIMESTAMPTZ,
+      last_sync_error TEXT,
+      driver_info TEXT,
+      agent_version TEXT,
+      machine_name TEXT,
+      sync_lock_until TIMESTAMPTZ,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS idx_saman_agents_branch ON saman_agents (branch_id);
+  `);
+  primarySchemaInitialized.ready = true;
+}
+
+/**
+ * Provision branch-scoped PostgreSQL tables for Saman staging, mappings, checkpoints, price history, and audit logs.
+ */
+async function ensureBranchSamanSchema(branchPool: Pool, branchKey: string): Promise<void> {
+  if (branchSchemaInitialized.has(branchKey)) return;
+  await branchPool.query(`
+    CREATE TABLE IF NOT EXISTS saman_sync_checkpoints (
+      id BIGSERIAL PRIMARY KEY,
+      source TEXT NOT NULL DEFAULT 'saman',
+      installation_id TEXT NOT NULL,
+      branch_id TEXT NOT NULL,
+      period_id TEXT NOT NULL,
+      entity_type TEXT NOT NULL,
+      last_sanad_code TEXT,
+      last_radif_serial TEXT,
+      last_batch_id TEXT,
+      rows_processed INTEGER NOT NULL DEFAULT 0,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      UNIQUE (installation_id, branch_id, period_id, entity_type)
+    );
+
+    CREATE TABLE IF NOT EXISTS saman_staging_records (
+      id BIGSERIAL PRIMARY KEY,
+      source TEXT NOT NULL DEFAULT 'saman',
+      installation_id TEXT NOT NULL,
+      branch_id TEXT NOT NULL,
+      period_id TEXT NOT NULL,
+      entity_type TEXT NOT NULL,
+      unique_source_key TEXT NOT NULL UNIQUE,
+      sanad_code TEXT NOT NULL,
+      sanad_number TEXT,
+      sanad_ref TEXT,
+      purchase_number TEXT,
+      sanad_temporary_raw TEXT,
+      is_temporary BOOLEAN NOT NULL DEFAULT FALSE,
+      sanad_flags_raw TEXT,
+      radif_serial TEXT NOT NULL,
+      gorooh INTEGER,
+      kol INTEGER,
+      moin INTEGER,
+      tafsili_id TEXT,
+      tafsili_code TEXT,
+      tafsili_name TEXT,
+      supplier_tafsili_id TEXT,
+      supplier_code TEXT,
+      supplier_name TEXT,
+      supplier_ambiguous BOOLEAN NOT NULL DEFAULT FALSE,
+      matched_erp_entity_type TEXT,
+      matched_erp_entity_id TEXT,
+      matched_erp_entity_name TEXT,
+      matched_erp_supplier_id TEXT,
+      matched_erp_supplier_name TEXT,
+      raw_date TEXT,
+      jalali_date TEXT,
+      jalali_year INTEGER,
+      jalali_month INTEGER,
+      date_confidence TEXT NOT NULL DEFAULT 'missing',
+      quantity DOUBLE PRECISION,
+      amount_rial DOUBLE PRECISION,
+      unit_price_rial DOUBLE PRECISION,
+      unit_label TEXT,
+      rtype_raw TEXT,
+      sharh TEXT,
+      anbar TEXT,
+      refined_payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+      source_hash TEXT NOT NULL,
+      revision_count INTEGER NOT NULL DEFAULT 1,
+      status TEXT NOT NULL DEFAULT 'new',
+      review_reasons JSONB NOT NULL DEFAULT '[]'::jsonb,
+      approved_by TEXT,
+      approved_at TIMESTAMPTZ,
+      transfer_result TEXT,
+      transfer_error TEXT,
+      received_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS idx_saman_staging_branch_period ON saman_staging_records (branch_id, period_id, entity_type);
+    CREATE INDEX IF NOT EXISTS idx_saman_staging_status ON saman_staging_records (status);
+    CREATE INDEX IF NOT EXISTS idx_saman_staging_sanad ON saman_staging_records (sanad_code, radif_serial);
+    CREATE INDEX IF NOT EXISTS idx_saman_staging_jalali ON saman_staging_records (jalali_year, jalali_month, jalali_date);
+
+    CREATE TABLE IF NOT EXISTS saman_entity_mappings (
+      id BIGSERIAL PRIMARY KEY,
+      source TEXT NOT NULL DEFAULT 'saman',
+      branch_id TEXT NOT NULL,
+      saman_kind TEXT NOT NULL,
+      saman_tafsili_id TEXT NOT NULL,
+      saman_code TEXT,
+      saman_name TEXT,
+      erp_target_type TEXT NOT NULL,
+      erp_target_id TEXT NOT NULL,
+      erp_target_name TEXT,
+      erp_account_code TEXT,
+      match_method TEXT NOT NULL DEFAULT 'manual',
+      confirmed_by TEXT NOT NULL,
+      confirmed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      UNIQUE (branch_id, saman_kind, saman_tafsili_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_saman_mappings_branch ON saman_entity_mappings (branch_id, saman_kind);
+
+    CREATE TABLE IF NOT EXISTS saman_price_history (
+      id BIGSERIAL PRIMARY KEY,
+      source TEXT NOT NULL DEFAULT 'saman',
+      branch_id TEXT NOT NULL,
+      period_id TEXT NOT NULL,
+      staging_id BIGINT REFERENCES saman_staging_records(id) ON DELETE SET NULL,
+      erp_target_type TEXT NOT NULL,
+      erp_target_id TEXT NOT NULL,
+      erp_target_name TEXT,
+      erp_account_id TEXT,
+      item_kind TEXT NOT NULL,
+      unit_price_rial DOUBLE PRECISION NOT NULL,
+      purchase_date_jalali TEXT,
+      jalali_year INTEGER,
+      jalali_month INTEGER,
+      sanad_code TEXT NOT NULL,
+      radif_serial TEXT NOT NULL,
+      purchase_number TEXT,
+      sanad_ref TEXT,
+      supplier_code TEXT,
+      supplier_name TEXT,
+      matched_erp_supplier_id TEXT,
+      quantity DOUBLE PRECISION NOT NULL,
+      amount_rial DOUBLE PRECISION NOT NULL,
+      unit_label TEXT,
+      applied_to_current_price BOOLEAN NOT NULL DEFAULT FALSE,
+      approved_by TEXT NOT NULL,
+      approved_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      source_status TEXT NOT NULL DEFAULT 'approved',
+      notes TEXT,
+      UNIQUE (branch_id, period_id, erp_target_type, erp_target_id, sanad_code, radif_serial)
+    );
+    CREATE INDEX IF NOT EXISTS idx_saman_price_hist_target ON saman_price_history (branch_id, erp_target_type, erp_target_id);
+    CREATE INDEX IF NOT EXISTS idx_saman_price_hist_month ON saman_price_history (branch_id, period_id, jalali_year, jalali_month);
+
+    CREATE TABLE IF NOT EXISTS saman_audit_logs (
+      id BIGSERIAL PRIMARY KEY,
+      source TEXT NOT NULL DEFAULT 'saman',
+      installation_id TEXT,
+      branch_id TEXT,
+      period_id TEXT,
+      action TEXT NOT NULL,
+      actor_username TEXT NOT NULL,
+      actor_full_name TEXT,
+      sanad_code TEXT,
+      sanad_ref TEXT,
+      entity_type TEXT,
+      status TEXT NOT NULL DEFAULT 'success',
+      message TEXT NOT NULL,
+      details JSONB,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS idx_saman_audit_created ON saman_audit_logs (created_at DESC);
+  `);
+  branchSchemaInitialized.add(branchKey);
+}
+
+async function getPrimaryAndBranchPools(branchId?: string): Promise<{
+  pg: boolean;
+  primaryPool: Pool | null;
+  branchPool: Pool | null;
+  resolvedBranchId: string;
+  resolvedBranchName: string;
+}> {
+  if (!isPostgresModeActive()) {
+    return {
+      pg: false,
+      primaryPool: null,
+      branchPool: null,
+      resolvedBranchId: branchId || 'branch-1',
+      resolvedBranchName: branchId === 'branch-2' ? 'شعبه دوم' : 'شعبه مرکزی گاتان',
+    };
+  }
+  const primaryPool = getPgPool();
+  if (!primaryPool) {
+    return {
+      pg: false,
+      primaryPool: null,
+      branchPool: null,
+      resolvedBranchId: branchId || 'branch-1',
+      resolvedBranchName: 'شعبه مرکزی گاتان',
+    };
+  }
+  await ensurePrimarySamanSchema(primaryPool);
+  const branchRec = await resolveBranchRecord(branchId);
+  const branchPool = (await getPgPoolAsync(branchRec.id)) || primaryPool;
+  await ensureBranchSamanSchema(branchPool, branchRec.id);
+  return {
+    pg: true,
+    primaryPool,
+    branchPool,
+    resolvedBranchId: branchRec.id,
+    resolvedBranchName: branchRec.name,
+  };
+}
+
+function mapAgentRow(row: any): SamanAgentRecord {
+  return {
+    id: String(row.id),
+    installationId: String(row.installation_id),
+    label: String(row.label),
+    branchId: row.branch_id ? String(row.branch_id) : null,
+    branchName: row.branch_name ? String(row.branch_name) : null,
+    branchConfirmed: Boolean(row.branch_confirmed),
+    branchConfirmedBy: row.branch_confirmed_by ? String(row.branch_confirmed_by) : null,
+    branchConfirmedAt: row.branch_confirmed_at ? new Date(row.branch_confirmed_at).toISOString() : null,
+    periodId: row.period_id ? String(row.period_id) : null,
+    periodName: row.period_name ? String(row.period_name) : null,
+    periodStartDate: row.period_start_date ? String(row.period_start_date) : null,
+    periodEndDate: row.period_end_date ? String(row.period_end_date) : null,
+    dateFormatHint: (row.date_format_hint || 'auto') as SamanDateFormatHint,
+    sdaFilePath: String(row.sda_file_path || ''),
+    isActive: row.is_active !== false,
+    isPaused: Boolean(row.is_paused),
+    pendingCommand: row.pending_command ? (String(row.pending_command) as SamanAgentRecord['pendingCommand']) : null,
+    pendingCommandAt: row.pending_command_at ? new Date(row.pending_command_at).toISOString() : null,
+    apiKeyPrefix: String(row.api_key_prefix || ''),
+    apiKeyRotatedAt: row.api_key_rotated_at ? new Date(row.api_key_rotated_at).toISOString() : null,
+    lastHeartbeatAt: row.last_heartbeat_at ? new Date(row.last_heartbeat_at).toISOString() : null,
+    lastSyncSuccessAt: row.last_sync_success_at ? new Date(row.last_sync_success_at).toISOString() : null,
+    lastSyncError: row.last_sync_error ? String(row.last_sync_error) : null,
+    driverInfo: row.driver_info ? String(row.driver_info) : null,
+    agentVersion: row.agent_version ? String(row.agent_version) : null,
+    machineName: row.machine_name ? String(row.machine_name) : null,
+    createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
+    updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : new Date().toISOString(),
+  };
+}
+
+function mapStagingRow(row: any): SamanStagingRow {
+  return {
+    id: Number(row.id),
+    source: SAMAN_SOURCE_ID,
+    installationId: String(row.installation_id),
+    branchId: String(row.branch_id),
+    periodId: String(row.period_id),
+    entityType: String(row.entity_type) as SamanEntityType,
+    uniqueSourceKey: String(row.unique_source_key),
+    sanadCode: String(row.sanad_code),
+    sanadNumber: row.sanad_number ? String(row.sanad_number) : null,
+    sanadRef: row.sanad_ref ? String(row.sanad_ref) : null,
+    purchaseNumber: row.purchase_number ? String(row.purchase_number) : null,
+    sanadTemporaryRaw: row.sanad_temporary_raw !== null && row.sanad_temporary_raw !== undefined ? String(row.sanad_temporary_raw) : null,
+    isTemporary: Boolean(row.is_temporary),
+    sanadFlagsRaw: row.sanad_flags_raw !== null && row.sanad_flags_raw !== undefined ? String(row.sanad_flags_raw) : null,
+    radifSerial: String(row.radif_serial),
+    gorooh: row.gorooh !== null && row.gorooh !== undefined ? Number(row.gorooh) : null,
+    kol: row.kol !== null && row.kol !== undefined ? Number(row.kol) : null,
+    moin: row.moin !== null && row.moin !== undefined ? Number(row.moin) : null,
+    tafsiliId: row.tafsili_id ? String(row.tafsili_id) : null,
+    tafsiliCode: row.tafsili_code ? String(row.tafsili_code) : null,
+    tafsiliName: row.tafsili_name ? String(row.tafsili_name) : null,
+    supplierTafsiliId: row.supplier_tafsili_id ? String(row.supplier_tafsili_id) : null,
+    supplierCode: row.supplier_code ? String(row.supplier_code) : null,
+    supplierName: row.supplier_name ? String(row.supplier_name) : null,
+    supplierAmbiguous: Boolean(row.supplier_ambiguous),
+    matchedErpEntityType: row.matched_erp_entity_type ? (String(row.matched_erp_entity_type) as 'item' | 'product') : null,
+    matchedErpEntityId: row.matched_erp_entity_id ? String(row.matched_erp_entity_id) : null,
+    matchedErpEntityName: row.matched_erp_entity_name ? String(row.matched_erp_entity_name) : null,
+    matchedErpSupplierId: row.matched_erp_supplier_id ? String(row.matched_erp_supplier_id) : null,
+    matchedErpSupplierName: row.matched_erp_supplier_name ? String(row.matched_erp_supplier_name) : null,
+    rawDate: row.raw_date ? String(row.raw_date) : null,
+    jalaliDate: row.jalali_date ? String(row.jalali_date) : null,
+    jalaliYear: row.jalali_year !== null && row.jalali_year !== undefined ? Number(row.jalali_year) : null,
+    jalaliMonth: row.jalali_month !== null && row.jalali_month !== undefined ? Number(row.jalali_month) : null,
+    dateConfidence: (row.date_confidence || 'missing') as SamanStagingRow['dateConfidence'],
+    quantity: row.quantity !== null && row.quantity !== undefined ? Number(row.quantity) : null,
+    amountRial: row.amount_rial !== null && row.amount_rial !== undefined ? Number(row.amount_rial) : null,
+    unitPriceRial: row.unit_price_rial !== null && row.unit_price_rial !== undefined ? Number(row.unit_price_rial) : null,
+    unitLabel: row.unit_label ? String(row.unit_label) : null,
+    rtypeRaw: row.rtype_raw !== null && row.rtype_raw !== undefined ? String(row.rtype_raw) : null,
+    sharh: row.sharh ? String(row.sharh) : null,
+    anbar: row.anbar ? String(row.anbar) : null,
+    sourceHash: String(row.source_hash || ''),
+    revisionCount: Number(row.revision_count || 1),
+    status: String(row.status || 'new') as SamanStagingStatus,
+    reviewReasons: Array.isArray(row.review_reasons) ? row.review_reasons.map(String) : [],
+    approvedBy: row.approved_by ? String(row.approved_by) : null,
+    approvedAt: row.approved_at ? new Date(row.approved_at).toISOString() : null,
+    transferResult: row.transfer_result ? String(row.transfer_result) : null,
+    transferError: row.transfer_error ? String(row.transfer_error) : null,
+    receivedAt: row.received_at ? new Date(row.received_at).toISOString() : new Date().toISOString(),
+    updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : new Date().toISOString(),
+  };
+}
+
+function mapPriceHistoryRow(row: any): SamanPriceHistoryRecord {
+  return {
+    id: Number(row.id),
+    source: SAMAN_SOURCE_ID,
+    branchId: String(row.branch_id),
+    periodId: String(row.period_id),
+    erpTargetType: String(row.erp_target_type) as 'item' | 'product',
+    erpTargetId: String(row.erp_target_id),
+    erpTargetName: row.erp_target_name ? String(row.erp_target_name) : null,
+    erpAccountId: row.erp_account_id ? String(row.erp_account_id) : null,
+    itemKind: String(row.item_kind) as 'raw_material' | 'purchased_product',
+    unitPriceRial: Number(row.unit_price_rial || 0),
+    purchaseDateJalali: row.purchase_date_jalali ? String(row.purchase_date_jalali) : null,
+    jalaliYear: row.jalali_year !== null && row.jalali_year !== undefined ? Number(row.jalali_year) : null,
+    jalaliMonth: row.jalali_month !== null && row.jalali_month !== undefined ? Number(row.jalali_month) : null,
+    sanadCode: String(row.sanad_code),
+    radifSerial: String(row.radif_serial),
+    purchaseNumber: row.purchase_number ? String(row.purchase_number) : null,
+    sanadRef: row.sanad_ref ? String(row.sanad_ref) : null,
+    supplierCode: row.supplier_code ? String(row.supplier_code) : null,
+    supplierName: row.supplier_name ? String(row.supplier_name) : null,
+    matchedErpSupplierId: row.matched_erp_supplier_id ? String(row.matched_erp_supplier_id) : null,
+    quantity: Number(row.quantity || 0),
+    amountRial: Number(row.amount_rial || 0),
+    unitLabel: row.unit_label ? String(row.unit_label) : null,
+    appliedToCurrentPrice: Boolean(row.applied_to_current_price),
+    approvedBy: String(row.approved_by || ''),
+    approvedAt: row.approved_at ? new Date(row.approved_at).toISOString() : new Date().toISOString(),
+    sourceStatus: String(row.source_status || 'approved'),
+    notes: row.notes ? String(row.notes) : null,
+  };
+}
+
+export async function logSamanAudit(entry: {
+  installationId?: string | null;
+  branchId?: string | null;
+  periodId?: string | null;
+  action: string;
+  actorUsername: string;
+  actorFullName?: string | null;
+  sanadCode?: string | null;
+  sanadRef?: string | null;
+  entityType?: string | null;
+  status: 'success' | 'warning' | 'error';
+  message: string;
+  details?: Record<string, unknown> | null;
+}): Promise<void> {
+  const ctx = await getPrimaryAndBranchPools(entry.branchId || undefined);
+  if (!ctx.pg || !ctx.branchPool) {
+    localStore.auditLogs.unshift({
+      id: nextLocalId(),
+      source: SAMAN_SOURCE_ID,
+      installationId: entry.installationId || null,
+      branchId: entry.branchId || ctx.resolvedBranchId,
+      periodId: entry.periodId || null,
+      action: entry.action,
+      actorUsername: entry.actorUsername,
+      actorFullName: entry.actorFullName || null,
+      sanadCode: entry.sanadCode || null,
+      sanadRef: entry.sanadRef || null,
+      entityType: entry.entityType || null,
+      status: entry.status,
+      message: entry.message,
+      details: entry.details || null,
+      createdAt: new Date().toISOString(),
+    });
+    if (localStore.auditLogs.length > 500) {
+      localStore.auditLogs.length = 500;
+    }
+    return;
+  }
+
+  await ctx.branchPool.query(
+    `INSERT INTO saman_audit_logs
+      (source, installation_id, branch_id, period_id, action, actor_username, actor_full_name,
+       sanad_code, sanad_ref, entity_type, status, message, details)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb)`,
+    [
+      SAMAN_SOURCE_ID,
+      entry.installationId || null,
+      entry.branchId || ctx.resolvedBranchId,
+      entry.periodId || null,
+      entry.action,
+      entry.actorUsername,
+      entry.actorFullName || null,
+      entry.sanadCode || null,
+      entry.sanadRef || null,
+      entry.entityType || null,
+      entry.status,
+      clampStr(entry.message, 500),
+      entry.details ? JSON.stringify(entry.details) : null,
+    ]
+  );
+}
+
+// ==================== 1. AGENT MANAGEMENT & SERVER-SIDE BRANCH BINDING ====================
+
+export async function listSamanAgents(branchId?: string): Promise<SamanAgentRecord[]> {
+  const ctx = await getPrimaryAndBranchPools(branchId);
+  if (!ctx.pg || !ctx.primaryPool) {
+    return localStore.agents
+      .filter((a) => !branchId || !a.branchId || a.branchId === branchId)
+      .map(({ apiKeyHash: _h, syncLockUntil: _l, ...rest }) => rest);
+  }
+  const { rows } = branchId
+    ? await ctx.primaryPool.query(
+        `SELECT * FROM saman_agents WHERE branch_id IS NULL OR branch_id = $1 ORDER BY created_at DESC`,
+        [branchId]
+      )
+    : await ctx.primaryPool.query(`SELECT * FROM saman_agents ORDER BY created_at DESC`);
+  return rows.map(mapAgentRow);
+}
+
+export async function createSamanAgent(params: {
+  label: string;
+  sdaFilePath?: string;
+  dateFormatHint?: SamanDateFormatHint;
+  actor: AuthUserLike;
+}): Promise<{ agent: SamanAgentRecord; rawApiKey: string }> {
+  const ctx = await getPrimaryAndBranchPools();
+  const id = `smn-agent-${crypto.randomBytes(6).toString('hex')}`;
+  const installationId = `saman-win-${crypto.randomBytes(6).toString('hex')}`;
+  const { rawKey, keyHash, keyPrefix } = generateApiKey();
+  const label = clampStr(params.label || 'عامل ویندوزی Saman', 120);
+  const sdaFilePath = clampStr(params.sdaFilePath || '', 500);
+  const dateFormatHint: SamanDateFormatHint = params.dateFormatHint || 'auto';
+  const nowIso = new Date().toISOString();
+
+  if (!ctx.pg || !ctx.primaryPool) {
+    const rec: SamanAgentRecord & { apiKeyHash: string } = {
+      id,
+      installationId,
+      label,
+      branchId: null,
+      branchName: null,
+      branchConfirmed: false,
+      branchConfirmedBy: null,
+      branchConfirmedAt: null,
+      periodId: null,
+      periodName: null,
+      periodStartDate: null,
+      periodEndDate: null,
+      dateFormatHint,
+      sdaFilePath,
+      isActive: true,
+      isPaused: false,
+      pendingCommand: null,
+      pendingCommandAt: null,
+      apiKeyHash: keyHash,
+      apiKeyPrefix: keyPrefix,
+      apiKeyRotatedAt: nowIso,
+      lastHeartbeatAt: null,
+      lastSyncSuccessAt: null,
+      lastSyncError: null,
+      driverInfo: null,
+      agentVersion: null,
+      machineName: null,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    localStore.agents.unshift(rec);
+    const { apiKeyHash: _h, ...agent } = rec;
+    await logSamanAudit({
+      installationId,
+      action: 'agent_created',
+      actorUsername: params.actor.username || 'admin',
+      actorFullName: params.actor.fullName || params.actor.name || null,
+      status: 'success',
+      message: `نصب جدید عامل ویندوزی Saman با عنوان «${label}» ایجاد شد (در انتظار تأیید شعبه).`,
+    });
+    return { agent, rawApiKey: rawKey };
+  }
+
+  const { rows } = await ctx.primaryPool.query(
+    `INSERT INTO saman_agents
+      (id, source, installation_id, label, sda_file_path, date_format_hint, api_key_hash, api_key_prefix, api_key_rotated_at)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NOW())
+     RETURNING *`,
+    [id, SAMAN_SOURCE_ID, installationId, label, sdaFilePath, dateFormatHint, keyHash, keyPrefix]
+  );
+
+  const agent = mapAgentRow(rows[0]);
+  await logSamanAudit({
+    installationId,
+    action: 'agent_created',
+    actorUsername: params.actor.username || 'admin',
+    actorFullName: params.actor.fullName || params.actor.name || null,
+    status: 'success',
+    message: `نصب جدید عامل ویندوزی Saman با عنوان «${label}» ایجاد شد (در انتظار تأیید شعبه).`,
+  });
+  return { agent, rawApiKey: rawKey };
+}
+
+export async function rotateSamanAgentApiKey(
+  installationId: string,
+  actor: AuthUserLike
+): Promise<{ agent: SamanAgentRecord; rawApiKey: string }> {
+  const ctx = await getPrimaryAndBranchPools();
+  const { rawKey, keyHash, keyPrefix } = generateApiKey();
+  const nowIso = new Date().toISOString();
+
+  if (!ctx.pg || !ctx.primaryPool) {
+    const found = localStore.agents.find((a) => a.installationId === installationId);
+    if (!found) throw new Error('شناسه نصب عامل Saman یافت نشد.');
+    found.apiKeyHash = keyHash;
+    found.apiKeyPrefix = keyPrefix;
+    found.apiKeyRotatedAt = nowIso;
+    found.updatedAt = nowIso;
+    const { apiKeyHash: _h, syncLockUntil: _l, ...agent } = found;
+    await logSamanAudit({
+      installationId,
+      branchId: agent.branchId,
+      action: 'api_key_rotated',
+      actorUsername: actor.username || 'admin',
+      actorFullName: actor.fullName || actor.name || null,
+      status: 'success',
+      message: 'کلید API اختصاصی عامل ویندوزی Saman با موفقیت چرخش داده شد.',
+    });
+    return { agent, rawApiKey: rawKey };
+  }
+
+  const { rows } = await ctx.primaryPool.query(
+    `UPDATE saman_agents
+     SET api_key_hash = $1, api_key_prefix = $2, api_key_rotated_at = NOW(), updated_at = NOW()
+     WHERE installation_id = $3
+     RETURNING *`,
+    [keyHash, keyPrefix, installationId]
+  );
+  if (rows.length === 0) throw new Error('شناسه نصب عامل Saman یافت نشد.');
+  const agent = mapAgentRow(rows[0]);
+  await logSamanAudit({
+    installationId,
+    branchId: agent.branchId,
+    action: 'api_key_rotated',
+    actorUsername: actor.username || 'admin',
+    actorFullName: actor.fullName || actor.name || null,
+    status: 'success',
+    message: 'کلید API اختصاصی عامل ویندوزی Saman با موفقیت چرخش داده شد.',
+  });
+  return { agent, rawApiKey: rawKey };
+}
+
+/**
+ * Binds an installation ID to a confirmed ERP Branch ID & financial Period.
+ * Ingestion is strictly blocked until `branchConfirmed === true`.
+ */
+export async function configureSamanAgentBinding(params: {
+  installationId: string;
+  label?: string;
+  branchId: string;
+  branchName?: string;
+  confirmBranch: boolean;
+  periodId: string;
+  periodName?: string;
+  periodStartDate?: string | null;
+  periodEndDate?: string | null;
+  sdaFilePath?: string;
+  dateFormatHint?: SamanDateFormatHint;
+  actor: AuthUserLike;
+}): Promise<SamanAgentRecord> {
+  const ctx = await getPrimaryAndBranchPools(params.branchId);
+  const resolvedBranchId = ctx.pg ? ctx.resolvedBranchId : params.branchId;
+  const resolvedBranchName = params.branchName || ctx.resolvedBranchName;
+  const startNorm = normalizeJalaliDateString(params.periodStartDate);
+  const endNorm = normalizeJalaliDateString(params.periodEndDate);
+  const actorName = params.actor.fullName || params.actor.name || params.actor.username || 'admin';
+  const nowIso = new Date().toISOString();
+
+  if (!ctx.pg || !ctx.primaryPool) {
+    const found = localStore.agents.find((a) => a.installationId === params.installationId);
+    if (!found) throw new Error('شناسه نصب عامل Saman یافت نشد.');
+    if (params.label) found.label = clampStr(params.label, 120);
+    found.branchId = resolvedBranchId;
+    found.branchName = resolvedBranchName;
+    if (params.confirmBranch) {
+      found.branchConfirmed = true;
+      found.branchConfirmedBy = actorName;
+      found.branchConfirmedAt = nowIso;
+    }
+    found.periodId = clampStr(params.periodId, 64);
+    found.periodName = clampStr(params.periodName || params.periodId, 120);
+    found.periodStartDate = startNorm;
+    found.periodEndDate = endNorm;
+    if (params.sdaFilePath !== undefined) found.sdaFilePath = clampStr(params.sdaFilePath, 500);
+    if (params.dateFormatHint) found.dateFormatHint = params.dateFormatHint;
+    found.updatedAt = nowIso;
+    const { apiKeyHash: _h, syncLockUntil: _l, ...agent } = found;
+    await logSamanAudit({
+      installationId: agent.installationId,
+      branchId: resolvedBranchId,
+      periodId: agent.periodId,
+      action: 'agent_binding_updated',
+      actorUsername: params.actor.username || 'admin',
+      actorFullName: actorName,
+      status: 'success',
+      message: `تنظیمات شعبه (${resolvedBranchName}) و دوره (${agent.periodName}) برای عامل Saman ذخیره و ${agent.branchConfirmed ? 'تأیید' : 'ثبت'} شد.`,
+    });
+    return agent;
+  }
+
+  const { rows } = await ctx.primaryPool.query(
+    `UPDATE saman_agents
+     SET label = COALESCE(NULLIF($1, ''), label),
+         branch_id = $2,
+         branch_name = $3,
+         branch_confirmed = CASE WHEN $4 THEN TRUE ELSE branch_confirmed END,
+         branch_confirmed_by = CASE WHEN $4 THEN $5 ELSE branch_confirmed_by END,
+         branch_confirmed_at = CASE WHEN $4 THEN NOW() ELSE branch_confirmed_at END,
+         period_id = $6,
+         period_name = $7,
+         period_start_date = $8,
+         period_end_date = $9,
+         sda_file_path = COALESCE($10, sda_file_path),
+         date_format_hint = COALESCE($11, date_format_hint),
+         updated_at = NOW()
+     WHERE installation_id = $12
+     RETURNING *`,
+    [
+      params.label ? clampStr(params.label, 120) : '',
+      resolvedBranchId,
+      resolvedBranchName,
+      Boolean(params.confirmBranch),
+      actorName,
+      clampStr(params.periodId, 64),
+      clampStr(params.periodName || params.periodId, 120),
+      startNorm,
+      endNorm,
+      params.sdaFilePath !== undefined ? clampStr(params.sdaFilePath, 500) : null,
+      params.dateFormatHint || null,
+      params.installationId,
+    ]
+  );
+  if (rows.length === 0) throw new Error('شناسه نصب عامل Saman یافت نشد.');
+  const agent = mapAgentRow(rows[0]);
+  await logSamanAudit({
+    installationId: agent.installationId,
+    branchId: resolvedBranchId,
+    periodId: agent.periodId,
+    action: 'agent_binding_updated',
+    actorUsername: params.actor.username || 'admin',
+    actorFullName: actorName,
+    status: 'success',
+    message: `اتصال عامل Saman به شعبه «${resolvedBranchName}» و دوره «${agent.periodName}» ثبت شد.`,
+  });
+  return agent;
+}
+
+export async function queueSamanAgentCommand(params: {
+  installationId: string;
+  command: 'sync_now' | 'test_connection' | 'pause' | 'resume';
+  actor: AuthUserLike;
+}): Promise<SamanAgentRecord> {
+  const ctx = await getPrimaryAndBranchPools();
+  const isPaused = params.command === 'pause' ? true : params.command === 'resume' ? false : null;
+  const nowIso = new Date().toISOString();
+
+  if (!ctx.pg || !ctx.primaryPool) {
+    const found = localStore.agents.find((a) => a.installationId === params.installationId);
+    if (!found) throw new Error('شناسه نصب عامل Saman یافت نشد.');
+    found.pendingCommand = params.command;
+    found.pendingCommandAt = nowIso;
+    if (isPaused !== null) found.isPaused = isPaused;
+    found.updatedAt = nowIso;
+    const { apiKeyHash: _h, syncLockUntil: _l, ...agent } = found;
+    await logSamanAudit({
+      installationId: agent.installationId,
+      branchId: agent.branchId,
+      periodId: agent.periodId,
+      action: `agent_command_${params.command}`,
+      actorUsername: params.actor.username || 'admin',
+      actorFullName: params.actor.fullName || params.actor.name || null,
+      status: 'success',
+      message: `فرمان «${params.command}» برای عامل ویندوزی Saman صف‌بندی شد.`,
+    });
+    return agent;
+  }
+
+  const { rows } = await ctx.primaryPool.query(
+    `UPDATE saman_agents
+     SET pending_command = $1,
+         pending_command_at = NOW(),
+         is_paused = COALESCE($2, is_paused),
+         updated_at = NOW()
+     WHERE installation_id = $3
+     RETURNING *`,
+    [params.command, isPaused, params.installationId]
+  );
+  if (rows.length === 0) throw new Error('شناسه نصب عامل Saman یافت نشد.');
+  const agent = mapAgentRow(rows[0]);
+  await logSamanAudit({
+    installationId: agent.installationId,
+    branchId: agent.branchId,
+    periodId: agent.periodId,
+    action: `agent_command_${params.command}`,
+    actorUsername: params.actor.username || 'admin',
+    actorFullName: params.actor.fullName || params.actor.name || null,
+    status: 'success',
+    message: `فرمان «${params.command}» برای عامل ویندوزی Saman ثبت شد.`,
+  });
+  return agent;
+}
+
+/**
+ * Authenticates an incoming Windows Agent request using installationId + API key (constant-time comparison).
+ */
+export async function authenticateSamanAgent(
+  installationId: string,
+  rawApiKey: string
+): Promise<SamanAgentRecord | null> {
+  if (!installationId || !rawApiKey) return null;
+  const incomingHash = hashApiKey(rawApiKey.trim());
+  const ctx = await getPrimaryAndBranchPools();
+
+  if (!ctx.pg || !ctx.primaryPool) {
+    const found = localStore.agents.find((a) => a.installationId === installationId && a.isActive);
+    if (!found) return null;
+    if (!timingSafeHexEqual(found.apiKeyHash, incomingHash)) return null;
+    const { apiKeyHash: _h, syncLockUntil: _l, ...agent } = found;
+    return agent;
+  }
+
+  const { rows } = await ctx.primaryPool.query(
+    `SELECT * FROM saman_agents WHERE installation_id = $1 AND is_active = TRUE LIMIT 1`,
+    [installationId]
+  );
+  if (rows.length === 0) return null;
+  const storedHash = String(rows[0].api_key_hash || '');
+  if (!storedHash || !timingSafeHexEqual(storedHash, incomingHash)) return null;
+  return mapAgentRow(rows[0]);
+}
+
+export async function recordSamanAgentHeartbeat(params: {
+  installationId: string;
+  sdaFilePath?: string;
+  driverInfo?: string;
+  agentVersion?: string;
+  machineName?: string;
+  lastError?: string | null;
+  ackCommand?: boolean;
+}): Promise<SamanAgentRecord> {
+  const ctx = await getPrimaryAndBranchPools();
+  const nowIso = new Date().toISOString();
+
+  if (!ctx.pg || !ctx.primaryPool) {
+    const found = localStore.agents.find((a) => a.installationId === params.installationId);
+    if (!found) throw new Error('عامل Saman یافت نشد.');
+    found.lastHeartbeatAt = nowIso;
+    if (params.sdaFilePath) found.sdaFilePath = clampStr(params.sdaFilePath, 500);
+    if (params.driverInfo) found.driverInfo = clampStr(params.driverInfo, 240);
+    if (params.agentVersion) found.agentVersion = clampStr(params.agentVersion, 48);
+    if (params.machineName) found.machineName = clampStr(params.machineName, 120);
+    if (params.lastError !== undefined) found.lastSyncError = params.lastError ? clampStr(params.lastError, 500) : null;
+    if (params.ackCommand) {
+      found.pendingCommand = null;
+      found.pendingCommandAt = null;
+    }
+    found.updatedAt = nowIso;
+    const { apiKeyHash: _h, syncLockUntil: _l, ...agent } = found;
+    return agent;
+  }
+
+  const { rows } = await ctx.primaryPool.query(
+    `UPDATE saman_agents
+     SET last_heartbeat_at = NOW(),
+         sda_file_path = COALESCE(NULLIF($1, ''), sda_file_path),
+         driver_info = COALESCE(NULLIF($2, ''), driver_info),
+         agent_version = COALESCE(NULLIF($3, ''), agent_version),
+         machine_name = COALESCE(NULLIF($4, ''), machine_name),
+         last_sync_error = CASE WHEN $5::boolean THEN $6 ELSE last_sync_error END,
+         pending_command = CASE WHEN $7::boolean THEN NULL ELSE pending_command END,
+         pending_command_at = CASE WHEN $7::boolean THEN NULL ELSE pending_command_at END,
+         updated_at = NOW()
+     WHERE installation_id = $8
+     RETURNING *`,
+    [
+      clampStr(params.sdaFilePath || '', 500),
+      clampStr(params.driverInfo || '', 240),
+      clampStr(params.agentVersion || '', 48),
+      clampStr(params.machineName || '', 120),
+      params.lastError !== undefined,
+      params.lastError ? clampStr(params.lastError, 500) : null,
+      Boolean(params.ackCommand),
+      params.installationId,
+    ]
+  );
+  if (rows.length === 0) throw new Error('عامل Saman یافت نشد.');
+  return mapAgentRow(rows[0]);
+}
+
+// ==================== 2. STAGING INGESTION ENGINE (STRICT SAMAN RULES) ====================
+
+async function acquireSyncLock(installationId: string): Promise<boolean> {
+  const ctx = await getPrimaryAndBranchPools();
+  if (!ctx.pg || !ctx.primaryPool) {
+    const found = localStore.agents.find((a) => a.installationId === installationId);
+    if (!found) return false;
+    const now = Date.now();
+    if (found.syncLockUntil && found.syncLockUntil > now) return false;
+    found.syncLockUntil = now + SYNC_LOCK_SECONDS * 1000;
+    return true;
+  }
+  const { rowCount } = await ctx.primaryPool.query(
+    `UPDATE saman_agents
+     SET sync_lock_until = NOW() + ($1 || ' seconds')::interval
+     WHERE installation_id = $2
+       AND (sync_lock_until IS NULL OR sync_lock_until < NOW())`,
+    [String(SYNC_LOCK_SECONDS), installationId]
+  );
+  return (rowCount || 0) > 0;
+}
+
+async function releaseSyncLock(installationId: string, syncSuccess: boolean, errorMsg?: string | null): Promise<void> {
+  const ctx = await getPrimaryAndBranchPools();
+  const nowIso = new Date().toISOString();
+  if (!ctx.pg || !ctx.primaryPool) {
+    const found = localStore.agents.find((a) => a.installationId === installationId);
+    if (found) {
+      found.syncLockUntil = undefined;
+      if (syncSuccess) {
+        found.lastSyncSuccessAt = nowIso;
+        found.lastSyncError = null;
+      } else if (errorMsg) {
+        found.lastSyncError = clampStr(errorMsg, 500);
+      }
+      found.updatedAt = nowIso;
+    }
+    return;
+  }
+  await ctx.primaryPool.query(
+    `UPDATE saman_agents
+     SET sync_lock_until = NULL,
+         last_sync_success_at = CASE WHEN $1 THEN NOW() ELSE last_sync_success_at END,
+         last_sync_error = CASE WHEN $1 THEN NULL ELSE COALESCE($2, last_sync_error) END,
+         updated_at = NOW()
+     WHERE installation_id = $3`,
+    [syncSuccess, errorMsg ? clampStr(errorMsg, 500) : null, installationId]
+  );
+}
+
+/**
+ * Loads ERP catalog snapshot (Items, Products, Suppliers) for read-only accounting-code matching during staging ingest.
+ * NEVER mutates ERP collections.
+ */
+async function loadErpMatchingSnapshot(
+  branchId: string,
+  periodId: string,
+  fallbackErp?: { items?: Item[]; products?: Product[]; suppliers?: Supplier[]; productCategories?: ProductCategory[] }
+): Promise<{
+  items: Item[];
+  products: Product[];
+  suppliers: Supplier[];
+  productCategories: ProductCategory[];
+}> {
+  if (isPostgresModeActive()) {
+    const loaded = await loadCollectionsFromPg(
+      { id: 'system', username: 'saman_matcher', role: 'مدیر ارشد', permissions: ['*'] },
+      ['items', 'products', 'suppliers', 'productCategories'],
+      branchId,
+      { periodId }
+    );
+    const items = (Array.isArray(loaded.collections.items) ? loaded.collections.items : []) as Item[];
+    const products = (Array.isArray(loaded.collections.products) ? loaded.collections.products : []) as Product[];
+    const suppliers = (Array.isArray(loaded.collections.suppliers) ? loaded.collections.suppliers : []) as Supplier[];
+    const productCategories = (
+      Array.isArray(loaded.collections.productCategories) ? loaded.collections.productCategories : []
+    ) as ProductCategory[];
+    return {
+      items: items.filter((i) => !periodId || i.periodId === periodId),
+      products: products.filter((p) => !periodId || p.periodId === periodId),
+      suppliers: suppliers.filter((s) => !periodId || s.periodId === periodId),
+      productCategories: productCategories.filter((c) => !periodId || c.periodId === periodId),
+    };
+  }
+  return {
+    items: (fallbackErp?.items || []).filter((i) => !periodId || i.periodId === periodId),
+    products: (fallbackErp?.products || []).filter((p) => !periodId || p.periodId === periodId),
+    suppliers: (fallbackErp?.suppliers || []).filter((s) => !periodId || s.periodId === periodId),
+    productCategories: (fallbackErp?.productCategories || []).filter((c) => !periodId || c.periodId === periodId),
+  };
+}
+
+export interface SamanIngestSummary {
+  batchId: string;
+  branchId: string;
+  periodId: string;
+  totalRadifReceived: number;
+  insertedNew: number;
+  updatedExisting: number;
+  duplicatesSkipped: number;
+  needsReviewCount: number;
+  temporaryExcluded: number;
+  outOfPeriodSkipped: number;
+  rawMaterialPurchases: number;
+  finishedProductPurchases: number;
+  expensesCount: number;
+  ignoredOtherLines: number;
+}
+
+/**
+ * Ingests a batch of read-only Saman rows (`sanad`, `radif`, `tafsili`, `Inventory`, `Units`)
+ * strictly into `saman_staging_records`. NEVER touches ERP operational collections.
+ */
+export async function ingestSamanBatch(
+  agent: SamanAgentRecord,
+  payload: SamanIngestBatchPayload,
+  actorLabel = 'saman_agent',
+  fallbackErp?: { items?: Item[]; products?: Product[]; suppliers?: Supplier[]; productCategories?: ProductCategory[] }
+): Promise<SamanIngestSummary> {
+  if (!agent.branchConfirmed || !agent.branchId) {
+    throw new Error('شعبه ERP برای این نصب Saman هنوز تأیید نشده است؛ دریافت داده تا زمان تأیید شعبه مسدود است.');
+  }
+  if (!agent.periodId) {
+    throw new Error('دوره مالی فعال ERP برای این نصب Saman انتخاب نشده است.');
+  }
+  if (agent.isPaused) {
+    throw new Error('سرویس دریافت این عامل Saman در حالت توقف (Paused) قرار دارد.');
+  }
+
+  const sanadList = Array.isArray(payload.sanad) ? payload.sanad : [];
+  const radifList = Array.isArray(payload.radif) ? payload.radif : [];
+  if (sanadList.length > MAX_BATCH_SANAD || radifList.length > MAX_BATCH_RADIF) {
+    throw new Error(
+      `اندازه بسته ارسالی بیش از سقف مجاز است (حداکثر ${MAX_BATCH_SANAD} سند و ${MAX_BATCH_RADIF} ردیف در هر بسته).`
+    );
+  }
+
+  const locked = await acquireSyncLock(agent.installationId);
+  if (!locked) {
+    throw new Error('یک عملیات دریافت دیگر برای این نصب Saman در حال اجرا است؛ لطفاً چند لحظه بعد تلاش کنید.');
+  }
+
+  const branchId = agent.branchId;
+  const periodId = agent.periodId;
+  const dateHint: SamanDateFormatHint = payload.dateFormatHint || agent.dateFormatHint || 'auto';
+  const batchId = clampStr(payload.batchId || `batch-${Date.now()}`, 80);
+
+  try {
+    const ctx = await getPrimaryAndBranchPools(branchId);
+
+    // Build lookup maps strictly from whitelisted columns
+    const sanadMap = new Map<string, SamanRawSanad>();
+    for (const s of sanadList) {
+      const code = clampStr(s.Code, 64);
+      if (code) sanadMap.set(code, s);
+    }
+
+    const tafsiliMap = new Map<string, { id: string; code: string; name: string }>();
+    for (const t of payload.tafsili || []) {
+      const tid = clampStr(t.id, 64);
+      if (!tid) continue;
+      tafsiliMap.set(tid, {
+        id: tid,
+        code: clampStr(t.code ?? '', 64),
+        name: normalizeSamanText(t.name ?? ''),
+      });
+    }
+
+    const inventoryMap = new Map<string, SamanRawInventory>();
+    for (const inv of payload.inventory || []) {
+      const code = clampStr(inv.Code, 64);
+      if (code) inventoryMap.set(code, inv);
+    }
+
+    const unitsMap = new Map<string, SamanRawUnit>();
+    for (const u of payload.units || []) {
+      const key = clampStr(u.type ?? '', 64);
+      if (key) unitsMap.set(key, u);
+    }
+
+    // Group `radif.Gorooh = 6` supplier lines per `sanad.Code`
+    const suppliersBySanadCode = new Map<
+      string,
+      Array<{ tafsiliId: string; code: string; name: string }>
+    >();
+    for (const r of radifList) {
+      const gorooh = safeInt(r.Gorooh);
+      if (gorooh !== 6) continue;
+      const sCode = clampStr(r.Code, 64);
+      const tId = clampStr(r.Id ?? '', 64);
+      if (!sCode || !tId) continue;
+      const taf = tafsiliMap.get(tId);
+      const arr = suppliersBySanadCode.get(sCode) || [];
+      if (!arr.some((x) => x.tafsiliId === tId)) {
+        arr.push({
+          tafsiliId: tId,
+          code: taf?.code || tId,
+          name: taf?.name || '',
+        });
+      }
+      suppliersBySanadCode.set(sCode, arr);
+    }
+
+    // Load ERP catalog + confirmed user mappings for accounting-code matching ONLY (never name-only matching)
+    const erpSnap = await loadErpMatchingSnapshot(branchId, periodId, fallbackErp);
+    const itemByAccountCode = new Map<string, Item[]>();
+    for (const it of erpSnap.items) {
+      const k = normalizeSamanAccountingCode(it.accountId);
+      if (!k) continue;
+      const list = itemByAccountCode.get(k) || [];
+      list.push(it);
+      itemByAccountCode.set(k, list);
+    }
+    const productByAccountCode = new Map<string, Product[]>();
+    for (const pr of erpSnap.products) {
+      const k = normalizeSamanAccountingCode(pr.accountId);
+      if (!k) continue;
+      const list = productByAccountCode.get(k) || [];
+      list.push(pr);
+      productByAccountCode.set(k, list);
+    }
+    const supplierByAccountCode = new Map<string, Supplier[]>();
+    for (const sup of erpSnap.suppliers) {
+      const k = normalizeSamanAccountingCode(sup.accountingCode || '');
+      if (!k) continue;
+      const list = supplierByAccountCode.get(k) || [];
+      list.push(sup);
+      supplierByAccountCode.set(k, list);
+    }
+
+    const manualMappingMap = new Map<
+      string,
+      { erpTargetType: 'item' | 'product' | 'supplier'; erpTargetId: string; erpTargetName: string }
+    >();
+    if (ctx.pg && ctx.branchPool) {
+      const { rows: mapRows } = await ctx.branchPool.query(
+        `SELECT saman_kind, saman_tafsili_id, erp_target_type, erp_target_id, erp_target_name
+         FROM saman_entity_mappings WHERE branch_id = $1`,
+        [branchId]
+      );
+      for (const mr of mapRows) {
+        manualMappingMap.set(`${mr.saman_kind}:${mr.saman_tafsili_id}`, {
+          erpTargetType: mr.erp_target_type,
+          erpTargetId: String(mr.erp_target_id),
+          erpTargetName: String(mr.erp_target_name || ''),
+        });
+      }
+    } else {
+      for (const mr of localStore.mappings.filter((m) => m.branchId === branchId)) {
+        manualMappingMap.set(`${mr.samanKind}:${mr.samanTafsiliId}`, {
+          erpTargetType: mr.erpTargetType,
+          erpTargetId: mr.erpTargetId,
+          erpTargetName: mr.erpTargetName,
+        });
+      }
+    }
+
+    const summary: SamanIngestSummary = {
+      batchId,
+      branchId,
+      periodId,
+      totalRadifReceived: radifList.length,
+      insertedNew: 0,
+      updatedExisting: 0,
+      duplicatesSkipped: 0,
+      needsReviewCount: 0,
+      temporaryExcluded: 0,
+      outOfPeriodSkipped: 0,
+      rawMaterialPurchases: 0,
+      finishedProductPurchases: 0,
+      expensesCount: 0,
+      ignoredOtherLines: 0,
+    };
+
+    let lastSanadCodeSeen: string | null = null;
+    let lastRadifSerialSeen: string | null = null;
+
+    for (const r of radifList) {
+      const sanadCode = clampStr(r.Code, 64);
+      const radifSerial = clampStr(r.Serial, 64);
+      if (!sanadCode || !radifSerial) {
+        summary.ignoredOtherLines++;
+        continue;
+      }
+      lastSanadCodeSeen = sanadCode;
+      lastRadifSerialSeen = radifSerial;
+
+      const header = sanadMap.get(sanadCode);
+      const gorooh = safeInt(r.Gorooh);
+      const kol = safeInt(r.Kol);
+      const moin = safeInt(r.Moin);
+
+      // Classify strictly per Section 5 & Section 10:
+      // - Gorooh=2, Kol=112 + sanad.ref starts with `-خ` -> purchase_raw_material
+      // - Gorooh=2, Kol=114 + sanad.ref starts with `-خ` -> purchase_finished_product
+      // - Gorooh=12 -> expense (NEVER item purchase price)
+      // - Gorooh=3 is explicitly excluded from raw material purchase prices
+      const refParsed = parseSamanPurchaseRef(header?.ref);
+      let entityType: SamanEntityType | null = null;
+      const reviewReasons: string[] = [];
+
+      if (gorooh === 12) {
+        entityType = 'expense';
+      } else if (gorooh === 2 && (kol === 112 || kol === 114)) {
+        if (!refParsed.isPurchaseRef) {
+          // Non-purchase movement on Kol 112/114 (e.g. transfer/opening/adjustment) -> NOT direct purchase!
+          summary.ignoredOtherLines++;
+          continue;
+        }
+        entityType = kol === 112 ? 'purchase_raw_material' : 'purchase_finished_product';
+      } else {
+        summary.ignoredOtherLines++;
+        continue;
+      }
+
+      const tempRaw =
+        header?.temporary !== undefined && header?.temporary !== null ? String(header.temporary) : null;
+      const isTemporary = isSamanTemporaryDoc(header?.temporary);
+      if (isTemporary) {
+        summary.temporaryExcluded++;
+        // Still record in staging as rejected/temporary excluded? Prompt says:
+        // "سندهای موقت را پردازش نکن. مقدار خام temporary را حفظ کن و بر اساس مقدار واقعی آن، سند موقت را از محاسبه حذف کن."
+        // We skip staging temporary docs from calculations & log count clearly, or if already staged mark rejected.
+        continue;
+      }
+
+      // Date parsing without guessing (Section 2)
+      const parsedDate = parseSamanRadifDate(r.Date, dateHint);
+      if (parsedDate.confidence !== 'verified') {
+        reviewReasons.push(
+          parsedDate.warningFa || 'قالب تاریخ ردیف نامطمئن است؛ تاریخ خام حفظ و فیلتر بازه دوره اعمال نشد.'
+        );
+      } else if (parsedDate.jalaliDate) {
+        // Apply ERP period start/end filter ONLY when date is 100% verified!
+        if (agent.periodStartDate) {
+          const cmpStart = compareJalaliDates(parsedDate.jalaliDate, agent.periodStartDate);
+          if (cmpStart !== null && cmpStart < 0) {
+            summary.outOfPeriodSkipped++;
+            continue;
+          }
+        }
+        if (agent.periodEndDate) {
+          const cmpEnd = compareJalaliDates(parsedDate.jalaliDate, agent.periodEndDate);
+          if (cmpEnd !== null && cmpEnd > 0) {
+            summary.outOfPeriodSkipped++;
+            continue;
+          }
+        }
+      }
+
+      // Extract tafsili details
+      const tafsiliId = clampStr(r.Id ?? '', 64) || null;
+      const taf = tafsiliId ? tafsiliMap.get(tafsiliId) : undefined;
+      const tafsiliCode = taf?.code || null;
+      const tafsiliName = taf?.name || null;
+
+      // Amounts & unit price strictly in Rials (NEVER divide by 10, NEVER convert units)
+      const qty = safeFiniteNumber(r.Count);
+      const amountRial = safeFiniteNumber(r.Sum);
+      const rtypeRaw = r.Rtype !== undefined && r.Rtype !== null ? String(r.Rtype).trim() : null;
+      const flagsRaw = header?.flags !== undefined && header?.flags !== null ? String(header.flags).trim() : null;
+      const sharh = normalizeSamanText(r.Sharh ?? '');
+      const unitCode = clampStr(r.Unit ?? '', 64);
+      const unitMeta = unitCode ? unitsMap.get(unitCode) : undefined;
+      const invMeta = tafsiliCode ? inventoryMap.get(tafsiliCode) : undefined;
+      const unitLabel =
+        normalizeSamanText(unitMeta?.Title || invMeta?.unit || unitCode || '') || null;
+
+      let unitPriceRial: number | null = null;
+      if (entityType === 'purchase_raw_material' || entityType === 'purchase_finished_product') {
+        if (qty === null || qty <= 0) {
+          reviewReasons.push('مقدار خرید (Count) صفر، منفی یا نامعتبر است؛ قیمت واحد محاسبه نشد.');
+        }
+        if (amountRial === null || amountRial <= 0) {
+          reviewReasons.push('مبلغ خرید (Sum) صفر، منفی یا نامعتبر است؛ جهت سند نیازمند بررسی است.');
+        }
+        if (qty !== null && qty > 0 && amountRial !== null && amountRial > 0) {
+          unitPriceRial = Math.round(amountRial / qty);
+        }
+        if (!tafsiliId || (!tafsiliCode && !tafsiliName)) {
+          reviewReasons.push('اطلاعات تفصیلی کالا (tafsili) برای این ردیف کامل نیست.');
+        }
+        // Check return / corrective hints in description without guessing Rtype/flags semantics
+        if (/(برگشت|مرجوع|اصلاح|ابطال|تعدیل)/i.test(sharh)) {
+          reviewReasons.push('شرح سند شامل کلیدواژه مرجوعی/اصلاحی است و تا زمان بررسی وارد قیمت قطعی نمی‌شود.');
+        }
+        if (rtypeRaw && rtypeRaw !== '0' && rtypeRaw !== '1') {
+          reviewReasons.push(`مقدار غیرمعمول Rtype (${rtypeRaw}) مشاهده شد؛ جهت و نوع ردیف نیازمند بررسی است.`);
+        }
+        if (flagsRaw && flagsRaw !== '0') {
+          reviewReasons.push(`مقدار خام flags سند (${flagsRaw}) غیرصفر است؛ وضعیت سند نیازمند بررسی است.`);
+        }
+      } else {
+        // Expense (Gorooh=12)
+        if (amountRial === null || amountRial === 0) {
+          reviewReasons.push('مبلغ هزینه (Sum) صفر یا نامعتبر است.');
+        } else if (amountRial < 0) {
+          reviewReasons.push('مبلغ هزینه منفی است (احتمال برگشت/اصلاح هزینه)؛ جهت مبلغ نیازمند بررسی است.');
+        }
+        if (/(برگشت|اصلاح|ابطال)/i.test(sharh)) {
+          reviewReasons.push('شرح هزینه شامل کلیدواژه اصلاحی/برگشتی است؛ نیازمند بررسی.');
+        }
+      }
+
+      // Supplier identification for purchase lines (Gorooh=6 in same sanad.Code)
+      let supplierTafsiliId: string | null = null;
+      let supplierCode: string | null = null;
+      let supplierName: string | null = null;
+      let supplierAmbiguous = false;
+      let matchedErpSupplierId: string | null = null;
+      let matchedErpSupplierName: string | null = null;
+
+      if (entityType === 'purchase_raw_material' || entityType === 'purchase_finished_product') {
+        const docSuppliers = suppliersBySanadCode.get(sanadCode) || [];
+        if (docSuppliers.length === 1) {
+          supplierTafsiliId = docSuppliers[0].tafsiliId;
+          supplierCode = docSuppliers[0].code;
+          supplierName = docSuppliers[0].name || null;
+
+          // 1) Check manual confirmed mapping
+          const manualSup = manualMappingMap.get(`supplier:${supplierTafsiliId}`);
+          if (manualSup) {
+            matchedErpSupplierId = manualSup.erpTargetId;
+            matchedErpSupplierName = manualSup.erpTargetName;
+          } else {
+            // 2) Match ONLY by supplier accounting code (NEVER by name alone!)
+            const normSupCode = normalizeSamanAccountingCode(supplierCode);
+            const codeMatches = normSupCode ? supplierByAccountCode.get(normSupCode) || [] : [];
+            if (codeMatches.length === 1) {
+              matchedErpSupplierId = codeMatches[0].id;
+              matchedErpSupplierName = codeMatches[0].name;
+            } else if (codeMatches.length > 1) {
+              supplierAmbiguous = true;
+              reviewReasons.push(`کد حسابداری تأمین‌کننده (${supplierCode}) با بیش از یک تأمین‌کننده ERP تطابق دارد.`);
+            }
+          }
+        } else if (docSuppliers.length > 1) {
+          supplierAmbiguous = true;
+          supplierCode = docSuppliers.map((d) => d.code).join(' / ');
+          supplierName = docSuppliers.map((d) => d.name || d.code).join(' ، ');
+          reviewReasons.push(
+            `در سند ${sanadCode} تعداد ${docSuppliers.length} تأمین‌کننده متناظر (گروه ۶) وجود دارد؛ نیازمند بررسی دستی است.`
+          );
+        }
+      }
+
+      // Item / Product matching (Manual confirmed mapping first, then strict accounting code — NEVER name-only)
+      let matchedErpEntityType: 'item' | 'product' | null = null;
+      let matchedErpEntityId: string | null = null;
+      let matchedErpEntityName: string | null = null;
+
+      if (entityType === 'purchase_raw_material' && tafsiliId) {
+        const manualMap = manualMappingMap.get(`raw_material:${tafsiliId}`);
+        if (manualMap && manualMap.erpTargetType === 'item') {
+          matchedErpEntityType = 'item';
+          matchedErpEntityId = manualMap.erpTargetId;
+          matchedErpEntityName = manualMap.erpTargetName;
+        } else {
+          const normCode = normalizeSamanAccountingCode(tafsiliCode || tafsiliId);
+          const matches = normCode ? itemByAccountCode.get(normCode) || [] : [];
+          if (matches.length === 1) {
+            matchedErpEntityType = 'item';
+            matchedErpEntityId = matches[0].id;
+            matchedErpEntityName = matches[0].name;
+          } else if (matches.length > 1) {
+            reviewReasons.push(`کد حسابداری کالا (${tafsiliCode || tafsiliId}) با بیش از یک کالای ERP تطابق دارد.`);
+          }
+        }
+      } else if (entityType === 'purchase_finished_product' && tafsiliId) {
+        const manualMap = manualMappingMap.get(`purchased_product:${tafsiliId}`);
+        if (manualMap && manualMap.erpTargetType === 'product') {
+          matchedErpEntityType = 'product';
+          matchedErpEntityId = manualMap.erpTargetId;
+          matchedErpEntityName = manualMap.erpTargetName;
+        } else {
+          const normCode = normalizeSamanAccountingCode(tafsiliCode || tafsiliId);
+          const matches = normCode ? productByAccountCode.get(normCode) || [] : [];
+          if (matches.length === 1) {
+            matchedErpEntityType = 'product';
+            matchedErpEntityId = matches[0].id;
+            matchedErpEntityName = matches[0].name;
+          } else if (matches.length > 1) {
+            reviewReasons.push(`کد حسابداری محصول (${tafsiliCode || tafsiliId}) با بیش از یک محصول ERP تطابق دارد.`);
+          }
+        }
+      }
+
+      const uniqueSourceKey = `${SAMAN_SOURCE_ID}:${branchId}:${periodId}:${entityType}:${sanadCode}:${radifSerial}`;
+      const refinedPayload = {
+        sanadNumber: header?.number ?? null,
+        ref2: header?.ref2 ?? null,
+        ref3: header?.ref3 ?? null,
+        rate: safeFiniteNumber(r.Rate),
+        count1: safeFiniteNumber(r.Count1),
+        unit1: r.Unit1 ?? null,
+        link: r.Link ?? null,
+        cref: r.Cref ?? null,
+        cpre: r.Cpre ?? null,
+        cnext: r.Cnext ?? null,
+        t2: r.T2 ?? null,
+        t3: r.T3 ?? null,
+        sum2: safeFiniteNumber(r.Sum2),
+        inventoryRef: invMeta
+          ? {
+              buyPrice: safeFiniteNumber(invMeta.buyPrice),
+              fee: safeFiniteNumber(invMeta.fee),
+              lastFee: safeFiniteNumber(invMeta.lastFee),
+              unit: invMeta.unit ?? null,
+              unit2: invMeta.unit2 ?? null,
+              netWeight: safeFiniteNumber(invMeta.netWeight),
+            }
+          : null,
+      };
+
+      const sourceHash = computeSourceHash({
+        sanadCode,
+        sanadRef: refParsed.rawRef,
+        radifSerial,
+        gorooh,
+        kol,
+        moin,
+        tafsiliId,
+        tafsiliCode,
+        tafsiliName,
+        supplierCode,
+        rawDate: parsedDate.rawDate,
+        qty,
+        amountRial,
+        rtypeRaw,
+        flagsRaw,
+        sharh,
+      });
+
+      const initialStatus: SamanStagingStatus = reviewReasons.length > 0 ? 'needs_review' : 'new';
+
+      if (entityType === 'purchase_raw_material') summary.rawMaterialPurchases++;
+      else if (entityType === 'purchase_finished_product') summary.finishedProductPurchases++;
+      else if (entityType === 'expense') summary.expensesCount++;
+
+      if (ctx.pg && ctx.branchPool) {
+        const existingRes = await ctx.branchPool.query<{
+          id: number;
+          source_hash: string;
+          status: string;
+          revision_count: number;
+        }>(
+          `SELECT id, source_hash, status, revision_count
+           FROM saman_staging_records
+           WHERE unique_source_key = $1
+           LIMIT 1`,
+          [uniqueSourceKey]
+        );
+
+        if (existingRes.rows.length > 0) {
+          const ex = existingRes.rows[0];
+          if (ex.source_hash === sourceHash) {
+            summary.duplicatesSkipped++;
+            continue;
+          }
+          // Source record changed -> update staging with incremented revision_count, NEVER mutate ERP!
+          const nextStatus: SamanStagingStatus =
+            reviewReasons.length > 0 ? 'needs_review' : 'updated';
+          await ctx.branchPool.query(
+            `UPDATE saman_staging_records
+             SET sanad_number = $1, sanad_ref = $2, purchase_number = $3,
+                 sanad_temporary_raw = $4, is_temporary = $5, sanad_flags_raw = $6,
+                 gorooh = $7, kol = $8, moin = $9,
+                 tafsili_id = $10, tafsili_code = $11, tafsili_name = $12,
+                 supplier_tafsili_id = $13, supplier_code = $14, supplier_name = $15, supplier_ambiguous = $16,
+                 matched_erp_entity_type = COALESCE(matched_erp_entity_type, $17),
+                 matched_erp_entity_id = COALESCE(matched_erp_entity_id, $18),
+                 matched_erp_entity_name = COALESCE(matched_erp_entity_name, $19),
+                 matched_erp_supplier_id = COALESCE(matched_erp_supplier_id, $20),
+                 matched_erp_supplier_name = COALESCE(matched_erp_supplier_name, $21),
+                 raw_date = $22, jalali_date = $23, jalali_year = $24, jalali_month = $25, date_confidence = $26,
+                 quantity = $27, amount_rial = $28, unit_price_rial = $29, unit_label = $30,
+                 rtype_raw = $31, sharh = $32, anbar = $33,
+                 refined_payload = $34::jsonb, source_hash = $35,
+                 revision_count = revision_count + 1,
+                 status = $36, review_reasons = $37::jsonb, updated_at = NOW()
+             WHERE id = $38`,
+            [
+              header?.number !== undefined && header?.number !== null ? String(header.number) : null,
+              refParsed.rawRef || null,
+              refParsed.purchaseNumber,
+              tempRaw,
+              isTemporary,
+              flagsRaw,
+              gorooh,
+              kol,
+              moin,
+              tafsiliId,
+              tafsiliCode,
+              tafsiliName,
+              supplierTafsiliId,
+              supplierCode,
+              supplierName,
+              supplierAmbiguous,
+              matchedErpEntityType,
+              matchedErpEntityId,
+              matchedErpEntityName,
+              matchedErpSupplierId,
+              matchedErpSupplierName,
+              parsedDate.rawDate || null,
+              parsedDate.jalaliDate,
+              parsedDate.jalaliYear,
+              parsedDate.jalaliMonth,
+              parsedDate.confidence,
+              qty,
+              amountRial,
+              unitPriceRial,
+              unitLabel,
+              rtypeRaw,
+              sharh || null,
+              r.Anbar !== undefined && r.Anbar !== null ? String(r.Anbar) : null,
+              JSON.stringify(refinedPayload),
+              sourceHash,
+              nextStatus,
+              JSON.stringify(reviewReasons),
+              ex.id,
+            ]
+          );
+          summary.updatedExisting++;
+          if (nextStatus === 'needs_review') summary.needsReviewCount++;
+        } else {
+          await ctx.branchPool.query(
+            `INSERT INTO saman_staging_records
+              (source, installation_id, branch_id, period_id, entity_type, unique_source_key,
+               sanad_code, sanad_number, sanad_ref, purchase_number, sanad_temporary_raw, is_temporary, sanad_flags_raw,
+               radif_serial, gorooh, kol, moin,
+               tafsili_id, tafsili_code, tafsili_name,
+               supplier_tafsili_id, supplier_code, supplier_name, supplier_ambiguous,
+               matched_erp_entity_type, matched_erp_entity_id, matched_erp_entity_name,
+               matched_erp_supplier_id, matched_erp_supplier_name,
+               raw_date, jalali_date, jalali_year, jalali_month, date_confidence,
+               quantity, amount_rial, unit_price_rial, unit_label,
+               rtype_raw, sharh, anbar, refined_payload, source_hash, revision_count, status, review_reasons)
+             VALUES
+              ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40,$41,$42::jsonb,$43,1,$44,$45::jsonb)`,
+            [
+              SAMAN_SOURCE_ID,
+              agent.installationId,
+              branchId,
+              periodId,
+              entityType,
+              uniqueSourceKey,
+              sanadCode,
+              header?.number !== undefined && header?.number !== null ? String(header.number) : null,
+              refParsed.rawRef || null,
+              refParsed.purchaseNumber,
+              tempRaw,
+              isTemporary,
+              flagsRaw,
+              radifSerial,
+              gorooh,
+              kol,
+              moin,
+              tafsiliId,
+              tafsiliCode,
+              tafsiliName,
+              supplierTafsiliId,
+              supplierCode,
+              supplierName,
+              supplierAmbiguous,
+              matchedErpEntityType,
+              matchedErpEntityId,
+              matchedErpEntityName,
+              matchedErpSupplierId,
+              matchedErpSupplierName,
+              parsedDate.rawDate || null,
+              parsedDate.jalaliDate,
+              parsedDate.jalaliYear,
+              parsedDate.jalaliMonth,
+              parsedDate.confidence,
+              qty,
+              amountRial,
+              unitPriceRial,
+              unitLabel,
+              rtypeRaw,
+              sharh || null,
+              r.Anbar !== undefined && r.Anbar !== null ? String(r.Anbar) : null,
+              JSON.stringify(refinedPayload),
+              sourceHash,
+              initialStatus,
+              JSON.stringify(reviewReasons),
+            ]
+          );
+          summary.insertedNew++;
+          if (initialStatus === 'needs_review') summary.needsReviewCount++;
+        }
+      } else {
+        // Local dev memory store
+        const existingIdx = localStore.staging.findIndex((s) => s.uniqueSourceKey === uniqueSourceKey);
+        const nowIso = new Date().toISOString();
+        if (existingIdx >= 0) {
+          const ex = localStore.staging[existingIdx];
+          if (ex.sourceHash === sourceHash) {
+            summary.duplicatesSkipped++;
+            continue;
+          }
+          const nextStatus: SamanStagingStatus =
+            reviewReasons.length > 0 ? 'needs_review' : 'updated';
+          localStore.staging[existingIdx] = {
+            ...ex,
+            sanadNumber: header?.number !== undefined && header?.number !== null ? String(header.number) : null,
+            sanadRef: refParsed.rawRef || null,
+            purchaseNumber: refParsed.purchaseNumber,
+            sanadTemporaryRaw: tempRaw,
+            isTemporary,
+            sanadFlagsRaw: flagsRaw,
+            gorooh,
+            kol,
+            moin,
+            tafsiliId,
+            tafsiliCode,
+            tafsiliName,
+            supplierTafsiliId,
+            supplierCode,
+            supplierName,
+            supplierAmbiguous,
+            matchedErpEntityType: ex.matchedErpEntityType || matchedErpEntityType,
+            matchedErpEntityId: ex.matchedErpEntityId || matchedErpEntityId,
+            matchedErpEntityName: ex.matchedErpEntityName || matchedErpEntityName,
+            matchedErpSupplierId: ex.matchedErpSupplierId || matchedErpSupplierId,
+            matchedErpSupplierName: ex.matchedErpSupplierName || matchedErpSupplierName,
+            rawDate: parsedDate.rawDate || null,
+            jalaliDate: parsedDate.jalaliDate,
+            jalaliYear: parsedDate.jalaliYear,
+            jalaliMonth: parsedDate.jalaliMonth,
+            dateConfidence: parsedDate.confidence,
+            quantity: qty,
+            amountRial,
+            unitPriceRial,
+            unitLabel,
+            rtypeRaw,
+            sharh: sharh || null,
+            anbar: r.Anbar !== undefined && r.Anbar !== null ? String(r.Anbar) : null,
+            sourceHash,
+            revisionCount: ex.revisionCount + 1,
+            status: nextStatus,
+            reviewReasons,
+            updatedAt: nowIso,
+          };
+          summary.updatedExisting++;
+          if (nextStatus === 'needs_review') summary.needsReviewCount++;
+        } else {
+          localStore.staging.unshift({
+            id: nextLocalId(),
+            source: SAMAN_SOURCE_ID,
+            installationId: agent.installationId,
+            branchId,
+            periodId,
+            entityType,
+            uniqueSourceKey,
+            sanadCode,
+            sanadNumber: header?.number !== undefined && header?.number !== null ? String(header.number) : null,
+            sanadRef: refParsed.rawRef || null,
+            purchaseNumber: refParsed.purchaseNumber,
+            sanadTemporaryRaw: tempRaw,
+            isTemporary,
+            sanadFlagsRaw: flagsRaw,
+            radifSerial,
+            gorooh,
+            kol,
+            moin,
+            tafsiliId,
+            tafsiliCode,
+            tafsiliName,
+            supplierTafsiliId,
+            supplierCode,
+            supplierName,
+            supplierAmbiguous,
+            matchedErpEntityType,
+            matchedErpEntityId,
+            matchedErpEntityName,
+            matchedErpSupplierId,
+            matchedErpSupplierName,
+            rawDate: parsedDate.rawDate || null,
+            jalaliDate: parsedDate.jalaliDate,
+            jalaliYear: parsedDate.jalaliYear,
+            jalaliMonth: parsedDate.jalaliMonth,
+            dateConfidence: parsedDate.confidence,
+            quantity: qty,
+            amountRial,
+            unitPriceRial,
+            unitLabel,
+            rtypeRaw,
+            sharh: sharh || null,
+            anbar: r.Anbar !== undefined && r.Anbar !== null ? String(r.Anbar) : null,
+            sourceHash,
+            revisionCount: 1,
+            status: initialStatus,
+            reviewReasons,
+            approvedBy: null,
+            approvedAt: null,
+            transferResult: null,
+            transferError: null,
+            receivedAt: nowIso,
+            updatedAt: nowIso,
+          });
+          summary.insertedNew++;
+          if (initialStatus === 'needs_review') summary.needsReviewCount++;
+        }
+      }
+    }
+
+    // Persist checkpoint per (installationId, branchId, periodId, entityType)
+    const cpEntity = clampStr(payload.checkpoint?.entityType || 'all', 48);
+    const cpSanad = payload.checkpoint?.lastSanadCode || lastSanadCodeSeen;
+    const cpSerial = payload.checkpoint?.lastRadifSerial || lastRadifSerialSeen;
+    if (ctx.pg && ctx.branchPool) {
+      await ctx.branchPool.query(
+        `INSERT INTO saman_sync_checkpoints
+          (source, installation_id, branch_id, period_id, entity_type, last_sanad_code, last_radif_serial, last_batch_id, rows_processed, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,NOW())
+         ON CONFLICT (installation_id, branch_id, period_id, entity_type)
+         DO UPDATE SET last_sanad_code = EXCLUDED.last_sanad_code,
+                       last_radif_serial = EXCLUDED.last_radif_serial,
+                       last_batch_id = EXCLUDED.last_batch_id,
+                       rows_processed = saman_sync_checkpoints.rows_processed + EXCLUDED.rows_processed,
+                       updated_at = NOW()`,
+        [SAMAN_SOURCE_ID, agent.installationId, branchId, periodId, cpEntity, cpSanad, cpSerial, batchId, radifList.length]
+      );
+    } else {
+      const idx = localStore.checkpoints.findIndex(
+        (c) =>
+          c.installationId === agent.installationId &&
+          c.branchId === branchId &&
+          c.periodId === periodId &&
+          c.entityType === cpEntity
+      );
+      const cpRow = {
+        installationId: agent.installationId,
+        branchId,
+        periodId,
+        entityType: cpEntity,
+        lastSanadCode: cpSanad,
+        lastRadifSerial: cpSerial,
+        lastBatchId: batchId,
+        rowsProcessed: radifList.length + (idx >= 0 ? localStore.checkpoints[idx].rowsProcessed : 0),
+        updatedAt: new Date().toISOString(),
+      };
+      if (idx >= 0) localStore.checkpoints[idx] = cpRow;
+      else localStore.checkpoints.push(cpRow);
+    }
+
+    await releaseSyncLock(agent.installationId, true, null);
+    await logSamanAudit({
+      installationId: agent.installationId,
+      branchId,
+      periodId,
+      action: 'batch_ingested',
+      actorUsername: actorLabel,
+      status: summary.needsReviewCount > 0 ? 'warning' : 'success',
+      message: `بسته ${batchId} در staging ذخیره شد: ${summary.insertedNew} جدید، ${summary.updatedExisting} ویرایش‌شده، ${summary.duplicatesSkipped} تکراری، ${summary.needsReviewCount} نیازمند بررسی (بدون تغییر در ERP).`,
+      details: summary as unknown as Record<string, unknown>,
+    });
+
+    return summary;
+  } catch (err: any) {
+    const errMsg = err?.message || 'خطا در پردازش بسته Saman';
+    await releaseSyncLock(agent.installationId, false, errMsg);
+    await logSamanAudit({
+      installationId: agent.installationId,
+      branchId,
+      periodId,
+      action: 'batch_ingest_failed',
+      actorUsername: actorLabel,
+      status: 'error',
+      message: errMsg,
+    });
+    throw err;
+  }
+}
+
+// ==================== 3. OVERVIEW, STAGING QUERIES, REPORTS & MATCHING ====================
+
+export async function getSamanOverview(branchId: string, periodId: string) {
+  const ctx = await getPrimaryAndBranchPools(branchId);
+  const agents = await listSamanAgents(ctx.resolvedBranchId);
+
+  const counts = {
+    total: 0,
+    purchasesRaw: 0,
+    purchasesFinished: 0,
+    expenses: 0,
+    newCount: 0,
+    updatedCount: 0,
+    duplicateCount: 0,
+    needsReviewCount: 0,
+    approvedCount: 0,
+    transferredCount: 0,
+    rejectedCount: 0,
+    unmatchedEntities: 0,
+    unmatchedSuppliers: 0,
+    priceHistoryCount: 0,
+  };
+
+  if (ctx.pg && ctx.branchPool) {
+    const { rows } = await ctx.branchPool.query(
+      `SELECT entity_type, status,
+              matched_erp_entity_id IS NULL AS missing_entity,
+              (supplier_tafsili_id IS NOT NULL AND matched_erp_supplier_id IS NULL) AS missing_supplier,
+              COUNT(*)::int AS cnt
+       FROM saman_staging_records
+       WHERE branch_id = $1 AND ($2 = '' OR period_id = $2)
+       GROUP BY entity_type, status, missing_entity, missing_supplier`,
+      [ctx.resolvedBranchId, periodId || '']
+    );
+    for (const r of rows) {
+      const c = Number(r.cnt || 0);
+      counts.total += c;
+      if (r.entity_type === 'purchase_raw_material') counts.purchasesRaw += c;
+      else if (r.entity_type === 'purchase_finished_product') counts.purchasesFinished += c;
+      else if (r.entity_type === 'expense') counts.expenses += c;
+
+      if (r.status === 'new') counts.newCount += c;
+      else if (r.status === 'updated') counts.updatedCount += c;
+      else if (r.status === 'duplicate') counts.duplicateCount += c;
+      else if (r.status === 'needs_review') counts.needsReviewCount += c;
+      else if (r.status === 'approved') counts.approvedCount += c;
+      else if (r.status === 'transferred') counts.transferredCount += c;
+      else if (r.status === 'rejected') counts.rejectedCount += c;
+
+      if (
+        (r.entity_type === 'purchase_raw_material' || r.entity_type === 'purchase_finished_product') &&
+        r.missing_entity
+      ) {
+        counts.unmatchedEntities += c;
+      }
+      if (
+        (r.entity_type === 'purchase_raw_material' || r.entity_type === 'purchase_finished_product') &&
+        r.missing_supplier
+      ) {
+        counts.unmatchedSuppliers += c;
+      }
+    }
+
+    const histRes = await ctx.branchPool.query<{ cnt: number }>(
+      `SELECT COUNT(*)::int AS cnt FROM saman_price_history WHERE branch_id = $1 AND ($2 = '' OR period_id = $2)`,
+      [ctx.resolvedBranchId, periodId || '']
+    );
+    counts.priceHistoryCount = Number(histRes.rows[0]?.cnt || 0);
+  } else {
+    const rows = localStore.staging.filter(
+      (s) => s.branchId === ctx.resolvedBranchId && (!periodId || s.periodId === periodId)
+    );
+    for (const r of rows) {
+      counts.total++;
+      if (r.entityType === 'purchase_raw_material') counts.purchasesRaw++;
+      else if (r.entityType === 'purchase_finished_product') counts.purchasesFinished++;
+      else if (r.entityType === 'expense') counts.expenses++;
+
+      if (r.status === 'new') counts.newCount++;
+      else if (r.status === 'updated') counts.updatedCount++;
+      else if (r.status === 'duplicate') counts.duplicateCount++;
+      else if (r.status === 'needs_review') counts.needsReviewCount++;
+      else if (r.status === 'approved') counts.approvedCount++;
+      else if (r.status === 'transferred') counts.transferredCount++;
+      else if (r.status === 'rejected') counts.rejectedCount++;
+
+      if (
+        (r.entityType === 'purchase_raw_material' || r.entityType === 'purchase_finished_product') &&
+        !r.matchedErpEntityId
+      ) {
+        counts.unmatchedEntities++;
+      }
+      if (
+        (r.entityType === 'purchase_raw_material' || r.entityType === 'purchase_finished_product') &&
+        r.supplierTafsiliId &&
+        !r.matchedErpSupplierId
+      ) {
+        counts.unmatchedSuppliers++;
+      }
+    }
+    counts.priceHistoryCount = localStore.priceHistory.filter(
+      (h) => h.branchId === ctx.resolvedBranchId && (!periodId || h.periodId === periodId)
+    ).length;
+  }
+
+  return {
+    mode: ctx.pg ? 'postgres' : 'local',
+    branchId: ctx.resolvedBranchId,
+    branchName: ctx.resolvedBranchName,
+    periodId,
+    agents,
+    counts,
+  };
+}
+
+export async function listSamanStagingRecords(params: {
+  branchId: string;
+  periodId?: string;
+  entityType?: string;
+  status?: string;
+  dateFrom?: string;
+  dateTo?: string;
+  jalaliMonth?: number;
+  search?: string;
+  onlyUnmatched?: boolean;
+  limit?: number;
+}): Promise<SamanStagingRow[]> {
+  const ctx = await getPrimaryAndBranchPools(params.branchId);
+  const limit = Math.min(1000, Math.max(10, Number(params.limit || 300)));
+  const fromNorm = normalizeJalaliDateString(params.dateFrom);
+  const toNorm = normalizeJalaliDateString(params.dateTo);
+  const search = normalizeSamanText(params.search || '').toLowerCase();
+
+  if (ctx.pg && ctx.branchPool) {
+    const conds: string[] = ['branch_id = $1'];
+    const vals: unknown[] = [ctx.resolvedBranchId];
+    let idx = 2;
+
+    if (params.periodId) {
+      conds.push(`period_id = $${idx++}`);
+      vals.push(params.periodId);
+    }
+    if (params.entityType && params.entityType !== 'all') {
+      if (params.entityType === 'purchases_all') {
+        conds.push(`entity_type IN ('purchase_raw_material', 'purchase_finished_product')`);
+      } else {
+        conds.push(`entity_type = $${idx++}`);
+        vals.push(params.entityType);
+      }
+    }
+    if (params.status && params.status !== 'all') {
+      conds.push(`status = $${idx++}`);
+      vals.push(params.status);
+    }
+    if (fromNorm) {
+      conds.push(`jalali_date >= $${idx++}`);
+      vals.push(fromNorm);
+    }
+    if (toNorm) {
+      conds.push(`jalali_date <= $${idx++}`);
+      vals.push(toNorm);
+    }
+    if (params.jalaliMonth && params.jalaliMonth >= 1 && params.jalaliMonth <= 12) {
+      conds.push(`jalali_month = $${idx++}`);
+      vals.push(params.jalaliMonth);
+    }
+    if (params.onlyUnmatched) {
+      conds.push(
+        `(matched_erp_entity_id IS NULL OR (supplier_tafsili_id IS NOT NULL AND matched_erp_supplier_id IS NULL))`
+      );
+    }
+    if (search) {
+      conds.push(
+        `(LOWER(COALESCE(tafsili_name,'')) LIKE $${idx} OR LOWER(COALESCE(tafsili_code,'')) LIKE $${idx} OR LOWER(COALESCE(supplier_name,'')) LIKE $${idx} OR LOWER(COALESCE(sanad_ref,'')) LIKE $${idx} OR LOWER(COALESCE(sanad_code,'')) LIKE $${idx} OR LOWER(COALESCE(sharh,'')) LIKE $${idx})`
+      );
+      vals.push(`%${search}%`);
+      idx++;
+    }
+
+    vals.push(limit);
+    const { rows } = await ctx.branchPool.query(
+      `SELECT * FROM saman_staging_records
+       WHERE ${conds.join(' AND ')}
+       ORDER BY COALESCE(jalali_date, '') DESC, id DESC
+       LIMIT $${idx}`,
+      vals
+    );
+    return rows.map(mapStagingRow);
+  }
+
+  return localStore.staging
+    .filter((r) => {
+      if (r.branchId !== ctx.resolvedBranchId) return false;
+      if (params.periodId && r.periodId !== params.periodId) return false;
+      if (params.entityType && params.entityType !== 'all') {
+        if (params.entityType === 'purchases_all') {
+          if (r.entityType !== 'purchase_raw_material' && r.entityType !== 'purchase_finished_product') return false;
+        } else if (r.entityType !== params.entityType) {
+          return false;
+        }
+      }
+      if (params.status && params.status !== 'all' && r.status !== params.status) return false;
+      if (fromNorm && (!r.jalaliDate || r.jalaliDate < fromNorm)) return false;
+      if (toNorm && (!r.jalaliDate || r.jalaliDate > toNorm)) return false;
+      if (params.jalaliMonth && r.jalaliMonth !== params.jalaliMonth) return false;
+      if (
+        params.onlyUnmatched &&
+        r.matchedErpEntityId &&
+        (!r.supplierTafsiliId || r.matchedErpSupplierId)
+      ) {
+        return false;
+      }
+      if (search) {
+        const hay = `${r.tafsiliName || ''} ${r.tafsiliCode || ''} ${r.supplierName || ''} ${r.sanadRef || ''} ${r.sanadCode} ${r.sharh || ''}`.toLowerCase();
+        if (!hay.includes(search)) return false;
+      }
+      return true;
+    })
+    .sort((a, b) => (b.jalaliDate || '').localeCompare(a.jalaliDate || '') || b.id - a.id)
+    .slice(0, limit);
+}
+
+/**
+ * Confirms an entity mapping (Item, Product, or Supplier) and propagates it to matching staging rows.
+ * NEVER touches ERP operational prices or invoices.
+ */
+export async function saveSamanEntityMapping(params: {
+  branchId: string;
+  samanKind: 'raw_material' | 'purchased_product' | 'supplier';
+  samanTafsiliId: string;
+  samanCode?: string;
+  samanName?: string;
+  erpTargetType: 'item' | 'product' | 'supplier';
+  erpTargetId: string;
+  erpTargetName: string;
+  erpAccountCode?: string;
+  actor: AuthUserLike;
+}): Promise<{ updatedStagingCount: number }> {
+  const ctx = await getPrimaryAndBranchPools(params.branchId);
+  const actorName = params.actor.fullName || params.actor.name || params.actor.username || 'admin';
+
+  if (ctx.pg && ctx.branchPool) {
+    await ctx.branchPool.query(
+      `INSERT INTO saman_entity_mappings
+        (source, branch_id, saman_kind, saman_tafsili_id, saman_code, saman_name,
+         erp_target_type, erp_target_id, erp_target_name, erp_account_code, match_method, confirmed_by, confirmed_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'manual',$11,NOW())
+       ON CONFLICT (branch_id, saman_kind, saman_tafsili_id)
+       DO UPDATE SET erp_target_type = EXCLUDED.erp_target_type,
+                     erp_target_id = EXCLUDED.erp_target_id,
+                     erp_target_name = EXCLUDED.erp_target_name,
+                     erp_account_code = EXCLUDED.erp_account_code,
+                     confirmed_by = EXCLUDED.confirmed_by,
+                     confirmed_at = NOW()`,
+      [
+        SAMAN_SOURCE_ID,
+        ctx.resolvedBranchId,
+        params.samanKind,
+        params.samanTafsiliId,
+        params.samanCode || null,
+        params.samanName || null,
+        params.erpTargetType,
+        params.erpTargetId,
+        params.erpTargetName,
+        params.erpAccountCode || null,
+        actorName,
+      ]
+    );
+
+    let res;
+    if (params.samanKind === 'supplier') {
+      res = await ctx.branchPool.query(
+        `UPDATE saman_staging_records
+         SET matched_erp_supplier_id = $1,
+             matched_erp_supplier_name = $2,
+             supplier_ambiguous = FALSE,
+             updated_at = NOW()
+         WHERE branch_id = $3 AND supplier_tafsili_id = $4`,
+        [params.erpTargetId, params.erpTargetName, ctx.resolvedBranchId, params.samanTafsiliId]
+      );
+    } else {
+      const targetEntityType =
+        params.samanKind === 'raw_material' ? 'purchase_raw_material' : 'purchase_finished_product';
+      res = await ctx.branchPool.query(
+        `UPDATE saman_staging_records
+         SET matched_erp_entity_type = $1,
+             matched_erp_entity_id = $2,
+             matched_erp_entity_name = $3,
+             updated_at = NOW()
+         WHERE branch_id = $4 AND entity_type = $5 AND tafsili_id = $6`,
+        [
+          params.erpTargetType,
+          params.erpTargetId,
+          params.erpTargetName,
+          ctx.resolvedBranchId,
+          targetEntityType,
+          params.samanTafsiliId,
+        ]
+      );
+    }
+
+    await logSamanAudit({
+      branchId: ctx.resolvedBranchId,
+      action: 'entity_mapped',
+      actorUsername: params.actor.username || 'admin',
+      actorFullName: actorName,
+      entityType: params.samanKind,
+      status: 'success',
+      message: `تطبیق تفصیلی Saman (${params.samanCode || params.samanTafsiliId}) با «${params.erpTargetName}» ثبت شد.`,
+    });
+    return { updatedStagingCount: res.rowCount || 0 };
+  }
+
+  // Local store
+  const idx = localStore.mappings.findIndex(
+    (m) =>
+      m.branchId === ctx.resolvedBranchId &&
+      m.samanKind === params.samanKind &&
+      m.samanTafsiliId === params.samanTafsiliId
+  );
+  const entry = {
+    id: idx >= 0 ? localStore.mappings[idx].id : nextLocalId(),
+    branchId: ctx.resolvedBranchId,
+    samanKind: params.samanKind,
+    samanTafsiliId: params.samanTafsiliId,
+    samanCode: params.samanCode || '',
+    samanName: params.samanName || '',
+    erpTargetType: params.erpTargetType,
+    erpTargetId: params.erpTargetId,
+    erpTargetName: params.erpTargetName,
+    erpAccountCode: params.erpAccountCode || '',
+    matchMethod: 'manual' as const,
+    confirmedBy: actorName,
+    confirmedAt: new Date().toISOString(),
+  };
+  if (idx >= 0) localStore.mappings[idx] = entry;
+  else localStore.mappings.push(entry);
+
+  let updated = 0;
+  for (const row of localStore.staging) {
+    if (row.branchId !== ctx.resolvedBranchId) continue;
+    if (params.samanKind === 'supplier' && row.supplierTafsiliId === params.samanTafsiliId) {
+      row.matchedErpSupplierId = params.erpTargetId;
+      row.matchedErpSupplierName = params.erpTargetName;
+      row.supplierAmbiguous = false;
+      updated++;
+    } else if (
+      params.samanKind === 'raw_material' &&
+      row.entityType === 'purchase_raw_material' &&
+      row.tafsiliId === params.samanTafsiliId
+    ) {
+      row.matchedErpEntityType = 'item';
+      row.matchedErpEntityId = params.erpTargetId;
+      row.matchedErpEntityName = params.erpTargetName;
+      updated++;
+    } else if (
+      params.samanKind === 'purchased_product' &&
+      row.entityType === 'purchase_finished_product' &&
+      row.tafsiliId === params.samanTafsiliId
+    ) {
+      row.matchedErpEntityType = 'product';
+      row.matchedErpEntityId = params.erpTargetId;
+      row.matchedErpEntityName = params.erpTargetName;
+      updated++;
+    }
+  }
+  await logSamanAudit({
+    branchId: ctx.resolvedBranchId,
+    action: 'entity_mapped',
+    actorUsername: params.actor.username || 'admin',
+    actorFullName: actorName,
+    entityType: params.samanKind,
+    status: 'success',
+    message: `تطبیق تفصیلی Saman (${params.samanCode || params.samanTafsiliId}) با «${params.erpTargetName}» ذخیره شد.`,
+  });
+  return { updatedStagingCount: updated };
+}
+
+export async function updateSamanStagingStatus(params: {
+  branchId: string;
+  stagingId: number;
+  status: 'approved' | 'rejected' | 'needs_review';
+  note?: string;
+  actor: AuthUserLike;
+}): Promise<SamanStagingRow> {
+  const ctx = await getPrimaryAndBranchPools(params.branchId);
+  const actorName = params.actor.fullName || params.actor.name || params.actor.username || 'admin';
+
+  if (ctx.pg && ctx.branchPool) {
+    const { rows } = await ctx.branchPool.query(
+      `UPDATE saman_staging_records
+       SET status = $1,
+           approved_by = $2,
+           approved_at = NOW(),
+           transfer_result = COALESCE($3, transfer_result),
+           updated_at = NOW()
+       WHERE id = $4 AND branch_id = $5
+       RETURNING *`,
+      [params.status, actorName, params.note || null, params.stagingId, ctx.resolvedBranchId]
+    );
+    if (rows.length === 0) throw new Error('رکورد staging یافت نشد.');
+    const mapped = mapStagingRow(rows[0]);
+    await logSamanAudit({
+      branchId: ctx.resolvedBranchId,
+      periodId: mapped.periodId,
+      action: `staging_${params.status}`,
+      actorUsername: params.actor.username || 'admin',
+      actorFullName: actorName,
+      sanadCode: mapped.sanadCode,
+      sanadRef: mapped.sanadRef,
+      entityType: mapped.entityType,
+      status: 'success',
+      message: `وضعیت رکورد سند ${mapped.sanadRef || mapped.sanadCode} (ردیف ${mapped.radifSerial}) به «${params.status}» تغییر یافت.`,
+    });
+    return mapped;
+  }
+
+  const found = localStore.staging.find(
+    (s) => s.id === params.stagingId && s.branchId === ctx.resolvedBranchId
+  );
+  if (!found) throw new Error('رکورد staging یافت نشد.');
+  found.status = params.status;
+  found.approvedBy = actorName;
+  found.approvedAt = new Date().toISOString();
+  if (params.note) found.transferResult = params.note;
+  found.updatedAt = new Date().toISOString();
+  return found;
+}
+
+// ==================== 4. PRICE UPDATE PROPOSALS & EXPLICIT USER APPROVAL ====================
+
+export async function buildSamanPriceProposals(params: {
+  branchId: string;
+  periodId: string;
+  fallbackErp?: { items?: Item[]; products?: Product[]; suppliers?: Supplier[]; productCategories?: ProductCategory[] };
+}): Promise<SamanPriceProposal[]> {
+  const ctx = await getPrimaryAndBranchPools(params.branchId);
+  const erp = await loadErpMatchingSnapshot(ctx.resolvedBranchId, params.periodId, params.fallbackErp);
+
+  const itemById = new Map<string, Item>(erp.items.map((i) => [i.id, i]));
+  const productById = new Map<string, Product>(erp.products.map((p) => [p.id, p]));
+  const catById = new Map<string, ProductCategory>(erp.productCategories.map((c) => [c.id, c]));
+
+  const rows = await listSamanStagingRecords({
+    branchId: ctx.resolvedBranchId,
+    periodId: params.periodId,
+    entityType: 'purchases_all',
+    limit: 1000,
+  });
+
+  // Track latest approved history date per ERP target so older period purchases never silently roll back current price
+  const latestAppliedDateByTarget = new Map<string, string>();
+  const historyRows = await listSamanPriceHistory({
+    branchId: ctx.resolvedBranchId,
+    limit: 2000,
+  });
+  for (const h of historyRows) {
+    if (!h.appliedToCurrentPrice || !h.purchaseDateJalali) continue;
+    const key = `${h.erpTargetType}:${h.erpTargetId}`;
+    const prev = latestAppliedDateByTarget.get(key);
+    if (!prev || h.purchaseDateJalali > prev) {
+      latestAppliedDateByTarget.set(key, h.purchaseDateJalali);
+    }
+  }
+
+  // Pick the latest valid purchase staging row per matched ERP target (also include pending rows with warnings)
+  const latestByTarget = new Map<string, SamanStagingRow>();
+  for (const r of rows) {
+    if (r.isTemporary || r.status === 'rejected') continue;
+    if (!r.matchedErpEntityId || !r.matchedErpEntityType) continue;
+    if (!r.unitPriceRial || r.unitPriceRial <= 0 || !r.quantity || r.quantity <= 0 || !r.amountRial || r.amountRial <= 0) {
+      continue;
+    }
+    const key = `${r.matchedErpEntityType}:${r.matchedErpEntityId}`;
+    const cur = latestByTarget.get(key);
+    if (!cur) {
+      latestByTarget.set(key, r);
+    } else {
+      const cmp = compareJalaliDates(r.jalaliDate, cur.jalaliDate);
+      if ((cmp !== null && cmp > 0) || (cmp === 0 && r.id > cur.id) || (cmp === null && r.id > cur.id)) {
+        latestByTarget.set(key, r);
+      }
+    }
+  }
+
+  const proposals: SamanPriceProposal[] = [];
+
+  for (const [targetKey, row] of latestByTarget.entries()) {
+    const warnings: string[] = [...row.reviewReasons];
+    let currentErpPriceRial = 0;
+    let erpTargetName = row.matchedErpEntityName || row.tafsiliName || '';
+    let erpAccountId = row.tafsiliCode || '';
+    let erpSupplyType: 'produced' | 'resale' | 'repackaged' | null = null;
+    let linkedItemId: string | null = null;
+
+    if (row.matchedErpEntityType === 'item') {
+      const it = itemById.get(row.matchedErpEntityId!);
+      if (!it) continue;
+      currentErpPriceRial = Math.round(Number(it.price || 0));
+      erpTargetName = it.name;
+      erpAccountId = it.accountId || it.code || '';
+    } else {
+      const pr = productById.get(row.matchedErpEntityId!);
+      if (!pr) continue;
+      const cat = catById.get(pr.categoryId);
+      const supplyType = resolveProductSupplyType(pr, cat);
+      erpSupplyType = supplyType;
+      linkedItemId = pr.linkedItemId || null;
+      erpTargetName = pr.name;
+      erpAccountId = pr.accountId || pr.code || '';
+      currentErpPriceRial = Math.round(Number(pr.purchaseCost ?? pr.cogsPrice ?? 0));
+
+      if (supplyType === 'produced') {
+        warnings.push(
+          'هشدار مهم: این محصول در ERP به عنوان «تولیدی» تعریف شده است و خریداری‌شده نیست؛ پیش از هرگونه تغییر قیمت حتماً نوع تأمین آن را بررسی کنید.'
+        );
+      }
+      if (pr.linkedItemId) {
+        warnings.push(
+          'این محصول از طریق linkedItemId به یک شناسنامه کالا (Item) متصل است؛ برای جلوگیری از تغییر دوگانه هم‌زمان، فقط پس از بررسی تصمیم بگیرید.'
+        );
+      }
+    }
+
+    const currentPriceDate = latestAppliedDateByTarget.get(targetKey) || null;
+    let isOlderThanCurrent = false;
+    if (currentPriceDate && row.jalaliDate) {
+      const cmp = compareJalaliDates(row.jalaliDate, currentPriceDate);
+      if (cmp !== null && cmp < 0) {
+        isOlderThanCurrent = true;
+        warnings.push(
+          `تاریخ این سند (${row.jalaliDate}) قدیمی‌تر از تاریخ آخرین قیمت اعمال‌شده (${currentPriceDate}) است؛ به‌صورت خودکار قیمت جاری به عقب برگردانده نمی‌شود.`
+        );
+      }
+    }
+
+    const proposedPriceRial = Math.round(Number(row.unitPriceRial || 0));
+    const diffRial = proposedPriceRial - currentErpPriceRial;
+    const diffPercent =
+      currentErpPriceRial > 0 ? Number(((diffRial / currentErpPriceRial) * 100).toFixed(2)) : null;
+
+    if (diffPercent !== null && Math.abs(diffPercent) >= 35) {
+      warnings.push(
+        `اختلاف قیمت پیشنهادی نسبت به قیمت فعلی ERP قابل توجه است (${diffPercent > 0 ? '+' : ''}${diffPercent}٪)؛ بررسی واحد خرید Saman و ERP توصیه می‌شود.`
+      );
+    }
+
+    proposals.push({
+      stagingId: row.id,
+      entityType: row.entityType as 'purchase_raw_material' | 'purchase_finished_product',
+      erpTargetType: row.matchedErpEntityType!,
+      erpTargetId: row.matchedErpEntityId!,
+      erpTargetName,
+      erpAccountId,
+      erpSupplyType,
+      linkedItemId,
+      currentErpPriceRial,
+      currentErpPriceDate: currentPriceDate,
+      proposedPriceRial,
+      diffRial,
+      diffPercent,
+      jalaliDate: row.jalaliDate,
+      periodId: row.periodId,
+      sanadCode: row.sanadCode,
+      radifSerial: row.radifSerial,
+      purchaseNumber: row.purchaseNumber,
+      sanadRef: row.sanadRef,
+      supplierCode: row.supplierCode,
+      supplierName: row.supplierName,
+      quantity: Number(row.quantity || 0),
+      amountRial: Number(row.amountRial || 0),
+      unitLabel: row.unitLabel,
+      isOlderThanCurrent,
+      warnings,
+      canAutoApproveCleanly:
+        warnings.length === 0 && !isOlderThanCurrent && row.dateConfidence === 'verified' && !row.supplierAmbiguous,
+    });
+  }
+
+  return proposals.sort((a, b) => Math.abs(b.diffRial) - Math.abs(a.diffRial));
+}
+
+/**
+ * Approves one or more purchase staging rows:
+ * 1) Records immutable row(s) in `saman_price_history`.
+ * 2) Optionally updates current `Item.price` or `Product.purchaseCost` (respecting `linkedItemId`,
+ *    `productSupplyType`, and preventing accidental rollback by older period purchases unless explicitly confirmed).
+ */
+export async function approveSamanPurchasePrices(params: {
+  branchId: string;
+  periodId: string;
+  items: Array<{
+    stagingId: number;
+    applyToCurrentPrice: boolean;
+    allowOlderOverride?: boolean;
+    allowAmbiguousOverride?: boolean;
+    notes?: string;
+  }>;
+  actor: AuthUserLike;
+  ipAddress?: string;
+  fallbackErp?: { items?: Item[]; products?: Product[]; productCategories?: ProductCategory[] };
+}): Promise<{
+  approvedCount: number;
+  historyRecordedCount: number;
+  erpPricesUpdated: Array<{
+    erpTargetType: 'item' | 'product';
+    erpTargetId: string;
+    field: 'price' | 'purchaseCost';
+    newPriceRial: number;
+  }>;
+  skipped: Array<{ stagingId: number; reason: string }>;
+}> {
+  const ctx = await getPrimaryAndBranchPools(params.branchId);
+  const actorName = params.actor.fullName || params.actor.name || params.actor.username || 'admin';
+  const erpSnap = await loadErpMatchingSnapshot(ctx.resolvedBranchId, params.periodId, params.fallbackErp);
+  const itemById = new Map<string, Item>(erpSnap.items.map((i) => [i.id, i]));
+  const productById = new Map<string, Product>(erpSnap.products.map((p) => [p.id, p]));
+  const catById = new Map<string, ProductCategory>(erpSnap.productCategories.map((c) => [c.id, c]));
+
+  // Existing latest applied dates
+  const existingHist = await listSamanPriceHistory({ branchId: ctx.resolvedBranchId, limit: 2000 });
+  const latestDateByTarget = new Map<string, string>();
+  for (const h of existingHist) {
+    if (!h.appliedToCurrentPrice || !h.purchaseDateJalali) continue;
+    const k = `${h.erpTargetType}:${h.erpTargetId}`;
+    const prev = latestDateByTarget.get(k);
+    if (!prev || h.purchaseDateJalali > prev) latestDateByTarget.set(k, h.purchaseDateJalali);
+  }
+
+  const erpPricesUpdated: Array<{
+    erpTargetType: 'item' | 'product';
+    erpTargetId: string;
+    field: 'price' | 'purchaseCost';
+    newPriceRial: number;
+  }> = [];
+  const skipped: Array<{ stagingId: number; reason: string }> = [];
+  let approvedCount = 0;
+  let historyRecordedCount = 0;
+
+  const updatedItemsMap = new Map<string, Item>();
+  const updatedProductsMap = new Map<string, Product>();
+
+  for (const reqItem of params.items) {
+    let row: SamanStagingRow | null = null;
+    if (ctx.pg && ctx.branchPool) {
+      const r = await ctx.branchPool.query(
+        `SELECT * FROM saman_staging_records WHERE id = $1 AND branch_id = $2 LIMIT 1`,
+        [reqItem.stagingId, ctx.resolvedBranchId]
+      );
+      if (r.rows.length > 0) row = mapStagingRow(r.rows[0]);
+    } else {
+      row =
+        localStore.staging.find(
+          (s) => s.id === reqItem.stagingId && s.branchId === ctx.resolvedBranchId
+        ) || null;
+    }
+
+    if (!row) {
+      skipped.push({ stagingId: reqItem.stagingId, reason: 'رکورد staging یافت نشد.' });
+      continue;
+    }
+    if (row.entityType !== 'purchase_raw_material' && row.entityType !== 'purchase_finished_product') {
+      skipped.push({ stagingId: row.id, reason: 'فقط ردیف‌های خرید مستقیم (گروه ۲ / کل ۱۱۲ و ۱۱۴) قابل تأیید قیمت هستند.' });
+      continue;
+    }
+    if (row.isTemporary) {
+      skipped.push({ stagingId: row.id, reason: 'اسناد موقت مجاز به ثبت در تاریخچه قیمت قطعی نیستند.' });
+      continue;
+    }
+    if (!row.matchedErpEntityId || !row.matchedErpEntityType) {
+      skipped.push({ stagingId: row.id, reason: 'ابتدا باید کالا یا محصول ERP برای این ردیف تطبیق داده شود.' });
+      continue;
+    }
+    if (!row.unitPriceRial || row.unitPriceRial <= 0 || !row.quantity || row.quantity <= 0 || !row.amountRial || row.amountRial <= 0) {
+      skipped.push({ stagingId: row.id, reason: 'قیمت واحد، مقدار یا مبلغ معتبر نیست.' });
+      continue;
+    }
+    if ((row.reviewReasons.length > 0 || row.dateConfidence !== 'verified') && !reqItem.allowAmbiguousOverride) {
+      skipped.push({
+        stagingId: row.id,
+        reason: 'این رکورد دارای هشدار/ابهام است و برای تأیید نیازمند تأیید صریح بررسی دستی است.',
+      });
+      continue;
+    }
+
+    const targetKey = `${row.matchedErpEntityType}:${row.matchedErpEntityId}`;
+    const latestAppliedDate = latestDateByTarget.get(targetKey);
+    const isOlder =
+      Boolean(latestAppliedDate && row.jalaliDate) &&
+      (compareJalaliDates(row.jalaliDate, latestAppliedDate) ?? 0) < 0;
+
+    let shouldUpdateCurrent = Boolean(reqItem.applyToCurrentPrice);
+    if (shouldUpdateCurrent && isOlder && !reqItem.allowOlderOverride) {
+      shouldUpdateCurrent = false;
+    }
+
+    let erpTargetName = row.matchedErpEntityName || row.tafsiliName || '';
+    let erpAccountId = row.tafsiliCode || '';
+
+    if (row.matchedErpEntityType === 'item') {
+      const it = itemById.get(row.matchedErpEntityId);
+      if (it) {
+        erpTargetName = it.name;
+        erpAccountId = it.accountId || it.code || '';
+        if (shouldUpdateCurrent) {
+          const nextPrice = Math.round(row.unitPriceRial);
+          updatedItemsMap.set(it.id, { ...it, price: nextPrice });
+          erpPricesUpdated.push({
+            erpTargetType: 'item',
+            erpTargetId: it.id,
+            field: 'price',
+            newPriceRial: nextPrice,
+          });
+        }
+      }
+    } else {
+      const pr = productById.get(row.matchedErpEntityId);
+      if (pr) {
+        const supplyType = resolveProductSupplyType(pr, catById.get(pr.categoryId));
+        if (supplyType === 'produced' && !reqItem.allowAmbiguousOverride) {
+          skipped.push({
+            stagingId: row.id,
+            reason: 'این محصول در ERP «تولیدی» است و نباید به‌عنوان محصول خریداری‌شده قیمت‌گذاری شود.',
+          });
+          continue;
+        }
+        if (pr.linkedItemId && shouldUpdateCurrent && !reqItem.allowAmbiguousOverride) {
+          skipped.push({
+            stagingId: row.id,
+            reason: 'این محصول به Item متصل است (linkedItemId)؛ جهت جلوگیری از تغییر هم‌زمان دوگانه، تأیید صریح لازم است.',
+          });
+          continue;
+        }
+        erpTargetName = pr.name;
+        erpAccountId = pr.accountId || pr.code || '';
+        if (shouldUpdateCurrent) {
+          const nextCost = Math.round(row.unitPriceRial);
+          updatedProductsMap.set(pr.id, { ...pr, purchaseCost: nextCost });
+          erpPricesUpdated.push({
+            erpTargetType: 'product',
+            erpTargetId: pr.id,
+            field: 'purchaseCost',
+            newPriceRial: nextCost,
+          });
+        }
+      }
+    }
+
+    const itemKind = row.entityType === 'purchase_raw_material' ? 'raw_material' : 'purchased_product';
+    const priceRounded = Math.round(row.unitPriceRial);
+
+    // 1. Insert immutable purchase price history record
+    if (ctx.pg && ctx.branchPool) {
+      await ctx.branchPool.query(
+        `INSERT INTO saman_price_history
+          (source, branch_id, period_id, staging_id, erp_target_type, erp_target_id, erp_target_name, erp_account_id,
+           item_kind, unit_price_rial, purchase_date_jalali, jalali_year, jalali_month,
+           sanad_code, radif_serial, purchase_number, sanad_ref,
+           supplier_code, supplier_name, matched_erp_supplier_id,
+           quantity, amount_rial, unit_label, applied_to_current_price, approved_by, approved_at, source_status, notes)
+         VALUES
+          ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,NOW(),'approved',$26)
+         ON CONFLICT (branch_id, period_id, erp_target_type, erp_target_id, sanad_code, radif_serial)
+         DO UPDATE SET applied_to_current_price = saman_price_history.applied_to_current_price OR EXCLUDED.applied_to_current_price,
+                       notes = COALESCE(EXCLUDED.notes, saman_price_history.notes)`,
+        [
+          SAMAN_SOURCE_ID,
+          ctx.resolvedBranchId,
+          row.periodId,
+          row.id,
+          row.matchedErpEntityType,
+          row.matchedErpEntityId,
+          erpTargetName,
+          erpAccountId,
+          itemKind,
+          priceRounded,
+          row.jalaliDate,
+          row.jalaliYear,
+          row.jalaliMonth,
+          row.sanadCode,
+          row.radifSerial,
+          row.purchaseNumber,
+          row.sanadRef,
+          row.supplierCode,
+          row.supplierName,
+          row.matchedErpSupplierId,
+          row.quantity,
+          row.amountRial,
+          row.unitLabel,
+          shouldUpdateCurrent,
+          actorName,
+          reqItem.notes || null,
+        ]
+      );
+
+      await ctx.branchPool.query(
+        `UPDATE saman_staging_records
+         SET status = 'approved',
+             approved_by = $1,
+             approved_at = NOW(),
+             transfer_result = $2,
+             updated_at = NOW()
+         WHERE id = $3`,
+        [
+          actorName,
+          shouldUpdateCurrent
+            ? `قیمت جاری ERP به ${priceRounded} ریال به‌روزرسانی و در تاریخچه ثبت شد.`
+            : 'در تاریخچه قیمت خرید ثبت شد (قیمت جاری تغییر نکرد).',
+          row.id,
+        ]
+      );
+    } else {
+      const existsIdx = localStore.priceHistory.findIndex(
+        (h) =>
+          h.branchId === ctx.resolvedBranchId &&
+          h.periodId === row!.periodId &&
+          h.erpTargetType === row!.matchedErpEntityType &&
+          h.erpTargetId === row!.matchedErpEntityId &&
+          h.sanadCode === row!.sanadCode &&
+          h.radifSerial === row!.radifSerial
+      );
+      const histRec: SamanPriceHistoryRecord = {
+        id: existsIdx >= 0 ? localStore.priceHistory[existsIdx].id : nextLocalId(),
+        source: SAMAN_SOURCE_ID,
+        branchId: ctx.resolvedBranchId,
+        periodId: row.periodId,
+        erpTargetType: row.matchedErpEntityType,
+        erpTargetId: row.matchedErpEntityId,
+        erpTargetName,
+        erpAccountId,
+        itemKind,
+        unitPriceRial: priceRounded,
+        purchaseDateJalali: row.jalaliDate,
+        jalaliYear: row.jalaliYear,
+        jalaliMonth: row.jalaliMonth,
+        sanadCode: row.sanadCode,
+        radifSerial: row.radifSerial,
+        purchaseNumber: row.purchaseNumber,
+        sanadRef: row.sanadRef,
+        supplierCode: row.supplierCode,
+        supplierName: row.supplierName,
+        matchedErpSupplierId: row.matchedErpSupplierId,
+        quantity: row.quantity,
+        amountRial: row.amountRial,
+        unitLabel: row.unitLabel,
+        appliedToCurrentPrice: shouldUpdateCurrent,
+        approvedBy: actorName,
+        approvedAt: new Date().toISOString(),
+        sourceStatus: 'approved',
+        notes: reqItem.notes || null,
+      };
+      if (existsIdx >= 0) localStore.priceHistory[existsIdx] = histRec;
+      else localStore.priceHistory.unshift(histRec);
+
+      row.status = 'approved';
+      row.approvedBy = actorName;
+      row.approvedAt = new Date().toISOString();
+      row.transferResult = shouldUpdateCurrent
+        ? `قیمت جاری ERP به ${priceRounded} ریال به‌روزرسانی و در تاریخچه ثبت شد.`
+        : 'در تاریخچه قیمت خرید ثبت شد (قیمت جاری تغییر نکرد).';
+    }
+
+    if (shouldUpdateCurrent && row.jalaliDate) {
+      latestDateByTarget.set(targetKey, row.jalaliDate);
+    }
+
+    approvedCount++;
+    historyRecordedCount++;
+  }
+
+  // 2. Commit approved ERP current-price patches cleanly to PostgreSQL via existing ERP sync engine
+  if (ctx.pg && (updatedItemsMap.size > 0 || updatedProductsMap.size > 0)) {
+    const recordPatches: Record<
+      string,
+      { upserts: Array<{ id: string; periodId?: string; data: Record<string, unknown> }>; deletes: string[] }
+    > = {};
+    if (updatedItemsMap.size > 0) {
+      recordPatches.items = {
+        upserts: Array.from(updatedItemsMap.values()).map((it) => ({
+          id: it.id,
+          periodId: it.periodId,
+          data: it as unknown as Record<string, unknown>,
+        })),
+        deletes: [],
+      };
+    }
+    if (updatedProductsMap.size > 0) {
+      recordPatches.products = {
+        upserts: Array.from(updatedProductsMap.values()).map((pr) => ({
+          id: pr.id,
+          periodId: pr.periodId,
+          data: pr as unknown as Record<string, unknown>,
+        })),
+        deletes: [],
+      };
+    }
+    const syncRes = await syncCollectionsDeltaToPg(
+      params.actor,
+      {},
+      {},
+      params.ipAddress,
+      recordPatches,
+      ctx.resolvedBranchId
+    );
+    if (!syncRes.ok) {
+      throw new Error(syncRes.error || 'خطا در به‌روزرسانی قیمت جاری در جداول ERP.');
+    }
+  }
+
+  await logSamanAudit({
+    branchId: ctx.resolvedBranchId,
+    periodId: params.periodId,
+    action: 'prices_approved',
+    actorUsername: params.actor.username || 'admin',
+    actorFullName: actorName,
+    status: skipped.length > 0 ? 'warning' : 'success',
+    message: `تعداد ${approvedCount} قیمت خرید Saman تأیید شد (${erpPricesUpdated.length} به‌روزرسانی قیمت جاری ERP، ${skipped.length} مورد ردشده/دارای هشدار).`,
+    details: { approvedCount, erpPricesUpdatedCount: erpPricesUpdated.length, skipped },
+  });
+
+  return { approvedCount, historyRecordedCount, erpPricesUpdated, skipped };
+}
+
+// ==================== 5. PURCHASE PRICE HISTORY & MONTHLY COGS WEIGHTED AVERAGE ====================
+
+export async function listSamanPriceHistory(params: {
+  branchId: string;
+  erpTargetType?: 'item' | 'product';
+  erpTargetId?: string;
+  periodId?: string;
+  limit?: number;
+}): Promise<SamanPriceHistoryRecord[]> {
+  const ctx = await getPrimaryAndBranchPools(params.branchId);
+  const limit = Math.min(2000, Math.max(10, Number(params.limit || 200)));
+
+  if (ctx.pg && ctx.branchPool) {
+    const conds: string[] = ['branch_id = $1'];
+    const vals: unknown[] = [ctx.resolvedBranchId];
+    let idx = 2;
+
+    if (params.erpTargetType) {
+      conds.push(`erp_target_type = $${idx++}`);
+      vals.push(params.erpTargetType);
+    }
+    if (params.erpTargetId) {
+      conds.push(`erp_target_id = $${idx++}`);
+      vals.push(params.erpTargetId);
+    }
+    if (params.periodId) {
+      conds.push(`period_id = $${idx++}`);
+      vals.push(params.periodId);
+    }
+    vals.push(limit);
+
+    const { rows } = await ctx.branchPool.query(
+      `SELECT * FROM saman_price_history
+       WHERE ${conds.join(' AND ')}
+       ORDER BY COALESCE(purchase_date_jalali, '') DESC, approved_at DESC, id DESC
+       LIMIT $${idx}`,
+      vals
+    );
+    return rows.map(mapPriceHistoryRow);
+  }
+
+  return localStore.priceHistory
+    .filter((h) => {
+      if (h.branchId !== ctx.resolvedBranchId) return false;
+      if (params.erpTargetType && h.erpTargetType !== params.erpTargetType) return false;
+      if (params.erpTargetId && h.erpTargetId !== params.erpTargetId) return false;
+      if (params.periodId && h.periodId !== params.periodId) return false;
+      return true;
+    })
+    .sort((a, b) => (b.purchaseDateJalali || '').localeCompare(a.purchaseDateJalali || '') || b.id - a.id)
+    .slice(0, limit);
+}
+
+/**
+ * Computes monthly weighted-average direct purchase prices for COGS calculation (Section 9):
+ *   weightedAvg = SUM(amountRial) / SUM(quantity) for approved direct purchases in (jalaliYear, jalaliMonth).
+ * If a target has NO approved direct purchases in that month, falls back to the latest approved
+ * price BEFORE that month and marks `sourceMode: 'carried_forward'` so UI clearly indicates carry-forward.
+ * Strictly excludes expenses (Gorooh=12), Gorooh=3, temporary docs, returns, and unapproved rows.
+ */
+export async function getSamanMonthlyCogsPrices(params: {
+  branchId: string;
+  periodId?: string;
+  jalaliYear: number;
+  jalaliMonth: number;
+}): Promise<SamanMonthlyCogsPriceEntry[]> {
+  const ctx = await getPrimaryAndBranchPools(params.branchId);
+  const targetYm = params.jalaliYear * 100 + params.jalaliMonth;
+  const allApproved = await listSamanPriceHistory({
+    branchId: ctx.resolvedBranchId,
+    limit: 2000,
+  });
+
+  // Group approved rows by target
+  const byTarget = new Map<string, SamanPriceHistoryRecord[]>();
+  for (const h of allApproved) {
+    if (h.sourceStatus !== 'approved') continue;
+    if (h.quantity <= 0 || h.amountRial <= 0 || h.unitPriceRial <= 0) continue;
+    const key = `${h.erpTargetType}:${h.erpTargetId}`;
+    const arr = byTarget.get(key) || [];
+    arr.push(h);
+    byTarget.set(key, arr);
+  }
+
+  const results: SamanMonthlyCogsPriceEntry[] = [];
+
+  for (const rows of byTarget.values()) {
+    const inMonth = rows.filter(
+      (r) =>
+        r.jalaliYear === params.jalaliYear &&
+        r.jalaliMonth === params.jalaliMonth &&
+        (!params.periodId || r.periodId === params.periodId)
+    );
+
+    if (inMonth.length > 0) {
+      const totalAmount = inMonth.reduce((s, r) => s + r.amountRial, 0);
+      const totalQty = inMonth.reduce((s, r) => s + r.quantity, 0);
+      if (totalQty <= 0) continue;
+      const latest = [...inMonth].sort((a, b) =>
+        (b.purchaseDateJalali || '').localeCompare(a.purchaseDateJalali || '')
+      )[0];
+      results.push({
+        erpTargetType: latest.erpTargetType,
+        erpTargetId: latest.erpTargetId,
+        erpAccountId: latest.erpAccountId,
+        weightedAvgPriceRial: Math.round(totalAmount / totalQty),
+        totalAmountRial: Math.round(totalAmount),
+        totalQuantity: Number(totalQty.toFixed(4)),
+        purchaseCount: inMonth.length,
+        sourceMode: 'monthly_weighted_avg',
+        sourceJalaliYear: params.jalaliYear,
+        sourceJalaliMonth: params.jalaliMonth,
+        lastPurchaseDateJalali: latest.purchaseDateJalali,
+        lastSupplierName: latest.supplierName,
+      });
+      continue;
+    }
+
+    // Carry-forward: latest approved purchase strictly BEFORE target (year, month)
+    const earlier = rows
+      .filter((r) => {
+        if (!r.jalaliYear || !r.jalaliMonth) return false;
+        return r.jalaliYear * 100 + r.jalaliMonth < targetYm;
+      })
+      .sort((a, b) => {
+        const ymDiff = (b.jalaliYear! * 100 + b.jalaliMonth!) - (a.jalaliYear! * 100 + a.jalaliMonth!);
+        if (ymDiff !== 0) return ymDiff;
+        return (b.purchaseDateJalali || '').localeCompare(a.purchaseDateJalali || '');
+      });
+
+    if (earlier.length > 0) {
+      const prevYear = earlier[0].jalaliYear!;
+      const prevMonth = earlier[0].jalaliMonth!;
+      const samePrevMonth = earlier.filter(
+        (r) => r.jalaliYear === prevYear && r.jalaliMonth === prevMonth
+      );
+      const totalAmount = samePrevMonth.reduce((s, r) => s + r.amountRial, 0);
+      const totalQty = samePrevMonth.reduce((s, r) => s + r.quantity, 0);
+      if (totalQty <= 0) continue;
+      results.push({
+        erpTargetType: earlier[0].erpTargetType,
+        erpTargetId: earlier[0].erpTargetId,
+        erpAccountId: earlier[0].erpAccountId,
+        weightedAvgPriceRial: Math.round(totalAmount / totalQty),
+        totalAmountRial: Math.round(totalAmount),
+        totalQuantity: Number(totalQty.toFixed(4)),
+        purchaseCount: samePrevMonth.length,
+        sourceMode: 'carried_forward',
+        sourceJalaliYear: prevYear,
+        sourceJalaliMonth: prevMonth,
+        lastPurchaseDateJalali: earlier[0].purchaseDateJalali,
+        lastSupplierName: earlier[0].supplierName,
+      });
+    }
+  }
+
+  return results;
+}
+
+export async function listSamanAuditLogs(branchId: string, limit = 150): Promise<SamanAuditLogEntry[]> {
+  const ctx = await getPrimaryAndBranchPools(branchId);
+  const safeLimit = Math.min(500, Math.max(10, Number(limit || 150)));
+  if (ctx.pg && ctx.branchPool) {
+    const { rows } = await ctx.branchPool.query(
+      `SELECT * FROM saman_audit_logs
+       WHERE branch_id IS NULL OR branch_id = $1
+       ORDER BY created_at DESC
+       LIMIT $2`,
+      [ctx.resolvedBranchId, safeLimit]
+    );
+    return rows.map((r) => ({
+      id: Number(r.id),
+      source: SAMAN_SOURCE_ID,
+      installationId: r.installation_id ? String(r.installation_id) : null,
+      branchId: r.branch_id ? String(r.branch_id) : null,
+      periodId: r.period_id ? String(r.period_id) : null,
+      action: String(r.action),
+      actorUsername: String(r.actor_username || ''),
+      actorFullName: r.actor_full_name ? String(r.actor_full_name) : null,
+      sanadCode: r.sanad_code ? String(r.sanad_code) : null,
+      sanadRef: r.sanad_ref ? String(r.sanad_ref) : null,
+      entityType: r.entity_type ? String(r.entity_type) : null,
+      status: (r.status || 'success') as 'success' | 'warning' | 'error',
+      message: String(r.message || ''),
+      details: r.details || null,
+      createdAt: r.created_at ? new Date(r.created_at).toISOString() : new Date().toISOString(),
+    }));
+  }
+  return localStore.auditLogs
+    .filter((l) => !l.branchId || l.branchId === ctx.resolvedBranchId)
+    .slice(0, safeLimit);
+}
+
+/**
+ * Prepares a Phase-2 Transfer Preview (read-only summary of approved purchases or expenses ready for future transfer).
+ * Does NOT create ERP invoices or expenses yet (per Section 11 & 12).
+ */
+export async function getSamanTransferReadinessPreview(branchId: string, periodId: string) {
+  const purchases = await listSamanStagingRecords({
+    branchId,
+    periodId,
+    entityType: 'purchases_all',
+    limit: 1000,
+  });
+  const expenses = await listSamanStagingRecords({
+    branchId,
+    periodId,
+    entityType: 'expense',
+    limit: 1000,
+  });
+
+  const approvedPurchases = purchases.filter((p) => p.status === 'approved' && !p.isTemporary);
+  const purchaseDocsSet = new Set(approvedPurchases.map((p) => p.sanadCode));
+  const purchaseTotalRial = approvedPurchases.reduce((s, p) => s + Number(p.amountRial || 0), 0);
+
+  const approvedExpenses = expenses.filter((e) => e.status === 'approved' && !e.isTemporary);
+  const expenseDocsSet = new Set(approvedExpenses.map((e) => e.sanadCode));
+  const expenseTotalRial = approvedExpenses.reduce((s, e) => s + Number(e.amountRial || 0), 0);
+
+  return {
+    phaseStatus: 'staging_preparation_only' as const,
+    purchases: {
+      totalStagedRows: purchases.length,
+      approvedRowsCount: approvedPurchases.length,
+      approvedDocumentsCount: purchaseDocsSet.size,
+      approvedTotalRial: Math.round(purchaseTotalRial),
+      unmatchedRowsCount: approvedPurchases.filter((p) => !p.matchedErpEntityId || !p.matchedErpSupplierId).length,
+      inventoryImpactNoticeFa:
+        'انتقال آینده فاکتورهای خرید به ماژول خرید ERP مستقل از به‌روزرسانی قیمت بوده و اثر آن بر موجودی انبار و خزانه قبل از ثبت نهایی با تأیید جداگانه نمایش داده خواهد شد.',
+    },
+    expenses: {
+      totalStagedRows: expenses.length,
+      approvedRowsCount: approvedExpenses.length,
+      approvedDocumentsCount: expenseDocsSet.size,
+      approvedTotalRial: Math.round(expenseTotalRial),
+      cogsIsolationNoticeFa:
+        'هزینه‌های گروه ۱۲ به‌صورت کاملاً جداگانه گزارش می‌شوند و هیچ هزینه‌ای خودکار به بهای تمام‌شده (COGS) یا قیمت خرید کالا اضافه نمی‌شود.',
+    },
+  };
+}
+
+export async function listSamanCheckpoints(
+  installationId: string,
+  branchId: string,
+  periodId: string
+): Promise<
+  Array<{
+    entityType: string;
+    lastSanadCode: string | null;
+    lastRadifSerial: string | null;
+    lastBatchId: string | null;
+    rowsProcessed: number;
+    updatedAt: string;
+  }>
+> {
+  const ctx = await getPrimaryAndBranchPools(branchId);
+  if (ctx.pg && ctx.branchPool) {
+    const { rows } = await ctx.branchPool.query(
+      `SELECT entity_type, last_sanad_code, last_radif_serial, last_batch_id, rows_processed, updated_at
+       FROM saman_sync_checkpoints
+       WHERE installation_id = $1 AND branch_id = $2 AND period_id = $3
+       ORDER BY entity_type ASC`,
+      [installationId, ctx.resolvedBranchId, periodId]
+    );
+    return rows.map((r) => ({
+      entityType: String(r.entity_type),
+      lastSanadCode: r.last_sanad_code ? String(r.last_sanad_code) : null,
+      lastRadifSerial: r.last_radif_serial ? String(r.last_radif_serial) : null,
+      lastBatchId: r.last_batch_id ? String(r.last_batch_id) : null,
+      rowsProcessed: Number(r.rows_processed || 0),
+      updatedAt: r.updated_at ? new Date(r.updated_at).toISOString() : new Date().toISOString(),
+    }));
+  }
+
+  return localStore.checkpoints
+    .filter(
+      (c) =>
+        c.installationId === installationId &&
+        c.branchId === ctx.resolvedBranchId &&
+        c.periodId === periodId
+    )
+    .map((c) => ({
+      entityType: c.entityType,
+      lastSanadCode: c.lastSanadCode,
+      lastRadifSerial: c.lastRadifSerial,
+      lastBatchId: c.lastBatchId,
+      rowsProcessed: c.rowsProcessed,
+      updatedAt: c.updatedAt,
+    }));
+}
+

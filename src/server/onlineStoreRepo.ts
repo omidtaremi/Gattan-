@@ -53,11 +53,13 @@ import {
   isValidIranianMobile,
   isWithinStoreHours,
   maskSecret,
+  normalizeCustomerGender,
   normalizeIranianMobile,
   roundBaseQty,
   type CourierSettlementRecord,
   type CrmAnalyticsSummary,
   type CrmCustomerExtension,
+  type CustomerGender,
   type CrmFollowupRecord,
   type CrmRfmSegment,
   type DeliveryDistanceTier,
@@ -297,10 +299,12 @@ CREATE TABLE IF NOT EXISTS crm_customer_extensions (
   marketing_consent_source TEXT,
   acquisition_channel TEXT NOT NULL DEFAULT 'in_store',
   birthday_jalali TEXT,
+  gender TEXT,
   notes TEXT,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   PRIMARY KEY (branch_id, mobile)
 );
+ALTER TABLE crm_customer_extensions ADD COLUMN IF NOT EXISTS gender TEXT;
 
 CREATE TABLE IF NOT EXISTS crm_followups (
   id TEXT PRIMARY KEY,
@@ -1876,6 +1880,16 @@ const SYSTEM_ONLINE_ACTOR: PgUserPublic = {
   isActive: true,
 };
 
+function isPlaceholderCustomerName(rawName: unknown, normMobile: string): boolean {
+  const clean = String(rawName || '').trim();
+  if (!clean || clean.length < 2) return true;
+  if (normMobile && normalizeIranianMobile(clean) === normMobile) return true;
+  if (clean === 'مشتری فروشگاه آنلاین' || clean === 'مشتری بدون نام' || clean.startsWith('مشتری آنلاین')) {
+    return true;
+  }
+  return false;
+}
+
 export async function findCanonicalErpCustomerByMobile(
   mobileRaw: string,
   preferredBranchId?: string
@@ -1919,10 +1933,31 @@ export async function findCanonicalErpCustomerByMobile(
       const periods = Array.isArray(loaded.collections.periods) ? (loaded.collections.periods as any[]) : [];
       const customers = Array.isArray(loaded.collections.customers) ? (loaded.collections.customers as any[]) : [];
       const activePeriodId = resolveTargetPeriodId(periods);
-      const matches = customers.filter((c) => c && normalizeIranianMobile(c.phone) === normMobile);
+      const matches = customers.filter(
+        (c) =>
+          c &&
+          (normalizeIranianMobile(c.phone) === normMobile || normalizeIranianMobile(c.tel) === normMobile)
+      );
       if (matches.length > 0) {
-        const inActive = matches.find((c) => String(c.periodId || '') === activePeriodId);
-        return { customer: inActive || matches[matches.length - 1], branchId: bId };
+        const bestNamedInActive = matches.find(
+          (c) => String(c.periodId || '') === activePeriodId && !isPlaceholderCustomerName(c.name, normMobile)
+        );
+        const anyInActive = matches.find((c) => String(c.periodId || '') === activePeriodId);
+        const bestNamedAny = [...matches].reverse().find((c) => !isPlaceholderCustomerName(c.name, normMobile));
+        const chosen = bestNamedInActive || anyInActive || bestNamedAny || matches[matches.length - 1];
+        // Hydrate real name / gender / birthday if active record had placeholder name while sibling record had real data
+        if (bestNamedAny && isPlaceholderCustomerName(chosen.name, normMobile)) {
+          return {
+            customer: {
+              ...chosen,
+              name: bestNamedAny.name,
+              gender: chosen.gender || bestNamedAny.gender,
+              birthdayJalali: chosen.birthdayJalali || bestNamedAny.birthdayJalali,
+            },
+            branchId: bId,
+          };
+        }
+        return { customer: chosen, branchId: bId };
       }
     } catch {
       // continue to next branch
@@ -1936,6 +1971,7 @@ export async function upsertCanonicalErpCustomerRecord(
   params: {
     name?: string;
     forceNameUpdate?: boolean;
+    gender?: CustomerGender | '' | string;
     mobile: string;
     address?: string;
     savedAddresses?: Array<Record<string, any>>;
@@ -1955,6 +1991,9 @@ export async function upsertCanonicalErpCustomerRecord(
   const nowIso = new Date().toISOString();
   const incomingSource = params.source || 'online_store';
   const incomingName = String(params.name || '').trim();
+  const incomingNameIsReal = !isPlaceholderCustomerName(incomingName, normMobile);
+  const incomingGender =
+    params.gender !== undefined ? normalizeCustomerGender(params.gender) : undefined;
   const incomingAddr = String(params.address || '').trim();
   const markOnlineAccount = params.hasOnlineAccount === true || incomingSource === 'online_store';
 
@@ -1969,17 +2008,15 @@ export async function upsertCanonicalErpCustomerRecord(
           : existing?.customerSource || incomingSource;
 
     const curName = String(existing?.name || '').trim();
-    const curNameIsPlaceholder =
-      !curName ||
-      normalizeIranianMobile(curName) === normMobile ||
-      curName === 'مشتری فروشگاه آنلاین' ||
-      curName.startsWith('مشتری آنلاین');
+    const curNameIsPlaceholder = isPlaceholderCustomerName(curName, normMobile);
     const nextName =
-      (params.forceNameUpdate || curNameIsPlaceholder) &&
-      incomingName.length >= 2 &&
-      normalizeIranianMobile(incomingName) !== normMobile
+      (params.forceNameUpdate || curNameIsPlaceholder) && incomingNameIsReal
         ? incomingName
-        : curName || incomingName || `مشتری آنلاین ${normMobile}`;
+        : curName || (incomingNameIsReal ? incomingName : `مشتری آنلاین ${normMobile}`);
+    const nextGender =
+      incomingGender !== undefined
+        ? incomingGender
+        : normalizeCustomerGender(existing?.gender);
 
     const nextAddresses = mergeErpCustomerAddresses(
       existing?.addresses,
@@ -2000,6 +2037,7 @@ export async function upsertCanonicalErpCustomerRecord(
       periodId: existing?.periodId || params.preferredPeriodId || 'p-1',
       code: existing?.code || `C-${1000 + localErpCustomersByMobile.size + 1}`,
       name: nextName,
+      gender: nextGender,
       type: existing?.type || 'حقیقی',
       customerSource: nextSource,
       hasOnlineAccount: Boolean(existing?.hasOnlineAccount || markOnlineAccount),
@@ -2046,15 +2084,53 @@ export async function upsertCanonicalErpCustomerRecord(
     const activePeriodId = resolveTargetPeriodId(periods, params.preferredPeriodId);
 
     const matchingCustomers = customers.filter(
-      (c) => c && normalizeIranianMobile(c.phone) === normMobile
+      (c) =>
+        c &&
+        (normalizeIranianMobile(c.phone) === normMobile || normalizeIranianMobile(c.tel) === normMobile)
     );
-    const matchedInActive = matchingCustomers.find((c) => String(c.periodId || '') === activePeriodId);
-    const matchedAny = matchingCustomers[matchingCustomers.length - 1];
+    const activePeriodMatches = matchingCustomers.filter(
+      (c) => String(c.periodId || '') === activePeriodId
+    );
+    // Prefer a real-named / non-placeholder / existing in-store record as canonical in active period
+    const matchedInActive =
+      activePeriodMatches.find(
+        (c) => !isPlaceholderCustomerName(c.name, normMobile) && !String(c.id || '').startsWith('cust-onl-')
+      ) ||
+      activePeriodMatches.find((c) => !isPlaceholderCustomerName(c.name, normMobile)) ||
+      activePeriodMatches[0];
+
+    const bestRealNameAcrossAll =
+      (incomingNameIsReal ? incomingName : '') ||
+      String(
+        [...matchingCustomers]
+          .reverse()
+          .find((c) => !isPlaceholderCustomerName(c.name, normMobile))?.name || ''
+      ).trim();
+    const bestGenderAcrossAll =
+      (incomingGender !== undefined && incomingGender ? incomingGender : '') ||
+      normalizeCustomerGender(
+        [...matchingCustomers].reverse().find((c) => normalizeCustomerGender(c.gender))?.gender
+      );
+    const matchedAny =
+      [...matchingCustomers].reverse().find((c) => !isPlaceholderCustomerName(c.name, normMobile)) ||
+      matchingCustomers[matchingCustomers.length - 1];
 
     const upserts: Array<{ id: string; data: any }> = [];
+    const deletes: string[] = [];
     let savedRecord: any | undefined;
 
     if (matchedInActive) {
+      // Remove any redundant placeholder duplicate rows in the SAME active period for this exact mobile
+      for (const dup of activePeriodMatches) {
+        if (
+          dup.id !== matchedInActive.id &&
+          String(dup.id || '').startsWith('cust-onl-') &&
+          isPlaceholderCustomerName(dup.name, normMobile)
+        ) {
+          deletes.push(String(dup.id));
+        }
+      }
+
       const existingSource: 'in_store' | 'online_store' | 'both' =
         matchedInActive.customerSource ||
         (String(matchedInActive.id || '').startsWith('cust-onl-') ||
@@ -2073,17 +2149,17 @@ export async function upsertCanonicalErpCustomerRecord(
       }
 
       const curName = String(matchedInActive.name || '').trim();
-      const curNameIsPlaceholder =
-        !curName ||
-        normalizeIranianMobile(curName) === normMobile ||
-        curName === 'مشتری فروشگاه آنلاین' ||
-        curName.startsWith('مشتری آنلاین');
+      const curNameIsPlaceholder = isPlaceholderCustomerName(curName, normMobile);
       const nextName =
-        (params.forceNameUpdate || curNameIsPlaceholder) &&
-        incomingName.length >= 2 &&
-        normalizeIranianMobile(incomingName) !== normMobile
+        params.forceNameUpdate && incomingNameIsReal
           ? incomingName
-          : curName || incomingName || `مشتری آنلاین ${normMobile}`;
+          : curNameIsPlaceholder && bestRealNameAcrossAll
+            ? bestRealNameAcrossAll
+            : curName || bestRealNameAcrossAll || `مشتری آنلاین ${normMobile}`;
+      const nextGender =
+        incomingGender !== undefined
+          ? incomingGender
+          : normalizeCustomerGender(matchedInActive.gender) || bestGenderAcrossAll;
 
       const nextAddresses = mergeErpCustomerAddresses(
         matchedInActive.addresses,
@@ -2133,6 +2209,7 @@ export async function upsertCanonicalErpCustomerRecord(
         matchedInActive.customerSource !== nextSource ||
         Boolean(matchedInActive.hasOnlineAccount) !== nextHasOnline ||
         Boolean(matchedInActive.mobileVerified) !== nextMobileVerified ||
+        String(matchedInActive.gender || '') !== String(nextGender || '') ||
         String(matchedInActive.birthdayJalali || '') !== nextBirthday ||
         Boolean(matchedInActive.marketingSmsOptIn) !== nextMarketingOptIn ||
         String(matchedInActive.defaultBranchId || '') !== String(nextDefaultBranchId || '') ||
@@ -2146,6 +2223,7 @@ export async function upsertCanonicalErpCustomerRecord(
       const updatedData = {
         ...matchedInActive,
         name: nextName,
+        ...(nextGender ? { gender: nextGender } : {}),
         address: nextAddress,
         addresses: nextAddresses,
         customerSource: nextSource,
@@ -2168,6 +2246,37 @@ export async function upsertCanonicalErpCustomerRecord(
         });
       }
       savedRecord = changed ? updatedData : matchedInActive;
+
+      // Propagate healed real name & gender to any sibling period records with the same mobile so no period displays "مشتری آنلاین + موبایل"
+      for (const sib of matchingCustomers) {
+        if (sib.id === matchedInActive.id || deletes.includes(String(sib.id))) continue;
+        const sibName = String(sib.name || '').trim();
+        const sibNeedsName =
+          bestRealNameAcrossAll &&
+          (isPlaceholderCustomerName(sibName, normMobile) || (params.forceNameUpdate && incomingNameIsReal));
+        const sibNextName = sibNeedsName ? (params.forceNameUpdate && incomingNameIsReal ? incomingName : bestRealNameAcrossAll) : sibName;
+        const sibNextGender = nextGender || normalizeCustomerGender(sib.gender);
+        const sibNextBirthday = nextBirthday || String(sib.birthdayJalali || '');
+        if (
+          sibNextName !== sibName ||
+          String(sib.gender || '') !== String(sibNextGender || '') ||
+          String(sib.birthdayJalali || '') !== sibNextBirthday ||
+          !sib.hasOnlineAccount
+        ) {
+          upserts.push({
+            id: String(sib.id),
+            data: {
+              ...sib,
+              name: sibNextName,
+              ...(sibNextGender ? { gender: sibNextGender } : {}),
+              birthdayJalali: sibNextBirthday,
+              hasOnlineAccount: Boolean(sib.hasOnlineAccount || markOnlineAccount),
+              mobileVerified: Boolean(sib.mobileVerified || nextMobileVerified),
+              updatedAt: nowIso,
+            },
+          });
+        }
+      }
     } else {
       const numericCodes = customers
         .map((c) => parseInt(String(c?.code || '').replace(/\D/g, ''), 10))
@@ -2175,18 +2284,9 @@ export async function upsertCanonicalErpCustomerRecord(
       const nextCode = matchedAny?.code || `C-${(numericCodes.length > 0 ? Math.max(...numericCodes) : 1000) + 1}`;
       const newId = `cust-onl-${crypto.randomUUID().slice(0, 8)}`;
 
-      const carryName = String(matchedAny?.name || '').trim();
-      const carryIsPlaceholder =
-        !carryName ||
-        normalizeIranianMobile(carryName) === normMobile ||
-        carryName.startsWith('مشتری آنلاین') ||
-        carryName === 'مشتری فروشگاه آنلاین';
       const resolvedNewName =
-        incomingName.length >= 2 && normalizeIranianMobile(incomingName) !== normMobile
-          ? incomingName
-          : !carryIsPlaceholder
-            ? carryName
-            : `مشتری آنلاین ${normMobile}`;
+        bestRealNameAcrossAll || `مشتری آنلاین ${normMobile}`;
+      const resolvedGender = bestGenderAcrossAll || '';
 
       const existingSource: 'in_store' | 'online_store' | 'both' =
         matchedAny?.customerSource === 'in_store' && incomingSource === 'online_store'
@@ -2220,6 +2320,7 @@ export async function upsertCanonicalErpCustomerRecord(
         periodId: activePeriodId,
         code: nextCode,
         name: resolvedNewName,
+        ...(resolvedGender ? { gender: resolvedGender } : {}),
         type: matchedAny?.type || 'حقیقی',
         customerSource: existingSource,
         hasOnlineAccount: markOnlineAccount || Boolean(matchedAny?.hasOnlineAccount),
@@ -2254,7 +2355,7 @@ export async function upsertCanonicalErpCustomerRecord(
       savedRecord = newCustomer;
     }
 
-    if (upserts.length > 0) {
+    if (upserts.length > 0 || deletes.length > 0) {
       const syncRes = await syncCollectionsDeltaToPg(
         SYSTEM_ONLINE_ACTOR,
         {},
@@ -2263,7 +2364,7 @@ export async function upsertCanonicalErpCustomerRecord(
         {
           customers: {
             upserts,
-            deletes: [],
+            deletes,
           },
         },
         safeBranch
@@ -2290,6 +2391,7 @@ export async function upsertCanonicalErpCustomer(
   branchId: string,
   params: {
     name: string;
+    gender?: CustomerGender | '' | string;
     mobile: string;
     address?: string;
     savedAddresses?: Array<Record<string, any>>;
@@ -2347,6 +2449,8 @@ export async function reconcileOnlineStoreCustomersInErp(
         string,
         {
           name: string;
+          gender: CustomerGender | '';
+          birthdayJalali: string;
           address: string;
           savedAddresses: any[];
           hasOnlineAccount: boolean;
@@ -2359,6 +2463,8 @@ export async function reconcileOnlineStoreCustomersInErp(
         rawMobile: unknown,
         entry: {
           name?: string;
+          gender?: unknown;
+          birthdayJalali?: string;
           address?: string;
           savedAddresses?: any[];
           hasOnlineAccount?: boolean;
@@ -2370,6 +2476,8 @@ export async function reconcileOnlineStoreCustomersInErp(
         if (!norm) return;
         const prev = onlineMap.get(norm) || {
           name: '',
+          gender: '' as CustomerGender | '',
+          birthdayJalali: '',
           address: '',
           savedAddresses: [],
           hasOnlineAccount: false,
@@ -2377,17 +2485,15 @@ export async function reconcileOnlineStoreCustomersInErp(
           latestActivityAt: undefined,
         };
         const candidateName = String(entry.name || '').trim();
-        const isGoodName =
-          candidateName.length >= 2 &&
-          normalizeIranianMobile(candidateName) !== norm &&
-          !candidateName.startsWith('مشتری آنلاین') &&
-          candidateName !== 'مشتری فروشگاه آنلاین';
-        const nextName =
-          prev.name && !prev.name.startsWith('مشتری آنلاین')
-            ? prev.name
-            : isGoodName
-              ? candidateName
-              : prev.name || candidateName;
+        const isGoodName = !isPlaceholderCustomerName(candidateName, norm);
+        const prevIsGood = !isPlaceholderCustomerName(prev.name, norm);
+        const nextName = prevIsGood
+          ? prev.name
+          : isGoodName
+            ? candidateName
+            : prev.name || candidateName;
+        const nextGender = prev.gender || normalizeCustomerGender(entry.gender);
+        const nextBirthday = prev.birthdayJalali || String(entry.birthdayJalali || '').trim();
         const nextAddress = prev.address || String(entry.address || '').trim();
         const nextSavedAddresses = mergeErpCustomerAddresses(
           prev.savedAddresses,
@@ -2400,6 +2506,8 @@ export async function reconcileOnlineStoreCustomersInErp(
             : prev.latestActivityAt;
         onlineMap.set(norm, {
           name: nextName,
+          gender: nextGender,
+          birthdayJalali: nextBirthday,
           address: nextAddress,
           savedAddresses: nextSavedAddresses,
           hasOnlineAccount: prev.hasOnlineAccount || Boolean(entry.hasOnlineAccount),
@@ -2408,7 +2516,7 @@ export async function reconcileOnlineStoreCustomersInErp(
         });
       };
 
-      // Online orders & CRM extensions in this branch pool
+      // Online orders & CRM extensions in this branch pool (plus fallback names across all orders for same mobile)
       try {
         const { pool: branchPool } = await getReadyPool(safeBranch);
         if (branchPool) {
@@ -2430,7 +2538,7 @@ export async function reconcileOnlineStoreCustomersInErp(
           }
 
           const crmRes = await branchPool.query(
-            `SELECT mobile, acquisition_channel, saved_addresses_json, updated_at
+            `SELECT mobile, acquisition_channel, saved_addresses_json, birthday_jalali, gender, updated_at
              FROM crm_customer_extensions
              WHERE branch_id = $1 AND acquisition_channel = 'online_shop'`,
             [safeBranch]
@@ -2439,6 +2547,8 @@ export async function reconcileOnlineStoreCustomersInErp(
             const addrs = Array.isArray(r.saved_addresses_json) ? r.saved_addresses_json : [];
             const primary = addrs.find((a: any) => a?.isDefault) || addrs[0];
             mergeOnlineEntry(r.mobile, {
+              gender: r.gender,
+              birthdayJalali: r.birthday_jalali ? String(r.birthday_jalali) : '',
               address: primary?.address ? String(primary.address) : '',
               savedAddresses: addrs,
               hasOnlineAccount: true,
@@ -2451,8 +2561,6 @@ export async function reconcileOnlineStoreCustomersInErp(
         // non-fatal
       }
 
-      if (onlineMap.size === 0) return;
-
       const loaded = await loadCollectionsFromPg(
         SYSTEM_ONLINE_ACTOR,
         ['periods', 'customers', 'customerProductionOrders'],
@@ -2464,6 +2572,49 @@ export async function reconcileOnlineStoreCustomersInErp(
         ? (loaded.collections.customerProductionOrders as any[])
         : [];
 
+      // Harvest real names from ERP customers (across all periods) and production orders so placeholder rows heal immediately
+      for (const c of customers) {
+        if (!c) continue;
+        const norm = normalizeIranianMobile(c.phone || c.tel || '');
+        if (!norm) continue;
+        const recName = String(c.name || '').trim();
+        const isOnlineRow =
+          c.customerSource === 'online_store' ||
+          c.customerSource === 'both' ||
+          Boolean(c.hasOnlineAccount) ||
+          String(c.id || '').startsWith('cust-onl-') ||
+          isPlaceholderCustomerName(recName, norm);
+        if (isOnlineRow || onlineMap.has(norm)) {
+          const receiverFallback = Array.isArray(c.addresses)
+            ? String(c.addresses.find((a: any) => a?.receiverName)?.receiverName || '').trim()
+            : '';
+          mergeOnlineEntry(norm, {
+            name: !isPlaceholderCustomerName(recName, norm)
+              ? recName
+              : !isPlaceholderCustomerName(c.contactPerson, norm)
+                ? String(c.contactPerson || '').trim()
+                : receiverFallback,
+            gender: c.gender,
+            birthdayJalali: c.birthdayJalali ? String(c.birthdayJalali) : '',
+            address: c.address ? String(c.address) : '',
+            savedAddresses: Array.isArray(c.addresses) ? c.addresses : [],
+            hasOnlineAccount: Boolean(c.hasOnlineAccount || isOnlineRow),
+          });
+        }
+      }
+
+      for (const po of prodOrders) {
+        if (!po) continue;
+        const norm = normalizeIranianMobile(po.customerPhone || '');
+        if (!norm || !onlineMap.has(norm)) continue;
+        const poName = String(po.customerName || '').trim();
+        if (!isPlaceholderCustomerName(poName, norm)) {
+          mergeOnlineEntry(norm, { name: poName });
+        }
+      }
+
+      if (onlineMap.size === 0) return;
+
       const inStoreOrderCustomerIds = new Set<string>();
       for (const po of prodOrders) {
         if (!po || !po.customerId) continue;
@@ -2474,10 +2625,11 @@ export async function reconcileOnlineStoreCustomersInErp(
       }
 
       const upserts: Array<{ id: string; data: any }> = [];
+      const deletes: string[] = [];
       const customersByMobile = new Map<string, any[]>();
       for (const c of customers) {
         if (!c) continue;
-        const norm = normalizeIranianMobile(c.phone);
+        const norm = normalizeIranianMobile(c.phone || c.tel || '');
         if (!norm) continue;
         const arr = customersByMobile.get(norm) || [];
         arr.push(c);
@@ -2490,13 +2642,41 @@ export async function reconcileOnlineStoreCustomersInErp(
       let maxCodeNum = numericCodes.length > 0 ? Math.max(...numericCodes) : 1000;
 
       for (const [normMobile, info] of onlineMap.entries()) {
-        const entryPeriodId = resolveTargetPeriodId(periods, undefined, info.latestActivityAt);
+        const entryPeriodId = resolveTargetPeriodId(periods, preferredPeriodId, info.latestActivityAt);
         const matchedList = customersByMobile.get(normMobile) || [];
         const hasRecordInTargetPeriod = matchedList.some(
           (m) => String(m.periodId || '') === entryPeriodId
         );
 
+        // Identify duplicate placeholder rows in the same period when a better record already exists in that period
+        const byPeriod = new Map<string, any[]>();
+        for (const m of matchedList) {
+          const pid = String(m.periodId || '');
+          const list = byPeriod.get(pid) || [];
+          list.push(m);
+          byPeriod.set(pid, list);
+        }
+        const duplicatePlaceholderIds = new Set<string>();
+        for (const list of byPeriod.values()) {
+          if (list.length <= 1) continue;
+          const primary =
+            list.find((c) => !isPlaceholderCustomerName(c.name, normMobile) && !String(c.id || '').startsWith('cust-onl-')) ||
+            list.find((c) => !isPlaceholderCustomerName(c.name, normMobile)) ||
+            list[0];
+          for (const item of list) {
+            if (
+              item.id !== primary.id &&
+              String(item.id || '').startsWith('cust-onl-') &&
+              isPlaceholderCustomerName(item.name, normMobile)
+            ) {
+              duplicatePlaceholderIds.add(String(item.id));
+              deletes.push(String(item.id));
+            }
+          }
+        }
+
         for (const matched of matchedList) {
+          if (duplicatePlaceholderIds.has(String(matched.id))) continue;
           const isOnlineOriginated =
             String(matched.id || '').startsWith('cust-onl-') ||
             String(matched.notes || '').includes('فروشگاه آنلاین') ||
@@ -2519,15 +2699,13 @@ export async function reconcileOnlineStoreCustomersInErp(
           }
 
           const curName = String(matched.name || '').trim();
-          const curNameIsPlaceholder =
-            !curName ||
-            normalizeIranianMobile(curName) === normMobile ||
-            curName === 'مشتری فروشگاه آنلاین' ||
-            curName.startsWith('مشتری آنلاین');
+          const curNameIsPlaceholder = isPlaceholderCustomerName(curName, normMobile);
           const nextName =
-            curNameIsPlaceholder && info.name.length >= 2 && normalizeIranianMobile(info.name) !== normMobile
+            curNameIsPlaceholder && !isPlaceholderCustomerName(info.name, normMobile)
               ? info.name
-              : curName || info.name || `مشتری آنلاین ${normMobile}`;
+              : curName || (!isPlaceholderCustomerName(info.name, normMobile) ? info.name : `مشتری آنلاین ${normMobile}`);
+          const nextGender = normalizeCustomerGender(matched.gender) || info.gender;
+          const nextBirthday = String(matched.birthdayJalali || '').trim() || info.birthdayJalali;
           const nextAddresses = mergeErpCustomerAddresses(
             matched.addresses,
             info.savedAddresses,
@@ -2556,6 +2734,8 @@ export async function reconcileOnlineStoreCustomersInErp(
             String(matched.paymentTerms || '') !== nextPaymentTerms ||
             Number(matched.settlementPeriodDays ?? 0) !== nextSettlementDays ||
             nextName !== curName ||
+            String(matched.gender || '') !== String(nextGender || '') ||
+            String(matched.birthdayJalali || '') !== nextBirthday ||
             nextAddress !== String(matched.address || '').trim() ||
             addressesChanged;
 
@@ -2565,6 +2745,8 @@ export async function reconcileOnlineStoreCustomersInErp(
               data: {
                 ...matched,
                 name: nextName,
+                ...(nextGender ? { gender: nextGender } : {}),
+                ...(nextBirthday ? { birthdayJalali: nextBirthday } : {}),
                 address: nextAddress,
                 addresses: nextAddresses,
                 customerSource: nextSource,
@@ -2577,23 +2759,21 @@ export async function reconcileOnlineStoreCustomersInErp(
           }
         }
 
-        // Always guarantee a customer record exists in the active/requested fiscal period
-        if (!hasRecordInTargetPeriod) {
-          const carry = matchedList[matchedList.length - 1];
+        // Guarantee a customer record exists in the active/requested fiscal period ONLY when customer has a real name or placed orders
+        if (!hasRecordInTargetPeriod && (!isPlaceholderCustomerName(info.name, normMobile) || matchedList.length > 0)) {
+          const carry =
+            [...matchedList].reverse().find((c) => !isPlaceholderCustomerName(c.name, normMobile)) ||
+            matchedList[matchedList.length - 1];
           maxCodeNum += 1;
           const newId = `cust-onl-${crypto.randomUUID().slice(0, 8)}`;
           const carryName = String(carry?.name || '').trim();
-          const carryIsPlaceholder =
-            !carryName ||
-            normalizeIranianMobile(carryName) === normMobile ||
-            carryName.startsWith('مشتری آنلاین') ||
-            carryName === 'مشتری فروشگاه آنلاین';
-          const resolvedName =
-            info.name && normalizeIranianMobile(info.name) !== normMobile
-              ? info.name
-              : !carryIsPlaceholder
-                ? carryName
-                : `مشتری آنلاین ${normMobile}`;
+          const resolvedName = !isPlaceholderCustomerName(info.name, normMobile)
+            ? info.name
+            : !isPlaceholderCustomerName(carryName, normMobile)
+              ? carryName
+              : `مشتری آنلاین ${normMobile}`;
+          const resolvedGender = info.gender || normalizeCustomerGender(carry?.gender);
+          const resolvedBirthday = info.birthdayJalali || String(carry?.birthdayJalali || '').trim();
           const newAddresses = mergeErpCustomerAddresses(
             carry?.addresses,
             info.savedAddresses,
@@ -2609,6 +2789,8 @@ export async function reconcileOnlineStoreCustomersInErp(
               periodId: entryPeriodId,
               code: carry?.code || `C-${maxCodeNum}`,
               name: resolvedName,
+              ...(resolvedGender ? { gender: resolvedGender } : {}),
+              ...(resolvedBirthday ? { birthdayJalali: resolvedBirthday } : {}),
               type: carry?.type || 'حقیقی',
               customerSource: resolvedSource,
               hasOnlineAccount: info.hasOnlineAccount || Boolean(carry?.hasOnlineAccount),
@@ -2631,7 +2813,7 @@ export async function reconcileOnlineStoreCustomersInErp(
         }
       }
 
-      if (upserts.length > 0) {
+      if (upserts.length > 0 || deletes.length > 0) {
         const syncRes = await syncCollectionsDeltaToPg(
           SYSTEM_ONLINE_ACTOR,
           {},
@@ -2640,7 +2822,7 @@ export async function reconcileOnlineStoreCustomersInErp(
           {
             customers: {
               upserts,
-              deletes: [],
+              deletes,
             },
           },
           safeBranch
@@ -5628,8 +5810,8 @@ export async function getUnifiedCrmData(
       if (init.hasOnlineAccount) existing.hasOnlineAccount = true;
       if (
         init.name &&
-        init.name.trim().length >= 2 &&
-        (existing.name === 'مشتری بدون نام' || existing.name === existing.mobile)
+        !isPlaceholderCustomerName(init.name, existing.mobile) &&
+        isPlaceholderCustomerName(existing.name, existing.mobile)
       ) {
         existing.name = init.name.trim();
       }

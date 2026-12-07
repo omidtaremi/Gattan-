@@ -202,11 +202,22 @@ export interface ShopCustomerAddress {
   isDefault?: boolean;
 }
 
+export type CustomerGender = 'مرد' | 'زن';
+
+export function normalizeCustomerGender(raw: unknown): CustomerGender | '' {
+  const s = String(raw || '').trim().toLowerCase();
+  if (!s) return '';
+  if (s === 'مرد' || s === 'آقا' || s === 'آقای' || s === 'male' || s === 'm') return 'مرد';
+  if (s === 'زن' || s === 'خانم' || s === 'female' || s === 'f') return 'زن';
+  return '';
+}
+
 export interface ShopCustomerProfile {
   id: string;
   mobile: string;
   mobileVerified: boolean;
   fullName: string;
+  gender?: CustomerGender | '';
   birthdayJalali: string;
   defaultBranchId?: string;
   savedAddresses: ShopCustomerAddress[];

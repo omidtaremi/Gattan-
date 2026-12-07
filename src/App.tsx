@@ -2,11 +2,113 @@
  * @license
  * SPDX-License-Identifier: Apache-2.0
  */
-import React, { Suspense, lazy, useState, useEffect } from 'react';
+import React, { Component, Suspense, lazy, useState, useEffect, type ReactNode } from 'react';
 
-const ErpApp = lazy(() => import('./ErpApp'));
-const PublicDigitalMenu = lazy(() => import('./components/PublicDigitalMenu'));
-const PublicOnlineStore = lazy(() => import('./components/PublicOnlineStore'));
+function isChunkLoadError(err: unknown): boolean {
+  const msg = String((err as any)?.message || err || '');
+  return (
+    msg.includes('Failed to fetch dynamically imported module') ||
+    msg.includes('Importing a module script failed') ||
+    msg.includes('Loading chunk') ||
+    msg.includes('ChunkLoadError')
+  );
+}
+
+function lazyWithRetry<T extends React.ComponentType<any>>(
+  importer: () => Promise<{ default: T }>,
+  chunkKey: string
+) {
+  return lazy(async () => {
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const mod = await importer();
+        if (typeof window !== 'undefined') {
+          try {
+            window.sessionStorage.removeItem(`gatan_chunk_reload_${chunkKey}`);
+          } catch {
+            // ignore storage errors
+          }
+        }
+        return mod;
+      } catch (err) {
+        lastError = err;
+        if (!isChunkLoadError(err)) {
+          throw err;
+        }
+        if (attempt < 2) {
+          await new Promise((resolve) => setTimeout(resolve, attempt === 0 ? 350 : 900));
+        }
+      }
+    }
+
+    // One-time safe reload if a new build or dev-server restart invalidated the module graph
+    if (typeof window !== 'undefined' && isChunkLoadError(lastError)) {
+      const guardKey = `gatan_chunk_reload_${chunkKey}`;
+      let alreadyReloaded = false;
+      try {
+        alreadyReloaded = window.sessionStorage.getItem(guardKey) === '1';
+        if (!alreadyReloaded) {
+          window.sessionStorage.setItem(guardKey, '1');
+        }
+      } catch {
+        // ignore
+      }
+      if (!alreadyReloaded) {
+        window.location.reload();
+        // Keep Suspense pending while browser reloads so no error flashes
+        return new Promise<{ default: T }>(() => {});
+      }
+    }
+
+    throw lastError;
+  });
+}
+
+class RouteChunkErrorBoundary extends Component<
+  { children: ReactNode },
+  { hasError: boolean; message: string }
+> {
+  declare props: { children: ReactNode };
+  state: { hasError: boolean; message: string } = { hasError: false, message: '' };
+
+  static getDerivedStateFromError(error: unknown) {
+    return {
+      hasError: true,
+      message: String((error as any)?.message || 'خطا در بارگذاری صفحه'),
+    };
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div
+          className="min-h-screen flex items-center justify-center bg-[#F7F1E7] text-[#493126] p-6"
+          dir="rtl"
+        >
+          <div className="max-w-sm w-full rounded-2xl bg-white border border-[#E6D7C4] p-6 text-center space-y-4 shadow-sm">
+            <h2 className="text-sm font-black">بروزرسانی صفحه مورد نیاز است</h2>
+            <p className="text-xs text-[#7D6553] leading-relaxed">
+              اتصال به سرور هنگام بارگذاری ماژول قطع شد یا نسخه جدیدی منتشر شده است. لطفاً صفحه را مجدداً بارگذاری کنید.
+            </p>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="w-full rounded-xl bg-[#24160F] hover:bg-[#3A2418] text-[#FAF5EE] py-2.5 text-xs font-bold cursor-pointer"
+            >
+              بارگذاری مجدد صفحه
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+const ErpApp = lazyWithRetry(() => import('./ErpApp'), 'erp');
+const PublicDigitalMenu = lazyWithRetry(() => import('./components/PublicDigitalMenu'), 'menu');
+const PublicOnlineStore = lazyWithRetry(() => import('./components/PublicOnlineStore'), 'shop');
 
 function isErpPath(pathname: string): boolean {
   const normalized = pathname.replace(/\/+$/, '') || '/';
@@ -122,46 +224,52 @@ export default function App() {
 
   if (isErpPath(pathname)) {
     return (
-      <Suspense fallback={<ErpRouteFallback />}>
-        <ErpApp
-          onOpenPublicMenu={(branchSlug?: string) => {
-            if (typeof window !== 'undefined') {
-              const targetPath = branchSlug ? `/menu/${encodeURIComponent(branchSlug)}` : '/menu';
-              window.history.pushState({}, '', targetPath);
-              setPathname(targetPath);
-              setSearchStr('');
-            }
-          }}
-          onOpenPublicShop={(branchSlug?: string) => {
-            if (typeof window !== 'undefined') {
-              const targetSearch = branchSlug ? `?branch=${encodeURIComponent(branchSlug)}` : '';
-              const targetUrl = `/${targetSearch}`;
-              window.history.pushState({}, '', targetUrl);
-              setPathname('/');
-              setSearchStr(targetSearch);
-            }
-          }}
-        />
-      </Suspense>
+      <RouteChunkErrorBoundary>
+        <Suspense fallback={<ErpRouteFallback />}>
+          <ErpApp
+            onOpenPublicMenu={(branchSlug?: string) => {
+              if (typeof window !== 'undefined') {
+                const targetPath = branchSlug ? `/menu/${encodeURIComponent(branchSlug)}` : '/menu';
+                window.history.pushState({}, '', targetPath);
+                setPathname(targetPath);
+                setSearchStr('');
+              }
+            }}
+            onOpenPublicShop={(branchSlug?: string) => {
+              if (typeof window !== 'undefined') {
+                const targetSearch = branchSlug ? `?branch=${encodeURIComponent(branchSlug)}` : '';
+                const targetUrl = `/${targetSearch}`;
+                window.history.pushState({}, '', targetUrl);
+                setPathname('/');
+                setSearchStr(targetSearch);
+              }
+            }}
+          />
+        </Suspense>
+      </RouteChunkErrorBoundary>
     );
   }
 
   if (isPublicMenuPath(pathname)) {
     return (
-      <Suspense fallback={<PublicRouteFallback />}>
-        <PublicDigitalMenu branchParam={extractPublicMenuBranchParam(pathname, searchStr)} />
-      </Suspense>
+      <RouteChunkErrorBoundary>
+        <Suspense fallback={<PublicRouteFallback />}>
+          <PublicDigitalMenu branchParam={extractPublicMenuBranchParam(pathname, searchStr)} />
+        </Suspense>
+      </RouteChunkErrorBoundary>
     );
   }
 
   // Primary root path `/` (and legacy `/shop`, `/shop/*`, `/track`) renders PublicOnlineStore
   return (
-    <Suspense fallback={<PublicRouteFallback />}>
-      <PublicOnlineStore
-        branchParam={extractPublicShopBranchParam(pathname, searchStr)}
-        initialView={isPublicShopTrackPath(pathname, searchStr) ? 'track' : 'shop'}
-        searchStr={searchStr}
-      />
-    </Suspense>
+    <RouteChunkErrorBoundary>
+      <Suspense fallback={<PublicRouteFallback />}>
+        <PublicOnlineStore
+          branchParam={extractPublicShopBranchParam(pathname, searchStr)}
+          initialView={isPublicShopTrackPath(pathname, searchStr) ? 'track' : 'shop'}
+          searchStr={searchStr}
+        />
+      </Suspense>
+    </RouteChunkErrorBoundary>
   );
 }

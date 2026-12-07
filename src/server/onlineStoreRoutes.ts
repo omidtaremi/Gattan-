@@ -349,6 +349,7 @@ export function mountOnlineStoreRoutes(
         mobile: String(body.mobile || ''),
         code: String(body.code || ''),
         fullName: typeof body.fullName === 'string' ? body.fullName : undefined,
+        gender: typeof body.gender === 'string' ? body.gender : undefined,
         birthdayJalali: typeof body.birthdayJalali === 'string' ? body.birthdayJalali : undefined,
         defaultBranchId: typeof body.defaultBranchId === 'string' ? body.defaultBranchId : undefined,
         marketingSmsOptIn:
@@ -417,6 +418,7 @@ export function mountOnlineStoreRoutes(
         customer.mobile,
         {
           fullName: body.fullName,
+          gender: body.gender,
           birthdayJalali: body.birthdayJalali,
           defaultBranchId: body.defaultBranchId,
           savedAddresses: body.savedAddresses,

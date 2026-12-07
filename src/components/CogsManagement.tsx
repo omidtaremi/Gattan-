@@ -45,11 +45,14 @@ import {
   calculateAutoRecipeConsumptionFactor,
   inferDefaultRecipeUnit,
 } from '../shared/itemSpecs';
+import { fetchSamanMonthlyCogsPrices } from '../services/samanService';
+import type { SamanMonthlyCogsPriceEntry } from '../shared/samanAccounting';
 
 interface CogsManagementProps {
   db: AppDatabase;
   onUpdateDb: (updated: AppDatabase) => void;
   activePeriodId: string;
+  activeBranchId?: string;
 }
 
 const PERSIAN_MONTHS = [
@@ -72,7 +75,7 @@ const getPayrollItemTotalCost = (pi: PayrollItem): number => {
   return computed > 0 ? computed : Number(pi.totalPayrollCost || 0);
 };
 
-export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsManagementProps) {
+export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeBranchId }: CogsManagementProps) {
   const [activeTab, setActiveTab] = useState<'formulas' | 'conversions' | 'timeline' | 'analytics' | 'comparison' | 'pricing' | 'wip'>('formulas');
   const [showCopyModal, setShowCopyModal] = useState(false);
 
@@ -94,10 +97,72 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
   }, [activePeriodId, activePeriodObj]);
 
   const [selectedCogsMonth, setSelectedCogsMonth] = useState<number>(defaultPeriodMonthYear.defaultMonth);
+  const [samanPriceSourceMode, setSamanPriceSourceMode] = useState<'saman_monthly' | 'erp_current'>('saman_monthly');
+  const [samanMonthlyPrices, setSamanMonthlyPrices] = useState<SamanMonthlyCogsPriceEntry[]>([]);
+  const [samanPricesLoading, setSamanPricesLoading] = useState(false);
+  const [showSamanMonthlyDetails, setShowSamanMonthlyDetails] = useState(false);
 
   React.useEffect(() => {
     setSelectedCogsMonth(defaultPeriodMonthYear.defaultMonth);
   }, [activePeriodId, defaultPeriodMonthYear.defaultMonth]);
+
+  React.useEffect(() => {
+    let cancelled = false;
+    setSamanPricesLoading(true);
+    fetchSamanMonthlyCogsPrices(
+      {
+        periodId: activePeriodId,
+        jalaliYear: selectedCogsYear,
+        jalaliMonth: selectedCogsMonth,
+      },
+      activeBranchId
+    )
+      .then((list) => {
+        if (!cancelled) setSamanMonthlyPrices(list);
+      })
+      .catch(() => {
+        if (!cancelled) setSamanMonthlyPrices([]);
+      })
+      .finally(() => {
+        if (!cancelled) setSamanPricesLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeBranchId, activePeriodId, selectedCogsYear, selectedCogsMonth]);
+
+  const samanMonthlyItemPriceMap = useMemo(() => {
+    const map: Record<string, SamanMonthlyCogsPriceEntry> = {};
+    for (const entry of samanMonthlyPrices) {
+      if (entry.erpTargetType === 'item' && entry.weightedAvgPriceRial > 0) {
+        map[entry.erpTargetId] = entry;
+      }
+    }
+    return map;
+  }, [samanMonthlyPrices]);
+
+  const samanMonthlyProductPriceMap = useMemo(() => {
+    const map: Record<string, SamanMonthlyCogsPriceEntry> = {};
+    for (const entry of samanMonthlyPrices) {
+      if (entry.erpTargetType === 'product' && entry.weightedAvgPriceRial > 0) {
+        map[entry.erpTargetId] = entry;
+      }
+    }
+    return map;
+  }, [samanMonthlyPrices]);
+
+  const resolveEffectiveRawPrice = React.useCallback(
+    (raw: Item): number => {
+      if (samanPriceSourceMode === 'saman_monthly') {
+        const entry = samanMonthlyItemPriceMap[raw.id];
+        if (entry && entry.weightedAvgPriceRial > 0) {
+          return entry.weightedAvgPriceRial;
+        }
+      }
+      return Number(raw.price || 0);
+    },
+    [samanPriceSourceMode, samanMonthlyItemPriceMap]
+  );
   const [showAllocationTableModal, setShowAllocationTableModal] = useState(false);
   const [allocationModalTab, setAllocationModalTab] = useState<'departmental' | 'summary'>('departmental');
   const [allocationSearchQuery, setAllocationSearchQuery] = useState('');
@@ -2481,6 +2546,19 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
   }, [rawItems]);
 
   const getPurchasedBaseCost = React.useCallback((p: Product): number => {
+    // 0. When Saman monthly approved price mode is active, prioritize monthly weighted-average / carry-forward price
+    if (samanPriceSourceMode === 'saman_monthly') {
+      const prodSaman = samanMonthlyProductPriceMap[p.id];
+      if (prodSaman && prodSaman.weightedAvgPriceRial > 0) {
+        return Math.round(prodSaman.weightedAvgPriceRial);
+      }
+      if (p.linkedItemId) {
+        const linkedSaman = samanMonthlyItemPriceMap[p.linkedItemId];
+        if (linkedSaman && linkedSaman.weightedAvgPriceRial > 0) {
+          return Math.round(linkedSaman.weightedAvgPriceRial);
+        }
+      }
+    }
     // 1. Direct 1:1 link to catalog Item always takes live catalog purchase price for resale products
     if (p.linkedItemId) {
       const linkedRaw = rawItemById[p.linkedItemId];
@@ -2496,12 +2574,15 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
     const accKey = p.accountId ? normalizeAccountingCode(p.accountId) : '';
     const codeKey = p.code ? normalizeAccountingCode(p.code) : '';
     const matchedRaw = (accKey && rawItemByLookupKey[accKey]) || (codeKey && rawItemByLookupKey[codeKey]);
-    if (matchedRaw && Number.isFinite(Number(matchedRaw.price)) && Number(matchedRaw.price) > 0) {
-      return Math.round(Number(matchedRaw.price));
+    if (matchedRaw) {
+      const eff = resolveEffectiveRawPrice(matchedRaw);
+      if (Number.isFinite(eff) && eff > 0) {
+        return Math.round(eff);
+      }
     }
     const fallback = Number(p.cogsPrice);
     return Number.isFinite(fallback) ? Math.max(0, Math.round(fallback)) : 0;
-  }, [rawItemById, rawItemByLookupKey]);
+  }, [rawItemById, rawItemByLookupKey, samanPriceSourceMode, samanMonthlyProductPriceMap, samanMonthlyItemPriceMap, resolveEffectiveRawPrice]);
 
   // ==========================================
   // REAL-TIME COMPREHENSIVE COGS ESTIMATION MATRIX
@@ -2944,7 +3025,8 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
               const raw = resolved.item;
               const profile = resolveItemCogsProfile(raw, findMaterialConversion(ing.rawMaterialId, raw));
               const factor = safeNum(profile.factor);
-              const unitPrice = factor > 0 ? (safeNum(raw.price) / factor) * profile.wasteMultiplier : 0;
+              const effectivePrice = safeNum(resolveEffectiveRawPrice(raw));
+              const unitPrice = factor > 0 ? (effectivePrice / factor) * profile.wasteMultiplier : 0;
               rawIngSum += ingQty * unitPrice;
             } else if (resolved.wip) {
               const wipProduct = resolved.wip;
@@ -2978,7 +3060,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
     }
 
     return results;
-  }, [products, formulas, resolveMaterialByKey, findMaterialConversion, salesTotalsByProductId, payrollItems, overhead, timeCoefficents, db.monthlyWorkdaySettings, db.productSales, activePeriodId, selectedCogsYear, selectedCogsMonth, departments, allocationLookupByEmpCode, isSharedDeptId, resolveCanonicalCategoryId, resolveProductDepartmentId, getPurchasedBaseCost, getProductSupplyType, recalcTrigger]);
+  }, [products, formulas, resolveMaterialByKey, findMaterialConversion, salesTotalsByProductId, payrollItems, overhead, timeCoefficents, db.monthlyWorkdaySettings, db.productSales, activePeriodId, selectedCogsYear, selectedCogsMonth, departments, allocationLookupByEmpCode, isSharedDeptId, resolveCanonicalCategoryId, resolveProductDepartmentId, getPurchasedBaseCost, getProductSupplyType, resolveEffectiveRawPrice, recalcTrigger]);
 
   // Real-time Profit & Loss analysis directly synced with fullCalculatedCOGSMap
   const productsWithLossAndProfit = useMemo(() => {
@@ -5049,6 +5131,105 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
               </button>
             );
           })}
+        </div>
+
+        {/* Saman Monthly Purchase Price Source Control (Weighted Avg + Transparent Carry-Forward) */}
+        <div className="bg-slate-900/90 border border-indigo-500/25 rounded-2xl p-3.5 space-y-2.5">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
+            <div className="space-y-0.5">
+              <div className="flex flex-wrap items-center gap-2 text-xs font-black text-indigo-200">
+                <span>منبع قیمت خرید مواد اولیه و محصولات خریداری (Saman):</span>
+                <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-indigo-500/15 border border-indigo-500/30 text-indigo-300">
+                  {samanPricesLoading
+                    ? 'در حال بررسی...'
+                    : `${toPersianDigits(String(samanMonthlyPrices.filter((e) => e.sourceMode === 'monthly_weighted_avg').length))} قلم میانگین وزنی همین ماه · ${toPersianDigits(String(samanMonthlyPrices.filter((e) => e.sourceMode === 'carried_forward').length))} قلم انتقال از ماه قبل`}
+                </span>
+              </div>
+              <p className="text-[10.5px] text-slate-400">
+                فقط خریدهای مستقیم تأییدشده Saman (گروه ۲ / کل ۱۱۲ و ۱۱۴) در میانگین وزنی ماهانه محاسبه می‌شوند؛ هزینه‌های گروه ۱۲ و فرمول/سربار/دستمزد/ضایعات بدون تغییر می‌مانند.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="inline-flex rounded-xl border border-slate-700 bg-slate-950 p-0.5 text-[11px] font-bold">
+                <button
+                  type="button"
+                  onClick={() => setSamanPriceSourceMode('saman_monthly')}
+                  className={`px-2.5 py-1 rounded-lg cursor-pointer transition-colors ${
+                    samanPriceSourceMode === 'saman_monthly'
+                      ? 'bg-indigo-600 text-white'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  میانگین وزنی ماهانه Saman
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSamanPriceSourceMode('erp_current')}
+                  className={`px-2.5 py-1 rounded-lg cursor-pointer transition-colors ${
+                    samanPriceSourceMode === 'erp_current'
+                      ? 'bg-slate-700 text-white'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  قیمت جاری ERP
+                </button>
+              </div>
+              {samanMonthlyPrices.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowSamanMonthlyDetails((prev) => !prev)}
+                  className="px-2.5 py-1.5 rounded-xl text-[10.5px] font-bold border border-indigo-500/30 bg-indigo-500/10 text-indigo-300 hover:bg-indigo-500/20 cursor-pointer"
+                >
+                  {showSamanMonthlyDetails ? 'بستن جزئیات قیمت ماه' : 'مشاهده اقلام میانگین ماه و Carry-Forward'}
+                </button>
+              )}
+            </div>
+          </div>
+
+          {showSamanMonthlyDetails && samanMonthlyPrices.length > 0 && (
+            <div className="overflow-x-auto rounded-xl border border-slate-800 bg-slate-950/90 max-h-56 overflow-y-auto">
+              <table className="w-full text-[11px] text-right border-collapse">
+                <thead className="bg-slate-900 text-slate-300 font-bold sticky top-0">
+                  <tr>
+                    <th className="px-2.5 py-1.5 border-b border-slate-800">کالا / محصول</th>
+                    <th className="px-2.5 py-1.5 border-b border-slate-800">قیمت مبنای COGS (ریال)</th>
+                    <th className="px-2.5 py-1.5 border-b border-slate-800">مبنای محاسبه</th>
+                    <th className="px-2.5 py-1.5 border-b border-slate-800">تعداد خرید / آخرین تاریخ</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/80">
+                  {samanMonthlyPrices.map((entry) => {
+                    const labelName =
+                      entry.erpTargetType === 'item'
+                        ? rawItemById[entry.erpTargetId]?.name || entry.erpTargetId
+                        : products.find((pr) => pr.id === entry.erpTargetId)?.name || entry.erpTargetId;
+                    return (
+                      <tr key={`${entry.erpTargetType}:${entry.erpTargetId}`}>
+                        <td className="px-2.5 py-1.5 font-bold text-slate-200">{labelName}</td>
+                        <td className="px-2.5 py-1.5 font-mono font-black text-emerald-400">
+                          {formatWithCommas(entry.weightedAvgPriceRial)} ریال
+                        </td>
+                        <td className="px-2.5 py-1.5">
+                          {entry.sourceMode === 'monthly_weighted_avg' ? (
+                            <span className="inline-flex px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 text-[10px] font-bold">
+                              میانگین وزنی خرید همین ماه
+                            </span>
+                          ) : (
+                            <span className="inline-flex px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 text-[10px] font-bold">
+                              انتقال از ماه قبل (Carry-Forward · {PERSIAN_MONTHS[(entry.sourceJalaliMonth || 1) - 1]} {toPersianDigits(String(entry.sourceJalaliYear || ''))})
+                            </span>
+                          )}
+                        </td>
+                        <td className="px-2.5 py-1.5 text-slate-400 font-mono text-[10px]">
+                          {toPersianDigits(String(entry.purchaseCount))} خرید · {entry.lastPurchaseDateJalali ? toPersianDigits(entry.lastPurchaseDateJalali) : '—'}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
 
         {/* Selected Month Readiness & Summary Banner */}

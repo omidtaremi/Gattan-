@@ -53,6 +53,57 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
   const [sortBy, setSortBy] = useState<'code' | 'name' | 'creditLimit' | 'discount'>('code');
   const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('asc');
 
+  const isPlaceholderOnlineName = (rawName?: string, phone?: string): boolean => {
+    const clean = String(rawName || '').trim();
+    if (!clean || clean.length < 2) return true;
+    const normPhone = String(phone || '').replace(/\D/g, '');
+    const normNameDigits = clean.replace(/\D/g, '');
+    if (normPhone && normNameDigits === normPhone) return true;
+    return clean === 'مشتری فروشگاه آنلاین' || clean.startsWith('مشتری آنلاین');
+  };
+
+  // Fallback map of real customer names harvested from production orders & cross-period customer records
+  const resolvedNameByPhone = useMemo(() => {
+    const map = new Map<string, string>();
+    const normalizePhoneKey = (p?: string) => String(p || '').replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d))).replace(/\D/g, '').replace(/^98/, '0');
+    for (const c of db.customers || []) {
+      const k = normalizePhoneKey(c.phone || c.tel);
+      if (!k || map.has(k)) continue;
+      if (!isPlaceholderOnlineName(c.name, c.phone)) {
+        map.set(k, c.name.trim());
+      } else if (!isPlaceholderOnlineName(c.contactPerson, c.phone)) {
+        map.set(k, String(c.contactPerson || '').trim());
+      } else if (Array.isArray(c.addresses)) {
+        const rec = c.addresses.find((a) => !isPlaceholderOnlineName(a.receiverName, c.phone));
+        if (rec?.receiverName) map.set(k, rec.receiverName.trim());
+      }
+    }
+    for (const po of db.customerProductionOrders || []) {
+      const k = normalizePhoneKey(po.customerPhone);
+      if (!k || map.has(k)) continue;
+      if (!isPlaceholderOnlineName(po.customerName, po.customerPhone)) {
+        map.set(k, String(po.customerName || '').trim());
+      }
+    }
+    return map;
+  }, [db.customers, db.customerProductionOrders]);
+
+  const getCustomerDisplayName = (c: Customer): string => {
+    if (!isPlaceholderOnlineName(c.name, c.phone)) return c.name;
+    const k = String(c.phone || c.tel || '')
+      .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+      .replace(/\D/g, '')
+      .replace(/^98/, '0');
+    const resolved = k ? resolvedNameByPhone.get(k) : undefined;
+    if (resolved) return resolved;
+    if (!isPlaceholderOnlineName(c.contactPerson, c.phone)) return String(c.contactPerson || '').trim();
+    if (Array.isArray(c.addresses)) {
+      const rec = c.addresses.find((a) => !isPlaceholderOnlineName(a.receiverName, c.phone));
+      if (rec?.receiverName) return rec.receiverName.trim();
+    }
+    return c.name || c.phone || 'مشتری بدون نام';
+  };
+
   const resolveCustomerSource = (c: Customer): CustomerChannelSource => {
     if (c.customerSource === 'online_store' || c.customerSource === 'in_store' || c.customerSource === 'both') {
       return c.customerSource;
@@ -179,6 +230,7 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
         // Search
         if (searchQuery) {
           const matches = 
+            matchPersianString(getCustomerDisplayName(c), searchQuery) ||
             matchPersianString(c.name, searchQuery) ||
             matchPersianString(c.code, searchQuery) ||
             matchPersianString(c.phone, searchQuery) ||
@@ -509,7 +561,9 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
     });
     setFormData({
       ...cust,
+      name: getCustomerDisplayName(cust),
       customerSource: resolvedSource,
+      gender: cust.gender || '',
       birthdayJalali: cust.birthdayJalali || '',
       marketingSmsOptIn: Boolean(cust.marketingSmsOptIn),
       mobileVerified: Boolean(cust.mobileVerified),
@@ -545,6 +599,7 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
       name: '',
       type: 'حقیقی',
       customerSource: 'in_store',
+      gender: '',
       categoryId: categories[0]?.id || '',
       contactPerson: '',
       nationalId: '',
@@ -614,6 +669,7 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
           : false,
       mobileVerified: Boolean(formData.mobileVerified ?? (isEdit ? editingCustomer.mobileVerified : false)),
       verifiedAt: formData.verifiedAt || (isEdit ? editingCustomer.verifiedAt : undefined),
+      gender: formData.gender || '',
       birthdayJalali: (formData.birthdayJalali || '').trim(),
       marketingSmsOptIn: Boolean(formData.marketingSmsOptIn),
       defaultBranchId: formData.defaultBranchId || (isEdit ? editingCustomer.defaultBranchId : undefined),
@@ -1240,7 +1296,12 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
                               {cust.type === 'حقوقی' && <Building2 className="h-3.5 w-3.5 text-cyan-400 shrink-0" />}
                               {cust.type === 'سازمانی' && <Briefcase className="h-3.5 w-3.5 text-indigo-400 shrink-0" />}
                               {cust.type === 'حقیقی' && <Users className="h-3.5 w-3.5 text-emerald-400 shrink-0" />}
-                              <span>{cust.name}</span>
+                              <span>{getCustomerDisplayName(cust)}</span>
+                              {cust.gender && (
+                                <span className="px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 text-[9.5px] font-bold text-slate-300">
+                                  {cust.gender === 'مرد' ? 'آقا' : 'خانم'}
+                                </span>
+                              )}
                             </div>
                             {cust.accountingCode && (
                               <div className="text-[10px] text-slate-500 font-mono mt-1">
@@ -1558,6 +1619,20 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
                     placeholder="مثال: آقای مهندس رضایی"
                     className="w-full px-3 py-2 bg-slate-900 border border-slate-800 rounded-xl text-xs text-slate-200 focus:outline-none focus:border-rose-500"
                   />
+                </div>
+
+                {/* Gender */}
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-300 mb-1.5">جنسیت</label>
+                  <select
+                    value={formData.gender || ''}
+                    onChange={(e) => setFormData({ ...formData, gender: e.target.value as any })}
+                    className="w-full px-3 py-2 bg-slate-900 border border-slate-800 rounded-xl text-xs font-bold text-slate-200 focus:outline-none focus:border-rose-500 cursor-pointer"
+                  >
+                    <option value="">نامشخص</option>
+                    <option value="زن">خانم (زن)</option>
+                    <option value="مرد">آقا (مرد)</option>
+                  </select>
                 </div>
 
                 {/* Jalali Birthday */}
@@ -2507,6 +2582,13 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
                       </span>
                     )}
                   </div>
+                </div>
+
+                <div>
+                  <span className="text-slate-500 block text-[10px]">جنسیت:</span>
+                  <span className="font-bold text-slate-200">
+                    {viewingCustomer.gender === 'مرد' ? 'آقا (مرد)' : viewingCustomer.gender === 'زن' ? 'خانم (زن)' : '-'}
+                  </span>
                 </div>
 
                 <div>

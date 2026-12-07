@@ -111,9 +111,11 @@ export const ShopCustomerAccountModal: React.FC<ShopCustomerAccountModalProps> =
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
+  const [isExistingMobile, setIsExistingMobile] = useState(false);
 
   // Profile fields
   const [fullName, setFullName] = useState('');
+  const [gender, setGender] = useState<'مرد' | 'زن' | ''>('');
   const [bYear, setBYear] = useState('');
   const [bMonth, setBMonth] = useState('');
   const [bDay, setBDay] = useState('');
@@ -148,6 +150,7 @@ export const ShopCustomerAccountModal: React.FC<ShopCustomerAccountModalProps> =
   useEffect(() => {
     if (customer) {
       setFullName(customer.fullName || '');
+      setGender(customer.gender === 'مرد' || customer.gender === 'زن' ? customer.gender : '');
       const parts = splitJalali(customer.birthdayJalali);
       setBYear(parts.y);
       setBMonth(parts.m);
@@ -158,6 +161,7 @@ export const ShopCustomerAccountModal: React.FC<ShopCustomerAccountModalProps> =
       }
     } else {
       setAuthStep('mobile');
+      setIsExistingMobile(false);
     }
   }, [customer, open]);
 
@@ -198,6 +202,7 @@ export const ShopCustomerAccountModal: React.FC<ShopCustomerAccountModalProps> =
       setOtpCooldown(res.cooldownSeconds || 45);
       setSmsMode(res.smsMode);
       setDemoOtpCode(res.demoOtpCode || null);
+      setIsExistingMobile(Boolean(res.isExistingCustomer));
       setOtpInput('');
       setAuthStep('otp');
     } catch (err: any) {
@@ -227,8 +232,10 @@ export const ShopCustomerAccountModal: React.FC<ShopCustomerAccountModalProps> =
       });
       onAuthChange(res.customer);
       setDemoOtpCode(null);
-      if (res.needsProfileCompletion || !res.customer.birthdayJalali) {
+      // Existing registered customers sign straight into their account without re-registering
+      if (res.needsProfileCompletion) {
         setFullName(res.customer.fullName || '');
+        setGender(res.customer.gender === 'مرد' || res.customer.gender === 'زن' ? res.customer.gender : '');
         const parts = splitJalali(res.customer.birthdayJalali);
         setBYear(parts.y);
         setBMonth(parts.m);
@@ -252,8 +259,12 @@ export const ShopCustomerAccountModal: React.FC<ShopCustomerAccountModalProps> =
       setError('لطفاً نام و نام خانوادگی خود را وارد کنید.');
       return;
     }
+    if (closeAfter && !gender) {
+      setError('لطفاً جنسیت خود را انتخاب کنید.');
+      return;
+    }
     const birthdayJalali = joinJalali(bYear, bMonth, bDay);
-    if (!birthdayJalali) {
+    if (closeAfter && !birthdayJalali) {
       setError('لطفاً تاریخ تولد خود را (روز، ماه و سال شمسی) انتخاب کنید.');
       return;
     }
@@ -261,7 +272,8 @@ export const ShopCustomerAccountModal: React.FC<ShopCustomerAccountModalProps> =
     try {
       const res = await updateShopCustomerProfileApi({
         fullName: fullName.trim(),
-        birthdayJalali,
+        gender,
+        ...(birthdayJalali ? { birthdayJalali } : {}),
         defaultBranchId: branchId,
         marketingSmsOptIn: marketingOptIn,
         branchId,
@@ -475,6 +487,11 @@ export const ShopCustomerAccountModal: React.FC<ShopCustomerAccountModalProps> =
                     ویرایش شماره
                   </button>
                 </div>
+                {isExistingMobile && (
+                  <p className="text-[11px] text-emerald-800 font-bold pt-1">
+                    این شماره قبلاً ثبت شده است؛ پس از ورود کد پیامکی مستقیماً وارد حساب کاربری خود می‌شوید.
+                  </p>
+                )}
                 {smsMode === 'test_unconfigured' && demoOtpCode && (
                   <div className="mt-2 pt-2 border-t border-[#DFC8AB] flex items-center justify-between gap-2">
                     <span className="text-[11px] text-[#7A4B24]">
@@ -554,6 +571,29 @@ export const ShopCustomerAccountModal: React.FC<ShopCustomerAccountModalProps> =
                   placeholder="مثلاً: سارا محمدی"
                   className="w-full rounded-2xl border border-[#DFCBB3] bg-white px-4 py-3 text-sm focus:outline-none focus:border-[#9E6434]"
                 />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold mb-1.5">جنسیت *</label>
+                <div className="grid grid-cols-2 gap-2.5">
+                  {([
+                    { value: 'زن', label: 'خانم' },
+                    { value: 'مرد', label: 'آقا' },
+                  ] as const).map((opt) => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onClick={() => setGender(opt.value)}
+                      className={`rounded-2xl border py-2.5 text-xs font-bold transition-all cursor-pointer ${
+                        gender === opt.value
+                          ? 'bg-[#24160F] text-[#FAF5EE] border-[#24160F]'
+                          : 'bg-white text-[#4C311E] border-[#DFCBB3] hover:border-[#9E6434]'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
               </div>
 
               <div>
@@ -672,6 +712,28 @@ export const ShopCustomerAccountModal: React.FC<ShopCustomerAccountModalProps> =
                       onChange={(e) => setFullName(e.target.value)}
                       className="w-full rounded-xl border border-[#DFCBB3] bg-white px-3.5 py-2.5 text-sm"
                     />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold mb-1">جنسیت</label>
+                    <div className="grid grid-cols-2 gap-2">
+                      {([
+                        { value: 'زن', label: 'خانم' },
+                        { value: 'مرد', label: 'آقا' },
+                      ] as const).map((opt) => (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          onClick={() => setGender(opt.value)}
+                          className={`rounded-xl border py-2 text-xs font-bold transition-all cursor-pointer ${
+                            gender === opt.value
+                              ? 'bg-[#24160F] text-[#FAF5EE] border-[#24160F]'
+                              : 'bg-white text-[#4C311E] border-[#DFCBB3] hover:border-[#9E6434]'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
                   </div>
                   <div>
                     <label className="block text-xs font-bold mb-1">شماره موبایل (تأییدشده)</label>

@@ -129,12 +129,14 @@ export async function verifyCustomerOtpApi(payload: {
   mobile: string;
   code: string;
   fullName?: string;
+  gender?: 'مرد' | 'زن' | '';
   birthdayJalali?: string;
   defaultBranchId?: string;
   marketingSmsOptIn?: boolean;
 }): Promise<{
   token: string;
   customer: ShopCustomerProfile;
+  isExistingCustomer?: boolean;
   needsProfileCompletion: boolean;
 }> {
   const resp = await fetch('/api/shop/auth/verify-otp', {
@@ -146,6 +148,7 @@ export async function verifyCustomerOtpApi(payload: {
   const data = await parseJsonResponse<{
     token: string;
     customer: ShopCustomerProfile;
+    isExistingCustomer?: boolean;
     needsProfileCompletion: boolean;
   }>(resp);
   if (data.token) setShopCustomerToken(data.token);
@@ -167,6 +170,7 @@ export async function fetchShopCustomerMeApi(): Promise<{
 
 export async function updateShopCustomerProfileApi(payload: {
   fullName?: string;
+  gender?: 'مرد' | 'زن' | '';
   birthdayJalali?: string;
   defaultBranchId?: string;
   savedAddresses?: ShopCustomerAddress[];

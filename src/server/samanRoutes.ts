@@ -1,0 +1,793 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Independent Express Routes for Saman Accounting (.sda) Integration:
+ *  - Windows Agent API: `/api/saman/agent/*` (Installation ID + API Key, HTTPS-only on remote)
+ *  - ERP Management API: `/api/saman/admin/*` (Authenticated ERP users with `saman_accounting` RBAC)
+ *  - ERP Shared Read API: `/api/saman/price-history` & `/api/saman/cogs/monthly-prices`
+ *
+ * Strictly isolated from Sepidar POS (`/api/sepidar*`).
+ */
+
+import type { Express, NextFunction, Request, Response } from 'express';
+import { canAccessTab, isAdminUser } from '../shared/rbac.ts';
+import type { PgUserPublic } from './pgDb.ts';
+import {
+  SAMAN_SOURCE_ID,
+  type SamanAgentRecord,
+  type SamanDateFormatHint,
+  type SamanIngestBatchPayload,
+} from '../shared/samanAccounting.ts';
+import {
+  approveSamanPurchasePrices,
+  authenticateSamanAgent,
+  buildSamanPriceProposals,
+  configureSamanAgentBinding,
+  createSamanAgent,
+  getSamanMonthlyCogsPrices,
+  getSamanOverview,
+  getSamanTransferReadinessPreview,
+  ingestSamanBatch,
+  listSamanAgents,
+  listSamanAuditLogs,
+  listSamanCheckpoints,
+  listSamanPriceHistory,
+  listSamanStagingRecords,
+  logSamanAudit,
+  queueSamanAgentCommand,
+  recordSamanAgentHeartbeat,
+  rotateSamanAgentApiKey,
+  saveSamanEntityMapping,
+  updateSamanStagingStatus,
+} from './samanRepo.ts';
+import { buildSamanAgentZipPackage } from './samanAgentRelease.ts';
+
+interface AuthenticatedRequest extends Request {
+  authUser?: PgUserPublic;
+  authToken?: string;
+  branchId?: string;
+}
+
+interface SamanAgentRequest extends Request {
+  samanAgent?: SamanAgentRecord;
+}
+
+export interface MountSamanRoutesDeps {
+  requireAuth: (req: AuthenticatedRequest, res: Response, next: NextFunction) => Promise<void> | void;
+  requireAdmin: (req: AuthenticatedRequest, res: Response, next: NextFunction) => void;
+  requireBranchAccess: (req: AuthenticatedRequest, res: Response, next: NextFunction) => Promise<void> | void;
+  extractBranchId: (req: Request) => string;
+}
+
+const VALID_DATE_HINTS = new Set<SamanDateFormatHint>([
+  'auto',
+  'jalali_yyyymmdd',
+  'gregorian_yyyymmdd',
+  'ole_serial',
+  'jalali_slash',
+]);
+
+function getClientIp(req: Request): string {
+  const fwd = req.headers['x-forwarded-for'];
+  if (typeof fwd === 'string' && fwd.trim()) {
+    return fwd.split(',')[0].trim().slice(0, 64);
+  }
+  return String(req.socket?.remoteAddress || req.ip || '').slice(0, 64);
+}
+
+function isLocalhostRequest(req: Request): boolean {
+  const host = String(req.hostname || req.headers.host || '').toLowerCase();
+  const ip = String(req.socket?.remoteAddress || req.ip || '');
+  return (
+    host === 'localhost' ||
+    host.startsWith('localhost:') ||
+    host === '127.0.0.1' ||
+    host.startsWith('127.0.0.1:') ||
+    ip === '127.0.0.1' ||
+    ip === '::1' ||
+    ip === '::ffff:127.0.0.1'
+  );
+}
+
+function isSecureTransport(req: Request): boolean {
+  if (req.secure) return true;
+  const proto = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
+  if (proto.split(',')[0].trim() === 'https') return true;
+  return isLocalhostRequest(req);
+}
+
+function extractSamanApiKey(req: Request): string {
+  const authHeader = String(req.headers.authorization || '').trim();
+  if (authHeader.toLowerCase().startsWith('bearer ')) {
+    return authHeader.slice(7).trim();
+  }
+  const direct = req.headers['x-saman-api-key'];
+  return typeof direct === 'string' ? direct.trim() : '';
+}
+
+function requireSamanModuleAccess(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+  const user = req.authUser;
+  if (!user) {
+    res.status(401).json({ ok: false, error: 'احراز هویت الزامی است.' });
+    return;
+  }
+  if (!isAdminUser(user) && !canAccessTab(user, 'saman_accounting')) {
+    res.status(403).json({ ok: false, error: 'دسترسی به ماژول مدیریت اطلاعات Saman برای این کاربر فعال نیست.' });
+    return;
+  }
+  next();
+}
+
+function requireSamanPriceOrCogsRead(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+  const user = req.authUser;
+  if (!user) {
+    res.status(401).json({ ok: false, error: 'احراز هویت الزامی است.' });
+    return;
+  }
+  if (
+    isAdminUser(user) ||
+    canAccessTab(user, 'saman_accounting') ||
+    canAccessTab(user, 'items') ||
+    canAccessTab(user, 'sales') ||
+    canAccessTab(user, 'cogs')
+  ) {
+    next();
+    return;
+  }
+  res.status(403).json({ ok: false, error: 'عدم دسترسی به تاریخچه قیمت خرید Saman.' });
+}
+
+async function requireSamanAgentAuth(
+  req: SamanAgentRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    if (!isSecureTransport(req)) {
+      res.status(400).json({
+        ok: false,
+        error: 'ارتباط عامل ویندوزی Saman فقط از طریق HTTPS مجاز است.',
+      });
+      return;
+    }
+
+    const installationId = String(req.headers['x-saman-installation-id'] || '').trim();
+    const apiKey = extractSamanApiKey(req);
+    if (!installationId || !apiKey) {
+      res.status(401).json({
+        ok: false,
+        error: 'هدرهای احراز هویت عامل Saman (X-Saman-Installation-Id و کلید API) ناقص است.',
+      });
+      return;
+    }
+
+    const agent = await authenticateSamanAgent(installationId, apiKey);
+    if (!agent) {
+      res.status(401).json({
+        ok: false,
+        error: 'شناسه نصب یا کلید API عامل Saman نامعتبر است.',
+      });
+      return;
+    }
+
+    req.samanAgent = agent;
+    next();
+  } catch (err: any) {
+    res.status(500).json({ ok: false, error: err?.message || 'خطا در احراز هویت عامل Saman.' });
+  }
+}
+
+export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void {
+  const { requireAuth, requireBranchAccess, extractBranchId } = deps;
+
+  // ==================== 1. WINDOWS SAMAN AGENT ENDPOINTS (OUTBOUND HTTPS ONLY) ====================
+
+  app.post('/api/saman/agent/heartbeat', requireSamanAgentAuth, async (req: SamanAgentRequest, res: Response) => {
+    try {
+      const agent = req.samanAgent!;
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const updated = await recordSamanAgentHeartbeat({
+        installationId: agent.installationId,
+        sdaFilePath: typeof body.sdaFilePath === 'string' ? body.sdaFilePath : undefined,
+        driverInfo: typeof body.driverInfo === 'string' ? body.driverInfo : undefined,
+        agentVersion: typeof body.agentVersion === 'string' ? body.agentVersion : undefined,
+        machineName: typeof body.machineName === 'string' ? body.machineName : undefined,
+        lastError: body.lastError !== undefined ? (body.lastError ? String(body.lastError) : null) : undefined,
+        ackCommand: Boolean(body.ackCommand),
+      });
+
+      res.json({
+        ok: true,
+        source: SAMAN_SOURCE_ID,
+        agent: {
+          installationId: updated.installationId,
+          label: updated.label,
+          branchConfirmed: updated.branchConfirmed,
+          branchId: updated.branchId,
+          branchName: updated.branchName,
+          periodId: updated.periodId,
+          periodName: updated.periodName,
+          periodStartDate: updated.periodStartDate,
+          periodEndDate: updated.periodEndDate,
+          dateFormatHint: updated.dateFormatHint,
+          isPaused: updated.isPaused,
+          pendingCommand: updated.pendingCommand,
+        },
+      });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err?.message || 'خطا در ثبت heartbeat عامل Saman.' });
+    }
+  });
+
+  app.get('/api/saman/agent/checkpoints', requireSamanAgentAuth, async (req: SamanAgentRequest, res: Response) => {
+    try {
+      const agent = req.samanAgent!;
+      if (!agent.branchConfirmed || !agent.branchId || !agent.periodId) {
+        res.status(409).json({
+          ok: false,
+          error: 'شعبه یا دوره مالی ERP برای این نصب Saman هنوز تأیید نشده است.',
+        });
+        return;
+      }
+      const checkpoints = await listSamanCheckpoints(
+        agent.installationId,
+        agent.branchId,
+        agent.periodId
+      );
+      res.json({
+        ok: true,
+        branchId: agent.branchId,
+        periodId: agent.periodId,
+        checkpoints,
+      });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت checkpoint عامل Saman.' });
+    }
+  });
+
+  app.post('/api/saman/agent/ingest', requireSamanAgentAuth, async (req: SamanAgentRequest, res: Response) => {
+    try {
+      const agent = req.samanAgent!;
+      // SECURITY: Server strictly uses server-bound `agent.branchId` & `agent.periodId`,
+      // NEVER trusts any branchId/periodId provided in request body.
+      if (!agent.branchConfirmed || !agent.branchId) {
+        res.status(409).json({
+          ok: false,
+          error: 'شعبه ERP این نصب Saman هنوز تأیید نشده است؛ تا زمان تأیید در ERP هیچ داده‌ای پذیرفته نمی‌شود.',
+        });
+        return;
+      }
+      if (!agent.periodId) {
+        res.status(409).json({
+          ok: false,
+          error: 'دوره مالی فعال ERP برای این نصب Saman مشخص نشده است.',
+        });
+        return;
+      }
+
+      const payload = (req.body && typeof req.body === 'object' ? req.body : {}) as SamanIngestBatchPayload;
+      if (!Array.isArray(payload.sanad) || !Array.isArray(payload.radif)) {
+        res.status(400).json({
+          ok: false,
+          error: 'ساختار بسته Saman نامعتبر است؛ آرایه‌های sanad و radif الزامی هستند.',
+        });
+        return;
+      }
+
+      const summary = await ingestSamanBatch(agent, payload, `agent:${agent.installationId}`);
+      res.json({ ok: true, source: SAMAN_SOURCE_ID, summary });
+    } catch (err: any) {
+      const msg = err?.message || 'خطا در ذخیره بسته Saman در staging.';
+      const status = msg.includes('تأیید نشده') || msg.includes('در حال اجرا') || msg.includes('توقف') ? 409 : 400;
+      res.status(status).json({ ok: false, error: msg });
+    }
+  });
+
+  // ==================== 2. ERP ADMIN / MANAGEMENT ENDPOINTS ====================
+
+  app.get(
+    '/api/saman/admin/overview',
+    requireAuth,
+    requireBranchAccess,
+    requireSamanModuleAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = extractBranchId(req);
+        const periodId = String(req.query.periodId || '').trim();
+        const data = await getSamanOverview(branchId, periodId);
+        res.json({ ok: true, source: SAMAN_SOURCE_ID, ...data });
+      } catch (err: any) {
+        res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت وضعیت Saman.' });
+      }
+    }
+  );
+
+  app.get(
+    '/api/saman/admin/agents',
+    requireAuth,
+    requireBranchAccess,
+    requireSamanModuleAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = extractBranchId(req);
+        const agents = await listSamanAgents(branchId);
+        res.json({ ok: true, agents });
+      } catch (err: any) {
+        res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت لیست عوامل Saman.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/saman/admin/agents',
+    requireAuth,
+    requireBranchAccess,
+    requireSamanModuleAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const label = String(body.label || '').trim();
+        if (!label) {
+          res.status(400).json({ ok: false, error: 'عنوان نصب عامل Saman الزامی است.' });
+          return;
+        }
+        const hintRaw = String(body.dateFormatHint || 'auto') as SamanDateFormatHint;
+        const dateFormatHint: SamanDateFormatHint = VALID_DATE_HINTS.has(hintRaw) ? hintRaw : 'auto';
+        const result = await createSamanAgent({
+          label,
+          sdaFilePath: typeof body.sdaFilePath === 'string' ? body.sdaFilePath : '',
+          dateFormatHint,
+          actor: req.authUser!,
+        });
+        res.status(201).json({
+          ok: true,
+          agent: result.agent,
+          rawApiKey: result.rawApiKey,
+          notice: 'کلید API فقط همین یک بار نمایش داده می‌شود. آن را با ابزار set-api-key.bat در DPAPI ویندوز ذخیره کنید.',
+        });
+      } catch (err: any) {
+        res.status(500).json({ ok: false, error: err?.message || 'خطا در ایجاد نصب جدید Saman.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/saman/admin/agents/:installationId/rotate-key',
+    requireAuth,
+    requireBranchAccess,
+    requireSamanModuleAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const installationId = String(req.params.installationId || '').trim();
+        if (!installationId) {
+          res.status(400).json({ ok: false, error: 'شناسه نصب نامعتبر است.' });
+          return;
+        }
+        const result = await rotateSamanAgentApiKey(installationId, req.authUser!);
+        res.json({
+          ok: true,
+          agent: result.agent,
+          rawApiKey: result.rawApiKey,
+          notice: 'کلید قبلی باطل شد. کلید جدید را در عامل ویندوزی Saman ثبت کنید.',
+        });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در چرخش کلید API.' });
+      }
+    }
+  );
+
+  app.put(
+    '/api/saman/admin/agents/:installationId/binding',
+    requireAuth,
+    requireBranchAccess,
+    requireSamanModuleAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const installationId = String(req.params.installationId || '').trim();
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const branchId = String(body.branchId || extractBranchId(req)).trim();
+        const periodId = String(body.periodId || '').trim();
+        if (!installationId || !branchId || !periodId) {
+          res.status(400).json({ ok: false, error: 'شناسه نصب، شعبه ERP و دوره مالی الزامی هستند.' });
+          return;
+        }
+        const hintRaw = String(body.dateFormatHint || 'auto') as SamanDateFormatHint;
+        const dateFormatHint: SamanDateFormatHint = VALID_DATE_HINTS.has(hintRaw) ? hintRaw : 'auto';
+
+        const agent = await configureSamanAgentBinding({
+          installationId,
+          label: typeof body.label === 'string' ? body.label : undefined,
+          branchId,
+          branchName: typeof body.branchName === 'string' ? body.branchName : undefined,
+          confirmBranch: Boolean(body.confirmBranch),
+          periodId,
+          periodName: typeof body.periodName === 'string' ? body.periodName : undefined,
+          periodStartDate: typeof body.periodStartDate === 'string' ? body.periodStartDate : null,
+          periodEndDate: typeof body.periodEndDate === 'string' ? body.periodEndDate : null,
+          sdaFilePath: typeof body.sdaFilePath === 'string' ? body.sdaFilePath : undefined,
+          dateFormatHint,
+          actor: req.authUser!,
+        });
+        res.json({ ok: true, agent });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در ذخیره اتصال شعبه و دوره Saman.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/saman/admin/agents/:installationId/command',
+    requireAuth,
+    requireBranchAccess,
+    requireSamanModuleAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const installationId = String(req.params.installationId || '').trim();
+        const cmd = String(req.body?.command || '').trim();
+        if (!['sync_now', 'test_connection', 'pause', 'resume'].includes(cmd)) {
+          res.status(400).json({ ok: false, error: 'فرمان ارسالی نامعتبر است.' });
+          return;
+        }
+        const agent = await queueSamanAgentCommand({
+          installationId,
+          command: cmd as 'sync_now' | 'test_connection' | 'pause' | 'resume',
+          actor: req.authUser!,
+        });
+        res.json({ ok: true, agent });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در ارسال فرمان به عامل Saman.' });
+      }
+    }
+  );
+
+  /**
+   * Safe test-mode ingestion endpoint (for administrators verifying extracted JSON from `.sda`
+   * directly into Saman staging WITHOUT modifying any ERP operational tables).
+   */
+  app.post(
+    '/api/saman/admin/test-ingest',
+    requireAuth,
+    requireBranchAccess,
+    requireSamanModuleAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = extractBranchId(req);
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const installationId = String(body.installationId || '').trim();
+        const agents = await listSamanAgents(branchId);
+        const agent = agents.find((a) => a.installationId === installationId);
+        if (!agent) {
+          res.status(404).json({ ok: false, error: 'نصب عامل Saman مورد نظر یافت نشد.' });
+          return;
+        }
+        const payload = body.payload as SamanIngestBatchPayload;
+        if (!payload || !Array.isArray(payload.sanad) || !Array.isArray(payload.radif)) {
+          res.status(400).json({ ok: false, error: 'داده آزمایشی باید شامل آرایه‌های sanad و radif باشد.' });
+          return;
+        }
+        const fallbackErp = body.fallbackErp && typeof body.fallbackErp === 'object' ? body.fallbackErp : undefined;
+        const summary = await ingestSamanBatch(
+          agent,
+          payload,
+          `test:${req.authUser?.username || 'admin'}`,
+          fallbackErp
+        );
+        res.json({ ok: true, summary });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در اجرای دریافت آزمایشی Saman.' });
+      }
+    }
+  );
+
+  app.get(
+    '/api/saman/admin/staging',
+    requireAuth,
+    requireBranchAccess,
+    requireSamanModuleAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = extractBranchId(req);
+        const rows = await listSamanStagingRecords({
+          branchId,
+          periodId: req.query.periodId ? String(req.query.periodId) : undefined,
+          entityType: req.query.entityType ? String(req.query.entityType) : undefined,
+          status: req.query.status ? String(req.query.status) : undefined,
+          dateFrom: req.query.dateFrom ? String(req.query.dateFrom) : undefined,
+          dateTo: req.query.dateTo ? String(req.query.dateTo) : undefined,
+          jalaliMonth: req.query.jalaliMonth ? Number(req.query.jalaliMonth) : undefined,
+          search: req.query.search ? String(req.query.search) : undefined,
+          onlyUnmatched: req.query.onlyUnmatched === 'true' || req.query.onlyUnmatched === '1',
+          limit: req.query.limit ? Number(req.query.limit) : 400,
+        });
+        res.json({ ok: true, rows });
+      } catch (err: any) {
+        res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت داده‌های staging Saman.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/saman/admin/staging/:id/status',
+    requireAuth,
+    requireBranchAccess,
+    requireSamanModuleAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = extractBranchId(req);
+        const stagingId = Number(req.params.id);
+        const status = String(req.body?.status || '').trim();
+        if (!Number.isFinite(stagingId) || !['approved', 'rejected', 'needs_review'].includes(status)) {
+          res.status(400).json({ ok: false, error: 'شناسه رکورد یا وضعیت درخواستی نامعتبر است.' });
+          return;
+        }
+        const row = await updateSamanStagingStatus({
+          branchId,
+          stagingId,
+          status: status as 'approved' | 'rejected' | 'needs_review',
+          note: typeof req.body?.note === 'string' ? req.body.note : undefined,
+          actor: req.authUser!,
+        });
+        res.json({ ok: true, row });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در تغییر وضعیت رکورد staging.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/saman/admin/mappings',
+    requireAuth,
+    requireBranchAccess,
+    requireSamanModuleAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = extractBranchId(req);
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const samanKind = String(body.samanKind || '').trim();
+        const erpTargetType = String(body.erpTargetType || '').trim();
+        if (
+          !['raw_material', 'purchased_product', 'supplier'].includes(samanKind) ||
+          !['item', 'product', 'supplier'].includes(erpTargetType) ||
+          !body.samanTafsiliId ||
+          !body.erpTargetId
+        ) {
+          res.status(400).json({ ok: false, error: 'اطلاعات تطبیق موجودیت Saman و ERP ناقص است.' });
+          return;
+        }
+        const result = await saveSamanEntityMapping({
+          branchId,
+          samanKind: samanKind as 'raw_material' | 'purchased_product' | 'supplier',
+          samanTafsiliId: String(body.samanTafsiliId),
+          samanCode: body.samanCode ? String(body.samanCode) : undefined,
+          samanName: body.samanName ? String(body.samanName) : undefined,
+          erpTargetType: erpTargetType as 'item' | 'product' | 'supplier',
+          erpTargetId: String(body.erpTargetId),
+          erpTargetName: String(body.erpTargetName || ''),
+          erpAccountCode: body.erpAccountCode ? String(body.erpAccountCode) : undefined,
+          actor: req.authUser!,
+        });
+        res.json({ ok: true, ...result });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در ذخیره تطبیق دستی.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/saman/admin/price-proposals',
+    requireAuth,
+    requireBranchAccess,
+    requireSamanModuleAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = extractBranchId(req);
+        const periodId = String(req.body?.periodId || req.query.periodId || '').trim();
+        if (!periodId) {
+          res.status(400).json({ ok: false, error: 'شناسه دوره مالی الزامی است.' });
+          return;
+        }
+        const fallbackErp =
+          req.body?.fallbackErp && typeof req.body.fallbackErp === 'object'
+            ? req.body.fallbackErp
+            : undefined;
+        const proposals = await buildSamanPriceProposals({
+          branchId,
+          periodId,
+          fallbackErp,
+        });
+        res.json({ ok: true, proposals });
+      } catch (err: any) {
+        res.status(500).json({ ok: false, error: err?.message || 'خطا در تولید پیش‌نمایش تغییر قیمت.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/saman/admin/approve-prices',
+    requireAuth,
+    requireBranchAccess,
+    requireSamanModuleAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = extractBranchId(req);
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const periodId = String(body.periodId || '').trim();
+        const items = Array.isArray(body.items) ? body.items : [];
+        if (!periodId || items.length === 0) {
+          res.status(400).json({ ok: false, error: 'دوره مالی و حداقل یک ردیف برای تأیید قیمت الزامی است.' });
+          return;
+        }
+        const sanitizedItems = items.slice(0, 300).map((it: any) => ({
+          stagingId: Number(it.stagingId),
+          applyToCurrentPrice: Boolean(it.applyToCurrentPrice),
+          allowOlderOverride: Boolean(it.allowOlderOverride),
+          allowAmbiguousOverride: Boolean(it.allowAmbiguousOverride),
+          notes: typeof it.notes === 'string' ? it.notes.slice(0, 300) : undefined,
+        }));
+
+        const result = await approveSamanPurchasePrices({
+          branchId,
+          periodId,
+          items: sanitizedItems,
+          actor: req.authUser!,
+          ipAddress: getClientIp(req),
+          fallbackErp: body.fallbackErp && typeof body.fallbackErp === 'object' ? body.fallbackErp : undefined,
+        });
+        res.json({ ok: true, ...result });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در تأیید و ثبت قیمت‌های خرید.' });
+      }
+    }
+  );
+
+  app.get(
+    '/api/saman/admin/transfer-preview',
+    requireAuth,
+    requireBranchAccess,
+    requireSamanModuleAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = extractBranchId(req);
+        const periodId = String(req.query.periodId || '').trim();
+        const preview = await getSamanTransferReadinessPreview(branchId, periodId);
+        res.json({ ok: true, preview });
+      } catch (err: any) {
+        res.status(500).json({ ok: false, error: err?.message || 'خطا در آماده‌سازی پیش‌نمایش انتقال.' });
+      }
+    }
+  );
+
+  app.get(
+    '/api/saman/admin/logs',
+    requireAuth,
+    requireBranchAccess,
+    requireSamanModuleAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = extractBranchId(req);
+        const limit = req.query.limit ? Number(req.query.limit) : 150;
+        const logs = await listSamanAuditLogs(branchId, limit);
+        res.json({ ok: true, logs });
+      } catch (err: any) {
+        res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت تاریخچه لاگ Saman.' });
+      }
+    }
+  );
+
+  app.get(
+    '/api/saman/admin/agent-package.zip',
+    requireAuth,
+    requireBranchAccess,
+    requireSamanModuleAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const installationId = req.query.installationId ? String(req.query.installationId).trim() : undefined;
+        const sdaFilePath = req.query.sdaFilePath ? String(req.query.sdaFilePath).trim() : undefined;
+        const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+        const host = String(req.headers.host || 'gattan.ir');
+        const erpBaseUrl = `${proto}://${host}`;
+        const zipBuf = buildSamanAgentZipPackage({
+          installationId,
+          erpBaseUrl,
+          sdaFilePath,
+        });
+        if (!zipBuf) {
+          res.status(404).json({ ok: false, error: 'فایل‌های بسته عامل ویندوزی Saman یافت نشدند.' });
+          return;
+        }
+        void logSamanAudit({
+          installationId: installationId || null,
+          branchId: extractBranchId(req),
+          action: 'agent_package_downloaded',
+          actorUsername: req.authUser?.username || 'admin',
+          actorFullName: req.authUser?.fullName || null,
+          status: 'success',
+          message: 'بسته نصب عامل ویندوزی Saman دانلود شد.',
+        }).catch(() => {});
+        res.setHeader('Content-Type', 'application/zip');
+        res.setHeader('Content-Disposition', 'attachment; filename="gatan-saman-agent-windows.zip"');
+        res.setHeader('Content-Length', String(zipBuf.length));
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.status(200).end(zipBuf);
+      } catch (err: any) {
+        res.status(500).json({ ok: false, error: err?.message || 'خطا در ساخت بسته دانلود عامل Saman.' });
+      }
+    }
+  );
+
+  // ==================== 3. ITEM/PRODUCT PRICE HISTORY & MONTHLY COGS ENDPOINTS ====================
+
+  app.get(
+    '/api/saman/price-history',
+    requireAuth,
+    requireBranchAccess,
+    requireSamanPriceOrCogsRead,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = extractBranchId(req);
+        const erpTargetType =
+          req.query.erpTargetType === 'item' || req.query.erpTargetType === 'product'
+            ? req.query.erpTargetType
+            : undefined;
+        const erpTargetId = req.query.erpTargetId ? String(req.query.erpTargetId).trim() : undefined;
+        const periodId = req.query.periodId ? String(req.query.periodId).trim() : undefined;
+        const limit = req.query.limit ? Number(req.query.limit) : 150;
+        const history = await listSamanPriceHistory({
+          branchId,
+          erpTargetType,
+          erpTargetId,
+          periodId,
+          limit,
+        });
+        res.json({ ok: true, source: SAMAN_SOURCE_ID, history });
+      } catch (err: any) {
+        res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت تاریخچه قیمت خرید Saman.' });
+      }
+    }
+  );
+
+  app.get(
+    '/api/saman/cogs/monthly-prices',
+    requireAuth,
+    requireBranchAccess,
+    requireSamanPriceOrCogsRead,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = extractBranchId(req);
+        const periodId = req.query.periodId ? String(req.query.periodId).trim() : undefined;
+        const jalaliYear = Number(req.query.jalaliYear);
+        const jalaliMonth = Number(req.query.jalaliMonth);
+        if (
+          !Number.isFinite(jalaliYear) ||
+          jalaliYear < 1300 ||
+          jalaliYear > 1500 ||
+          !Number.isFinite(jalaliMonth) ||
+          jalaliMonth < 1 ||
+          jalaliMonth > 12
+        ) {
+          res.status(400).json({ ok: false, error: 'سال و ماه شمسی معتبر نیست.' });
+          return;
+        }
+        const prices = await getSamanMonthlyCogsPrices({
+          branchId,
+          periodId,
+          jalaliYear,
+          jalaliMonth,
+        });
+        res.json({
+          ok: true,
+          source: SAMAN_SOURCE_ID,
+          branchId,
+          periodId: periodId || null,
+          jalaliYear,
+          jalaliMonth,
+          prices,
+        });
+      } catch (err: any) {
+        res.status(500).json({ ok: false, error: err?.message || 'خطا در محاسبه میانگین وزنی قیمت ماهانه Saman.' });
+      }
+    }
+  );
+}
