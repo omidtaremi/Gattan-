@@ -26,8 +26,11 @@ import {
   Database,
   Download,
   DownloadCloud,
+  Eye,
   FileSpreadsheet,
+  History,
   KeyRound,
+  LayoutDashboard,
   Link2,
   Pause,
   Play,
@@ -56,6 +59,7 @@ import {
 import { useErpFeedback } from './ui/ToastContext';
 import { toPersianDigits } from '../utils/persianUtils';
 import { SearchableSelect, type SearchableSelectOption } from './SearchableSelect';
+import { SamanDashboardTab } from './SamanDashboardTab';
 import {
   approveSamanPricesApi,
   configureSamanAgentBindingApi,
@@ -63,7 +67,9 @@ import {
   deleteSamanAgentApi,
   downloadSamanAgentZip,
   fetchSamanAuditLogs,
+  fetchSamanDashboard,
   fetchSamanOverview,
+  fetchSamanPriceHistory,
   fetchSamanPriceProposals,
   fetchSamanStagingRows,
   fetchSamanTransferPreview,
@@ -82,18 +88,22 @@ import {
   normalizeSamanAccountingCode,
   type SamanAgentRecord,
   type SamanAuditLogEntry,
+  type SamanDashboardSummary,
   type SamanDateFormatHint,
   type SamanIngestBatchPayload,
+  type SamanPriceHistoryRecord,
   type SamanPriceProposal,
   type SamanStagingRow,
   type SamanStagingStatus,
 } from '../shared/samanAccounting';
 
 type SamanSubTab =
+  | 'dashboard'
   | 'overview'
   | 'matching'
   | 'purchases'
   | 'price_approval'
+  | 'price_history'
   | 'expenses'
   | 'transfer_prep'
   | 'logs';
@@ -158,7 +168,29 @@ const JALALI_MONTH_NAMES = [
 
 function formatRial(value: number | null | undefined): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return '—';
-  return `${toPersianDigits(Math.round(value).toLocaleString('en-US'))} ریال`;
+  const sign = value < 0 ? '-' : '';
+  return `${sign}${toPersianDigits(Math.round(Math.abs(value)).toLocaleString('en-US'))} ریال`;
+}
+
+function downloadSamanCsv(filename: string, headers: string[], rows: Array<Array<string | number | null | undefined>>) {
+  const escapeCell = (val: string | number | null | undefined) => {
+    const str = val === null || val === undefined ? '' : String(val);
+    if (/[",\r\n]/.test(str)) return `"${str.replace(/"/g, '""')}"`;
+    return str;
+  };
+  const csvLines = [headers.map(escapeCell).join(','), ...rows.map((r) => r.map(escapeCell).join(','))];
+  const blob = new Blob(['\uFEFF' + csvLines.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  try {
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  } finally {
+    setTimeout(() => URL.revokeObjectURL(url), 3000);
+  }
 }
 
 function renderRtypeBadge(rtypeRaw: string | null | undefined) {
@@ -191,16 +223,24 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
   onRefreshFromServer,
 }) => {
   const feedback = useErpFeedback();
-  const [subTab, setSubTab] = useState<SamanSubTab>('overview');
+  const [subTab, setSubTab] = useState<SamanSubTab>('dashboard');
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   // Core data states
   const [overview, setOverview] = useState<SamanOverviewResponse | null>(null);
+  const [dashboard, setDashboard] = useState<SamanDashboardSummary | null>(null);
+  const [dashboardMonth, setDashboardMonth] = useState<number>(0);
+  const [dashboardDateFrom, setDashboardDateFrom] = useState('');
+  const [dashboardDateTo, setDashboardDateTo] = useState('');
   const [stagingRows, setStagingRows] = useState<SamanStagingRow[]>([]);
   const [proposals, setProposals] = useState<SamanPriceProposal[]>([]);
+  const [priceHistory, setPriceHistory] = useState<SamanPriceHistoryRecord[]>([]);
+  const [priceHistorySearch, setPriceHistorySearch] = useState('');
   const [transferPreview, setTransferPreview] = useState<SamanTransferPreviewResponse | null>(null);
   const [logs, setLogs] = useState<SamanAuditLogEntry[]>([]);
+  const [detailRow, setDetailRow] = useState<SamanStagingRow | null>(null);
+  const [negativeApproveTarget, setNegativeApproveTarget] = useState<SamanStagingRow | null>(null);
 
   // Agent creation & binding states
   const [newAgentLabel, setNewAgentLabel] = useState('سرور حسابداری Saman شعبه');
@@ -325,7 +365,18 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
       const ov = await fetchSamanOverview(activePeriodId, activeBranchId);
       setOverview(ov);
 
-      if (targetTab === 'matching') {
+      if (targetTab === 'dashboard') {
+        const dash = await fetchSamanDashboard(
+          {
+            periodId: activePeriodId,
+            jalaliMonth: dashboardMonth > 0 ? dashboardMonth : undefined,
+            dateFrom: dashboardDateFrom || undefined,
+            dateTo: dashboardDateTo || undefined,
+          },
+          activeBranchId
+        );
+        setDashboard(dash);
+      } else if (targetTab === 'matching') {
         const rows = await fetchSamanStagingRows(
           { periodId: activePeriodId, entityType: 'purchases_all', onlyUnmatched: true, limit: 400 },
           activeBranchId
@@ -367,12 +418,18 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
         for (const p of list) {
           initialSel[p.stagingId] = {
             selected: p.canAutoApproveCleanly,
-            applyToCurrentPrice: !p.isOlderThanCurrent && p.warnings.length === 0,
+            applyToCurrentPrice: !p.isOlderThanCurrent && !p.isNegativeAmount && p.warnings.length === 0,
             allowOlderOverride: false,
             allowAmbiguousOverride: false,
           };
         }
         setSelectedProposals(initialSel);
+      } else if (targetTab === 'price_history') {
+        const hist = await fetchSamanPriceHistory(
+          { periodId: activePeriodId, limit: 500 },
+          activeBranchId
+        );
+        setPriceHistory(hist);
       } else if (targetTab === 'transfer_prep') {
         const prev = await fetchSamanTransferPreview(activePeriodId, activeBranchId);
         setTransferPreview(prev);
@@ -393,12 +450,18 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
     void loadCurrentTabData(subTab);
   }, [subTab, activeBranchId, activePeriodId]);
 
-  // Trigger reload when purchase/expense filters change
+  // Trigger reload when purchase/expense/dashboard month filters change
   useEffect(() => {
     if (subTab === 'purchases' || subTab === 'expenses') {
       void loadCurrentTabData(subTab);
     }
   }, [purchaseKindFilter, statusFilter, expenseMonthFilter]);
+
+  useEffect(() => {
+    if (subTab === 'dashboard') {
+      void loadCurrentTabData('dashboard');
+    }
+  }, [dashboardMonth]);
 
   const startEditingBinding = (agent: SamanAgentRecord) => {
     const targetPeriod = periods.find((p) => p.id === (agent.periodId || activePeriodId)) || activePeriod;
@@ -934,7 +997,52 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
     [stagingRows]
   );
 
+  const filteredPriceHistory = useMemo(() => {
+    const q = priceHistorySearch.trim().toLowerCase();
+    if (!q) return priceHistory;
+    return priceHistory.filter((h) =>
+      [
+        h.erpTargetName,
+        h.erpAccountId,
+        h.sanadRef,
+        h.sanadCode,
+        h.supplierName,
+        h.supplierCode,
+        h.purchaseDateJalali,
+        h.approvedBy,
+      ]
+        .filter(Boolean)
+        .some((v) => String(v).toLowerCase().includes(q))
+    );
+  }, [priceHistory, priceHistorySearch]);
+
+  const handleApprovePurchaseRow = async (row: SamanStagingRow, confirmedNegative = false) => {
+    if (row.amountRial !== null && row.amountRial < 0 && !confirmedNegative) {
+      setNegativeApproveTarget(row);
+      return;
+    }
+    try {
+      await updateSamanStagingStatusApi(
+        row.id,
+        'approved',
+        confirmedNegative ? 'تأیید صریح مبلغ منفی توسط کاربر' : 'تأیید دستی توسط کاربر',
+        activeBranchId,
+        confirmedNegative
+      );
+      feedback.success(
+        confirmedNegative
+          ? 'ردیف خرید با مبلغ منفی پس از تأیید صریح شما ثبت و تأیید شد.'
+          : 'ردیف خرید با موفقیت تأیید شد.'
+      );
+      setNegativeApproveTarget(null);
+      await loadCurrentTabData('purchases');
+    } catch (err: any) {
+      feedback.error(err?.message || 'خطا در تأیید ردیف.');
+    }
+  };
+
   const tabs: TabOption<SamanSubTab>[] = [
+    { id: 'dashboard', label: 'داشبورد تحلیلی', icon: LayoutDashboard },
     { id: 'overview', label: 'وضعیت اتصال و کنترل سرویس', icon: Activity },
     {
       id: 'matching',
@@ -949,6 +1057,12 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
       count: (overview?.counts.purchasesRaw || 0) + (overview?.counts.purchasesFinished || 0),
     },
     { id: 'price_approval', label: 'تأیید و بروزرسانی قیمت', icon: TrendingUp },
+    {
+      id: 'price_history',
+      label: 'تاریخچه قیمت‌های تأییدشده',
+      icon: History,
+      count: overview?.counts.priceHistoryCount || 0,
+    },
     {
       id: 'expenses',
       label: 'گزارش هزینه‌ها (گروه ۱۲)',
@@ -1042,6 +1156,28 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
           },
         ]}
       />
+
+      {/* ==================== TAB 0: ANALYTICAL DASHBOARD ==================== */}
+      {subTab === 'dashboard' && (
+        <SamanDashboardTab
+          dashboard={dashboard}
+          loading={loading}
+          monthFilter={dashboardMonth}
+          dateFrom={dashboardDateFrom}
+          dateTo={dashboardDateTo}
+          onChangeMonth={(m) => setDashboardMonth(m)}
+          onChangeDateFrom={setDashboardDateFrom}
+          onChangeDateTo={setDashboardDateTo}
+          onApplyFilter={() => void loadCurrentTabData('dashboard')}
+          onResetFilter={() => {
+            setDashboardMonth(0);
+            setDashboardDateFrom('');
+            setDashboardDateTo('');
+            setTimeout(() => void loadCurrentTabData('dashboard'), 0);
+          }}
+          onNavigateTab={(t) => setSubTab(t)}
+        />
+      )}
 
       {/* ==================== TAB 1: OVERVIEW, AGENT & BRANCH/PERIOD BINDING ==================== */}
       {subTab === 'overview' && (
@@ -1811,8 +1947,65 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
               ))}
             </div>
 
-            <div className="text-xs font-black text-emerald-700 dark:text-emerald-400">
-              جمع مبلغ خریدهای معتبر جدول: {formatRial(purchasesTotalRial)}
+            <div className="flex flex-wrap items-center gap-2.5">
+              <div className="text-xs font-black text-emerald-700 dark:text-emerald-400">
+                جمع مبلغ خریدهای معتبر جدول: {formatRial(purchasesTotalRial)}
+              </div>
+              <ErpButton
+                variant="secondary"
+                size="sm"
+                icon={<Download className="w-3.5 h-3.5" />}
+                disabled={stagingRows.length === 0}
+                onClick={() =>
+                  downloadSamanCsv(
+                    `saman-purchases-${activePeriodId}.csv`,
+                    [
+                      'شماره سند',
+                      'ردیف',
+                      'تاریخ شمسی',
+                      'نوع',
+                      'کد تفصیلی کالا',
+                      'نام کالا Saman',
+                      'تطبیق ERP',
+                      'کد تأمین‌کننده (۶)',
+                      'نام تأمین‌کننده (۶)',
+                      'کد نقد/بانک (۰)',
+                      'نام نقد/بانک (۰)',
+                      'کد بدهکاران (۱۳)',
+                      'نام بدهکاران (۱۳)',
+                      'مقدار',
+                      'واحد',
+                      'مبلغ کل (ریال)',
+                      'ماهیت (Rtype)',
+                      'فی خرید (ریال)',
+                      'وضعیت',
+                    ],
+                    stagingRows.map((r) => [
+                      r.sanadRef || r.sanadCode,
+                      r.radifSerial,
+                      r.jalaliDate || r.rawDate || '',
+                      r.entityType === 'purchase_raw_material' ? 'ماده اولیه (112)' : 'محصول آماده (114)',
+                      r.tafsiliCode || '',
+                      r.tafsiliName || '',
+                      r.matchedErpEntityName || '',
+                      r.supplierCode || '',
+                      r.supplierName || '',
+                      r.cashBankCode || '',
+                      r.cashBankName || '',
+                      r.receivableCode || '',
+                      r.receivableName || '',
+                      r.quantity ?? '',
+                      r.unitLabel || '',
+                      r.amountRial ?? '',
+                      getSamanRtypeMeta(r.rtypeRaw).shortLabelFa,
+                      r.unitPriceRial ?? '',
+                      STATUS_META[r.status]?.label || r.status,
+                    ])
+                  )
+                }
+              >
+                خروجی اکسل (CSV)
+              </ErpButton>
             </div>
           </div>
 
@@ -1972,8 +2165,17 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
                           {row.unitLabel && <span className="text-[10px] text-slate-500 mr-1">({row.unitLabel})</span>}
                         </td>
                         <td className="px-3 py-2 whitespace-nowrap font-bold tabular-nums">
-                          <div>{formatRial(row.amountRial)}</div>
-                          <div className="mt-1">{renderRtypeBadge(row.rtypeRaw)}</div>
+                          <div className={row.amountRial !== null && row.amountRial < 0 ? 'text-rose-600 dark:text-rose-400 font-black' : ''}>
+                            {formatRial(row.amountRial)}
+                          </div>
+                          <div className="mt-1 flex flex-wrap items-center gap-1">
+                            {renderRtypeBadge(row.rtypeRaw)}
+                            {row.amountRial !== null && row.amountRial < 0 && (
+                              <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[9px] font-bold bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-500/30">
+                                مبلغ منفی
+                              </span>
+                            )}
+                          </div>
                         </td>
                         <td className="px-3 py-2 whitespace-nowrap font-black text-emerald-700 dark:text-emerald-400 tabular-nums">
                           {formatRial(row.unitPriceRial)}
@@ -1993,19 +2195,42 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
                           )}
                         </td>
                         <td className="px-3 py-2 whitespace-nowrap">
-                          {row.status !== 'rejected' && (
+                          <div className="flex items-center gap-2">
                             <button
                               type="button"
-                              onClick={async () => {
-                                await updateSamanStagingStatusApi(row.id, 'rejected', 'رد دستی توسط کاربر', activeBranchId);
-                                feedback.info('ردیف رد شد.');
-                                await loadCurrentTabData('purchases');
-                              }}
-                              className="text-[10px] font-bold text-rose-600 dark:text-rose-400 hover:underline cursor-pointer"
+                              title="مشاهده جزئیات کامل سند و طرف‌حساب‌ها"
+                              onClick={() => setDetailRow(row)}
+                              className="p-1 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
                             >
-                              رد کردن
+                              <Eye className="w-3.5 h-3.5" />
                             </button>
-                          )}
+                            {row.status !== 'approved' && row.status !== 'transferred' && (
+                              <button
+                                type="button"
+                                onClick={() => void handleApprovePurchaseRow(row, false)}
+                                className={`text-[10px] font-bold hover:underline cursor-pointer ${
+                                  row.amountRial !== null && row.amountRial < 0
+                                    ? 'text-amber-700 dark:text-amber-400'
+                                    : 'text-emerald-700 dark:text-emerald-400'
+                                }`}
+                              >
+                                {row.amountRial !== null && row.amountRial < 0 ? 'تأیید مبلغ منفی' : 'تأیید'}
+                              </button>
+                            )}
+                            {row.status !== 'rejected' && (
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  await updateSamanStagingStatusApi(row.id, 'rejected', 'رد دستی توسط کاربر', activeBranchId);
+                                  feedback.info('ردیف رد شد.');
+                                  await loadCurrentTabData('purchases');
+                                }}
+                                className="text-[10px] font-bold text-rose-600 dark:text-rose-400 hover:underline cursor-pointer"
+                              >
+                                رد کردن
+                              </button>
+                            )}
+                          </div>
                         </td>
                       </tr>
                     );
@@ -2051,12 +2276,35 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
               <table className="w-full text-[11px] text-right border-collapse">
                 <thead className="bg-slate-100 dark:bg-slate-950 text-slate-600 dark:text-slate-300 font-bold">
                   <tr>
-                    <th className="px-2.5 py-2.5 border-b border-slate-200 dark:border-slate-800">انتخاب</th>
+                    <th className="px-2.5 py-2.5 border-b border-slate-200 dark:border-slate-800 text-center">
+                      <input
+                        type="checkbox"
+                        title="انتخاب / لغو انتخاب همه ردیف‌ها"
+                        checked={proposals.length > 0 && selectedProposalList.length === proposals.length}
+                        onChange={(e) => {
+                          const checked = e.target.checked;
+                          setSelectedProposals((prev) => {
+                            const next = { ...prev };
+                            for (const p of proposals) {
+                              const cur = next[p.stagingId] || {
+                                selected: false,
+                                applyToCurrentPrice: !p.isOlderThanCurrent && !p.isNegativeAmount && p.warnings.length === 0,
+                                allowOlderOverride: false,
+                                allowAmbiguousOverride: false,
+                              };
+                              next[p.stagingId] = { ...cur, selected: checked };
+                            }
+                            return next;
+                          });
+                        }}
+                        className="h-4 w-4 rounded text-rose-600 cursor-pointer"
+                      />
+                    </th>
                     <th className="px-2.5 py-2.5 border-b border-slate-200 dark:border-slate-800">کالا / محصول ERP</th>
                     <th className="px-2.5 py-2.5 border-b border-slate-200 dark:border-slate-800">قیمت فعلی ERP</th>
                     <th className="px-2.5 py-2.5 border-b border-slate-200 dark:border-slate-800">قیمت پیشنهادی Saman</th>
                     <th className="px-2.5 py-2.5 border-b border-slate-200 dark:border-slate-800">اختلاف (ریال / ٪)</th>
-                    <th className="px-2.5 py-2.5 border-b border-slate-200 dark:border-slate-800">سند / تاریخ / تأمین‌کننده</th>
+                    <th className="px-2.5 py-2.5 border-b border-slate-200 dark:border-slate-800">سند / تاریخ / طرف‌حساب‌ها</th>
                     <th className="px-2.5 py-2.5 border-b border-slate-200 dark:border-slate-800">نحوه اعمال</th>
                     <th className="px-2.5 py-2.5 border-b border-slate-200 dark:border-slate-800">هشدارها و کنترل‌ها</th>
                   </tr>
@@ -2075,7 +2323,12 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
                         [p.stagingId]: { ...sel, ...patch },
                       }));
                     return (
-                      <tr key={p.stagingId} className="hover:bg-slate-50 dark:hover:bg-slate-950/40">
+                      <tr
+                        key={p.stagingId}
+                        className={`hover:bg-slate-50 dark:hover:bg-slate-950/40 ${
+                          p.isNegativeAmount ? 'bg-rose-50/40 dark:bg-rose-950/15' : ''
+                        }`}
+                      >
                         <td className="px-2.5 py-2 text-center">
                           <input
                             type="checkbox"
@@ -2108,6 +2361,13 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
                           <div className="text-[10px] text-slate-500">
                             مقدار: {toPersianDigits(String(p.quantity))} {p.unitLabel ? `(${p.unitLabel})` : ''}
                           </div>
+                          <div
+                            className={`text-[10px] font-bold ${
+                              p.isNegativeAmount ? 'text-rose-600 dark:text-rose-400' : 'text-slate-500'
+                            }`}
+                          >
+                            مبلغ کل: {formatRial(p.amountRial)}
+                          </div>
                         </td>
                         <td className="px-2.5 py-2 whitespace-nowrap tabular-nums">
                           <span
@@ -2130,7 +2390,10 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
                           )}
                         </td>
                         <td className="px-2.5 py-2 whitespace-nowrap">
-                          <div className="font-bold">{p.sanadRef || `سند ${p.sanadCode}`}</div>
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-bold">{p.sanadRef || `سند ${p.sanadCode}`}</span>
+                            {renderRtypeBadge(p.rtypeRaw)}
+                          </div>
                           <div className="text-[10px] text-slate-500 font-mono">
                             تاریخ: {p.jalaliDate ? toPersianDigits(p.jalaliDate) : 'نامشخص'}
                           </div>
@@ -2184,29 +2447,40 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
                               <span>اجازه بازگشت به سند قدیمی‌تر</span>
                             </label>
                           )}
-                          {p.warnings.length > 0 && (
-                            <label className="flex items-center gap-1.5 text-[10px] text-rose-700 dark:text-rose-400 cursor-pointer">
+                          {(p.warnings.length > 0 || p.isNegativeAmount) && (
+                            <label className="flex items-center gap-1.5 text-[10px] font-bold text-rose-700 dark:text-rose-400 cursor-pointer">
                               <input
                                 type="checkbox"
                                 checked={sel.allowAmbiguousOverride}
                                 onChange={(e) => updateSel({ allowAmbiguousOverride: e.target.checked })}
                                 className="rounded text-rose-600"
                               />
-                              <span>تأیید دستی با وجود هشدار</span>
+                              <span>
+                                {p.isNegativeAmount
+                                  ? 'تأیید صریح مبلغ کل منفی جهت ثبت'
+                                  : 'تأیید دستی با وجود هشدار'}
+                              </span>
                             </label>
                           )}
                         </td>
                         <td className="px-2.5 py-2 max-w-[260px]">
-                          {p.warnings.length === 0 ? (
+                          {p.warnings.length === 0 && !p.isNegativeAmount ? (
                             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25">
                               <CheckCircle2 className="w-3 h-3" /> آماده تأیید
                             </span>
                           ) : (
-                            <ul className="space-y-1 text-[10px] text-amber-800 dark:text-amber-300 list-disc pr-3">
-                              {p.warnings.map((w, idx) => (
-                                <li key={idx}>{w}</li>
-                              ))}
-                            </ul>
+                            <div className="space-y-1">
+                              {p.isNegativeAmount && (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-500/30">
+                                  <AlertTriangle className="w-3 h-3" /> مبلغ کل منفی (نیازمند تأیید صریح)
+                                </span>
+                              )}
+                              <ul className="space-y-1 text-[10px] text-amber-800 dark:text-amber-300 list-disc pr-3">
+                                {p.warnings.map((w, idx) => (
+                                  <li key={idx}>{w}</li>
+                                ))}
+                              </ul>
+                            </div>
                           )}
                         </td>
                       </tr>
@@ -2219,6 +2493,156 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
         </div>
       )}
 
+      {/* ==================== TAB 4.5: APPROVED PRICE HISTORY ==================== */}
+      {subTab === 'price_history' && (
+        <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-black text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                <History className="w-4 h-4 text-indigo-500" />
+                تاریخچه قیمت‌های خرید تأییدشده Saman ({toPersianDigits(String(filteredPriceHistory.length))})
+              </h3>
+              <p className="text-[11px] text-slate-500 mt-0.5">
+                سوابق تغییرناپذیر قیمت‌های خرید تأییدشده در دوره فعال (قابل استفاده در محاسبه میانگین وزنی COGS ماهانه).
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                type="text"
+                value={priceHistorySearch}
+                onChange={(e) => setPriceHistorySearch(e.target.value)}
+                placeholder="جستجو در نام کالا، کد، سند، تأمین‌کننده یا تأییدکننده..."
+                className="px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs w-[260px]"
+              />
+              <ErpButton
+                variant="secondary"
+                size="sm"
+                icon={<Download className="w-3.5 h-3.5" />}
+                disabled={filteredPriceHistory.length === 0}
+                onClick={() =>
+                  downloadSamanCsv(
+                    `saman-price-history-${activePeriodId}.csv`,
+                    [
+                      'تاریخ خرید',
+                      'نوع',
+                      'کالا / محصول ERP',
+                      'کد حسابداری',
+                      'سند مرجع',
+                      'تأمین‌کننده',
+                      'مقدار',
+                      'واحد',
+                      'مبلغ کل (ریال)',
+                      'فی خرید تأییدشده (ریال)',
+                      'اعمال در قیمت جاری',
+                      'تأییدکننده',
+                      'زمان ثبت',
+                    ],
+                    filteredPriceHistory.map((h) => [
+                      h.purchaseDateJalali || '',
+                      h.itemKind === 'raw_material' ? 'ماده اولیه (112)' : 'محصول خریداری (114)',
+                      h.erpTargetName || '',
+                      h.erpAccountId || '',
+                      h.sanadRef || h.sanadCode,
+                      h.supplierName || '',
+                      h.quantity,
+                      h.unitLabel || '',
+                      h.amountRial,
+                      h.unitPriceRial,
+                      h.appliedToCurrentPrice ? 'بله' : 'فقط تاریخچه',
+                      h.approvedBy,
+                      new Date(h.approvedAt).toLocaleString('fa-IR'),
+                    ])
+                  )
+                }
+              >
+                خروجی اکسل (CSV)
+              </ErpButton>
+            </div>
+          </div>
+
+          <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800">
+            <table className="w-full text-[11px] text-right border-collapse">
+              <thead className="bg-slate-100 dark:bg-slate-950 text-slate-600 dark:text-slate-300 font-bold">
+                <tr>
+                  <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">تاریخ خرید</th>
+                  <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">کالا / محصول ERP</th>
+                  <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">سند مرجع</th>
+                  <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">تأمین‌کننده (گروه ۶)</th>
+                  <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">مقدار / مبلغ کل</th>
+                  <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">فی خرید تأییدشده</th>
+                  <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">اعمال قیمت جاری</th>
+                  <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">تأییدکننده / زمان</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                {filteredPriceHistory.length === 0 ? (
+                  <tr>
+                    <td colSpan={8} className="text-center py-8 text-slate-500">
+                      هنوز قیمت خریدی در تاریخچه دوره فعال تأیید و ثبت نشده است.
+                    </td>
+                  </tr>
+                ) : (
+                  filteredPriceHistory.map((h) => (
+                    <tr key={h.id} className="hover:bg-slate-50 dark:hover:bg-slate-950/40">
+                      <td className="px-3 py-2 font-mono font-bold whitespace-nowrap">
+                        {h.purchaseDateJalali ? toPersianDigits(h.purchaseDateJalali) : '—'}
+                      </td>
+                      <td className="px-3 py-2">
+                        <div className="font-bold text-slate-900 dark:text-slate-100">{h.erpTargetName || '—'}</div>
+                        <div className="text-[10px] text-slate-500 font-mono">
+                          {h.itemKind === 'raw_material' ? 'ماده اولیه (۱۱۲)' : 'محصول آماده (۱۱۴)'} · کد:{' '}
+                          {toPersianDigits(h.erpAccountId || '—')}
+                        </div>
+                      </td>
+                      <td className="px-3 py-2 font-mono whitespace-nowrap">
+                        {h.sanadRef || `سند ${toPersianDigits(h.sanadCode)}`}
+                        <div className="text-[10px] text-slate-500">ردیف: {toPersianDigits(h.radifSerial)}</div>
+                      </td>
+                      <td className="px-3 py-2">
+                        <div className="font-bold">{h.supplierName || '—'}</div>
+                        {h.supplierCode && (
+                          <div className="text-[10px] text-slate-500 font-mono">
+                            کد: {toPersianDigits(h.supplierCode)}
+                          </div>
+                        )}
+                      </td>
+                      <td className="px-3 py-2 whitespace-nowrap tabular-nums">
+                        <div>
+                          {toPersianDigits(String(h.quantity))} {h.unitLabel ? `(${h.unitLabel})` : ''}
+                        </div>
+                        <div className={`text-[10px] font-bold ${h.amountRial < 0 ? 'text-rose-600' : 'text-slate-500'}`}>
+                          {formatRial(h.amountRial)}
+                        </div>
+                      </td>
+                      <td className="px-3 py-2 whitespace-nowrap font-black text-emerald-700 dark:text-emerald-400 tabular-nums">
+                        {formatRial(h.unitPriceRial)}
+                      </td>
+                      <td className="px-3 py-2 whitespace-nowrap">
+                        <span
+                          className={`inline-flex px-2 py-0.5 rounded-md text-[10px] font-bold border ${
+                            h.appliedToCurrentPrice
+                              ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30'
+                              : 'bg-slate-500/15 text-slate-700 dark:text-slate-300 border-slate-500/30'
+                          }`}
+                        >
+                          {h.appliedToCurrentPrice ? 'اعمال در قیمت جاری' : 'فقط تاریخچه'}
+                        </span>
+                      </td>
+                      <td className="px-3 py-2 whitespace-nowrap">
+                        <div className="font-bold">{h.approvedBy}</div>
+                        <div className="text-[10px] text-slate-500 font-mono">
+                          {new Date(h.approvedAt).toLocaleString('fa-IR')}
+                        </div>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
       {/* ==================== TAB 5: SEPARATE EXPENSE REPORT (GOROOH = 12) ==================== */}
       {subTab === 'expenses' && (
         <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5 space-y-4">
@@ -2226,9 +2650,37 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
             <span>
               <strong>گزارش جداگانه هزینه‌ها (گروه ۱۲):</strong> این مبالغ صرفاً جهت گزارش‌گیری مالی و کنترلی هستند و <strong>هرگز</strong> به قیمت خرید کالا یا بهای تمام‌شده (COGS) اضافه نمی‌شوند.
             </span>
-            <strong className="text-sm text-rose-700 dark:text-rose-400">
-              جمع هزینه‌های فیلترشده: {formatRial(expensesTotalRial)}
-            </strong>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <strong className="text-sm text-rose-700 dark:text-rose-400">
+                جمع هزینه‌های فیلترشده: {formatRial(expensesTotalRial)}
+              </strong>
+              <ErpButton
+                variant="secondary"
+                size="sm"
+                icon={<Download className="w-3.5 h-3.5" />}
+                disabled={stagingRows.length === 0}
+                onClick={() =>
+                  downloadSamanCsv(
+                    `saman-expenses-${activePeriodId}.csv`,
+                    ['تاریخ', 'سند', 'ردیف', 'گروه/کل/معین', 'کد تفصیلی', 'عنوان هزینه', 'شرح سند', 'مبلغ (ریال)', 'ماهیت', 'وضعیت'],
+                    stagingRows.map((r) => [
+                      r.jalaliDate || r.rawDate || '',
+                      r.sanadRef || r.sanadCode,
+                      r.radifSerial,
+                      `12/${r.kol ?? ''}/${r.moin ?? ''}`,
+                      r.tafsiliCode || '',
+                      r.tafsiliName || '',
+                      r.sharh || '',
+                      r.amountRial ?? '',
+                      getSamanRtypeMeta(r.rtypeRaw).shortLabelFa,
+                      STATUS_META[r.status]?.label || r.status,
+                    ])
+                  )
+                }
+              >
+                خروجی اکسل (CSV)
+              </ErpButton>
+            </div>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
@@ -2283,12 +2735,13 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
                   <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">شرح سند</th>
                   <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">مبلغ هزینه (ریال)</th>
                   <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">وضعیت</th>
+                  <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">عملیات</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
                 {stagingRows.length === 0 ? (
                   <tr>
-                    <td colSpan={7} className="text-center py-8 text-slate-500">
+                    <td colSpan={8} className="text-center py-8 text-slate-500">
                       رکورد هزینه‌ای (گروه ۱۲) با فیلتر فعلی یافت نشد.
                     </td>
                   </tr>
@@ -2322,6 +2775,44 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
                           <span className={`inline-flex px-2 py-0.5 rounded-md text-[10px] font-bold border ${st.className}`}>
                             {st.label}
                           </span>
+                        </td>
+                        <td className="px-3 py-2 whitespace-nowrap">
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              title="مشاهده جزئیات کامل هزینه"
+                              onClick={() => setDetailRow(row)}
+                              className="p-1 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                            >
+                              <Eye className="w-3.5 h-3.5" />
+                            </button>
+                            {row.status !== 'approved' && (
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  await updateSamanStagingStatusApi(row.id, 'approved', 'تأیید دستی هزینه', activeBranchId);
+                                  feedback.success('ردیف هزینه تأیید شد.');
+                                  await loadCurrentTabData('expenses');
+                                }}
+                                className="text-[10px] font-bold text-emerald-700 dark:text-emerald-400 hover:underline cursor-pointer"
+                              >
+                                تأیید
+                              </button>
+                            )}
+                            {row.status !== 'rejected' && (
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  await updateSamanStagingStatusApi(row.id, 'rejected', 'رد دستی هزینه', activeBranchId);
+                                  feedback.info('ردیف هزینه رد شد.');
+                                  await loadCurrentTabData('expenses');
+                                }}
+                                className="text-[10px] font-bold text-rose-600 dark:text-rose-400 hover:underline cursor-pointer"
+                              >
+                                رد کردن
+                              </button>
+                            )}
+                          </div>
                         </td>
                       </tr>
                     );
@@ -2522,6 +3013,129 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
             <li>روی سیستم ویندوز نیز در صورت نیاز فایل <span className="font-mono">uninstall-service.bat</span> را اجرا کنید.</li>
           </ul>
         </div>
+      </UnifiedModal>
+
+      {/* ==================== EXPLICIT NEGATIVE AMOUNT APPROVAL MODAL ==================== */}
+      <UnifiedModal
+        open={Boolean(negativeApproveTarget)}
+        onClose={() => setNegativeApproveTarget(null)}
+        title="تأیید صریح ردیف خرید با مبلغ کل منفی"
+        subtitle={
+          negativeApproveTarget
+            ? `${negativeApproveTarget.tafsiliName || 'کالا'} · ${negativeApproveTarget.sanadRef || `سند ${negativeApproveTarget.sanadCode}`}`
+            : ''
+        }
+        icon={<AlertTriangle className="w-5 h-5 text-amber-500" />}
+        onSave={() => {
+          if (negativeApproveTarget) void handleApprovePurchaseRow(negativeApproveTarget, true);
+        }}
+        saveLabel="تأیید صریح و ثبت وضعیت تأییدشده"
+      >
+        {negativeApproveTarget && (
+          <div className="space-y-3 text-xs leading-6 text-slate-700 dark:text-slate-300">
+            <div className="rounded-xl border border-rose-200 dark:border-rose-800/60 bg-rose-50 dark:bg-rose-950/40 p-3 space-y-1">
+              <div className="font-black text-rose-800 dark:text-rose-200">
+                مبلغ کل این ردیف خرید منفی است: {formatRial(negativeApproveTarget.amountRial)}
+              </div>
+              <div className="text-[11px] text-rose-700 dark:text-rose-300">
+                ردیف‌های با مبلغ کل منفی بدون تأیید صریح کاربر ثبت نمی‌شوند. آیا از صحت این سند و تأیید آن اطمینان دارید؟
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-2 text-[11px]">
+              <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                <div className="text-slate-500">تاریخ سند</div>
+                <div className="font-mono font-bold mt-0.5">
+                  {negativeApproveTarget.jalaliDate ? toPersianDigits(negativeApproveTarget.jalaliDate) : '—'}
+                </div>
+              </div>
+              <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                <div className="text-slate-500">مقدار / فی محاسبه‌شده</div>
+                <div className="font-bold mt-0.5">
+                  {toPersianDigits(String(negativeApproveTarget.quantity ?? '—'))} · {formatRial(negativeApproveTarget.unitPriceRial)}
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+      </UnifiedModal>
+
+      {/* ==================== ROW DETAIL INSPECTION MODAL ==================== */}
+      <UnifiedModal
+        open={Boolean(detailRow)}
+        onClose={() => setDetailRow(null)}
+        title="جزئیات کامل ردیف حسابداری Saman"
+        subtitle={
+          detailRow
+            ? `${detailRow.sanadRef || `سند ${detailRow.sanadCode}`} · ردیف ${toPersianDigits(detailRow.radifSerial)}`
+            : ''
+        }
+        icon={<Eye className="w-5 h-5" />}
+      >
+        {detailRow && (
+          <div className="space-y-4 text-xs">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                <div className="text-[10px] text-slate-500">کالا / تفصیلی حسابداری Saman</div>
+                <div className="font-black text-slate-900 dark:text-slate-100 mt-0.5">
+                  {detailRow.tafsiliName || '—'}
+                </div>
+                <div className="text-[10px] font-mono text-slate-500 mt-0.5">
+                  گروه {toPersianDigits(String(detailRow.gorooh ?? '—'))} / کل {toPersianDigits(String(detailRow.kol ?? '—'))} / معین {toPersianDigits(String(detailRow.moin ?? '—'))} · کد تفصیلی: {toPersianDigits(detailRow.tafsiliCode || '—')}
+                </div>
+              </div>
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                <div className="text-[10px] text-slate-500">تطبیق ERP</div>
+                <div className="font-black text-emerald-700 dark:text-emerald-400 mt-0.5">
+                  {detailRow.matchedErpEntityName || 'تطبیق‌نشده'}
+                </div>
+                <div className="text-[10px] text-slate-500 mt-0.5">
+                  تاریخ: <span className="font-mono">{detailRow.jalaliDate ? toPersianDigits(detailRow.jalaliDate) : detailRow.rawDate || '—'}</span> · ماهیت: {getSamanRtypeMeta(detailRow.rtypeRaw).labelFa}
+                </div>
+              </div>
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                <div className="text-[10px] text-slate-500">مقدار / مبلغ کل / فی واحد</div>
+                <div className="font-black mt-0.5 tabular-nums">
+                  {formatRial(detailRow.amountRial)}
+                </div>
+                <div className="text-[10px] text-slate-500 mt-0.5">
+                  مقدار: {detailRow.quantity !== null ? toPersianDigits(String(detailRow.quantity)) : '—'}{' '}
+                  {detailRow.unitLabel ? `(${detailRow.unitLabel})` : ''} · فی: {formatRial(detailRow.unitPriceRial)}
+                </div>
+              </div>
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                <div className="text-[10px] text-slate-500">طرف‌حساب‌های هم‌سند (radif.Code)</div>
+                <div className="space-y-0.5 mt-0.5 text-[11px]">
+                  <div>
+                    <strong>تأمین‌کننده (۶):</strong> {detailRow.supplierName || '—'}{' '}
+                    {detailRow.supplierCode ? <span className="font-mono text-slate-500">({toPersianDigits(detailRow.supplierCode)})</span> : null}
+                  </div>
+                  <div>
+                    <strong>نقد و بانک (۰):</strong> {detailRow.cashBankName || '—'}{' '}
+                    {detailRow.cashBankCode ? <span className="font-mono text-sky-600">({toPersianDigits(detailRow.cashBankCode)})</span> : null}
+                  </div>
+                  <div>
+                    <strong>بدهکاران (۱۳):</strong> {detailRow.receivableName || '—'}{' '}
+                    {detailRow.receivableCode ? <span className="font-mono text-violet-600">({toPersianDigits(detailRow.receivableCode)})</span> : null}
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+              <div className="text-[10px] text-slate-500">شرح سند (Sharh)</div>
+              <div className="mt-1 text-slate-800 dark:text-slate-200 leading-6">{detailRow.sharh || '—'}</div>
+            </div>
+            {detailRow.reviewReasons.length > 0 && (
+              <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60">
+                <div className="text-[11px] font-black text-amber-900 dark:text-amber-200 mb-1">یادداشت‌ها و هشدارهای بررسی</div>
+                <ul className="list-disc pr-4 space-y-0.5 text-[11px] text-amber-800 dark:text-amber-300">
+                  {detailRow.reviewReasons.map((rsn, idx) => (
+                    <li key={idx}>{rsn}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </div>
+        )}
       </UnifiedModal>
     </div>
   );

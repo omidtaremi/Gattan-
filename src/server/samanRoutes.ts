@@ -27,6 +27,7 @@ import {
   confirmSamanAgentBindingFromWizard,
   createSamanAgent,
   deleteSamanAgent,
+  getSamanDashboardSummary,
   getSamanMonthlyCogsPrices,
   getSamanOverview,
   getSamanTransferReadinessPreview,
@@ -682,11 +683,38 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
           stagingId,
           status: status as 'approved' | 'rejected' | 'needs_review',
           note: typeof req.body?.note === 'string' ? req.body.note : undefined,
+          confirmNegativeAmount: Boolean(req.body?.confirmNegativeAmount),
           actor: req.authUser!,
         });
         res.json({ ok: true, row });
       } catch (err: any) {
         res.status(400).json({ ok: false, error: err?.message || 'خطا در تغییر وضعیت رکورد staging.' });
+      }
+    }
+  );
+
+  app.get(
+    '/api/saman/admin/dashboard',
+    requireAuth,
+    requireBranchAccess,
+    requireSamanModuleAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = extractBranchId(req);
+        const periodId = String(req.query.periodId || '').trim();
+        const jalaliMonth = req.query.jalaliMonth ? Number(req.query.jalaliMonth) : undefined;
+        const dateFrom = req.query.dateFrom ? String(req.query.dateFrom).trim() : undefined;
+        const dateTo = req.query.dateTo ? String(req.query.dateTo).trim() : undefined;
+        const dashboard = await getSamanDashboardSummary({
+          branchId,
+          periodId,
+          jalaliMonth: jalaliMonth && Number.isFinite(jalaliMonth) ? jalaliMonth : undefined,
+          dateFrom,
+          dateTo,
+        });
+        res.json({ ok: true, dashboard });
+      } catch (err: any) {
+        res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت داده‌های داشبورد تحلیلی Saman.' });
       }
     }
   );

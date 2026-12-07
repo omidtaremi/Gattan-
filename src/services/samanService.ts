@@ -11,6 +11,7 @@ import type {
   SamanAgentRecord,
   SamanAgentReleaseInfo,
   SamanAuditLogEntry,
+  SamanDashboardSummary,
   SamanDateFormatHint,
   SamanIngestBatchPayload,
   SamanMonthlyCogsPriceEntry,
@@ -192,6 +193,30 @@ export async function fetchSamanOverview(
   return samanFetch<SamanOverviewResponse>(`/api/saman/admin/overview?${qs.toString()}`, {}, branchId);
 }
 
+export async function fetchSamanDashboard(
+  params: {
+    periodId: string;
+    jalaliMonth?: number;
+    dateFrom?: string;
+    dateTo?: string;
+  },
+  branchId?: string
+): Promise<SamanDashboardSummary> {
+  const qs = new URLSearchParams();
+  if (params.periodId) qs.set('periodId', params.periodId);
+  if (params.jalaliMonth && params.jalaliMonth >= 1 && params.jalaliMonth <= 12) {
+    qs.set('jalaliMonth', String(params.jalaliMonth));
+  }
+  if (params.dateFrom) qs.set('dateFrom', params.dateFrom);
+  if (params.dateTo) qs.set('dateTo', params.dateTo);
+  const res = await samanFetch<{ ok: boolean; dashboard: SamanDashboardSummary }>(
+    `/api/saman/admin/dashboard?${qs.toString()}`,
+    {},
+    branchId
+  );
+  return res.dashboard;
+}
+
 export async function createSamanAgentApi(
   payload: { label: string; sdaFilePath?: string; dateFormatHint?: SamanDateFormatHint },
   branchId?: string
@@ -359,11 +384,12 @@ export async function updateSamanStagingStatusApi(
   stagingId: number,
   status: 'approved' | 'rejected' | 'needs_review',
   note?: string,
-  branchId?: string
+  branchId?: string,
+  confirmNegativeAmount?: boolean
 ): Promise<SamanStagingRow> {
   const res = await samanFetch<{ ok: boolean; row: SamanStagingRow }>(
     `/api/saman/admin/staging/${stagingId}/status`,
-    { method: 'POST', body: JSON.stringify({ status, note }) },
+    { method: 'POST', body: JSON.stringify({ status, note, confirmNegativeAmount: Boolean(confirmNegativeAmount) }) },
     branchId
   );
   return res.row;

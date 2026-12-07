@@ -39,6 +39,7 @@ import {
   parseSamanRadifDate,
   type SamanAgentRecord,
   type SamanAuditLogEntry,
+  type SamanDashboardSummary,
   type SamanDateFormatHint,
   type SamanEntityType,
   type SamanIngestBatchPayload,
@@ -2058,11 +2059,13 @@ export async function ingestSamanBatch(
         if (qty === null || qty <= 0) {
           reviewReasons.push('مقدار خرید (Count) صفر، منفی یا نامعتبر است؛ قیمت واحد محاسبه نشد.');
         }
-        if (amountRial === null || amountRial <= 0) {
-          reviewReasons.push('مبلغ خرید (Sum) صفر، منفی یا نامعتبر است؛ جهت سند نیازمند بررسی است.');
+        if (amountRial === null || amountRial === 0) {
+          reviewReasons.push('مبلغ خرید (Sum) صفر یا نامعتبر است؛ جهت سند نیازمند بررسی است.');
+        } else if (amountRial < 0) {
+          reviewReasons.push('مبلغ کل خرید (Sum) منفی است — بدون تأیید صریح کاربر در قیمت خرید ثبت نمی‌شود.');
         }
-        if (qty !== null && qty > 0 && amountRial !== null && amountRial > 0) {
-          unitPriceRial = Math.round(amountRial / qty);
+        if (qty !== null && qty > 0 && amountRial !== null && amountRial !== 0) {
+          unitPriceRial = Math.round(Math.abs(amountRial) / qty);
         }
         if (!tafsiliId || (!tafsiliCode && !tafsiliName)) {
           reviewReasons.push('اطلاعات تفصیلی کالا (tafsili) برای این ردیف کامل نیست.');
@@ -2071,10 +2074,8 @@ export async function ingestSamanBatch(
         if (/(برگشت|مرجوع|اصلاح|ابطال|تعدیل)/i.test(sharh)) {
           reviewReasons.push('شرح سند شامل کلیدواژه مرجوعی/اصلاحی است و تا زمان بررسی وارد قیمت قطعی نمی‌شود.');
         }
-        // Exact Saman Rtype semantics: 1 = Debit (valid purchase), 2 = Credit (return/reversal), 0 = Neutral (neither)
-        if (rtypeMeta.code === '2') {
-          reviewReasons.push('ماهیت ردیف بستانکار (Rtype=2) است — احتمال برگشت از خرید یا اصلاح؛ وارد قیمت خرید قطعی نمی‌شود.');
-        } else if (rtypeMeta.code === '0') {
+        // Saman Rtype semantics: 1 = Debit, 2 = Credit (allowed for purchase pricing — does NOT block), 0 = Neutral
+        if (rtypeMeta.code === '0') {
           reviewReasons.push('ماهیت ردیف نه بدهکار و نه بستانکار (Rtype=0) است؛ تا زمان بررسی وارد قیمت قطعی نمی‌شود.');
         } else if (rtypeRaw && rtypeMeta.code === 'unknown') {
           reviewReasons.push(`مقدار ناشناخته Rtype (${rtypeRaw}) مشاهده شد؛ جهت ردیف نیازمند بررسی است.`);
@@ -3367,12 +3368,29 @@ export async function updateSamanStagingStatus(params: {
   stagingId: number;
   status: 'approved' | 'rejected' | 'needs_review';
   note?: string;
+  confirmNegativeAmount?: boolean;
   actor: AuthUserLike;
 }): Promise<SamanStagingRow> {
   const ctx = await getPrimaryAndBranchPools(params.branchId);
   const actorName = params.actor.fullName || params.actor.name || params.actor.username || 'admin';
 
   if (ctx.pg && ctx.branchPool) {
+    const existingRes = await ctx.branchPool.query(
+      `SELECT * FROM saman_staging_records WHERE id = $1 AND branch_id = $2 LIMIT 1`,
+      [params.stagingId, ctx.resolvedBranchId]
+    );
+    if (existingRes.rows.length === 0) throw new Error('رکورد staging یافت نشد.');
+    const existingRow = mapStagingRow(existingRes.rows[0]);
+    if (
+      params.status === 'approved' &&
+      (existingRow.entityType === 'purchase_raw_material' || existingRow.entityType === 'purchase_finished_product') &&
+      existingRow.amountRial !== null &&
+      existingRow.amountRial < 0 &&
+      !params.confirmNegativeAmount
+    ) {
+      throw new Error('مبلغ کل این ردیف خرید منفی است؛ برای تأیید آن باید تأیید صریح مبلغ منفی انجام شود.');
+    }
+
     const { rows } = await ctx.branchPool.query(
       `UPDATE saman_staging_records
        SET status = $1,
@@ -3396,7 +3414,7 @@ export async function updateSamanStagingStatus(params: {
       sanadRef: mapped.sanadRef,
       entityType: mapped.entityType,
       status: 'success',
-      message: `وضعیت رکورد سند ${mapped.sanadRef || mapped.sanadCode} (ردیف ${mapped.radifSerial}) به «${params.status}» تغییر یافت.`,
+      message: `وضعیت رکورد سند ${mapped.sanadRef || mapped.sanadCode} (ردیف ${mapped.radifSerial}) به «${params.status}» تغییر یافت.${params.confirmNegativeAmount ? ' (با تأیید صریح مبلغ منفی)' : ''}`,
     });
     return mapped;
   }
@@ -3405,6 +3423,15 @@ export async function updateSamanStagingStatus(params: {
     (s) => s.id === params.stagingId && s.branchId === ctx.resolvedBranchId
   );
   if (!found) throw new Error('رکورد staging یافت نشد.');
+  if (
+    params.status === 'approved' &&
+    (found.entityType === 'purchase_raw_material' || found.entityType === 'purchase_finished_product') &&
+    found.amountRial !== null &&
+    found.amountRial < 0 &&
+    !params.confirmNegativeAmount
+  ) {
+    throw new Error('مبلغ کل این ردیف خرید منفی است؛ برای تأیید آن باید تأیید صریح مبلغ منفی انجام شود.');
+  }
   found.status = params.status;
   found.approvedBy = actorName;
   found.approvedAt = new Date().toISOString();
@@ -3415,9 +3442,34 @@ export async function updateSamanStagingStatus(params: {
 
 // ==================== 4. PRICE UPDATE PROPOSALS & EXPLICIT USER APPROVAL ====================
 
-function isSupplierOnlyReviewReason(reason: string): boolean {
+function isNonBlockingProposalReviewReason(reason: string): boolean {
   const s = String(reason || '');
-  return s.includes('تأمین‌کننده') || s.includes('تامین‌کننده') || s.includes('گروه ۶');
+  // Supplier non-match/ambiguity and Credit nature (Rtype=2) must NEVER block purchase pricing or approval
+  return (
+    s.includes('تأمین‌کننده') ||
+    s.includes('تامین‌کننده') ||
+    s.includes('گروه ۶') ||
+    s.includes('ماهیت ردیف بستانکار') ||
+    s.includes('Rtype=2')
+  );
+}
+
+function resolveEffectiveUnitPriceRial(row: SamanStagingRow): number | null {
+  if (row.unitPriceRial !== null && Number.isFinite(row.unitPriceRial) && row.unitPriceRial > 0) {
+    return Math.round(row.unitPriceRial);
+  }
+  if (
+    row.quantity !== null &&
+    Number.isFinite(row.quantity) &&
+    row.quantity > 0 &&
+    row.amountRial !== null &&
+    Number.isFinite(row.amountRial) &&
+    row.amountRial !== 0
+  ) {
+    const computed = Math.round(Math.abs(row.amountRial) / row.quantity);
+    return computed > 0 ? computed : null;
+  }
+  return null;
 }
 
 export async function buildSamanPriceProposals(params: {
@@ -3454,17 +3506,18 @@ export async function buildSamanPriceProposals(params: {
     }
   }
 
-  // Pick the latest valid purchase staging row per matched ERP target (also include pending rows with warnings)
+  // Pick the latest valid purchase staging row per matched ERP target (also include Rtype=2 and negative-amount rows with warning)
   const latestByTarget = new Map<string, SamanStagingRow>();
   for (const r of rows) {
     if (r.isTemporary || r.status === 'rejected') continue;
     if (!r.matchedErpEntityId || !r.matchedErpEntityType) continue;
-    if (!r.unitPriceRial || r.unitPriceRial <= 0 || !r.quantity || r.quantity <= 0 || !r.amountRial || r.amountRial <= 0) {
+    const effectiveUnitPrice = resolveEffectiveUnitPriceRial(r);
+    if (!effectiveUnitPrice || !r.quantity || r.quantity <= 0 || r.amountRial === null || r.amountRial === 0) {
       continue;
     }
-    // Exclude Credit (Rtype=2 / بستانکار) and Neutral (Rtype=0 / نه بدهکار و نه بستانکار) from purchase price proposals
+    // Only exclude Neutral (Rtype=0 / نه بدهکار و نه بستانکار); Credit (Rtype=2 / بستانکار) is ALLOWED
     const rtypeCode = getSamanRtypeMeta(r.rtypeRaw).code;
-    if (rtypeCode === '2' || rtypeCode === '0') continue;
+    if (rtypeCode === '0') continue;
     const key = `${r.matchedErpEntityType}:${r.matchedErpEntityId}`;
     const cur = latestByTarget.get(key);
     if (!cur) {
@@ -3480,8 +3533,12 @@ export async function buildSamanPriceProposals(params: {
   const proposals: SamanPriceProposal[] = [];
 
   for (const [targetKey, row] of latestByTarget.entries()) {
-    // Supplier non-match / ambiguity is purely informational and must NEVER block purchase pricing or approval
-    const warnings: string[] = row.reviewReasons.filter((reason) => !isSupplierOnlyReviewReason(reason));
+    // Supplier non-match / ambiguity and Rtype=2 are purely informational and must NEVER block purchase pricing or approval
+    const isNegativeAmount = Number(row.amountRial || 0) < 0;
+    const warnings: string[] = row.reviewReasons.filter((reason) => !isNonBlockingProposalReviewReason(reason));
+    if (isNegativeAmount && !warnings.some((w) => w.includes('منفی'))) {
+      warnings.unshift('مبلغ کل خرید منفی است — بدون تأیید صریح دستی کاربر ثبت و اعمال نمی‌شود.');
+    }
     let currentErpPriceRial = 0;
     let erpTargetName = row.matchedErpEntityName || row.tafsiliName || '';
     let erpAccountId = row.tafsiliCode || '';
@@ -3529,7 +3586,7 @@ export async function buildSamanPriceProposals(params: {
       }
     }
 
-    const proposedPriceRial = Math.round(Number(row.unitPriceRial || 0));
+    const proposedPriceRial = resolveEffectiveUnitPriceRial(row) || 0;
     const diffRial = proposedPriceRial - currentErpPriceRial;
     const diffPercent =
       currentErpPriceRial > 0 ? Number(((diffRial / currentErpPriceRial) * 100).toFixed(2)) : null;
@@ -3569,10 +3626,12 @@ export async function buildSamanPriceProposals(params: {
       quantity: Number(row.quantity || 0),
       amountRial: Number(row.amountRial || 0),
       unitLabel: row.unitLabel,
+      rtypeRaw: row.rtypeRaw,
+      isNegativeAmount,
       isOlderThanCurrent,
       warnings,
       canAutoApproveCleanly:
-        warnings.length === 0 && !isOlderThanCurrent && row.dateConfidence === 'verified',
+        !isNegativeAmount && warnings.length === 0 && !isOlderThanCurrent && row.dateConfidence === 'verified',
     });
   }
 
@@ -3670,11 +3729,20 @@ export async function approveSamanPurchasePrices(params: {
       skipped.push({ stagingId: row.id, reason: 'ابتدا باید کالا یا محصول ERP برای این ردیف تطبیق داده شود.' });
       continue;
     }
-    if (!row.unitPriceRial || row.unitPriceRial <= 0 || !row.quantity || row.quantity <= 0 || !row.amountRial || row.amountRial <= 0) {
+    const resolvedUnitPrice = resolveEffectiveUnitPriceRial(row);
+    if (!resolvedUnitPrice || resolvedUnitPrice <= 0 || !row.quantity || row.quantity <= 0 || row.amountRial === null || row.amountRial === 0) {
       skipped.push({ stagingId: row.id, reason: 'قیمت واحد، مقدار یا مبلغ معتبر نیست.' });
       continue;
     }
-    const blockingReviewReasons = row.reviewReasons.filter((reason) => !isSupplierOnlyReviewReason(reason));
+    const isNegativeAmount = Number(row.amountRial) < 0;
+    if (isNegativeAmount && !reqItem.allowAmbiguousOverride) {
+      skipped.push({
+        stagingId: row.id,
+        reason: 'مبلغ کل این ردیف خرید منفی است و بدون تأیید صریح کاربر قابل ثبت نیست.',
+      });
+      continue;
+    }
+    const blockingReviewReasons = row.reviewReasons.filter((reason) => !isNonBlockingProposalReviewReason(reason));
     if ((blockingReviewReasons.length > 0 || row.dateConfidence !== 'verified') && !reqItem.allowAmbiguousOverride) {
       skipped.push({
         stagingId: row.id,
@@ -3703,7 +3771,7 @@ export async function approveSamanPurchasePrices(params: {
         erpTargetName = it.name;
         erpAccountId = it.accountId || it.code || '';
         if (shouldUpdateCurrent) {
-          const nextPrice = Math.round(row.unitPriceRial);
+          const nextPrice = Math.round(resolvedUnitPrice);
           updatedItemsMap.set(it.id, { ...it, price: nextPrice });
           erpPricesUpdated.push({
             erpTargetType: 'item',
@@ -3734,7 +3802,7 @@ export async function approveSamanPurchasePrices(params: {
         erpTargetName = pr.name;
         erpAccountId = pr.accountId || pr.code || '';
         if (shouldUpdateCurrent) {
-          const nextCost = Math.round(row.unitPriceRial);
+          const nextCost = Math.round(resolvedUnitPrice);
           updatedProductsMap.set(pr.id, { ...pr, purchaseCost: nextCost });
           erpPricesUpdated.push({
             erpTargetType: 'product',
@@ -3747,7 +3815,7 @@ export async function approveSamanPurchasePrices(params: {
     }
 
     const itemKind = row.entityType === 'purchase_raw_material' ? 'raw_material' : 'purchased_product';
-    const priceRounded = Math.round(row.unitPriceRial);
+    const priceRounded = Math.round(resolvedUnitPrice);
 
     // 1. Insert immutable purchase price history record
     if (ctx.pg && ctx.branchPool) {
@@ -4210,5 +4278,329 @@ export async function listSamanCheckpoints(
       rowsProcessed: c.rowsProcessed,
       updatedAt: c.updatedAt,
     }));
+}
+
+/**
+ * Analytical Dashboard Summary for Saman Accounting (.sda)
+ * Aggregates non-temporary, non-rejected staging records across raw materials (112),
+ * finished purchased products (114), separate expenses (Group 12), and counterpart groups (6, 0, 13).
+ */
+export async function getSamanDashboardSummary(params: {
+  branchId: string;
+  periodId: string;
+  jalaliMonth?: number;
+  dateFrom?: string;
+  dateTo?: string;
+}): Promise<SamanDashboardSummary> {
+  const ctx = await getPrimaryAndBranchPools(params.branchId);
+  const allPeriodRows = await listSamanStagingRecords({
+    branchId: ctx.resolvedBranchId,
+    periodId: params.periodId,
+    limit: 5000,
+  });
+
+  const validPeriodRows = allPeriodRows.filter((r) => !r.isTemporary && r.status !== 'rejected');
+
+  // 12-month Jalali series always reflects the full selected period so user can compare months cleanly
+  const monthlyMap = new Map<
+    number,
+    {
+      month: number;
+      rawAmountRial: number;
+      finishedAmountRial: number;
+      expenseAmountRial: number;
+      purchaseCount: number;
+      expenseCount: number;
+    }
+  >();
+  for (let m = 1; m <= 12; m++) {
+    monthlyMap.set(m, {
+      month: m,
+      rawAmountRial: 0,
+      finishedAmountRial: 0,
+      expenseAmountRial: 0,
+      purchaseCount: 0,
+      expenseCount: 0,
+    });
+  }
+
+  for (const r of validPeriodRows) {
+    const m = r.jalaliMonth;
+    if (!m || m < 1 || m > 12) continue;
+    const bucket = monthlyMap.get(m)!;
+    const amt = Number(r.amountRial || 0);
+    if (r.entityType === 'purchase_raw_material') {
+      bucket.rawAmountRial += amt;
+      bucket.purchaseCount += 1;
+    } else if (r.entityType === 'purchase_finished_product') {
+      bucket.finishedAmountRial += amt;
+      bucket.purchaseCount += 1;
+    } else if (r.entityType === 'expense') {
+      bucket.expenseAmountRial += amt;
+      bucket.expenseCount += 1;
+    }
+  }
+
+  // Apply active dashboard filters (month / date range) for KPIs & breakdowns
+  const monthFilter = params.jalaliMonth && params.jalaliMonth >= 1 && params.jalaliMonth <= 12 ? params.jalaliMonth : null;
+  const dateFrom = params.dateFrom?.trim() || null;
+  const dateTo = params.dateTo?.trim() || null;
+
+  const filteredRows = validPeriodRows.filter((r) => {
+    if (monthFilter !== null && r.jalaliMonth !== monthFilter) return false;
+    if (dateFrom && (!r.jalaliDate || r.jalaliDate < dateFrom)) return false;
+    if (dateTo && (!r.jalaliDate || r.jalaliDate > dateTo)) return false;
+    return true;
+  });
+
+  let rawMaterialCount = 0;
+  let rawMaterialAmountRial = 0;
+  let finishedProductCount = 0;
+  let finishedProductAmountRial = 0;
+  let negativePurchasesCount = 0;
+  let negativePurchasesAmountRial = 0;
+  let expenseCount = 0;
+  let expenseAmountRial = 0;
+  let matchedPurchaseCount = 0;
+  let unmatchedPurchaseCount = 0;
+  let approvedPurchaseCount = 0;
+  let needsReviewCount = 0;
+
+  const purchaseSanads = new Set<string>();
+  const expenseSanads = new Set<string>();
+
+  const supplierMap = new Map<string, { code: string; name: string; matchedErpName: string | null; rowCount: number; totalAmountRial: number }>();
+  const cashBankMap = new Map<string, { code: string; name: string; rowCount: number; totalAmountRial: number }>();
+  const receivableMap = new Map<string, { code: string; name: string; rowCount: number; totalAmountRial: number }>();
+  const itemMap = new Map<
+    string,
+    {
+      entityType: 'purchase_raw_material' | 'purchase_finished_product';
+      code: string;
+      name: string;
+      matchedErpName: string | null;
+      rowCount: number;
+      totalQuantity: number;
+      unitLabel: string | null;
+      totalAmountRial: number;
+    }
+  >();
+  const expenseMap = new Map<
+    string,
+    { code: string; name: string; kol: number | null; moin: number | null; rowCount: number; totalAmountRial: number }
+  >();
+  const dailyMap = new Map<
+    string,
+    { jalaliDate: string; purchasesAmountRial: number; expenseAmountRial: number; purchaseCount: number; expenseCount: number }
+  >();
+
+  for (const r of filteredRows) {
+    const amt = Number(r.amountRial || 0);
+    if (r.status === 'needs_review') needsReviewCount += 1;
+
+    if (r.jalaliDate) {
+      let dp = dailyMap.get(r.jalaliDate);
+      if (!dp) {
+        dp = { jalaliDate: r.jalaliDate, purchasesAmountRial: 0, expenseAmountRial: 0, purchaseCount: 0, expenseCount: 0 };
+        dailyMap.set(r.jalaliDate, dp);
+      }
+      if (r.entityType === 'expense') {
+        dp.expenseAmountRial += amt;
+        dp.expenseCount += 1;
+      } else {
+        dp.purchasesAmountRial += amt;
+        dp.purchaseCount += 1;
+      }
+    }
+
+    if (r.entityType === 'purchase_raw_material' || r.entityType === 'purchase_finished_product') {
+      purchaseSanads.add(r.sanadCode);
+      if (r.entityType === 'purchase_raw_material') {
+        rawMaterialCount += 1;
+        rawMaterialAmountRial += amt;
+      } else {
+        finishedProductCount += 1;
+        finishedProductAmountRial += amt;
+      }
+      if (amt < 0) {
+        negativePurchasesCount += 1;
+        negativePurchasesAmountRial += amt;
+      }
+      if (r.matchedErpEntityId) matchedPurchaseCount += 1;
+      else unmatchedPurchaseCount += 1;
+      if (r.status === 'approved' || r.status === 'transferred') approvedPurchaseCount += 1;
+
+      // Top purchased items
+      const itemKey = `${r.entityType}:${r.tafsiliCode || r.tafsiliId || r.tafsiliName || 'unknown'}`;
+      let itEntry = itemMap.get(itemKey);
+      if (!itEntry) {
+        itEntry = {
+          entityType: r.entityType,
+          code: r.tafsiliCode || r.tafsiliId || '—',
+          name: r.tafsiliName || 'بدون عنوان',
+          matchedErpName: r.matchedErpEntityName || null,
+          rowCount: 0,
+          totalQuantity: 0,
+          unitLabel: r.unitLabel || null,
+          totalAmountRial: 0,
+        };
+        itemMap.set(itemKey, itEntry);
+      }
+      itEntry.rowCount += 1;
+      itEntry.totalQuantity += Number(r.quantity || 0);
+      itEntry.totalAmountRial += amt;
+      if (!itEntry.matchedErpName && r.matchedErpEntityName) itEntry.matchedErpName = r.matchedErpEntityName;
+      if (!itEntry.unitLabel && r.unitLabel) itEntry.unitLabel = r.unitLabel;
+
+      // Group 6 (Suppliers)
+      if (r.supplierCode || r.supplierName) {
+        const supKey = r.supplierCode || r.supplierName || 'unknown';
+        let sEntry = supplierMap.get(supKey);
+        if (!sEntry) {
+          sEntry = {
+            code: r.supplierCode || '—',
+            name: r.supplierName || 'تأمین‌کننده بدون عنوان',
+            matchedErpName: r.matchedErpSupplierName || null,
+            rowCount: 0,
+            totalAmountRial: 0,
+          };
+          supplierMap.set(supKey, sEntry);
+        }
+        sEntry.rowCount += 1;
+        sEntry.totalAmountRial += amt;
+        if (!sEntry.matchedErpName && r.matchedErpSupplierName) sEntry.matchedErpName = r.matchedErpSupplierName;
+      }
+
+      // Group 0 (Cash & Bank)
+      if (r.cashBankCode || r.cashBankName) {
+        const cbKey = r.cashBankCode || r.cashBankName || 'unknown';
+        let cEntry = cashBankMap.get(cbKey);
+        if (!cEntry) {
+          cEntry = {
+            code: r.cashBankCode || '—',
+            name: r.cashBankName || 'حساب نقد و بانک',
+            rowCount: 0,
+            totalAmountRial: 0,
+          };
+          cashBankMap.set(cbKey, cEntry);
+        }
+        cEntry.rowCount += 1;
+        cEntry.totalAmountRial += amt;
+      }
+
+      // Group 13 (Receivables / Debtors)
+      if (r.receivableCode || r.receivableName) {
+        const rcKey = r.receivableCode || r.receivableName || 'unknown';
+        let rcEntry = receivableMap.get(rcKey);
+        if (!rcEntry) {
+          rcEntry = {
+            code: r.receivableCode || '—',
+            name: r.receivableName || 'حساب بدهکاران',
+            rowCount: 0,
+            totalAmountRial: 0,
+          };
+          receivableMap.set(rcKey, rcEntry);
+        }
+        rcEntry.rowCount += 1;
+        rcEntry.totalAmountRial += amt;
+      }
+    } else if (r.entityType === 'expense') {
+      expenseSanads.add(r.sanadCode);
+      expenseCount += 1;
+      expenseAmountRial += amt;
+      const expKey = `${r.kol ?? ''}:${r.moin ?? ''}:${r.tafsiliCode || r.tafsiliName || 'unknown'}`;
+      let eEntry = expenseMap.get(expKey);
+      if (!eEntry) {
+        eEntry = {
+          code: r.tafsiliCode || `${r.kol ?? '—'}/${r.moin ?? '—'}`,
+          name: r.tafsiliName || r.sharh || 'هزینه گروه ۱۲',
+          kol: r.kol ?? null,
+          moin: r.moin ?? null,
+          rowCount: 0,
+          totalAmountRial: 0,
+        };
+        expenseMap.set(expKey, eEntry);
+      }
+      eEntry.rowCount += 1;
+      eEntry.totalAmountRial += amt;
+    }
+  }
+
+  const priceHistory = await listSamanPriceHistory({
+    branchId: ctx.resolvedBranchId,
+    periodId: params.periodId,
+    limit: 2000,
+  });
+
+  const dailyTrend = Array.from(dailyMap.values())
+    .sort((a, b) => a.jalaliDate.localeCompare(b.jalaliDate))
+    .slice(-14)
+    .map((d) => ({
+      ...d,
+      purchasesAmountRial: Math.round(d.purchasesAmountRial),
+      expenseAmountRial: Math.round(d.expenseAmountRial),
+    }));
+
+  return {
+    branchId: ctx.resolvedBranchId,
+    periodId: params.periodId,
+    filters: {
+      jalaliMonth: monthFilter,
+      dateFrom,
+      dateTo,
+    },
+    totals: {
+      rawMaterialCount,
+      rawMaterialAmountRial: Math.round(rawMaterialAmountRial),
+      finishedProductCount,
+      finishedProductAmountRial: Math.round(finishedProductAmountRial),
+      totalPurchasesCount: rawMaterialCount + finishedProductCount,
+      totalPurchasesAmountRial: Math.round(rawMaterialAmountRial + finishedProductAmountRial),
+      negativePurchasesCount,
+      negativePurchasesAmountRial: Math.round(negativePurchasesAmountRial),
+      expenseCount,
+      expenseAmountRial: Math.round(expenseAmountRial),
+      matchedPurchaseCount,
+      unmatchedPurchaseCount,
+      approvedPurchaseCount,
+      needsReviewCount,
+      priceHistoryCount: priceHistory.length,
+      distinctPurchaseSanads: purchaseSanads.size,
+      distinctExpenseSanads: expenseSanads.size,
+    },
+    monthlySeries: Array.from(monthlyMap.values()).map((m) => ({
+      ...m,
+      rawAmountRial: Math.round(m.rawAmountRial),
+      finishedAmountRial: Math.round(m.finishedAmountRial),
+      expenseAmountRial: Math.round(m.expenseAmountRial),
+    })),
+    dailyTrend,
+    topSuppliers: Array.from(supplierMap.values())
+      .sort((a, b) => Math.abs(b.totalAmountRial) - Math.abs(a.totalAmountRial))
+      .slice(0, 12)
+      .map((s) => ({ ...s, totalAmountRial: Math.round(s.totalAmountRial) })),
+    topCashBanks: Array.from(cashBankMap.values())
+      .sort((a, b) => Math.abs(b.totalAmountRial) - Math.abs(a.totalAmountRial))
+      .slice(0, 10)
+      .map((c) => ({ ...c, totalAmountRial: Math.round(c.totalAmountRial) })),
+    topReceivables: Array.from(receivableMap.values())
+      .sort((a, b) => Math.abs(b.totalAmountRial) - Math.abs(a.totalAmountRial))
+      .slice(0, 10)
+      .map((rc) => ({ ...rc, totalAmountRial: Math.round(rc.totalAmountRial) })),
+    topPurchasedItems: Array.from(itemMap.values())
+      .sort((a, b) => Math.abs(b.totalAmountRial) - Math.abs(a.totalAmountRial))
+      .slice(0, 15)
+      .map((it) => ({
+        ...it,
+        totalQuantity: Number(it.totalQuantity.toFixed(3)),
+        totalAmountRial: Math.round(it.totalAmountRial),
+        avgUnitPriceRial:
+          it.totalQuantity > 0 ? Math.round(Math.abs(it.totalAmountRial) / it.totalQuantity) : 0,
+      })),
+    topExpenseAccounts: Array.from(expenseMap.values())
+      .sort((a, b) => Math.abs(b.totalAmountRial) - Math.abs(a.totalAmountRial))
+      .slice(0, 12)
+      .map((ex) => ({ ...ex, totalAmountRial: Math.round(ex.totalAmountRial) })),
+  };
 }
 

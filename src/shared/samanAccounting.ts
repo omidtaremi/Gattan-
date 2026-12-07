@@ -662,6 +662,8 @@ export interface SamanPriceProposal {
   quantity: number;
   amountRial: number;
   unitLabel: string | null;
+  rtypeRaw?: string | null;
+  isNegativeAmount?: boolean;
   isOlderThanCurrent: boolean;
   warnings: string[];
   canAutoApproveCleanly: boolean;
@@ -729,4 +731,86 @@ export interface SamanAuditLogEntry {
   message: string;
   details: Record<string, unknown> | null;
   createdAt: string;
+}
+
+export interface SamanDashboardCounterpartItem {
+  code: string;
+  name: string;
+  matchedErpName?: string | null;
+  rowCount: number;
+  totalAmountRial: number;
+}
+
+export interface SamanDashboardPurchasedItem {
+  entityType: 'purchase_raw_material' | 'purchase_finished_product';
+  code: string;
+  name: string;
+  matchedErpName: string | null;
+  rowCount: number;
+  totalQuantity: number;
+  unitLabel: string | null;
+  totalAmountRial: number;
+  avgUnitPriceRial: number;
+}
+
+export interface SamanDashboardExpenseItem {
+  code: string;
+  name: string;
+  kol: number | null;
+  moin: number | null;
+  rowCount: number;
+  totalAmountRial: number;
+}
+
+export interface SamanDashboardMonthPoint {
+  month: number;
+  rawAmountRial: number;
+  finishedAmountRial: number;
+  expenseAmountRial: number;
+  purchaseCount: number;
+  expenseCount: number;
+}
+
+export interface SamanDashboardDailyPoint {
+  jalaliDate: string;
+  purchasesAmountRial: number;
+  expenseAmountRial: number;
+  purchaseCount: number;
+  expenseCount: number;
+}
+
+export interface SamanDashboardSummary {
+  branchId: string;
+  periodId: string;
+  filters: {
+    jalaliMonth: number | null;
+    dateFrom: string | null;
+    dateTo: string | null;
+  };
+  totals: {
+    rawMaterialCount: number;
+    rawMaterialAmountRial: number;
+    finishedProductCount: number;
+    finishedProductAmountRial: number;
+    totalPurchasesCount: number;
+    totalPurchasesAmountRial: number;
+    negativePurchasesCount: number;
+    negativePurchasesAmountRial: number;
+    expenseCount: number;
+    expenseAmountRial: number;
+    matchedPurchaseCount: number;
+    unmatchedPurchaseCount: number;
+    approvedPurchaseCount: number;
+    needsReviewCount: number;
+    priceHistoryCount: number;
+    distinctPurchaseSanads: number;
+    distinctExpenseSanads: number;
+  };
+  monthlySeries: SamanDashboardMonthPoint[];
+  dailyTrend: SamanDashboardDailyPoint[];
+  topSuppliers: SamanDashboardCounterpartItem[];
+  topCashBanks: SamanDashboardCounterpartItem[];
+  topReceivables: SamanDashboardCounterpartItem[];
+  topPurchasedItems: SamanDashboardPurchasedItem[];
+  topExpenseAccounts: SamanDashboardExpenseItem[];
 }
