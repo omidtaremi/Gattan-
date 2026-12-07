@@ -60,6 +60,7 @@ import { useErpFeedback } from './ui/ToastContext';
 import { toPersianDigits } from '../utils/persianUtils';
 import { SearchableSelect, type SearchableSelectOption } from './SearchableSelect';
 import { SamanDashboardTab } from './SamanDashboardTab';
+import { SamanPriceTrendPanel } from './SamanPriceTrendPanel';
 import {
   approveSamanPricesApi,
   configureSamanAgentBindingApi,
@@ -2495,7 +2496,10 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
 
       {/* ==================== TAB 4.5: APPROVED PRICE HISTORY ==================== */}
       {subTab === 'price_history' && (
-        <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5 space-y-4">
+        <div className="space-y-4">
+          <SamanPriceTrendPanel history={priceHistory} />
+
+          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <h3 className="text-sm font-black text-slate-900 dark:text-slate-100 flex items-center gap-2">
@@ -2639,6 +2643,7 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
                 )}
               </tbody>
             </table>
+          </div>
           </div>
         </div>
       )}
