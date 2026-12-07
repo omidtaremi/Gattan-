@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Secure Windows DPAPI Secret Storage for Gatan Saman Accounting Agent.
 .DESCRIPTION
@@ -18,6 +18,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 Add-Type -AssemblyName System.Security
 
 $dpapiScope = if ($Scope -eq 'CurrentUser') {

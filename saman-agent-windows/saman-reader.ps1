@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Read-Only Saman Accounting (.sda) Jet/Access Reader for Gatan ERP.
 .DESCRIPTION

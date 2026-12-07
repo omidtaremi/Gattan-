@@ -55,7 +55,7 @@ function loadConfig() {
   if (!fs.existsSync(CONFIG_PATH)) {
     throw new Error(`فایل config.json یافت نشد: ${CONFIG_PATH}`);
   }
-  const raw = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
+  const raw = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8').replace(/^\uFEFF/, ''));
   if (!raw.installationId || !raw.erpBaseUrl || !raw.sdaFilePath) {
     throw new Error('فیلدهای installationId، erpBaseUrl و sdaFilePath در config.json الزامی هستند.');
   }
@@ -109,7 +109,10 @@ function loadApiKeyFromDpapi(cfg) {
     { encoding: 'utf8', windowsHide: true }
   );
   if (res.status !== 0 || !res.stdout.trim()) {
-    throw new Error('کلید API از مخزن امن DPAPI خوانده نشد. ابتدا set-api-key.bat را اجرا کنید.');
+    const detail = (res.stderr || '').trim();
+    throw new Error(
+      `کلید API از مخزن امن DPAPI خوانده نشد. ابتدا set-api-key.bat را با دسترسی Administrator اجرا کنید.${detail ? ` (${detail.slice(0, 200)})` : ''}`
+    );
   }
   return res.stdout.trim();
 }
@@ -188,7 +191,7 @@ async function apiRequest(cfg, apiKey, method, route, body = null) {
 function loadLocalState() {
   try {
     if (fs.existsSync(STATE_PATH)) {
-      return JSON.parse(fs.readFileSync(STATE_PATH, 'utf8'));
+      return JSON.parse(fs.readFileSync(STATE_PATH, 'utf8').replace(/^\uFEFF/, ''));
     }
   } catch {
     // ignore

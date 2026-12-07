@@ -31,6 +31,16 @@ echo [2/3] بررسی وجود کلید رمزنگاری‌شده DPAPI...
 if not exist "%ProgramData%\GatanSamanAgent\api-key.dpapi" (
   echo کلید API هنوز ذخیره نشده است؛ در حال اجرای set-api-key...
   powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0secret-dpapi.ps1" -Action set -Scope LocalMachine
+  if errorlevel 1 (
+    echo [خطا] ذخیره کلید API در DPAPI ناموفق بود. نصب متوقف شد.
+    pause
+    exit /b 1
+  )
+)
+if not exist "%ProgramData%\GatanSamanAgent\api-key.dpapi" (
+  echo [خطا] فایل کلید رمزنگاری‌شده DPAPI ایجاد نشد. لطفاً ابتدا set-api-key.bat را با دسترسی Administrator اجرا کنید.
+  pause
+  exit /b 1
 )
 
 echo [3/3] ثبت سرویس خودکار پس از راه‌اندازی ویندوز (GatanSamanAccountingAgent)...

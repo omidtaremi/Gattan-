@@ -160,15 +160,22 @@ export function buildSamanAgentZipPackage(options?: {
     return null;
   }
 
+  const UTF8_BOM = Buffer.from([0xef, 0xbb, 0xbf]);
   const entries: Array<{ name: string; data: Buffer }> = [];
   for (const file of SAMAN_AGENT_DOWNLOAD_FILES) {
     const buf = readConfinedBuffer(baseDir, file);
     if (!buf) continue;
-    // Normalize Windows scripts and text instructions to CRLF so cmd.exe / Notepad handle them cleanly
-    const normalizedData =
-      file.endsWith('.bat') || file.endsWith('.ps1') || file.endsWith('.txt')
-        ? Buffer.from(buf.toString('utf8').replace(/\r?\n/g, '\r\n'), 'utf8')
-        : buf;
+    let normalizedData: Buffer = buf;
+    if (file.endsWith('.ps1') || file.endsWith('.txt')) {
+      // Windows PowerShell 5.1 REQUIRES UTF-8 BOM to parse non-ASCII (Persian) scripts correctly;
+      // without BOM, PS 5.1 decodes UTF-8 bytes as Windows-1256/1252 and throws ParserError on quotes.
+      const cleanText = buf.toString('utf8').replace(/^\uFEFF/, '').replace(/\r?\n/g, '\r\n');
+      normalizedData = Buffer.concat([UTF8_BOM, Buffer.from(cleanText, 'utf8')]);
+    } else if (file.endsWith('.bat')) {
+      // cmd.exe requires CRLF and MUST NOT have a UTF-8 BOM before `@echo off`
+      const cleanText = buf.toString('utf8').replace(/^\uFEFF/, '').replace(/\r?\n/g, '\r\n');
+      normalizedData = Buffer.from(cleanText, 'utf8');
+    }
     entries.push({
       name: `saman-agent-windows/${file}`,
       data: normalizedData,
