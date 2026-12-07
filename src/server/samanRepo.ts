@@ -1438,7 +1438,38 @@ export interface SamanIngestSummary {
   rawMaterialPurchases: number;
   finishedProductPurchases: number;
   expensesCount: number;
+  ignoredByPurchaseRef: number;
+  sampleIgnoredPurchaseRefs?: string[];
   ignoredOtherLines: number;
+}
+
+function pickRawField(obj: unknown, ...candidates: string[]): unknown {
+  if (!obj || typeof obj !== 'object') return undefined;
+  const rec = obj as Record<string, unknown>;
+  for (const name of candidates) {
+    if (name in rec && rec[name] !== undefined && rec[name] !== null) {
+      return rec[name];
+    }
+  }
+  const lowerMap = new Map<string, unknown>();
+  for (const [k, v] of Object.entries(rec)) {
+    const lk = k.trim().replace(/ي/g, 'ی').replace(/ك/g, 'ک').toLowerCase();
+    if (!lowerMap.has(lk) && v !== undefined && v !== null) {
+      lowerMap.set(lk, v);
+    }
+  }
+  for (const name of candidates) {
+    const lk = name.trim().replace(/ي/g, 'ی').replace(/ك/g, 'ک').toLowerCase();
+    if (lowerMap.has(lk)) return lowerMap.get(lk);
+  }
+  return undefined;
+}
+
+function normalizeSamanIdKey(val: unknown, maxLen = 64): string {
+  const s = clampStr(val, maxLen);
+  if (!s) return '';
+  if (/^\d+\.0+$/.test(s)) return s.slice(0, s.indexOf('.'));
+  return s;
 }
 
 /**
@@ -1482,54 +1513,89 @@ export async function ingestSamanBatch(
   try {
     const ctx = await getPrimaryAndBranchPools(branchId);
 
-    // Build lookup maps strictly from whitelisted columns
+    // Build lookup maps strictly from whitelisted columns (case-insensitive to handle any Access column casing)
     const sanadMap = new Map<string, SamanRawSanad>();
-    for (const s of sanadList) {
-      const code = clampStr(s.Code, 64);
-      if (code) sanadMap.set(code, s);
+    for (const rawS of sanadList) {
+      const code = normalizeSamanIdKey(pickRawField(rawS, 'Code'), 64);
+      if (!code) continue;
+      sanadMap.set(code, {
+        Code: code,
+        number: (pickRawField(rawS, 'number') as string | number | null) ?? null,
+        temporary: (pickRawField(rawS, 'temporary') as boolean | number | string | null) ?? null,
+        ref: (pickRawField(rawS, 'ref') as string | null) ?? null,
+        flags: (pickRawField(rawS, 'flags') as string | number | null) ?? null,
+        ref2: (pickRawField(rawS, 'ref2') as string | null) ?? null,
+        ref3: (pickRawField(rawS, 'ref3') as string | null) ?? null,
+      });
     }
 
     const tafsiliMap = new Map<string, { id: string; code: string; name: string }>();
-    for (const t of payload.tafsili || []) {
-      const tid = clampStr(t.id, 64);
+    for (const rawT of payload.tafsili || []) {
+      const tid = normalizeSamanIdKey(pickRawField(rawT, 'id'), 64);
       if (!tid) continue;
+      const tCode = normalizeSamanIdKey(pickRawField(rawT, 'code', 'کد'), 64);
+      const tName = normalizeSamanText(pickRawField(rawT, 'name', 'Title', 'Sharh', 'نام', 'عنوان') ?? '');
       tafsiliMap.set(tid, {
         id: tid,
-        code: clampStr(t.code ?? '', 64),
-        name: normalizeSamanText(t.name ?? ''),
+        code: tCode,
+        name: tName,
       });
     }
 
     const inventoryMap = new Map<string, SamanRawInventory>();
-    for (const inv of payload.inventory || []) {
-      const code = clampStr(inv.Code, 64);
-      if (code) inventoryMap.set(code, inv);
+    for (const rawInv of payload.inventory || []) {
+      const code = normalizeSamanIdKey(pickRawField(rawInv, 'Code'), 64);
+      if (!code) continue;
+      inventoryMap.set(code, {
+        Code: code,
+        buyPrice: (pickRawField(rawInv, 'buyPrice', 'قیمت_خرید', 'قيمت_خريد') as number | string | null) ?? null,
+        fee: (pickRawField(rawInv, 'fee', 'فی', 'في') as number | string | null) ?? null,
+        lastFee: (pickRawField(rawInv, 'lastFee', 'آخرین_فی', 'آخرين_في') as number | string | null) ?? null,
+        unit: (pickRawField(rawInv, 'unit', 'واحد') as string | number | null) ?? null,
+        unit2: (pickRawField(rawInv, 'unit2', 'واحد2') as string | number | null) ?? null,
+        netWeight: (pickRawField(rawInv, 'netWeight', 'وزن خالص') as number | string | null) ?? null,
+        foroosh: (pickRawField(rawInv, 'foroosh', 'Foroosh') as number | string | null) ?? null,
+        shomaresh: (pickRawField(rawInv, 'shomaresh', 'شمارش') as number | string | null) ?? null,
+      });
     }
 
     const unitsMap = new Map<string, SamanRawUnit>();
-    for (const u of payload.units || []) {
-      const key = clampStr(u.type ?? '', 64);
-      if (key) unitsMap.set(key, u);
+    for (const rawU of payload.units || []) {
+      const key = normalizeSamanIdKey(pickRawField(rawU, 'type'), 64);
+      if (!key) continue;
+      unitsMap.set(key, {
+        type: key,
+        Title: (pickRawField(rawU, 'Title') as string | null) ?? null,
+        value: (pickRawField(rawU, 'value') as number | string | null) ?? null,
+      });
     }
 
-    // Group `radif.Gorooh = 6` supplier lines per `sanad.Code`
+    // Group `radif.Gorooh = 6` supplier lines per identical `radif.Code` (sanad.Code)
     const suppliersBySanadCode = new Map<
       string,
-      Array<{ tafsiliId: string; code: string; name: string }>
+      Array<{ tafsiliId: string; code: string; name: string; kol: number | null; moin: number | null }>
     >();
-    for (const r of radifList) {
-      const gorooh = safeInt(r.Gorooh);
+    for (const rawR of radifList) {
+      const gorooh = safeInt(pickRawField(rawR, 'Gorooh'));
       if (gorooh !== 6) continue;
-      const sCode = clampStr(r.Code, 64);
-      const tId = clampStr(r.Id ?? '', 64);
+      const sCode = normalizeSamanIdKey(pickRawField(rawR, 'Code'), 64);
+      const idPrimary = normalizeSamanIdKey(pickRawField(rawR, 'Id'), 64);
+      const idT2 = normalizeSamanIdKey(pickRawField(rawR, 'T2'), 64);
+      const idT3 = normalizeSamanIdKey(pickRawField(rawR, 'T3'), 64);
+      const tId = (idPrimary && idPrimary !== '0' ? idPrimary : '') || (idT2 && idT2 !== '0' ? idT2 : '') || (idT3 && idT3 !== '0' ? idT3 : '');
       if (!sCode || !tId) continue;
       const taf = tafsiliMap.get(tId);
+      const fallbackSharh = normalizeSamanText(pickRawField(rawR, 'Sharh') ?? '');
+      const supKol = safeInt(pickRawField(rawR, 'Kol'));
+      const supMoin = safeInt(pickRawField(rawR, 'Moin'));
       const arr = suppliersBySanadCode.get(sCode) || [];
       if (!arr.some((x) => x.tafsiliId === tId)) {
         arr.push({
           tafsiliId: tId,
           code: taf?.code || tId,
-          name: taf?.name || '',
+          name: taf?.name || fallbackSharh || '',
+          kol: supKol,
+          moin: supMoin,
         });
       }
       suppliersBySanadCode.set(sCode, arr);
@@ -1603,15 +1669,18 @@ export async function ingestSamanBatch(
       rawMaterialPurchases: 0,
       finishedProductPurchases: 0,
       expensesCount: 0,
+      ignoredByPurchaseRef: 0,
+      sampleIgnoredPurchaseRefs: [],
       ignoredOtherLines: 0,
     };
 
+    const ignoredPurchaseRefSamples = new Set<string>();
     let lastSanadCodeSeen: string | null = null;
     let lastRadifSerialSeen: string | null = null;
 
-    for (const r of radifList) {
-      const sanadCode = clampStr(r.Code, 64);
-      const radifSerial = clampStr(r.Serial, 64);
+    for (const rawR of radifList) {
+      const sanadCode = normalizeSamanIdKey(pickRawField(rawR, 'Code'), 64);
+      const radifSerial = normalizeSamanIdKey(pickRawField(rawR, 'Serial'), 64);
       if (!sanadCode || !radifSerial) {
         summary.ignoredOtherLines++;
         continue;
@@ -1620,16 +1689,25 @@ export async function ingestSamanBatch(
       lastRadifSerialSeen = radifSerial;
 
       const header = sanadMap.get(sanadCode);
-      const gorooh = safeInt(r.Gorooh);
-      const kol = safeInt(r.Kol);
-      const moin = safeInt(r.Moin);
+      const gorooh = safeInt(pickRawField(rawR, 'Gorooh'));
+      const kol = safeInt(pickRawField(rawR, 'Kol'));
+      const moin = safeInt(pickRawField(rawR, 'Moin'));
 
       // Classify strictly per Section 5 & Section 10:
-      // - Gorooh=2, Kol=112 + sanad.ref starts with `-خ` -> purchase_raw_material
-      // - Gorooh=2, Kol=114 + sanad.ref starts with `-خ` -> purchase_finished_product
+      // - Gorooh=2, Kol=112 + sanad.ref purchase marker (`-خ...`) -> purchase_raw_material
+      // - Gorooh=2, Kol=114 + sanad.ref purchase marker (`-خ...`) -> purchase_finished_product
       // - Gorooh=12 -> expense (NEVER item purchase price)
       // - Gorooh=3 is explicitly excluded from raw material purchase prices
-      const refParsed = parseSamanPurchaseRef(header?.ref);
+      let refParsed = parseSamanPurchaseRef(header?.ref);
+      if (!refParsed.isPurchaseRef && header?.ref2) {
+        const ref2Parsed = parseSamanPurchaseRef(header.ref2);
+        if (ref2Parsed.isPurchaseRef) refParsed = ref2Parsed;
+      }
+      if (!refParsed.isPurchaseRef && header?.ref3) {
+        const ref3Parsed = parseSamanPurchaseRef(header.ref3);
+        if (ref3Parsed.isPurchaseRef) refParsed = ref3Parsed;
+      }
+
       let entityType: SamanEntityType | null = null;
       const reviewReasons: string[] = [];
 
@@ -1638,7 +1716,14 @@ export async function ingestSamanBatch(
       } else if (gorooh === 2 && (kol === 112 || kol === 114)) {
         if (!refParsed.isPurchaseRef) {
           // Non-purchase movement on Kol 112/114 (e.g. transfer/opening/adjustment) -> NOT direct purchase!
+          summary.ignoredByPurchaseRef++;
           summary.ignoredOtherLines++;
+          if (ignoredPurchaseRefSamples.size < 8) {
+            const sampleVal = !header
+              ? `(بدون هدر sanad برای Code=${sanadCode})`
+              : (clampStr(header.ref, 40) || '(ref خالی)');
+            ignoredPurchaseRefSamples.add(sampleVal);
+          }
           continue;
         }
         entityType = kol === 112 ? 'purchase_raw_material' : 'purchase_finished_product';
@@ -1652,14 +1737,12 @@ export async function ingestSamanBatch(
       const isTemporary = isSamanTemporaryDoc(header?.temporary);
       if (isTemporary) {
         summary.temporaryExcluded++;
-        // Still record in staging as rejected/temporary excluded? Prompt says:
-        // "سندهای موقت را پردازش نکن. مقدار خام temporary را حفظ کن و بر اساس مقدار واقعی آن، سند موقت را از محاسبه حذف کن."
-        // We skip staging temporary docs from calculations & log count clearly, or if already staged mark rejected.
         continue;
       }
 
       // Date parsing without guessing (Section 2)
-      const parsedDate = parseSamanRadifDate(r.Date, dateHint);
+      const rawDateField = pickRawField(rawR, 'Date');
+      const parsedDate = parseSamanRadifDate(rawDateField, dateHint);
       if (parsedDate.confidence !== 'verified') {
         reviewReasons.push(
           parsedDate.warningFa || 'قالب تاریخ ردیف نامطمئن است؛ تاریخ خام حفظ و فیلتر بازه دوره اعمال نشد.'
@@ -1683,22 +1766,49 @@ export async function ingestSamanBatch(
       }
 
       // Extract tafsili details
-      const tafsiliId = clampStr(r.Id ?? '', 64) || null;
+      const rawIdPrimary = normalizeSamanIdKey(pickRawField(rawR, 'Id'), 64);
+      const tafsiliId = (rawIdPrimary && rawIdPrimary !== '0' ? rawIdPrimary : '') || null;
       const taf = tafsiliId ? tafsiliMap.get(tafsiliId) : undefined;
       const tafsiliCode = taf?.code || null;
       const tafsiliName = taf?.name || null;
 
       // Amounts & unit price strictly in Rials (NEVER divide by 10, NEVER convert units)
-      const qty = safeFiniteNumber(r.Count);
-      const amountRial = safeFiniteNumber(r.Sum);
-      const rtypeRaw = r.Rtype !== undefined && r.Rtype !== null ? String(r.Rtype).trim() : null;
+      const qty = safeFiniteNumber(pickRawField(rawR, 'Count'));
+      const amountRial = safeFiniteNumber(pickRawField(rawR, 'Sum'));
+      const rawRtypeVal = pickRawField(rawR, 'Rtype');
+      const rtypeRaw = rawRtypeVal !== undefined && rawRtypeVal !== null ? String(rawRtypeVal).trim() : null;
       const flagsRaw = header?.flags !== undefined && header?.flags !== null ? String(header.flags).trim() : null;
-      const sharh = normalizeSamanText(r.Sharh ?? '');
-      const unitCode = clampStr(r.Unit ?? '', 64);
+      const sharh = normalizeSamanText(pickRawField(rawR, 'Sharh') ?? '');
+      const unitCode = normalizeSamanIdKey(pickRawField(rawR, 'Unit'), 64);
       const unitMeta = unitCode ? unitsMap.get(unitCode) : undefined;
       const invMeta = tafsiliCode ? inventoryMap.get(tafsiliCode) : undefined;
       const unitLabel =
         normalizeSamanText(unitMeta?.Title || invMeta?.unit || unitCode || '') || null;
+      const r: SamanRawRadif = {
+        Serial: radifSerial,
+        Code: sanadCode,
+        Gorooh: gorooh,
+        Kol: kol,
+        Moin: moin,
+        Id: tafsiliId,
+        Sum: amountRial,
+        Date: rawDateField as string | number | null,
+        Sharh: sharh,
+        Rate: pickRawField(rawR, 'Rate') as number | string | null,
+        Count: qty,
+        Rtype: rawRtypeVal as number | string | null,
+        Unit: unitCode,
+        Anbar: pickRawField(rawR, 'Anbar') as number | string | null,
+        Link: pickRawField(rawR, 'Link') as number | string | null,
+        Cref: pickRawField(rawR, 'Cref') as string | number | null,
+        Cpre: pickRawField(rawR, 'Cpre') as string | number | null,
+        Cnext: pickRawField(rawR, 'Cnext') as string | number | null,
+        Count1: pickRawField(rawR, 'Count1') as number | string | null,
+        Unit1: pickRawField(rawR, 'Unit1') as number | string | null,
+        T2: pickRawField(rawR, 'T2') as string | number | null,
+        T3: pickRawField(rawR, 'T3') as string | number | null,
+        Sum2: pickRawField(rawR, 'Sum2') as number | string | null,
+      };
 
       let unitPriceRial: number | null = null;
       if (entityType === 'purchase_raw_material' || entityType === 'purchase_finished_product') {
@@ -1770,6 +1880,7 @@ export async function ingestSamanBatch(
           }
         } else if (docSuppliers.length > 1) {
           supplierAmbiguous = true;
+          supplierTafsiliId = docSuppliers[0].tafsiliId;
           supplierCode = docSuppliers.map((d) => d.code).join(' / ');
           supplierName = docSuppliers.map((d) => d.name || d.code).join(' ، ');
           reviewReasons.push(
@@ -1834,6 +1945,13 @@ export async function ingestSamanBatch(
         t2: r.T2 ?? null,
         t3: r.T3 ?? null,
         sum2: safeFiniteNumber(r.Sum2),
+        suppliers: (suppliersBySanadCode.get(sanadCode) || []).map((sup) => ({
+          tafsiliId: sup.tafsiliId,
+          accountingCode: sup.code,
+          accountName: sup.name,
+          kol: sup.kol,
+          moin: sup.moin,
+        })),
         inventoryRef: invMeta
           ? {
               buyPrice: safeFiniteNumber(invMeta.buyPrice),
@@ -1856,7 +1974,9 @@ export async function ingestSamanBatch(
         tafsiliId,
         tafsiliCode,
         tafsiliName,
+        supplierTafsiliId,
         supplierCode,
+        supplierName,
         rawDate: parsedDate.rawDate,
         qty,
         amountRial,
@@ -2178,6 +2298,7 @@ export async function ingestSamanBatch(
       else localStore.checkpoints.push(cpRow);
     }
 
+    summary.sampleIgnoredPurchaseRefs = Array.from(ignoredPurchaseRefSamples);
     await releaseSyncLock(agent.installationId, true, null);
     await logSamanAudit({
       installationId: agent.installationId,
@@ -2186,7 +2307,7 @@ export async function ingestSamanBatch(
       action: 'batch_ingested',
       actorUsername: actorLabel,
       status: summary.needsReviewCount > 0 ? 'warning' : 'success',
-      message: `بسته ${batchId} در staging ذخیره شد: ${summary.insertedNew} جدید، ${summary.updatedExisting} ویرایش‌شده، ${summary.duplicatesSkipped} تکراری، ${summary.needsReviewCount} نیازمند بررسی (بدون تغییر در ERP).`,
+      message: `بسته ${batchId} در staging ذخیره شد: مواد اولیه ${summary.rawMaterialPurchases}، محصول آماده ${summary.finishedProductPurchases}، هزینه ${summary.expensesCount} (${summary.insertedNew} جدید، ${summary.updatedExisting} ویرایش‌شده، ${summary.duplicatesSkipped} تکراری${summary.ignoredByPurchaseRef > 0 ? `، ${summary.ignoredByPurchaseRef} ردیف کل ۱۱۲/۱۱۴ بدون علامت خرید` : ''}).`,
       details: summary as unknown as Record<string, unknown>,
     });
 
@@ -2380,7 +2501,7 @@ export async function listSamanStagingRecords(params: {
     }
     if (search) {
       conds.push(
-        `(LOWER(COALESCE(tafsili_name,'')) LIKE $${idx} OR LOWER(COALESCE(tafsili_code,'')) LIKE $${idx} OR LOWER(COALESCE(supplier_name,'')) LIKE $${idx} OR LOWER(COALESCE(sanad_ref,'')) LIKE $${idx} OR LOWER(COALESCE(sanad_code,'')) LIKE $${idx} OR LOWER(COALESCE(sharh,'')) LIKE $${idx})`
+        `(LOWER(COALESCE(tafsili_name,'')) LIKE $${idx} OR LOWER(COALESCE(tafsili_code,'')) LIKE $${idx} OR LOWER(COALESCE(supplier_name,'')) LIKE $${idx} OR LOWER(COALESCE(supplier_code,'')) LIKE $${idx} OR LOWER(COALESCE(sanad_ref,'')) LIKE $${idx} OR LOWER(COALESCE(sanad_code,'')) LIKE $${idx} OR LOWER(COALESCE(sharh,'')) LIKE $${idx})`
       );
       vals.push(`%${search}%`);
       idx++;
@@ -2420,7 +2541,7 @@ export async function listSamanStagingRecords(params: {
         return false;
       }
       if (search) {
-        const hay = `${r.tafsiliName || ''} ${r.tafsiliCode || ''} ${r.supplierName || ''} ${r.sanadRef || ''} ${r.sanadCode} ${r.sharh || ''}`.toLowerCase();
+        const hay = `${r.tafsiliName || ''} ${r.tafsiliCode || ''} ${r.supplierName || ''} ${r.supplierCode || ''} ${r.sanadRef || ''} ${r.sanadCode} ${r.sharh || ''}`.toLowerCase();
         if (!hay.includes(search)) return false;
       }
       return true;

@@ -369,27 +369,45 @@ export function isSamanTemporaryDoc(rawTemporary: unknown): boolean {
 }
 
 /**
- * Detects direct purchase document via `sanad.ref` starting with `-خ` (e.g., `-خ44398`).
+ * Detects direct purchase document via `sanad.ref` containing Saman's `-خ` purchase marker
+ * (e.g., `-خ44398`, `خ-44398`, `44398-خ`, `44398خ-`, `خ 44398`, `خ/44398`, or with RTL/LTR bidi marks).
  */
 export function parseSamanPurchaseRef(rawRef: unknown): {
   isPurchaseRef: boolean;
   rawRef: string;
   purchaseNumber: string | null;
 } {
-  const raw = normalizeDigitsToAscii(rawRef).trim();
-  if (!raw) return { isPurchaseRef: false, rawRef: '', purchaseNumber: null };
-  // Match leading `-خ` (accepting Arabic/Persian dash variants and optional spaces)
-  const match = raw.match(/^[-‐‑–—]\s*خ\s*(.*)$/);
-  if (!match) {
-    return { isPurchaseRef: false, rawRef: raw, purchaseNumber: null };
+  const cleaned = normalizeDigitsToAscii(rawRef)
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '')
+    .trim();
+  if (!cleaned) return { isPurchaseRef: false, rawRef: '', purchaseNumber: null };
+
+  // Pattern 1: leading `-خ` or `خ-` or `خ/` or `خ ` followed by purchase number/text
+  const leadMatch = cleaned.match(/^(?:[-‐‑–—]\s*خ|خ\s*[-‐‑–—/]?)\s*(\d+.*)?$/);
+  if (leadMatch) {
+    const hasDashOrDigits = /[-‐‑–—/]/.test(cleaned) || /\d/.test(cleaned);
+    if (hasDashOrDigits) {
+      const rest = (leadMatch[1] || '').trim();
+      const numMatch = rest.match(/^\d+/);
+      return {
+        isPurchaseRef: true,
+        rawRef: cleaned,
+        purchaseNumber: numMatch ? numMatch[0] : rest || null,
+      };
+    }
   }
-  const rest = (match[1] || '').trim();
-  const numMatch = rest.match(/^\d+/);
-  return {
-    isPurchaseRef: true,
-    rawRef: raw,
-    purchaseNumber: numMatch ? numMatch[0] : rest || null,
-  };
+
+  // Pattern 2: RTL-reversed storage where digits come first and `-خ` / `خ-` is at the end (e.g., `44398-خ` or `44398خ-`)
+  const trailMatch = cleaned.match(/^(\d+)\s*(?:[-‐‑–—]\s*خ|خ\s*[-‐‑–—])$/);
+  if (trailMatch) {
+    return {
+      isPurchaseRef: true,
+      rawRef: cleaned,
+      purchaseNumber: trailMatch[1] || null,
+    };
+  }
+
+  return { isPurchaseRef: false, rawRef: cleaned, purchaseNumber: null };
 }
 
 /**

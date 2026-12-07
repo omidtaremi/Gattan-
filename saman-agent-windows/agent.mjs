@@ -27,7 +27,7 @@ import { loadEncryptedSamanSecrets } from './dpapi.mjs';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const AGENT_VERSION = '1.1.0';
+const AGENT_VERSION = '1.1.1';
 const UPDATABLE_FILES = ['agent.mjs', 'dpapi.mjs', 'setup.mjs', 'saman-reader.ps1', 'secret-dpapi.ps1'];
 const CONFIG_PATH = path.join(__dirname, 'config.json');
 const LOG_DIR = path.join(__dirname, 'logs');
@@ -394,18 +394,27 @@ async function runSyncCycle(cfg, apiKey) {
   let lastSerial = localState.lastRadifSerial || '';
   try {
     const cpRes = await apiRequest(cfg, apiKey, 'GET', '/api/saman/agent/checkpoints');
-    const cp = (cpRes.checkpoints || []).find((c) => c.entityType === 'all');
-    if (cp && cp.lastRadifSerial) {
-      lastSerial = String(cp.lastRadifSerial);
+    if (cpRes && cpRes.ok !== false && Array.isArray(cpRes.checkpoints)) {
+      const cp = cpRes.checkpoints.find((c) => c.entityType === 'all');
+      if (cp && cp.lastRadifSerial) {
+        lastSerial = String(cp.lastRadifSerial);
+      } else {
+        // Server checkpoint was cleared/reset -> restart cleanly from beginning
+        if (lastSerial) {
+          writeLog('INFO', 'Checkpoint در سمت سرور بازنشانی شده است؛ استخراج مجدد از ابتدای فایل .sda آغاز می‌شود.');
+        }
+        lastSerial = '';
+        saveLocalState({ lastRadifSerial: '', lastSyncAt: localState.lastSyncAt || null });
+      }
     }
   } catch {
-    // fallback to local checkpoint
+    // fallback to local checkpoint only on transient network error
   }
 
   let batchesSent = 0;
   let hasMore = true;
 
-  while (hasMore && batchesSent < 25) {
+  while (hasMore && batchesSent < 250) {
     const exported = invokeSdaReader(cfg, 'export', lastSerial);
     if (!exported.ok) {
       writeLog('WARN', `خطا هنگام استخراج بسته از .sda: ${exported.error}`);
@@ -436,14 +445,21 @@ async function runSyncCycle(cfg, apiKey) {
     };
 
     const res = await apiRequest(cfg, apiKey, 'POST', '/api/saman/agent/ingest', ingestPayload);
-    lastSerial = exported.lastRadifSerial || lastSerial;
+    const nextSerial = exported.lastRadifSerial || lastSerial;
+    if (nextSerial === lastSerial && exported.hasMore) {
+      writeLog('WARN', `توقف حلقه برای جلوگیری از تکرار (lastRadifSerial بدون تغییر ماند: ${lastSerial}).`);
+      hasMore = false;
+    } else {
+      hasMore = Boolean(exported.hasMore);
+    }
+    lastSerial = nextSerial;
     saveLocalState({ lastRadifSerial: lastSerial, lastSyncAt: new Date().toISOString() });
     batchesSent++;
-    hasMore = Boolean(exported.hasMore);
 
+    const s = res.summary || {};
     writeLog(
       'INFO',
-      `بسته ${batchId} ارسال شد (${radif.length} ردیف -> ${res.summary?.insertedNew || 0} جدید، ${res.summary?.updatedExisting || 0} ویرایش، ${res.summary?.needsReviewCount || 0} بررسی).`
+      `بسته ${batchId} ارسال شد (${radif.length} ردیف -> مواد اولیه: ${s.rawMaterialPurchases || 0}، محصول آماده: ${s.finishedProductPurchases || 0}، هزینه: ${s.expensesCount || 0} | جدید: ${s.insertedNew || 0}، ویرایش: ${s.updatedExisting || 0}، ردشده ref: ${s.ignoredByPurchaseRef || 0}).`
     );
   }
 

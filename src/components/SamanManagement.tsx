@@ -1756,7 +1756,7 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
                   <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">سند / ردیف</th>
                   <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">تاریخ</th>
                   <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">نوع / کالا یا محصول</th>
-                  <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">تأمین‌کننده</th>
+                  <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">تأمین‌کننده (گروه ۶ - نام و کد حسابداری)</th>
                   <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">مقدار / واحد</th>
                   <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">مبلغ کل (ریال)</th>
                   <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">فی خرید (Sum/Count)</th>
@@ -1811,15 +1811,21 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
                           )}
                         </td>
                         <td className="px-3 py-2">
-                          <div className="font-bold">{row.supplierName || '—'}</div>
-                          {row.supplierCode && (
-                            <div className="text-[10px] text-slate-500 font-mono">
-                              کد: {toPersianDigits(row.supplierCode)}
+                          <div className="font-bold text-slate-900 dark:text-slate-100">
+                            {row.supplierName || 'ثبت‌نشده در گروه ۶'}
+                          </div>
+                          {row.supplierCode ? (
+                            <div className="text-[10px] text-slate-600 dark:text-slate-400 font-mono">
+                              کد حسابداری (گروه ۶): {toPersianDigits(row.supplierCode)}
+                            </div>
+                          ) : (
+                            <div className="text-[10px] text-slate-400">
+                              ردیف هم‌سند (گروه ۶) یافت نشد
                             </div>
                           )}
                           {row.matchedErpSupplierName && (
-                            <div className="text-[10px] text-emerald-700 dark:text-emerald-400">
-                              ERP: {row.matchedErpSupplierName}
+                            <div className="text-[10px] text-emerald-700 dark:text-emerald-400 font-bold">
+                              تأمین‌کننده ERP: {row.matchedErpSupplierName}
                             </div>
                           )}
                         </td>
@@ -1985,7 +1991,15 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
                         <td className="px-2.5 py-2 whitespace-nowrap">
                           <div className="font-bold">{p.sanadRef || `سند ${p.sanadCode}`}</div>
                           <div className="text-[10px] text-slate-500 font-mono">
-                            تاریخ: {p.jalaliDate ? toPersianDigits(p.jalaliDate) : 'نامشخص'} · {p.supplierName || '—'}
+                            تاریخ: {p.jalaliDate ? toPersianDigits(p.jalaliDate) : 'نامشخص'}
+                          </div>
+                          <div className="text-[10px] text-slate-700 dark:text-slate-300">
+                            {p.supplierName || 'تأمین‌کننده نامشخص'}
+                            {p.supplierCode ? (
+                              <span className="font-mono text-slate-500 mr-1">
+                                (کد: {toPersianDigits(p.supplierCode)})
+                              </span>
+                            ) : null}
                           </div>
                         </td>
                         <td className="px-2.5 py-2 space-y-1">

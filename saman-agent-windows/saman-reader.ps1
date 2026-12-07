@@ -8,6 +8,8 @@
       sanad, radif, Inventory, tafsili, Units
   - NEVER runs SELECT * and NEVER reads Saman users, passwords, or settings tables.
   - Detects installed Jet/ACE OLEDB driver and checks 32-bit vs 64-bit compatibility.
+  - Filters radif for purchases (Gorooh=2, Kol=112/114) and expenses (Gorooh=12),
+    and loads sibling supplier lines (Gorooh=6 with identical radif.Code) plus tafsili names/codes.
 #>
 [CmdletBinding()]
 param(
@@ -80,6 +82,7 @@ function Normalize-IdentKey([string]$name) {
 }
 
 $script:ActualTableNames = @{}
+$script:TableColMetaCache = @{}
 
 function Resolve-ActualTableName([System.Data.OleDb.OleDbConnection]$conn, [string]$tableName) {
   $key = Normalize-IdentKey $tableName
@@ -104,12 +107,41 @@ function Resolve-ActualTableName([System.Data.OleDb.OleDbConnection]$conn, [stri
   return $tableName
 }
 
-function Get-TableColumns([System.Data.OleDb.OleDbConnection]$conn, [string]$tableName) {
-  $cols = @()
+function Get-TableColumnMeta([System.Data.OleDb.OleDbConnection]$conn, [string]$tableName) {
   $resolvedTable = Resolve-ActualTableName $conn $tableName
-  $schema = $conn.GetOleDbSchemaTable([System.Data.OleDb.OleDbSchemaGuid]::Columns, @($null, $null, $resolvedTable, $null))
-  foreach ($row in $schema.Rows) {
-    $cols += [string]$row['COLUMN_NAME']
+  $cacheKey = Normalize-IdentKey $resolvedTable
+  if ($script:TableColMetaCache.ContainsKey($cacheKey)) {
+    return $script:TableColMetaCache[$cacheKey]
+  }
+  $meta = @{}
+  try {
+    $schema = $conn.GetOleDbSchemaTable([System.Data.OleDb.OleDbSchemaGuid]::Columns, @($null, $null, $resolvedTable, $null))
+    foreach ($row in $schema.Rows) {
+      $colName = [string]$row['COLUMN_NAME']
+      $dt = 0
+      try { $dt = [int]$row['DATA_TYPE'] } catch { $dt = 0 }
+      $isText = ($dt -in @(129, 130, 200, 201, 202, 203))
+      $normKey = Normalize-IdentKey $colName
+      if (-not $meta.ContainsKey($normKey)) {
+        $meta[$normKey] = @{
+          actualName = $colName
+          dataType = $dt
+          isText = $isText
+        }
+      }
+    }
+  } catch {
+    # ignore
+  }
+  $script:TableColMetaCache[$cacheKey] = $meta
+  return $meta
+}
+
+function Get-TableColumns([System.Data.OleDb.OleDbConnection]$conn, [string]$tableName) {
+  $meta = Get-TableColumnMeta $conn $tableName
+  $cols = @()
+  foreach ($v in $meta.Values) {
+    $cols += [string]$v.actualName
   }
   return $cols
 }
@@ -118,25 +150,37 @@ function Escape-AccessIdent([string]$name) {
   return '[' + ($name -replace '\]', ']]') + ']'
 }
 
+function Format-SqlLiteral([bool]$isText, [string]$val) {
+  if ($isText) {
+    return "'" + ($val -replace "'", "''") + "'"
+  }
+  if ($val -match '^-?\d+(\.\d+)?$') {
+    return $val
+  }
+  return "'" + ($val -replace "'", "''") + "'"
+}
+
+function Get-ActualColInfo([System.Data.OleDb.OleDbConnection]$conn, [string]$tableName, [string]$logicalCol) {
+  $meta = Get-TableColumnMeta $conn $tableName
+  $k = Normalize-IdentKey $logicalCol
+  if ($meta.ContainsKey($k)) {
+    return $meta[$k]
+  }
+  return $null
+}
+
 function Build-WhitelistedSelect([System.Data.OleDb.OleDbConnection]$conn, [string]$tableName, [string[]]$allowedCols, [string]$whereClause = '', [string]$orderBy = '', [int]$topN = 0) {
   $resolvedTable = Resolve-ActualTableName $conn $tableName
-  $actualCols = Get-TableColumns $conn $resolvedTable
-  if ($actualCols.Count -eq 0) {
+  $meta = Get-TableColumnMeta $conn $resolvedTable
+  if ($meta.Count -eq 0) {
     return $null
-  }
-  $actualLookup = @{}
-  foreach ($c in $actualCols) {
-    $normKey = Normalize-IdentKey $c
-    if (-not $actualLookup.ContainsKey($normKey)) {
-      $actualLookup[$normKey] = $c
-    }
   }
   $selected = @()
   $seenSelected = @{}
   foreach ($wanted in $allowedCols) {
     $key = Normalize-IdentKey $wanted
-    if ($actualLookup.ContainsKey($key)) {
-      $actualName = $actualLookup[$key]
+    if ($meta.ContainsKey($key)) {
+      $actualName = [string]$meta[$key].actualName
       if (-not $seenSelected.ContainsKey($actualName)) {
         $selected += (Escape-AccessIdent $actualName)
         $seenSelected[$actualName] = $true
@@ -153,14 +197,10 @@ function Build-WhitelistedSelect([System.Data.OleDb.OleDbConnection]$conn, [stri
   return $sql
 }
 
-function Read-QueryRows([System.Data.OleDb.OleDbConnection]$conn, [string]$sql, [hashtable]$params = @{}) {
+function Read-QueryRows([System.Data.OleDb.OleDbConnection]$conn, [string]$sql) {
   $cmd = $conn.CreateCommand()
   $cmd.CommandText = $sql
-  $cmd.CommandTimeout = 30
-  foreach ($k in $params.Keys) {
-    $p = $cmd.Parameters.Add($k, [System.Data.OleDb.OleDbType]::VarChar)
-    $p.Value = $params[$k]
-  }
+  $cmd.CommandTimeout = 45
   $reader = $cmd.ExecuteReader()
   $rows = @()
   try {
@@ -184,6 +224,111 @@ function Read-QueryRows([System.Data.OleDb.OleDbConnection]$conn, [string]$sql, 
     $reader.Close()
   }
   return $rows
+}
+
+function Read-ScalarCount([System.Data.OleDb.OleDbConnection]$conn, [string]$tableName, [string]$whereClause) {
+  try {
+    $resolvedTable = Resolve-ActualTableName $conn $tableName
+    $sql = 'SELECT COUNT(*) FROM ' + (Escape-AccessIdent $resolvedTable)
+    if ($whereClause) { $sql += " WHERE $whereClause" }
+    $cmd = $conn.CreateCommand()
+    $cmd.CommandText = $sql
+    $cmd.CommandTimeout = 20
+    $val = $cmd.ExecuteScalar()
+    if ($null -eq $val -or $val -is [System.DBNull]) { return 0 }
+    return [int]$val
+  } catch {
+    return -1
+  }
+}
+
+function Pick-RowValue($row, [string[]]$candidates) {
+  $lookup = @{}
+  foreach ($k in $row.Keys) {
+    $nk = Normalize-IdentKey ([string]$k)
+    if (-not $lookup.ContainsKey($nk)) {
+      $lookup[$nk] = $row[$k]
+    }
+  }
+  foreach ($c in $candidates) {
+    $ck = Normalize-IdentKey $c
+    if ($lookup.ContainsKey($ck) -and $null -ne $lookup[$ck]) {
+      return $lookup[$ck]
+    }
+  }
+  return $null
+}
+
+function Normalize-SanadRow($r) {
+  return [ordered]@{
+    Code      = Pick-RowValue $r @('Code')
+    number    = Pick-RowValue $r @('number')
+    temporary = Pick-RowValue $r @('temporary')
+    ref       = Pick-RowValue $r @('ref')
+    flags     = Pick-RowValue $r @('flags')
+    ref2      = Pick-RowValue $r @('ref2')
+    ref3      = Pick-RowValue $r @('ref3')
+  }
+}
+
+function Normalize-RadifRow($r) {
+  return [ordered]@{
+    Serial = Pick-RowValue $r @('Serial')
+    Code   = Pick-RowValue $r @('Code')
+    Gorooh = Pick-RowValue $r @('Gorooh')
+    Kol    = Pick-RowValue $r @('Kol')
+    Moin   = Pick-RowValue $r @('Moin')
+    Id     = Pick-RowValue $r @('Id')
+    Sum    = Pick-RowValue $r @('Sum')
+    Date   = Pick-RowValue $r @('Date')
+    Sharh  = Pick-RowValue $r @('Sharh')
+    Rate   = Pick-RowValue $r @('Rate')
+    Count  = Pick-RowValue $r @('Count')
+    Rtype  = Pick-RowValue $r @('Rtype')
+    Unit   = Pick-RowValue $r @('Unit')
+    Anbar  = Pick-RowValue $r @('Anbar')
+    Link   = Pick-RowValue $r @('Link')
+    Cref   = Pick-RowValue $r @('Cref')
+    Cpre   = Pick-RowValue $r @('Cpre')
+    Cnext  = Pick-RowValue $r @('Cnext')
+    Count1 = Pick-RowValue $r @('Count1')
+    Unit1  = Pick-RowValue $r @('Unit1')
+    T2     = Pick-RowValue $r @('T2')
+    T3     = Pick-RowValue $r @('T3')
+    Sum2   = Pick-RowValue $r @('Sum2')
+  }
+}
+
+function Normalize-InventoryRow($r) {
+  return [ordered]@{
+    Code      = Pick-RowValue $r @('Code')
+    buyPrice  = Pick-RowValue $r @('قیمت_خرید', 'قيمت_خريد')
+    fee       = Pick-RowValue $r @('فی', 'في')
+    lastFee   = Pick-RowValue $r @('آخرین_فی', 'آخرين_في')
+    unit      = Pick-RowValue $r @('واحد')
+    unit2     = Pick-RowValue $r @('واحد2')
+    netWeight = Pick-RowValue $r @('وزن خالص')
+    foroosh   = Pick-RowValue $r @('Foroosh')
+    shomaresh = Pick-RowValue $r @('شمارش')
+  }
+}
+
+function Normalize-UnitRow($r) {
+  return [ordered]@{
+    type  = Pick-RowValue $r @('type')
+    Title = Pick-RowValue $r @('Title')
+    value = Pick-RowValue $r @('value')
+  }
+}
+
+function Build-InList([bool]$isText, [string[]]$values) {
+  $parts = @()
+  foreach ($v in $values) {
+    if ($null -ne $v -and $v.Trim() -ne '') {
+      $parts += (Format-SqlLiteral $isText $v.Trim())
+    }
+  }
+  return ($parts -join ',')
 }
 
 $bitness = Get-ProcessBitness
@@ -258,7 +403,7 @@ try {
   $sanadCols = @('Code', 'number', 'temporary', 'ref', 'flags', 'ref2', 'ref3')
   $radifCols = @('Serial', 'Code', 'Gorooh', 'Kol', 'Moin', 'Id', 'Sum', 'Date', 'Sharh', 'Rate', 'Count', 'Rtype', 'Unit', 'Anbar', 'Link', 'Cref', 'Cpre', 'Cnext', 'Count1', 'Unit1', 'T2', 'T3', 'Sum2')
   $invCols = @('Code', 'قيمت_خريد', 'في', 'آخرين_في', 'واحد', 'واحد2', 'وزن خالص', 'Foroosh', 'شمارش')
-  $tafsiliCols = @('id', 'code', 'name', 'Code', 'Name', 'Title', 'Sharh')
+  $tafsiliCols = @('id', 'code', 'name', 'Code', 'Name', 'Title', 'Sharh', 'نام', 'کد', 'عنوان')
   $unitsCols = @('type', 'Title', 'value')
 
   $detectedTables = @{}
@@ -267,11 +412,78 @@ try {
     $detectedTables[$tbl] = $c.Count
   }
 
+  # Resolve exact column names and types for safe Jet/ACE WHERE clauses
+  $colSerial = Get-ActualColInfo $conn 'radif' 'Serial'
+  $colRadifCode = Get-ActualColInfo $conn 'radif' 'Code'
+  $colGorooh = Get-ActualColInfo $conn 'radif' 'Gorooh'
+  $colKol = Get-ActualColInfo $conn 'radif' 'Kol'
+  $colSanadCode = Get-ActualColInfo $conn 'sanad' 'Code'
+  $colTafsiliId = Get-ActualColInfo $conn 'tafsili' 'id'
+  $colInvCode = Get-ActualColInfo $conn 'Inventory' 'Code'
+
+  $serialIdent = if ($colSerial) { Escape-AccessIdent $colSerial.actualName } else { '[Serial]' }
+  $radifCodeIdent = if ($colRadifCode) { Escape-AccessIdent $colRadifCode.actualName } else { '[Code]' }
+  $goroohIdent = if ($colGorooh) { Escape-AccessIdent $colGorooh.actualName } else { '[Gorooh]' }
+  $kolIdent = if ($colKol) { Escape-AccessIdent $colKol.actualName } else { '[Kol]' }
+  $sanadCodeIdent = if ($colSanadCode) { Escape-AccessIdent $colSanadCode.actualName } else { '[Code]' }
+  $tafsiliIdIdent = if ($colTafsiliId) { Escape-AccessIdent $colTafsiliId.actualName } else { '[id]' }
+  $invCodeIdent = if ($colInvCode) { Escape-AccessIdent $colInvCode.actualName } else { '[Code]' }
+
+  $goroohIsText = if ($colGorooh) { [bool]$colGorooh.isText } else { $false }
+  $kolIsText = if ($colKol) { [bool]$colKol.isText } else { $false }
+  $serialIsText = if ($colSerial) { [bool]$colSerial.isText } else { $false }
+  $radifCodeIsText = if ($colRadifCode) { [bool]$colRadifCode.isText } else { $false }
+  $sanadCodeIsText = if ($colSanadCode) { [bool]$colSanadCode.isText } else { $false }
+  $tafsiliIdIsText = if ($colTafsiliId) { [bool]$colTafsiliId.isText } else { $false }
+  $invCodeIsText = if ($colInvCode) { [bool]$colInvCode.isText } else { $false }
+
+  $litG2 = Format-SqlLiteral $goroohIsText '2'
+  $litG6 = Format-SqlLiteral $goroohIsText '6'
+  $litG12 = Format-SqlLiteral $goroohIsText '12'
+  $litK112 = Format-SqlLiteral $kolIsText '112'
+  $litK114 = Format-SqlLiteral $kolIsText '114'
+
+  $relevantWhere = "(($goroohIdent = $litG2 AND ($kolIdent = $litK112 OR $kolIdent = $litK114)) OR $goroohIdent = $litG12)"
+
   if ($Mode -eq 'test') {
     $sampleDateRaw = $null
-    $sampleRadifSql = Build-WhitelistedSelect $conn 'radif' @('Serial', 'Code', 'Date', 'Gorooh', 'Kol') '' '[Serial] DESC' 5
+    $sampleRadifSql = Build-WhitelistedSelect $conn 'radif' @('Serial', 'Code', 'Date', 'Gorooh', 'Kol') '' "$serialIdent DESC" 5
     $sampleRadif = if ($sampleRadifSql) { Read-QueryRows $conn $sampleRadifSql } else { @() }
-    if ($sampleRadif.Count -gt 0) { $sampleDateRaw = $sampleRadif[0]['Date'] }
+    if ($sampleRadif.Count -gt 0) { $sampleDateRaw = Pick-RowValue $sampleRadif[0] @('Date') }
+
+    $cntRaw112 = Read-ScalarCount $conn 'radif' "($goroohIdent = $litG2 AND $kolIdent = $litK112)"
+    $cntFin114 = Read-ScalarCount $conn 'radif' "($goroohIdent = $litG2 AND $kolIdent = $litK114)"
+    $cntExp12 = Read-ScalarCount $conn 'radif' "($goroohIdent = $litG12)"
+    $cntSup6 = Read-ScalarCount $conn 'radif' "($goroohIdent = $litG6)"
+
+    # Pull up to 5 sample sanad.ref values for Gorooh=2, Kol IN (112, 114) to verify purchase ref format
+    $samplePurchaseRefs = @()
+    try {
+      $pSql = Build-WhitelistedSelect $conn 'radif' @('Code') "($goroohIdent = $litG2 AND ($kolIdent = $litK112 OR $kolIdent = $litK114))" "$serialIdent DESC" 20
+      if ($pSql) {
+        $pRows = Read-QueryRows $conn $pSql
+        $pCodes = @()
+        foreach ($pr in $pRows) {
+          $cv = [string](Pick-RowValue $pr @('Code'))
+          if ($cv -and ($pCodes -notcontains $cv)) { $pCodes += $cv }
+        }
+        if ($pCodes.Count -gt 0) {
+          $inP = Build-InList $sanadCodeIsText $pCodes
+          $sSql = Build-WhitelistedSelect $conn 'sanad' @('Code', 'ref', 'temporary') "$sanadCodeIdent IN ($inP)"
+          if ($sSql) {
+            $sRows = Read-QueryRows $conn $sSql
+            foreach ($sr in $sRows) {
+              $rv = [string](Pick-RowValue $sr @('ref'))
+              if ($rv -and ($samplePurchaseRefs -notcontains $rv) -and $samplePurchaseRefs.Count -lt 6) {
+                $samplePurchaseRefs += $rv
+              }
+            }
+          }
+        }
+      }
+    } catch {
+      # non-fatal diagnostic
+    }
 
     Write-JsonResult @{
       ok = $true
@@ -283,60 +495,99 @@ try {
       detectedTableColumnCounts = $detectedTables
       sampleLatestDateRaw = $sampleDateRaw
       sampleRadifCount = $sampleRadif.Count
+      diagnostics = @{
+        gorooh2Kol112Count = $cntRaw112
+        gorooh2Kol114Count = $cntFin114
+        gorooh12Count = $cntExp12
+        gorooh6Count = $cntSup6
+        samplePurchaseSanadRefs = $samplePurchaseRefs
+      }
     }
     exit 0
   }
 
-  # EXPORT MODE: Incremental read by radif.Serial (strictly whitelisted columns)
-  $whereRadif = ''
+  # EXPORT MODE: Incremental read strictly for relevant purchases (Gorooh=2, Kol=112/114) & expenses (Gorooh=12)
+  $whereParts = @($relevantWhere)
   if ($LastRadifSerial -and ($LastRadifSerial -match '^\d+$')) {
-    $whereRadif = "[Serial] > $LastRadifSerial"
+    $serialLit = Format-SqlLiteral $serialIsText $LastRadifSerial
+    $whereParts += "$serialIdent > $serialLit"
   }
-  $radifSql = Build-WhitelistedSelect $conn 'radif' $radifCols $whereRadif '[Serial] ASC' $MaxRadifRows
-  $radifRows = if ($radifSql) { Read-QueryRows $conn $radifSql } else { @() }
+  $whereRadif = ($whereParts -join ' AND ')
+  $radifSql = Build-WhitelistedSelect $conn 'radif' $radifCols $whereRadif "$serialIdent ASC" $MaxRadifRows
+  $rawPrimaryRadif = if ($radifSql) { Read-QueryRows $conn $radifSql } else { @() }
 
-  # Collect distinct sanad.Code values referenced by this batch of radif rows
-  $sanadCodes = @()
-  foreach ($r in $radifRows) {
-    $codeVal = [string]$r['Code']
-    if ($codeVal -and ($sanadCodes -notcontains $codeVal)) {
-      $sanadCodes += $codeVal
+  $primaryRadifRows = @()
+  foreach ($r in $rawPrimaryRadif) {
+    $primaryRadifRows += (Normalize-RadifRow $r)
+  }
+
+  # CRITICAL: Compute pagination & maxSerial STRICTLY from primary rows BEFORE merging sibling Gorooh=6 rows!
+  $primaryCount = $primaryRadifRows.Count
+  $maxSerial = $LastRadifSerial
+  foreach ($r in $primaryRadifRows) {
+    $sStr = [string]$r['Serial']
+    if ($sStr -match '^\d+$') {
+      if (-not $maxSerial -or ([long]$sStr -gt [long]$maxSerial)) {
+        $maxSerial = $sStr
+      }
     }
   }
 
-  # Load matching sanad headers in chunks of 100 codes
+  # Collect distinct sanad.Code values referenced by this batch of primary radif rows
+  $sanadCodes = @()
+  $purchaseSanadCodes = @()
+  foreach ($r in $primaryRadifRows) {
+    $codeVal = [string]$r['Code']
+    if ($codeVal) {
+      if ($sanadCodes -notcontains $codeVal) {
+        $sanadCodes += $codeVal
+      }
+      if ([string]$r['Gorooh'] -eq '2' -and ($purchaseSanadCodes -notcontains $codeVal)) {
+        $purchaseSanadCodes += $codeVal
+      }
+    }
+  }
+
+  # Load matching sanad headers in chunks of 100 codes (canonical normalized keys)
   $sanadRows = @()
   for ($offset = 0; $offset -lt $sanadCodes.Count; $offset += 100) {
     $slice = $sanadCodes[$offset..([Math]::Min($offset + 99, $sanadCodes.Count - 1))]
-    $inList = ($slice | ForEach-Object {
-      if ($_ -match '^\d+$') { $_ } else { "'" + ($_ -replace "'", "''") + "'" }
-    }) -join ','
+    $inList = Build-InList $sanadCodeIsText $slice
     if ($inList) {
-      $sanadSql = Build-WhitelistedSelect $conn 'sanad' $sanadCols "[Code] IN ($inList)"
+      $sanadSql = Build-WhitelistedSelect $conn 'sanad' $sanadCols "$sanadCodeIdent IN ($inList)"
       if ($sanadSql) {
-        $sanadRows += Read-QueryRows $conn $sanadSql
+        $rawSanad = Read-QueryRows $conn $sanadSql
+        foreach ($sr in $rawSanad) {
+          $sanadRows += (Normalize-SanadRow $sr)
+        }
       }
     }
   }
 
-  # Also pull sibling Gorooh=6 (supplier) radif rows for the same sanad.Code values so supplier resolution works across batch boundaries
+  # Pull sibling Gorooh=6 (supplier) radif rows for the EXACT same radif.Code as purchase items
   $extraSupplierRadif = @()
-  for ($offset = 0; $offset -lt $sanadCodes.Count; $offset += 100) {
-    $slice = $sanadCodes[$offset..([Math]::Min($offset + 99, $sanadCodes.Count - 1))]
-    $inList = ($slice | ForEach-Object {
-      if ($_ -match '^\d+$') { $_ } else { "'" + ($_ -replace "'", "''") + "'" }
-    }) -join ','
+  for ($offset = 0; $offset -lt $purchaseSanadCodes.Count; $offset += 100) {
+    $slice = $purchaseSanadCodes[$offset..([Math]::Min($offset + 99, $purchaseSanadCodes.Count - 1))]
+    $inList = Build-InList $radifCodeIsText $slice
     if ($inList) {
-      $supSql = Build-WhitelistedSelect $conn 'radif' $radifCols "[Code] IN ($inList) AND [Gorooh] = 6"
+      $supSql = Build-WhitelistedSelect $conn 'radif' $radifCols "$radifCodeIdent IN ($inList) AND $goroohIdent = $litG6"
       if ($supSql) {
-        $extraSupplierRadif += Read-QueryRows $conn $supSql
+        $rawSup = Read-QueryRows $conn $supSql
+        foreach ($sr in $rawSup) {
+          $extraSupplierRadif += (Normalize-RadifRow $sr)
+        }
       }
     }
   }
 
-  # Merge extra supplier rows without duplicates by Serial
+  # Merge primary + sibling Gorooh=6 supplier rows without duplicates by Serial
+  $radifRows = @()
   $seenSerials = @{}
-  foreach ($r in $radifRows) { $seenSerials[[string]$r['Serial']] = $true }
+  foreach ($r in $primaryRadifRows) {
+    $sk = [string]$r['Serial']
+    $radifRows += $r
+    if ($sk) { $seenSerials[$sk] = $true }
+  }
   foreach ($sr in $extraSupplierRadif) {
     $sk = [string]$sr['Serial']
     if ($sk -and -not $seenSerials.ContainsKey($sk)) {
@@ -345,30 +596,30 @@ try {
     }
   }
 
-  # Collect distinct tafsili IDs referenced by radifRows
+  # Collect distinct tafsili IDs referenced by radifRows (Id, T2, T3 — covers both items and Group 6 suppliers)
   $tafsiliIds = @()
   foreach ($r in $radifRows) {
-    $tid = [string]$r['Id']
-    if ($tid -and ($tafsiliIds -notcontains $tid)) {
-      $tafsiliIds += $tid
+    foreach ($colKey in @('Id', 'T2', 'T3')) {
+      $tid = [string]$r[$colKey]
+      if ($tid -and $tid -ne '0' -and ($tafsiliIds -notcontains $tid)) {
+        $tafsiliIds += $tid
+      }
     }
   }
 
   $tafsiliRows = @()
   for ($offset = 0; $offset -lt $tafsiliIds.Count; $offset += 100) {
     $slice = $tafsiliIds[$offset..([Math]::Min($offset + 99, $tafsiliIds.Count - 1))]
-    $inList = ($slice | ForEach-Object {
-      if ($_ -match '^\d+$') { $_ } else { "'" + ($_ -replace "'", "''") + "'" }
-    }) -join ','
+    $inList = Build-InList $tafsiliIdIsText $slice
     if ($inList) {
-      $tSql = Build-WhitelistedSelect $conn 'tafsili' $tafsiliCols "[id] IN ($inList)"
+      $tSql = Build-WhitelistedSelect $conn 'tafsili' $tafsiliCols "$tafsiliIdIdent IN ($inList)"
       if ($tSql) {
         $rawT = Read-QueryRows $conn $tSql
         foreach ($tr in $rawT) {
           $tafsiliRows += [ordered]@{
-            id = if ($null -ne $tr['id']) { $tr['id'] } else { $tr['Id'] }
-            code = if ($null -ne $tr['code']) { $tr['code'] } elseif ($null -ne $tr['Code']) { $tr['Code'] } else { $null }
-            name = if ($null -ne $tr['name']) { $tr['name'] } elseif ($null -ne $tr['Name']) { $tr['Name'] } elseif ($null -ne $tr['Title']) { $tr['Title'] } else { $tr['Sharh'] }
+            id   = Pick-RowValue $tr @('id')
+            code = Pick-RowValue $tr @('code', 'کد')
+            name = Pick-RowValue $tr @('name', 'Title', 'Sharh', 'نام', 'عنوان')
           }
         }
       }
@@ -377,7 +628,13 @@ try {
 
   # Read Units lookup (small reference table, explicit columns only)
   $unitsSql = Build-WhitelistedSelect $conn 'Units' $unitsCols
-  $unitRows = if ($unitsSql) { Read-QueryRows $conn $unitsSql } else { @() }
+  $unitRows = @()
+  if ($unitsSql) {
+    $rawUnits = Read-QueryRows $conn $unitsSql
+    foreach ($ur in $rawUnits) {
+      $unitRows += (Normalize-UnitRow $ur)
+    }
+  }
 
   # Read matching Inventory codes only (explicit columns only)
   $invCodes = @()
@@ -388,23 +645,14 @@ try {
   $inventoryRows = @()
   for ($offset = 0; $offset -lt $invCodes.Count; $offset += 100) {
     $slice = $invCodes[$offset..([Math]::Min($offset + 99, $invCodes.Count - 1))]
-    $inList = ($slice | ForEach-Object {
-      if ($_ -match '^\d+$') { $_ } else { "'" + ($_ -replace "'", "''") + "'" }
-    }) -join ','
+    $inList = Build-InList $invCodeIsText $slice
     if ($inList) {
-      $invSql = Build-WhitelistedSelect $conn 'Inventory' $invCols "[Code] IN ($inList)"
+      $invSql = Build-WhitelistedSelect $conn 'Inventory' $invCols "$invCodeIdent IN ($inList)"
       if ($invSql) {
-        $inventoryRows += Read-QueryRows $conn $invSql
-      }
-    }
-  }
-
-  $maxSerial = $LastRadifSerial
-  foreach ($r in $radifRows) {
-    $sStr = [string]$r['Serial']
-    if ($sStr -match '^\d+$') {
-      if (-not $maxSerial -or ([long]$sStr -gt [long]$maxSerial)) {
-        $maxSerial = $sStr
+        $rawInv = Read-QueryRows $conn $invSql
+        foreach ($ir in $rawInv) {
+          $inventoryRows += (Normalize-InventoryRow $ir)
+        }
       }
     }
   }
@@ -415,7 +663,9 @@ try {
     bitness = $bitness
     provider = $usedProvider
     lastRadifSerial = $maxSerial
-    hasMore = ($radifRows.Count -ge $MaxRadifRows)
+    hasMore = ($primaryCount -ge $MaxRadifRows)
+    primaryRowCount = $primaryCount
+    supplierRowCount = $extraSupplierRadif.Count
     sanad = $sanadRows
     radif = $radifRows
     tafsili = $tafsiliRows
