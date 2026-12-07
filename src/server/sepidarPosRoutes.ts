@@ -36,6 +36,7 @@ import {
   commitSepidarDocumentTransfer,
   confirmAgentBranchFromSetup,
   createSepidarAgent,
+  deleteSepidarAgent,
   getSepidarDailyDashboard,
   getSepidarMonthlyReconciliation,
   getSepidarOverview,
@@ -696,6 +697,26 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
         res.json({ ok: true, agent: updated });
       } catch (err: any) {
         res.status(400).json({ ok: false, error: err?.message || 'خطا در به‌روزرسانی تنظیمات عامل' });
+      }
+    }
+  );
+
+  // 4b) Delete Windows agent (Admin only; preserves staging & sales history)
+  app.delete(
+    '/api/sepidar/agents/:agentId',
+    requirePostgresForSepidar,
+    requireAuth,
+    requireAdmin,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const result = await deleteSepidarAgent({
+          agentId: String(req.params.agentId || '').trim(),
+          actor: req.authUser!,
+          ipAddress: getClientIp(req),
+        });
+        res.json({ ok: true, ...result });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در حذف عامل ویندوزی سپیدار' });
       }
     }
   );

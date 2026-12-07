@@ -24,11 +24,14 @@ import {
   authenticateSamanAgent,
   buildSamanPriceProposals,
   configureSamanAgentBinding,
+  confirmSamanAgentBindingFromWizard,
   createSamanAgent,
+  deleteSamanAgent,
   getSamanMonthlyCogsPrices,
   getSamanOverview,
   getSamanTransferReadinessPreview,
   ingestSamanBatch,
+  listActiveBranchesWithPeriodsForSamanAgent,
   listSamanAgents,
   listSamanAuditLogs,
   listSamanCheckpoints,
@@ -39,9 +42,14 @@ import {
   recordSamanAgentHeartbeat,
   rotateSamanAgentApiKey,
   saveSamanEntityMapping,
+  updateSamanAgentSettings,
   updateSamanStagingStatus,
 } from './samanRepo.ts';
-import { buildSamanAgentZipPackage } from './samanAgentRelease.ts';
+import {
+  buildSamanAgentZipPackageWithMeta,
+  getSamanAgentReleaseBundle,
+  getSamanAgentReleaseManifest,
+} from './samanAgentRelease.ts';
 
 interface AuthenticatedRequest extends Request {
   authUser?: PgUserPublic;
@@ -179,7 +187,7 @@ async function requireSamanAgentAuth(
 }
 
 export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void {
-  const { requireAuth, requireBranchAccess, extractBranchId } = deps;
+  const { requireAuth, requireAdmin, requireBranchAccess, extractBranchId } = deps;
 
   // ==================== 1. WINDOWS SAMAN AGENT ENDPOINTS (OUTBOUND HTTPS ONLY) ====================
 
@@ -187,19 +195,34 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
     try {
       const agent = req.samanAgent!;
       const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const validUpdateStatus =
+        typeof body.lastUpdateStatus === 'string' &&
+        ['idle', 'downloading', 'restarting', 'updated', 'rolled_back', 'failed'].includes(body.lastUpdateStatus)
+          ? (body.lastUpdateStatus as 'idle' | 'downloading' | 'restarting' | 'updated' | 'rolled_back' | 'failed')
+          : undefined;
       const updated = await recordSamanAgentHeartbeat({
         installationId: agent.installationId,
         sdaFilePath: typeof body.sdaFilePath === 'string' ? body.sdaFilePath : undefined,
         driverInfo: typeof body.driverInfo === 'string' ? body.driverInfo : undefined,
         agentVersion: typeof body.agentVersion === 'string' ? body.agentVersion : undefined,
+        agentBuildHash: typeof body.agentBuildHash === 'string' ? body.agentBuildHash : undefined,
         machineName: typeof body.machineName === 'string' ? body.machineName : undefined,
         lastError: body.lastError !== undefined ? (body.lastError ? String(body.lastError) : null) : undefined,
+        lastUpdateStatus: validUpdateStatus,
+        lastUpdateMessage:
+          body.lastUpdateMessage !== undefined
+            ? body.lastUpdateMessage
+              ? String(body.lastUpdateMessage)
+              : null
+            : undefined,
         ackCommand: Boolean(body.ackCommand),
       });
 
+      const serverRelease = getSamanAgentReleaseManifest();
       res.json({
         ok: true,
         source: SAMAN_SOURCE_ID,
+        serverRelease,
         agent: {
           installationId: updated.installationId,
           label: updated.label,
@@ -211,13 +234,91 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
           periodStartDate: updated.periodStartDate,
           periodEndDate: updated.periodEndDate,
           dateFormatHint: updated.dateFormatHint,
+          syncIntervalSec: updated.syncIntervalSec,
           isPaused: updated.isPaused,
           pendingCommand: updated.pendingCommand,
+          autoUpdateEnabled: updated.autoUpdateEnabled,
+          forceUpdateRequestedAt: updated.forceUpdateRequestedAt,
         },
       });
     } catch (err: any) {
       res.status(500).json({ ok: false, error: err?.message || 'خطا در ثبت heartbeat عامل Saman.' });
     }
+  });
+
+  app.get('/api/saman/agent/branches', requireSamanAgentAuth, async (req: SamanAgentRequest, res: Response) => {
+    try {
+      const agent = req.samanAgent!;
+      const branches = await listActiveBranchesWithPeriodsForSamanAgent();
+      res.json({
+        ok: true,
+        source: SAMAN_SOURCE_ID,
+        agent: {
+          installationId: agent.installationId,
+          label: agent.label,
+          branchId: agent.branchId,
+          branchName: agent.branchName,
+          branchConfirmed: agent.branchConfirmed,
+          periodId: agent.periodId,
+          periodName: agent.periodName,
+          periodStartDate: agent.periodStartDate,
+          periodEndDate: agent.periodEndDate,
+          dateFormatHint: agent.dateFormatHint,
+          syncIntervalSec: agent.syncIntervalSec,
+        },
+        branches,
+      });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت لیست شعب و دوره‌های ERP.' });
+    }
+  });
+
+  app.post('/api/saman/agent/register-binding', requireSamanAgentAuth, async (req: SamanAgentRequest, res: Response) => {
+    try {
+      const agent = req.samanAgent!;
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const branchId = String(body.branchId || '').trim();
+      const periodId = String(body.periodId || '').trim();
+      if (!branchId || !periodId) {
+        res.status(400).json({ ok: false, error: 'شناسه شعبه و دوره مالی ERP الزامی هستند.' });
+        return;
+      }
+      const updated = await confirmSamanAgentBindingFromWizard({
+        installationId: agent.installationId,
+        branchId,
+        branchName: typeof body.branchName === 'string' ? body.branchName : undefined,
+        periodId,
+        periodName: typeof body.periodName === 'string' ? body.periodName : null,
+        periodStartDate: typeof body.periodStartDate === 'string' ? body.periodStartDate : null,
+        periodEndDate: typeof body.periodEndDate === 'string' ? body.periodEndDate : null,
+        sdaFilePath: typeof body.sdaFilePath === 'string' ? body.sdaFilePath : undefined,
+        driverInfo: typeof body.driverInfo === 'string' ? body.driverInfo : undefined,
+        syncIntervalSec: body.syncIntervalSec !== undefined ? Number(body.syncIntervalSec) : undefined,
+        machineName: typeof body.machineName === 'string' ? body.machineName : undefined,
+        agentVersion: typeof body.agentVersion === 'string' ? body.agentVersion : undefined,
+      });
+      res.json({ ok: true, source: SAMAN_SOURCE_ID, agent: updated });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در ثبت شعبه و دوره عامل Saman.' });
+    }
+  });
+
+  app.get('/api/saman/agent/release/manifest', requireSamanAgentAuth, (_req: SamanAgentRequest, res: Response) => {
+    const release = getSamanAgentReleaseManifest();
+    if (!release) {
+      res.status(404).json({ ok: false, error: 'فایل‌های بسته عامل ویندوزی Saman روی سرور یافت نشدند.' });
+      return;
+    }
+    res.json({ ok: true, source: SAMAN_SOURCE_ID, release });
+  });
+
+  app.get('/api/saman/agent/release/bundle', requireSamanAgentAuth, (_req: SamanAgentRequest, res: Response) => {
+    const release = getSamanAgentReleaseBundle();
+    if (!release) {
+      res.status(404).json({ ok: false, error: 'بسته به‌روزرسانی عامل ویندوزی Saman روی سرور یافت نشد.' });
+      return;
+    }
+    res.json({ ok: true, source: SAMAN_SOURCE_ID, release });
   });
 
   app.get('/api/saman/agent/checkpoints', requireSamanAgentAuth, async (req: SamanAgentRequest, res: Response) => {
@@ -296,7 +397,8 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
         const branchId = extractBranchId(req);
         const periodId = String(req.query.periodId || '').trim();
         const data = await getSamanOverview(branchId, periodId);
-        res.json({ ok: true, source: SAMAN_SOURCE_ID, ...data });
+        const serverAgentRelease = getSamanAgentReleaseManifest();
+        res.json({ ok: true, source: SAMAN_SOURCE_ID, ...data, serverAgentRelease });
       } catch (err: any) {
         res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت وضعیت Saman.' });
       }
@@ -437,6 +539,59 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
         res.json({ ok: true, agent });
       } catch (err: any) {
         res.status(400).json({ ok: false, error: err?.message || 'خطا در ارسال فرمان به عامل Saman.' });
+      }
+    }
+  );
+
+  app.patch(
+    '/api/saman/admin/agents/:installationId/settings',
+    requireAuth,
+    requireBranchAccess,
+    requireSamanModuleAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const installationId = String(req.params.installationId || '').trim();
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const admin = isAdminUser(req.authUser!);
+        if ((typeof body.autoUpdateEnabled === 'boolean' || Boolean(body.requestSelfUpdate)) && !admin) {
+          res.status(403).json({
+            ok: false,
+            error: 'تنظیم آپدیت خودکار یا صدور فرمان به‌روزرسانی سرویس Saman فقط برای مدیر ارشد مجاز است.',
+          });
+          return;
+        }
+        const agent = await updateSamanAgentSettings({
+          installationId,
+          syncIntervalSec: body.syncIntervalSec !== undefined ? Number(body.syncIntervalSec) : undefined,
+          autoUpdateEnabled: typeof body.autoUpdateEnabled === 'boolean' ? body.autoUpdateEnabled : undefined,
+          requestSelfUpdate: Boolean(body.requestSelfUpdate),
+          resetCheckpoints: Boolean(body.resetCheckpoints),
+          actor: req.authUser!,
+        });
+        res.json({ ok: true, agent });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در ذخیره تنظیمات عامل Saman.' });
+      }
+    }
+  );
+
+  app.delete(
+    '/api/saman/admin/agents/:installationId',
+    requireAuth,
+    requireAdmin,
+    requireBranchAccess,
+    requireSamanModuleAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const installationId = String(req.params.installationId || '').trim();
+        if (!installationId) {
+          res.status(400).json({ ok: false, error: 'شناسه نصب نامعتبر است.' });
+          return;
+        }
+        const result = await deleteSamanAgent(installationId, req.authUser!);
+        res.json({ ok: true, ...result });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در حذف عامل ویندوزی Saman.' });
       }
     }
   );
@@ -687,12 +842,12 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
         const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
         const host = String(req.headers.host || 'gattan.ir');
         const erpBaseUrl = `${proto}://${host}`;
-        const zipBuf = buildSamanAgentZipPackage({
+        const pkg = buildSamanAgentZipPackageWithMeta({
           installationId,
           erpBaseUrl,
           sdaFilePath,
         });
-        if (!zipBuf) {
+        if (!pkg) {
           res.status(404).json({ ok: false, error: 'فایل‌های بسته عامل ویندوزی Saman یافت نشدند.' });
           return;
         }
@@ -703,14 +858,14 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
           actorUsername: req.authUser?.username || 'admin',
           actorFullName: req.authUser?.fullName || null,
           status: 'success',
-          message: 'بسته نصب عامل ویندوزی Saman دانلود شد.',
+          message: `بسته نصب عامل ویندوزی Saman (${pkg.filename}) دانلود شد.`,
         }).catch(() => {});
         res.setHeader('Content-Type', 'application/zip');
-        res.setHeader('Content-Disposition', 'attachment; filename="gatan-saman-agent-windows.zip"');
-        res.setHeader('Content-Length', String(zipBuf.length));
+        res.setHeader('Content-Disposition', `attachment; filename="${pkg.filename}"`);
+        res.setHeader('Content-Length', String(pkg.buffer.length));
         res.setHeader('Cache-Control', 'no-store');
         res.setHeader('X-Content-Type-Options', 'nosniff');
-        res.status(200).end(zipBuf);
+        res.status(200).end(pkg.buffer);
       } catch (err: any) {
         res.status(500).json({ ok: false, error: err?.message || 'خطا در ساخت بسته دانلود عامل Saman.' });
       }

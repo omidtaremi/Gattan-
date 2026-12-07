@@ -813,6 +813,53 @@ export async function rotateSepidarAgentKey(params: {
   };
 }
 
+export async function deleteSepidarAgent(params: {
+  agentId: string;
+  actor: PgUserPublic;
+  ipAddress?: string;
+}): Promise<{ deletedAgentId: string; agentName: string; branchId: string }> {
+  const cleanId = String(params.agentId || '').trim();
+  if (!cleanId) {
+    throw new Error('شناسه عامل ویندوزی نامعتبر است.');
+  }
+  const primaryPool = await getPrimarySepidarPool();
+  const { rows } = await primaryPool.query(
+    `DELETE FROM sepidar_agents WHERE agent_id = $1 RETURNING agent_id, agent_name, branch_id`,
+    [cleanId]
+  );
+  if (rows.length === 0) {
+    throw new Error('عامل ویندوزی با این شناسه یافت نشد.');
+  }
+  const deleted = rows[0];
+  const branchId = String(deleted.branch_id || DEFAULT_BRANCH_ID);
+  const agentName = String(deleted.agent_name || cleanId);
+
+  try {
+    const branchPool = await getBranchSepidarPool(branchId);
+    await branchPool.query(`DELETE FROM sepidar_checkpoints WHERE agent_id = $1`, [cleanId]);
+  } catch {
+    // non-fatal if branch checkpoint cleanup fails
+  }
+
+  await writeSepidarAuditLog({
+    branchId,
+    agentId: cleanId,
+    actorUserId: params.actor.id,
+    actorUsername: params.actor.username,
+    action: 'agent_deleted',
+    entityType: 'agent',
+    targetId: cleanId,
+    details: { agentName },
+    ipAddress: params.ipAddress,
+  });
+
+  return {
+    deletedAgentId: cleanId,
+    agentName,
+    branchId,
+  };
+}
+
 export async function authenticateSepidarAgent(
   agentId: string,
   providedKey: string

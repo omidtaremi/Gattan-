@@ -472,6 +472,19 @@ export interface SamanIngestBatchPayload {
   };
 }
 
+export interface SamanAgentReleaseFileMeta {
+  name: string;
+  sha256: string;
+  sizeBytes: number;
+}
+
+export interface SamanAgentReleaseInfo {
+  version: string;
+  buildHash: string;
+  generatedAt: string;
+  files: SamanAgentReleaseFileMeta[];
+}
+
 export interface SamanAgentRecord {
   id: string;
   installationId: string;
@@ -487,9 +500,11 @@ export interface SamanAgentRecord {
   periodEndDate: string | null;
   dateFormatHint: SamanDateFormatHint;
   sdaFilePath: string;
+  syncIntervalSec: number;
   isActive: boolean;
   isPaused: boolean;
-  pendingCommand: 'sync_now' | 'test_connection' | 'pause' | 'resume' | null;
+  online?: boolean;
+  pendingCommand: 'sync_now' | 'test_connection' | 'pause' | 'resume' | 'self_update' | null;
   pendingCommandAt: string | null;
   apiKeyPrefix: string;
   apiKeyRotatedAt: string | null;
@@ -498,6 +513,12 @@ export interface SamanAgentRecord {
   lastSyncError: string | null;
   driverInfo: string | null;
   agentVersion: string | null;
+  agentBuildHash: string | null;
+  autoUpdateEnabled: boolean;
+  forceUpdateRequestedAt: string | null;
+  lastUpdateStatus: 'idle' | 'downloading' | 'restarting' | 'updated' | 'rolled_back' | 'failed' | null;
+  lastUpdateMessage: string | null;
+  lastUpdatedAt: string | null;
   machineName: string | null;
   createdAt: string;
   updatedAt: string;

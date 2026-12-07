@@ -9,6 +9,7 @@
 import { getAuthToken, getSyncBranchId } from './postgresSyncService';
 import type {
   SamanAgentRecord,
+  SamanAgentReleaseInfo,
   SamanAuditLogEntry,
   SamanDateFormatHint,
   SamanIngestBatchPayload,
@@ -42,6 +43,7 @@ export interface SamanOverviewResponse {
     unmatchedSuppliers: number;
     priceHistoryCount: number;
   };
+  serverAgentRelease?: SamanAgentReleaseInfo | null;
 }
 
 export interface SamanTransferPreviewResponse {
@@ -243,6 +245,34 @@ export async function sendSamanAgentCommandApi(
   return samanFetch(
     `/api/saman/admin/agents/${encodeURIComponent(installationId)}/command`,
     { method: 'POST', body: JSON.stringify({ command }) },
+    branchId
+  );
+}
+
+export async function updateSamanAgentSettingsApi(
+  installationId: string,
+  payload: {
+    syncIntervalSec?: number;
+    autoUpdateEnabled?: boolean;
+    requestSelfUpdate?: boolean;
+    resetCheckpoints?: boolean;
+  },
+  branchId?: string
+): Promise<{ agent: SamanAgentRecord }> {
+  return samanFetch(
+    `/api/saman/admin/agents/${encodeURIComponent(installationId)}/settings`,
+    { method: 'PATCH', body: JSON.stringify(payload) },
+    branchId
+  );
+}
+
+export async function deleteSamanAgentApi(
+  installationId: string,
+  branchId?: string
+): Promise<{ ok: true; deletedInstallationId: string; label: string; branchId: string | null }> {
+  return samanFetch(
+    `/api/saman/admin/agents/${encodeURIComponent(installationId)}`,
+    { method: 'DELETE' },
     branchId
   );
 }

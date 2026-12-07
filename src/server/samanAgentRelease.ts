@@ -2,29 +2,51 @@
  * @license
  * SPDX-License-Identifier: Apache-2.0
  *
- * Independent Read-Only Packager for the Saman Accounting (.sda) Windows Agent.
- * - Strictly confined to hardcoded allowlist inside `saman-agent-windows/`.
- * - Never includes local config.json, DPAPI secrets, logs, or `.sda` databases.
- * - Zero external dependencies (standard ZIP format with CRC-32 + Deflate).
+ * Independent Read-Only Packager & SHA-256 Release Provider for Saman Accounting (.sda) Windows Agent.
+ * - Strictly confined to hardcoded allowlists inside `saman-agent-windows/`.
+ * - Never includes local config.json, secrets.dpapi.json, DPAPI secrets, logs, or `.sda` databases.
+ * - Zero external dependencies (standard PKZIP Deflate + CRC-32 + UTF-8 BOM on .ps1/.txt).
  */
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
+import type { SamanAgentReleaseFileMeta, SamanAgentReleaseInfo } from '../shared/samanAccounting.ts';
+
+export const SAMAN_AGENT_VERSION = '1.1.0';
+
+export const SAMAN_AGENT_UPDATABLE_FILES = [
+  'agent.mjs',
+  'dpapi.mjs',
+  'setup.mjs',
+  'saman-reader.ps1',
+  'secret-dpapi.ps1',
+] as const;
 
 export const SAMAN_AGENT_DOWNLOAD_FILES = [
   'README-FA.txt',
   'agent.mjs',
+  'dpapi.mjs',
+  'setup.mjs',
   'saman-reader.ps1',
   'secret-dpapi.ps1',
   'config.example.json',
+  'setup-wizard.bat',
   'set-api-key.bat',
   'test-connection.bat',
   'run-sync-once.bat',
   'install-service.bat',
+  'start-service.bat',
+  'stop-service.bat',
   'uninstall-service.bat',
+  'update-agent.bat',
 ] as const;
+
+export interface SamanAgentReleaseBundle extends SamanAgentReleaseInfo {
+  files: Array<SamanAgentReleaseFileMeta & { content: string }>;
+}
 
 function resolveSamanAgentDir(): string {
   const cwdCandidate = path.resolve(process.cwd(), 'saman-agent-windows');
@@ -55,6 +77,61 @@ function readConfinedBuffer(baseDir: string, filename: string): Buffer | null {
     return null;
   }
   return fs.readFileSync(fullPath);
+}
+
+function sha256Hex(content: string): string {
+  return crypto.createHash('sha256').update(content, 'utf8').digest('hex');
+}
+
+function normalizeForHash(rawText: string): string {
+  return rawText.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
+}
+
+export function getSamanAgentReleaseBundle(): SamanAgentReleaseBundle | null {
+  const baseDir = resolveSamanAgentDir();
+  if (!fs.existsSync(baseDir)) return null;
+
+  const files: Array<SamanAgentReleaseFileMeta & { content: string }> = [];
+  for (const name of SAMAN_AGENT_UPDATABLE_FILES) {
+    const buf = readConfinedBuffer(baseDir, name);
+    if (!buf) return null;
+    const normalized = normalizeForHash(buf.toString('utf8'));
+    const sha256 = sha256Hex(normalized);
+    files.push({
+      name,
+      sha256,
+      sizeBytes: Buffer.byteLength(normalized, 'utf8'),
+      content: normalized,
+    });
+  }
+
+  const canonical = [...files]
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .map((f) => `${f.name}:${f.sha256}`)
+    .join('\n');
+  const buildHash = sha256Hex(canonical).slice(0, 12);
+
+  return {
+    version: SAMAN_AGENT_VERSION,
+    buildHash,
+    generatedAt: new Date().toISOString(),
+    files,
+  };
+}
+
+export function getSamanAgentReleaseManifest(): SamanAgentReleaseInfo | null {
+  const bundle = getSamanAgentReleaseBundle();
+  if (!bundle) return null;
+  return {
+    version: bundle.version,
+    buildHash: bundle.buildHash,
+    generatedAt: bundle.generatedAt,
+    files: bundle.files.map(({ name, sha256, sizeBytes }) => ({
+      name,
+      sha256,
+      sizeBytes,
+    })),
+  };
 }
 
 const CRC32_TABLE = (() => {
@@ -99,38 +176,38 @@ function buildZipArchive(entries: Array<{ name: string; data: Buffer }>): Buffer
     const checksum = crc32(rawData);
 
     const localHeader = Buffer.alloc(30);
-    localHeader.writeUInt32LE(0x04034b50, 0); // local file header signature
-    localHeader.writeUInt16LE(20, 4); // version needed to extract (2.0)
-    localHeader.writeUInt16LE(0x0800, 6); // general purpose bit flag (UTF-8)
-    localHeader.writeUInt16LE(8, 8); // compression method: DEFLATE
+    localHeader.writeUInt32LE(0x04034b50, 0);
+    localHeader.writeUInt16LE(20, 4);
+    localHeader.writeUInt16LE(0x0800, 6);
+    localHeader.writeUInt16LE(8, 8);
     localHeader.writeUInt16LE(dosTime, 10);
     localHeader.writeUInt16LE(dosDate, 12);
     localHeader.writeUInt32LE(checksum, 14);
     localHeader.writeUInt32LE(compressed.length, 18);
     localHeader.writeUInt32LE(rawData.length, 22);
     localHeader.writeUInt16LE(nameBuf.length, 26);
-    localHeader.writeUInt16LE(0, 28); // extra field length
+    localHeader.writeUInt16LE(0, 28);
 
     localChunks.push(localHeader, nameBuf, compressed);
 
     const centralHeader = Buffer.alloc(46);
-    centralHeader.writeUInt32LE(0x02014b50, 0); // central directory signature
-    centralHeader.writeUInt16LE(20, 4); // version made by
-    centralHeader.writeUInt16LE(20, 6); // version needed
-    centralHeader.writeUInt16LE(0x0800, 8); // UTF-8 flag
-    centralHeader.writeUInt16LE(8, 10); // DEFLATE
+    centralHeader.writeUInt32LE(0x02014b50, 0);
+    centralHeader.writeUInt16LE(20, 4);
+    centralHeader.writeUInt16LE(20, 6);
+    centralHeader.writeUInt16LE(0x0800, 8);
+    centralHeader.writeUInt16LE(8, 10);
     centralHeader.writeUInt16LE(dosTime, 12);
     centralHeader.writeUInt16LE(dosDate, 14);
     centralHeader.writeUInt32LE(checksum, 16);
     centralHeader.writeUInt32LE(compressed.length, 20);
     centralHeader.writeUInt32LE(rawData.length, 24);
     centralHeader.writeUInt16LE(nameBuf.length, 28);
-    centralHeader.writeUInt16LE(0, 30); // extra length
-    centralHeader.writeUInt16LE(0, 32); // comment length
-    centralHeader.writeUInt16LE(0, 34); // disk number start
-    centralHeader.writeUInt16LE(0, 36); // internal file attributes
-    centralHeader.writeUInt32LE(0, 38); // external file attributes
-    centralHeader.writeUInt32LE(offset, 42); // relative offset of local header
+    centralHeader.writeUInt16LE(0, 30);
+    centralHeader.writeUInt16LE(0, 32);
+    centralHeader.writeUInt16LE(0, 34);
+    centralHeader.writeUInt16LE(0, 36);
+    centralHeader.writeUInt32LE(0, 38);
+    centralHeader.writeUInt32LE(offset, 42);
 
     centralChunks.push(centralHeader, nameBuf);
     offset += localHeader.length + nameBuf.length + compressed.length;
@@ -150,16 +227,23 @@ function buildZipArchive(entries: Array<{ name: string; data: Buffer }>): Buffer
   return Buffer.concat([...localChunks, centralDirBuf, eocd]);
 }
 
-export function buildSamanAgentZipPackage(options?: {
+export function buildSamanAgentZipPackageWithMeta(options?: {
   installationId?: string;
   erpBaseUrl?: string;
   sdaFilePath?: string;
-}): Buffer | null {
+}): {
+  filename: string;
+  buffer: Buffer;
+  version: string;
+  buildHash: string;
+  fileCount: number;
+} | null {
   const baseDir = resolveSamanAgentDir();
   if (!fs.existsSync(baseDir)) {
     return null;
   }
 
+  const manifest = getSamanAgentReleaseManifest();
   const UTF8_BOM = Buffer.from([0xef, 0xbb, 0xbf]);
   const entries: Array<{ name: string; data: Buffer }> = [];
   for (const file of SAMAN_AGENT_DOWNLOAD_FILES) {
@@ -167,12 +251,11 @@ export function buildSamanAgentZipPackage(options?: {
     if (!buf) continue;
     let normalizedData: Buffer = buf;
     if (file.endsWith('.ps1') || file.endsWith('.txt')) {
-      // Windows PowerShell 5.1 REQUIRES UTF-8 BOM to parse non-ASCII (Persian) scripts correctly;
-      // without BOM, PS 5.1 decodes UTF-8 bytes as Windows-1256/1252 and throws ParserError on quotes.
+      // Windows PowerShell 5.1 REQUIRES UTF-8 BOM to parse Persian UTF-8 scripts cleanly
       const cleanText = buf.toString('utf8').replace(/^\uFEFF/, '').replace(/\r?\n/g, '\r\n');
       normalizedData = Buffer.concat([UTF8_BOM, Buffer.from(cleanText, 'utf8')]);
     } else if (file.endsWith('.bat')) {
-      // cmd.exe requires CRLF and MUST NOT have a UTF-8 BOM before `@echo off`
+      // cmd.exe requires CRLF and MUST NOT have UTF-8 BOM before @echo off
       const cleanText = buf.toString('utf8').replace(/^\uFEFF/, '').replace(/\r?\n/g, '\r\n');
       normalizedData = Buffer.from(cleanText, 'utf8');
     }
@@ -194,7 +277,7 @@ export function buildSamanAgentZipPackage(options?: {
       heartbeatIntervalSeconds: 60,
       dateFormatHint: 'auto',
       batchSize: 800,
-      note: 'کلید API در این فایل ذخیره نمی‌شود؛ پس از استخراج بسته، فایل set-api-key.bat را اجرا کنید تا کلید با DPAPI ویندوز رمزنگاری شود.',
+      note: 'کلید API در این فایل ذخیره نمی‌شود؛ پس از استخراج بسته، setup-wizard.bat یا set-api-key.bat را اجرا کنید تا کلید با DPAPI ویندوز در secrets.dpapi.json رمزنگاری شود.',
     };
     entries.push({
       name: 'saman-agent-windows/config.json',
@@ -202,5 +285,23 @@ export function buildSamanAgentZipPackage(options?: {
     });
   }
 
-  return buildZipArchive(entries);
+  const safeVersion = String(manifest?.version || SAMAN_AGENT_VERSION).replace(/[^a-zA-Z0-9._-]/g, '');
+  const safeHash = String(manifest?.buildHash || 'latest').replace(/[^a-zA-Z0-9._-]/g, '');
+  const filename = `saman-agent-windows-v${safeVersion}-${safeHash}.zip`;
+
+  return {
+    filename,
+    buffer: buildZipArchive(entries),
+    version: safeVersion,
+    buildHash: safeHash,
+    fileCount: entries.length,
+  };
+}
+
+export function buildSamanAgentZipPackage(options?: {
+  installationId?: string;
+  erpBaseUrl?: string;
+  sdaFilePath?: string;
+}): Buffer | null {
+  return buildSamanAgentZipPackageWithMeta(options)?.buffer || null;
 }

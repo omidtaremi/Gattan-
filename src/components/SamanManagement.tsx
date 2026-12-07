@@ -25,6 +25,7 @@ import {
   Copy,
   Database,
   Download,
+  DownloadCloud,
   FileSpreadsheet,
   KeyRound,
   Link2,
@@ -33,18 +34,23 @@ import {
   Plus,
   Receipt,
   RefreshCw,
+  RotateCcw,
   ShieldCheck,
   ShoppingCart,
+  Trash2,
   TrendingUp,
   XCircle,
 } from 'lucide-react';
 import type { AppDatabase, Period, User } from '../types';
 import type { BranchStatusItem } from '../services/postgresSyncService';
+import { isAdminUser } from '../shared/rbac';
 import {
   ModuleHeader,
   ModulePrimaryTabs,
   KpiStrip,
   ErpButton,
+  StatusText,
+  UnifiedModal,
   type TabOption,
 } from './ui/UnifiedErpUi';
 import { useErpFeedback } from './ui/ToastContext';
@@ -53,6 +59,7 @@ import {
   approveSamanPricesApi,
   configureSamanAgentBindingApi,
   createSamanAgentApi,
+  deleteSamanAgentApi,
   downloadSamanAgentZip,
   fetchSamanAuditLogs,
   fetchSamanOverview,
@@ -63,6 +70,7 @@ import {
   runSamanTestIngestApi,
   saveSamanEntityMappingApi,
   sendSamanAgentCommandApi,
+  updateSamanAgentSettingsApi,
   updateSamanStagingStatusApi,
   type SamanOverviewResponse,
   type SamanTransferPreviewResponse,
@@ -152,6 +160,7 @@ function formatRial(value: number | null | undefined): string {
 export const SamanManagement: React.FC<SamanManagementProps> = ({
   db,
   onUpdateDb,
+  currentUser,
   branches,
   activeBranchId,
   periods,
@@ -184,7 +193,11 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
   const [bindEndDate, setBindEndDate] = useState('');
   const [bindSdaPath, setBindSdaPath] = useState('');
   const [bindDateHint, setBindDateHint] = useState<SamanDateFormatHint>('auto');
+  const [bindIntervalSec, setBindIntervalSec] = useState<number>(300);
   const [bindConfirmChecked, setBindConfirmChecked] = useState(false);
+  const [agentBusyId, setAgentBusyId] = useState<string | null>(null);
+  const [deleteAgentTarget, setDeleteAgentTarget] = useState<SamanAgentRecord | null>(null);
+  const isAdmin = isAdminUser(currentUser);
 
   // Filters
   const [purchaseKindFilter, setPurchaseKindFilter] = useState<'purchases_all' | 'purchase_raw_material' | 'purchase_finished_product'>('purchases_all');
@@ -341,6 +354,7 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
     setBindEndDate(agent.periodEndDate || targetPeriod?.endDate || '');
     setBindSdaPath(agent.sdaFilePath || 'C:\\Saman\\Data\\Gattan.sda');
     setBindDateHint(agent.dateFormatHint || 'auto');
+    setBindIntervalSec(agent.syncIntervalSec || 300);
     setBindConfirmChecked(agent.branchConfirmed);
   };
 
@@ -409,6 +423,13 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
         },
         activeBranchId
       );
+      if (bindIntervalSec >= 30) {
+        await updateSamanAgentSettingsApi(
+          editingAgentId,
+          { syncIntervalSec: bindIntervalSec },
+          activeBranchId
+        ).catch(() => {});
+      }
       feedback.success('اتصال ثابت شعبه ERP و دوره مالی برای عامل Saman ذخیره و تأیید شد.');
       setEditingAgentId(null);
       await loadCurrentTabData('overview');
@@ -421,12 +442,97 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
     installationId: string,
     command: 'sync_now' | 'test_connection' | 'pause' | 'resume'
   ) => {
+    setAgentBusyId(installationId);
     try {
       await sendSamanAgentCommandApi(installationId, command, activeBranchId);
       feedback.success('فرمان برای عامل ویندوزی Saman ثبت شد.');
       await loadCurrentTabData('overview');
     } catch (err: any) {
       feedback.error(err?.message || 'خطا در ثبت فرمان.');
+    } finally {
+      setAgentBusyId(null);
+    }
+  };
+
+  const handleToggleSamanAutoUpdate = async (ag: SamanAgentRecord) => {
+    setAgentBusyId(ag.installationId);
+    try {
+      const nextEnabled = !ag.autoUpdateEnabled;
+      await updateSamanAgentSettingsApi(
+        ag.installationId,
+        { autoUpdateEnabled: nextEnabled },
+        activeBranchId
+      );
+      feedback.toast(
+        nextEnabled
+          ? 'آپدیت خودکار سرویس Saman فعال شد (بررسی SHA-256 و بازگشت خودکار در صورت خطا).'
+          : 'آپدیت خودکار سرویس Saman غیرفعال شد.',
+        'success'
+      );
+      await loadCurrentTabData('overview');
+    } catch (err: any) {
+      feedback.toast(err?.message || 'خطا در تغییر وضعیت آپدیت خودکار.', 'error');
+    } finally {
+      setAgentBusyId(null);
+    }
+  };
+
+  const handleTriggerSamanSelfUpdate = async (ag: SamanAgentRecord) => {
+    setAgentBusyId(ag.installationId);
+    try {
+      await updateSamanAgentSettingsApi(
+        ag.installationId,
+        { requestSelfUpdate: true },
+        activeBranchId
+      );
+      feedback.toast(
+        'فرمان به‌روزرسانی سرویس Saman ثبت شد؛ در ضربان بعدی فایل‌ها با تأیید SHA-256 دریافت و سرویس ری‌استارت می‌شود.',
+        'success'
+      );
+      await loadCurrentTabData('overview');
+    } catch (err: any) {
+      feedback.toast(err?.message || 'خطا در ثبت فرمان به‌روزرسانی.', 'error');
+    } finally {
+      setAgentBusyId(null);
+    }
+  };
+
+  const handleResetSamanCheckpoints = async (ag: SamanAgentRecord) => {
+    setAgentBusyId(ag.installationId);
+    try {
+      await updateSamanAgentSettingsApi(
+        ag.installationId,
+        { resetCheckpoints: true },
+        activeBranchId
+      );
+      await sendSamanAgentCommandApi(ag.installationId, 'sync_now', activeBranchId).catch(() => {});
+      feedback.toast(
+        'Checkpoint دریافت افزایشی بازنشانی شد و دستور دریافت مجدد اسناد در صف قرار گرفت.',
+        'success'
+      );
+      await loadCurrentTabData('overview');
+    } catch (err: any) {
+      feedback.toast(err?.message || 'خطا در بازنشانی Checkpoint.', 'error');
+    } finally {
+      setAgentBusyId(null);
+    }
+  };
+
+  const handleConfirmDeleteAgent = async () => {
+    if (!deleteAgentTarget) return;
+    setAgentBusyId(deleteAgentTarget.installationId);
+    try {
+      await deleteSamanAgentApi(deleteAgentTarget.installationId, activeBranchId);
+      feedback.toast(`عامل ویندوزی «${deleteAgentTarget.label}» با موفقیت حذف شد.`, 'success');
+      if (editingAgentId === deleteAgentTarget.installationId) {
+        setEditingAgentId(null);
+      }
+      setDeleteAgentTarget(null);
+      await loadCurrentTabData('overview');
+    } catch (err: any) {
+      feedback.toast(err?.message || 'خطا در حذف عامل ویندوزی Saman.', 'error');
+    } finally {
+      setAgentBusyId(null);
     }
   };
 
@@ -853,8 +959,17 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
                   دریافت فقط‌خواندنی و ایزوله (بدون تغییر خودکار در ERP)
                 </h3>
                 <p className="text-[11px] text-indigo-800/90 dark:text-indigo-300 leading-5">
-                  عامل ویندوزی Saman فایل <span className="font-mono font-bold">.sda</span> را فقط‌خواندنی باز کرده و فقط ستون‌های مجاز را با HTTPS خروجی به جداول مستقل Staging می‌فرستد. هیچ قیمت، فاکتور خرید یا بهای تمام‌شده‌ای بدون پیش‌نمایش و تأیید صریح کاربر تغییر نمی‌کند.
+                  عامل ویندوزی Saman فایل <span className="font-mono font-bold">.sda</span> را فقط‌خواندنی باز کرده و فقط ستون‌های مجاز را با HTTPS خروجی به جداول مستقل Staging می‌فرستد. شامل ویزارد راه‌اندازی (<span className="font-mono">setup-wizard.bat</span>)، شروع/توقف سرویس و آپدیت از راه دور امن SHA-256 است.
                 </p>
+                {overview?.serverAgentRelease && (
+                  <p className="text-[11px] font-mono text-indigo-900/80 dark:text-indigo-300/90">
+                    نسخه بسته آماده روی سرور ERP:{' '}
+                    <strong>
+                      v{overview.serverAgentRelease.version} (#{overview.serverAgentRelease.buildHash})
+                    </strong>{' '}
+                    — تأیید SHA-256 و بازگشت خودکار در صورت خطا
+                  </p>
+                )}
               </div>
             </div>
             <ErpButton
@@ -994,6 +1109,9 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
                       <div className="space-y-1">
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="text-sm font-black text-slate-900 dark:text-slate-100">{ag.label}</span>
+                          <StatusText tone={ag.online ? 'success' : 'neutral'}>
+                            {ag.online ? 'آنلاین' : 'آفلاین'}
+                          </StatusText>
                           <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300">
                             {ag.installationId}
                           </span>
@@ -1025,6 +1143,9 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
                           <span>
                             درایور: <strong>{ag.driverInfo || 'در انتظار اولین ارتباط'}</strong>
                           </span>
+                          <span>
+                            بازه همگام‌سازی: <strong>هر {toPersianDigits(String(ag.syncIntervalSec || 300))} ثانیه</strong>
+                          </span>
                         </div>
                         <div className="text-[10px] text-slate-500 flex flex-wrap gap-x-4 gap-y-1">
                           <span>
@@ -1036,6 +1157,13 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
                             {ag.lastSyncSuccessAt ? new Date(ag.lastSyncSuccessAt).toLocaleString('fa-IR') : '—'}
                           </span>
                           <span>پیشوند کلید: {ag.apiKeyPrefix}***</span>
+                          {ag.machineName && <span className="font-mono">Host: {ag.machineName}</span>}
+                          {ag.agentVersion && (
+                            <span className="font-mono">
+                              v{ag.agentVersion}
+                              {ag.agentBuildHash ? ` (#${ag.agentBuildHash})` : ''}
+                            </span>
+                          )}
                         </div>
                         {ag.lastSyncError && (
                           <div className="text-[11px] text-rose-700 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800/60 rounded-xl px-3 py-1.5 mt-1">
@@ -1057,7 +1185,7 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
                           size="sm"
                           icon={<RefreshCw className="w-3.5 h-3.5" />}
                           onClick={() => void handleAgentCommand(ag.installationId, 'sync_now')}
-                          disabled={!ag.branchConfirmed}
+                          disabled={!ag.branchConfirmed || agentBusyId === ag.installationId}
                         >
                           اجرای دستی دریافت
                         </ErpButton>
@@ -1065,6 +1193,7 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
                           variant="secondary"
                           size="sm"
                           onClick={() => void handleAgentCommand(ag.installationId, 'test_connection')}
+                          disabled={agentBusyId === ag.installationId}
                         >
                           آزمایش اتصال
                         </ErpButton>
@@ -1073,14 +1202,25 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
                           size="sm"
                           icon={ag.isPaused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
                           onClick={() => void handleAgentCommand(ag.installationId, ag.isPaused ? 'resume' : 'pause')}
+                          disabled={agentBusyId === ag.installationId}
                         >
                           {ag.isPaused ? 'شروع سرویس' : 'توقف سرویس'}
                         </ErpButton>
                         <ErpButton
                           variant="secondary"
                           size="sm"
+                          icon={<RotateCcw className="w-3.5 h-3.5" />}
+                          onClick={() => void handleResetSamanCheckpoints(ag)}
+                          disabled={!ag.branchConfirmed || agentBusyId === ag.installationId}
+                        >
+                          بازنشانی Checkpoint
+                        </ErpButton>
+                        <ErpButton
+                          variant="secondary"
+                          size="sm"
                           icon={<KeyRound className="w-3.5 h-3.5" />}
                           onClick={() => void handleRotateKey(ag.installationId)}
+                          disabled={agentBusyId === ag.installationId}
                         >
                           چرخش کلید
                         </ErpButton>
@@ -1102,8 +1242,105 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
                         >
                           دانلود بسته تنظیم‌شده
                         </ErpButton>
+                        {isAdmin && (
+                          <ErpButton
+                            variant="danger-subtle"
+                            size="sm"
+                            icon={<Trash2 className="w-3.5 h-3.5" />}
+                            disabled={agentBusyId === ag.installationId}
+                            onClick={() => setDeleteAgentTarget(ag)}
+                          >
+                            حذف عامل
+                          </ErpButton>
+                        )}
                       </div>
                     </div>
+
+                    {/* Remote Secure Auto-Update Strip (Parity with Sepidar Windows Service) */}
+                    {(() => {
+                      const serverRel = overview?.serverAgentRelease;
+                      const serverHash = serverRel?.buildHash || null;
+                      const agentHash = ag.agentBuildHash || null;
+                      const isUpToDate = Boolean(serverHash && agentHash && serverHash === agentHash);
+                      const needsUpdate = Boolean(serverHash && (!agentHash || serverHash !== agentHash));
+                      const updateTone =
+                        ag.lastUpdateStatus === 'updated'
+                          ? 'success'
+                          : ag.lastUpdateStatus === 'failed' || ag.lastUpdateStatus === 'rolled_back'
+                          ? 'danger'
+                          : ag.lastUpdateStatus === 'restarting' || ag.lastUpdateStatus === 'downloading'
+                          ? 'info'
+                          : 'neutral';
+                      const updateLabelFa =
+                        ag.lastUpdateStatus === 'updated'
+                          ? 'به‌روزرسانی موفق'
+                          : ag.lastUpdateStatus === 'restarting'
+                          ? 'در حال راه‌اندازی مجدد'
+                          : ag.lastUpdateStatus === 'downloading'
+                          ? 'در حال دریافت بسته'
+                          : ag.lastUpdateStatus === 'rolled_back'
+                          ? 'بازگشت خودکار (Rollback)'
+                          : ag.lastUpdateStatus === 'failed'
+                          ? 'خطا در به‌روزرسانی'
+                          : null;
+
+                      return (
+                        <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-white/80 dark:bg-slate-900/70 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-2.5 text-xs">
+                          <div className="space-y-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <DownloadCloud className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                              <span className="font-bold text-slate-800 dark:text-slate-200">
+                                به‌روزرسانی از راه دور سرویس ویندوزی Saman:
+                              </span>
+                              {isUpToDate ? (
+                                <StatusText tone="success">همگام با آخرین نسخه سرور</StatusText>
+                              ) : needsUpdate ? (
+                                <StatusText tone="warning">
+                                  نسخه جدید روی سرور آماده است (v{serverRel?.version} · #{serverHash})
+                                </StatusText>
+                              ) : (
+                                <StatusText tone="neutral">در انتظار گزارش نسخه عامل</StatusText>
+                              )}
+                              <StatusText tone={ag.autoUpdateEnabled ? 'success' : 'neutral'}>
+                                {ag.autoUpdateEnabled ? 'آپدیت خودکار: فعال' : 'آپدیت خودکار: غیرفعال'}
+                              </StatusText>
+                              {ag.forceUpdateRequestedAt && (
+                                <StatusText tone="info">فرمان به‌روزرسانی در صف ضربان بعدی</StatusText>
+                              )}
+                              {updateLabelFa && <StatusText tone={updateTone}>{updateLabelFa}</StatusText>}
+                            </div>
+                            {(ag.lastUpdateMessage || ag.lastUpdatedAt) && (
+                              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                                {ag.lastUpdateMessage || 'آخرین وضعیت به‌روزرسانی ثبت شد.'}
+                                {ag.lastUpdatedAt ? ` (${new Date(ag.lastUpdatedAt).toLocaleString('fa-IR')})` : ''}
+                              </p>
+                            )}
+                          </div>
+
+                          {isAdmin && (
+                            <div className="flex flex-wrap items-center gap-2 shrink-0">
+                              <ErpButton
+                                size="sm"
+                                variant="secondary"
+                                disabled={agentBusyId === ag.installationId}
+                                onClick={() => void handleToggleSamanAutoUpdate(ag)}
+                              >
+                                {ag.autoUpdateEnabled ? 'غیرفعال‌سازی آپدیت خودکار' : 'فعال‌سازی آپدیت خودکار'}
+                              </ErpButton>
+                              <ErpButton
+                                size="sm"
+                                variant={needsUpdate ? 'primary' : 'secondary'}
+                                disabled={agentBusyId === ag.installationId || !serverRel}
+                                icon={<DownloadCloud className="w-3.5 h-3.5" />}
+                                onClick={() => void handleTriggerSamanSelfUpdate(ag)}
+                              >
+                                به‌روزرسانی سرویس سامان
+                              </ErpButton>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
 
                     {/* Inline Branch & Period Binding Form */}
                     {editingAgentId === ag.installationId && (
@@ -1189,6 +1426,20 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
                               dir="ltr"
                               value={bindSdaPath}
                               onChange={(e) => setBindSdaPath(e.target.value)}
+                              className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs font-mono text-left"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[11px] font-bold text-slate-500 mb-1">
+                              بازه همگام‌سازی خودکار (ثانیه)
+                            </label>
+                            <input
+                              type="number"
+                              min={60}
+                              max={86400}
+                              dir="ltr"
+                              value={bindIntervalSec}
+                              onChange={(e) => setBindIntervalSec(Number(e.target.value) || 300)}
                               className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs font-mono text-left"
                             />
                           </div>
@@ -2073,6 +2324,29 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
           </div>
         </div>
       )}
+
+      {/* ==================== DELETE SAMAN WINDOWS AGENT CONFIRMATION MODAL ==================== */}
+      <UnifiedModal
+        open={Boolean(deleteAgentTarget)}
+        onClose={() => setDeleteAgentTarget(null)}
+        title="حذف عامل ویندوزی حسابداری Saman"
+        subtitle={deleteAgentTarget ? `${deleteAgentTarget.label} (${deleteAgentTarget.installationId})` : ''}
+        icon={<Trash2 className="w-5 h-5" />}
+        onSave={handleConfirmDeleteAgent}
+        saveLabel="تأیید و حذف عامل"
+        saveDisabled={agentBusyId === deleteAgentTarget?.installationId}
+      >
+        <div className="space-y-3 text-xs leading-6 text-slate-700 dark:text-slate-300">
+          <p className="font-bold text-rose-700 dark:text-rose-300">
+            آیا از حذف کامل عامل ویندوزی «{deleteAgentTarget?.label}» مطمئن هستید؟
+          </p>
+          <ul className="list-disc pr-5 space-y-1 text-slate-600 dark:text-slate-400">
+            <li>کلید API و دسترسی این نصب فوری باطل می‌شود و دیگر قادر به ارسال داده نخواهد بود.</li>
+            <li>داده‌های Staging، تاریخچه قیمت و گزارش‌های ثبت‌شده قبلی در ERP حفظ می‌شوند و حذف نخواهند شد.</li>
+            <li>روی سیستم ویندوز نیز در صورت نیاز فایل <span className="font-mono">uninstall-service.bat</span> را اجرا کنید.</li>
+          </ul>
+        </div>
+      </UnifiedModal>
     </div>
   );
 };

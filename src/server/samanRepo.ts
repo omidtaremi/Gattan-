@@ -20,6 +20,7 @@ import type { Pool } from 'pg';
 import {
   getPgPool,
   getPgPoolAsync,
+  getPublicBranchesFromPg,
   isPostgresModeActive,
   loadCollectionsFromPg,
   resolveBranchRecord,
@@ -186,11 +187,25 @@ async function ensurePrimarySamanSchema(primaryPool: Pool): Promise<void> {
       last_sync_error TEXT,
       driver_info TEXT,
       agent_version TEXT,
+      agent_build_hash TEXT,
+      sync_interval_sec INTEGER NOT NULL DEFAULT 300,
+      auto_update_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+      force_update_requested_at TIMESTAMPTZ,
+      last_update_status TEXT,
+      last_update_message TEXT,
+      last_updated_at TIMESTAMPTZ,
       machine_name TEXT,
       sync_lock_until TIMESTAMPTZ,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+    ALTER TABLE saman_agents ADD COLUMN IF NOT EXISTS sync_interval_sec INTEGER NOT NULL DEFAULT 300;
+    ALTER TABLE saman_agents ADD COLUMN IF NOT EXISTS agent_build_hash TEXT;
+    ALTER TABLE saman_agents ADD COLUMN IF NOT EXISTS auto_update_enabled BOOLEAN NOT NULL DEFAULT FALSE;
+    ALTER TABLE saman_agents ADD COLUMN IF NOT EXISTS force_update_requested_at TIMESTAMPTZ;
+    ALTER TABLE saman_agents ADD COLUMN IF NOT EXISTS last_update_status TEXT;
+    ALTER TABLE saman_agents ADD COLUMN IF NOT EXISTS last_update_message TEXT;
+    ALTER TABLE saman_agents ADD COLUMN IF NOT EXISTS last_updated_at TIMESTAMPTZ;
     CREATE INDEX IF NOT EXISTS idx_saman_agents_branch ON saman_agents (branch_id);
   `);
   primarySchemaInitialized.ready = true;
@@ -393,6 +408,8 @@ async function getPrimaryAndBranchPools(branchId?: string): Promise<{
 }
 
 function mapAgentRow(row: any): SamanAgentRecord {
+  const lastHbIso = row.last_heartbeat_at ? new Date(row.last_heartbeat_at).toISOString() : null;
+  const online = Boolean(lastHbIso && Date.now() - new Date(lastHbIso).getTime() <= 3 * 60 * 1000);
   return {
     id: String(row.id),
     installationId: String(row.installation_id),
@@ -408,17 +425,27 @@ function mapAgentRow(row: any): SamanAgentRecord {
     periodEndDate: row.period_end_date ? String(row.period_end_date) : null,
     dateFormatHint: (row.date_format_hint || 'auto') as SamanDateFormatHint,
     sdaFilePath: String(row.sda_file_path || ''),
+    syncIntervalSec: Math.max(30, Number(row.sync_interval_sec || 300)),
     isActive: row.is_active !== false,
     isPaused: Boolean(row.is_paused),
+    online,
     pendingCommand: row.pending_command ? (String(row.pending_command) as SamanAgentRecord['pendingCommand']) : null,
     pendingCommandAt: row.pending_command_at ? new Date(row.pending_command_at).toISOString() : null,
     apiKeyPrefix: String(row.api_key_prefix || ''),
     apiKeyRotatedAt: row.api_key_rotated_at ? new Date(row.api_key_rotated_at).toISOString() : null,
-    lastHeartbeatAt: row.last_heartbeat_at ? new Date(row.last_heartbeat_at).toISOString() : null,
+    lastHeartbeatAt: lastHbIso,
     lastSyncSuccessAt: row.last_sync_success_at ? new Date(row.last_sync_success_at).toISOString() : null,
     lastSyncError: row.last_sync_error ? String(row.last_sync_error) : null,
     driverInfo: row.driver_info ? String(row.driver_info) : null,
     agentVersion: row.agent_version ? String(row.agent_version) : null,
+    agentBuildHash: row.agent_build_hash ? String(row.agent_build_hash) : null,
+    autoUpdateEnabled: Boolean(row.auto_update_enabled),
+    forceUpdateRequestedAt: row.force_update_requested_at ? new Date(row.force_update_requested_at).toISOString() : null,
+    lastUpdateStatus: row.last_update_status
+      ? (String(row.last_update_status) as SamanAgentRecord['lastUpdateStatus'])
+      : null,
+    lastUpdateMessage: row.last_update_message ? String(row.last_update_message) : null,
+    lastUpdatedAt: row.last_updated_at ? new Date(row.last_updated_at).toISOString() : null,
     machineName: row.machine_name ? String(row.machine_name) : null,
     createdAt: row.created_at ? new Date(row.created_at).toISOString() : new Date().toISOString(),
     updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : new Date().toISOString(),
@@ -626,8 +653,10 @@ export async function createSamanAgent(params: {
       periodEndDate: null,
       dateFormatHint,
       sdaFilePath,
+      syncIntervalSec: 300,
       isActive: true,
       isPaused: false,
+      online: false,
       pendingCommand: null,
       pendingCommandAt: null,
       apiKeyHash: keyHash,
@@ -638,6 +667,12 @@ export async function createSamanAgent(params: {
       lastSyncError: null,
       driverInfo: null,
       agentVersion: null,
+      agentBuildHash: null,
+      autoUpdateEnabled: false,
+      forceUpdateRequestedAt: null,
+      lastUpdateStatus: null,
+      lastUpdateMessage: null,
+      lastUpdatedAt: null,
       machineName: null,
       createdAt: nowIso,
       updatedAt: nowIso,
@@ -918,8 +953,11 @@ export async function recordSamanAgentHeartbeat(params: {
   sdaFilePath?: string;
   driverInfo?: string;
   agentVersion?: string;
+  agentBuildHash?: string;
   machineName?: string;
   lastError?: string | null;
+  lastUpdateStatus?: 'idle' | 'downloading' | 'restarting' | 'updated' | 'rolled_back' | 'failed';
+  lastUpdateMessage?: string | null;
   ackCommand?: boolean;
 }): Promise<SamanAgentRecord> {
   const ctx = await getPrimaryAndBranchPools();
@@ -929,14 +967,24 @@ export async function recordSamanAgentHeartbeat(params: {
     const found = localStore.agents.find((a) => a.installationId === params.installationId);
     if (!found) throw new Error('عامل Saman یافت نشد.');
     found.lastHeartbeatAt = nowIso;
+    found.online = true;
     if (params.sdaFilePath) found.sdaFilePath = clampStr(params.sdaFilePath, 500);
     if (params.driverInfo) found.driverInfo = clampStr(params.driverInfo, 240);
     if (params.agentVersion) found.agentVersion = clampStr(params.agentVersion, 48);
+    if (params.agentBuildHash) found.agentBuildHash = clampStr(params.agentBuildHash, 32);
     if (params.machineName) found.machineName = clampStr(params.machineName, 120);
     if (params.lastError !== undefined) found.lastSyncError = params.lastError ? clampStr(params.lastError, 500) : null;
+    if (params.lastUpdateStatus) {
+      found.lastUpdateStatus = params.lastUpdateStatus;
+      found.lastUpdatedAt = nowIso;
+    }
+    if (params.lastUpdateMessage !== undefined) {
+      found.lastUpdateMessage = params.lastUpdateMessage ? clampStr(params.lastUpdateMessage, 400) : null;
+    }
     if (params.ackCommand) {
       found.pendingCommand = null;
       found.pendingCommandAt = null;
+      found.forceUpdateRequestedAt = null;
     }
     found.updatedAt = nowIso;
     const { apiKeyHash: _h, syncLockUntil: _l, ...agent } = found;
@@ -949,26 +997,339 @@ export async function recordSamanAgentHeartbeat(params: {
          sda_file_path = COALESCE(NULLIF($1, ''), sda_file_path),
          driver_info = COALESCE(NULLIF($2, ''), driver_info),
          agent_version = COALESCE(NULLIF($3, ''), agent_version),
-         machine_name = COALESCE(NULLIF($4, ''), machine_name),
-         last_sync_error = CASE WHEN $5::boolean THEN $6 ELSE last_sync_error END,
-         pending_command = CASE WHEN $7::boolean THEN NULL ELSE pending_command END,
-         pending_command_at = CASE WHEN $7::boolean THEN NULL ELSE pending_command_at END,
+         agent_build_hash = COALESCE(NULLIF($4, ''), agent_build_hash),
+         machine_name = COALESCE(NULLIF($5, ''), machine_name),
+         last_sync_error = CASE WHEN $6::boolean THEN $7 ELSE last_sync_error END,
+         last_update_status = COALESCE(NULLIF($8, ''), last_update_status),
+         last_update_message = CASE WHEN $9::boolean THEN $10 ELSE last_update_message END,
+         last_updated_at = CASE WHEN NULLIF($8, '') IS NOT NULL THEN NOW() ELSE last_updated_at END,
+         pending_command = CASE WHEN $11::boolean THEN NULL ELSE pending_command END,
+         pending_command_at = CASE WHEN $11::boolean THEN NULL ELSE pending_command_at END,
+         force_update_requested_at = CASE WHEN $11::boolean THEN NULL ELSE force_update_requested_at END,
          updated_at = NOW()
-     WHERE installation_id = $8
+     WHERE installation_id = $12
      RETURNING *`,
     [
       clampStr(params.sdaFilePath || '', 500),
       clampStr(params.driverInfo || '', 240),
       clampStr(params.agentVersion || '', 48),
+      clampStr(params.agentBuildHash || '', 32),
       clampStr(params.machineName || '', 120),
       params.lastError !== undefined,
       params.lastError ? clampStr(params.lastError, 500) : null,
+      params.lastUpdateStatus || '',
+      params.lastUpdateMessage !== undefined,
+      params.lastUpdateMessage ? clampStr(params.lastUpdateMessage, 400) : null,
       Boolean(params.ackCommand),
       params.installationId,
     ]
   );
   if (rows.length === 0) throw new Error('عامل Saman یافت نشد.');
   return mapAgentRow(rows[0]);
+}
+
+export async function updateSamanAgentSettings(params: {
+  installationId: string;
+  syncIntervalSec?: number;
+  autoUpdateEnabled?: boolean;
+  requestSelfUpdate?: boolean;
+  resetCheckpoints?: boolean;
+  actor: AuthUserLike;
+}): Promise<SamanAgentRecord> {
+  const ctx = await getPrimaryAndBranchPools();
+  const safeInterval =
+    params.syncIntervalSec !== undefined
+      ? Math.max(30, Math.min(3600, Math.round(Number(params.syncIntervalSec) || 300)))
+      : null;
+  const nowIso = new Date().toISOString();
+
+  if (!ctx.pg || !ctx.primaryPool) {
+    const found = localStore.agents.find((a) => a.installationId === params.installationId);
+    if (!found) throw new Error('شناسه نصب عامل Saman یافت نشد.');
+    if (safeInterval !== null) found.syncIntervalSec = safeInterval;
+    if (typeof params.autoUpdateEnabled === 'boolean') found.autoUpdateEnabled = params.autoUpdateEnabled;
+    if (params.requestSelfUpdate) {
+      found.pendingCommand = 'self_update';
+      found.pendingCommandAt = nowIso;
+      found.forceUpdateRequestedAt = nowIso;
+    }
+    if (params.resetCheckpoints) {
+      localStore.checkpoints = localStore.checkpoints.filter(
+        (c) => c.installationId !== params.installationId
+      );
+    }
+    found.updatedAt = nowIso;
+    const { apiKeyHash: _h, syncLockUntil: _l, ...agent } = found;
+    return agent;
+  }
+
+  const { rows } = await ctx.primaryPool.query(
+    `UPDATE saman_agents
+     SET sync_interval_sec = COALESCE($1, sync_interval_sec),
+         auto_update_enabled = COALESCE($2, auto_update_enabled),
+         pending_command = CASE WHEN $3::boolean THEN 'self_update' ELSE pending_command END,
+         pending_command_at = CASE WHEN $3::boolean THEN NOW() ELSE pending_command_at END,
+         force_update_requested_at = CASE WHEN $3::boolean THEN NOW() ELSE force_update_requested_at END,
+         updated_at = NOW()
+     WHERE installation_id = $4
+     RETURNING *`,
+    [
+      safeInterval,
+      typeof params.autoUpdateEnabled === 'boolean' ? params.autoUpdateEnabled : null,
+      Boolean(params.requestSelfUpdate),
+      params.installationId,
+    ]
+  );
+  if (rows.length === 0) throw new Error('شناسه نصب عامل Saman یافت نشد.');
+  const agent = mapAgentRow(rows[0]);
+
+  if (params.resetCheckpoints && agent.branchId) {
+    const branchCtx = await getPrimaryAndBranchPools(agent.branchId);
+    if (branchCtx.branchPool) {
+      await branchCtx.branchPool.query(
+        `DELETE FROM saman_sync_checkpoints WHERE installation_id = $1`,
+        [params.installationId]
+      );
+    }
+  }
+
+  await logSamanAudit({
+    installationId: agent.installationId,
+    branchId: agent.branchId,
+    periodId: agent.periodId,
+    action: params.requestSelfUpdate
+      ? 'agent_self_update_requested'
+      : params.resetCheckpoints
+      ? 'agent_checkpoints_reset'
+      : 'agent_settings_updated',
+    actorUsername: params.actor.username || 'admin',
+    actorFullName: params.actor.fullName || params.actor.name || null,
+    status: 'success',
+    message: params.requestSelfUpdate
+      ? 'فرمان به‌روزرسانی از راه دور (SHA-256) برای عامل ویندوزی Saman ثبت شد.'
+      : params.resetCheckpoints
+      ? 'Checkpoint دریافت افزایشی عامل Saman بازنشانی شد تا اسناد مجدداً بررسی شوند.'
+      : 'تنظیمات سرویس ویندوزی Saman به‌روزرسانی شد.',
+  });
+  return agent;
+}
+
+export async function deleteSamanAgent(
+  installationId: string,
+  actor: AuthUserLike
+): Promise<{ deletedInstallationId: string; label: string; branchId: string | null }> {
+  const cleanId = String(installationId || '').trim();
+  if (!cleanId) throw new Error('شناسه نصب عامل Saman نامعتبر است.');
+
+  const ctx = await getPrimaryAndBranchPools();
+  if (!ctx.pg || !ctx.primaryPool) {
+    const idx = localStore.agents.findIndex((a) => a.installationId === cleanId);
+    if (idx === -1) throw new Error('عامل ویندوزی Saman یافت نشد.');
+    const removed = localStore.agents[idx];
+    localStore.agents.splice(idx, 1);
+    localStore.checkpoints = localStore.checkpoints.filter((c) => c.installationId !== cleanId);
+    await logSamanAudit({
+      installationId: cleanId,
+      branchId: removed.branchId,
+      periodId: removed.periodId,
+      action: 'agent_deleted',
+      actorUsername: actor.username || 'admin',
+      actorFullName: actor.fullName || actor.name || null,
+      status: 'warning',
+      message: `عامل ویندوزی Saman «${removed.label}» (${cleanId}) توسط مدیر حذف شد.`,
+    });
+    return { deletedInstallationId: cleanId, label: removed.label, branchId: removed.branchId };
+  }
+
+  const { rows } = await ctx.primaryPool.query(
+    `DELETE FROM saman_agents WHERE installation_id = $1 RETURNING installation_id, label, branch_id, period_id`,
+    [cleanId]
+  );
+  if (rows.length === 0) throw new Error('عامل ویندوزی Saman یافت نشد.');
+  const deleted = rows[0];
+  const branchId = deleted.branch_id ? String(deleted.branch_id) : null;
+
+  if (branchId) {
+    try {
+      const branchCtx = await getPrimaryAndBranchPools(branchId);
+      if (branchCtx.branchPool) {
+        await branchCtx.branchPool.query(
+          `DELETE FROM saman_sync_checkpoints WHERE installation_id = $1`,
+          [cleanId]
+        );
+      }
+    } catch {
+      // non-fatal if branch pool cleanup fails
+    }
+  }
+
+  await logSamanAudit({
+    installationId: cleanId,
+    branchId,
+    periodId: deleted.period_id ? String(deleted.period_id) : null,
+    action: 'agent_deleted',
+    actorUsername: actor.username || 'admin',
+    actorFullName: actor.fullName || actor.name || null,
+    status: 'warning',
+    message: `عامل ویندوزی Saman «${String(deleted.label || cleanId)}» (${cleanId}) توسط مدیر حذف شد (داده‌های ثبت‌شده قبلی Staging حفظ شدند).`,
+  });
+
+  return {
+    deletedInstallationId: cleanId,
+    label: String(deleted.label || cleanId),
+    branchId,
+  };
+}
+
+export async function listActiveBranchesWithPeriodsForSamanAgent(): Promise<
+  Array<{
+    id: string;
+    name: string;
+    code?: string;
+    periods: Array<{
+      id: string;
+      name: string;
+      startDate?: string | null;
+      endDate?: string | null;
+      isActive?: boolean;
+    }>;
+  }>
+> {
+  if (!isPostgresModeActive()) {
+    return [
+      {
+        id: 'main',
+        name: 'شعبه مرکزی',
+        code: 'MAIN',
+        periods: [{ id: 'p1', name: 'دوره مالی فعال', startDate: null, endDate: null, isActive: true }],
+      },
+    ];
+  }
+  const branches = await getPublicBranchesFromPg();
+  const result = [];
+  for (const b of branches) {
+    let periods: any[] = [];
+    try {
+      const loaded = await loadCollectionsFromPg(
+        { id: 'saman-agent-wizard', username: 'saman-agent', role: 'admin', name: 'Saman Agent Wizard' },
+        ['periods'],
+        b.id
+      );
+      const rawPeriods = loaded?.collections?.periods;
+      if (Array.isArray(rawPeriods)) {
+        periods = rawPeriods.map((p: any) => ({
+          id: String(p.id),
+          name: String(p.name || p.id),
+          startDate: p.startDate ? String(p.startDate) : null,
+          endDate: p.endDate ? String(p.endDate) : null,
+          isActive: Boolean(p.isActive),
+        }));
+      }
+    } catch {
+      periods = [];
+    }
+    result.push({
+      id: b.id,
+      name: b.name,
+      code: (b as any).code || b.id,
+      periods,
+    });
+  }
+  return result;
+}
+
+export async function confirmSamanAgentBindingFromWizard(params: {
+  installationId: string;
+  branchId: string;
+  branchName?: string;
+  periodId: string;
+  periodName?: string | null;
+  periodStartDate?: string | null;
+  periodEndDate?: string | null;
+  sdaFilePath?: string;
+  driverInfo?: string;
+  syncIntervalSec?: number;
+  machineName?: string;
+  agentVersion?: string;
+}): Promise<SamanAgentRecord> {
+  const ctx = await getPrimaryAndBranchPools(params.branchId);
+  const resolvedBranchId = ctx.resolvedBranchId;
+  const resolvedBranchName = params.branchName?.trim() || ctx.resolvedBranchName;
+  const safeInterval = Math.max(30, Math.min(3600, Math.round(Number(params.syncIntervalSec || 300))));
+  const nowIso = new Date().toISOString();
+
+  if (!ctx.pg || !ctx.primaryPool) {
+    const found = localStore.agents.find((a) => a.installationId === params.installationId);
+    if (!found) throw new Error('شناسه نصب عامل Saman یافت نشد.');
+    found.branchId = resolvedBranchId;
+    found.branchName = resolvedBranchName;
+    found.branchConfirmed = true;
+    found.branchConfirmedBy = 'windows-setup-wizard';
+    found.branchConfirmedAt = nowIso;
+    found.periodId = params.periodId;
+    found.periodName = params.periodName || params.periodId;
+    found.periodStartDate = params.periodStartDate || null;
+    found.periodEndDate = params.periodEndDate || null;
+    if (params.sdaFilePath) found.sdaFilePath = clampStr(params.sdaFilePath, 500);
+    if (params.driverInfo) found.driverInfo = clampStr(params.driverInfo, 240);
+    if (params.machineName) found.machineName = clampStr(params.machineName, 120);
+    if (params.agentVersion) found.agentVersion = clampStr(params.agentVersion, 48);
+    found.syncIntervalSec = safeInterval;
+    found.lastHeartbeatAt = nowIso;
+    found.online = true;
+    found.updatedAt = nowIso;
+    const { apiKeyHash: _h, syncLockUntil: _l, ...agent } = found;
+    return agent;
+  }
+
+  const { rows } = await ctx.primaryPool.query(
+    `UPDATE saman_agents
+     SET branch_id = $1,
+         branch_name = $2,
+         branch_confirmed = TRUE,
+         branch_confirmed_by = 'windows-setup-wizard',
+         branch_confirmed_at = NOW(),
+         period_id = $3,
+         period_name = $4,
+         period_start_date = $5,
+         period_end_date = $6,
+         sda_file_path = COALESCE(NULLIF($7, ''), sda_file_path),
+         driver_info = COALESCE(NULLIF($8, ''), driver_info),
+         sync_interval_sec = $9,
+         machine_name = COALESCE(NULLIF($10, ''), machine_name),
+         agent_version = COALESCE(NULLIF($11, ''), agent_version),
+         last_heartbeat_at = NOW(),
+         updated_at = NOW()
+     WHERE installation_id = $12
+     RETURNING *`,
+    [
+      resolvedBranchId,
+      resolvedBranchName,
+      params.periodId,
+      params.periodName || params.periodId,
+      params.periodStartDate || null,
+      params.periodEndDate || null,
+      clampStr(params.sdaFilePath || '', 500),
+      clampStr(params.driverInfo || '', 240),
+      safeInterval,
+      clampStr(params.machineName || '', 120),
+      clampStr(params.agentVersion || '', 48),
+      params.installationId,
+    ]
+  );
+  if (rows.length === 0) throw new Error('شناسه نصب عامل Saman یافت نشد.');
+  const agent = mapAgentRow(rows[0]);
+  await logSamanAudit({
+    installationId: agent.installationId,
+    branchId: resolvedBranchId,
+    periodId: agent.periodId,
+    action: 'agent_binding_confirmed_from_wizard',
+    actorUsername: 'windows-setup-wizard',
+    actorFullName: params.machineName || 'Windows Setup Wizard',
+    status: 'success',
+    message: `شعبه «${resolvedBranchName}» و دوره «${agent.periodName}» از طریق ویزارد ویندوز تأیید و قفل شدند.`,
+  });
+  return agent;
 }
 
 // ==================== 2. STAGING INGESTION ENGINE (STRICT SAMAN RULES) ====================

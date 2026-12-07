@@ -215,6 +215,16 @@ export async function updateSepidarAgentApi(
   });
 }
 
+export async function deleteSepidarAgentApi(
+  agentId: string,
+  branchId?: string
+): Promise<{ ok: true; deletedAgentId: string; agentName: string; branchId: string }> {
+  return sepidarFetch(`/api/sepidar/agents/${encodeURIComponent(agentId)}`, {
+    method: 'DELETE',
+    branchId,
+  });
+}
+
 export async function fetchSepidarStagingRecords(params: {
   branchId?: string;
   entityGroup?: SepidarEntityGroup;

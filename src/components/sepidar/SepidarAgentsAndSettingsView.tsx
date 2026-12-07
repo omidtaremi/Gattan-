@@ -26,6 +26,7 @@ import {
   Server,
   ShieldAlert,
   ShieldCheck,
+  Trash2,
 } from 'lucide-react';
 import type { BranchDefinition } from '../../types';
 import {
@@ -43,6 +44,7 @@ import {
 } from '../../shared/sepidarPos';
 import {
   createSepidarAgentApi,
+  deleteSepidarAgentApi,
   downloadSepidarAgentPackageZipApi,
   rotateSepidarAgentKeyApi,
   updateSepidarAgentApi,
@@ -125,6 +127,7 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
     'receipt',
     'payment',
   ]);
+  const [deleteAgentTarget, setDeleteAgentTarget] = useState<SepidarAgentSummary | null>(null);
 
   const tryParseDatePreview = (raw: string): { iso: string | null; dual: { jalali: string; gregorian: string } | null; error?: string } => {
     if (!raw.trim()) return { iso: null, dual: null };
@@ -195,6 +198,21 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
       await onChanged();
     } catch (err: any) {
       onNotify(err?.message || 'خطا در چرخش کلید', 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleConfirmDeleteAgent = async () => {
+    if (!deleteAgentTarget) return;
+    setBusyId(deleteAgentTarget.agentId);
+    try {
+      await deleteSepidarAgentApi(deleteAgentTarget.agentId, branchId);
+      onNotify(`عامل ویندوزی «${deleteAgentTarget.agentName}» با موفقیت حذف شد.`);
+      setDeleteAgentTarget(null);
+      await onChanged();
+    } catch (err: any) {
+      onNotify(err?.message || 'خطا در حذف عامل ویندوزی', 'error');
     } finally {
       setBusyId(null);
     }
@@ -536,6 +554,15 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
                         onClick={() => handleRotateKey(agent)}
                       >
                         چرخش کلید
+                      </ErpButton>
+                      <ErpButton
+                        size="sm"
+                        variant="danger-subtle"
+                        disabled={busyId === agent.agentId}
+                        icon={<Trash2 className="w-3.5 h-3.5" />}
+                        onClick={() => setDeleteAgentTarget(agent)}
+                      >
+                        حذف عامل
                       </ErpButton>
                     </>
                   )}
@@ -1142,6 +1169,29 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
               })}
             </div>
           </div>
+        </div>
+      </UnifiedModal>
+
+      {/* Delete Sepidar Windows Agent Confirmation Modal */}
+      <UnifiedModal
+        open={Boolean(deleteAgentTarget)}
+        onClose={() => setDeleteAgentTarget(null)}
+        title="حذف عامل ویندوزی صندوق سپیدار"
+        subtitle={deleteAgentTarget ? `${deleteAgentTarget.agentName} (${deleteAgentTarget.agentId})` : ''}
+        icon={<Trash2 className="w-5 h-5" />}
+        onSave={handleConfirmDeleteAgent}
+        saveLabel="تأیید و حذف عامل"
+        saveDisabled={busyId === deleteAgentTarget?.agentId}
+      >
+        <div className="space-y-3 text-xs leading-6 text-slate-700 dark:text-slate-300">
+          <p className="font-bold text-rose-700 dark:text-rose-300">
+            آیا از حذف کامل عامل ویندوزی «{deleteAgentTarget?.agentName}» مطمئن هستید؟
+          </p>
+          <ul className="list-disc pr-5 space-y-1 text-slate-600 dark:text-slate-400">
+            <li>کلید API و دسترسی این نصب فوری باطل می‌شود و دیگر قادر به ارسال داده نخواهد بود.</li>
+            <li>داده‌های Staging، فاکتورهای فروش و گزارش‌های ثبت‌شده قبلی در ERP حفظ می‌شوند و حذف نخواهند شد.</li>
+            <li>در صورت نیاز روی سیستم ویندوز صندوق، فایل <span className="font-mono">uninstall-service.bat</span> را نیز اجرا کنید.</li>
+          </ul>
         </div>
       </UnifiedModal>
     </div>

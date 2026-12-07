@@ -7,28 +7,33 @@
  * SECURITY & SAFETY GUARANTEES:
  * - Zero inbound listening ports (outbound HTTPS ONLY).
  * - Rejects non-HTTPS remote URLs (HTTP only permitted for localhost testing).
- * - API Key is loaded via Windows DPAPI (`secret-dpapi.ps1`); NEVER stored in config.json or printed to logs.
+ * - API Key is stored encrypted via Windows DPAPI (`secrets.dpapi.json` in agent folder,
+ *   with backward-compatible fallback to legacy `%ProgramData%\GatanSamanAgent\api-key.dpapi`);
+ *   NEVER stored in config.json or printed to logs.
  * - Opens `.sda` strictly READ-ONLY via `saman-reader.ps1`; NEVER modifies/renames/copies `.sda`.
  * - Single-instance lock prevents overlapping syncs.
- * - Exponential backoff retry when `.sda` is locked by Saman or network is offline.
+ * - Remote SHA-256 verified self-update with automatic rollback and fast exit code 42 restart.
  * - Server-side branch binding enforced: never submits arbitrary branchId.
  */
 
+import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { loadEncryptedSamanSecrets } from './dpapi.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const AGENT_VERSION = '1.0.0';
+const AGENT_VERSION = '1.1.0';
+const UPDATABLE_FILES = ['agent.mjs', 'dpapi.mjs', 'setup.mjs', 'saman-reader.ps1', 'secret-dpapi.ps1'];
 const CONFIG_PATH = path.join(__dirname, 'config.json');
-const LOG_DIR = path.join(process.env.ProgramData || __dirname, 'GatanSamanAgent', 'logs');
-const STATE_PATH = path.join(process.env.ProgramData || __dirname, 'GatanSamanAgent', 'state.json');
-const LOCK_PATH = path.join(process.env.ProgramData || __dirname, 'GatanSamanAgent', 'agent.lock');
-const SECRET_PATH = path.join(process.env.ProgramData || __dirname, 'GatanSamanAgent', 'api-key.dpapi');
+const LOG_DIR = path.join(__dirname, 'logs');
+const STATE_PATH = path.join(__dirname, 'state.json');
+const LOCK_PATH = path.join(__dirname, 'agent.lock');
+const LEGACY_SECRET_PATH = path.join(process.env.ProgramData || __dirname, 'GatanSamanAgent', 'api-key.dpapi');
 
 function ensureDir(dir) {
   if (!fs.existsSync(dir)) {
@@ -40,7 +45,6 @@ function writeLog(level, message) {
   try {
     ensureDir(LOG_DIR);
     const ts = new Date().toISOString();
-    // Redact any accidental smn_ key tokens
     const safeMsg = String(message || '').replace(/smn_[A-Za-z0-9_-]+/g, 'smn_***REDACTED***');
     const line = `[${ts}] [${level}] ${safeMsg}\n`;
     const logFile = path.join(LOG_DIR, `saman-agent-${ts.slice(0, 10)}.log`);
@@ -51,25 +55,56 @@ function writeLog(level, message) {
   }
 }
 
+function sha256Text(text) {
+  return crypto.createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
+function normalizeForHash(filename, rawText) {
+  const clean = rawText.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
+  return clean;
+}
+
+function computeLocalBuildHash() {
+  try {
+    const entries = [];
+    for (const name of UPDATABLE_FILES) {
+      const fullPath = path.join(__dirname, name);
+      if (!fs.existsSync(fullPath)) return null;
+      const content = normalizeForHash(name, fs.readFileSync(fullPath, 'utf8'));
+      entries.push({ name, sha256: sha256Text(content) });
+    }
+    const canonical = entries
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .map((e) => `${e.name}:${e.sha256}`)
+      .join('\n');
+    return sha256Text(canonical).slice(0, 12);
+  } catch {
+    return null;
+  }
+}
+
+const LOCAL_BUILD_HASH = computeLocalBuildHash();
+
 function loadConfig() {
   if (!fs.existsSync(CONFIG_PATH)) {
-    throw new Error(`فایل config.json یافت نشد: ${CONFIG_PATH}`);
+    throw new Error(`فایل config.json یافت نشد: ${CONFIG_PATH} — لطفاً ابتدا setup-wizard.bat را اجرا کنید.`);
   }
   const raw = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8').replace(/^\uFEFF/, ''));
   if (!raw.installationId || !raw.erpBaseUrl || !raw.sdaFilePath) {
     throw new Error('فیلدهای installationId، erpBaseUrl و sdaFilePath در config.json الزامی هستند.');
   }
   if (raw.apiKey) {
-    throw new Error('خطای امنیتی: کلید API نباید داخل config.json نوشته شود؛ آن را حذف کرده و از set-api-key.bat (DPAPI) استفاده کنید.');
+    throw new Error('خطای امنیتی: کلید API نباید داخل config.json نوشته شود؛ آن را حذف کرده و از setup-wizard.bat (DPAPI) استفاده کنید.');
   }
-  const parsedUrl = new URL(raw.erpBaseUrl);
+  const rawUrl = String(raw.erpBaseUrl).trim();
+  const parsedUrl = new URL(/^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`);
   const isLocal = parsedUrl.hostname === 'localhost' || parsedUrl.hostname === '127.0.0.1';
   if (parsedUrl.protocol !== 'https:' && !isLocal) {
     throw new Error('خطای امنیتی: آدرس سرور ERP باید حتماً HTTPS باشد.');
   }
   return {
     installationId: String(raw.installationId).trim(),
-    erpBaseUrl: raw.erpBaseUrl.replace(/\/+$/, ''),
+    erpBaseUrl: parsedUrl.origin,
     sdaFilePath: String(raw.sdaFilePath).trim(),
     pollIntervalSeconds: Math.max(30, Number(raw.pollIntervalSeconds || 300)),
     heartbeatIntervalSeconds: Math.max(20, Number(raw.heartbeatIntervalSeconds || 60)),
@@ -82,7 +117,6 @@ function loadConfig() {
 }
 
 function resolvePowerShellExe(preferred) {
-  // If user configured 32-bit PowerShell explicitly (e.g. for 32-bit Jet/ACE driver), honor it
   if (preferred && preferred !== 'powershell.exe' && fs.existsSync(preferred)) {
     return preferred;
   }
@@ -90,31 +124,40 @@ function resolvePowerShellExe(preferred) {
 }
 
 function loadApiKeyFromDpapi(cfg) {
-  const script = path.join(__dirname, 'secret-dpapi.ps1');
-  const res = spawnSync(
-    'powershell.exe',
-    [
-      '-NoProfile',
-      '-ExecutionPolicy',
-      'Bypass',
-      '-File',
-      script,
-      '-Action',
-      'get',
-      '-SecretPath',
-      SECRET_PATH,
-      '-Scope',
-      cfg.dpapiScope,
-    ],
-    { encoding: 'utf8', windowsHide: true }
-  );
-  if (res.status !== 0 || !res.stdout.trim()) {
-    const detail = (res.stderr || '').trim();
-    throw new Error(
-      `کلید API از مخزن امن DPAPI خوانده نشد. ابتدا set-api-key.bat را با دسترسی Administrator اجرا کنید.${detail ? ` (${detail.slice(0, 200)})` : ''}`
-    );
+  // 1) Primary per-folder secrets.dpapi.json (created by setup-wizard.bat / set-api-key.bat)
+  const localSecrets = loadEncryptedSamanSecrets(__dirname);
+  if (localSecrets?.erpApiKey) {
+    return localSecrets.erpApiKey;
   }
-  return res.stdout.trim();
+
+  // 2) Legacy fallback: %ProgramData%\GatanSamanAgent\api-key.dpapi
+  const script = path.join(__dirname, 'secret-dpapi.ps1');
+  if (fs.existsSync(LEGACY_SECRET_PATH) && fs.existsSync(script)) {
+    const res = spawnSync(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-File',
+        script,
+        '-Action',
+        'get',
+        '-SecretPath',
+        LEGACY_SECRET_PATH,
+        '-Scope',
+        cfg.dpapiScope,
+      ],
+      { encoding: 'utf8', windowsHide: true }
+    );
+    if (res.status === 0 && res.stdout.trim()) {
+      return res.stdout.trim();
+    }
+  }
+
+  throw new Error(
+    'کلید API از مخزن امن DPAPI خوانده نشد. لطفاً setup-wizard.bat یا set-api-key.bat را اجرا کنید.'
+  );
 }
 
 function invokeSdaReader(cfg, mode, lastSerial = '') {
@@ -165,6 +208,7 @@ function invokeSdaReader(cfg, mode, lastSerial = '') {
 async function apiRequest(cfg, apiKey, method, route, body = null) {
   const url = `${cfg.erpBaseUrl}${route}`;
   const headers = {
+    Accept: 'application/json',
     'X-Saman-Installation-Id': cfg.installationId,
     Authorization: `Bearer ${apiKey}`,
     'Content-Type': 'application/json',
@@ -180,9 +224,20 @@ async function apiRequest(cfg, apiKey, method, route, body = null) {
   try {
     json = JSON.parse(text);
   } catch {
-    json = { ok: false, error: text.slice(0, 300) };
+    const looksHtml = /<!doctype\s+html|<html[\s>]/i.test(text);
+    json = {
+      ok: false,
+      error: looksHtml
+        ? `سرور به جای JSON صفحه HTML برگرداند (HTTP ${res.status}). بررسی کنید آدرس erpBaseUrl بدون /erp باشد.`
+        : text.slice(0, 260),
+    };
   }
   if (!res.ok || json.ok === false) {
+    if (res.status === 401) {
+      throw new Error(
+        `${json.error || 'شناسه نصب یا کلید API عامل Saman نامعتبر است.'} [Installation: ${cfg.installationId} | KeyPrefix: ${apiKey.slice(0, 10)}...] — لطفاً setup-wizard.bat را اجرا کرده و کلید جدید (چرخش کلید در ERP) را ثبت کنید.`
+      );
+    }
     throw new Error(json.error || `HTTP ${res.status}`);
   }
   return json;
@@ -212,9 +267,103 @@ async function sendHeartbeat(cfg, apiKey, extra = {}) {
   return apiRequest(cfg, apiKey, 'POST', '/api/saman/agent/heartbeat', {
     sdaFilePath: cfg.sdaFilePath,
     agentVersion: AGENT_VERSION,
+    agentBuildHash: LOCAL_BUILD_HASH,
     machineName: os.hostname(),
     ...extra,
   });
+}
+
+async function performSelfUpdate(cfg, apiKey, force = false) {
+  const manifestRes = await apiRequest(cfg, apiKey, 'GET', '/api/saman/agent/release/manifest');
+  const manifest = manifestRes.release;
+  if (!manifest || !manifest.buildHash) {
+    writeLog('WARN', 'مانیفست به‌روزرسانی از سرور دریافت نشد.');
+    return false;
+  }
+  if (!force && LOCAL_BUILD_HASH && manifest.buildHash === LOCAL_BUILD_HASH) {
+    writeLog('INFO', `عامل Saman به‌روز است (v${AGENT_VERSION} #${LOCAL_BUILD_HASH}).`);
+    return false;
+  }
+
+  writeLog('INFO', `در حال دریافت نسخه جدید عامل Saman (v${manifest.version} #${manifest.buildHash})...`);
+  await sendHeartbeat(cfg, apiKey, {
+    lastUpdateStatus: 'downloading',
+    lastUpdateMessage: `در حال دریافت بسته v${manifest.version} (#${manifest.buildHash})...`,
+  }).catch(() => {});
+
+  const bundleRes = await apiRequest(cfg, apiKey, 'GET', '/api/saman/agent/release/bundle');
+  const bundle = bundleRes.release;
+  if (!bundle || !Array.isArray(bundle.files) || bundle.files.length === 0) {
+    throw new Error('بسته به‌روزرسانی معتبر از سرور دریافت نشد.');
+  }
+
+  const allowedSet = new Set(UPDATABLE_FILES);
+  const backups = new Map();
+  const UTF8_BOM = Buffer.from([0xef, 0xbb, 0xbf]);
+
+  try {
+    // 1) Verify every file SHA-256 before touching disk
+    for (const file of bundle.files) {
+      if (!allowedSet.has(file.name)) {
+        throw new Error(`فایل غیرمجاز در بسته به‌روزرسانی: ${file.name}`);
+      }
+      const normContent = normalizeForHash(file.name, String(file.content || ''));
+      const actualHash = sha256Text(normContent);
+      if (actualHash !== file.sha256) {
+        throw new Error(`عدم تطابق امضای SHA-256 برای فایل ${file.name}`);
+      }
+    }
+
+    // 2) Backup existing files
+    for (const file of bundle.files) {
+      const target = path.join(__dirname, file.name);
+      if (fs.existsSync(target)) {
+        backups.set(file.name, fs.readFileSync(target));
+      }
+    }
+
+    // 3) Atomically write verified files (preserve UTF-8 BOM + CRLF on .ps1 for PowerShell 5.1)
+    for (const file of bundle.files) {
+      const target = path.join(__dirname, file.name);
+      const tmpPath = `${target}.tmp.${Date.now()}`;
+      let outBuf;
+      if (file.name.endsWith('.ps1')) {
+        const clean = String(file.content || '').replace(/^\uFEFF/, '').replace(/\r?\n/g, '\r\n');
+        outBuf = Buffer.concat([UTF8_BOM, Buffer.from(clean, 'utf8')]);
+      } else {
+        outBuf = Buffer.from(String(file.content || '').replace(/^\uFEFF/, ''), 'utf8');
+      }
+      fs.writeFileSync(tmpPath, outBuf);
+      fs.renameSync(tmpPath, target);
+    }
+
+    await sendHeartbeat(cfg, apiKey, {
+      agentBuildHash: bundle.buildHash,
+      lastUpdateStatus: 'restarting',
+      lastUpdateMessage: `نسخه v${bundle.version} (#${bundle.buildHash}) با تأیید SHA-256 نصب شد؛ در حال راه‌اندازی مجدد.`,
+      ackCommand: true,
+    }).catch(() => {});
+
+    writeLog('INFO', `به‌روزرسانی به v${bundle.version} (#${bundle.buildHash}) با موفقیت انجام شد. خروج با کد 42 برای راه‌اندازی مجدد.`);
+    return true;
+  } catch (err) {
+    // Automatic rollback
+    for (const [name, originalBuf] of backups.entries()) {
+      try {
+        fs.writeFileSync(path.join(__dirname, name), originalBuf);
+      } catch {
+        // ignore rollback error
+      }
+    }
+    const errMsg = err?.message || String(err);
+    writeLog('ERROR', `به‌روزرسانی ناموفق بود و نسخه قبلی بازیابی شد: ${errMsg}`);
+    await sendHeartbeat(cfg, apiKey, {
+      lastUpdateStatus: 'rolled_back',
+      lastUpdateMessage: `خطا در به‌روزرسانی و بازگشت خودکار: ${errMsg.slice(0, 220)}`,
+      ackCommand: true,
+    }).catch(() => {});
+    throw err;
+  }
 }
 
 async function runSyncCycle(cfg, apiKey) {
@@ -241,7 +390,6 @@ async function runSyncCycle(cfg, apiKey) {
     return { ok: true, skipped: true };
   }
 
-  // Resolve resume checkpoint from server (fallback to local state)
   const localState = loadLocalState();
   let lastSerial = localState.lastRadifSerial || '';
   try {
@@ -333,6 +481,12 @@ async function main() {
   const modeArg = process.argv[2] || 'daemon';
   const cfg = loadConfig();
 
+  if (modeArg === '--self-update') {
+    const apiKey = loadApiKeyFromDpapi(cfg);
+    const updated = await performSelfUpdate(cfg, apiKey, false);
+    process.exit(updated ? 42 : 0);
+  }
+
   if (modeArg === 'test') {
     const readerRes = invokeSdaReader(cfg, 'test');
     console.log(JSON.stringify(readerRes, null, 2));
@@ -365,8 +519,10 @@ async function main() {
     process.exit(0);
   }
 
-  // Daemon / Windows Service loop
-  writeLog('INFO', `عامل ویندوزی Saman نسخه ${AGENT_VERSION} شروع به کار کرد (Installation: ${cfg.installationId}).`);
+  writeLog(
+    'INFO',
+    `عامل ویندوزی Saman نسخه ${AGENT_VERSION} (#${LOCAL_BUILD_HASH || 'local'}) شروع به کار کرد (Installation: ${cfg.installationId}).`
+  );
   let retryDelayMs = 15000;
   let lastSyncTs = 0;
 
@@ -374,9 +530,28 @@ async function main() {
     try {
       const apiKey = loadApiKeyFromDpapi(cfg);
       const hb = await sendHeartbeat(cfg, apiKey);
-      const pendingCmd = hb.agent?.pendingCommand;
+      const serverAgent = hb.agent || {};
+      const pendingCmd = serverAgent.pendingCommand;
+      const effectivePollSec = Math.max(30, Number(serverAgent.syncIntervalSec || cfg.pollIntervalSeconds || 300));
+      const serverBuildHash = hb.serverRelease?.buildHash || null;
 
-      const dueForSync = Date.now() - lastSyncTs >= cfg.pollIntervalSeconds * 1000;
+      // Remote secure self-update check (explicit command or autoUpdateEnabled)
+      const shouldSelfUpdate =
+        pendingCmd === 'self_update' ||
+        Boolean(serverAgent.forceUpdateRequestedAt) ||
+        (Boolean(serverAgent.autoUpdateEnabled) &&
+          Boolean(serverBuildHash) &&
+          Boolean(LOCAL_BUILD_HASH) &&
+          serverBuildHash !== LOCAL_BUILD_HASH);
+
+      if (shouldSelfUpdate) {
+        const updated = await performSelfUpdate(cfg, apiKey, pendingCmd === 'self_update' || Boolean(serverAgent.forceUpdateRequestedAt));
+        if (updated) {
+          process.exit(42);
+        }
+      }
+
+      const dueForSync = Date.now() - lastSyncTs >= effectivePollSec * 1000;
       if (pendingCmd === 'test_connection') {
         const t = invokeSdaReader(cfg, 'test');
         await sendHeartbeat(cfg, apiKey, {
