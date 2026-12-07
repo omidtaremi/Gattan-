@@ -2,7 +2,7 @@
 .SYNOPSIS
   Read-Only Saman Accounting (.sda) Jet/Access Reader for Gatan ERP.
 .DESCRIPTION
-  - Strictly opens `.sda` in READ-ONLY mode (`Mode=Read;ReadOnly=1`).
+  - Strictly opens `.sda` in READ-ONLY mode (`Mode=Read`).
   - NEVER modifies, renames, copies, unlocks, or writes to the `.sda` file.
   - Strictly reads ONLY whitelisted business columns from:
       sanad, radif, Inventory, tafsili, Units
@@ -74,9 +74,40 @@ function Resolve-CandidateProviders([string]$preferred) {
   return $result
 }
 
+function Normalize-IdentKey([string]$name) {
+  if (-not $name) { return '' }
+  return $name.Trim().Replace([char]0x064A, [char]0x06CC).Replace([char]0x0643, [char]0x06A9).ToLowerInvariant()
+}
+
+$script:ActualTableNames = @{}
+
+function Resolve-ActualTableName([System.Data.OleDb.OleDbConnection]$conn, [string]$tableName) {
+  $key = Normalize-IdentKey $tableName
+  if ($script:ActualTableNames.ContainsKey($key)) {
+    return $script:ActualTableNames[$key]
+  }
+  try {
+    $tblSchema = $conn.GetOleDbSchemaTable([System.Data.OleDb.OleDbSchemaGuid]::Tables, @($null, $null, $null, 'TABLE'))
+    foreach ($row in $tblSchema.Rows) {
+      $actual = [string]$row['TABLE_NAME']
+      $actualKey = Normalize-IdentKey $actual
+      if (-not $script:ActualTableNames.ContainsKey($actualKey)) {
+        $script:ActualTableNames[$actualKey] = $actual
+      }
+    }
+  } catch {
+    # Fallback to requested table name
+  }
+  if ($script:ActualTableNames.ContainsKey($key)) {
+    return $script:ActualTableNames[$key]
+  }
+  return $tableName
+}
+
 function Get-TableColumns([System.Data.OleDb.OleDbConnection]$conn, [string]$tableName) {
   $cols = @()
-  $schema = $conn.GetOleDbSchemaTable([System.Data.OleDb.OleDbSchemaGuid]::Columns, @($null, $null, $tableName, $null))
+  $resolvedTable = Resolve-ActualTableName $conn $tableName
+  $schema = $conn.GetOleDbSchemaTable([System.Data.OleDb.OleDbSchemaGuid]::Columns, @($null, $null, $resolvedTable, $null))
   foreach ($row in $schema.Rows) {
     $cols += [string]$row['COLUMN_NAME']
   }
@@ -88,26 +119,35 @@ function Escape-AccessIdent([string]$name) {
 }
 
 function Build-WhitelistedSelect([System.Data.OleDb.OleDbConnection]$conn, [string]$tableName, [string[]]$allowedCols, [string]$whereClause = '', [string]$orderBy = '', [int]$topN = 0) {
-  $actualCols = Get-TableColumns $conn $tableName
+  $resolvedTable = Resolve-ActualTableName $conn $tableName
+  $actualCols = Get-TableColumns $conn $resolvedTable
   if ($actualCols.Count -eq 0) {
     return $null
   }
   $actualLookup = @{}
   foreach ($c in $actualCols) {
-    $actualLookup[$c.ToLowerInvariant()] = $c
+    $normKey = Normalize-IdentKey $c
+    if (-not $actualLookup.ContainsKey($normKey)) {
+      $actualLookup[$normKey] = $c
+    }
   }
   $selected = @()
+  $seenSelected = @{}
   foreach ($wanted in $allowedCols) {
-    $key = $wanted.ToLowerInvariant()
+    $key = Normalize-IdentKey $wanted
     if ($actualLookup.ContainsKey($key)) {
-      $selected += (Escape-AccessIdent $actualLookup[$key])
+      $actualName = $actualLookup[$key]
+      if (-not $seenSelected.ContainsKey($actualName)) {
+        $selected += (Escape-AccessIdent $actualName)
+        $seenSelected[$actualName] = $true
+      }
     }
   }
   if ($selected.Count -eq 0) {
     return $null
   }
   $topSql = if ($topN -gt 0) { "TOP $topN " } else { '' }
-  $sql = "SELECT $topSql" + ($selected -join ', ') + ' FROM ' + (Escape-AccessIdent $tableName)
+  $sql = "SELECT $topSql" + ($selected -join ', ') + ' FROM ' + (Escape-AccessIdent $resolvedTable)
   if ($whereClause) { $sql += " WHERE $whereClause" }
   if ($orderBy) { $sql += " ORDER BY $orderBy" }
   return $sql
@@ -165,9 +205,13 @@ $lastErr = ''
 
 foreach ($provider in $candidates) {
   try {
-    # Strict Read-Only Jet/ACE connection string (never opens exclusive or writable)
-    $connStr = "Provider=$provider;Data Source=$SdaPath;Mode=Read;ReadOnly=1;Persist Security Info=False;"
-    $tryConn = New-Object System.Data.OleDb.OleDbConnection($connStr)
+    # Strict Read-Only Jet/ACE OLEDB connection string (Mode=Read ONLY — never ReadOnly=1 which triggers ISAM error)
+    $builder = New-Object System.Data.OleDb.OleDbConnectionStringBuilder
+    $builder['Provider'] = $provider
+    $builder['Data Source'] = $SdaPath
+    $builder['Mode'] = 'Read'
+    $builder['Persist Security Info'] = $false
+    $tryConn = New-Object System.Data.OleDb.OleDbConnection($builder.ConnectionString)
     $tryConn.Open()
     $conn = $tryConn
     $usedProvider = $provider
@@ -175,6 +219,16 @@ foreach ($provider in $candidates) {
   } catch {
     $msg = $_.Exception.Message
     $lastErr = $msg
+    if ($msg -match 'Not a valid password|0x80040E4D') {
+      Write-JsonResult @{
+        ok = $false
+        errorCode = 'PASSWORD_REQUIRED'
+        bitness = $bitness
+        provider = $provider
+        error = "فایل .sda دارای رمز دیتابیس Access است و بدون رمز باز نشد. ($msg)"
+      }
+      exit 5
+    }
     if ($msg -match 'already opened exclusively|locked|in use|Could not use|cannot open|0x80004005') {
       Write-JsonResult @{
         ok = $false
