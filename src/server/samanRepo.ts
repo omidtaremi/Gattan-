@@ -30,6 +30,7 @@ import type { AuthUserLike } from '../shared/rbac.ts';
 import {
   SAMAN_SOURCE_ID,
   compareJalaliDates,
+  getSamanRtypeMeta,
   isSamanTemporaryDoc,
   normalizeJalaliDateString,
   normalizeSamanAccountingCode,
@@ -258,6 +259,9 @@ async function ensureBranchSamanSchema(branchPool: Pool, branchKey: string): Pro
       supplier_code TEXT,
       supplier_name TEXT,
       supplier_ambiguous BOOLEAN NOT NULL DEFAULT FALSE,
+      cash_bank_tafsili_id TEXT,
+      cash_bank_code TEXT,
+      cash_bank_name TEXT,
       matched_erp_entity_type TEXT,
       matched_erp_entity_id TEXT,
       matched_erp_entity_name TEXT,
@@ -287,6 +291,9 @@ async function ensureBranchSamanSchema(branchPool: Pool, branchKey: string): Pro
       received_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+    ALTER TABLE saman_staging_records ADD COLUMN IF NOT EXISTS cash_bank_tafsili_id TEXT;
+    ALTER TABLE saman_staging_records ADD COLUMN IF NOT EXISTS cash_bank_code TEXT;
+    ALTER TABLE saman_staging_records ADD COLUMN IF NOT EXISTS cash_bank_name TEXT;
     CREATE INDEX IF NOT EXISTS idx_saman_staging_branch_period ON saman_staging_records (branch_id, period_id, entity_type);
     CREATE INDEX IF NOT EXISTS idx_saman_staging_status ON saman_staging_records (status);
     CREATE INDEX IF NOT EXISTS idx_saman_staging_sanad ON saman_staging_records (sanad_code, radif_serial);
@@ -479,6 +486,9 @@ function mapStagingRow(row: any): SamanStagingRow {
     supplierCode: row.supplier_code ? String(row.supplier_code) : null,
     supplierName: row.supplier_name ? String(row.supplier_name) : null,
     supplierAmbiguous: Boolean(row.supplier_ambiguous),
+    cashBankTafsiliId: row.cash_bank_tafsili_id ? String(row.cash_bank_tafsili_id) : null,
+    cashBankCode: row.cash_bank_code ? String(row.cash_bank_code) : null,
+    cashBankName: row.cash_bank_name ? String(row.cash_bank_name) : null,
     matchedErpEntityType: row.matched_erp_entity_type ? (String(row.matched_erp_entity_type) as 'item' | 'product') : null,
     matchedErpEntityId: row.matched_erp_entity_id ? String(row.matched_erp_entity_id) : null,
     matchedErpEntityName: row.matched_erp_entity_name ? String(row.matched_erp_entity_name) : null,
@@ -1570,14 +1580,18 @@ export async function ingestSamanBatch(
       });
     }
 
-    // Group `radif.Gorooh = 6` supplier lines per identical `radif.Code` (sanad.Code)
+    // Group `radif.Gorooh = 6` (suppliers) and `radif.Gorooh = 0` (cash & bank) lines per identical `radif.Code` (sanad.Code)
     const suppliersBySanadCode = new Map<
       string,
-      Array<{ tafsiliId: string; code: string; name: string; kol: number | null; moin: number | null }>
+      Array<{ tafsiliId: string; code: string; name: string; kol: number | null; moin: number | null; rtype: string | null }>
+    >();
+    const cashBankBySanadCode = new Map<
+      string,
+      Array<{ tafsiliId: string; code: string; name: string; kol: number | null; moin: number | null; rtype: string | null }>
     >();
     for (const rawR of radifList) {
       const gorooh = safeInt(pickRawField(rawR, 'Gorooh'));
-      if (gorooh !== 6) continue;
+      if (gorooh !== 6 && gorooh !== 0) continue;
       const sCode = normalizeSamanIdKey(pickRawField(rawR, 'Code'), 64);
       const idPrimary = normalizeSamanIdKey(pickRawField(rawR, 'Id'), 64);
       const idT2 = normalizeSamanIdKey(pickRawField(rawR, 'T2'), 64);
@@ -1586,19 +1600,23 @@ export async function ingestSamanBatch(
       if (!sCode || !tId) continue;
       const taf = tafsiliMap.get(tId);
       const fallbackSharh = normalizeSamanText(pickRawField(rawR, 'Sharh') ?? '');
-      const supKol = safeInt(pickRawField(rawR, 'Kol'));
-      const supMoin = safeInt(pickRawField(rawR, 'Moin'));
-      const arr = suppliersBySanadCode.get(sCode) || [];
+      const rowKol = safeInt(pickRawField(rawR, 'Kol'));
+      const rowMoin = safeInt(pickRawField(rawR, 'Moin'));
+      const rawRt = pickRawField(rawR, 'Rtype');
+      const rowRtype = rawRt !== undefined && rawRt !== null ? String(rawRt).trim() : null;
+      const targetMap = gorooh === 6 ? suppliersBySanadCode : cashBankBySanadCode;
+      const arr = targetMap.get(sCode) || [];
       if (!arr.some((x) => x.tafsiliId === tId)) {
         arr.push({
           tafsiliId: tId,
           code: taf?.code || tId,
           name: taf?.name || fallbackSharh || '',
-          kol: supKol,
-          moin: supMoin,
+          kol: rowKol,
+          moin: rowMoin,
+          rtype: rowRtype,
         });
       }
-      suppliersBySanadCode.set(sCode, arr);
+      targetMap.set(sCode, arr);
     }
 
     // Load ERP catalog + confirmed user mappings for accounting-code matching ONLY (never name-only matching)
@@ -1810,6 +1828,7 @@ export async function ingestSamanBatch(
         Sum2: pickRawField(rawR, 'Sum2') as number | string | null,
       };
 
+      const rtypeMeta = getSamanRtypeMeta(rtypeRaw);
       let unitPriceRial: number | null = null;
       if (entityType === 'purchase_raw_material' || entityType === 'purchase_finished_product') {
         if (qty === null || qty <= 0) {
@@ -1824,12 +1843,17 @@ export async function ingestSamanBatch(
         if (!tafsiliId || (!tafsiliCode && !tafsiliName)) {
           reviewReasons.push('اطلاعات تفصیلی کالا (tafsili) برای این ردیف کامل نیست.');
         }
-        // Check return / corrective hints in description without guessing Rtype/flags semantics
+        // Check return / corrective hints in description
         if (/(برگشت|مرجوع|اصلاح|ابطال|تعدیل)/i.test(sharh)) {
           reviewReasons.push('شرح سند شامل کلیدواژه مرجوعی/اصلاحی است و تا زمان بررسی وارد قیمت قطعی نمی‌شود.');
         }
-        if (rtypeRaw && rtypeRaw !== '0' && rtypeRaw !== '1') {
-          reviewReasons.push(`مقدار غیرمعمول Rtype (${rtypeRaw}) مشاهده شد؛ جهت و نوع ردیف نیازمند بررسی است.`);
+        // Exact Saman Rtype semantics: 1 = Debit (valid purchase), 2 = Credit (return/reversal), 0 = Neutral (neither)
+        if (rtypeMeta.code === '2') {
+          reviewReasons.push('ماهیت ردیف بستانکار (Rtype=2) است — احتمال برگشت از خرید یا اصلاح؛ وارد قیمت خرید قطعی نمی‌شود.');
+        } else if (rtypeMeta.code === '0') {
+          reviewReasons.push('ماهیت ردیف نه بدهکار و نه بستانکار (Rtype=0) است؛ تا زمان بررسی وارد قیمت قطعی نمی‌شود.');
+        } else if (rtypeRaw && rtypeMeta.code === 'unknown') {
+          reviewReasons.push(`مقدار ناشناخته Rtype (${rtypeRaw}) مشاهده شد؛ جهت ردیف نیازمند بررسی است.`);
         }
         if (flagsRaw && flagsRaw !== '0') {
           reviewReasons.push(`مقدار خام flags سند (${flagsRaw}) غیرصفر است؛ وضعیت سند نیازمند بررسی است.`);
@@ -1841,18 +1865,27 @@ export async function ingestSamanBatch(
         } else if (amountRial < 0) {
           reviewReasons.push('مبلغ هزینه منفی است (احتمال برگشت/اصلاح هزینه)؛ جهت مبلغ نیازمند بررسی است.');
         }
+        if (rtypeMeta.code === '2') {
+          reviewReasons.push('ماهیت ردیف هزینه بستانکار (Rtype=2) است (احتمال برگشت یا کاهش هزینه)؛ نیازمند بررسی.');
+        } else if (rtypeMeta.code === '0') {
+          reviewReasons.push('ماهیت ردیف هزینه نه بدهکار و نه بستانکار (Rtype=0) است؛ نیازمند بررسی.');
+        }
         if (/(برگشت|اصلاح|ابطال)/i.test(sharh)) {
           reviewReasons.push('شرح هزینه شامل کلیدواژه اصلاحی/برگشتی است؛ نیازمند بررسی.');
         }
       }
 
-      // Supplier identification for purchase lines (Gorooh=6 in same sanad.Code)
+      // Supplier (Gorooh=6) and Cash/Bank (Gorooh=0) identification for purchase lines (same radif.Code)
       let supplierTafsiliId: string | null = null;
       let supplierCode: string | null = null;
       let supplierName: string | null = null;
       let supplierAmbiguous = false;
       let matchedErpSupplierId: string | null = null;
       let matchedErpSupplierName: string | null = null;
+
+      let cashBankTafsiliId: string | null = null;
+      let cashBankCode: string | null = null;
+      let cashBankName: string | null = null;
 
       if (entityType === 'purchase_raw_material' || entityType === 'purchase_finished_product') {
         const docSuppliers = suppliersBySanadCode.get(sanadCode) || [];
@@ -1886,6 +1919,17 @@ export async function ingestSamanBatch(
           reviewReasons.push(
             `در سند ${sanadCode} تعداد ${docSuppliers.length} تأمین‌کننده متناظر (گروه ۶) وجود دارد؛ نیازمند بررسی دستی است.`
           );
+        }
+
+        const docCashBanks = cashBankBySanadCode.get(sanadCode) || [];
+        if (docCashBanks.length === 1) {
+          cashBankTafsiliId = docCashBanks[0].tafsiliId;
+          cashBankCode = docCashBanks[0].code;
+          cashBankName = docCashBanks[0].name || null;
+        } else if (docCashBanks.length > 1) {
+          cashBankTafsiliId = docCashBanks[0].tafsiliId;
+          cashBankCode = docCashBanks.map((c) => c.code).join(' / ');
+          cashBankName = docCashBanks.map((c) => c.name || c.code).join(' ، ');
         }
       }
 
@@ -1951,6 +1995,15 @@ export async function ingestSamanBatch(
           accountName: sup.name,
           kol: sup.kol,
           moin: sup.moin,
+          rtype: sup.rtype,
+        })),
+        cashBankAccounts: (cashBankBySanadCode.get(sanadCode) || []).map((cb) => ({
+          tafsiliId: cb.tafsiliId,
+          accountingCode: cb.code,
+          accountName: cb.name,
+          kol: cb.kol,
+          moin: cb.moin,
+          rtype: cb.rtype,
         })),
         inventoryRef: invMeta
           ? {
@@ -1977,6 +2030,9 @@ export async function ingestSamanBatch(
         supplierTafsiliId,
         supplierCode,
         supplierName,
+        cashBankTafsiliId,
+        cashBankCode,
+        cashBankName,
         rawDate: parsedDate.rawDate,
         qty,
         amountRial,
@@ -2021,18 +2077,19 @@ export async function ingestSamanBatch(
                  gorooh = $7, kol = $8, moin = $9,
                  tafsili_id = $10, tafsili_code = $11, tafsili_name = $12,
                  supplier_tafsili_id = $13, supplier_code = $14, supplier_name = $15, supplier_ambiguous = $16,
-                 matched_erp_entity_type = COALESCE(matched_erp_entity_type, $17),
-                 matched_erp_entity_id = COALESCE(matched_erp_entity_id, $18),
-                 matched_erp_entity_name = COALESCE(matched_erp_entity_name, $19),
-                 matched_erp_supplier_id = COALESCE(matched_erp_supplier_id, $20),
-                 matched_erp_supplier_name = COALESCE(matched_erp_supplier_name, $21),
-                 raw_date = $22, jalali_date = $23, jalali_year = $24, jalali_month = $25, date_confidence = $26,
-                 quantity = $27, amount_rial = $28, unit_price_rial = $29, unit_label = $30,
-                 rtype_raw = $31, sharh = $32, anbar = $33,
-                 refined_payload = $34::jsonb, source_hash = $35,
+                 cash_bank_tafsili_id = $17, cash_bank_code = $18, cash_bank_name = $19,
+                 matched_erp_entity_type = COALESCE(matched_erp_entity_type, $20),
+                 matched_erp_entity_id = COALESCE(matched_erp_entity_id, $21),
+                 matched_erp_entity_name = COALESCE(matched_erp_entity_name, $22),
+                 matched_erp_supplier_id = COALESCE(matched_erp_supplier_id, $23),
+                 matched_erp_supplier_name = COALESCE(matched_erp_supplier_name, $24),
+                 raw_date = $25, jalali_date = $26, jalali_year = $27, jalali_month = $28, date_confidence = $29,
+                 quantity = $30, amount_rial = $31, unit_price_rial = $32, unit_label = $33,
+                 rtype_raw = $34, sharh = $35, anbar = $36,
+                 refined_payload = $37::jsonb, source_hash = $38,
                  revision_count = revision_count + 1,
-                 status = $36, review_reasons = $37::jsonb, updated_at = NOW()
-             WHERE id = $38`,
+                 status = $39, review_reasons = $40::jsonb, updated_at = NOW()
+             WHERE id = $41`,
             [
               header?.number !== undefined && header?.number !== null ? String(header.number) : null,
               refParsed.rawRef || null,
@@ -2050,6 +2107,9 @@ export async function ingestSamanBatch(
               supplierCode,
               supplierName,
               supplierAmbiguous,
+              cashBankTafsiliId,
+              cashBankCode,
+              cashBankName,
               matchedErpEntityType,
               matchedErpEntityId,
               matchedErpEntityName,
@@ -2084,13 +2144,14 @@ export async function ingestSamanBatch(
                radif_serial, gorooh, kol, moin,
                tafsili_id, tafsili_code, tafsili_name,
                supplier_tafsili_id, supplier_code, supplier_name, supplier_ambiguous,
+               cash_bank_tafsili_id, cash_bank_code, cash_bank_name,
                matched_erp_entity_type, matched_erp_entity_id, matched_erp_entity_name,
                matched_erp_supplier_id, matched_erp_supplier_name,
                raw_date, jalali_date, jalali_year, jalali_month, date_confidence,
                quantity, amount_rial, unit_price_rial, unit_label,
                rtype_raw, sharh, anbar, refined_payload, source_hash, revision_count, status, review_reasons)
              VALUES
-              ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40,$41,$42::jsonb,$43,1,$44,$45::jsonb)`,
+              ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40,$41,$42,$43,$44,$45::jsonb,$46,1,$47,$48::jsonb)`,
             [
               SAMAN_SOURCE_ID,
               agent.installationId,
@@ -2116,6 +2177,9 @@ export async function ingestSamanBatch(
               supplierCode,
               supplierName,
               supplierAmbiguous,
+              cashBankTafsiliId,
+              cashBankCode,
+              cashBankName,
               matchedErpEntityType,
               matchedErpEntityId,
               matchedErpEntityName,
@@ -2172,6 +2236,9 @@ export async function ingestSamanBatch(
             supplierCode,
             supplierName,
             supplierAmbiguous,
+            cashBankTafsiliId,
+            cashBankCode,
+            cashBankName,
             matchedErpEntityType: ex.matchedErpEntityType || matchedErpEntityType,
             matchedErpEntityId: ex.matchedErpEntityId || matchedErpEntityId,
             matchedErpEntityName: ex.matchedErpEntityName || matchedErpEntityName,
@@ -2224,6 +2291,9 @@ export async function ingestSamanBatch(
             supplierCode,
             supplierName,
             supplierAmbiguous,
+            cashBankTafsiliId,
+            cashBankCode,
+            cashBankName,
             matchedErpEntityType,
             matchedErpEntityId,
             matchedErpEntityName,
@@ -2501,7 +2571,7 @@ export async function listSamanStagingRecords(params: {
     }
     if (search) {
       conds.push(
-        `(LOWER(COALESCE(tafsili_name,'')) LIKE $${idx} OR LOWER(COALESCE(tafsili_code,'')) LIKE $${idx} OR LOWER(COALESCE(supplier_name,'')) LIKE $${idx} OR LOWER(COALESCE(supplier_code,'')) LIKE $${idx} OR LOWER(COALESCE(sanad_ref,'')) LIKE $${idx} OR LOWER(COALESCE(sanad_code,'')) LIKE $${idx} OR LOWER(COALESCE(sharh,'')) LIKE $${idx})`
+        `(LOWER(COALESCE(tafsili_name,'')) LIKE $${idx} OR LOWER(COALESCE(tafsili_code,'')) LIKE $${idx} OR LOWER(COALESCE(supplier_name,'')) LIKE $${idx} OR LOWER(COALESCE(supplier_code,'')) LIKE $${idx} OR LOWER(COALESCE(cash_bank_name,'')) LIKE $${idx} OR LOWER(COALESCE(cash_bank_code,'')) LIKE $${idx} OR LOWER(COALESCE(sanad_ref,'')) LIKE $${idx} OR LOWER(COALESCE(sanad_code,'')) LIKE $${idx} OR LOWER(COALESCE(sharh,'')) LIKE $${idx})`
       );
       vals.push(`%${search}%`);
       idx++;
@@ -2541,7 +2611,7 @@ export async function listSamanStagingRecords(params: {
         return false;
       }
       if (search) {
-        const hay = `${r.tafsiliName || ''} ${r.tafsiliCode || ''} ${r.supplierName || ''} ${r.supplierCode || ''} ${r.sanadRef || ''} ${r.sanadCode} ${r.sharh || ''}`.toLowerCase();
+        const hay = `${r.tafsiliName || ''} ${r.tafsiliCode || ''} ${r.supplierName || ''} ${r.supplierCode || ''} ${r.cashBankName || ''} ${r.cashBankCode || ''} ${r.sanadRef || ''} ${r.sanadCode} ${r.sharh || ''}`.toLowerCase();
         if (!hay.includes(search)) return false;
       }
       return true;
@@ -2801,6 +2871,9 @@ export async function buildSamanPriceProposals(params: {
     if (!r.unitPriceRial || r.unitPriceRial <= 0 || !r.quantity || r.quantity <= 0 || !r.amountRial || r.amountRial <= 0) {
       continue;
     }
+    // Exclude Credit (Rtype=2 / بستانکار) and Neutral (Rtype=0 / نه بدهکار و نه بستانکار) from purchase price proposals
+    const rtypeCode = getSamanRtypeMeta(r.rtypeRaw).code;
+    if (rtypeCode === '2' || rtypeCode === '0') continue;
     const key = `${r.matchedErpEntityType}:${r.matchedErpEntityId}`;
     const cur = latestByTarget.get(key);
     if (!cur) {
@@ -2897,6 +2970,8 @@ export async function buildSamanPriceProposals(params: {
       sanadRef: row.sanadRef,
       supplierCode: row.supplierCode,
       supplierName: row.supplierName,
+      cashBankCode: row.cashBankCode,
+      cashBankName: row.cashBankName,
       quantity: Number(row.quantity || 0),
       amountRial: Number(row.amountRial || 0),
       unitLabel: row.unitLabel,

@@ -437,6 +437,7 @@ try {
   $tafsiliIdIsText = if ($colTafsiliId) { [bool]$colTafsiliId.isText } else { $false }
   $invCodeIsText = if ($colInvCode) { [bool]$colInvCode.isText } else { $false }
 
+  $litG0 = Format-SqlLiteral $goroohIsText '0'
   $litG2 = Format-SqlLiteral $goroohIsText '2'
   $litG6 = Format-SqlLiteral $goroohIsText '6'
   $litG12 = Format-SqlLiteral $goroohIsText '12'
@@ -455,6 +456,7 @@ try {
     $cntFin114 = Read-ScalarCount $conn 'radif' "($goroohIdent = $litG2 AND $kolIdent = $litK114)"
     $cntExp12 = Read-ScalarCount $conn 'radif' "($goroohIdent = $litG12)"
     $cntSup6 = Read-ScalarCount $conn 'radif' "($goroohIdent = $litG6)"
+    $cntCashBank0 = Read-ScalarCount $conn 'radif' "($goroohIdent = $litG0)"
 
     # Pull up to 5 sample sanad.ref values for Gorooh=2, Kol IN (112, 114) to verify purchase ref format
     $samplePurchaseRefs = @()
@@ -500,6 +502,7 @@ try {
         gorooh2Kol114Count = $cntFin114
         gorooh12Count = $cntExp12
         gorooh6Count = $cntSup6
+        gorooh0Count = $cntCashBank0
         samplePurchaseSanadRefs = $samplePurchaseRefs
       }
     }
@@ -564,23 +567,23 @@ try {
     }
   }
 
-  # Pull sibling Gorooh=6 (supplier) radif rows for the EXACT same radif.Code as purchase items
-  $extraSupplierRadif = @()
+  # Pull sibling Gorooh=6 (supplier) AND Gorooh=0 (cash/bank) radif rows for the EXACT same radif.Code as purchase items
+  $extraSiblingRadif = @()
   for ($offset = 0; $offset -lt $purchaseSanadCodes.Count; $offset += 100) {
     $slice = $purchaseSanadCodes[$offset..([Math]::Min($offset + 99, $purchaseSanadCodes.Count - 1))]
     $inList = Build-InList $radifCodeIsText $slice
     if ($inList) {
-      $supSql = Build-WhitelistedSelect $conn 'radif' $radifCols "$radifCodeIdent IN ($inList) AND $goroohIdent = $litG6"
-      if ($supSql) {
-        $rawSup = Read-QueryRows $conn $supSql
-        foreach ($sr in $rawSup) {
-          $extraSupplierRadif += (Normalize-RadifRow $sr)
+      $sibSql = Build-WhitelistedSelect $conn 'radif' $radifCols "$radifCodeIdent IN ($inList) AND ($goroohIdent = $litG6 OR $goroohIdent = $litG0)"
+      if ($sibSql) {
+        $rawSib = Read-QueryRows $conn $sibSql
+        foreach ($sr in $rawSib) {
+          $extraSiblingRadif += (Normalize-RadifRow $sr)
         }
       }
     }
   }
 
-  # Merge primary + sibling Gorooh=6 supplier rows without duplicates by Serial
+  # Merge primary + sibling Gorooh=6/0 rows without duplicates by Serial
   $radifRows = @()
   $seenSerials = @{}
   foreach ($r in $primaryRadifRows) {
@@ -588,7 +591,7 @@ try {
     $radifRows += $r
     if ($sk) { $seenSerials[$sk] = $true }
   }
-  foreach ($sr in $extraSupplierRadif) {
+  foreach ($sr in $extraSiblingRadif) {
     $sk = [string]$sr['Serial']
     if ($sk -and -not $seenSerials.ContainsKey($sk)) {
       $radifRows += $sr
@@ -665,7 +668,7 @@ try {
     lastRadifSerial = $maxSerial
     hasMore = ($primaryCount -ge $MaxRadifRows)
     primaryRowCount = $primaryCount
-    supplierRowCount = $extraSupplierRadif.Count
+    siblingRowCount = $extraSiblingRadif.Count
     sanad = $sanadRows
     radif = $radifRows
     tafsili = $tafsiliRows

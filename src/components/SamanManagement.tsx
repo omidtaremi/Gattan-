@@ -75,14 +75,15 @@ import {
   type SamanOverviewResponse,
   type SamanTransferPreviewResponse,
 } from '../services/samanService';
-import type {
-  SamanAgentRecord,
-  SamanAuditLogEntry,
-  SamanDateFormatHint,
-  SamanIngestBatchPayload,
-  SamanPriceProposal,
-  SamanStagingRow,
-  SamanStagingStatus,
+import {
+  getSamanRtypeMeta,
+  type SamanAgentRecord,
+  type SamanAuditLogEntry,
+  type SamanDateFormatHint,
+  type SamanIngestBatchPayload,
+  type SamanPriceProposal,
+  type SamanStagingRow,
+  type SamanStagingStatus,
 } from '../shared/samanAccounting';
 
 type SamanSubTab =
@@ -155,6 +156,24 @@ const JALALI_MONTH_NAMES = [
 function formatRial(value: number | null | undefined): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return '—';
   return `${toPersianDigits(Math.round(value).toLocaleString('en-US'))} ریال`;
+}
+
+function renderRtypeBadge(rtypeRaw: string | null | undefined) {
+  const meta = getSamanRtypeMeta(rtypeRaw);
+  const cls =
+    meta.tone === 'debit'
+      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30'
+      : meta.tone === 'credit'
+        ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30'
+        : 'bg-slate-500/15 text-slate-600 dark:text-slate-300 border-slate-500/30';
+  return (
+    <span
+      title={meta.labelFa}
+      className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold border ${cls}`}
+    >
+      {meta.shortLabelFa}
+    </span>
+  );
 }
 
 export const SamanManagement: React.FC<SamanManagementProps> = ({
@@ -1713,7 +1732,7 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="جستجو در کالا، تأمین‌کننده، شماره سند یا شرح..."
+              placeholder="جستجو در کالا، تأمین‌کننده (گروه ۶)، نقد و بانک (گروه ۰)، شماره سند یا شرح..."
               className="lg:col-span-2 px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs"
             />
             <select
@@ -1757,8 +1776,9 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
                   <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">تاریخ</th>
                   <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">نوع / کالا یا محصول</th>
                   <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">تأمین‌کننده (گروه ۶ - نام و کد حسابداری)</th>
+                  <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">نقد و بانک (گروه ۰ - نام و کد حسابداری)</th>
                   <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">مقدار / واحد</th>
-                  <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">مبلغ کل (ریال)</th>
+                  <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">مبلغ کل / ماهیت</th>
                   <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">فی خرید (Sum/Count)</th>
                   <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">وضعیت و بررسی</th>
                   <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">عملیات</th>
@@ -1767,7 +1787,7 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
                 {stagingRows.length === 0 ? (
                   <tr>
-                    <td colSpan={9} className="text-center py-8 text-slate-500">
+                    <td colSpan={10} className="text-center py-8 text-slate-500">
                       ردیف خرید مستقیمی با فیلتر انتخاب‌شده یافت نشد.
                     </td>
                   </tr>
@@ -1829,12 +1849,27 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
                             </div>
                           )}
                         </td>
+                        <td className="px-3 py-2">
+                          <div className="font-bold text-slate-900 dark:text-slate-100">
+                            {row.cashBankName || '—'}
+                          </div>
+                          {row.cashBankCode ? (
+                            <div className="text-[10px] text-sky-700 dark:text-sky-400 font-mono">
+                              کد حسابداری (گروه ۰): {toPersianDigits(row.cashBankCode)}
+                            </div>
+                          ) : (
+                            <div className="text-[10px] text-slate-400">
+                              بدون ردیف نقد/بانک هم‌سند
+                            </div>
+                          )}
+                        </td>
                         <td className="px-3 py-2 whitespace-nowrap">
                           <strong>{row.quantity !== null ? toPersianDigits(String(row.quantity)) : '—'}</strong>
                           {row.unitLabel && <span className="text-[10px] text-slate-500 mr-1">({row.unitLabel})</span>}
                         </td>
                         <td className="px-3 py-2 whitespace-nowrap font-bold tabular-nums">
-                          {formatRial(row.amountRial)}
+                          <div>{formatRial(row.amountRial)}</div>
+                          <div className="mt-1">{renderRtypeBadge(row.rtypeRaw)}</div>
                         </td>
                         <td className="px-3 py-2 whitespace-nowrap font-black text-emerald-700 dark:text-emerald-400 tabular-nums">
                           {formatRial(row.unitPriceRial)}
@@ -1997,10 +2032,20 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
                             {p.supplierName || 'تأمین‌کننده نامشخص'}
                             {p.supplierCode ? (
                               <span className="font-mono text-slate-500 mr-1">
-                                (کد: {toPersianDigits(p.supplierCode)})
+                                (کد گروه ۶: {toPersianDigits(p.supplierCode)})
                               </span>
                             ) : null}
                           </div>
+                          {(p.cashBankName || p.cashBankCode) && (
+                            <div className="text-[10px] text-sky-700 dark:text-sky-400">
+                              نقد/بانک: {p.cashBankName || '—'}
+                              {p.cashBankCode ? (
+                                <span className="font-mono mr-1">
+                                  (کد گروه ۰: {toPersianDigits(p.cashBankCode)})
+                                </span>
+                              ) : null}
+                            </div>
+                          )}
                         </td>
                         <td className="px-2.5 py-2 space-y-1">
                           <label className="flex items-center gap-1.5 text-[10px] font-bold cursor-pointer">
@@ -2154,7 +2199,8 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
                         </td>
                         <td className="px-3 py-2 max-w-[300px]">{row.sharh || '—'}</td>
                         <td className="px-3 py-2 font-black text-rose-700 dark:text-rose-400 whitespace-nowrap tabular-nums">
-                          {formatRial(row.amountRial)}
+                          <div>{formatRial(row.amountRial)}</div>
+                          <div className="mt-1">{renderRtypeBadge(row.rtypeRaw)}</div>
                         </td>
                         <td className="px-3 py-2 whitespace-nowrap">
                           <span className={`inline-flex px-2 py-0.5 rounded-md text-[10px] font-bold border ${st.className}`}>

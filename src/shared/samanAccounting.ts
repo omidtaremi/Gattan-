@@ -51,6 +51,32 @@ export const SAMAN_ENTITY_LABELS: Record<SamanEntityType, string> = {
   inventory_item: 'کالای انبار Saman',
 };
 
+export type SamanRtypeCode = '1' | '2' | '0' | 'unknown';
+
+export function getSamanRtypeMeta(rawRtype: unknown): {
+  code: SamanRtypeCode;
+  labelFa: string;
+  shortLabelFa: string;
+  tone: 'debit' | 'credit' | 'neutral' | 'unknown';
+} {
+  const s = normalizeDigitsToAscii(rawRtype).replace(/\.0+$/, '').trim();
+  if (s === '1') {
+    return { code: '1', labelFa: 'بدهکار (Rtype=1)', shortLabelFa: 'بدهکار', tone: 'debit' };
+  }
+  if (s === '2') {
+    return { code: '2', labelFa: 'بستانکار (Rtype=2)', shortLabelFa: 'بستانکار', tone: 'credit' };
+  }
+  if (s === '0') {
+    return {
+      code: '0',
+      labelFa: 'نه بدهکار و نه بستانکار (Rtype=0)',
+      shortLabelFa: 'خنثی (بدون بدهکار/بستانکار)',
+      tone: 'neutral',
+    };
+  }
+  return { code: 'unknown', labelFa: s ? `نامشخص (${s})` : 'نامشخص', shortLabelFa: s || 'نامشخص', tone: 'unknown' };
+}
+
 export type SamanDateFormatHint =
   | 'auto'
   | 'jalali_yyyymmdd'
@@ -568,6 +594,9 @@ export interface SamanStagingRow {
   supplierCode: string | null;
   supplierName: string | null;
   supplierAmbiguous: boolean;
+  cashBankTafsiliId: string | null;
+  cashBankCode: string | null;
+  cashBankName: string | null;
   matchedErpEntityType: 'item' | 'product' | null;
   matchedErpEntityId: string | null;
   matchedErpEntityName: string | null;
@@ -619,6 +648,8 @@ export interface SamanPriceProposal {
   sanadRef: string | null;
   supplierCode: string | null;
   supplierName: string | null;
+  cashBankCode: string | null;
+  cashBankName: string | null;
   quantity: number;
   amountRial: number;
   unitLabel: string | null;
