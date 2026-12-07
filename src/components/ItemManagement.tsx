@@ -18,7 +18,7 @@ import {
   Printer, ArrowRight, Save, Calendar, FileText, Check, AlertTriangle, RefreshCw, Download, Upload,
   Ruler, Scale, Folder, Layers, Tag, ChevronDown, ChevronUp, Eye, Filter, Settings, X, Package, 
   SlidersHorizontal, ArrowUpDown, Sparkles, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight,
-  ScanLine, Building2, CheckSquare, Box
+  ScanLine, Building2, CheckSquare, Box, History
 } from 'lucide-react';
 import SearchableSelect from './SearchableSelect';
 import ShamsiDatePicker from './ShamsiDatePicker';
@@ -494,6 +494,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
   const [showExtendedSpecsInForm, setShowExtendedSpecsInForm] = useState(false);
   const [specsModalItem, setSpecsModalItem] = useState<Item | null>(null);
   const [specsModalDraft, setSpecsModalDraft] = useState<Partial<Item>>({});
+  const [priceHistoryModalItem, setPriceHistoryModalItem] = useState<Item | null>(null);
   const [newItem, setNewItem] = useState<Partial<Item>>({
     code: '',
     accountId: '',
@@ -4658,6 +4659,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                   targetType="item"
                   targetId={editingItem.id}
                   targetName={editingItem.name}
+                  accountId={editingItem.accountId || editingItem.code}
                   periodId={activePeriodId}
                   branchId={activeBranchId}
                 />
@@ -5196,6 +5198,14 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                           </button>
                           <button
                             type="button"
+                            onClick={() => setPriceHistoryModalItem(i)}
+                            className="h-7 w-7 inline-flex items-center justify-center border border-indigo-200 dark:border-indigo-900/60 bg-indigo-50/70 dark:bg-indigo-950/30 hover:bg-indigo-100 dark:hover:bg-indigo-900/50 text-indigo-700 dark:text-indigo-300 rounded-lg transition-all cursor-pointer"
+                            title="تاریخچه قیمت خرید کالا (حسابداری سامان)"
+                          >
+                            <History className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
                             onClick={() => { setEditingItem(i); setShowExtendedSpecsInForm(false); setIsItemFormOpen(true); }}
                             className="h-7 w-7 inline-flex items-center justify-center border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:bg-sky-50 dark:hover:bg-zinc-800 text-zinc-600 dark:text-zinc-400 hover:text-sky-700 dark:hover:text-white rounded-lg transition-all cursor-pointer"
                             title="ویرایش کالا"
@@ -5491,6 +5501,14 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                                   >
                                     <SlidersHorizontal className="h-3.5 w-3.5" />
                                     {specsCount > 0 && <span>{toPersianDigits(specsCount)}</span>}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setPriceHistoryModalItem(i)}
+                                    className="h-7 w-7 inline-flex items-center justify-center border border-indigo-200 dark:border-indigo-900/60 bg-indigo-50/70 dark:bg-indigo-950/30 text-indigo-700 dark:text-indigo-300 rounded-lg cursor-pointer"
+                                    title="تاریخچه قیمت خرید کالا"
+                                  >
+                                    <History className="h-3.5 w-3.5" />
                                   </button>
                                   <button
                                     type="button"
@@ -8023,6 +8041,48 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {priceHistoryModalItem && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
+          onClick={() => setPriceHistoryModalItem(null)}
+        >
+          <div
+            className="w-full max-w-4xl max-h-[88vh] overflow-y-auto bg-white dark:bg-zinc-950 border border-slate-200 dark:border-zinc-800 rounded-2xl shadow-2xl p-5 space-y-4 text-right"
+            dir="rtl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-3 border-b border-slate-200 dark:border-zinc-800 pb-3">
+              <div>
+                <h3 className="text-sm font-black text-slate-900 dark:text-white flex items-center gap-2">
+                  <History className="h-4 w-4 text-indigo-500" />
+                  <span>تاریخچه قیمت خرید کالا: {priceHistoryModalItem.name}</span>
+                </h3>
+                <p className="text-[11px] text-slate-500 dark:text-zinc-400 mt-0.5 font-mono">
+                  کد کالا: {toPersianDigits(priceHistoryModalItem.code || '—')} · کد حسابداری:{' '}
+                  {toPersianDigits(priceHistoryModalItem.accountId || '—')} · قیمت جاری:{' '}
+                  {toPersianDigits(formatWithCommas(priceHistoryModalItem.price || 0))} ریال
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPriceHistoryModalItem(null)}
+                className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 dark:text-zinc-400 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-zinc-800 cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <PurchasePriceHistorySection
+              targetType="item"
+              targetId={priceHistoryModalItem.id}
+              targetName={priceHistoryModalItem.name}
+              accountId={priceHistoryModalItem.accountId || priceHistoryModalItem.code}
+              periodId={activePeriodId}
+              branchId={activeBranchId}
+            />
           </div>
         </div>
       )}

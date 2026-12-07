@@ -511,6 +511,8 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
           periodEndDate: typeof body.periodEndDate === 'string' ? body.periodEndDate : null,
           sdaFilePath: typeof body.sdaFilePath === 'string' ? body.sdaFilePath : undefined,
           dateFormatHint,
+          resetCheckpoints: Boolean(body.resetCheckpoints),
+          triggerSyncNow: Boolean(body.triggerSyncNow),
           actor: req.authUser!,
         });
         res.json({ ok: true, agent });
@@ -568,6 +570,19 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
           autoUpdateEnabled: typeof body.autoUpdateEnabled === 'boolean' ? body.autoUpdateEnabled : undefined,
           requestSelfUpdate: Boolean(body.requestSelfUpdate),
           resetCheckpoints: Boolean(body.resetCheckpoints),
+          triggerSyncNow: Boolean(body.triggerSyncNow),
+          periodStartDate:
+            body.periodStartDate !== undefined
+              ? typeof body.periodStartDate === 'string'
+                ? body.periodStartDate
+                : null
+              : undefined,
+          periodEndDate:
+            body.periodEndDate !== undefined
+              ? typeof body.periodEndDate === 'string'
+                ? body.periodEndDate
+                : null
+              : undefined,
           actor: req.authUser!,
         });
         res.json({ ok: true, agent });
@@ -941,12 +956,16 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
             ? req.query.erpTargetType
             : undefined;
         const erpTargetId = req.query.erpTargetId ? String(req.query.erpTargetId).trim() : undefined;
+        const erpAccountId = req.query.erpAccountId ? String(req.query.erpAccountId).trim() : undefined;
+        const linkedItemId = req.query.linkedItemId ? String(req.query.linkedItemId).trim() : undefined;
         const periodId = req.query.periodId ? String(req.query.periodId).trim() : undefined;
         const limit = req.query.limit ? Number(req.query.limit) : 150;
         const history = await listSamanPriceHistory({
           branchId,
           erpTargetType,
           erpTargetId,
+          erpAccountId,
+          linkedItemId,
           periodId,
           limit,
         });

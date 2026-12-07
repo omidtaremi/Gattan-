@@ -17,6 +17,8 @@ interface PurchasePriceHistorySectionProps {
   targetType: 'item' | 'product';
   targetId: string;
   targetName?: string;
+  accountId?: string;
+  linkedItemId?: string;
   periodId?: string;
   branchId?: string;
   compact?: boolean;
@@ -26,6 +28,8 @@ export const PurchasePriceHistorySection: React.FC<PurchasePriceHistorySectionPr
   targetType,
   targetId,
   targetName,
+  accountId,
+  linkedItemId,
   periodId,
   branchId,
   compact = false,
@@ -44,8 +48,10 @@ export const PurchasePriceHistorySection: React.FC<PurchasePriceHistorySectionPr
         {
           erpTargetType: targetType,
           erpTargetId: targetId,
+          erpAccountId: accountId || undefined,
+          linkedItemId: linkedItemId || undefined,
           periodId: showAllPeriods ? undefined : periodId,
-          limit: 100,
+          limit: 200,
         },
         branchId
       );
@@ -59,7 +65,7 @@ export const PurchasePriceHistorySection: React.FC<PurchasePriceHistorySectionPr
 
   useEffect(() => {
     void loadHistory();
-  }, [targetType, targetId, periodId, branchId, showAllPeriods]);
+  }, [targetType, targetId, accountId, linkedItemId, periodId, branchId, showAllPeriods]);
 
   const formatRial = (val: number) => `${toPersianDigits(Math.round(val).toLocaleString('en-US'))} ریال`;
 

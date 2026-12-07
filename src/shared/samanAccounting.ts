@@ -230,8 +230,8 @@ export function parseSamanRadifDate(
     };
   }
 
-  // 1. Slash or dash Jalali: 1404/01/15 or 1404-1-5
-  const jalaliSlash = rawStr.match(/^(1[34]\d{2})[/\-](\d{1,2})[/\-](\d{1,2})$/);
+  // 1. Slash or dash Jalali: 1404/01/15, 1404-1-5, optionally with trailing time (1405/01/15 00:00:00)
+  const jalaliSlash = rawStr.match(/^(1[34]\d{2})[/\-](\d{1,2})[/\-](\d{1,2})(?:[T\s].*)?$/);
   if (jalaliSlash) {
     const jy = Number(jalaliSlash[1]);
     const jm = Number(jalaliSlash[2]);
@@ -247,6 +247,27 @@ export function parseSamanRadifDate(
         gregorianDate: `${g.gy}-${pad2(g.gm)}-${pad2(g.gd)}`,
         confidence: 'verified',
         detectedFormat: 'jalali_slash',
+      };
+    }
+  }
+
+  // 1b. Reversed Jalali DD/MM/YYYY (e.g. 1/7/1405 or 01-07-1405) where year is explicitly 13xx/14xx
+  const jalaliDmy = rawStr.match(/^(\d{1,2})[/\-](\d{1,2})[/\-](1[34]\d{2})(?:[T\s].*)?$/);
+  if (jalaliDmy) {
+    const jd = Number(jalaliDmy[1]);
+    const jm = Number(jalaliDmy[2]);
+    const jy = Number(jalaliDmy[3]);
+    if (isValidJalaliYmd(jy, jm, jd)) {
+      const g = jalaliToGregorian(jy, jm, jd);
+      return {
+        rawDate: rawStr,
+        jalaliDate: `${jy}/${pad2(jm)}/${pad2(jd)}`,
+        jalaliYear: jy,
+        jalaliMonth: jm,
+        jalaliDay: jd,
+        gregorianDate: `${g.gy}-${pad2(g.gm)}-${pad2(g.gd)}`,
+        confidence: 'verified',
+        detectedFormat: 'jalali_dmy_slash',
       };
     }
   }
@@ -375,14 +396,24 @@ export function compareJalaliDates(a?: string | null, b?: string | null): number
 
 export function normalizeJalaliDateString(input?: string | null): string | null {
   if (!input) return null;
-  const s = normalizeDigitsToAscii(input);
-  const m = s.match(/^(1[34]\d{2})[/\-](\d{1,2})[/\-](\d{1,2})$/);
-  if (!m) return null;
-  const y = Number(m[1]);
-  const mo = Number(m[2]);
-  const d = Number(m[3]);
-  if (!isValidJalaliYmd(y, mo, d)) return null;
-  return `${y}/${pad2(mo)}/${pad2(d)}`;
+  const s = normalizeDigitsToAscii(input).replace(/\s+/g, '');
+  const ymd = s.match(/^(1[34]\d{2})[/\-](\d{1,2})[/\-](\d{1,2})$/);
+  if (ymd) {
+    const y = Number(ymd[1]);
+    const mo = Number(ymd[2]);
+    const d = Number(ymd[3]);
+    if (!isValidJalaliYmd(y, mo, d)) return null;
+    return `${y}/${pad2(mo)}/${pad2(d)}`;
+  }
+  const dmy = s.match(/^(\d{1,2})[/\-](\d{1,2})[/\-](1[34]\d{2})$/);
+  if (dmy) {
+    const d = Number(dmy[1]);
+    const mo = Number(dmy[2]);
+    const y = Number(dmy[3]);
+    if (!isValidJalaliYmd(y, mo, d)) return null;
+    return `${y}/${pad2(mo)}/${pad2(d)}`;
+  }
+  return null;
 }
 
 /**

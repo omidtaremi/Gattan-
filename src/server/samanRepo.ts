@@ -795,19 +795,37 @@ export async function configureSamanAgentBinding(params: {
   periodEndDate?: string | null;
   sdaFilePath?: string;
   dateFormatHint?: SamanDateFormatHint;
+  resetCheckpoints?: boolean;
+  triggerSyncNow?: boolean;
   actor: AuthUserLike;
 }): Promise<SamanAgentRecord> {
   const ctx = await getPrimaryAndBranchPools(params.branchId);
   const resolvedBranchId = ctx.pg ? ctx.resolvedBranchId : params.branchId;
   const resolvedBranchName = params.branchName || ctx.resolvedBranchName;
-  const startNorm = normalizeJalaliDateString(params.periodStartDate);
-  const endNorm = normalizeJalaliDateString(params.periodEndDate);
+  const rawStart = typeof params.periodStartDate === 'string' ? params.periodStartDate.trim() : '';
+  const rawEnd = typeof params.periodEndDate === 'string' ? params.periodEndDate.trim() : '';
+  const startNorm = rawStart ? normalizeJalaliDateString(rawStart) : null;
+  const endNorm = rawEnd ? normalizeJalaliDateString(rawEnd) : null;
+  if (rawStart && !startNorm) {
+    throw new Error('فرمت تاریخ شروع انتقال معتبر نیست. لطفاً به صورت شمسی وارد کنید (مثال: 1405/01/01).');
+  }
+  if (rawEnd && !endNorm) {
+    throw new Error('فرمت تاریخ پایان انتقال معتبر نیست. لطفاً به صورت شمسی وارد کنید (مثال: 1405/12/29).');
+  }
+  if (startNorm && endNorm) {
+    const cmp = compareJalaliDates(startNorm, endNorm);
+    if (cmp !== null && cmp > 0) {
+      throw new Error('تاریخ شروع انتقال نمی‌تواند بعد از تاریخ پایان انتقال باشد.');
+    }
+  }
   const actorName = params.actor.fullName || params.actor.name || params.actor.username || 'admin';
   const nowIso = new Date().toISOString();
 
   if (!ctx.pg || !ctx.primaryPool) {
     const found = localStore.agents.find((a) => a.installationId === params.installationId);
     if (!found) throw new Error('شناسه نصب عامل Saman یافت نشد.');
+    const datesChanged = found.periodStartDate !== startNorm || found.periodEndDate !== endNorm;
+    const periodChanged = found.periodId !== clampStr(params.periodId, 64);
     if (params.label) found.label = clampStr(params.label, 120);
     found.branchId = resolvedBranchId;
     found.branchName = resolvedBranchName;
@@ -822,6 +840,16 @@ export async function configureSamanAgentBinding(params: {
     found.periodEndDate = endNorm;
     if (params.sdaFilePath !== undefined) found.sdaFilePath = clampStr(params.sdaFilePath, 500);
     if (params.dateFormatHint) found.dateFormatHint = params.dateFormatHint;
+    const shouldResetCp = Boolean(params.resetCheckpoints || datesChanged || periodChanged);
+    if (shouldResetCp) {
+      localStore.checkpoints = localStore.checkpoints.filter(
+        (c) => c.installationId !== params.installationId
+      );
+    }
+    if (params.triggerSyncNow && found.branchConfirmed) {
+      found.pendingCommand = 'sync_now';
+      found.pendingCommandAt = nowIso;
+    }
     found.updatedAt = nowIso;
     const { apiKeyHash: _h, syncLockUntil: _l, ...agent } = found;
     await logSamanAudit({
@@ -832,10 +860,27 @@ export async function configureSamanAgentBinding(params: {
       actorUsername: params.actor.username || 'admin',
       actorFullName: actorName,
       status: 'success',
-      message: `تنظیمات شعبه (${resolvedBranchName}) و دوره (${agent.periodName}) برای عامل Saman ذخیره و ${agent.branchConfirmed ? 'تأیید' : 'ثبت'} شد.`,
+      message: `تنظیمات شعبه (${resolvedBranchName})، دوره (${agent.periodName}) و بازه انتقال (${startNorm || 'بدون محدودیت'} تا ${endNorm || 'بدون محدودیت'}) ذخیره شد${shouldResetCp ? ' و Checkpoint بازنشانی گردید' : ''}.`,
     });
     return agent;
   }
+
+  const prevRes = await ctx.primaryPool.query(
+    `SELECT period_id, period_start_date, period_end_date FROM saman_agents WHERE installation_id = $1 LIMIT 1`,
+    [params.installationId]
+  );
+  if (prevRes.rows.length === 0) throw new Error('شناسه نصب عامل Saman یافت نشد.');
+  const prevRow = prevRes.rows[0];
+  const prevStart = prevRow.period_start_date ? String(prevRow.period_start_date) : null;
+  const prevEnd = prevRow.period_end_date ? String(prevRow.period_end_date) : null;
+  const prevPeriodId = prevRow.period_id ? String(prevRow.period_id) : null;
+  const shouldResetCp = Boolean(
+    params.resetCheckpoints ||
+      prevStart !== startNorm ||
+      prevEnd !== endNorm ||
+      prevPeriodId !== clampStr(params.periodId, 64)
+  );
+  const shouldSyncNow = Boolean(params.triggerSyncNow);
 
   const { rows } = await ctx.primaryPool.query(
     `UPDATE saman_agents
@@ -851,8 +896,10 @@ export async function configureSamanAgentBinding(params: {
          period_end_date = $9,
          sda_file_path = COALESCE($10, sda_file_path),
          date_format_hint = COALESCE($11, date_format_hint),
+         pending_command = CASE WHEN $12::boolean THEN 'sync_now' ELSE pending_command END,
+         pending_command_at = CASE WHEN $12::boolean THEN NOW() ELSE pending_command_at END,
          updated_at = NOW()
-     WHERE installation_id = $12
+     WHERE installation_id = $13
      RETURNING *`,
     [
       params.label ? clampStr(params.label, 120) : '',
@@ -866,11 +913,20 @@ export async function configureSamanAgentBinding(params: {
       endNorm,
       params.sdaFilePath !== undefined ? clampStr(params.sdaFilePath, 500) : null,
       params.dateFormatHint || null,
+      shouldSyncNow,
       params.installationId,
     ]
   );
   if (rows.length === 0) throw new Error('شناسه نصب عامل Saman یافت نشد.');
   const agent = mapAgentRow(rows[0]);
+
+  if (shouldResetCp && ctx.branchPool) {
+    await ctx.branchPool.query(
+      `DELETE FROM saman_sync_checkpoints WHERE installation_id = $1`,
+      [params.installationId]
+    );
+  }
+
   await logSamanAudit({
     installationId: agent.installationId,
     branchId: resolvedBranchId,
@@ -879,7 +935,7 @@ export async function configureSamanAgentBinding(params: {
     actorUsername: params.actor.username || 'admin',
     actorFullName: actorName,
     status: 'success',
-    message: `اتصال عامل Saman به شعبه «${resolvedBranchName}» و دوره «${agent.periodName}» ثبت شد.`,
+    message: `اتصال عامل Saman به شعبه «${resolvedBranchName}»، دوره «${agent.periodName}» و بازه انتقال (${startNorm || 'نامحدود'} تا ${endNorm || 'نامحدود'}) ثبت شد${shouldResetCp ? ' و Checkpoint بازنشانی گردید' : ''}.`,
   });
   return agent;
 }
@@ -1054,6 +1110,9 @@ export async function updateSamanAgentSettings(params: {
   autoUpdateEnabled?: boolean;
   requestSelfUpdate?: boolean;
   resetCheckpoints?: boolean;
+  triggerSyncNow?: boolean;
+  periodStartDate?: string | null;
+  periodEndDate?: string | null;
   actor: AuthUserLike;
 }): Promise<SamanAgentRecord> {
   const ctx = await getPrimaryAndBranchPools();
@@ -1061,49 +1120,130 @@ export async function updateSamanAgentSettings(params: {
     params.syncIntervalSec !== undefined
       ? Math.max(30, Math.min(3600, Math.round(Number(params.syncIntervalSec) || 300)))
       : null;
+
+  const hasStartParam = params.periodStartDate !== undefined;
+  const hasEndParam = params.periodEndDate !== undefined;
+  const rawStart = typeof params.periodStartDate === 'string' ? params.periodStartDate.trim() : '';
+  const rawEnd = typeof params.periodEndDate === 'string' ? params.periodEndDate.trim() : '';
+  const startNorm = rawStart ? normalizeJalaliDateString(rawStart) : null;
+  const endNorm = rawEnd ? normalizeJalaliDateString(rawEnd) : null;
+  if (hasStartParam && rawStart && !startNorm) {
+    throw new Error('فرمت تاریخ شروع انتقال معتبر نیست. لطفاً به صورت شمسی وارد کنید (مثال: 1405/01/01).');
+  }
+  if (hasEndParam && rawEnd && !endNorm) {
+    throw new Error('فرمت تاریخ پایان انتقال معتبر نیست. لطفاً به صورت شمسی وارد کنید (مثال: 1405/12/29).');
+  }
+
   const nowIso = new Date().toISOString();
 
   if (!ctx.pg || !ctx.primaryPool) {
     const found = localStore.agents.find((a) => a.installationId === params.installationId);
     if (!found) throw new Error('شناسه نصب عامل Saman یافت نشد.');
+    const nextStart = hasStartParam ? startNorm : found.periodStartDate;
+    const nextEnd = hasEndParam ? endNorm : found.periodEndDate;
+    if (nextStart && nextEnd) {
+      const cmp = compareJalaliDates(nextStart, nextEnd);
+      if (cmp !== null && cmp > 0) {
+        throw new Error('تاریخ شروع انتقال نمی‌تواند بعد از تاریخ پایان انتقال باشد.');
+      }
+    }
+    const datesChanged =
+      (hasStartParam && found.periodStartDate !== startNorm) ||
+      (hasEndParam && found.periodEndDate !== endNorm);
     if (safeInterval !== null) found.syncIntervalSec = safeInterval;
     if (typeof params.autoUpdateEnabled === 'boolean') found.autoUpdateEnabled = params.autoUpdateEnabled;
+    if (hasStartParam) found.periodStartDate = startNorm;
+    if (hasEndParam) found.periodEndDate = endNorm;
     if (params.requestSelfUpdate) {
       found.pendingCommand = 'self_update';
       found.pendingCommandAt = nowIso;
       found.forceUpdateRequestedAt = nowIso;
+    } else if (params.triggerSyncNow && found.branchConfirmed) {
+      found.pendingCommand = 'sync_now';
+      found.pendingCommandAt = nowIso;
     }
-    if (params.resetCheckpoints) {
+    const shouldResetCp = Boolean(params.resetCheckpoints || datesChanged);
+    if (shouldResetCp) {
       localStore.checkpoints = localStore.checkpoints.filter(
         (c) => c.installationId !== params.installationId
       );
     }
     found.updatedAt = nowIso;
     const { apiKeyHash: _h, syncLockUntil: _l, ...agent } = found;
+    await logSamanAudit({
+      installationId: agent.installationId,
+      branchId: agent.branchId,
+      periodId: agent.periodId,
+      action:
+        hasStartParam || hasEndParam
+          ? 'agent_transfer_dates_updated'
+          : params.requestSelfUpdate
+          ? 'agent_self_update_requested'
+          : shouldResetCp
+          ? 'agent_checkpoints_reset'
+          : 'agent_settings_updated',
+      actorUsername: params.actor.username || 'admin',
+      actorFullName: params.actor.fullName || params.actor.name || null,
+      status: 'success',
+      message:
+        hasStartParam || hasEndParam
+          ? `بازه تاریخ انتقال اسناد Saman به «${agent.periodStartDate || 'نامحدود'} تا ${agent.periodEndDate || 'نامحدود'}» ویرایش شد${shouldResetCp ? ' و Checkpoint بازنشانی گردید' : ''}.`
+          : 'تنظیمات سرویس ویندوزی Saman به‌روزرسانی شد.',
+    });
     return agent;
   }
+
+  const prevRes = await ctx.primaryPool.query(
+    `SELECT period_start_date, period_end_date, branch_confirmed FROM saman_agents WHERE installation_id = $1 LIMIT 1`,
+    [params.installationId]
+  );
+  if (prevRes.rows.length === 0) throw new Error('شناسه نصب عامل Saman یافت نشد.');
+  const prevStart = prevRes.rows[0].period_start_date ? String(prevRes.rows[0].period_start_date) : null;
+  const prevEnd = prevRes.rows[0].period_end_date ? String(prevRes.rows[0].period_end_date) : null;
+  const nextStart = hasStartParam ? startNorm : prevStart;
+  const nextEnd = hasEndParam ? endNorm : prevEnd;
+  if (nextStart && nextEnd) {
+    const cmp = compareJalaliDates(nextStart, nextEnd);
+    if (cmp !== null && cmp > 0) {
+      throw new Error('تاریخ شروع انتقال نمی‌تواند بعد از تاریخ پایان انتقال باشد.');
+    }
+  }
+  const datesChanged = (hasStartParam && prevStart !== startNorm) || (hasEndParam && prevEnd !== endNorm);
+  const shouldResetCp = Boolean(params.resetCheckpoints || datesChanged);
+  const shouldTriggerSync = Boolean(params.triggerSyncNow && !params.requestSelfUpdate && prevRes.rows[0].branch_confirmed);
 
   const { rows } = await ctx.primaryPool.query(
     `UPDATE saman_agents
      SET sync_interval_sec = COALESCE($1, sync_interval_sec),
          auto_update_enabled = COALESCE($2, auto_update_enabled),
-         pending_command = CASE WHEN $3::boolean THEN 'self_update' ELSE pending_command END,
-         pending_command_at = CASE WHEN $3::boolean THEN NOW() ELSE pending_command_at END,
-         force_update_requested_at = CASE WHEN $3::boolean THEN NOW() ELSE force_update_requested_at END,
+         period_start_date = CASE WHEN $3::boolean THEN $4 ELSE period_start_date END,
+         period_end_date = CASE WHEN $5::boolean THEN $6 ELSE period_end_date END,
+         pending_command = CASE
+           WHEN $7::boolean THEN 'self_update'
+           WHEN $8::boolean THEN 'sync_now'
+           ELSE pending_command
+         END,
+         pending_command_at = CASE WHEN ($7::boolean OR $8::boolean) THEN NOW() ELSE pending_command_at END,
+         force_update_requested_at = CASE WHEN $7::boolean THEN NOW() ELSE force_update_requested_at END,
          updated_at = NOW()
-     WHERE installation_id = $4
+     WHERE installation_id = $9
      RETURNING *`,
     [
       safeInterval,
       typeof params.autoUpdateEnabled === 'boolean' ? params.autoUpdateEnabled : null,
+      hasStartParam,
+      startNorm,
+      hasEndParam,
+      endNorm,
       Boolean(params.requestSelfUpdate),
+      shouldTriggerSync,
       params.installationId,
     ]
   );
   if (rows.length === 0) throw new Error('شناسه نصب عامل Saman یافت نشد.');
   const agent = mapAgentRow(rows[0]);
 
-  if (params.resetCheckpoints && agent.branchId) {
+  if (shouldResetCp && agent.branchId) {
     const branchCtx = await getPrimaryAndBranchPools(agent.branchId);
     if (branchCtx.branchPool) {
       await branchCtx.branchPool.query(
@@ -1117,19 +1257,25 @@ export async function updateSamanAgentSettings(params: {
     installationId: agent.installationId,
     branchId: agent.branchId,
     periodId: agent.periodId,
-    action: params.requestSelfUpdate
-      ? 'agent_self_update_requested'
-      : params.resetCheckpoints
-      ? 'agent_checkpoints_reset'
-      : 'agent_settings_updated',
+    action:
+      hasStartParam || hasEndParam
+        ? 'agent_transfer_dates_updated'
+        : params.requestSelfUpdate
+        ? 'agent_self_update_requested'
+        : shouldResetCp
+        ? 'agent_checkpoints_reset'
+        : 'agent_settings_updated',
     actorUsername: params.actor.username || 'admin',
     actorFullName: params.actor.fullName || params.actor.name || null,
     status: 'success',
-    message: params.requestSelfUpdate
-      ? 'فرمان به‌روزرسانی از راه دور (SHA-256) برای عامل ویندوزی Saman ثبت شد.'
-      : params.resetCheckpoints
-      ? 'Checkpoint دریافت افزایشی عامل Saman بازنشانی شد تا اسناد مجدداً بررسی شوند.'
-      : 'تنظیمات سرویس ویندوزی Saman به‌روزرسانی شد.',
+    message:
+      hasStartParam || hasEndParam
+        ? `بازه تاریخ انتقال اسناد Saman به «${agent.periodStartDate || 'نامحدود'} تا ${agent.periodEndDate || 'نامحدود'}» ویرایش شد${shouldResetCp ? ' و Checkpoint بازنشانی گردید' : ''}${shouldTriggerSync ? ' (دریافت مجدد در صف قرار گرفت)' : ''}.`
+        : params.requestSelfUpdate
+        ? 'فرمان به‌روزرسانی از راه دور (SHA-256) برای عامل ویندوزی Saman ثبت شد.'
+        : shouldResetCp
+        ? 'Checkpoint دریافت افزایشی عامل Saman بازنشانی شد تا اسناد مجدداً بررسی شوند.'
+        : 'تنظیمات سرویس ویندوزی Saman به‌روزرسانی شد.',
   });
   return agent;
 }
@@ -1278,6 +1424,9 @@ export async function confirmSamanAgentBindingFromWizard(params: {
   const safeInterval = Math.max(30, Math.min(3600, Math.round(Number(params.syncIntervalSec || 300))));
   const nowIso = new Date().toISOString();
 
+  const startNorm = normalizeJalaliDateString(params.periodStartDate);
+  const endNorm = normalizeJalaliDateString(params.periodEndDate);
+
   if (!ctx.pg || !ctx.primaryPool) {
     const found = localStore.agents.find((a) => a.installationId === params.installationId);
     if (!found) throw new Error('شناسه نصب عامل Saman یافت نشد.');
@@ -1288,8 +1437,8 @@ export async function confirmSamanAgentBindingFromWizard(params: {
     found.branchConfirmedAt = nowIso;
     found.periodId = params.periodId;
     found.periodName = params.periodName || params.periodId;
-    found.periodStartDate = params.periodStartDate || null;
-    found.periodEndDate = params.periodEndDate || null;
+    found.periodStartDate = startNorm;
+    found.periodEndDate = endNorm;
     if (params.sdaFilePath) found.sdaFilePath = clampStr(params.sdaFilePath, 500);
     if (params.driverInfo) found.driverInfo = clampStr(params.driverInfo, 240);
     if (params.machineName) found.machineName = clampStr(params.machineName, 120);
@@ -1327,8 +1476,8 @@ export async function confirmSamanAgentBindingFromWizard(params: {
       resolvedBranchName,
       params.periodId,
       params.periodName || params.periodId,
-      params.periodStartDate || null,
-      params.periodEndDate || null,
+      startNorm,
+      endNorm,
       clampStr(params.sdaFilePath || '', 500),
       clampStr(params.driverInfo || '', 240),
       safeInterval,
@@ -2654,7 +2803,7 @@ export async function ingestSamanBatch(
       action: 'batch_ingested',
       actorUsername: actorLabel,
       status: summary.needsReviewCount > 0 ? 'warning' : 'success',
-      message: `بسته ${batchId} در staging ذخیره شد: مواد اولیه ${summary.rawMaterialPurchases}، محصول آماده ${summary.finishedProductPurchases}، هزینه ${summary.expensesCount} (${summary.insertedNew} جدید، ${summary.updatedExisting} ویرایش‌شده، ${summary.duplicatesSkipped} تکراری${summary.ignoredByPurchaseRef > 0 ? `، ${summary.ignoredByPurchaseRef} ردیف کل ۱۱۲/۱۱۴ بدون علامت خرید` : ''}).`,
+      message: `بسته ${batchId} در staging ذخیره شد: مواد اولیه ${summary.rawMaterialPurchases}، محصول آماده ${summary.finishedProductPurchases}، هزینه ${summary.expensesCount} (${summary.insertedNew} جدید، ${summary.updatedExisting} ویرایش‌شده، ${summary.duplicatesSkipped} تکراری${summary.outOfPeriodSkipped > 0 ? `، ${summary.outOfPeriodSkipped} ردیف خارج از بازه تاریخ انتقال (${agent.periodStartDate || '—'} تا ${agent.periodEndDate || '—'})` : ''}${summary.ignoredByPurchaseRef > 0 ? `، ${summary.ignoredByPurchaseRef} ردیف کل ۱۱۲/۱۱۴ بدون علامت خرید` : ''}).`,
       details: summary as unknown as Record<string, unknown>,
     });
 
@@ -2803,7 +2952,7 @@ export async function listSamanStagingRecords(params: {
   limit?: number;
 }): Promise<SamanStagingRow[]> {
   const ctx = await getPrimaryAndBranchPools(params.branchId);
-  const limit = Math.min(1000, Math.max(10, Number(params.limit || 300)));
+  const limit = Math.min(25000, Math.max(10, Number(params.limit || 500)));
   const fromNorm = normalizeJalaliDateString(params.dateFrom);
   const toNorm = normalizeJalaliDateString(params.dateTo);
   const search = normalizeSamanText(params.search || '').toLowerCase();
@@ -3404,6 +3553,13 @@ export async function updateSamanStagingStatus(params: {
     );
     if (rows.length === 0) throw new Error('رکورد staging یافت نشد.');
     const mapped = mapStagingRow(rows[0]);
+    if (params.status === 'approved') {
+      await recordStagingRowInPriceHistory(ctx, mapped, {
+        actorName,
+        appliedToCurrentPrice: false,
+        notes: params.note || 'تأییدشده از گزارش خرید مستقیم Saman',
+      });
+    }
     await logSamanAudit({
       branchId: ctx.resolvedBranchId,
       periodId: mapped.periodId,
@@ -3437,6 +3593,13 @@ export async function updateSamanStagingStatus(params: {
   found.approvedAt = new Date().toISOString();
   if (params.note) found.transferResult = params.note;
   found.updatedAt = new Date().toISOString();
+  if (params.status === 'approved') {
+    await recordStagingRowInPriceHistory(ctx, found, {
+      actorName,
+      appliedToCurrentPrice: false,
+      notes: params.note || 'تأییدشده از گزارش خرید مستقیم Saman',
+    });
+  }
   return found;
 }
 
@@ -3488,7 +3651,7 @@ export async function buildSamanPriceProposals(params: {
     branchId: ctx.resolvedBranchId,
     periodId: params.periodId,
     entityType: 'purchases_all',
-    limit: 1000,
+    limit: 10000,
   });
 
   // Track latest approved history date per ERP target so older period purchases never silently roll back current price
@@ -3697,6 +3860,10 @@ export async function approveSamanPurchasePrices(params: {
 
   const updatedItemsMap = new Map<string, Item>();
   const updatedProductsMap = new Map<string, Product>();
+  const approvedTargetsForHistory = new Map<
+    string,
+    { erpTargetType: 'item' | 'product'; erpTargetId: string; erpTargetName: string; erpAccountId: string }
+  >();
 
   for (const reqItem of params.items) {
     let row: SamanStagingRow | null = null;
@@ -3932,8 +4099,43 @@ export async function approveSamanPurchasePrices(params: {
       latestDateByTarget.set(targetKey, row.jalaliDate);
     }
 
+    approvedTargetsForHistory.set(targetKey, {
+      erpTargetType: row.matchedErpEntityType,
+      erpTargetId: row.matchedErpEntityId,
+      erpTargetName,
+      erpAccountId,
+    });
+
     approvedCount++;
     historyRecordedCount++;
+  }
+
+  // 1b. Also archive all earlier clean purchase rows of the approved ERP target(s) in this period into saman_price_history (history-only, never alters current price)
+  if (approvedTargetsForHistory.size > 0) {
+    const periodPurchases = await listSamanStagingRecords({
+      branchId: ctx.resolvedBranchId,
+      periodId: params.periodId,
+      entityType: 'purchases_all',
+      limit: 10000,
+    });
+    for (const pRow of periodPurchases) {
+      if (pRow.isTemporary || pRow.status === 'rejected') continue;
+      if (!pRow.matchedErpEntityId || !pRow.matchedErpEntityType) continue;
+      const targetKey = `${pRow.matchedErpEntityType}:${pRow.matchedErpEntityId}`;
+      const targetMeta = approvedTargetsForHistory.get(targetKey);
+      if (!targetMeta) continue;
+      if (pRow.amountRial === null || pRow.amountRial <= 0) continue;
+      const rtypeCode = getSamanRtypeMeta(pRow.rtypeRaw).code;
+      if (rtypeCode === '0') continue;
+      const recorded = await recordStagingRowInPriceHistory(ctx, pRow, {
+        actorName,
+        appliedToCurrentPrice: false,
+        erpTargetNameOverride: targetMeta.erpTargetName,
+        erpAccountIdOverride: targetMeta.erpAccountId,
+        notes: 'ثبت خودکار سابقه خرید تاریخی هم‌زمان با تأیید قیمت کالا',
+      });
+      if (recorded) historyRecordedCount++;
+    }
   }
 
   // 2. Commit approved ERP current-price patches cleanly to PostgreSQL via existing ERP sync engine
@@ -3991,17 +4193,260 @@ export async function approveSamanPurchasePrices(params: {
 
 // ==================== 5. PURCHASE PRICE HISTORY & MONTHLY COGS WEIGHTED AVERAGE ====================
 
+/**
+ * Idempotently inserts a matched, non-temporary purchase staging row into `saman_price_history`.
+ * Never mutates ERP current Item.price / Product.purchaseCost.
+ */
+async function recordStagingRowInPriceHistory(
+  ctx: Awaited<ReturnType<typeof getPrimaryAndBranchPools>>,
+  row: SamanStagingRow,
+  opts: {
+    actorName: string;
+    appliedToCurrentPrice?: boolean;
+    erpTargetNameOverride?: string;
+    erpAccountIdOverride?: string;
+    notes?: string | null;
+  }
+): Promise<boolean> {
+  if (row.entityType !== 'purchase_raw_material' && row.entityType !== 'purchase_finished_product') {
+    return false;
+  }
+  if (row.isTemporary || row.status === 'rejected') return false;
+  if (!row.matchedErpEntityId || !row.matchedErpEntityType) return false;
+  const rtypeCode = getSamanRtypeMeta(row.rtypeRaw).code;
+  if (rtypeCode === '0') return false;
+  const unitPrice = resolveEffectiveUnitPriceRial(row);
+  if (!unitPrice || unitPrice <= 0 || !row.quantity || row.quantity <= 0 || row.amountRial === null || row.amountRial === 0) {
+    return false;
+  }
+
+  const itemKind = row.entityType === 'purchase_raw_material' ? 'raw_material' : 'purchased_product';
+  const priceRounded = Math.round(unitPrice);
+  const erpTargetName = opts.erpTargetNameOverride || row.matchedErpEntityName || row.tafsiliName || '';
+  const erpAccountId = opts.erpAccountIdOverride || row.tafsiliCode || '';
+  const applied = Boolean(opts.appliedToCurrentPrice);
+
+  if (ctx.pg && ctx.branchPool) {
+    const res = await ctx.branchPool.query(
+      `INSERT INTO saman_price_history
+        (source, branch_id, period_id, staging_id, erp_target_type, erp_target_id, erp_target_name, erp_account_id,
+         item_kind, unit_price_rial, purchase_date_jalali, jalali_year, jalali_month,
+         sanad_code, radif_serial, purchase_number, sanad_ref,
+         supplier_code, supplier_name, matched_erp_supplier_id,
+         quantity, amount_rial, unit_label, applied_to_current_price, approved_by, approved_at, source_status, notes)
+       VALUES
+        ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,NOW(),'approved',$26)
+       ON CONFLICT (branch_id, period_id, erp_target_type, erp_target_id, sanad_code, radif_serial)
+       DO NOTHING`,
+      [
+        SAMAN_SOURCE_ID,
+        ctx.resolvedBranchId,
+        row.periodId,
+        row.id,
+        row.matchedErpEntityType,
+        row.matchedErpEntityId,
+        erpTargetName,
+        erpAccountId,
+        itemKind,
+        priceRounded,
+        row.jalaliDate,
+        row.jalaliYear,
+        row.jalaliMonth,
+        row.sanadCode,
+        row.radifSerial,
+        row.purchaseNumber,
+        row.sanadRef,
+        row.supplierCode,
+        row.supplierName,
+        row.matchedErpSupplierId,
+        row.quantity,
+        row.amountRial,
+        row.unitLabel,
+        applied,
+        opts.actorName,
+        opts.notes || null,
+      ]
+    );
+    return (res.rowCount || 0) > 0;
+  }
+
+  const exists = localStore.priceHistory.some(
+    (h) =>
+      h.branchId === ctx.resolvedBranchId &&
+      h.periodId === row.periodId &&
+      h.erpTargetType === row.matchedErpEntityType &&
+      h.erpTargetId === row.matchedErpEntityId &&
+      h.sanadCode === row.sanadCode &&
+      h.radifSerial === row.radifSerial
+  );
+  if (exists) return false;
+
+  localStore.priceHistory.unshift({
+    id: nextLocalId(),
+    source: SAMAN_SOURCE_ID,
+    branchId: ctx.resolvedBranchId,
+    periodId: row.periodId,
+    erpTargetType: row.matchedErpEntityType,
+    erpTargetId: row.matchedErpEntityId,
+    erpTargetName,
+    erpAccountId,
+    itemKind,
+    unitPriceRial: priceRounded,
+    purchaseDateJalali: row.jalaliDate,
+    jalaliYear: row.jalaliYear,
+    jalaliMonth: row.jalaliMonth,
+    sanadCode: row.sanadCode,
+    radifSerial: row.radifSerial,
+    purchaseNumber: row.purchaseNumber,
+    sanadRef: row.sanadRef,
+    supplierCode: row.supplierCode,
+    supplierName: row.supplierName,
+    matchedErpSupplierId: row.matchedErpSupplierId,
+    quantity: row.quantity,
+    amountRial: row.amountRial,
+    unitLabel: row.unitLabel,
+    appliedToCurrentPrice: applied,
+    approvedBy: opts.actorName,
+    approvedAt: row.approvedAt || new Date().toISOString(),
+    sourceStatus: 'approved',
+    notes: opts.notes || null,
+  });
+  return true;
+}
+
+/**
+ * Ensures any previously approved matched purchase staging rows (e.g., approved directly from
+ * Direct Purchase Report prior to history auto-sync) are reflected idempotently in `saman_price_history`.
+ */
+async function backfillApprovedStagingToPriceHistory(
+  ctx: Awaited<ReturnType<typeof getPrimaryAndBranchPools>>,
+  periodId?: string
+): Promise<void> {
+  if (ctx.pg && ctx.branchPool) {
+    try {
+      await ctx.branchPool.query(
+        `INSERT INTO saman_price_history
+          (source, branch_id, period_id, staging_id, erp_target_type, erp_target_id, erp_target_name, erp_account_id,
+           item_kind, unit_price_rial, purchase_date_jalali, jalali_year, jalali_month,
+           sanad_code, radif_serial, purchase_number, sanad_ref,
+           supplier_code, supplier_name, matched_erp_supplier_id,
+           quantity, amount_rial, unit_label, applied_to_current_price, approved_by, approved_at, source_status, notes)
+         SELECT
+           $1, s.branch_id, s.period_id, s.id, s.matched_erp_entity_type, s.matched_erp_entity_id,
+           COALESCE(NULLIF(s.matched_erp_entity_name, ''), COALESCE(s.tafsili_name, '')),
+           COALESCE(s.tafsili_code, ''),
+           CASE WHEN s.entity_type = 'purchase_raw_material' THEN 'raw_material' ELSE 'purchased_product' END,
+           ROUND(
+             CASE
+               WHEN s.unit_price_rial IS NOT NULL AND s.unit_price_rial > 0 THEN s.unit_price_rial
+               ELSE ABS(s.amount_rial) / NULLIF(s.quantity, 0)
+             END
+           ),
+           s.jalali_date, s.jalali_year, s.jalali_month,
+           s.sanad_code, s.radif_serial, s.purchase_number, s.sanad_ref,
+           s.supplier_code, s.supplier_name, s.matched_erp_supplier_id,
+           s.quantity, s.amount_rial, s.unit_label, FALSE,
+           COALESCE(NULLIF(s.approved_by, ''), 'system'),
+           COALESCE(s.approved_at, NOW()),
+           'approved',
+           'همگام‌سازی خودکار از خریدهای تأییدشده Saman'
+         FROM saman_staging_records s
+         WHERE s.branch_id = $2
+           AND ($3 = '' OR s.period_id = $3)
+           AND s.status IN ('approved', 'transferred')
+           AND s.is_temporary = FALSE
+           AND s.entity_type IN ('purchase_raw_material', 'purchase_finished_product')
+           AND s.matched_erp_entity_id IS NOT NULL
+           AND s.matched_erp_entity_type IS NOT NULL
+           AND COALESCE(TRIM(s.rtype_raw), '') <> '0'
+           AND s.quantity IS NOT NULL AND s.quantity > 0
+           AND s.amount_rial IS NOT NULL AND s.amount_rial <> 0
+           AND (
+             (s.unit_price_rial IS NOT NULL AND s.unit_price_rial > 0)
+             OR (ABS(s.amount_rial) / NULLIF(s.quantity, 0) >= 1)
+           )
+         ON CONFLICT (branch_id, period_id, erp_target_type, erp_target_id, sanad_code, radif_serial)
+         DO NOTHING`,
+        [SAMAN_SOURCE_ID, ctx.resolvedBranchId, periodId || '']
+      );
+    } catch {
+      // non-fatal backfill safeguard
+    }
+    return;
+  }
+
+  for (const s of localStore.staging) {
+    if (s.branchId !== ctx.resolvedBranchId) continue;
+    if (periodId && s.periodId !== periodId) continue;
+    if (s.status !== 'approved' && s.status !== 'transferred') continue;
+    await recordStagingRowInPriceHistory(ctx, s, {
+      actorName: s.approvedBy || 'system',
+      appliedToCurrentPrice: false,
+      notes: 'همگام‌سازی خودکار از خریدهای تأییدشده Saman',
+    });
+  }
+}
+
 export async function listSamanPriceHistory(params: {
   branchId: string;
   erpTargetType?: 'item' | 'product';
   erpTargetId?: string;
+  erpAccountId?: string;
+  linkedItemId?: string;
   periodId?: string;
   limit?: number;
 }): Promise<SamanPriceHistoryRecord[]> {
   const ctx = await getPrimaryAndBranchPools(params.branchId);
-  const limit = Math.min(2000, Math.max(10, Number(params.limit || 200)));
+  await backfillApprovedStagingToPriceHistory(ctx, params.periodId);
+
+  const limit = Math.min(5000, Math.max(10, Number(params.limit || 200)));
+  const normRequestedAccount = params.erpAccountId
+    ? normalizeSamanAccountingCode(params.erpAccountId)
+    : '';
+  const targetIdSet = new Set<string>();
+  if (params.erpTargetId) targetIdSet.add(params.erpTargetId);
+  if (params.linkedItemId) targetIdSet.add(params.linkedItemId);
+  const useFlexibleTargetMatch = Boolean(normRequestedAccount || params.linkedItemId);
+
+  const matchesRecord = (h: SamanPriceHistoryRecord): boolean => {
+    if (h.branchId !== ctx.resolvedBranchId) return false;
+    if (params.periodId && h.periodId !== params.periodId) return false;
+    if (!params.erpTargetId && !params.linkedItemId && !normRequestedAccount) {
+      if (params.erpTargetType && h.erpTargetType !== params.erpTargetType) return false;
+      return true;
+    }
+    if (targetIdSet.size > 0 && targetIdSet.has(h.erpTargetId)) {
+      if (useFlexibleTargetMatch || !params.erpTargetType || h.erpTargetType === params.erpTargetType) {
+        return true;
+      }
+    }
+    if (normRequestedAccount && h.erpAccountId) {
+      if (normalizeSamanAccountingCode(h.erpAccountId) === normRequestedAccount) {
+        return true;
+      }
+    }
+    return false;
+  };
 
   if (ctx.pg && ctx.branchPool) {
+    if (useFlexibleTargetMatch) {
+      const conds: string[] = ['branch_id = $1'];
+      const vals: unknown[] = [ctx.resolvedBranchId];
+      let idx = 2;
+      if (params.periodId) {
+        conds.push(`period_id = $${idx++}`);
+        vals.push(params.periodId);
+      }
+      const { rows } = await ctx.branchPool.query(
+        `SELECT * FROM saman_price_history
+         WHERE ${conds.join(' AND ')}
+         ORDER BY COALESCE(purchase_date_jalali, '') DESC, approved_at DESC, id DESC
+         LIMIT 5000`,
+        vals
+      );
+      return rows.map(mapPriceHistoryRow).filter(matchesRecord).slice(0, limit);
+    }
+
     const conds: string[] = ['branch_id = $1'];
     const vals: unknown[] = [ctx.resolvedBranchId];
     let idx = 2;
@@ -4031,13 +4476,7 @@ export async function listSamanPriceHistory(params: {
   }
 
   return localStore.priceHistory
-    .filter((h) => {
-      if (h.branchId !== ctx.resolvedBranchId) return false;
-      if (params.erpTargetType && h.erpTargetType !== params.erpTargetType) return false;
-      if (params.erpTargetId && h.erpTargetId !== params.erpTargetId) return false;
-      if (params.periodId && h.periodId !== params.periodId) return false;
-      return true;
-    })
+    .filter(matchesRecord)
     .sort((a, b) => (b.purchaseDateJalali || '').localeCompare(a.purchaseDateJalali || '') || b.id - a.id)
     .slice(0, limit);
 }
@@ -4296,7 +4735,7 @@ export async function getSamanDashboardSummary(params: {
   const allPeriodRows = await listSamanStagingRecords({
     branchId: ctx.resolvedBranchId,
     periodId: params.periodId,
-    limit: 5000,
+    limit: 20000,
   });
 
   const validPeriodRows = allPeriodRows.filter((r) => !r.isTemporary && r.status !== 'rejected');

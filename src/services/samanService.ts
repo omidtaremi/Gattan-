@@ -252,6 +252,8 @@ export async function configureSamanAgentBindingApi(
     periodEndDate?: string | null;
     sdaFilePath?: string;
     dateFormatHint?: SamanDateFormatHint;
+    resetCheckpoints?: boolean;
+    triggerSyncNow?: boolean;
   },
   branchId?: string
 ): Promise<{ agent: SamanAgentRecord }> {
@@ -281,6 +283,9 @@ export async function updateSamanAgentSettingsApi(
     autoUpdateEnabled?: boolean;
     requestSelfUpdate?: boolean;
     resetCheckpoints?: boolean;
+    triggerSyncNow?: boolean;
+    periodStartDate?: string | null;
+    periodEndDate?: string | null;
   },
   branchId?: string
 ): Promise<{ agent: SamanAgentRecord }> {
@@ -591,6 +596,8 @@ export async function fetchSamanPriceHistory(
   params: {
     erpTargetType?: 'item' | 'product';
     erpTargetId?: string;
+    erpAccountId?: string;
+    linkedItemId?: string;
     periodId?: string;
     limit?: number;
   },
@@ -599,6 +606,8 @@ export async function fetchSamanPriceHistory(
   const qs = new URLSearchParams();
   if (params.erpTargetType) qs.set('erpTargetType', params.erpTargetType);
   if (params.erpTargetId) qs.set('erpTargetId', params.erpTargetId);
+  if (params.erpAccountId) qs.set('erpAccountId', params.erpAccountId);
+  if (params.linkedItemId) qs.set('linkedItemId', params.linkedItemId);
   if (params.periodId) qs.set('periodId', params.periodId);
   if (params.limit) qs.set('limit', String(params.limit));
   const res = await samanFetch<{ ok: boolean; history: SamanPriceHistoryRecord[] }>(

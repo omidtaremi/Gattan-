@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
   Read-Only Saman Accounting (.sda) Jet/Access Reader for Gatan ERP.
 .DESCRIPTION
@@ -514,12 +514,17 @@ try {
 
   # EXPORT MODE: Incremental read strictly for relevant purchases (Gorooh=2, Kol=112/114) & expenses (Gorooh=12)
   $whereParts = @($relevantWhere)
+  $serialExpr = if ($serialIsText) { "VAL($serialIdent)" } else { $serialIdent }
   if ($LastRadifSerial -and ($LastRadifSerial -match '^\d+$')) {
-    $serialLit = Format-SqlLiteral $serialIsText $LastRadifSerial
-    $whereParts += "$serialIdent > $serialLit"
+    if ($serialIsText) {
+      $whereParts += "VAL($serialIdent) > $LastRadifSerial"
+    } else {
+      $serialLit = Format-SqlLiteral $false $LastRadifSerial
+      $whereParts += "$serialIdent > $serialLit"
+    }
   }
   $whereRadif = ($whereParts -join ' AND ')
-  $radifSql = Build-WhitelistedSelect $conn 'radif' $radifCols $whereRadif "$serialIdent ASC" $MaxRadifRows
+  $radifSql = Build-WhitelistedSelect $conn 'radif' $radifCols $whereRadif "$serialExpr ASC" $MaxRadifRows
   $rawPrimaryRadif = if ($radifSql) { Read-QueryRows $conn $radifSql } else { @() }
 
   $primaryRadifRows = @()

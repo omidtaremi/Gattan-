@@ -4855,6 +4855,8 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId, active
                   targetType="product"
                   targetId={editingProduct.id}
                   targetName={editingProduct.name}
+                  accountId={editingProduct.accountId || editingProduct.code}
+                  linkedItemId={editingProduct.linkedItemId}
                   periodId={activePeriodId}
                   branchId={activeBranchId}
                 />

@@ -27,7 +27,7 @@ import { loadEncryptedSamanSecrets } from './dpapi.mjs';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const AGENT_VERSION = '1.1.3';
+const AGENT_VERSION = '1.1.4';
 const UPDATABLE_FILES = ['agent.mjs', 'dpapi.mjs', 'setup.mjs', 'saman-reader.ps1', 'secret-dpapi.ps1'];
 const CONFIG_PATH = path.join(__dirname, 'config.json');
 const LOG_DIR = path.join(__dirname, 'logs');
@@ -459,7 +459,7 @@ async function runSyncCycle(cfg, apiKey) {
     const s = res.summary || {};
     writeLog(
       'INFO',
-      `بسته ${batchId} ارسال شد (${radif.length} ردیف -> مواد اولیه: ${s.rawMaterialPurchases || 0}، محصول آماده: ${s.finishedProductPurchases || 0}، هزینه: ${s.expensesCount || 0} | جدید: ${s.insertedNew || 0}، ویرایش: ${s.updatedExisting || 0}، ردشده ref: ${s.ignoredByPurchaseRef || 0}).`
+      `بسته ${batchId} ارسال شد (${radif.length} ردیف -> مواد اولیه: ${s.rawMaterialPurchases || 0}، محصول آماده: ${s.finishedProductPurchases || 0}، هزینه: ${s.expensesCount || 0} | جدید: ${s.insertedNew || 0}، ویرایش: ${s.updatedExisting || 0}، خارج از بازه تاریخ: ${s.outOfPeriodSkipped || 0}، ردشده ref: ${s.ignoredByPurchaseRef || 0}).`
     );
   }
 
