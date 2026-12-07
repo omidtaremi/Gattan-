@@ -33,6 +33,7 @@ import {
   ParallaxHeroFrame,
   deriveEditorialTheme,
   resolveCategoryStudioArtwork,
+  sanitizeEditorialImageUrl,
 } from './PublicEditorialVisuals';
 import { GattanBrandLockup, GattanBrandMark } from './GattanBrandMark';
 import { OfflineStatusBanner, PWAInstallButton } from './ui/PWAInstallButton';
@@ -837,18 +838,14 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
   const cafeHours = lang === 'en' ? menu.appearance.hoursEn : menu.appearance.hoursFa;
   const cafeAddress = lang === 'en' ? menu.appearance.addressEn : menu.appearance.addressFa;
   const waiterNotice = lang === 'en' ? menu.appearance.waiterNoticeEn : menu.appearance.waiterNoticeFa;
+  const cleanCustomCover = sanitizeEditorialImageUrl(menu.appearance.coverImageUrl);
   const resolvedCoverSrc =
-    coverStage === 'custom' && menu.appearance.coverImageUrl
-      ? menu.appearance.coverImageUrl
-      : coverStage !== 'local'
-      ? GATAN_STUDIO_ASSETS.shopHero
+    coverStage === 'custom' && cleanCustomCover
+      ? cleanCustomCover
       : GATAN_STUDIO_ASSETS.shopHeroLocalFallback;
 
   const handleCoverError = () => {
-    setCoverStage((prev) => {
-      if (prev === 'custom' && menu.appearance.coverImageUrl) return 'stitch';
-      return 'local';
-    });
+    setCoverStage('local');
   };
 
   const renderProductVisual = (
@@ -857,7 +854,8 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
     aspectClass = 'aspect-[4/3]'
   ) => {
     const cat = categoryMap.get(product.categoryId);
-    const hasUploaded = Boolean(product.imageUrl) && !failedProductImages[product.id];
+    const cleanProductImageUrl = sanitizeEditorialImageUrl(product.imageUrl);
+    const hasUploaded = Boolean(cleanProductImageUrl) && !failedProductImages[product.id];
     const studioFallback = resolveCategoryStudioArtwork(
       `${product.nameFa} ${product.nameEn}`,
       `${cat?.nameFa || ''} ${cat?.nameEn || ''}`
@@ -872,7 +870,7 @@ export default function PublicDigitalMenu({ branchParam }: { branchParam?: strin
       >
         {hasUploaded ? (
           <img
-            src={product.imageUrl}
+            src={cleanProductImageUrl}
             alt={
               lang === 'en'
                 ? `${title} | GATTAN Cafe Shiraz Menu`

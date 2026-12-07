@@ -50,7 +50,10 @@ import {
   fetchProductReviewsApi,
   submitProductReviewApi,
 } from '../../services/onlineStoreService';
-import { resolveCategoryStudioArtwork } from '../PublicEditorialVisuals';
+import {
+  resolveCategoryStudioArtwork,
+  sanitizeEditorialImageUrl,
+} from '../PublicEditorialVisuals';
 import { GattanBrandMark } from '../GattanBrandMark';
 import {
   SHOP_COPY,
@@ -134,7 +137,7 @@ export const StorefrontProductDetailModal: React.FC<StorefrontProductDetailModal
     setSelectedOptions(initOpts);
     setQuantity(1);
     setItemNote('');
-    setImgStage(product.imageUrl ? 'primary' : 'stitch');
+    setImgStage(sanitizeEditorialImageUrl(product.imageUrl) ? 'primary' : 'stitch');
     setActiveTab('order');
     setReviewFeedback(null);
     setRatingSummary({
@@ -304,9 +307,10 @@ export const StorefrontProductDetailModal: React.FC<StorefrontProductDetailModal
     `${product.nameFa} ${product.nameEn || ''}`,
     category?.nameFa || ''
   );
+  const cleanPrimaryUrl = sanitizeEditorialImageUrl(product.imageUrl);
   const resolvedSrc =
     imgStage === 'primary'
-      ? product.imageUrl
+      ? cleanPrimaryUrl
       : imgStage === 'stitch'
       ? studioFallback.src
       : imgStage === 'local'
@@ -429,8 +433,9 @@ export const StorefrontProductDetailModal: React.FC<StorefrontProductDetailModal
                 referrerPolicy="no-referrer"
                 onError={() => {
                   if (imgStage === 'primary') setImgStage('stitch');
-                  else if (imgStage === 'stitch') setImgStage('local');
-                  else setImgStage('mark');
+                  else if (imgStage === 'stitch' && studioFallback.fallbackSrc !== studioFallback.src) {
+                    setImgStage('local');
+                  } else setImgStage('mark');
                 }}
                 className="w-full h-full object-cover"
               />

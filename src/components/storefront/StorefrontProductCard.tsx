@@ -8,7 +8,7 @@
  * simple products in cart, and click-to-open Product Detail Modal for all items.
  */
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Heart, Leaf, Minus, Plus, SlidersHorizontal, Sparkles, Star, Trash2 } from 'lucide-react';
 import type { CurrencyDisplayMode } from '../../shared/currency';
 import { DEFAULT_PRODUCT_ATTRIBUTES, DIETARY_OPTIONS } from '../../shared/digitalMenu';
@@ -19,7 +19,10 @@ import {
   type PublicCatalogCollection,
   type PublicShopProduct,
 } from '../../shared/onlineStore';
-import { resolveCategoryStudioArtwork } from '../PublicEditorialVisuals';
+import {
+  resolveCategoryStudioArtwork,
+  sanitizeEditorialImageUrl,
+} from '../PublicEditorialVisuals';
 import { GattanBrandMark } from '../GattanBrandMark';
 import {
   SHOP_COPY,
@@ -114,14 +117,19 @@ export const StorefrontProductCard: React.FC<StorefrontProductCardProps> = ({
     `${product.nameFa} ${product.nameEn || ''}`,
     categoryName || ''
   );
-  const [imgStage, setImgStage] = useState<'primary' | 'stitch' | 'local' | 'mark'>(
-    product.imageUrl ? 'primary' : 'stitch'
+  const cleanPrimaryUrl = sanitizeEditorialImageUrl(product.imageUrl);
+  const [imgStage, setImgStage] = useState<'primary' | 'studio' | 'local' | 'mark'>(
+    cleanPrimaryUrl ? 'primary' : 'studio'
   );
+
+  useEffect(() => {
+    setImgStage(cleanPrimaryUrl ? 'primary' : 'studio');
+  }, [product.id, cleanPrimaryUrl]);
 
   const resolvedSrc =
     imgStage === 'primary'
-      ? product.imageUrl
-      : imgStage === 'stitch'
+      ? cleanPrimaryUrl
+      : imgStage === 'studio'
       ? studioFallback.src
       : imgStage === 'local'
       ? studioFallback.fallbackSrc
@@ -195,9 +203,10 @@ export const StorefrontProductCard: React.FC<StorefrontProductCardProps> = ({
               decoding="async"
               referrerPolicy="no-referrer"
               onError={() => {
-                if (imgStage === 'primary') setImgStage('stitch');
-                else if (imgStage === 'stitch') setImgStage('local');
-                else setImgStage('mark');
+                if (imgStage === 'primary') setImgStage('studio');
+                else if (imgStage === 'studio' && studioFallback.fallbackSrc !== studioFallback.src) {
+                  setImgStage('local');
+                } else setImgStage('mark');
               }}
               className={`w-full h-full object-cover transition-transform duration-300 ease-out group-hover:scale-105 ${
                 !product.isAvailable ? 'grayscale-[45%]' : ''

@@ -87,6 +87,7 @@ import {
   GatanWheatEmblem,
   deriveEditorialTheme,
   resolveCategoryStudioArtwork,
+  sanitizeEditorialImageUrl,
 } from './PublicEditorialVisuals';
 import { OfflineStatusBanner, PWAMobileInstallBanner } from './ui/PWAInstallButton';
 
@@ -1049,7 +1050,10 @@ export default function PublicOnlineStore({
 
   const resolveProductThumbSrc = useCallback(
     (product: PublicShopProduct) => {
-      if (product.imageUrl && !failedProductImages[product.id]) return product.imageUrl;
+      const cleanUrl = !failedProductImages[product.id]
+        ? sanitizeEditorialImageUrl(product.imageUrl)
+        : '';
+      if (cleanUrl) return cleanUrl;
       const catName = categoryNameMap.get(product.categoryId) || '';
       return resolveCategoryStudioArtwork(`${product.nameFa} ${product.nameEn}`, catName).src;
     },

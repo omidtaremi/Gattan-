@@ -29,7 +29,10 @@ import type {
   PublicShopCatalogPayload,
   PublicShopProduct,
 } from '../../shared/onlineStore';
-import { resolveCategoryStudioArtwork } from '../PublicEditorialVisuals';
+import {
+  resolveCategoryStudioArtwork,
+  sanitizeEditorialImageUrl,
+} from '../PublicEditorialVisuals';
 import {
   SHOP_COPY,
   formatShopDigits,
@@ -211,9 +214,8 @@ export const StorefrontCartDrawer: React.FC<StorefrontCartDrawerProps> = ({
                     const lineBase = (c.saleTypeBasePriceRial + optDelta) * c.quantity;
                     const linePkg = (c.packagingFeeRial || 0) * c.quantity;
                     const lineTotal = lineBase + linePkg;
-                    const thumb =
-                      c.product.imageUrl ||
-                      resolveCategoryStudioArtwork(c.product.nameFa, '').src;
+                    const fallbackArt = resolveCategoryStudioArtwork(c.product.nameFa, '');
+                    const thumb = sanitizeEditorialImageUrl(c.product.imageUrl, fallbackArt.src);
                     const prodName =
                       lang === 'en' ? c.product.nameEn || c.product.nameFa : c.product.nameFa;
 
@@ -226,6 +228,11 @@ export const StorefrontCartDrawer: React.FC<StorefrontCartDrawerProps> = ({
                           src={thumb}
                           alt={prodName}
                           referrerPolicy="no-referrer"
+                          onError={(e) => {
+                            if (e.currentTarget.src !== fallbackArt.fallbackSrc) {
+                              e.currentTarget.src = fallbackArt.fallbackSrc;
+                            }
+                          }}
                           onClick={() => {
                             onClose();
                             onOpenProduct(c.product);

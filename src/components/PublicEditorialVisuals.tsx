@@ -17,83 +17,95 @@ import coffeeBarPhoto from '../assets/images/gatan_coffee_bar_craft_179599429378
 import type { FulfillmentType, OnlineOrderStatus } from '../shared/onlineStore';
 
 export const STITCH_PHOTO_URLS = {
-  heroBreakfast:
-    'https://lh3.googleusercontent.com/aida/ALJJyrCRREisPr6r05M0admqenZBuLkBusPljTop4baDFqQKYB4v57r6AJfX6vOhaMHuMaFXsAeifcDPFSxNd3RxZP1k7SYeiyO8Nc5aSzA8A-UNmYLKVVT8NYLRU_bWGsvHJ_7EPW-0tph0GX-tI7OuYWMvG5Ho7370Kcu7oiFU2E72UQX_CTN9qeieUxjQDpXeCRZlBIf6Q-2q30uIhe4pNuCScQuKjRPrG3FjtBppuBzOuSpEihiGrmMrMnQe',
-  brandStoryBaker:
-    'https://lh3.googleusercontent.com/aida/ALJJyrBWdUtGtdX5kjQEIVaz3YXk11eq0GD-2gtDdoNrLbIfzcsxMZLY1CVwRnRBscIo_0JMQujhadZTsYXDAjah0Mdlr8-Qmop0grVcYmb-2_BYYIbJ8sz5nqaVyACnVw6zxXSiXO2jVxrBm-BfId9rMXo4oioHQdVlawTNWn9W51ZhdMW6gBH9W8NtBxnpcHRaL95Ihn5I9yX1aiiIlafzzMeMmFpl1g5hnfN4VYexu8HvneyYHS71e1JOvQ',
-  packagingBox:
-    'https://lh3.googleusercontent.com/aida/ALJJyrCpcsFH1kgmxvYebVBdH3Ikk0kFtfTDUDyabEmSyX6Y5YmQEF5gJNRBPP8e7uwq7nPZXHVu9o--qIVSWYBLv2eGIDHkkQCV3jeIEf4RpD7Gf5Luj7SG40T-7pIXukOqZ8htlfaF_fEsj4kKnEvmct3hZyN6LZuGvvoEPgqYyasqynAuO1nZDV54ZFAGNbrN8eIYOJSiThZEgP4CvyJAvc0TkSMooqhbJ432CnCOupKplscSx0hvFy52MinVqUQ',
-  catBread:
-    'https://lh3.googleusercontent.com/aida/ALJJyrB7NDz_saWwpcU-KbKqjGaIdwuzvA829X0Mlu4C1DgP0wNUceq4r0Etv52zhgZyQQNHcz-XJ1b-LVRno3F-ZkLPdue1dU1W9_0XcpWqDaKPjidVf1DnBYarEShWKS8zazLYEMiuGEm5yuaWIiVpGSSP4Uo-bAxeF1afp4UQEHm9dReInX8oC8M6S4Gphs_nFUzdrovjFj1CerOnhnygpgv0lpazcAVPKQgM8q1_Y77Li4oQ',
-  catPastry:
-    'https://lh3.googleusercontent.com/aida/ALJJyrCbA-L2ur0px9KcCqpfRPX-w1ThrBMjj5hKhHB9YuuI1sHyglWYh-kh6P34GyEJBN_rtfvC2qj3h-xMa5gm2UCW5tPlgPCRHg-XvSOeoISz0fzP5D3lPYP2u8TyGhledYfT0fz2EmkYRXU9sQuUrR6xoP6WvtbCp8s0Y_8_gv7fiKTotbjdVPdLDFyajN_9poLbCHNTf7Jv23Uw5mf8DvvqZlHiFwoOtMtsmhoEVXHKESRVBg',
-  catCake:
-    'https://lh3.googleusercontent.com/aida/ALJJyrB3eKyQNXaqmpsuigwikEgM1BVrkOjtEDTB5jhArVDHVTufP_T_eC1lt7QhVu1dt_G-6kdGPpUyaEuCDIKwHHwXlp1dBpFI7n-ZkpDb8jDvh4gLNZruHAf_km_o5q0s2e1qjrFhD5twIsLO7e2HYwsS0ClFhT34TnpuCm1hktFmgUHowqADVfjLAaEK23pOaZlk_7ZFXY6JJqm6-uQgyGukJ3NjaD_7JcTROEIcUoXTzA',
-  catFingerfood:
-    'https://lh3.googleusercontent.com/aida/ALJJyrA7s7PcB6p-Z27-XvPYt2F6s0VOZ-20aNGjRZtwr3hCOI3AHVryYJsXUcwhlVNp5bK0NW1vlDefF0eIxh_vZCUfbZ_uo_Zxf6tDqaM-lsZ6n0lpLdEahTtWdnVGej6L-tQsBmxquNc4WelZGBFLfGwdXav-10X8XYpz9vvQeCJFGsOwIAaLVj0IPl0dyZnleF7oLzYXoqt-wnOHWjuyeE2ngErTRYMrJ84TxD263yk8hzAObNi-C0fI',
-  catSandwich:
-    'https://lh3.googleusercontent.com/aida/ALJJyrCTiZuU4mp1utEPUeXbm6d3zmH9wVZsCHej41sMqmVbUrW2o2eHq-XO4wfkE4mWLwfyFZO2Dtw11ftiaVFq2OP9qqfIhrykbaJZEn0eEbJPxv9_ntApNz3rKwB4lswY0YHjxaL_eLretEj2HwdynkXBBgWY_Ya7QJxBUuTaZl7s-RNIkQ5806R_JmWP-TELgL6vekazG1ieSqKOwFQIlh2qpU-GDGfpz_J1IzSJoylFCRD7FiE',
-  catCafe:
-    'https://lh3.googleusercontent.com/aida/ALJJyrDV8Qjl7qYBojBu77C8Y6ahPuTjJRP0Ryxigb5o3bmMTKEDmDaAGF0Tk2RJesKp0WQEjHp7ne81ebZp--FzNOUUtH1cX8BqOztDzETpYWW9jeYRQ7ttd2t38U2loBM5seigS2OTQ34vfOAJ3BQyXH6zbqdPSqRVELHDAGmgMhbG_WUgmcrLi6jzpkH4h0wiUwT8X1qKqOl-4PYfCJB_z92sAmXDbTcdNPI2iJaeA4sqiNQHxH4A7AL_SWM',
-  almondCroissant:
-    'https://lh3.googleusercontent.com/aida/ALJJyrDeCvFlajwZkAoR3HGuIF7VHwpBdcGviAEXDGs5FU7bavwyQCpdzwi8SqeYTj4KMg4n7fFWDdiBcf5qLdw4kDy0KShvfLCgTaPfTb4KqC6JxnXtETOj6u8JL71DeHCiCP4U-sYbDbHyOFj6wVPtwaeiLlZ6rZYWSQ7AoPpAXRMS3umOy5Gq12xASaG7ceYHDWwpOygZvfpLHN1BDZvRWBOnj6PVR_GztnSwiWm23OBU5d_dnxFg3aKcbpFAOX3Yqg',
-  rusticSourdough:
-    'https://lh3.googleusercontent.com/aida/ALJJyrDS8CX-DjH2iDc46Cx1SO0ZBEK7BmfTRf_vNXKmCra7jrHmtpVXjao7eZxXGUjnCzBWMdr12iKVBt3TZyRydzSzoIXCKaAui9HMTUsjPrfRDmEZO20VeYsXt0pFgadDzceRAqnauu9sC_YdDGHxISzlaw7_1dKSxJI9m5X3qrbinF0impQkVz92HGrv5FbJfRbm00ugfCJSbJQL4mLTwEbcPGufZYEXH8fzd5ba3cTdreldy39qcXhFsK1IC2WCQjA',
-  pistachioEclair:
-    'https://lh3.googleusercontent.com/aida/ALJJyrAPCuBCupIEt6IHelk3dCZWn1x4BdZrgtzU_jfHv9xi8uqLloHuqMSdNZsmOj2wqDR4-bxlDG0Bn12-EWxLwvkUWReg5QNbdGRymlRkRX-v1cX9MNKHBDXME8bOpk21lDdg8fbVX_AY3l4A5sjrqquFFpABexy-1QWwjm73PLihrzPJr64bGg2cJsQV3dS2-QzkVJCk7_JWaSvytnYyYuTTO1tjAmYSU3YR_bb5lc2C1fX4wCGTxK4lCpyGi-aO',
-  figHoneyTart:
-    'https://lh3.googleusercontent.com/aida/ALJJyrCpmnYA5mNXhi2Bz6GESTIuPdPxXozdGW6ukXqezlBZ5zYiBuYYqoDOBCkLYxtuGJl6sc3Vj8MbTgZvvq4dHXStIIjhDkcbmpHtWIFRMg187JGk8FdzeQkHdA_-w4IK8W9tjmxuD_Rp6JSUgd6E--OJQfzQWJ_5QJgdoPsPz6FNW21leC_W6WqH5VSyZlh1sXY15og03Prm5R3ZjUji3xf0OEAEVzI4lsbDyAJwMqNLHV_LmC1Ehg',
+  heroBreakfast: defaultShopHero,
+  brandStoryBaker: craftBreadPhoto,
+  packagingBox: defaultMenuCover,
+  catBread: craftBreadPhoto,
+  catPastry: pastryShowcasePhoto,
+  catCake: pastryShowcasePhoto,
+  catFingerfood: defaultShopHero,
+  catSandwich: craftBreadPhoto,
+  catCafe: coffeeBarPhoto,
+  almondCroissant: pastryShowcasePhoto,
+  rusticSourdough: craftBreadPhoto,
+  pistachioEclair: pastryShowcasePhoto,
+  figHoneyTart: defaultMenuCover,
 } as const;
 
 export const GATAN_STUDIO_ASSETS = {
-  shopHero: STITCH_PHOTO_URLS.heroBreakfast,
+  shopHero: defaultShopHero,
   shopHeroLocalFallback: defaultShopHero,
-  menuCover: STITCH_PHOTO_URLS.catCafe,
+  menuCover: defaultMenuCover,
   menuCoverLocalFallback: defaultMenuCover,
-  breadCraft: STITCH_PHOTO_URLS.brandStoryBaker,
+  breadCraft: craftBreadPhoto,
   breadCraftLocalFallback: craftBreadPhoto,
-  pastryShowcase: STITCH_PHOTO_URLS.catPastry,
+  pastryShowcase: pastryShowcasePhoto,
   pastryShowcaseLocalFallback: pastryShowcasePhoto,
-  coffeeBar: STITCH_PHOTO_URLS.catCafe,
+  coffeeBar: coffeeBarPhoto,
   coffeeBarLocalFallback: coffeeBarPhoto,
-  packagingBox: STITCH_PHOTO_URLS.packagingBox,
+  packagingBox: defaultMenuCover,
 } as const;
+
+/**
+ * Protects storefront & digital menu imagery against expired external Stitch/Google
+ * temporary links (`lh3.googleusercontent.com/aida/...` returning 403) and legacy
+ * pre-WebP bundled `.jpg` paths that may have been persisted in older DB snapshots.
+ * Leaves all user-uploaded `/uploads/...`, `data:image/...`, and valid custom URLs intact.
+ */
+export function sanitizeEditorialImageUrl(rawUrl?: string | null, fallback = ''): string {
+  const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+  if (!trimmed) return fallback;
+
+  // Expired temporary Google Stitch URLs always return HTTP 403
+  if (/^https?:\/\/lh3\.googleusercontent\.com\/aida\//i.test(trimmed)) {
+    return fallback;
+  }
+
+  // Legacy pre-WebP Vite hashed asset paths from earlier builds
+  if (/\/assets\/gatan_shop_hero_artisan_[^/]+\.jpe?g$/i.test(trimmed)) return defaultShopHero;
+  if (/\/assets\/gatan_cafe_menu_cover_[^/]+\.jpe?g$/i.test(trimmed)) return defaultMenuCover;
+  if (/\/assets\/gatan_craft_bread_story_[^/]+\.jpe?g$/i.test(trimmed)) return craftBreadPhoto;
+  if (/\/assets\/gatan_pastry_showcase_[^/]+\.jpe?g$/i.test(trimmed)) return pastryShowcasePhoto;
+  if (/\/assets\/gatan_coffee_bar_craft_[^/]+\.jpe?g$/i.test(trimmed)) return coffeeBarPhoto;
+
+  return trimmed;
+}
 
 export const GATAN_STITCH_GALLERY = [
   {
     id: 'almond-croissant',
-    src: STITCH_PHOTO_URLS.almondCroissant,
+    src: pastryShowcasePhoto,
     fallback: pastryShowcasePhoto,
     captionFa: 'کروسان کره‌ای بادام — پخت تازه هر صبح',
     captionEn: 'Almond Butter Croissant — Fresh morning bake',
   },
   {
     id: 'packaging-box',
-    src: STITCH_PHOTO_URLS.packagingBox,
+    src: defaultShopHero,
     fallback: defaultShopHero,
     captionFa: 'بسته‌بندی اختصاصی هدیه و ارسال امن گاتان',
     captionEn: 'Signature GATTAN gift & safe delivery box',
   },
   {
     id: 'sourdough-loaf',
-    src: STITCH_PHOTO_URLS.rusticSourdough,
+    src: craftBreadPhoto,
     fallback: craftBreadPhoto,
     captionFa: 'نان خمیرترش ۲۴ ساعته در تنور سنگی',
     captionEn: '24-hour natural sourdough from the stone hearth',
   },
   {
     id: 'pistachio-eclair',
-    src: STITCH_PHOTO_URLS.pistachioEclair,
-    fallback: pastryShowcasePhoto,
-    captionFa: 'اکلر پسته و شیرینی‌های دست‌ساز فرانسوی',
-    captionEn: 'Handcrafted pistachio eclair & fine pâtisserie',
+    src: coffeeBarPhoto,
+    fallback: coffeeBarPhoto,
+    captionFa: 'اکلر پسته و بار قهوه تخصصی گاتان',
+    captionEn: 'Handcrafted pistachio eclair & specialty coffee bar',
   },
 ] as const;
 
 export const GATAN_CRAFT_PILLARS = [
   {
     id: 'bakery',
-    image: STITCH_PHOTO_URLS.rusticSourdough,
+    image: craftBreadPhoto,
     fallbackImage: craftBreadPhoto,
     eyebrowFa: 'نانوایی دست‌ساز گاتان شیراز',
     eyebrowEn: 'Artisan Boulangerie',
@@ -104,7 +116,7 @@ export const GATAN_CRAFT_PILLARS = [
   },
   {
     id: 'patisserie',
-    image: STITCH_PHOTO_URLS.pistachioEclair,
+    image: pastryShowcasePhoto,
     fallbackImage: pastryShowcasePhoto,
     eyebrowFa: 'شیرینی و فینگرفود گاتان',
     eyebrowEn: 'Fine Pâtisserie & Fingerfood',
@@ -115,7 +127,7 @@ export const GATAN_CRAFT_PILLARS = [
   },
   {
     id: 'cafe',
-    image: STITCH_PHOTO_URLS.catCafe,
+    image: coffeeBarPhoto,
     fallbackImage: coffeeBarPhoto,
     eyebrowFa: 'بار قهوه تخصصی',
     eyebrowEn: 'Specialty Coffee Bar',
@@ -127,8 +139,8 @@ export const GATAN_CRAFT_PILLARS = [
 ] as const;
 
 /**
- * Matches a product/category without a custom ERP image to a cohesive GATTAN Stitch
- * photograph so the catalog never shows sterile empty placeholders.
+ * Matches a product/category without a custom ERP image to a cohesive self-hosted WebP
+ * studio photograph so the catalog loads instantaneously with zero external CDN failures.
  */
 export function resolveCategoryStudioArtwork(
   productName = '',
@@ -141,33 +153,30 @@ export function resolveCategoryStudioArtwork(
       hay
     )
   ) {
-    return { src: STITCH_PHOTO_URLS.catCafe, fallbackSrc: coffeeBarPhoto, isStudioFallback: true };
+    return { src: coffeeBarPhoto, fallbackSrc: coffeeBarPhoto, isStudioFallback: true };
   }
 
   if (/(ساندویچ|پنینی|برگر|تست مرغ|بیکن|ژامبون|sandwich|panini|wrap|club)/i.test(hay)) {
-    return { src: STITCH_PHOTO_URLS.catSandwich, fallbackSrc: craftBreadPhoto, isStudioFallback: true };
+    return { src: craftBreadPhoto, fallbackSrc: craftBreadPhoto, isStudioFallback: true };
   }
 
   if (/(فینگر|مزه|سینی|پذیرایی|پارتی|رول|کیش|سمبوسه|finger|savory|canape|tray|catering|quiche)/i.test(hay)) {
-    return { src: STITCH_PHOTO_URLS.catFingerfood, fallbackSrc: pastryShowcasePhoto, isStudioFallback: true };
+    return { src: defaultShopHero, fallbackSrc: pastryShowcasePhoto, isStudioFallback: true };
   }
 
   if (/(کیک|چیزکیک|چیز کیک|تولد|دسر|تیرامیسو|براونی|cake|cheesecake|tiramisu|dessert|brownie)/i.test(hay)) {
-    return { src: STITCH_PHOTO_URLS.catCake, fallbackSrc: pastryShowcasePhoto, isStudioFallback: true };
+    return { src: pastryShowcasePhoto, fallbackSrc: pastryShowcasePhoto, isStudioFallback: true };
   }
 
   if (/(تارت|اکلر|ماکارون|پسته|شیرینی|کوکی|پای|میل‌فوی|tart|eclair|macaron|pastry|cookie|pie)/i.test(hay)) {
     if (/(تارت|انجیر|میوه|tart|fig)/i.test(hay)) {
-      return { src: STITCH_PHOTO_URLS.figHoneyTart, fallbackSrc: pastryShowcasePhoto, isStudioFallback: true };
+      return { src: defaultMenuCover, fallbackSrc: pastryShowcasePhoto, isStudioFallback: true };
     }
-    if (/(اکلر|پسته|eclair|pistachio)/i.test(hay)) {
-      return { src: STITCH_PHOTO_URLS.pistachioEclair, fallbackSrc: pastryShowcasePhoto, isStudioFallback: true };
-    }
-    return { src: STITCH_PHOTO_URLS.catPastry, fallbackSrc: pastryShowcasePhoto, isStudioFallback: true };
+    return { src: pastryShowcasePhoto, fallbackSrc: pastryShowcasePhoto, isStudioFallback: true };
   }
 
   if (/(کروسان|دنش|رول دارچین|پین|croissant|danish|viennoiserie)/i.test(hay)) {
-    return { src: STITCH_PHOTO_URLS.almondCroissant, fallbackSrc: craftBreadPhoto, isStudioFallback: true };
+    return { src: pastryShowcasePhoto, fallbackSrc: craftBreadPhoto, isStudioFallback: true };
   }
 
   if (
@@ -175,10 +184,10 @@ export function resolveCategoryStudioArtwork(
       hay
     )
   ) {
-    return { src: STITCH_PHOTO_URLS.catBread, fallbackSrc: craftBreadPhoto, isStudioFallback: true };
+    return { src: craftBreadPhoto, fallbackSrc: craftBreadPhoto, isStudioFallback: true };
   }
 
-  return { src: STITCH_PHOTO_URLS.catPastry, fallbackSrc: pastryShowcasePhoto, isStudioFallback: true };
+  return { src: pastryShowcasePhoto, fallbackSrc: defaultShopHero, isStudioFallback: true };
 }
 
 interface RgbColor {

@@ -35,6 +35,7 @@ import {
   GATAN_STITCH_GALLERY,
   GATAN_STUDIO_ASSETS,
   resolveCategoryStudioArtwork,
+  sanitizeEditorialImageUrl,
 } from '../PublicEditorialVisuals';
 import { StorefrontProductCard } from './StorefrontProductCard';
 import {
@@ -110,19 +111,23 @@ export const StorefrontSinglePageView: React.FC<StorefrontSinglePageViewProps> =
   onScrollToCatalog,
 }) => {
   const t = SHOP_COPY[lang];
-  const [heroImgSrc, setHeroImgSrc] = useState(
-    catalog.appearance?.coverImageUrl || GATAN_STUDIO_ASSETS.shopHero
+  const [heroImgSrc, setHeroImgSrc] = useState(() =>
+    sanitizeEditorialImageUrl(catalog.appearance?.coverImageUrl, GATAN_STUDIO_ASSETS.shopHero)
   );
-  const [storyImgSrc, setStoryImgSrc] = useState<string>(
-    catalog.appearance?.storyImageUrl || GATAN_STUDIO_ASSETS.breadCraft
+  const [storyImgSrc, setStoryImgSrc] = useState<string>(() =>
+    sanitizeEditorialImageUrl(catalog.appearance?.storyImageUrl, GATAN_STUDIO_ASSETS.breadCraft)
   );
 
   useEffect(() => {
-    setHeroImgSrc(catalog.appearance?.coverImageUrl || GATAN_STUDIO_ASSETS.shopHero);
+    setHeroImgSrc(
+      sanitizeEditorialImageUrl(catalog.appearance?.coverImageUrl, GATAN_STUDIO_ASSETS.shopHero)
+    );
   }, [catalog.appearance?.coverImageUrl]);
 
   useEffect(() => {
-    setStoryImgSrc(catalog.appearance?.storyImageUrl || GATAN_STUDIO_ASSETS.breadCraft);
+    setStoryImgSrc(
+      sanitizeEditorialImageUrl(catalog.appearance?.storyImageUrl, GATAN_STUDIO_ASSETS.breadCraft)
+    );
   }, [catalog.appearance?.storyImageUrl]);
 
   const categoryNameById = useMemo(
@@ -167,12 +172,14 @@ export const StorefrontSinglePageView: React.FC<StorefrontSinglePageViewProps> =
       : null;
 
   const categoryCards = catalog.categories.slice(0, 6).map((cat) => {
-    const sampleProd = catalog.products.find((p) => p.categoryId === cat.id && p.imageUrl);
+    const sampleProd = catalog.products.find((p) => p.categoryId === cat.id && sanitizeEditorialImageUrl(p.imageUrl));
     const fallback = resolveCategoryStudioArtwork('', `${cat.nameFa} ${cat.nameEn || ''}`);
+    const cleanCatImg = sanitizeEditorialImageUrl(cat.imageUrl);
+    const cleanProdImg = sanitizeEditorialImageUrl(sampleProd?.imageUrl);
     return {
       ...cat,
       displayName: lang === 'en' ? cat.nameEn || cat.nameFa : cat.nameFa,
-      imageUrl: cat.imageUrl || sampleProd?.imageUrl || fallback.src,
+      imageUrl: cleanCatImg || cleanProdImg || fallback.src,
       fallbackSrc: fallback.fallbackSrc,
     };
   });
@@ -203,7 +210,7 @@ export const StorefrontSinglePageView: React.FC<StorefrontSinglePageViewProps> =
       const slot = custom[idx];
       return {
         id: slot?.id || defItem.id,
-        src: slot?.imageUrl || defItem.src,
+        src: sanitizeEditorialImageUrl(slot?.imageUrl, defItem.src),
         fallback: defItem.fallback,
         captionFa: slot?.captionFa?.trim() || defItem.captionFa,
         captionEn: slot?.captionEn?.trim() || defItem.captionEn,
@@ -306,9 +313,7 @@ export const StorefrontSinglePageView: React.FC<StorefrontSinglePageViewProps> =
                 fetchPriority="high"
                 referrerPolicy="no-referrer"
                 onError={() => {
-                  if (heroImgSrc !== GATAN_STUDIO_ASSETS.shopHero) {
-                    setHeroImgSrc(GATAN_STUDIO_ASSETS.shopHero);
-                  } else {
+                  if (heroImgSrc !== GATAN_STUDIO_ASSETS.shopHeroLocalFallback) {
                     setHeroImgSrc(GATAN_STUDIO_ASSETS.shopHeroLocalFallback);
                   }
                 }}
@@ -741,9 +746,7 @@ export const StorefrontSinglePageView: React.FC<StorefrontSinglePageViewProps> =
                 loading="lazy"
                 referrerPolicy="no-referrer"
                 onError={() => {
-                  if (storyImgSrc !== GATAN_STUDIO_ASSETS.breadCraft) {
-                    setStoryImgSrc(GATAN_STUDIO_ASSETS.breadCraft);
-                  } else {
+                  if (storyImgSrc !== GATAN_STUDIO_ASSETS.breadCraftLocalFallback) {
                     setStoryImgSrc(GATAN_STUDIO_ASSETS.breadCraftLocalFallback);
                   }
                 }}

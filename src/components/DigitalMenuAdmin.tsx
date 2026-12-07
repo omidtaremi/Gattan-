@@ -49,7 +49,11 @@ import {
 import { OnlineSalePackagingManagerModal } from './OnlineSalePackagingManagerModal';
 import { CatalogAttributesCollectionsPanel } from './CatalogAttributesCollectionsPanel';
 import defaultCafeCover from '../assets/images/gatan_cafe_menu_cover_1795330536825.webp';
-import { GATAN_STITCH_GALLERY, GATAN_STUDIO_ASSETS } from './PublicEditorialVisuals';
+import {
+  GATAN_STITCH_GALLERY,
+  GATAN_STUDIO_ASSETS,
+  sanitizeEditorialImageUrl,
+} from './PublicEditorialVisuals';
 import {
   AppDatabase,
   DigitalMenuCategory,
@@ -3940,7 +3944,7 @@ export default function DigitalMenuAdmin({
                 </label>
                 <div className="relative h-20 rounded-xl overflow-hidden border border-slate-200 dark:border-zinc-700">
                   <img
-                    src={config.appearance.coverImageUrl || defaultCafeCover}
+                    src={sanitizeEditorialImageUrl(config.appearance.coverImageUrl, defaultCafeCover)}
                     alt="Cover preview"
                     className="w-full h-full object-cover"
                   />
@@ -4056,7 +4060,10 @@ export default function DigitalMenuAdmin({
                 <div className="flex items-center gap-3">
                   <div className="relative h-16 w-16 rounded-xl overflow-hidden border border-slate-200 dark:border-zinc-700 shrink-0">
                     <img
-                      src={config.appearance.storyImageUrl || GATAN_STUDIO_ASSETS.breadCraft}
+                      src={sanitizeEditorialImageUrl(
+                        config.appearance.storyImageUrl,
+                        GATAN_STUDIO_ASSETS.breadCraft
+                      )}
                       alt="Story preview"
                       referrerPolicy="no-referrer"
                       className="w-full h-full object-cover"
