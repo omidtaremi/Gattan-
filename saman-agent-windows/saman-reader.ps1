@@ -441,6 +441,7 @@ try {
   $litG2 = Format-SqlLiteral $goroohIsText '2'
   $litG6 = Format-SqlLiteral $goroohIsText '6'
   $litG12 = Format-SqlLiteral $goroohIsText '12'
+  $litG13 = Format-SqlLiteral $goroohIsText '13'
   $litK112 = Format-SqlLiteral $kolIsText '112'
   $litK114 = Format-SqlLiteral $kolIsText '114'
 
@@ -457,6 +458,7 @@ try {
     $cntExp12 = Read-ScalarCount $conn 'radif' "($goroohIdent = $litG12)"
     $cntSup6 = Read-ScalarCount $conn 'radif' "($goroohIdent = $litG6)"
     $cntCashBank0 = Read-ScalarCount $conn 'radif' "($goroohIdent = $litG0)"
+    $cntReceivable13 = Read-ScalarCount $conn 'radif' "($goroohIdent = $litG13)"
 
     # Pull up to 5 sample sanad.ref values for Gorooh=2, Kol IN (112, 114) to verify purchase ref format
     $samplePurchaseRefs = @()
@@ -503,6 +505,7 @@ try {
         gorooh12Count = $cntExp12
         gorooh6Count = $cntSup6
         gorooh0Count = $cntCashBank0
+        gorooh13Count = $cntReceivable13
         samplePurchaseSanadRefs = $samplePurchaseRefs
       }
     }
@@ -567,13 +570,13 @@ try {
     }
   }
 
-  # Pull sibling Gorooh=6 (supplier) AND Gorooh=0 (cash/bank) radif rows for the EXACT same radif.Code as purchase items
+  # Pull sibling Gorooh=6 (supplier), Gorooh=0 (cash/bank), AND Gorooh=13 (receivables) radif rows for the EXACT same radif.Code as purchase items
   $extraSiblingRadif = @()
   for ($offset = 0; $offset -lt $purchaseSanadCodes.Count; $offset += 100) {
     $slice = $purchaseSanadCodes[$offset..([Math]::Min($offset + 99, $purchaseSanadCodes.Count - 1))]
     $inList = Build-InList $radifCodeIsText $slice
     if ($inList) {
-      $sibSql = Build-WhitelistedSelect $conn 'radif' $radifCols "$radifCodeIdent IN ($inList) AND ($goroohIdent = $litG6 OR $goroohIdent = $litG0)"
+      $sibSql = Build-WhitelistedSelect $conn 'radif' $radifCols "$radifCodeIdent IN ($inList) AND ($goroohIdent = $litG6 OR $goroohIdent = $litG0 OR $goroohIdent = $litG13)"
       if ($sibSql) {
         $rawSib = Read-QueryRows $conn $sibSql
         foreach ($sr in $rawSib) {

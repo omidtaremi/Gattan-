@@ -37,6 +37,7 @@ import {
 } from 'lucide-react';
 import type { BranchDefinition, Period, User } from '../types';
 import { isAdminUser } from '../shared/rbac';
+import { SearchableSelect } from './SearchableSelect';
 import {
   SEPIDAR_DEFAULT_DB_NAME,
   SEPIDAR_ENTITY_LABELS_FA,
@@ -352,7 +353,6 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
   const [opsSearchText, setOpsSearchText] = useState('');
   const [historySearchText, setHistorySearchText] = useState('');
   const [linkRecord, setLinkRecord] = useState<SepidarStagingRecord | null>(null);
-  const [linkSearch, setLinkSearch] = useState('');
   const [selectedLinkErpId, setSelectedLinkErpId] = useState('');
   const [selectedLinkErpType, setSelectedLinkErpType] = useState('');
   const [editMasterModal, setEditMasterModal] = useState<{
@@ -1492,7 +1492,6 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                                           icon={<Link2 className="w-3.5 h-3.5" />}
                                           onClick={() => {
                                             setLinkRecord(rec);
-                                            setLinkSearch('');
                                             setSelectedLinkErpId(rec.suggestedErpId || '');
                                             setSelectedLinkErpType(
                                               rec.entityType === 'item' ? 'product' : rec.erpEntityType || ''
@@ -1528,7 +1527,6 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                                           icon={<Link2 className="w-3.5 h-3.5" />}
                                           onClick={() => {
                                             setLinkRecord(rec);
-                                            setLinkSearch('');
                                             setSelectedLinkErpId(rec.erpRecordId || rec.suggestedErpId || '');
                                             setSelectedLinkErpType(
                                               rec.entityType === 'item' ? 'product' : rec.erpEntityType || ''
@@ -2137,7 +2135,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
         saveDisabled={!selectedLinkErpId || busyAction}
       >
         {linkRecord && (
-          <div className="space-y-3 text-xs">
+          <div className="space-y-3 text-xs min-h-[260px]">
             <p className="text-slate-600 dark:text-slate-400">
               {linkRecord.entityType === 'item' ? (
                 <>
@@ -2149,31 +2147,28 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                 </>
               )}
             </p>
-            <input
-              type="text"
-              value={linkSearch}
-              onChange={(e) => setLinkSearch(e.target.value)}
-              placeholder="جستجو بر اساس نام، کد حسابداری (accountId)، بارکد یا دوره..."
-              className="w-full h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs"
-            />
-            <select
-              value={`${selectedLinkErpType}|${selectedLinkErpId}`}
-              onChange={(e) => {
-                const [etype, eid] = e.target.value.split('|');
+            <SearchableSelect
+              options={getCandidateListForEntity(linkRecord.entityType, erpCandidates).map((c) => ({
+                value: `${c.erpEntityType}|${c.id}`,
+                label: c.label,
+                searchText: c.searchBlob,
+              }))}
+              value={selectedLinkErpId ? `${selectedLinkErpType}|${selectedLinkErpId}` : ''}
+              onChange={(val) => {
+                if (!val) {
+                  setSelectedLinkErpType('');
+                  setSelectedLinkErpId('');
+                  return;
+                }
+                const [etype, eid] = val.split('|');
                 setSelectedLinkErpType(etype || '');
                 setSelectedLinkErpId(eid || '');
               }}
-              className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
-            >
-              <option value="|">-- انتخاب رکورد موجود ERP --</option>
-              {getCandidateListForEntity(linkRecord.entityType, erpCandidates)
-                .filter((c) => !linkSearch.trim() || c.searchBlob.includes(linkSearch.trim().toLowerCase()))
-                .map((c) => (
-                  <option key={`${c.erpEntityType}:${c.id}`} value={`${c.erpEntityType}|${c.id}`}>
-                    {c.label}
-                  </option>
-                ))}
-            </select>
+              placeholder="جستجو و انتخاب رکورد موجود ERP..."
+              searchPlaceholder="جستجوی فارسی نام، کد حسابداری (accountId)، بارکد یا دوره..."
+              className="w-full"
+              usePortal
+            />
           </div>
         )}
       </UnifiedModal>

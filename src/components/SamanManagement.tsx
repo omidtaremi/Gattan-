@@ -55,6 +55,7 @@ import {
 } from './ui/UnifiedErpUi';
 import { useErpFeedback } from './ui/ToastContext';
 import { toPersianDigits } from '../utils/persianUtils';
+import { SearchableSelect, type SearchableSelectOption } from './SearchableSelect';
 import {
   approveSamanPricesApi,
   configureSamanAgentBindingApi,
@@ -66,6 +67,7 @@ import {
   fetchSamanPriceProposals,
   fetchSamanStagingRows,
   fetchSamanTransferPreview,
+  rematchSamanStagingApi,
   rotateSamanAgentKeyApi,
   runSamanTestIngestApi,
   saveSamanEntityMappingApi,
@@ -228,6 +230,7 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
 
   // Manual mapping selections
   const [mappingSelections, setMappingSelections] = useState<Record<string, string>>({});
+  const [rematching, setRematching] = useState(false);
 
   // Price approval selections
   const [selectedProposals, setSelectedProposals] = useState<
@@ -253,20 +256,42 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
   );
 
   const periodItems = useMemo(
-    () => (db.items || []).filter((i) => i.periodId === activePeriodId),
+    () => (db.items || []).filter((i) => !i.periodId || i.periodId === activePeriodId),
     [db.items, activePeriodId]
   );
   const periodProducts = useMemo(
-    () => (db.products || []).filter((p) => p.periodId === activePeriodId),
+    () => (db.products || []).filter((p) => !p.periodId || p.periodId === activePeriodId),
     [db.products, activePeriodId]
   );
   const periodSuppliers = useMemo(
-    () => (db.suppliers || []).filter((s) => s.periodId === activePeriodId),
+    () => (db.suppliers || []).filter((s) => !s.periodId || s.periodId === activePeriodId),
     [db.suppliers, activePeriodId]
   );
   const periodCategories = useMemo(
-    () => (db.productCategories || []).filter((c) => c.periodId === activePeriodId),
+    () => (db.productCategories || []).filter((c) => !c.periodId || c.periodId === activePeriodId),
     [db.productCategories, activePeriodId]
+  );
+
+  const itemSelectOptions = useMemo<SearchableSelectOption[]>(
+    () =>
+      periodItems.map((it) => ({
+        value: it.id,
+        label: it.name,
+        subLabel: `کد حسابداری: ${toPersianDigits(it.accountId || '—')} · کد کالا: ${toPersianDigits(it.code || '—')}`,
+        searchText: `${it.name} ${it.accountId || ''} ${it.code || ''} ${it.category || ''}`,
+      })),
+    [periodItems]
+  );
+
+  const supplierSelectOptions = useMemo<SearchableSelectOption[]>(
+    () =>
+      periodSuppliers.map((sp) => ({
+        value: sp.id,
+        label: sp.name,
+        subLabel: sp.accountingCode ? `کد حسابداری: ${toPersianDigits(sp.accountingCode)}` : 'بدون کد حسابداری',
+        searchText: `${sp.name} ${sp.accountingCode || ''} ${sp.phone || ''}`,
+      })),
+    [periodSuppliers]
   );
 
   const fallbackErpSnapshot = useMemo(
@@ -728,18 +753,12 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
     let erpTargetType: 'item' | 'product' | 'supplier' = 'item';
     let erpTargetName = '';
     let erpAccountCode = '';
-    if (samanKind === 'raw_material') {
+    if (samanKind === 'raw_material' || samanKind === 'purchased_product') {
       const it = periodItems.find((i) => i.id === erpId);
       if (!it) return;
       erpTargetType = 'item';
       erpTargetName = it.name;
       erpAccountCode = it.accountId || it.code || '';
-    } else if (samanKind === 'purchased_product') {
-      const pr = periodProducts.find((p) => p.id === erpId);
-      if (!pr) return;
-      erpTargetType = 'product';
-      erpTargetName = pr.name;
-      erpAccountCode = pr.accountId || pr.code || '';
     } else {
       const sp = periodSuppliers.find((s) => s.id === erpId);
       if (!sp) return;
@@ -768,6 +787,21 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
       await loadCurrentTabData('matching');
     } catch (err: any) {
       feedback.error(err?.message || 'خطا در ذخیره تطبیق.');
+    }
+  };
+
+  const handleRematchStaging = async () => {
+    setRematching(true);
+    try {
+      const res = await rematchSamanStagingApi(activePeriodId, fallbackErpSnapshot, activeBranchId);
+      feedback.success(
+        `تطبیق مجدد انجام شد: ${toPersianDigits(String(res.totalChecked))} ردیف بررسی، ${toPersianDigits(String(res.matchedEntitiesCount))} کالا و ${toPersianDigits(String(res.matchedSuppliersCount))} تأمین‌کننده به‌صورت خودکار منطبق شدند.`
+      );
+      await loadCurrentTabData('matching');
+    } catch (err: any) {
+      feedback.error(err?.message || 'خطا در اجرای تطبیق مجدد.');
+    } finally {
+      setRematching(false);
     }
   };
 
@@ -1539,14 +1573,26 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
       {/* ==================== TAB 2: MANUAL MATCHING QUEUE ==================== */}
       {subTab === 'matching' && (
         <div className="space-y-5">
-          <div className="rounded-2xl border border-amber-200 dark:border-amber-800/50 bg-amber-50/70 dark:bg-amber-950/30 p-4 text-xs text-amber-950 dark:text-amber-200 leading-6">
-            <strong>قاعده تطبیق قطعی:</strong> تطبیق خودکار فقط بر اساس کد حسابداری (<span className="font-mono">Item.accountId</span>، <span className="font-mono">Product.accountId</span> و <span className="font-mono">Supplier.accountingCode</span>) انجام می‌شود و هرگز صرفاً بر اساس شباهت نام، کالا یا تأمین‌کننده متصل نمی‌شود. موارد تطبیق‌نشده را در زیر به‌صورت دستی تأیید کنید.
+          <div className="rounded-2xl border border-amber-200 dark:border-amber-800/50 bg-amber-50/70 dark:bg-amber-950/30 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="text-xs text-amber-950 dark:text-amber-200 leading-6">
+              <strong>قاعده تطبیق قطعی:</strong> تطبیق خودکار برای هر دو گروه خرید <strong>کل ۱۱۲ (مواد اولیه)</strong> و <strong>کل ۱۱۴ (محصولات خریداری‌شده)</strong> با <strong>شناسنامه کالا (مدیریت کالا و انبارگردانی)</strong> بر اساس کد حسابداری (<span className="font-mono">Item.accountId</span> / <span className="font-mono">Item.code</span>) و برای تأمین‌کنندگان گروه ۶ بر اساس <span className="font-mono">Supplier.accountingCode</span> انجام می‌شود. در صورت افزودن یا اصلاح کد در شناسنامه کالا، روی دکمه تطبیق مجدد کلیک کنید.
+            </div>
+            <ErpButton
+              variant="primary"
+              size="sm"
+              className="shrink-0"
+              icon={<RefreshCw className={`w-3.5 h-3.5 ${rematching ? 'animate-spin' : ''}`} />}
+              disabled={rematching}
+              onClick={() => void handleRematchStaging()}
+            >
+              تطبیق مجدد خودکار با شناسنامه کالا
+            </ErpButton>
           </div>
 
           {/* 1. Unmatched Raw Materials (112) */}
           <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5 space-y-3">
             <h3 className="text-sm font-black text-slate-900 dark:text-slate-100">
-              مواد اولیه تطبیق‌نشده (گروه ۲ / کل ۱۱۲ ← کالاهای ERP) ({toPersianDigits(String(unmatchedGroups.rawMaterials.length))})
+              مواد اولیه تطبیق‌نشده (گروه ۲ / کل ۱۱۲ ← شناسنامه کالا) ({toPersianDigits(String(unmatchedGroups.rawMaterials.length))})
             </h3>
             {unmatchedGroups.rawMaterials.length === 0 ? (
               <div className="text-xs text-slate-500 py-4 text-center">ماده اولیه تطبیق‌نشده‌ای در Staging وجود ندارد.</div>
@@ -1566,18 +1612,14 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
                         </div>
                       </div>
                       <div className="flex items-center gap-2">
-                        <select
+                        <SearchableSelect
+                          options={itemSelectOptions}
                           value={mappingSelections[key] || ''}
-                          onChange={(e) => setMappingSelections((prev) => ({ ...prev, [key]: e.target.value }))}
-                          className="min-w-[220px] px-3 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
-                        >
-                          <option value="">انتخاب کالا / ماده اولیه ERP...</option>
-                          {periodItems.map((it) => (
-                            <option key={it.id} value={it.id}>
-                              {it.name} (کد حسابداری: {it.accountId || it.code})
-                            </option>
-                          ))}
-                        </select>
+                          onChange={(val) => setMappingSelections((prev) => ({ ...prev, [key]: val }))}
+                          placeholder="جستجو و انتخاب کالا از شناسنامه کالا..."
+                          searchPlaceholder="جستجوی فارسی نام، کد حسابداری یا کد کالا..."
+                          className="w-[280px] sm:w-[320px]"
+                        />
                         <ErpButton
                           variant="primary"
                           size="sm"
@@ -1593,10 +1635,10 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
             )}
           </div>
 
-          {/* 2. Unmatched Purchased Finished Products (114) */}
+          {/* 2. Unmatched Purchased Finished Products (114) -> شناسنامه کالا (Item) */}
           <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5 space-y-3">
             <h3 className="text-sm font-black text-slate-900 dark:text-slate-100">
-              محصولات آماده خریداری‌شده تطبیق‌نشده (گروه ۲ / کل ۱۱۴ ← محصولات ERP) ({toPersianDigits(String(unmatchedGroups.purchasedProducts.length))})
+              محصولات خریداری‌شده تطبیق‌نشده (گروه ۲ / کل ۱۱۴ ← شناسنامه کالا) ({toPersianDigits(String(unmatchedGroups.purchasedProducts.length))})
             </h3>
             {unmatchedGroups.purchasedProducts.length === 0 ? (
               <div className="text-xs text-slate-500 py-4 text-center">محصول خریداری تطبیق‌نشده‌ای وجود ندارد.</div>
@@ -1616,18 +1658,14 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
                         </div>
                       </div>
                       <div className="flex items-center gap-2">
-                        <select
+                        <SearchableSelect
+                          options={itemSelectOptions}
                           value={mappingSelections[key] || ''}
-                          onChange={(e) => setMappingSelections((prev) => ({ ...prev, [key]: e.target.value }))}
-                          className="min-w-[220px] px-3 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
-                        >
-                          <option value="">انتخاب محصول ERP...</option>
-                          {periodProducts.map((pr) => (
-                            <option key={pr.id} value={pr.id}>
-                              {pr.name} (کد حسابداری: {pr.accountId || pr.code})
-                            </option>
-                          ))}
-                        </select>
+                          onChange={(val) => setMappingSelections((prev) => ({ ...prev, [key]: val }))}
+                          placeholder="جستجو و انتخاب کالا از شناسنامه کالا..."
+                          searchPlaceholder="جستجوی فارسی نام، کد حسابداری یا کد کالا..."
+                          className="w-[280px] sm:w-[320px]"
+                        />
                         <ErpButton
                           variant="primary"
                           size="sm"
@@ -1666,18 +1704,14 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
                         </div>
                       </div>
                       <div className="flex items-center gap-2">
-                        <select
+                        <SearchableSelect
+                          options={supplierSelectOptions}
                           value={mappingSelections[key] || ''}
-                          onChange={(e) => setMappingSelections((prev) => ({ ...prev, [key]: e.target.value }))}
-                          className="min-w-[220px] px-3 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs"
-                        >
-                          <option value="">انتخاب تأمین‌کننده ERP...</option>
-                          {periodSuppliers.map((sp) => (
-                            <option key={sp.id} value={sp.id}>
-                              {sp.name} {sp.accountingCode ? `(کد: ${sp.accountingCode})` : ''}
-                            </option>
-                          ))}
-                        </select>
+                          onChange={(val) => setMappingSelections((prev) => ({ ...prev, [key]: val }))}
+                          placeholder="جستجو و انتخاب تأمین‌کننده ERP..."
+                          searchPlaceholder="جستجوی فارسی نام یا کد حسابداری تأمین‌کننده..."
+                          className="w-[280px] sm:w-[320px]"
+                        />
                         <ErpButton
                           variant="primary"
                           size="sm"
@@ -1732,7 +1766,7 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="جستجو در کالا، تأمین‌کننده (گروه ۶)، نقد و بانک (گروه ۰)، شماره سند یا شرح..."
+              placeholder="جستجو در کالا، تأمین‌کننده (گروه ۶)، نقد و بانک (گروه ۰)، بدهکاران (گروه ۱۳)، شماره سند یا شرح..."
               className="lg:col-span-2 px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs"
             />
             <select
@@ -1777,6 +1811,7 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
                   <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">نوع / کالا یا محصول</th>
                   <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">تأمین‌کننده (گروه ۶ - نام و کد حسابداری)</th>
                   <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">نقد و بانک (گروه ۰ - نام و کد حسابداری)</th>
+                  <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">بدهکاران / دریافتنی (گروه ۱۳ - نام و کد حسابداری)</th>
                   <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">مقدار / واحد</th>
                   <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">مبلغ کل / ماهیت</th>
                   <th className="px-3 py-2.5 border-b border-slate-200 dark:border-slate-800">فی خرید (Sum/Count)</th>
@@ -1787,7 +1822,7 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
                 {stagingRows.length === 0 ? (
                   <tr>
-                    <td colSpan={10} className="text-center py-8 text-slate-500">
+                    <td colSpan={11} className="text-center py-8 text-slate-500">
                       ردیف خرید مستقیمی با فیلتر انتخاب‌شده یافت نشد.
                     </td>
                   </tr>
@@ -1860,6 +1895,20 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
                           ) : (
                             <div className="text-[10px] text-slate-400">
                               بدون ردیف نقد/بانک هم‌سند
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-3 py-2">
+                          <div className="font-bold text-slate-900 dark:text-slate-100">
+                            {row.receivableName || '—'}
+                          </div>
+                          {row.receivableCode ? (
+                            <div className="text-[10px] text-violet-700 dark:text-violet-400 font-mono">
+                              کد حسابداری (گروه ۱۳): {toPersianDigits(row.receivableCode)}
+                            </div>
+                          ) : (
+                            <div className="text-[10px] text-slate-400">
+                              بدون ردیف بدهکاران هم‌سند
                             </div>
                           )}
                         </td>
@@ -2042,6 +2091,16 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
                               {p.cashBankCode ? (
                                 <span className="font-mono mr-1">
                                   (کد گروه ۰: {toPersianDigits(p.cashBankCode)})
+                                </span>
+                              ) : null}
+                            </div>
+                          )}
+                          {(p.receivableName || p.receivableCode) && (
+                            <div className="text-[10px] text-violet-700 dark:text-violet-400">
+                              بدهکاران: {p.receivableName || '—'}
+                              {p.receivableCode ? (
+                                <span className="font-mono mr-1">
+                                  (کد گروه ۱۳: {toPersianDigits(p.receivableCode)})
                                 </span>
                               ) : null}
                             </div>

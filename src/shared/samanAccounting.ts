@@ -597,6 +597,9 @@ export interface SamanStagingRow {
   cashBankTafsiliId: string | null;
   cashBankCode: string | null;
   cashBankName: string | null;
+  receivableTafsiliId: string | null;
+  receivableCode: string | null;
+  receivableName: string | null;
   matchedErpEntityType: 'item' | 'product' | null;
   matchedErpEntityId: string | null;
   matchedErpEntityName: string | null;
@@ -650,6 +653,8 @@ export interface SamanPriceProposal {
   supplierName: string | null;
   cashBankCode: string | null;
   cashBankName: string | null;
+  receivableCode: string | null;
+  receivableName: string | null;
   quantity: number;
   amountRial: number;
   unitLabel: string | null;

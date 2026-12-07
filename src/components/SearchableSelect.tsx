@@ -1,361 +1,333 @@
 /**
  * @license
  * SPDX-License-Identifier: Apache-2.0
+ *
+ * Reusable RTL Persian Searchable Combobox for ERP dropdowns (Inventory, Sales, Payroll, Saman, Sepidar).
+ * Normalizes Persian/Arabic letters (ي/ی, ك/ک, آ/ا, ة/ه), Persian/Arabic digits, and ZWNJ.
+ * Supports optional React Portal rendering (`usePortal`) and `variant="dark" | "light" | "default"`.
  */
 
-import React, { useState, useRef, useEffect, useCallback } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Search, ChevronDown, Check, X } from 'lucide-react';
-import { matchPersianString, toPersianDigits } from '../utils/persianUtils';
+import { Check, ChevronDown, Search, X } from 'lucide-react';
 
 export interface SearchableSelectOption {
   value: string;
   label: string;
+  subLabel?: string;
   searchText?: string;
+  disabled?: boolean;
 }
 
-interface SearchableSelectProps {
+export interface SearchableSelectProps {
   id?: string;
+  options: SearchableSelectOption[];
   value: string;
   onChange: (value: string) => void;
-  options: SearchableSelectOption[];
   placeholder?: string;
   searchPlaceholder?: string;
   emptyText?: string;
-  variant?: 'light' | 'dark';
-  className?: string;
   disabled?: boolean;
+  className?: string;
+  variant?: 'default' | 'light' | 'dark';
   usePortal?: boolean;
 }
 
-interface PortalCoords {
-  top?: number;
-  bottom?: number;
-  left: number;
-  width: number;
-  maxHeight: number;
+export function normalizePersianQuery(input: string): string {
+  return String(input || '')
+    .replace(/[۰-۹]/g, (c) => String(c.charCodeAt(0) - 0x06f0))
+    .replace(/[٠-٩]/g, (c) => String(c.charCodeAt(0) - 0x0660))
+    .replace(/ي/g, 'ی')
+    .replace(/ك/g, 'ک')
+    .replace(/[أإآ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/[\u200c\u200b\u200e\u200f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
 }
 
-export default function SearchableSelect({
+export const SearchableSelect: React.FC<SearchableSelectProps> = ({
   id,
+  options,
   value,
   onChange,
-  options,
   placeholder = 'انتخاب کنید...',
-  searchPlaceholder = 'جستجو در بین گزینه‌ها...',
-  emptyText = 'موردی یافت نشد.',
-  variant = 'light',
-  className = '',
+  searchPlaceholder = 'جستجوی فارسی نام یا کد حسابداری...',
+  emptyText = 'موردی با این جستجو یافت نشد.',
   disabled = false,
+  className = '',
+  variant = 'default',
   usePortal = false,
-}: SearchableSelectProps) {
-  const [isOpen, setIsOpen] = useState(false);
-  const [searchQuery, setSearchQuery] = useState('');
+}) => {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState('');
   const [activeIndex, setActiveIndex] = useState(0);
-  const [portalCoords, setPortalCoords] = useState<PortalCoords | null>(null);
-  const containerRef = useRef<HTMLDivElement>(null);
-  const buttonRef = useRef<HTMLButtonElement>(null);
-  const dropdownRef = useRef<HTMLDivElement>(null);
-  const searchInputRef = useRef<HTMLInputElement>(null);
-  const isDark = variant === 'dark';
+  const [portalStyle, setPortalStyle] = useState<React.CSSProperties>({});
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const dropdownRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
 
-  // Deduplicate options by value to prevent duplicate UI elements
-  const uniqueOptions = React.useMemo(() => {
-    const seen = new Set<string>();
+  const selectedOption = useMemo(
+    () => options.find((opt) => opt.value === value) || null,
+    [options, value]
+  );
+
+  const filteredOptions = useMemo(() => {
+    const q = normalizePersianQuery(query);
+    if (!q) return options;
+    const tokens = q.split(' ').filter(Boolean);
     return options.filter((opt) => {
-      if (!opt || opt.value === undefined || opt.value === null) return false;
-      const key = String(opt.value);
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
+      const hay = normalizePersianQuery(
+        `${opt.label} ${opt.subLabel || ''} ${opt.searchText || ''} ${opt.value}`
+      );
+      return tokens.every((tok) => hay.includes(tok));
     });
-  }, [options]);
-
-  // Find currently selected option
-  const selectedOption = uniqueOptions.find((opt) => opt.value === value);
-
-  // Filter options based on query (full Persian/Arabic/digit/ZWNJ/multi-word normalization)
-  const filteredOptions = React.useMemo(() => {
-    if (!searchQuery.trim()) return uniqueOptions;
-    return uniqueOptions.filter(
-      (opt) =>
-        matchPersianString(opt.label, searchQuery) ||
-        (opt.searchText ? matchPersianString(opt.searchText, searchQuery) : false)
-    );
-  }, [uniqueOptions, searchQuery]);
+  }, [options, query]);
 
   useEffect(() => {
     setActiveIndex(0);
-  }, [searchQuery, isOpen]);
+  }, [query, open]);
 
   useEffect(() => {
-    if (isOpen) {
-      window.setTimeout(() => {
-        searchInputRef.current?.focus();
-      }, 10);
-    }
-  }, [isOpen]);
-
-  const updatePortalPosition = useCallback(() => {
-    if (!usePortal || !buttonRef.current) return;
-    const rect = buttonRef.current.getBoundingClientRect();
-    const viewportW = window.innerWidth;
-    const viewportH = window.innerHeight;
-    const width = Math.min(Math.max(rect.width, 260), viewportW - 16);
-    let left = rect.right - width;
-    left = Math.max(8, Math.min(left, viewportW - width - 8));
-
-    const spaceBelow = viewportH - rect.bottom - 12;
-    const spaceAbove = rect.top - 12;
-    const preferredHeight = 296;
-
-    if (spaceBelow < 180 && spaceAbove > spaceBelow) {
-      setPortalCoords({
-        bottom: viewportH - rect.top + 4,
-        left,
-        width,
-        maxHeight: Math.min(preferredHeight, Math.max(140, spaceAbove)),
-      });
-    } else {
-      setPortalCoords({
-        top: rect.bottom + 4,
-        left,
-        width,
-        maxHeight: Math.min(preferredHeight, Math.max(140, spaceBelow)),
-      });
-    }
-  }, [usePortal]);
-
-  useEffect(() => {
-    if (!isOpen || !usePortal) return;
-    updatePortalPosition();
-    window.addEventListener('resize', updatePortalPosition);
-    window.addEventListener('scroll', updatePortalPosition, true);
-    return () => {
-      window.removeEventListener('resize', updatePortalPosition);
-      window.removeEventListener('scroll', updatePortalPosition, true);
-    };
-  }, [isOpen, usePortal, updatePortalPosition]);
-
-  // Handle click outside to close the dropdown (supports both inline and portal dropdowns)
-  useEffect(() => {
-    if (!isOpen) return;
-    function handleClickOutside(event: MouseEvent) {
-      const target = event.target as Node;
-      const inContainer = containerRef.current?.contains(target);
-      const inDropdown = dropdownRef.current?.contains(target);
-      if (!inContainer && !inDropdown) {
-        setIsOpen(false);
-        setSearchQuery('');
+    if (!open) return;
+    const t = setTimeout(() => inputRef.current?.focus(), 10);
+    const onOutside = (ev: MouseEvent) => {
+      const target = ev.target as Node;
+      if (
+        containerRef.current &&
+        !containerRef.current.contains(target) &&
+        (!dropdownRef.current || !dropdownRef.current.contains(target))
+      ) {
+        setOpen(false);
       }
-    }
-    document.addEventListener('mousedown', handleClickOutside);
-    return () => {
-      document.removeEventListener('mousedown', handleClickOutside);
     };
-  }, [isOpen]);
+    document.addEventListener('mousedown', onOutside);
+    return () => {
+      clearTimeout(t);
+      document.removeEventListener('mousedown', onOutside);
+    };
+  }, [open]);
 
-  const handleSelect = (val: string) => {
-    onChange(val);
-    setIsOpen(false);
-    setSearchQuery('');
+  useLayoutEffect(() => {
+    if (!open || !usePortal || !triggerRef.current) return;
+    const updatePosition = () => {
+      if (!triggerRef.current) return;
+      const rect = triggerRef.current.getBoundingClientRect();
+      const spaceBelow = window.innerHeight - rect.bottom;
+      const openUp = spaceBelow < 240 && rect.top > spaceBelow;
+      setPortalStyle({
+        position: 'fixed',
+        left: rect.left,
+        width: Math.max(rect.width, 240),
+        zIndex: 9999,
+        ...(openUp
+          ? { bottom: window.innerHeight - rect.top + 4 }
+          : { top: rect.bottom + 4 }),
+      });
+    };
+    updatePosition();
+    window.addEventListener('resize', updatePosition);
+    window.addEventListener('scroll', updatePosition, true);
+    return () => {
+      window.removeEventListener('resize', updatePosition);
+      window.removeEventListener('scroll', updatePosition, true);
+    };
+  }, [open, usePortal]);
+
+  const handleSelect = (opt: SearchableSelectOption) => {
+    if (opt.disabled) return;
+    onChange(opt.value);
+    setOpen(false);
+    setQuery('');
   };
 
-  const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+  const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === 'Escape') {
       e.preventDefault();
-      setIsOpen(false);
-      setSearchQuery('');
+      setOpen(false);
       return;
     }
     if (e.key === 'ArrowDown') {
       e.preventDefault();
-      setActiveIndex((prev) => (filteredOptions.length > 0 ? (prev + 1) % filteredOptions.length : 0));
+      setActiveIndex((prev) =>
+        filteredOptions.length > 0 ? Math.min(prev + 1, filteredOptions.length - 1) : 0
+      );
       return;
     }
     if (e.key === 'ArrowUp') {
       e.preventDefault();
-      setActiveIndex((prev) =>
-        filteredOptions.length > 0 ? (prev - 1 + filteredOptions.length) % filteredOptions.length : 0
-      );
+      setActiveIndex((prev) => Math.max(prev - 1, 0));
       return;
     }
-    if (e.key === 'Enter') {
+    if (e.key === 'Enter' && filteredOptions[activeIndex]) {
       e.preventDefault();
-      const target = filteredOptions[activeIndex] || filteredOptions[0];
-      if (target) handleSelect(target.value);
+      handleSelect(filteredOptions[activeIndex]);
     }
   };
 
-  const dropdownContent = isOpen ? (
+  const isDarkVariant = variant === 'dark';
+
+  const triggerClass = isDarkVariant
+    ? 'w-full min-h-[36px] px-3 py-1.5 rounded-xl border border-slate-700 bg-slate-900 text-xs text-right flex items-center justify-between gap-2 transition-colors text-slate-100 hover:border-rose-500 cursor-pointer'
+    : 'w-full min-h-[36px] px-3 py-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs text-right flex items-center justify-between gap-2 transition-colors hover:border-rose-400 dark:hover:border-rose-500 cursor-pointer';
+
+  const menuContainerClass = isDarkVariant
+    ? 'rounded-xl border border-slate-700 bg-slate-900 text-slate-100 shadow-2xl overflow-hidden'
+    : 'rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-xl overflow-hidden';
+
+  const dropdownMenu = (
     <div
       ref={dropdownRef}
-      dir="rtl"
-      lang="fa"
-      style={
-        usePortal && portalCoords
-          ? {
-              position: 'fixed',
-              top: portalCoords.top,
-              bottom: portalCoords.bottom,
-              left: portalCoords.left,
-              width: portalCoords.width,
-              maxHeight: portalCoords.maxHeight,
-              zIndex: 9999,
-            }
-          : undefined
+      style={usePortal ? portalStyle : undefined}
+      className={
+        usePortal
+          ? menuContainerClass
+          : `absolute right-0 left-0 mt-1 z-50 ${menuContainerClass}`
       }
-      className={`${
-        usePortal ? 'fixed' : 'absolute z-50 mt-1 w-full min-w-[220px] max-h-72'
-      } rounded-xl shadow-2xl overflow-hidden animate-fade-in flex flex-col text-right ${
-        isDark
-          ? 'bg-slate-900 border border-slate-700'
-          : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700'
-      }`}
+      dir="rtl"
     >
-      {/* Search box */}
       <div
-        className={`p-2 border-b flex items-center gap-2 shrink-0 ${
-          isDark
-            ? 'border-slate-800 bg-slate-950'
-            : 'border-slate-100 dark:border-slate-800 bg-slate-50 dark:bg-slate-950'
+        className={`p-2 border-b ${
+          isDarkVariant
+            ? 'border-slate-800 bg-slate-950/90'
+            : 'border-slate-100 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/80'
         }`}
       >
-        <Search className="h-3.5 w-3.5 flex-shrink-0 text-slate-400" />
-        <input
-          ref={searchInputRef}
-          type="text"
-          dir="rtl"
-          lang="fa"
-          placeholder={searchPlaceholder}
-          className={`w-full bg-transparent border-none text-xs outline-none py-1 focus:ring-0 font-sans text-right ${
-            isDark
-              ? 'text-slate-100 placeholder-slate-500'
-              : 'text-slate-800 dark:text-slate-100 placeholder-slate-400 dark:placeholder-slate-500'
-          }`}
-          value={searchQuery}
-          onChange={(e) => setSearchQuery(e.target.value)}
-          onKeyDown={handleSearchKeyDown}
-        />
-        {searchQuery && (
-          <button
-            type="button"
-            onClick={() => {
-              setSearchQuery('');
-              searchInputRef.current?.focus();
-            }}
-            className="p-0.5 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
-            title="پاک کردن جستجو"
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
-        )}
+        <div className="relative flex items-center">
+          <Search className="w-3.5 h-3.5 text-slate-400 absolute right-2.5 pointer-events-none" />
+          <input
+            ref={inputRef}
+            type="text"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={handleKeyDown}
+            placeholder={searchPlaceholder}
+            className={
+              isDarkVariant
+                ? 'w-full h-8 pr-8 pl-7 rounded-lg border border-slate-700 bg-slate-900 text-xs text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-rose-500/40'
+                : 'w-full h-8 pr-8 pl-7 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-rose-500/40'
+            }
+          />
+          {query && (
+            <button
+              type="button"
+              onClick={() => {
+                setQuery('');
+                inputRef.current?.focus();
+              }}
+              className="absolute left-2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+              aria-label="پاک کردن جستجو"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
       </div>
 
-      {/* Match count indicator when searching */}
-      {searchQuery.trim() !== '' && (
-        <div
-          className={`px-3 py-1 text-[10px] font-bold border-b ${
-            isDark
-              ? 'bg-slate-950/60 border-slate-800 text-slate-400'
-              : 'bg-slate-50/70 dark:bg-slate-950/60 border-slate-100 dark:border-slate-800 text-slate-500 dark:text-slate-400'
-          }`}
-        >
-          {toPersianDigits(filteredOptions.length)} نتیجه از {toPersianDigits(uniqueOptions.length)} مورد
-        </div>
-      )}
-
-      {/* List of options */}
-      <div
-        className={`overflow-y-auto flex-1 py-1 max-h-56 divide-y ${
-          isDark
-            ? 'divide-slate-800/60'
-            : 'divide-slate-50 dark:divide-slate-800/60'
-        }`}
-      >
-        {filteredOptions.length > 0 ? (
-          filteredOptions.map((opt, optIdx) => {
+      <div className="max-h-60 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/70">
+        {filteredOptions.length === 0 ? (
+          <div className="px-3 py-5 text-center text-[11px] text-slate-400">
+            {emptyText}
+          </div>
+        ) : (
+          filteredOptions.map((opt, idx) => {
             const isSelected = opt.value === value;
-            const isHighlighted = optIdx === activeIndex;
+            const isActive = idx === activeIndex;
             return (
               <button
-                key={`${opt.value}-${optIdx}`}
+                key={`${opt.value}-${idx}`}
                 type="button"
-                onMouseEnter={() => setActiveIndex(optIdx)}
-                onClick={() => handleSelect(opt.value)}
-                className={`w-full text-right px-3.5 py-2.5 text-xs font-sans flex items-center justify-between gap-2 transition-all cursor-pointer ${
-                  isDark
-                    ? isSelected
-                      ? 'bg-rose-500/20 text-rose-200 font-black'
-                      : isHighlighted
-                        ? 'bg-slate-800 text-white font-bold'
-                        : 'text-slate-200 hover:bg-slate-800 hover:text-white font-bold'
-                    : isSelected
-                      ? 'bg-rose-50 dark:bg-rose-500/20 text-rose-700 dark:text-rose-200 font-black'
-                      : isHighlighted
-                        ? 'bg-rose-50/60 dark:bg-slate-800 text-rose-950 dark:text-white font-bold'
-                        : 'text-slate-900 dark:text-slate-200 hover:bg-rose-50/50 dark:hover:bg-slate-800 hover:text-rose-950 dark:hover:text-white font-bold'
+                disabled={opt.disabled}
+                onMouseEnter={() => setActiveIndex(idx)}
+                onClick={() => handleSelect(opt)}
+                className={`w-full px-3 py-2 text-right flex items-center justify-between gap-2 text-xs transition-colors ${
+                  opt.disabled ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'
+                } ${
+                  isSelected
+                    ? isDarkVariant
+                      ? 'bg-rose-950/50 text-rose-300 font-bold'
+                      : 'bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 font-bold'
+                    : isActive
+                      ? isDarkVariant
+                        ? 'bg-slate-800 text-slate-100'
+                        : 'bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-slate-100'
+                      : isDarkVariant
+                        ? 'text-slate-200 hover:bg-slate-800/70'
+                        : 'text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800/60'
                 }`}
               >
-                <span className="whitespace-normal break-words leading-relaxed text-right">{opt.label}</span>
-                {isSelected && (
-                  <Check
-                    className={`h-3.5 w-3.5 flex-shrink-0 ${
-                      isDark ? 'text-rose-400' : 'text-rose-600 dark:text-rose-400'
-                    }`}
-                  />
-                )}
+                <div className="min-w-0 flex-1">
+                  <div className="truncate">{opt.label}</div>
+                  {opt.subLabel && (
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400 font-mono truncate mt-0.5">
+                      {opt.subLabel}
+                    </div>
+                  )}
+                </div>
+                {isSelected && <Check className="w-3.5 h-3.5 shrink-0 text-rose-600 dark:text-rose-400" />}
               </button>
             );
           })
-        ) : (
-          <div className="px-4 py-4 text-center text-xs font-sans text-slate-400">
-            {emptyText}
-          </div>
         )}
       </div>
     </div>
-  ) : null;
+  );
 
   return (
-    <div ref={containerRef} className={`relative inline-block w-full text-right ${className}`} dir="rtl" lang="fa">
+    <div ref={containerRef} className={`relative ${className}`} dir="rtl">
       <button
-        ref={buttonRef}
+        ref={triggerRef}
         id={id}
         type="button"
         disabled={disabled}
-        onClick={() => setIsOpen(!isOpen)}
-        className={`w-full flex items-center justify-between px-3 py-2 text-xs transition-all font-sans cursor-pointer outline-none ${
-          isDark
-            ? 'rounded-xl border border-slate-800 bg-slate-950 hover:border-slate-700 text-white font-bold focus:border-rose-600 focus:ring-1 focus:ring-rose-500/30'
-            : 'rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800/80 text-slate-950 dark:text-slate-100 font-bold focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500'
-        } ${
-          disabled
-            ? isDark
-              ? 'opacity-50 cursor-not-allowed bg-slate-900'
-              : 'opacity-50 cursor-not-allowed bg-slate-50 dark:bg-slate-900'
-            : ''
-        }`}
+        onClick={() => {
+          if (disabled) return;
+          setOpen((prev) => !prev);
+        }}
+        className={`${triggerClass} ${
+          disabled ? 'opacity-60 cursor-not-allowed' : ''
+        } ${open ? 'ring-2 ring-rose-500/40 border-rose-500' : ''}`}
       >
-        <span className="truncate">
-          {selectedOption ? (
-            selectedOption.label
-          ) : (
-            <span className="text-slate-400 font-normal">{placeholder}</span>
-          )}
-        </span>
-        <ChevronDown
-          className={`h-4 w-4 flex-shrink-0 mr-2 transition-transform text-slate-400 ${
-            isOpen ? 'rotate-180' : ''
+        <span
+          className={`truncate ${
+            selectedOption
+              ? isDarkVariant
+                ? 'text-slate-100 font-bold'
+                : 'text-slate-900 dark:text-slate-100 font-bold'
+              : 'text-slate-400 dark:text-slate-500'
           }`}
-        />
+        >
+          {selectedOption ? selectedOption.label : placeholder}
+        </span>
+        <span className="flex items-center gap-1 shrink-0">
+          {selectedOption && !disabled && (
+            <span
+              role="button"
+              tabIndex={-1}
+              title="پاک کردن انتخاب"
+              onClick={(e) => {
+                e.stopPropagation();
+                onChange('');
+                setQuery('');
+              }}
+              className="p-0.5 rounded hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+            >
+              <X className="w-3 h-3" />
+            </span>
+          )}
+          <ChevronDown
+            className={`w-3.5 h-3.5 text-slate-400 transition-transform ${
+              open ? 'rotate-180' : ''
+            }`}
+          />
+        </span>
       </button>
 
-      {usePortal && typeof document !== 'undefined'
-        ? dropdownContent && portalCoords
-          ? createPortal(dropdownContent, document.body)
-          : null
-        : dropdownContent}
+      {open && (usePortal && typeof document !== 'undefined' ? createPortal(dropdownMenu, document.body) : dropdownMenu)}
     </div>
   );
-}
+};
+
+export default SearchableSelect;

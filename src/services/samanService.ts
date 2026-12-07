@@ -277,6 +277,23 @@ export async function deleteSamanAgentApi(
   );
 }
 
+export async function rematchSamanStagingApi(
+  periodId: string,
+  fallbackErp?: {
+    items?: Item[];
+    products?: Product[];
+    suppliers?: Supplier[];
+    productCategories?: ProductCategory[];
+  },
+  branchId?: string
+): Promise<{ ok: true; totalChecked: number; matchedEntitiesCount: number; matchedSuppliersCount: number }> {
+  return samanFetch(
+    '/api/saman/admin/rematch',
+    { method: 'POST', body: JSON.stringify({ periodId, fallbackErp }) },
+    branchId
+  );
+}
+
 export async function runSamanTestIngestApi(
   installationId: string,
   payload: SamanIngestBatchPayload,

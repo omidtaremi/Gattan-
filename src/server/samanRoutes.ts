@@ -40,6 +40,7 @@ import {
   logSamanAudit,
   queueSamanAgentCommand,
   recordSamanAgentHeartbeat,
+  rematchSamanStagingRecords,
   rotateSamanAgentApiKey,
   saveSamanEntityMapping,
   updateSamanAgentSettings,
@@ -754,6 +755,31 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
         res.json({ ok: true, proposals });
       } catch (err: any) {
         res.status(500).json({ ok: false, error: err?.message || 'خطا در تولید پیش‌نمایش تغییر قیمت.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/saman/admin/rematch',
+    requireAuth,
+    requireBranchAccess,
+    requireSamanModuleAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = extractBranchId(req);
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const periodId = String(body.periodId || req.query.periodId || '').trim();
+        const fallbackErp =
+          body.fallbackErp && typeof body.fallbackErp === 'object' ? body.fallbackErp : undefined;
+        const result = await rematchSamanStagingRecords({
+          branchId,
+          periodId,
+          actor: req.authUser!,
+          fallbackErp,
+        });
+        res.json({ ok: true, ...result });
+      } catch (err: any) {
+        res.status(500).json({ ok: false, error: err?.message || 'خطا در اجرای تطبیق مجدد Saman.' });
       }
     }
   );
