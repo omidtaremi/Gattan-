@@ -297,15 +297,30 @@ export function mountOnlineStoreRoutes(
   // A. PUBLIC STOREFRONT ENDPOINTS (/api/shop/*)
   // ==========================================================================
 
+  const shopCatalogCache = new Map<
+    string,
+    { payload: { ok: true; mode: 'postgres' | 'local'; catalog: unknown }; expiresAt: number }
+  >();
+  const SHOP_CATALOG_CACHE_TTL_MS = 15_000;
+
   app.get('/api/shop/catalog', async (req: Request, res: Response) => {
     try {
-      res.setHeader('Cache-Control', 'no-store');
       const branchParam =
         typeof req.query.branch === 'string' && req.query.branch.trim()
           ? req.query.branch.trim()
           : undefined;
+      const cacheKey = branchParam || '__default__';
+      const now = Date.now();
+      const cached = shopCatalogCache.get(cacheKey);
+      res.setHeader('Cache-Control', 'public, max-age=15, stale-while-revalidate=45');
+      if (cached && cached.expiresAt > now) {
+        res.json(cached.payload);
+        return;
+      }
       const catalog = await buildPublicShopCatalog(branchParam);
-      res.json({ ok: true, mode: isPostgresModeActive() ? 'postgres' : 'local', catalog });
+      const payload = { ok: true as const, mode: (isPostgresModeActive() ? 'postgres' : 'local') as 'postgres' | 'local', catalog };
+      shopCatalogCache.set(cacheKey, { payload, expiresAt: now + SHOP_CATALOG_CACHE_TTL_MS });
+      res.json(payload);
     } catch (err: any) {
       res.status(500).json({ ok: false, error: err?.message || 'خطا در بارگذاری فروشگاه آنلاین' });
     }

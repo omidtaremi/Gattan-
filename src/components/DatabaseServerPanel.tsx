@@ -50,6 +50,7 @@ import {
   createAdminBranch,
   updateAdminBranch,
   deleteAdminBranch,
+  cleanupOldSessions,
 } from '../services/postgresSyncService';
 
 interface DatabaseServerPanelProps {
@@ -260,6 +261,7 @@ export default function DatabaseServerPanel({
   );
   const [auditLogs, setAuditLogs] = useState<AuditLogItem[]>([]);
   const [showLegacySql, setShowLegacySql] = useState(false);
+  const [sessionCleanupNotice, setSessionCleanupNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   // Branch Add/Edit modal state
   const [isBranchModalOpen, setIsBranchModalOpen] = useState(false);
@@ -952,7 +954,37 @@ export default function DatabaseServerPanel({
                   <span>بانک اطلاعاتی: <strong className="text-zinc-200 font-mono">{serverStatus?.databaseName}</strong> ({serverStatus?.dbVersion})</span>
                   <span>حجم دیتابیس: <strong className="text-emerald-400">{formatBytes(serverStatus?.dbSizeBytes)}</strong></span>
                   <span>مجموع رکوردها: <strong className="text-emerald-400 font-mono">{toPersianDigits(totalPgRecords)}</strong></span>
-                  <span>نشست‌های فعال: <strong className="text-sky-400 font-mono">{toPersianDigits(serverStatus?.activeSessionsCount || 1)}</strong> کاربر</span>
+                  <span>
+                    نشست‌های فعال (اعتبار ۱ روزه):{' '}
+                    <strong className="text-sky-400 font-mono">{toPersianDigits(serverStatus?.activeSessionsCount || 1)}</strong> نشست
+                    {isAdmin && (serverStatus?.activeSessionsCount || 0) > 1 && (
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={async () => {
+                          setIsBusy(true);
+                          setSessionCleanupNotice(null);
+                          try {
+                            const res = await cleanupOldSessions();
+                            if (res.ok) {
+                              setSessionCleanupNotice({
+                                type: 'success',
+                                text: `${toPersianDigits(res.removed || 0)} نشست قدیمی بسته شد. تنها نشست فعلی شما باز ماند.`,
+                              });
+                              await onRefreshStatusAndPull();
+                            } else {
+                              setSessionCleanupNotice({ type: 'error', text: res.error || 'خطا در پاکسازی نشست‌ها' });
+                            }
+                          } finally {
+                            setIsBusy(false);
+                          }
+                        }}
+                        className="mr-2 text-[10px] font-bold px-2 py-0.5 rounded-md bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 border border-sky-500/30 cursor-pointer transition-colors"
+                      >
+                        بستن نشست‌های دیگر
+                      </button>
+                    )}
+                  </span>
                   {lastPgSyncTime && (
                     <span>آخرین همگام‌سازی: <strong className="text-zinc-300">{lastPgSyncTime}</strong></span>
                   )}
@@ -963,6 +995,17 @@ export default function DatabaseServerPanel({
                 </span>
               )}
             </div>
+            {sessionCleanupNotice && (
+              <div
+                className={`text-[11px] font-bold px-3 py-1.5 rounded-lg border inline-block ${
+                  sessionCleanupNotice.type === 'success'
+                    ? 'bg-emerald-950/50 border-emerald-700/50 text-emerald-300'
+                    : 'bg-rose-950/50 border-rose-700/50 text-rose-300'
+                }`}
+              >
+                {sessionCleanupNotice.text}
+              </div>
+            )}
           </div>
 
           <div className="flex flex-wrap gap-2 shrink-0">

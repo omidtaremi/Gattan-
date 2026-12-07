@@ -8,7 +8,7 @@
  * order progress visualization. Fully isolated from ERP dark/light overrides.
  */
 
-import React, { useEffect, useMemo, useState, useCallback, useRef } from 'react';
+import React, { Suspense, lazy, useEffect, useMemo, useState, useCallback, useRef } from 'react';
 import { motion, AnimatePresence, MotionConfig } from 'motion/react';
 import {
   Truck,
@@ -80,8 +80,6 @@ import {
   updateShopCustomerProfileApi,
   validatePromoCodeApi,
 } from '../services/onlineStoreService';
-import { fetchPublicBranches } from '../services/postgresSyncService';
-import { getLocalBranches, loadDatabaseAsync } from '../db';
 import { DEFAULT_BRANCH_ID } from '../shared/branches';
 import {
   AnimatedRollingValue,
@@ -90,10 +88,17 @@ import {
   deriveEditorialTheme,
   resolveCategoryStudioArtwork,
 } from './PublicEditorialVisuals';
-import { LocationMapPicker } from './LocationMapPicker';
-import { ShopCustomerAccountModal } from './ShopCustomerAccountModal';
-import { ShopNearestBranchModal } from './ShopNearestBranchModal';
 import { OfflineStatusBanner, PWAMobileInstallBanner } from './ui/PWAInstallButton';
+
+const LocationMapPicker = lazy(() =>
+  import('./LocationMapPicker').then((m) => ({ default: m.LocationMapPicker }))
+);
+const ShopCustomerAccountModal = lazy(() =>
+  import('./ShopCustomerAccountModal').then((m) => ({ default: m.ShopCustomerAccountModal }))
+);
+const ShopNearestBranchModal = lazy(() =>
+  import('./ShopNearestBranchModal').then((m) => ({ default: m.ShopNearestBranchModal }))
+);
 import {
   StorefrontFooter,
   StorefrontHeader,
@@ -471,17 +476,21 @@ export default function PublicOnlineStore({
   // Load branches list + geo directory + existing authenticated customer session
   useEffect(() => {
     let active = true;
-    fetchPublicBranches()
-      .then((res) => {
-        if (active && Array.isArray(res) && res.length > 0) {
-          setBranches(res.map((b) => ({ id: b.id, name: b.name, slug: b.slug })));
+    fetch('/api/branches/public', { headers: { Accept: 'application/json' } })
+      .then((r) => (r.ok ? r.json() : null))
+      .then(async (data) => {
+        const res = Array.isArray(data?.branches) ? data.branches : [];
+        if (active && res.length > 0) {
+          setBranches(res.map((b: any) => ({ id: b.id, name: b.name, slug: b.slug })));
         } else if (active) {
+          const { getLocalBranches } = await import('../db');
           const local = getLocalBranches();
           setBranches(local.map((b) => ({ id: b.id, name: b.name, slug: b.slug })));
         }
       })
-      .catch(() => {
+      .catch(async () => {
         if (active) {
+          const { getLocalBranches } = await import('../db');
           const local = getLocalBranches();
           setBranches(local.map((b) => ({ id: b.id, name: b.name, slug: b.slug })));
         }
@@ -574,6 +583,7 @@ export default function PublicOnlineStore({
 
       if (resp.mode === 'local' && finalCatalog.products.length === 0) {
         try {
+          const { loadDatabaseAsync } = await import('../db');
           const localDb = await loadDatabaseAsync(selectedBranch || DEFAULT_BRANCH_ID);
           const erpData = {
             periods: localDb.periods || [],
@@ -2620,23 +2630,31 @@ export default function PublicOnlineStore({
                                   </button>
                                 </div>
 
-                                <LocationMapPicker
-                                  theme="editorial"
-                                  lat={customerLat}
-                                  lng={customerLng}
-                                  activeBranchCoords={activeBranchCoords}
-                                  maxRadiusKm={catalog.settings.deliveryMaxRadiusKm}
-                                  heightClass="h-64 sm:h-72"
-                                  helperText="روی نقشه بزنید یا پین را بکشید؛ هزینه ارسال پیک بر اساس فاصله واقعی از شعبه به‌صورت خودکار محاسبه می‌شود."
-                                  onSelect={({ lat, lng, address }) => {
-                                    setSelectedSavedAddrId('');
-                                    setCustomerLat(lat);
-                                    setCustomerLng(lng);
-                                    if (address && address.trim().length > 4) {
-                                      setDeliveryAddress(address.trim());
-                                    }
-                                  }}
-                                />
+                                <Suspense
+                                  fallback={
+                                    <div className="h-64 sm:h-72 rounded-2xl border border-[#DFD2BE] bg-[#F5EFE6] flex items-center justify-center text-xs text-[#6E5643]">
+                                      در حال بارگذاری نقشه انتخاب موقعیت...
+                                    </div>
+                                  }
+                                >
+                                  <LocationMapPicker
+                                    theme="editorial"
+                                    lat={customerLat}
+                                    lng={customerLng}
+                                    activeBranchCoords={activeBranchCoords}
+                                    maxRadiusKm={catalog.settings.deliveryMaxRadiusKm}
+                                    heightClass="h-64 sm:h-72"
+                                    helperText="روی نقشه بزنید یا پین را بکشید؛ هزینه ارسال پیک بر اساس فاصله واقعی از شعبه به‌صورت خودکار محاسبه می‌شود."
+                                    onSelect={({ lat, lng, address }) => {
+                                      setSelectedSavedAddrId('');
+                                      setCustomerLat(lat);
+                                      setCustomerLng(lng);
+                                      if (address && address.trim().length > 4) {
+                                        setDeliveryAddress(address.trim());
+                                      }
+                                    }}
+                                  />
+                                </Suspense>
                               </div>
 
                               {/* Automatic Delivery Fee Calculation Card */}
@@ -3195,61 +3213,69 @@ export default function PublicOnlineStore({
         />
 
         {/* ================= CUSTOMER SMS OTP LOGIN & ACCOUNT MODAL ================= */}
-        <ShopCustomerAccountModal
-          open={authModalOpen}
-          onClose={() => {
-            setAuthModalOpen(false);
-            setPendingCheckoutAfterAuth(false);
-          }}
-          customer={customer}
-          branchId={catalog?.branchId}
-          currencyMode={currencyMode}
-          reasonBanner={authReasonBanner}
-          activeBranchCoords={activeBranchCoords}
-          onAuthChange={handleCustomerAuthChange}
-          onSelectAddressForCheckout={(addr) => {
-            handleApplySavedAddress(addr);
-            setAuthModalOpen(false);
-          }}
-          onTrackOrder={(ord) => {
-            setTrackedOrder({
-              ...ord,
-              customerMobileMasked: ord.customerMobile,
-            });
-            setTrackCode(ord.publicOrderCode);
-            setAuthModalOpen(false);
-            navigateTo('track');
-          }}
-        />
+        {authModalOpen && (
+          <Suspense fallback={null}>
+            <ShopCustomerAccountModal
+              open={authModalOpen}
+              onClose={() => {
+                setAuthModalOpen(false);
+                setPendingCheckoutAfterAuth(false);
+              }}
+              customer={customer}
+              branchId={catalog?.branchId}
+              currencyMode={currencyMode}
+              reasonBanner={authReasonBanner}
+              activeBranchCoords={activeBranchCoords}
+              onAuthChange={handleCustomerAuthChange}
+              onSelectAddressForCheckout={(addr) => {
+                handleApplySavedAddress(addr);
+                setAuthModalOpen(false);
+              }}
+              onTrackOrder={(ord) => {
+                setTrackedOrder({
+                  ...ord,
+                  customerMobileMasked: ord.customerMobile,
+                });
+                setTrackCode(ord.publicOrderCode);
+                setAuthModalOpen(false);
+                navigateTo('track');
+              }}
+            />
+          </Suspense>
+        )}
 
         {/* ================= NEAREST BRANCH LOCATOR MODAL ================= */}
-        <ShopNearestBranchModal
-          open={nearestBranchModalOpen}
-          onClose={() => setNearestBranchModalOpen(false)}
-          branchesGeo={branchesGeo}
-          activeBranchId={catalog?.branchId}
-          initialLat={customerLat}
-          initialLng={customerLng}
-          onSelectBranch={({ branch, customerLat: lat, customerLng: lng, customerAddress }) => {
-            const nextSlug = branch.slug || branch.id;
-            if (branch.id !== catalog?.branchId) {
-              setSelectedBranch(nextSlug);
-              setCart([]);
-              if (typeof window !== 'undefined' && view === 'shop') {
-                window.history.pushState({}, '', `/?branch=${encodeURIComponent(nextSlug)}`);
-              }
-            }
-            if (isValidGeoCoord(lat, lng)) {
-              setCustomerLat(lat);
-              setCustomerLng(lng);
-              setSelectedSavedAddrId('');
-            }
-            if (customerAddress && customerAddress.trim().length > 4) {
-              setDeliveryAddress((prev) => prev || customerAddress.trim());
-            }
-            setNearestBranchModalOpen(false);
-          }}
-        />
+        {nearestBranchModalOpen && (
+          <Suspense fallback={null}>
+            <ShopNearestBranchModal
+              open={nearestBranchModalOpen}
+              onClose={() => setNearestBranchModalOpen(false)}
+              branchesGeo={branchesGeo}
+              activeBranchId={catalog?.branchId}
+              initialLat={customerLat}
+              initialLng={customerLng}
+              onSelectBranch={({ branch, customerLat: lat, customerLng: lng, customerAddress }) => {
+                const nextSlug = branch.slug || branch.id;
+                if (branch.id !== catalog?.branchId) {
+                  setSelectedBranch(nextSlug);
+                  setCart([]);
+                  if (typeof window !== 'undefined' && view === 'shop') {
+                    window.history.pushState({}, '', `/?branch=${encodeURIComponent(nextSlug)}`);
+                  }
+                }
+                if (isValidGeoCoord(lat, lng)) {
+                  setCustomerLat(lat);
+                  setCustomerLng(lng);
+                  setSelectedSavedAddrId('');
+                }
+                if (customerAddress && customerAddress.trim().length > 4) {
+                  setDeliveryAddress((prev) => prev || customerAddress.trim());
+                }
+                setNearestBranchModalOpen(false);
+              }}
+            />
+          </Suspense>
+        )}
         {cart.length === 0 && (
           <PWAMobileInstallBanner
             variant="editorial"

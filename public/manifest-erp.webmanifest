@@ -7,7 +7,7 @@
   "scope": "/erp",
   "display": "standalone",
   "display_override": ["standalone", "minimal-ui"],
-  "orientation": "portrait-primary",
+  "orientation": "any",
   "prefer_related_applications": false,
   "categories": ["business", "productivity"],
   "theme_color": "#493126",
@@ -32,6 +32,20 @@
       "sizes": "512x512",
       "type": "image/png",
       "purpose": "maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "ورود سریع به پنل ERP",
+      "short_name": "پنل ERP",
+      "url": "/erp",
+      "icons": [
+        {
+          "src": "/pwa-192x192.png",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
     }
   ]
 }

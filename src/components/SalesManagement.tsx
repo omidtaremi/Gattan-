@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.5
  */
 
-import React, { useState, useMemo, useEffect, useRef } from 'react';
+import React, { Suspense, lazy, useState, useMemo, useEffect, useRef } from 'react';
 import { 
   AppDatabase, Product, ProductCategory, Department, SalesPeriod, ProductSale, SalesTransaction, PackagingType,
   Item, ProductSupplyType, ProductConsumerPriceBatch
@@ -18,9 +18,7 @@ import {
   Printer, Save, TrendingUp, TrendingDown, Layers, BarChart3, PieChart, Info, DollarSign, Download,
   Calendar, Sparkles, RefreshCw, Upload, Clock, Check, CheckSquare, X, Package, Box, Barcode as BarcodeIcon, Scale, Copy, ShoppingBag, Tag, ArrowRight, Link2, GitMerge
 } from 'lucide-react';
-import * as XLSX from 'xlsx';
 import SearchableSelect from './SearchableSelect';
-import SalesAnalysisDashboard from './SalesAnalysisDashboard';
 import { BarcodeManagement } from './BarcodeManagement';
 import { ProductDuplicateAuditModal, type ProductDuplicateAuditMergeResult } from './ProductDuplicateAuditModal';
 import { detectDuplicateProducts, type ProductMergeSummary } from '../utils/productDuplicateEngine';
@@ -57,6 +55,8 @@ import {
   pickRowField,
   hasRowHeader,
 } from '../utils/tableIoUtils';
+
+const SalesAnalysisDashboard = lazy(() => import('./SalesAnalysisDashboard'));
 
 interface SalesManagementProps {
   db: AppDatabase;
@@ -1108,8 +1108,9 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId }: Sale
     setAdvancedImportStatus({ type: 'idle', message: 'در حال پردازش و استخراج داده‌ها...' });
 
     const reader1 = new FileReader();
-    reader1.onload = (e1) => {
+    reader1.onload = async (e1) => {
       try {
+        const XLSX = await import('xlsx');
         const data1 = new Uint8Array(e1.target?.result as ArrayBuffer);
         const wb1 = XLSX.read(data1, { type: 'array' });
         const ws1 = wb1.Sheets[wb1.SheetNames[0]];
@@ -2682,6 +2683,7 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId }: Sale
           };
         });
       } else {
+        const XLSX = await import('xlsx');
         const workbook = XLSX.read(buffer, { type: 'array' });
         const firstSheetName = workbook.SheetNames[0];
         if (!firstSheetName) {
@@ -3038,6 +3040,7 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId }: Sale
           };
         });
       } else {
+        const XLSX = await import('xlsx');
         const workbook = XLSX.read(buffer, { type: 'array' });
         const firstSheetName = workbook.SheetNames[0];
         if (!firstSheetName) {
@@ -6537,21 +6540,30 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId }: Sale
           )}
 
       {activeTab === 'analysis' && (
-        <SalesAnalysisDashboard 
-          db={db}
-          onUpdateDb={onUpdateDb}
-          activePeriodId={activePeriodId}
-          products={products}
-          categories={categories}
-          productMap={productMap}
-          initialSelectedMonth={selectedSalesMonth}
-          selectedMonth={selectedSalesMonth}
-          onMonthChange={(m) => {
-            if (m !== 'ALL') setSelectedSalesMonth(m);
-          }}
-          selectedYear={selectedSalesYear}
-          onNavigateToCategories={() => setActiveTab('categories')}
-        />
+        <Suspense
+          fallback={
+            <div className="flex items-center justify-center gap-3 py-16 rounded-2xl bg-slate-900/60 border border-slate-800 text-slate-300 text-sm font-medium" dir="rtl">
+              <span className="h-5 w-5 rounded-full border-2 border-indigo-400/30 border-t-indigo-400 animate-spin" />
+              <span>در حال بارگذاری داشبورد تحلیل فروش...</span>
+            </div>
+          }
+        >
+          <SalesAnalysisDashboard 
+            db={db}
+            onUpdateDb={onUpdateDb}
+            activePeriodId={activePeriodId}
+            products={products}
+            categories={categories}
+            productMap={productMap}
+            initialSelectedMonth={selectedSalesMonth}
+            selectedMonth={selectedSalesMonth}
+            onMonthChange={(m) => {
+              if (m !== 'ALL') setSelectedSalesMonth(m);
+            }}
+            selectedYear={selectedSalesYear}
+            onNavigateToCategories={() => setActiveTab('categories')}
+          />
+        </Suspense>
       )}
 
       {activeTab === 'shelf_tags' && (

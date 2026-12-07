@@ -4,7 +4,6 @@
  */
 
 import React, { useState, useMemo, useRef } from 'react';
-import * as XLSX from 'xlsx';
 import { 
   AppDatabase, Item, ItemCategory, Supplier, PurchaseInvoice, 
   StockCountAudit, StockCount, StockCountUnitMode, PurchaseInvoiceItem, UnitOfMeasurement 
@@ -1633,11 +1632,12 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId }: ItemM
     if (!file) return;
 
     const reader = new FileReader();
-    reader.onload = (event) => {
+    reader.onload = async (event) => {
       try {
         const buffer = event.target?.result as ArrayBuffer;
         if (!buffer) return;
 
+        const XLSX = await import('xlsx');
         const data = new Uint8Array(buffer);
         const workbook = XLSX.read(data, { type: 'array' });
         const worksheet = workbook.Sheets[workbook.SheetNames[0]];
@@ -1993,11 +1993,12 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId }: ItemM
     if (!file) return;
 
     const reader = new FileReader();
-    reader.onload = (event) => {
+    reader.onload = async (event) => {
       try {
         const buffer = event.target?.result as ArrayBuffer;
         if (!buffer) return;
 
+        const XLSX = await import('xlsx');
         const data = new Uint8Array(buffer);
         const workbook = XLSX.read(data, { type: 'array' });
         const worksheet = workbook.Sheets[workbook.SheetNames[0]];
@@ -3045,11 +3046,12 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId }: ItemM
   };
 
   // Export XLSX: native Excel workbook with aggregated values per item
-  const exportAuditsXLSX = () => {
+  const exportAuditsXLSX = async () => {
     if (aggregatedCounts.length === 0) {
       alert('هیچ اطلاعات شمارشی جهت خروجی اکسل در این دوره یافت نشد.');
       return;
     }
+    const XLSX = await import('xlsx');
     const wb = XLSX.utils.book_new();
     const data = aggregatedCounts.map((agg, idx) => {
       const itemObj = agg.itemObj || { code: '-', accountId: '-', name: 'ناشناخته', price: 0, packageType: '-', unit: 'عدد', categoryId: '', warehouse: 'انبار اصلی' };
@@ -3087,7 +3089,8 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId }: ItemM
   const auditFileInputRef = React.useRef<HTMLInputElement | null>(null);
 
   // Export Stock Count Template for Excel
-  const exportStockCountTemplateXLSX = () => {
+  const exportStockCountTemplateXLSX = async () => {
+    const XLSX = await import('xlsx');
     const wb = XLSX.utils.book_new();
     const periodItems = db.items.filter(i => i.periodId === activePeriodId && i.isActive !== false);
     const data = periodItems.map((item, idx) => ({
@@ -3128,11 +3131,12 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId }: ItemM
     }
 
     const reader = new FileReader();
-    reader.onload = (event) => {
+    reader.onload = async (event) => {
       const buffer = event.target?.result as ArrayBuffer;
       if (!buffer) return;
 
       try {
+        const XLSX = await import('xlsx');
         const wb = XLSX.read(buffer, { type: 'array' });
         const sheetName = wb.SheetNames[0];
         if (!sheetName) {

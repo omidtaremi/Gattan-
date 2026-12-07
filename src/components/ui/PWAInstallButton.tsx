@@ -5,9 +5,12 @@
 
 import React, { useEffect, useState } from 'react';
 import {
+  Check,
+  Copy,
   Download,
   MoreVertical,
   PlusSquare,
+  RefreshCw,
   Share,
   ShieldAlert,
   Smartphone,
@@ -113,9 +116,21 @@ const InstallGuideModal: React.FC<InstallGuideModalProps> = ({
   isInAppBrowser,
   isSecureContext,
 }) => {
+  const [copiedUrl, setCopiedUrl] = useState(false);
+
   if (!open) return null;
 
   const isEditorial = variant === 'editorial';
+
+  const handleCopyUrl = async () => {
+    try {
+      await navigator.clipboard.writeText(window.location.href);
+      setCopiedUrl(true);
+      setTimeout(() => setCopiedUrl(false), 2500);
+    } catch {
+      // ignore clipboard errors on restricted contexts
+    }
+  };
 
   return (
     <div
@@ -155,7 +170,7 @@ const InstallGuideModal: React.FC<InstallGuideModalProps> = ({
                   isEditorial ? 'text-[#7A614E]' : 'text-slate-500 dark:text-zinc-400'
                 }`}
               >
-                نصب مستقل و تمام‌صفحه به‌صورت اپلیکیشن (بدون نوار مرورگر)
+                نصب مستقل و تمام‌صفحه به‌صورت اپلیکیشن (بدون نوار مرورگر و بدون آیکون کروم)
               </p>
             </div>
           </div>
@@ -171,12 +186,22 @@ const InstallGuideModal: React.FC<InstallGuideModalProps> = ({
 
         {/* In-app browser notice (Telegram / Instagram / WhatsApp) */}
         {isInAppBrowser && (
-          <div className="rounded-xl p-3 bg-amber-500/12 border border-amber-500/30 text-amber-900 dark:text-amber-200 text-xs leading-relaxed flex items-start gap-2">
-            <ShieldAlert className="h-4 w-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
-            <span>
-              شما صفحه را درون مرورگر داخلی پیام‌رسان باز کرده‌اید. برای نصب اپلیکیشن، ابتدا گزینه{' '}
-              <strong>{mode === 'ios' ? 'Open in Safari' : 'Open in Chrome'}</strong> را از منوی بالا انتخاب کنید.
-            </span>
+          <div className="rounded-xl p-3 bg-amber-500/12 border border-amber-500/30 text-amber-900 dark:text-amber-200 text-xs leading-relaxed space-y-2">
+            <div className="flex items-start gap-2">
+              <ShieldAlert className="h-4 w-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+              <span>
+                شما صفحه را درون مرورگر داخلی پیام‌رسان باز کرده‌اید. برای نصب به‌صورت اپلیکیشن مستقل، ابتدا گزینه{' '}
+                <strong>{mode === 'ios' ? 'Open in Safari' : 'Open in Chrome'}</strong> را انتخاب کنید یا لینک زیر را در مرورگر اصلی باز نمایید.
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={handleCopyUrl}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-bold text-[11px] cursor-pointer"
+            >
+              {copiedUrl ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+              <span>{copiedUrl ? 'لینک کپی شد' : 'کپی لینک برای باز کردن در مرورگر'}</span>
+            </button>
           </div>
         )}
 
@@ -185,7 +210,7 @@ const InstallGuideModal: React.FC<InstallGuideModalProps> = ({
           <div className="rounded-xl p-3 bg-sky-500/10 border border-sky-500/25 text-sky-900 dark:text-sky-200 text-xs leading-relaxed flex items-start gap-2">
             <ShieldAlert className="h-4 w-4 shrink-0 mt-0.5 text-sky-600 dark:text-sky-400" />
             <span>
-              برای نصب مستقیم یک‌کلیکی در اندروید، آدرس سرور باید با <strong>HTTPS</strong> باز شود. در حالت فعلی نیز می‌توانید از منوی مرورگر گزینه <strong>Add to Home screen</strong> را بزنید.
+              برای نصب واقعی به‌صورت اپلیکیشن (WebAPK) در اندروید، آدرس سرور باید حتماً با <strong>HTTPS</strong> باز شود؛ روی HTTP مرورگر فقط میانبر کروم می‌سازد.
             </span>
           </div>
         )}
@@ -263,56 +288,75 @@ const InstallGuideModal: React.FC<InstallGuideModalProps> = ({
             </ol>
           </div>
         ) : (
-          <ol className="space-y-2.5 text-xs leading-relaxed">
-            <li
-              className={`flex items-start gap-2.5 p-2.5 rounded-xl border ${
-                isEditorial
-                  ? 'bg-[#F7F1E8] border-[#E7D9C6]'
-                  : 'bg-slate-50 dark:bg-zinc-800/60 border-slate-200/80 dark:border-zinc-800'
-              }`}
-            >
-              <span className="h-6 w-6 rounded-lg bg-emerald-600 text-white font-black flex items-center justify-center shrink-0 text-[11px]">
-                ۱
-              </span>
-              <div className="flex-1">
-                در گوشه بالای مرورگر <strong>Chrome</strong> (یا Samsung Internet)، روی منوی سه‌نقطه{' '}
-                <span className="inline-flex items-center justify-center px-1 py-0.5 rounded-md bg-slate-500/15 font-bold mx-0.5 align-middle">
-                  <MoreVertical className="h-3.5 w-3.5" />
-                </span>{' '}
-                بزنید.
-              </div>
-            </li>
+          <div className="space-y-2.5">
+            <ol className="space-y-2.5 text-xs leading-relaxed">
+              <li
+                className={`flex items-start gap-2.5 p-2.5 rounded-xl border ${
+                  isEditorial
+                    ? 'bg-[#F7F1E8] border-[#E7D9C6]'
+                    : 'bg-slate-50 dark:bg-zinc-800/60 border-slate-200/80 dark:border-zinc-800'
+                }`}
+              >
+                <span className="h-6 w-6 rounded-lg bg-emerald-600 text-white font-black flex items-center justify-center shrink-0 text-[11px]">
+                  ۱
+                </span>
+                <div className="flex-1">
+                  در گوشه بالای مرورگر <strong>Chrome</strong> (یا Samsung Internet)، روی منوی سه‌نقطه{' '}
+                  <span className="inline-flex items-center justify-center px-1 py-0.5 rounded-md bg-slate-500/15 font-bold mx-0.5 align-middle">
+                    <MoreVertical className="h-3.5 w-3.5" />
+                  </span>{' '}
+                  بزنید.
+                </div>
+              </li>
 
-            <li
-              className={`flex items-start gap-2.5 p-2.5 rounded-xl border ${
-                isEditorial
-                  ? 'bg-[#F7F1E8] border-[#E7D9C6]'
-                  : 'bg-slate-50 dark:bg-zinc-800/60 border-slate-200/80 dark:border-zinc-800'
-              }`}
-            >
-              <span className="h-6 w-6 rounded-lg bg-emerald-600 text-white font-black flex items-center justify-center shrink-0 text-[11px]">
-                ۲
-              </span>
-              <div className="flex-1">
-                گزینه <strong>نصب برنامه (Install app)</strong> را انتخاب کنید (در صورت نمایش گزینه میانبر، حتماً بخش <strong>Install</strong> را بزنید تا به‌صورت اپلیکیشن مستقل نصب شود).
-              </div>
-            </li>
+              <li
+                className={`flex items-start gap-2.5 p-2.5 rounded-xl border ${
+                  isEditorial
+                    ? 'bg-[#F7F1E8] border-[#E7D9C6]'
+                    : 'bg-slate-50 dark:bg-zinc-800/60 border-slate-200/80 dark:border-zinc-800'
+                }`}
+              >
+                <span className="h-6 w-6 rounded-lg bg-emerald-600 text-white font-black flex items-center justify-center shrink-0 text-[11px]">
+                  ۲
+                </span>
+                <div className="flex-1">
+                  گزینه <strong>Add to Home screen / نصب برنامه</strong> را بزنید و در پنجره بازشده حتماً گزینه{' '}
+                  <strong className="text-emerald-600 dark:text-emerald-400">Install (نصب برنامه)</strong> را انتخاب کنید، <strong>نه</strong> «Create shortcut (ایجاد میانبر)».
+                </div>
+              </li>
 
-            <li
-              className={`flex items-start gap-2.5 p-2.5 rounded-xl border ${
-                isEditorial
-                  ? 'bg-[#F7F1E8] border-[#E7D9C6]'
-                  : 'bg-slate-50 dark:bg-zinc-800/60 border-slate-200/80 dark:border-zinc-800'
-              }`}
-            >
-              <span className="h-6 w-6 rounded-lg bg-emerald-600 text-white font-black flex items-center justify-center shrink-0 text-[11px]">
-                ۳
-              </span>
-              <div className="flex-1">
-                روی <strong>Install / نصب</strong> بزنید تا اپلیکیشن <strong>{appName}</strong> در لیست برنامه‌های گوشی اندروید شما نصب شود.
+              <li
+                className={`flex items-start gap-2.5 p-2.5 rounded-xl border ${
+                  isEditorial
+                    ? 'bg-[#F7F1E8] border-[#E7D9C6]'
+                    : 'bg-slate-50 dark:bg-zinc-800/60 border-slate-200/80 dark:border-zinc-800'
+                }`}
+              >
+                <span className="h-6 w-6 rounded-lg bg-emerald-600 text-white font-black flex items-center justify-center shrink-0 text-[11px]">
+                  ۳
+                </span>
+                <div className="flex-1">
+                  روی <strong>Install / نصب</strong> بزنید تا بسته اپلیکیشن <strong>{appName}</strong> به‌صورت برنامه مستقل در لیست اپلیکیشن‌های گوشی اندروید نصب شود.
+                </div>
+              </li>
+            </ol>
+
+            {isSecureContext && (
+              <div className="rounded-xl p-2.5 bg-emerald-500/10 border border-emerald-500/25 text-[11px] leading-relaxed text-emerald-900 dark:text-emerald-200 space-y-2">
+                <p>
+                  اگر مرورگر در لحظه اول فقط گزینه «ایجاد میانبر» را نشان داد، یک بار صفحه را بازخوانی کنید (برای ساخت بسته نصبی مستقل اندروید، دسترسی Chrome به سرویس Google Play لازم است).
+                </p>
+                <button
+                  type="button"
+                  onClick={() => window.location.reload()}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[11px] cursor-pointer"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  <span>بارگذاری مجدد برای فعال‌سازی نصب مستقیم</span>
+                </button>
               </div>
-            </li>
-          </ol>
+            )}
+          </div>
         )}
 
         <button
@@ -556,5 +600,52 @@ export const PWAMobileInstallBanner: React.FC<PWAMobileInstallBannerProps> = ({
         isSecureContext={isSecureContext}
       />
     </>
+  );
+};
+
+export const PWAUpdateToast: React.FC = () => {
+  const [updateAvailable, setUpdateAvailable] = useState(false);
+
+  useEffect(() => {
+    const onReady = () => setUpdateAvailable(true);
+    window.addEventListener('gatan-pwa-update-ready', onReady);
+    return () => window.removeEventListener('gatan-pwa-update-ready', onReady);
+  }, []);
+
+  if (!updateAvailable) return null;
+
+  const handleApplyUpdate = () => {
+    const fn = (window as unknown as { __gatanApplySwUpdate?: (reloadPage?: boolean) => Promise<void> })
+      .__gatanApplySwUpdate;
+    if (typeof fn === 'function') {
+      void fn(true);
+    } else {
+      window.location.reload();
+    }
+  };
+
+  return (
+    <div
+      dir="rtl"
+      className="fixed bottom-4 left-4 z-[60] max-w-xs rounded-2xl bg-zinc-900/95 text-white border border-emerald-500/40 shadow-2xl p-3 flex items-center gap-2.5 backdrop-blur-md"
+    >
+      <RefreshCw className="h-4 w-4 text-emerald-400 shrink-0" />
+      <span className="text-xs font-bold leading-snug flex-1">نسخه جدید سامانه آماده نصب است</span>
+      <button
+        type="button"
+        onClick={handleApplyUpdate}
+        className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-black cursor-pointer shrink-0"
+      >
+        به‌روزرسانی
+      </button>
+      <button
+        type="button"
+        onClick={() => setUpdateAvailable(false)}
+        aria-label="بستن"
+        className="text-zinc-400 hover:text-white cursor-pointer"
+      >
+        <X className="h-3.5 w-3.5" />
+      </button>
+    </div>
   );
 };

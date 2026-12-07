@@ -8,8 +8,15 @@ import './index.css';
 // Capture browser beforeinstallprompt immediately before React mounts
 initPwaInstallCapture();
 
-// Register Progressive Web App Service Worker for offline shell & instant reloads
-registerSW({ immediate: true });
+// Register Progressive Web App Service Worker without mid-session forced reloads
+const applySwUpdate = registerSW({
+  immediate: true,
+  onNeedRefresh() {
+    (window as unknown as { __gatanApplySwUpdate?: (reloadPage?: boolean) => Promise<void> }).__gatanApplySwUpdate =
+      applySwUpdate;
+    window.dispatchEvent(new CustomEvent('gatan-pwa-update-ready'));
+  },
+});
 
 // Global handler to gracefully swallow benign AbortErrors (from canceled/timed-out fetches)
 window.addEventListener('unhandledrejection', (event) => {

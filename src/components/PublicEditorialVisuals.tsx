@@ -9,11 +9,11 @@
 
 import React, { useRef } from 'react';
 import { AnimatePresence, motion, useScroll, useTransform } from 'motion/react';
-import defaultShopHero from '../assets/images/gatan_shop_hero_artisan_1795994291684.jpg';
-import defaultMenuCover from '../assets/images/gatan_cafe_menu_cover_1795330536825.jpg';
-import craftBreadPhoto from '../assets/images/gatan_craft_bread_story_1795994292305.jpg';
-import pastryShowcasePhoto from '../assets/images/gatan_pastry_showcase_1795994292488.jpg';
-import coffeeBarPhoto from '../assets/images/gatan_coffee_bar_craft_1795994293781.jpg';
+import defaultShopHero from '../assets/images/gatan_shop_hero_artisan_1795994291684.webp';
+import defaultMenuCover from '../assets/images/gatan_cafe_menu_cover_1795330536825.webp';
+import craftBreadPhoto from '../assets/images/gatan_craft_bread_story_1795994292305.webp';
+import pastryShowcasePhoto from '../assets/images/gatan_pastry_showcase_1795994292488.webp';
+import coffeeBarPhoto from '../assets/images/gatan_coffee_bar_craft_1795994293781.webp';
 import type { FulfillmentType, OnlineOrderStatus } from '../shared/onlineStore';
 
 export const STITCH_PHOTO_URLS = {

@@ -27,7 +27,6 @@ import {
   Wallet,
   X,
 } from 'lucide-react';
-import * as XLSX from 'xlsx';
 import {
   COURIER_AVAILABILITY_LABELS,
   COURIER_EMPLOYMENT_LABELS,
@@ -349,7 +348,8 @@ export const CourierManagementPanel: React.FC<CourierManagementPanelProps> = ({
     }
   };
 
-  const handleExportDeliveriesExcel = () => {
+  const handleExportDeliveriesExcel = async () => {
+    const XLSX = await import('xlsx');
     const rows = filteredDeliveries.map((d) => ({
       'کد سفارش': d.publicOrderCode,
       'نام پیک': d.courierName || 'تعیین‌نشده',
@@ -371,7 +371,8 @@ export const CourierManagementPanel: React.FC<CourierManagementPanelProps> = ({
     XLSX.writeFile(wb, `gatan-couriers-deliveries-${new Date().toISOString().slice(0, 10)}.xlsx`);
   };
 
-  const handleExportSettlementsExcel = () => {
+  const handleExportSettlementsExcel = async () => {
+    const XLSX = await import('xlsx');
     const rows = settlements.map((s) => ({
       'شناسه سند': s.id,
       'نام پیک': s.courierName,

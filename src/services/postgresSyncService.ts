@@ -421,15 +421,21 @@ export async function logoutFromPostgres(): Promise<void> {
 }
 
 export async function fetchCurrentUser(): Promise<User | null> {
-  const token = getAuthToken();
-  if (!token) return null;
+  const requestToken = getAuthToken();
+  if (!requestToken) return null;
   try {
     const res = await fetch('/api/auth/me', {
       method: 'GET',
-      headers: authHeaders(),
+      headers: {
+        ...authHeaders(),
+        Authorization: `Bearer ${requestToken}`,
+      },
     });
     if (!res.ok) {
-      if (res.status === 401) clearAuthToken();
+      // Only clear stored token if it is still the same expired token that triggered 401
+      if (res.status === 401 && getAuthToken() === requestToken) {
+        clearAuthToken();
+      }
       return null;
     }
     const data = await res.json();
@@ -440,6 +446,27 @@ export async function fetchCurrentUser(): Promise<User | null> {
   } catch {
     // Network unreachable (offline mode): fall back to cached session user so work continues uninterrupted
     return getCachedAuthUser();
+  }
+}
+
+export async function cleanupOldSessions(): Promise<{
+  ok: boolean;
+  removed?: number;
+  remaining?: number;
+  error?: string;
+}> {
+  try {
+    const res = await fetch('/api/auth/sessions/cleanup', {
+      method: 'POST',
+      headers: authHeaders(),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.ok) {
+      return { ok: false, error: data.error || 'خطا در پاکسازی نشست‌های قدیمی' };
+    }
+    return { ok: true, removed: data.removed ?? 0, remaining: data.remaining ?? 1 };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'خطا در ارتباط با سرور' };
   }
 }
 

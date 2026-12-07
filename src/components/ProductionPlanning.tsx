@@ -9,7 +9,6 @@ import {
 } from 'lucide-react';
 import { AppDatabase, Product, ProductionOven, ProductionTray, ProductTrayAssignment, ProductionPlanningSettings, ProductionPlanningOrder, ProductionRackDefinition, User } from '../types';
 import { toPersianDigits, formatWithCommas, getTodayJalali, printElement, getDefaultYearMonthFromPeriod } from '../utils/persianUtils';
-import * as XLSX from 'xlsx';
 import { getPeriodProductionSettings, setPeriodProductionSettings } from '../utils/periodIsolation';
 import { nextSimpleId, createSimpleIdGenerator } from '../utils/simpleId';
 import {
@@ -240,8 +239,9 @@ export default function ProductionPlanning({
   const [printSubSelection, setPrintSubSelection] = useState<string>('kneading');
 
   // Export current day's orders to Excel
-  const handleExportPlanningExcel = () => {
+  const handleExportPlanningExcel = async () => {
     try {
+      const XLSX = await import('xlsx');
       const exportData = orders.flatMap(order => {
         return order.items.map(item => {
           const p = db.products.find(prod => prod.id === item.productId);
@@ -290,8 +290,9 @@ export default function ProductionPlanning({
     if (!file) return;
 
     const reader = new FileReader();
-    reader.onload = (evt) => {
+    reader.onload = async (evt) => {
       try {
+        const XLSX = await import('xlsx');
         const data = new Uint8Array(evt.target?.result as ArrayBuffer);
         const workbook = XLSX.read(data, { type: 'array' });
         const worksheet = workbook.Sheets[workbook.SheetNames[0]];
@@ -371,8 +372,9 @@ export default function ProductionPlanning({
   };
 
   // Export Capacity & Settings to Multi-sheet Excel
-  const handleExportSettingsExcel = () => {
+  const handleExportSettingsExcel = async () => {
     try {
+      const XLSX = await import('xlsx');
       const wb = XLSX.utils.book_new();
 
       // Sheet 1: Ovens
@@ -440,8 +442,9 @@ export default function ProductionPlanning({
     if (!file) return;
 
     const reader = new FileReader();
-    reader.onload = (evt) => {
+    reader.onload = async (evt) => {
       try {
+        const XLSX = await import('xlsx');
         const data = new Uint8Array(evt.target?.result as ArrayBuffer);
         const workbook = XLSX.read(data, { type: 'array' });
 

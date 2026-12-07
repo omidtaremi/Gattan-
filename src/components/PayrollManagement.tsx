@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useMemo, useEffect, useRef } from 'react';
+import React, { Suspense, lazy, useState, useMemo, useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { 
   AppDatabase, Personnel, PersonnelAllocation, PayrollItem, PayrollPeriod, PersonnelBankAccount, ShiftAssignment, SalaryBaseRate, PersonnelChild, PersonnelCategory, SeniorityRateRule, PersonnelContract, ShiftScheme, PayrollCalculationRules, AttendanceRecord, Department 
@@ -12,23 +12,9 @@ import {
   toPersianDigits, toEnglishDigits, formatWithCommas, parseNumber, downloadCSV, printElement, matchPersianString, isValidNationalId, isValidPostalCode, isValidMobile, getTodayJalali, numberToWordsPersian, getFiscalYearFromPeriod, isEmployeeEligibleForMonth, isEmployeeDepartedInMonth, getDefaultYearMonthFromPeriod, isShiftAssignmentInMonth 
 } from '../utils/persianUtils';
 import { decodeFileBuffer, parseCSVText } from '../utils/csvUtils';
-import * as XLSX from 'xlsx';
-import { 
-  exportShiftsToExcel, 
-  importShiftsFromExcel, 
-  exportCapabilityMatrixToExcel, 
-  importCapabilityMatrixFromExcel, 
-  exportMonthlySalaryCalculationsToExcel,
-  exportAttendanceWorksheetToExcel,
-  exportPersonnelContractsToExcel,
-  exportSalaryBaseRatesToExcel
-} from '../utils/excelService';
-import AttendanceForm from './AttendanceForm';
-import AttendanceSettingsForm from './AttendanceSettingsForm';
 import ShamsiDatePicker from './ShamsiDatePicker';
 import SearchableSelect from './SearchableSelect';
-import PersonnelSettlementTab from './payroll/PersonnelSettlementTab';
-import { PersonnelPayslipModal, PayslipItemData } from './payroll/PersonnelPayslipModal';
+import type { PayslipItemData } from './payroll/PersonnelPayslipModal';
 import {
   DEFAULT_MONTHLY_LEAVE_HM,
   didEmployeeDepartInMonth,
@@ -78,6 +64,20 @@ import {
   DollarSign, Briefcase, Calendar, ShieldCheck, Download, Award, ChevronLeft, CreditCard, ChevronDown, CheckSquare, Square, RefreshCcw, AlertTriangle, Tag, Copy,
   FileCheck, FileText, X, Check, Edit3, Clock, Settings, Receipt, Filter, CheckCircle2, UserMinus, RotateCcw, Unlock, ArrowRight, ArrowUpDown
 } from 'lucide-react';
+
+const AttendanceForm = lazy(() => import('./AttendanceForm'));
+const AttendanceSettingsForm = lazy(() => import('./AttendanceSettingsForm'));
+const PersonnelSettlementTab = lazy(() => import('./payroll/PersonnelSettlementTab'));
+const PersonnelPayslipModal = lazy(() =>
+  import('./payroll/PersonnelPayslipModal').then((m) => ({ default: m.PersonnelPayslipModal }))
+);
+
+const PayrollSubViewFallback: React.FC<{ label?: string }> = ({ label = 'در حال بارگذاری بخش...' }) => (
+  <div className="flex items-center justify-center gap-3 py-16 rounded-2xl bg-slate-900/60 border border-slate-800 text-slate-300 text-sm font-medium" dir="rtl">
+    <span className="h-5 w-5 rounded-full border-2 border-indigo-400/30 border-t-indigo-400 animate-spin" />
+    <span>{label}</span>
+  </div>
+);
 
 function parseJalali(dateStr: string) {
   if (!dateStr) return null;
@@ -5521,12 +5521,13 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     downloadCSV(`Attendance_Performance_Report_${calcYear}_${calcMonth}`, headers, rowsList);
   };
 
-  const exportAttendancePerformanceXLSX = () => {
+  const exportAttendancePerformanceXLSX = async () => {
     const rows = activeAttendancePerfRows || [];
     if (rows.length === 0) {
       alert('هیچ اطلاعات کارکردی برای این ماه جهت خروجی اکسل یافت نشد.');
       return;
     }
+    const { exportAttendanceWorksheetToExcel } = await import('../utils/excelService');
     exportAttendanceWorksheetToExcel(calcYear, calcMonth, rows);
   };
 
@@ -6859,7 +6860,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     downloadCSV(`Smart_Payroll_Calculation_Report_${calcYear}_${calcMonth}`, headers, rowsList);
   };
 
-  const exportSalaryCalculationsXLSX = () => {
+  const exportSalaryCalculationsXLSX = async () => {
     const isShowingLocked = isMonthLocked && monthlyRegisteredPayrollItems && monthlyRegisteredPayrollItems.length > 0;
     let rows: any[] = [];
     if (isShowingLocked) {
@@ -6923,6 +6924,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
       alert('هیچ اطلاعات محاسباتی برای این ماه جهت خروجی اکسل یافت نشد.');
       return;
     }
+    const { exportMonthlySalaryCalculationsToExcel } = await import('../utils/excelService');
     exportMonthlySalaryCalculationsToExcel(calcYear, calcMonth, rows);
   };
 
@@ -7945,7 +7947,8 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     });
   };
 
-  const handleExportShiftsToExcel = () => {
+  const handleExportShiftsToExcel = async () => {
+    const { exportShiftsToExcel } = await import('../utils/excelService');
     exportShiftsToExcel(db, {
       periodId: activePeriodId,
       year: Number(calcYear),
@@ -7959,9 +7962,10 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     if (!file) return;
 
     const reader = new FileReader();
-    reader.onload = (evt) => {
+    reader.onload = async (evt) => {
       try {
         const buffer = evt.target?.result as ArrayBuffer;
+        const { importShiftsFromExcel } = await import('../utils/excelService');
         const updatedDb = importShiftsFromExcel(buffer, db, {
           periodId: activePeriodId,
           year: Number(calcYear),
@@ -7978,7 +7982,8 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     e.target.value = '';
   };
 
-  const handleExportCapabilityMatrixToExcel = () => {
+  const handleExportCapabilityMatrixToExcel = async () => {
+    const { exportCapabilityMatrixToExcel } = await import('../utils/excelService');
     exportCapabilityMatrixToExcel(db);
   };
 
@@ -7987,9 +7992,10 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     if (!file) return;
 
     const reader = new FileReader();
-    reader.onload = (evt) => {
+    reader.onload = async (evt) => {
       try {
         const buffer = evt.target?.result as ArrayBuffer;
+        const { importCapabilityMatrixFromExcel } = await import('../utils/excelService');
         const updatedDb = importCapabilityMatrixFromExcel(buffer, db);
         onUpdateDb(updatedDb);
         alert('ماتریس ارزیابی توانمندی پرسنل با موفقیت از اکسل بازیابی شد.');
@@ -12686,13 +12692,14 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     const isExcel = fileName.endsWith('.xlsx') || fileName.endsWith('.xls');
 
     const reader = new FileReader();
-    reader.onload = (event) => {
+    reader.onload = async (event) => {
       const buffer = event.target?.result as ArrayBuffer;
       if (!buffer) return;
 
       let rows: any[][] = [];
       if (isExcel) {
         try {
+          const XLSX = await import('xlsx');
           const wb = XLSX.read(buffer, { type: 'array' });
           const firstSheet = wb.Sheets[wb.SheetNames[0]];
           rows = XLSX.utils.sheet_to_json<any[]>(firstSheet, { header: 1 });
@@ -12899,11 +12906,12 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     downloadCSV('Gatan_Personnel_Full_Roster', headers, rows);
   };
 
-  const exportPersonnelToExcel = () => {
+  const exportPersonnelToExcel = async () => {
     if (personnel.length === 0) {
       alert('هیچ اطلاعات پرسنلی برای خروجی اکسل یافت نشد.');
       return;
     }
+    const XLSX = await import('xlsx');
     const wb = XLSX.utils.book_new();
     const catList = db.personnelCategories || [];
     const excelData = personnel.map((p, idx) => {
@@ -13127,13 +13135,14 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
     const isExcel = fileName.endsWith('.xlsx') || fileName.endsWith('.xls');
 
     const reader = new FileReader();
-    reader.onload = (event) => {
+    reader.onload = async (event) => {
       const buffer = event.target?.result as ArrayBuffer;
       if (!buffer) return;
 
       let rows: any[][] = [];
       if (isExcel) {
         try {
+          const XLSX = await import('xlsx');
           const wb = XLSX.read(buffer, { type: 'array' });
           const firstSheet = wb.Sheets[wb.SheetNames[0]];
           rows = XLSX.utils.sheet_to_json<any[]>(firstSheet, { header: 1 });
@@ -17825,24 +17834,26 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
 
           {payrollSubTab === 'attendance_records' && (
             <div className="space-y-6">
-              <AttendanceForm
-                db={db}
-                onUpdateDb={onUpdateDb}
-                activePeriodId={activePeriodId}
-                isMonthLocked={isMonthLocked}
-                selectedYear={calcYear}
-                selectedMonth={calcMonth}
-                onYearChange={setCalcYear}
-                onMonthChange={setCalcMonth}
-                initialActiveTab={initialAttendanceTab}
-                initialMismatchEmployeeFilter={initialAttendanceMismatchFilter}
-                initialInspectEmployeeId={initialAttendanceInspectEmployeeId}
-                onClearInitialNavigation={() => {
-                  setInitialAttendanceTab(undefined);
-                  setInitialAttendanceMismatchFilter(undefined);
-                  setInitialAttendanceInspectEmployeeId(undefined);
-                }}
-              />
+              <Suspense fallback={<PayrollSubViewFallback label="در حال بارگذاری ثبت تردد و حضور و غیاب..." />}>
+                <AttendanceForm
+                  db={db}
+                  onUpdateDb={onUpdateDb}
+                  activePeriodId={activePeriodId}
+                  isMonthLocked={isMonthLocked}
+                  selectedYear={calcYear}
+                  selectedMonth={calcMonth}
+                  onYearChange={setCalcYear}
+                  onMonthChange={setCalcMonth}
+                  initialActiveTab={initialAttendanceTab}
+                  initialMismatchEmployeeFilter={initialAttendanceMismatchFilter}
+                  initialInspectEmployeeId={initialAttendanceInspectEmployeeId}
+                  onClearInitialNavigation={() => {
+                    setInitialAttendanceTab(undefined);
+                    setInitialAttendanceMismatchFilter(undefined);
+                    setInitialAttendanceInspectEmployeeId(undefined);
+                  }}
+                />
+              </Suspense>
             </div>
           )}
 
@@ -19273,7 +19284,10 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
               importAccept=".xlsx,.xls,.csv"
               onExportExcel={
                 constantsSubTab === 'baseRates'
-                  ? () => exportSalaryBaseRatesToExcel(db.salaryBaseRates || [])
+                  ? async () => {
+                      const { exportSalaryBaseRatesToExcel } = await import('../utils/excelService');
+                      exportSalaryBaseRatesToExcel(db.salaryBaseRates || []);
+                    }
                   : undefined
               }
               onPrint={() => printElement('payroll-constants-printable-section', 'قوانین و ثوابت دستمزد')}
@@ -21254,7 +21268,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                   onDownloadTemplate={downloadSampleContractsTemplate}
                   onImportExcel={importContractsFile}
                   importAccept=".xlsx,.xls,.csv"
-                  onExportExcel={() => {
+                  onExportExcel={async () => {
                     if (filteredContracts.length === 0) {
                       alert('هیچ قراردادی برای خروجی اکسل یافت نشد.');
                       return;
@@ -21269,6 +21283,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                       const emp = getContractEmployee(c);
                       return { ...c, role: emp?.role || c.role || '' };
                     });
+                    const { exportPersonnelContractsToExcel } = await import('../utils/excelService');
                     exportPersonnelContractsToExcel(contractsWithProfileRole, filterTitle);
                   }}
                   onPrint={() => printElement('contracts-printable-section', 'فهرست قراردادهای پرسنلی')}
@@ -25167,33 +25182,37 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
       )})()}
 
       {activeTab === 'attendanceSettings' && (
-        <AttendanceSettingsForm
-          db={db}
-          onUpdateDb={onUpdateDb}
-          activePeriodId={activePeriodId}
-        />
+        <Suspense fallback={<PayrollSubViewFallback label="در حال بارگذاری تنظیمات حضور و غیاب و مالیات..." />}>
+          <AttendanceSettingsForm
+            db={db}
+            onUpdateDb={onUpdateDb}
+            activePeriodId={activePeriodId}
+          />
+        </Suspense>
       )}
 
       {activeTab === 'settlement' && (
-        <PersonnelSettlementTab
-          db={db}
-          onUpdateDb={onUpdateDb}
-          activePeriodId={activePeriodId}
-          initialEmployeeCode={settlementPreselectEmpCode}
-          initialContext={settlementPreselectContext}
-          unlockedMonthsMap={recalculatedMonths}
-          provisionalSettlementPreview={pendingSettlementPreview}
-          onSettlementTypeChange={(settlementType) => {
-            setPendingSettlementPreview(prev => (prev ? { ...prev, settlementType } : null));
-          }}
-          onSettlementCloseOrCancel={() => {
-            setPendingSettlementPreview(null);
-          }}
-          onClearInitialEmployee={() => {
-            setSettlementPreselectEmpCode('');
-            setSettlementPreselectContext(null);
-          }}
-        />
+        <Suspense fallback={<PayrollSubViewFallback label="در حال بارگذاری بخش تسویه‌حساب پرسنل..." />}>
+          <PersonnelSettlementTab
+            db={db}
+            onUpdateDb={onUpdateDb}
+            activePeriodId={activePeriodId}
+            initialEmployeeCode={settlementPreselectEmpCode}
+            initialContext={settlementPreselectContext}
+            unlockedMonthsMap={recalculatedMonths}
+            provisionalSettlementPreview={pendingSettlementPreview}
+            onSettlementTypeChange={(settlementType) => {
+              setPendingSettlementPreview(prev => (prev ? { ...prev, settlementType } : null));
+            }}
+            onSettlementCloseOrCancel={() => {
+              setPendingSettlementPreview(null);
+            }}
+            onClearInitialEmployee={() => {
+              setSettlementPreselectEmpCode('');
+              setSettlementPreselectContext(null);
+            }}
+          />
+        </Suspense>
       )}
 
       {/* Quick Departure Declaration / Edit Modal from Payroll Calculation Table */}
@@ -25519,15 +25538,19 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
       )}
 
       {/* Official Iranian Labor & Social Security Standard Payslip Modal */}
-      <PersonnelPayslipModal
-        isOpen={isPayslipModalOpen}
-        onClose={() => setIsPayslipModalOpen(false)}
-        payslips={payslipList}
-        initialEmployeeCode={selectedPayslipEmpCode}
-        year={calcYear}
-        month={calcMonth}
-        activePeriodId={activePeriodId}
-      />
+      {isPayslipModalOpen && (
+        <Suspense fallback={null}>
+          <PersonnelPayslipModal
+            isOpen={isPayslipModalOpen}
+            onClose={() => setIsPayslipModalOpen(false)}
+            payslips={payslipList}
+            initialEmployeeCode={selectedPayslipEmpCode}
+            year={calcYear}
+            month={calcMonth}
+            activePeriodId={activePeriodId}
+          />
+        </Suspense>
+      )}
 
       </div>
 

@@ -14,7 +14,7 @@ import {
 } from 'lucide-react';
 import SearchableSelect from './SearchableSelect';
 import AttendanceDeviceManagement from './AttendanceDeviceManagement';
-import * as XLSX from 'xlsx';
+import type { CellObject as XlsxCellObject } from 'xlsx';
 import {
   didSettleLeaveThroughMonth,
   findFirstAttendanceDateForCode,
@@ -2963,7 +2963,8 @@ export default function AttendanceForm(props: AttendanceFormProps) {
   };
 
   // Download Group Attendance Excel Template
-  const handleDownloadGroupAttendanceTemplate = () => {
+  const handleDownloadGroupAttendanceTemplate = async () => {
+    const XLSX = await import('xlsx');
     const daysInMonth = (selectedMonth <= 6) ? 31 : (selectedMonth <= 11 ? 30 : (selectedYear % 4 === 3 ? 30 : 29));
     const personnelList = (db.personnel || []).filter(p => !activePeriodId || p.periodId === activePeriodId);
 
@@ -3024,8 +3025,9 @@ export default function AttendanceForm(props: AttendanceFormProps) {
     if (!file) return;
 
     const reader = new FileReader();
-    reader.onload = (event) => {
+    reader.onload = async (event) => {
       try {
+        const XLSX = await import('xlsx');
         const data = new Uint8Array(event.target?.result as ArrayBuffer);
         const workbook = XLSX.read(data, { type: 'array' });
         const sheetName = workbook.SheetNames[0];
@@ -3175,7 +3177,7 @@ export default function AttendanceForm(props: AttendanceFormProps) {
 
         const parseStrictExcelTime = (
           rawVal: any,
-          cellObj?: XLSX.CellObject
+          cellObj?: XlsxCellObject
         ): { status: 'empty' } | { status: 'valid'; value: string } | { status: 'invalid'; rawDisplay: string; reason: string } => {
           if (rawVal === undefined || rawVal === null) return { status: 'empty' };
 

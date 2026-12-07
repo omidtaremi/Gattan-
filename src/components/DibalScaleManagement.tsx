@@ -31,7 +31,6 @@ import {
   BookOpen, HelpCircle, Info, CheckCircle2, ShoppingBag, Users, TrendingUp, PieChart, Code,
   Calendar, FileSpreadsheet, Filter, DownloadCloud, DollarSign, Award, ArrowUp, ArrowDown, Upload, ArrowRight
 } from 'lucide-react';
-import { exportDibalDataToExcel, importDibalDataFromExcel } from '../utils/excelService';
 
 interface DibalScaleManagementProps {
   db: AppDatabase;
@@ -745,8 +744,9 @@ export default function DibalScaleManagement({ db, onUpdateDb, activePeriodId }:
   };
 
   // Excel Backup Export & Import Handlers for Dibal Management (period-isolated)
-  const handleExportToExcel = () => {
+  const handleExportToExcel = async () => {
     try {
+      const { exportDibalDataToExcel } = await import('../utils/excelService');
       const scopedDb: AppDatabase = {
         ...db,
         dibalScales: periodScales,
@@ -763,10 +763,11 @@ export default function DibalScaleManagement({ db, onUpdateDb, activePeriodId }:
     const file = e.target.files?.[0];
     if (!file) return;
     const reader = new FileReader();
-    reader.onload = (event) => {
+    reader.onload = async (event) => {
       const buffer = event.target?.result as ArrayBuffer;
       if (!buffer) return;
       try {
+        const { importDibalDataFromExcel } = await import('../utils/excelService');
         const scopedInputDb: AppDatabase = {
           ...db,
           dibalScales: periodScales,

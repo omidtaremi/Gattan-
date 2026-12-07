@@ -19,6 +19,7 @@ import {
   authenticateUserInPg,
   getSessionUserFromPg,
   revokeSessionInPg,
+  cleanupOldSessionsInPg,
   getAllUsersAdminFromPg,
   createUserAdminInPg,
   updateUserAdminInPg,
@@ -567,7 +568,7 @@ async function startServer() {
         res.cookie('gatan_token', result.token, {
           httpOnly: true,
           sameSite: 'lax',
-          maxAge: 7 * 24 * 3600 * 1000,
+          maxAge: 24 * 3600 * 1000, // 1 day
           path: '/',
         });
       }
@@ -593,6 +594,20 @@ async function startServer() {
 
   app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res: Response) => {
     res.json({ ok: true, user: req.authUser });
+  });
+
+  app.post('/api/auth/sessions/cleanup', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
+    if (!isPostgresModeActive()) {
+      res.status(503).json({ ok: false, error: 'پایگاه داده PostgreSQL متصل نیست.' });
+      return;
+    }
+    try {
+      const currentToken = extractToken(req);
+      const result = await cleanupOldSessionsInPg(currentToken || undefined);
+      res.json({ ok: true, ...result });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err?.message || 'خطا در پاکسازی نشست‌های فعال' });
+    }
   });
 
   // 3. Admin User Management Routes (RBAC)
@@ -797,7 +812,7 @@ async function startServer() {
       res.status(400).json({ ok: false, error: 'error' in saved ? saved.error : 'خطا در ذخیره تصویر' });
       return;
     }
-    res.json({ ok: true, url: saved.url, sizeBytes: saved.sizeBytes });
+    res.json({ ok: true, url: saved.url, sizeBytes: saved.sizeBytes, format: saved.format });
   });
 
   app.get('/api/db', requireAuth, requireBranchAccess, async (req: AuthenticatedRequest, res: Response) => {
@@ -1500,13 +1515,19 @@ async function startServer() {
         .replace(/<title>[\s\S]*?<\/title>/i, '<title>پنل مدیریت و ERP گاتان</title>')
         .replace(/<link\s+[^>]*rel="canonical"[^>]*>\s*/i, '')
         .replace(/<script\s+type="application\/ld\+json"\s+id="gatan-seo-jsonld">[\s\S]*?<\/script>\s*/i, '')
-        .replace(/href="\/manifest\.webmanifest"/g, 'href="/manifest-erp.webmanifest"')
-        .replace(/href="\/shop-apple-touch-icon\.png[^"]*"/g, 'href="/apple-touch-icon.png?v=3"')
-        .replace(/href="\/shop-icon-192\.png[^"]*"/g, 'href="/pwa-192x192.png?v=3"')
-        .replace(/href="\/shop-icon\.svg[^"]*"/g, 'href="/icon.svg?v=3"')
+        // Remove all existing manifest link tags and inject strictly ONE valid ERP manifest tag
+        .replace(/<link\s+[^>]*rel="manifest"[^>]*>\s*/gi, '')
+        .replace(/<\/head>/i, '  <link rel="manifest" href="/manifest-erp.webmanifest" />\n  </head>')
+        .replace(/href="\/shop-apple-touch-icon\.png[^"]*"/g, 'href="/apple-touch-icon.png?v=4"')
+        .replace(/href="\/shop-icon-192\.png[^"]*"/g, 'href="/pwa-192x192.png?v=4"')
+        .replace(/href="\/shop-icon\.svg[^"]*"/g, 'href="/icon.svg?v=4"')
         .replace(
           /name="apple-mobile-web-app-title" content="[^"]*"/g,
           'name="apple-mobile-web-app-title" content="گاتان ERP"'
+        )
+        .replace(
+          /name="apple-mobile-web-app-status-bar-style" content="[^"]*"/g,
+          'name="apple-mobile-web-app-status-bar-style" content="black-translucent"'
         )
         .replace(
           /name="theme-color" content="[^"]*"/g,
@@ -1570,6 +1591,20 @@ async function startServer() {
     res.setHeader('Content-Type', 'application/xml; charset=utf-8');
     res.setHeader('Cache-Control', 'public, max-age=3600');
     res.send(SITEMAP_XML_CONTENT);
+  });
+
+  // Always serve ERP Web App Manifest with strict manifest MIME type in both dev & production
+  app.get('/manifest-erp.webmanifest', (_req: Request, res: Response) => {
+    const prodManifest = path.resolve(process.cwd(), 'dist', 'manifest-erp.webmanifest');
+    const pubManifest = path.resolve(process.cwd(), 'public', 'manifest-erp.webmanifest');
+    const filePath = fs.existsSync(prodManifest) ? prodManifest : pubManifest;
+    if (!fs.existsSync(filePath)) {
+      res.status(404).end();
+      return;
+    }
+    res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.sendFile(filePath);
   });
 
   // 5. Vite Middleware (Dev) or Static Dist (Production)
@@ -1691,6 +1726,11 @@ export { ErrorOverlay, createHotContext, injectQuery, removeStyle, updateStyle }
             filePath.endsWith('index.html')
           ) {
             res.setHeader('Cache-Control', 'no-cache');
+          } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+            // Vite content-hashed chunks & WebP assets are safe to cache immutably for 1 year
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          } else if (/\.(png|webp|jpg|jpeg|svg|ico|woff2?)$/i.test(filePath)) {
+            res.setHeader('Cache-Control', 'public, max-age=86400, stale-while-revalidate=604800');
           }
         },
       })

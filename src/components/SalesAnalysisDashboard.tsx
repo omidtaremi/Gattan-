@@ -15,7 +15,6 @@ import {
   Download, Filter, RefreshCw, Layers, Award, ShieldAlert, Grid, Flame,
   Plus, Trash2, Edit3, Search, ChevronLeft, ChevronRight, ChevronDown, Users
 } from 'lucide-react';
-import * as XLSX from 'xlsx';
 
 // Persian days mapping
 const FA_WEEKDAYS = [
@@ -653,8 +652,9 @@ export default function SalesAnalysisDashboard({
   const [editAmount, setEditAmount] = useState(0);
 
   // Export transactions as Excel matching input structure
-  const handleExportExcel = () => {
+  const handleExportExcel = async () => {
     try {
+      const XLSX = await import('xlsx');
       const exportData = periodTransactions.map(tx => {
         const prod = products.find(p => p.id === tx.productId);
         const pCode = prod?.code || 'P100';
@@ -797,8 +797,9 @@ export default function SalesAnalysisDashboard({
     });
   };
 
-  const handleDownloadTemplate = () => {
+  const handleDownloadTemplate = async () => {
     try {
+      const XLSX = await import('xlsx');
       const templateData = [
         {
           'شماره فاکتور': 'INV-1001',
@@ -855,8 +856,9 @@ export default function SalesAnalysisDashboard({
 
   const parseExcelOrCsvFile = (file: File) => {
     const reader = new FileReader();
-    reader.onload = (e) => {
+    reader.onload = async (e) => {
       try {
+        const XLSX = await import('xlsx');
         const data = new Uint8Array(e.target?.result as ArrayBuffer);
         const workbook = XLSX.read(data, { type: 'array' });
         const worksheet = workbook.Sheets[workbook.SheetNames[0]];

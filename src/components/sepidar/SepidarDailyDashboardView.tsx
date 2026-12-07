@@ -10,7 +10,6 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import * as XLSX from 'xlsx';
 import {
   AlertTriangle,
   ArrowDownLeft,
@@ -500,8 +499,9 @@ export const SepidarDailyDashboardView: React.FC<SepidarDailyDashboardViewProps>
     }
   };
 
-  const handleExportExcel = () => {
+  const handleExportExcel = async () => {
     if (!report) return;
+    const XLSX = await import('xlsx');
     const wb = XLSX.utils.book_new();
 
     const summaryRows = [

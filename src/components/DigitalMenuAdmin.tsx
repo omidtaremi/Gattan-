@@ -48,7 +48,7 @@ import {
 } from 'lucide-react';
 import { OnlineSalePackagingManagerModal } from './OnlineSalePackagingManagerModal';
 import { CatalogAttributesCollectionsPanel } from './CatalogAttributesCollectionsPanel';
-import defaultCafeCover from '../assets/images/gatan_cafe_menu_cover_1795330536825.jpg';
+import defaultCafeCover from '../assets/images/gatan_cafe_menu_cover_1795330536825.webp';
 import { GATAN_STITCH_GALLERY, GATAN_STUDIO_ASSETS } from './PublicEditorialVisuals';
 import {
   AppDatabase,
@@ -66,6 +66,11 @@ import {
 } from './ui/UnifiedErpUi';
 import { printElement, toPersianDigits, matchPersianString } from '../utils/persianUtils';
 import { exportRowsToExcel } from '../utils/tableIoUtils';
+import {
+  optimizeImageFileToWebp,
+  formatImageOptimizationSummaryFa,
+  type OptimizedImageResult,
+} from '../utils/imageOptimizer';
 import SearchableSelect from './SearchableSelect';
 import {
   ALLERGEN_OPTIONS,
@@ -162,85 +167,7 @@ interface ImageUploadProgressState {
   lastFile?: File;
 }
 
-/**
- * Compresses an uploaded image file via HTML5 Canvas (prefers WebP with JPEG/PNG fallback)
- * using createObjectURL for fast decoding and minimal memory footprint before separate upload.
- */
-async function compressImageFileToDataUrl(
-  file: File,
-  maxWidth = 900,
-  maxHeight = 675,
-  quality = 0.8,
-  preserveAlpha = false
-): Promise<string> {
-  const allowedMimes = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'image/gif'];
-  if (!allowedMimes.includes(file.type.toLowerCase())) {
-    throw new Error('فرمت تصویر مجاز نیست. لطفاً فایل JPG، PNG یا WebP انتخاب نمایید.');
-  }
-  if (file.size > 12 * 1024 * 1024) {
-    throw new Error('حجم فایل تصویر بیش از ۱۲ مگابایت است.');
-  }
-
-  return new Promise((resolve, reject) => {
-    const objectUrl = URL.createObjectURL(file);
-    const img = new Image();
-    const cleanup = () => URL.revokeObjectURL(objectUrl);
-
-    img.onerror = () => {
-      cleanup();
-      reject(new Error('تصویر انتخاب‌شده معتبر نیست یا قابل خواندن نبود.'));
-    };
-    img.onload = () => {
-      try {
-        let targetW = img.naturalWidth || img.width;
-        let targetH = img.naturalHeight || img.height;
-        if (targetW > maxWidth || targetH > maxHeight) {
-          const ratio = Math.min(maxWidth / targetW, maxHeight / targetH);
-          targetW = Math.max(1, Math.round(targetW * ratio));
-          targetH = Math.max(1, Math.round(targetH * ratio));
-        }
-
-        const canvas = document.createElement('canvas');
-        canvas.width = targetW;
-        canvas.height = targetH;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          cleanup();
-          reject(new Error('مرورگر از پردازش تصویر پشتیبانی نمی‌کند.'));
-          return;
-        }
-        ctx.imageSmoothingEnabled = true;
-        ctx.imageSmoothingQuality = 'high';
-
-        const keepTransparency =
-          preserveAlpha && (file.type === 'image/png' || file.type === 'image/webp');
-        if (!keepTransparency) {
-          ctx.fillStyle = '#FFFFFF';
-          ctx.fillRect(0, 0, targetW, targetH);
-        }
-        ctx.drawImage(img, 0, 0, targetW, targetH);
-
-        // Prefer WebP for significantly smaller files at high visual sharpness; fallback to PNG/JPEG
-        const webpCandidate = canvas.toDataURL('image/webp', quality);
-        const supportsWebp = webpCandidate.startsWith('data:image/webp');
-        let dataUrl: string;
-        if (supportsWebp) {
-          dataUrl = webpCandidate;
-        } else {
-          const fallbackType = keepTransparency ? 'image/png' : 'image/jpeg';
-          dataUrl = canvas.toDataURL(fallbackType, quality);
-        }
-
-        cleanup();
-        resolve(dataUrl);
-      } catch (err: any) {
-        cleanup();
-        reject(new Error(err?.message || 'خطا در فشرده‌سازی تصویر.'));
-      }
-    };
-    img.src = objectUrl;
-  });
-}
+const ACCEPT_ALL_IMAGES = 'image/*,.jpg,.jpeg,.png,.webp,.gif,.bmp,.avif,.jfif,.heic,.heif';
 
 export default function DigitalMenuAdmin({
   db,
@@ -1262,7 +1189,16 @@ export default function DigitalMenuAdmin({
     }));
 
     try {
-      const dataUrl = await compressImageFileToDataUrl(file, 900, 675, 0.8, false);
+      const optimized: OptimizedImageResult = await optimizeImageFileToWebp(file, {
+        maxWidth: 1080,
+        maxHeight: 1080,
+        initialQuality: 0.85,
+        minQuality: 0.68,
+        targetMaxBytes: 115 * 1024,
+        preserveAlpha: false,
+      });
+      const dataUrl = optimized.dataUrl;
+      const summary = formatImageOptimizationSummaryFa(optimized);
 
       if (serverMode === 'postgres') {
         setProductImageUploads((prev) => ({
@@ -1283,17 +1219,14 @@ export default function DigitalMenuAdmin({
 
         clearProductUploadError(productId);
         patchProductSetting(productId, { imageUrl: uploaded.url });
-        const kbLabel = uploaded.sizeBytes
-          ? ` (${toPersianDigits(Math.max(1, Math.round(uploaded.sizeBytes / 1024)))} کیلوبایت)`
-          : '';
         showToast(
           'success',
-          `تصویر محصول روی سرور آپلود شد${kbLabel}. برای انتشار نهایی دکمه ذخیره را بزنید.`
+          `تصویر محصول بهینه‌سازی و آپلود شد — ${summary}. برای انتشار نهایی دکمه ذخیره را بزنید.`
         );
       } else {
         clearProductUploadError(productId);
         patchProductSetting(productId, { imageUrl: dataUrl });
-        showToast('success', 'تصویر محصول فشرده‌سازی و بارگذاری شد. برای انتشار نهایی دکمه ذخیره را بزنید.');
+        showToast('success', `تصویر محصول بهینه‌سازی شد — ${summary}. برای انتشار نهایی دکمه ذخیره را بزنید.`);
       }
     } catch (err: any) {
       const errMsg = err?.message || 'خطا در آماده‌سازی تصویر محصول.';
@@ -1325,12 +1258,32 @@ export default function DigitalMenuAdmin({
     }));
 
     try {
-      const dataUrl =
+      const optimized =
         field === 'logoUrl'
-          ? await compressImageFileToDataUrl(file, 360, 360, 0.86, true)
+          ? await optimizeImageFileToWebp(file, {
+              maxWidth: 400,
+              maxHeight: 400,
+              initialQuality: 0.88,
+              targetMaxBytes: 60 * 1024,
+              preserveAlpha: true,
+            })
           : field === 'storyImageUrl'
-          ? await compressImageFileToDataUrl(file, 1200, 1400, 0.82, false)
-          : await compressImageFileToDataUrl(file, 1440, 720, 0.8, false);
+          ? await optimizeImageFileToWebp(file, {
+              maxWidth: 1200,
+              maxHeight: 1400,
+              initialQuality: 0.84,
+              targetMaxBytes: 150 * 1024,
+              preserveAlpha: false,
+            })
+          : await optimizeImageFileToWebp(file, {
+              maxWidth: 1440,
+              maxHeight: 810,
+              initialQuality: 0.84,
+              targetMaxBytes: 160 * 1024,
+              preserveAlpha: false,
+            });
+      const dataUrl = optimized.dataUrl;
+      const summary = formatImageOptimizationSummaryFa(optimized);
 
       if (serverMode === 'postgres') {
         setAppearanceImageUploads((prev) => ({
@@ -1354,14 +1307,14 @@ export default function DigitalMenuAdmin({
           ...prev,
           appearance: { ...prev.appearance, [field]: uploaded.url! },
         }));
-        showToast('success', 'تصویر روی سرور آپلود شد. برای ثبت نهایی دکمه ذخیره را بزنید.');
+        showToast('success', `تصویر بهینه‌سازی و آپلود شد — ${summary}. برای ثبت نهایی دکمه ذخیره را بزنید.`);
       } else {
         clearAppearanceUploadError(field);
         updateConfig((prev) => ({
           ...prev,
           appearance: { ...prev.appearance, [field]: dataUrl },
         }));
-        showToast('success', 'تصویر با موفقیت بارگذاری شد.');
+        showToast('success', `تصویر با موفقیت بهینه‌سازی شد — ${summary}.`);
       }
     } catch (err: any) {
       const errMsg = err?.message || 'خطا در آماده‌سازی تصویر.';
@@ -1406,7 +1359,15 @@ export default function DigitalMenuAdmin({
       [key]: { status: 'preparing', lastFile: file },
     }));
     try {
-      const dataUrl = await compressImageFileToDataUrl(file, 1080, 1080, 0.82, false);
+      const optimized = await optimizeImageFileToWebp(file, {
+        maxWidth: 1080,
+        maxHeight: 1080,
+        initialQuality: 0.84,
+        targetMaxBytes: 120 * 1024,
+        preserveAlpha: false,
+      });
+      const dataUrl = optimized.dataUrl;
+      const summary = formatImageOptimizationSummaryFa(optimized);
       if (serverMode === 'postgres') {
         setAppearanceImageUploads((prev) => ({
           ...prev,
@@ -1424,11 +1385,11 @@ export default function DigitalMenuAdmin({
         }
         clearAppearanceUploadError(key);
         updateGallerySlot(slotIdx, { imageUrl: uploaded.url });
-        showToast('success', 'تصویر گالری آپلود شد. برای ثبت نهایی دکمه ذخیره را بزنید.');
+        showToast('success', `تصویر گالری بهینه‌سازی و آپلود شد — ${summary}. برای ثبت نهایی دکمه ذخیره را بزنید.`);
       } else {
         clearAppearanceUploadError(key);
         updateGallerySlot(slotIdx, { imageUrl: dataUrl });
-        showToast('success', 'تصویر گالری بارگذاری شد.');
+        showToast('success', `تصویر گالری بهینه‌سازی شد — ${summary}.`);
       }
     } catch (err: any) {
       const errMsg = err?.message || 'خطا در آماده‌سازی تصویر.';
@@ -1447,7 +1408,15 @@ export default function DigitalMenuAdmin({
       [catId]: { status: 'preparing', lastFile: file },
     }));
     try {
-      const dataUrl = await compressImageFileToDataUrl(file, 900, 900, 0.82, false);
+      const optimized = await optimizeImageFileToWebp(file, {
+        maxWidth: 960,
+        maxHeight: 960,
+        initialQuality: 0.84,
+        targetMaxBytes: 100 * 1024,
+        preserveAlpha: false,
+      });
+      const dataUrl = optimized.dataUrl;
+      const summary = formatImageOptimizationSummaryFa(optimized);
       if (serverMode === 'postgres') {
         setCategoryImageUploads((prev) => ({
           ...prev,
@@ -1469,7 +1438,7 @@ export default function DigitalMenuAdmin({
           return next;
         });
         patchMenuCategory(catId, { imageUrl: uploaded.url });
-        showToast('success', 'تصویر دسته آپلود شد. برای ثبت نهایی دکمه ذخیره را بزنید.');
+        showToast('success', `تصویر دسته بهینه‌سازی و آپلود شد — ${summary}. برای ثبت نهایی دکمه ذخیره را بزنید.`);
       } else {
         setCategoryImageUploads((prev) => {
           const next = { ...prev };
@@ -2392,7 +2361,7 @@ export default function DigitalMenuAdmin({
                           </span>
                           <input
                             type="file"
-                            accept="image/jpeg,image/png,image/webp"
+                            accept={ACCEPT_ALL_IMAGES}
                             className="hidden"
                             onChange={(e) => {
                               const f = e.target.files?.[0];
@@ -3132,7 +3101,7 @@ export default function DigitalMenuAdmin({
                           </span>
                           <input
                             type="file"
-                            accept="image/jpeg,image/png,image/webp"
+                            accept={ACCEPT_ALL_IMAGES}
                             disabled={isImgBusy}
                             className="hidden"
                             onChange={(e) => {
@@ -3905,7 +3874,7 @@ export default function DigitalMenuAdmin({
                       </span>
                       <input
                         type="file"
-                        accept="image/jpeg,image/png,image/webp"
+                        accept={ACCEPT_ALL_IMAGES}
                         disabled={
                           appearanceImageUploads.logoUrl?.status === 'preparing' ||
                           appearanceImageUploads.logoUrl?.status === 'uploading'
@@ -4009,7 +3978,7 @@ export default function DigitalMenuAdmin({
                     </span>
                     <input
                       type="file"
-                      accept="image/jpeg,image/png,image/webp"
+                      accept={ACCEPT_ALL_IMAGES}
                       disabled={
                         appearanceImageUploads.coverImageUrl?.status === 'preparing' ||
                         appearanceImageUploads.coverImageUrl?.status === 'uploading'
@@ -4128,7 +4097,7 @@ export default function DigitalMenuAdmin({
                     </span>
                     <input
                       type="file"
-                      accept="image/jpeg,image/png,image/webp"
+                      accept={ACCEPT_ALL_IMAGES}
                       className="hidden"
                       onChange={(e) => {
                         const f = e.target.files?.[0];
@@ -4204,7 +4173,7 @@ export default function DigitalMenuAdmin({
                               </span>
                               <input
                                 type="file"
-                                accept="image/jpeg,image/png,image/webp"
+                                accept={ACCEPT_ALL_IMAGES}
                                 className="hidden"
                                 onChange={(e) => {
                                   const f = e.target.files?.[0];

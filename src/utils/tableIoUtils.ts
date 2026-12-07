@@ -1,14 +1,15 @@
-import * as XLSX from 'xlsx';
 import { decodeFileBuffer, parseCSVText } from './csvUtils';
 
 /**
  * Exports an array of flat Persian-keyed objects to an RTL-friendly .xlsx workbook.
+ * Dynamically loads `xlsx` only when the user actually triggers an export.
  */
-export function exportRowsToExcel(
+export async function exportRowsToExcel(
   rows: Record<string, string | number | boolean | null | undefined>[],
   sheetName: string,
   fileName: string
-): void {
+): Promise<void> {
+  const XLSX = await import('xlsx');
   const safeSheetName = (sheetName || 'گزارش').replace(/[\\/?*[\]:]/g, '').slice(0, 31) || 'Sheet1';
   const safeRows = rows.length > 0 ? rows : [{ 'پیام': 'اطلاعاتی برای خروجی وجود ندارد' }];
   const ws = XLSX.utils.json_to_sheet(safeRows);
@@ -24,13 +25,15 @@ export function exportRowsToExcel(
 
 /**
  * Downloads a ready-to-fill Excel (.xlsx) sample template with Persian headers and optional sample rows.
+ * Dynamically loads `xlsx` only when the user clicks download template.
  */
-export function downloadTemplateExcel(
+export async function downloadTemplateExcel(
   headers: string[],
   sampleRows: Record<string, string | number>[],
   sheetName: string,
   fileName: string
-): void {
+): Promise<void> {
+  const XLSX = await import('xlsx');
   const safeSheetName = (sheetName || 'قالب_نمونه').replace(/[\\/?*[\]:]/g, '').slice(0, 31) || 'Template';
   const rowsToWrite =
     sampleRows.length > 0
@@ -70,6 +73,7 @@ export async function readSpreadsheetRows(file: File): Promise<Record<string, st
       });
   }
 
+  const XLSX = await import('xlsx');
   const workbook = XLSX.read(buffer, { type: 'array' });
   const firstSheetName = workbook.SheetNames[0];
   if (!firstSheetName) return [];

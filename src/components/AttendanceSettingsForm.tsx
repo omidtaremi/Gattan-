@@ -3,7 +3,6 @@ import { AppDatabase, MonthlyWorkdaySetting, PayrollCalculationRules, OfficialHo
 import { toPersianDigits, toEnglishDigits, parseNumber, formatWithCommas, getFiscalYearFromPeriod } from '../utils/persianUtils';
 import { getPeriodPayrollRules, setPeriodPayrollRules } from '../utils/periodIsolation';
 import { nextSimpleId, createSimpleIdGenerator, getPrefixForCollection } from '../utils/simpleId';
-import * as XLSX from 'xlsx';
 import { 
   Calendar, Clock, Plus, Trash2, Edit3, Settings, X, Check, FileSpreadsheet, Download, Search, AlertTriangle, CheckSquare, Square, Info
 } from 'lucide-react';
@@ -385,7 +384,8 @@ export default function AttendanceSettingsForm({ db, onUpdateDb, activePeriodId 
   };
 
   // EXCEL EXPORTS (period-isolated)
-  const handleExportWorkdaysExcel = () => {
+  const handleExportWorkdaysExcel = async () => {
+    const XLSX = await import('xlsx');
     let list = (db.monthlyWorkdaySettings || []).filter(item => item.periodId === effectivePeriodId);
     if (list.length === 0) {
       const defYear = Number(defaultFiscalYearStr) || 1404;
@@ -417,7 +417,8 @@ export default function AttendanceSettingsForm({ db, onUpdateDb, activePeriodId 
     XLSX.writeFile(wb, "Gatan_Monthly_Workdays_Template.xlsx");
   };
 
-  const handleExportHolidaysExcel = () => {
+  const handleExportHolidaysExcel = async () => {
+    const XLSX = await import('xlsx');
     const list = (db.officialHolidays || []).filter(item => item.periodId === effectivePeriodId);
     const formatted = list.map(item => ({
       'سال': item.year,
@@ -436,8 +437,9 @@ export default function AttendanceSettingsForm({ db, onUpdateDb, activePeriodId 
     if (!file) return;
 
     const reader = new FileReader();
-    reader.onload = (event) => {
+    reader.onload = async (event) => {
       try {
+        const XLSX = await import('xlsx');
         const data = new Uint8Array(event.target?.result as ArrayBuffer);
         const workbook = XLSX.read(data, { type: 'array' });
         const sheetName = workbook.SheetNames[0];
@@ -555,8 +557,9 @@ export default function AttendanceSettingsForm({ db, onUpdateDb, activePeriodId 
     if (!file) return;
 
     const reader = new FileReader();
-    reader.onload = (event) => {
+    reader.onload = async (event) => {
       try {
+        const XLSX = await import('xlsx');
         const data = new Uint8Array(event.target?.result as ArrayBuffer);
         const workbook = XLSX.read(data, { type: 'array' });
         const sheetName = workbook.SheetNames[0];

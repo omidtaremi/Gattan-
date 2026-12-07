@@ -1011,15 +1011,34 @@ export async function authenticateUserInPg(
   const rawToken = crypto.randomBytes(32).toString('hex');
   const tokenHash = hashToken(rawToken);
   const expiresAt = new Date(Date.now() + SESSION_TTL_HOURS * 3600 * 1000);
+  const cleanUa = userAgent ? String(userAgent).slice(0, 500) : null;
+
+  // Replace previous sessions for the same user on the same browser/device to prevent buildup
+  if (cleanUa) {
+    await pool
+      .query('DELETE FROM app_sessions WHERE user_id = $1 AND user_agent = $2', [row.id, cleanUa])
+      .catch(() => {});
+  }
 
   await pool.query(
     `INSERT INTO app_sessions (token_hash, user_id, expires_at, ip_address, user_agent)
      VALUES ($1, $2, $3, $4, $5)`,
-    [tokenHash, row.id, expiresAt, ipAddress || null, userAgent || null]
+    [tokenHash, row.id, expiresAt, ipAddress || null, cleanUa]
   );
 
-  // Clean up old expired sessions opportunistically
-  pool.query('DELETE FROM app_sessions WHERE expires_at <= NOW()').catch(() => {});
+  // Clean up expired sessions and cap any legacy >24h sessions to 1 day
+  pool
+    .query(
+      `DELETE FROM app_sessions WHERE expires_at <= NOW()`
+    )
+    .catch(() => {});
+  pool
+    .query(
+      `UPDATE app_sessions
+       SET expires_at = NOW() + INTERVAL '24 hours'
+       WHERE expires_at > NOW() + INTERVAL '24 hours'`
+    )
+    .catch(() => {});
 
   await logAuditAction(
     pool,
@@ -1058,6 +1077,21 @@ export async function revokeSessionInPg(token: string): Promise<void> {
   if (!pool || !token) return;
   const tokenHash = hashToken(token);
   await pool.query('DELETE FROM app_sessions WHERE token_hash = $1', [tokenHash]);
+}
+
+export async function cleanupOldSessionsInPg(keepToken?: string): Promise<{ removed: number; remaining: number }> {
+  if (!pool) return { removed: 0, remaining: 0 };
+  const keepHash = keepToken ? hashToken(keepToken) : null;
+  const delRes = keepHash
+    ? await pool.query('DELETE FROM app_sessions WHERE token_hash <> $1', [keepHash])
+    : await pool.query('DELETE FROM app_sessions WHERE expires_at <= NOW()');
+  const countRes = await pool.query<{ cnt: string }>(
+    'SELECT COUNT(*)::text AS cnt FROM app_sessions WHERE expires_at > NOW()'
+  );
+  return {
+    removed: Number(delRes.rowCount || 0),
+    remaining: Number(countRes.rows[0]?.cnt || 0),
+  };
 }
 
 export async function getAllUsersAdminFromPg(): Promise<PgUserPublic[]> {

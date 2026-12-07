@@ -9,6 +9,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import type { Response } from 'express';
 import { DEFAULT_BRANCH_ID } from '../shared/branches.ts';
 
@@ -146,9 +147,14 @@ const ALLOWED_IMAGE_MIME_TO_EXT: Record<string, string> = {
   'image/jpg': 'jpg',
   'image/webp': 'webp',
   'image/gif': 'gif',
+  'image/avif': 'avif',
+  'image/bmp': 'bmp',
+  'image/heic': 'heic',
+  'image/heif': 'heif',
 };
 
-const MAX_UPLOAD_IMAGE_BYTES = 6 * 1024 * 1024; // 6 MB per image
+const MAX_UPLOAD_IMAGE_BYTES = 12 * 1024 * 1024; // 12 MB raw upload ceiling before WebP optimization
+const SERVER_WEBP_REENCODE_THRESHOLD_BYTES = 260 * 1024; // Re-optimize oversized WebP > 260KB
 const MIN_OFFLOAD_BASE64_LENGTH = 2048; // Only offload non-trivial images (>~1.5KB)
 
 export const IMAGE_BEARING_COLLECTIONS = new Set<string>([
@@ -175,16 +181,66 @@ function sanitizeBranchFolder(branchId?: string): string {
   return clean || 'branch-1';
 }
 
-const DATA_URL_REGEX = /^data:(image\/(?:png|jpeg|jpg|webp|gif));base64,([A-Za-z0-9+/=\s]+)$/i;
+const DATA_URL_REGEX = /^data:(image\/(?:png|jpeg|jpg|webp|gif|avif|bmp|heic|heif));base64,([A-Za-z0-9+/=\s]+)$/i;
+
+let serverMagickChecked = false;
+let serverMagickAvailable = false;
+
+function canUseServerMagickConvert(): boolean {
+  if (serverMagickChecked) return serverMagickAvailable;
+  serverMagickChecked = true;
+  try {
+    execFileSync('convert', ['-version'], { stdio: 'ignore', timeout: 2000 });
+    serverMagickAvailable = true;
+  } catch {
+    serverMagickAvailable = false;
+  }
+  return serverMagickAvailable;
+}
+
+function tryConvertBufferToOptimizedWebp(inputBuffer: Buffer, sourceExt: string): Buffer | null {
+  if (!canUseServerMagickConvert()) return null;
+  try {
+    // Use fixed argv without shell interpolation; read from stdin with explicit format prefix and output WebP to stdout
+    const formatPrefix = sourceExt === 'jpg' ? 'jpeg:-' : `${sourceExt}:-`;
+    const converted = execFileSync(
+      'convert',
+      [
+        formatPrefix,
+        '-auto-orient',
+        '-strip',
+        '-resize',
+        '1440x1440>',
+        '-quality',
+        '82',
+        '-define',
+        'webp:method=6',
+        'webp:-',
+      ],
+      {
+        input: inputBuffer,
+        maxBuffer: 15 * 1024 * 1024,
+        timeout: 8000,
+        stdio: ['pipe', 'pipe', 'ignore'],
+      }
+    );
+    if (converted && converted.length > 0) {
+      return converted;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
 
 /**
- * Validates and saves a Base64 image Data URL to `<uploadsDir>/<branch>/<sha256>.<ext>`.
- * Returns the static relative URL `/uploads/<branch>/<sha256>.<ext>`.
+ * Validates and saves a Base64 image Data URL to `<uploadsDir>/<branch>/<sha256>.webp`.
+ * Automatically converts non-WebP or oversized images to crisp, lightweight WebP on the server.
  */
 export function saveBase64ImageToDisk(
   dataUrl: string,
   branchId?: string
-): { ok: true; url: string; sizeBytes: number } | { ok: false; error: string } {
+): { ok: true; url: string; sizeBytes: number; format?: string } | { ok: false; error: string } {
   if (typeof dataUrl !== 'string') {
     return { ok: false, error: 'فرمت تصویر نامعتبر است.' };
   }
@@ -192,23 +248,32 @@ export function saveBase64ImageToDisk(
   if (!match) {
     return {
       ok: false,
-      error: 'فقط تصاویر با فرمت PNG، JPG، WEBP و GIF مجاز هستند.',
+      error: 'فقط فایل‌های تصویری استاندارد (JPG، PNG، WEBP، AVIF، BMP، GIF، HEIC) مجاز هستند.',
     };
   }
 
   const mime = match[1].toLowerCase();
-  const ext = ALLOWED_IMAGE_MIME_TO_EXT[mime];
+  let ext = ALLOWED_IMAGE_MIME_TO_EXT[mime];
   if (!ext) {
     return { ok: false, error: 'نوع فایل تصویری پشتیبانی نمی‌شود.' };
   }
 
   const base64Body = match[2].replace(/\s+/g, '');
-  const buffer = Buffer.from(base64Body, 'base64');
+  let buffer: Buffer = Buffer.from(base64Body, 'base64');
   if (buffer.length === 0) {
     return { ok: false, error: 'تصویر ارسالی خالی است.' };
   }
   if (buffer.length > MAX_UPLOAD_IMAGE_BYTES) {
-    return { ok: false, error: 'حجم تصویر بیش از حد مجاز (۶ مگابایت) است.' };
+    return { ok: false, error: 'حجم تصویر بیش از حد مجاز (۱۲ مگابایت) است.' };
+  }
+
+  // Server-side safety net: auto-convert non-WebP or oversized WebP into optimal WebP
+  if (ext !== 'webp' || buffer.length > SERVER_WEBP_REENCODE_THRESHOLD_BYTES) {
+    const optimized = tryConvertBufferToOptimizedWebp(buffer, ext);
+    if (optimized && (ext !== 'webp' || optimized.length < buffer.length)) {
+      buffer = optimized;
+      ext = 'webp';
+    }
   }
 
   const rootDir = getUploadsRootDir();
@@ -237,6 +302,7 @@ export function saveBase64ImageToDisk(
     ok: true,
     url: `/uploads/${branchFolder}/${filename}`,
     sizeBytes: buffer.length,
+    format: ext,
   };
 }
 

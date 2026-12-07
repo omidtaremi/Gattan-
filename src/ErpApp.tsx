@@ -1,0 +1,3632 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+import React, { Suspense, lazy, useState, useEffect, useRef } from 'react';
+import { AppDatabase, User, Period } from './types';
+import {
+  loadDatabase,
+  loadDatabaseAsync,
+  saveDatabase,
+  getInitialDatabase,
+  syncWithGoogleSheets,
+  loadDatabaseFromSqlServer,
+  saveDatabaseToSqlServer,
+  sanitizeAndMergeDatabase,
+  sanitizeAndMergeDatabaseWithMeta,
+  sanitizeChangedCollections,
+  getActiveBranchId,
+  setActiveBranchId,
+  getLocalBranches,
+  createBlankBranchDatabase,
+  flushBrowserDatabaseSaveNow,
+} from './db';
+import { createBlankPeriod, purgePeriodData, getPeriodRecordCounts } from './utils/periodIsolation';
+import { ToastProvider, useErpFeedback } from './components/ui/ToastContext';
+import { RbacModuleProvider } from './components/ui/UnifiedErpUi';
+import { PWAInstallButton, PWAMobileInstallBanner, PWAUpdateToast } from './components/ui/PWAInstallButton';
+import { useOnlineStatus } from './hooks/usePWAInstall';
+import { ROUTE_SEO_DEFAULTS, applyPageSeo } from './utils/seo';
+import CopyFromBranchModal from './components/ui/CopyFromBranchModal';
+import LoginScreen, {
+  type LoginDatabaseLoadingState,
+  type LoginDatabaseLoadingStep,
+} from './components/LoginScreen';
+import { GattanBrandMark } from './components/GattanBrandMark';
+import { performDatabaseBackup } from './services/backupService';
+import { testSqlServerConnection, pushToSqlServer, pullFromSqlServer, downloadSqlServerDDLScript } from './services/sqlServerService';
+
+// Lazy-load heavy ERP tab modules on demand so initial /erp boot stays fast
+const ItemManagement = lazy(() => import('./components/ItemManagement'));
+const SupplierManagement = lazy(() => import('./components/SupplierManagement'));
+const SalesManagement = lazy(() => import('./components/SalesManagement'));
+const CogsManagement = lazy(() => import('./components/CogsManagement'));
+const ProcurementManagement = lazy(() => import('./components/ProcurementManagement'));
+const PayrollManagement = lazy(() => import('./components/PayrollManagement'));
+const ExpenseManagement = lazy(() => import('./components/ExpenseManagement'));
+const ProductionPlanning = lazy(() => import('./components/ProductionPlanning'));
+const DibalScaleManagement = lazy(() => import('./components/DibalScaleManagement'));
+const CustomerManagement = lazy(() => import('./components/CustomerManagement'));
+const TreasuryManagement = lazy(() => import('./components/TreasuryManagement'));
+const DatabaseServerPanel = lazy(() => import('./components/DatabaseServerPanel'));
+const DatabaseBackupModal = lazy(() => import('./components/DatabaseBackupModal'));
+const OnlineChannelsHub = lazy(() => import('./components/OnlineChannelsHub'));
+const SepidarPosManagement = lazy(() =>
+  import('./components/SepidarPosManagement').then((m) => ({ default: m.SepidarPosManagement }))
+);
+import {
+  canAccessTab,
+  getFirstAllowedTab,
+  isAdminUser,
+  canWriteCollection,
+  CLIENT_ONLY_DB_KEYS,
+  type SystemTabId,
+} from './shared/rbac';
+import {
+  DEFAULT_BRANCHES,
+  DEFAULT_BRANCH_ID,
+  canAccessBranch,
+  getAllowedBranches,
+} from './shared/branches';
+import {
+  loadBranchSyncMetaFromIDB,
+  saveBranchSyncMetaToIDB,
+  loadOfflineOutboxFromIDB,
+  clearOfflineOutboxInIDB,
+} from './utils/idbStorage';
+import {
+  enqueueOfflineChanges,
+  buildSyncPayloadsFromOutbox,
+  applyServerDeltasToDb,
+  countOutboxPendingOperations,
+  downloadEmergencyOutboxJson,
+} from './services/offlineOutbox';
+import {
+  fetchPostgresStatus,
+  fetchPublicUsers,
+  fetchPublicBranches,
+  fetchBranches,
+  fetchCurrentUser,
+  getCachedAuthUser,
+  logoutFromPostgres,
+  loadSharedDatabaseFromPostgres,
+  fetchDatabaseDeltasFromPostgres,
+  fetchPostgresVersions,
+  syncDeltaToPostgres,
+  importDatabaseToPostgres,
+  subscribeToDatabaseEvents,
+  setSyncBranchId,
+  type ServerDbStatus,
+  type PublicUserSummary,
+  type RecordPatchPayload,
+  type BranchStatusItem,
+  type DbRealtimeEventMessage,
+} from './services/postgresSyncService';
+
+import { 
+  Database, RefreshCw, LogOut, ChevronDown, CheckCircle, AlertTriangle, 
+  Settings, FolderKanban, ShieldAlert, Wifi, WifiOff, FileJson, Upload, LayoutDashboard,
+  Boxes, Users2, LineChart, Banknote, FileCheck, Landmark, GraduationCap, Coins, Download, Cloud, Check,
+  Trash2, Calendar, Scale, Users, Server, HardDrive, Link, Copy, MoreVertical, X, Sun, Moon, Building2, ShoppingBag
+} from 'lucide-react';
+import {
+  toPersianDigits,
+  toEnglishDigits,
+  normalizeAccountingCode,
+  getProductFormulaKey,
+  getMaterialFormulaKey
+} from './utils/persianUtils';
+import { useTheme } from './utils/theme';
+
+export default function ErpApp({
+  onOpenPublicMenu,
+  onOpenPublicShop,
+}: {
+  onOpenPublicMenu: (branchSlug?: string) => void;
+  onOpenPublicShop: (branchSlug?: string) => void;
+}) {
+  return (
+    <ToastProvider>
+      <ErpApplication onOpenPublicMenu={onOpenPublicMenu} onOpenPublicShop={onOpenPublicShop} />
+    </ToastProvider>
+  );
+}
+
+function ErpTabFallback() {
+  return (
+    <div className="min-h-[360px] rounded-2xl border border-slate-200 dark:border-zinc-800 bg-white/80 dark:bg-zinc-900/60 flex items-center justify-center p-8" dir="rtl">
+      <div className="flex flex-col items-center gap-2.5 text-slate-600 dark:text-zinc-300">
+        <RefreshCw className="h-7 w-7 text-emerald-500 animate-spin" />
+        <span className="text-xs font-bold">در حال بارگذاری بخش انتخاب‌شده...</span>
+      </div>
+    </div>
+  );
+}
+
+function ErpApplication({
+  onOpenPublicMenu,
+  onOpenPublicShop,
+}: {
+  onOpenPublicMenu: (branchSlug?: string) => void;
+  onOpenPublicShop: (branchSlug?: string) => void;
+}) {
+  const { isDark, toggleTheme } = useTheme();
+  const feedback = useErpFeedback();
+  const [db, setDb] = useState<AppDatabase | null>(null);
+  const [currentUser, setCurrentUser] = useState<User | null>(null);
+  const [postLoginLoading, setPostLoginLoading] = useState<LoginDatabaseLoadingState | null>(null);
+  const [onlineStoreRefreshTick, setOnlineStoreRefreshTick] = useState(0);
+
+  // Enforce private noindex SEO metadata on /erp and all internal ERP views
+  useEffect(() => {
+    applyPageSeo({
+      title: ROUTE_SEO_DEFAULTS.erp.title,
+      description: ROUTE_SEO_DEFAULTS.erp.description,
+      canonical: ROUTE_SEO_DEFAULTS.erp.canonical,
+      robots: ROUTE_SEO_DEFAULTS.erp.robots,
+      ogUrl: 'https://gattan.ir/erp',
+      ogImage: 'https://gattan.ir/pwa-512x512.png',
+      lang: 'fa',
+      dir: 'rtl',
+      jsonLd: null,
+    });
+  }, []);
+
+  // Multi-Branch States
+  const [branches, setBranches] = useState<BranchStatusItem[]>(() => getLocalBranches());
+  const [activeBranchId, setActiveBranchIdState] = useState<string>(() => {
+    const initial = getActiveBranchId();
+    setSyncBranchId(initial);
+    return initial;
+  });
+  const [isSwitchingBranch, setIsSwitchingBranch] = useState(false);
+  const [showCopyFromBranchModal, setShowCopyFromBranchModal] = useState(false);
+  const activeBranchIdRef = useRef<string>(activeBranchId);
+
+  // PostgreSQL Shared Server & Offline-First States
+  const browserOnline = useOnlineStatus();
+  const [serverStatus, setServerStatus] = useState<ServerDbStatus | null>(null);
+  const [publicUsers, setPublicUsers] = useState<PublicUserSummary[]>([]);
+  const [pgSyncState, setPgSyncState] = useState<'synced' | 'syncing' | 'error' | 'offline'>('offline');
+  const [lastPgSyncTime, setLastPgSyncTime] = useState('');
+  const [showLocalMigrationBanner, setShowLocalMigrationBanner] = useState(false);
+  const [syncNotice, setSyncNotice] = useState<string | null>(null);
+  const [backupRevision, setBackupRevision] = useState(0);
+  const [pendingBackupFolderPrompt, setPendingBackupFolderPrompt] = useState(false);
+  const [pendingOutboxCount, setPendingOutboxCount] = useState(0);
+  const [sseConnected, setSseConnected] = useState(false);
+  const [isRetryingOutbox, setIsRetryingOutbox] = useState(false);
+
+  const lastSyncedDbRef = useRef<AppDatabase | null>(null);
+  const latestDbRef = useRef<AppDatabase | null>(null);
+  const collectionVersionsRef = useRef<Record<string, number>>({});
+  const pgSyncTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isPgSyncInFlightRef = useRef(false);
+  const pendingResyncRef = useRef(false);
+  const pendingRemotePullRef = useRef(false);
+  const isPullInFlightRef = useRef(false);
+  const outboxFlushPromiseRef = useRef<Promise<{ ok: boolean; flushed: boolean; mergedKeys: string[] }> | null>(null);
+  const autoRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const bgArchiveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const currentUserRef = useRef<User | null>(null);
+  const manualLoginStartedRef = useRef(false);
+  const [isBootCheckingAuth, setIsBootCheckingAuth] = useState(true);
+  const serverMode: 'postgres' | 'local' =
+    serverStatus?.mode === 'postgres' && serverStatus?.connected ? 'postgres' : 'local';
+
+  useEffect(() => {
+    currentUserRef.current = currentUser;
+  }, [currentUser]);
+  
+  // SQL Server Store Database States
+  const [sqlServerUrl, setSqlServerUrl] = useState('');
+  const [sqlServerApiKey, setSqlServerApiKey] = useState('');
+  const [sqlServerAutoSync, setSqlServerAutoSync] = useState(true);
+  const [isSqlServerTesting, setIsSqlServerTesting] = useState(false);
+  const [isSqlServerSyncing, setIsSqlServerSyncing] = useState(false);
+  const [sqlServerStatusMessage, setSqlServerStatusMessage] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
+  const [isCloudSyncing, setIsCloudSyncing] = useState(false);
+
+  // App parameters
+  const [activePeriodId, setActivePeriodId] = useState('p-1');
+  const [activeTab, setActiveTab] = useState<string>('items');
+  const [isOnline, setIsOnline] = useState(true);
+  const [googleSheetsSyncStatus, setGoogleSheetsSyncStatus] = useState<'synced' | 'pending' | 'failed'>('synced');
+  const [mobileHasSelectedForm, setMobileHasSelectedForm] = useState(false);
+  const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
+  
+  // Modals
+  const [showBackupPanel, setShowBackupPanel] = useState(false);
+  const [showPeriodManager, setShowPeriodManager] = useState(false);
+  const [newPeriodName, setNewPeriodName] = useState('');
+  const [cleanupTargetPeriod, setCleanupTargetPeriod] = useState<Period | null>(null);
+  const [cleanupConfirmInput, setCleanupConfirmInput] = useState<string>('');
+
+  // Custom confirmation modal state for sandboxed iframe compatibility
+  const [confirmModal, setConfirmModal] = useState<{
+    title: string;
+    message: string;
+    onConfirm: () => void;
+  } | null>(null);
+
+  const askConfirm = (title: string, message: string, action: () => void) => {
+    setConfirmModal({
+      title,
+      message,
+      onConfirm: action
+    });
+  };
+
+  // Period dates states & Shamsi Date Picker helpers
+  const [newPeriodStartDate, setNewPeriodStartDate] = useState<string>('1405/01/01');
+  const [newPeriodEndDate, setNewPeriodEndDate] = useState<string>('1405/12/29');
+  const [editingPeriod, setEditingPeriod] = useState<Period | null>(null);
+  const [editPeriodName, setEditPeriodName] = useState<string>('');
+  const [editPeriodStartDate, setEditPeriodStartDate] = useState<string>('');
+  const [editPeriodEndDate, setEditPeriodEndDate] = useState<string>('');
+
+  const [openDatePickerId, setOpenDatePickerId] = useState<string | null>(null);
+  const [pickerYear, setPickerYear] = useState<number>(1405);
+  const [pickerMonth, setPickerMonth] = useState<number>(1);
+
+  const isShamsiLeap = (jy: number): boolean => {
+    const r = jy % 33;
+    return r === 1 || r === 5 || r === 9 || r === 13 || r === 17 || r === 22 || r === 26 || r === 30;
+  };
+
+  const getShamsiMonthDays = (jy: number, jm: number): number => {
+    if (jm >= 1 && jm <= 6) return 31;
+    if (jm >= 7 && jm <= 11) return 30;
+    if (jm === 12) {
+      return isShamsiLeap(jy) ? 30 : 29;
+    }
+    return 30;
+  };
+
+  const jalaliToGregorian = (jy: number, jm: number, jd: number): Date => {
+    const jy_offset = jy - 979;
+    const jm_offset = jm - 1;
+    const jd_offset = jd - 1;
+
+    let j_day_no = 365 * jy_offset + Math.floor(jy_offset / 33) * 8 + Math.floor(((jy_offset % 33) + 3) / 4);
+    for (let i = 0; i < jm_offset; ++i) {
+      j_day_no += (i < 6) ? 31 : 30;
+    }
+    j_day_no += jd_offset;
+
+    let g_day_no = j_day_no + 79;
+
+    let gy = 1600 + 400 * Math.floor(g_day_no / 146097);
+    g_day_no = g_day_no % 146097;
+
+    let leap = true;
+    if (g_day_no >= 36525) {
+      g_day_no--;
+      gy += 100 * Math.floor(g_day_no / 36524);
+      g_day_no = g_day_no % 36524;
+
+      if (g_day_no >= 365) {
+        g_day_no++;
+      } else {
+        leap = false;
+      }
+    }
+
+    gy += 4 * Math.floor(g_day_no / 1461);
+    g_day_no = g_day_no % 1461;
+
+    if (g_day_no >= 366) {
+      leap = false;
+      g_day_no--;
+      gy += Math.floor(g_day_no / 365);
+      g_day_no = g_day_no % 365;
+    }
+
+    let gd = g_day_no + 1;
+    const sal_g = [0, 31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let gm = 0;
+    for (let i = 1; i <= 12; i++) {
+      if (gd <= sal_g[i]) {
+        gm = i;
+        break;
+      }
+      gd -= sal_g[i];
+    }
+    return new Date(gy, gm - 1, gd);
+  };
+
+  const getShamsiWeekdayStart = (jy: number, jm: number): number => {
+    const gd = jalaliToGregorian(jy, jm, 1);
+    const gDay = gd.getDay();
+    return (gDay + 1) % 7;
+  };
+
+  const renderShamsiDatePicker = (
+    id: string,
+    label: string,
+    value: string,
+    onChange: (val: string) => void
+  ) => {
+    const parts = value.split('/');
+    const currentY = parseInt(parts[0]) || 1405;
+    const currentM = parseInt(parts[1]) || 1;
+    const currentD = parseInt(parts[2]) || 1;
+
+    const daysCount = getShamsiMonthDays(pickerYear, pickerMonth);
+    const startWeekday = getShamsiWeekdayStart(pickerYear, pickerMonth);
+
+    const monthNames = [
+      'فروردین', 'اردیبهشت', 'خرداد', 'تیر', 'مرداد', 'شهریور',
+      'مهر', 'آبان', 'آذر', 'دی', 'بهمن', 'اسفند'
+    ];
+
+    const days = [];
+    for (let i = 0; i < startWeekday; i++) {
+      days.push(null);
+    }
+    for (let i = 1; i <= daysCount; i++) {
+      days.push(i);
+    }
+
+    const togglePicker = () => {
+      if (openDatePickerId === id) {
+        setOpenDatePickerId(null);
+      } else {
+        setOpenDatePickerId(id);
+        setPickerYear(currentY);
+        setPickerMonth(currentM);
+      }
+    };
+
+    const handleSelectDay = (day: number) => {
+      const yy = pickerYear;
+      const mm = String(pickerMonth).padStart(2, '0');
+      const dd = String(day).padStart(2, '0');
+      onChange(`${yy}/${mm}/${dd}`);
+      setOpenDatePickerId(null);
+    };
+
+    return (
+      <div className="relative space-y-1.5 text-right font-sans" dir="rtl">
+        <label className="block text-[10.5px] font-bold text-zinc-400">{label}</label>
+        <div className="relative">
+          <input
+            type="text"
+            readOnly
+            onClick={togglePicker}
+            value={toPersianDigits(value)}
+            className="w-full px-3 py-2 bg-zinc-900 border border-zinc-800 rounded-xl text-xs text-zinc-100 placeholder-zinc-600 focus:border-emerald-500 outline-none transition-all font-mono font-bold cursor-pointer"
+          />
+          <Calendar className="absolute left-3 top-2.5 h-4 w-4 text-zinc-500 pointer-events-none" />
+        </div>
+
+        {openDatePickerId === id && (
+          <div className="absolute z-50 mt-1 w-64 bg-zinc-950 border border-zinc-800 rounded-2xl p-3 shadow-2xl space-y-3 font-sans animate-fade-in">
+            <div className="flex items-center justify-between">
+              <button
+                type="button"
+                onClick={() => {
+                  if (pickerMonth === 12) {
+                    setPickerMonth(1);
+                    setPickerYear(prev => prev + 1);
+                  } else {
+                    setPickerMonth(prev => prev + 1);
+                  }
+                }}
+                className="p-1 hover:bg-zinc-850 rounded text-zinc-400 hover:text-white transition-colors"
+              >
+                &lt;
+              </button>
+              <span className="text-xs font-black text-white">
+                {monthNames[pickerMonth - 1]} {toPersianDigits(String(pickerYear))}
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  if (pickerMonth === 1) {
+                    setPickerMonth(12);
+                    setPickerYear(prev => prev - 1);
+                  } else {
+                    setPickerMonth(prev => prev - 1);
+                  }
+                }}
+                className="p-1 hover:bg-zinc-850 rounded text-zinc-400 hover:text-white transition-colors"
+              >
+                &gt;
+              </button>
+            </div>
+
+            <div className="grid grid-cols-7 gap-1 text-center text-[10px] text-zinc-500 font-bold border-b border-zinc-900 pb-1.5">
+              <span>ش</span>
+              <span>ی</span>
+              <span>د</span>
+              <span>س</span>
+              <span>چ</span>
+              <span>پ</span>
+              <span>ج</span>
+            </div>
+
+            <div className="grid grid-cols-7 gap-1 text-center text-xs">
+              {days.map((day, idx) => {
+                if (day === null) return <span key={`empty-${idx}`} />;
+                const isSelected = pickerYear === currentY && pickerMonth === currentM && day === currentD;
+                return (
+                  <button
+                    key={`day-${day}`}
+                    type="button"
+                    onClick={() => handleSelectDay(day)}
+                    className={`h-7 w-7 rounded-lg flex items-center justify-center font-bold font-mono transition-colors cursor-pointer ${
+                      isSelected
+                        ? 'bg-emerald-600 text-white'
+                        : 'text-zinc-300 hover:bg-zinc-800'
+                    }`}
+                  >
+                    {toPersianDigits(String(day))}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const handleStartEditPeriod = (p: Period) => {
+    setEditingPeriod(p);
+    setEditPeriodName(p.name);
+    setEditPeriodStartDate(p.startDate || '1405/01/01');
+    setEditPeriodEndDate(p.endDate || '1405/12/29');
+  };
+
+  const handleSaveEditPeriod = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!db || !editingPeriod) return;
+    const updatedPeriods = db.periods.map(p => {
+      if (p.id === editingPeriod.id) {
+        return {
+          ...p,
+          name: editPeriodName.trim(),
+          startDate: toEnglishDigits(editPeriodStartDate).trim(),
+          endDate: toEnglishDigits(editPeriodEndDate).trim()
+        };
+      }
+      return p;
+    });
+    handleUpdateDatabase({
+      ...db,
+      periods: updatedPeriods
+    });
+    setEditingPeriod(null);
+    feedback.success('تغییرات دوره مالی با موفقیت ذخیره شد.');
+  };
+
+  // Sync SQL Server initial configuration from loaded database
+  useEffect(() => {
+    if (db?.sqlServerConfig) {
+      if (db.sqlServerConfig.serverUrl) setSqlServerUrl(db.sqlServerConfig.serverUrl);
+      if (db.sqlServerConfig.apiKey) setSqlServerApiKey(db.sqlServerConfig.apiKey);
+      if (db.sqlServerConfig.autoSync !== undefined) setSqlServerAutoSync(db.sqlServerConfig.autoSync);
+    }
+  }, [db?.sqlServerConfig]);
+
+  const handleTestSqlServerConnection = async () => {
+    if (!sqlServerUrl.trim()) {
+      alert('لطفاً ابتدا آدرس سرور فروشگاه را وارد نمایید (مانند: http://localhost:5000/api یا http://192.168.1.100:5000/api)');
+      return;
+    }
+    setIsSqlServerTesting(true);
+    setSqlServerStatusMessage({ type: 'info', text: 'درحال بررسی ارتباط با سرور دیتابیس فروشگاه...' });
+    try {
+      const result = await testSqlServerConnection(sqlServerUrl.trim(), sqlServerApiKey.trim());
+      if (result.success) {
+        setSqlServerStatusMessage({ type: 'success', text: result.message });
+        if (db) {
+          const updated: AppDatabase = {
+            ...db,
+            sqlServerConfig: {
+              ...db.sqlServerConfig,
+              serverUrl: sqlServerUrl.trim(),
+              apiKey: sqlServerApiKey.trim(),
+              autoSync: sqlServerAutoSync,
+              status: 'connected',
+              lastSyncTime: new Date().toISOString()
+            }
+          };
+          handleUpdateDatabase(updated);
+        }
+      } else {
+        setSqlServerStatusMessage({ type: 'error', text: result.message });
+      }
+    } catch (err: any) {
+      setSqlServerStatusMessage({ type: 'error', text: err.message || 'خطا در ارتباط با سرور' });
+    } finally {
+      setIsSqlServerTesting(false);
+    }
+  };
+
+  const handleSaveToSqlServer = async () => {
+    if (!sqlServerUrl.trim()) {
+      alert('لطفاً ابتدا آدرس سرور فروشگاه را وارد نمایید.');
+      return;
+    }
+    if (!db) return;
+    setIsSqlServerSyncing(true);
+    setSqlServerStatusMessage({ type: 'info', text: 'درحال ارسال و ذخیره داده‌ها در دیتابیس SQL Server فروشگاه...' });
+    try {
+      const result = await pushToSqlServer(sqlServerUrl.trim(), db, sqlServerApiKey.trim());
+      if (result.success) {
+        setSqlServerStatusMessage({ type: 'success', text: result.message });
+        const updated: AppDatabase = {
+          ...db,
+          sqlServerConfig: {
+            ...db.sqlServerConfig,
+            serverUrl: sqlServerUrl.trim(),
+            apiKey: sqlServerApiKey.trim(),
+            autoSync: sqlServerAutoSync,
+            status: 'connected',
+            lastSyncTime: new Date().toISOString()
+          }
+        };
+        handleUpdateDatabase(updated);
+        alert('بانک اطلاعاتی با موفقیت در SQL Server فروشگاه ذخیره گردید.');
+      } else {
+        setSqlServerStatusMessage({ type: 'error', text: result.message });
+        alert(result.message);
+      }
+    } catch (err: any) {
+      const msg = err.message || 'خطا در ذخیره‌سازی';
+      setSqlServerStatusMessage({ type: 'error', text: msg });
+      alert(`خطا در ذخیره داده در SQL Server: ${msg}`);
+    } finally {
+      setIsSqlServerSyncing(false);
+    }
+  };
+
+  const handleRestoreFromSqlServer = async () => {
+    if (!sqlServerUrl.trim()) {
+      alert('لطفاً ابتدا آدرس سرور فروشگاه را وارد نمایید.');
+      return;
+    }
+    const confirmed = window.confirm('آیا از بازیابی داده‌ها از SQL Server فروشگاه اطمینان دارید؟ تمام داده‌های محلی فعلی با داده‌های سرور جایگزین خواهند شد.');
+    if (!confirmed) return;
+
+    setIsSqlServerSyncing(true);
+    setSqlServerStatusMessage({ type: 'info', text: 'درحال بارگیری داده‌ها از SQL Server فروشگاه...' });
+    try {
+      const result = await pullFromSqlServer(sqlServerUrl.trim(), sqlServerApiKey.trim());
+      if (result.success && result.data) {
+        handleUpdateDatabase(result.data);
+        setSqlServerStatusMessage({ type: 'success', text: result.message });
+        alert('بانک اطلاعاتی با موفقیت از SQL Server بازیابی و سیستم به‌روزرسانی شد.');
+      } else {
+        setSqlServerStatusMessage({ type: 'error', text: result.message });
+        alert(result.message);
+      }
+    } catch (err: any) {
+      const msg = err.message || 'خطا در بازیابی';
+      setSqlServerStatusMessage({ type: 'error', text: msg });
+      alert(`خطا در بازیابی از SQL Server: ${msg}`);
+    } finally {
+      setIsSqlServerSyncing(false);
+    }
+  };
+
+  const handleDownloadSqlServerScript = () => {
+    downloadSqlServerDDLScript();
+  };
+
+  const persistBranchSyncMeta = (
+    branchId: string,
+    versions: Record<string, number>,
+    hydratedFull: boolean
+  ) => {
+    saveBranchSyncMetaToIDB(branchId, {
+      branchId,
+      versions: { ...versions },
+      hydratedFull,
+      lastSyncedAt: new Date().toISOString(),
+    }).catch(() => {});
+  };
+
+  const isUniqueIdRecordArray = (val: unknown): val is Array<Record<string, unknown>> => {
+    if (!Array.isArray(val)) return false;
+    const seen = new Set<string>();
+    for (let i = 0; i < val.length; i++) {
+      const item = val[i];
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+      const rawId = (item as Record<string, unknown>).id;
+      if (typeof rawId !== 'string' || !rawId.trim()) return false;
+      const cleanId = rawId.trim();
+      if (seen.has(cleanId)) return false;
+      seen.add(cleanId);
+    }
+    return true;
+  };
+
+  const areRecordsStructurallyEqual = (a: Record<string, unknown>, b: Record<string, unknown>): boolean => {
+    if (a === b) return true;
+    const keysA = Object.keys(a);
+    const keysB = Object.keys(b);
+    if (keysA.length !== keysB.length) return false;
+    for (let i = 0; i < keysA.length; i++) {
+      const k = keysA[i];
+      if (!Object.prototype.hasOwnProperty.call(b, k)) return false;
+      const va = a[k];
+      const vb = b[k];
+      if (va === vb) continue;
+      if (va && vb && typeof va === 'object' && typeof vb === 'object') {
+        if (JSON.stringify(va) !== JSON.stringify(vb)) return false;
+      } else {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  const pullRemoteDeltasNow = async (): Promise<boolean> => {
+    const user = currentUserRef.current;
+    const base = latestDbRef.current;
+    if (!user || !base) return false;
+
+    if (isPgSyncInFlightRef.current || pgSyncTimeoutRef.current) {
+      pendingRemotePullRef.current = true;
+      return false;
+    }
+    if (isPullInFlightRef.current) return false;
+
+    const targetBranchId = activeBranchIdRef.current || DEFAULT_BRANCH_ID;
+    isPullInFlightRef.current = true;
+    try {
+      const deltaRes = await fetchDatabaseDeltasFromPostgres(collectionVersionsRef.current);
+      if (deltaRes.status === 401) {
+        setCurrentUser(null);
+        return false;
+      }
+      if (!deltaRes.ok) return false;
+
+      // Ensure branch didn't switch while request was in flight
+      if (activeBranchIdRef.current !== targetBranchId) return false;
+
+      const latestBase = latestDbRef.current || base;
+      const { nextDb, changedKeys } = applyServerDeltasToDb(
+        latestBase,
+        deltaRes.recordDeltas,
+        deltaRes.fullCollections
+      );
+
+      const mergedVersions = {
+        ...collectionVersionsRef.current,
+        ...deltaRes.versions,
+      };
+      collectionVersionsRef.current = mergedVersions;
+
+      if (changedKeys.length > 0) {
+        const sanitized = sanitizeChangedCollections(latestBase, nextDb);
+        lastSyncedDbRef.current = sanitized;
+        latestDbRef.current = sanitized;
+        setDb(sanitized);
+        saveDatabase(sanitized, { skipLocalStorage: true, branchId: targetBranchId });
+        persistBranchSyncMeta(targetBranchId, mergedVersions, true);
+        setLastPgSyncTime(new Date().toLocaleTimeString('fa-IR'));
+      }
+      return true;
+    } catch {
+      return false;
+    } finally {
+      isPullInFlightRef.current = false;
+    }
+  };
+
+  const flushOfflineOutboxNow = async (
+    branchIdOverride?: string
+  ): Promise<{ ok: boolean; flushed: boolean; mergedKeys: string[] }> => {
+    if (outboxFlushPromiseRef.current) {
+      return outboxFlushPromiseRef.current;
+    }
+
+    const run = async (): Promise<{ ok: boolean; flushed: boolean; mergedKeys: string[] }> => {
+      const branchId = branchIdOverride || activeBranchIdRef.current || DEFAULT_BRANCH_ID;
+      const outbox = await loadOfflineOutboxFromIDB(branchId);
+      const pendingCount = countOutboxPendingOperations(outbox);
+      setPendingOutboxCount(pendingCount);
+      if (!outbox || pendingCount === 0) {
+        return { ok: true, flushed: false, mergedKeys: [] };
+      }
+
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        setPgSyncState('offline');
+        return { ok: false, flushed: false, mergedKeys: [] };
+      }
+
+      const { changes, recordPatches, baseVersions, touchedKeys } = buildSyncPayloadsFromOutbox(outbox);
+      if (touchedKeys.length === 0) {
+        await clearOfflineOutboxInIDB(branchId);
+        setPendingOutboxCount(0);
+        return { ok: true, flushed: false, mergedKeys: [] };
+      }
+
+      setPgSyncState('syncing');
+      try {
+        const res = await syncDeltaToPostgres(changes, baseVersions, recordPatches);
+        if (res.status === 401) {
+          setCurrentUser(null);
+          setPgSyncState('offline');
+          return { ok: false, flushed: false, mergedKeys: [] };
+        }
+
+        if (res.versions && Object.keys(res.versions).length > 0) {
+          collectionVersionsRef.current = {
+            ...collectionVersionsRef.current,
+            ...res.versions,
+          };
+        }
+
+        if (res.ok) {
+          await clearOfflineOutboxInIDB(branchId);
+          setPendingOutboxCount(0);
+          persistBranchSyncMeta(branchId, collectionVersionsRef.current, true);
+          setPgSyncState('synced');
+          setLastPgSyncTime(new Date().toLocaleTimeString('fa-IR'));
+          setSyncNotice(null);
+          return { ok: true, flushed: true, mergedKeys: res.mergedKeys || [] };
+        }
+
+        if (res.status === 409 && res.conflicts.length > 0) {
+          const currentLatest = latestDbRef.current;
+          if (currentLatest) {
+            const reconciled = sanitizeChangedCollections(currentLatest, {
+              ...currentLatest,
+              ...res.conflictedCollections,
+            } as AppDatabase);
+            lastSyncedDbRef.current = reconciled;
+            latestDbRef.current = reconciled;
+            setDb(reconciled);
+            saveDatabase(reconciled, { skipLocalStorage: true, branchId });
+          }
+          await clearOfflineOutboxInIDB(branchId);
+          setPendingOutboxCount(0);
+          persistBranchSyncMeta(branchId, collectionVersionsRef.current, true);
+          setPgSyncState('synced');
+          setSyncNotice('تغییرات هم‌زمان کاربر دیگر از سرور بارگیری و ادغام شد.');
+          return { ok: true, flushed: true, mergedKeys: [] };
+        }
+
+        setPgSyncState('error');
+        if (res.error) setSyncNotice(res.error);
+        return { ok: false, flushed: false, mergedKeys: [] };
+      } catch (err: any) {
+        const offline = typeof navigator !== 'undefined' && !navigator.onLine;
+        setPgSyncState(offline ? 'offline' : 'error');
+        if (!offline && err?.message) {
+          setSyncNotice(String(err.message));
+        }
+        return { ok: false, flushed: false, mergedKeys: [] };
+      }
+    };
+
+    const p = run().finally(() => {
+      outboxFlushPromiseRef.current = null;
+    });
+    outboxFlushPromiseRef.current = p;
+    return p;
+  };
+
+  // Automatic background recovery when a transient sync error occurs while outbox has pending edits
+  useEffect(() => {
+    if (autoRetryTimerRef.current) {
+      clearTimeout(autoRetryTimerRef.current);
+      autoRetryTimerRef.current = null;
+    }
+    if (pgSyncState !== 'error' || serverMode !== 'postgres' || !currentUser || !browserOnline) {
+      return;
+    }
+    autoRetryTimerRef.current = setTimeout(() => {
+      autoRetryTimerRef.current = null;
+      if (isPgSyncInFlightRef.current || outboxFlushPromiseRef.current) return;
+      flushOfflineOutboxNow(activeBranchIdRef.current || DEFAULT_BRANCH_ID).catch(() => {});
+    }, 8_000);
+    return () => {
+      if (autoRetryTimerRef.current) {
+        clearTimeout(autoRetryTimerRef.current);
+        autoRetryTimerRef.current = null;
+      }
+    };
+  }, [pgSyncState, serverMode, currentUser?.id, browserOnline, pendingOutboxCount]);
+
+  const hydrateFromPostgres = async (
+    user: User,
+    fallbackLocalDb?: AppDatabase | null,
+    branchIdOverride?: string,
+    options?: {
+      forceFull?: boolean;
+      onStage?: (
+        stage: 'cache_outbox' | 'load_data' | 'workspace',
+        detail?: string,
+        progress?: number
+      ) => void;
+    }
+  ): Promise<{
+    ok: boolean;
+    error?: string;
+    statsDetail?: string;
+    mode?: 'delta' | 'full' | 'partial' | 'empty' | 'offline_cache';
+  }> => {
+    const targetBranchId = branchIdOverride || activeBranchIdRef.current || DEFAULT_BRANCH_ID;
+    if (bgArchiveTimerRef.current) {
+      clearTimeout(bgArchiveTimerRef.current);
+      bgArchiveTimerRef.current = null;
+    }
+
+    const formatDbSummary = (targetDb: AppDatabase): string => {
+      const pCount = Array.isArray(targetDb.products) ? targetDb.products.length : 0;
+      const cCount = Array.isArray(targetDb.customers) ? targetDb.customers.length : 0;
+      const perCount = Array.isArray(targetDb.periods) ? targetDb.periods.length : 0;
+      return `${toPersianDigits(pCount)} کالا · ${toPersianDigits(cCount)} مشتری · ${toPersianDigits(perCount)} دوره مالی`;
+    };
+
+    try {
+      setPgSyncState('syncing');
+      options?.onStage?.('cache_outbox', 'بررسی حافظه محلی مرورگر و صف تغییرات آفلاین...', 50);
+
+      // 1) Read local IDB cache, version metadata, and any pending offline outbox in parallel
+      const [cachedLocal, cachedMeta, existingOutbox] = await Promise.all([
+        fallbackLocalDb ? Promise.resolve(fallbackLocalDb) : loadDatabaseAsync(targetBranchId).catch(() => null),
+        loadBranchSyncMetaFromIDB(targetBranchId),
+        loadOfflineOutboxFromIDB(targetBranchId),
+      ]);
+
+      // 2) Flush durable offline outbox BEFORE pulling from server so offline entries are NEVER overwritten
+      const outboxPending = countOutboxPendingOperations(existingOutbox);
+      setPendingOutboxCount(outboxPending);
+      if (outboxPending > 0) {
+        options?.onStage?.(
+          'cache_outbox',
+          `ارسال ${toPersianDigits(outboxPending)} تغییر ذخیره‌شده در صف آفلاین به سرور...`,
+          58
+        );
+        if (cachedLocal) {
+          latestDbRef.current = cachedLocal;
+          lastSyncedDbRef.current = cachedLocal;
+          setDb(cachedLocal);
+        }
+        const flushRes = await flushOfflineOutboxNow(targetBranchId);
+        if (!flushRes.ok) {
+          // Server still unreachable; keep user seamlessly working on cached local data
+          if (cachedLocal) {
+            options?.onStage?.('workspace', 'اتصال ناپایدار بود؛ ادامه با حافظه محلی شعبه', 94);
+            return { ok: true, mode: 'offline_cache', statsDetail: formatDbSummary(cachedLocal) };
+          }
+          return { ok: false, error: 'ارتباط با سرور برای همگام‌سازی صف آفلاین برقرار نشد.' };
+        }
+      }
+
+      // 3) Fast Version-Diff Hydration when this device already has a synced full cache
+      const hasUsableCache =
+        !options?.forceFull &&
+        Boolean(cachedLocal) &&
+        Boolean(cachedMeta?.hydratedFull) &&
+        Object.keys(cachedMeta?.versions || {}).length > 0;
+
+      if (hasUsableCache && cachedLocal && cachedMeta) {
+        options?.onStage?.('load_data', 'دریافت تغییرات جدید از سرور PostgreSQL...', 72);
+        const deltaRes = await fetchDatabaseDeltasFromPostgres(cachedMeta.versions);
+        if (deltaRes.ok && Object.keys(deltaRes.versions || {}).length > 0) {
+          options?.onStage?.('workspace', 'تطبیق نسخه‌ها و آماده‌سازی دوره مالی فعال...', 90);
+          const { nextDb, changedKeys } = applyServerDeltasToDb(
+            cachedLocal,
+            deltaRes.recordDeltas,
+            deltaRes.fullCollections
+          );
+          const merged =
+            changedKeys.length > 0
+              ? sanitizeChangedCollections(cachedLocal, nextDb)
+              : cachedLocal;
+
+          const nextVersions = { ...cachedMeta.versions, ...deltaRes.versions };
+          lastSyncedDbRef.current = merged;
+          latestDbRef.current = merged;
+          collectionVersionsRef.current = nextVersions;
+          setDb(merged);
+          if (changedKeys.length > 0) {
+            saveDatabase(merged, { skipLocalStorage: true, branchId: targetBranchId });
+          }
+          persistBranchSyncMeta(targetBranchId, nextVersions, true);
+          setShowLocalMigrationBanner(false);
+          setPgSyncState('synced');
+          setLastPgSyncTime(new Date().toLocaleTimeString('fa-IR'));
+
+          if (merged.periods && merged.periods.length > 0) {
+            const preferredId = merged.selectedPeriodId || activePeriodId;
+            const matched =
+              merged.periods.find((p) => p.id === preferredId) ||
+              merged.periods.find((p) => p.id === activePeriodId) ||
+              merged.periods[0];
+            setActivePeriodId(matched.id);
+          }
+          const statsDetail = formatDbSummary(merged);
+          options?.onStage?.('workspace', statsDetail, 96);
+          return { ok: true, mode: 'delta', statsDetail };
+        }
+      }
+
+      // 4) Active-Period-First Cold Load (fast first paint on fresh device/tab)
+      const preferredPeriodId =
+        cachedLocal?.selectedPeriodId ||
+        latestDbRef.current?.selectedPeriodId ||
+        activePeriodId ||
+        'p-1';
+      const useActivePeriodFirst = !options?.forceFull && Boolean(preferredPeriodId);
+
+      options?.onStage?.(
+        'load_data',
+        useActivePeriodFirst
+          ? 'بارگذاری جداول اصلی، کالاها، مشتریان و دوره مالی فعال...'
+          : 'بارگذاری کامل جداول پایگاه داده از PostgreSQL...',
+        70
+      );
+
+      const res = await loadSharedDatabaseFromPostgres(
+        undefined,
+        useActivePeriodFirst ? { periodId: preferredPeriodId } : undefined
+      );
+      if (!res.ok) {
+        setPgSyncState('error');
+        return {
+          ok: false,
+          error: res.error || 'خطا در دریافت اطلاعات از پایگاه داده PostgreSQL.',
+        };
+      }
+
+      options?.onStage?.('workspace', 'اعتبارسنجی ساختار جداول و انتخاب دوره مالی فعال...', 90);
+
+      if (res.isEmpty) {
+        if (targetBranchId === DEFAULT_BRANCH_ID) {
+          const localSource = cachedLocal || latestDbRef.current || db || getInitialDatabase();
+          const sanitizedLocal = sanitizeAndMergeDatabase(localSource);
+          latestDbRef.current = sanitizedLocal;
+          lastSyncedDbRef.current = null;
+          collectionVersionsRef.current = res.versions || {};
+          setDb(sanitizedLocal);
+          setPgSyncState('synced');
+          if (isAdminUser(user)) {
+            setShowLocalMigrationBanner(true);
+          }
+          const statsDetail = formatDbSummary(sanitizedLocal);
+          options?.onStage?.('workspace', statsDetail, 96);
+          return { ok: true, mode: 'empty', statsDetail };
+        } else {
+          const blankBranchDb = createBlankBranchDatabase(
+            latestDbRef.current?.users || db?.users,
+            latestDbRef.current?.roles || db?.roles
+          );
+          latestDbRef.current = blankBranchDb;
+          lastSyncedDbRef.current = blankBranchDb;
+          collectionVersionsRef.current = res.versions || {};
+          setDb(blankBranchDb);
+          saveDatabase(blankBranchDb, { skipLocalStorage: true, branchId: targetBranchId });
+          persistBranchSyncMeta(targetBranchId, res.versions || {}, true);
+          setShowLocalMigrationBanner(false);
+          setPgSyncState('synced');
+          setLastPgSyncTime(new Date().toLocaleTimeString('fa-IR'));
+          if (blankBranchDb.periods[0]) {
+            setActivePeriodId(blankBranchDb.periods[0].id);
+          }
+          const statsDetail = formatDbSummary(blankBranchDb);
+          options?.onStage?.('workspace', statsDetail, 96);
+          return { ok: true, mode: 'empty', statsDetail };
+        }
+      }
+
+      const baseScaffold =
+        targetBranchId === DEFAULT_BRANCH_ID
+          ? getInitialDatabase()
+          : createBlankBranchDatabase(
+              latestDbRef.current?.users || db?.users,
+              latestDbRef.current?.roles || db?.roles
+            );
+      const { db: merged, migrated } = sanitizeAndMergeDatabaseWithMeta({
+        ...baseScaffold,
+        ...res.collections,
+      } as AppDatabase);
+
+      lastSyncedDbRef.current = merged;
+      latestDbRef.current = merged;
+      collectionVersionsRef.current = res.versions || {};
+      setDb(merged);
+      saveDatabase(merged, { skipLocalStorage: true, branchId: targetBranchId });
+      persistBranchSyncMeta(targetBranchId, res.versions || {}, !res.partialPeriodId);
+      setShowLocalMigrationBanner(false);
+      setPgSyncState('synced');
+      setLastPgSyncTime(new Date().toLocaleTimeString('fa-IR'));
+
+      if (merged.periods && merged.periods.length > 0) {
+        const preferredId = merged.selectedPeriodId || activePeriodId;
+        const matched =
+          merged.periods.find((p) => p.id === preferredId) ||
+          merged.periods.find((p) => p.id === activePeriodId) ||
+          merged.periods[0];
+        setActivePeriodId(matched.id);
+      }
+
+      // 5) If we did Active-Period-First cold load, silently hydrate historical periods in background
+      if (res.partialPeriodId) {
+        bgArchiveTimerRef.current = setTimeout(async () => {
+          bgArchiveTimerRef.current = null;
+          if (activeBranchIdRef.current !== targetBranchId) return;
+          if (isPgSyncInFlightRef.current || pgSyncTimeoutRef.current) return;
+          try {
+            const fullRes = await loadSharedDatabaseFromPostgres();
+            if (!fullRes.ok || fullRes.isEmpty || activeBranchIdRef.current !== targetBranchId) return;
+            // Avoid clobbering any unsaved local writes
+            if (isPgSyncInFlightRef.current || pgSyncTimeoutRef.current) return;
+            const outboxCheck = await loadOfflineOutboxFromIDB(targetBranchId);
+            if (countOutboxPendingOperations(outboxCheck) > 0) return;
+
+            const fullMerged = sanitizeAndMergeDatabase({
+              ...baseScaffold,
+              ...fullRes.collections,
+            } as AppDatabase);
+            lastSyncedDbRef.current = fullMerged;
+            latestDbRef.current = fullMerged;
+            collectionVersionsRef.current = fullRes.versions || {};
+            setDb(fullMerged);
+            saveDatabase(fullMerged, { skipLocalStorage: true, branchId: targetBranchId });
+            persistBranchSyncMeta(targetBranchId, fullRes.versions || {}, true);
+          } catch {
+            // silent background archive hydration retry on next load
+          }
+        }, 1200);
+      }
+
+      // If legacy primary keys or period isolation were upgraded on load, persist back to PostgreSQL cleanly
+      if (migrated && !res.partialPeriodId && isAdminUser(user)) {
+        importDatabaseToPostgres(merged, 'legacy_simple_id_migration')
+          .then((migRes) => {
+            if (migRes.ok) {
+              if (migRes.versions) {
+                collectionVersionsRef.current = migRes.versions;
+                persistBranchSyncMeta(targetBranchId, migRes.versions, true);
+              }
+              lastSyncedDbRef.current = merged;
+              feedback.info('کلیدهای داده‌های قدیمی بدون از دست رفتن اطلاعات به ساختار جدید بازسازی و همگام‌سازی شدند.');
+            }
+          })
+          .catch(() => {});
+      }
+
+      const statsDetail = formatDbSummary(merged);
+      options?.onStage?.('workspace', statsDetail, 96);
+      return { ok: true, mode: res.partialPeriodId ? 'partial' : 'full', statsDetail };
+    } catch (err: any) {
+      console.warn('Postgres hydration notice:', err);
+      setPgSyncState(typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'error');
+      return {
+        ok: false,
+        error: err?.message || 'خطا در برقراری ارتباط با پایگاه داده PostgreSQL.',
+      };
+    }
+  };
+
+  const flushDeltaToPostgres = async () => {
+    const user = currentUserRef.current;
+    const latest = latestDbRef.current;
+    if (!user || !latest) return;
+
+    if (isPgSyncInFlightRef.current) {
+      pendingResyncRef.current = true;
+      return;
+    }
+
+    const branchId = activeBranchIdRef.current || DEFAULT_BRANCH_ID;
+    const baseline = lastSyncedDbRef.current;
+    const changes: Record<string, unknown> = {};
+    const recordPatches: Record<string, RecordPatchPayload> = {};
+    const syncedSnapshots: Record<string, unknown> = {};
+    const baseVersions: Record<string, number> = {};
+    const noOpKeys: string[] = [];
+
+    const keys = Object.keys(latest) as Array<keyof AppDatabase>;
+    for (const k of keys) {
+      const keyStr = String(k);
+      if (CLIENT_ONLY_DB_KEYS.has(keyStr) || keyStr === 'users' || keyStr === 'roles') continue;
+      if (!canWriteCollection(user, keyStr)) continue;
+      if (!baseline || latest[k] !== baseline[k]) {
+        const nextVal = latest[k];
+        const prevVal = baseline ? baseline[k] : undefined;
+
+        if (baseline && isUniqueIdRecordArray(prevVal) && isUniqueIdRecordArray(nextVal)) {
+          const prevMap = new Map<string, { item: Record<string, unknown>; idx: number }>();
+          for (let i = 0; i < prevVal.length; i++) {
+            const id = String(prevVal[i].id).trim();
+            prevMap.set(id, { item: prevVal[i], idx: i });
+          }
+
+          const upserts: Array<{ id: string; sortOrder: number; data: Record<string, unknown> }> = [];
+          for (let idx = 0; idx < nextVal.length; idx++) {
+            const item = nextVal[idx];
+            const id = String(item.id).trim();
+            const prevEntry = prevMap.get(id);
+            if (!prevEntry) {
+              upserts.push({ id, sortOrder: idx, data: item });
+            } else {
+              prevMap.delete(id);
+              if (prevEntry.item !== item && !areRecordsStructurallyEqual(prevEntry.item, item)) {
+                upserts.push({ id, sortOrder: idx, data: item });
+              }
+            }
+          }
+          const deletes = Array.from(prevMap.keys());
+
+          if (upserts.length === 0 && deletes.length === 0) {
+            noOpKeys.push(keyStr);
+            continue;
+          }
+
+          recordPatches[keyStr] = { upserts, deletes };
+          syncedSnapshots[keyStr] = nextVal;
+          if (collectionVersionsRef.current[keyStr]) {
+            baseVersions[keyStr] = collectionVersionsRef.current[keyStr];
+          }
+        } else {
+          changes[keyStr] = nextVal;
+          syncedSnapshots[keyStr] = nextVal;
+          if (collectionVersionsRef.current[keyStr]) {
+            baseVersions[keyStr] = collectionVersionsRef.current[keyStr];
+          }
+        }
+      }
+    }
+
+    // Advance baseline references for cloned-but-identical arrays so we don't re-diff them next tick
+    if (noOpKeys.length > 0 && baseline) {
+      const updatedBaseline: AppDatabase = { ...baseline };
+      for (const nk of noOpKeys) {
+        (updatedBaseline as any)[nk] = (latest as any)[nk];
+      }
+      lastSyncedDbRef.current = updatedBaseline;
+    }
+
+    const touchedKeys = Object.keys(syncedSnapshots);
+
+    isPgSyncInFlightRef.current = true;
+    try {
+      // Persist any new local changes directly into the durable IndexedDB Outbox Queue FIRST
+      if (touchedKeys.length > 0) {
+        const queuedOutbox = await enqueueOfflineChanges(
+          branchId,
+          changes,
+          recordPatches,
+          baseVersions
+        );
+        setPendingOutboxCount(queuedOutbox.pendingCount);
+
+        // Advance in-memory baseline since changes are now durably persisted in IDB outbox
+        const nextBaseline: AppDatabase = { ...(lastSyncedDbRef.current || latest) };
+        for (const k of touchedKeys) {
+          (nextBaseline as any)[k] = syncedSnapshots[k];
+        }
+        lastSyncedDbRef.current = nextBaseline;
+      }
+
+      // Now attempt to flush the durable outbox to PostgreSQL (auto-merges concurrent/offline edits)
+      const flushRes = await flushOfflineOutboxNow(branchId);
+
+      // If server auto-merged concurrent changes from another user, pull their deltas immediately
+      if (flushRes.ok && flushRes.mergedKeys.length > 0) {
+        pendingRemotePullRef.current = true;
+      }
+    } finally {
+      isPgSyncInFlightRef.current = false;
+      if (pendingResyncRef.current) {
+        pendingResyncRef.current = false;
+        flushDeltaToPostgres();
+      } else if (pendingRemotePullRef.current) {
+        pendingRemotePullRef.current = false;
+        pullRemoteDeltasNow();
+      }
+    }
+  };
+
+  const schedulePostgresDeltaSync = () => {
+    if (pgSyncTimeoutRef.current) {
+      clearTimeout(pgSyncTimeoutRef.current);
+    }
+    pgSyncTimeoutRef.current = setTimeout(() => {
+      pgSyncTimeoutRef.current = null;
+      flushDeltaToPostgres();
+    }, 150);
+  };
+
+  // Prevent accidental tab close while a PostgreSQL sync is still pending/in-flight
+  useEffect(() => {
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (isPgSyncInFlightRef.current || pgSyncTimeoutRef.current !== null) {
+        if (pgSyncTimeoutRef.current) {
+          clearTimeout(pgSyncTimeoutRef.current);
+          pgSyncTimeoutRef.current = null;
+          flushDeltaToPostgres();
+        }
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, []);
+
+  const handleRetryOfflineSyncNow = async () => {
+    if (isRetryingOutbox) return;
+    setIsRetryingOutbox(true);
+    try {
+      const targetBranch = activeBranchIdRef.current || DEFAULT_BRANCH_ID;
+      const status = await fetchPostgresStatus(targetBranch, { light: true });
+      setServerStatus(status);
+      if (status.mode === 'postgres' && status.connected) {
+        const res = await flushOfflineOutboxNow(targetBranch);
+        if (res.ok) {
+          await pullRemoteDeltasNow();
+          feedback.success('همگام‌سازی صف آفلاین با سرور با موفقیت انجام شد.');
+        } else {
+          feedback.warning('اتصال با سرور هنوز پایدار نیست؛ اطلاعات همچنان در صف آفلاین مرورگر محفوظ است.');
+        }
+      } else {
+        feedback.warning('سرور در حال حاضر در دسترس نیست؛ تمام تغییرات شما در صف آفلاین ذخیره شده است.');
+      }
+    } finally {
+      setIsRetryingOutbox(false);
+    }
+  };
+
+  const handleDownloadEmergencyOutbox = async () => {
+    const targetBranch = activeBranchIdRef.current || DEFAULT_BRANCH_ID;
+    const downloaded = await downloadEmergencyOutboxJson(targetBranch);
+    if (downloaded) {
+      feedback.success('فایل پشتیبان اضطراری صف آفلاین (JSON) دانلود شد.');
+    } else {
+      feedback.info('تغییر ارسال‌نشده‌ای در صف آفلاین وجود ندارد.');
+    }
+  };
+
+  const handleMigrateLocalToPostgres = async () => {
+    const targetDb = latestDbRef.current || db;
+    if (!targetDb) return;
+    const targetBranch = activeBranchIdRef.current || DEFAULT_BRANCH_ID;
+    try {
+      const res = await importDatabaseToPostgres(targetDb, 'browser_local_migration');
+      if (res.ok) {
+        if (res.versions) {
+          collectionVersionsRef.current = res.versions;
+          persistBranchSyncMeta(targetBranch, res.versions, true);
+        }
+        await clearOfflineOutboxInIDB(targetBranch);
+        setPendingOutboxCount(0);
+        lastSyncedDbRef.current = targetDb;
+        setShowLocalMigrationBanner(false);
+        setPgSyncState('synced');
+        setLastPgSyncTime(new Date().toLocaleTimeString('fa-IR'));
+        const refreshed = await fetchPostgresStatus(targetBranch);
+        setServerStatus(refreshed);
+        alert('تمامی داده‌های محلی با موفقیت به پایگاه داده مشترک PostgreSQL منتقل شدند.');
+      } else {
+        alert(res.error || 'خطا در انتقال داده‌ها به PostgreSQL');
+      }
+    } catch (err: any) {
+      alert(`خطا در انتقال داده‌ها به PostgreSQL: ${err?.message || String(err)}`);
+    }
+  };
+
+  const handleRefreshStatusAndPull = async () => {
+    const targetBranch = activeBranchIdRef.current || DEFAULT_BRANCH_ID;
+    const status = await fetchPostgresStatus(targetBranch);
+    setServerStatus(status);
+    if (status.mode === 'postgres' && status.connected && currentUserRef.current) {
+      const bRes = await fetchBranches();
+      if (bRes.ok && bRes.branches.length > 0) {
+        setBranches(bRes.branches);
+      }
+      await hydrateFromPostgres(currentUserRef.current, null, targetBranch, { forceFull: true });
+    }
+  };
+
+  // Refresh full (non-light) server status when opening Database & Server dashboard so exact DB sizes display
+  useEffect(() => {
+    if (activeTab !== 'cloud_sync' || serverMode !== 'postgres' || !currentUser) return;
+    let cancelled = false;
+    fetchPostgresStatus(activeBranchIdRef.current).then((fullStatus) => {
+      if (!cancelled && fullStatus.connected) {
+        setServerStatus(fullStatus);
+      }
+    }).catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeTab, serverMode, currentUser?.id, activeBranchId]);
+
+  const applyActiveBranchSelection = (branchId: string) => {
+    const clean = String(branchId || '').trim() || DEFAULT_BRANCH_ID;
+    activeBranchIdRef.current = clean;
+    setActiveBranchIdState(clean);
+    setActiveBranchId(clean);
+    setSyncBranchId(clean);
+  };
+
+  const handleSwitchBranch = async (nextBranchId: string) => {
+    const cleanTarget = String(nextBranchId || '').trim();
+    if (!cleanTarget || cleanTarget === activeBranchIdRef.current || isSwitchingBranch) return;
+    const user = currentUserRef.current;
+    if (!user) return;
+    if (!canAccessBranch(user, cleanTarget)) {
+      feedback.warning('شما مجوز دسترسی به این شعبه را ندارید.');
+      return;
+    }
+
+    setIsSwitchingBranch(true);
+    try {
+      // Flush pending writes for the outgoing branch before switching context
+      if (pgSyncTimeoutRef.current) {
+        clearTimeout(pgSyncTimeoutRef.current);
+        pgSyncTimeoutRef.current = null;
+        await flushDeltaToPostgres();
+      }
+      await flushBrowserDatabaseSaveNow();
+
+      applyActiveBranchSelection(cleanTarget);
+      lastSyncedDbRef.current = null;
+      collectionVersionsRef.current = {};
+      setShowLocalMigrationBanner(false);
+      setSyncNotice(null);
+
+      if (serverMode === 'postgres') {
+        const status = await fetchPostgresStatus(cleanTarget, { light: true });
+        setServerStatus(status);
+        await hydrateFromPostgres(user, null, cleanTarget);
+      } else {
+        const [loadedBranchDb, branchOutbox] = await Promise.all([
+          loadDatabaseAsync(cleanTarget),
+          loadOfflineOutboxFromIDB(cleanTarget),
+        ]);
+        setPendingOutboxCount(countOutboxPendingOperations(branchOutbox));
+        latestDbRef.current = loadedBranchDb;
+        lastSyncedDbRef.current = loadedBranchDb;
+        setDb(loadedBranchDb);
+        if (loadedBranchDb.periods && loadedBranchDb.periods.length > 0) {
+          const preferred = loadedBranchDb.selectedPeriodId || loadedBranchDb.periods[0].id;
+          const matched =
+            loadedBranchDb.periods.find((p) => p.id === preferred) || loadedBranchDb.periods[0];
+          setActivePeriodId(matched.id);
+        }
+      }
+
+      const branchTitle = branches.find((b) => b.id === cleanTarget)?.name || cleanTarget;
+      feedback.success(`شعبه فعال به «${branchTitle}» تغییر یافت.`);
+    } catch (err: any) {
+      feedback.error(`خطا در تغییر شعبه: ${err?.message || 'لطفاً مجدداً تلاش کنید.'}`);
+    } finally {
+      setIsSwitchingBranch(false);
+    }
+  };
+
+  const buildInitialLoginLoadingSteps = (
+    mode: 'postgres' | 'local',
+    userFullName: string
+  ): LoginDatabaseLoadingStep[] => {
+    if (mode === 'postgres') {
+      return [
+        {
+          id: 'auth',
+          label: 'احراز هویت و تایید نشست امنیتی',
+          detail: `ورود تایید شد (${userFullName})`,
+          status: 'done',
+        },
+        {
+          id: 'connect',
+          label: 'اتصال به سرور پایگاه داده و بررسی شعبه',
+          detail: 'در حال بررسی وضعیت سرور و شعب مجاز...',
+          status: 'active',
+        },
+        {
+          id: 'cache_outbox',
+          label: 'بررسی حافظه محلی و صف تغییرات',
+          status: 'pending',
+        },
+        {
+          id: 'load_data',
+          label: 'دریافت جداول کالاها، مشتریان و دوره مالی',
+          status: 'pending',
+        },
+        {
+          id: 'workspace',
+          label: 'آماده‌سازی فضای کاری و داشبورد مدیریتی',
+          status: 'pending',
+        },
+      ];
+    }
+    return [
+      {
+        id: 'auth',
+        label: 'احراز هویت و تایید دسترسی کاربر',
+        detail: `ورود تایید شد (${userFullName})`,
+        status: 'done',
+      },
+      {
+        id: 'connect',
+        label: 'تنظیم نشست شعبه انتخاب‌شده',
+        status: 'active',
+      },
+      {
+        id: 'load_data',
+        label: 'بارگذاری پایگاه داده محلی مرورگر',
+        status: 'pending',
+      },
+      {
+        id: 'workspace',
+        label: 'آماده‌سازی فضای کاری و داشبورد مدیریتی',
+        status: 'pending',
+      },
+    ];
+  };
+
+  const advanceLoadingSteps = (
+    steps: LoginDatabaseLoadingStep[],
+    activeStepId: string,
+    detail?: string,
+    markAsError = false
+  ): LoginDatabaseLoadingStep[] => {
+    const targetIdx = steps.findIndex((s) => s.id === activeStepId);
+    if (targetIdx === -1) return steps;
+    return steps.map((s, idx) => {
+      if (idx < targetIdx) {
+        return { ...s, status: 'done' };
+      }
+      if (idx === targetIdx) {
+        return {
+          ...s,
+          status: markAsError ? 'error' : 'active',
+          detail: detail !== undefined ? detail : s.detail,
+        };
+      }
+      return { ...s, status: 'pending' };
+    });
+  };
+
+  const handleLoginSuccess = async (user: User, chosenBranchId: string) => {
+    manualLoginStartedRef.current = true;
+    const targetBranch = chosenBranchId || DEFAULT_BRANCH_ID;
+    const isPg = serverStatus?.mode === 'postgres' && serverStatus?.connected;
+    const mode: 'postgres' | 'local' = isPg ? 'postgres' : 'local';
+    const userFullName = user.fullName || user.name || user.username;
+    let resolvedBranchName =
+      branches.find((b) => b.id === targetBranch)?.name ||
+      DEFAULT_BRANCHES.find((b) => b.id === targetBranch)?.name ||
+      targetBranch;
+
+    const enterWorkspace = () => {
+      setMobileHasSelectedForm(false);
+      setIsMobileMenuOpen(false);
+      if (!canAccessTab(user, activeTab as SystemTabId)) {
+        setActiveTab(getFirstAllowedTab(user));
+      }
+      setCurrentUser(user);
+      setPostLoginLoading(null);
+    };
+
+    applyActiveBranchSelection(targetBranch);
+    setPostLoginLoading({
+      active: true,
+      userFullName,
+      userRole: user.role,
+      branchName: resolvedBranchName,
+      serverMode: mode,
+      progress: 22,
+      statusLine: isPg
+        ? 'در حال برقراری ارتباط با سرور پایگاه داده...'
+        : 'در حال آماده‌سازی حافظه محلی شعبه...',
+      steps: buildInitialLoginLoadingSteps(mode, userFullName),
+      error: null,
+    });
+
+    if (isPg) {
+      try {
+        const [status, bRes] = await Promise.all([
+          fetchPostgresStatus(targetBranch, { light: true }),
+          fetchBranches({ light: true }),
+        ]);
+        setServerStatus(status);
+        if (bRes.ok && bRes.branches.length > 0) {
+          setBranches(bRes.branches);
+          const matchedBranch = bRes.branches.find((b) => b.id === targetBranch);
+          if (matchedBranch?.name) {
+            resolvedBranchName = matchedBranch.name;
+          }
+        }
+
+        setPostLoginLoading((prev) =>
+          prev
+            ? {
+                ...prev,
+                branchName: resolvedBranchName,
+                progress: 42,
+                statusLine: 'در حال بررسی حافظه محلی و همگام‌سازی پایگاه داده...',
+                steps: advanceLoadingSteps(
+                  prev.steps.map((s) =>
+                    s.id === 'connect'
+                      ? { ...s, status: 'done', detail: `اتصال به «${resolvedBranchName}» برقرار شد` }
+                      : s
+                  ),
+                  'cache_outbox',
+                  'بررسی نسخه‌های ذخیره‌شده و صف آفلاین...'
+                ),
+              }
+            : prev
+        );
+
+        const hydrationRes = await hydrateFromPostgres(user, null, targetBranch, {
+          onStage: (stage, detail, progress) => {
+            setPostLoginLoading((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    progress: Math.max(prev.progress, progress ?? prev.progress),
+                    statusLine: detail || prev.statusLine,
+                    steps: advanceLoadingSteps(prev.steps, stage, detail),
+                  }
+                : prev
+            );
+          },
+        });
+
+        if (!hydrationRes.ok) {
+          const canContinueOffline = Boolean(latestDbRef.current || db);
+          setPostLoginLoading((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  error:
+                    hydrationRes.error ||
+                    'ارتباط با پایگاه داده برقرار نشد. لطفاً مجدداً تلاش کنید.',
+                  statusLine: 'بارگذاری پایگاه داده متوقف شد.',
+                  canContinueOffline,
+                  steps: advanceLoadingSteps(
+                    prev.steps,
+                    'load_data',
+                    hydrationRes.error || 'خطا در دریافت داده‌های پایگاه داده',
+                    true
+                  ),
+                  onRetry: () => {
+                    void handleLoginSuccess(user, targetBranch);
+                  },
+                  onContinueOffline: canContinueOffline ? enterWorkspace : undefined,
+                  onCancel: () => setPostLoginLoading(null),
+                }
+              : prev
+          );
+          return;
+        }
+
+        setPostLoginLoading((prev) =>
+          prev
+            ? {
+                ...prev,
+                progress: 100,
+                statusLine: 'بارگذاری کامل شد. در حال ورود به داشبورد...',
+                steps: prev.steps.map((s) => ({
+                  ...s,
+                  status: 'done',
+                  detail:
+                    s.id === 'workspace' && hydrationRes.statsDetail
+                      ? hydrationRes.statsDetail
+                      : s.detail,
+                })),
+              }
+            : prev
+        );
+        enterWorkspace();
+      } catch (err: any) {
+        const canContinueOffline = Boolean(latestDbRef.current || db);
+        const errMsg = err?.message || 'خطای غیرمنتظره هنگام بارگذاری پایگاه داده رخ داد.';
+        setPostLoginLoading((prev) =>
+          prev
+            ? {
+                ...prev,
+                error: errMsg,
+                statusLine: 'بارگذاری پایگاه داده متوقف شد.',
+                canContinueOffline,
+                steps: advanceLoadingSteps(prev.steps, 'connect', errMsg, true),
+                onRetry: () => {
+                  void handleLoginSuccess(user, targetBranch);
+                },
+                onContinueOffline: canContinueOffline ? enterWorkspace : undefined,
+                onCancel: () => setPostLoginLoading(null),
+              }
+            : prev
+        );
+      }
+      return;
+    }
+
+    // Local / IndexedDB mode loading progression
+    try {
+      setPostLoginLoading((prev) =>
+        prev
+          ? {
+              ...prev,
+              progress: 55,
+              statusLine: `در حال خواندن اطلاعات شعبه «${resolvedBranchName}» از حافظه محلی...`,
+              steps: advanceLoadingSteps(
+                prev.steps.map((s) =>
+                  s.id === 'connect' ? { ...s, status: 'done', detail: resolvedBranchName } : s
+                ),
+                'load_data',
+                'بازیابی کالاها، مشتریان و اسناد دوره مالی...'
+              ),
+            }
+          : prev
+      );
+
+      const loadedBranchDb = await loadDatabaseAsync(targetBranch);
+      latestDbRef.current = loadedBranchDb;
+      lastSyncedDbRef.current = loadedBranchDb;
+      setDb(loadedBranchDb);
+      if (loadedBranchDb.periods && loadedBranchDb.periods.length > 0) {
+        const preferred = loadedBranchDb.selectedPeriodId || loadedBranchDb.periods[0].id;
+        const matched =
+          loadedBranchDb.periods.find((p) => p.id === preferred) || loadedBranchDb.periods[0];
+        setActivePeriodId(matched.id);
+      }
+
+      const summary = `${toPersianDigits(loadedBranchDb.products?.length || 0)} کالا · ${toPersianDigits(
+        loadedBranchDb.customers?.length || 0
+      )} مشتری · ${toPersianDigits(loadedBranchDb.periods?.length || 0)} دوره مالی`;
+
+      setPostLoginLoading((prev) =>
+        prev
+          ? {
+              ...prev,
+              progress: 100,
+              statusLine: 'بارگذاری کامل شد. در حال ورود به داشبورد...',
+              steps: prev.steps.map((s) => ({
+                ...s,
+                status: 'done',
+                detail: s.id === 'workspace' ? summary : s.detail,
+              })),
+            }
+          : prev
+      );
+      await new Promise((resolve) => setTimeout(resolve, 320));
+      enterWorkspace();
+    } catch (err: any) {
+      const errMsg = err?.message || 'خطا در خواندن پایگاه داده محلی.';
+      setPostLoginLoading((prev) =>
+        prev
+          ? {
+              ...prev,
+              error: errMsg,
+              statusLine: 'خطا در بارگذاری پایگاه داده محلی.',
+              steps: advanceLoadingSteps(prev.steps, 'load_data', errMsg, true),
+              onRetry: () => {
+                void handleLoginSuccess(user, targetBranch);
+              },
+              onCancel: () => setPostLoginLoading(null),
+            }
+          : prev
+      );
+    }
+  };
+
+  useEffect(() => {
+    if (!isMobileMenuOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setIsMobileMenuOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    const prevOverflow = document.body.style.overflow;
+    if (window.innerWidth < 1024) {
+      document.body.style.overflow = 'hidden';
+    }
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [isMobileMenuOpen]);
+
+  // 1. Parallelized Fast Boot (IndexedDB + Outbox + Light Postgres Status + Auth in parallel; Offline Recovery supported)
+  useEffect(() => {
+    let isMounted = true;
+
+    const boot = async () => {
+      const initialBranch = getActiveBranchId();
+      activeBranchIdRef.current = initialBranch;
+      setActiveBranchIdState(initialBranch);
+      setSyncBranchId(initialBranch);
+
+      // Kick off local IDB load & network probes simultaneously (eliminating boot waterfall)
+      const localLoadPromise = loadDatabaseAsync(initialBranch).catch((err) => {
+        console.warn('Fallback load on boot:', err);
+        return loadDatabase(initialBranch);
+      });
+      const outboxPromise = loadOfflineOutboxFromIDB(initialBranch);
+      const statusPromise = fetchPostgresStatus(initialBranch, { light: true });
+      const pubUsersPromise = fetchPublicUsers();
+      const pubBranchesPromise = fetchPublicBranches();
+      const sessionUserPromise = fetchCurrentUser();
+
+      const [loadedLocal, existingOutbox] = await Promise.all([localLoadPromise, outboxPromise]);
+      if (!isMounted) return;
+
+      latestDbRef.current = loadedLocal;
+      lastSyncedDbRef.current = loadedLocal;
+      setDb(loadedLocal);
+      setPendingOutboxCount(countOutboxPendingOperations(existingOutbox));
+
+      if (loadedLocal && loadedLocal.periods && loadedLocal.periods.length > 0) {
+        const defaultPeriod = loadedLocal.selectedPeriodId || loadedLocal.periods[0].id;
+        const matched = loadedLocal.periods.find((p) => p.id === defaultPeriod) || loadedLocal.periods[0];
+        setActivePeriodId(matched.id);
+      }
+
+      try {
+        const [status, pubUsers, pubBranches, activeSessionUser] = await Promise.all([
+          statusPromise,
+          pubUsersPromise,
+          pubBranchesPromise,
+          sessionUserPromise,
+        ]);
+        if (!isMounted || manualLoginStartedRef.current) return;
+        setServerStatus(status);
+
+        if (status.mode === 'postgres' && status.connected) {
+          setPublicUsers(pubUsers);
+          if (pubBranches.length > 0) {
+            setBranches(
+              pubBranches.map((b) => ({
+                id: b.id,
+                slug: b.slug,
+                name: b.name,
+                dbName: b.isDefault ? (status.databaseName || 'gatan_erp') : `gatan_${b.slug.replace(/-/g, '_')}`,
+                isDefault: b.isDefault,
+                isActive: b.isActive,
+                createdAt: '',
+              }))
+            );
+          }
+          if (activeSessionUser) {
+            const bRes = await fetchBranches({ light: true });
+            const availableList =
+              bRes.ok && bRes.branches.length > 0
+                ? bRes.branches
+                : pubBranches.length > 0
+                ? pubBranches.map((b) => ({
+                    id: b.id,
+                    slug: b.slug,
+                    name: b.name,
+                    dbName: b.isDefault ? (status.databaseName || 'gatan_erp') : `gatan_${b.slug.replace(/-/g, '_')}`,
+                    isDefault: b.isDefault,
+                    isActive: b.isActive,
+                    createdAt: '',
+                  }))
+                : DEFAULT_BRANCHES;
+            if (!isMounted || manualLoginStartedRef.current) return;
+            setBranches(availableList);
+
+            const allowedForSession = getAllowedBranches(
+              activeSessionUser,
+              availableList.filter((b) => b.isActive !== false)
+            );
+            const resolvedBranchId = allowedForSession.some((b) => b.id === initialBranch)
+              ? initialBranch
+              : allowedForSession[0]?.id || DEFAULT_BRANCH_ID;
+            if (resolvedBranchId !== initialBranch) {
+              applyActiveBranchSelection(resolvedBranchId);
+              const refreshedStatus = await fetchPostgresStatus(resolvedBranchId, { light: true });
+              if (!isMounted || manualLoginStartedRef.current) return;
+              setServerStatus(refreshedStatus);
+            }
+
+            const sessionUserFullName =
+              activeSessionUser.fullName || activeSessionUser.name || activeSessionUser.username;
+            const resolvedBranchTitle =
+              availableList.find((b) => b.id === resolvedBranchId)?.name || resolvedBranchId;
+
+            setPostLoginLoading({
+              active: true,
+              userFullName: sessionUserFullName,
+              userRole: activeSessionUser.role,
+              branchName: resolvedBranchTitle,
+              serverMode: 'postgres',
+              progress: 40,
+              statusLine: 'بازیابی نشست فعال و بارگذاری پایگاه داده...',
+              steps: advanceLoadingSteps(
+                buildInitialLoginLoadingSteps('postgres', sessionUserFullName).map((s) =>
+                  s.id === 'connect'
+                    ? { ...s, status: 'done', detail: `اتصال به «${resolvedBranchTitle}» برقرار شد` }
+                    : s
+                ),
+                'cache_outbox',
+                'بررسی حافظه محلی و صف تغییرات...'
+              ),
+              error: null,
+            });
+            setIsBootCheckingAuth(false);
+
+            const hydrationRes = await hydrateFromPostgres(
+              activeSessionUser,
+              resolvedBranchId === initialBranch ? loadedLocal : null,
+              resolvedBranchId,
+              {
+                onStage: (stage, detail, progress) => {
+                  if (!isMounted || manualLoginStartedRef.current) return;
+                  setPostLoginLoading((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          progress: Math.max(prev.progress, progress ?? prev.progress),
+                          statusLine: detail || prev.statusLine,
+                          steps: advanceLoadingSteps(prev.steps, stage, detail),
+                        }
+                      : prev
+                  );
+                },
+              }
+            );
+            if (!isMounted || manualLoginStartedRef.current) return;
+
+            setPostLoginLoading((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    progress: 100,
+                    statusLine: 'پایگاه داده آماده شد. در حال ورود به داشبورد...',
+                    steps: prev.steps.map((s) => ({
+                      ...s,
+                      status: 'done',
+                      detail:
+                        s.id === 'workspace' && hydrationRes.statsDetail
+                          ? hydrationRes.statsDetail
+                          : s.detail,
+                    })),
+                  }
+                : prev
+            );
+            if (!isMounted || manualLoginStartedRef.current) return;
+
+            if (!canAccessTab(activeSessionUser, activeTab as SystemTabId)) {
+              setActiveTab(getFirstAllowedTab(activeSessionUser));
+            }
+            setCurrentUser(activeSessionUser);
+            setPostLoginLoading(null);
+          }
+        } else {
+          setBranches(getLocalBranches());
+          // Offline-First Continuity: if server is unreachable during boot but user has a cached session,
+          // keep them signed into their local IndexedDB cache so work continues seamlessly!
+          const cachedUser = activeSessionUser || getCachedAuthUser();
+          if (cachedUser) {
+            setCurrentUser(cachedUser);
+            if (!canAccessTab(cachedUser, activeTab as SystemTabId)) {
+              setActiveTab(getFirstAllowedTab(cachedUser));
+            }
+            setPgSyncState('offline');
+          }
+        }
+      } finally {
+        if (isMounted) {
+          setIsBootCheckingAuth(false);
+        }
+      }
+    };
+
+    boot();
+
+    return () => {
+      isMounted = false;
+      if (bgArchiveTimerRef.current) {
+        clearTimeout(bgArchiveTimerRef.current);
+        bgArchiveTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  // 1b. Real-Time SSE Push + Instant Focus/Online Sync + Auto-Retry Outbox
+  useEffect(() => {
+    if (!currentUser) return;
+
+    const handleRealtimeEvent = (evt: DbRealtimeEventMessage) => {
+      if (evt.type === 'db_update') {
+        const incomingVersions = evt.versions || {};
+        const hasNewer = Object.entries(incomingVersions).some(
+          ([k, ver]) => !CLIENT_ONLY_DB_KEYS.has(k) && ver > (collectionVersionsRef.current[k] || 0)
+        );
+        if (hasNewer || (evt.actorUsername && evt.actorUsername !== currentUser.username)) {
+          pullRemoteDeltasNow();
+        }
+      } else if (evt.type === 'db_full_reload') {
+        hydrateFromPostgres(currentUser, null, activeBranchIdRef.current, { forceFull: true });
+      } else if (evt.type === 'roles_update') {
+        // Refresh current user's live role/sub-menu permissions immediately
+        fetchCurrentUser().then((updatedUser) => {
+          if (updatedUser) {
+            setCurrentUser(updatedUser);
+            if (!canAccessTab(updatedUser, activeTab as SystemTabId)) {
+              setActiveTab(getFirstAllowedTab(updatedUser));
+            }
+          }
+        }).catch(() => {});
+      } else if (evt.type === 'online_order_created' || evt.type === 'online_order_updated') {
+        setOnlineStoreRefreshTick((t) => t + 1);
+        if (evt.type === 'online_order_created' && canAccessTab(currentUser, 'online_store')) {
+          feedback.info(
+            evt.orderCode
+              ? `سفارش آنلاین جدید ثبت شد (کد: ${evt.orderCode})`
+              : 'سفارش آنلاین جدید در فروشگاه ثبت شد.'
+          );
+        }
+      }
+    };
+
+    let unsubscribeSse: (() => void) | null = null;
+    if (serverMode === 'postgres') {
+      unsubscribeSse = subscribeToDatabaseEvents(handleRealtimeEvent, setSseConnected);
+    } else {
+      setSseConnected(false);
+    }
+
+    const onVisibilityOrFocus = () => {
+      if (document.visibilityState && document.visibilityState !== 'visible') return;
+      if (serverMode === 'postgres') {
+        flushDeltaToPostgres().then(() => pullRemoteDeltasNow()).catch(() => {});
+      }
+    };
+
+    const onBrowserOnline = async () => {
+      const targetBranch = activeBranchIdRef.current || DEFAULT_BRANCH_ID;
+      const status = await fetchPostgresStatus(targetBranch, { light: true });
+      setServerStatus(status);
+      if (status.mode === 'postgres' && status.connected) {
+        const res = await flushOfflineOutboxNow(targetBranch);
+        if (res.flushed) {
+          feedback.success('اتصال برقرار شد و تغییرات صف آفلاین با موفقیت ثبت گردید.');
+        }
+        await pullRemoteDeltasNow();
+      }
+    };
+
+    window.addEventListener('focus', onVisibilityOrFocus);
+    document.addEventListener('visibilitychange', onVisibilityOrFocus);
+    window.addEventListener('online', onBrowserOnline);
+
+    // Light safety-net polling (45s when SSE live, 8s when SSE disconnected) + offline outbox auto-retry
+    const pollMs = serverMode === 'postgres' ? (sseConnected ? 45_000 : 8_000) : 12_000;
+    const intervalId = setInterval(async () => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      if (serverMode !== 'postgres') {
+        // Probe if PostgreSQL server has recovered from an outage
+        const outbox = await loadOfflineOutboxFromIDB(activeBranchIdRef.current);
+        const hasPending = countOutboxPendingOperations(outbox) > 0;
+        if (hasPending || getCachedAuthUser()) {
+          const status = await fetchPostgresStatus(activeBranchIdRef.current, { light: true });
+          if (status.mode === 'postgres' && status.connected) {
+            setServerStatus(status);
+            await flushOfflineOutboxNow(activeBranchIdRef.current);
+            await pullRemoteDeltasNow();
+          }
+        }
+        return;
+      }
+
+      if (pendingOutboxCount > 0 && !isPgSyncInFlightRef.current) {
+        await flushOfflineOutboxNow(activeBranchIdRef.current);
+      }
+      if (!isPgSyncInFlightRef.current && !pgSyncTimeoutRef.current) {
+        await pullRemoteDeltasNow();
+      }
+    }, pollMs);
+
+    return () => {
+      unsubscribeSse?.();
+      window.removeEventListener('focus', onVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', onVisibilityOrFocus);
+      window.removeEventListener('online', onBrowserOnline);
+      clearInterval(intervalId);
+    };
+  }, [serverMode, currentUser?.id, activeBranchId, sseConnected, pendingOutboxCount]);
+
+  // Automatic Daily Database Backup Scheduler (System Admin Only)
+  useEffect(() => {
+    if (!currentUser || !isAdminUser(currentUser) || !db) return;
+
+    let cancelled = false;
+    const checkAndRunDailyBackup = async () => {
+      if (cancelled) return;
+      const latest = latestDbRef.current || db;
+      if (!latest || !currentUserRef.current || !isAdminUser(currentUserRef.current)) return;
+
+      const res = await performDatabaseBackup({
+        trigger: 'auto',
+        serverMode,
+        currentDb: latest,
+        currentUser: currentUserRef.current,
+        interactiveFolderPrompt: false,
+      });
+
+      if (cancelled) return;
+      if (res.needsFolderPermission) {
+        setPendingBackupFolderPrompt(true);
+      } else if (res.ok && !res.skipped) {
+        setPendingBackupFolderPrompt(false);
+        setBackupRevision((prev) => prev + 1);
+      }
+    };
+
+    const initTimer = setTimeout(() => {
+      checkAndRunDailyBackup().catch(() => {});
+    }, 4500);
+
+    const intervalId = setInterval(() => {
+      checkAndRunDailyBackup().catch(() => {});
+    }, 15 * 60 * 1000);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(initTimer);
+      clearInterval(intervalId);
+    };
+  }, [currentUser?.id, serverMode, Boolean(db)]);
+
+  // Update central state and save to local storage + durable outbox + schedule PostgreSQL delta sync
+  const handleUpdateDatabase = (updatedDb: AppDatabase) => {
+    const sanitized = sanitizeChangedCollections(latestDbRef.current, updatedDb);
+    latestDbRef.current = sanitized;
+    setDb(sanitized);
+    saveDatabase(sanitized, {
+      skipLocalStorage: serverMode === 'postgres',
+      branchId: activeBranchIdRef.current,
+    });
+
+    if (currentUserRef.current && (serverMode === 'postgres' || Boolean(getCachedAuthUser()))) {
+      schedulePostgresDeltaSync();
+    }
+
+    // If online and configured with a web app URL, auto-sync to Sheets
+    const isWebHookUrl = Boolean(
+      updatedDb.googleSheetsUrl &&
+      (updatedDb.googleSheetsUrl.startsWith('https://script.google.com/') ||
+      (updatedDb.googleSheetsUrl.startsWith('https://') && updatedDb.googleSheetsUrl.includes('/exec')))
+    );
+
+    if (isOnline && isWebHookUrl) {
+      setGoogleSheetsSyncStatus('pending');
+      syncWithGoogleSheets(updatedDb)
+        .then(success => {
+          setGoogleSheetsSyncStatus(success ? 'synced' : 'failed');
+        })
+        .catch(() => {
+          setGoogleSheetsSyncStatus('failed');
+        });
+    } else if (isWebHookUrl) {
+      setGoogleSheetsSyncStatus('pending'); // queue changes for offline sync
+    }
+  };
+
+  // 2. Offline Mode toggle & auto sync resolver
+  const handleToggleOnlineStatus = () => {
+    const nextStatus = !isOnline;
+    setIsOnline(nextStatus);
+
+    const isWebHookUrl = Boolean(
+      db?.googleSheetsUrl &&
+      (db.googleSheetsUrl.startsWith('https://script.google.com/') ||
+      (db.googleSheetsUrl.startsWith('https://') && db.googleSheetsUrl.includes('/exec')))
+    );
+
+    if (nextStatus && db && isWebHookUrl) {
+      // User switched back online, trigger auto sync of cached logs!
+      setGoogleSheetsSyncStatus('pending');
+      syncWithGoogleSheets(db)
+        .then(success => {
+          setGoogleSheetsSyncStatus(success ? 'synced' : 'failed');
+        })
+        .catch(() => {
+          setGoogleSheetsSyncStatus('failed');
+        });
+    }
+  };
+
+  // 3. Backup and Restore (JSON Daily Backup & Excel Backup) Section 1-b
+
+  const handleRestoreFullDatabase = async (
+    restoredDb: AppDatabase,
+    sourceLabel: string
+  ): Promise<boolean> => {
+    if (!isAdminUser(currentUser)) {
+      alert('فقط مدیر ارشد مجاز به بازیابی کامل پایگاه داده است.');
+      return false;
+    }
+
+    const sanitized = sanitizeAndMergeDatabase(restoredDb);
+    latestDbRef.current = sanitized;
+    setDb(sanitized);
+    saveDatabase(sanitized, { branchId: activeBranchIdRef.current });
+
+    if (serverMode === 'postgres') {
+      try {
+        const pgRes = await importDatabaseToPostgres(sanitized, sourceLabel);
+        if (!pgRes.ok) {
+          alert(
+            `فایل پشتیبان خوانده شد، اما ذخیره در PostgreSQL با خطا مواجه شد:\n${
+              pgRes.error || 'خطای نامشخص سرور'
+            }`
+          );
+          return false;
+        }
+        if (pgRes.versions) collectionVersionsRef.current = pgRes.versions;
+        lastSyncedDbRef.current = sanitized;
+        setShowLocalMigrationBanner(false);
+        setPgSyncState('synced');
+        setLastPgSyncTime(new Date().toLocaleTimeString('fa-IR'));
+        fetchPostgresStatus().then(setServerStatus).catch(() => {});
+      } catch (pgErr: any) {
+        alert(
+          `ارسال داده‌های بازیابی‌شده به PostgreSQL با خطا مواجه شد: ${
+            pgErr?.message || String(pgErr)
+          }`
+        );
+        return false;
+      }
+    }
+
+    if (sanitized.periods.length > 0) {
+      const matched = sanitized.periods.find((p) => p.id === activePeriodId) || sanitized.periods[0];
+      setActivePeriodId(matched.id);
+    }
+    setBackupRevision((prev) => prev + 1);
+    return true;
+  };
+
+  const handleGrantBackupFolderWrite = async () => {
+    if (!db || !currentUser || !isAdminUser(currentUser)) return;
+    const res = await performDatabaseBackup({
+      trigger: 'manual',
+      serverMode,
+      currentDb: latestDbRef.current || db,
+      currentUser,
+      interactiveFolderPrompt: true,
+    });
+    if (res.ok) {
+      setPendingBackupFolderPrompt(false);
+      setBackupRevision((prev) => prev + 1);
+      alert(
+        res.method === 'folder'
+          ? 'نسخه پشتیبان روزانه امروز با موفقیت در پوشه متصل سیستم ذخیره شد.'
+          : `فایل پشتیبان (${res.filename}) با موفقیت ذخیره شد.`
+      );
+    } else if (res.error) {
+      alert(res.error);
+    }
+  };
+
+  const handleExportExcelBackup = async () => {
+    if (!db) return;
+    try {
+      const { exportDatabaseToExcel } = await import('./utils/excelService');
+      exportDatabaseToExcel(db);
+    } catch (e) {
+      alert('خطا در خروجی گرفتن اکسل: ' + String(e));
+    }
+  };
+
+  const handleImportExcelBackup = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !db) return;
+    if (!isAdminUser(currentUser)) {
+      alert('فقط مدیر ارشد مجاز به بازیابی کامل فایل اکسل است.');
+      return;
+    }
+
+    askConfirm(
+      'بازیابی کل اطلاعات از فایل اکسل (Excel)',
+      'هشدار حساس: بارگذاری فایل اکسل تمامی داده‌های فعلی شما را بازنویسی و اطلاعات داخل ورقه‌های اکسل بارگذاری شده را جایگزین خواهد کرد. مایل به نهایی‌سازی هستید؟',
+      () => {
+        const reader = new FileReader();
+        reader.onerror = () => {
+          alert('خطا در خواندن فایل از سیستم. لطفا مجدداً فایل را انتخاب نمایید.');
+        };
+        reader.onload = async (event) => {
+          const buffer = event.target?.result as ArrayBuffer;
+          if (!buffer) {
+            alert('محتوای فایل اکسل خالی یا غیرقابل خواندن است.');
+            return;
+          }
+
+          let sanitized: AppDatabase;
+          try {
+            const { importExcelToDatabase } = await import('./utils/excelService');
+            const restoredDb = importExcelToDatabase(buffer, db);
+            sanitized = sanitizeAndMergeDatabase(restoredDb);
+          } catch (excelErr: any) {
+            console.error('Error parsing Excel backup:', excelErr);
+            const detail = excelErr?.message ? `\nجزئیات: ${excelErr.message}` : '';
+            alert(
+              `خطا در ساختار ورقه اکسل وارد شده. لطفا یک فایل معتبر خروجی گرفته شده بارگذاری کنید.${detail}`
+            );
+            return;
+          }
+
+          latestDbRef.current = sanitized;
+          setDb(sanitized);
+          saveDatabase(sanitized, { branchId: activeBranchIdRef.current });
+
+          if (serverMode === 'postgres') {
+            try {
+              const pgRes = await importDatabaseToPostgres(sanitized, 'excel_full_restore');
+              if (!pgRes.ok) {
+                alert(
+                  `فایل اکسل خوانده شد، اما ذخیره در PostgreSQL با خطا مواجه شد:\n${
+                    pgRes.error || 'خطای نامشخص سرور'
+                  }`
+                );
+                return;
+              }
+              if (pgRes.versions) collectionVersionsRef.current = pgRes.versions;
+              lastSyncedDbRef.current = sanitized;
+              setShowLocalMigrationBanner(false);
+              setPgSyncState('synced');
+              setLastPgSyncTime(new Date().toLocaleTimeString('fa-IR'));
+              fetchPostgresStatus().then(setServerStatus).catch(() => {});
+            } catch (pgErr: any) {
+              console.error('Error syncing Excel backup to Postgres:', pgErr);
+              alert(
+                `فایل اکسل با موفقیت خوانده شد، اما ارسال به سرور PostgreSQL با خطا مواجه شد: ${
+                  pgErr?.message || String(pgErr)
+                }`
+              );
+              return;
+            }
+          }
+
+          // Switch to a valid period
+          if (sanitized.periods.length > 0) {
+            const matched = sanitized.periods.find(p => p.id === activePeriodId) || sanitized.periods[0];
+            setActivePeriodId(matched.id);
+          }
+
+          alert('کل دیتابیس با موفقیت از فایل اکسل بازیابی و همگام گردید.');
+          setShowBackupPanel(false);
+        };
+        reader.readAsArrayBuffer(file);
+      }
+    );
+  };
+
+  const handleExportDibalExcelBackup = async () => {
+    if (!db) return;
+    try {
+      const { exportDibalDataToExcel } = await import('./utils/excelService');
+      exportDibalDataToExcel(db);
+    } catch (e) {
+      alert('خطا در خروجی گرفتن اکسل ترازو دیبال: ' + String(e));
+    }
+  };
+
+  const handleImportDibalExcelBackup = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file || !db) return;
+
+    askConfirm(
+      'بازیابی اطلاعات مدیریت ترازو دیبال M-525 از فایل اکسل',
+      'آیا از بارگذاری فایل اکسل و به‌روزرسانی تنظیمات ترازو، جدول کالاها (PLU)، کلیدهای مستقیم کیپد و قبوض ترازو دیبال اطمینان دارید؟',
+      () => {
+        const reader = new FileReader();
+        reader.onload = async (event) => {
+          const buffer = event.target?.result as ArrayBuffer;
+          if (!buffer) return;
+
+          try {
+            const { importDibalDataFromExcel } = await import('./utils/excelService');
+            const restoredDb = importDibalDataFromExcel(buffer, db);
+            handleUpdateDatabase(restoredDb);
+            alert('اطلاعات فرم مدیریت ترازو دیبال M-525 با موفقیت از فایل اکسل بازیابی گردید.');
+          } catch (err) {
+            console.error('Error importing Dibal Excel:', err);
+            alert('خطا در ساختار ورقه اکسل ترازو دیبال.');
+          }
+        };
+        reader.readAsArrayBuffer(file);
+      }
+    );
+  };
+
+  const handlePurgeAllDatabase = () => {
+    if (!isAdminUser(currentUser)) {
+      alert('فقط مدیر ارشد مجاز به بازنشانی کل دیتابیس است.');
+      return;
+    }
+    askConfirm(
+      'هشدار امنیتی بسیار مهم!',
+      'آیا از بازنشانی کلی و پاک‌سازی کامل کل سیستم دیتابیس اطمینان صد در صد دارید؟ تمام کالاها، تامین‌کنندگان، فاکتورها، شمارش‌ها و مبالغ در تمام ادوار باطل شده و به حالت خام اولیه برمی‌گردند.',
+      () => {
+        askConfirm(
+          'تایید نهایی فرآیند بازنشانی',
+          'این کار تمام اطلاعات را مواجه با حذف دائمی می‌کند. آیا فرآیند بازنشانی دیتابیس آغاز شود؟ آی‌پی شما و مهر زمانی ثبت خواهد شد.',
+          async () => {
+            const freshDb =
+              activeBranchIdRef.current === DEFAULT_BRANCH_ID
+                ? getInitialDatabase()
+                : createBlankBranchDatabase(db?.users, db?.roles);
+            latestDbRef.current = freshDb;
+            setDb(freshDb);
+            saveDatabase(freshDb, { branchId: activeBranchIdRef.current });
+            if (serverMode === 'postgres') {
+              const pgRes = await importDatabaseToPostgres(freshDb, 'factory_reset');
+              if (pgRes.versions) collectionVersionsRef.current = pgRes.versions;
+              lastSyncedDbRef.current = freshDb;
+            }
+            alert('کل بانک اطلاعاتی نرم‌افزار گاتان با موفقیت کاملاً فرمت و بازنشانی گردید.');
+            setShowBackupPanel(false);
+            if (freshDb.periods[0]) {
+              setActivePeriodId(freshDb.periods[0].id);
+            }
+          }
+        );
+      }
+    );
+  };
+
+  // 4. Time Periods Manager — 100% Isolated Blank Periods
+  const handleCreatePeriod = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!db || !newPeriodName.trim()) return;
+
+    const { updatedDb, period: newPeriod } = createBlankPeriod(db, {
+      name: newPeriodName.trim(),
+      startDate: toEnglishDigits(newPeriodStartDate).trim() || '1405/01/01',
+      endDate: toEnglishDigits(newPeriodEndDate).trim() || '1405/12/29',
+    });
+
+    handleUpdateDatabase(updatedDb);
+    setNewPeriodName('');
+    setActivePeriodId(newPeriod.id);
+    setShowPeriodManager(false);
+    feedback.success(
+      `دوره مالی «${newPeriod.name}» با شناسه ${newPeriod.id} به‌صورت کاملاً مستقل و خالی ایجاد شد. در صورت نیاز از دکمه «کپی از دوره» در هر بخش استفاده کنید.`
+    );
+  };
+
+  const handleOpenCleanupModal = (p: Period) => {
+    if (!db) return;
+    if (db.periods.length <= 1) {
+      feedback.warning('حداقل وجود یک دوره مالی الزامی است. نمی‌توانید تنها دوره موجود را حذف کنید.');
+      return;
+    }
+    setCleanupTargetPeriod(p);
+    setCleanupConfirmInput('');
+  };
+
+  const handleExecuteSmartCleanup = () => {
+    if (!db || !cleanupTargetPeriod) return;
+    if (cleanupConfirmInput.trim() !== 'حذف دوره' && cleanupConfirmInput.trim() !== 'پاکسازی دوره') {
+      feedback.warning('لطفاً جهت تایید نهایی عبارت «حذف دوره» را وارد نمایید.');
+      return;
+    }
+
+    const targetPeriodId = cleanupTargetPeriod.id;
+    const pName = cleanupTargetPeriod.name;
+    const { updatedDb, nextPeriodId, removedCount } = purgePeriodData(db, targetPeriodId);
+
+    if (activePeriodId === targetPeriodId && nextPeriodId) {
+      setActivePeriodId(nextPeriodId);
+    }
+
+    handleUpdateDatabase(updatedDb);
+    setCleanupTargetPeriod(null);
+    setCleanupConfirmInput('');
+
+    feedback.success(
+      `دوره مالی «${pName}» و ${toPersianDigits(removedCount)} رکورد اختصاصی آن بدون تاثیر بر سایر دوره‌ها حذف شد.`
+    );
+  };
+
+
+  // Wait for db retrieval and initial server/session probe so login form never flashes or races with active session restore
+  if (!db || isBootCheckingAuth) {
+    return (
+      <div className="min-h-screen bg-slate-100 dark:bg-slate-900 flex items-center justify-center font-sans" dir="rtl">
+        <div className="text-center space-y-3">
+          <RefreshCw className="h-10 w-10 text-rose-500 animate-spin mx-auto" />
+          <p className="text-sm font-bold text-slate-700 dark:text-slate-300">
+            {!db ? 'در حال راه‌اندازی و بررسی بارگذار سامانه گاتان...' : 'در حال بررسی وضعیت سرور و نشست کاربری...'}
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  // Guard: User Login & Post-Auth Database Loading
+  if (!currentUser || postLoginLoading?.active) {
+    return (
+      <LoginScreen 
+        users={db.users}
+        serverMode={serverMode}
+        publicUsers={publicUsers}
+        branches={branches}
+        initialBranchId={activeBranchId}
+        onLoginSuccess={handleLoginSuccess}
+        loadingState={postLoginLoading}
+      />
+    );
+  }
+
+  const activeBranchesList: BranchStatusItem[] = branches.filter((b) => b.isActive !== false);
+  const allowedBranchesForUser: BranchStatusItem[] = getAllowedBranches<BranchStatusItem>(
+    currentUser,
+    activeBranchesList.length > 0 ? activeBranchesList : DEFAULT_BRANCHES
+  );
+  const activeBranch: BranchStatusItem =
+    branches.find((b) => b.id === activeBranchId) ||
+    allowedBranchesForUser[0] ||
+    DEFAULT_BRANCHES[0];
+
+
+  const navItems: Array<{
+    id: SystemTabId;
+    label: string;
+    shortLabel: string;
+    icon: React.ReactNode;
+  }> = [
+    { id: 'items', label: 'مدیریت کالا و انبارگردانی', shortLabel: 'کالا و انبارگردانی', icon: <Boxes className="h-4.5 w-4.5 shrink-0" /> },
+    { id: 'suppliers', label: 'تامین کنندگان', shortLabel: 'تامین‌کنندگان', icon: <Users2 className="h-4.5 w-4.5 shrink-0" /> },
+    { id: 'customers', label: 'مشتریان', shortLabel: 'مشتریان', icon: <Users className="h-4.5 w-4.5 text-emerald-400 shrink-0" /> },
+    { id: 'sales', label: 'فروش', shortLabel: 'فروش', icon: <LineChart className="h-4.5 w-4.5 shrink-0" /> },
+    { id: 'cogs', label: 'بهای قیمت تمام شده (COGS)', shortLabel: 'بهای تمام‌شده', icon: <Coins className="h-4.5 w-4.5 shrink-0" /> },
+    { id: 'production_planning', label: 'برنامه‌ریزی تولید و سفارشات', shortLabel: 'برنامه‌ریزی تولید', icon: <Calendar className="h-4.5 w-4.5 text-emerald-400 shrink-0" /> },
+    { id: 'procurement', label: 'سفارش کالا', shortLabel: 'سفارش کالا', icon: <FileCheck className="h-4.5 w-4.5 shrink-0" /> },
+    { id: 'treasury', label: 'وجوه نقد و بانک (خزانه)', shortLabel: 'خزانه‌داری', icon: <Coins className="h-4.5 w-4.5 text-emerald-400 shrink-0" /> },
+    { id: 'payroll', label: 'حقوق و دستمزد', shortLabel: 'حقوق و دستمزد', icon: <GraduationCap className="h-4.5 w-4.5 shrink-0" /> },
+    { id: 'expenses', label: 'هزینه‌ها و مخارج سربار', shortLabel: 'هزینه‌ها و سربار', icon: <Landmark className="h-4.5 w-4.5 shrink-0" /> },
+    { id: 'dibal_scale', label: 'مدیریت ترازوی دیبال (Dibal M-525)', shortLabel: 'ترازوی دیبال', icon: <Scale className="h-4.5 w-4.5 shrink-0" /> },
+    { id: 'online_store', label: 'فروش و منوی آنلاین', shortLabel: 'فروش و منوی آنلاین', icon: <ShoppingBag className="h-4.5 w-4.5 text-amber-400 shrink-0" /> },
+    { id: 'sepidar_pos', label: 'مدیریت سرویس صندوق سپیدار', shortLabel: 'سرویس صندوق سپیدار', icon: <Database className="h-4.5 w-4.5 text-cyan-400 shrink-0" /> },
+    { id: 'cloud_sync', label: 'دیتابیس، کاربران و PostgreSQL', shortLabel: 'دیتابیس و کاربران', icon: <Server className="h-4.5 w-4.5 text-emerald-400 shrink-0" /> },
+  ];
+
+  const accessibleNavItems = navItems.filter((item) => canAccessTab(currentUser, item.id));
+  const activeNavItem = navItems.find((item) => item.id === activeTab);
+
+  const handleSelectNavTab = (tabId: SystemTabId) => {
+    setActiveTab(tabId);
+    setMobileHasSelectedForm(true);
+    setIsMobileMenuOpen(false);
+    if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  };
+
+  const handleLogoutClick = () => {
+    setIsMobileMenuOpen(false);
+    askConfirm(
+      'خروج از حساب کاربری',
+      'آیا مایل به خروج از سامانه گاتان هستید؟ برای ورود مجدد نیاز به نام کاربری و رمز عبور خواهد بود.',
+      async () => {
+        if (serverMode === 'postgres') {
+          await logoutFromPostgres();
+        }
+        lastSyncedDbRef.current = null;
+        collectionVersionsRef.current = {};
+        setMobileHasSelectedForm(false);
+        setIsMobileMenuOpen(false);
+        setCurrentUser(null);
+      }
+    );
+  };
+
+  return (
+    <div className="min-h-screen bg-[#e8eef5] dark:bg-[#09090b] text-slate-900 dark:text-[#fafafa] font-sans flex flex-col" dir="rtl">
+      
+      {/* ================= HEADER TOP BAR ================= */}
+      <header className="bg-white/95 dark:bg-[#0d0d0f]/95 backdrop-blur-md text-slate-900 dark:text-white shadow-[0_2px_14px_-4px_rgba(15,23,42,0.09)] dark:shadow-xl px-2.5 py-1.5 lg:px-6 lg:py-4 sticky top-0 z-40 border-b border-slate-300/80 dark:border-zinc-800/80">
+        
+        {/* COMPACT MOBILE & TABLET HEADER (< lg) */}
+        <div className="lg:hidden flex flex-col gap-1">
+          {/* Primary Compact Row: 3-dot Menu + Active Form Title + Theme Toggle + DB Status Icon */}
+          <div className="flex items-center justify-between gap-2 min-h-[36px]">
+            <div className="flex items-center gap-1.5 min-w-0 flex-1">
+              <button
+                type="button"
+                onClick={() => {
+                  if (!mobileHasSelectedForm) {
+                    setMobileHasSelectedForm(true);
+                  } else {
+                    setIsMobileMenuOpen((prev) => !prev);
+                  }
+                }}
+                aria-label="منوی بخش‌های سامانه"
+                aria-expanded={isMobileMenuOpen || !mobileHasSelectedForm}
+                className={`h-9 w-9 -mr-1 rounded-xl flex items-center justify-center shrink-0 transition-colors cursor-pointer ${
+                  isMobileMenuOpen
+                    ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border border-emerald-500/30'
+                    : 'text-slate-700 dark:text-zinc-200 hover:bg-slate-100 dark:hover:bg-zinc-800/80 active:bg-slate-200 dark:active:bg-zinc-800'
+                }`}
+              >
+                {isMobileMenuOpen ? <X className="h-5 w-5" /> : <MoreVertical className="h-5 w-5" />}
+              </button>
+
+              <div className="h-7 w-7 rounded-lg bg-[#F7F1E7] dark:bg-[#493126] border border-[#D7C5B0] dark:border-[#B98250]/40 flex items-center justify-center shrink-0">
+                <GattanBrandMark size={20} variant={isDark ? 'dark' : 'light'} />
+              </div>
+
+              <h1 className="text-[13px] font-black tracking-tight text-slate-900 dark:text-white truncate">
+                {mobileHasSelectedForm ? (activeNavItem?.label || 'سامانه گاتان') : 'سامانه جامع گاتان'}
+              </h1>
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              {/* Mobile PWA Install Trigger */}
+              <PWAInstallButton compact />
+
+              {/* Mobile Compact Theme Switcher */}
+              <button
+                type="button"
+                onClick={toggleTheme}
+                className="h-8 w-8 rounded-lg border border-slate-200 dark:border-zinc-800 bg-slate-50 dark:bg-zinc-900 hover:bg-slate-100 dark:hover:bg-zinc-800 flex items-center justify-center shrink-0 transition-colors cursor-pointer"
+                title={isDark ? 'تغییر به تم روشن' : 'تغییر به تم تیره'}
+                aria-label={isDark ? 'تغییر به تم روشن' : 'تغییر به تم تیره'}
+              >
+                {isDark ? <Sun className="h-3.5 w-3.5 text-amber-400" /> : <Moon className="h-3.5 w-3.5 text-indigo-600" />}
+              </button>
+
+              {/* Compact DB Status Icon + Label */}
+              <button
+                type="button"
+                onClick={() => {
+                  if (canAccessTab(currentUser, 'cloud_sync')) {
+                    handleSelectNavTab('cloud_sync');
+                  }
+                }}
+                className={`h-8 px-2 rounded-lg border flex items-center gap-1 text-[10px] font-bold shrink-0 transition-colors cursor-pointer ${
+                  serverMode === 'postgres'
+                    ? pgSyncState === 'error'
+                      ? 'bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-500/30'
+                      : 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-500/30'
+                    : 'bg-amber-50 dark:bg-zinc-900 text-amber-700 dark:text-amber-300 border-amber-200 dark:border-zinc-800'
+                }`}
+                title={
+                  serverMode === 'postgres'
+                    ? (lastPgSyncTime ? `PostgreSQL متصل — آخرین همگام‌سازی: ${lastPgSyncTime}` : 'PostgreSQL متصل')
+                    : 'ذخیره محلی (آفلاین)'
+                }
+              >
+                {serverMode === 'postgres' ? (
+                  <>
+                    <Server className={`h-3.5 w-3.5 shrink-0 ${pgSyncState === 'syncing' ? 'animate-spin text-sky-500 dark:text-sky-400' : 'text-emerald-600 dark:text-emerald-400'}`} />
+                    <span className="whitespace-nowrap">{pgSyncState === 'syncing' ? 'همگام‌سازی' : 'متصل'}</span>
+                  </>
+                ) : (
+                  <>
+                    <HardDrive className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                    <span className="whitespace-nowrap">محلی</span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+
+          {/* Slim Secondary Meta Row: Branch Switcher + Period Selector + User Name + Logout */}
+          <div className="flex items-center justify-between gap-1.5 pt-1 border-t border-zinc-800/70 text-[11px]">
+            <div className="flex items-center gap-1.5 min-w-0 flex-1">
+              <div className="flex items-center gap-1 min-w-0 shrink">
+                <Building2 className="h-3.5 w-3.5 text-sky-400 shrink-0" />
+                {allowedBranchesForUser.length > 1 ? (
+                  <select
+                    aria-label="شعبه فعال"
+                    disabled={isSwitchingBranch}
+                    className="mobile-compact-select bg-zinc-900 text-zinc-100 font-bold max-w-[115px] truncate outline-none"
+                    value={activeBranchId}
+                    onChange={(e) => handleSwitchBranch(e.target.value)}
+                  >
+                    {allowedBranchesForUser.map((b) => (
+                      <option key={b.id} value={b.id} className="bg-zinc-950 text-zinc-100">
+                        {b.name}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <span className="font-bold text-zinc-200 truncate max-w-[100px]">
+                    {activeBranch?.name}
+                  </span>
+                )}
+              </div>
+
+              <span className="text-zinc-700 select-none shrink-0" aria-hidden="true">·</span>
+
+              <div className="flex items-center gap-1 min-w-0 shrink">
+                <Calendar className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+                <select
+                  aria-label="دوره کاری"
+                  className="mobile-compact-select bg-zinc-900 text-zinc-100 font-bold max-w-[125px] truncate outline-none"
+                  value={activePeriodId}
+                  onChange={(e) => setActivePeriodId(e.target.value)}
+                >
+                  {db.periods.map(p => (
+                    <option key={p.id} value={p.id} className="bg-zinc-950 text-zinc-100">{p.name}</option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-1 min-w-0 shrink-0">
+              <span className="text-[11px] font-bold text-emerald-400 truncate max-w-[78px]">
+                {currentUser.fullName || currentUser.name || currentUser.username}
+              </span>
+              <button
+                type="button"
+                onClick={handleLogoutClick}
+                className="h-7 w-7 rounded-lg flex items-center justify-center text-zinc-400 hover:text-rose-400 hover:bg-zinc-800/70 transition-colors cursor-pointer shrink-0"
+                title="خروج از حساب"
+                aria-label="خروج از حساب"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* FULL DESKTOP HEADER (>= lg) */}
+        <div className="hidden lg:flex max-w-7xl mx-auto flex-row items-center justify-between gap-4">
+          
+          {/* Logo Title */}
+          <div className="flex items-center gap-3">
+            <div className="h-10 w-10 rounded-xl bg-[#F7F1E7] dark:bg-[#493126] border border-[#D7C5B0] dark:border-[#B98250]/40 flex items-center justify-center shadow-sm shrink-0">
+              <GattanBrandMark size={28} variant={isDark ? 'dark' : 'light'} />
+            </div>
+            <div>
+              <h1 className="text-lg font-black tracking-tight text-slate-900 dark:text-white flex items-center gap-1.5 font-sans">
+                سامانه جامع و یکپارچه گاتان
+                <span className="text-[10px] font-bold bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 border border-emerald-500/25 px-2 py-0.5 rounded-full">نسخه ۱.۴</span>
+              </h1>
+              <p className="text-[10.5px] text-slate-500 dark:text-zinc-400 mt-0.5 font-medium">پلتفرم پیشرفته کارگاهی انبارداری، حسابداری، خرید و بهای قیمت تمام شده محصول</p>
+            </div>
+          </div>
+
+          {/* Quick status trackers */}
+          <div className="flex flex-wrap items-center gap-2.5 text-xs font-semibold">
+            
+            {/* PWA Install Button */}
+            <PWAInstallButton />
+
+            {/* Light / Dark Theme Switcher */}
+            <button
+              type="button"
+              onClick={toggleTheme}
+              className="p-2 px-3 bg-slate-100 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-800 rounded-xl text-slate-700 dark:text-zinc-200 flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap shrink-0"
+              title={isDark ? 'تغییر به تم روشن' : 'تغییر به تم تیره'}
+              aria-label={isDark ? 'تغییر به تم روشن' : 'تغییر به تم تیره'}
+            >
+              {isDark ? <Sun className="h-4 w-4 text-amber-400" /> : <Moon className="h-4 w-4 text-indigo-600" />}
+              <span>{isDark ? 'تم روشن' : 'تم تیره'}</span>
+            </button>
+
+            {/* PostgreSQL / Local Mode Status Indicator */}
+            <button
+              onClick={() => {
+                if (canAccessTab(currentUser, 'cloud_sync')) setActiveTab('cloud_sync');
+              }}
+              className={`p-2 px-3 rounded-xl border flex items-center gap-1.5 transition-all shadow-xs cursor-pointer ${
+                serverMode === 'postgres'
+                  ? pgSyncState === 'error'
+                    ? 'bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-500/30'
+                    : 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-500/30 hover:bg-emerald-100 dark:hover:bg-emerald-950/60'
+                  : 'bg-slate-100 dark:bg-zinc-900 text-slate-700 dark:text-zinc-300 border-slate-200 dark:border-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-800'
+              }`}
+              title={lastPgSyncTime ? `آخرین همگام‌سازی: ${lastPgSyncTime}` : 'وضعیت پایگاه داده'}
+            >
+              {serverMode === 'postgres' ? (
+                <>
+                  <Server className={`h-4 w-4 ${pgSyncState === 'syncing' ? 'animate-spin text-sky-500 dark:text-sky-400' : 'text-emerald-600 dark:text-emerald-400'}`} />
+                  <span>{pgSyncState === 'syncing' ? 'در حال همگام‌سازی...' : 'PostgreSQL متصل'}</span>
+                </>
+              ) : (
+                <>
+                  <HardDrive className="h-4 w-4 text-amber-600 dark:text-amber-400" />
+                  <span>ذخیره محلی (آفلاین)</span>
+                </>
+              )}
+            </button>
+
+            {/* General Backup trigger */}
+            <button
+              onClick={() => setShowBackupPanel(true)}
+              className="p-2 px-3 bg-slate-100 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-800 rounded-xl text-slate-700 dark:text-zinc-300 flex items-center gap-1.5 cursor-pointer transition-colors relative"
+              title="پشتیبان‌گیری روزانه، خروجی و بازیابی کامل دیتابیس"
+            >
+              <Database className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+              <span>پشتیبان و بازیابی</span>
+              {pendingBackupFolderPrompt && isAdminUser(currentUser) && (
+                <span className="h-2 w-2 rounded-full bg-amber-400 animate-pulse" />
+              )}
+            </button>
+
+            {/* Active Branch & Period Switchers */}
+            <div className="h-9 w-[1px] bg-slate-200 dark:bg-zinc-800 hidden md:block" />
+
+            <div className="flex items-center gap-1.5">
+              <Building2 className={`h-4 w-4 text-sky-600 dark:text-sky-400 shrink-0 ${isSwitchingBranch ? 'animate-pulse' : ''}`} />
+              {allowedBranchesForUser.length > 1 ? (
+                <select
+                  id="active-branch-selector"
+                  aria-label="انتخاب شعبه فعال"
+                  disabled={isSwitchingBranch}
+                  className="bg-white dark:bg-zinc-900 text-slate-900 dark:text-zinc-100 p-1.5 px-2.5 rounded-lg border border-slate-300 dark:border-zinc-800 text-xs font-bold focus:border-emerald-500 outline-none cursor-pointer disabled:opacity-60"
+                  value={activeBranchId}
+                  onChange={(e) => handleSwitchBranch(e.target.value)}
+                >
+                  {allowedBranchesForUser.map((b) => (
+                    <option key={b.id} value={b.id} className="bg-white dark:bg-zinc-950 text-slate-900 dark:text-zinc-100">
+                      {b.name}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <span className="px-2.5 py-1.5 rounded-lg bg-slate-100 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 text-xs font-bold text-slate-800 dark:text-zinc-200">
+                  {activeBranch?.name}
+                </span>
+              )}
+              {allowedBranchesForUser.length > 1 && isAdminUser(currentUser) && (
+                <button
+                  type="button"
+                  onClick={() => setShowCopyFromBranchModal(true)}
+                  className="p-1.5 bg-slate-100 dark:bg-zinc-800 border border-slate-300 dark:border-zinc-700 text-slate-700 dark:text-zinc-300 hover:bg-slate-200 dark:hover:bg-zinc-750 hover:text-emerald-600 dark:hover:text-emerald-400 rounded-lg cursor-pointer transition-colors"
+                  title="کپی اطلاعات از شعبه دیگر"
+                  aria-label="کپی اطلاعات از شعبه دیگر"
+                >
+                  <Copy className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1">
+              <span className="text-slate-500 dark:text-zinc-500 hidden xl:inline ml-1">دوره کاری:</span>
+              <select
+                id="active-period-selector"
+                className="bg-white dark:bg-zinc-900 text-slate-900 dark:text-zinc-150 p-1.5 px-2.5 rounded-lg border border-slate-300 dark:border-zinc-800 text-xs font-bold focus:border-emerald-500 outline-none"
+                value={activePeriodId}
+                onChange={(e) => {
+                  setActivePeriodId(e.target.value);
+                }}
+              >
+                {db.periods.map(p => (
+                  <option key={p.id} value={p.id} className="bg-white dark:bg-zinc-950 text-slate-900 dark:text-zinc-100">{p.name}</option>
+                ))}
+              </select>
+              {isAdminUser(currentUser) && (
+                <button
+                  type="button"
+                  onClick={() => setShowPeriodManager(true)}
+                  className="p-1.5 px-2.5 bg-slate-100 dark:bg-zinc-800 border border-slate-300 dark:border-zinc-700 text-slate-700 dark:text-zinc-300 hover:bg-slate-200 dark:hover:bg-zinc-750 hover:text-slate-900 dark:hover:text-white rounded-lg text-[10px] font-bold cursor-pointer transition-colors"
+                >
+                  + جدید
+                </button>
+              )}
+            </div>
+
+            {/* Current user & logout */}
+            <div className="flex items-center gap-2 p-1.5 px-3 bg-slate-100 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-850 rounded-xl">
+              <div>
+                <span className="block text-[9.5px] text-slate-500 dark:text-zinc-500">{currentUser.role}</span>
+                <span className="text-[11px] font-bold text-emerald-700 dark:text-emerald-400">{currentUser.fullName || currentUser.name || currentUser.username}</span>
+              </div>
+              <button
+                onClick={handleLogoutClick}
+                className="p-1 border border-slate-300 dark:border-zinc-805 hover:border-emerald-500 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 text-slate-500 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white rounded-lg cursor-pointer transition-all"
+                title="خروج از حساب"
+              >
+                <LogOut className="h-4 w-4" />
+              </button>
+            </div>
+
+          </div>
+
+        </div>
+      </header>
+
+      {/* ================= MOBILE SLIDE-OVER MENU DRAWER (3-DOT TRIGGERED) ================= */}
+      {isMobileMenuOpen && (
+        <div className="fixed inset-0 z-50 lg:hidden flex justify-start" dir="rtl">
+          <div
+            className="fixed inset-0 bg-black/70 backdrop-blur-xs transition-opacity"
+            onClick={() => setIsMobileMenuOpen(false)}
+          />
+          <aside className="relative z-10 w-[84vw] max-w-[310px] h-full bg-white dark:bg-[#0d0d0f] border-l border-slate-200 dark:border-zinc-800 shadow-2xl flex flex-col animate-fadeIn">
+            {/* Drawer Header */}
+            <div className="px-4 py-3 border-b border-slate-200 dark:border-zinc-800/80 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="h-8 w-8 rounded-xl bg-emerald-600 flex items-center justify-center shrink-0">
+                  <Boxes className="h-4.5 w-4.5 text-white" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-xs font-black text-slate-900 dark:text-white truncate">بخش‌های مدیریتی سامانه</div>
+                  <div className="text-[10px] text-slate-500 dark:text-zinc-400 truncate">
+                    {currentUser.fullName || currentUser.name || currentUser.username} · {currentUser.role}
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsMobileMenuOpen(false)}
+                className="h-9 w-9 rounded-xl flex items-center justify-center text-slate-500 dark:text-zinc-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-zinc-800 cursor-pointer shrink-0"
+                aria-label="بستن منو"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            {/* Scrollable Module List */}
+            <div className="flex-1 overflow-y-auto p-3 space-y-1 text-xs font-extrabold">
+              {accessibleNavItems.map((item) => {
+                const isActive = activeTab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => handleSelectNavTab(item.id)}
+                    className={`w-full text-right px-3 py-2.5 min-h-[44px] rounded-xl flex items-center gap-2.5 transition-all cursor-pointer ${
+                      isActive
+                        ? 'bg-emerald-50 dark:bg-emerald-500/12 text-emerald-700 dark:text-emerald-400 font-bold border border-emerald-200 dark:border-emerald-500/25'
+                        : 'text-slate-700 dark:text-zinc-300 hover:bg-slate-100 dark:hover:bg-zinc-800/50 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    {item.icon}
+                    <span className="truncate">{item.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Drawer Footer Utilities */}
+            <div className="p-3 border-t border-slate-200 dark:border-zinc-800/80 bg-slate-50 dark:bg-zinc-950/60 space-y-2 text-xs">
+              <button
+                type="button"
+                onClick={toggleTheme}
+                className="w-full px-3 py-2 min-h-[40px] bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 hover:bg-slate-100 dark:hover:bg-zinc-800 rounded-xl text-slate-800 dark:text-zinc-200 flex items-center justify-center gap-2 text-[11px] font-bold cursor-pointer transition-colors"
+              >
+                {isDark ? <Sun className="h-4 w-4 text-amber-400 shrink-0" /> : <Moon className="h-4 w-4 text-indigo-600 shrink-0" />}
+                <span>{isDark ? 'تغییر به تم روشن' : 'تغییر به تم تیره'}</span>
+              </button>
+
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsMobileMenuOpen(false);
+                    setShowBackupPanel(true);
+                  }}
+                  className="px-2.5 py-2 min-h-[40px] bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 hover:bg-slate-100 dark:hover:bg-zinc-800 rounded-xl text-slate-700 dark:text-zinc-200 flex items-center justify-center gap-1.5 text-[11px] font-bold cursor-pointer relative"
+                >
+                  <Database className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                  <span>پشتیبان‌گیری</span>
+                  {pendingBackupFolderPrompt && isAdminUser(currentUser) && (
+                    <span className="h-2 w-2 rounded-full bg-amber-400" />
+                  )}
+                </button>
+
+                {isAdminUser(currentUser) ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsMobileMenuOpen(false);
+                      setShowPeriodManager(true);
+                    }}
+                    className="px-2.5 py-2 min-h-[40px] bg-white dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 hover:bg-slate-100 dark:hover:bg-zinc-800 rounded-xl text-slate-700 dark:text-zinc-200 flex items-center justify-center gap-1.5 text-[11px] font-bold cursor-pointer"
+                  >
+                    <FolderKanban className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                    <span>مدیریت دوره‌ها</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handleLogoutClick}
+                    className="px-2.5 py-2 min-h-[40px] bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-500/25 hover:bg-rose-100 dark:hover:bg-rose-950/70 rounded-xl text-rose-700 dark:text-rose-300 flex items-center justify-center gap-1.5 text-[11px] font-bold cursor-pointer"
+                  >
+                    <LogOut className="h-3.5 w-3.5 shrink-0" />
+                    <span>خروج</span>
+                  </button>
+                )}
+              </div>
+
+              <div className="flex items-center justify-between text-[10px] text-slate-500 dark:text-zinc-500 px-1 pt-0.5">
+                <span className="truncate">
+                  {serverMode === 'postgres'
+                    ? (lastPgSyncTime ? `PostgreSQL متصل · ${lastPgSyncTime}` : 'PostgreSQL متصل')
+                    : 'ذخیره محلی (آفلاین)'}
+                </span>
+                {isAdminUser(currentUser) && (
+                  <button
+                    type="button"
+                    onClick={handleLogoutClick}
+                    className="text-rose-600 dark:text-rose-400 hover:text-rose-700 dark:hover:text-rose-300 font-bold flex items-center gap-1 cursor-pointer shrink-0 mr-2"
+                  >
+                    <LogOut className="h-3 w-3" />
+                    <span>خروج</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          </aside>
+        </div>
+      )}
+
+      {/* Offline Mode / Durable Outbox / First-Time Migration / Sync Conflict / Daily Backup Banner */}
+      {(!browserOnline || pendingOutboxCount > 0 || showLocalMigrationBanner || syncNotice || (pendingBackupFolderPrompt && isAdminUser(currentUser))) && (
+        <div className="max-w-7xl w-full mx-auto px-2.5 sm:px-4 md:px-6 lg:px-8 pt-3 lg:pt-4 space-y-2">
+          {(!browserOnline || pendingOutboxCount > 0) && (
+            <div
+              className={`p-3 rounded-2xl border flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2.5 text-xs ${
+                !browserOnline
+                  ? 'bg-amber-950/40 border-amber-700/50 text-amber-100'
+                  : 'bg-sky-950/35 border-sky-700/45 text-sky-100'
+              }`}
+            >
+              <div className="flex items-center gap-2.5 leading-relaxed">
+                {!browserOnline ? (
+                  <WifiOff className="h-4 w-4 text-amber-400 shrink-0" />
+                ) : (
+                  <RefreshCw className={`h-4 w-4 text-sky-400 shrink-0 ${isRetryingOutbox ? 'animate-spin' : ''}`} />
+                )}
+                <div>
+                  <strong className={!browserOnline ? 'text-amber-300' : 'text-sky-300'}>
+                    {!browserOnline
+                      ? 'اتصال اینترنت یا سرور قطع است — حالت کار آفلاین فعال می‌باشد'
+                      : `صف همگام‌سازی آفلاین: ${toPersianDigits(pendingOutboxCount)} تغییر در انتظار ارسال به سرور`}
+                  </strong>
+                  <span className="block text-[11px] opacity-85">
+                    {pendingOutboxCount > 0
+                      ? `${toPersianDigits(pendingOutboxCount)} رکورد ثبت‌شده به‌صورت امن در حافظه دستگاه ذخیره شده و به‌محض اتصال بدون از دست رفتن اطلاعات با سرور ادغام می‌شود.`
+                      : 'می‌توانید به ثبت سفارش، فروش و سایر عملیات ادامه دهید؛ تغییرات در حافظه داخلی دستگاه محفوظ می‌ماند.'}
+                  </span>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={isRetryingOutbox}
+                  onClick={handleRetryOfflineSyncNow}
+                  className="bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold px-3 py-1.5 rounded-xl cursor-pointer transition-colors flex items-center gap-1.5"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${isRetryingOutbox ? 'animate-spin' : ''}`} />
+                  <span>ارسال مجدد اکنون</span>
+                </button>
+                {pendingOutboxCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleDownloadEmergencyOutbox}
+                    className="bg-zinc-900 hover:bg-zinc-800 text-amber-200 border border-amber-700/50 font-bold px-3 py-1.5 rounded-xl cursor-pointer transition-colors flex items-center gap-1.5"
+                  >
+                    <FileJson className="h-3.5 w-3.5" />
+                    <span>دانلود پشتیبان صف (JSON)</span>
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+          {pendingBackupFolderPrompt && isAdminUser(currentUser) && (
+            <div className="p-3.5 rounded-2xl bg-amber-950/35 border border-amber-700/45 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs">
+              <div className="text-amber-100 leading-relaxed">
+                <strong className="text-amber-300 block mb-0.5">تایید دسترسی پوشه پشتیبان‌گیری روزانه</strong>
+                <span>مرورگر پس از باز شدن مجدد نیاز به تایید یک‌کلیکی برای ذخیره مستقیم فایل بکاپ امروز در پوشه انتخاب‌شده سیستم شما دارد.</span>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleGrantBackupFolderWrite}
+                  className="bg-amber-600 hover:bg-amber-500 text-white font-bold px-4 py-2 rounded-xl cursor-pointer transition-colors"
+                >
+                  ذخیره بکاپ امروز در پوشه
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPendingBackupFolderPrompt(false)}
+                  className="bg-zinc-900 hover:bg-zinc-800 text-zinc-300 border border-zinc-700 font-bold px-3 py-2 rounded-xl cursor-pointer"
+                >
+                  بستن
+                </button>
+              </div>
+            </div>
+          )}
+          {showLocalMigrationBanner && serverMode === 'postgres' && isAdminUser(currentUser) && (
+            <div className="p-4 rounded-2xl bg-blue-950/30 border border-blue-700/40 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs">
+              <div className="text-blue-200 leading-relaxed">
+                <strong className="text-white block mb-0.5">پایگاه داده PostgreSQL هنوز خالی است!</strong>
+                <span>آیا مایلید داده‌های فعلی ذخیره شده در مرورگر (دوره‌ها، کالاها، فرمول‌ها و سوابق) را به عنوان اطلاعات اولیه مشترک به PostgreSQL منتقل کنید؟</span>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleMigrateLocalToPostgres}
+                  className="bg-blue-600 hover:bg-blue-500 text-white font-bold px-4 py-2 rounded-xl cursor-pointer transition-colors"
+                >
+                  انتقال به PostgreSQL
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowLocalMigrationBanner(false)}
+                  className="bg-zinc-900 hover:bg-zinc-800 text-zinc-300 border border-zinc-700 font-bold px-3 py-2 rounded-xl cursor-pointer"
+                >
+                  بعداً
+                </button>
+              </div>
+            </div>
+          )}
+          {syncNotice && (
+            <div className="p-3 rounded-2xl bg-amber-950/30 border border-amber-700/40 flex items-center justify-between gap-3 text-xs text-amber-200">
+              <span>{syncNotice}</span>
+              <button
+                type="button"
+                onClick={() => setSyncNotice(null)}
+                className="text-amber-400 hover:text-white font-bold cursor-pointer"
+              >
+                بستن
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+
+      {/* ================= MAIN DASHBOARD BOARD ================= */}
+      <main className="flex-grow max-w-7xl w-full mx-auto p-2 sm:p-4 md:p-6 lg:p-8 grid grid-cols-1 lg:grid-cols-4 gap-3 lg:gap-6">
+        
+        {/* NAVIGATION SIDEBAR: Always visible on desktop; on mobile starts open until user selects a form, then collapses behind the 3-dot button */}
+        <nav
+          className={`${
+            mobileHasSelectedForm ? 'hidden lg:flex' : 'flex'
+          } lg:col-span-1 bg-white dark:bg-[#0d0d0f] p-3.5 sm:p-5 rounded-2xl lg:rounded-3xl border border-slate-300/75 dark:border-zinc-800/80 shadow-md dark:shadow-2xl h-fit space-y-1 select-none flex-col justify-between`}
+        >
+          <div>
+            <div className="pb-2.5 lg:pb-3 mb-3 lg:mb-4 border-b border-slate-200 dark:border-zinc-800/80 flex items-center justify-between gap-2">
+              <h3 className="text-xs font-black text-slate-700 dark:text-zinc-500 tracking-wider">بخش‌های مدیریتی سامانه</h3>
+              <span className="lg:hidden text-[10px] text-slate-500 dark:text-zinc-500 font-medium">یک بخش را انتخاب کنید</span>
+            </div>
+
+            <div className="space-y-1.5 text-xs font-extrabold font-sans">
+              {accessibleNavItems.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => handleSelectNavTab(item.id)}
+                  className={`w-full text-right p-3 min-h-[44px] rounded-xl flex items-center gap-2.5 transition-all cursor-pointer ${
+                    activeTab === item.id
+                      ? 'bg-emerald-50 dark:bg-emerald-500/10 text-emerald-800 dark:text-emerald-400 font-black border-r-[3px] border-emerald-600 dark:border-emerald-500 shadow-xs'
+                      : 'text-slate-700 dark:text-zinc-400 hover:bg-slate-100 dark:hover:bg-zinc-800/40 hover:text-slate-950 dark:hover:text-zinc-200'
+                  }`}
+                >
+                  {item.icon} {item.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Mobile Quick Actions on Initial Menu View */}
+          <div className="lg:hidden mt-4 pt-3 border-t border-slate-200 dark:border-zinc-800/80 grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() => setShowBackupPanel(true)}
+              className="px-3 py-2.5 bg-slate-50 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 hover:bg-slate-100 dark:hover:bg-zinc-800 rounded-xl text-slate-700 dark:text-zinc-200 flex items-center justify-center gap-1.5 text-[11px] font-bold cursor-pointer"
+            >
+              <Database className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+              <span>پشتیبان و بازیابی</span>
+            </button>
+            {isAdminUser(currentUser) && (
+              <button
+                type="button"
+                onClick={() => setShowPeriodManager(true)}
+                className="px-3 py-2.5 bg-slate-50 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 hover:bg-slate-100 dark:hover:bg-zinc-800 rounded-xl text-slate-700 dark:text-zinc-200 flex items-center justify-center gap-1.5 text-[11px] font-bold cursor-pointer"
+              >
+                <FolderKanban className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                <span>مدیریت دوره‌ها</span>
+              </button>
+            )}
+          </div>
+
+          <div className="hidden lg:block mt-8 border-t border-slate-200 dark:border-zinc-850 pt-4 space-y-2 text-[10px] text-slate-500 dark:text-zinc-500 font-normal leading-normal select-none">
+            <div>شعبه فعال: <strong className="text-sky-700 dark:text-sky-400 block mt-0.5">{activeBranch?.name}</strong></div>
+            <div>فعال در بازه مالی: <strong className="text-emerald-700 dark:text-emerald-400 block mt-0.5">{db.periods.find(p => p.id === activePeriodId)?.name}</strong></div>
+            <div>
+              {serverMode === 'postgres'
+                ? 'اتصال مشترک چندکاربره با پایگاه داده PostgreSQL برقرار است.'
+                : 'سامانه در حالت ذخیره محلی مرورگر (آفلاین) فعال می‌باشد.'}
+            </div>
+          </div>
+        </nav>
+
+
+        {/* RIGHT FLEXIBLE VIEWPORT CONTAINER */}
+        <RbacModuleProvider user={currentUser} activeModule={activeTab}>
+        <section className={`${mobileHasSelectedForm ? 'block' : 'hidden lg:block'} lg:col-span-3 space-y-4 lg:space-y-6 min-w-0`}>
+          <Suspense fallback={<ErpTabFallback />}>
+          
+          {/* Item Management View */}
+          {activeTab === 'items' && (
+            <ItemManagement 
+              db={db} 
+              onUpdateDb={handleUpdateDatabase} 
+              activePeriodId={activePeriodId} 
+            />
+          )}
+
+          {/* Supplier Directory View */}
+          {activeTab === 'suppliers' && (
+            <SupplierManagement 
+              db={db} 
+              onUpdateDb={handleUpdateDatabase} 
+              activePeriodId={activePeriodId} 
+            />
+          )}
+
+          {/* Customer Directory & Production Orders View */}
+          {activeTab === 'customers' && (
+            <CustomerManagement 
+              db={db} 
+              onUpdateDb={handleUpdateDatabase} 
+              activePeriodId={activePeriodId} 
+              currentUserName={currentUser?.fullName || currentUser?.name || currentUser?.username || ''}
+            />
+          )}
+
+          {/* Monthly Sales & Analytics View */}
+          {activeTab === 'sales' && (
+            <SalesManagement 
+              db={db} 
+              onUpdateDb={handleUpdateDatabase} 
+              activePeriodId={activePeriodId} 
+            />
+          )}
+
+          {/* COGS Recipe & Cost-Sharing View */}
+          {activeTab === 'cogs' && (
+            <CogsManagement 
+              db={db} 
+              onUpdateDb={handleUpdateDatabase} 
+              activePeriodId={activePeriodId} 
+            />
+          )}
+
+          {/* Production Planning and Orders View */}
+          {activeTab === 'production_planning' && (
+            <ProductionPlanning
+              db={db}
+              onUpdateDb={handleUpdateDatabase}
+              activePeriodId={activePeriodId}
+              currentUser={currentUser}
+              currentUserName={currentUser?.fullName || currentUser?.name || currentUser?.username || ''}
+              activeBranchId={activeBranch?.id || ''}
+              activeBranchName={activeBranch?.name || ''}
+            />
+          )}
+
+          {/* Purchase Order Proposals View */}
+          {activeTab === 'procurement' && (
+            <ProcurementManagement 
+              db={db} 
+              onUpdateDb={handleUpdateDatabase} 
+              activePeriodId={activePeriodId}
+              currentUser={currentUser}
+              currentUserName={currentUser?.fullName || currentUser?.name || currentUser?.username || ''}
+            />
+          )}
+
+          {/* Personnel Payroll & Insurance View */}
+          {activeTab === 'payroll' && (
+            <PayrollManagement 
+              db={db} 
+              onUpdateDb={handleUpdateDatabase} 
+              activePeriodId={activePeriodId} 
+            />
+          )}
+
+          {/* Treasury & Bank Management View */}
+          {activeTab === 'treasury' && db && (
+            <TreasuryManagement 
+              db={db} 
+              onUpdateDb={handleUpdateDatabase} 
+              activePeriodId={activePeriodId} 
+              askConfirm={askConfirm}
+            />
+          )}
+
+          {/* Operating Overheads Ledger View */}
+          {activeTab === 'expenses' && (
+            <ExpenseManagement 
+              db={db} 
+              onUpdateDb={handleUpdateDatabase} 
+              activePeriodId={activePeriodId} 
+            />
+          )}
+
+          {/* Dibal Scale Integration View */}
+          {activeTab === 'dibal_scale' && db && (
+            <DibalScaleManagement
+              db={db}
+              onUpdateDb={handleUpdateDatabase}
+              activePeriodId={activePeriodId}
+            />
+          )}
+
+          {/* Unified Online Channels Hub (Shared Catalog, Cafe QR Menu & Online Storefront) */}
+          {(activeTab === 'online_store' || activeTab === 'digital_menu') && db && (
+            <OnlineChannelsHub
+              db={db}
+              onUpdateDb={handleUpdateDatabase}
+              activePeriodId={activePeriodId}
+              serverMode={serverMode}
+              activeBranch={activeBranch}
+              activeBranchId={activeBranchId}
+              activeBranchSlug={activeBranch && !activeBranch.isDefault ? activeBranch.slug : undefined}
+              onOpenPublicMenu={onOpenPublicMenu}
+              onOpenPublicShop={onOpenPublicShop}
+              refreshTrigger={onlineStoreRefreshTick}
+              initialSection={activeTab === 'digital_menu' ? 'cafe_settings' : 'orders'}
+            />
+          )}
+
+          {/* Isolated Sepidar POS (DbDasht_data) Service & Staging Module */}
+          {activeTab === 'sepidar_pos' && db && (
+            <SepidarPosManagement
+              currentUser={currentUser}
+              branches={branches}
+              activeBranchId={activeBranchId}
+              periods={db.periods || []}
+              activePeriodId={activePeriodId}
+              serverMode={serverMode}
+              onRefreshFromServer={handleRefreshStatusAndPull}
+            />
+          )}
+
+          {/* PostgreSQL Database, Users (RBAC) & Server View */}
+          {activeTab === 'cloud_sync' && db && (
+            <DatabaseServerPanel
+              db={db}
+              currentUser={currentUser}
+              serverStatus={serverStatus}
+              pgSyncState={pgSyncState}
+              lastPgSyncTime={lastPgSyncTime}
+              branches={branches}
+              activeBranchId={activeBranchId}
+              onSwitchBranch={handleSwitchBranch}
+              onBranchesChanged={setBranches}
+              onOpenCopyFromBranch={() => setShowCopyFromBranchModal(true)}
+              onRefreshStatusAndPull={handleRefreshStatusAndPull}
+              onMigrateLocalToPostgres={handleMigrateLocalToPostgres}
+              onUpdateDb={handleUpdateDatabase}
+              onOpenBackupPanel={() => setShowBackupPanel(true)}
+              sqlServerUrl={sqlServerUrl}
+              setSqlServerUrl={setSqlServerUrl}
+              sqlServerApiKey={sqlServerApiKey}
+              setSqlServerApiKey={setSqlServerApiKey}
+              sqlServerAutoSync={sqlServerAutoSync}
+              setSqlServerAutoSync={setSqlServerAutoSync}
+              isSqlServerTesting={isSqlServerTesting}
+              isSqlServerSyncing={isSqlServerSyncing}
+              sqlServerStatusMessage={sqlServerStatusMessage}
+              onTestSqlServerConnection={handleTestSqlServerConnection}
+              onSaveToSqlServer={handleSaveToSqlServer}
+              onRestoreFromSqlServer={handleRestoreFromSqlServer}
+              onDownloadSqlServerScript={handleDownloadSqlServerScript}
+            />
+          )}
+          </Suspense>
+        </section>
+        </RbacModuleProvider>
+      </main>
+      <CopyFromBranchModal
+        open={showCopyFromBranchModal}
+        onClose={() => setShowCopyFromBranchModal(false)}
+        branches={allowedBranchesForUser}
+        activeBranchId={activeBranchId}
+        targetDb={db}
+        targetPeriodId={activePeriodId}
+        serverMode={serverMode}
+        onUpdateDb={handleUpdateDatabase}
+      />
+      {showBackupPanel && (
+        <Suspense fallback={null}>
+          <DatabaseBackupModal
+            isOpen={showBackupPanel}
+            onClose={() => setShowBackupPanel(false)}
+            db={db}
+            currentUser={currentUser}
+            serverMode={serverMode}
+            backupRevision={backupRevision}
+            onRestoreDatabase={handleRestoreFullDatabase}
+            onExportExcelBackup={handleExportExcelBackup}
+            onImportExcelBackup={handleImportExcelBackup}
+            onExportDibalExcelBackup={handleExportDibalExcelBackup}
+            onImportDibalExcelBackup={handleImportDibalExcelBackup}
+            onPurgeAllDatabase={handlePurgeAllDatabase}
+            askConfirm={askConfirm}
+          />
+        </Suspense>
+      )}
+
+      {/* ================= MODAL WINDOW B: NEW TIME PERIOD POPUP ================= */}
+      {showPeriodManager && (
+        <div className="fixed inset-0 bg-zinc-950/80 backdrop-blur-md flex items-center justify-center p-4 z-50 animate-fade-in font-sans" dir="rtl">
+          <div className="glass-card rounded-3xl p-6 max-w-lg w-full space-y-5 text-zinc-100">
+            <div>
+              <h3 className="text-sm font-extrabold text-white flex items-center gap-1.5">
+                <FolderKanban className="h-5 w-5 text-emerald-500" /> مدیریت دوره‌های زمانی و مالی
+              </h3>
+              <p className="text-[10.5px] text-zinc-400 mt-1">بخش‌های بهای تمام شده، انبارداری، تردد پرسنل و فروش محصولات بر اساس این دوره‌ها تفکیک می‌گردند.</p>
+            </div>
+
+            {editingPeriod ? (
+              <form onSubmit={handleSaveEditPeriod} className="space-y-4 bg-zinc-900/40 p-4 rounded-2xl border border-zinc-800">
+                <div className="text-xs font-bold text-emerald-400 border-b border-zinc-800 pb-2 flex items-center justify-between">
+                  <span>ویرایش دوره: {editingPeriod.name}</span>
+                  <button 
+                    type="button" 
+                    onClick={() => setEditingPeriod(null)}
+                    className="text-[10px] text-zinc-400 hover:text-white"
+                  >
+                    انصراف از ویرایش
+                  </button>
+                </div>
+                
+                <div>
+                  <label htmlFor="edit-period-name-modal" className="block text-[10.5px] font-bold text-zinc-400 mb-1.5">نام دوره مالی</label>
+                  <input
+                    id="edit-period-name-modal"
+                    type="text"
+                    required
+                    className="w-full px-3 py-2 bg-zinc-900 border border-zinc-800 rounded-xl text-xs text-zinc-100 placeholder-zinc-600 focus:border-emerald-500 outline-none transition-all font-bold"
+                    value={editPeriodName}
+                    onChange={(e) => setEditPeriodName(e.target.value)}
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {renderShamsiDatePicker('edit-start-date', 'تاریخ شروع دوره (انتخابگر شمسی)', editPeriodStartDate, setEditPeriodStartDate)}
+                  {renderShamsiDatePicker('edit-end-date', 'تاریخ پایان دوره (انتخابگر شمسی)', editPeriodEndDate, setEditPeriodEndDate)}
+                </div>
+
+                <div className="flex gap-2 pt-1">
+                  <button
+                    type="submit"
+                    className="flex-grow bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold py-2 rounded-xl shadow cursor-pointer transition-colors"
+                  >
+                    ذخیره تغییرات دوره
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setEditingPeriod(null)}
+                    className="px-4 py-2 bg-zinc-900 border border-zinc-800 text-zinc-300 rounded-xl text-xs font-bold cursor-pointer hover:bg-zinc-800 transition-colors"
+                  >
+                    انصراف
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <form onSubmit={handleCreatePeriod} className="space-y-4">
+                <div>
+                  <label htmlFor="new-period-name-modal" className="block text-[10.5px] font-bold text-zinc-400 mb-1.5">نام دوره مالی جدید</label>
+                  <input
+                    id="new-period-name-modal"
+                    type="text"
+                    required
+                    placeholder="مثال: دوره خرداد ۱۴۰۵"
+                    className="w-full px-3 py-2 bg-zinc-900 border border-zinc-800 rounded-xl text-xs text-zinc-100 placeholder-zinc-600 focus:border-emerald-500 outline-none transition-all font-bold"
+                    value={newPeriodName}
+                    onChange={(e) => setNewPeriodName(e.target.value)}
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {renderShamsiDatePicker('new-start-date', 'تاریخ شروع دوره (انتخابگر شمسی)', newPeriodStartDate, setNewPeriodStartDate)}
+                  {renderShamsiDatePicker('new-end-date', 'تاریخ پایان دوره (انتخابگر شمسی)', newPeriodEndDate, setNewPeriodEndDate)}
+                </div>
+
+                <div className="p-2.5 rounded-xl bg-emerald-950/25 border border-emerald-800/40 text-[11px] text-emerald-300 leading-5">
+                  دوره جدید به‌صورت کاملاً ایزوله و خالی ایجاد می‌شود تا هیچ تداخلی با دوره‌های قبلی رخ ندهد. برای انتقال هر بخش می‌توانید از دکمه «کپی از دوره» در همان بخش استفاده کنید.
+                </div>
+
+                <div className="flex gap-2 pt-1 border-b border-zinc-800 pb-3">
+                  <button
+                    type="submit"
+                    className="flex-grow bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold py-2 rounded-xl shadow cursor-pointer transition-colors"
+                  >
+                    افزودن دوره جدید
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowPeriodManager(false)}
+                    className="px-4 py-2 bg-zinc-900 border border-zinc-800 text-zinc-300 rounded-xl text-xs font-bold cursor-pointer hover:bg-zinc-800 transition-colors"
+                  >
+                    بستن
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {/* Existing periods listing with Delete action */}
+            <div className="space-y-2 pt-1 text-right">
+              <span className="block text-[10.5px] font-bold text-zinc-400">دوره‌های مالی تعریف شده:</span>
+              <div className="max-h-52 overflow-y-auto space-y-2 pr-1 border border-zinc-900 bg-zinc-900/25 p-2 rounded-xl">
+                {db.periods.map(p => (
+                  <div key={p.id} className="flex flex-col gap-1.5 bg-zinc-900/50 p-2.5 px-3.5 rounded-xl border border-zinc-850 text-xs">
+                    <div className="flex items-center justify-between">
+                      <span className={`font-black ${p.id === activePeriodId ? 'text-emerald-400' : 'text-zinc-200'}`}>
+                        {p.name} {p.id === activePeriodId && ' (جاری)'}
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => handleStartEditPeriod(p)}
+                          className="p-1 hover:bg-indigo-950/40 text-indigo-400 rounded cursor-pointer transition-colors"
+                          title="ویرایش تاریخ‌های دوره"
+                        >
+                          <Settings className="h-4 w-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleOpenCleanupModal(p)}
+                          className="p-1 hover:bg-rose-950/40 text-rose-400 rounded cursor-pointer transition-colors"
+                          title="پاکسازی هوشمند و حذف دوره مالی"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </button>
+                      </div>
+                    </div>
+                    <div className="text-[10px] text-zinc-400 font-bold flex justify-start gap-4">
+                      <span>تاریخ شروع: <strong className="font-mono text-emerald-500">{p.startDate ? toPersianDigits(p.startDate) : 'ثبت نشده'}</strong></span>
+                      <span>تاریخ پایان: <strong className="font-mono text-rose-400">{p.endDate ? toPersianDigits(p.endDate) : 'ثبت نشده'}</strong></span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+          </div>
+        </div>
+      )}
+
+
+      {confirmModal && (
+        <div className="fixed inset-0 z-[150] flex items-center justify-center bg-black/70 backdrop-blur-sm p-4 animate-fadeIn animate-duration-200 font-sans text-right" dir="rtl">
+          <div className="bg-zinc-900 border border-zinc-800 rounded-3xl p-6 max-w-sm w-full shadow-2xl">
+            <div className="flex items-center gap-3 text-rose-500 mb-4">
+              <div className="p-2.5 bg-rose-500/10 border border-rose-500/20 rounded-2xl">
+                <ShieldAlert className="h-6 w-6 text-rose-50/80 animate-pulse" />
+              </div>
+              <h3 className="text-base font-extrabold text-[#fafafa]">{confirmModal.title}</h3>
+            </div>
+            
+            <p className="text-xs text-zinc-300 leading-relaxed font-semibold mb-6">
+              {confirmModal.message}
+            </p>
+            
+            <div className="flex justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={() => setConfirmModal(null)}
+                className="px-4 py-2 bg-zinc-800 hover:bg-zinc-750 text-zinc-300 border border-zinc-700 font-extrabold text-xs rounded-xl transition-colors cursor-pointer"
+              >
+                انصراف
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  confirmModal.onConfirm();
+                  setConfirmModal(null);
+                }}
+                className="px-4 py-2 bg-rose-600 hover:bg-rose-500 text-white font-[#fafafa] font-extrabold text-xs rounded-xl shadow-lg border border-rose-500/15 transition-all cursor-pointer"
+              >
+                تایید و ادامه
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {cleanupTargetPeriod && db && (() => {
+        const counts = getPeriodRecordCounts(db, cleanupTargetPeriod.id);
+        const canConfirmDelete =
+          cleanupConfirmInput.trim() === 'حذف دوره' || cleanupConfirmInput.trim() === 'پاکسازی دوره';
+        return (
+          <div className="fixed inset-0 z-[100] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 animate-fade-in font-sans text-right" dir="rtl">
+            <div className="bg-zinc-950 border border-zinc-800 rounded-3xl max-w-xl w-full p-6 space-y-5 shadow-2xl text-zinc-100">
+              <div className="flex items-center justify-between border-b border-zinc-850 pb-4">
+                <div className="flex items-center gap-2.5">
+                  <div className="p-2.5 bg-rose-500/10 border border-rose-500/20 text-rose-400 rounded-2xl">
+                    <Trash2 className="h-5 w-5" />
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-black text-white">حذف کامل دوره مالی (ایزوله)</h3>
+                    <span className="text-[11px] font-bold text-zinc-400">
+                      دوره انتخاب شده: {cleanupTargetPeriod.name} ({cleanupTargetPeriod.id})
+                    </span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setCleanupTargetPeriod(null)}
+                  className="p-1.5 hover:bg-zinc-850 text-zinc-400 hover:text-white rounded-xl transition-colors cursor-pointer"
+                >
+                  ✕
+                </button>
+              </div>
+
+              <div className="bg-rose-950/20 border border-rose-800/40 rounded-2xl p-3.5 space-y-2.5">
+                <div className="flex items-center gap-2 text-rose-400 font-bold text-xs">
+                  <AlertTriangle className="h-4 w-4 shrink-0" />
+                  <span>فقط اطلاعات این دوره ({toPersianDigits(counts.total)} رکورد) حذف می‌شود و هیچ داده‌ای به دوره‌های دیگر منتقل یا ادغام نمی‌گردد.</span>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-[11px] text-zinc-300 font-bold pt-1">
+                  <div className="bg-zinc-900/60 p-2 rounded-xl border border-zinc-800">
+                    کالاها و محصولات: <strong className="text-rose-400 font-mono">{toPersianDigits(counts.items + counts.products)}</strong>
+                  </div>
+                  <div className="bg-zinc-900/60 p-2 rounded-xl border border-zinc-800">
+                    فرمول‌های ساخت: <strong className="text-rose-400 font-mono">{toPersianDigits(counts.formulas)}</strong>
+                  </div>
+                  <div className="bg-zinc-900/60 p-2 rounded-xl border border-zinc-800">
+                    پرسنل: <strong className="text-rose-400 font-mono">{toPersianDigits(counts.personnel)}</strong>
+                  </div>
+                  <div className="bg-zinc-900/60 p-2 rounded-xl border border-zinc-800">
+                    فروش و خرید: <strong className="text-rose-400 font-mono">{toPersianDigits(counts.salesTransactions + counts.purchaseInvoices)}</strong>
+                  </div>
+                  <div className="bg-zinc-900/60 p-2 rounded-xl border border-zinc-800">
+                    اسناد خزانه: <strong className="text-rose-400 font-mono">{toPersianDigits(counts.treasuryDocs)}</strong>
+                  </div>
+                  <div className="bg-zinc-900/60 p-2 rounded-xl border border-zinc-800">
+                    مشتریان و تامین: <strong className="text-rose-400 font-mono">{toPersianDigits(counts.customers + counts.suppliers)}</strong>
+                  </div>
+                </div>
+              </div>
+
+              <div className="space-y-2 pt-1 border-t border-zinc-850">
+                <label className="block text-[11px] font-bold text-zinc-300">
+                  جهت تایید نهایی حذف دوره، عبارت <strong className="text-rose-400 font-mono underline">حذف دوره</strong> را وارد نمایید:
+                </label>
+                <input
+                  type="text"
+                  value={cleanupConfirmInput}
+                  onChange={(e) => setCleanupConfirmInput(e.target.value)}
+                  placeholder="حذف دوره"
+                  className="w-full px-3.5 py-2.5 bg-zinc-900 border border-zinc-800 rounded-xl text-xs font-bold text-white placeholder-zinc-600 focus:border-rose-500 outline-none transition-all font-mono text-center"
+                />
+              </div>
+
+              <div className="flex gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={handleExecuteSmartCleanup}
+                  disabled={!canConfirmDelete}
+                  className={`flex-1 py-2.5 rounded-xl text-xs font-bold transition-all shadow cursor-pointer ${
+                    canConfirmDelete
+                      ? 'bg-rose-600 hover:bg-rose-500 text-white'
+                      : 'bg-zinc-850 text-zinc-600 cursor-not-allowed'
+                  }`}
+                >
+                  حذف دوره
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCleanupTargetPeriod(null)}
+                  className="px-5 py-2.5 bg-zinc-900 border border-zinc-800 text-zinc-300 rounded-xl text-xs font-bold hover:bg-zinc-800 transition-colors cursor-pointer"
+                >
+                  انصراف
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      <PWAMobileInstallBanner
+        variant="erp"
+        appName="اپلیکیشن گاتان ERP"
+        storageKey="gatan_erp_pwa_banner_v1"
+      />
+      <PWAUpdateToast />
+
+    </div>
+  );
+}

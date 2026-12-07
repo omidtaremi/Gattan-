@@ -14,7 +14,6 @@ import {
   normalizeAccountingCode, getProductFormulaKey, getMaterialFormulaKey, doesFormulaMatchProduct, doesIngredientMatchMaterial
 } from '../utils/persianUtils';
 import { decodeFileBuffer, parseCSVText } from '../utils/csvUtils';
-import { exportCogsFormulasToExcel, importCogsFormulasFromExcel } from '../utils/excelService';
 import { 
   Plus, Search, Trash2, Copy, RefreshCcw, HelpCircle, Settings, Calculator, 
   CheckCircle, AlertCircle, Edit, DollarSign, ArrowLeftRight, TrendingUp, 
@@ -5290,7 +5289,10 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={() => exportCogsFormulasToExcel(db, activePeriodId)}
+                onClick={async () => {
+                  const { exportCogsFormulasToExcel } = await import('../utils/excelService');
+                  exportCogsFormulasToExcel(db, activePeriodId);
+                }}
                 className="text-xs font-bold bg-emerald-600 hover:bg-emerald-500 text-white p-2 px-3.5 rounded-xl flex items-center gap-1.5 shadow-sm transition-all cursor-pointer"
                 title="دانلود فایل اکسل فرمول‌های ساخت کالاهای دوره به تفکیک مواد اولیه"
               >
@@ -5308,10 +5310,11 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId }: CogsM
                     const file = e.target.files?.[0];
                     if (!file) return;
                     const reader = new FileReader();
-                    reader.onload = (evt) => {
+                    reader.onload = async (evt) => {
                       const buffer = evt.target?.result as ArrayBuffer;
                       if (!buffer) return;
                       try {
+                        const { importCogsFormulasFromExcel } = await import('../utils/excelService');
                         const updated = importCogsFormulasFromExcel(buffer, db, activePeriodId);
                         onUpdateDb(updated);
                         alert('فرمول‌های ساخت با موفقیت از اکسل دریافت و به‌روزرسانی شدند.');

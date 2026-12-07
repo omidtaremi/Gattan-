@@ -8,7 +8,6 @@
  */
 
 import React, { useEffect, useState } from 'react';
-import * as XLSX from 'xlsx';
 import { Download, FileSpreadsheet, Save } from 'lucide-react';
 import type {
   SepidarMonthlyControlFigures,
@@ -207,8 +206,9 @@ export const SepidarMonthlyReconciliationView: React.FC<Props> = ({
     ];
   };
 
-  const handleExport = (format: 'xlsx' | 'csv') => {
+  const handleExport = async (format: 'xlsx' | 'csv') => {
     if (!report) return;
+    const XLSX = await import('xlsx');
     const rows = buildExportRows();
     const ws = XLSX.utils.json_to_sheet(rows);
     const wb = XLSX.utils.book_new();

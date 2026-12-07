@@ -5,7 +5,6 @@
 
 import React, { useState, useMemo, useEffect } from 'react';
 import { createPortal } from 'react-dom';
-import * as XLSX from 'xlsx';
 import { 
   AppDatabase, Personnel, PersonnelContract, SalaryBaseRate,
   PersonnelSettlement, SettlementMonthlyDetail, SettlementReason, SettlementType
@@ -2549,11 +2548,12 @@ export default function PersonnelSettlementTab({
   };
 
   // Export Excel / CSV
-  const handleExportExcel = () => {
+  const handleExportExcel = async () => {
     if (filteredSettlements.length === 0) {
       alert('هیچ تسویه‌حسابی برای خروجی اکسل یافت نشد.');
       return;
     }
+    const XLSX = await import('xlsx');
 
     const excelData = filteredSettlements.map((s, idx) => {
       const emp = personnelList.find(p => p.employeeCode === s.employeeCode);

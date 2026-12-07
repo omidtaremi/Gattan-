@@ -14,7 +14,7 @@ export default defineConfig(() => {
       }),
       tailwindcss(),
       VitePWA({
-        registerType: 'autoUpdate',
+        registerType: 'prompt',
         includeAssets: [
           'favicon.ico',
           'icon.svg',
@@ -68,10 +68,10 @@ export default defineConfig(() => {
         },
         workbox: {
           clientsClaim: true,
-          skipWaiting: true,
           cleanupOutdatedCaches: true,
           maximumFileSizeToCacheInBytes: 20 * 1024 * 1024,
-          globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
+          // Precache only the lightweight app shell & icons; lazy route chunks (Shop / Menu / ERP) cache on demand
+          globPatterns: ['**/*.{html,ico,png,svg,woff,woff2}', 'assets/index-*.{js,css}'],
           navigateFallbackDenylist: [
             /^\/api\//,
             /^\/uploads\//,
@@ -81,6 +81,33 @@ export default defineConfig(() => {
             /^\/sitemap\.xml$/,
           ],
           runtimeCaching: [
+            {
+              urlPattern: ({ url }) =>
+                url.pathname.startsWith('/assets/') &&
+                /\.(js|css|webp|png|jpg|jpeg|svg|woff2?)$/i.test(url.pathname),
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'gatan-hashed-assets-cache',
+                expiration: {
+                  maxEntries: 120,
+                  maxAgeSeconds: 60 * 60 * 24 * 90,
+                },
+                cacheableResponse: {
+                  statuses: [0, 200],
+                },
+              },
+            },
+            {
+              urlPattern: ({ url }) => url.pathname === '/manifest-erp.webmanifest',
+              handler: 'NetworkFirst',
+              options: {
+                cacheName: 'gatan-erp-manifest-cache',
+                networkTimeoutSeconds: 4,
+                cacheableResponse: {
+                  statuses: [200],
+                },
+              },
+            },
             {
               urlPattern: ({ request, url }) =>
                 request.mode === 'navigate' && /^\/erp(\/|$)/.test(url.pathname),
