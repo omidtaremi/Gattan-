@@ -3415,6 +3415,11 @@ export async function updateSamanStagingStatus(params: {
 
 // ==================== 4. PRICE UPDATE PROPOSALS & EXPLICIT USER APPROVAL ====================
 
+function isSupplierOnlyReviewReason(reason: string): boolean {
+  const s = String(reason || '');
+  return s.includes('تأمین‌کننده') || s.includes('تامین‌کننده') || s.includes('گروه ۶');
+}
+
 export async function buildSamanPriceProposals(params: {
   branchId: string;
   periodId: string;
@@ -3475,7 +3480,8 @@ export async function buildSamanPriceProposals(params: {
   const proposals: SamanPriceProposal[] = [];
 
   for (const [targetKey, row] of latestByTarget.entries()) {
-    const warnings: string[] = [...row.reviewReasons];
+    // Supplier non-match / ambiguity is purely informational and must NEVER block purchase pricing or approval
+    const warnings: string[] = row.reviewReasons.filter((reason) => !isSupplierOnlyReviewReason(reason));
     let currentErpPriceRial = 0;
     let erpTargetName = row.matchedErpEntityName || row.tafsiliName || '';
     let erpAccountId = row.tafsiliCode || '';
@@ -3566,7 +3572,7 @@ export async function buildSamanPriceProposals(params: {
       isOlderThanCurrent,
       warnings,
       canAutoApproveCleanly:
-        warnings.length === 0 && !isOlderThanCurrent && row.dateConfidence === 'verified' && !row.supplierAmbiguous,
+        warnings.length === 0 && !isOlderThanCurrent && row.dateConfidence === 'verified',
     });
   }
 
@@ -3668,7 +3674,8 @@ export async function approveSamanPurchasePrices(params: {
       skipped.push({ stagingId: row.id, reason: 'قیمت واحد، مقدار یا مبلغ معتبر نیست.' });
       continue;
     }
-    if ((row.reviewReasons.length > 0 || row.dateConfidence !== 'verified') && !reqItem.allowAmbiguousOverride) {
+    const blockingReviewReasons = row.reviewReasons.filter((reason) => !isSupplierOnlyReviewReason(reason));
+    if ((blockingReviewReasons.length > 0 || row.dateConfidence !== 'verified') && !reqItem.allowAmbiguousOverride) {
       skipped.push({
         stagingId: row.id,
         reason: 'این رکورد دارای هشدار/ابهام است و برای تأیید نیازمند تأیید صریح بررسی دستی است.',

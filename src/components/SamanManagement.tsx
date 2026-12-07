@@ -2088,7 +2088,9 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
                           <div className="font-black text-slate-900 dark:text-slate-100">{p.erpTargetName}</div>
                           <div className="text-[10px] text-slate-500">
                             {p.erpTargetType === 'item'
-                              ? 'ماده اولیه (Item.price)'
+                              ? p.entityType === 'purchase_finished_product'
+                                ? 'محصول خریداری — شناسنامه کالا (Item.price)'
+                                : 'ماده اولیه — شناسنامه کالا (Item.price)'
                               : `محصول خریداری (Product.purchaseCost · ${p.erpSupplyType || 'resale'})`}{' '}
                             · کد: <span className="font-mono">{toPersianDigits(p.erpAccountId || '—')}</span>
                           </div>
