@@ -32,6 +32,7 @@ import {
   type AccBridgeKey,
   type AccSubsystemBridgeConfig,
 } from '../../shared/accounting';
+import { computeRealPayrollAccrualSummary } from '../../shared/erpOperations';
 import {
   fetchBridgeConfigs,
   fetchSamanBridgePreview,
@@ -139,6 +140,7 @@ export const AccountingBridgesPanel: React.FC<Props> = ({
             title: `پرداخت خزانه به ${p.beneficiaryName || 'ذینفع'} — ${p.description || ''}`,
             amount: roundRial(p.amount),
             linkedExpenseNo: String(p.paymentNo || '').startsWith('EXP-PAY-') ? p.linkedInvoiceNo || p.paymentNo : null,
+            linkedPayrollNo: String(p.paymentNo || '').startsWith('PAYROLL-PAY-') ? p.linkedInvoiceNo || p.paymentNo : null,
           }));
       }
       if (key === 'erp_sales') {
@@ -188,20 +190,25 @@ export const AccountingBridgesPanel: React.FC<Props> = ({
           .filter((pp: any) => !pp.periodId || pp.periodId === activePeriodId)
           .map((pp: any) => {
             const items = (db.payrollItems || []).filter((it: any) => it.payrollPeriodId === pp.id);
-            const net = items.reduce((s: number, it: any) => s + roundRial(it.netPayable || it.netSalary || 0), 0);
-            const ins = items.reduce((s: number, it: any) => s + roundRial(it.employeeInsurance || 0), 0);
-            const tax = items.reduce((s: number, it: any) => s + roundRial(it.incomeTax || it.tax || 0), 0);
+            const summary = computeRealPayrollAccrualSummary(pp, items);
             return {
               id: pp.id,
               date: pp.endDate || getTodayJalali(),
               docNo: `PAYROLL-${pp.id}`,
-              title: `لیست حقوق و دستمزد ${pp.title || pp.name || pp.id}`,
-              amount: net,
-              secondaryAmount: ins,
-              tertiaryAmount: tax,
+              title: `سند تعهد حقوق و دستمزد ${summary.title} (${summary.employeeCount} نفر)`,
+              amount: summary.netPayable,
+              grossSalary: summary.grossTotal,
+              netPayable: summary.netPayable,
+              workerInsurance7: summary.workerInsurance7,
+              employerInsurance23: summary.employerInsurance23,
+              payrollTax: summary.payrollTax,
+              otherDeductions: summary.otherDeductions,
+              payrollStatus: summary.status,
+              secondaryAmount: summary.workerInsurance7,
+              tertiaryAmount: summary.payrollTax,
             };
           })
-          .filter((x) => x.amount > 0);
+          .filter((x) => x.amount > 0 || x.grossSalary > 0);
       }
       return [];
     },

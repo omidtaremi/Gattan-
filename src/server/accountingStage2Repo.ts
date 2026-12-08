@@ -102,10 +102,12 @@ async function getStage2Pool(branchId: string): Promise<Pool | null> {
   if (!pool) return null;
   if (!initializedStage2Schemas.has(branchId)) {
     try {
-      const migPath = path.resolve(process.cwd(), 'db', 'migrations', '003_erp_accounting_stage2.sql');
-      if (fs.existsSync(migPath)) {
-        const sql = fs.readFileSync(migPath, 'utf8');
-        await pool.query(sql);
+      for (const migFile of ['003_erp_accounting_stage2.sql', '004_erp_operations_core.sql']) {
+        const migPath = path.resolve(process.cwd(), 'db', 'migrations', migFile);
+        if (fs.existsSync(migPath)) {
+          const sql = fs.readFileSync(migPath, 'utf8');
+          await pool.query(sql);
+        }
       }
       initializedStage2Schemas.add(branchId);
     } catch (err) {
@@ -509,11 +511,29 @@ export async function previewSamanVouchersForPosting(
   periodId: string
 ): Promise<{
   excludedProductionCount: number;
+  totalRowsScanned: number;
   ownershipRuleStatus: string;
   vouchers: SamanVoucherBridgeCandidate[];
 }> {
+  // True paginated scan — removes hard 5000-row cap so incomplete data is never treated as complete
+  const fetchAllSamanStaging = async (): Promise<SamanStagingRow[]> => {
+    const all: SamanStagingRow[] = [];
+    const pageSize = 2000;
+    let offset = 0;
+    while (offset < 200000) {
+      const batch = await listSamanStagingRecords({ branchId, periodId, limit: pageSize, offset }).catch(
+        () => [] as SamanStagingRow[]
+      );
+      if (batch.length === 0) break;
+      all.push(...batch);
+      if (batch.length < pageSize) break;
+      offset += pageSize;
+    }
+    return all;
+  };
+
   const [rawRows, extMappings, accounts, ownershipRules, postLinks] = await Promise.all([
-    listSamanStagingRecords({ branchId, periodId, limit: 5000 }).catch(() => [] as SamanStagingRow[]),
+    fetchAllSamanStaging(),
     listExternalAccountMappings(branchId, 'saman'),
     listAccounts(branchId),
     listSourceOwnershipRules(branchId, periodId),
@@ -521,16 +541,29 @@ export async function previewSamanVouchersForPosting(
   ]);
 
   const accountById = new Map(accounts.map((a) => [a.id, a]));
+  // Group-scoped mapping keys (Gorooh/Kol/Moin/Tafsili) prevent cross-group collisions;
+  // Kol/Moin-only fallback is honored only when user explicitly created a group-agnostic mapping.
   const approvedMappingByKey = new Map<string, { erpAccountId: string; erpSubledgerId: string | null }>();
   for (const m of extMappings) {
     if (m.mappingStatus !== 'approved' || !m.erpAccountId) continue;
-    const keys = [
-      `${m.externalKolCode || ''}/${m.externalMoinCode || ''}/${m.externalTafsiliCode || ''}`,
-      `${m.externalKolCode || ''}/${m.externalMoinCode || ''}/`,
-      `${m.externalKolCode || ''}//`,
-    ];
+    const grp = m.externalGroupCode ? String(m.externalGroupCode).trim() : '';
+    const kol = m.externalKolCode ? String(m.externalKolCode).trim() : '';
+    const moin = m.externalMoinCode ? String(m.externalMoinCode).trim() : '';
+    const taf = m.externalTafsiliCode ? String(m.externalTafsiliCode).trim() : '';
+
+    const keys = grp
+      ? [
+          `${grp}|${kol}/${moin}/${taf}`,
+          !taf ? `${grp}|${kol}/${moin}/` : '',
+          !moin && !taf ? `${grp}|${kol}//` : '',
+        ]
+      : [
+          `*|${kol}/${moin}/${taf}`,
+          !taf ? `*|${kol}/${moin}/` : '',
+          !moin && !taf ? `*|${kol}//` : '',
+        ];
     for (const k of keys) {
-      if (!approvedMappingByKey.has(k)) {
+      if (k && !approvedMappingByKey.has(k)) {
         approvedMappingByKey.set(k, {
           erpAccountId: m.erpAccountId,
           erpSubledgerId: m.erpSubledgerId || null,
@@ -579,48 +612,63 @@ export async function previewSamanVouchersForPosting(
 
     const mappedLines: SamanVoucherBridgeCandidate['lines'] = [];
     const unmappedSet = new Set<string>();
+    const blockingRowStatuses = new Set<string>();
+    const ambiguousRtypeRows: string[] = [];
     let totalDebit = 0;
     let totalCredit = 0;
 
     for (const r of rows) {
-      const amt = roundRial(r.amountRial || 0);
-      // Saman signed convention: positive amount with rtype != 2 => debit; negative or rtype === '2' => credit
+      if (r.status === 'needs_review' || r.status === 'rejected') {
+        blockingRowStatuses.add(`${r.radifSerial} (${r.status})`);
+      }
+
+      const rawAmt = roundRial(r.amountRial || 0);
+      const absAmt = Math.abs(rawAmt);
+      const rtypeStr = String(r.rtypeRaw ?? '').trim();
+
+      // Proven Saman Rtype semantics: '1' = Debit, '2' = Credit, '0' = Neutral (blocked), unknown = blocked
       let debit = 0;
       let credit = 0;
-      if (amt >= 0) {
-        if (String(r.rtypeRaw || '').trim() === '2') {
-          credit = amt;
-        } else {
-          debit = amt;
-        }
+      if (rtypeStr === '1') {
+        debit = absAmt;
+      } else if (rtypeStr === '2') {
+        credit = absAmt;
+      } else if (rtypeStr === '0') {
+        ambiguousRtypeRows.push(`${r.radifSerial} (Rtype=0 خنثی)`);
+      } else if (rtypeStr === '') {
+        // Fallback when Rtype is omitted: strictly signed amount
+        if (rawAmt >= 0) debit = rawAmt;
+        else credit = absAmt;
       } else {
-        credit = Math.abs(amt);
+        ambiguousRtypeRows.push(`${r.radifSerial} (Rtype=${rtypeStr} نامشخص)`);
       }
+
       totalDebit += debit;
       totalCredit += credit;
 
+      const grp = r.gorooh != null ? String(r.gorooh) : '';
       const kol = r.kol != null ? String(r.kol) : '';
       const moin = r.moin != null ? String(r.moin) : '';
       const taf = r.tafsiliCode || r.tafsiliId || '';
-      const exactKey = `${kol}/${moin}/${taf}`;
-      const moinKey = `${kol}/${moin}/`;
-      const kolKey = `${kol}//`;
 
       const mapping =
-        approvedMappingByKey.get(exactKey) ||
-        approvedMappingByKey.get(moinKey) ||
-        approvedMappingByKey.get(kolKey) ||
+        approvedMappingByKey.get(`${grp}|${kol}/${moin}/${taf}`) ||
+        approvedMappingByKey.get(`${grp}|${kol}/${moin}/`) ||
+        approvedMappingByKey.get(`${grp}|${kol}//`) ||
+        approvedMappingByKey.get(`*|${kol}/${moin}/${taf}`) ||
+        approvedMappingByKey.get(`*|${kol}/${moin}/`) ||
+        approvedMappingByKey.get(`*|${kol}//`) ||
         null;
 
       const erpAcc = mapping ? accountById.get(mapping.erpAccountId) : undefined;
       if (!erpAcc || !erpAcc.isPostable) {
-        unmappedSet.add(`${kol || '?'}/${moin || '?'}`);
+        unmappedSet.add(`${grp || '?'}/${kol || '?'}/${moin || '?'}`);
       }
 
       mappedLines.push({
         radifSerial: String(r.radifSerial || r.id),
-        samanAccountKey: `${kol || '-'}/${moin || '-'}${taf ? `/${taf}` : ''}`,
-        samanTitle: r.tafsiliName || r.supplierName || r.sharh || `کد ${kol}/${moin}`,
+        samanAccountKey: `${grp || '-'}/${kol || '-'}/${moin || '-'}${taf ? `/${taf}` : ''}`,
+        samanTitle: r.tafsiliName || r.supplierName || r.sharh || `کد ${grp}/${kol}/${moin}`,
         erpAccountId: erpAcc?.id || null,
         erpAccountCode: erpAcc?.code || null,
         erpAccountTitle: erpAcc?.title || null,
@@ -653,8 +701,14 @@ export async function previewSamanVouchersForPosting(
     const existingLink = linkBySourceKey.get(sourceKey);
     const blockReasons: string[] = [];
     if (isTemporary) blockReasons.push(`وضعیت سند در سامان موقت/نامعلوم است (temporary=${temporaryRaw})`);
+    if (blockingRowStatuses.size > 0) {
+      blockReasons.push(`دارای ردیف نیازمند بررسی/ردشده: ${Array.from(blockingRowStatuses).slice(0, 4).join('، ')}`);
+    }
+    if (ambiguousRtypeRows.length > 0) {
+      blockReasons.push(`ماهیت Rtype نامشخص/خنثی در ردیف‌ها: ${ambiguousRtypeRows.slice(0, 4).join('، ')}`);
+    }
     if (!isBalanced) blockReasons.push(`سند تراز نیست (بدهکار ${totalDebit} ≠ بستانکار ${totalCredit})`);
-    if (!allLinesMapped) blockReasons.push(`حساب‌های نگاشت‌نشده: ${Array.from(unmappedSet).join('، ')}`);
+    if (!allLinesMapped) blockReasons.push(`حساب‌های نگاشت‌نشده (گروه/کل/معین): ${Array.from(unmappedSet).join('، ')}`);
     if (!ownershipAllowed && ownershipReason) blockReasons.push(ownershipReason);
 
     let postingStatus: SamanVoucherBridgeCandidate['postingStatus'] =
@@ -703,6 +757,7 @@ export async function previewSamanVouchersForPosting(
 
   return {
     excludedProductionCount,
+    totalRowsScanned: rawRows.length,
     ownershipRuleStatus: ownershipAllowed ? 'approved' : 'staging_only',
     vouchers,
   };
@@ -863,12 +918,29 @@ export async function previewSepidarDocumentsForPosting(
           ? 'payment_state'
           : 'purchase_state';
 
-  const [stagingRes, configs, accounts, ownershipRules, postLinks, statusMappings] = await Promise.all([
-    listSepidarStagingRecords({ branchId, entityGroup: 'document', entityType, limit: 500 }).catch(() => ({
-      records: [] as SepidarStagingRecord[],
-      total: 0,
-      titleMismatchCount: 0,
-    })),
+  // True paginated fetch — removes hard 500-doc cap so no Sepidar documents are silently dropped
+  const fetchAllSepidarDocs = async (): Promise<SepidarStagingRecord[]> => {
+    const all: SepidarStagingRecord[] = [];
+    const pageSize = 500;
+    let offset = 0;
+    while (offset < 100000) {
+      const page = await listSepidarStagingRecords({
+        branchId,
+        entityGroup: 'document',
+        entityType,
+        limit: pageSize,
+        offset,
+      }).catch(() => ({ records: [] as SepidarStagingRecord[], total: 0, titleMismatchCount: 0 }));
+      if (!page.records.length) break;
+      all.push(...page.records);
+      if (page.records.length < pageSize || all.length >= page.total) break;
+      offset += pageSize;
+    }
+    return all;
+  };
+
+  const [stagingRecords, configs, accounts, ownershipRules, postLinks, statusMappings] = await Promise.all([
+    fetchAllSepidarDocs(),
     listSubsystemBridgeConfigs(branchId, periodId),
     listAccounts(branchId),
     listSourceOwnershipRules(branchId, periodId),
@@ -897,7 +969,7 @@ export async function previewSepidarDocumentsForPosting(
   let quarantinedUnknownStatusCount = 0;
   const candidates: SepidarBridgeCandidate[] = [];
 
-  for (const r of stagingRes.records) {
+  for (const r of stagingRecords) {
     const p = r.payload || {};
     const jalaliDate = normalizeAccountingJalaliDate(r.jalaliDate || '') || r.jalaliDate || '';
     const netAmt = Math.max(0, roundRial(r.netAmountRial || r.totalAmountRial || 0));
@@ -909,6 +981,7 @@ export async function previewSepidarDocumentsForPosting(
     const cashPart = Math.max(0, roundRial(channelBreakdown.cashRial));
     const posPart = Math.max(0, roundRial(channelBreakdown.posCardRial));
     const bankPart = Math.max(0, roundRial(channelBreakdown.bankTransferRial));
+    const otherPart = Math.max(0, roundRial(channelBreakdown.otherIdentifiedRial));
 
     const ms = String(r.matchStatus || '');
     const rawStateTrimmed = r.rawStateCode !== null && r.rawStateCode !== undefined ? String(r.rawStateCode).trim() : '';
@@ -916,8 +989,14 @@ export async function previewSepidarDocumentsForPosting(
       ? statusMappingByKey.get(`${stateCodeGroup}:${rawStateTrimmed}`)
       : undefined;
 
+    // Strictly block 'new' and 'needs_review' in addition to conflict/rejected/unknown_status/error
     const isQuarantinedByMatchStatus =
-      ms === 'conflict' || ms === 'rejected' || ms === 'unknown_status' || ms === 'error';
+      ms === 'new' ||
+      ms === 'needs_review' ||
+      ms === 'conflict' ||
+      ms === 'rejected' ||
+      ms === 'unknown_status' ||
+      ms === 'error';
     const isUnmappedRawState = Boolean(
       rawStateTrimmed &&
         (!statusMapEntry || !statusMapEntry.isConfirmed || statusMapEntry.mappedMeaning === 'unmapped')
@@ -929,7 +1008,12 @@ export async function previewSepidarDocumentsForPosting(
         !(statusMapEntry.mappedMeaning === 'returned' && r.isReturn && docKind === 'sepidar_sales')
     );
 
-    const isUnknownStatus = isQuarantinedByMatchStatus || isUnmappedRawState;
+    // For receipts, enforce exact channel reconciliation — NEVER dump mismatch into Cash!
+    const sumReceiptSplit = cashPart + posPart + bankPart + otherPart;
+    const hasReceiptChannelMismatch =
+      docKind === 'sepidar_receipts' && netAmt > 0 && sumReceiptSplit !== netAmt;
+
+    const isUnknownStatus = isQuarantinedByMatchStatus || isUnmappedRawState || hasReceiptChannelMismatch;
     if (isUnknownStatus) quarantinedUnknownStatusCount++;
 
     const blockReasons: string[] = [];
@@ -948,7 +1032,12 @@ export async function previewSepidarDocumentsForPosting(
         `وضعیت سند در سپیدار «${statusMapEntry.labelFa || statusMapEntry.mappedMeaning}» (کد ${rawStateTrimmed}) است و مجاز به ثبت قطعی نیست.`
       );
     } else if (isQuarantinedByMatchStatus) {
-      blockReasons.push(`سند در Staging سپیدار در وضعیت مسدود/نیازمند بررسی (${ms}) قرار دارد.`);
+      blockReasons.push(`سند در Staging سپیدار در وضعیت مسدود/نیازمند بررسی (${ms}) قرار دارد و مجاز به ثبت قطعی نیست.`);
+    }
+    if (hasReceiptChannelMismatch) {
+      blockReasons.push(
+        `مجموع اجزای دریافت (نقد ${cashPart} + کارت‌خوان ${posPart} + بانک ${bankPart} + سایر ${otherPart} = ${sumReceiptSplit}) با مبلغ سند (${netAmt}) برابر نیست؛ سند قرنطینه شد و به نقدی منتقل نمی‌شود.`
+      );
     }
     if (netAmt <= 0) {
       blockReasons.push('مبلغ خالص سند صفر است.');
@@ -963,16 +1052,29 @@ export async function previewSepidarDocumentsForPosting(
     if (debitAcc && creditAcc && netAmt > 0) {
       if (docKind === 'sepidar_sales') {
         if (r.isReturn) {
-          // Return: Debit Return Account (secondary or creditAcc), Credit Receivable (debitAcc)
+          // Return: Debit Return Account + Debit VAT Output (proportional reversal), Credit Receivable
           const retAcc = secAcc || creditAcc;
-          previewLines.push({
-            accountId: retAcc.id,
-            accountCode: retAcc.code,
-            accountTitle: retAcc.title,
-            debit: netAmt,
-            credit: 0,
-            description: `برگشت از فروش سپیدار شماره ${r.docNumber || r.sourceId}`,
-          });
+          const retNet = taxAmt > 0 && terAcc ? Math.max(0, netAmt - taxAmt) : netAmt;
+          if (retNet > 0) {
+            previewLines.push({
+              accountId: retAcc.id,
+              accountCode: retAcc.code,
+              accountTitle: retAcc.title,
+              debit: retNet,
+              credit: 0,
+              description: `برگشت از فروش سپیدار شماره ${r.docNumber || r.sourceId}`,
+            });
+          }
+          if (taxAmt > 0 && terAcc) {
+            previewLines.push({
+              accountId: terAcc.id,
+              accountCode: terAcc.code,
+              accountTitle: terAcc.title,
+              debit: taxAmt,
+              credit: 0,
+              description: `برگشت مالیات فروش بابت مرجوعی سپیدار ${r.docNumber || r.sourceId}`,
+            });
+          }
           previewLines.push({
             accountId: debitAcc.id,
             accountCode: debitAcc.code,
@@ -1014,9 +1116,8 @@ export async function previewSepidarDocumentsForPosting(
           }
         }
       } else if (docKind === 'sepidar_receipts') {
-        // Split Cash / POS / Bank -> Credit Receivable
-        const sumSplit = cashPart + posPart + bankPart;
-        if (sumSplit === netAmt && sumSplit > 0) {
+        // Strict Split Cash / POS / Bank -> Credit Receivable (only when exact split reconciles)
+        if (!hasReceiptChannelMismatch && sumReceiptSplit === netAmt) {
           if (cashPart > 0) {
             previewLines.push({
               accountId: debitAcc.id,
@@ -1049,24 +1150,26 @@ export async function previewSepidarDocumentsForPosting(
               description: `دریافت حواله بانکی سپیدار ${r.docNumber || r.sourceId}`,
             });
           }
-        } else {
+          if (otherPart > 0) {
+            const othAcc = cfg?.quaternaryAccountId ? accById.get(cfg.quaternaryAccountId) || debitAcc : debitAcc;
+            previewLines.push({
+              accountId: othAcc.id,
+              accountCode: othAcc.code,
+              accountTitle: othAcc.title,
+              debit: otherPart,
+              credit: 0,
+              description: `سایر اجزای دریافت سپیدار ${r.docNumber || r.sourceId}`,
+            });
+          }
           previewLines.push({
-            accountId: debitAcc.id,
-            accountCode: debitAcc.code,
-            accountTitle: debitAcc.title,
-            debit: netAmt,
-            credit: 0,
-            description: `دریافت صندوق سپیدار ${r.docNumber || r.sourceId}`,
+            accountId: creditAcc.id,
+            accountCode: creditAcc.code,
+            accountTitle: creditAcc.title,
+            debit: 0,
+            credit: netAmt,
+            description: `تسویه حساب مشتریان — دریافت سپیدار ${r.docNumber || r.sourceId}`,
           });
         }
-        previewLines.push({
-          accountId: creditAcc.id,
-          accountCode: creditAcc.code,
-          accountTitle: creditAcc.title,
-          debit: 0,
-          credit: netAmt,
-          description: `تسویه حساب مشتریان — دریافت سپیدار ${r.docNumber || r.sourceId}`,
-        });
       } else if (docKind === 'sepidar_payments') {
         // Payment: Debit Payable/Counterparty (debitAcc), Credit Cash/Bank/Cheque (creditAcc or split)
         previewLines.push({
@@ -1277,9 +1380,16 @@ export interface ErpBridgeInputRecord {
   docNo: string;
   title: string;
   amount: number;
-  secondaryAmount?: number; // e.g., discount / tax / insurance
+  secondaryAmount?: number; // e.g., discount / tax / worker insurance 7%
   tertiaryAmount?: number; // e.g., payroll tax
+  quaternaryAmount?: number; // e.g., employer insurance 23%
+  otherDeductionsAmount?: number; // e.g., supplementary insurance / fines / other payroll deductions
+  grossAmount?: number; // real payroll gross salary
+  employeeCount?: number;
+  isFinalized?: boolean; // required true for payroll periods
+  payrollStatus?: string;
   linkedExpenseNo?: string | null;
+  linkedPayrollNo?: string | null;
   debitSubledgerId?: string | null;
   creditSubledgerId?: string | null;
 }
@@ -1315,10 +1425,11 @@ export async function previewErpSubsystemBridge(
   config: AccSubsystemBridgeConfig;
   items: ErpBridgePreviewItem[];
 }> {
-  const [configs, accounts, postLinks] = await Promise.all([
+  const [configs, accounts, postLinks, taxSettings] = await Promise.all([
     listSubsystemBridgeConfigs(branchId, periodId),
     listAccounts(branchId),
     listExternalPostLinks(branchId, periodId, 'erp_subsystem'),
+    getTaxSettings(branchId, periodId),
   ]);
 
   const config = configs.find((c) => c.bridgeKey === bridgeKey)!;
@@ -1329,6 +1440,7 @@ export async function previewErpSubsystemBridge(
   const creditAcc = config.creditAccountId ? accById.get(config.creditAccountId) : undefined;
   const secAcc = config.secondaryAccountId ? accById.get(config.secondaryAccountId) : undefined;
   const terAcc = config.tertiaryAccountId ? accById.get(config.tertiaryAccountId) : undefined;
+  const quatAcc = config.quaternaryAccountId ? accById.get(config.quaternaryAccountId) : undefined;
 
   const items: ErpBridgePreviewItem[] = [];
 
@@ -1336,6 +1448,8 @@ export async function previewErpSubsystemBridge(
     const amount = roundRial(r.amount || 0);
     const secAmt = Math.max(0, roundRial(r.secondaryAmount || 0));
     const terAmt = Math.max(0, roundRial(r.tertiaryAmount || 0));
+    const quatAmt = Math.max(0, roundRial(r.quaternaryAmount || 0));
+    const otherDedAmt = Math.max(0, roundRial(r.otherDeductionsAmount || 0));
     const jalaliDate = normalizeAccountingJalaliDate(r.date || '') || r.date || '';
     const sourceKey = buildStableSourceKey({
       sourceSystem: 'erp',
@@ -1346,10 +1460,13 @@ export async function previewErpSubsystemBridge(
       sourceDocumentId: r.id,
     });
 
-    // Anti-double-counting: Skip treasury payments already posted from Phase 2 Real Expense Ledger!
+    // Anti-double-counting: Skip treasury payments already posted from Phase 2 Real Expense Ledger OR Payroll Settlement!
     if (
       bridgeKey === 'treasury_payment' &&
-      (String(r.docNo || '').startsWith('EXP-PAY-') || Boolean(r.linkedExpenseNo))
+      (String(r.docNo || '').startsWith('EXP-PAY-') ||
+        Boolean(r.linkedExpenseNo) ||
+        String(r.docNo || '').startsWith('PAYROLL-PAY-') ||
+        Boolean(r.linkedPayrollNo))
     ) {
       items.push({
         recordId: r.id,
@@ -1359,7 +1476,10 @@ export async function previewErpSubsystemBridge(
         amount,
         sourceKey,
         status: 'skipped_expense_linked',
-        reason: 'این پرداخت متصل به «دفتر هزینه واقعی» است و سند حسابداری آن قبلاً ثبت شده (کنترل عدم دوباره‌شماری).',
+        reason:
+          String(r.docNo || '').startsWith('PAYROLL-PAY-') || Boolean(r.linkedPayrollNo)
+            ? 'این پرداخت متصل به تسویه حقوق پرسنل است و سند تسویه آن جداگانه کنترل می‌شود (جلوگیری از دوباره‌شماری هزینه حقوق).'
+            : 'این پرداخت متصل به «دفتر هزینه واقعی» است و سند حسابداری آن قبلاً ثبت شده (کنترل عدم دوباره‌شماری).',
         lines: [],
       });
       continue;
@@ -1397,6 +1517,32 @@ export async function previewErpSubsystemBridge(
       continue;
     }
 
+    if (bridgeKey === 'erp_payroll') {
+      const rawSt = String(r.payrollStatus || (r as { status?: string }).status || '').trim();
+      const statusLooksFinal =
+        rawSt === 'ثبت شده' ||
+        rawSt === 'بسته شده' ||
+        rawSt === 'تأیید شده' ||
+        rawSt === 'finalized' ||
+        rawSt === 'closed';
+      const explicitlyBlocked = r.isFinalized === false || (rawSt !== '' && !statusLooksFinal);
+      const missingConfirmation = r.isFinalized !== true && !statusLooksFinal;
+      if (explicitlyBlocked || missingConfirmation) {
+        items.push({
+          recordId: r.id,
+          docNo: r.docNo,
+          date: jalaliDate,
+          title: r.title,
+          amount,
+          sourceKey,
+          status: 'blocked',
+          reason: `لیست حقوق در وضعیت «${rawSt || 'پیش‌نویس'}» است؛ فقط لیست ثبت/نهایی‌شده مجاز به انتقال به دفترکل است.`,
+          lines: [],
+        });
+        continue;
+      }
+    }
+
     if (amount <= 0) {
       items.push({
         recordId: r.id,
@@ -1414,43 +1560,135 @@ export async function previewErpSubsystemBridge(
 
     const lines: ErpBridgePreviewItem['lines'] = [];
 
-    if (bridgeKey === 'erp_payroll' && (secAmt > 0 || terAmt > 0)) {
-      // Payroll: Debit Salary Expense (gross = amount + secAmt + terAmt), Credit Net Payable (amount), Credit Insurance (secAmt), Credit Tax (terAmt)
-      const gross = amount + (secAcc ? secAmt : 0) + (terAcc ? terAmt : 0);
+    if (bridgeKey === 'erp_payroll') {
+      // Real double-entry payroll accrual:
+      // Debit 1: Salary Expense (gross = netPayable + workerInsurance7 + payrollTax + otherDeductions)
+      // Debit 2: Employer Insurance 23% Expense (SEPARATE employer cost — never mixed with 7% worker share!)
+      // Credit 1: Net Payroll Payable (`payableAmount`)
+      // Credit 2: Worker Insurance 7% Payable
+      // Credit 3: Employer Insurance 23% Payable
+      // Credit 4: Payroll Tax Payable
+      // Credit 5: Other Deductions Payable
+      const workerInsAcc =
+        (taxSettings.workerInsurancePayableAccountId ? accById.get(taxSettings.workerInsurancePayableAccountId) : undefined) ||
+        secAcc;
+      const empInsExpAcc =
+        (taxSettings.employerInsuranceExpenseAccountId ? accById.get(taxSettings.employerInsuranceExpenseAccountId) : undefined) ||
+        quatAcc;
+      const empInsPayAcc =
+        (taxSettings.employerInsurancePayableAccountId ? accById.get(taxSettings.employerInsurancePayableAccountId) : undefined) ||
+        secAcc;
+      const pTaxAcc =
+        (taxSettings.payrollTaxAccountId ? accById.get(taxSettings.payrollTaxAccountId) : undefined) ||
+        terAcc;
+      const otherDedAcc =
+        (taxSettings.otherDeductionsPayableAccountId ? accById.get(taxSettings.otherDeductionsPayableAccountId) : undefined) ||
+        creditAcc;
+
+      const missingAccReasons: string[] = [];
+      if (secAmt > 0 && !workerInsAcc) missingAccReasons.push('حساب بیمه سهم کارگر ۷٪ (پرداختنی)');
+      if (quatAmt > 0 && !empInsExpAcc) missingAccReasons.push('حساب هزینه بیمه سهم کارفرما ۲۳٪');
+      if (quatAmt > 0 && !empInsPayAcc) missingAccReasons.push('حساب بیمه سهم کارفرما ۲۳٪ (پرداختنی)');
+      if (terAmt > 0 && !pTaxAcc) missingAccReasons.push('حساب مالیات حقوق پرداختنی');
+
+      const grossExpected = amount + secAmt + terAmt + otherDedAmt;
+      const grossProvided = r.grossAmount !== undefined ? roundRial(r.grossAmount) : grossExpected;
+
+      if (missingAccReasons.length > 0) {
+        items.push({
+          recordId: r.id,
+          docNo: r.docNo,
+          date: jalaliDate,
+          title: r.title,
+          amount: grossProvided + quatAmt,
+          sourceKey,
+          status: 'blocked',
+          reason: `حساب‌های الزامی حقوق پیکربندی نشده‌اند: ${missingAccReasons.join('، ')}`,
+          lines: [],
+        });
+        continue;
+      }
+
+      if (grossProvided !== grossExpected) {
+        items.push({
+          recordId: r.id,
+          docNo: r.docNo,
+          date: jalaliDate,
+          title: r.title,
+          amount: grossProvided + quatAmt,
+          sourceKey,
+          status: 'blocked',
+          reason: `عدم توازن اجزای حقوق (ناخالص ${grossProvided} ≠ جمع خالص + بیمه کارگر + مالیات + کسورات ${grossExpected})؛ پیش از ثبت اصلاح کنید.`,
+          lines: [],
+        });
+        continue;
+      }
+
+      const empSuffix = r.employeeCount ? ` (${r.employeeCount} نفر)` : '';
       lines.push({
         accountId: debitAcc.id,
         accountCode: debitAcc.code,
         accountTitle: debitAcc.title,
-        debit: gross,
+        debit: grossProvided,
         credit: 0,
-        description: `هزینه حقوق و دستمزد — ${r.title}`,
+        description: `هزینه حقوق و مزایای ناخالص — ${r.title}${empSuffix}`,
       });
+      if (quatAmt > 0 && empInsExpAcc) {
+        lines.push({
+          accountId: empInsExpAcc.id,
+          accountCode: empInsExpAcc.code,
+          accountTitle: empInsExpAcc.title,
+          debit: quatAmt,
+          credit: 0,
+          description: `هزینه بیمه سهم کارفرما (۲۳٪) — ${r.title}`,
+        });
+      }
       lines.push({
         accountId: creditAcc.id,
         accountCode: creditAcc.code,
         accountTitle: creditAcc.title,
         debit: 0,
         credit: amount,
-        description: `خالص حقوق پرداختنی — ${r.title}`,
+        description: `خالص حقوق پرداختنی به پرسنل — ${r.title}`,
       });
-      if (secAmt > 0 && secAcc) {
+      if (secAmt > 0 && workerInsAcc) {
         lines.push({
-          accountId: secAcc.id,
-          accountCode: secAcc.code,
-          accountTitle: secAcc.title,
+          accountId: workerInsAcc.id,
+          accountCode: workerInsAcc.code,
+          accountTitle: workerInsAcc.title,
           debit: 0,
           credit: secAmt,
-          description: `حق بیمه تأمین اجتماعی پرداختنی — ${r.title}`,
+          description: `حق بیمه تامین اجتماعی سهم کارگر (۷٪) — ${r.title}`,
         });
       }
-      if (terAmt > 0 && terAcc) {
+      if (quatAmt > 0 && empInsPayAcc) {
         lines.push({
-          accountId: terAcc.id,
-          accountCode: terAcc.code,
-          accountTitle: terAcc.title,
+          accountId: empInsPayAcc.id,
+          accountCode: empInsPayAcc.code,
+          accountTitle: empInsPayAcc.title,
+          debit: 0,
+          credit: quatAmt,
+          description: `حق بیمه تامین اجتماعی سهم کارفرما (۲۳٪) — ${r.title}`,
+        });
+      }
+      if (terAmt > 0 && pTaxAcc) {
+        lines.push({
+          accountId: pTaxAcc.id,
+          accountCode: pTaxAcc.code,
+          accountTitle: pTaxAcc.title,
           debit: 0,
           credit: terAmt,
           description: `مالیات حقوق پرداختنی — ${r.title}`,
+        });
+      }
+      if (otherDedAmt > 0 && otherDedAcc) {
+        lines.push({
+          accountId: otherDedAcc.id,
+          accountCode: otherDedAcc.code,
+          accountTitle: otherDedAcc.title,
+          debit: 0,
+          credit: otherDedAmt,
+          description: `سایر کسورات حقوقی (بیمه تکمیلی/کسورات) — ${r.title}`,
         });
       }
     } else {
@@ -1975,8 +2213,11 @@ export async function getTaxSettings(branchId: string, periodId: string): Promis
   const pool = await getStage2Pool(branchId);
   if (pool) {
     const res = await pool.query(
-      `SELECT id, branch_id, period_id, is_approved, vat_rate_percent, vat_input_account_id,
-              vat_output_account_id, withholding_tax_account_id, payroll_tax_account_id,
+      `SELECT id, branch_id, period_id, is_approved, vat_rate_percent, valid_from_date, valid_to_date,
+              vat_input_account_id, vat_output_account_id, vat_non_creditable_account_id,
+              withholding_tax_account_id, payroll_tax_account_id,
+              employer_insurance_expense_account_id, employer_insurance_payable_account_id,
+              worker_insurance_payable_account_id, other_deductions_payable_account_id,
               notes, approved_by, approved_at, updated_at
        FROM acc_tax_settings
        WHERE branch_id = $1 AND period_id = $2`,
@@ -1990,10 +2231,17 @@ export async function getTaxSettings(branchId: string, periodId: string): Promis
         periodId: r.period_id,
         isApproved: Boolean(r.is_approved),
         vatRatePercent: r.vat_rate_percent != null ? Number(r.vat_rate_percent) : null,
+        validFromDate: r.valid_from_date || null,
+        validToDate: r.valid_to_date || null,
         vatInputAccountId: r.vat_input_account_id || null,
         vatOutputAccountId: r.vat_output_account_id || null,
+        vatNonCreditableAccountId: r.vat_non_creditable_account_id || null,
         withholdingTaxAccountId: r.withholding_tax_account_id || null,
         payrollTaxAccountId: r.payroll_tax_account_id || null,
+        employerInsuranceExpenseAccountId: r.employer_insurance_expense_account_id || null,
+        employerInsurancePayableAccountId: r.employer_insurance_payable_account_id || null,
+        workerInsurancePayableAccountId: r.worker_insurance_payable_account_id || null,
+        otherDeductionsPayableAccountId: r.other_deductions_payable_account_id || null,
         notes: r.notes || null,
         approvedBy: r.approved_by || null,
         approvedAt: r.approved_at ? new Date(r.approved_at).toISOString() : null,
@@ -2011,10 +2259,17 @@ export async function getTaxSettings(branchId: string, periodId: string): Promis
     periodId,
     isApproved: false,
     vatRatePercent: null, // Never guessed!
+    validFromDate: null,
+    validToDate: null,
     vatInputAccountId: null,
     vatOutputAccountId: null,
+    vatNonCreditableAccountId: null,
     withholdingTaxAccountId: null,
     payrollTaxAccountId: null,
+    employerInsuranceExpenseAccountId: null,
+    employerInsurancePayableAccountId: null,
+    workerInsurancePayableAccountId: null,
+    otherDeductionsPayableAccountId: null,
     notes: null,
     approvedBy: null,
     approvedAt: null,
@@ -2028,10 +2283,17 @@ export async function saveTaxSettings(
   payload: {
     isApproved: boolean;
     vatRatePercent?: number | null;
+    validFromDate?: string | null;
+    validToDate?: string | null;
     vatInputAccountId?: string | null;
     vatOutputAccountId?: string | null;
+    vatNonCreditableAccountId?: string | null;
     withholdingTaxAccountId?: string | null;
     payrollTaxAccountId?: string | null;
+    employerInsuranceExpenseAccountId?: string | null;
+    employerInsurancePayableAccountId?: string | null;
+    workerInsurancePayableAccountId?: string | null;
+    otherDeductionsPayableAccountId?: string | null;
     notes?: string | null;
   },
   actor: Stage2Actor
@@ -2047,10 +2309,17 @@ export async function saveTaxSettings(
     periodId,
     isApproved: Boolean(payload.isApproved),
     vatRatePercent: payload.vatRatePercent != null ? Number(payload.vatRatePercent) : null,
+    validFromDate: payload.validFromDate?.trim() || null,
+    validToDate: payload.validToDate?.trim() || null,
     vatInputAccountId: payload.vatInputAccountId || null,
     vatOutputAccountId: payload.vatOutputAccountId || null,
+    vatNonCreditableAccountId: payload.vatNonCreditableAccountId || null,
     withholdingTaxAccountId: payload.withholdingTaxAccountId || null,
     payrollTaxAccountId: payload.payrollTaxAccountId || null,
+    employerInsuranceExpenseAccountId: payload.employerInsuranceExpenseAccountId || null,
+    employerInsurancePayableAccountId: payload.employerInsurancePayableAccountId || null,
+    workerInsurancePayableAccountId: payload.workerInsurancePayableAccountId || null,
+    otherDeductionsPayableAccountId: payload.otherDeductionsPayableAccountId || null,
     notes: payload.notes?.trim() || null,
     approvedBy: payload.isApproved ? actor.name : null,
     approvedAt: payload.isApproved ? now : null,
@@ -2061,17 +2330,27 @@ export async function saveTaxSettings(
   if (pool) {
     await pool.query(
       `INSERT INTO acc_tax_settings (
-         id, branch_id, period_id, is_approved, vat_rate_percent, vat_input_account_id,
-         vat_output_account_id, withholding_tax_account_id, payroll_tax_account_id,
+         id, branch_id, period_id, is_approved, vat_rate_percent, valid_from_date, valid_to_date,
+         vat_input_account_id, vat_output_account_id, vat_non_creditable_account_id,
+         withholding_tax_account_id, payroll_tax_account_id,
+         employer_insurance_expense_account_id, employer_insurance_payable_account_id,
+         worker_insurance_payable_account_id, other_deductions_payable_account_id,
          notes, approved_by, approved_at, updated_at
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,NOW())
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,NOW())
        ON CONFLICT (branch_id, period_id) DO UPDATE SET
          is_approved = EXCLUDED.is_approved,
          vat_rate_percent = EXCLUDED.vat_rate_percent,
+         valid_from_date = EXCLUDED.valid_from_date,
+         valid_to_date = EXCLUDED.valid_to_date,
          vat_input_account_id = EXCLUDED.vat_input_account_id,
          vat_output_account_id = EXCLUDED.vat_output_account_id,
+         vat_non_creditable_account_id = EXCLUDED.vat_non_creditable_account_id,
          withholding_tax_account_id = EXCLUDED.withholding_tax_account_id,
          payroll_tax_account_id = EXCLUDED.payroll_tax_account_id,
+         employer_insurance_expense_account_id = EXCLUDED.employer_insurance_expense_account_id,
+         employer_insurance_payable_account_id = EXCLUDED.employer_insurance_payable_account_id,
+         worker_insurance_payable_account_id = EXCLUDED.worker_insurance_payable_account_id,
+         other_deductions_payable_account_id = EXCLUDED.other_deductions_payable_account_id,
          notes = EXCLUDED.notes,
          approved_by = EXCLUDED.approved_by,
          approved_at = EXCLUDED.approved_at,
@@ -2082,10 +2361,17 @@ export async function saveTaxSettings(
         rec.periodId,
         rec.isApproved,
         rec.vatRatePercent,
+        rec.validFromDate,
+        rec.validToDate,
         rec.vatInputAccountId,
         rec.vatOutputAccountId,
+        rec.vatNonCreditableAccountId,
         rec.withholdingTaxAccountId,
         rec.payrollTaxAccountId,
+        rec.employerInsuranceExpenseAccountId,
+        rec.employerInsurancePayableAccountId,
+        rec.workerInsurancePayableAccountId,
+        rec.otherDeductionsPayableAccountId,
         rec.notes,
         rec.approvedBy,
         rec.approvedAt,

@@ -7,6 +7,7 @@ export type SystemTabId =
   | 'items'
   | 'suppliers'
   | 'customers'
+  | 'pos'
   | 'sales'
   | 'cogs'
   | 'production_planning'
@@ -59,6 +60,16 @@ export const SYSTEM_TABS: SystemTabDefinition[] = [
       { id: 'categories', label: 'گروه‌های مشتریان' },
       { id: 'crm', label: 'CRM و گزارش مشتریان' },
       { id: 'sms', label: 'پنل مدیریت پیامک' },
+    ],
+  },
+  {
+    id: 'pos',
+    label: 'صندوق فروش سریع (POS)',
+    subTabs: [
+      { id: 'checkout', label: 'ثبت فروش و پرداخت ترکیبی' },
+      { id: 'invoices', label: 'فاکتورها، مرجوعی و ابطال' },
+      { id: 'shifts', label: 'شیفت صندوق و تحویل نقدی' },
+      { id: 'reports', label: 'گزارش‌های تحلیلی صندوق' },
     ],
   },
   {
@@ -329,6 +340,9 @@ export function canAccessTab(user: AuthUserLike | null | undefined, tabId: Syste
   if (isAdminUser(user)) return true;
   const perms = normalizePermissions(user.permissions);
   if (perms.includes(tabId)) return true;
+  if (tabId === 'pos' && (perms.includes('sales') || perms.some((p) => p.startsWith('sales:')))) {
+    return true;
+  }
   const prefix = `${tabId}:`;
   return perms.some((p) => p.startsWith(prefix));
 }

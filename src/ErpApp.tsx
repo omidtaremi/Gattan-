@@ -58,6 +58,7 @@ const SamanManagement = lazy(() =>
   import('./components/SamanManagement').then((m) => ({ default: m.SamanManagement }))
 );
 const AccountingManagement = lazy(() => import('./components/AccountingManagement'));
+const PosManagement = lazy(() => import('./components/PosManagement'));
 import {
   canAccessTab,
   getFirstAllowedTab,
@@ -2481,6 +2482,7 @@ function ErpApplication({
     { id: 'items', label: 'مدیریت کالا و انبارگردانی', shortLabel: 'کالا و انبارگردانی', icon: <Boxes className="h-4.5 w-4.5 shrink-0" /> },
     { id: 'suppliers', label: 'تامین کنندگان', shortLabel: 'تامین‌کنندگان', icon: <Users2 className="h-4.5 w-4.5 shrink-0" /> },
     { id: 'customers', label: 'مشتریان', shortLabel: 'مشتریان', icon: <Users className="h-4.5 w-4.5 text-emerald-400 shrink-0" /> },
+    { id: 'pos', label: 'صندوق فروش سریع (POS)', shortLabel: 'صندوق فروش', icon: <ShoppingBag className="h-4.5 w-4.5 text-emerald-400 shrink-0" /> },
     { id: 'sales', label: 'فروش', shortLabel: 'فروش', icon: <LineChart className="h-4.5 w-4.5 shrink-0" /> },
     { id: 'cogs', label: 'بهای قیمت تمام شده (COGS)', shortLabel: 'بهای تمام‌شده', icon: <Coins className="h-4.5 w-4.5 shrink-0" /> },
     { id: 'production_planning', label: 'برنامه‌ریزی تولید و سفارشات', shortLabel: 'برنامه‌ریزی تولید', icon: <Calendar className="h-4.5 w-4.5 text-emerald-400 shrink-0" /> },
@@ -3239,6 +3241,16 @@ function ErpApplication({
               onUpdateDb={handleUpdateDatabase} 
               activePeriodId={activePeriodId} 
               askConfirm={askConfirm}
+            />
+          )}
+
+          {/* Fast Operational POS & Cash Shifts View */}
+          {activeTab === 'pos' && db && (
+            <PosManagement
+              db={db}
+              currentUser={currentUser}
+              activeBranchId={activeBranchId}
+              activePeriodId={activePeriodId}
             />
           )}
 

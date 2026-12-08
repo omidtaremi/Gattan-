@@ -3035,9 +3035,11 @@ export async function listSamanStagingRecords(params: {
   search?: string;
   onlyUnmatched?: boolean;
   limit?: number;
+  offset?: number;
 }): Promise<SamanStagingRow[]> {
   const ctx = await getPrimaryAndBranchPools(params.branchId);
   const limit = Math.min(25000, Math.max(10, Number(params.limit || 500)));
+  const offset = Math.max(0, Number(params.offset || 0));
   const fromNorm = normalizeJalaliDateString(params.dateFrom);
   const toNorm = normalizeJalaliDateString(params.dateTo);
   const search = normalizeSamanText(params.search || '').toLowerCase();
@@ -3088,12 +3090,12 @@ export async function listSamanStagingRecords(params: {
       idx++;
     }
 
-    vals.push(limit);
+    vals.push(limit, offset);
     const { rows } = await ctx.branchPool.query(
       `SELECT * FROM saman_staging_records
        WHERE ${conds.join(' AND ')}
        ORDER BY COALESCE(jalali_date, '') DESC, id DESC
-       LIMIT $${idx}`,
+       LIMIT $${idx} OFFSET $${idx + 1}`,
       vals
     );
     return rows.map(mapStagingRow);
@@ -3128,7 +3130,7 @@ export async function listSamanStagingRecords(params: {
       return true;
     })
     .sort((a, b) => (b.jalaliDate || '').localeCompare(a.jalaliDate || '') || b.id - a.id)
-    .slice(0, limit);
+    .slice(offset, offset + limit);
 }
 
 /**

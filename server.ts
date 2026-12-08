@@ -81,6 +81,7 @@ import { mountOnlineStoreRoutes } from './src/server/onlineStoreRoutes.ts';
 import { mountSepidarPosRoutes } from './src/server/sepidarPosRoutes.ts';
 import { mountSamanRoutes } from './src/server/samanRoutes.ts';
 import { mountAccountingRoutes } from './src/server/accountingRoutes.ts';
+import { mountErpOperationsRoutes } from './src/server/erpOperationsRoutes.ts';
 import { reconcileOnlineStoreCustomersInErp } from './src/server/onlineStoreRepo.ts';
 
 interface AuthenticatedRequest extends Request {
@@ -1424,6 +1425,14 @@ async function startServer() {
 
   // 4h. ERP Double-Entry Accounting Core & Real Expense Ledger
   mountAccountingRoutes(app, {
+    requireAuth,
+    requireAdmin,
+    requireBranchAccess,
+    extractBranchId,
+  });
+
+  // 4i. ERP Operations Core (VAT Rules, Unified Inventory Ledger, Waste/Surplus, Fast POS, Payroll Settlements, Reconciliation)
+  mountErpOperationsRoutes(app, {
     requireAuth,
     requireAdmin,
     requireBranchAccess,

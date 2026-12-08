@@ -29,6 +29,8 @@ import {
   GitMerge,
   Building2,
   GitCompare,
+  Boxes,
+  Percent,
 } from 'lucide-react';
 import type { AppDatabase, User } from '../types';
 import {
@@ -81,6 +83,8 @@ import { AccountingGovernancePanel } from './accounting/AccountingGovernancePane
 import { AccountingBridgesPanel } from './accounting/AccountingBridgesPanel';
 import { AccountingAssetsTaxPanel } from './accounting/AccountingAssetsTaxPanel';
 import { AccountingReconciliationPanel } from './accounting/AccountingReconciliationPanel';
+import { InventoryWasteCogsPanel } from './accounting/InventoryWasteCogsPanel';
+import { VatAndPayrollControlPanel } from './accounting/VatAndPayrollControlPanel';
 
 type AccountingTabId =
   | 'dashboard'
@@ -89,6 +93,8 @@ type AccountingTabId =
   | 'reports'
   | 'mapping'
   | 'bridges'
+  | 'inventory_waste_cogs'
+  | 'vat_payroll'
   | 'assets_tax'
   | 'reconciliation'
   | 'period_close';
@@ -311,8 +317,10 @@ export default function AccountingManagement({
               { id: 'reports', label: 'گزارش‌ها و دفاتر', icon: <BarChart3 className="w-4 h-4" /> },
               { id: 'mapping', label: 'نگاشت و مرجعیت', icon: <ShieldCheck className="w-4 h-4" /> },
               { id: 'bridges', label: 'پل‌های انتقال سند', icon: <GitMerge className="w-4 h-4" /> },
+              { id: 'inventory_waste_cogs', label: 'انبار، ضایعات و COGS', icon: <Boxes className="w-4 h-4" /> },
+              { id: 'vat_payroll', label: 'مالیات کالاها و تسویه حقوق', icon: <Percent className="w-4 h-4" /> },
               { id: 'assets_tax', label: 'دارایی ثابت و مالیات', icon: <Building2 className="w-4 h-4" /> },
-              { id: 'reconciliation', label: 'مغایرت‌گیری ۴ جانبه', icon: <GitCompare className="w-4 h-4" /> },
+              { id: 'reconciliation', label: 'مغایرت‌گیری جامع', icon: <GitCompare className="w-4 h-4" /> },
               { id: 'period_close', label: 'کنترل دوره و بستن حساب', icon: <Lock className="w-4 h-4" /> },
             ]}
           />
@@ -524,6 +532,30 @@ export default function AccountingManagement({
           />
         )}
 
+        {/* TAB 6b: UNIFIED INVENTORY LEDGER, 5-WAY WASTE/SURPLUS, COGS & SAMAN REF COA */}
+        {activeTab === 'inventory_waste_cogs' && (
+          <InventoryWasteCogsPanel
+            db={db}
+            accounts={accounts}
+            activeBranchId={activeBranchId}
+            activePeriodId={activePeriodId}
+            canApprove={canApprove}
+            onChanged={loadAll}
+          />
+        )}
+
+        {/* TAB 6c: EXPLICIT VAT ITEM RULES, BULK AUDIT & PAYROLL SETTLEMENTS */}
+        {activeTab === 'vat_payroll' && (
+          <VatAndPayrollControlPanel
+            db={db}
+            accounts={accounts}
+            activeBranchId={activeBranchId}
+            activePeriodId={activePeriodId}
+            canApprove={canApprove}
+            onChanged={loadAll}
+          />
+        )}
+
         {/* TAB 7: PHASE 7 FIXED ASSETS & TAX */}
         {activeTab === 'assets_tax' && (
           <AccountingAssetsTaxPanel
@@ -535,7 +567,7 @@ export default function AccountingManagement({
           />
         )}
 
-        {/* TAB 8: PHASE 8 4-WAY RECONCILIATION */}
+        {/* TAB 8: COMPREHENSIVE RECONCILIATION */}
         {activeTab === 'reconciliation' && (
           <AccountingReconciliationPanel
             db={db}

@@ -435,7 +435,21 @@ export const AccountingAssetsTaxPanel: React.FC<Props> = ({
                 />
               </div>
               <div>
-                <label className="block text-[11px] font-bold text-slate-300 mb-1">حساب ارزش افزوده خرید</label>
+                <label className="block text-[11px] font-bold text-slate-300 mb-1">تاریخ شروع اعتبار نرخ مالیات</label>
+                <ShamsiDatePicker
+                  value={taxDraft.validFromDate || ''}
+                  onChange={(v) => setTaxDraft({ ...taxDraft, validFromDate: v || null })}
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-bold text-slate-300 mb-1">تاریخ پایان اعتبار نرخ مالیات</label>
+                <ShamsiDatePicker
+                  value={taxDraft.validToDate || ''}
+                  onChange={(v) => setTaxDraft({ ...taxDraft, validToDate: v || null })}
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-bold text-slate-300 mb-1">حساب ارزش افزوده خرید (قابل اعتبار)</label>
                 <SearchableSelect
                   options={[{ value: '', label: 'انتخاب حساب...' }, ...postableOptions]}
                   value={taxDraft.vatInputAccountId || ''}
@@ -453,12 +467,57 @@ export const AccountingAssetsTaxPanel: React.FC<Props> = ({
                 />
               </div>
               <div>
+                <label className="block text-[11px] font-bold text-slate-300 mb-1">حساب ارزش افزوده غیرقابل اعتبار (هزینه)</label>
+                <SearchableSelect
+                  options={[{ value: '', label: 'انتخاب حساب...' }, ...postableOptions]}
+                  value={taxDraft.vatNonCreditableAccountId || ''}
+                  onChange={(v) => setTaxDraft({ ...taxDraft, vatNonCreditableAccountId: v || null })}
+                  placeholder="حساب هزینه مالیات غیرقابل اعتبار..."
+                />
+              </div>
+              <div>
                 <label className="block text-[11px] font-bold text-slate-300 mb-1">حساب مالیات حقوق و تکلیفی</label>
                 <SearchableSelect
                   options={[{ value: '', label: 'انتخاب حساب...' }, ...postableOptions]}
                   value={taxDraft.payrollTaxAccountId || ''}
                   onChange={(v) => setTaxDraft({ ...taxDraft, payrollTaxAccountId: v || null })}
                   placeholder="حساب 3203..."
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-bold text-slate-300 mb-1">حساب هزینه بیمه سهم کارفرما (۲۳٪)</label>
+                <SearchableSelect
+                  options={[{ value: '', label: 'انتخاب حساب...' }, ...postableOptions]}
+                  value={taxDraft.employerInsuranceExpenseAccountId || ''}
+                  onChange={(v) => setTaxDraft({ ...taxDraft, employerInsuranceExpenseAccountId: v || null })}
+                  placeholder="حساب هزینه بیمه کارفرما..."
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-bold text-slate-300 mb-1">حساب بدهی بیمه سهم کارفرما (۲۳٪)</label>
+                <SearchableSelect
+                  options={[{ value: '', label: 'انتخاب حساب...' }, ...postableOptions]}
+                  value={taxDraft.employerInsurancePayableAccountId || ''}
+                  onChange={(v) => setTaxDraft({ ...taxDraft, employerInsurancePayableAccountId: v || null })}
+                  placeholder="حساب بدهی تامین اجتماعی کارفرما..."
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-bold text-slate-300 mb-1">حساب بدهی بیمه سهم کارگر (۷٪)</label>
+                <SearchableSelect
+                  options={[{ value: '', label: 'انتخاب حساب...' }, ...postableOptions]}
+                  value={taxDraft.workerInsurancePayableAccountId || ''}
+                  onChange={(v) => setTaxDraft({ ...taxDraft, workerInsurancePayableAccountId: v || null })}
+                  placeholder="حساب بدهی تامین اجتماعی کارگر..."
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-bold text-slate-300 mb-1">حساب سایر کسورات پرداختنی پرسنل</label>
+                <SearchableSelect
+                  options={[{ value: '', label: 'انتخاب حساب...' }, ...postableOptions]}
+                  value={taxDraft.otherDeductionsPayableAccountId || ''}
+                  onChange={(v) => setTaxDraft({ ...taxDraft, otherDeductionsPayableAccountId: v || null })}
+                  placeholder="حساب بیمه تکمیلی / سایر کسورات..."
                 />
               </div>
             </div>

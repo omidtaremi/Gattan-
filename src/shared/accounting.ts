@@ -1109,13 +1109,21 @@ export interface AccTaxSettings {
   periodId: string;
   isApproved: boolean; // Must be explicitly approved by accountant; never guessed
   vatRatePercent: number | null; // Null until explicitly configured
+  validFromDate?: string | null;
+  validToDate?: string | null;
   vatInputAccountId: string | null;
   vatOutputAccountId: string | null;
+  vatNonCreditableAccountId?: string | null;
   withholdingTaxAccountId: string | null;
   payrollTaxAccountId: string | null;
+  employerInsuranceExpenseAccountId?: string | null;
+  employerInsurancePayableAccountId?: string | null;
+  workerInsurancePayableAccountId?: string | null;
+  otherDeductionsPayableAccountId?: string | null;
   notes?: string | null;
   approvedBy?: string | null;
   approvedAt?: string | null;
   updatedAt: string;
 }
+
 
