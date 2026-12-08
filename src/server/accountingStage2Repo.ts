@@ -2302,6 +2302,7 @@ export async function saveTaxSettings(
     throw new Error('برای تأیید تنظیمات مالیاتی، وارد کردن صریح نرخ مالیات بر ارزش افزوده (۰ تا ۵۰ درصد) الزامی است.');
   }
 
+  const prev = await getTaxSettings(branchId, periodId);
   const now = new Date().toISOString();
   const rec: AccTaxSettings = {
     id: `tax_${branchId}_${periodId}`,
@@ -2390,7 +2391,29 @@ export async function saveTaxSettings(
     entityId: rec.id,
     action: rec.isApproved ? 'approve_tax_settings' : 'save_tax_settings',
     actor: toAuthUser(actor),
-    details: { reason: `نرخ ارزش افزوده: ${rec.vatRatePercent ?? 'تعیین‌نشده'}%` },
+    details: {
+      reason: `نرخ ارزش افزوده: ${rec.vatRatePercent ?? 'تعیین‌نشده'}%`,
+      before: {
+        isApproved: prev.isApproved,
+        vatRatePercent: prev.vatRatePercent,
+        validFromDate: prev.validFromDate,
+        validToDate: prev.validToDate,
+        vatInputAccountId: prev.vatInputAccountId,
+        vatOutputAccountId: prev.vatOutputAccountId,
+        vatNonCreditableAccountId: prev.vatNonCreditableAccountId,
+        payrollTaxAccountId: prev.payrollTaxAccountId,
+      },
+      after: {
+        isApproved: rec.isApproved,
+        vatRatePercent: rec.vatRatePercent,
+        validFromDate: rec.validFromDate,
+        validToDate: rec.validToDate,
+        vatInputAccountId: rec.vatInputAccountId,
+        vatOutputAccountId: rec.vatOutputAccountId,
+        vatNonCreditableAccountId: rec.vatNonCreditableAccountId,
+        payrollTaxAccountId: rec.payrollTaxAccountId,
+      },
+    },
   });
 
   return rec;

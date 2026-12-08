@@ -62,6 +62,7 @@ import { SearchableSelect, type SearchableSelectOption } from './SearchableSelec
 import { SamanDashboardTab } from './SamanDashboardTab';
 import { SamanPriceTrendPanel } from './SamanPriceTrendPanel';
 import { SamanAccountingReadinessPanel } from './SamanAccountingReadinessPanel';
+import { SamanCoaReferencePanel } from './saman/SamanCoaReferencePanel';
 import {
   approveSamanPricesApi,
   configureSamanAgentBindingApi,
@@ -107,6 +108,7 @@ type SamanSubTab =
   | 'price_approval'
   | 'price_history'
   | 'expenses'
+  | 'coa_reference'
   | 'transfer_prep'
   | 'logs';
 
@@ -1129,6 +1131,7 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
       icon: Receipt,
       count: overview?.counts.expenses || 0,
     },
+    { id: 'coa_reference', label: 'کدینگ مرجع سامان', icon: Database },
     { id: 'transfer_prep', label: 'آمادگی انتقال به دفترکل', icon: ArrowRightLeft },
     { id: 'logs', label: 'تاریخچه عملیات و خطاها', icon: ClipboardList },
   ];
@@ -2994,6 +2997,14 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
             </table>
           </div>
         </div>
+      )}
+
+      {/* ==================== TAB 5b: SAMAN INDEPENDENT REFERENCE COA ==================== */}
+      {subTab === 'coa_reference' && (
+        <SamanCoaReferencePanel
+          activeBranchId={activeBranchId}
+          canManage={isAdminUser(currentUser) || Boolean(currentUser?.permissions?.includes('accounting_core'))}
+        />
       )}
 
       {/* ==================== TAB 6: PHASE 2 TRANSFER & GL READINESS PREPARATION ==================== */}

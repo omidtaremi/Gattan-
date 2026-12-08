@@ -2,7 +2,8 @@
  * @license
  * SPDX-License-Identifier: Apache-2.0
  *
- * VAT Item/Category Rules + Bulk Update w/ Preview & Audit + Real Payroll Settlement Panel.
+ * VAT Item/Category Rules + Purchase VAT Snapshots & Full Period VAT Report
+ * + Detailed Per-Employee Payroll GL Vouchers (Preview / Post / Reverse) & Treasury Settlements.
  */
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
@@ -15,6 +16,9 @@ import {
   AlertTriangle,
   Eye,
   Save,
+  FileText,
+  RotateCcw,
+  Receipt,
 } from 'lucide-react';
 import type { AppDatabase } from '../../types';
 import type { AccAccount } from '../../shared/accounting';
@@ -22,7 +26,9 @@ import {
   PAYROLL_SETTLEMENT_CATEGORY_LABELS_FA,
   VAT_ITEM_STATUS_LABELS_FA,
   computeRealPayrollAccrualSummary,
+  type AccPayrollGlVoucherLink,
   type AccPayrollSettlementLink,
+  type AccPurchaseVatRecord,
   type AccVatChangeAuditEntry,
   type AccVatItemRule,
   type PayrollSettlementCategory,
@@ -31,14 +37,21 @@ import {
 import {
   bulkUpdateVatRulesApi,
   createPayrollSettlement,
+  fetchFullVatReport,
+  fetchPayrollGlVouchers,
   fetchPayrollSettlements,
+  fetchPurchaseVatSnapshots,
   fetchVatAuditLog,
   fetchVatItemRules,
+  postDetailedPayrollGlApi,
+  previewDetailedPayrollGlApi,
+  recordPurchaseVatSnapshotApi,
+  reverseDetailedPayrollGlApi,
   saveVatItemRule,
 } from '../../services/erpOperationsService';
 import { formatWithCommas, getTodayJalali, toPersianDigits } from '../../utils/persianUtils';
 import ShamsiDatePicker from '../ShamsiDatePicker';
-import { ErpButton, KpiStrip } from '../ui/UnifiedErpUi';
+import { ErpButton, KpiStrip, UnifiedModal } from '../ui/UnifiedErpUi';
 import { useErpFeedback } from '../ui/ToastContext';
 
 interface Props {
@@ -59,12 +72,15 @@ export const VatAndPayrollControlPanel: React.FC<Props> = ({
   onChanged,
 }) => {
   const feedback = useErpFeedback();
-  const [section, setSection] = useState<'vat_rules' | 'vat_audit' | 'payroll_settlements'>('vat_rules');
+  const [section, setSection] = useState<'vat_rules' | 'purchase_vat' | 'vat_audit' | 'payroll_settlements'>('vat_rules');
   const [loading, setLoading] = useState(false);
 
   const [vatRules, setVatRules] = useState<AccVatItemRule[]>([]);
   const [vatAudit, setVatAudit] = useState<AccVatChangeAuditEntry[]>([]);
+  const [purchaseVatSnapshots, setPurchaseVatSnapshots] = useState<AccPurchaseVatRecord[]>([]);
+  const [fullVatReport, setFullVatReport] = useState<any>(null);
   const [payrollLinks, setPayrollLinks] = useState<AccPayrollSettlementLink[]>([]);
+  const [payrollGlVouchers, setPayrollGlVouchers] = useState<AccPayrollGlVoucherLink[]>([]);
 
   // Bulk VAT selection & preview
   const [selectedProductIds, setSelectedProductIds] = useState<string[]>([]);
@@ -74,9 +90,30 @@ export const VatAndPayrollControlPanel: React.FC<Props> = ({
   const [bulkPreview, setBulkPreview] = useState<any[] | null>(null);
   const [searchProduct, setSearchProduct] = useState('');
 
+  // Purchase VAT Snapshot form
+  const [pvInvoiceNo, setPvInvoiceNo] = useState('');
+  const [pvDate, setPvDate] = useState(getTodayJalali());
+  const [pvSupplierName, setPvSupplierName] = useState('');
+  const [pvTaxableBase, setPvTaxableBase] = useState('');
+  const [pvVatRate, setPvVatRate] = useState('10');
+  const [pvVatAmount, setPvVatAmount] = useState('');
+  const [pvCreditability, setPvCreditability] = useState<'creditable' | 'non_creditable'>('creditable');
+  const [pvPostToGl, setPvPostToGl] = useState(true);
+  const [pvNotes, setPvNotes] = useState('');
+
+  // Detailed Payroll GL Preview / Post / Reverse state
+  const [glPayrollPeriodId, setGlPayrollPeriodId] = useState('');
+  const [glVoucherDate, setGlVoucherDate] = useState(getTodayJalali());
+  const [glPreview, setGlPreview] = useState<any>(null);
+  const [glPosting, setGlPosting] = useState(false);
+  const [reverseVoucherTarget, setReverseVoucherTarget] = useState<AccPayrollGlVoucherLink | null>(null);
+  const [reverseReason, setReverseReason] = useState('');
+  const [reverseDate, setReverseDate] = useState(getTodayJalali());
+
   // Payroll settlement form
   const [selectedPayrollPeriodId, setSelectedPayrollPeriodId] = useState('');
   const [settleCategory, setSettleCategory] = useState<PayrollSettlementCategory>('salary');
+  const [settleEmployeeId, setSettleEmployeeId] = useState('');
   const [settleAmount, setSettleAmount] = useState('');
   const [settleDate, setSettleDate] = useState(getTodayJalali());
   const [settlePaymentAccId, setSettlePaymentAccId] = useState('');
@@ -85,18 +122,25 @@ export const VatAndPayrollControlPanel: React.FC<Props> = ({
   const postableAccounts = accounts.filter((a) => a.isActive && a.isPostable);
 
   const loadAll = useCallback(async () => {
+    if (!activePeriodId || activePeriodId === 'p-default') return;
     setLoading(true);
     try {
-      const [rulesRes, auditRes, linksRes] = await Promise.all([
+      const [rulesRes, auditRes, linksRes, pvRes, vrRes, pglRes] = await Promise.all([
         fetchVatItemRules(activePeriodId, activeBranchId),
         fetchVatAuditLog(activePeriodId, activeBranchId, 100),
         fetchPayrollSettlements(activePeriodId, activeBranchId),
+        fetchPurchaseVatSnapshots(activePeriodId, activeBranchId),
+        fetchFullVatReport(activePeriodId, activeBranchId),
+        fetchPayrollGlVouchers(activePeriodId, activeBranchId),
       ]);
       setVatRules(rulesRes.rules);
       setVatAudit(auditRes.entries);
       setPayrollLinks(linksRes.links);
+      setPurchaseVatSnapshots(pvRes.records || []);
+      setFullVatReport(vrRes.report);
+      setPayrollGlVouchers(pglRes.vouchers);
     } catch (err: any) {
-      feedback.error(err?.message || 'خطا در بارگذاری قواعد مالیاتی و تسویه حقوق');
+      feedback.error(err?.message || 'خطا در بارگذاری قواعد مالیاتی و حقوق');
     } finally {
       setLoading(false);
     }
@@ -135,7 +179,11 @@ export const VatAndPayrollControlPanel: React.FC<Props> = ({
       .filter((pp) => !pp.periodId || pp.periodId === activePeriodId)
       .map((pp) => {
         const items = (db.payrollItems || []).filter((it) => it.payrollPeriodId === pp.id);
-        return computeRealPayrollAccrualSummary(pp, items);
+        return {
+          period: pp,
+          items,
+          summary: computeRealPayrollAccrualSummary(pp, items),
+        };
       });
   }, [db.payrollPeriods, db.payrollItems, activePeriodId]);
 
@@ -199,30 +247,153 @@ export const VatAndPayrollControlPanel: React.FC<Props> = ({
     }
   };
 
-  const handlePostPayrollSettlement = async () => {
-    const pp = payrollSummaries.find((x) => x.payrollPeriodId === selectedPayrollPeriodId);
-    if (!pp) {
-      feedback.error('لطفاً ماه حقوق را انتخاب کنید.');
+  const handleRecordPurchaseVat = async () => {
+    const base = Number(pvTaxableBase || 0);
+    const rate = Number(pvVatRate || 0);
+    if (!pvInvoiceNo.trim() || !pvSupplierName.trim() || base <= 0) {
+      feedback.error('شماره فاکتور خرید، نام تأمین‌کننده و مبلغ پایه مشمول الزامی است.');
       return;
     }
     try {
-      const res = await createPayrollSettlement(
+      const res = await recordPurchaseVatSnapshotApi(
         activePeriodId,
         {
-          payrollPeriodId: pp.payrollPeriodId,
-          payrollMonth: pp.month,
-          payrollYear: pp.year,
-          settlementCategory: settleCategory,
-          amountRial: Number(settleAmount),
-          paymentDate: settleDate,
-          paymentAccountId: settlePaymentAccId || null,
-          notes: settleNotes || null,
+          purchaseDocId: `pv-${Date.now()}`,
+          purchaseDocNo: pvInvoiceNo.trim(),
+          docDate: pvDate,
+          supplierName: pvSupplierName.trim(),
+          taxableBaseRial: base,
+          vatRatePercent: rate,
+          isCreditable: pvCreditability === 'creditable',
+          postToGl: pvPostToGl,
+          notes: pvNotes || null,
         },
         activeBranchId
       );
       feedback.success(
-        `تسویه تعهد پرسنلی بدون دوباره‌شماری هزینه ثبت شد (سند ${res.link.journalVoucherNo}).`
+        res.record.journalVoucherNo
+          ? `اسنپ‌شات مالیات خرید با سند دفترکل ${res.record.journalVoucherNo} ثبت شد.`
+          : 'اسنپ‌شات مالیات خرید ثبت شد.'
       );
+      setPvInvoiceNo('');
+      setPvSupplierName('');
+      setPvTaxableBase('');
+      setPvVatAmount('');
+      setPvNotes('');
+      await loadAll();
+      onChanged?.();
+    } catch (err: any) {
+      feedback.error(err?.message || 'خطا در ثبت مالیات خرید');
+    }
+  };
+
+  const handlePreviewDetailedPayrollGl = async () => {
+    const found = payrollSummaries.find((x) => x.period.id === glPayrollPeriodId);
+    if (!found) {
+      feedback.error('لطفاً ماه حقوق مورد نظر را انتخاب کنید.');
+      return;
+    }
+    setGlPosting(true);
+    try {
+      const res = await previewDetailedPayrollGlApi(
+        activePeriodId,
+        {
+          payrollPeriod: found.period,
+          payrollItems: found.items,
+          voucherDate: glVoucherDate,
+        },
+        activeBranchId
+      );
+      setGlPreview(res.preview);
+      if (res.preview.canPost) {
+        feedback.success('پیش‌نمایش سند تفصیلی حقوق آماده و تراز است.');
+      } else {
+        feedback.error(res.preview.blockers[0] || 'سند تفصیلی دارای موانع است.');
+      }
+    } catch (err: any) {
+      feedback.error(err?.message || 'خطا در پیش‌نمایش سند حقوق');
+    } finally {
+      setGlPosting(false);
+    }
+  };
+
+  const handlePostDetailedPayrollGl = async () => {
+    const found = payrollSummaries.find((x) => x.period.id === glPayrollPeriodId);
+    if (!found) return;
+    setGlPosting(true);
+    try {
+      const res = await postDetailedPayrollGlApi(
+        activePeriodId,
+        {
+          payrollPeriod: found.period,
+          payrollItems: found.items,
+          voucherDate: glVoucherDate,
+        },
+        activeBranchId
+      );
+      feedback.success(
+        `سند تفصیلی حقوق ${res.link.journalVoucherNo} برای ${toPersianDigits(res.link.employeeCount)} پرسنل در دفترکل قطعی شد.`
+      );
+      setGlPreview(null);
+      await loadAll();
+      onChanged?.();
+    } catch (err: any) {
+      feedback.error(err?.message || 'خطا در ثبت قطعی سند حقوق');
+    } finally {
+      setGlPosting(false);
+    }
+  };
+
+  const handleReversePayrollGl = async () => {
+    if (!reverseVoucherTarget) return;
+    if (!reverseReason.trim()) {
+      feedback.error('ثبت علت برگشت سند حقوق الزامی است.');
+      return;
+    }
+    try {
+      const res = await reverseDetailedPayrollGlApi(
+        activePeriodId,
+        reverseVoucherTarget.id,
+        { reason: reverseReason.trim(), reversalDate: reverseDate },
+        activeBranchId
+      );
+      feedback.success(`سند حقوق با سند برگشتی ${res.link.reversalVoucherNo || ''} مستندسازی و برگشت زده شد.`);
+      setReverseVoucherTarget(null);
+      setReverseReason('');
+      await loadAll();
+      onChanged?.();
+    } catch (err: any) {
+      feedback.error(err?.message || 'خطا در برگشت سند حقوق');
+    }
+  };
+
+  const handlePostPayrollSettlement = async () => {
+    const found = payrollSummaries.find((x) => x.summary.payrollPeriodId === selectedPayrollPeriodId);
+    if (!found) {
+      feedback.error('لطفاً ماه حقوق را انتخاب کنید.');
+      return;
+    }
+    const emp = settleEmployeeId
+      ? (db.employees || []).find((e) => e.id === settleEmployeeId)
+      : null;
+    try {
+      const res = await createPayrollSettlement(
+        activePeriodId,
+        {
+          payrollPeriodId: found.summary.payrollPeriodId,
+          payrollMonth: found.summary.month,
+          payrollYear: found.summary.year,
+          settlementCategory: settleCategory,
+          amountRial: Number(settleAmount),
+          paymentDate: settleDate,
+          paymentAccountId: settlePaymentAccId || null,
+          employeeCode: emp?.personnelCode || null,
+          employeeName: emp ? `${emp.firstName || ''} ${emp.lastName || ''}`.trim() : null,
+          notes: settleNotes || null,
+        },
+        activeBranchId
+      );
+      feedback.success(`تسویه تعهد پرسنلی بدون دوباره‌شماری هزینه ثبت شد (سند ${res.link.journalVoucherNo}).`);
       setSettleAmount('');
       setSettleNotes('');
       await loadAll();
@@ -237,9 +408,10 @@ export const VatAndPayrollControlPanel: React.FC<Props> = ({
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-1.5 bg-slate-950/70 p-1 rounded-xl border border-slate-800">
           {[
-            { id: 'vat_rules', label: 'وضعیت مالیاتی کالاها و ویرایش گروهی', icon: <Percent className="w-3.5 h-3.5" /> },
-            { id: 'vat_audit', label: 'تاریخچه تغییرات مالیاتی (قبل/بعد)', icon: <History className="w-3.5 h-3.5" /> },
-            { id: 'payroll_settlements', label: 'تعهدات و تسویه حقوق و دستمزد', icon: <Users className="w-3.5 h-3.5" /> },
+            { id: 'vat_rules', label: 'وضعیت مالیاتی کالاها', icon: <Percent className="w-3.5 h-3.5" /> },
+            { id: 'purchase_vat', label: 'ارزش افزوده خرید و گزارش جامع VAT', icon: <Receipt className="w-3.5 h-3.5" /> },
+            { id: 'vat_audit', label: 'تاریخچه تغییرات مالیاتی', icon: <History className="w-3.5 h-3.5" /> },
+            { id: 'payroll_settlements', label: 'سند تفصیلی و تسویه حقوق', icon: <Users className="w-3.5 h-3.5" /> },
           ].map((t) => (
             <button
               key={t.id}
@@ -264,6 +436,7 @@ export const VatAndPayrollControlPanel: React.FC<Props> = ({
         </ErpButton>
       </div>
 
+      {/* SECTION 1: PRODUCT VAT RULES */}
       {section === 'vat_rules' && (
         <div className="space-y-4">
           <KpiStrip
@@ -283,13 +456,12 @@ export const VatAndPayrollControlPanel: React.FC<Props> = ({
               {
                 label: 'قوانین مالیاتی ثبت‌شده در دوره',
                 value: toPersianDigits(vatRules.length),
-                sublabel: 'مشمول، معاف یا نرخ خاص',
+                sublabel: 'مشمول، معاف یا نرخ خاص (با تاریخ اثر)',
                 tone: 'default',
               },
             ]}
           />
 
-          {/* Bulk Updater */}
           {canApprove && (
             <div className="bg-slate-950/70 border border-slate-800 rounded-2xl p-4 space-y-3 text-xs">
               <div className="font-black text-sky-300">
@@ -333,37 +505,23 @@ export const VatAndPayrollControlPanel: React.FC<Props> = ({
                 </div>
               </div>
               <div className="flex flex-wrap items-center justify-end gap-2">
-                <ErpButton
-                  variant="secondary"
-                  size="sm"
-                  icon={<Eye className="w-3.5 h-3.5" />}
-                  onClick={() => void handleBulkPreviewOrApply(true)}
-                >
+                <ErpButton variant="secondary" size="sm" icon={<Eye className="w-3.5 h-3.5" />} onClick={() => void handleBulkPreviewOrApply(true)}>
                   پیش‌نمایش تغییرات
                 </ErpButton>
-                <ErpButton
-                  variant="primary"
-                  size="sm"
-                  icon={<Save className="w-3.5 h-3.5" />}
-                  onClick={() => void handleBulkPreviewOrApply(false)}
-                >
+                <ErpButton variant="primary" size="sm" icon={<Save className="w-3.5 h-3.5" />} onClick={() => void handleBulkPreviewOrApply(false)}>
                   اعمال نهایی و ثبت تاریخچه
                 </ErpButton>
               </div>
               {bulkPreview && (
                 <div className="bg-slate-900 border border-sky-500/30 rounded-xl p-3 space-y-1.5">
-                  <div className="font-bold text-sky-300">
-                    پیش‌نمایش تغییر گروهی ({toPersianDigits(bulkPreview.length)} قلم):
-                  </div>
+                  <div className="font-bold text-sky-300">پیش‌نمایش تغییر گروهی ({toPersianDigits(bulkPreview.length)} قلم):</div>
                   <div className="max-h-40 overflow-y-auto divide-y divide-slate-800">
                     {bulkPreview.map((p) => (
                       <div key={p.targetId} className="py-1 flex justify-between">
                         <span>{p.targetName}</span>
                         <span className="text-amber-300">
                           {VAT_ITEM_STATUS_LABELS_FA[p.beforeStatus as VatItemStatus]} ←{' '}
-                          <strong className="text-emerald-300">
-                            {VAT_ITEM_STATUS_LABELS_FA[p.afterStatus as VatItemStatus]}
-                          </strong>
+                          <strong className="text-emerald-300">{VAT_ITEM_STATUS_LABELS_FA[p.afterStatus as VatItemStatus]}</strong>
                         </span>
                       </div>
                     ))}
@@ -373,7 +531,6 @@ export const VatAndPayrollControlPanel: React.FC<Props> = ({
             </div>
           )}
 
-          {/* Product VAT Table */}
           <div className="bg-slate-950/60 border border-slate-800 rounded-2xl p-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <input
@@ -402,6 +559,7 @@ export const VatAndPayrollControlPanel: React.FC<Props> = ({
                     <th className="p-2.5 w-8">انتخاب</th>
                     <th className="p-2.5">محصول</th>
                     <th className="p-2.5">وضعیت مالیاتی فعلی</th>
+                    <th className="p-2.5">تاریخ اثر</th>
                     <th className="p-2.5">تغییر سریع</th>
                   </tr>
                 </thead>
@@ -441,6 +599,9 @@ export const VatAndPayrollControlPanel: React.FC<Props> = ({
                               : ''}
                           </span>
                         </td>
+                        <td className="p-2.5 font-mono text-slate-400">
+                          {rule?.effectiveFrom ? toPersianDigits(rule.effectiveFrom) : 'از ابتدای دوره'}
+                        </td>
                         <td className="p-2.5">
                           {canApprove ? (
                             <select
@@ -468,7 +629,175 @@ export const VatAndPayrollControlPanel: React.FC<Props> = ({
         </div>
       )}
 
-      {/* VAT AUDIT HISTORY */}
+      {/* SECTION 2: PURCHASE VAT SNAPSHOTS & FULL PERIOD VAT REPORT */}
+      {section === 'purchase_vat' && (
+        <div className="space-y-5">
+          {fullVatReport && (
+            <KpiStrip
+              items={[
+                {
+                  label: 'ارزش افزوده فروش (بستانکار ۳۲۰۴)',
+                  value: formatWithCommas(fullVatReport.sales?.vatOutputRial || 0),
+                  sublabel: `فروش مشمول: ${formatWithCommas(fullVatReport.sales?.taxableBaseRial || 0)} | معاف: ${formatWithCommas(fullVatReport.sales?.exemptBaseRial || 0)}`,
+                  tone: 'default',
+                },
+                {
+                  label: 'ارزش افزوده خرید قابل کسر (۱۴۰۲)',
+                  value: formatWithCommas(fullVatReport.purchases?.creditableVatRial || 0),
+                  sublabel: `مبنای مشمول خرید: ${formatWithCommas(fullVatReport.purchases?.taxableBaseRial || 0)} ریال`,
+                  tone: 'success',
+                },
+                {
+                  label: 'ارزش افزوده خرید غیرقابل کسر (۷۵۰۱)',
+                  value: formatWithCommas(fullVatReport.purchases?.nonCreditableVatRial || 0),
+                  sublabel: 'ثبت در هزینه/بهای تمام‌شده',
+                  tone: 'warning',
+                },
+                {
+                  label: (fullVatReport.netPosition?.netVatPayableOrReceivableRial || 0) >= 0 ? 'خالص مالیات پرداختنی دوره' : 'بستانکاری مالیاتی دوره',
+                  value: formatWithCommas(Math.abs(fullVatReport.netPosition?.netVatPayableOrReceivableRial || 0)),
+                  sublabel: `اختلاف دفترکل فروش: ${formatWithCommas(fullVatReport.sales?.diffVsGlRial || 0)} | خرید: ${formatWithCommas(fullVatReport.purchases?.diffVsGlRial || 0)}`,
+                  tone: (fullVatReport.sales?.diffVsGlRial || 0) === 0 && (fullVatReport.purchases?.diffVsGlRial || 0) === 0 ? 'success' : 'danger',
+                },
+              ]}
+            />
+          )}
+
+          {canApprove && (
+            <div className="bg-slate-950/70 border border-slate-800 rounded-2xl p-4 space-y-3 text-xs">
+              <div className="font-black text-sky-300">
+                ثبت اسنپ‌شات غیرقابل‌تغییر مالیات بر ارزش افزوده خرید (قابل کسر ۱۴۰۲ / غیرقابل کسر ۷۵۰۱)
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">شماره فاکتور خرید</label>
+                  <input
+                    type="text"
+                    value={pvInvoiceNo}
+                    onChange={(e) => setPvInvoiceNo(e.target.value)}
+                    placeholder="PUR-1001"
+                    className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">تاریخ فاکتور</label>
+                  <ShamsiDatePicker value={pvDate} onChange={setPvDate} />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">تأمین‌کننده</label>
+                  <input
+                    type="text"
+                    value={pvSupplierName}
+                    onChange={(e) => setPvSupplierName(e.target.value)}
+                    placeholder="نام تأمین‌کننده"
+                    className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">مبنای مشمول (ریال)</label>
+                  <input
+                    type="number"
+                    value={pvTaxableBase}
+                    onChange={(e) => {
+                      setPvTaxableBase(e.target.value);
+                      const b = Number(e.target.value || 0);
+                      const r = Number(pvVatRate || 0);
+                      if (b > 0 && r > 0) setPvVatAmount(String(Math.round((b * r) / 100)));
+                    }}
+                    className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">نرخ / مبلغ VAT (ریال)</label>
+                  <div className="flex gap-1">
+                    <input
+                      type="number"
+                      value={pvVatRate}
+                      onChange={(e) => setPvVatRate(e.target.value)}
+                      className="w-16 bg-slate-900 border border-slate-700 rounded-xl px-2 py-2 text-white font-mono"
+                      title="نرخ درصد"
+                    />
+                    <input
+                      type="number"
+                      value={pvVatAmount}
+                      onChange={(e) => setPvVatAmount(e.target.value)}
+                      placeholder="مبلغ ریال"
+                      className="flex-1 bg-slate-900 border border-slate-700 rounded-xl px-2 py-2 text-white font-mono"
+                    />
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">ماهیت اعتباری</label>
+                  <select
+                    value={pvCreditability}
+                    onChange={(e) => setPvCreditability(e.target.value as any)}
+                    className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white"
+                  >
+                    <option value="creditable">قابل کسر (بدهکار ۱۴۰۲)</option>
+                    <option value="non_creditable">غیرقابل کسر (هزینه ۷۵۰۱)</option>
+                  </select>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
+                  <input type="checkbox" checked={pvPostToGl} onChange={(e) => setPvPostToGl(e.target.checked)} />
+                  <span>صدور هم‌زمان سند دفترکل مالیات خرید</span>
+                </label>
+                <ErpButton variant="primary" size="sm" onClick={handleRecordPurchaseVat}>
+                  ثبت اسنپ‌شات مالیات خرید
+                </ErpButton>
+              </div>
+            </div>
+          )}
+
+          <div className="bg-slate-950/60 border border-slate-800 rounded-2xl overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs text-right border-collapse tabular-nums">
+                <thead className="bg-slate-900 text-slate-400 border-b border-slate-800">
+                  <tr>
+                    <th className="p-2.5">شماره فاکتور</th>
+                    <th className="p-2.5">تاریخ</th>
+                    <th className="p-2.5">تأمین‌کننده</th>
+                    <th className="p-2.5">مبنای مشمول</th>
+                    <th className="p-2.5">نرخ</th>
+                    <th className="p-2.5">مبلغ VAT (ریال)</th>
+                    <th className="p-2.5">وضعیت اعتباری</th>
+                    <th className="p-2.5">سند دفترکل</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70">
+                  {purchaseVatSnapshots.length === 0 ? (
+                    <tr>
+                      <td colSpan={8} className="p-6 text-center text-slate-500">
+                        اسنپ‌شاتی برای مالیات خرید در این دوره ثبت نشده است.
+                      </td>
+                    </tr>
+                  ) : (
+                    purchaseVatSnapshots.map((s) => (
+                      <tr key={s.id}>
+                        <td className="p-2.5 font-mono text-sky-300">{s.purchaseDocNo}</td>
+                        <td className="p-2.5">{toPersianDigits(s.docDate)}</td>
+                        <td className="p-2.5 font-bold text-white">{s.supplierName}</td>
+                        <td className="p-2.5 font-mono">{formatWithCommas(s.taxableBaseRial)}</td>
+                        <td className="p-2.5 font-mono">{toPersianDigits(s.vatRatePercent)}٪</td>
+                        <td className="p-2.5 font-mono font-bold text-emerald-300">{formatWithCommas(s.vatAmountRial)}</td>
+                        <td className="p-2.5">
+                          <span className={s.isCreditable ? 'text-emerald-400 font-bold' : 'text-amber-300 font-bold'}>
+                            {s.isCreditable ? 'قابل کسر (۱۴۰۲)' : 'غیرقابل کسر (۷۵۰۱)'}
+                          </span>
+                        </td>
+                        <td className="p-2.5 font-mono text-sky-300">{s.journalVoucherNo || '—'}</td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* SECTION 3: VAT AUDIT HISTORY */}
       {section === 'vat_audit' && (
         <div className="bg-slate-950/60 border border-slate-800 rounded-2xl overflow-hidden">
           <div className="overflow-x-auto">
@@ -506,12 +835,13 @@ export const VatAndPayrollControlPanel: React.FC<Props> = ({
         </div>
       )}
 
-      {/* REAL PAYROLL ACCRUALS & SETTLEMENTS */}
+      {/* SECTION 4: DETAILED PER-EMPLOYEE PAYROLL GL VOUCHERS & TREASURY SETTLEMENTS */}
       {section === 'payroll_settlements' && (
         <div className="space-y-5">
+          {/* 4A: Summary of Finalized Payroll Periods */}
           <div className="bg-slate-950/60 border border-slate-800 rounded-2xl overflow-hidden">
             <div className="p-3 bg-slate-900/80 border-b border-slate-800 text-xs font-black text-white">
-              تفکیک واقعی تعهدات حقوق و دستمزد (جداکردن بیمه کارفرما ۲۳٪ از سهم کارگر ۷٪)
+              خلاصه لیست‌های حقوق و دستمزد (صرفاً ارقام قطعی ذخیره‌شده — بدون بازمحاسبه یا حدس کسورات)
             </div>
             <div className="overflow-x-auto">
               <table className="w-full text-xs text-right border-collapse tabular-nums">
@@ -520,38 +850,38 @@ export const VatAndPayrollControlPanel: React.FC<Props> = ({
                     <th className="p-2.5">دوره حقوق</th>
                     <th className="p-2.5">وضعیت</th>
                     <th className="p-2.5">ناخالص حقوق</th>
-                    <th className="p-2.5">بیمه کارفرما ۲۳٪ (هزینه)</th>
+                    <th className="p-2.5">بیمه کارفرما ۲۳٪</th>
                     <th className="p-2.5">بیمه کارگر ۷٪</th>
                     <th className="p-2.5">مالیات حقوق</th>
+                    <th className="p-2.5">سایر کسورات صریح</th>
                     <th className="p-2.5">خالص پرداختنی پرسنل</th>
-                    <th className="p-2.5">توازن سند</th>
+                    <th className="p-2.5">وضعیت کنترل تراز</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/70">
                   {payrollSummaries.length === 0 ? (
                     <tr>
-                      <td colSpan={8} className="p-6 text-center text-slate-500">
+                      <td colSpan={9} className="p-6 text-center text-slate-500">
                         لیست حقوقی برای این دوره مالی یافت نشد.
                       </td>
                     </tr>
                   ) : (
-                    payrollSummaries.map((s) => (
+                    payrollSummaries.map(({ summary: s }) => (
                       <tr key={s.payrollPeriodId}>
                         <td className="p-2.5 font-bold text-white">{s.title}</td>
                         <td className="p-2.5">
-                          <span className={s.isFinalized ? 'text-emerald-400 font-bold' : 'text-amber-300'}>
-                            {s.status}
-                          </span>
+                          <span className={s.isFinalized ? 'text-emerald-400 font-bold' : 'text-amber-300'}>{s.status}</span>
                         </td>
                         <td className="p-2.5 font-mono">{formatWithCommas(s.grossTotal)}</td>
                         <td className="p-2.5 font-mono text-sky-300">{formatWithCommas(s.employerInsurance23)}</td>
                         <td className="p-2.5 font-mono">{formatWithCommas(s.workerInsurance7)}</td>
                         <td className="p-2.5 font-mono">{formatWithCommas(s.payrollTax)}</td>
+                        <td className="p-2.5 font-mono text-amber-300">{formatWithCommas(s.otherDeductions)}</td>
                         <td className="p-2.5 font-mono font-bold text-emerald-300">{formatWithCommas(s.netPayable)}</td>
                         <td className="p-2.5">
                           {s.isBalanced && s.isFinalized ? (
                             <span className="inline-flex items-center gap-1 text-emerald-400 font-bold">
-                              <CheckCircle2 className="w-3.5 h-3.5" /> آماده سند تعهد
+                              <CheckCircle2 className="w-3.5 h-3.5" /> آماده سند تفصیلی
                             </span>
                           ) : (
                             <span className="inline-flex items-center gap-1 text-amber-300 font-bold" title={s.blockReasons.join(' | ')}>
@@ -567,13 +897,190 @@ export const VatAndPayrollControlPanel: React.FC<Props> = ({
             </div>
           </div>
 
-          {/* Record Payroll Settlement (Dr Liability / Cr Bank-Cash, NEVER Expense) */}
+          {/* 4B: Detailed Per-Employee Payroll GL Preview & Post */}
+          {canApprove && (
+            <div className="bg-slate-950/70 border border-slate-800 rounded-2xl p-4 space-y-3 text-xs">
+              <div className="font-black text-sky-300 flex items-center gap-1.5">
+                <FileText className="w-4 h-4" />
+                صدور سند حسابداری تفصیلی حقوق (به تفکیک تفصیلی هر پرسنل در حساب ۳۲۰۱ + سازمان تأمین اجتماعی ۳۲۰۲ + مالیات ۳۲۰۳)
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 items-end">
+                <div className="sm:col-span-2">
+                  <label className="block text-[11px] text-slate-400 mb-1">انتخاب لیست حقوق تأییدشده</label>
+                  <select
+                    value={glPayrollPeriodId}
+                    onChange={(e) => {
+                      setGlPayrollPeriodId(e.target.value);
+                      setGlPreview(null);
+                    }}
+                    className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white"
+                  >
+                    <option value="">-- انتخاب ماه حقوق --</option>
+                    {payrollSummaries.map(({ period, summary }) => (
+                      <option key={period.id} value={period.id}>
+                        {summary.title} ({summary.status} — {toPersianDigits(summary.employeeLines.length)} پرسنل)
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">تاریخ سند حقوق (در دوره فعال)</label>
+                  <ShamsiDatePicker value={glVoucherDate} onChange={setGlVoucherDate} />
+                </div>
+                <div className="flex gap-2">
+                  <ErpButton
+                    variant="secondary"
+                    size="sm"
+                    icon={<Eye className="w-3.5 h-3.5" />}
+                    disabled={glPosting || !glPayrollPeriodId}
+                    onClick={handlePreviewDetailedPayrollGl}
+                    className="flex-1"
+                  >
+                    پیش‌نمایش سند
+                  </ErpButton>
+                  <ErpButton
+                    variant="primary"
+                    size="sm"
+                    disabled={glPosting || !glPreview?.canPost}
+                    onClick={handlePostDetailedPayrollGl}
+                    className="flex-1"
+                  >
+                    ثبت قطعی
+                  </ErpButton>
+                </div>
+              </div>
+
+              {glPreview && (
+                <div className="bg-slate-900 border border-sky-500/35 rounded-xl p-3 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-bold text-white">
+                      پیش‌نمایش ردیف‌های سند حقوق ({toPersianDigits(glPreview.lines.length)} ردیف)
+                    </div>
+                    <div className="font-mono text-[11px]">
+                      بدهکار: <strong className="text-emerald-300">{formatWithCommas(glPreview.totalDebit)}</strong> | بستانکار:{' '}
+                      <strong className="text-sky-300">{formatWithCommas(glPreview.totalCredit)}</strong>
+                    </div>
+                  </div>
+                  {glPreview.blockers.length > 0 && (
+                    <div className="bg-rose-500/15 border border-rose-500/35 rounded-lg p-2.5 space-y-1 text-rose-200">
+                      {glPreview.blockers.map((b, i) => (
+                        <div key={i} className="flex items-start gap-1.5">
+                          <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
+                          <span>{b}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  <div className="overflow-x-auto max-h-64 overflow-y-auto">
+                    <table className="w-full text-[11px] text-right border-collapse tabular-nums">
+                      <thead className="bg-slate-950 text-slate-400 sticky top-0">
+                        <tr>
+                          <th className="p-2">حساب کل/معین</th>
+                          <th className="p-2">تفصیلی (پرسنل / سازمان)</th>
+                          <th className="p-2">شرح ردیف</th>
+                          <th className="p-2">بدهکار (ریال)</th>
+                          <th className="p-2">بستانکار (ریال)</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800">
+                        {glPreview.lines.map((ln, idx) => (
+                          <tr key={idx}>
+                            <td className="p-2 font-mono text-sky-300">
+                              {ln.accountCode} — {ln.accountTitle}
+                            </td>
+                            <td className="p-2 text-amber-200">
+                              {ln.subledgerCode ? `${ln.subledgerCode} (${ln.subledgerName})` : '—'}
+                            </td>
+                            <td className="p-2 text-slate-300">{ln.description}</td>
+                            <td className="p-2 font-mono text-emerald-300">{ln.debit > 0 ? formatWithCommas(ln.debit) : '—'}</td>
+                            <td className="p-2 font-mono text-rose-300">{ln.credit > 0 ? formatWithCommas(ln.credit) : '—'}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* 4C: Posted Payroll GL Vouchers History (with Reversal) */}
+          <div className="bg-slate-950/60 border border-slate-800 rounded-2xl overflow-hidden">
+            <div className="p-3 bg-slate-900/80 border-b border-slate-800 text-xs font-black text-white">
+              اسناد حقوق صادرشده در دفترکل (کنترل یکتایی به ازای هر ماه حقوق و برگشت مستند)
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs text-right border-collapse tabular-nums">
+                <thead className="bg-slate-900 text-slate-400">
+                  <tr>
+                    <th className="p-2.5">ماه حقوق</th>
+                    <th className="p-2.5">تاریخ سند</th>
+                    <th className="p-2.5">تعداد پرسنل</th>
+                    <th className="p-2.5">جمع هزینه کارفرما</th>
+                    <th className="p-2.5">خالص پرداختنی</th>
+                    <th className="p-2.5">سند دفترکل</th>
+                    <th className="p-2.5">وضعیت / اقدام</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70">
+                  {payrollGlVouchers.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="p-6 text-center text-slate-500">
+                        هنوز سند تفصیلی حقوقی در این دوره صادر نشده است.
+                      </td>
+                    </tr>
+                  ) : (
+                    payrollGlVouchers.map((v) => (
+                      <tr key={v.id}>
+                        <td className="p-2.5 font-bold text-white">{v.payrollTitle || `${v.payrollYear}/${v.payrollMonth}`}</td>
+                        <td className="p-2.5">{toPersianDigits(v.voucherDate)}</td>
+                        <td className="p-2.5 font-mono">{toPersianDigits(v.employeeCount)}</td>
+                        <td className="p-2.5 font-mono text-sky-300">
+                          {formatWithCommas(v.totalGrossRial + v.totalEmployerInsuranceRial)}
+                        </td>
+                        <td className="p-2.5 font-mono font-bold text-emerald-300">{formatWithCommas(v.totalNetPayableRial)}</td>
+                        <td className="p-2.5 font-mono text-amber-300">
+                          {v.journalVoucherNo}
+                          {v.reversalVoucherNo && <div className="text-[10px] text-rose-300">برگشت: {v.reversalVoucherNo}</div>}
+                        </td>
+                        <td className="p-2.5">
+                          {v.status === 'posted' ? (
+                            <div className="flex items-center gap-2">
+                              <span className="text-emerald-400 font-bold">قطعی</span>
+                              {canApprove && (
+                                <ErpButton
+                                  variant="danger"
+                                  size="sm"
+                                  icon={<RotateCcw className="w-3 h-3" />}
+                                  onClick={() => {
+                                    setReverseVoucherTarget(v);
+                                    setReverseReason('');
+                                    setReverseDate(getTodayJalali());
+                                  }}
+                                >
+                                  برگشت سند
+                                </ErpButton>
+                              )}
+                            </div>
+                          ) : (
+                            <span className="text-rose-400 font-bold">برگشت‌خورده ({v.reversalReason || '—'})</span>
+                          )}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* 4D: Record Payroll Settlement (Dr Liability / Cr Bank-Cash, NEVER Expense) */}
           {canApprove && (
             <div className="bg-slate-950/70 border border-slate-800 rounded-2xl p-4 space-y-3 text-xs">
               <div className="font-black text-emerald-300">
                 ثبت پرداخت/تسویه تعهدات پرسنلی (بدهکار حساب بدهی / بستانکار بانک یا صندوق — بدون تکرار هزینه حقوق)
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-7 gap-2.5">
                 <div>
                   <label className="block text-[11px] text-slate-400 mb-1">ماه حقوق</label>
                   <select
@@ -582,7 +1089,7 @@ export const VatAndPayrollControlPanel: React.FC<Props> = ({
                     className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white"
                   >
                     <option value="">-- انتخاب ماه --</option>
-                    {payrollSummaries.map((p) => (
+                    {payrollSummaries.map(({ summary: p }) => (
                       <option key={p.payrollPeriodId} value={p.payrollPeriodId}>
                         {p.title}
                       </option>
@@ -599,6 +1106,23 @@ export const VatAndPayrollControlPanel: React.FC<Props> = ({
                     {Object.entries(PAYROLL_SETTLEMENT_CATEGORY_LABELS_FA).map(([k, lbl]) => (
                       <option key={k} value={k}>
                         {lbl}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">پرسنل (تفصیلی اختیاری)</label>
+                  <select
+                    value={settleEmployeeId}
+                    onChange={(e) => setSettleEmployeeId(e.target.value)}
+                    disabled={settleCategory === 'insurance' || settleCategory === 'tax'}
+                    className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white"
+                  >
+                    <option value="">جمعی / کل پرسنل</option>
+                    {(db.employees || []).map((emp) => (
+                      <option key={emp.id} value={emp.id}>
+                        {emp.personnelCode ? `${emp.personnelCode} — ` : ''}
+                        {`${emp.firstName || ''} ${emp.lastName || ''}`.trim()}
                       </option>
                     ))}
                   </select>
@@ -678,6 +1202,44 @@ export const VatAndPayrollControlPanel: React.FC<Props> = ({
             </div>
           </div>
         </div>
+      )}
+
+      {/* REVERSE PAYROLL GL VOUCHER MODAL */}
+      {reverseVoucherTarget && (
+        <UnifiedModal
+          isOpen={Boolean(reverseVoucherTarget)}
+          onClose={() => setReverseVoucherTarget(null)}
+          title={`برگشت سند تفصیلی حقوق ${reverseVoucherTarget.journalVoucherNo}`}
+          maxWidthClass="max-w-md"
+        >
+          <div className="space-y-3 text-right text-xs" dir="rtl">
+            <p className="text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded-xl p-2.5">
+              سند قطعی حذف نمی‌شود؛ یک سند برگشتی معکوس ثبت می‌شود و پس از آن امکان صدور مجدد سند اصلاح‌شده برای این ماه حقوق فعال خواهد شد.
+            </p>
+            <div>
+              <label className="block text-[11px] text-slate-400 mb-1">تاریخ سند برگشتی</label>
+              <ShamsiDatePicker value={reverseDate} onChange={setReverseDate} />
+            </div>
+            <div>
+              <label className="block text-[11px] text-slate-400 mb-1">علت برگشت سند (الزامی)</label>
+              <textarea
+                rows={2}
+                value={reverseReason}
+                onChange={(e) => setReverseReason(e.target.value)}
+                placeholder="اصلاح کارکرد پرسنل یا کسورات..."
+                className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-white"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <ErpButton variant="secondary" size="sm" onClick={() => setReverseVoucherTarget(null)}>
+                انصراف
+              </ErpButton>
+              <ErpButton variant="danger" size="sm" onClick={handleReversePayrollGl}>
+                تأیید و صدور سند برگشتی
+              </ErpButton>
+            </div>
+          </div>
+        </UnifiedModal>
       )}
     </div>
   );

@@ -27,26 +27,35 @@ import {
   createWasteSurplusEntry,
   finalizePosInvoice,
   getComprehensiveReconciliation,
+  getFullVatReport,
   getInventoryBalances,
   getInventorySettings,
   getPosReports,
   getProductionSalesWasteReconciliation,
   listInventoryMovements,
+  listPayrollGlVouchers,
   listPayrollSettlementLinks,
   listPosInvoices,
   listPosQuickItems,
   listPosShifts,
+  listPurchaseVatSnapshots,
   listSamanCoaReference,
   listVatChangeAudit,
   listVatItemRules,
   listWasteSurplusEntries,
   openPosShift,
+  postDetailedPayrollGl,
   postInventoryMovement,
   postStockCountAdjustment,
   postWarehouseTransfer,
+  previewDetailedPayrollGl,
   recordPayrollSettlementLink,
+  recordPurchaseVatSnapshot,
+  recordShiftCashPayout,
+  reverseDetailedPayrollGl,
   saveInventorySettings,
   savePosQuickItems,
+  saveReconciliationReview,
   saveSuspendedPosInvoice,
   upsertSamanCoaReferenceBatch,
   upsertVatItemRule,
@@ -67,10 +76,17 @@ export interface MountErpOperationsRoutesDeps {
 }
 
 export function mountErpOperationsRoutes(app: Express, deps: MountErpOperationsRoutesDeps): void {
-  const branchOf = (req: AuthenticatedRequest): string => req.branchId || deps.extractBranchId(req);
+  const branchOf = (req: AuthenticatedRequest): string => {
+    const b = String(req.branchId || deps.extractBranchId(req) || '').trim();
+    if (!b) throw new Error('شناسه شعبه فعال ارسال نشده است.');
+    return b;
+  };
   const periodOf = (req: Request): string => {
-    const p = String(req.query.periodId || req.body?.periodId || 'p-default').trim();
-    return p || 'p-default';
+    const p = String(req.query.periodId || req.body?.periodId || '').trim();
+    if (!p || p === 'p-default') {
+      throw new Error('انتخاب و ارسال شناسه دوره مالی فعال (periodId) برای این عملیات الزامی است.');
+    }
+    return p;
   };
   const actorOf = (req: AuthenticatedRequest) => ({
     id: req.authUser?.id,
@@ -83,6 +99,18 @@ export function mountErpOperationsRoutes(app: Express, deps: MountErpOperationsR
   const requireAccounting = (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
     if (!canAccessAccountingModule(req.authUser)) {
       res.status(403).json({ ok: false, error: 'دسترسی به ماژول حسابداری مجاز نیست.' });
+      return;
+    }
+    next();
+  };
+
+  const requireSamanAccess = (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    if (
+      !isAdminUser(req.authUser) &&
+      !canAccessAccountingModule(req.authUser) &&
+      !canAccessTab(req.authUser, 'saman_accounting')
+    ) {
+      res.status(403).json({ ok: false, error: 'دسترسی به ماژول حسابداری سامان مجاز نیست.' });
       return;
     }
     next();
@@ -112,7 +140,7 @@ export function mountErpOperationsRoutes(app: Express, deps: MountErpOperationsR
     next();
   };
 
-  // ==================== 1. VAT ITEM RULES & AUDIT ====================
+  // ==================== 1. VAT ITEM RULES, PURCHASE VAT & FULL VAT REPORT ====================
   app.get('/api/erp-ops/vat/rules', deps.requireAuth, deps.requireBranchAccess, requirePosAccess, async (req: AuthenticatedRequest, res: Response) => {
     try {
       const rules = await listVatItemRules(branchOf(req), periodOf(req), {
@@ -153,13 +181,50 @@ export function mountErpOperationsRoutes(app: Express, deps: MountErpOperationsR
     }
   });
 
-  // ==================== 2. SAMAN REFERENCE COA (PAGINATED) ====================
-  app.get('/api/erp-ops/saman-coa', deps.requireAuth, deps.requireBranchAccess, requireAccounting, async (req: AuthenticatedRequest, res: Response) => {
+  app.get('/api/erp-ops/vat/purchase-snapshots', deps.requireAuth, deps.requireBranchAccess, requireAccounting, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const records = await listPurchaseVatSnapshots(branchOf(req), periodOf(req), {
+        fromDate: req.query.fromDate ? String(req.query.fromDate) : undefined,
+        toDate: req.query.toDate ? String(req.query.toDate) : undefined,
+        month: req.query.month ? String(req.query.month) : undefined,
+      });
+      res.json({ ok: true, records });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در دریافت سوابق ارزش افزوده خرید' });
+    }
+  });
+
+  app.post('/api/erp-ops/vat/purchase-snapshots', deps.requireAuth, deps.requireBranchAccess, requireApprover, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const result = await recordPurchaseVatSnapshot(branchOf(req), periodOf(req), req.body || {}, actorOf(req));
+      res.json({ ok: true, ...result });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در ثبت اسنپ‌شات ارزش افزوده خرید' });
+    }
+  });
+
+  app.get('/api/erp-ops/vat/full-report', deps.requireAuth, deps.requireBranchAccess, requireAccounting, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const report = await getFullVatReport(branchOf(req), periodOf(req), {
+        fromDate: req.query.fromDate ? String(req.query.fromDate) : undefined,
+        toDate: req.query.toDate ? String(req.query.toDate) : undefined,
+        month: req.query.month ? String(req.query.month) : undefined,
+      });
+      res.json({ ok: true, report });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در تهیه گزارش جامع مالیات بر ارزش افزوده' });
+    }
+  });
+
+  // ==================== 2. SAMAN REFERENCE COA (INDEPENDENT, DIFF PREVIEW & MAPPING STATUS) ====================
+  app.get('/api/erp-ops/saman-coa', deps.requireAuth, deps.requireBranchAccess, requireSamanAccess, async (req: AuthenticatedRequest, res: Response) => {
     try {
       const data = await listSamanCoaReference(branchOf(req), {
         sourceTable: req.query.sourceTable ? (String(req.query.sourceTable) as any) : undefined,
         goroohCode: req.query.goroohCode ? String(req.query.goroohCode) : undefined,
         search: req.query.search ? String(req.query.search) : undefined,
+        isActive: req.query.isActive === 'true' ? true : req.query.isActive === 'false' ? false : undefined,
+        mappingStatus: req.query.mappingStatus ? (String(req.query.mappingStatus) as any) : undefined,
         page: Number(req.query.page || 1),
         pageSize: Number(req.query.pageSize || 50),
       });
@@ -175,15 +240,21 @@ export function mountErpOperationsRoutes(app: Express, deps: MountErpOperationsR
       const result = await upsertSamanCoaReferenceBatch(
         branchOf(req),
         String(req.body?.installationId || 'default'),
-        entries
+        entries,
+        {
+          dryRun: Boolean(req.body?.dryRun),
+          sourceName: req.body?.sourceName ? String(req.body.sourceName) : undefined,
+          importBatchId: req.body?.importBatchId ? String(req.body.importBatchId) : undefined,
+          actor: actorOf(req),
+        }
       );
       res.json({ ok: true, ...result });
     } catch (err: any) {
-      res.status(400).json({ ok: false, error: err?.message || 'خطا در ثبت کدینگ مرجع سامان' });
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در دریافت/به‌روزرسانی کدینگ مرجع سامان' });
     }
   });
 
-  // ==================== 3. PAYROLL SETTLEMENT LINKS ====================
+  // ==================== 3. PAYROLL SETTLEMENTS & DETAILED PER-EMPLOYEE PAYROLL GL ====================
   app.get('/api/erp-ops/payroll/settlements', deps.requireAuth, deps.requireBranchAccess, requireAccounting, async (req: AuthenticatedRequest, res: Response) => {
     try {
       const links = await listPayrollSettlementLinks(
@@ -206,8 +277,50 @@ export function mountErpOperationsRoutes(app: Express, deps: MountErpOperationsR
     }
   });
 
+  app.get('/api/erp-ops/payroll/gl-vouchers', deps.requireAuth, deps.requireBranchAccess, requireAccounting, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const vouchers = await listPayrollGlVouchers(branchOf(req), periodOf(req));
+      res.json({ ok: true, vouchers });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در دریافت اسناد حسابداری حقوق' });
+    }
+  });
+
+  app.post('/api/erp-ops/payroll/gl-vouchers/preview', deps.requireAuth, deps.requireBranchAccess, requireAccounting, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const preview = await previewDetailedPayrollGl(branchOf(req), periodOf(req), req.body || {}, actorOf(req));
+      res.json({ ok: true, preview });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در پیش‌نمایش سند تفصیلی حقوق' });
+    }
+  });
+
+  app.post('/api/erp-ops/payroll/gl-vouchers/post', deps.requireAuth, deps.requireBranchAccess, requireApprover, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const result = await postDetailedPayrollGl(branchOf(req), periodOf(req), req.body || {}, actorOf(req));
+      res.json({ ok: true, ...result });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در صدور سند حسابداری تفصیلی حقوق' });
+    }
+  });
+
+  app.post('/api/erp-ops/payroll/gl-vouchers/:id/reverse', deps.requireAuth, deps.requireBranchAccess, requireApprover, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const link = await reverseDetailedPayrollGl(
+        branchOf(req),
+        periodOf(req),
+        String(req.params.id),
+        req.body || {},
+        actorOf(req)
+      );
+      res.json({ ok: true, link });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در برگشت سند حسابداری حقوق' });
+    }
+  });
+
   // ==================== 4. UNIFIED INVENTORY LEDGER ====================
-  app.get('/api/erp-ops/inventory/settings', deps.requireAuth, deps.requireBranchAccess, requireAccounting, async (req: AuthenticatedRequest, res: Response) => {
+  app.get('/api/erp-ops/inventory/settings', deps.requireAuth, deps.requireBranchAccess, requirePosAccess, async (req: AuthenticatedRequest, res: Response) => {
     try {
       const settings = await getInventorySettings(branchOf(req), periodOf(req));
       res.json({ ok: true, settings });
@@ -333,6 +446,15 @@ export function mountErpOperationsRoutes(app: Express, deps: MountErpOperationsR
     }
   });
 
+  app.post('/api/erp-ops/pos/shifts/:id/payout', deps.requireAuth, deps.requireBranchAccess, requirePosAccess, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const shift = await recordShiftCashPayout(branchOf(req), periodOf(req), String(req.params.id), req.body || {}, actorOf(req));
+      res.json({ ok: true, shift });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در ثبت پرداخت نقدی از شیفت صندوق' });
+    }
+  });
+
   app.post('/api/erp-ops/pos/shifts/:id/close', deps.requireAuth, deps.requireBranchAccess, requirePosAccess, async (req: AuthenticatedRequest, res: Response) => {
     try {
       const shift = await closePosShift(branchOf(req), periodOf(req), String(req.params.id), req.body || {}, actorOf(req));
@@ -366,6 +488,9 @@ export function mountErpOperationsRoutes(app: Express, deps: MountErpOperationsR
         status: req.query.status ? (String(req.query.status) as any) : undefined,
         shiftId: req.query.shiftId ? String(req.query.shiftId) : undefined,
         saleDate: req.query.saleDate ? String(req.query.saleDate) : undefined,
+        fromDate: req.query.fromDate ? String(req.query.fromDate) : undefined,
+        toDate: req.query.toDate ? String(req.query.toDate) : undefined,
+        month: req.query.month ? String(req.query.month) : undefined,
         search: req.query.search ? String(req.query.search) : undefined,
       });
       res.json({ ok: true, invoices });
@@ -394,14 +519,14 @@ export function mountErpOperationsRoutes(app: Express, deps: MountErpOperationsR
 
   app.post('/api/erp-ops/pos/invoices/:id/reverse', deps.requireAuth, deps.requireBranchAccess, requireVoidReturnPermission, async (req: AuthenticatedRequest, res: Response) => {
     try {
-      const invoice = await voidOrReturnPosInvoice(
+      const result = await voidOrReturnPosInvoice(
         branchOf(req),
         periodOf(req),
         String(req.params.id),
         req.body || {},
         actorOf(req)
       );
-      res.json({ ok: true, invoice });
+      res.json({ ok: true, ...result });
     } catch (err: any) {
       res.status(400).json({ ok: false, error: err?.message || 'خطا در ابطال/مرجوعی فاکتور' });
     }
@@ -409,20 +534,33 @@ export function mountErpOperationsRoutes(app: Express, deps: MountErpOperationsR
 
   app.get('/api/erp-ops/pos/reports', deps.requireAuth, deps.requireBranchAccess, requirePosAccess, async (req: AuthenticatedRequest, res: Response) => {
     try {
-      const report = await getPosReports(branchOf(req), periodOf(req));
+      const report = await getPosReports(branchOf(req), periodOf(req), {
+        fromDate: req.query.fromDate ? String(req.query.fromDate) : undefined,
+        toDate: req.query.toDate ? String(req.query.toDate) : undefined,
+        month: req.query.month ? String(req.query.month) : undefined,
+      });
       res.json({ ok: true, report });
     } catch (err: any) {
       res.status(400).json({ ok: false, error: err?.message || 'خطا در گزارش‌گیری صندوق فروش' });
     }
   });
 
-  // ==================== 7. COMPREHENSIVE RECONCILIATION ====================
+  // ==================== 7. COMPREHENSIVE RECONCILIATION & PERSISTED REVIEWS ====================
   app.post('/api/erp-ops/reconciliation/comprehensive', deps.requireAuth, deps.requireBranchAccess, requireAccounting, async (req: AuthenticatedRequest, res: Response) => {
     try {
       const report = await getComprehensiveReconciliation(branchOf(req), periodOf(req), req.body?.erpSnapshot || {});
       res.json({ ok: true, report });
     } catch (err: any) {
       res.status(400).json({ ok: false, error: err?.message || 'خطا در محاسبه مغایرت‌گیری جامع ERP' });
+    }
+  });
+
+  app.post('/api/erp-ops/reconciliation/review', deps.requireAuth, deps.requireBranchAccess, requireApprover, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const review = await saveReconciliationReview(branchOf(req), periodOf(req), req.body || {}, actorOf(req));
+      res.json({ ok: true, review });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در ذخیره وضعیت بررسی مغایرت' });
     }
   });
 }

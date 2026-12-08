@@ -893,7 +893,7 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
       {subTab === 'settings' && invSettings && (
         <div className="bg-slate-950/70 border border-slate-800 rounded-2xl p-5 space-y-4 text-xs">
           <div className="flex items-center justify-between">
-            <h4 className="text-sm font-black text-white">تنظیمات روش ارزش‌گذاری انبار و حساب‌های COGS (دوره‌محور)</h4>
+            <h4 className="text-sm font-black text-white">تنظیمات روش ارزش‌گذاری انبار، انبار صندوق (POS) و حساب‌های COGS (دوره‌محور)</h4>
             <span className={invSettings.isApproved ? 'text-emerald-400 font-bold' : 'text-amber-300 font-bold'}>
               {invSettings.isApproved ? 'تأییدشده توسط حسابدار' : 'در انتظار تأیید'}
             </span>
@@ -906,8 +906,27 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
                 onChange={(e) => setInvSettings({ ...invSettings, valuationMethod: e.target.value as any })}
                 className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-white"
               >
-                <option value="weighted_average">میانگین موزون (Weighted Average)</option>
-                <option value="standard_cost">هزینه استاندارد (Standard Cost)</option>
+                <option value="weighted_average">میانگین موزون (Weighted Average — فعال)</option>
+                <option value="standard_cost" disabled>
+                  هزینه استاندارد (غیرفعال تا پیاده‌سازی موتور انحراف قیمت خرید)
+                </option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-[11px] text-sky-300 font-bold mb-1">
+                انبار پیش‌فرض فروش صندوق سریع (POS) — الزامی
+              </label>
+              <select
+                value={invSettings.posWarehouseId || ''}
+                onChange={(e) => setInvSettings({ ...invSettings, posWarehouseId: e.target.value || null })}
+                className="w-full bg-slate-900 border border-sky-500/50 rounded-xl px-3 py-2 text-white"
+              >
+                <option value="">-- انتخاب انبار صریح برای صندوق فروش --</option>
+                {warehouses.map((w) => (
+                  <option key={w.id} value={w.id}>
+                    {w.name}
+                  </option>
+                ))}
               </select>
             </div>
             {[
@@ -936,6 +955,38 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
               </div>
             ))}
           </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2 border-t border-slate-800/80">
+            <label className="flex items-start gap-2 text-slate-300 cursor-pointer bg-slate-900/60 border border-slate-800 rounded-xl p-3">
+              <input
+                type="checkbox"
+                checked={Boolean(invSettings.allowNegativeStock)}
+                onChange={(e) => setInvSettings({ ...invSettings, allowNegativeStock: e.target.checked })}
+                className="mt-0.5"
+              />
+              <span>
+                <strong className="text-amber-300 block">اجازه فروش/خروج با موجودی منفی (فقط با نقش مجاز)</strong>
+                <span className="text-[11px] text-slate-400">
+                  به‌صورت پیش‌فرض خاموش است؛ در صورت فعال‌سازی، خروج بیش از موجودی فقط برای مدیر/تأییدکننده مجاز بوده و در لاگ ممیزی ثبت می‌شود.
+                </span>
+              </span>
+            </label>
+            <label className="flex items-start gap-2 text-slate-300 cursor-pointer bg-slate-900/60 border border-slate-800 rounded-xl p-3">
+              <input
+                type="checkbox"
+                checked={invSettings.autoPostCogsOnPos !== false}
+                onChange={(e) => setInvSettings({ ...invSettings, autoPostCogsOnPos: e.target.checked })}
+                className="mt-0.5"
+              />
+              <span>
+                <strong className="text-emerald-300 block">صدور خودکار سند COGS هم‌زمان با نهایی‌سازی فاکتور POS</strong>
+                <span className="text-[11px] text-slate-400">
+                  بهای تمام‌شده میانگین موزون هر کالا هم‌زمان با خروج انبار در دفترکل ثبت می‌شود.
+                </span>
+              </span>
+            </label>
+          </div>
+
           <div className="flex items-center justify-between pt-3 border-t border-slate-800">
             <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
               <input

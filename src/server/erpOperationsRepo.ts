@@ -18,7 +18,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Pool } from 'pg';
-import { getPgPoolAsync, isPostgresModeActive } from './pgDb.ts';
+import { getPgPoolAsync, isPostgresModeActive, loadCollectionsFromPg } from './pgDb.ts';
 import type { AuthUserLike } from '../shared/rbac.ts';
 import {
   normalizeAccountingJalaliDate,
@@ -26,10 +26,15 @@ import {
   type AccAccount,
 } from '../shared/accounting.ts';
 import {
+  calculatePosInvoiceTotals,
   computeInvoiceLineVat,
+  computeRealPayrollAccrualSummary,
+  resolveEffectiveVatRuleByDate,
   type AccInventoryMovement,
   type AccInventorySettings,
+  type AccPayrollGlVoucherLink,
   type AccPayrollSettlementLink,
+  type AccPurchaseVatRecord,
   type AccVatChangeAuditEntry,
   type AccVatItemRule,
   type AccWasteSurplusEntry,
@@ -41,7 +46,11 @@ import {
   type PosInvoiceRecord,
   type PosPaymentEntry,
   type PosQuickItemConfig,
+  type PosShiftCashPayout,
   type PosShiftRecord,
+  type ReconciliationCheckStatus,
+  type ReconciliationReviewRecord,
+  type ReconciliationReviewStatus,
   type SamanCoaReferenceEntry,
   type VatItemStatus,
   type VatRuleTargetType,
@@ -50,9 +59,11 @@ import {
 import {
   approveAndPostVoucher,
   createOrUpdateJournalVoucher,
+  getPeriodControl,
   getTrialBalance,
   listAccounts,
   listExpenseVouchers,
+  listExternalAccountMappings,
   listJournalVouchers,
   listSubledgers,
   logAccountingAudit,
@@ -60,7 +71,9 @@ import {
   seedDefaultChartOfAccounts,
   upsertSubledger,
 } from './accountingRepo.ts';
+import { canApproveAccountingVouchers, isAdminUser } from '../shared/rbac.ts';
 import type { AccSubledgerType } from '../shared/accounting.ts';
+import type { PayrollItem, PayrollPeriod } from '../types.ts';
 import {
   getTaxSettings,
   listExternalPostLinks,
@@ -79,6 +92,9 @@ interface LocalOpsStore {
   posInvoices: PosInvoiceRecord[];
   posQuickItems: PosQuickItemConfig[];
   payrollSettlements: AccPayrollSettlementLink[];
+  payrollGlVouchers: AccPayrollGlVoucherLink[];
+  purchaseVat: AccPurchaseVatRecord[];
+  reconciliationReviews: ReconciliationReviewRecord[];
   seq: Map<string, number>;
 }
 
@@ -93,6 +109,9 @@ const localOps: LocalOpsStore = {
   posInvoices: [],
   posQuickItems: [],
   payrollSettlements: [],
+  payrollGlVouchers: [],
+  purchaseVat: [],
+  reconciliationReviews: [],
   seq: new Map<string, number>(),
 };
 
@@ -124,6 +143,7 @@ async function getOpsPool(branchId: string): Promise<{ pg: boolean; pool: Pool |
       '002_erp_accounting_core.sql',
       '003_erp_accounting_stage2.sql',
       '004_erp_operations_core.sql',
+      '005_erp_hardening_and_payroll_gl.sql',
     ];
     for (const file of migFiles) {
       const migPath = path.resolve(process.cwd(), 'db', 'migrations', file);
@@ -135,6 +155,94 @@ async function getOpsPool(branchId: string): Promise<{ pg: boolean; pool: Pool |
     initializedOpsBranches.add(branchId);
   }
   return { pg: true, pool };
+}
+
+const localFiscalPeriodBounds = new Map<
+  string,
+  { name?: string; startDate?: string | null; endDate?: string | null }
+>();
+
+export function setLocalFiscalPeriodBounds(
+  branchId: string,
+  periodId: string,
+  bounds: { name?: string; startDate?: string | null; endDate?: string | null }
+): void {
+  localFiscalPeriodBounds.set(`${branchId}::${periodId}`, bounds);
+}
+
+async function resolveFiscalPeriodBounds(
+  branchId: string,
+  periodId: string
+): Promise<{ name: string; startDate: string | null; endDate: string | null }> {
+  const localHit = localFiscalPeriodBounds.get(`${branchId}::${periodId}`);
+  if (localHit) {
+    return {
+      name: localHit.name || periodId,
+      startDate: localHit.startDate ? normalizeAccountingJalaliDate(localHit.startDate) : null,
+      endDate: localHit.endDate ? normalizeAccountingJalaliDate(localHit.endDate) : null,
+    };
+  }
+  if (isPostgresModeActive()) {
+    try {
+      const loaded = await loadCollectionsFromPg(
+        { id: 'erp-ops-period-check', username: 'system', role: 'admin', name: 'System' },
+        ['periods'],
+        branchId
+      );
+      const rawPeriods = loaded?.collections?.periods;
+      if (Array.isArray(rawPeriods)) {
+        const hit = rawPeriods.find((p: any) => String(p?.id) === String(periodId));
+        if (hit) {
+          return {
+            name: String(hit.name || periodId),
+            startDate: hit.startDate ? normalizeAccountingJalaliDate(String(hit.startDate)) : null,
+            endDate: hit.endDate ? normalizeAccountingJalaliDate(String(hit.endDate)) : null,
+          };
+        }
+      }
+    } catch {
+      // Fallback to AccPeriodControl checks below if periods collection cannot be loaded
+    }
+  }
+  return { name: periodId, startDate: null, endDate: null };
+}
+
+/**
+ * Strictly validates that a Jalali date is valid, that the fiscal period and target month are open,
+ * and that the date falls inside the active fiscal period's [startDate, endDate].
+ */
+export async function assertDateInActiveFiscalPeriod(
+  branchId: string,
+  periodId: string,
+  rawDate: string,
+  label = 'تاریخ سند'
+): Promise<string> {
+  const norm = normalizeAccountingJalaliDate(rawDate);
+  if (!norm) {
+    throw new Error(`${label} معتبر نیست (فرمت صحیح: YYYY/MM/DD).`);
+  }
+  const [pc, bounds] = await Promise.all([
+    getPeriodControl(branchId, periodId),
+    resolveFiscalPeriodBounds(branchId, periodId),
+  ]);
+  if (pc.isPeriodClosed) {
+    throw new Error(`دوره مالی «${bounds.name || periodId}» بسته شده است و ثبت عملیات جدید مجاز نیست.`);
+  }
+  const monthNum = Number(norm.split('/')[1] || 0);
+  if (monthNum >= 1 && monthNum <= 12 && Array.isArray(pc.lockedMonths) && pc.lockedMonths.includes(monthNum)) {
+    throw new Error(`ماه ${monthNum} در دوره مالی «${bounds.name || periodId}» قفل شده است؛ ثبت در این تاریخ مجاز نیست.`);
+  }
+  if (bounds.startDate && norm < bounds.startDate) {
+    throw new Error(
+      `${label} (${norm}) پیش از شروع دوره مالی فعال (${bounds.startDate} تا ${bounds.endDate || '—'}) است؛ ثبت مجاز نیست.`
+    );
+  }
+  if (bounds.endDate && norm > bounds.endDate) {
+    throw new Error(
+      `${label} (${norm}) پس از پایان دوره مالی فعال (${bounds.startDate || '—'} تا ${bounds.endDate}) است؛ ثبت مجاز نیست.`
+    );
+  }
+  return norm;
 }
 
 async function ensureAccountsForBranch(branchId: string, actor: AuthUserLike): Promise<AccAccount[]> {
@@ -518,41 +626,56 @@ export function resolveEffectiveVatRule(
   rules: AccVatItemRule[],
   productId: string,
   categoryId?: string | null,
-  isRawItem = false
+  isRawItem = false,
+  docDate?: string | null
 ): { vatStatus: VatItemStatus; specialRatePercent: number | null; isCreditableInput: boolean; source: string } {
-  const exactType: VatRuleTargetType = isRawItem ? 'item' : 'product';
-  const catType: VatRuleTargetType = isRawItem ? 'item_category' : 'product_category';
-  const exact = rules.find((r) => r.targetType === exactType && r.targetId === productId);
-  if (exact && exact.vatStatus !== 'unspecified') {
-    return {
-      vatStatus: exact.vatStatus,
-      specialRatePercent: exact.specialRatePercent,
-      isCreditableInput: exact.isCreditableInput,
-      source: `rule:${exactType}:${productId}`,
-    };
-  }
-  if (categoryId) {
-    const cat = rules.find((r) => r.targetType === catType && r.targetId === categoryId);
-    if (cat && cat.vatStatus !== 'unspecified') {
-      return {
-        vatStatus: cat.vatStatus,
-        specialRatePercent: cat.specialRatePercent,
-        isCreditableInput: cat.isCreditableInput,
-        source: `rule:${catType}:${categoryId}`,
-      };
-    }
-  }
+  const res = resolveEffectiveVatRuleByDate(
+    rules,
+    productId,
+    categoryId || undefined,
+    isRawItem,
+    docDate || undefined
+  );
   return {
-    vatStatus: 'unspecified',
-    specialRatePercent: null,
-    isCreditableInput: true,
-    source: 'unspecified',
+    vatStatus: res.vatStatus,
+    specialRatePercent: res.specialRatePercent,
+    isCreditableInput: res.isCreditableInput,
+    source: res.ruleId ? 'rule' : 'none',
   };
 }
 
 // ============================================================================
-// 2. SAMAN INDEPENDENT REFERENCE COA (PAGINATED)
+// 2. SAMAN INDEPENDENT REFERENCE COA (DIFF PREVIEW, HIERARCHY, MAPPING STATUS)
 // ============================================================================
+
+function buildSamanCoaKey(e: {
+  sourceTable: string;
+  goroohCode?: string;
+  kolCode?: string;
+  moinCode?: string;
+  tafsiliCode?: string;
+}): string {
+  return [
+    e.sourceTable,
+    (e.goroohCode || '').trim(),
+    (e.kolCode || '').trim(),
+    (e.moinCode || '').trim(),
+    (e.tafsiliCode || '').trim(),
+  ].join('|');
+}
+
+export function buildSamanMappingLookupKey(e: {
+  goroohCode?: string;
+  kolCode?: string;
+  moinCode?: string;
+  tafsiliCode?: string;
+}): string {
+  const g = (e.goroohCode || '').trim();
+  const k = (e.kolCode || '').trim();
+  const m = (e.moinCode || '').trim();
+  const t = (e.tafsiliCode || '').trim();
+  return [g && `G:${g}`, k && `K:${k}`, m && `M:${m}`, t && `T:${t}`].filter(Boolean).join('/');
+}
 
 export async function upsertSamanCoaReferenceBatch(
   branchId: string,
@@ -565,13 +688,100 @@ export async function upsertSamanCoaReferenceBatch(
     tafsiliCode?: string;
     title: string;
     parentCode?: string | null;
+    isActive?: boolean;
+    extraInfo?: Record<string, unknown>;
     rawPayload?: Record<string, unknown>;
-  }>
-): Promise<{ upserted: number }> {
+  }>,
+  options?: {
+    dryRun?: boolean;
+    sourceName?: string;
+    importBatchId?: string;
+    actor?: AuthUserLike;
+  }
+): Promise<{
+  dryRun: boolean;
+  importBatchId: string;
+  upserted: number;
+  addedCount: number;
+  updatedCount: number;
+  unchangedCount: number;
+  structuralChangeCount: number;
+  preview: Array<{
+    key: string;
+    sourceTable: string;
+    goroohCode: string;
+    kolCode: string;
+    moinCode: string;
+    tafsiliCode: string;
+    title: string;
+    previousTitle: string | null;
+    previousParentCode: string | null;
+    nextParentCode: string | null;
+    changeType: 'added' | 'title_changed' | 'structural_changed' | 'status_changed' | 'unchanged';
+  }>;
+}> {
   const inst = clampStr(installationId || 'default', 120);
+  const dryRun = Boolean(options?.dryRun);
+  const sourceName = clampStr(options?.sourceName || 'ورود دستی / Agent سامان', 160);
+  const importBatchId = clampStr(options?.importBatchId || genId('smbatch'), 80);
   const nowIso = new Date().toISOString();
   const { pg, pool } = await getOpsPool(branchId);
+
+  // Load current entries for accurate structural & title diff
+  const existingMap = new Map<string, SamanCoaReferenceEntry>();
+  if (!pg || !pool) {
+    for (const row of localOps.samanCoa.filter((x) => x.branchId === branchId && x.installationId === inst)) {
+      existingMap.set(buildSamanCoaKey(row), row);
+    }
+  } else {
+    const existingRes = await pool.query(
+      `SELECT id, branch_id, installation_id, source_table, gorooh_code, kol_code, moin_code,
+              tafsili_code, title, parent_code, COALESCE(is_active, TRUE) AS is_active,
+              source_name, import_batch_id, extra_info, synced_at
+       FROM saman_coa_reference
+       WHERE branch_id = $1 AND installation_id = $2`,
+      [branchId, inst]
+    );
+    for (const r of existingRes.rows) {
+      const mapped: SamanCoaReferenceEntry = {
+        id: r.id,
+        branchId: r.branch_id,
+        installationId: r.installation_id,
+        sourceTable: r.source_table,
+        goroohCode: r.gorooh_code || '',
+        kolCode: r.kol_code || '',
+        moinCode: r.moin_code || '',
+        tafsiliCode: r.tafsili_code || '',
+        title: r.title,
+        parentCode: r.parent_code || null,
+        isActive: r.is_active !== false,
+        sourceName: r.source_name || null,
+        importBatchId: r.import_batch_id || null,
+        extraInfo: r.extra_info && typeof r.extra_info === 'object' ? r.extra_info : {},
+        syncedAt: new Date(r.synced_at).toISOString(),
+      };
+      existingMap.set(buildSamanCoaKey(mapped), mapped);
+    }
+  }
+
+  let addedCount = 0;
+  let updatedCount = 0;
+  let unchangedCount = 0;
+  let structuralChangeCount = 0;
   let count = 0;
+  const preview: Array<{
+    key: string;
+    sourceTable: string;
+    goroohCode: string;
+    kolCode: string;
+    moinCode: string;
+    tafsiliCode: string;
+    title: string;
+    previousTitle: string | null;
+    previousParentCode: string | null;
+    nextParentCode: string | null;
+    changeType: 'added' | 'title_changed' | 'structural_changed' | 'status_changed' | 'unchanged';
+  }> = [];
 
   for (const e of entries) {
     const goroohCode = clampStr(e.goroohCode || '', 40);
@@ -580,6 +790,47 @@ export async function upsertSamanCoaReferenceBatch(
     const tafsiliCode = clampStr(e.tafsiliCode || '', 40);
     const title = clampStr(e.title || '', 240);
     if (!title) continue;
+    const parentCode = e.parentCode ? clampStr(e.parentCode, 80) : null;
+    const isActive = e.isActive !== false;
+    const key = buildSamanCoaKey({ sourceTable: e.sourceTable, goroohCode, kolCode, moinCode, tafsiliCode });
+    const prev = existingMap.get(key);
+
+    let changeType: 'added' | 'title_changed' | 'structural_changed' | 'status_changed' | 'unchanged' = 'added';
+    if (!prev) {
+      addedCount++;
+      changeType = 'added';
+    } else if ((prev.parentCode || null) !== parentCode) {
+      structuralChangeCount++;
+      updatedCount++;
+      changeType = 'structural_changed';
+    } else if (prev.title !== title) {
+      updatedCount++;
+      changeType = 'title_changed';
+    } else if ((prev.isActive !== false) !== isActive) {
+      updatedCount++;
+      changeType = 'status_changed';
+    } else {
+      unchangedCount++;
+      changeType = 'unchanged';
+    }
+
+    if (preview.length < 80 && changeType !== 'unchanged') {
+      preview.push({
+        key,
+        sourceTable: e.sourceTable,
+        goroohCode,
+        kolCode,
+        moinCode,
+        tafsiliCode,
+        title,
+        previousTitle: prev?.title ?? null,
+        previousParentCode: prev?.parentCode ?? null,
+        nextParentCode: parentCode,
+        changeType,
+      });
+    }
+
+    if (dryRun) continue;
 
     if (!pg || !pool) {
       const idx = localOps.samanCoa.findIndex(
@@ -602,7 +853,11 @@ export async function upsertSamanCoaReferenceBatch(
         moinCode,
         tafsiliCode,
         title,
-        parentCode: e.parentCode ? clampStr(e.parentCode, 80) : null,
+        parentCode,
+        isActive,
+        sourceName,
+        importBatchId,
+        extraInfo: e.extraInfo || {},
         syncedAt: nowIso,
       };
       if (idx >= 0) localOps.samanCoa[idx] = item;
@@ -612,11 +867,18 @@ export async function upsertSamanCoaReferenceBatch(
       await pool.query(
         `INSERT INTO saman_coa_reference (
            id, branch_id, installation_id, source_table, gorooh_code, kol_code, moin_code,
-           tafsili_code, title, parent_code, raw_payload, synced_at
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,NOW())
+           tafsili_code, title, parent_code, is_active, source_name, import_batch_id, extra_info,
+           raw_payload, synced_at
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::jsonb,$15::jsonb,NOW())
          ON CONFLICT (branch_id, installation_id, source_table, gorooh_code, kol_code, moin_code, tafsili_code)
-         DO UPDATE SET title = EXCLUDED.title, parent_code = EXCLUDED.parent_code,
-                       raw_payload = EXCLUDED.raw_payload, synced_at = NOW()`,
+         DO UPDATE SET title = EXCLUDED.title,
+                       parent_code = EXCLUDED.parent_code,
+                       is_active = EXCLUDED.is_active,
+                       source_name = EXCLUDED.source_name,
+                       import_batch_id = EXCLUDED.import_batch_id,
+                       extra_info = EXCLUDED.extra_info,
+                       raw_payload = EXCLUDED.raw_payload,
+                       synced_at = NOW()`,
         [
           genId('smcoa'),
           branchId,
@@ -627,14 +889,47 @@ export async function upsertSamanCoaReferenceBatch(
           moinCode,
           tafsiliCode,
           title,
-          e.parentCode ? clampStr(e.parentCode, 80) : null,
+          parentCode,
+          isActive,
+          sourceName,
+          importBatchId,
+          JSON.stringify(e.extraInfo || {}),
           JSON.stringify(e.rawPayload || {}),
         ]
       );
       count++;
     }
   }
-  return { upserted: count };
+
+  if (!dryRun && options?.actor) {
+    await logAccountingAudit({
+      branchId,
+      entityType: 'saman_coa_reference',
+      entityId: importBatchId,
+      action: 'import_saman_coa_reference',
+      actor: options.actor,
+      details: {
+        installationId: inst,
+        sourceName,
+        upserted: count,
+        addedCount,
+        updatedCount,
+        structuralChangeCount,
+        unchangedCount,
+      },
+    });
+  }
+
+  return {
+    dryRun,
+    importBatchId,
+    upserted: dryRun ? 0 : count,
+    addedCount,
+    updatedCount,
+    unchangedCount,
+    structuralChangeCount,
+    preview,
+  };
 }
 
 export async function listSamanCoaReference(
@@ -643,88 +938,175 @@ export async function listSamanCoaReference(
     sourceTable?: 'kol' | 'moin' | 'tafsili' | 'Accounts';
     goroohCode?: string;
     search?: string;
+    isActive?: boolean;
+    mappingStatus?: 'mapped' | 'unmapped';
     page?: number;
     pageSize?: number;
   }
-): Promise<{ items: SamanCoaReferenceEntry[]; total: number; page: number; pageSize: number; goroohList: string[] }> {
+): Promise<{
+  items: SamanCoaReferenceEntry[];
+  total: number;
+  page: number;
+  pageSize: number;
+  goroohList: string[];
+  lastSyncedAt: string | null;
+  lastSourceName: string | null;
+  stats: {
+    totalAll: number;
+    mappedCount: number;
+    unmappedCount: number;
+    byLevel: Record<string, number>;
+  };
+}> {
   const page = Math.max(1, Number(params?.page || 1));
   const pageSize = Math.max(10, Math.min(200, Number(params?.pageSize || 50)));
-  const { pg, pool } = await getOpsPool(branchId);
+  const [{ pg, pool }, mappings, erpAccounts] = await Promise.all([
+    getOpsPool(branchId),
+    listExternalAccountMappings(branchId, 'saman'),
+    listAccounts(branchId),
+  ]);
 
-  if (!pg || !pool) {
-    let rows = localOps.samanCoa.filter((x) => x.branchId === branchId);
-    const goroohList = Array.from(new Set(rows.map((x) => x.goroohCode).filter(Boolean))).sort();
-    if (params?.sourceTable) rows = rows.filter((x) => x.sourceTable === params.sourceTable);
-    if (params?.goroohCode) rows = rows.filter((x) => x.goroohCode === params.goroohCode);
-    if (params?.search) {
-      const q = params.search.trim().toLowerCase();
-      rows = rows.filter(
-        (x) =>
-          x.title.toLowerCase().includes(q) ||
-          x.kolCode.toLowerCase().includes(q) ||
-          x.moinCode.toLowerCase().includes(q) ||
-          x.tafsiliCode.toLowerCase().includes(q)
-      );
+  const erpAccMap = new Map(erpAccounts.map((a) => [a.id, a]));
+  const mappingByCode = new Map<string, { erpAccountId: string; erpCode: string; erpTitle: string }>();
+  for (const m of mappings) {
+    if (m.mappingStatus !== 'approved' || !m.erpAccountId) continue;
+    const acc = erpAccMap.get(m.erpAccountId);
+    if (!acc) continue;
+    const payload = { erpAccountId: acc.id, erpCode: acc.code, erpTitle: acc.title };
+    const canonical = buildSamanMappingLookupKey({
+      goroohCode: m.externalGroupCode || '',
+      kolCode: m.externalKolCode || '',
+      moinCode: m.externalMoinCode || '',
+      tafsiliCode: m.externalTafsiliCode || '',
+    });
+    if (canonical) mappingByCode.set(canonical, payload);
+    if (m.externalKolCode && m.externalMoinCode) {
+      const prefix = m.externalGroupCode ? `${m.externalGroupCode}:` : '';
+      mappingByCode.set(`${prefix}${m.externalKolCode}-${m.externalMoinCode}`, payload);
+      mappingByCode.set(`${m.externalKolCode}-${m.externalMoinCode}`, payload);
     }
-    const total = rows.length;
-    const items = rows.slice((page - 1) * pageSize, page * pageSize);
-    return { items, total, page, pageSize, goroohList };
+    if (m.externalTafsiliCode) {
+      mappingByCode.set(m.externalTafsiliCode.trim(), payload);
+    } else if (m.externalMoinCode) {
+      mappingByCode.set(m.externalMoinCode.trim(), payload);
+    } else if (m.externalKolCode) {
+      mappingByCode.set(m.externalKolCode.trim(), payload);
+    }
   }
 
-  const conds: string[] = ['branch_id = $1'];
-  const vals: unknown[] = [branchId];
-  if (params?.sourceTable) {
-    vals.push(params.sourceTable);
-    conds.push(`source_table = $${vals.length}`);
+  const enrichEntry = (row: SamanCoaReferenceEntry): SamanCoaReferenceEntry => {
+    const candidateKeys = [
+      buildSamanMappingLookupKey(row),
+      row.moinCode && row.kolCode ? `${row.goroohCode ? `${row.goroohCode}:` : ''}${row.kolCode}-${row.moinCode}` : '',
+      row.tafsiliCode ? `${row.goroohCode ? `${row.goroohCode}:` : ''}${row.tafsiliCode}` : '',
+      row.moinCode || '',
+      row.kolCode || '',
+      row.tafsiliCode || '',
+    ].filter(Boolean);
+    let hit: { erpAccountId: string; erpCode: string; erpTitle: string } | undefined;
+    for (const k of candidateKeys) {
+      hit = mappingByCode.get(k);
+      if (hit) break;
+    }
+    return {
+      ...row,
+      isActive: row.isActive !== false,
+      mappedErpAccountId: hit?.erpAccountId ?? null,
+      mappedErpAccountCode: hit?.erpCode ?? null,
+      mappedErpAccountTitle: hit?.erpTitle ?? null,
+      mappingStatus: hit ? 'mapped' : 'unmapped',
+    };
+  };
+
+  let allRows: SamanCoaReferenceEntry[] = [];
+  if (!pg || !pool) {
+    allRows = localOps.samanCoa.filter((x) => x.branchId === branchId).map(enrichEntry);
+  } else {
+    const rowsRes = await pool.query(
+      `SELECT id, branch_id, installation_id, source_table, gorooh_code, kol_code, moin_code,
+              tafsili_code, title, parent_code, COALESCE(is_active, TRUE) AS is_active,
+              source_name, import_batch_id, extra_info, synced_at
+       FROM saman_coa_reference
+       WHERE branch_id = $1
+       ORDER BY gorooh_code ASC, source_table ASC, kol_code ASC, moin_code ASC, tafsili_code ASC`,
+      [branchId]
+    );
+    allRows = rowsRes.rows.map((r: any) =>
+      enrichEntry({
+        id: r.id,
+        branchId: r.branch_id,
+        installationId: r.installation_id,
+        sourceTable: r.source_table,
+        goroohCode: r.gorooh_code || '',
+        kolCode: r.kol_code || '',
+        moinCode: r.moin_code || '',
+        tafsiliCode: r.tafsili_code || '',
+        title: r.title,
+        parentCode: r.parent_code || null,
+        isActive: r.is_active !== false,
+        sourceName: r.source_name || null,
+        importBatchId: r.import_batch_id || null,
+        extraInfo: r.extra_info && typeof r.extra_info === 'object' ? r.extra_info : {},
+        syncedAt: new Date(r.synced_at).toISOString(),
+      })
+    );
   }
-  if (params?.goroohCode) {
-    vals.push(params.goroohCode);
-    conds.push(`gorooh_code = $${vals.length}`);
+
+  const goroohList = Array.from(new Set(allRows.map((x) => x.goroohCode).filter(Boolean))).sort();
+  let lastSyncedAt: string | null = null;
+  let lastSourceName: string | null = null;
+  const byLevel: Record<string, number> = { kol: 0, moin: 0, tafsili: 0, Accounts: 0 };
+  let mappedCount = 0;
+  for (const r of allRows) {
+    byLevel[r.sourceTable] = (byLevel[r.sourceTable] || 0) + 1;
+    if (r.mappingStatus === 'mapped') mappedCount++;
+    if (!lastSyncedAt || r.syncedAt > lastSyncedAt) {
+      lastSyncedAt = r.syncedAt;
+      lastSourceName = r.sourceName || null;
+    }
   }
+
+  let filtered = allRows;
+  if (params?.sourceTable) filtered = filtered.filter((x) => x.sourceTable === params.sourceTable);
+  if (params?.goroohCode) filtered = filtered.filter((x) => x.goroohCode === params.goroohCode);
+  if (params?.isActive !== undefined) filtered = filtered.filter((x) => (x.isActive !== false) === params.isActive);
+  if (params?.mappingStatus) filtered = filtered.filter((x) => x.mappingStatus === params.mappingStatus);
   if (params?.search) {
-    vals.push(`%${params.search.trim()}%`);
-    const p = vals.length;
-    conds.push(`(title ILIKE $${p} OR kol_code ILIKE $${p} OR moin_code ILIKE $${p} OR tafsili_code ILIKE $${p})`);
+    const q = params.search.trim().toLowerCase();
+    filtered = filtered.filter(
+      (x) =>
+        x.title.toLowerCase().includes(q) ||
+        x.kolCode.toLowerCase().includes(q) ||
+        x.moinCode.toLowerCase().includes(q) ||
+        x.tafsiliCode.toLowerCase().includes(q) ||
+        x.goroohCode.toLowerCase().includes(q) ||
+        (x.mappedErpAccountCode || '').toLowerCase().includes(q) ||
+        (x.mappedErpAccountTitle || '').toLowerCase().includes(q)
+    );
   }
-  const where = conds.join(' AND ');
-  const countRes = await pool.query(`SELECT COUNT(*)::int AS cnt FROM saman_coa_reference WHERE ${where}`, vals);
-  const total = Number(countRes.rows[0]?.cnt || 0);
 
-  const goroohRes = await pool.query(
-    `SELECT DISTINCT gorooh_code FROM saman_coa_reference WHERE branch_id = $1 AND gorooh_code <> '' ORDER BY gorooh_code ASC`,
-    [branchId]
-  );
-  const goroohList = goroohRes.rows.map((r: any) => String(r.gorooh_code));
+  const total = filtered.length;
+  const items = filtered.slice((page - 1) * pageSize, page * pageSize);
 
-  vals.push(pageSize, (page - 1) * pageSize);
-  const rowsRes = await pool.query(
-    `SELECT id, branch_id, installation_id, source_table, gorooh_code, kol_code, moin_code,
-            tafsili_code, title, parent_code, synced_at
-     FROM saman_coa_reference
-     WHERE ${where}
-     ORDER BY gorooh_code ASC, source_table ASC, kol_code ASC, moin_code ASC, tafsili_code ASC
-     LIMIT $${vals.length - 1} OFFSET $${vals.length}`,
-    vals
-  );
-  const items: SamanCoaReferenceEntry[] = rowsRes.rows.map((r: any) => ({
-    id: r.id,
-    branchId: r.branch_id,
-    installationId: r.installation_id,
-    sourceTable: r.source_table,
-    goroohCode: r.gorooh_code || '',
-    kolCode: r.kol_code || '',
-    moinCode: r.moin_code || '',
-    tafsiliCode: r.tafsili_code || '',
-    title: r.title,
-    parentCode: r.parent_code || null,
-    syncedAt: new Date(r.synced_at).toISOString(),
-  }));
-
-  return { items, total, page, pageSize, goroohList };
+  return {
+    items,
+    total,
+    page,
+    pageSize,
+    goroohList,
+    lastSyncedAt,
+    lastSourceName,
+    stats: {
+      totalAll: allRows.length,
+      mappedCount,
+      unmappedCount: allRows.length - mappedCount,
+      byLevel,
+    },
+  };
 }
 
 // ============================================================================
-// 3. PAYROLL SETTLEMENT LINKS & TREASURY RECONCILIATION (ZERO DOUBLE-COUNTING)
+// 3. PAYROLL SETTLEMENT LINKS & DETAILED PER-EMPLOYEE PAYROLL GL VOUCHERS
 // ============================================================================
 
 export async function listPayrollSettlementLinks(
@@ -784,7 +1166,6 @@ export async function listPayrollSettlementLinks(
 /**
  * Posts a payroll liability settlement (Dr Payroll/Tax/Insurance Payable, Cr Cash/Bank).
  * NEVER posts salary expense on payment (eliminates double-counting with payroll accrual).
- * Never exposes sensitive personal data in public GL descriptions.
  */
 export async function recordPayrollSettlementLink(
   branchId: string,
@@ -800,7 +1181,7 @@ export async function recordPayrollSettlementLink(
     settlementCategory: PayrollSettlementCategory;
     amountRial: number;
     paymentDate: string;
-    paymentAccountId?: string | null; // Bank/Cash GL account
+    paymentAccountId?: string | null;
     liabilityAccountId?: string | null;
     notes?: string | null;
     sourceKey?: string;
@@ -809,8 +1190,12 @@ export async function recordPayrollSettlementLink(
 ): Promise<{ link: AccPayrollSettlementLink; alreadyExisted: boolean }> {
   const amount = roundRial(payload.amountRial);
   if (amount <= 0) throw new Error('مبلغ پرداخت/تسویه حقوق باید بزرگ‌تر از صفر ریال باشد.');
-  const payDate = normalizeAccountingJalaliDate(payload.paymentDate);
-  if (!payDate) throw new Error('تاریخ پرداخت معتبر الزامی است.');
+  const payDate = await assertDateInActiveFiscalPeriod(
+    branchId,
+    periodId,
+    payload.paymentDate,
+    'تاریخ پرداخت/تسویه حقوق'
+  );
 
   const sourceKey =
     payload.sourceKey ||
@@ -833,7 +1218,9 @@ export async function recordPayrollSettlementLink(
   } else if (payload.settlementCategory === 'insurance') {
     debitAcc = findAccountByCodeOrId(
       accounts,
-      payload.liabilityAccountId || taxSettings.workerInsurancePayableAccountId || taxSettings.employerInsurancePayableAccountId,
+      payload.liabilityAccountId ||
+        taxSettings.workerInsurancePayableAccountId ||
+        taxSettings.employerInsurancePayableAccountId,
       ['3202', '3203', '3201']
     );
   } else if (payload.settlementCategory === 'advance' || payload.settlementCategory === 'loan') {
@@ -847,9 +1234,29 @@ export async function recordPayrollSettlementLink(
     throw new Error('حساب بدهی حقوق/مالیات/بیمه یا حساب بانک/صندوق برای ثبت سند پرداخت در کدینگ یافت نشد.');
   }
 
-  const debitSubId = debitAcc.requiresSubledger
-    ? await ensureAutoSubledger(branchId, 'personnel', `PR-${payload.payrollYear}-${payload.payrollMonth}`, `پرسنل ${payload.payrollYear}/${payload.payrollMonth}`, actor)
-    : null;
+  let debitSubId: string | null = null;
+  if (payload.settlementCategory === 'salary' && payload.employeeCode) {
+    debitSubId = await ensureAutoSubledger(
+      branchId,
+      'personnel',
+      `EMP-${clampStr(payload.employeeCode, 30)}`,
+      payload.employeeName ? `پرسنل ${clampStr(payload.employeeName, 100)}` : `پرسنل ${payload.employeeCode}`,
+      actor
+    );
+  } else if (payload.settlementCategory === 'insurance') {
+    debitSubId = await ensureAutoSubledger(branchId, 'other', 'ORG-SSO', 'سازمان تأمین اجتماعی', actor);
+  } else if (payload.settlementCategory === 'tax') {
+    debitSubId = await ensureAutoSubledger(branchId, 'other', 'ORG-TAX', 'سازمان امور مالیاتی (مالیات حقوق)', actor);
+  } else if (debitAcc.requiresSubledger) {
+    debitSubId = await ensureAutoSubledger(
+      branchId,
+      'personnel',
+      `PR-${payload.payrollYear}-${payload.payrollMonth}`,
+      `پرسنل ${payload.payrollYear}/${payload.payrollMonth}`,
+      actor
+    );
+  }
+
   const creditSubId = creditAcc.requiresSubledger
     ? await ensureAutoSubledger(
         branchId,
@@ -860,7 +1267,6 @@ export async function recordPayrollSettlementLink(
       )
     : null;
 
-  // Keep GL description free of PII (use payroll period + category + optional employee code only)
   const codeSuffix = payload.employeeCode ? ` — کد پرسنلی ${clampStr(payload.employeeCode, 30)}` : '';
   const voucherDesc = `تسویه تعهدات پرسنلی (${payload.settlementCategory}) ماه ${payload.payrollYear}/${payload.payrollMonth}${codeSuffix}`;
 
@@ -950,6 +1356,544 @@ export async function recordPayrollSettlementLink(
   return { link, alreadyExisted: false };
 }
 
+export async function listPayrollGlVouchers(
+  branchId: string,
+  periodId: string
+): Promise<AccPayrollGlVoucherLink[]> {
+  const { pg, pool } = await getOpsPool(branchId);
+  if (!pg || !pool) {
+    return localOps.payrollGlVouchers.filter((x) => x.branchId === branchId && x.periodId === periodId);
+  }
+  const res = await pool.query(
+    `SELECT id, branch_id, period_id, payroll_period_id, payroll_year, payroll_month,
+            voucher_date, journal_voucher_id, journal_voucher_no, status, employee_count,
+            total_gross_rial, total_employer_insurance_rial, total_worker_insurance_rial,
+            total_tax_rial, total_other_deductions_rial, total_net_payable_rial,
+            reversal_voucher_id, reversal_voucher_no, reversal_reason, reversed_by, reversed_at,
+            created_by, created_at
+     FROM acc_payroll_gl_vouchers
+     WHERE branch_id = $1 AND period_id = $2
+     ORDER BY created_at DESC`,
+    [branchId, periodId]
+  );
+  return res.rows.map((r: any) => ({
+    id: r.id,
+    branchId: r.branch_id,
+    periodId: r.period_id,
+    payrollPeriodId: r.payroll_period_id,
+    payrollYear: Number(r.payroll_year || 0),
+    payrollMonth: Number(r.payroll_month || 0),
+    voucherDate: r.voucher_date,
+    journalVoucherId: r.journal_voucher_id,
+    journalVoucherNo: r.journal_voucher_no,
+    status: r.status,
+    employeeCount: Number(r.employee_count || 0),
+    totalGrossRial: roundRial(r.total_gross_rial),
+    totalEmployerInsuranceRial: roundRial(r.total_employer_insurance_rial),
+    totalWorkerInsuranceRial: roundRial(r.total_worker_insurance_rial),
+    totalTaxRial: roundRial(r.total_tax_rial),
+    totalOtherDeductionsRial: roundRial(r.total_other_deductions_rial),
+    totalNetPayableRial: roundRial(r.total_net_payable_rial),
+    reversalVoucherId: r.reversal_voucher_id || null,
+    reversalVoucherNo: r.reversal_voucher_no || null,
+    reversalReason: r.reversal_reason || null,
+    reversedBy: r.reversed_by || null,
+    reversedAt: r.reversed_at ? new Date(r.reversed_at).toISOString() : null,
+    createdBy: r.created_by,
+    createdAt: new Date(r.created_at).toISOString(),
+  }));
+}
+
+export interface DetailedPayrollGlPreviewLine {
+  side: 'debit' | 'credit';
+  category:
+    | 'salary_expense'
+    | 'employer_insurance_expense'
+    | 'employee_net_payable'
+    | 'social_security_payable'
+    | 'payroll_tax_payable'
+    | 'other_deductions_payable';
+  accountId: string | null;
+  accountCode: string;
+  accountTitle: string;
+  subledgerCode: string | null;
+  subledgerTitle: string | null;
+  employeeCode?: string | null;
+  employeeName?: string | null;
+  amountRial: number;
+  description: string;
+}
+
+export interface DetailedPayrollGlPreviewResult {
+  canPost: boolean;
+  blockers: string[];
+  warnings: string[];
+  missingAccounts: string[];
+  alreadyPostedVoucher: AccPayrollGlVoucherLink | null;
+  voucherDate: string;
+  payrollPeriodId: string;
+  payrollYear: number;
+  payrollMonth: number;
+  employeeCount: number;
+  summary: ReturnType<typeof computeRealPayrollAccrualSummary>;
+  lines: DetailedPayrollGlPreviewLine[];
+  totalDebit: number;
+  totalCredit: number;
+}
+
+export async function previewDetailedPayrollGl(
+  branchId: string,
+  periodId: string,
+  payload: {
+    payrollPeriod: PayrollPeriod;
+    payrollItems: PayrollItem[];
+    voucherDate?: string;
+    salaryExpenseAccountId?: string | null;
+    employerInsuranceExpenseAccountId?: string | null;
+    payrollPayableAccountId?: string | null;
+    insurancePayableAccountId?: string | null;
+    taxPayableAccountId?: string | null;
+    otherDeductionsPayableAccountId?: string | null;
+  },
+  actor: AuthUserLike
+): Promise<DetailedPayrollGlPreviewResult> {
+  const blockers: string[] = [];
+  const warnings: string[] = [];
+  const missingAccounts: string[] = [];
+
+  if (!payload?.payrollPeriod) {
+    throw new Error('اطلاعات دوره حقوق برای پیش‌نمایش سند حسابداری ارسال نشده است.');
+  }
+  const summary = computeRealPayrollAccrualSummary(payload.payrollPeriod, payload.payrollItems || []);
+  if (summary.blockReasons.length > 0) blockers.push(...summary.blockReasons);
+
+  const defaultDate =
+    payload.voucherDate ||
+    `${payload.payrollPeriod.year}/${String(payload.payrollPeriod.month).padStart(2, '0')}/29`;
+  let voucherDate = normalizeAccountingJalaliDate(defaultDate);
+  try {
+    voucherDate = await assertDateInActiveFiscalPeriod(
+      branchId,
+      periodId,
+      defaultDate,
+      'تاریخ سند حسابداری حقوق'
+    );
+  } catch (err: any) {
+    blockers.push(err?.message || 'تاریخ سند حقوق خارج از دوره مالی فعال است.');
+  }
+
+  const [existingLinks, accounts, taxSettings] = await Promise.all([
+    listPayrollGlVouchers(branchId, periodId),
+    ensureAccountsForBranch(branchId, actor),
+    getTaxSettings(branchId, periodId),
+  ]);
+
+  const activeLink =
+    existingLinks.find((l) => l.payrollPeriodId === payload.payrollPeriod.id && l.status === 'posted') || null;
+  if (activeLink) {
+    blockers.push(
+      `برای این لیست حقوق (${payload.payrollPeriod.year}/${String(payload.payrollPeriod.month).padStart(2, '0')}) قبلاً سند قطعی شماره ${activeLink.journalVoucherNo} صادر شده است؛ برای صدور مجدد ابتدا باید سند قبلی با علت مستند برگشت داده شود.`
+    );
+  }
+
+  const salaryExpAcc = findAccountByCodeOrId(accounts, payload.salaryExpenseAccountId, ['7101']);
+  const empInsExpAcc = findAccountByCodeOrId(accounts, payload.employerInsuranceExpenseAccountId, ['7102', '7101']);
+  const payrollPayAcc = findAccountByCodeOrId(accounts, payload.payrollPayableAccountId, ['3201']);
+  const insPayAcc = findAccountByCodeOrId(
+    accounts,
+    payload.insurancePayableAccountId ||
+      taxSettings.workerInsurancePayableAccountId ||
+      taxSettings.employerInsurancePayableAccountId,
+    ['3202']
+  );
+  const taxPayAcc = findAccountByCodeOrId(
+    accounts,
+    payload.taxPayableAccountId || taxSettings.payrollTaxAccountId,
+    ['3203']
+  );
+  const otherDedAcc = findAccountByCodeOrId(accounts, payload.otherDeductionsPayableAccountId, ['3205', '3201']);
+
+  if (!salaryExpAcc) missingAccounts.push('حساب هزینه حقوق و دستمزد (پیشنهادی 7101)');
+  if (summary.employerInsurance23 > 0 && !empInsExpAcc) {
+    missingAccounts.push('حساب هزینه بیمه سهم کارفرما ۲۳٪ (پیشنهادی 7102 یا 7101)');
+  }
+  if (summary.netPayable > 0 && !payrollPayAcc) {
+    missingAccounts.push('حساب حقوق و دستمزد پرداختنی (پیشنهادی 3201)');
+  }
+  if (summary.workerInsurance7 + summary.employerInsurance23 > 0 && !insPayAcc) {
+    missingAccounts.push('حساب بیمه تأمین اجتماعی پرداختنی (پیشنهادی 3202)');
+  }
+  if (summary.payrollTax > 0 && !taxPayAcc) {
+    missingAccounts.push('حساب مالیات حقوق پرداختنی (پیشنهادی 3203)');
+  }
+  if (summary.otherDeductions > 0 && !otherDedAcc) {
+    missingAccounts.push('حساب سایر کسورات پرداختنی/مساعده و وام (پیشنهادی 3205 یا 3201)');
+  }
+  if (missingAccounts.length > 0) {
+    blockers.push(`حساب‌های الزامی زیر در کدینگ فعال نیستند یا نگاشت نشده‌اند: ${missingAccounts.join('، ')}`);
+  }
+
+  const periodLabel = `${payload.payrollPeriod.year}/${String(payload.payrollPeriod.month).padStart(2, '0')}`;
+  const lines: DetailedPayrollGlPreviewLine[] = [];
+
+  if (summary.grossTotal > 0) {
+    lines.push({
+      side: 'debit',
+      category: 'salary_expense',
+      accountId: salaryExpAcc?.id || null,
+      accountCode: salaryExpAcc?.code || '7101',
+      accountTitle: salaryExpAcc?.title || 'هزینه حقوق و دستمزد',
+      subledgerCode: null,
+      subledgerTitle: null,
+      amountRial: summary.grossTotal,
+      description: `هزینه حقوق و مزایای تاییدشده ماه ${periodLabel} (${summary.employeeCount} نفر)`,
+    });
+  }
+
+  if (summary.employerInsurance23 > 0) {
+    lines.push({
+      side: 'debit',
+      category: 'employer_insurance_expense',
+      accountId: empInsExpAcc?.id || null,
+      accountCode: empInsExpAcc?.code || '7102',
+      accountTitle: empInsExpAcc?.title || 'هزینه بیمه سهم کارفرما',
+      subledgerCode: null,
+      subledgerTitle: null,
+      amountRial: summary.employerInsurance23,
+      description: `هزینه بیمه سهم کارفرما (۲۳٪) ماه ${periodLabel}`,
+    });
+  }
+
+  // Per-employee net payable credit lines with dedicated personnel subledger
+  for (const emp of summary.employeeLines) {
+    if (emp.netPayable <= 0) continue;
+    const empCodeClean = clampStr(emp.employeeCode || emp.employeeId, 30);
+    lines.push({
+      side: 'credit',
+      category: 'employee_net_payable',
+      accountId: payrollPayAcc?.id || null,
+      accountCode: payrollPayAcc?.code || '3201',
+      accountTitle: payrollPayAcc?.title || 'حقوق و دستمزد پرداختنی',
+      subledgerCode: `EMP-${empCodeClean}`,
+      subledgerTitle: `پرسنل ${emp.employeeName} (${empCodeClean})`,
+      employeeCode: empCodeClean,
+      employeeName: emp.employeeName,
+      amountRial: emp.netPayable,
+      description: `خالص حقوق پرداختنی ${emp.employeeName} (کد ${empCodeClean}) — ماه ${periodLabel}`,
+    });
+  }
+
+  const totalInsurance = summary.workerInsurance7 + summary.employerInsurance23;
+  if (totalInsurance > 0) {
+    lines.push({
+      side: 'credit',
+      category: 'social_security_payable',
+      accountId: insPayAcc?.id || null,
+      accountCode: insPayAcc?.code || '3202',
+      accountTitle: insPayAcc?.title || 'بیمه تأمین اجتماعی پرداختنی',
+      subledgerCode: 'ORG-SSO',
+      subledgerTitle: 'سازمان تأمین اجتماعی',
+      amountRial: totalInsurance,
+      description: `بیمه تأمین اجتماعی پرداختنی (۷٪ کارگر: ${summary.workerInsurance7.toLocaleString('en-US')} + ۲۳٪ کارفرما: ${summary.employerInsurance23.toLocaleString('en-US')}) — ماه ${periodLabel}`,
+    });
+  }
+
+  if (summary.payrollTax > 0) {
+    lines.push({
+      side: 'credit',
+      category: 'payroll_tax_payable',
+      accountId: taxPayAcc?.id || null,
+      accountCode: taxPayAcc?.code || '3203',
+      accountTitle: taxPayAcc?.title || 'مالیات حقوق پرداختنی',
+      subledgerCode: 'ORG-TAX',
+      subledgerTitle: 'سازمان امور مالیاتی (مالیات حقوق)',
+      amountRial: summary.payrollTax,
+      description: `مالیات حقوق تکلیفی پرداختنی — ماه ${periodLabel}`,
+    });
+  }
+
+  if (summary.otherDeductions > 0) {
+    lines.push({
+      side: 'credit',
+      category: 'other_deductions_payable',
+      accountId: otherDedAcc?.id || null,
+      accountCode: otherDedAcc?.code || '3205',
+      accountTitle: otherDedAcc?.title || 'سایر کسورات حقوقی (وام/مساعده/سایر)',
+      subledgerCode: `PR-DED-${payload.payrollPeriod.year}-${payload.payrollPeriod.month}`,
+      subledgerTitle: `سایر کسورات حقوق ${periodLabel}`,
+      amountRial: summary.otherDeductions,
+      description: `سایر کسورات صریح لیست حقوق (مساعده/وام/سایر) — ماه ${periodLabel}`,
+    });
+  }
+
+  const totalDebit = lines.filter((l) => l.side === 'debit').reduce((s, l) => s + l.amountRial, 0);
+  const totalCredit = lines.filter((l) => l.side === 'credit').reduce((s, l) => s + l.amountRial, 0);
+  if (totalDebit !== totalCredit) {
+    blockers.push(
+      `سند حقوق تراز نیست (بدهکار: ${totalDebit.toLocaleString('en-US')} ≠ بستانکار: ${totalCredit.toLocaleString('en-US')})؛ صدور سند تا رفع مغایرت متوقف شد.`
+    );
+  }
+  if (totalDebit <= 0) {
+    blockers.push('مبلغ کل سند حقوق صفر است و قابل صدور نیست.');
+  }
+
+  return {
+    canPost: blockers.length === 0,
+    blockers,
+    warnings,
+    missingAccounts,
+    alreadyPostedVoucher: activeLink,
+    voucherDate,
+    payrollPeriodId: payload.payrollPeriod.id,
+    payrollYear: payload.payrollPeriod.year,
+    payrollMonth: payload.payrollPeriod.month,
+    employeeCount: summary.employeeCount,
+    summary,
+    lines,
+    totalDebit,
+    totalCredit,
+  };
+}
+
+export async function postDetailedPayrollGl(
+  branchId: string,
+  periodId: string,
+  payload: {
+    payrollPeriod: PayrollPeriod;
+    payrollItems: PayrollItem[];
+    voucherDate?: string;
+    salaryExpenseAccountId?: string | null;
+    employerInsuranceExpenseAccountId?: string | null;
+    payrollPayableAccountId?: string | null;
+    insurancePayableAccountId?: string | null;
+    taxPayableAccountId?: string | null;
+    otherDeductionsPayableAccountId?: string | null;
+  },
+  actor: AuthUserLike
+): Promise<{ link: AccPayrollGlVoucherLink; preview: DetailedPayrollGlPreviewResult }> {
+  const preview = await previewDetailedPayrollGl(branchId, periodId, payload, actor);
+  if (!preview.canPost) {
+    throw new Error(preview.blockers[0] || 'شرایط صدور سند حسابداری حقوق برقرار نیست.');
+  }
+
+  // Ensure subledgers for every line that has subledgerCode
+  const voucherLines: Array<{
+    accountId: string;
+    subledgerId?: string | null;
+    debit: number;
+    credit: number;
+    description: string;
+  }> = [];
+
+  for (const ln of preview.lines) {
+    if (!ln.accountId) {
+      throw new Error(`حساب کل برای ردیف «${ln.description}» مشخص نیست.`);
+    }
+    let subledgerId: string | null = null;
+    if (ln.subledgerCode && ln.subledgerTitle) {
+      const subType: AccSubledgerType = ln.category === 'employee_net_payable' ? 'personnel' : 'other';
+      subledgerId = await ensureAutoSubledger(branchId, subType, ln.subledgerCode, ln.subledgerTitle, actor);
+    }
+    voucherLines.push({
+      accountId: ln.accountId,
+      subledgerId,
+      debit: ln.side === 'debit' ? ln.amountRial : 0,
+      credit: ln.side === 'credit' ? ln.amountRial : 0,
+      description: ln.description,
+    });
+  }
+
+  const periodLabel = `${preview.payrollYear}/${String(preview.payrollMonth).padStart(2, '0')}`;
+  const revSeq = (await listPayrollGlVouchers(branchId, periodId)).filter(
+    (x) => x.payrollPeriodId === preview.payrollPeriodId
+  ).length;
+  const sourceKey = `payroll_gl_detailed:${preview.payrollPeriodId}:v${revSeq + 1}`;
+
+  const { voucher } = await createOrUpdateJournalVoucher(
+    branchId,
+    periodId,
+    {
+      voucherDate: preview.voucherDate,
+      effectiveDate: preview.voucherDate,
+      voucherType: 'normal',
+      description: `سند تفصیلی حقوق و دستمزد تاییدشده ماه ${periodLabel} (${preview.employeeCount} پرسنل)`,
+      referenceNo: `PAY-${preview.payrollYear}-${String(preview.payrollMonth).padStart(2, '0')}`,
+      sourceSystem: 'erp',
+      sourceType: 'payroll_accrual_detailed',
+      sourceDocumentId: preview.payrollPeriodId,
+      sourceKey,
+      lines: voucherLines,
+    },
+    actor
+  );
+
+  const posted = await approveAndPostVoucher(branchId, periodId, voucher.id, actor, {
+    allowSameUserSystemPost: true,
+  });
+
+  const nowIso = new Date().toISOString();
+  const link: AccPayrollGlVoucherLink = {
+    id: genId('prgl'),
+    branchId,
+    periodId,
+    payrollPeriodId: preview.payrollPeriodId,
+    payrollYear: preview.payrollYear,
+    payrollMonth: preview.payrollMonth,
+    voucherDate: preview.voucherDate,
+    journalVoucherId: posted.id,
+    journalVoucherNo: String(posted.voucherNo),
+    status: 'posted',
+    employeeCount: preview.employeeCount,
+    totalGrossRial: preview.summary.grossTotal,
+    totalEmployerInsuranceRial: preview.summary.employerInsurance23,
+    totalWorkerInsuranceRial: preview.summary.workerInsurance7,
+    totalTaxRial: preview.summary.payrollTax,
+    totalOtherDeductionsRial: preview.summary.otherDeductions,
+    totalNetPayableRial: preview.summary.netPayable,
+    reversalVoucherId: null,
+    reversalVoucherNo: null,
+    reversalReason: null,
+    reversedBy: null,
+    reversedAt: null,
+    createdBy: actorName(actor),
+    createdAt: nowIso,
+  };
+
+  const { pg, pool } = await getOpsPool(branchId);
+  if (!pg || !pool) {
+    localOps.payrollGlVouchers.unshift(link);
+  } else {
+    await pool.query(
+      `INSERT INTO acc_payroll_gl_vouchers (
+         id, branch_id, period_id, payroll_period_id, payroll_year, payroll_month,
+         voucher_date, journal_voucher_id, journal_voucher_no, status, employee_count,
+         total_gross_rial, total_employer_insurance_rial, total_worker_insurance_rial,
+         total_tax_rial, total_other_deductions_rial, total_net_payable_rial,
+         created_by, created_at
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'posted',$10,$11,$12,$13,$14,$15,$16,$17,NOW())`,
+      [
+        link.id,
+        branchId,
+        periodId,
+        link.payrollPeriodId,
+        link.payrollYear,
+        link.payrollMonth,
+        link.voucherDate,
+        link.journalVoucherId,
+        link.journalVoucherNo,
+        link.employeeCount,
+        link.totalGrossRial,
+        link.totalEmployerInsuranceRial,
+        link.totalWorkerInsuranceRial,
+        link.totalTaxRial,
+        link.totalOtherDeductionsRial,
+        link.totalNetPayableRial,
+        link.createdBy,
+      ]
+    );
+  }
+
+  await logAccountingAudit({
+    branchId,
+    periodId,
+    entityType: 'payroll_gl_voucher',
+    entityId: link.id,
+    action: 'post_detailed_payroll_gl',
+    actor,
+    details: {
+      payrollPeriodId: link.payrollPeriodId,
+      voucherNo: link.journalVoucherNo,
+      employeeCount: link.employeeCount,
+      totalGrossRial: link.totalGrossRial,
+      totalNetPayableRial: link.totalNetPayableRial,
+    },
+  });
+
+  return { link, preview };
+}
+
+export async function reverseDetailedPayrollGl(
+  branchId: string,
+  periodId: string,
+  linkId: string,
+  payload: { reason: string; reversalDate?: string },
+  actor: AuthUserLike
+): Promise<AccPayrollGlVoucherLink> {
+  const reason = clampStr(payload.reason, 400);
+  if (!reason) throw new Error('ثبت علت برگشت سند حسابداری حقوق الزامی است.');
+
+  const all = await listPayrollGlVouchers(branchId, periodId);
+  const target = all.find((x) => x.id === linkId);
+  if (!target) throw new Error('رکورد سند حسابداری حقوق یافت نشد.');
+  if (target.status === 'reversed') return target;
+
+  const revDate = await assertDateInActiveFiscalPeriod(
+    branchId,
+    periodId,
+    payload.reversalDate || target.voucherDate,
+    'تاریخ سند برگشتی حقوق'
+  );
+
+  const { reversal: reversed } = await reversePostedVoucher(
+    branchId,
+    periodId,
+    target.journalVoucherId,
+    `برگشت سند حقوق ماه ${target.payrollYear}/${target.payrollMonth}: ${reason}`,
+    revDate,
+    actor
+  );
+
+  const nowIso = new Date().toISOString();
+  const actorStr = actorName(actor);
+  const { pg, pool } = await getOpsPool(branchId);
+  if (!pg || !pool) {
+    const rec = localOps.payrollGlVouchers.find((x) => x.id === linkId)!;
+    rec.status = 'reversed';
+    rec.reversalVoucherId = reversed.id;
+    rec.reversalVoucherNo = String(reversed.voucherNo);
+    rec.reversalReason = reason;
+    rec.reversedBy = actorStr;
+    rec.reversedAt = nowIso;
+    return rec;
+  }
+
+  await pool.query(
+    `UPDATE acc_payroll_gl_vouchers
+     SET status = 'reversed',
+         reversal_voucher_id = $1,
+         reversal_voucher_no = $2,
+         reversal_reason = $3,
+         reversed_by = $4,
+         reversed_at = NOW()
+     WHERE id = $5 AND branch_id = $6`,
+    [reversed.id, String(reversed.voucherNo), reason, actorStr, linkId, branchId]
+  );
+
+  await logAccountingAudit({
+    branchId,
+    periodId,
+    entityType: 'payroll_gl_voucher',
+    entityId: linkId,
+    action: 'reverse_detailed_payroll_gl',
+    actor,
+    details: {
+      originalVoucherNo: target.journalVoucherNo,
+      reversalVoucherNo: String(reversed.voucherNo),
+      reason,
+    },
+  });
+
+  return {
+    ...target,
+    status: 'reversed',
+    reversalVoucherId: reversed.id,
+    reversalVoucherNo: String(reversed.voucherNo),
+    reversalReason: reason,
+    reversedBy: actorStr,
+    reversedAt: nowIso,
+  };
+}
+
 // ============================================================================
 // 4. UNIFIED INVENTORY LEDGER, WEIGHTED-AVERAGE VALUATION & STOCK COUNT
 // ============================================================================
@@ -964,6 +1908,8 @@ export async function getInventorySettings(branchId: string, periodId: string): 
       `SELECT id, branch_id, period_id, valuation_method, is_approved,
               cogs_account_id, inventory_raw_account_id, inventory_finished_account_id,
               wip_account_id, waste_loss_account_id, shrinkage_account_id, overage_account_id,
+              pos_warehouse_id, COALESCE(allow_negative_stock, FALSE) AS allow_negative_stock,
+              COALESCE(auto_post_cogs_on_pos, TRUE) AS auto_post_cogs_on_pos,
               notes, approved_by, approved_at, updated_at
        FROM acc_inventory_settings WHERE branch_id = $1 AND period_id = $2`,
       [branchId, periodId]
@@ -974,7 +1920,7 @@ export async function getInventorySettings(branchId: string, periodId: string): 
         id: r.id,
         branchId: r.branch_id,
         periodId: r.period_id,
-        valuationMethod: r.valuation_method,
+        valuationMethod: r.valuation_method === 'standard_cost' ? 'weighted_average' : r.valuation_method,
         isApproved: Boolean(r.is_approved),
         cogsAccountId: r.cogs_account_id || null,
         inventoryRawAccountId: r.inventory_raw_account_id || null,
@@ -983,6 +1929,9 @@ export async function getInventorySettings(branchId: string, periodId: string): 
         wasteLossAccountId: r.waste_loss_account_id || null,
         shrinkageAccountId: r.shrinkage_account_id || null,
         overageAccountId: r.overage_account_id || null,
+        posWarehouseId: r.pos_warehouse_id || null,
+        allowNegativeStock: Boolean(r.allow_negative_stock),
+        autoPostCogsOnPos: r.auto_post_cogs_on_pos !== false,
         notes: r.notes || null,
         approvedBy: r.approved_by || null,
         approvedAt: r.approved_at ? new Date(r.approved_at).toISOString() : null,
@@ -1003,6 +1952,9 @@ export async function getInventorySettings(branchId: string, periodId: string): 
     wasteLossAccountId: null,
     shrinkageAccountId: null,
     overageAccountId: null,
+    posWarehouseId: null,
+    allowNegativeStock: false,
+    autoPostCogsOnPos: true,
     notes: null,
     approvedBy: null,
     approvedAt: null,
@@ -1016,12 +1968,22 @@ export async function saveInventorySettings(
   payload: Partial<AccInventorySettings>,
   actor: AuthUserLike
 ): Promise<AccInventorySettings> {
+  if (payload.valuationMethod === 'standard_cost') {
+    throw new Error(
+      'روش ارزش‌گذاری «هزینه استاندارد» تا زمان پیاده‌سازی کامل موتور انحراف قیمت و مصرف (PPV) غیرفعال است؛ روش مجاز و رسمی فعلی «میانگین موزون» است.'
+    );
+  }
   const prev = await getInventorySettings(branchId, periodId);
   const nowIso = new Date().toISOString();
   const actorStr = actorName(actor);
-  const valuationMethod: InventoryValuationMethod =
-    payload.valuationMethod === 'standard_cost' ? 'standard_cost' : 'weighted_average';
+  const valuationMethod: InventoryValuationMethod = 'weighted_average';
   const isApproved = payload.isApproved !== undefined ? Boolean(payload.isApproved) : prev.isApproved;
+  const allowNegativeStock =
+    payload.allowNegativeStock !== undefined ? Boolean(payload.allowNegativeStock) : Boolean(prev.allowNegativeStock);
+
+  if (allowNegativeStock && !prev.allowNegativeStock && !isAdminUser(actor) && !canApproveAccountingVouchers(actor)) {
+    throw new Error('فعال‌سازی مجوز خروج با موجودی منفی فقط توسط مدیر سیستم یا تاییدکننده حسابداری مجاز است.');
+  }
 
   const next: AccInventorySettings = {
     ...prev,
@@ -1040,6 +2002,17 @@ export async function saveInventorySettings(
     shrinkageAccountId:
       payload.shrinkageAccountId !== undefined ? payload.shrinkageAccountId : prev.shrinkageAccountId,
     overageAccountId: payload.overageAccountId !== undefined ? payload.overageAccountId : prev.overageAccountId,
+    posWarehouseId:
+      payload.posWarehouseId !== undefined
+        ? payload.posWarehouseId
+          ? clampStr(payload.posWarehouseId, 120)
+          : null
+        : prev.posWarehouseId ?? null,
+    allowNegativeStock,
+    autoPostCogsOnPos:
+      payload.autoPostCogsOnPos !== undefined
+        ? Boolean(payload.autoPostCogsOnPos)
+        : prev.autoPostCogsOnPos !== false,
     notes: payload.notes !== undefined ? (payload.notes ? clampStr(payload.notes, 400) : null) : prev.notes,
     approvedBy: isApproved ? actorStr : null,
     approvedAt: isApproved ? nowIso : null,
@@ -1057,8 +2030,9 @@ export async function saveInventorySettings(
          id, branch_id, period_id, valuation_method, is_approved,
          cogs_account_id, inventory_raw_account_id, inventory_finished_account_id,
          wip_account_id, waste_loss_account_id, shrinkage_account_id, overage_account_id,
+         pos_warehouse_id, allow_negative_stock, auto_post_cogs_on_pos,
          notes, approved_by, approved_at, updated_at
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,NOW())
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,NOW())
        ON CONFLICT (branch_id, period_id) DO UPDATE SET
          valuation_method = EXCLUDED.valuation_method,
          is_approved = EXCLUDED.is_approved,
@@ -1069,6 +2043,9 @@ export async function saveInventorySettings(
          waste_loss_account_id = EXCLUDED.waste_loss_account_id,
          shrinkage_account_id = EXCLUDED.shrinkage_account_id,
          overage_account_id = EXCLUDED.overage_account_id,
+         pos_warehouse_id = EXCLUDED.pos_warehouse_id,
+         allow_negative_stock = EXCLUDED.allow_negative_stock,
+         auto_post_cogs_on_pos = EXCLUDED.auto_post_cogs_on_pos,
          notes = EXCLUDED.notes,
          approved_by = EXCLUDED.approved_by,
          approved_at = EXCLUDED.approved_at,
@@ -1086,12 +2063,37 @@ export async function saveInventorySettings(
         next.wasteLossAccountId,
         next.shrinkageAccountId,
         next.overageAccountId,
+        next.posWarehouseId,
+        next.allowNegativeStock,
+        next.autoPostCogsOnPos,
         next.notes,
         next.approvedBy,
         next.approvedAt,
       ]
     );
   }
+
+  await logAccountingAudit({
+    branchId,
+    periodId,
+    entityType: 'inventory_settings',
+    entityId: next.id,
+    action: 'save_inventory_settings',
+    actor,
+    details: {
+      before: {
+        posWarehouseId: prev.posWarehouseId ?? null,
+        allowNegativeStock: Boolean(prev.allowNegativeStock),
+        isApproved: prev.isApproved,
+      },
+      after: {
+        posWarehouseId: next.posWarehouseId ?? null,
+        allowNegativeStock: Boolean(next.allowNegativeStock),
+        isApproved: next.isApproved,
+      },
+    },
+  });
+
   return next;
 }
 
@@ -1270,6 +2272,19 @@ const OUTGOING_MOVEMENT_TYPES = new Set<InventoryMovementType>([
   'internal_consumption',
 ]);
 
+async function removeUncommittedMovement(branchId: string, movementId: string): Promise<void> {
+  const { pg, pool } = await getOpsPool(branchId);
+  if (!pg || !pool) {
+    const idx = localOps.inventoryMovements.findIndex((m) => m.id === movementId);
+    if (idx >= 0) localOps.inventoryMovements.splice(idx, 1);
+    return;
+  }
+  await pool.query(`DELETE FROM acc_inventory_movements WHERE id = $1 AND branch_id = $2`, [
+    movementId,
+    branchId,
+  ]);
+}
+
 export async function postInventoryMovement(
   branchId: string,
   periodId: string,
@@ -1282,16 +2297,17 @@ export async function postInventoryMovement(
     warehouseId: string;
     warehouseName?: string;
     counterpartWarehouseId?: string | null;
-    qty: number; // positive magnitude; direction enforced by movementType
+    qty: number;
     unit?: string;
     conversionFactor?: number;
-    unitCostRial?: number; // required for receipts if no prior weighted avg
+    unitCostRial?: number;
     effectiveDate: string;
     sourceType: string;
     sourceId: string;
     sourceKey: string;
     reason?: string | null;
     postToGl?: boolean;
+    allowNegativeOverride?: boolean;
   },
   actor: AuthUserLike
 ): Promise<{ movement: AccInventoryMovement; alreadyExisted: boolean }> {
@@ -1302,8 +2318,12 @@ export async function postInventoryMovement(
 
   const absQty = Math.abs(Number(payload.qty || 0));
   if (absQty <= 0) throw new Error('مقدار گردش کالا باید بزرگ‌تر از صفر باشد.');
-  const effDate = normalizeAccountingJalaliDate(payload.effectiveDate);
-  if (!effDate) throw new Error('تاریخ مؤثر گردش انبار معتبر نیست.');
+  const effDate = await assertDateInActiveFiscalPeriod(
+    branchId,
+    periodId,
+    payload.effectiveDate,
+    'تاریخ مؤثر گردش انبار'
+  );
 
   const isOutgoing = OUTGOING_MOVEMENT_TYPES.has(payload.movementType);
   const qtyDelta = isOutgoing ? -absQty : absQty;
@@ -1314,12 +2334,42 @@ export async function postInventoryMovement(
     itemKind: payload.itemKind,
   });
   const currentBal = balances.rows.find((r) => r.itemId === payload.itemId);
+  const availableQty = currentBal ? currentBal.endingQty : 0;
+
+  // Enforce strict default block on insufficient stock (stock_count_shortage is exempt since it reconciles physical count)
+  if (isOutgoing && payload.movementType !== 'stock_count_shortage' && availableQty - absQty < -0.0001) {
+    const canOverride =
+      Boolean(settings.allowNegativeStock) &&
+      (isAdminUser(actor) || canApproveAccountingVouchers(actor)) &&
+      payload.allowNegativeOverride !== false;
+    if (!canOverride) {
+      throw new Error(
+        `موجودی کالا «${payload.itemName}» در انبار «${payload.warehouseName || payload.warehouseId}» کافی نیست (موجود: ${availableQty}، درخواستی: ${absQty}). خروج با موجودی منفی در تنظیمات تاییدشده غیرفعال است یا کاربر مجوز ندارد.`
+      );
+    }
+    await logAccountingAudit({
+      branchId,
+      periodId,
+      entityType: 'inventory_movement',
+      entityId: payload.sourceKey,
+      action: 'negative_stock_override',
+      actor,
+      details: {
+        movementType: payload.movementType,
+        itemId: payload.itemId,
+        itemName: payload.itemName,
+        warehouseId: payload.warehouseId,
+        availableQty,
+        requestedQty: absQty,
+        resultingQty: Number((availableQty - absQty).toFixed(4)),
+        reason: payload.reason || null,
+      },
+    });
+  }
 
   let unitCostRial = roundRial(payload.unitCostRial || 0);
   if (isOutgoing) {
-    if (settings.valuationMethod === 'weighted_average' && currentBal && currentBal.weightedAvgUnitCostRial > 0) {
-      unitCostRial = currentBal.weightedAvgUnitCostRial;
-    } else if (unitCostRial <= 0 && currentBal && currentBal.weightedAvgUnitCostRial > 0) {
+    if (currentBal && currentBal.weightedAvgUnitCostRial > 0) {
       unitCostRial = currentBal.weightedAvgUnitCostRial;
     }
   } else if (unitCostRial <= 0 && currentBal && currentBal.weightedAvgUnitCostRial > 0) {
@@ -1526,12 +2576,18 @@ export async function postWarehouseTransfer(
     unit?: string;
     effectiveDate: string;
     reason?: string;
+    simulateInFailure?: boolean; // test hook only
   },
   actor: AuthUserLike
 ): Promise<{ outMovement: AccInventoryMovement; inMovement: AccInventoryMovement }> {
+  if (!payload.fromWarehouseId || !payload.toWarehouseId) {
+    throw new Error('انتخاب انبار مبدأ و انبار مقصد برای انتقال بین انبارها الزامی است.');
+  }
   if (payload.fromWarehouseId === payload.toWarehouseId) {
     throw new Error('انبار مبدأ و انبار مقصد نمی‌توانند یکسان باشند.');
   }
+  await assertDateInActiveFiscalPeriod(branchId, periodId, payload.effectiveDate, 'تاریخ انتقال بین انبارها');
+
   const transferId = payload.transferId || genId('trf');
   const outRes = await postInventoryMovement(
     branchId,
@@ -1557,32 +2613,42 @@ export async function postWarehouseTransfer(
     actor
   );
 
-  const inRes = await postInventoryMovement(
-    branchId,
-    periodId,
-    {
-      movementType: 'warehouse_transfer_in',
-      itemKind: payload.itemKind,
-      itemId: payload.itemId,
-      itemCode: payload.itemCode,
-      itemName: payload.itemName,
-      warehouseId: payload.toWarehouseId,
-      warehouseName: payload.toWarehouseName,
-      counterpartWarehouseId: payload.fromWarehouseId,
-      qty: payload.qty,
-      unit: payload.unit,
-      unitCostRial: outRes.movement.unitCostRial,
-      effectiveDate: payload.effectiveDate,
-      sourceType: 'warehouse_transfer',
-      sourceId: transferId,
-      sourceKey: `transfer_in:${transferId}`,
-      reason: payload.reason || `دریافت از انبار ${payload.fromWarehouseName || payload.fromWarehouseId}`,
-      postToGl: false,
-    },
-    actor
-  );
-
-  return { outMovement: outRes.movement, inMovement: inRes.movement };
+  try {
+    if (payload.simulateInFailure) {
+      throw new Error('خطای شبیه‌سازی‌شده در ثبت ورود به انبار مقصد');
+    }
+    const inRes = await postInventoryMovement(
+      branchId,
+      periodId,
+      {
+        movementType: 'warehouse_transfer_in',
+        itemKind: payload.itemKind,
+        itemId: payload.itemId,
+        itemCode: payload.itemCode,
+        itemName: payload.itemName,
+        warehouseId: payload.toWarehouseId,
+        warehouseName: payload.toWarehouseName,
+        counterpartWarehouseId: payload.fromWarehouseId,
+        qty: payload.qty,
+        unit: payload.unit,
+        unitCostRial: outRes.movement.unitCostRial,
+        effectiveDate: payload.effectiveDate,
+        sourceType: 'warehouse_transfer',
+        sourceId: transferId,
+        sourceKey: `transfer_in:${transferId}`,
+        reason: payload.reason || `دریافت از انبار ${payload.fromWarehouseName || payload.fromWarehouseId}`,
+        postToGl: false,
+      },
+      actor
+    );
+    return { outMovement: outRes.movement, inMovement: inRes.movement };
+  } catch (err) {
+    // Atomic rollback of the outgoing movement if the incoming movement failed
+    if (!outRes.alreadyExisted) {
+      await removeUncommittedMovement(branchId, outRes.movement.id);
+    }
+    throw err;
+  }
 }
 
 export async function postStockCountAdjustment(
@@ -2016,6 +3082,10 @@ export async function listPosShifts(branchId: string, periodId: string): Promise
     chequeSalesRial: roundRial(r.cheque_sales_rial),
     creditSalesRial: roundRial(r.credit_sales_rial),
     returnsCashRial: roundRial(r.returns_cash_rial),
+    cashPayoutsRial: roundRial(r.cash_payouts_rial || 0),
+    openingSource: r.opening_source === 'carry_forward' ? 'carry_forward' : 'manual',
+    previousShiftId: r.previous_shift_id || null,
+    payouts: Array.isArray(r.payouts_json) ? r.payouts_json : [],
     expectedCashRial: roundRial(r.expected_cash_rial),
     countedCashRial: r.counted_cash_rial !== null ? roundRial(r.counted_cash_rial) : null,
     handedOverCashRial: r.handed_over_cash_rial !== null ? roundRial(r.handed_over_cash_rial) : null,
@@ -2036,20 +3106,51 @@ export async function openPosShift(
     cashDrawerId: string;
     cashDrawerName?: string;
     shiftDate: string;
-    openingCashRial: number;
+    openingCashRial?: number;
+    useCarryForward?: boolean;
     notes?: string;
   },
   actor: AuthUserLike
 ): Promise<PosShiftRecord> {
   const existing = await listPosShifts(branchId, periodId);
-  const alreadyOpen = existing.find(
-    (s) => s.status === 'open' && s.cashDrawerId === payload.cashDrawerId
-  );
+  const drawerId = clampStr(payload.cashDrawerId || 'main-drawer', 80);
+  const alreadyOpen = existing.find((s) => s.status === 'open' && s.cashDrawerId === drawerId);
   if (alreadyOpen) {
-    throw new Error(`برای صندوق «${alreadyOpen.cashDrawerName || alreadyOpen.cashDrawerId}» یک شیفت باز (${alreadyOpen.shiftNo}) وجود دارد.`);
+    throw new Error(
+      `برای صندوق «${alreadyOpen.cashDrawerName || alreadyOpen.cashDrawerId}» یک شیفت باز (${alreadyOpen.shiftNo}) وجود دارد.`
+    );
   }
-  const openingCash = Math.max(0, roundRial(payload.openingCashRial || 0));
-  const shiftDate = normalizeAccountingJalaliDate(payload.shiftDate);
+  const shiftDate = await assertDateInActiveFiscalPeriod(
+    branchId,
+    periodId,
+    payload.shiftDate,
+    'تاریخ شروع شیفت صندوق'
+  );
+
+  // Auto carry-forward remaining cash from previous closed shift on same drawer unless manual override provided
+  const prevClosed = existing.find((s) => s.status === 'closed' && s.cashDrawerId === drawerId) || null;
+  const prevRemainingCash = prevClosed
+    ? Math.max(
+        0,
+        roundRial((prevClosed.countedCashRial ?? prevClosed.expectedCashRial) - (prevClosed.handedOverCashRial ?? 0))
+      )
+    : 0;
+
+  let openingCash = 0;
+  let openingSource: 'manual' | 'carry_forward' = 'manual';
+  let previousShiftId: string | null = prevClosed?.id || null;
+
+  if (
+    payload.useCarryForward === true ||
+    (payload.openingCashRial === undefined && prevClosed && prevRemainingCash > 0)
+  ) {
+    openingCash = prevRemainingCash;
+    openingSource = prevClosed ? 'carry_forward' : 'manual';
+  } else {
+    openingCash = Math.max(0, roundRial(payload.openingCashRial || 0));
+    openingSource = prevClosed && openingCash === prevRemainingCash && prevRemainingCash > 0 ? 'carry_forward' : 'manual';
+  }
+
   const shift: PosShiftRecord = {
     id: genId('shift'),
     shiftNo: `SHF-${String(existing.length + 1).padStart(4, '0')}`,
@@ -2057,7 +3158,7 @@ export async function openPosShift(
     periodId,
     cashierId: clampStr(payload.cashierId || actorName(actor), 80),
     cashierName: clampStr(payload.cashierName || actorName(actor), 140),
-    cashDrawerId: clampStr(payload.cashDrawerId || 'main-drawer', 80),
+    cashDrawerId: drawerId,
     cashDrawerName: clampStr(payload.cashDrawerName || 'صندوق اصلی', 140),
     shiftDate,
     openedAt: new Date().toISOString(),
@@ -2069,6 +3170,10 @@ export async function openPosShift(
     chequeSalesRial: 0,
     creditSalesRial: 0,
     returnsCashRial: 0,
+    cashPayoutsRial: 0,
+    openingSource,
+    previousShiftId,
+    payouts: [],
     expectedCashRial: openingCash,
     countedCashRial: null,
     handedOverCashRial: null,
@@ -2086,9 +3191,10 @@ export async function openPosShift(
     await pool.query(
       `INSERT INTO pos_shifts (
          id, shift_no, branch_id, period_id, cashier_id, cashier_name, cash_drawer_id,
-         cash_drawer_name, shift_date, opened_at, opening_cash_rial, expected_cash_rial,
+         cash_drawer_name, shift_date, opened_at, opening_cash_rial, cash_payouts_rial,
+         opening_source, previous_shift_id, payouts_json, expected_cash_rial,
          status, notes, opened_by
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,NOW(),$10,$10,'open',$11,$12)`,
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,NOW(),$10,0,$11,$12,'[]'::jsonb,$10,'open',$13,$14)`,
       [
         shift.id,
         shift.shiftNo,
@@ -2100,6 +3206,8 @@ export async function openPosShift(
         shift.cashDrawerName,
         shift.shiftDate,
         shift.openingCashRial,
+        shift.openingSource,
+        shift.previousShiftId,
         shift.notes,
         shift.openedBy,
       ]
@@ -2108,7 +3216,80 @@ export async function openPosShift(
   return shift;
 }
 
-async function recalculateShiftTotals(branchId: string, periodId: string, shiftId: string): Promise<PosShiftRecord | null> {
+export async function recordShiftCashPayout(
+  branchId: string,
+  periodId: string,
+  shiftId: string,
+  payload: {
+    amountRial: number;
+    reason: string;
+    recipientName?: string | null;
+    payoutDate?: string;
+  },
+  actor: AuthUserLike
+): Promise<PosShiftRecord> {
+  const amount = roundRial(payload.amountRial || 0);
+  if (amount <= 0) throw new Error('مبلغ پرداخت نقدی از صندوق باید بزرگ‌تر از صفر ریال باشد.');
+  const reason = clampStr(payload.reason, 300);
+  if (!reason) throw new Error('ثبت علت پرداخت/برداشت نقدی از صندوق الزامی است.');
+
+  const shifts = await listPosShifts(branchId, periodId);
+  const shift = shifts.find((s) => s.id === shiftId);
+  if (!shift) throw new Error('شیفت صندوق یافت نشد.');
+  if (shift.status !== 'open') throw new Error('ثبت پرداخت نقدی فقط روی شیفت باز مجاز است.');
+
+  const payoutDate = await assertDateInActiveFiscalPeriod(
+    branchId,
+    periodId,
+    payload.payoutDate || shift.shiftDate,
+    'تاریخ برداشت/پرداخت نقدی شیفت'
+  );
+
+  const entry: PosShiftCashPayout = {
+    id: genId('payout'),
+    amountRial: amount,
+    reason,
+    recipientName: payload.recipientName ? clampStr(payload.recipientName, 140) : null,
+    payoutDate,
+    createdBy: actorName(actor),
+    createdAt: new Date().toISOString(),
+  };
+
+  const nextPayouts = [...(shift.payouts || []), entry];
+  const cashPayoutsRial = nextPayouts.reduce((s, p) => s + roundRial(p.amountRial), 0);
+
+  const { pg, pool } = await getOpsPool(branchId);
+  if (!pg || !pool) {
+    const target = localOps.posShifts.find((s) => s.id === shiftId)!;
+    target.payouts = nextPayouts;
+    target.cashPayoutsRial = cashPayoutsRial;
+  } else {
+    await pool.query(
+      `UPDATE pos_shifts
+       SET payouts_json = $1::jsonb, cash_payouts_rial = $2
+       WHERE id = $3 AND branch_id = $4`,
+      [JSON.stringify(nextPayouts), cashPayoutsRial, shiftId, branchId]
+    );
+  }
+
+  await logAccountingAudit({
+    branchId,
+    periodId,
+    entityType: 'pos_shift',
+    entityId: shiftId,
+    action: 'shift_cash_payout',
+    actor,
+    details: { shiftNo: shift.shiftNo, amountRial: amount, reason, payoutDate },
+  });
+
+  return (await recalculateShiftTotals(branchId, periodId, shiftId)) || shift;
+}
+
+async function recalculateShiftTotals(
+  branchId: string,
+  periodId: string,
+  shiftId: string
+): Promise<PosShiftRecord | null> {
   const shifts = await listPosShifts(branchId, periodId);
   const shift = shifts.find((s) => s.id === shiftId);
   if (!shift) return null;
@@ -2120,6 +3301,7 @@ async function recalculateShiftTotals(branchId: string, periodId: string, shiftI
   let chequeSales = 0;
   let creditSales = 0;
   let returnsCash = 0;
+  let partialReturnsCashOut = 0;
 
   for (const inv of invoices) {
     if (inv.status === 'finalized') {
@@ -2133,13 +3315,17 @@ async function recalculateShiftTotals(branchId: string, periodId: string, shiftI
     } else if (inv.status === 'returned' || inv.status === 'voided') {
       const cashPortion = inv.payments.filter((p) => p.method === 'cash').reduce((s, p) => s + p.amountRial, 0);
       returnsCash += cashPortion;
+      if (inv.returnType === 'partial' && inv.originalInvoiceId) {
+        partialReturnsCashOut += cashPortion;
+      }
     }
   }
 
-  // Note: cashSales only sums finalized (non-voided, non-returned) invoices of this shift,
-  // so same-shift returned/voided cash is already excluded from cashSales.
-  // returnsCash is tracked for shift audit visibility without double-subtracting.
-  const expectedCash = shift.openingCashRial + cashSales;
+  const cashPayoutsRial = (shift.payouts || []).reduce((s, p) => s + roundRial(p.amountRial), 0);
+  // Full void/return of same-shift invoice already excludes that invoice from `cashSales`.
+  // Partial returns reduce cash because parent invoice remains `finalized` until fully returned.
+  const expectedCash = shift.openingCashRial + cashSales - cashPayoutsRial - partialReturnsCashOut;
+
   const { pg, pool } = await getOpsPool(branchId);
   if (!pg || !pool) {
     const target = localOps.posShifts.find((s) => s.id === shiftId)!;
@@ -2149,6 +3335,7 @@ async function recalculateShiftTotals(branchId: string, periodId: string, shiftI
     target.chequeSalesRial = chequeSales;
     target.creditSalesRial = creditSales;
     target.returnsCashRial = returnsCash;
+    target.cashPayoutsRial = cashPayoutsRial;
     target.expectedCashRial = expectedCash;
     return target;
   }
@@ -2157,9 +3344,20 @@ async function recalculateShiftTotals(branchId: string, periodId: string, shiftI
     `UPDATE pos_shifts
      SET cash_sales_rial = $1, pos_sales_rial = $2, bank_sales_rial = $3,
          cheque_sales_rial = $4, credit_sales_rial = $5, returns_cash_rial = $6,
-         expected_cash_rial = $7
-     WHERE id = $8 AND branch_id = $9`,
-    [cashSales, posSales, bankSales, chequeSales, creditSales, returnsCash, expectedCash, shiftId, branchId]
+         cash_payouts_rial = $7, expected_cash_rial = $8
+     WHERE id = $9 AND branch_id = $10`,
+    [
+      cashSales,
+      posSales,
+      bankSales,
+      chequeSales,
+      creditSales,
+      returnsCash,
+      cashPayoutsRial,
+      expectedCash,
+      shiftId,
+      branchId,
+    ]
   );
 
   return {
@@ -2170,6 +3368,7 @@ async function recalculateShiftTotals(branchId: string, periodId: string, shiftI
     chequeSalesRial: chequeSales,
     creditSalesRial: creditSales,
     returnsCashRial: returnsCash,
+    cashPayoutsRial,
     expectedCashRial: expectedCash,
   };
 }
@@ -2210,7 +3409,15 @@ export async function closePosShift(
          status = 'closed', closed_at = NOW(), closed_by = $4,
          notes = COALESCE($5, notes)
      WHERE id = $6 AND branch_id = $7`,
-    [counted, handedOver, discrepancy, actorStr, payload.notes ? clampStr(payload.notes, 400) : null, shiftId, branchId]
+    [
+      counted,
+      handedOver,
+      discrepancy,
+      actorStr,
+      payload.notes ? clampStr(payload.notes, 400) : null,
+      shiftId,
+      branchId,
+    ]
   );
 
   return {
@@ -2285,7 +3492,15 @@ export async function savePosQuickItems(
 export async function listPosInvoices(
   branchId: string,
   periodId: string,
-  filters?: { status?: PosInvoiceRecord['status']; shiftId?: string; saleDate?: string; search?: string }
+  filters?: {
+    status?: PosInvoiceRecord['status'];
+    shiftId?: string;
+    saleDate?: string;
+    fromDate?: string;
+    toDate?: string;
+    month?: string;
+    search?: string;
+  }
 ): Promise<PosInvoiceRecord[]> {
   const { pg, pool } = await getOpsPool(branchId);
   let rows: PosInvoiceRecord[];
@@ -2311,11 +3526,12 @@ export async function listPosInvoices(
       customerName: r.customer_name || 'مشتری عمومی',
       cashierId: r.cashier_id || null,
       cashierName: r.cashier_name || '',
-      warehouseId: r.warehouse_id || 'main',
+      warehouseId: r.warehouse_id || '',
       lines: Array.isArray(r.lines_json) ? r.lines_json : [],
       payments: Array.isArray(r.payments_json) ? r.payments_json : [],
       grossTotal: roundRial(r.gross_total),
       discountTotal: roundRial(r.discount_total),
+      invoiceDiscountRial: roundRial(r.invoice_discount_rial || 0),
       taxableTotal: roundRial(r.taxable_total),
       exemptTotal: roundRial(r.exempt_total),
       vatTotal: roundRial(r.vat_total),
@@ -2327,6 +3543,9 @@ export async function listPosInvoices(
       totalCogsRial: roundRial(r.total_cogs_rial),
       vatRateSnapshot: r.vat_rate_snapshot !== null ? Number(r.vat_rate_snapshot) : null,
       originalInvoiceId: r.original_invoice_id || null,
+      returnType: r.return_type || null,
+      returnedQtyMap: r.returned_qty_map && typeof r.returned_qty_map === 'object' ? r.returned_qty_map : {},
+      childReturnIds: Array.isArray(r.child_return_ids) ? r.child_return_ids : [],
       reason: r.reason || null,
       notes: r.notes || null,
       saleVoucherId: r.sale_voucher_id || null,
@@ -2346,7 +3565,19 @@ export async function listPosInvoices(
 
   if (filters?.status) rows = rows.filter((i) => i.status === filters.status);
   if (filters?.shiftId) rows = rows.filter((i) => i.shiftId === filters.shiftId);
-  if (filters?.saleDate) rows = rows.filter((i) => i.saleDate === filters.saleDate);
+  if (filters?.saleDate) rows = rows.filter((i) => i.saleDate === normalizeAccountingJalaliDate(filters.saleDate!));
+  if (filters?.fromDate) {
+    const f = normalizeAccountingJalaliDate(filters.fromDate);
+    if (f) rows = rows.filter((i) => i.saleDate >= f);
+  }
+  if (filters?.toDate) {
+    const t = normalizeAccountingJalaliDate(filters.toDate);
+    if (t) rows = rows.filter((i) => i.saleDate <= t);
+  }
+  if (filters?.month) {
+    const m = filters.month.trim();
+    if (m) rows = rows.filter((i) => i.saleDate.startsWith(m));
+  }
   if (filters?.search) {
     const q = filters.search.trim().toLowerCase();
     rows = rows.filter(
@@ -2372,21 +3603,77 @@ export async function saveSuspendedPosInvoice(
     customerCode?: string | null;
     customerName?: string;
     warehouseId?: string;
+    invoiceDiscountRial?: number;
     lines: PosInvoiceLine[];
     notes?: string;
   },
   actor: AuthUserLike
 ): Promise<PosInvoiceRecord> {
-  const saleDate = normalizeAccountingJalaliDate(payload.saleDate);
+  const saleDate = await assertDateInActiveFiscalPeriod(
+    branchId,
+    periodId,
+    payload.saleDate,
+    'تاریخ فاکتور معلق'
+  );
   const nowIso = new Date().toISOString();
   const actorStr = actorName(actor);
   const existingAll = await listPosInvoices(branchId, periodId);
   const existing = payload.id ? existingAll.find((i) => i.id === payload.id && i.status === 'suspended') : null;
 
-  const grossTotal = payload.lines.reduce((s, l) => s + roundRial(l.lineGross), 0);
-  const discountTotal = payload.lines.reduce((s, l) => s + roundRial(l.lineDiscount), 0);
-  const vatTotal = payload.lines.reduce((s, l) => s + roundRial(l.vatAmount), 0);
-  const netTotal = payload.lines.reduce((s, l) => s + roundRial(l.lineNet), 0);
+  const invoiceDiscountRial = Math.max(0, roundRial(payload.invoiceDiscountRial || 0));
+  const [vatRules, taxSettings] = await Promise.all([
+    listVatItemRules(branchId, periodId),
+    getTaxSettings(branchId, periodId),
+  ]);
+  const calc = calculatePosInvoiceTotals({
+    lines: (payload.lines || []).map((l, idx) => {
+      const rule = resolveEffectiveVatRule(vatRules, l.productId, l.categoryId, false, saleDate);
+      return {
+        lineId: l.lineId || `L-${idx + 1}`,
+        productId: l.productId,
+        productName: l.productName,
+        qty: l.qty,
+        baseStockQty: l.baseStockQty || l.qty,
+        unitPrice: l.unitPrice,
+        packagingCost: l.packagingCost || 0,
+        lineDiscount: l.lineDiscount || 0,
+        vatStatus: rule.vatStatus !== 'unspecified' ? rule.vatStatus : l.vatStatus || 'unspecified',
+        specialRatePercent: rule.specialRatePercent ?? l.vatRatePercent ?? null,
+        isCreditableInput: rule.isCreditableInput,
+      };
+    }),
+    invoiceDiscountRial,
+    periodVatApproved: Boolean(taxSettings.isApproved),
+    periodVatRatePercent: taxSettings.vatRatePercent,
+    hasRequiredVatAccount: true,
+  });
+
+  const computedLines: PosInvoiceLine[] = (payload.lines || []).map((l, idx) => {
+    const c = calc.lines[idx];
+    return {
+      ...l,
+      lineId: c?.lineId || l.lineId || `L-${idx + 1}`,
+      packagingCost: c?.packagingCost ?? roundRial(l.packagingCost || 0),
+      lineGross: c?.lineGross ?? roundRial(l.lineGross || 0),
+      lineDiscount: c?.lineDiscount ?? roundRial(l.lineDiscount || 0),
+      invoiceDiscountShare: c?.invoiceDiscountShare ?? 0,
+      allocatedInvoiceDiscount: c?.allocatedInvoiceDiscount ?? 0,
+      totalLineDiscount: c?.totalLineDiscount ?? roundRial(l.lineDiscount || 0),
+      vatStatus: c?.vatStatus ?? l.vatStatus ?? 'unspecified',
+      vatRatePercent: c?.vatRatePercent ?? l.vatRatePercent ?? null,
+      taxableBase: c?.taxableBase ?? 0,
+      exemptBase: c?.exemptBase ?? 0,
+      vatAmount: c?.vatAmount ?? 0,
+      lineNet: c?.lineNet ?? 0,
+      unitCogsRial: roundRial(l.unitCogsRial || 0),
+      lineCogsRial: roundRial(l.lineCogsRial || 0),
+    };
+  });
+
+  const grossTotal = calc.grossTotal;
+  const discountTotal = calc.discountTotal;
+  const vatTotal = calc.vatTotal;
+  const netTotal = calc.netTotal;
 
   const inv: PosInvoiceRecord = {
     id: existing?.id || genId('posinv'),
@@ -2403,27 +3690,27 @@ export async function saveSuspendedPosInvoice(
     customerName: clampStr(payload.customerName || 'مشتری عمومی', 160),
     cashierId: actorStr,
     cashierName: actorStr,
-    warehouseId: clampStr(payload.warehouseId || 'main', 80),
-    lines: payload.lines,
+    warehouseId: clampStr(payload.warehouseId || '', 80),
+    lines: computedLines,
     payments: [],
     grossTotal,
     discountTotal,
-    taxableTotal: payload.lines.reduce((s, l) => s + roundRial(l.taxableBase), 0),
-    exemptTotal: payload.lines.reduce((s, l) => s + roundRial(l.exemptBase), 0),
+    invoiceDiscountRial: calc.invoiceDiscountApplied,
+    taxableTotal: calc.taxableTotal,
+    exemptTotal: calc.exemptTotal,
     vatTotal,
     netTotal,
     paidTotal: 0,
     cashReceivedRial: 0,
     changeDueRial: 0,
     creditBalanceRial: 0,
-    totalCogsRial: payload.lines.reduce((s, l) => s + roundRial(l.lineCogsRial), 0),
-    vatRateSnapshot: null,
+    totalCogsRial: computedLines.reduce((s, l) => s + roundRial(l.lineCogsRial), 0),
+    vatRateSnapshot: taxSettings.vatApproved ? taxSettings.vatRatePercent : null,
+    returnedQtyMap: {},
+    childReturnIds: [],
     notes: payload.notes ? clampStr(payload.notes, 400) : null,
     sourceKey: existing?.sourceKey || `pos_hold:${genId('k')}`,
-    history: [
-      ...(existing?.history || []),
-      { action: 'suspend', actor: actorStr, at: nowIso },
-    ],
+    history: [...(existing?.history || []), { action: 'suspend', actor: actorStr, at: nowIso }],
     createdBy: existing?.createdBy || actorStr,
     updatedBy: actorStr,
     createdAt: existing?.createdAt || nowIso,
@@ -2440,16 +3727,29 @@ export async function saveSuspendedPosInvoice(
       `INSERT INTO pos_invoices (
          id, invoice_no, branch_id, period_id, shift_id, status, sale_date, sale_time,
          is_walk_in, customer_id, customer_code, customer_name, cashier_id, cashier_name,
-         warehouse_id, lines_json, payments_json, gross_total, discount_total, taxable_total,
-         exempt_total, vat_total, net_total, total_cogs_rial, notes, source_key, history_json,
-         created_by, updated_by, created_at, updated_at
+         warehouse_id, lines_json, payments_json, gross_total, discount_total, invoice_discount_rial,
+         taxable_total, exempt_total, vat_total, net_total, total_cogs_rial, notes, source_key,
+         history_json, created_by, updated_by, created_at, updated_at
        ) VALUES ($1,$2,$3,$4,$5,'suspended',$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,'[]'::jsonb,
-                 $16,$17,$18,$19,$20,$21,$22,$23,$24,$25::jsonb,$26,$26,NOW(),NOW())
+                 $16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26::jsonb,$27,$27,NOW(),NOW())
        ON CONFLICT (id) DO UPDATE SET
-         lines_json = EXCLUDED.lines_json, gross_total = EXCLUDED.gross_total,
-         discount_total = EXCLUDED.discount_total, vat_total = EXCLUDED.vat_total,
-         net_total = EXCLUDED.net_total, notes = EXCLUDED.notes,
-         history_json = EXCLUDED.history_json, updated_by = EXCLUDED.updated_by, updated_at = NOW()`,
+         sale_date = EXCLUDED.sale_date,
+         warehouse_id = EXCLUDED.warehouse_id,
+         customer_id = EXCLUDED.customer_id,
+         customer_name = EXCLUDED.customer_name,
+         is_walk_in = EXCLUDED.is_walk_in,
+         lines_json = EXCLUDED.lines_json,
+         gross_total = EXCLUDED.gross_total,
+         discount_total = EXCLUDED.discount_total,
+         invoice_discount_rial = EXCLUDED.invoice_discount_rial,
+         taxable_total = EXCLUDED.taxable_total,
+         exempt_total = EXCLUDED.exempt_total,
+         vat_total = EXCLUDED.vat_total,
+         net_total = EXCLUDED.net_total,
+         notes = EXCLUDED.notes,
+         history_json = EXCLUDED.history_json,
+         updated_by = EXCLUDED.updated_by,
+         updated_at = NOW()`,
       [
         inv.id,
         inv.invoiceNo,
@@ -2468,6 +3768,7 @@ export async function saveSuspendedPosInvoice(
         JSON.stringify(inv.lines),
         inv.grossTotal,
         inv.discountTotal,
+        inv.invoiceDiscountRial,
         inv.taxableTotal,
         inv.exemptTotal,
         inv.vatTotal,
@@ -2486,11 +3787,10 @@ export async function saveSuspendedPosInvoice(
 
 /**
  * Finalizes a POS invoice atomically & idempotently:
- * 1. Enforces explicit VAT rules (blocks `unspecified` or unapproved rate/account).
- * 2. Enforces exact mixed-payment math (no silent fallback into cash) & customer credit limit.
- * 3. Deducts inventory ONCE via Unified Inventory Ledger (`sale_issue`).
- * 4. Posts distinct Sale+VAT GL voucher, COGS GL voucher, and Receipt GL voucher.
- * 5. Updates open cash shift running totals.
+ * 1. Validates invoice date against active fiscal period.
+ * 2. Uses unified `calculatePosInvoiceTotals` (proportional header discount BEFORE VAT, identical to UI).
+ * 3. Pre-validates ALL required GL accounts, payment math, credit limit, and warehouse stock BEFORE mutating.
+ * 4. Executes with full compensating rollback on any error so ZERO half-posted sales can ever exist.
  */
 export async function finalizePosInvoice(
   branchId: string,
@@ -2508,6 +3808,8 @@ export async function finalizePosInvoice(
     customerCreditLimit?: number | null;
     warehouseId?: string;
     invoiceDiscountRial?: number;
+    allowNegativeOverride?: boolean;
+    simulatePostFailure?: boolean; // test hook only
     lines: Array<{
       lineId?: string;
       productId: string;
@@ -2532,61 +3834,92 @@ export async function finalizePosInvoice(
   },
   actor: AuthUserLike
 ): Promise<{ invoice: PosInvoiceRecord; alreadyExisted: boolean }> {
-  const sourceKey = payload.sourceKey || (payload.id ? `pos_final:${payload.id}` : `pos_final:${genId('k')}`);
+  const sourceKey = clampStr(
+    payload.sourceKey || (payload.id ? `pos_final:${payload.id}` : `pos_final:${genId('k')}`),
+    200
+  );
   const allInvoices = await listPosInvoices(branchId, periodId);
   const already = allInvoices.find((i) => i.sourceKey === sourceKey && i.status === 'finalized');
-  if (already) return { invoice: already, alreadyExisted: true };
+  if (already) {
+    await logAccountingAudit({
+      branchId,
+      periodId,
+      entityType: 'pos_invoice',
+      entityId: already.id,
+      action: 'duplicate_finalize_blocked',
+      actor,
+      details: { sourceKey, invoiceNo: already.invoiceNo },
+    });
+    return { invoice: already, alreadyExisted: true };
+  }
 
   if (!Array.isArray(payload.lines) || payload.lines.length === 0) {
     throw new Error('فاکتور فروش نمی‌تواند بدون ردیف کالا ثبت شود.');
   }
-  const saleDate = normalizeAccountingJalaliDate(payload.saleDate);
-  if (!saleDate) throw new Error('تاریخ فاکتور معتبر نیست.');
+
+  const saleDate = await assertDateInActiveFiscalPeriod(
+    branchId,
+    periodId,
+    payload.saleDate,
+    'تاریخ فاکتور فروش'
+  );
+
+  const invSettings = await getInventorySettings(branchId, periodId);
+  const warehouseId = clampStr(payload.warehouseId || invSettings.posWarehouseId || '', 80);
+  if (!warehouseId) {
+    throw new Error(
+      'انبار فروش صندوق مشخص نشده است؛ لطفاً ابتدا در تنظیمات انبارداری/صندوق، انبار فروش شعبه را صریحاً انتخاب کنید.'
+    );
+  }
 
   const [taxSettings, vatRules, accounts, invBalances] = await Promise.all([
     getTaxSettings(branchId, periodId),
     listVatItemRules(branchId, periodId),
     ensureAccountsForBranch(branchId, actor),
-    getInventoryBalances(branchId, periodId, { warehouseId: payload.warehouseId || 'main', itemKind: 'product' }),
+    getInventoryBalances(branchId, periodId, { warehouseId, itemKind: 'product' }),
   ]);
 
-  // Check tax validity range if configured
   const dateInTaxRange =
     (!taxSettings.validFromDate || saleDate >= taxSettings.validFromDate) &&
     (!taxSettings.validToDate || saleDate <= taxSettings.validToDate);
   const vatOutputAcc = findAccountByCodeOrId(accounts, taxSettings.vatOutputAccountId, ['3204', '3203']);
 
-  const computedLines: PosInvoiceLine[] = [];
-  const invoiceDiscount = Math.max(0, roundRial(payload.invoiceDiscountRial || 0));
-
-  for (let i = 0; i < payload.lines.length; i++) {
-    const raw = payload.lines[i];
+  // Build unified calculation inputs (identical engine as UI)
+  const calcInputs = payload.lines.map((raw, i) => {
     const qty = Number(raw.qty || 0);
     const baseStockQty = Number(raw.baseStockQty || qty);
     if (qty <= 0 || baseStockQty <= 0) {
       throw new Error(`ردیف ${i + 1} (${raw.productName}): مقدار فروش باید بزرگ‌تر از صفر باشد.`);
     }
-    const unitPrice = Math.max(0, roundRial(raw.unitPrice));
-    const packagingCost = Math.max(0, roundRial(raw.packagingCost || 0));
-    const lineGross = roundRial(qty * unitPrice) + packagingCost;
-    const lineDiscount = Math.min(lineGross, Math.max(0, roundRial(raw.lineDiscount || 0)));
-
-    const rule = resolveEffectiveVatRule(vatRules, raw.productId, raw.categoryId, false);
-    const vatCalc = computeInvoiceLineVat({
-      grossAmount: lineGross,
-      discountAmount: lineDiscount,
+    const rule = resolveEffectiveVatRuleByDate(vatRules, raw.productId, raw.categoryId, false, saleDate);
+    return {
+      lineId: raw.lineId || genId('pl'),
+      productName: raw.productName,
+      qty,
+      unitPrice: Math.max(0, roundRial(raw.unitPrice)),
+      packagingCost: Math.max(0, roundRial(raw.packagingCost || 0)),
+      lineDiscount: Math.max(0, roundRial(raw.lineDiscount || 0)),
       vatStatus: rule.vatStatus,
       specialRatePercent: rule.specialRatePercent,
       isCreditableInput: rule.isCreditableInput,
-      periodVatApproved: Boolean(taxSettings.isApproved && dateInTaxRange),
-      periodVatRatePercent: taxSettings.vatRatePercent,
-      hasRequiredVatAccount: Boolean(vatOutputAcc),
-    });
+    };
+  });
 
-    if (vatCalc.blockReason) {
-      throw new Error(`ردیف ${i + 1} (${raw.productName}): ${vatCalc.blockReason}`);
-    }
+  const totals = calculatePosInvoiceTotals({
+    lines: calcInputs,
+    invoiceDiscountRial: Math.max(0, roundRial(payload.invoiceDiscountRial || 0)),
+    periodVatApproved: Boolean(taxSettings.isApproved && dateInTaxRange),
+    periodVatRatePercent: taxSettings.vatRatePercent,
+    hasRequiredVatAccount: Boolean(vatOutputAcc),
+  });
 
+  if (totals.blockReason) {
+    throw new Error(totals.blockReason);
+  }
+
+  const computedLines: PosInvoiceLine[] = payload.lines.map((raw, i) => {
+    const calc = totals.lines[i];
+    const baseStockQty = Number(raw.baseStockQty || raw.qty);
     const bal = invBalances.rows.find((b) => b.itemId === raw.productId);
     const unitCogsRial =
       bal && bal.weightedAvgUnitCostRial > 0
@@ -2594,8 +3927,8 @@ export async function finalizePosInvoice(
         : Math.max(0, roundRial(raw.unitCogsRial || 0));
     const lineCogsRial = roundRial(baseStockQty * unitCogsRial);
 
-    computedLines.push({
-      lineId: raw.lineId || genId('pl'),
+    return {
+      lineId: calc.lineId,
       productId: raw.productId,
       productCode: clampStr(raw.productCode || '', 80),
       productName: clampStr(raw.productName, 200),
@@ -2603,32 +3936,29 @@ export async function finalizePosInvoice(
       categoryName: raw.categoryName,
       barcode: raw.barcode,
       saleMode: raw.saleMode || 'unit',
-      qty,
+      qty: Number(raw.qty),
       baseStockQty,
       unit: clampStr(raw.unit || 'عدد', 40),
-      unitPrice,
-      packagingCost,
-      lineGross,
-      lineDiscount,
-      vatStatus: vatCalc.vatStatus,
-      vatRatePercent: vatCalc.appliedRatePercent,
-      taxableBase: vatCalc.taxableBase,
-      exemptBase: vatCalc.exemptBase,
-      vatAmount: vatCalc.vatAmount,
-      lineNet: vatCalc.lineTotalWithTax,
+      unitPrice: Math.max(0, roundRial(raw.unitPrice)),
+      packagingCost: Math.max(0, roundRial(raw.packagingCost || 0)),
+      lineGross: calc.lineGross,
+      lineDiscount: calc.lineDiscount,
+      allocatedInvoiceDiscount: calc.allocatedInvoiceDiscount,
+      totalLineDiscount: calc.totalLineDiscount,
+      vatStatus: calc.vatStatus,
+      vatRatePercent: calc.appliedRatePercent,
+      taxableBase: calc.taxableBase,
+      exemptBase: calc.exemptBase,
+      vatAmount: calc.vatAmount,
+      lineNet: calc.lineNet,
       unitCogsRial,
       lineCogsRial,
       note: raw.note,
-    });
-  }
+    };
+  });
 
-  const grossTotal = computedLines.reduce((s, l) => s + l.lineGross, 0);
-  const lineDiscountSum = computedLines.reduce((s, l) => s + l.lineDiscount, 0);
-  const discountTotal = Math.min(grossTotal, lineDiscountSum + invoiceDiscount);
-  const taxableTotal = computedLines.reduce((s, l) => s + l.taxableBase, 0);
-  const exemptTotal = computedLines.reduce((s, l) => s + l.exemptBase, 0);
-  const vatTotal = computedLines.reduce((s, l) => s + l.vatAmount, 0);
-  const netTotal = Math.max(0, taxableTotal + exemptTotal - invoiceDiscount + vatTotal);
+  const { grossTotal, discountTotal, invoiceDiscountApplied, taxableTotal, exemptTotal, vatTotal, netTotal } =
+    totals;
   const totalCogsRial = computedLines.reduce((s, l) => s + l.lineCogsRial, 0);
 
   // Strict Mixed Payment Validation (NO silent fallback to cash!)
@@ -2670,14 +4000,27 @@ export async function finalizePosInvoice(
   const cashPaymentTotal = payments
     .filter((p) => p.method === 'cash')
     .reduce((s, p) => s + p.amountRial, 0);
-  const cashReceivedRial = Math.max(cashPaymentTotal, roundRial(payload.cashReceivedRial ?? cashPaymentTotal));
-  const changeDueRial = Math.max(0, cashReceivedRial - cashPaymentTotal);
+  const rawCashReceived =
+    payload.cashReceivedRial !== undefined && payload.cashReceivedRial !== null
+      ? roundRial(payload.cashReceivedRial)
+      : cashPaymentTotal;
+  if (cashPaymentTotal > 0 && rawCashReceived < cashPaymentTotal) {
+    throw new Error(
+      `مبلغ نقدی دریافتی از مشتری (${rawCashReceived.toLocaleString('en-US')} ریال) کمتر از سهم پرداخت نقدی فاکتور (${cashPaymentTotal.toLocaleString('en-US')} ریال) است.`
+    );
+  }
+  const cashReceivedRial = cashPaymentTotal > 0 ? rawCashReceived : 0;
+  const changeDueRial = cashPaymentTotal > 0 ? Math.max(0, cashReceivedRial - cashPaymentTotal) : 0;
 
   // Customer Credit Limit Validation
   if (creditBalanceRial > 0 && payload.customerCreditLimit !== undefined && payload.customerCreditLimit !== null) {
     const limit = roundRial(payload.customerCreditLimit);
     const existingOpenCredit = allInvoices
-      .filter((i) => i.status === 'finalized' && i.customerId === payload.customerId)
+      .filter(
+        (i) =>
+          (i.status === 'finalized' || i.status === 'partially_returned') &&
+          i.customerId === payload.customerId
+      )
       .reduce((s, i) => s + i.creditBalanceRial, 0);
     if (limit > 0 && existingOpenCredit + creditBalanceRial > limit) {
       throw new Error(
@@ -2686,19 +4029,53 @@ export async function finalizePosInvoice(
     }
   }
 
-  // GL Accounts resolution (aligned with DEFAULT_IRANIAN_COA_SEED)
+  // Upfront validation of ALL required GL accounts BEFORE mutating stock or vouchers
   const arAcc = findAccountByCodeOrId(accounts, null, ['1201']);
   const revAcc = findAccountByCodeOrId(accounts, null, ['5101']);
   const cashAcc = findAccountByCodeOrId(accounts, null, ['1101']);
   const bankAcc = findAccountByCodeOrId(accounts, null, ['1102']);
   const posAcc = findAccountByCodeOrId(accounts, null, ['1103', '1102']);
   const chequeAcc = findAccountByCodeOrId(accounts, null, ['1202', '1201']);
-  const invSettings = await getInventorySettings(branchId, periodId);
   const cogsAcc = findAccountByCodeOrId(accounts, invSettings.cogsAccountId, ['6101']);
   const invFinAcc = findAccountByCodeOrId(accounts, invSettings.inventoryFinishedAccountId, ['1303']);
 
   if (!arAcc || !revAcc || !cashAcc || !bankAcc) {
-    throw new Error('حساب‌های پایه فروش/دریافتنی/صندوق/بانک در کدینگ دفترکل کامل نیست.');
+    throw new Error('حساب‌های پایه فروش/دریافتنی/صندوق/بانک (1201/5101/1101/1102) در کدینگ دفترکل کامل نیست.');
+  }
+  if (payments.some((p) => p.method === 'pos') && !posAcc) {
+    throw new Error('حساب کارتخوان فروشگاهی (1103 یا 1102) برای ثبت دریافت کارتخوان در کدینگ یافت نشد.');
+  }
+  if (payments.some((p) => p.method === 'cheque') && !chequeAcc) {
+    throw new Error('حساب اسناد دریافتنی/چک (1202) برای ثبت دریافت چک در کدینگ یافت نشد.');
+  }
+  if (vatTotal > 0 && !vatOutputAcc) {
+    throw new Error('حساب مالیات بر ارزش افزوده فروش (3204) در کدینگ فعال نیست.');
+  }
+  if (totalCogsRial > 0 && invSettings.autoPostCogsOnPos !== false && (!cogsAcc || !invFinAcc)) {
+    throw new Error('حساب‌های بهای تمام‌شده (6101) یا موجودی کالای ساخته شده (1303) برای ثبت سند COGS فعال نیست.');
+  }
+
+  // Pre-validate stock across ALL lines in THIS single selected warehouse BEFORE mutating
+  const qtyByProduct = new Map<string, { name: string; qty: number }>();
+  for (const ln of computedLines) {
+    const cur = qtyByProduct.get(ln.productId) || { name: ln.productName, qty: 0 };
+    cur.qty += ln.baseStockQty;
+    qtyByProduct.set(ln.productId, cur);
+  }
+  for (const [productId, req] of qtyByProduct.entries()) {
+    const bal = invBalances.rows.find((b) => b.itemId === productId);
+    const avail = bal ? bal.endingQty : 0;
+    if (avail - req.qty < -0.0001) {
+      const canOverride =
+        Boolean(invSettings.allowNegativeStock) &&
+        (isAdminUser(actor) || canApproveAccountingVouchers(actor)) &&
+        payload.allowNegativeOverride === true;
+      if (!canOverride) {
+        throw new Error(
+          `موجودی کالا «${req.name}» در انبار فروش (${warehouseId}) کافی نیست (موجود: ${avail}، درخواستی: ${req.qty}). فروش با موجودی منفی مسدود است.`
+        );
+      }
+    }
   }
 
   const custSubId = await ensureAutoSubledger(
@@ -2715,323 +4092,386 @@ export async function finalizePosInvoice(
   const invId = payload.id || genId('posinv');
   const finalizedCount = allInvoices.filter((i) => i.status !== 'suspended').length;
   const invoiceNo = `POS-${String(finalizedCount + 1).padStart(5, '0')}`;
-  const warehouseId = clampStr(payload.warehouseId || 'main', 80);
 
-  // 1) Deduct inventory ONCE per line via Unified Inventory Ledger (COGS posted via single invoice COGS voucher below to avoid N micro-vouchers)
-  for (const ln of computedLines) {
-    await postInventoryMovement(
-      branchId,
-      periodId,
-      {
-        movementType: 'sale_issue',
-        itemKind: 'product',
-        itemId: ln.productId,
-        itemCode: ln.productCode,
-        itemName: ln.productName,
-        warehouseId,
-        qty: ln.baseStockQty,
-        unit: ln.unit,
-        unitCostRial: ln.unitCogsRial,
-        effectiveDate: saleDate,
-        sourceType: 'pos_invoice',
-        sourceId: invId,
-        sourceKey: `pos_inv_issue:${invId}:${ln.lineId}`,
-        reason: `خروج فروش صندوقی فاکتور ${invoiceNo}`,
-        postToGl: false,
-      },
-      actor
-    );
-  }
+  // Track created side-effects for atomic compensating rollback if any step fails
+  const createdMovementIds: string[] = [];
+  const postedVoucherIds: string[] = [];
 
-  // 2) Post Sale + VAT Voucher (Revenue Recognition separated from Receipt)
-  const netSalesExclVat = Math.max(0, netTotal - vatTotal);
-  const saleLines: Array<{ accountId: string; subledgerId?: string | null; debit: number; credit: number; description: string }> = [];
-  if (netTotal > 0) {
-    saleLines.push({
-      accountId: arAcc.id,
-      subledgerId: custSubId,
-      debit: netTotal,
-      credit: 0,
-      description: `بدهکار فروش صندوقی ${invoiceNo} — ${payload.customerName || 'مشتری عمومی'}`,
-    });
-  }
-  if (netSalesExclVat > 0) {
-    saleLines.push({
-      accountId: revAcc.id,
-      debit: 0,
-      credit: netSalesExclVat,
-      description: `درآمد فروش صندوقی ${invoiceNo}`,
-    });
-  }
-  if (vatTotal > 0 && vatOutputAcc) {
-    saleLines.push({
-      accountId: vatOutputAcc.id,
-      debit: 0,
-      credit: vatTotal,
-      description: `مالیات بر ارزش افزوده فروش ${invoiceNo}`,
-    });
-  }
-
-  let saleVoucherId: string | null = null;
-  let saleVoucherNo: string | null = null;
-  if (saleLines.length >= 2) {
-    const { voucher } = await createOrUpdateJournalVoucher(
-      branchId,
-      periodId,
-      {
-        voucherDate: saleDate,
-        effectiveDate: saleDate,
-        voucherType: 'normal',
-        description: `سند فروش صندوقی ${invoiceNo} (${payload.customerName || 'مشتری عمومی'})`,
-        referenceNo: invoiceNo,
-        sourceSystem: 'erp',
-        sourceType: 'pos_sale',
-        sourceDocumentId: invId,
-        sourceKey: `pos_gl_sale:${sourceKey}`,
-        lines: saleLines,
-      },
-      actor
-    );
-    const postedSale = await approveAndPostVoucher(branchId, periodId, voucher.id, actor, {
-      allowSameUserSystemPost: true,
-    });
-    saleVoucherId = postedSale.id;
-    saleVoucherNo = String(postedSale.voucherNo);
-  }
-
-  // 3) Post COGS Voucher (Dr COGS / Cr Inventory Finished)
-  let cogsVoucherId: string | null = null;
-  let cogsVoucherNo: string | null = null;
-  if (totalCogsRial > 0 && cogsAcc && invFinAcc) {
-    const { voucher } = await createOrUpdateJournalVoucher(
-      branchId,
-      periodId,
-      {
-        voucherDate: saleDate,
-        effectiveDate: saleDate,
-        voucherType: 'normal',
-        description: `سند بهای تمام‌شده فروش صندوقی ${invoiceNo}`,
-        referenceNo: invoiceNo,
-        sourceSystem: 'erp',
-        sourceType: 'pos_cogs',
-        sourceDocumentId: invId,
-        sourceKey: `pos_gl_cogs:${sourceKey}`,
-        lines: [
-          { accountId: cogsAcc.id, debit: totalCogsRial, credit: 0, description: `بهای تمام‌شده فاکتور ${invoiceNo}` },
-          { accountId: invFinAcc.id, debit: 0, credit: totalCogsRial, description: `کاهش موجودی کالا فاکتور ${invoiceNo}` },
-        ],
-      },
-      actor
-    );
-    const postedCogs = await approveAndPostVoucher(branchId, periodId, voucher.id, actor, {
-      allowSameUserSystemPost: true,
-    });
-    cogsVoucherId = postedCogs.id;
-    cogsVoucherNo = String(postedCogs.voucherNo);
-  }
-
-  // 4) Post Receipt Settlement Voucher (Dr Cash/POS/Bank/Cheque -> Cr AR for immediate paidTotal)
-  let receiptVoucherId: string | null = null;
-  let receiptVoucherNo: string | null = null;
-  if (paidTotal > 0) {
-    const rcptLines: Array<{ accountId: string; subledgerId?: string | null; debit: number; credit: number; description: string }> = [];
-    for (const p of payments) {
-      if (p.method === 'credit') continue;
-      if (p.method === 'cash') {
-        rcptLines.push({ accountId: cashAcc.id, subledgerId: cashSubId, debit: p.amountRial, credit: 0, description: `دریافت نقدی ${invoiceNo}` });
-      } else if (p.method === 'pos' && posAcc) {
-        rcptLines.push({
-          accountId: posAcc.id,
-          subledgerId: posSubId,
-          debit: p.amountRial,
-          credit: 0,
-          description: `دریافت کارتخوان (${p.posTerminalName || p.posTerminalId}) ${invoiceNo}`,
-        });
-      } else if (p.method === 'bank_transfer') {
-        rcptLines.push({
-          accountId: bankAcc.id,
-          subledgerId: bankSubId,
-          debit: p.amountRial,
-          credit: 0,
-          description: `دریافت کارت‌به‌کارت/واریز ${invoiceNo}`,
-        });
-      } else if (p.method === 'cheque' && chequeAcc) {
-        rcptLines.push({
-          accountId: chequeAcc.id,
-          subledgerId: custSubId,
-          debit: p.amountRial,
-          credit: 0,
-          description: `دریافت چک شماره ${p.chequeNo} — ${invoiceNo}`,
-        });
-      }
-    }
-    rcptLines.push({
-      accountId: arAcc.id,
-      subledgerId: custSubId,
-      debit: 0,
-      credit: paidTotal,
-      description: `تسویه دریافت فروش صندوقی ${invoiceNo}`,
-    });
-
-    const { voucher } = await createOrUpdateJournalVoucher(
-      branchId,
-      periodId,
-      {
-        voucherDate: saleDate,
-        effectiveDate: saleDate,
-        voucherType: 'normal',
-        description: `سند دریافت وجوه فروش صندوقی ${invoiceNo}`,
-        referenceNo: invoiceNo,
-        sourceSystem: 'erp',
-        sourceType: 'pos_receipt',
-        sourceDocumentId: invId,
-        sourceKey: `pos_gl_receipt:${sourceKey}`,
-        lines: rcptLines,
-      },
-      actor
-    );
-    const postedRcpt = await approveAndPostVoucher(branchId, periodId, voucher.id, actor, {
-      allowSameUserSystemPost: true,
-    });
-    receiptVoucherId = postedRcpt.id;
-    receiptVoucherNo = String(postedRcpt.voucherNo);
-  }
-
-  const nowIso = new Date().toISOString();
-  const actorStr = actorName(actor);
-  const inv: PosInvoiceRecord = {
-    id: invId,
-    invoiceNo,
-    branchId,
-    periodId,
-    shiftId: payload.shiftId || null,
-    status: 'finalized',
-    saleDate,
-    saleTime: payload.saleTime || new Date().toTimeString().slice(0, 5),
-    isWalkIn: payload.isWalkIn !== false,
-    customerId: payload.customerId || null,
-    customerCode: payload.customerCode || null,
-    customerName: clampStr(payload.customerName || 'مشتری عمومی', 160),
-    cashierId: actorStr,
-    cashierName: actorStr,
-    warehouseId,
-    lines: computedLines,
-    payments,
-    grossTotal,
-    discountTotal,
-    taxableTotal,
-    exemptTotal,
-    vatTotal,
-    netTotal,
-    paidTotal,
-    cashReceivedRial,
-    changeDueRial,
-    creditBalanceRial,
-    totalCogsRial,
-    vatRateSnapshot: taxSettings.vatRatePercent,
-    originalInvoiceId: null,
-    reason: null,
-    notes: payload.notes ? clampStr(payload.notes, 400) : null,
-    saleVoucherId,
-    saleVoucherNo,
-    cogsVoucherId,
-    cogsVoucherNo,
-    receiptVoucherId,
-    receiptVoucherNo,
-    sourceKey,
-    history: [{ action: 'finalize', actor: actorStr, at: nowIso }],
-    createdBy: actorStr,
-    updatedBy: actorStr,
-    createdAt: nowIso,
-    updatedAt: nowIso,
-  };
-
-  const { pg, pool } = await getOpsPool(branchId);
-  if (!pg || !pool) {
-    const idx = localOps.posInvoices.findIndex((i) => i.id === inv.id);
-    if (idx >= 0) localOps.posInvoices[idx] = inv;
-    else localOps.posInvoices.unshift(inv);
-  } else {
-    await pool.query(
-      `INSERT INTO pos_invoices (
-         id, invoice_no, branch_id, period_id, shift_id, status, sale_date, sale_time,
-         is_walk_in, customer_id, customer_code, customer_name, cashier_id, cashier_name,
-         warehouse_id, lines_json, payments_json, gross_total, discount_total, taxable_total,
-         exempt_total, vat_total, net_total, paid_total, cash_received_rial, change_due_rial,
-         credit_balance_rial, total_cogs_rial, vat_rate_snapshot, notes, sale_voucher_id,
-         sale_voucher_no, cogs_voucher_id, cogs_voucher_no, receipt_voucher_id, receipt_voucher_no,
-         source_key, history_json, created_by, updated_by, created_at, updated_at
-       ) VALUES ($1,$2,$3,$4,$5,'finalized',$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,$16::jsonb,
-                 $17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37::jsonb,$38,$38,NOW(),NOW())
-       ON CONFLICT (id) DO UPDATE SET
-         invoice_no = EXCLUDED.invoice_no, status = 'finalized',
-         lines_json = EXCLUDED.lines_json, payments_json = EXCLUDED.payments_json,
-         gross_total = EXCLUDED.gross_total, discount_total = EXCLUDED.discount_total,
-         taxable_total = EXCLUDED.taxable_total, exempt_total = EXCLUDED.exempt_total,
-         vat_total = EXCLUDED.vat_total, net_total = EXCLUDED.net_total,
-         paid_total = EXCLUDED.paid_total, cash_received_rial = EXCLUDED.cash_received_rial,
-         change_due_rial = EXCLUDED.change_due_rial, credit_balance_rial = EXCLUDED.credit_balance_rial,
-         total_cogs_rial = EXCLUDED.total_cogs_rial, vat_rate_snapshot = EXCLUDED.vat_rate_snapshot,
-         sale_voucher_id = EXCLUDED.sale_voucher_id, sale_voucher_no = EXCLUDED.sale_voucher_no,
-         cogs_voucher_id = EXCLUDED.cogs_voucher_id, cogs_voucher_no = EXCLUDED.cogs_voucher_no,
-         receipt_voucher_id = EXCLUDED.receipt_voucher_id, receipt_voucher_no = EXCLUDED.receipt_voucher_no,
-         source_key = EXCLUDED.source_key, history_json = EXCLUDED.history_json,
-         updated_by = EXCLUDED.updated_by, updated_at = NOW()`,
-      [
-        inv.id,
-        inv.invoiceNo,
+  try {
+    // 1) Deduct inventory ONCE per line via Unified Inventory Ledger
+    for (const ln of computedLines) {
+      const movRes = await postInventoryMovement(
         branchId,
         periodId,
-        inv.shiftId,
-        inv.saleDate,
-        inv.saleTime,
-        inv.isWalkIn,
-        inv.customerId,
-        inv.customerCode,
-        inv.customerName,
-        inv.cashierId,
-        inv.cashierName,
-        inv.warehouseId,
-        JSON.stringify(inv.lines),
-        JSON.stringify(inv.payments),
-        inv.grossTotal,
-        inv.discountTotal,
-        inv.taxableTotal,
-        inv.exemptTotal,
-        inv.vatTotal,
-        inv.netTotal,
-        inv.paidTotal,
-        inv.cashReceivedRial,
-        inv.changeDueRial,
-        inv.creditBalanceRial,
-        inv.totalCogsRial,
-        inv.vatRateSnapshot,
-        inv.notes,
-        inv.saleVoucherId,
-        inv.saleVoucherNo,
-        inv.cogsVoucherId,
-        inv.cogsVoucherNo,
-        inv.receiptVoucherId,
-        inv.receiptVoucherNo,
-        inv.sourceKey,
-        JSON.stringify(inv.history),
-        actorStr,
-      ]
-    );
-  }
+        {
+          movementType: 'sale_issue',
+          itemKind: 'product',
+          itemId: ln.productId,
+          itemCode: ln.productCode,
+          itemName: ln.productName,
+          warehouseId,
+          qty: ln.baseStockQty,
+          unit: ln.unit,
+          unitCostRial: ln.unitCogsRial,
+          effectiveDate: saleDate,
+          sourceType: 'pos_invoice',
+          sourceId: invId,
+          sourceKey: `pos_inv_issue:${sourceKey}:${ln.lineId}`,
+          reason: `خروج فروش صندوقی فاکتور ${invoiceNo}`,
+          postToGl: false,
+          allowNegativeOverride: payload.allowNegativeOverride === true,
+        },
+        actor
+      );
+      if (!movRes.alreadyExisted) createdMovementIds.push(movRes.movement.id);
+    }
 
-  if (inv.shiftId) {
-    await recalculateShiftTotals(branchId, periodId, inv.shiftId);
-  }
+    // 2) Post Sale + VAT Voucher
+    const netSalesExclVat = Math.max(0, netTotal - vatTotal);
+    const saleLines: Array<{
+      accountId: string;
+      subledgerId?: string | null;
+      debit: number;
+      credit: number;
+      description: string;
+    }> = [];
+    if (netTotal > 0) {
+      saleLines.push({
+        accountId: arAcc.id,
+        subledgerId: custSubId,
+        debit: netTotal,
+        credit: 0,
+        description: `بدهکار فروش صندوقی ${invoiceNo} — ${payload.customerName || 'مشتری عمومی'}`,
+      });
+    }
+    if (netSalesExclVat > 0) {
+      saleLines.push({
+        accountId: revAcc.id,
+        debit: 0,
+        credit: netSalesExclVat,
+        description: `درآمد فروش صندوقی ${invoiceNo}`,
+      });
+    }
+    if (vatTotal > 0 && vatOutputAcc) {
+      saleLines.push({
+        accountId: vatOutputAcc.id,
+        debit: 0,
+        credit: vatTotal,
+        description: `مالیات بر ارزش افزوده فروش ${invoiceNo}`,
+      });
+    }
 
-  return { invoice: inv, alreadyExisted: false };
+    let saleVoucherId: string | null = null;
+    let saleVoucherNo: string | null = null;
+    if (saleLines.length >= 2) {
+      const { voucher } = await createOrUpdateJournalVoucher(
+        branchId,
+        periodId,
+        {
+          voucherDate: saleDate,
+          effectiveDate: saleDate,
+          voucherType: 'normal',
+          description: `سند فروش صندوقی ${invoiceNo} (${payload.customerName || 'مشتری عمومی'})`,
+          referenceNo: invoiceNo,
+          sourceSystem: 'erp',
+          sourceType: 'pos_sale',
+          sourceDocumentId: invId,
+          sourceKey: `pos_gl_sale:${sourceKey}`,
+          lines: saleLines,
+        },
+        actor
+      );
+      const postedSale = await approveAndPostVoucher(branchId, periodId, voucher.id, actor, {
+        allowSameUserSystemPost: true,
+      });
+      saleVoucherId = postedSale.id;
+      saleVoucherNo = String(postedSale.voucherNo);
+      postedVoucherIds.push(postedSale.id);
+    }
+
+    if (payload.simulatePostFailure) {
+      throw new Error('خطای شبیه‌سازی‌شده در ثبت اسناد میانی جهت آزمون اتمیک بودن');
+    }
+
+    // 3) Post COGS Voucher
+    let cogsVoucherId: string | null = null;
+    let cogsVoucherNo: string | null = null;
+    if (totalCogsRial > 0 && invSettings.autoPostCogsOnPos !== false && cogsAcc && invFinAcc) {
+      const { voucher } = await createOrUpdateJournalVoucher(
+        branchId,
+        periodId,
+        {
+          voucherDate: saleDate,
+          effectiveDate: saleDate,
+          voucherType: 'normal',
+          description: `سند بهای تمام‌شده فروش صندوقی ${invoiceNo}`,
+          referenceNo: invoiceNo,
+          sourceSystem: 'erp',
+          sourceType: 'pos_cogs',
+          sourceDocumentId: invId,
+          sourceKey: `pos_gl_cogs:${sourceKey}`,
+          lines: [
+            { accountId: cogsAcc.id, debit: totalCogsRial, credit: 0, description: `بهای تمام‌شده فاکتور ${invoiceNo}` },
+            { accountId: invFinAcc.id, debit: 0, credit: totalCogsRial, description: `کاهش موجودی کالا فاکتور ${invoiceNo}` },
+          ],
+        },
+        actor
+      );
+      const postedCogs = await approveAndPostVoucher(branchId, periodId, voucher.id, actor, {
+        allowSameUserSystemPost: true,
+      });
+      cogsVoucherId = postedCogs.id;
+      cogsVoucherNo = String(postedCogs.voucherNo);
+      postedVoucherIds.push(postedCogs.id);
+    }
+
+    // 4) Post Receipt Settlement Voucher (strictly paidTotal — NEVER cashReceived/changeDue!)
+    let receiptVoucherId: string | null = null;
+    let receiptVoucherNo: string | null = null;
+    if (paidTotal > 0) {
+      const rcptLines: Array<{
+        accountId: string;
+        subledgerId?: string | null;
+        debit: number;
+        credit: number;
+        description: string;
+      }> = [];
+      for (const p of payments) {
+        if (p.method === 'credit') continue;
+        if (p.method === 'cash') {
+          rcptLines.push({
+            accountId: cashAcc.id,
+            subledgerId: cashSubId,
+            debit: p.amountRial,
+            credit: 0,
+            description: `دریافت نقدی ${invoiceNo}`,
+          });
+        } else if (p.method === 'pos' && posAcc) {
+          rcptLines.push({
+            accountId: posAcc.id,
+            subledgerId: posSubId,
+            debit: p.amountRial,
+            credit: 0,
+            description: `دریافت کارتخوان (${p.posTerminalName || p.posTerminalId}) ${invoiceNo}`,
+          });
+        } else if (p.method === 'bank_transfer') {
+          rcptLines.push({
+            accountId: bankAcc.id,
+            subledgerId: bankSubId,
+            debit: p.amountRial,
+            credit: 0,
+            description: `دریافت کارت‌به‌کارت/واریز ${invoiceNo}`,
+          });
+        } else if (p.method === 'cheque' && chequeAcc) {
+          rcptLines.push({
+            accountId: chequeAcc.id,
+            subledgerId: custSubId,
+            debit: p.amountRial,
+            credit: 0,
+            description: `دریافت چک شماره ${p.chequeNo} — ${invoiceNo}`,
+          });
+        }
+      }
+      rcptLines.push({
+        accountId: arAcc.id,
+        subledgerId: custSubId,
+        debit: 0,
+        credit: paidTotal,
+        description: `تسویه دریافت فروش صندوقی ${invoiceNo}`,
+      });
+
+      const { voucher } = await createOrUpdateJournalVoucher(
+        branchId,
+        periodId,
+        {
+          voucherDate: saleDate,
+          effectiveDate: saleDate,
+          voucherType: 'normal',
+          description: `سند دریافت وجوه فروش صندوقی ${invoiceNo}`,
+          referenceNo: invoiceNo,
+          sourceSystem: 'erp',
+          sourceType: 'pos_receipt',
+          sourceDocumentId: invId,
+          sourceKey: `pos_gl_receipt:${sourceKey}`,
+          lines: rcptLines,
+        },
+        actor
+      );
+      const postedRcpt = await approveAndPostVoucher(branchId, periodId, voucher.id, actor, {
+        allowSameUserSystemPost: true,
+      });
+      receiptVoucherId = postedRcpt.id;
+      receiptVoucherNo = String(postedRcpt.voucherNo);
+      postedVoucherIds.push(postedRcpt.id);
+    }
+
+    const nowIso = new Date().toISOString();
+    const actorStr = actorName(actor);
+    const inv: PosInvoiceRecord = {
+      id: invId,
+      invoiceNo,
+      branchId,
+      periodId,
+      shiftId: payload.shiftId || null,
+      status: 'finalized',
+      saleDate,
+      saleTime: payload.saleTime || new Date().toTimeString().slice(0, 5),
+      isWalkIn: payload.isWalkIn !== false,
+      customerId: payload.customerId || null,
+      customerCode: payload.customerCode || null,
+      customerName: clampStr(payload.customerName || 'مشتری عمومی', 160),
+      cashierId: actorStr,
+      cashierName: actorStr,
+      warehouseId,
+      lines: computedLines,
+      payments,
+      grossTotal,
+      discountTotal,
+      invoiceDiscountRial: invoiceDiscountApplied,
+      taxableTotal,
+      exemptTotal,
+      vatTotal,
+      netTotal,
+      paidTotal,
+      cashReceivedRial,
+      changeDueRial,
+      creditBalanceRial,
+      totalCogsRial,
+      vatRateSnapshot: taxSettings.vatRatePercent,
+      originalInvoiceId: null,
+      returnType: null,
+      returnedQtyMap: {},
+      childReturnIds: [],
+      reason: null,
+      notes: payload.notes ? clampStr(payload.notes, 400) : null,
+      saleVoucherId,
+      saleVoucherNo,
+      cogsVoucherId,
+      cogsVoucherNo,
+      receiptVoucherId,
+      receiptVoucherNo,
+      sourceKey,
+      history: [{ action: 'finalize', actor: actorStr, at: nowIso }],
+      createdBy: actorStr,
+      updatedBy: actorStr,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    const { pg, pool } = await getOpsPool(branchId);
+    if (!pg || !pool) {
+      const idx = localOps.posInvoices.findIndex((i) => i.id === inv.id);
+      if (idx >= 0) localOps.posInvoices[idx] = inv;
+      else localOps.posInvoices.unshift(inv);
+    } else {
+      await pool.query(
+        `INSERT INTO pos_invoices (
+           id, invoice_no, branch_id, period_id, shift_id, status, sale_date, sale_time,
+           is_walk_in, customer_id, customer_code, customer_name, cashier_id, cashier_name,
+           warehouse_id, lines_json, payments_json, gross_total, discount_total, invoice_discount_rial,
+           taxable_total, exempt_total, vat_total, net_total, paid_total, cash_received_rial,
+           change_due_rial, credit_balance_rial, total_cogs_rial, vat_rate_snapshot, notes,
+           sale_voucher_id, sale_voucher_no, cogs_voucher_id, cogs_voucher_no,
+           receipt_voucher_id, receipt_voucher_no, source_key, history_json,
+           created_by, updated_by, created_at, updated_at
+         ) VALUES ($1,$2,$3,$4,$5,'finalized',$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,$16::jsonb,
+                   $17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38::jsonb,$39,$39,NOW(),NOW())
+         ON CONFLICT (id) DO UPDATE SET
+           invoice_no = EXCLUDED.invoice_no, status = 'finalized',
+           sale_date = EXCLUDED.sale_date,
+           warehouse_id = EXCLUDED.warehouse_id,
+           lines_json = EXCLUDED.lines_json, payments_json = EXCLUDED.payments_json,
+           gross_total = EXCLUDED.gross_total, discount_total = EXCLUDED.discount_total,
+           invoice_discount_rial = EXCLUDED.invoice_discount_rial,
+           taxable_total = EXCLUDED.taxable_total, exempt_total = EXCLUDED.exempt_total,
+           vat_total = EXCLUDED.vat_total, net_total = EXCLUDED.net_total,
+           paid_total = EXCLUDED.paid_total, cash_received_rial = EXCLUDED.cash_received_rial,
+           change_due_rial = EXCLUDED.change_due_rial, credit_balance_rial = EXCLUDED.credit_balance_rial,
+           total_cogs_rial = EXCLUDED.total_cogs_rial, vat_rate_snapshot = EXCLUDED.vat_rate_snapshot,
+           sale_voucher_id = EXCLUDED.sale_voucher_id, sale_voucher_no = EXCLUDED.sale_voucher_no,
+           cogs_voucher_id = EXCLUDED.cogs_voucher_id, cogs_voucher_no = EXCLUDED.cogs_voucher_no,
+           receipt_voucher_id = EXCLUDED.receipt_voucher_id, receipt_voucher_no = EXCLUDED.receipt_voucher_no,
+           source_key = EXCLUDED.source_key, history_json = EXCLUDED.history_json,
+           updated_by = EXCLUDED.updated_by, updated_at = NOW()`,
+        [
+          inv.id,
+          inv.invoiceNo,
+          branchId,
+          periodId,
+          inv.shiftId,
+          inv.saleDate,
+          inv.saleTime,
+          inv.isWalkIn,
+          inv.customerId,
+          inv.customerCode,
+          inv.customerName,
+          inv.cashierId,
+          inv.cashierName,
+          inv.warehouseId,
+          JSON.stringify(inv.lines),
+          JSON.stringify(inv.payments),
+          inv.grossTotal,
+          inv.discountTotal,
+          inv.invoiceDiscountRial,
+          inv.taxableTotal,
+          inv.exemptTotal,
+          inv.vatTotal,
+          inv.netTotal,
+          inv.paidTotal,
+          inv.cashReceivedRial,
+          inv.changeDueRial,
+          inv.creditBalanceRial,
+          inv.totalCogsRial,
+          inv.vatRateSnapshot,
+          inv.notes,
+          inv.saleVoucherId,
+          inv.saleVoucherNo,
+          inv.cogsVoucherId,
+          inv.cogsVoucherNo,
+          inv.receiptVoucherId,
+          inv.receiptVoucherNo,
+          inv.sourceKey,
+          JSON.stringify(inv.history),
+          actorStr,
+        ]
+      );
+    }
+
+    if (inv.shiftId) {
+      await recalculateShiftTotals(branchId, periodId, inv.shiftId);
+    }
+
+    return { invoice: inv, alreadyExisted: false };
+  } catch (err) {
+    // Full atomic compensating rollback so no half-posted stock or GL vouchers remain
+    for (const vId of postedVoucherIds) {
+      try {
+        await reversePostedVoucher(
+          branchId,
+          periodId,
+          vId,
+          `برگشت خودکار خطای میانی نهایی‌سازی فاکتور ${invoiceNo}`,
+          saleDate,
+          actor
+        );
+      } catch {
+        // best-effort rollback
+      }
+    }
+    for (const movId of createdMovementIds) {
+      try {
+        await removeUncommittedMovement(branchId, movId);
+      } catch {
+        // best-effort rollback
+      }
+    }
+    throw err;
+  }
 }
 
 /**
- * Voids or returns a finalized POS invoice with mandatory reason & full history.
- * NEVER physically deletes the invoice.
- * Reverses Sale+VAT, COGS, and Receipt vouchers, and either restocks usable goods
- * or routes damaged goods to `customer_return_waste`.
+ * Voids or returns (FULL or PARTIAL) a finalized POS invoice with mandatory reason & full audit history.
+ * NEVER physically deletes any invoice.
  */
 export async function voidOrReturnPosInvoice(
   branchId: string,
@@ -3039,24 +4479,521 @@ export async function voidOrReturnPosInvoice(
   invoiceId: string,
   payload: {
     action: 'void' | 'return';
+    returnMode?: 'full' | 'partial';
     reason: string;
     reversalDate?: string;
     isDamagedWaste?: boolean;
+    refundMethod?: 'cash' | 'bank_transfer' | 'pos' | 'credit_note';
+    returnLines?: Array<{ lineId: string; qty: number; isDamagedWaste?: boolean }>;
   },
   actor: AuthUserLike
-): Promise<PosInvoiceRecord> {
+): Promise<{ invoice: PosInvoiceRecord; childReturnInvoice?: PosInvoiceRecord }> {
   const reason = clampStr(payload.reason, 400);
   if (!reason) throw new Error('ثبت علت ابطال یا مرجوعی فاکتور الزامی است.');
 
   const all = await listPosInvoices(branchId, periodId);
   const inv = all.find((i) => i.id === invoiceId);
   if (!inv) throw new Error('فاکتور فروش یافت نشد.');
-  if (inv.status !== 'finalized') {
+  if (inv.status !== 'finalized' && inv.status !== 'partially_returned') {
     throw new Error(`فقط فاکتورهای نهایی‌شده قابل ابطال/مرجوع هستند (وضعیت فعلی: ${inv.status}).`);
   }
+  if (inv.status === 'partially_returned' && payload.action === 'void') {
+    throw new Error('فاکتوری که بخشی از آن مرجوع شده، قابل ابطال کامل نیست؛ باقیمانده اقلام را از طریق مرجوعی جزئی ثبت کنید.');
+  }
 
-  const revDate = normalizeAccountingJalaliDate(payload.reversalDate || inv.saleDate);
-  const revReason = `${payload.action === 'void' ? 'ابطال' : 'مرجوعی'} فاکتور ${inv.invoiceNo}: ${reason}`;
+  const revDate = await assertDateInActiveFiscalPeriod(
+    branchId,
+    periodId,
+    payload.reversalDate || inv.saleDate,
+    'تاریخ ابطال/مرجوعی فاکتور'
+  );
+
+  const isPartial =
+    payload.action === 'return' &&
+    (payload.returnMode === 'partial' || (Array.isArray(payload.returnLines) && payload.returnLines.length > 0));
+
+  const nowIso = new Date().toISOString();
+  const actorStr = actorName(actor);
+
+  // ---------------- PARTIAL RETURN FLOW ----------------
+  if (isPartial) {
+    const requestedLines = payload.returnLines || [];
+    if (requestedLines.length === 0) {
+      throw new Error('برای مرجوعی جزئی، حداقل یک ردیف کالا و مقدار مرجوعی باید مشخص شود.');
+    }
+    const prevReturnedMap: Record<string, number> = { ...(inv.returnedQtyMap || {}) };
+    const retLinesComputed: Array<{
+      origLine: PosInvoiceLine;
+      retQty: number;
+      retBaseQty: number;
+      retGross: number;
+      retDiscount: number;
+      retTaxableBase: number;
+      retExemptBase: number;
+      retVat: number;
+      retNet: number;
+      retCogs: number;
+      isDamagedWaste: boolean;
+    }> = [];
+
+    for (const req of requestedLines) {
+      const origLine = inv.lines.find((l) => l.lineId === req.lineId);
+      if (!origLine) throw new Error(`ردیف ${req.lineId} در فاکتور ${inv.invoiceNo} یافت نشد.`);
+      const alreadyRet = Number(prevReturnedMap[origLine.lineId] || 0);
+      const remainingQty = Number((origLine.qty - alreadyRet).toFixed(4));
+      const retQty = Number(req.qty || 0);
+      if (retQty <= 0) continue;
+      if (retQty - remainingQty > 0.0001) {
+        throw new Error(
+          `مقدار مرجوعی برای «${origLine.productName}» (${retQty}) از مقدار قابل مرجوع باقیمانده (${remainingQty}) بیشتر است.`
+        );
+      }
+      const ratio = origLine.qty > 0 ? retQty / origLine.qty : 0;
+      const retBaseQty = Number((origLine.baseStockQty * ratio).toFixed(4));
+      const retGross = roundRial(origLine.lineGross * ratio);
+      const origTotalDiscount =
+        origLine.totalLineDiscount ?? origLine.lineDiscount + (origLine.allocatedInvoiceDiscount || 0);
+      const retDiscount = roundRial(origTotalDiscount * ratio);
+      const retTaxableBase = roundRial(origLine.taxableBase * ratio);
+      const retExemptBase = roundRial(origLine.exemptBase * ratio);
+      const retVat = roundRial(origLine.vatAmount * ratio);
+      const retNet = retTaxableBase + retExemptBase + retVat;
+      const retCogs = roundRial(origLine.lineCogsRial * ratio);
+
+      retLinesComputed.push({
+        origLine,
+        retQty,
+        retBaseQty,
+        retGross,
+        retDiscount,
+        retTaxableBase,
+        retExemptBase,
+        retVat,
+        retNet,
+        retCogs,
+        isDamagedWaste: Boolean(req.isDamagedWaste ?? payload.isDamagedWaste),
+      });
+    }
+
+    if (retLinesComputed.length === 0) {
+      throw new Error('هیچ ردیفی با مقدار مرجوعی بزرگ‌تر از صفر انتخاب نشده است.');
+    }
+
+    const totalRetGross = retLinesComputed.reduce((s, r) => s + r.retGross, 0);
+    const totalRetDiscount = retLinesComputed.reduce((s, r) => s + r.retDiscount, 0);
+    const totalRetTaxable = retLinesComputed.reduce((s, r) => s + r.retTaxableBase, 0);
+    const totalRetExempt = retLinesComputed.reduce((s, r) => s + r.retExemptBase, 0);
+    const totalRetVat = retLinesComputed.reduce((s, r) => s + r.retVat, 0);
+    const totalRetNet = retLinesComputed.reduce((s, r) => s + r.retNet, 0);
+    const totalRetCogs = retLinesComputed.reduce((s, r) => s + r.retCogs, 0);
+    const totalRetExclVat = Math.max(0, totalRetNet - totalRetVat);
+
+    const accounts = await ensureAccountsForBranch(branchId, actor);
+    const taxSettings = await getTaxSettings(branchId, periodId);
+    const invSettings = await getInventorySettings(branchId, periodId);
+    const arAcc = findAccountByCodeOrId(accounts, null, ['1201']);
+    const revAcc = findAccountByCodeOrId(accounts, null, ['5101']);
+    const cashAcc = findAccountByCodeOrId(accounts, null, ['1101']);
+    const bankAcc = findAccountByCodeOrId(accounts, null, ['1102']);
+    const posAcc = findAccountByCodeOrId(accounts, null, ['1103', '1102']);
+    const vatOutputAcc = findAccountByCodeOrId(accounts, taxSettings.vatOutputAccountId, ['3204', '3203']);
+    const cogsAcc = findAccountByCodeOrId(accounts, invSettings.cogsAccountId, ['6101']);
+    const invFinAcc = findAccountByCodeOrId(accounts, invSettings.inventoryFinishedAccountId, ['1303']);
+    if (!arAcc || !revAcc || !cashAcc || !bankAcc) {
+      throw new Error('حساب‌های پایه دفترکل برای ثبت سند مرجوعی جزئی کامل نیست.');
+    }
+
+    const custSubId = await ensureAutoSubledger(
+      branchId,
+      'customer',
+      inv.customerId ? `CUST-${inv.customerId}` : 'CUST-WALKIN',
+      inv.customerName || 'مشتری عمومی صندوق',
+      actor
+    );
+    const cashSubId = await ensureAutoSubledger(branchId, 'cash', 'CASH-POS', 'صندوق نقدی فروش', actor);
+    const bankSubId = await ensureAutoSubledger(branchId, 'bank', 'BANK-POS', 'حساب بانکی فروش', actor);
+    const posSubId = await ensureAutoSubledger(branchId, 'pos', 'POS-TERMINAL', 'کارتخوان فروشگاهی (POS)', actor);
+
+    const retId = genId('posret');
+    const retNo = `RET-${String(all.filter((x) => x.originalInvoiceId).length + 1).padStart(5, '0')}`;
+    const retDesc = `مرجوعی جزئی (${retNo}) از فاکتور ${inv.invoiceNo}: ${reason}`;
+
+    // 1) Proportional Sale Return + VAT reversal voucher
+    const saleRetLines: Array<{
+      accountId: string;
+      subledgerId?: string | null;
+      debit: number;
+      credit: number;
+      description: string;
+    }> = [];
+    if (totalRetExclVat > 0) {
+      saleRetLines.push({ accountId: revAcc.id, debit: totalRetExclVat, credit: 0, description: retDesc });
+    }
+    if (totalRetVat > 0 && vatOutputAcc) {
+      saleRetLines.push({
+        accountId: vatOutputAcc.id,
+        debit: totalRetVat,
+        credit: 0,
+        description: `برگشت مالیات ارزش افزوده مرجوعی جزئی ${retNo}`,
+      });
+    }
+    if (totalRetNet > 0) {
+      saleRetLines.push({
+        accountId: arAcc.id,
+        subledgerId: custSubId,
+        debit: 0,
+        credit: totalRetNet,
+        description: retDesc,
+      });
+    }
+
+    let saleVoucherId: string | null = null;
+    let saleVoucherNo: string | null = null;
+    if (saleRetLines.length >= 2) {
+      const { voucher } = await createOrUpdateJournalVoucher(
+        branchId,
+        periodId,
+        {
+          voucherDate: revDate,
+          effectiveDate: revDate,
+          voucherType: 'normal',
+          description: retDesc,
+          referenceNo: retNo,
+          sourceSystem: 'erp',
+          sourceType: 'pos_partial_return_sale',
+          sourceDocumentId: retId,
+          sourceKey: `pos_gl_pret_sale:${retId}`,
+          lines: saleRetLines,
+        },
+        actor
+      );
+      const posted = await approveAndPostVoucher(branchId, periodId, voucher.id, actor, {
+        allowSameUserSystemPost: true,
+      });
+      saleVoucherId = posted.id;
+      saleVoucherNo = String(posted.voucherNo);
+    }
+
+    // 2) Proportional COGS reversal voucher
+    let cogsVoucherId: string | null = null;
+    let cogsVoucherNo: string | null = null;
+    if (totalRetCogs > 0 && cogsAcc && invFinAcc) {
+      const { voucher } = await createOrUpdateJournalVoucher(
+        branchId,
+        periodId,
+        {
+          voucherDate: revDate,
+          effectiveDate: revDate,
+          voucherType: 'normal',
+          description: `برگشت بهای تمام‌شده مرجوعی جزئی ${retNo} (${inv.invoiceNo})`,
+          referenceNo: retNo,
+          sourceSystem: 'erp',
+          sourceType: 'pos_partial_return_cogs',
+          sourceDocumentId: retId,
+          sourceKey: `pos_gl_pret_cogs:${retId}`,
+          lines: [
+            { accountId: invFinAcc.id, debit: totalRetCogs, credit: 0, description: retDesc },
+            { accountId: cogsAcc.id, debit: 0, credit: totalRetCogs, description: retDesc },
+          ],
+        },
+        actor
+      );
+      const posted = await approveAndPostVoucher(branchId, periodId, voucher.id, actor, {
+        allowSameUserSystemPost: true,
+      });
+      cogsVoucherId = posted.id;
+      cogsVoucherNo = String(posted.voucherNo);
+    }
+
+    // 3) Refund voucher (unless credit_note reduces customer AR directly)
+    const refundMethod = payload.refundMethod || 'cash';
+    let receiptVoucherId: string | null = null;
+    let receiptVoucherNo: string | null = null;
+    const retPayments: PosPaymentEntry[] = [];
+    if (totalRetNet > 0 && refundMethod !== 'credit_note') {
+      const refundAcc = refundMethod === 'bank_transfer' ? bankAcc : refundMethod === 'pos' ? posAcc || bankAcc : cashAcc;
+      const refundSubId =
+        refundMethod === 'bank_transfer' ? bankSubId : refundMethod === 'pos' ? posSubId : cashSubId;
+      retPayments.push({
+        paymentId: genId('ppay'),
+        method: refundMethod === 'pos' ? 'pos' : refundMethod === 'bank_transfer' ? 'bank_transfer' : 'cash',
+        amountRial: totalRetNet,
+      });
+      const { voucher } = await createOrUpdateJournalVoucher(
+        branchId,
+        periodId,
+        {
+          voucherDate: revDate,
+          effectiveDate: revDate,
+          voucherType: 'normal',
+          description: `استرداد وجه مرجوعی جزئی ${retNo} (${inv.invoiceNo})`,
+          referenceNo: retNo,
+          sourceSystem: 'erp',
+          sourceType: 'pos_partial_return_refund',
+          sourceDocumentId: retId,
+          sourceKey: `pos_gl_pret_refund:${retId}`,
+          lines: [
+            { accountId: arAcc.id, subledgerId: custSubId, debit: totalRetNet, credit: 0, description: retDesc },
+            { accountId: refundAcc.id, subledgerId: refundSubId, debit: 0, credit: totalRetNet, description: retDesc },
+          ],
+        },
+        actor
+      );
+      const posted = await approveAndPostVoucher(branchId, periodId, voucher.id, actor, {
+        allowSameUserSystemPost: true,
+      });
+      receiptVoucherId = posted.id;
+      receiptVoucherNo = String(posted.voucherNo);
+    }
+
+    // 4) Inventory return movement (+ optional damaged waste)
+    for (const r of retLinesComputed) {
+      await postInventoryMovement(
+        branchId,
+        periodId,
+        {
+          movementType: 'sale_return',
+          itemKind: 'product',
+          itemId: r.origLine.productId,
+          itemCode: r.origLine.productCode,
+          itemName: r.origLine.productName,
+          warehouseId: inv.warehouseId,
+          qty: r.retBaseQty,
+          unit: r.origLine.unit,
+          unitCostRial: r.origLine.unitCogsRial,
+          effectiveDate: revDate,
+          sourceType: 'pos_partial_return',
+          sourceId: retId,
+          sourceKey: `pos_pret_mov:${retId}:${r.origLine.lineId}`,
+          reason: retDesc,
+          postToGl: false,
+        },
+        actor
+      );
+
+      if (r.isDamagedWaste) {
+        await createWasteSurplusEntry(
+          branchId,
+          periodId,
+          {
+            category: 'customer_return_waste',
+            disposition: 'dispose_waste',
+            itemKind: 'product',
+            itemId: r.origLine.productId,
+            itemCode: r.origLine.productCode,
+            itemName: r.origLine.productName,
+            warehouseId: inv.warehouseId,
+            qty: r.retBaseQty,
+            unit: r.origLine.unit,
+            effectiveDate: revDate,
+            reason: `ضایعات مرجوعی جزئی ${retNo} از فاکتور ${inv.invoiceNo}: ${reason}`,
+            unitCostRial: r.origLine.unitCogsRial,
+            sourceKey: `pos_pret_waste:${retId}:${r.origLine.lineId}`,
+            autoApprove: true,
+          },
+          actor
+        );
+      }
+
+      prevReturnedMap[r.origLine.lineId] = Number(
+        ((prevReturnedMap[r.origLine.lineId] || 0) + r.retQty).toFixed(4)
+      );
+    }
+
+    // Check if parent invoice is now 100% returned across all lines
+    const allReturned = inv.lines.every(
+      (l) => Number((prevReturnedMap[l.lineId] || 0).toFixed(4)) >= Number(l.qty.toFixed(4)) - 0.0001
+    );
+
+    const childReturnInvoice: PosInvoiceRecord = {
+      id: retId,
+      invoiceNo: retNo,
+      branchId,
+      periodId,
+      shiftId: inv.shiftId,
+      status: 'returned',
+      saleDate: revDate,
+      saleTime: new Date().toTimeString().slice(0, 5),
+      isWalkIn: inv.isWalkIn,
+      customerId: inv.customerId,
+      customerCode: inv.customerCode,
+      customerName: inv.customerName,
+      cashierId: actorStr,
+      cashierName: actorStr,
+      warehouseId: inv.warehouseId,
+      lines: retLinesComputed.map((r) => ({
+        ...r.origLine,
+        qty: r.retQty,
+        baseStockQty: r.retBaseQty,
+        lineGross: r.retGross,
+        lineDiscount: r.retDiscount,
+        taxableBase: r.retTaxableBase,
+        exemptBase: r.retExemptBase,
+        vatAmount: r.retVat,
+        lineNet: r.retNet,
+        lineCogsRial: r.retCogs,
+      })),
+      payments: retPayments,
+      grossTotal: totalRetGross,
+      discountTotal: totalRetDiscount,
+      invoiceDiscountRial: 0,
+      taxableTotal: totalRetTaxable,
+      exemptTotal: totalRetExempt,
+      vatTotal: totalRetVat,
+      netTotal: totalRetNet,
+      paidTotal: refundMethod === 'credit_note' ? 0 : totalRetNet,
+      cashReceivedRial: 0,
+      changeDueRial: 0,
+      creditBalanceRial: refundMethod === 'credit_note' ? totalRetNet : 0,
+      totalCogsRial: totalRetCogs,
+      vatRateSnapshot: inv.vatRateSnapshot,
+      originalInvoiceId: inv.id,
+      returnType: 'partial',
+      returnedQtyMap: {},
+      childReturnIds: [],
+      reason,
+      notes: retDesc,
+      saleVoucherId,
+      saleVoucherNo,
+      cogsVoucherId,
+      cogsVoucherNo,
+      receiptVoucherId,
+      receiptVoucherNo,
+      sourceKey: `pos_partial_return:${retId}`,
+      history: [{ action: 'partial_return', actor: actorStr, at: nowIso, reason }],
+      createdBy: actorStr,
+      updatedBy: actorStr,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    const nextChildIds = [...(inv.childReturnIds || []), retId];
+    const nextParentStatus: PosInvoiceRecord['status'] = allReturned ? 'returned' : 'finalized';
+    const nextParentHistory = [
+      ...inv.history,
+      { action: allReturned ? 'returned' : 'partial_return', actor: actorStr, at: nowIso, reason: `${retNo}: ${reason}` },
+    ];
+
+    const { pg, pool } = await getOpsPool(branchId);
+    if (!pg || !pool) {
+      localOps.posInvoices.unshift(childReturnInvoice);
+      const target = localOps.posInvoices.find((i) => i.id === invoiceId)!;
+      target.status = nextParentStatus;
+      target.returnType = allReturned ? 'full' : 'partial';
+      target.returnedQtyMap = prevReturnedMap;
+      target.childReturnIds = nextChildIds;
+      target.history = nextParentHistory;
+      target.updatedBy = actorStr;
+      target.updatedAt = nowIso;
+    } else {
+      await pool.query(
+        `INSERT INTO pos_invoices (
+           id, invoice_no, branch_id, period_id, shift_id, status, sale_date, sale_time,
+           is_walk_in, customer_id, customer_code, customer_name, cashier_id, cashier_name,
+           warehouse_id, lines_json, payments_json, gross_total, discount_total, invoice_discount_rial,
+           taxable_total, exempt_total, vat_total, net_total, paid_total, cash_received_rial,
+           change_due_rial, credit_balance_rial, total_cogs_rial, vat_rate_snapshot,
+           original_invoice_id, return_type, reason, notes,
+           sale_voucher_id, sale_voucher_no, cogs_voucher_id, cogs_voucher_no,
+           receipt_voucher_id, receipt_voucher_no, source_key, history_json,
+           created_by, updated_by, created_at, updated_at
+         ) VALUES ($1,$2,$3,$4,$5,'returned',$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,$16::jsonb,
+                   $17,$18,0,$19,$20,$21,$22,$23,0,0,$24,$25,$26,$27,'partial',$28,$29,$30,$31,$32,$33,$34,$35,$36,$37::jsonb,$38,$38,NOW(),NOW())`,
+        [
+          childReturnInvoice.id,
+          childReturnInvoice.invoiceNo,
+          branchId,
+          periodId,
+          childReturnInvoice.shiftId,
+          childReturnInvoice.saleDate,
+          childReturnInvoice.saleTime,
+          childReturnInvoice.isWalkIn,
+          childReturnInvoice.customerId,
+          childReturnInvoice.customerCode,
+          childReturnInvoice.customerName,
+          childReturnInvoice.cashierId,
+          childReturnInvoice.cashierName,
+          childReturnInvoice.warehouseId,
+          JSON.stringify(childReturnInvoice.lines),
+          JSON.stringify(childReturnInvoice.payments),
+          childReturnInvoice.grossTotal,
+          childReturnInvoice.discountTotal,
+          childReturnInvoice.taxableTotal,
+          childReturnInvoice.exemptTotal,
+          childReturnInvoice.vatTotal,
+          childReturnInvoice.netTotal,
+          childReturnInvoice.paidTotal,
+          childReturnInvoice.creditBalanceRial,
+          childReturnInvoice.totalCogsRial,
+          childReturnInvoice.vatRateSnapshot,
+          childReturnInvoice.originalInvoiceId,
+          childReturnInvoice.reason,
+          childReturnInvoice.notes,
+          childReturnInvoice.saleVoucherId,
+          childReturnInvoice.saleVoucherNo,
+          childReturnInvoice.cogsVoucherId,
+          childReturnInvoice.cogsVoucherNo,
+          childReturnInvoice.receiptVoucherId,
+          childReturnInvoice.receiptVoucherNo,
+          childReturnInvoice.sourceKey,
+          JSON.stringify(childReturnInvoice.history),
+          actorStr,
+        ]
+      );
+      await pool.query(
+        `UPDATE pos_invoices
+         SET status = $1, return_type = $2, returned_qty_map = $3::jsonb,
+             child_return_ids = $4::jsonb, history_json = $5::jsonb,
+             updated_by = $6, updated_at = NOW()
+         WHERE id = $7 AND branch_id = $8`,
+        [
+          nextParentStatus,
+          allReturned ? 'full' : 'partial',
+          JSON.stringify(prevReturnedMap),
+          JSON.stringify(nextChildIds),
+          JSON.stringify(nextParentHistory),
+          actorStr,
+          invoiceId,
+          branchId,
+        ]
+      );
+    }
+
+    if (inv.shiftId) await recalculateShiftTotals(branchId, periodId, inv.shiftId);
+
+    await logAccountingAudit({
+      branchId,
+      periodId,
+      entityType: 'pos_invoice',
+      entityId: inv.id,
+      action: 'pos_partial_return',
+      actor,
+      details: { parentInvoiceNo: inv.invoiceNo, returnNo: retNo, returnNetTotal: totalRetNet, reason },
+    });
+
+    return {
+      invoice: {
+        ...inv,
+        status: nextParentStatus,
+        returnType: allReturned ? 'full' : 'partial',
+        returnedQtyMap: prevReturnedMap,
+        childReturnIds: nextChildIds,
+        history: nextParentHistory,
+        updatedBy: actorStr,
+        updatedAt: nowIso,
+      },
+      childReturnInvoice,
+    };
+  }
+
+  // ---------------- FULL VOID / FULL RETURN FLOW ----------------
+  if (inv.childReturnIds && inv.childReturnIds.length > 0) {
+    throw new Error(
+      `روی فاکتور ${inv.invoiceNo} قبلاً مرجوعی جزئی ثبت شده است؛ برای برگشت مابقی ردیف‌ها از «مرجوعی جزئی» استفاده کنید تا دوباره‌برگشت رخ ندهد.`
+    );
+  }
+
+  const revReason = `${payload.action === 'void' ? 'ابطال کامل' : 'مرجوعی کامل'} فاکتور ${inv.invoiceNo}: ${reason}`;
 
   // 1) Reverse GL vouchers (Sale+VAT, COGS, Receipt)
   if (inv.saleVoucherId) {
@@ -3089,7 +5026,7 @@ export async function voidOrReturnPosInvoice(
         sourceId: inv.id,
         sourceKey: `pos_inv_rev:${inv.id}:${ln.lineId}`,
         reason: revReason,
-        postToGl: false, // COGS already reversed by reversePostedVoucher
+        postToGl: false,
       },
       actor
     );
@@ -3120,17 +5057,16 @@ export async function voidOrReturnPosInvoice(
   }
 
   const nextStatus = payload.action === 'void' ? 'voided' : 'returned';
-  const nowIso = new Date().toISOString();
-  const actorStr = actorName(actor);
-  const nextHistory = [
-    ...inv.history,
-    { action: nextStatus, actor: actorStr, at: nowIso, reason },
-  ];
+  const fullReturnedMap: Record<string, number> = {};
+  for (const ln of inv.lines) fullReturnedMap[ln.lineId] = ln.qty;
+  const nextHistory = [...inv.history, { action: nextStatus, actor: actorStr, at: nowIso, reason }];
 
   const { pg, pool } = await getOpsPool(branchId);
   if (!pg || !pool) {
     const target = localOps.posInvoices.find((i) => i.id === invoiceId)!;
     target.status = nextStatus;
+    target.returnType = 'full';
+    target.returnedQtyMap = fullReturnedMap;
     target.reason = reason;
     target.history = nextHistory;
     target.updatedBy = actorStr;
@@ -3138,9 +5074,10 @@ export async function voidOrReturnPosInvoice(
   } else {
     await pool.query(
       `UPDATE pos_invoices
-       SET status = $1, reason = $2, history_json = $3::jsonb, updated_by = $4, updated_at = NOW()
-       WHERE id = $5 AND branch_id = $6`,
-      [nextStatus, reason, JSON.stringify(nextHistory), actorStr, invoiceId, branchId]
+       SET status = $1, return_type = 'full', returned_qty_map = $2::jsonb,
+           reason = $3, history_json = $4::jsonb, updated_by = $5, updated_at = NOW()
+       WHERE id = $6 AND branch_id = $7`,
+      [nextStatus, JSON.stringify(fullReturnedMap), reason, JSON.stringify(nextHistory), actorStr, invoiceId, branchId]
     );
   }
 
@@ -3148,13 +5085,45 @@ export async function voidOrReturnPosInvoice(
     await recalculateShiftTotals(branchId, periodId, inv.shiftId);
   }
 
-  return { ...inv, status: nextStatus, reason, history: nextHistory, updatedBy: actorStr, updatedAt: nowIso };
+  await logAccountingAudit({
+    branchId,
+    periodId,
+    entityType: 'pos_invoice',
+    entityId: inv.id,
+    action: payload.action === 'void' ? 'pos_full_void' : 'pos_full_return',
+    actor,
+    details: { invoiceNo: inv.invoiceNo, reason, isDamagedWaste: Boolean(payload.isDamagedWaste) },
+  });
+
+  return {
+    invoice: {
+      ...inv,
+      status: nextStatus,
+      returnType: 'full',
+      returnedQtyMap: fullReturnedMap,
+      reason,
+      history: nextHistory,
+      updatedBy: actorStr,
+      updatedAt: nowIso,
+    },
+  };
 }
 
-export async function getPosReports(branchId: string, periodId: string) {
-  const invoices = await listPosInvoices(branchId, periodId);
+export async function getPosReports(
+  branchId: string,
+  periodId: string,
+  filters?: { fromDate?: string; toDate?: string; month?: string }
+) {
+  const invoices = await listPosInvoices(branchId, periodId, {
+    fromDate: filters?.fromDate,
+    toDate: filters?.toDate,
+    month: filters?.month,
+  });
   const finalized = invoices.filter((i) => i.status === 'finalized');
-  const reversed = invoices.filter((i) => i.status === 'voided' || i.status === 'returned');
+  const fullReversed = invoices.filter(
+    (i) => (i.status === 'voided' || i.status === 'returned') && !i.originalInvoiceId
+  );
+  const partialReturns = invoices.filter((i) => i.status === 'returned' && Boolean(i.originalInvoiceId));
 
   const byDay = new Map<string, { date: string; count: number; netTotal: number; vatTotal: number; cogsTotal: number }>();
   const byProduct = new Map<string, { productId: string; productName: string; qty: number; netTotal: number; cogsTotal: number }>();
@@ -3222,23 +5191,45 @@ export async function getPosReports(branchId: string, periodId: string) {
     }
   }
 
+  // Subtract partial returns from net metrics (since parent remains finalized until 100% returned)
+  const partialNet = partialReturns.reduce((s, r) => s + r.netTotal, 0);
+  const partialVat = partialReturns.reduce((s, r) => s + r.vatTotal, 0);
+  const partialCogs = partialReturns.reduce((s, r) => s + r.totalCogsRial, 0);
+  const partialPaid = partialReturns.reduce((s, r) => s + r.paidTotal, 0);
+  const partialTaxable = partialReturns.reduce((s, r) => s + r.taxableTotal, 0);
+  const partialExempt = partialReturns.reduce((s, r) => s + r.exemptTotal, 0);
+
+  const grossSalesRial = finalized.reduce((s, i) => s + i.grossTotal, 0);
+  const discountTotalRial = finalized.reduce((s, i) => s + i.discountTotal, 0);
+  const taxableSalesRial = Math.max(0, finalized.reduce((s, i) => s + i.taxableTotal, 0) - partialTaxable);
+  const exemptSalesRial = Math.max(0, finalized.reduce((s, i) => s + i.exemptTotal, 0) - partialExempt);
+  const vatTotalRial = Math.max(0, finalized.reduce((s, i) => s + i.vatTotal, 0) - partialVat);
+  const netSalesRial = Math.max(0, finalized.reduce((s, i) => s + i.netTotal, 0) - partialNet);
+  const collectedRial = Math.max(0, finalized.reduce((s, i) => s + i.paidTotal, 0) - partialPaid);
+  const totalCogsRial = Math.max(0, finalized.reduce((s, i) => s + i.totalCogsRial, 0) - partialCogs);
+  const openCreditRial = Math.max(
+    0,
+    finalized.reduce((s, i) => s + i.creditBalanceRial, 0) -
+      partialReturns.reduce((s, r) => s + r.creditBalanceRial, 0)
+  );
+
   return {
+    filters: { fromDate: filters?.fromDate || null, toDate: filters?.toDate || null, month: filters?.month || null },
     totals: {
       finalizedCount: finalized.length,
-      voidedOrReturnedCount: reversed.length,
-      grossSalesRial: finalized.reduce((s, i) => s + i.grossTotal, 0),
-      discountTotalRial: finalized.reduce((s, i) => s + i.discountTotal, 0),
-      taxableSalesRial: finalized.reduce((s, i) => s + i.taxableTotal, 0),
-      exemptSalesRial: finalized.reduce((s, i) => s + i.exemptTotal, 0),
-      vatTotalRial: finalized.reduce((s, i) => s + i.vatTotal, 0),
-      netSalesRial: finalized.reduce((s, i) => s + i.netTotal, 0),
-      collectedRial: finalized.reduce((s, i) => s + i.paidTotal, 0),
-      openCreditRial: finalized.reduce((s, i) => s + i.creditBalanceRial, 0),
-      totalCogsRial: finalized.reduce((s, i) => s + i.totalCogsRial, 0),
-      grossProfitRial:
-        finalized.reduce((s, i) => s + (i.netTotal - i.vatTotal), 0) -
-        finalized.reduce((s, i) => s + i.totalCogsRial, 0),
-      returnsAmountRial: reversed.reduce((s, i) => s + i.netTotal, 0),
+      voidedOrReturnedCount: fullReversed.length + partialReturns.length,
+      partialReturnsCount: partialReturns.length,
+      grossSalesRial,
+      discountTotalRial,
+      taxableSalesRial,
+      exemptSalesRial,
+      vatTotalRial,
+      netSalesRial,
+      collectedRial,
+      openCreditRial,
+      totalCogsRial,
+      grossProfitRial: Math.max(0, netSalesRial - vatTotalRial) - totalCogsRial,
+      returnsAmountRial: fullReversed.reduce((s, i) => s + i.netTotal, 0) + partialNet,
     },
     byDay: Array.from(byDay.values()).sort((a, b) => b.date.localeCompare(a.date)),
     byProduct: Array.from(byProduct.values()).sort((a, b) => b.netTotal - a.netTotal),
@@ -3250,31 +5241,443 @@ export async function getPosReports(branchId: string, periodId: string) {
 }
 
 // ============================================================================
-// 7. COMPREHENSIVE SAME-BASIS RECONCILIATION ENGINE WITH DRILL-DOWN
+// 6.5 PURCHASE VAT IMMUTABLE SNAPSHOTS & FULL PERIOD VAT REPORT
 // ============================================================================
+
+export async function listPurchaseVatSnapshots(
+  branchId: string,
+  periodId: string,
+  filters?: { fromDate?: string; toDate?: string; month?: string }
+): Promise<AccPurchaseVatRecord[]> {
+  const { pg, pool } = await getOpsPool(branchId);
+  let rows: AccPurchaseVatRecord[];
+  if (!pg || !pool) {
+    rows = localOps.purchaseVat.filter((x) => x.branchId === branchId && x.periodId === periodId);
+  } else {
+    const res = await pool.query(
+      `SELECT id, branch_id, period_id, purchase_doc_id, purchase_doc_no, supplier_name,
+              doc_date, taxable_base_rial, exempt_base_rial, vat_rate_percent, vat_amount_rial,
+              is_creditable, creditable_vat_rial, non_creditable_vat_rial,
+              journal_voucher_id, journal_voucher_no, notes, created_by, created_at
+       FROM acc_purchase_vat_ledger
+       WHERE branch_id = $1 AND period_id = $2
+       ORDER BY doc_date DESC, created_at DESC`,
+      [branchId, periodId]
+    );
+    rows = res.rows.map((r: any) => ({
+      id: r.id,
+      branchId: r.branch_id,
+      periodId: r.period_id,
+      purchaseDocId: r.purchase_doc_id,
+      purchaseDocNo: r.purchase_doc_no,
+      supplierName: r.supplier_name,
+      docDate: r.doc_date,
+      taxableBaseRial: roundRial(r.taxable_base_rial),
+      exemptBaseRial: roundRial(r.exempt_base_rial),
+      vatRatePercent: Number(r.vat_rate_percent || 0),
+      vatAmountRial: roundRial(r.vat_amount_rial),
+      isCreditable: r.is_creditable !== false,
+      creditableVatRial: roundRial(r.creditable_vat_rial),
+      nonCreditableVatRial: roundRial(r.non_creditable_vat_rial),
+      journalVoucherId: r.journal_voucher_id || null,
+      journalVoucherNo: r.journal_voucher_no || null,
+      notes: r.notes || null,
+      createdBy: r.created_by,
+      createdAt: new Date(r.created_at).toISOString(),
+    }));
+  }
+
+  if (filters?.fromDate) {
+    const f = normalizeAccountingJalaliDate(filters.fromDate);
+    if (f) rows = rows.filter((r) => r.docDate >= f);
+  }
+  if (filters?.toDate) {
+    const t = normalizeAccountingJalaliDate(filters.toDate);
+    if (t) rows = rows.filter((r) => r.docDate <= t);
+  }
+  if (filters?.month) {
+    const m = filters.month.trim();
+    if (m) rows = rows.filter((r) => r.docDate.startsWith(m));
+  }
+  return rows;
+}
+
+export async function recordPurchaseVatSnapshot(
+  branchId: string,
+  periodId: string,
+  payload: {
+    purchaseDocId: string;
+    purchaseDocNo: string;
+    supplierName: string;
+    docDate: string;
+    taxableBaseRial: number;
+    exemptBaseRial?: number;
+    vatRatePercent?: number | null;
+    isCreditable?: boolean;
+    postToGl?: boolean;
+    counterpartyAccountId?: string | null;
+    notes?: string | null;
+  },
+  actor: AuthUserLike
+): Promise<{ record: AccPurchaseVatRecord; alreadyExisted: boolean }> {
+  const purchaseDocId = clampStr(payload.purchaseDocId, 120);
+  if (!purchaseDocId) throw new Error('شناسه فاکتور/رسید خرید الزامی است.');
+  const docDate = await assertDateInActiveFiscalPeriod(
+    branchId,
+    periodId,
+    payload.docDate,
+    'تاریخ فاکتور/رسید خرید'
+  );
+
+  const existing = (await listPurchaseVatSnapshots(branchId, periodId)).find(
+    (x) => x.purchaseDocId === purchaseDocId
+  );
+  if (existing) return { record: existing, alreadyExisted: true };
+
+  const [taxSettings, accounts] = await Promise.all([
+    getTaxSettings(branchId, periodId),
+    ensureAccountsForBranch(branchId, actor),
+  ]);
+
+  const taxableBase = Math.max(0, roundRial(payload.taxableBaseRial || 0));
+  const exemptBase = Math.max(0, roundRial(payload.exemptBaseRial || 0));
+  const dateInTaxRange =
+    (!taxSettings.validFromDate || docDate >= taxSettings.validFromDate) &&
+    (!taxSettings.validToDate || docDate <= taxSettings.validToDate);
+
+  let appliedRate = 0;
+  if (taxableBase > 0) {
+    if (payload.vatRatePercent !== undefined && payload.vatRatePercent !== null) {
+      appliedRate = Math.max(0, Number(payload.vatRatePercent));
+    } else if (taxSettings.isApproved && dateInTaxRange && taxSettings.vatRatePercent !== null) {
+      appliedRate = Number(taxSettings.vatRatePercent);
+    } else {
+      throw new Error(
+        'نرخ مصوب مالیات بر ارزش افزوده در دوره مالی فعال تأیید نشده یا تاریخ سند خارج از بازه اعتبار نرخ است.'
+      );
+    }
+  }
+
+  const vatAmount = taxableBase > 0 ? roundRial((taxableBase * appliedRate) / 100) : 0;
+  const isCreditable = payload.isCreditable !== false;
+  const creditableVatRial = isCreditable ? vatAmount : 0;
+  const nonCreditableVatRial = isCreditable ? 0 : vatAmount;
+
+  let journalVoucherId: string | null = null;
+  let journalVoucherNo: string | null = null;
+  if (payload.postToGl && vatAmount > 0) {
+    const vatInAcc = findAccountByCodeOrId(accounts, taxSettings.vatInputAccountId, ['1402']);
+    const vatNonCredAcc = findAccountByCodeOrId(accounts, null, ['7501', '6101']);
+    const apAcc = findAccountByCodeOrId(accounts, payload.counterpartyAccountId, ['3101', '1102']);
+    const drAcc = isCreditable ? vatInAcc : vatNonCredAcc;
+    if (!drAcc || !apAcc) {
+      throw new Error(
+        'حساب ارزش افزوده خرید قابل کسر (1402) / غیرقابل کسر (7501) یا حساب تامین‌کننده/بانک در کدینگ فعال نیست.'
+      );
+    }
+    const apSubId = apAcc.requiresSubledger
+      ? await ensureAutoSubledger(branchId, 'supplier', `SUP-${clampStr(payload.supplierName, 24)}`, payload.supplierName, actor)
+      : null;
+
+    const desc = `ثبت مالیات بر ارزش افزوده خرید (${isCreditable ? 'قابل کسر' : 'غیرقابل کسر'}) فاکتور ${payload.purchaseDocNo} — ${payload.supplierName}`;
+    const { voucher } = await createOrUpdateJournalVoucher(
+      branchId,
+      periodId,
+      {
+        voucherDate: docDate,
+        effectiveDate: docDate,
+        voucherType: 'normal',
+        description: desc,
+        referenceNo: payload.purchaseDocNo,
+        sourceSystem: 'erp',
+        sourceType: 'purchase_vat_snapshot',
+        sourceDocumentId: purchaseDocId,
+        sourceKey: `purch_vat_gl:${purchaseDocId}`,
+        lines: [
+          { accountId: drAcc.id, debit: vatAmount, credit: 0, description: desc },
+          { accountId: apAcc.id, subledgerId: apSubId, debit: 0, credit: vatAmount, description: desc },
+        ],
+      },
+      actor
+    );
+    const posted = await approveAndPostVoucher(branchId, periodId, voucher.id, actor, {
+      allowSameUserSystemPost: true,
+    });
+    journalVoucherId = posted.id;
+    journalVoucherNo = String(posted.voucherNo);
+  }
+
+  const record: AccPurchaseVatRecord = {
+    id: genId('pvat'),
+    branchId,
+    periodId,
+    purchaseDocId,
+    purchaseDocNo: clampStr(payload.purchaseDocNo || purchaseDocId, 120),
+    supplierName: clampStr(payload.supplierName || 'تامین‌کننده', 160),
+    docDate,
+    taxableBaseRial: taxableBase,
+    exemptBaseRial: exemptBase,
+    vatRatePercent: appliedRate,
+    vatAmountRial: vatAmount,
+    isCreditable,
+    creditableVatRial,
+    nonCreditableVatRial,
+    journalVoucherId,
+    journalVoucherNo,
+    notes: payload.notes ? clampStr(payload.notes, 400) : null,
+    createdBy: actorName(actor),
+    createdAt: new Date().toISOString(),
+  };
+
+  const { pg, pool } = await getOpsPool(branchId);
+  if (!pg || !pool) {
+    localOps.purchaseVat.unshift(record);
+  } else {
+    await pool.query(
+      `INSERT INTO acc_purchase_vat_ledger (
+         id, branch_id, period_id, purchase_doc_id, purchase_doc_no, supplier_name, doc_date,
+         taxable_base_rial, exempt_base_rial, vat_rate_percent, vat_amount_rial,
+         is_creditable, creditable_vat_rial, non_creditable_vat_rial,
+         journal_voucher_id, journal_voucher_no, notes, created_by, created_at
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,NOW())`,
+      [
+        record.id,
+        branchId,
+        periodId,
+        record.purchaseDocId,
+        record.purchaseDocNo,
+        record.supplierName,
+        record.docDate,
+        record.taxableBaseRial,
+        record.exemptBaseRial,
+        record.vatRatePercent,
+        record.vatAmountRial,
+        record.isCreditable,
+        record.creditableVatRial,
+        record.nonCreditableVatRial,
+        record.journalVoucherId,
+        record.journalVoucherNo,
+        record.notes,
+        record.createdBy,
+      ]
+    );
+  }
+
+  return { record, alreadyExisted: false };
+}
+
+export async function getFullVatReport(
+  branchId: string,
+  periodId: string,
+  filters?: { fromDate?: string; toDate?: string; month?: string }
+) {
+  const [posRep, purchaseVats, tb, taxSettings] = await Promise.all([
+    getPosReports(branchId, periodId, filters),
+    listPurchaseVatSnapshots(branchId, periodId, filters),
+    getTrialBalance(branchId, periodId),
+    getTaxSettings(branchId, periodId),
+  ]);
+
+  const glByPrefix = (prefix: string) =>
+    tb.rows
+      .filter((r) => r.code.startsWith(prefix))
+      .reduce((acc, r) => ({ debit: acc.debit + r.periodDebit, credit: acc.credit + r.periodCredit }), {
+        debit: 0,
+        credit: 0,
+      });
+
+  const glOutputVat = glByPrefix('3204');
+  const glInputVat = glByPrefix('1402');
+
+  const salesTaxableBaseRial = posRep.totals.taxableSalesRial;
+  const salesExemptBaseRial = posRep.totals.exemptSalesRial;
+  const salesVatOutputRial = posRep.totals.vatTotalRial;
+
+  const purchaseTaxableBaseRial = purchaseVats.reduce((s, p) => s + p.taxableBaseRial, 0);
+  const purchaseExemptBaseRial = purchaseVats.reduce((s, p) => s + p.exemptBaseRial, 0);
+  const purchaseCreditableVatRial = purchaseVats.reduce((s, p) => s + p.creditableVatRial, 0);
+  const purchaseNonCreditableVatRial = purchaseVats.reduce((s, p) => s + p.nonCreditableVatRial, 0);
+
+  const netVatPayableOrReceivableRial = salesVatOutputRial - purchaseCreditableVatRial;
+  const glSalesVatNetRial = glOutputVat.credit - glOutputVat.debit;
+  const glPurchaseCreditableVatNetRial = glInputVat.debit - glInputVat.credit;
+
+  return {
+    periodId,
+    branchId,
+    filters: { fromDate: filters?.fromDate || null, toDate: filters?.toDate || null, month: filters?.month || null },
+    approvedVatRatePercent: taxSettings.isApproved ? taxSettings.vatRatePercent : null,
+    sales: {
+      invoiceCount: posRep.totals.finalizedCount,
+      taxableBaseRial: salesTaxableBaseRial,
+      exemptBaseRial: salesExemptBaseRial,
+      vatOutputRial: salesVatOutputRial,
+      glVatOutputRial: glSalesVatNetRial,
+      diffVsGlRial: salesVatOutputRial - glSalesVatNetRial,
+    },
+    purchases: {
+      recordCount: purchaseVats.length,
+      taxableBaseRial: purchaseTaxableBaseRial,
+      exemptBaseRial: purchaseExemptBaseRial,
+      creditableVatRial: purchaseCreditableVatRial,
+      nonCreditableVatRial: purchaseNonCreditableVatRial,
+      glCreditableVatRial: glPurchaseCreditableVatNetRial,
+      diffVsGlRial: purchaseCreditableVatRial - glPurchaseCreditableVatNetRial,
+      records: purchaseVats.slice(0, 100),
+    },
+    netPosition: {
+      netVatPayableOrReceivableRial,
+      position:
+        netVatPayableOrReceivableRial > 0
+          ? 'payable'
+          : netVatPayableOrReceivableRial < 0
+            ? 'receivable_credit'
+            : 'balanced',
+    },
+  };
+}
+
+// ============================================================================
+// 7. COMPREHENSIVE SAME-BASIS RECONCILIATION ENGINE WITH PERSISTED REVIEWS
+// ============================================================================
+
+export async function listReconciliationReviews(
+  branchId: string,
+  periodId: string
+): Promise<ReconciliationReviewRecord[]> {
+  const { pg, pool } = await getOpsPool(branchId);
+  if (!pg || !pool) {
+    return localOps.reconciliationReviews.filter((r) => r.branchId === branchId && r.periodId === periodId);
+  }
+  const res = await pool.query(
+    `SELECT id, branch_id, period_id, check_key, review_status, note, updated_by, updated_at
+     FROM acc_reconciliation_reviews
+     WHERE branch_id = $1 AND period_id = $2`,
+    [branchId, periodId]
+  );
+  return res.rows.map((r: any) => ({
+    id: r.id,
+    branchId: r.branch_id,
+    periodId: r.period_id,
+    checkKey: r.check_key,
+    reviewStatus: r.review_status,
+    note: r.note || null,
+    updatedBy: r.updated_by,
+    updatedAt: new Date(r.updated_at).toISOString(),
+  }));
+}
+
+export async function saveReconciliationReview(
+  branchId: string,
+  periodId: string,
+  payload: { checkKey: string; reviewStatus: ReconciliationReviewStatus; note?: string | null },
+  actor: AuthUserLike
+): Promise<ReconciliationReviewRecord> {
+  const checkKey = clampStr(payload.checkKey, 100);
+  if (!checkKey) throw new Error('شناسه ردیف مغایرت‌گیری الزامی است.');
+  const valid: ReconciliationReviewStatus[] = ['open', 'investigating', 'resolved'];
+  if (!valid.includes(payload.reviewStatus)) {
+    throw new Error('وضعیت بررسی مغایرت نامعتبر است.');
+  }
+  const nowIso = new Date().toISOString();
+  const actorStr = actorName(actor);
+  const record: ReconciliationReviewRecord = {
+    id: genId('recrev'),
+    branchId,
+    periodId,
+    checkKey,
+    reviewStatus: payload.reviewStatus,
+    note: payload.note ? clampStr(payload.note, 500) : null,
+    updatedBy: actorStr,
+    updatedAt: nowIso,
+  };
+
+  const { pg, pool } = await getOpsPool(branchId);
+  if (!pg || !pool) {
+    const idx = localOps.reconciliationReviews.findIndex(
+      (r) => r.branchId === branchId && r.periodId === periodId && r.checkKey === checkKey
+    );
+    if (idx >= 0) localOps.reconciliationReviews[idx] = { ...record, id: localOps.reconciliationReviews[idx].id };
+    else localOps.reconciliationReviews.push(record);
+  } else {
+    await pool.query(
+      `INSERT INTO acc_reconciliation_reviews (
+         id, branch_id, period_id, check_key, review_status, note, updated_by, updated_at
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,NOW())
+       ON CONFLICT (branch_id, period_id, check_key) DO UPDATE SET
+         review_status = EXCLUDED.review_status,
+         note = EXCLUDED.note,
+         updated_by = EXCLUDED.updated_by,
+         updated_at = NOW()`,
+      [record.id, branchId, periodId, checkKey, record.reviewStatus, record.note, actorStr]
+    );
+  }
+
+  await logAccountingAudit({
+    branchId,
+    periodId,
+    entityType: 'reconciliation_review',
+    entityId: checkKey,
+    action: 'update_reconciliation_review',
+    actor,
+    details: { reviewStatus: record.reviewStatus, note: record.note },
+  });
+
+  return record;
+}
 
 export async function getComprehensiveReconciliation(
   branchId: string,
   periodId: string,
   erpSnapshot?: {
-    payrollAccruedNetRial?: number;
-    payrollAccruedEmployerCostRial?: number;
+    payrollAccruedNetRial?: number | null;
+    payrollAccruedEmployerCostRial?: number | null;
     payrollTreasuryPayments?: Array<{ id: string; paymentNo: string; beneficiaryName: string; amount: number; date: string }>;
-    erpSalesNetRial?: number;
-    erpPurchasesNetRial?: number;
+    erpSalesNetRial?: number | null;
+    erpPurchasesNetRial?: number | null;
+    fromDate?: string;
+    toDate?: string;
+    month?: string;
   }
 ) {
-  const [tb, posRep, posInvoices, invBal, wasteRecon, payrollLinks, vouchers, expenses, extLinks] = await Promise.all([
+  const dateFilters = {
+    fromDate: erpSnapshot?.fromDate,
+    toDate: erpSnapshot?.toDate,
+    month: erpSnapshot?.month,
+  };
+  const hasDateRangeFilter = Boolean(dateFilters.fromDate || dateFilters.toDate || dateFilters.month);
+
+  const [
+    tb,
+    posRep,
+    posInvoices,
+    posShifts,
+    invBal,
+    wasteRecon,
+    payrollLinks,
+    payrollGlVouchers,
+    purchaseVatRecords,
+    vouchers,
+    expenses,
+    extLinks,
+    reviews,
+  ] = await Promise.all([
     getTrialBalance(branchId, periodId),
-    getPosReports(branchId, periodId),
-    listPosInvoices(branchId, periodId),
+    getPosReports(branchId, periodId, dateFilters),
+    listPosInvoices(branchId, periodId, dateFilters),
+    listPosShifts(branchId, periodId),
     getInventoryBalances(branchId, periodId),
     getProductionSalesWasteReconciliation(branchId, periodId),
     listPayrollSettlementLinks(branchId, periodId),
+    listPayrollGlVouchers(branchId, periodId),
+    listPurchaseVatSnapshots(branchId, periodId, dateFilters),
     listJournalVouchers(branchId, periodId),
     listExpenseVouchers(branchId, periodId),
     listExternalPostLinks(branchId, periodId),
+    listReconciliationReviews(branchId, periodId),
   ]);
+
+  const reviewMap = new Map(reviews.map((r) => [r.checkKey, r]));
 
   const glByCodePrefix = (prefix: string) =>
     tb.rows
@@ -3294,6 +5697,7 @@ export async function getComprehensiveReconciliation(
   const glInventory = glByCodePrefix('130');
   const glAr = glByCodePrefix('1201');
   const glVatOutput = glByCodePrefix('3204');
+  const glVatInput = glByCodePrefix('1402');
   const glPayrollPayable = glByCodePrefix('3201');
 
   const posRevenueExclVat = posRep.totals.netSalesRial - posRep.totals.vatTotalRial;
@@ -3302,91 +5706,190 @@ export async function getComprehensiveReconciliation(
   const glInventoryEnding = glInventory.endingDebit - glInventory.endingCredit;
   const glArEnding = glAr.endingDebit - glAr.endingCredit;
   const glVatOutputNet = glVatOutput.credit - glVatOutput.debit;
-  const glPosReceiptsNet = vouchers
-    .filter((v) => v.sourceType === 'pos_receipt' && v.status === 'posted')
-    .reduce((s, v) => s + v.totalDebit, 0);
+  const glVatInputNet = glVatInput.debit - glVatInput.credit;
 
-  const linkedPayrollPaymentIds = new Set(
-    payrollLinks.map((l) => l.treasuryPaymentId).filter(Boolean)
-  );
+  const matchesDateFilter = (d?: string | null) => {
+    if (!hasDateRangeFilter) return true;
+    const norm = d ? normalizeAccountingJalaliDate(d) : '';
+    if (!norm) return false;
+    if (dateFilters.fromDate && norm < normalizeAccountingJalaliDate(dateFilters.fromDate)) return false;
+    if (dateFilters.toDate && norm > normalizeAccountingJalaliDate(dateFilters.toDate)) return false;
+    if (dateFilters.month && !norm.startsWith(dateFilters.month.trim())) return false;
+    return true;
+  };
+
+  const glPosReceiptsNet = vouchers
+    .filter((v) => v.sourceType === 'pos_receipt' && v.status === 'posted' && matchesDateFilter(v.voucherDate))
+    .reduce((s, v) => s + v.totalDebit, 0) -
+    vouchers
+      .filter((v) => v.sourceType === 'pos_partial_return_refund' && v.status === 'posted' && matchesDateFilter(v.voucherDate))
+      .reduce((s, v) => s + v.totalDebit, 0);
+
+  const filteredShifts = posShifts.filter((s) => matchesDateFilter(s.shiftDate));
+  const closedShifts = filteredShifts.filter((s) => s.status === 'closed');
+  const shiftsMissingCount = closedShifts.filter((s) => s.countedCashRial === null);
+  const totalShiftDiscrepancy = closedShifts.reduce((s, sh) => s + (sh.discrepancyRial || 0), 0);
+
+  const linkedPayrollPaymentIds = new Set(payrollLinks.map((l) => l.treasuryPaymentId).filter(Boolean));
   const unmatchedPersonnelPayments = (erpSnapshot?.payrollTreasuryPayments || []).filter(
     (p) => !linkedPayrollPaymentIds.has(p.id)
   );
   const payrollSettledTotal = payrollLinks
     .filter((l) => l.status === 'linked')
     .reduce((s, l) => s + l.amountRial, 0);
+  const activePayrollGlVouchers = payrollGlVouchers.filter((v) => v.status === 'posted');
+  const postedPayrollGlNet = activePayrollGlVouchers.reduce((s, v) => s + v.totalNetPayableRial, 0);
+  const hasPayrollSnapshot =
+    erpSnapshot?.payrollAccruedNetRial !== undefined && erpSnapshot?.payrollAccruedNetRial !== null;
+  const accruedNetBasis = hasPayrollSnapshot ? roundRial(erpSnapshot!.payrollAccruedNetRial!) : postedPayrollGlNet;
+  const payrollIncomplete = !hasPayrollSnapshot && activePayrollGlVouchers.length === 0 && glPayrollPayable.endingCredit === 0;
+
+  const purchaseCreditableVat = purchaseVatRecords.reduce((s, r) => s + r.creditableVatRial, 0);
+  const purchaseVatIncomplete =
+    roundRial(erpSnapshot?.erpPurchasesNetRial || 0) > 0 && purchaseVatRecords.length === 0 && glVatInputNet === 0;
+
+  const makeCheck = (c: {
+    key: string;
+    title: string;
+    basis: string;
+    subsystemAmount: number | null;
+    glAmount: number | null;
+    drillDownCount: number;
+    incompleteReason?: string | null;
+  }) => {
+    const rev = reviewMap.get(c.key);
+    let status: ReconciliationCheckStatus;
+    let diff: number | null = null;
+    if (c.incompleteReason || c.subsystemAmount === null || c.glAmount === null) {
+      status = 'incomplete_data';
+      diff = null;
+    } else {
+      diff = c.subsystemAmount - c.glAmount;
+      status = diff === 0 ? 'matched' : 'mismatch';
+    }
+    return {
+      key: c.key,
+      title: c.title,
+      basis: c.basis,
+      subsystemAmount: c.subsystemAmount,
+      glAmount: c.glAmount,
+      diff,
+      status,
+      incompleteReason: c.incompleteReason || null,
+      drillDownCount: c.drillDownCount,
+      reviewStatus: (rev?.reviewStatus || 'open') as ReconciliationReviewStatus,
+      reviewNote: rev?.note || null,
+      reviewedBy: rev?.updatedBy || null,
+      reviewedAt: rev?.updatedAt || null,
+    };
+  };
 
   const checks = [
-    {
+    makeCheck({
+      key: 'shift_cash_discrepancy',
+      title: 'اختلاف نقدی شیفت‌های بسته‌شده صندوق (شمارش‌شده در برابر موجودی انتظاری)',
+      basis: hasDateRangeFilter ? 'بازه تاریخ انتخاب‌شده' : 'کل شیفت‌های بسته‌شده دوره',
+      subsystemAmount: closedShifts.length > 0 ? closedShifts.reduce((s, sh) => s + (sh.countedCashRial || 0), 0) : null,
+      glAmount: closedShifts.length > 0 ? closedShifts.reduce((s, sh) => s + sh.expectedCashRial, 0) : null,
+      drillDownCount: closedShifts.length,
+      incompleteReason:
+        closedShifts.length === 0
+          ? 'هنوز هیچ شیفت بسته‌شده‌ای در بازه انتخاب‌شده ثبت نشده است.'
+          : shiftsMissingCount.length > 0
+            ? `${shiftsMissingCount.length} شیفت بسته‌شده فاقد مبلغ شمارش‌شده است.`
+            : null,
+    }),
+    makeCheck({
       key: 'sales_vs_gl',
       title: 'فروش خالص (بدون مالیات) در برابر درآمد دفترکل (510)',
-      basis: 'گردش دوره (دوره به دوره)',
+      basis: hasDateRangeFilter ? 'هشدار: تراز آزمایشی کل دوره است' : 'گردش دوره (هم‌مبنا)',
       subsystemAmount: posRevenueExclVat + roundRial(erpSnapshot?.erpSalesNetRial || 0),
-      glAmount: glSalesNetCredit,
-      diff: posRevenueExclVat + roundRial(erpSnapshot?.erpSalesNetRial || 0) - glSalesNetCredit,
+      glAmount: hasDateRangeFilter ? null : glSalesNetCredit,
       drillDownCount: posRep.totals.finalizedCount,
-    },
-    {
+      incompleteReason: hasDateRangeFilter
+        ? 'برای تطبیق دقیق با تراز کل دوره (510)، فیلتر بازه تاریخ را روی «کل دوره» بگذارید.'
+        : null,
+    }),
+    makeCheck({
       key: 'pos_collected_vs_cash_bank',
       title: 'وصولی نقدی/پوز/بانک/چک صندوق در برابر اسناد دریافت صندوقی دفترکل (110/1202)',
-      basis: 'گردش دریافت صندوقی دوره (هم‌مبنا و جدا از پرداخت‌های بانکی)',
+      basis: hasDateRangeFilter ? 'بازه تاریخ انتخاب‌شده' : 'گردش دریافت صندوقی دوره',
       subsystemAmount: posRep.totals.collectedRial,
       glAmount: glPosReceiptsNet,
-      diff: posRep.totals.collectedRial - glPosReceiptsNet,
       drillDownCount: posRep.byPaymentMethod.reduce((s, m) => s + m.count, 0),
-    },
-    {
+    }),
+    makeCheck({
       key: 'ar_credit_vs_gl',
       title: 'مانده نسیه باز مشتریان صندوق در برابر مانده دریافتنی دفترکل (1201)',
       basis: 'مانده پایان دوره',
       subsystemAmount: posRep.totals.openCreditRial,
-      glAmount: glArEnding,
-      diff: posRep.totals.openCreditRial - glArEnding,
+      glAmount: hasDateRangeFilter ? null : glArEnding,
       drillDownCount: posRep.openCreditByCustomer.length,
-    },
-    {
+      incompleteReason: hasDateRangeFilter ? 'مانده تراز کل (1201) صرفاً در نمای کل دوره قابل مقایسه است.' : null,
+    }),
+    makeCheck({
       key: 'inventory_vs_gl',
       title: 'ارزش موجودی دفترکل یکپارچه انبار در برابر مانده حساب موجودی (130)',
       basis: 'مانده پایان دوره',
-      subsystemAmount: invBal.totalInventoryValueRial,
-      glAmount: glInventoryEnding,
-      diff: invBal.totalInventoryValueRial - glInventoryEnding,
+      subsystemAmount: invBal.totalMovements > 0 || glInventoryEnding !== 0 ? invBal.totalInventoryValueRial : null,
+      glAmount: invBal.totalMovements > 0 || glInventoryEnding !== 0 ? glInventoryEnding : null,
       drillDownCount: invBal.rows.length,
-    },
-    {
+      incompleteReason:
+        invBal.totalMovements === 0 && glInventoryEnding === 0
+          ? 'هنوز هیچ گردش انبار یا مانده اول‌دوره‌ای برای ارزیابی انبار ثبت نشده است.'
+          : null,
+    }),
+    makeCheck({
       key: 'cogs_vs_gl',
       title: 'بهای تمام‌شده فروش صندوقی در برابر حساب بهای تمام‌شده دفترکل (6101)',
       basis: 'گردش دوره',
       subsystemAmount: posRep.totals.totalCogsRial,
-      glAmount: glCogsNetDebit,
-      diff: posRep.totals.totalCogsRial - glCogsNetDebit,
+      glAmount: hasDateRangeFilter ? null : glCogsNetDebit,
       drillDownCount: posInvoices.filter((i) => i.status === 'finalized' && i.cogsVoucherNo).length,
-    },
-    {
+      incompleteReason: hasDateRangeFilter ? 'تراز بهای تمام‌شده (6101) در نمای کل دوره قابل مقایسه است.' : null,
+    }),
+    makeCheck({
       key: 'vat_output_vs_gl',
       title: 'مالیات بر ارزش افزوده فروش (POS) در برابر بدهی ارزش افزوده دفترکل (3204)',
       basis: 'گردش خالص دوره',
       subsystemAmount: posRep.totals.vatTotalRial,
-      glAmount: glVatOutputNet,
-      diff: posRep.totals.vatTotalRial - glVatOutputNet,
+      glAmount: hasDateRangeFilter ? null : glVatOutputNet,
       drillDownCount: posInvoices.filter((i) => i.status === 'finalized' && i.vatTotal > 0).length,
-    },
-    {
+      incompleteReason: hasDateRangeFilter ? 'مقایسه مالیات فروش با تراز کل (3204) در نمای کل دوره انجام می‌شود.' : null,
+    }),
+    makeCheck({
+      key: 'vat_purchase_vs_gl',
+      title: 'مالیات بر ارزش افزوده خرید قابل کسر در برابر دفترکل (1402)',
+      basis: 'اسناد خرید ثبت‌شده دوره',
+      subsystemAmount: purchaseVatIncomplete ? null : purchaseCreditableVat,
+      glAmount: purchaseVatIncomplete || hasDateRangeFilter ? null : glVatInputNet,
+      drillDownCount: purchaseVatRecords.length,
+      incompleteReason: purchaseVatIncomplete
+        ? 'خریدهای دوره ثبت شده ولی هیچ اسنپ‌شات مالیات بر ارزش افزوده خرید ثبت نشده است.'
+        : hasDateRangeFilter
+          ? 'تراز کل (1402) در نمای کل دوره قابل مقایسه است.'
+          : null,
+    }),
+    makeCheck({
       key: 'payroll_vs_gl',
-      title: 'مانده تعهد حقوق و دستمزد (تعهد منهای تسویه) در برابر دفترکل (3201)',
+      title: 'مانده تعهد حقوق و دستمزد (تعهد تاییدشده منهای تسویه) در برابر دفترکل (3201)',
       basis: 'مانده پایان دوره',
-      subsystemAmount: Math.max(0, roundRial(erpSnapshot?.payrollAccruedNetRial || 0) - payrollSettledTotal),
-      glAmount: glPayrollPayable.endingCredit - glPayrollPayable.endingDebit,
-      diff:
-        Math.max(0, roundRial(erpSnapshot?.payrollAccruedNetRial || 0) - payrollSettledTotal) -
-        (glPayrollPayable.endingCredit - glPayrollPayable.endingDebit),
-      drillDownCount: payrollLinks.length + unmatchedPersonnelPayments.length,
-    },
+      subsystemAmount: payrollIncomplete ? null : Math.max(0, accruedNetBasis - payrollSettledTotal),
+      glAmount: payrollIncomplete ? null : glPayrollPayable.endingCredit - glPayrollPayable.endingDebit,
+      drillDownCount: activePayrollGlVouchers.length + payrollLinks.length + unmatchedPersonnelPayments.length,
+      incompleteReason: payrollIncomplete
+        ? 'داده‌ای از لیست حقوق تأییدشده یا سند حسابداری حقوق در این دوره ثبت نشده است (قابل محاسبه نیست).'
+        : null,
+    }),
   ];
+
+  const samanPostedLinks = extLinks.filter((l) => l.sourceSystem === 'saman');
+  const sepidarPostedLinks = extLinks.filter((l) => l.sourceSystem === 'sepidar');
 
   return {
     periodId,
     branchId,
+    filters: { fromDate: dateFilters.fromDate || null, toDate: dateFilters.toDate || null, month: dateFilters.month || null },
     generatedAt: new Date().toISOString(),
     checks,
     summary: {
@@ -3396,20 +5899,27 @@ export async function getComprehensiveReconciliation(
       wasteLossRial: wasteRecon.totalApprovedWasteLossRial,
       restockedSurplusRial: wasteRecon.totalRestockedSurplusRial,
       payrollSettledRial: payrollSettledTotal,
+      payrollGlPostedCount: activePayrollGlVouchers.length,
       unmatchedPersonnelPaymentsCount: unmatchedPersonnelPayments.length,
+      shiftCashDiscrepancyTotalRial: totalShiftDiscrepancy,
       postedVouchersCount: vouchers.filter((v) => v.status === 'posted').length,
-      approvedExpensesCount: expenses.filter((e) => e.status === 'approved' || e.status === 'settled' || e.status === 'partially_paid').length,
-      samanPostedLinks: extLinks.filter((l) => l.sourceSystem === 'saman').length,
-      sepidarPostedLinks: extLinks.filter((l) => l.sourceSystem === 'sepidar').length,
+      approvedExpensesCount: expenses.filter(
+        (e) => e.status === 'approved' || e.status === 'settled' || e.status === 'partially_paid'
+      ).length,
+      samanPostedLinks: samanPostedLinks.length,
+      sepidarPostedLinks: sepidarPostedLinks.length,
       driftLinksCount: extLinks.filter((l) => l.driftStatus === 'drift_detected').length,
+      incompleteChecksCount: checks.filter((c) => c.status === 'incomplete_data').length,
+      mismatchChecksCount: checks.filter((c) => c.status === 'mismatch').length,
     },
     drillDown: {
-      posInvoices: posInvoices.slice(0, 50).map((i) => ({
+      posInvoices: posInvoices.slice(0, 60).map((i) => ({
         id: i.id,
         invoiceNo: i.invoiceNo,
         date: i.saleDate,
         customerName: i.customerName,
         status: i.status,
+        returnType: i.returnType || null,
         netTotal: i.netTotal,
         vatTotal: i.vatTotal,
         cogsTotal: i.totalCogsRial,
@@ -3418,10 +5928,27 @@ export async function getComprehensiveReconciliation(
         cogsVoucherNo: i.cogsVoucherNo,
         receiptVoucherNo: i.receiptVoucherNo,
       })),
+      shifts: filteredShifts.slice(0, 30).map((s) => ({
+        id: s.id,
+        shiftNo: s.shiftNo,
+        shiftDate: s.shiftDate,
+        cashierName: s.cashierName,
+        status: s.status,
+        openingCashRial: s.openingCashRial,
+        cashSalesRial: s.cashSalesRial,
+        cashPayoutsRial: s.cashPayoutsRial || 0,
+        expectedCashRial: s.expectedCashRial,
+        countedCashRial: s.countedCashRial,
+        discrepancyRial: s.discrepancyRial,
+      })),
       negativeStock: invBal.rows.filter((r) => r.isNegative),
       openCreditCustomers: posRep.openCreditByCustomer,
       unmatchedPersonnelPayments,
+      payrollGlVouchers: payrollGlVouchers.slice(0, 24),
       wasteByCategory: wasteRecon.byCategory,
+      samanPostedLinks: samanPostedLinks.slice(0, 40),
+      sepidarPostedLinks: sepidarPostedLinks.slice(0, 40),
     },
   };
 }
+

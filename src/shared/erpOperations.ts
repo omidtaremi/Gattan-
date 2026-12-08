@@ -178,9 +178,258 @@ export function computeInvoiceLineVat(params: {
   };
 }
 
+/**
+ * Resolves the effective VAT rule for an item/product on a given Jalali date,
+ * respecting rule `effectiveFrom` dates (rules starting after `docDate` are ignored).
+ * Exact item/product rule takes precedence over category rule.
+ * NEVER falls back to `exempt` — returns `unspecified` when no active rule exists.
+ */
+export function resolveEffectiveVatRuleByDate(
+  rules: AccVatItemRule[],
+  targetId: string,
+  categoryId: string | undefined,
+  isItem: boolean,
+  docDate?: string
+): { vatStatus: VatItemStatus; specialRatePercent: number | null; isCreditableInput: boolean; ruleId?: string } {
+  const targetType: VatRuleTargetType = isItem ? 'item' : 'product';
+  const catType: VatRuleTargetType = isItem ? 'item_category' : 'product_category';
+  const normDocDate = docDate ? String(docDate).trim() : '';
+
+  const isDateEffective = (r: AccVatItemRule) => {
+    const eff = String(r.effectiveFrom || '').trim();
+    if (!eff || !normDocDate) return true;
+    return eff <= normDocDate;
+  };
+
+  const pickBest = (candidates: AccVatItemRule[]): AccVatItemRule | null => {
+    const valid = candidates.filter((r) => r.vatStatus !== 'unspecified' && isDateEffective(r));
+    if (valid.length === 0) return null;
+    valid.sort((a, b) => String(b.effectiveFrom || '').localeCompare(String(a.effectiveFrom || '')));
+    return valid[0];
+  };
+
+  const exact = pickBest(rules.filter((r) => r.targetType === targetType && r.targetId === targetId));
+  if (exact) {
+    return {
+      vatStatus: exact.vatStatus,
+      specialRatePercent: exact.specialRatePercent,
+      isCreditableInput: exact.isCreditableInput,
+      ruleId: exact.id,
+    };
+  }
+  if (categoryId) {
+    const cat = pickBest(rules.filter((r) => r.targetType === catType && r.targetId === categoryId));
+    if (cat) {
+      return {
+        vatStatus: cat.vatStatus,
+        specialRatePercent: cat.specialRatePercent,
+        isCreditableInput: cat.isCreditableInput,
+        ruleId: cat.id,
+      };
+    }
+  }
+  return { vatStatus: 'unspecified', specialRatePercent: null, isCreditableInput: true };
+}
+
+export interface PosLineCalcInput {
+  lineId: string;
+  productId?: string;
+  productName: string;
+  qty: number;
+  baseStockQty?: number;
+  unitPrice: number;
+  packagingCost?: number;
+  lineDiscount?: number;
+  vatStatus: VatItemStatus;
+  specialRatePercent?: number | null;
+  isCreditableInput?: boolean;
+}
+
+export interface PosLineCalcResult extends ComputedVatLine {
+  lineId: string;
+  productId: string;
+  productName: string;
+  qty: number;
+  baseStockQty: number;
+  unitPrice: number;
+  packagingCost: number;
+  lineGross: number;
+  lineDiscount: number;
+  lineDiscountOnly: number;
+  invoiceDiscountShare: number;
+  allocatedInvoiceDiscount: number;
+  totalLineDiscount: number;
+  vatRatePercent: number | null;
+  lineNet: number;
+}
+
+export interface PosInvoiceCalcResult {
+  lines: PosLineCalcResult[];
+  grossTotal: number;
+  lineDiscountTotal: number;
+  invoiceDiscountTotal: number;
+  invoiceDiscountApplied: number;
+  discountTotal: number;
+  taxableTotal: number;
+  exemptTotal: number;
+  vatTotal: number;
+  netTotal: number;
+  blockers: string[];
+  blockReason: string | null;
+}
+
+/**
+ * Single Source of Truth for POS & Invoice Payable Calculation (shared by UI preview & Server).
+ * Rules:
+ * 1) lineGross = roundRial(qty * unitPrice) + roundRial(packagingCost)
+ * 2) lineDiscount capped at lineGross (cannot exceed discountable line gross)
+ * 3) invoiceDiscountRial allocated proportionally across lines using exact largest-remainder Rial rounding
+ *    so taxable & exempt bases both carry traceable discount shares.
+ * 4) VAT computed strictly AFTER lineDiscount + allocated invoiceDiscountShare.
+ * 5) netTotal = sum(netBeforeTax) + sum(vatAmount) === sum(lineTotalWithTax).
+ */
+export function calculatePosInvoiceTotals(params: {
+  lines: PosLineCalcInput[];
+  invoiceDiscountRial?: number;
+  periodVatApproved: boolean;
+  periodVatRatePercent: number | null;
+  hasRequiredVatAccount: boolean;
+}): PosInvoiceCalcResult {
+  const blockers: string[] = [];
+
+  const preLines = params.lines.map((ln) => {
+    const qty = Math.max(0, Number(ln.qty || 0));
+    const baseStockQty = Math.max(0, Number(ln.baseStockQty || qty));
+    const unitPrice = Math.max(0, roundRial(ln.unitPrice || 0));
+    const packagingCost = Math.max(0, roundRial(ln.packagingCost || 0));
+    const lineGross = roundRial(qty * unitPrice) + packagingCost;
+    const rawDisc = Math.max(0, roundRial(ln.lineDiscount || 0));
+    const lineDiscountOnly = Math.min(lineGross, rawDisc);
+    const afterLineDiscount = Math.max(0, lineGross - lineDiscountOnly);
+    return {
+      ...ln,
+      qty,
+      baseStockQty,
+      unitPrice,
+      packagingCost,
+      lineGross,
+      lineDiscountOnly,
+      afterLineDiscount,
+    };
+  });
+
+  const totalAfterLineDiscount = preLines.reduce((s, l) => s + l.afterLineDiscount, 0);
+  const requestedInvDisc = Math.max(0, roundRial(params.invoiceDiscountRial || 0));
+  const effectiveInvoiceDiscount = Math.min(totalAfterLineDiscount, requestedInvDisc);
+
+  // Proportional Largest-Remainder allocation of invoiceDiscount across lines
+  const shares: number[] = new Array(preLines.length).fill(0);
+  if (effectiveInvoiceDiscount > 0 && totalAfterLineDiscount > 0) {
+    const remainders: Array<{ idx: number; rem: number; base: number }> = [];
+    let allocated = 0;
+    for (let i = 0; i < preLines.length; i++) {
+      const base = preLines[i].afterLineDiscount;
+      if (base <= 0) {
+        remainders.push({ idx: i, rem: 0, base: 0 });
+        continue;
+      }
+      const exact = (effectiveInvoiceDiscount * base) / totalAfterLineDiscount;
+      const floored = Math.min(base, Math.floor(exact));
+      shares[i] = floored;
+      allocated += floored;
+      remainders.push({ idx: i, rem: exact - floored, base });
+    }
+    let leftover = effectiveInvoiceDiscount - allocated;
+    remainders.sort((a, b) => (b.rem !== a.rem ? b.rem - a.rem : b.base - a.base));
+    for (const r of remainders) {
+      if (leftover <= 0) break;
+      if (shares[r.idx] < preLines[r.idx].afterLineDiscount) {
+        shares[r.idx] += 1;
+        leftover -= 1;
+      }
+    }
+  }
+
+  const lines: PosLineCalcResult[] = preLines.map((ln, idx) => {
+    const invShare = shares[idx];
+    const totalLineDiscount = ln.lineDiscountOnly + invShare;
+    const vat = computeInvoiceLineVat({
+      grossAmount: ln.lineGross,
+      discountAmount: totalLineDiscount,
+      vatStatus: ln.vatStatus,
+      specialRatePercent: ln.specialRatePercent,
+      isCreditableInput: ln.isCreditableInput,
+      periodVatApproved: params.periodVatApproved,
+      periodVatRatePercent: params.periodVatRatePercent,
+      hasRequiredVatAccount: params.hasRequiredVatAccount,
+    });
+    if (vat.blockReason) {
+      blockers.push(`${ln.productName}: ${vat.blockReason}`);
+    }
+    return {
+      ...vat,
+      lineId: ln.lineId,
+      productId: ln.productId || '',
+      productName: ln.productName,
+      qty: ln.qty,
+      baseStockQty: ln.baseStockQty,
+      unitPrice: ln.unitPrice,
+      packagingCost: ln.packagingCost,
+      lineGross: ln.lineGross,
+      lineDiscount: ln.lineDiscountOnly,
+      lineDiscountOnly: ln.lineDiscountOnly,
+      invoiceDiscountShare: invShare,
+      allocatedInvoiceDiscount: invShare,
+      totalLineDiscount,
+      vatRatePercent: vat.appliedRatePercent,
+      lineNet: vat.lineTotalWithTax,
+    };
+  });
+
+  const grossTotal = lines.reduce((s, l) => s + l.grossAmount, 0);
+  const lineDiscountTotal = lines.reduce((s, l) => s + l.lineDiscountOnly, 0);
+  const invoiceDiscountTotal = lines.reduce((s, l) => s + l.invoiceDiscountShare, 0);
+  const discountTotal = lineDiscountTotal + invoiceDiscountTotal;
+  const taxableTotal = lines.reduce((s, l) => s + l.taxableBase, 0);
+  const exemptTotal = lines.reduce((s, l) => s + l.exemptBase, 0);
+  const vatTotal = lines.reduce((s, l) => s + l.vatAmount, 0);
+  const netTotal = lines.reduce((s, l) => s + l.lineTotalWithTax, 0);
+
+  return {
+    lines,
+    grossTotal,
+    lineDiscountTotal,
+    invoiceDiscountTotal,
+    invoiceDiscountApplied: invoiceDiscountTotal,
+    discountTotal,
+    taxableTotal,
+    exemptTotal,
+    vatTotal,
+    netTotal,
+    blockers,
+    blockReason: blockers[0] || null,
+  };
+}
+
 // ============================================================================
 // 2. REAL PAYROLL ACCRUAL BREAKDOWN (From Actual PayrollPeriod & PayrollItem)
 // ============================================================================
+
+export interface RealPayrollEmployeeLine {
+  payrollItemId: string;
+  employeeId: string;
+  employeeCode: string;
+  employeeName: string;
+  departmentId?: string | null;
+  departmentName?: string | null;
+  grossSalary: number;
+  employerInsurance23: number;
+  workerInsurance7: number;
+  payrollTax: number;
+  otherDeductions: number;
+  netPayable: number;
+  itemBalanceDiff: number;
+}
 
 export interface RealPayrollPeriodSummary {
   payrollPeriodId: string;
@@ -195,7 +444,7 @@ export interface RealPayrollPeriodSummary {
   employerInsurance23: number;   // بیمه سهم کارفرما ۲۳٪ (هزینه جداگانه کارفرما، نه کسر از حقوق کارگر)
   workerInsurance7: number;      // بیمه سهم کارگر ۷٪ (کسر از ناخالص -> بدهی تامین اجتماعی)
   payrollTax: number;            // مالیات حقوق (کسر از ناخالص -> بدهی مالیات)
-  otherDeductions: number;       // سایر کسورات (بیمه تکمیلی، جریمه تاخیر، کسورات)
+  otherDeductions: number;       // سایر کسورات صریح (بیمه تکمیلی، جریمه تاخیر، کسورات)
   netPayable: number;            // خالص پرداختنی به پرسنل (`payableAmount`)
   totalEmployerCost: number;     // کل هزینه کارفرما = grossTotal + employerInsurance23
   totalDebit: number;            // grossTotal + employerInsurance23
@@ -203,20 +452,23 @@ export interface RealPayrollPeriodSummary {
   balanceDiff: number;           // totalDebit - totalCredit (must be 0 for clean posting)
   isBalanced: boolean;
   blockReasons: string[];
+  employeeLines: RealPayrollEmployeeLine[];
 }
 
 /**
- * Extracts exact double-entry accrual components directly from real `PayrollPeriod` and `PayrollItem[]`.
- * - Employee 7% insurance (`workerInsurance7`), `payrollTax`, and `otherDeductions` are deducted from `grossSalary`.
- * - Employer 23% insurance (`employerInsurance23`) is an ADDITIONAL employer expense + liability (never mixed with 7% worker share).
- * - Only finalized periods (`status === 'ثبت شده' || status === 'بسته شده'`) are eligible for GL posting.
+ * Extracts exact double-entry accrual components directly from real stored `PayrollPeriod` and `PayrollItem[]`.
+ * NEVER recalculates salary/insurance/tax and NEVER guesses missing deductions (`impliedOther` removed!).
+ * If stored `grossSalary` does not reconcile with `payableAmount + workerInsurance7 + payrollTax + explicitOtherDeductions`,
+ * posting is STRICTLY BLOCKED with the exact employee-level discrepancy reported for correction in Payroll.
  */
 export function computeRealPayrollAccrualSummary(
   payrollPeriod: PayrollPeriod,
-  items: PayrollItem[]
+  items: PayrollItem[],
+  employeeDirectory?: Array<{ id: string; code?: string; fullName?: string; name?: string; departmentId?: string; departmentName?: string }>
 ): RealPayrollPeriodSummary {
   const status = String(payrollPeriod.status || 'پیش‌نویس');
   const isFinalized = status === 'ثبت شده' || status === 'بسته شده';
+  const empById = new Map((employeeDirectory || []).map((e) => [e.id, e]));
 
   let grossTotal = 0;
   let employerInsurance23 = 0;
@@ -224,6 +476,8 @@ export function computeRealPayrollAccrualSummary(
   let payrollTax = 0;
   let otherDeductions = 0;
   let netPayable = 0;
+  const employeeLines: RealPayrollEmployeeLine[] = [];
+  const itemDiscrepancyMessages: string[] = [];
 
   for (const it of items) {
     const net = Math.max(0, roundRial(it.payableAmount || 0));
@@ -246,25 +500,51 @@ export function computeRealPayrollAccrualSummary(
       )
     );
 
-    // Derive gross strictly from stored grossSalary; if absent on legacy item, reconcile explicitly from components
-    const storedGross = it.grossSalary !== undefined && it.grossSalary !== null ? roundRial(it.grossSalary) : 0;
-    const itemGross = storedGross > 0 ? storedGross : net + wIns + pTax + explicitOtherDed;
-    // Exact residual check so we never silently invent numbers:
-    const impliedOther = Math.max(0, itemGross - net - wIns - pTax);
-    const effectiveOther = explicitOtherDed > 0 ? explicitOtherDed : impliedOther;
+    const hasStoredGross = it.grossSalary !== undefined && it.grossSalary !== null && roundRial(it.grossSalary) > 0;
+    const itemGross = hasStoredGross ? roundRial(it.grossSalary!) : net + wIns + pTax + explicitOtherDed;
+    const itemCreditExclEmp23 = net + wIns + pTax + explicitOtherDed;
+    const itemBalanceDiff = itemGross - itemCreditExclEmp23;
+
+    const rawEmpId = String((it as { employeeId?: string }).employeeId || it.employeeCode || it.id);
+    const empInfo = empById.get(rawEmpId) || (employeeDirectory || []).find((e) => e.code && e.code === it.employeeCode);
+    const employeeCode = String(empInfo?.code || it.employeeCode || rawEmpId);
+    const employeeName = String(empInfo?.fullName || empInfo?.name || (it as { employeeName?: string }).employeeName || `پرسنل ${employeeCode}`);
+
+    if (itemBalanceDiff !== 0) {
+      itemDiscrepancyMessages.push(
+        `${employeeName} (${employeeCode}): اختلاف ${itemBalanceDiff.toLocaleString('en-US')} ریال بین ناخالص ذخیره‌شده (${itemGross.toLocaleString('en-US')}) و جمع خالص+کسورات (${itemCreditExclEmp23.toLocaleString('en-US')})`
+      );
+    }
+
+    employeeLines.push({
+      payrollItemId: it.id,
+      employeeId: empInfo?.id || rawEmpId,
+      employeeCode,
+      employeeName,
+      departmentId: empInfo?.departmentId || null,
+      departmentName: empInfo?.departmentName || null,
+      grossSalary: itemGross,
+      employerInsurance23: emp23,
+      workerInsurance7: wIns,
+      payrollTax: pTax,
+      otherDeductions: explicitOtherDed,
+      netPayable: net,
+      itemBalanceDiff,
+    });
 
     grossTotal += itemGross;
     employerInsurance23 += emp23;
     workerInsurance7 += wIns;
     payrollTax += pTax;
-    otherDeductions += effectiveOther;
+    otherDeductions += explicitOtherDed;
     netPayable += net;
   }
 
   const totalDebit = grossTotal + employerInsurance23;
   const totalCredit = netPayable + workerInsurance7 + employerInsurance23 + payrollTax + otherDeductions;
   const balanceDiff = totalDebit - totalCredit;
-  const isBalanced = totalDebit > 0 && balanceDiff === 0;
+  const hasAnyLineDiff = employeeLines.some((l) => l.itemBalanceDiff !== 0);
+  const isBalanced = totalDebit > 0 && balanceDiff === 0 && !hasAnyLineDiff;
 
   const blockReasons: string[] = [];
   if (!isFinalized) {
@@ -273,9 +553,9 @@ export function computeRealPayrollAccrualSummary(
   if (items.length === 0) {
     blockReasons.push('هیچ ردیف پرسنلی برای این ماه حقوق یافت نشد.');
   }
-  if (!isBalanced && items.length > 0) {
+  if ((balanceDiff !== 0 || hasAnyLineDiff) && items.length > 0) {
     blockReasons.push(
-      `عدم توازن اجزای لیست حقوق (بدهکار ${totalDebit} ≠ بستانکار ${totalCredit}، اختلاف ${balanceDiff} ریال)؛ پیش از ثبت، کسورات و ناخالص لیست حقوق را بازبینی کنید.`
+      `عدم تطابق ارقام ذخیره‌شده لیست حقوق (اختلاف کل ${balanceDiff.toLocaleString('en-US')} ریال)؛ سیستم کسورات را حدس نمی‌زند. ابتدا در ماژول حقوق اصلاح کنید: ${itemDiscrepancyMessages.slice(0, 3).join(' | ')}`
     );
   }
 
@@ -300,6 +580,7 @@ export function computeRealPayrollAccrualSummary(
     balanceDiff,
     isBalanced,
     blockReasons,
+    employeeLines,
   };
 }
 
@@ -392,6 +673,9 @@ export interface AccInventorySettings {
   periodId: string;
   valuationMethod: InventoryValuationMethod;
   isApproved: boolean;
+  posWarehouseId?: string | null;
+  allowNegativeStock?: boolean;
+  autoPostCogsOnPos?: boolean;
   cogsAccountId: string | null;
   inventoryRawAccountId: string | null;
   inventoryFinishedAccountId: string | null;
@@ -514,7 +798,7 @@ export interface AccWasteSurplusEntry {
 
 export type PosSaleMode = 'unit' | 'package' | 'weight';
 export type PosPaymentMethod = 'cash' | 'pos' | 'bank_transfer' | 'cheque' | 'credit';
-export type PosInvoiceStatus = 'suspended' | 'finalized' | 'voided' | 'returned';
+export type PosInvoiceStatus = 'suspended' | 'finalized' | 'partially_returned' | 'voided' | 'returned';
 
 export interface PosInvoiceLine {
   lineId: string;
@@ -531,7 +815,10 @@ export interface PosInvoiceLine {
   unitPrice: number; // Rial per saleMode unit
   packagingCost: number; // Rial
   lineGross: number;
-  lineDiscount: number;
+  lineDiscount: number; // line-level discount only
+  invoiceDiscountShare?: number; // proportionally allocated share of header invoice discount
+  allocatedInvoiceDiscount?: number;
+  totalLineDiscount?: number;
   vatStatus: VatItemStatus;
   vatRatePercent: number | null;
   taxableBase: number;
@@ -540,6 +827,7 @@ export interface PosInvoiceLine {
   lineNet: number;
   unitCogsRial: number;
   lineCogsRial: number;
+  returnedQty?: number; // tracked for partial returns
   note?: string;
 }
 
@@ -578,6 +866,7 @@ export interface PosInvoiceRecord {
   lines: PosInvoiceLine[];
   payments: PosPaymentEntry[];
   grossTotal: number;
+  invoiceDiscountRial?: number;
   discountTotal: number;
   taxableTotal: number;
   exemptTotal: number;
@@ -590,6 +879,10 @@ export interface PosInvoiceRecord {
   totalCogsRial: number;
   vatRateSnapshot: number | null;
   originalInvoiceId?: string | null;
+  parentInvoiceId?: string | null;
+  returnType?: 'full' | 'partial' | null;
+  returnedQtyMap?: Record<string, number>;
+  childReturnIds?: string[];
   reason?: string | null;
   notes?: string | null;
   saleVoucherId?: string | null;
@@ -606,6 +899,18 @@ export interface PosInvoiceRecord {
   updatedAt: string;
 }
 
+export interface PosShiftCashPayout {
+  id: string;
+  amountRial: number;
+  reason: string;
+  recipientName?: string | null;
+  payoutDate?: string;
+  createdBy?: string;
+  createdAt?: string;
+  at?: string;
+  actor?: string;
+}
+
 export interface PosShiftRecord {
   id: string;
   shiftNo: string;
@@ -619,12 +924,17 @@ export interface PosShiftRecord {
   openedAt: string;
   closedAt?: string | null;
   openingCashRial: number;
+  openingSource?: 'previous_shift' | 'period_opening' | 'manual' | 'carry_forward';
+  previousShiftId?: string | null;
+  closingCashCarryForwardRial?: number | null;
   cashSalesRial: number;
   posSalesRial: number;
   bankSalesRial: number;
   chequeSalesRial: number;
   creditSalesRial: number;
   returnsCashRial: number;
+  cashPayoutsRial?: number;
+  payouts?: PosShiftCashPayout[];
   expectedCashRial: number;
   countedCashRial?: number | null;
   handedOverCashRial?: number | null;
@@ -653,12 +963,88 @@ export interface SamanCoaReferenceEntry {
   id: string;
   branchId: string;
   installationId: string;
-  sourceTable: 'kol' | 'moin' | 'tafsili' | 'Accounts';
+  sourceTable: 'gorooh' | 'kol' | 'moin' | 'tafsili' | 'Accounts';
   goroohCode: string;
   kolCode: string;
   moinCode: string;
   tafsiliCode: string;
   title: string;
   parentCode?: string | null;
+  isActive?: boolean;
+  sourceName?: string | null;
+  importBatchId?: string | null;
+  extraInfo?: string | Record<string, unknown> | null;
   syncedAt: string;
+  mappingStatus?: 'mapped' | 'unmapped';
+  mappedErpAccountId?: string | null;
+  mappedErpAccountCode?: string | null;
+  mappedErpAccountTitle?: string | null;
+}
+
+// ============================================================================
+// 7. DETAILED PAYROLL GL VOUCHERS, PURCHASE VAT & RECONCILIATION REVIEWS
+// ============================================================================
+
+export interface AccPayrollGlVoucherLink {
+  id: string;
+  branchId: string;
+  periodId: string;
+  payrollPeriodId: string;
+  payrollYear: number;
+  payrollMonth: number;
+  payrollTitle?: string;
+  voucherDate: string;
+  journalVoucherId: string;
+  journalVoucherNo: string;
+  status: 'posted' | 'reversed';
+  employeeCount: number;
+  totalGrossRial: number;
+  totalEmployerInsuranceRial: number;
+  totalWorkerInsuranceRial: number;
+  totalTaxRial: number;
+  totalOtherDeductionsRial: number;
+  totalNetPayableRial: number;
+  reversalVoucherId?: string | null;
+  reversalVoucherNo?: string | null;
+  reversalReason?: string | null;
+  reversedBy?: string | null;
+  reversedAt?: string | null;
+  createdBy: string;
+  createdAt: string;
+}
+
+export interface AccPurchaseVatRecord {
+  id: string;
+  branchId: string;
+  periodId: string;
+  purchaseDocId: string;
+  purchaseDocNo: string;
+  supplierName: string;
+  docDate: string;
+  taxableBaseRial: number;
+  exemptBaseRial: number;
+  vatRatePercent: number;
+  vatAmountRial: number;
+  isCreditable: boolean;
+  creditableVatRial: number;
+  nonCreditableVatRial: number;
+  journalVoucherId?: string | null;
+  journalVoucherNo?: string | null;
+  notes?: string | null;
+  createdBy: string;
+  createdAt: string;
+}
+
+export type ReconciliationCheckStatus = 'matched' | 'mismatch' | 'incomplete_data';
+export type ReconciliationReviewStatus = 'open' | 'investigating' | 'resolved';
+
+export interface ReconciliationReviewRecord {
+  id: string;
+  branchId: string;
+  periodId: string;
+  checkKey: string;
+  reviewStatus: ReconciliationReviewStatus;
+  note?: string | null;
+  updatedBy: string;
+  updatedAt: string;
 }
