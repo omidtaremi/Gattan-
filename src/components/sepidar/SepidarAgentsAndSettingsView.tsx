@@ -97,10 +97,12 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
   const [newSourceDbName, setNewSourceDbName] = useState<string>(SEPIDAR_DEFAULT_DB_NAME);
   const [newIntervalSec, setNewIntervalSec] = useState(120);
   const [newStartDateInput, setNewStartDateInput] = useState('');
+  const [newEndDateInput, setNewEndDateInput] = useState('');
 
-  // Start Date settings modal
+  // Date window (Start/End) settings modal
   const [startDateModalAgent, setStartDateModalAgent] = useState<SepidarAgentSummary | null>(null);
   const [editStartDateInput, setEditStartDateInput] = useState('');
+  const [editEndDateInput, setEditEndDateInput] = useState('');
   const [resetCheckpointsOnDateChange, setResetCheckpointsOnDateChange] = useState(true);
 
   // One-time plain secret display modal
@@ -140,7 +142,18 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
   };
 
   const newStartPreview = tryParseDatePreview(newStartDateInput);
+  const newEndPreview = tryParseDatePreview(newEndDateInput);
   const editStartPreview = tryParseDatePreview(editStartDateInput);
+  const editEndPreview = tryParseDatePreview(editEndDateInput);
+
+  const newRangeError =
+    newStartPreview.iso && newEndPreview.iso && newStartPreview.iso > newEndPreview.iso
+      ? 'تاریخ شروع انتقال نمی‌تواند بعد از تاریخ پایان باشد.'
+      : undefined;
+  const editRangeError =
+    editStartPreview.iso && editEndPreview.iso && editStartPreview.iso > editEndPreview.iso
+      ? 'تاریخ شروع انتقال نمی‌تواند بعد از تاریخ پایان باشد.'
+      : undefined;
 
   const handleCopy = async (text: string, field: string) => {
     try {
@@ -157,6 +170,14 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
       onNotify(newStartPreview.error, 'error');
       return;
     }
+    if (newEndPreview.error) {
+      onNotify(newEndPreview.error, 'error');
+      return;
+    }
+    if (newRangeError) {
+      onNotify(newRangeError, 'error');
+      return;
+    }
     setBusyId('create');
     try {
       const res = await createSepidarAgentApi({
@@ -166,11 +187,13 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
         sourceDbName: newSourceDbName.trim() || SEPIDAR_DEFAULT_DB_NAME,
         syncIntervalSec: newIntervalSec,
         syncStartDate: newStartPreview.iso,
+        syncEndDate: newEndPreview.iso,
       });
       setCreateOpen(false);
       setNewName('');
       setNewSourceDbName(SEPIDAR_DEFAULT_DB_NAME);
       setNewStartDateInput('');
+      setNewEndDateInput('');
       setRevealedKey({
         agentId: res.agent.agentId,
         agentName: res.agent.agentName,
@@ -343,25 +366,34 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
       onNotify(editStartPreview.error, 'error');
       return;
     }
+    if (editEndPreview.error) {
+      onNotify(editEndPreview.error, 'error');
+      return;
+    }
+    if (editRangeError) {
+      onNotify(editRangeError, 'error');
+      return;
+    }
     setBusyId(startDateModalAgent.agentId);
     try {
       await updateSepidarAgentApi(
         startDateModalAgent.agentId,
         {
           syncStartDate: editStartPreview.iso,
+          syncEndDate: editEndPreview.iso,
           resetDocumentCheckpoints: resetCheckpointsOnDateChange,
         },
         branchId
       );
       setStartDateModalAgent(null);
       onNotify(
-        editStartPreview.dual
-          ? `تاریخ شروع دریافت اسناد روی ${editStartPreview.dual.jalali} (${editStartPreview.dual.gregorian}) تنظیم شد.`
-          : 'محدودیت تاریخ شروع دریافت اسناد برداشته شد.'
+        editStartPreview.dual || editEndPreview.dual
+          ? `بازه تاریخی دریافت اسناد تنظیم شد (${editStartPreview.dual ? `از ${editStartPreview.dual.jalali}` : 'بدون شروع'} تا ${editEndPreview.dual ? editEndPreview.dual.jalali : 'نامحدود'}).`
+          : 'محدودیت بازه تاریخی دریافت اسناد برداشته شد.'
       );
       await onChanged();
     } catch (err: any) {
-      onNotify(err?.message || 'خطا در ذخیره تاریخ شروع دریافت', 'error');
+      onNotify(err?.message || 'خطا در ذخیره بازه تاریخی دریافت', 'error');
     } finally {
       setBusyId(null);
     }
@@ -499,13 +531,15 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
                     disabled={busyId === agent.agentId || agent.status === 'revoked'}
                     icon={<Calendar className="w-3.5 h-3.5" />}
                     onClick={() => {
-                      const dual = formatSyncStartDateDualFa(agent.syncStartDate);
+                      const dualStart = formatSyncStartDateDualFa(agent.syncStartDate);
+                      const dualEnd = formatSyncStartDateDualFa(agent.syncEndDate);
                       setStartDateModalAgent(agent);
-                      setEditStartDateInput(dual ? dual.jalali : '');
+                      setEditStartDateInput(dualStart ? dualStart.jalali : '');
+                      setEditEndDateInput(dualEnd ? dualEnd.jalali : '');
                       setResetCheckpointsOnDateChange(true);
                     }}
                   >
-                    تاریخ شروع دریافت
+                    بازه تاریخ دریافت
                   </ErpButton>
                   <ErpButton
                     size="sm"
@@ -625,7 +659,7 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
                 </div>
 
                 <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200/80 dark:border-slate-800 space-y-1">
-                  <span className="text-[11px] font-bold text-slate-500">آخرین اتصال و تاریخ شروع دریافت</span>
+                  <span className="text-[11px] font-bold text-slate-500">آخرین اتصال و بازه تاریخ دریافت</span>
                   <div className="flex items-center gap-1.5 text-[11px] text-slate-700 dark:text-slate-300">
                     <Clock className="w-3.5 h-3.5 text-slate-400" />
                     <span>ضربان: {formatDateTimeFa(agent.lastSeenAt)}</span>
@@ -638,8 +672,10 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
                     <Calendar className="w-3.5 h-3.5 shrink-0" />
                     <span>
                       {(() => {
-                        const d = formatSyncStartDateDualFa(agent.syncStartDate);
-                        return d ? `شروع اسناد از: ${d.jalali} (${d.gregorian})` : 'شروع اسناد: بدون محدودیت';
+                        const dStart = formatSyncStartDateDualFa(agent.syncStartDate);
+                        const dEnd = formatSyncStartDateDualFa(agent.syncEndDate);
+                        if (!dStart && !dEnd) return 'بازه اسناد: بدون محدودیت';
+                        return `از ${dStart ? dStart.jalali : 'ابتدا'} تا ${dEnd ? dEnd.jalali : 'اکنون'}`;
                       })()}
                     </span>
                   </div>
@@ -903,11 +939,42 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
               <p className="text-[11px] font-bold text-rose-600">{newStartPreview.error}</p>
             ) : newStartPreview.dual ? (
               <p className="text-[11px] font-bold text-emerald-700 dark:text-emerald-400">
-                اسناد فروش، خرید، دریافت و پرداخت از تاریخ {newStartPreview.dual.jalali} (میلادی {newStartPreview.dual.gregorian}) به بعد دریافت می‌شوند.
+                شروع اسناد از {newStartPreview.dual.jalali} (میلادی {newStartPreview.dual.gregorian})
+              </p>
+            ) : null}
+          </div>
+          <div className="space-y-1.5">
+            <label className="block font-bold text-slate-700 dark:text-slate-300">
+              تاریخ پایان انتقال اسناد از صندوق (اختیاری — برای محدودسازی دوره)
+            </label>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <input
+                type="text"
+                dir="ltr"
+                value={newEndDateInput}
+                onChange={(e) => setNewEndDateInput(e.target.value)}
+                placeholder="شمسی: 1405/12/29 یا میلادی: 2027-03-20"
+                className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 font-mono"
+              />
+              <input
+                type="date"
+                value={newEndPreview.iso || ''}
+                onChange={(e) => {
+                  const dual = formatSyncStartDateDualFa(e.target.value);
+                  setNewEndDateInput(dual ? dual.jalali : e.target.value);
+                }}
+                className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 font-mono"
+              />
+            </div>
+            {newEndPreview.error || newRangeError ? (
+              <p className="text-[11px] font-bold text-rose-600">{newEndPreview.error || newRangeError}</p>
+            ) : newEndPreview.dual ? (
+              <p className="text-[11px] font-bold text-emerald-700 dark:text-emerald-400">
+                پایان اسناد تا {newEndPreview.dual.jalali} (میلادی {newEndPreview.dual.gregorian})
               </p>
             ) : (
               <p className="text-[11px] text-slate-500">
-                در صورت خالی گذاشتن، همه اسناد دریافت می‌شوند. اطلاعات پایه (کالا، مشتری، حساب و...) همواره بدون محدودیت تاریخی خوانده می‌شوند تا ارجاع فاکتورها کامل بماند.
+                در صورت خالی گذاشتن، سقف زمانی اعمال نمی‌شود. اطلاعات پایه همواره بدون محدودیت تاریخی خوانده می‌شوند.
               </p>
             )}
           </div>
@@ -930,25 +997,30 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
         </div>
       </UnifiedModal>
 
-      {/* Configure Sync Start Date Modal */}
+      {/* Configure Sync Date Window Modal (Start & End) */}
       <UnifiedModal
         open={Boolean(startDateModalAgent)}
         onClose={() => setStartDateModalAgent(null)}
-        title="تنظیم تاریخ شروع انتقال اطلاعات از سپیدار"
+        title="تنظیم بازه تاریخ انتقال اطلاعات از سپیدار"
         subtitle={startDateModalAgent ? `${startDateModalAgent.agentName} (${startDateModalAgent.agentId})` : ''}
         icon={<Calendar className="w-5 h-5" />}
         onSave={handleSaveStartDate}
-        saveLabel="ذخیره تاریخ شروع"
-        saveDisabled={Boolean(editStartPreview.error) || busyId === startDateModalAgent?.agentId}
+        saveLabel="ذخیره بازه تاریخی"
+        saveDisabled={
+          Boolean(editStartPreview.error) ||
+          Boolean(editEndPreview.error) ||
+          Boolean(editRangeError) ||
+          busyId === startDateModalAgent?.agentId
+        }
       >
         <div className="space-y-4 text-xs">
           <p className="text-slate-600 dark:text-slate-300 leading-5">
-            با تعیین تاریخ شروع، سرویس ویندوزی و سرور ERP صرفاً اسناد فروش، خرید، دریافت و پرداخت از این تاریخ به بعد را از دیتابیس <span className="font-mono font-bold">{startDateModalAgent?.sourceDbName || SEPIDAR_DEFAULT_DB_NAME}</span> دریافت می‌کنند و اسناد قدیمی‌تر وارد صف بررسی نمی‌شوند.
+            با تعیین تاریخ شروع و پایان، سرویس ویندوزی و سرور ERP صرفاً اسناد فروش، خرید، دریافت و پرداخت داخل همین بازه را از دیتابیس <span className="font-mono font-bold">{startDateModalAgent?.sourceDbName || SEPIDAR_DEFAULT_DB_NAME}</span> دریافت می‌کنند.
           </p>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1.5">
-                ورود تاریخ (شمسی یا میلادی)
+                تاریخ شروع (شمسی یا میلادی)
               </label>
               <input
                 type="text"
@@ -961,7 +1033,7 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
             </div>
             <div>
               <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1.5">
-                انتخاب تقویم (میلادی SQL)
+                انتخاب تقویم شروع (میلادی SQL)
               </label>
               <input
                 type="date"
@@ -975,22 +1047,56 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
             </div>
           </div>
 
-          {editStartPreview.error ? (
-            <div className="p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-500/30 text-rose-700 dark:text-rose-300 font-bold">
-              {editStartPreview.error}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1.5">
+                تاریخ پایان (اختیاری — شمسی یا میلادی)
+              </label>
+              <input
+                type="text"
+                dir="ltr"
+                value={editEndDateInput}
+                onChange={(e) => setEditEndDateInput(e.target.value)}
+                placeholder="مثال شمسی: 1405/12/29"
+                className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono"
+              />
             </div>
-          ) : editStartPreview.dual ? (
+            <div>
+              <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1.5">
+                انتخاب تقویم پایان (میلادی SQL)
+              </label>
+              <input
+                type="date"
+                value={editEndPreview.iso || ''}
+                onChange={(e) => {
+                  const dual = formatSyncStartDateDualFa(e.target.value);
+                  setEditEndDateInput(dual ? dual.jalali : e.target.value);
+                }}
+                className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono"
+              />
+            </div>
+          </div>
+
+          {editStartPreview.error || editEndPreview.error || editRangeError ? (
+            <div className="p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-500/30 text-rose-700 dark:text-rose-300 font-bold">
+              {editStartPreview.error || editEndPreview.error || editRangeError}
+            </div>
+          ) : editStartPreview.dual || editEndPreview.dual ? (
             <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-500/30 text-emerald-800 dark:text-emerald-300 flex items-center justify-between gap-2">
               <span>
-                شروع انتقال اسناد از <strong>{editStartPreview.dual.jalali}</strong> (معادل میلادی{' '}
-                <span className="font-mono font-bold">{editStartPreview.dual.gregorian}</span>)
+                بازه انتقال:{' '}
+                <strong>{editStartPreview.dual ? editStartPreview.dual.jalali : 'بدون شروع'}</strong> تا{' '}
+                <strong>{editEndPreview.dual ? editEndPreview.dual.jalali : 'نامحدود'}</strong>
               </span>
               <button
                 type="button"
-                onClick={() => setEditStartDateInput('')}
+                onClick={() => {
+                  setEditStartDateInput('');
+                  setEditEndDateInput('');
+                }}
                 className="text-[11px] underline text-slate-600 dark:text-slate-300 shrink-0 cursor-pointer"
               >
-                حذف محدودیت
+                حذف محدودیت‌ها
               </button>
             </div>
           ) : (

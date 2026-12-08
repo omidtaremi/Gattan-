@@ -14,6 +14,7 @@ export type SystemTabId =
   | 'treasury'
   | 'payroll'
   | 'expenses'
+  | 'accounting'
   | 'dibal_scale'
   | 'digital_menu'
   | 'online_store'
@@ -139,6 +140,24 @@ export const SYSTEM_TABS: SystemTabDefinition[] = [
   {
     id: 'expenses',
     label: 'هزینه‌ها و مخارج سربار',
+    subTabs: [
+      { id: 'real_ledger', label: 'دفتر هزینه واقعی (اسناد هزینه)' },
+      { id: 'approve_expense', label: 'تأیید و ثبت دفترکل اسناد هزینه' },
+      { id: 'overhead_summary', label: 'خلاصه ماهانه سربار (مدل قبلی)' },
+    ],
+  },
+  {
+    id: 'accounting',
+    label: 'حسابداری و دفترکل',
+    subTabs: [
+      { id: 'dashboard', label: 'داشبورد حسابداری و کنترل‌ها' },
+      { id: 'coa', label: 'کدینگ حساب‌ها و تفصیلی' },
+      { id: 'vouchers', label: 'اسناد حسابداری (ثبت و پیش‌نویس)' },
+      { id: 'approve', label: 'تأیید، قطعی‌سازی و برگشت اسناد (Checker)' },
+      { id: 'reports', label: 'دفتر روزنامه، دفترکل، تراز و صورت‌های مالی' },
+      { id: 'mapping', label: 'ماتریس نگاشت داده، منبع مرجع و نگاشت خارجی' },
+      { id: 'period_close', label: 'برش تاریخی، افتتاحیه و بستن دوره' },
+    ],
   },
   {
     id: 'dibal_scale',
@@ -222,8 +241,8 @@ export const DEFAULT_USER_ROLES: UserRoleDefinition[] = [
   {
     id: 'role-accountant',
     name: 'حسابدار',
-    description: 'مدیریت اسناد مالی، فروش، بهای تمام شده، خزانه، حقوق و هزینه‌ها',
-    permissions: ['items', 'suppliers', 'customers', 'sales', 'cogs', 'procurement', 'treasury', 'payroll', 'expenses'],
+    description: 'مدیریت اسناد مالی، حسابداری و دفترکل، فروش، بهای تمام شده، خزانه، حقوق و هزینه‌ها',
+    permissions: ['items', 'suppliers', 'customers', 'sales', 'cogs', 'procurement', 'treasury', 'payroll', 'expenses', 'accounting'],
     isSystem: false,
   },
   {
@@ -648,5 +667,26 @@ export function canManageApprovedSurplus(user: AuthUserLike | null | undefined):
     canAccessSubTabOrModule(user, 'production_planning', 'eod_surplus_manage_approved')
   );
 }
+
+export function canAccessAccountingModule(user: AuthUserLike | null | undefined): boolean {
+  return isAdminUser(user) || canAccessTab(user, 'accounting');
+}
+
+export function canApproveAccountingVouchers(user: AuthUserLike | null | undefined): boolean {
+  return isAdminUser(user) || canAccessSubTabOrModule(user, 'accounting', 'approve');
+}
+
+export function canCloseAccountingPeriod(user: AuthUserLike | null | undefined): boolean {
+  return isAdminUser(user) || canAccessSubTabOrModule(user, 'accounting', 'period_close');
+}
+
+export function canApproveExpenseVouchers(user: AuthUserLike | null | undefined): boolean {
+  return (
+    isAdminUser(user) ||
+    canAccessSubTabOrModule(user, 'expenses', 'approve_expense') ||
+    canAccessSubTabOrModule(user, 'accounting', 'approve')
+  );
+}
+
 
 

@@ -34,7 +34,7 @@ const UPDATE_BACKUP_ROOT = path.join(__dirname, '.update-backup');
 const UPDATE_STATE_PATH = path.join(__dirname, '.update-state.json');
 const UPDATE_ROLLBACK_NOTICE_PATH = path.join(__dirname, '.update-rollback-notice.json');
 const UPDATE_RESTART_EXIT_CODE = 42;
-const AGENT_VERSION = '1.1.0';
+const AGENT_VERSION = '1.2.0';
 const DEFAULT_SQL_HOST = 'PC-5';
 const DEFAULT_DB_NAME = 'Sepidar01';
 
@@ -620,11 +620,15 @@ async function queryEntityRecords(pool, entityType, checkpoint, options = {}) {
     orderBy = `[${meta.modCol}] ASC, [${meta.pkCol}] ASC`;
   }
 
-  // Enforce user-configured document start date (YYYY-MM-DD) for incremental/manual sync.
+  // Enforce user-configured document start/end date (YYYY-MM-DD) for incremental/manual sync.
   // Master data tables do not have dateCol and remain unfiltered so referenced items/parties always resolve.
   if (!options.backfillFrom && options.syncStartDate && meta.dateCol) {
     req.input('syncStartDate', sql.NVarChar(30), options.syncStartDate);
     whereClauses.push(`[${meta.dateCol}] >= @syncStartDate`);
+  }
+  if (!options.backfillFrom && options.syncEndDate && meta.dateCol) {
+    req.input('syncEndDate', sql.NVarChar(30), `${options.syncEndDate} 23:59:59`);
+    whereClauses.push(`[${meta.dateCol}] <= @syncEndDate`);
   }
 
   // Optional Stock/Cash scoping when explicitly configured for this installation
@@ -855,6 +859,7 @@ async function runSyncCycle(cfg, secrets, options = {}) {
     const batchSize = Math.max(50, Math.min(500, Number(cfg.sync?.batchSize || 200)));
     const mode = serverConfig.forceSyncRequested ? 'manual' : 'incremental';
     const effectiveSyncStartDate = serverConfig.syncStartDate || cfg.sync?.startDate || null;
+    const effectiveSyncEndDate = serverConfig.syncEndDate || cfg.sync?.endDate || null;
 
     // 1) Incremental sync across all allowlisted entities
     for (const entityType of ALL_ENTITIES) {
@@ -867,6 +872,7 @@ async function runSyncCycle(cfg, secrets, options = {}) {
           mappedStockIds,
           mappedCashIds,
           syncStartDate: DOCUMENT_ENTITIES.includes(entityType) ? effectiveSyncStartDate : null,
+          syncEndDate: DOCUMENT_ENTITIES.includes(entityType) ? effectiveSyncEndDate : null,
         });
         if (!fetched || !fetched.rows || fetched.rows.length === 0) break;
 

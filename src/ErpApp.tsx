@@ -57,6 +57,7 @@ const SepidarPosManagement = lazy(() =>
 const SamanManagement = lazy(() =>
   import('./components/SamanManagement').then((m) => ({ default: m.SamanManagement }))
 );
+const AccountingManagement = lazy(() => import('./components/AccountingManagement'));
 import {
   canAccessTab,
   getFirstAllowedTab,
@@ -110,7 +111,7 @@ import {
   Database, RefreshCw, LogOut, ChevronDown, CheckCircle, AlertTriangle, 
   Settings, FolderKanban, ShieldAlert, Wifi, WifiOff, FileJson, Upload, LayoutDashboard,
   Boxes, Users2, LineChart, Banknote, FileCheck, Landmark, GraduationCap, Coins, Download, Cloud, Check,
-  Trash2, Calendar, Scale, Users, Server, HardDrive, Link, Copy, MoreVertical, X, Sun, Moon, Building2, ShoppingBag
+  Trash2, Calendar, Scale, Users, Server, HardDrive, Link, Copy, MoreVertical, X, Sun, Moon, Building2, ShoppingBag, BookOpen
 } from 'lucide-react';
 import {
   toPersianDigits,
@@ -2485,6 +2486,7 @@ function ErpApplication({
     { id: 'production_planning', label: 'برنامه‌ریزی تولید و سفارشات', shortLabel: 'برنامه‌ریزی تولید', icon: <Calendar className="h-4.5 w-4.5 text-emerald-400 shrink-0" /> },
     { id: 'procurement', label: 'سفارش کالا', shortLabel: 'سفارش کالا', icon: <FileCheck className="h-4.5 w-4.5 shrink-0" /> },
     { id: 'treasury', label: 'وجوه نقد و بانک (خزانه)', shortLabel: 'خزانه‌داری', icon: <Coins className="h-4.5 w-4.5 text-emerald-400 shrink-0" /> },
+    { id: 'accounting', label: 'حسابداری دوبل و دفترکل', shortLabel: 'حسابداری و دفترکل', icon: <BookOpen className="h-4.5 w-4.5 text-sky-400 shrink-0" /> },
     { id: 'payroll', label: 'حقوق و دستمزد', shortLabel: 'حقوق و دستمزد', icon: <GraduationCap className="h-4.5 w-4.5 shrink-0" /> },
     { id: 'expenses', label: 'هزینه‌ها و مخارج سربار', shortLabel: 'هزینه‌ها و سربار', icon: <Landmark className="h-4.5 w-4.5 shrink-0" /> },
     { id: 'dibal_scale', label: 'مدیریت ترازوی دیبال (Dibal M-525)', shortLabel: 'ترازوی دیبال', icon: <Scale className="h-4.5 w-4.5 shrink-0" /> },
@@ -3240,12 +3242,24 @@ function ErpApplication({
             />
           )}
 
-          {/* Operating Overheads Ledger View */}
+          {/* Enterprise Double-Entry Accounting Core View */}
+          {activeTab === 'accounting' && db && (
+            <AccountingManagement
+              db={db}
+              currentUser={currentUser}
+              activeBranchId={activeBranchId}
+              activePeriodId={activePeriodId}
+            />
+          )}
+
+          {/* Operating Overheads & Real Expense Ledger View */}
           {activeTab === 'expenses' && (
             <ExpenseManagement 
               db={db} 
               onUpdateDb={handleUpdateDatabase} 
-              activePeriodId={activePeriodId} 
+              activePeriodId={activePeriodId}
+              activeBranchId={activeBranchId}
+              currentUser={currentUser}
             />
           )}
 

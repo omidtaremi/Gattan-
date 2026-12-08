@@ -609,6 +609,10 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
             body.syncStartDate !== undefined && body.syncStartDate !== null
               ? String(body.syncStartDate)
               : null,
+          syncEndDate:
+            body.syncEndDate !== undefined && body.syncEndDate !== null
+              ? String(body.syncEndDate)
+              : null,
           actor: req.authUser!,
           ipAddress: getClientIp(req),
         });
@@ -683,6 +687,12 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
               ? body.syncStartDate === null
                 ? null
                 : String(body.syncStartDate)
+              : undefined,
+          syncEndDate:
+            body.syncEndDate !== undefined
+              ? body.syncEndDate === null
+                ? null
+                : String(body.syncEndDate)
               : undefined,
           resetDocumentCheckpoints: Boolean(body.resetDocumentCheckpoints),
           mappedStocks: Array.isArray(body.mappedStocks) ? body.mappedStocks : undefined,

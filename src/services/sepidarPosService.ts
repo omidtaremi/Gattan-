@@ -171,6 +171,7 @@ export async function createSepidarAgentApi(params: {
   sourceDbName?: string;
   syncIntervalSec?: number;
   syncStartDate?: string | null;
+  syncEndDate?: string | null;
 }): Promise<{ ok: true; agent: SepidarAgentSummary; plainApiKey: string }> {
   return sepidarFetch('/api/sepidar/agents', {
     method: 'POST',
@@ -198,6 +199,7 @@ export async function updateSepidarAgentApi(
     confirmBranchChange?: boolean;
     syncIntervalSec?: number;
     syncStartDate?: string | null;
+    syncEndDate?: string | null;
     resetDocumentCheckpoints?: boolean;
     mappedStocks?: SepidarAgentStockMapping[];
     mappedCashes?: SepidarAgentCashMapping[];

@@ -575,13 +575,15 @@ try {
     }
   }
 
-  # Pull sibling Gorooh=6 (supplier), Gorooh=0 (cash/bank), AND Gorooh=13 (receivables) radif rows for the EXACT same radif.Code as purchase items
+  # Pull ALL non-production sibling radif rows (excluding Gorooh=3 production/manufacturing)
+  # for EVERY sanadCode in this batch (purchases AND expenses) so ERP Accounting receives complete balanced vouchers.
+  $litG3 = Format-SqlLiteral $goroohIsText '3'
   $extraSiblingRadif = @()
-  for ($offset = 0; $offset -lt $purchaseSanadCodes.Count; $offset += 100) {
-    $slice = $purchaseSanadCodes[$offset..([Math]::Min($offset + 99, $purchaseSanadCodes.Count - 1))]
+  for ($offset = 0; $offset -lt $sanadCodes.Count; $offset += 100) {
+    $slice = $sanadCodes[$offset..([Math]::Min($offset + 99, $sanadCodes.Count - 1))]
     $inList = Build-InList $radifCodeIsText $slice
     if ($inList) {
-      $sibSql = Build-WhitelistedSelect $conn 'radif' $radifCols "$radifCodeIdent IN ($inList) AND ($goroohIdent = $litG6 OR $goroohIdent = $litG0 OR $goroohIdent = $litG13)"
+      $sibSql = Build-WhitelistedSelect $conn 'radif' $radifCols "$radifCodeIdent IN ($inList) AND ($goroohIdent IS NULL OR $goroohIdent <> $litG3)"
       if ($sibSql) {
         $rawSib = Read-QueryRows $conn $sibSql
         foreach ($sr in $rawSib) {

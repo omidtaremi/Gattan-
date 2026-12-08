@@ -1063,3 +1063,408 @@ CREATE TABLE IF NOT EXISTS sepidar_daily_cash_entries (
 
 CREATE INDEX IF NOT EXISTS idx_sepidar_daily_cash_entries_branch_date
   ON sepidar_daily_cash_entries (branch_id, entry_date DESC);
+
+-- ============================================================================
+-- 14. ERP Double-Entry Accounting Core & Real Expense Ledger (Migration 002)
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS acc_accounts (
+  id TEXT PRIMARY KEY,
+  branch_id TEXT NOT NULL,
+  code TEXT NOT NULL,
+  title TEXT NOT NULL,
+  level SMALLINT NOT NULL CHECK (level IN (1, 2, 3, 4)),
+  parent_id TEXT REFERENCES acc_accounts(id) ON DELETE RESTRICT,
+  category TEXT NOT NULL CHECK (category IN ('asset', 'liability', 'equity', 'revenue', 'cogs', 'expense', 'off_balance')),
+  nature TEXT NOT NULL CHECK (nature IN ('debit', 'credit')),
+  is_postable BOOLEAN NOT NULL DEFAULT TRUE,
+  requires_subledger BOOLEAN NOT NULL DEFAULT FALSE,
+  allowed_subledger_types JSONB NOT NULL DEFAULT '[]'::jsonb,
+  requires_cost_center BOOLEAN NOT NULL DEFAULT FALSE,
+  is_system BOOLEAN NOT NULL DEFAULT FALSE,
+  is_active BOOLEAN NOT NULL DEFAULT TRUE,
+  description TEXT,
+  created_by TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (branch_id, code)
+);
+
+CREATE TABLE IF NOT EXISTS acc_subledgers (
+  id TEXT PRIMARY KEY,
+  branch_id TEXT NOT NULL,
+  code TEXT NOT NULL,
+  title TEXT NOT NULL,
+  subledger_type TEXT NOT NULL,
+  erp_entity_type TEXT,
+  erp_entity_id TEXT,
+  external_source TEXT,
+  external_ref_id TEXT,
+  is_active BOOLEAN NOT NULL DEFAULT TRUE,
+  notes TEXT,
+  created_by TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (branch_id, code)
+);
+
+CREATE TABLE IF NOT EXISTS acc_external_account_mappings (
+  id TEXT PRIMARY KEY,
+  branch_id TEXT NOT NULL,
+  source_system TEXT NOT NULL CHECK (source_system IN ('saman', 'sepidar')),
+  external_group_code TEXT,
+  external_kol_code TEXT,
+  external_moin_code TEXT,
+  external_tafsili_code TEXT,
+  external_title TEXT NOT NULL,
+  erp_account_id TEXT REFERENCES acc_accounts(id) ON DELETE SET NULL,
+  erp_subledger_id TEXT REFERENCES acc_subledgers(id) ON DELETE SET NULL,
+  mapping_status TEXT NOT NULL DEFAULT 'pending_review',
+  version INTEGER NOT NULL DEFAULT 1,
+  approved_by TEXT,
+  approved_at TIMESTAMPTZ,
+  history JSONB NOT NULL DEFAULT '[]'::jsonb,
+  notes TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS acc_data_mapping_matrix (
+  id TEXT PRIMARY KEY,
+  branch_id TEXT NOT NULL,
+  period_id TEXT NOT NULL,
+  source_system TEXT NOT NULL,
+  installation_id TEXT,
+  source_table TEXT NOT NULL,
+  source_field TEXT NOT NULL,
+  stable_source_key TEXT NOT NULL,
+  approved_business_meaning TEXT NOT NULL,
+  value_type_and_unit TEXT NOT NULL,
+  raw_status_values TEXT NOT NULL DEFAULT '',
+  configured_status_meaning TEXT NOT NULL DEFAULT '',
+  erp_target_entity TEXT NOT NULL,
+  erp_target_field TEXT NOT NULL,
+  debit_credit_rule TEXT NOT NULL DEFAULT '',
+  subsystem_effect TEXT NOT NULL DEFAULT '',
+  deduplication_rule TEXT NOT NULL DEFAULT '',
+  transfer_mode TEXT NOT NULL DEFAULT 'staging_only',
+  mapping_status TEXT NOT NULL DEFAULT 'pending_accountant_review',
+  approved_by TEXT,
+  approved_at TIMESTAMPTZ,
+  version INTEGER NOT NULL DEFAULT 1,
+  change_history JSONB NOT NULL DEFAULT '[]'::jsonb,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS acc_source_ownership (
+  id TEXT PRIMARY KEY,
+  branch_id TEXT NOT NULL,
+  period_id TEXT NOT NULL,
+  document_family TEXT NOT NULL,
+  authoritative_source TEXT NOT NULL DEFAULT 'report_only',
+  transfer_mode TEXT NOT NULL DEFAULT 'staging_only',
+  allow_secondary_reconciliation BOOLEAN NOT NULL DEFAULT TRUE,
+  allow_dual_posting_override BOOLEAN NOT NULL DEFAULT FALSE,
+  dual_posting_risk_acknowledged_by TEXT,
+  status TEXT NOT NULL DEFAULT 'draft',
+  approved_by TEXT,
+  approved_at TIMESTAMPTZ,
+  notes TEXT,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (branch_id, period_id, document_family)
+);
+
+CREATE TABLE IF NOT EXISTS acc_period_controls (
+  id TEXT PRIMARY KEY,
+  branch_id TEXT NOT NULL,
+  period_id TEXT NOT NULL,
+  cutover_date TEXT,
+  history_transfer_mode TEXT NOT NULL DEFAULT 'unset',
+  opening_balance_voucher_id TEXT,
+  opening_balance_verified BOOLEAN NOT NULL DEFAULT FALSE,
+  opening_balance_verified_by TEXT,
+  opening_balance_verified_at TIMESTAMPTZ,
+  locked_months JSONB NOT NULL DEFAULT '[]'::jsonb,
+  is_period_closed BOOLEAN NOT NULL DEFAULT FALSE,
+  closing_voucher_id TEXT,
+  closed_by TEXT,
+  closed_at TIMESTAMPTZ,
+  reopened_reason TEXT,
+  strict_maker_checker BOOLEAN NOT NULL DEFAULT TRUE,
+  notes TEXT,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (branch_id, period_id)
+);
+
+CREATE TABLE IF NOT EXISTS acc_voucher_sequences (
+  branch_id TEXT NOT NULL,
+  period_id TEXT NOT NULL,
+  seq_key TEXT NOT NULL DEFAULT 'journal',
+  last_number INTEGER NOT NULL DEFAULT 0,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (branch_id, period_id, seq_key)
+);
+
+CREATE TABLE IF NOT EXISTS acc_journal_vouchers (
+  id TEXT PRIMARY KEY,
+  branch_id TEXT NOT NULL,
+  period_id TEXT NOT NULL,
+  voucher_no INTEGER NOT NULL,
+  voucher_date TEXT NOT NULL,
+  effective_date TEXT NOT NULL,
+  voucher_type TEXT NOT NULL DEFAULT 'normal',
+  status TEXT NOT NULL DEFAULT 'draft',
+  description TEXT NOT NULL DEFAULT '',
+  reference_no TEXT,
+  attachment_name TEXT,
+  attachment_url TEXT,
+  total_debit BIGINT NOT NULL DEFAULT 0,
+  total_credit BIGINT NOT NULL DEFAULT 0,
+  source_system TEXT NOT NULL DEFAULT 'erp',
+  source_installation_id TEXT,
+  source_type TEXT,
+  source_document_id TEXT,
+  source_key TEXT,
+  source_payload_version TEXT,
+  reverses_voucher_id TEXT,
+  reversed_by_voucher_id TEXT,
+  created_by TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  submitted_by TEXT,
+  submitted_at TIMESTAMPTZ,
+  approved_by TEXT,
+  approved_at TIMESTAMPTZ,
+  rejected_by TEXT,
+  rejected_at TIMESTAMPTZ,
+  rejection_reason TEXT,
+  voided_by TEXT,
+  voided_at TIMESTAMPTZ,
+  void_reason TEXT,
+  version INTEGER NOT NULL DEFAULT 1,
+  change_history JSONB NOT NULL DEFAULT '[]'::jsonb,
+  UNIQUE (branch_id, period_id, voucher_no)
+);
+
+CREATE TABLE IF NOT EXISTS acc_journal_lines (
+  id TEXT PRIMARY KEY,
+  voucher_id TEXT NOT NULL REFERENCES acc_journal_vouchers(id) ON DELETE CASCADE,
+  line_no INTEGER NOT NULL,
+  account_id TEXT NOT NULL REFERENCES acc_accounts(id) ON DELETE RESTRICT,
+  subledger_id TEXT REFERENCES acc_subledgers(id) ON DELETE RESTRICT,
+  cost_center TEXT,
+  project_code TEXT,
+  warehouse_id TEXT,
+  item_id TEXT,
+  description TEXT NOT NULL DEFAULT '',
+  debit BIGINT NOT NULL DEFAULT 0,
+  credit BIGINT NOT NULL DEFAULT 0,
+  source_line_id TEXT
+);
+
+CREATE TABLE IF NOT EXISTS acc_expense_vouchers (
+  id TEXT PRIMARY KEY,
+  branch_id TEXT NOT NULL,
+  period_id TEXT NOT NULL,
+  expense_no TEXT NOT NULL,
+  invoice_no TEXT,
+  expense_date TEXT NOT NULL,
+  effective_date TEXT NOT NULL,
+  counterparty_type TEXT NOT NULL DEFAULT 'supplier',
+  counterparty_id TEXT,
+  counterparty_name TEXT NOT NULL,
+  counterparty_subledger_id TEXT REFERENCES acc_subledgers(id) ON DELETE SET NULL,
+  payable_account_id TEXT REFERENCES acc_accounts(id) ON DELETE SET NULL,
+  payment_account_id TEXT REFERENCES acc_accounts(id) ON DELETE SET NULL,
+  payment_subledger_id TEXT REFERENCES acc_subledgers(id) ON DELETE SET NULL,
+  tax_account_id TEXT REFERENCES acc_accounts(id) ON DELETE SET NULL,
+  cost_center TEXT,
+  description TEXT NOT NULL DEFAULT '',
+  attachment_name TEXT,
+  attachment_url TEXT,
+  payment_mode TEXT NOT NULL DEFAULT 'credit',
+  status TEXT NOT NULL DEFAULT 'draft',
+  gross_total BIGINT NOT NULL DEFAULT 0,
+  discount_total BIGINT NOT NULL DEFAULT 0,
+  tax_total BIGINT NOT NULL DEFAULT 0,
+  ancillary_total BIGINT NOT NULL DEFAULT 0,
+  net_total BIGINT NOT NULL DEFAULT 0,
+  paid_amount BIGINT NOT NULL DEFAULT 0,
+  remaining_amount BIGINT NOT NULL DEFAULT 0,
+  linked_journal_voucher_id TEXT REFERENCES acc_journal_vouchers(id) ON DELETE SET NULL,
+  linked_journal_voucher_no INTEGER,
+  payment_links JSONB NOT NULL DEFAULT '[]'::jsonb,
+  source_system TEXT NOT NULL DEFAULT 'erp',
+  source_key TEXT,
+  created_by TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  approved_by TEXT,
+  approved_at TIMESTAMPTZ,
+  rejected_by TEXT,
+  rejected_at TIMESTAMPTZ,
+  rejection_reason TEXT,
+  voided_by TEXT,
+  voided_at TIMESTAMPTZ,
+  void_reason TEXT,
+  UNIQUE (branch_id, period_id, expense_no)
+);
+
+CREATE TABLE IF NOT EXISTS acc_expense_lines (
+  id TEXT PRIMARY KEY,
+  expense_id TEXT NOT NULL REFERENCES acc_expense_vouchers(id) ON DELETE CASCADE,
+  line_no INTEGER NOT NULL,
+  account_id TEXT NOT NULL REFERENCES acc_accounts(id) ON DELETE RESTRICT,
+  subledger_id TEXT REFERENCES acc_subledgers(id) ON DELETE SET NULL,
+  cost_center TEXT,
+  description TEXT NOT NULL DEFAULT '',
+  gross_amount BIGINT NOT NULL DEFAULT 0,
+  discount_amount BIGINT NOT NULL DEFAULT 0,
+  tax_amount BIGINT NOT NULL DEFAULT 0,
+  ancillary_amount BIGINT NOT NULL DEFAULT 0,
+  net_amount BIGINT NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS acc_posting_rules (
+  id TEXT PRIMARY KEY,
+  branch_id TEXT NOT NULL,
+  period_id TEXT NOT NULL,
+  rule_key TEXT NOT NULL,
+  subsystem TEXT NOT NULL,
+  title_fa TEXT NOT NULL,
+  enabled BOOLEAN NOT NULL DEFAULT FALSE,
+  debit_account_id TEXT REFERENCES acc_accounts(id) ON DELETE SET NULL,
+  credit_account_id TEXT REFERENCES acc_accounts(id) ON DELETE SET NULL,
+  tax_account_id TEXT REFERENCES acc_accounts(id) ON DELETE SET NULL,
+  config_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+  requires_accountant_decision_note TEXT,
+  approved_by TEXT,
+  approved_at TIMESTAMPTZ,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (branch_id, period_id, rule_key)
+);
+
+CREATE TABLE IF NOT EXISTS acc_fixed_assets (
+  id TEXT PRIMARY KEY,
+  branch_id TEXT NOT NULL,
+  asset_code TEXT NOT NULL,
+  title TEXT NOT NULL,
+  category TEXT NOT NULL DEFAULT 'عمومی',
+  acquisition_date TEXT NOT NULL,
+  acquisition_cost BIGINT NOT NULL DEFAULT 0,
+  salvage_value BIGINT NOT NULL DEFAULT 0,
+  useful_life_months INTEGER,
+  depreciation_method TEXT NOT NULL DEFAULT 'unset',
+  depreciation_rate_percent NUMERIC(8, 3),
+  asset_account_id TEXT REFERENCES acc_accounts(id) ON DELETE SET NULL,
+  accumulated_dep_account_id TEXT REFERENCES acc_accounts(id) ON DELETE SET NULL,
+  dep_expense_account_id TEXT REFERENCES acc_accounts(id) ON DELETE SET NULL,
+  location TEXT,
+  cost_center TEXT,
+  status TEXT NOT NULL DEFAULT 'under_review',
+  accumulated_depreciation BIGINT NOT NULL DEFAULT 0,
+  disposal_date TEXT,
+  disposal_amount BIGINT,
+  approved_rule_by TEXT,
+  approved_rule_at TIMESTAMPTZ,
+  created_by TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (branch_id, asset_code)
+);
+
+CREATE TABLE IF NOT EXISTS acc_audit_logs (
+  id BIGSERIAL PRIMARY KEY,
+  branch_id TEXT NOT NULL,
+  period_id TEXT,
+  entity_type TEXT NOT NULL,
+  entity_id TEXT,
+  action TEXT NOT NULL,
+  actor_username TEXT NOT NULL,
+  actor_full_name TEXT,
+  details JSONB,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Stage 2 (Phases 3-8): Subsystem Bridges, Post-Posting Drift Links, Depreciation Runs & Tax Settings
+ALTER TABLE acc_fixed_assets ADD COLUMN IF NOT EXISTS notes TEXT NULL;
+
+CREATE TABLE IF NOT EXISTS acc_subsystem_bridge_configs (
+  id TEXT PRIMARY KEY,
+  branch_id TEXT NOT NULL,
+  period_id TEXT NOT NULL,
+  bridge_key TEXT NOT NULL,
+  is_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+  debit_account_id TEXT NULL,
+  credit_account_id TEXT NULL,
+  secondary_account_id TEXT NULL,
+  tertiary_account_id TEXT NULL,
+  quaternary_account_id TEXT NULL,
+  notes TEXT NULL,
+  approved_by TEXT NULL,
+  approved_at TIMESTAMPTZ NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (branch_id, period_id, bridge_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_acc_bridge_cfg_bp
+  ON acc_subsystem_bridge_configs (branch_id, period_id);
+
+CREATE TABLE IF NOT EXISTS acc_external_post_links (
+  id TEXT PRIMARY KEY,
+  branch_id TEXT NOT NULL,
+  period_id TEXT NOT NULL,
+  source_system TEXT NOT NULL,
+  source_doc_type TEXT NOT NULL,
+  source_doc_id TEXT NOT NULL,
+  source_key TEXT NOT NULL,
+  source_payload_hash TEXT NOT NULL,
+  latest_payload_hash TEXT NOT NULL,
+  journal_voucher_id TEXT NOT NULL,
+  journal_voucher_no TEXT NOT NULL,
+  drift_status TEXT NOT NULL DEFAULT 'synced',
+  drift_detail TEXT NULL,
+  posted_by TEXT NOT NULL,
+  posted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  last_checked_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (branch_id, period_id, source_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_acc_ext_links_bp_src
+  ON acc_external_post_links (branch_id, period_id, source_system);
+
+CREATE TABLE IF NOT EXISTS acc_depreciation_runs (
+  id TEXT PRIMARY KEY,
+  branch_id TEXT NOT NULL,
+  period_id TEXT NOT NULL,
+  asset_id TEXT NOT NULL REFERENCES acc_fixed_assets(id) ON DELETE RESTRICT,
+  asset_code TEXT NOT NULL,
+  asset_title TEXT NOT NULL,
+  jalali_month INTEGER NOT NULL CHECK (jalali_month >= 1 AND jalali_month <= 12),
+  depreciation_amount BIGINT NOT NULL CHECK (depreciation_amount > 0),
+  journal_voucher_id TEXT NOT NULL,
+  journal_voucher_no TEXT NOT NULL,
+  posted_by TEXT NOT NULL,
+  posted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (branch_id, period_id, asset_id, jalali_month)
+);
+
+CREATE INDEX IF NOT EXISTS idx_acc_dep_runs_bp
+  ON acc_depreciation_runs (branch_id, period_id, jalali_month);
+
+CREATE TABLE IF NOT EXISTS acc_tax_settings (
+  id TEXT PRIMARY KEY,
+  branch_id TEXT NOT NULL,
+  period_id TEXT NOT NULL,
+  is_approved BOOLEAN NOT NULL DEFAULT FALSE,
+  vat_rate_percent NUMERIC(6, 2) NULL,
+  vat_input_account_id TEXT NULL,
+  vat_output_account_id TEXT NULL,
+  withholding_tax_account_id TEXT NULL,
+  payroll_tax_account_id TEXT NULL,
+  notes TEXT NULL,
+  approved_by TEXT NULL,
+  approved_at TIMESTAMPTZ NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (branch_id, period_id)
+);
+
+

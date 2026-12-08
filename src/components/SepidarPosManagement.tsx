@@ -96,6 +96,7 @@ import {
 import { SepidarAgentsAndSettingsView } from './sepidar/SepidarAgentsAndSettingsView';
 import { SepidarDailyDashboardView } from './sepidar/SepidarDailyDashboardView';
 import { SepidarMonthlyReconciliationView } from './sepidar/SepidarMonthlyReconciliationView';
+import { SepidarGlReadinessPanel } from './sepidar/SepidarGlReadinessPanel';
 
 type SepidarSubTab =
   | 'daily_dashboard'
@@ -557,19 +558,23 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
         setStagingTotal(r1.total + (r2?.total || 0));
       } else if (activeTab === 'document_transfer') {
         setLoadingStaging(true);
-        const stgRes = await fetchSepidarStagingRecords({
-          branchId: activeBranchId,
-          entityGroup: 'document',
-          entityType: (entityFilter || undefined) as SepidarEntityType | undefined,
-          matchStatus: statusFilter || undefined,
-          search: searchText || undefined,
-          jalaliDate: df.jalaliDate,
-          dateFrom: df.dateFrom,
-          dateTo: df.dateTo,
-          limit: 200,
-        });
+        const [stgRes, smRes] = await Promise.all([
+          fetchSepidarStagingRecords({
+            branchId: activeBranchId,
+            entityGroup: 'document',
+            entityType: (entityFilter || undefined) as SepidarEntityType | undefined,
+            matchStatus: statusFilter || undefined,
+            search: searchText || undefined,
+            jalaliDate: df.jalaliDate,
+            dateFrom: df.dateFrom,
+            dateTo: df.dateTo,
+            limit: 200,
+          }),
+          fetchSepidarStatusMappings(activeBranchId).catch(() => ({ ok: true, mappings: [] })),
+        ]);
         setStagingRecords(stgRes.records);
         setStagingTotal(stgRes.total);
+        if (Array.isArray(smRes.mappings)) setStatusMappings(smRes.mappings);
       } else if (activeTab === 'operations_logs') {
         const res = await fetchSepidarErrors(activeBranchId, df);
         setErrorsList(res.errors);
@@ -1204,10 +1209,18 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                 </div>
               )}
 
-              {/* Stage 2 V1 Isolation Banner */}
+              {/* Stage 2 V1 Isolation Banner + Independent GL Readiness Visibility */}
               {activeTab === 'document_transfer' && (
-                <div className="p-3.5 rounded-2xl border border-cyan-200 dark:border-cyan-500/30 bg-cyan-50/70 dark:bg-cyan-950/30 text-xs text-cyan-900 dark:text-cyan-200 leading-5">
-                  <strong>مرحله ۲ (انتقال کنترل‌شده اسناد):</strong> انتقال فقط برای اسنادی مجاز است که تمام اطلاعات پایه مرتبط (کالا، طرف حساب، حساب/صندوق/کارتخوان) و نگاشت کد وضعیت خام آن‌ها تایید شده باشد. در نسخه اول، اسناد تاییدشده در مخزن ایزوله <span className="font-mono font-bold">sepidar_imported_documents</span> ثبت می‌شوند و بدون تأیید جداگانه، هیچ تغییری در موجودی انبار یا مانده خزانه ایجاد نمی‌کنند.
+                <div className="space-y-3">
+                  <div className="p-3.5 rounded-2xl border border-cyan-200 dark:border-cyan-500/30 bg-cyan-50/70 dark:bg-cyan-950/30 text-xs text-cyan-900 dark:text-cyan-200 leading-5">
+                    <strong>مرحله ۲ (انتقال کنترل‌شده اسناد):</strong> انتقال فقط برای اسنادی مجاز است که تمام اطلاعات پایه مرتبط (کالا، طرف حساب، حساب/صندوق/کارتخوان) و نگاشت کد وضعیت خام آن‌ها تایید شده باشد. در نسخه اول، اسناد تاییدشده در مخزن ایزوله <span className="font-mono font-bold">sepidar_imported_documents</span> ثبت می‌شوند و بدون تأیید جداگانه، هیچ تغییری در موجودی انبار یا مانده خزانه ایجاد نمی‌کنند.
+                  </div>
+                  <SepidarGlReadinessPanel
+                    activeBranchId={activeBranchId}
+                    activePeriodId={activePeriodId || filterPeriodId || periods[0]?.id || ''}
+                    statusMappings={statusMappings}
+                    onNavigateStatusMapping={() => setActiveTab('master_reconcile')}
+                  />
                 </div>
               )}
 

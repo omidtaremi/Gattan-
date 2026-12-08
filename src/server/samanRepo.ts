@@ -41,6 +41,7 @@ import {
   type SamanAuditLogEntry,
   type SamanDashboardSummary,
   type SamanDateFormatHint,
+  type SamanDiscoveredAccountSummary,
   type SamanEntityType,
   type SamanIngestBatchPayload,
   type SamanMonthlyCogsPriceEntry,
@@ -2108,6 +2109,36 @@ export async function ingestSamanBatch(
     let lastSanadCodeSeen: string | null = null;
     let lastRadifSerialSeen: string | null = null;
 
+    // Pre-scan to identify vouchers (sanadCode) that have at least one valid purchase or expense line
+    // so we can also stage their non-production counterpart lines (entityType='voucher_line')
+    // enabling 100% balanced double-entry voucher posting in ERP Accounting without affecting purchase/price reports.
+    const eligibleVoucherSanadCodes = new Set<string>();
+    for (const rawR of radifList) {
+      const sc = normalizeSamanIdKey(pickRawField(rawR, 'Code'), 64);
+      if (!sc) continue;
+      const g = safeInt(pickRawField(rawR, 'Gorooh'));
+      const k = safeInt(pickRawField(rawR, 'Kol'));
+      if (g === 3) continue; // Strictly exclude Saman production
+      const hdr = sanadMap.get(sc);
+      if (isSamanTemporaryDoc(hdr?.temporary)) continue;
+      if (g === 12) {
+        eligibleVoucherSanadCodes.add(sc);
+      } else if (g === 2 && (k === 112 || k === 114)) {
+        let rp = parseSamanPurchaseRef(hdr?.ref);
+        if (!rp.isPurchaseRef && hdr?.ref2) {
+          const rp2 = parseSamanPurchaseRef(hdr.ref2);
+          if (rp2.isPurchaseRef) rp = rp2;
+        }
+        if (!rp.isPurchaseRef && hdr?.ref3) {
+          const rp3 = parseSamanPurchaseRef(hdr.ref3);
+          if (rp3.isPurchaseRef) rp = rp3;
+        }
+        if (rp.isPurchaseRef) {
+          eligibleVoucherSanadCodes.add(sc);
+        }
+      }
+    }
+
     for (const rawR of radifList) {
       const sanadCode = normalizeSamanIdKey(pickRawField(rawR, 'Code'), 64);
       const radifSerial = normalizeSamanIdKey(pickRawField(rawR, 'Serial'), 64);
@@ -2123,11 +2154,17 @@ export async function ingestSamanBatch(
       const kol = safeInt(pickRawField(rawR, 'Kol'));
       const moin = safeInt(pickRawField(rawR, 'Moin'));
 
+      // Strictly exclude Saman production (Gorooh=3) per business policy
+      if (gorooh === 3) {
+        summary.ignoredOtherLines++;
+        continue;
+      }
+
       // Classify strictly per Section 5 & Section 10:
       // - Gorooh=2, Kol=112 + sanad.ref purchase marker (`-خ...`) -> purchase_raw_material
       // - Gorooh=2, Kol=114 + sanad.ref purchase marker (`-خ...`) -> purchase_finished_product
       // - Gorooh=12 -> expense (NEVER item purchase price)
-      // - Gorooh=3 is explicitly excluded from raw material purchase prices
+      // - Counterpart lines (Gorooh=0/6/13/...) on eligible purchase/expense vouchers -> voucher_line (for balanced GL)
       let refParsed = parseSamanPurchaseRef(header?.ref);
       if (!refParsed.isPurchaseRef && header?.ref2) {
         const ref2Parsed = parseSamanPurchaseRef(header.ref2);
@@ -2157,6 +2194,8 @@ export async function ingestSamanBatch(
           continue;
         }
         entityType = kol === 112 ? 'purchase_raw_material' : 'purchase_finished_product';
+      } else if (eligibleVoucherSanadCodes.has(sanadCode)) {
+        entityType = 'voucher_line';
       } else {
         summary.ignoredOtherLines++;
         continue;
@@ -2270,7 +2309,7 @@ export async function ingestSamanBatch(
         if (flagsRaw && flagsRaw !== '0') {
           reviewReasons.push(`مقدار خام flags سند (${flagsRaw}) غیرصفر است؛ وضعیت سند نیازمند بررسی است.`);
         }
-      } else {
+      } else if (entityType === 'expense') {
         // Expense (Gorooh=12)
         if (amountRial === null || amountRial === 0) {
           reviewReasons.push('مبلغ هزینه (Sum) صفر یا نامعتبر است.');
@@ -2284,6 +2323,11 @@ export async function ingestSamanBatch(
         }
         if (/(برگشت|اصلاح|ابطال)/i.test(sharh)) {
           reviewReasons.push('شرح هزینه شامل کلیدواژه اصلاحی/برگشتی است؛ نیازمند بررسی.');
+        }
+      } else {
+        // Counterpart balancing line (voucher_line) — isolated from purchase/price review rules
+        if (amountRial === null || amountRial === 0) {
+          reviewReasons.push('مبلغ ردیف طرف مقابل سند (Sum) صفر است.');
         }
       }
 
@@ -2873,6 +2917,7 @@ export async function getSamanOverview(branchId: string, periodId: string) {
     purchasesRaw: 0,
     purchasesFinished: 0,
     expenses: 0,
+    voucherLines: 0,
     newCount: 0,
     updatedCount: 0,
     duplicateCount: 0,
@@ -2902,6 +2947,7 @@ export async function getSamanOverview(branchId: string, periodId: string) {
       if (r.entity_type === 'purchase_raw_material') counts.purchasesRaw += c;
       else if (r.entity_type === 'purchase_finished_product') counts.purchasesFinished += c;
       else if (r.entity_type === 'expense') counts.expenses += c;
+      else if (r.entity_type === 'voucher_line') counts.voucherLines += c;
 
       if (r.status === 'new') counts.newCount += c;
       else if (r.status === 'updated') counts.updatedCount += c;
@@ -2939,6 +2985,7 @@ export async function getSamanOverview(branchId: string, periodId: string) {
       if (r.entityType === 'purchase_raw_material') counts.purchasesRaw++;
       else if (r.entityType === 'purchase_finished_product') counts.purchasesFinished++;
       else if (r.entityType === 'expense') counts.expenses++;
+      else if (r.entityType === 'voucher_line') counts.voucherLines++;
 
       if (r.status === 'new') counts.newCount++;
       else if (r.status === 'updated') counts.updatedCount++;
@@ -5080,4 +5127,97 @@ export async function getSamanDashboardSummary(params: {
       .map((ex) => ({ ...ex, totalAmountRial: Math.round(ex.totalAmountRial) })),
   };
 }
+
+/**
+ * Lists distinct Saman (Gorooh, Kol, Moin, Tafsili) account combinations observed in staging
+ * for a branch/period (strictly excluding Gorooh=3 production) so accountants can map them
+ * directly into ERP Double-Entry Chart of Accounts without touching GL balances.
+ */
+export async function listSamanDiscoveredAccounts(
+  branchId: string,
+  periodId?: string
+): Promise<SamanDiscoveredAccountSummary[]> {
+  const rows = await listSamanStagingRecords({
+    branchId,
+    periodId: periodId || undefined,
+    limit: 5000,
+  });
+
+  const accMap = new Map<
+    string,
+    {
+      accountKey: string;
+      gorooh: number | null;
+      kol: number | null;
+      moin: number | null;
+      tafsiliCode: string | null;
+      tafsiliName: string | null;
+      sampleSharh: string | null;
+      entityTypes: Set<string>;
+      rowCount: number;
+      totalDebitRial: number;
+      totalCreditRial: number;
+    }
+  >();
+
+  for (const r of rows) {
+    if (r.gorooh === 3) continue; // Strictly exclude Saman production
+    const kolStr = r.kol != null ? String(r.kol) : '';
+    const moinStr = r.moin != null ? String(r.moin) : '';
+    const tafStr = r.tafsiliCode || r.tafsiliId || '';
+    const key = `${kolStr}/${moinStr}/${tafStr}`;
+    let entry = accMap.get(key);
+    if (!entry) {
+      entry = {
+        accountKey: key,
+        gorooh: r.gorooh ?? null,
+        kol: r.kol ?? null,
+        moin: r.moin ?? null,
+        tafsiliCode: tafStr || null,
+        tafsiliName: r.tafsiliName || r.supplierName || null,
+        sampleSharh: r.sharh || null,
+        entityTypes: new Set<string>(),
+        rowCount: 0,
+        totalDebitRial: 0,
+        totalCreditRial: 0,
+      };
+      accMap.set(key, entry);
+    }
+    entry.rowCount += 1;
+    entry.entityTypes.add(r.entityType);
+    if (!entry.tafsiliName && (r.tafsiliName || r.supplierName)) {
+      entry.tafsiliName = r.tafsiliName || r.supplierName || null;
+    }
+    if (!entry.sampleSharh && r.sharh) {
+      entry.sampleSharh = r.sharh;
+    }
+    const amt = Math.round(Number(r.amountRial || 0));
+    if (amt >= 0) {
+      if (String(r.rtypeRaw || '').trim() === '2') {
+        entry.totalCreditRial += amt;
+      } else {
+        entry.totalDebitRial += amt;
+      }
+    } else {
+      entry.totalCreditRial += Math.abs(amt);
+    }
+  }
+
+  return Array.from(accMap.values())
+    .map((e) => ({
+      accountKey: e.accountKey,
+      gorooh: e.gorooh,
+      kol: e.kol,
+      moin: e.moin,
+      tafsiliCode: e.tafsiliCode,
+      tafsiliName: e.tafsiliName,
+      sampleSharh: e.sampleSharh,
+      entityTypes: Array.from(e.entityTypes),
+      rowCount: e.rowCount,
+      totalDebitRial: e.totalDebitRial,
+      totalCreditRial: e.totalCreditRial,
+    }))
+    .sort((a, b) => (b.totalDebitRial + b.totalCreditRial) - (a.totalDebitRial + a.totalCreditRial));
+}
+
 

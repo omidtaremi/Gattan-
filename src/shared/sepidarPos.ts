@@ -501,6 +501,7 @@ export interface SepidarAgentSummary {
   hostname?: string;
   syncIntervalSec: number;
   syncStartDate?: string | null; // YYYY-MM-DD (Gregorian SQL Date) — documents before this date are skipped
+  syncEndDate?: string | null;   // YYYY-MM-DD (Gregorian SQL Date) — documents after this date are skipped
   online: boolean;
   lastSeenAt?: string | null;
   lastSuccessfulSyncAt?: string | null;

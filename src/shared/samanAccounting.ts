@@ -40,6 +40,7 @@ export type SamanEntityType =
   | 'purchase_raw_material'
   | 'purchase_finished_product'
   | 'expense'
+  | 'voucher_line'
   | 'supplier'
   | 'inventory_item';
 
@@ -47,9 +48,24 @@ export const SAMAN_ENTITY_LABELS: Record<SamanEntityType, string> = {
   purchase_raw_material: 'خرید مستقیم مواد اولیه (گروه ۲ / کل ۱۱۲)',
   purchase_finished_product: 'خرید مستقیم محصول نهایی (گروه ۲ / کل ۱۱۴)',
   expense: 'هزینه (گروه ۱۲)',
+  voucher_line: 'ردیف طرف مقابل سند (تراز دفترکل)',
   supplier: 'تأمین‌کننده (گروه ۶)',
   inventory_item: 'کالای انبار Saman',
 };
+
+export interface SamanDiscoveredAccountSummary {
+  accountKey: string;
+  gorooh: number | null;
+  kol: number | null;
+  moin: number | null;
+  tafsiliCode: string | null;
+  tafsiliName: string | null;
+  sampleSharh: string | null;
+  entityTypes: string[];
+  rowCount: number;
+  totalDebitRial: number;
+  totalCreditRial: number;
+}
 
 export type SamanRtypeCode = '1' | '2' | '0' | 'unknown';
 

@@ -36,6 +36,7 @@ import {
   listSamanAgents,
   listSamanAuditLogs,
   listSamanCheckpoints,
+  listSamanDiscoveredAccounts,
   listSamanPriceHistory,
   listSamanStagingRecords,
   logSamanAudit,
@@ -878,6 +879,23 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
         res.json({ ok: true, preview });
       } catch (err: any) {
         res.status(500).json({ ok: false, error: err?.message || 'خطا در آماده‌سازی پیش‌نمایش انتقال.' });
+      }
+    }
+  );
+
+  app.get(
+    '/api/saman/admin/discovered-accounts',
+    requireAuth,
+    requireBranchAccess,
+    requireSamanModuleAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = extractBranchId(req);
+        const periodId = String(req.query.periodId || '').trim();
+        const accounts = await listSamanDiscoveredAccounts(branchId, periodId);
+        res.json({ ok: true, source: SAMAN_SOURCE_ID, accounts });
+      } catch (err: any) {
+        res.status(500).json({ ok: false, error: err?.message || 'خطا در استخراج لیست حساب‌های مشاهده‌شده در سامان.' });
       }
     }
   );

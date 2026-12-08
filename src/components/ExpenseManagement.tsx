@@ -4,17 +4,18 @@
  */
 
 import React, { useState, useMemo } from 'react';
-import { AppDatabase, PeriodOverhead } from '../types';
+import { AppDatabase, PeriodOverhead, User } from '../types';
 import { 
   toPersianDigits, formatWithCommas, parseNumber, downloadCSV, printElement, getDefaultYearMonthFromPeriod 
 } from '../utils/persianUtils';
 import { nextSimpleId } from '../utils/simpleId';
-import { DollarSign, Save, Calendar, Copy } from 'lucide-react';
+import { DollarSign, Save, Calendar, Copy, Receipt, Layers, Info } from 'lucide-react';
 import {
   ERP_BUTTON_LABELS,
   ErpButton,
   KpiStrip,
   ModuleHeader,
+  ModulePrimaryTabs,
   UnifiedToolbar,
 } from './ui/UnifiedErpUi';
 import {
@@ -25,11 +26,15 @@ import {
 } from '../utils/tableIoUtils';
 import { CopyFromPeriodModal } from './ui/CopyFromPeriodModal';
 import { useErpFeedback } from './ui/ToastContext';
+import { DEFAULT_BRANCH_ID } from '../shared/branches';
+import { RealExpenseLedgerPanel } from './accounting/RealExpenseLedgerPanel';
 
 interface ExpenseManagementProps {
   db: AppDatabase;
   onUpdateDb: (updated: AppDatabase) => void;
   activePeriodId: string;
+  activeBranchId?: string;
+  currentUser?: User | null;
 }
 
 const PERSIAN_MONTHS = [
@@ -37,8 +42,15 @@ const PERSIAN_MONTHS = [
   'مهر', 'آبان', 'آذر', 'دی', 'بهمن', 'اسفند'
 ];
 
-export default function ExpenseManagement({ db, onUpdateDb, activePeriodId }: ExpenseManagementProps) {
+export default function ExpenseManagement({
+  db,
+  onUpdateDb,
+  activePeriodId,
+  activeBranchId = DEFAULT_BRANCH_ID,
+  currentUser = null,
+}: ExpenseManagementProps) {
   const feedback = useErpFeedback();
+  const [expenseTab, setExpenseTab] = useState<'real_ledger' | 'overhead_summary'>('real_ledger');
   const [showCopyModal, setShowCopyModal] = useState(false);
   
   const handleFocus = (e: React.FocusEvent<HTMLInputElement>) => {
@@ -268,24 +280,63 @@ export default function ExpenseManagement({ db, onUpdateDb, activePeriodId }: Ex
         <ModuleHeader
           icon={<DollarSign className="w-5 h-5" />}
           title="هزینه‌ها و مخارج سربار"
-          subtitle="ثبت و کنترل هزینه‌های تولید، توزیع و فروش، اداری، مالی و سربار قابل تسهیم هر دوره"
+          subtitle="دفتر هزینه واقعی (اسناد و فاکتورهای متصل به دفترکل و خزانه) در کنار خلاصه ماهانه سربار بهای تمام‌شده"
           periodName={activePeriodObj?.name || activePeriodId}
           recordCount={recordedMonthsCount}
-          recordLabel="ماه ثبت‌شده"
+          recordLabel="ماه سربار"
           actions={
-            <ErpButton
-              variant="secondary"
-              size="sm"
-              icon={<Copy className="w-3.5 h-3.5" />}
-              onClick={() => setShowCopyModal(true)}
-            >
-              {ERP_BUTTON_LABELS.copyFromPeriod}
-            </ErpButton>
+            expenseTab === 'overhead_summary' ? (
+              <ErpButton
+                variant="secondary"
+                size="sm"
+                icon={<Copy className="w-3.5 h-3.5" />}
+                onClick={() => setShowCopyModal(true)}
+              >
+                {ERP_BUTTON_LABELS.copyFromPeriod}
+              </ErpButton>
+            ) : undefined
           }
         />
+
+        <div className="mt-4">
+          <ModulePrimaryTabs
+            activeId={expenseTab}
+            onChange={(id) => setExpenseTab(id as 'real_ledger' | 'overhead_summary')}
+            tabs={[
+              {
+                id: 'real_ledger',
+                label: 'دفتر هزینه واقعی (اسناد و فاکتورها)',
+                icon: <Receipt className="w-4 h-4" />,
+              },
+              {
+                id: 'overhead_summary',
+                label: 'خلاصه ماهانه سربار (PeriodOverhead قبلی)',
+                icon: <Layers className="w-4 h-4" />,
+                badge: toPersianDigits(recordedMonthsCount),
+              },
+            ]}
+          />
+        </div>
       </div>
 
+      {expenseTab === 'real_ledger' ? (
+        <div className="bg-slate-900 border border-slate-800 text-slate-100 rounded-2xl sm:rounded-3xl shadow-xl p-3.5 sm:p-6">
+          <RealExpenseLedgerPanel
+            db={db}
+            onUpdateDb={onUpdateDb}
+            activePeriodId={activePeriodId}
+            activeBranchId={activeBranchId}
+            currentUser={currentUser}
+          />
+        </div>
+      ) : (
       <div className="bg-slate-900 border border-slate-800 text-slate-100 rounded-2xl sm:rounded-3xl shadow-xl p-3.5 sm:p-6 space-y-5 font-sans text-right" dir="rtl">
+        <div className="bg-sky-500/10 border border-sky-500/30 rounded-2xl p-3.5 text-xs text-sky-200 flex items-start gap-2">
+          <Info className="w-4 h-4 shrink-0 mt-0.5 text-sky-400" />
+          <span>
+            <strong>جداسازی کنترل‌شده:</strong> این بخش صرفاً خلاصه ماهانه سربار (<code>PeriodOverhead</code>) برای محاسبات قبلی بهای تمام‌شده است و هرگز به صورت خودکار به سند هزینه واقعی یا سند دفترکل تبدیل نمی‌شود. برای ثبت اسناد و فاکتورهای واقعی هزینه از تب <strong>«دفتر هزینه واقعی»</strong> استفاده کنید.
+          </span>
+        </div>
         <KpiStrip
           items={[
             { label: 'ماه‌های ثبت‌شده در دوره', value: toPersianDigits(recordedMonthsCount), sublabel: 'از ۱۲ ماه', tone: 'default' },
@@ -542,6 +593,7 @@ export default function ExpenseManagement({ db, onUpdateDb, activePeriodId }: Ex
         </div>
       </div>
       </div>
+      )}
 
       <CopyFromPeriodModal
         open={showCopyModal}

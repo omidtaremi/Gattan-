@@ -207,6 +207,7 @@ CREATE TABLE IF NOT EXISTS sepidar_agents (
   hostname TEXT NOT NULL DEFAULT '',
   sync_interval_sec INTEGER NOT NULL DEFAULT 120,
   sync_start_date TEXT,
+  sync_end_date TEXT,
   last_seen_at TIMESTAMPTZ,
   last_successful_sync_at TIMESTAMPTZ,
   last_error TEXT,
@@ -217,6 +218,7 @@ CREATE TABLE IF NOT EXISTS sepidar_agents (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 ALTER TABLE sepidar_agents ADD COLUMN IF NOT EXISTS sync_start_date TEXT;
+ALTER TABLE sepidar_agents ADD COLUMN IF NOT EXISTS sync_end_date TEXT;
 ALTER TABLE sepidar_agents ADD COLUMN IF NOT EXISTS agent_build_hash TEXT NOT NULL DEFAULT '';
 ALTER TABLE sepidar_agents ADD COLUMN IF NOT EXISTS auto_update_enabled BOOLEAN NOT NULL DEFAULT TRUE;
 ALTER TABLE sepidar_agents ADD COLUMN IF NOT EXISTS force_update_requested_at TIMESTAMPTZ;
@@ -497,6 +499,7 @@ function mapAgentRow(row: any, branchName?: string): SepidarAgentSummary {
     hostname: row.hostname ? String(row.hostname) : undefined,
     syncIntervalSec: Number(row.sync_interval_sec || 120),
     syncStartDate: row.sync_start_date ? String(row.sync_start_date) : null,
+    syncEndDate: row.sync_end_date ? String(row.sync_end_date) : null,
     online,
     lastSeenAt: lastSeenIso,
     lastSuccessfulSyncAt:
@@ -718,6 +721,7 @@ export async function createSepidarAgent(params: {
   sourceDbName?: string;
   syncIntervalSec?: number;
   syncStartDate?: string | null;
+  syncEndDate?: string | null;
   actor: PgUserPublic;
   ipAddress?: string;
 }): Promise<{ agent: SepidarAgentSummary; plainApiKey: string }> {
@@ -730,14 +734,18 @@ export async function createSepidarAgent(params: {
   const sourceDbName = String(params.sourceDbName || SEPIDAR_DEFAULT_DB_NAME).trim() || SEPIDAR_DEFAULT_DB_NAME;
   const syncIntervalSec = Math.max(30, Math.min(3600, Math.floor(Number(params.syncIntervalSec || 120))));
   const syncStartDate = normalizeSyncStartDate(params.syncStartDate);
+  const syncEndDate = normalizeSyncStartDate(params.syncEndDate);
+  if (syncStartDate && syncEndDate && syncStartDate > syncEndDate) {
+    throw new Error('تاریخ شروع انتقال نمی‌تواند از تاریخ پایان انتقال بزرگ‌تر باشد.');
+  }
   const branchConfirmed = Boolean(params.branchConfirmed);
   const status = branchConfirmed ? 'active' : 'pending_branch';
 
   const { rows } = await primaryPool.query(
     `INSERT INTO sepidar_agents
       (agent_id, agent_name, branch_id, branch_confirmed, source_system, source_db_name,
-       api_key_hash, api_key_prefix, status, sync_interval_sec, sync_start_date, created_by)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+       api_key_hash, api_key_prefix, status, sync_interval_sec, sync_start_date, sync_end_date, created_by)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
      RETURNING *`,
     [
       agentId,
@@ -751,6 +759,7 @@ export async function createSepidarAgent(params: {
       status,
       syncIntervalSec,
       syncStartDate,
+      syncEndDate,
       params.actor.username,
     ]
   );
@@ -763,7 +772,7 @@ export async function createSepidarAgent(params: {
     action: 'agent_created',
     entityType: 'agent',
     targetId: agentId,
-    details: { branchId: branch.id, branchConfirmed, sourceDbName, syncIntervalSec, syncStartDate },
+    details: { branchId: branch.id, branchConfirmed, sourceDbName, syncIntervalSec, syncStartDate, syncEndDate },
     ipAddress: params.ipAddress,
   });
 
@@ -931,6 +940,13 @@ export async function confirmAgentBranchFromSetup(params: {
   const normalizedStartDate = hasSyncStartInput
     ? normalizeSyncStartDate(params.syncStartDate)
     : existing.sync_start_date || null;
+  const hasSyncEndInput = (params as any).syncEndDate !== undefined;
+  const normalizedEndDate = hasSyncEndInput
+    ? normalizeSyncStartDate((params as any).syncEndDate)
+    : existing.sync_end_date || null;
+  if (normalizedStartDate && normalizedEndDate && normalizedStartDate > normalizedEndDate) {
+    throw new Error('تاریخ شروع انتقال نمی‌تواند از تاریخ پایان انتقال بزرگ‌تر باشد.');
+  }
 
   const nextStatus = existing.status === 'paused' ? 'paused' : 'active';
   const { rows } = await primaryPool.query(
@@ -944,6 +960,7 @@ export async function confirmAgentBranchFromSetup(params: {
          hostname = COALESCE(NULLIF($7, ''), hostname),
          agent_version = COALESCE(NULLIF($8, ''), agent_version),
          sync_start_date = $9,
+         sync_end_date = $10,
          erp_connection_status = 'connected',
          last_seen_at = NOW(),
          updated_at = NOW()
@@ -959,6 +976,7 @@ export async function confirmAgentBranchFromSetup(params: {
       String(params.hostname || '').slice(0, 120),
       String(params.agentVersion || '').slice(0, 40),
       normalizedStartDate,
+      normalizedEndDate,
     ]
   );
 
@@ -973,6 +991,7 @@ export async function confirmAgentBranchFromSetup(params: {
       branchId: targetBranch.id,
       branchName: targetBranch.name,
       syncStartDate: normalizedStartDate,
+      syncEndDate: normalizedEndDate,
       mappedStocksCount: params.mappedStocks?.length || 0,
       mappedCashesCount: params.mappedCashes?.length || 0,
     },
@@ -992,6 +1011,7 @@ export async function updateSepidarAgentAdmin(params: {
   confirmBranchChange?: boolean;
   syncIntervalSec?: number;
   syncStartDate?: string | null;
+  syncEndDate?: string | null;
   resetDocumentCheckpoints?: boolean;
   mappedStocks?: SepidarAgentStockMapping[];
   mappedCashes?: SepidarAgentCashMapping[];
@@ -1051,6 +1071,17 @@ export async function updateSepidarAgentAdmin(params: {
     ? String(existing.sync_start_date)
     : null;
 
+  const hasSyncEndUpdate = params.syncEndDate !== undefined;
+  const nextSyncEndDate = hasSyncEndUpdate
+    ? normalizeSyncStartDate(params.syncEndDate)
+    : existing.sync_end_date
+    ? String(existing.sync_end_date)
+    : null;
+
+  if (nextSyncStartDate && nextSyncEndDate && nextSyncStartDate > nextSyncEndDate) {
+    throw new Error('تاریخ شروع انتقال نمی‌تواند از تاریخ پایان انتقال بزرگ‌تر باشد.');
+  }
+
   let nextBackfill: SepidarBackfillRequest | null | undefined = undefined;
   if (params.backfillRequest === null) {
     nextBackfill = null;
@@ -1075,6 +1106,7 @@ export async function updateSepidarAgentAdmin(params: {
          status = $5,
          sync_interval_sec = $6,
          sync_start_date = $7,
+         sync_end_date = $15,
          mapped_stocks_json = COALESCE($8::jsonb, mapped_stocks_json),
          mapped_cashes_json = COALESCE($9::jsonb, mapped_cashes_json),
          force_sync_requested_at = CASE WHEN $10::boolean THEN NOW() ELSE force_sync_requested_at END,
@@ -1099,6 +1131,7 @@ export async function updateSepidarAgentAdmin(params: {
       nextBackfill === null ? null : JSON.stringify(nextBackfill),
       nextAutoUpdateEnabled,
       Boolean(params.requestSelfUpdate),
+      nextSyncEndDate,
     ]
   );
 
@@ -1125,7 +1158,7 @@ export async function updateSepidarAgentAdmin(params: {
         ? 'agent_self_update_requested'
         : params.autoUpdateEnabled !== undefined
         ? 'agent_auto_update_toggled'
-        : hasSyncStartUpdate
+        : hasSyncStartUpdate || hasSyncEndUpdate
         ? 'agent_sync_start_date_updated'
         : params.requestManualSync
         ? 'agent_manual_sync_requested'
@@ -1139,6 +1172,8 @@ export async function updateSepidarAgentAdmin(params: {
       nextBranchId,
       previousSyncStartDate: existing.sync_start_date || null,
       nextSyncStartDate,
+      previousSyncEndDate: existing.sync_end_date || null,
+      nextSyncEndDate,
       resetDocumentCheckpoints: Boolean(params.resetDocumentCheckpoints),
       status: nextStatus,
       syncIntervalSec: nextInterval,
@@ -1174,6 +1209,7 @@ export async function recordSepidarAgentHeartbeat(params: {
   status: string;
   syncIntervalSec: number;
   syncStartDate: string | null;
+  syncEndDate: string | null;
   forceSyncRequested: boolean;
   autoUpdateEnabled: boolean;
   forceUpdateRequested: boolean;
@@ -1197,10 +1233,21 @@ export async function recordSepidarAgentHeartbeat(params: {
     };
   }
 
-  const hasUpdateReport = Boolean(params.updateStatusReport);
-  const updateStatusVal = params.updateStatusReport?.status || null;
+  const serverManifest = getSepidarAgentReleaseManifest();
+  const incomingHash = String(params.agentBuildHash || '').trim();
+  const prevUpdateStatus = params.agent.lastUpdateStatus;
+  const staleRestartingResolved =
+    !params.updateStatusReport &&
+    (prevUpdateStatus === 'restarting' || prevUpdateStatus === 'downloading') &&
+    Boolean(serverManifest?.buildHash && incomingHash && incomingHash === serverManifest.buildHash);
+
+  const hasUpdateReport = Boolean(params.updateStatusReport) || staleRestartingResolved;
+  const updateStatusVal =
+    params.updateStatusReport?.status || (staleRestartingResolved ? 'updated' : null);
   const updateMsgVal = params.updateStatusReport?.message
     ? String(params.updateStatusReport.message).slice(0, 400)
+    : staleRestartingResolved
+    ? `سرویس روی نسخه v${params.agentVersion || serverManifest?.version || '?'} (#${incomingHash}) فعال و همگام است.`
     : null;
   const markUpdatedNow = updateStatusVal === 'updated' || updateStatusVal === 'rolled_back';
 
@@ -1216,7 +1263,7 @@ export async function recordSepidarAgentHeartbeat(params: {
          last_error = CASE WHEN $2 = 'error' THEN $3 ELSE NULL END,
          force_sync_requested_at = CASE WHEN $6::boolean THEN NULL ELSE force_sync_requested_at END,
          backfill_request_json = CASE WHEN $7::boolean THEN $8::jsonb ELSE backfill_request_json END,
-         force_update_requested_at = CASE WHEN $10::boolean THEN NULL ELSE force_update_requested_at END,
+         force_update_requested_at = CASE WHEN ($10::boolean OR $14::boolean) THEN NULL ELSE force_update_requested_at END,
          last_update_status = CASE WHEN $11::boolean THEN $12 ELSE last_update_status END,
          last_update_message = CASE WHEN $11::boolean THEN $13 ELSE last_update_message END,
          last_updated_at = CASE WHEN $14::boolean THEN NOW() ELSE last_updated_at END,
@@ -1232,7 +1279,7 @@ export async function recordSepidarAgentHeartbeat(params: {
       Boolean(params.clearForceSync),
       nextBackfillExpr !== undefined,
       nextBackfillExpr ? JSON.stringify(nextBackfillExpr) : null,
-      String(params.agentBuildHash || '').slice(0, 32),
+      incomingHash.slice(0, 32),
       Boolean(params.clearForceUpdate),
       hasUpdateReport,
       updateStatusVal,
@@ -1259,8 +1306,6 @@ export async function recordSepidarAgentHeartbeat(params: {
     lastSyncedAt: r.last_synced_at instanceof Date ? r.last_synced_at.toISOString() : r.last_synced_at ? String(r.last_synced_at) : null,
   }));
 
-  const serverManifest = getSepidarAgentReleaseManifest();
-
   return {
     agentId: updated.agentId,
     branchId: updated.branchId,
@@ -1269,6 +1314,7 @@ export async function recordSepidarAgentHeartbeat(params: {
     status: updated.status,
     syncIntervalSec: updated.syncIntervalSec,
     syncStartDate: updated.syncStartDate || null,
+    syncEndDate: updated.syncEndDate || null,
     forceSyncRequested: Boolean(updated.forceSyncRequestedAt),
     autoUpdateEnabled: updated.autoUpdateEnabled,
     forceUpdateRequested: Boolean(updated.forceUpdateRequestedAt),
@@ -1404,18 +1450,24 @@ export async function ingestSepidarStagingBatch(params: {
           continue;
         }
 
-        // Defense-in-depth: if agent has syncStartDate configured and this is not an explicit historical backfill,
-        // skip documents dated strictly before syncStartDate (master data is always allowed so refs resolve cleanly).
+        // Defense-in-depth: if agent has syncStartDate / syncEndDate configured and this is not an explicit historical backfill,
+        // skip documents outside the configured window (master data is always allowed so refs resolve cleanly).
         if (
           entityGroup === 'document' &&
           mode !== 'backfill' &&
-          params.agent.syncStartDate &&
+          (params.agent.syncStartDate || params.agent.syncEndDate) &&
           sanitized.docDate
         ) {
           const docDay = String(sanitized.docDate).slice(0, 10);
-          if (/^\d{4}-\d{2}-\d{2}$/.test(docDay) && docDay < params.agent.syncStartDate) {
-            duplicateCount++;
-            continue;
+          if (/^\d{4}-\d{2}-\d{2}$/.test(docDay)) {
+            if (params.agent.syncStartDate && docDay < params.agent.syncStartDate) {
+              duplicateCount++;
+              continue;
+            }
+            if (params.agent.syncEndDate && docDay > params.agent.syncEndDate) {
+              duplicateCount++;
+              continue;
+            }
           }
         }
 

@@ -80,6 +80,7 @@ import {
 import { mountOnlineStoreRoutes } from './src/server/onlineStoreRoutes.ts';
 import { mountSepidarPosRoutes } from './src/server/sepidarPosRoutes.ts';
 import { mountSamanRoutes } from './src/server/samanRoutes.ts';
+import { mountAccountingRoutes } from './src/server/accountingRoutes.ts';
 import { reconcileOnlineStoreCustomersInErp } from './src/server/onlineStoreRepo.ts';
 
 interface AuthenticatedRequest extends Request {
@@ -1415,6 +1416,14 @@ async function startServer() {
 
   // 4g. Saman Accounting (.sda) Independent Windows Agent & Isolated Staging Integration
   mountSamanRoutes(app, {
+    requireAuth,
+    requireAdmin,
+    requireBranchAccess,
+    extractBranchId,
+  });
+
+  // 4h. ERP Double-Entry Accounting Core & Real Expense Ledger
+  mountAccountingRoutes(app, {
     requireAuth,
     requireAdmin,
     requireBranchAccess,

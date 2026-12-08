@@ -61,6 +61,7 @@ import { toPersianDigits } from '../utils/persianUtils';
 import { SearchableSelect, type SearchableSelectOption } from './SearchableSelect';
 import { SamanDashboardTab } from './SamanDashboardTab';
 import { SamanPriceTrendPanel } from './SamanPriceTrendPanel';
+import { SamanAccountingReadinessPanel } from './SamanAccountingReadinessPanel';
 import {
   approveSamanPricesApi,
   configureSamanAgentBindingApi,
@@ -1128,7 +1129,7 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
       icon: Receipt,
       count: overview?.counts.expenses || 0,
     },
-    { id: 'transfer_prep', label: 'آماده‌سازی انتقال (فاز بعد)', icon: ArrowRightLeft },
+    { id: 'transfer_prep', label: 'آمادگی انتقال به دفترکل', icon: ArrowRightLeft },
     { id: 'logs', label: 'تاریخچه عملیات و خطاها', icon: ClipboardList },
   ];
 
@@ -2995,63 +2996,71 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
         </div>
       )}
 
-      {/* ==================== TAB 6: PHASE 2 TRANSFER PREPARATION ==================== */}
+      {/* ==================== TAB 6: PHASE 2 TRANSFER & GL READINESS PREPARATION ==================== */}
       {subTab === 'transfer_prep' && (
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-3">
-            <h3 className="text-sm font-black text-slate-900 dark:text-slate-100 flex items-center gap-2">
-              <ShoppingCart className="w-4 h-4 text-emerald-500" />
-              آماده‌سازی انتقال خریدها به ERP (فاز بعد)
-            </h3>
-            <div className="grid grid-cols-2 gap-3 text-xs">
-              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-                <div className="text-slate-500 text-[11px]">اسناد خرید تأییدشده</div>
-                <div className="text-lg font-black mt-1">
-                  {toPersianDigits(String(transferPreview?.purchases.approvedDocumentsCount || 0))} سند
+        <div className="space-y-4">
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-3">
+              <h3 className="text-sm font-black text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                <ShoppingCart className="w-4 h-4 text-emerald-500" />
+                آماده‌سازی انتقال خریدها به ERP
+              </h3>
+              <div className="grid grid-cols-2 gap-3 text-xs">
+                <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                  <div className="text-slate-500 text-[11px]">اسناد خرید تأییدشده</div>
+                  <div className="text-lg font-black mt-1">
+                    {toPersianDigits(String(transferPreview?.purchases.approvedDocumentsCount || 0))} سند
+                  </div>
+                </div>
+                <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                  <div className="text-slate-500 text-[11px]">جمع کل خریدهای تأییدشده</div>
+                  <div className="text-base font-black text-emerald-600 dark:text-emerald-400 mt-1">
+                    {formatRial(transferPreview?.purchases.approvedTotalRial || 0)}
+                  </div>
                 </div>
               </div>
-              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-                <div className="text-slate-500 text-[11px]">جمع کل خریدهای تأییدشده</div>
-                <div className="text-base font-black text-emerald-600 dark:text-emerald-400 mt-1">
-                  {formatRial(transferPreview?.purchases.approvedTotalRial || 0)}
+              <p className="text-xs text-slate-600 dark:text-slate-400 leading-6">
+                {transferPreview?.purchases.inventoryImpactNoticeFa ||
+                  'ثبت فاکتور خرید در ERP مستقل از به‌روزرسانی قیمت انجام می‌شود و هیچ تغییری به‌صورت خودکار در موجودی انبار و خزانه ایجاد نمی‌کند.'}
+              </p>
+              {(transferPreview?.purchases.unmatchedRowsCount || 0) > 0 && (
+                <div className="text-xs text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 rounded-xl p-3">
+                  تعداد {toPersianDigits(String(transferPreview?.purchases.unmatchedRowsCount || 0))} ردیف تأییدشده هنوز کالا یا تأمین‌کننده ERP متصل ندارند.
                 </div>
-              </div>
+              )}
             </div>
-            <p className="text-xs text-slate-600 dark:text-slate-400 leading-6">
-              {transferPreview?.purchases.inventoryImpactNoticeFa ||
-                'ثبت فاکتور خرید در ERP در فاز بعد مستقل از به‌روزرسانی قیمت انجام می‌شود و پیش از ثبت، اثر آن بر موجودی انبار و خزانه نمایش داده خواهد شد.'}
-            </p>
-            {(transferPreview?.purchases.unmatchedRowsCount || 0) > 0 && (
-              <div className="text-xs text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 rounded-xl p-3">
-                تعداد {toPersianDigits(String(transferPreview?.purchases.unmatchedRowsCount || 0))} ردیف تأییدشده هنوز کالا یا تأمین‌کننده ERP متصل ندارند.
+
+            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-3">
+              <h3 className="text-sm font-black text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                <Receipt className="w-4 h-4 text-amber-500" />
+                آماده‌سازی انتقال هزینه‌ها (گروه ۱۲)
+              </h3>
+              <div className="grid grid-cols-2 gap-3 text-xs">
+                <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                  <div className="text-slate-500 text-[11px]">اسناد هزینه در Staging</div>
+                  <div className="text-lg font-black mt-1">
+                    {toPersianDigits(String(transferPreview?.expenses.totalStagedRows || 0))} ردیف
+                  </div>
+                </div>
+                <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                  <div className="text-slate-500 text-[11px]">جمع هزینه‌های تأییدشده</div>
+                  <div className="text-base font-black text-rose-600 dark:text-rose-400 mt-1">
+                    {formatRial(transferPreview?.expenses.approvedTotalRial || 0)}
+                  </div>
+                </div>
               </div>
-            )}
+              <p className="text-xs text-slate-600 dark:text-slate-400 leading-6">
+                {transferPreview?.expenses.cogsIsolationNoticeFa ||
+                  'هزینه‌های گروه ۱۲ صرفاً گزارش‌گیری و برای نگاشت به دفترکل آماده می‌شوند و هیچ هزینه‌ای خودکار به بهای تمام‌شده (COGS) اضافه نمی‌شود.'}
+              </p>
+            </div>
           </div>
 
-          <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-5 space-y-3">
-            <h3 className="text-sm font-black text-slate-900 dark:text-slate-100 flex items-center gap-2">
-              <Receipt className="w-4 h-4 text-amber-500" />
-              آماده‌سازی انتقال هزینه‌ها (گروه ۱۲)
-            </h3>
-            <div className="grid grid-cols-2 gap-3 text-xs">
-              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-                <div className="text-slate-500 text-[11px]">اسناد هزینه در Staging</div>
-                <div className="text-lg font-black mt-1">
-                  {toPersianDigits(String(transferPreview?.expenses.totalStagedRows || 0))} ردیف
-                </div>
-              </div>
-              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-                <div className="text-slate-500 text-[11px]">جمع هزینه‌های تأییدشده</div>
-                <div className="text-base font-black text-rose-600 dark:text-rose-400 mt-1">
-                  {formatRial(transferPreview?.expenses.approvedTotalRial || 0)}
-                </div>
-              </div>
-            </div>
-            <p className="text-xs text-slate-600 dark:text-slate-400 leading-6">
-              {transferPreview?.expenses.cogsIsolationNoticeFa ||
-                'هزینه‌های گروه ۱۲ در فاز فعلی صرفاً گزارش‌گیری می‌شوند و هیچ هزینه‌ای خودکار به بهای تمام‌شده (COGS) اضافه نمی‌شود.'}
-            </p>
-          </div>
+          <SamanAccountingReadinessPanel
+            activeBranchId={activeBranchId}
+            activePeriodId={activePeriodId}
+            voucherLinesCount={overview?.counts?.voucherLines || 0}
+          />
         </div>
       )}
 

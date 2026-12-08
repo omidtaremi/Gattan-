@@ -13,6 +13,7 @@ import type {
   SamanAuditLogEntry,
   SamanDashboardSummary,
   SamanDateFormatHint,
+  SamanDiscoveredAccountSummary,
   SamanIngestBatchPayload,
   SamanMonthlyCogsPriceEntry,
   SamanPriceHistoryRecord,
@@ -33,6 +34,7 @@ export interface SamanOverviewResponse {
     purchasesRaw: number;
     purchasesFinished: number;
     expenses: number;
+    voucherLines?: number;
     newCount: number;
     updatedCount: number;
     duplicateCount: number;
@@ -485,6 +487,20 @@ export async function fetchSamanTransferPreview(
     branchId
   );
   return res.preview;
+}
+
+export async function fetchSamanDiscoveredAccounts(
+  periodId: string,
+  branchId?: string
+): Promise<SamanDiscoveredAccountSummary[]> {
+  const qs = new URLSearchParams();
+  if (periodId) qs.set('periodId', periodId);
+  const res = await samanFetch<{ ok: boolean; accounts: SamanDiscoveredAccountSummary[] }>(
+    `/api/saman/admin/discovered-accounts?${qs.toString()}`,
+    {},
+    branchId
+  );
+  return res.accounts || [];
 }
 
 export async function fetchSamanAuditLogs(
