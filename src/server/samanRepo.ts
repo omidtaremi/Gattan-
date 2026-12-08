@@ -1050,9 +1050,23 @@ export async function recordSamanAgentHeartbeat(params: {
     if (params.agentBuildHash) found.agentBuildHash = clampStr(params.agentBuildHash, 32);
     if (params.machineName) found.machineName = clampStr(params.machineName, 120);
     if (params.lastError !== undefined) found.lastSyncError = params.lastError ? clampStr(params.lastError, 500) : null;
+    const autoCompleteMsg = [
+      'راه‌اندازی مجدد سرویس تکمیل شد و نسخه جدید فعال است.',
+      params.agentVersion ? `v${clampStr(params.agentVersion, 48)}` : '',
+      params.agentBuildHash ? `#${clampStr(params.agentBuildHash, 32)}` : '',
+    ]
+      .filter(Boolean)
+      .join(' ');
+
     if (params.lastUpdateStatus) {
       found.lastUpdateStatus = params.lastUpdateStatus;
       found.lastUpdatedAt = nowIso;
+    } else if (found.lastUpdateStatus === 'restarting') {
+      found.lastUpdateStatus = 'updated';
+      found.lastUpdatedAt = nowIso;
+      if (params.lastUpdateMessage === undefined) {
+        found.lastUpdateMessage = clampStr(autoCompleteMsg, 400);
+      }
     }
     if (params.lastUpdateMessage !== undefined) {
       found.lastUpdateMessage = params.lastUpdateMessage ? clampStr(params.lastUpdateMessage, 400) : null;
@@ -1067,6 +1081,17 @@ export async function recordSamanAgentHeartbeat(params: {
     return agent;
   }
 
+  const autoCompleteMsg = clampStr(
+    [
+      'راه‌اندازی مجدد سرویس تکمیل شد و نسخه جدید فعال است.',
+      params.agentVersion ? `v${clampStr(params.agentVersion, 48)}` : '',
+      params.agentBuildHash ? `#${clampStr(params.agentBuildHash, 32)}` : '',
+    ]
+      .filter(Boolean)
+      .join(' '),
+    400
+  );
+
   const { rows } = await ctx.primaryPool.query(
     `UPDATE saman_agents
      SET last_heartbeat_at = NOW(),
@@ -1076,9 +1101,21 @@ export async function recordSamanAgentHeartbeat(params: {
          agent_build_hash = COALESCE(NULLIF($4, ''), agent_build_hash),
          machine_name = COALESCE(NULLIF($5, ''), machine_name),
          last_sync_error = CASE WHEN $6::boolean THEN $7 ELSE last_sync_error END,
-         last_update_status = COALESCE(NULLIF($8, ''), last_update_status),
-         last_update_message = CASE WHEN $9::boolean THEN $10 ELSE last_update_message END,
-         last_updated_at = CASE WHEN NULLIF($8, '') IS NOT NULL THEN NOW() ELSE last_updated_at END,
+         last_update_status = CASE
+           WHEN NULLIF($8, '') IS NOT NULL THEN $8
+           WHEN last_update_status = 'restarting' THEN 'updated'
+           ELSE last_update_status
+         END,
+         last_update_message = CASE
+           WHEN $9::boolean THEN $10
+           WHEN NULLIF($8, '') IS NULL AND last_update_status = 'restarting' THEN $13
+           ELSE last_update_message
+         END,
+         last_updated_at = CASE
+           WHEN NULLIF($8, '') IS NOT NULL THEN NOW()
+           WHEN last_update_status = 'restarting' THEN NOW()
+           ELSE last_updated_at
+         END,
          pending_command = CASE WHEN $11::boolean THEN NULL ELSE pending_command END,
          pending_command_at = CASE WHEN $11::boolean THEN NULL ELSE pending_command_at END,
          force_update_requested_at = CASE WHEN $11::boolean THEN NULL ELSE force_update_requested_at END,
@@ -1098,6 +1135,7 @@ export async function recordSamanAgentHeartbeat(params: {
       params.lastUpdateMessage ? clampStr(params.lastUpdateMessage, 400) : null,
       Boolean(params.ackCommand),
       params.installationId,
+      autoCompleteMsg,
     ]
   );
   if (rows.length === 0) throw new Error('عامل Saman یافت نشد.');

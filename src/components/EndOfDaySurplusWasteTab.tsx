@@ -44,6 +44,7 @@ import {
   Boxes,
   Save,
   Zap,
+  Coins,
 } from 'lucide-react';
 import type {
   AppDatabase,
@@ -1127,6 +1128,52 @@ function EndOfDaySurplusWasteTabInner({
     });
   }, [periodRecords, historyDateFilter, historyStatusFilter, historyDeptFilter, historySearch]);
 
+  const surplusProductLookup = useMemo(() => {
+    const byId = new Map<string, Product>();
+    const byCode = new Map<string, Product>();
+    for (const p of db.products || []) {
+      if (p.id && !byId.has(p.id)) byId.set(p.id, p);
+      const normCode = toEnglishDigits(p.code || '').trim().toLowerCase();
+      if (normCode && !byCode.has(normCode)) byCode.set(normCode, p);
+    }
+    // Prefer active period products over fallback records
+    for (const p of periodProducts) {
+      if (p.id) byId.set(p.id, p);
+      const normCode = toEnglishDigits(p.code || '').trim().toLowerCase();
+      if (normCode) byCode.set(normCode, p);
+    }
+    return { byId, byCode };
+  }, [db.products, periodProducts]);
+
+  const computeRecordCogsRial = (r: EndOfDaySurplusRecord) => {
+    const prod =
+      surplusProductLookup.byId.get(r.productId) ||
+      (r.productCode
+        ? surplusProductLookup.byCode.get(toEnglishDigits(r.productCode).trim().toLowerCase())
+        : undefined);
+    const qty = Number(r.approvedQty ?? r.recordedQty) || 0;
+    const unitCogs = Number(prod?.cogsPrice || 0);
+    if (qty <= 0) {
+      return { amountRial: 0, unitCogs, missingCogs: false };
+    }
+    if (!Number.isFinite(unitCogs) || unitCogs <= 0) {
+      return { amountRial: 0, unitCogs: 0, missingCogs: true };
+    }
+    const recUnit = r.unit || prod?.unit || 'عدد';
+    const prodUnit = prod?.unit || recUnit;
+    let effectiveQty = qty;
+    if (isGramUnit(recUnit) && isKilogramUnit(prodUnit)) {
+      effectiveQty = qty / 1000;
+    } else if (isKilogramUnit(recUnit) && isGramUnit(prodUnit)) {
+      effectiveQty = qty * 1000;
+    }
+    return {
+      amountRial: Math.round(effectiveQty * unitCogs),
+      unitCogs,
+      missingCogs: false,
+    };
+  };
+
   const historyDeptSummaries = useMemo(() => {
     const map = new Map<
       string,
@@ -1135,6 +1182,8 @@ function EndOfDaySurplusWasteTabInner({
         departmentName: string;
         count: number;
         qtyByUnit: Record<string, number>;
+        totalCogsRial: number;
+        missingCogsCount: number;
       }
     >();
     for (const r of filteredHistoryRecords) {
@@ -1144,15 +1193,38 @@ function EndOfDaySurplusWasteTabInner({
         departmentName: r.departmentName,
         count: 0,
         qtyByUnit: {},
+        totalCogsRial: 0,
+        missingCogsCount: 0,
       };
       g.count += 1;
       const unit = r.unit || 'عدد';
       const qty = Number(r.approvedQty ?? r.recordedQty) || 0;
       g.qtyByUnit[unit] = roundSurplusQty((g.qtyByUnit[unit] || 0) + qty, 3);
+      const cogs = computeRecordCogsRial(r);
+      g.totalCogsRial += cogs.amountRial;
+      if (cogs.missingCogs) g.missingCogsCount += 1;
       map.set(r.departmentId, g);
     }
-    return Array.from(map.values()).sort((a, b) => b.count - a.count);
-  }, [filteredHistoryRecords]);
+    return Array.from(map.values()).sort((a, b) => b.totalCogsRial - a.totalCogsRial || b.count - a.count);
+  }, [filteredHistoryRecords, surplusProductLookup]);
+
+  const historyApprovedCogsTotals = useMemo(() => {
+    let totalCogsRial = 0;
+    let approvedCount = 0;
+    let missingCogsCount = 0;
+    for (const dep of historyDeptSummaries) {
+      totalCogsRial += dep.totalCogsRial;
+      approvedCount += dep.count;
+      missingCogsCount += dep.missingCogsCount;
+    }
+    return {
+      totalCogsRial,
+      approvedCount,
+      pricedCount: Math.max(0, approvedCount - missingCogsCount),
+      missingCogsCount,
+      deptCount: historyDeptSummaries.length,
+    };
+  }, [historyDeptSummaries]);
 
   const departmentFilterOptions = useMemo(() => {
     const map = new Map<string, string>();
@@ -2402,32 +2474,90 @@ function EndOfDaySurplusWasteTabInner({
             </div>
           </div>
 
+          {/* Grand Total Returned Surplus Value Card (Based on Product COGS) */}
+          <div className="p-4 rounded-2xl border border-rose-200/80 dark:border-rose-500/30 bg-gradient-to-l from-rose-50/90 via-white to-white dark:from-rose-950/35 dark:via-slate-950/70 dark:to-slate-950/70 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-rose-100 dark:bg-rose-500/20 border border-rose-200 dark:border-rose-500/30 flex items-center justify-center shrink-0">
+                <Coins className="w-5 h-5 text-rose-600 dark:text-rose-400" />
+              </div>
+              <div className="space-y-1">
+                <div className="text-xs font-black text-slate-900 dark:text-white">
+                  جمع کل مبلغ محصولات مازاد برگشتی (بر اساس قیمت تمام‌شده)
+                </div>
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-slate-500 dark:text-slate-400">
+                  <span>
+                    اقلام تأییدشده:{' '}
+                    <strong className="text-slate-800 dark:text-slate-200 tabular-nums">
+                      {toPersianDigits(historyApprovedCogsTotals.approvedCount)}
+                    </strong>{' '}
+                    قلم در{' '}
+                    <strong className="text-slate-800 dark:text-slate-200 tabular-nums">
+                      {toPersianDigits(historyApprovedCogsTotals.deptCount)}
+                    </strong>{' '}
+                    دپارتمان
+                  </span>
+                  {historyApprovedCogsTotals.missingCogsCount > 0 && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50 dark:bg-amber-500/15 border border-amber-200 dark:border-amber-500/30 text-amber-700 dark:text-amber-300 font-bold">
+                      <AlertTriangle className="w-3 h-3 shrink-0" />
+                      {toPersianDigits(historyApprovedCogsTotals.missingCogsCount)} قلم بدون بهای تمام‌شده ثبت‌شده
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
+            <div className="flex items-baseline gap-1.5 sm:text-left shrink-0">
+              <span className="text-xl sm:text-2xl font-black text-rose-700 dark:text-rose-300 tabular-nums font-mono">
+                {toPersianDigits(formatWithCommas(historyApprovedCogsTotals.totalCogsRial))}
+              </span>
+              <span className="text-xs font-bold text-slate-500 dark:text-slate-400">ریال</span>
+            </div>
+          </div>
+
           {historyDeptSummaries.length > 0 && (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
               {historyDeptSummaries.map((dep) => (
                 <div
                   key={dep.departmentId}
-                  className="p-3.5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 space-y-1.5"
+                  className="p-3.5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 flex flex-col justify-between gap-2"
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-black text-slate-900 dark:text-white flex items-center gap-1.5">
-                      <Layers className="w-3.5 h-3.5 text-rose-500" />
-                      {dep.departmentName}
-                    </span>
-                    <span className="text-[10.5px] font-bold px-2 py-0.5 rounded-md bg-rose-50 dark:bg-rose-500/15 text-rose-700 dark:text-rose-300 tabular-nums">
-                      {toPersianDigits(dep.count)} قلم
-                    </span>
-                  </div>
-                  <div className="flex flex-wrap gap-1.5 pt-1">
-                    {(Object.entries(dep.qtyByUnit) as [string, number][]).map(([unit, qty]) => (
-                      <span
-                        key={unit}
-                        className="px-2 py-0.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-black text-rose-700 dark:text-rose-300 tabular-nums"
-                      >
-                        {toPersianDigits(formatWithCommas(qty))} {unit}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-black text-slate-900 dark:text-white flex items-center gap-1.5">
+                        <Layers className="w-3.5 h-3.5 text-rose-500" />
+                        {dep.departmentName}
                       </span>
-                    ))}
+                      <span className="text-[10.5px] font-bold px-2 py-0.5 rounded-md bg-rose-50 dark:bg-rose-500/15 text-rose-700 dark:text-rose-300 tabular-nums">
+                        {toPersianDigits(dep.count)} قلم
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5 pt-1">
+                      {(Object.entries(dep.qtyByUnit) as [string, number][]).map(([unit, qty]) => (
+                        <span
+                          key={unit}
+                          className="px-2 py-0.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-black text-rose-700 dark:text-rose-300 tabular-nums"
+                        >
+                          {toPersianDigits(formatWithCommas(qty))} {unit}
+                        </span>
+                      ))}
+                    </div>
                   </div>
+                  <div className="pt-2 border-t border-slate-200/80 dark:border-slate-800 flex items-center justify-between gap-2">
+                    <span className="text-[10.5px] font-bold text-slate-500 dark:text-slate-400">
+                      مبلغ تمام‌شده مازاد:
+                    </span>
+                    <div className="text-left">
+                      <span className="text-xs font-black text-emerald-700 dark:text-emerald-300 font-mono tabular-nums">
+                        {toPersianDigits(formatWithCommas(dep.totalCogsRial))}
+                      </span>{' '}
+                      <span className="text-[10px] font-bold text-slate-500 dark:text-slate-400">ریال</span>
+                    </div>
+                  </div>
+                  {dep.missingCogsCount > 0 && (
+                    <div className="text-[10px] font-bold text-amber-600 dark:text-amber-400 flex items-center gap-1">
+                      <AlertTriangle className="w-3 h-3 shrink-0" />
+                      <span>{toPersianDigits(dep.missingCogsCount)} قلم بدون قیمت تمام‌شده</span>
+                    </div>
+                  )}
                 </div>
               ))}
             </div>

@@ -1559,24 +1559,36 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
                       const agentHash = ag.agentBuildHash || null;
                       const isUpToDate = Boolean(serverHash && agentHash && serverHash === agentHash);
                       const needsUpdate = Boolean(serverHash && (!agentHash || serverHash !== agentHash));
+                      const lastHbMs = ag.lastHeartbeatAt ? new Date(ag.lastHeartbeatAt).getTime() : 0;
+                      const lastUpdMs = ag.lastUpdatedAt ? new Date(ag.lastUpdatedAt).getTime() : 0;
+                      const restartAlreadyCompleted =
+                        ag.lastUpdateStatus === 'restarting' &&
+                        ag.online &&
+                        isUpToDate &&
+                        (!lastUpdMs || lastHbMs - lastUpdMs >= 5000);
+                      const effectiveUpdateStatus = restartAlreadyCompleted ? 'updated' : ag.lastUpdateStatus;
+                      const effectiveUpdateMessage = restartAlreadyCompleted
+                        ? 'راه‌اندازی مجدد سرویس تکمیل شد و آخرین نسخه فعال است.'
+                        : ag.lastUpdateMessage;
+
                       const updateTone =
-                        ag.lastUpdateStatus === 'updated'
+                        effectiveUpdateStatus === 'updated'
                           ? 'success'
-                          : ag.lastUpdateStatus === 'failed' || ag.lastUpdateStatus === 'rolled_back'
+                          : effectiveUpdateStatus === 'failed' || effectiveUpdateStatus === 'rolled_back'
                           ? 'danger'
-                          : ag.lastUpdateStatus === 'restarting' || ag.lastUpdateStatus === 'downloading'
+                          : effectiveUpdateStatus === 'restarting' || effectiveUpdateStatus === 'downloading'
                           ? 'info'
                           : 'neutral';
                       const updateLabelFa =
-                        ag.lastUpdateStatus === 'updated'
+                        effectiveUpdateStatus === 'updated'
                           ? 'به‌روزرسانی موفق'
-                          : ag.lastUpdateStatus === 'restarting'
+                          : effectiveUpdateStatus === 'restarting'
                           ? 'در حال راه‌اندازی مجدد'
-                          : ag.lastUpdateStatus === 'downloading'
+                          : effectiveUpdateStatus === 'downloading'
                           ? 'در حال دریافت بسته'
-                          : ag.lastUpdateStatus === 'rolled_back'
+                          : effectiveUpdateStatus === 'rolled_back'
                           ? 'بازگشت خودکار (Rollback)'
-                          : ag.lastUpdateStatus === 'failed'
+                          : effectiveUpdateStatus === 'failed'
                           ? 'خطا در به‌روزرسانی'
                           : null;
 
@@ -1605,9 +1617,9 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
                               )}
                               {updateLabelFa && <StatusText tone={updateTone}>{updateLabelFa}</StatusText>}
                             </div>
-                            {(ag.lastUpdateMessage || ag.lastUpdatedAt) && (
+                            {(effectiveUpdateMessage || ag.lastUpdatedAt) && (
                               <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                                {ag.lastUpdateMessage || 'آخرین وضعیت به‌روزرسانی ثبت شد.'}
+                                {effectiveUpdateMessage || 'آخرین وضعیت به‌روزرسانی ثبت شد.'}
                                 {ag.lastUpdatedAt ? ` (${new Date(ag.lastUpdatedAt).toLocaleString('fa-IR')})` : ''}
                               </p>
                             )}

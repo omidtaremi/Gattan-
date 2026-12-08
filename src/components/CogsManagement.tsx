@@ -1498,6 +1498,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
   const [draftMaterialId, setDraftMaterialId] = useState('');
   const [draftMaterialQty, setDraftMaterialQty] = useState(0);
   const [copySourceProductId, setCopySourceProductId] = useState('');
+  const [copyBatchSourceProductId, setCopyBatchSourceProductId] = useState('');
 
   React.useEffect(() => {
     if (batchSpecDebounceRef.current.timer !== null) {
@@ -1510,6 +1511,8 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
       fn();
     }
     setCopySourceProductId('');
+    setCopyBatchSourceProductId('');
+    setShowCopyBatchDrawer(false);
     setIsEditingWeight(false);
     setTempWeight('');
     setEditingBomMatId(null);
@@ -1555,6 +1558,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
   // Formulation workspace & Batch workshop calculator states (per-formula persistent batchSpec)
   const [formulaWorkspaceTab, setFormulaWorkspaceTab] = useState<'bom' | 'batch'>('bom');
   const [showCopyFormulaDrawer, setShowCopyFormulaDrawer] = useState(false);
+  const [showCopyBatchDrawer, setShowCopyBatchDrawer] = useState(false);
   const [batchOutputWeight, setBatchOutputWeight] = useState<number | ''>('');
   const [batchWastagePercent, setBatchWastagePercent] = useState<number | ''>('');
   const [batchTargetWeight, setBatchTargetWeight] = useState<number | ''>('');
@@ -2412,6 +2416,32 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
       return Boolean(normId && formulaNormKeys.has(normId));
     });
   }, [showCopyFormulaDrawer, products, db.productFormulas, selectedProductId]);
+
+  const sourceProductsForBatchCopy = useMemo(() => {
+    if (!showCopyBatchDrawer) return [] as Array<{ product: Product; batchCount: number; outputWeight?: number }>;
+    const result: Array<{ product: Product; batchCount: number; outputWeight?: number }> = [];
+    for (let i = 0; i < products.length; i++) {
+      const p = products[i];
+      if (p.id === selectedProductId) continue;
+      const periodMatches = formulas.filter(
+        f => doesFormulaMatchProduct(f.productId, p) && f.batchSpec && Array.isArray(f.batchSpec.ingredients) && f.batchSpec.ingredients.length > 0
+      );
+      const preferred =
+        periodMatches.find(f => f.isActive) ||
+        periodMatches[0] ||
+        db.productFormulas.find(
+          f => doesFormulaMatchProduct(f.productId, p) && f.batchSpec && Array.isArray(f.batchSpec.ingredients) && f.batchSpec.ingredients.length > 0
+        );
+      if (preferred?.batchSpec && preferred.batchSpec.ingredients.length > 0) {
+        result.push({
+          product: p,
+          batchCount: preferred.batchSpec.ingredients.length,
+          outputWeight: preferred.batchSpec.outputWeight,
+        });
+      }
+    }
+    return result;
+  }, [showCopyBatchDrawer, products, formulas, db.productFormulas, selectedProductId]);
 
   // Calculate matching conversion factors & COGS profile (auto-synced with Item Specs)
   const activeDraftProfile = useMemo(() => {
@@ -4150,6 +4180,115 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
       setShowCopyFormulaDrawer(false);
       alert('فرمولاسیون با موفقیت کپی و جایگزین گردید.');
     }
+  };
+
+  const handleCopyBatchFromProduct = (sourceProductId: string) => {
+    if (!selectedProductId) return;
+    if (!sourceProductId) {
+      setBatchFeedback({ type: 'info', text: 'لطفاً ابتدا یک کالا به عنوان منبع بچ تولید انتخاب نمایید.' });
+      return;
+    }
+
+    // Cancel any pending debounced batch save so stale state never overwrites the copied batch
+    if (batchSpecDebounceRef.current.timer !== null) {
+      window.clearTimeout(batchSpecDebounceRef.current.timer);
+      batchSpecDebounceRef.current.timer = null;
+      batchSpecDebounceRef.current.flush = null;
+    }
+
+    const sourceProduct = products.find(p => p.id === sourceProductId);
+    const periodMatches = formulas.filter(
+      f =>
+        (sourceProduct ? doesFormulaMatchProduct(f.productId, sourceProduct) : f.productId === sourceProductId) &&
+        f.batchSpec &&
+        Array.isArray(f.batchSpec.ingredients) &&
+        f.batchSpec.ingredients.length > 0
+    );
+    const sourceFormulaObj =
+      periodMatches.find(f => f.isActive) ||
+      periodMatches[0] ||
+      db.productFormulas.find(
+        f =>
+          (sourceProduct ? doesFormulaMatchProduct(f.productId, sourceProduct) : f.productId === sourceProductId) &&
+          f.batchSpec &&
+          Array.isArray(f.batchSpec.ingredients) &&
+          f.batchSpec.ingredients.length > 0
+      );
+
+    const sourceBatchSpec = sourceFormulaObj?.batchSpec;
+    if (!sourceBatchSpec || !Array.isArray(sourceBatchSpec.ingredients) || sourceBatchSpec.ingredients.length === 0) {
+      setBatchFeedback({ type: 'info', text: 'کالای منبع انتخاب‌شده دارای بچ تولید ثبت‌شده نیست.' });
+      return;
+    }
+
+    const hadExistingBatch =
+      batchIngredients.length > 0 ||
+      Boolean(activeFormulaData?.batchSpec?.ingredients && activeFormulaData.batchSpec.ingredients.length > 0);
+
+    const duplicatedBatchIngredients = sourceBatchSpec.ingredients
+      .map(ing => {
+        const resolved = resolveMaterialByKey(ing.rawMaterialId);
+        const ent = resolved.item || resolved.wip;
+        return {
+          rawMaterialId: ent ? getMaterialFormulaKey(ent) : ing.rawMaterialId,
+          quantity: Number(ing.quantity) || 0,
+        };
+      })
+      .filter(ing => ing.rawMaterialId && ing.quantity > 0);
+
+    if (duplicatedBatchIngredients.length === 0) {
+      setBatchFeedback({ type: 'info', text: 'مواد اولیه معتبری در بچ تولید کالای منبع یافت نشد.' });
+      return;
+    }
+
+    const nextOutputWeight: number | '' =
+      typeof sourceBatchSpec.outputWeight === 'number' && sourceBatchSpec.outputWeight > 0
+        ? sourceBatchSpec.outputWeight
+        : '';
+    const nextWastagePercent: number | '' =
+      typeof sourceBatchSpec.wastagePercent === 'number' && sourceBatchSpec.wastagePercent >= 0
+        ? sourceBatchSpec.wastagePercent
+        : '';
+
+    // Preserve target product's own target weight if already defined; otherwise copy source's target weight
+    const existingTargetWeight =
+      typeof batchTargetWeight === 'number' && batchTargetWeight > 0
+        ? batchTargetWeight
+        : typeof selectedProductData?.weight === 'number' && selectedProductData.weight > 0
+        ? selectedProductData.weight
+        : undefined;
+    const nextTargetWeight: number | '' =
+      existingTargetWeight !== undefined
+        ? existingTargetWeight
+        : typeof sourceBatchSpec.targetWeight === 'number' && sourceBatchSpec.targetWeight > 0
+        ? sourceBatchSpec.targetWeight
+        : '';
+
+    // Clear existing batch state first (if any), then populate with the copied batch
+    setEditingBatchMatId(null);
+    setEditingBatchMatQty('');
+    setEditingBatchMatSelectedId('');
+    setBatchSearchQuery('');
+    setBatchIngredients([]);
+    setBatchIngredients(duplicatedBatchIngredients);
+    setBatchOutputWeight(nextOutputWeight);
+    setBatchWastagePercent(nextWastagePercent);
+    setBatchTargetWeight(nextTargetWeight);
+
+    const sourceName = sourceProduct ? sourceProduct.name : 'کالای منبع';
+    const message = hadExistingBatch
+      ? `بچ تولید قبلی پاکسازی و ${toPersianDigits(duplicatedBatchIngredients.length)} قلم ماده اولیه از بچ «${sourceName}» کپی و ذخیره شد.`
+      : `${toPersianDigits(duplicatedBatchIngredients.length)} قلم ماده اولیه از بچ «${sourceName}» با موفقیت کپی و ذخیره شد.`;
+
+    persistBatchSpecToFormula(
+      duplicatedBatchIngredients,
+      nextOutputWeight,
+      nextWastagePercent,
+      nextTargetWeight,
+      message
+    );
+    setCopyBatchSourceProductId('');
+    setShowCopyBatchDrawer(false);
   };
 
   const handleAddTimelineNode = (e: React.FormEvent) => {
@@ -6272,26 +6411,9 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                                   <button
                                     type="button"
                                     onClick={() => {
-                                      setShowCopyFormulaDrawer(prev => !prev);
-                                      setIsCreatingFormula(false);
-                                    }}
-                                    className={`px-3 py-1.5 rounded-xl text-[11px] font-bold transition-all cursor-pointer flex items-center gap-1.5 border ${
-                                      showCopyFormulaDrawer
-                                        ? 'bg-cyan-600/20 text-cyan-300 border-cyan-500/40'
-                                        : 'bg-slate-900 hover:bg-slate-800 text-slate-300 border-slate-800'
-                                    }`}
-                                  >
-                                    <Copy className="h-3.5 w-3.5 text-cyan-400" />
-                                    <span>کپی از کالای دیگر</span>
-                                  </button>
-
-                                  <button
-                                    type="button"
-                                    onClick={() => {
                                       setNewFormulaName(`فرمول شماره ${toPersianDigits(productFormulas.length + 1)}`);
                                       setCloneCurrentFormula(true);
                                       setIsCreatingFormula(prev => !prev);
-                                      setShowCopyFormulaDrawer(false);
                                     }}
                                     className={`px-3 py-1.5 rounded-xl text-[11px] font-bold transition-all cursor-pointer flex items-center gap-1.5 border ${
                                       isCreatingFormula
@@ -6484,58 +6606,6 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                                   </div>
                                 </div>
                               )}
-
-                              {/* Inline Copy Formula Drawer */}
-                              {showCopyFormulaDrawer && (
-                                <div className="bg-slate-900 p-3.5 rounded-xl border border-cyan-500/30 space-y-2.5">
-                                  <div className="flex items-center justify-between">
-                                    <span className="text-[11px] font-bold text-cyan-300 flex items-center gap-1.5">
-                                      <Copy className="h-3.5 w-3.5" />
-                                      کپی فرمولاسیون (و اطلاعات بچ ذخیره‌شده) از کالای دیگر
-                                    </span>
-                                    <button
-                                      type="button"
-                                      onClick={() => setShowCopyFormulaDrawer(false)}
-                                      className="p-1 text-slate-400 hover:text-white cursor-pointer"
-                                    >
-                                      <X className="h-3.5 w-3.5" />
-                                    </button>
-                                  </div>
-                                  <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
-                                    <div className="flex-1">
-                                      <SearchableSelect
-                                        id="copy-formula-source-select"
-                                        variant="dark"
-                                        value={copySourceProductId}
-                                        onChange={(val) => setCopySourceProductId(val)}
-                                        options={sourceProductsForCopy.map(p => {
-                                          const activeF = formulas.find(f => doesFormulaMatchProduct(f.productId, p));
-                                          const pFormula = activeF || db.productFormulas.find(f => doesFormulaMatchProduct(f.productId, p) && f.ingredients.length > 0);
-                                          const ingCount = pFormula ? pFormula.ingredients.length : 0;
-                                          return {
-                                            value: p.id,
-                                            label: `${p.code} | ${p.name} (${toPersianDigits(ingCount)} ماده مصرفی)`
-                                          };
-                                        })}
-                                        placeholder="-- انتخاب کالای منبع برای الگوبرداری --"
-                                      />
-                                    </div>
-                                    <button
-                                      type="button"
-                                      onClick={() => handleCopyFormulationFromProduct(copySourceProductId)}
-                                      disabled={!copySourceProductId}
-                                      className={`px-4 py-2.5 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-1.5 shrink-0 ${
-                                        copySourceProductId
-                                          ? 'bg-cyan-600 hover:bg-cyan-500 text-white cursor-pointer'
-                                          : 'bg-slate-800 text-slate-500 border border-slate-700 cursor-not-allowed'
-                                      }`}
-                                    >
-                                      <Copy className="h-3.5 w-3.5" />
-                                      <span>کپی و جایگزینی</span>
-                                    </button>
-                                  </div>
-                                </div>
-                              )}
                             </div>
 
                             {/* 2-TAB WORKSPACE SWITCHER: ACTIVE BOM vs PRODUCTION BATCH & CONVERSION */}
@@ -6588,6 +6658,80 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                             {/* TAB 1: ACTIVE BOM FORMULATION */}
                             {formulaWorkspaceTab === 'bom' && (
                               <div className="p-4 space-y-4">
+                                {/* Quick Action Bar: Copy Formula From Another Product (directly above Add Ingredient) */}
+                                <div className="space-y-2.5">
+                                  <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-950/70 border border-slate-800/80 px-3.5 py-2.5 rounded-2xl">
+                                    <span className="text-xs font-black text-slate-100 flex items-center gap-1.5">
+                                      <Coffee className="h-4 w-4 text-rose-400 shrink-0" />
+                                      <span>فرمولاسیون فعال (BOM)</span>
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() => setShowCopyFormulaDrawer(prev => !prev)}
+                                      className={`px-3 py-1.5 rounded-xl text-[11px] font-bold transition-all cursor-pointer flex items-center gap-1.5 border ${
+                                        showCopyFormulaDrawer
+                                          ? 'bg-cyan-600/20 text-cyan-300 border-cyan-500/40'
+                                          : 'bg-slate-900 hover:bg-slate-800 text-slate-300 border-slate-800 hover:border-cyan-500/40'
+                                      }`}
+                                    >
+                                      <Copy className="h-3.5 w-3.5 text-cyan-400" />
+                                      <span>کپی از کالای دیگر</span>
+                                    </button>
+                                  </div>
+
+                                  {showCopyFormulaDrawer && (
+                                    <div className="bg-slate-900 p-3.5 rounded-xl border border-cyan-500/30 space-y-2.5">
+                                      <div className="flex items-center justify-between">
+                                        <span className="text-[11px] font-bold text-cyan-300 flex items-center gap-1.5">
+                                          <Copy className="h-3.5 w-3.5" />
+                                          کپی فرمولاسیون (و اطلاعات بچ ذخیره‌شده) از کالای دیگر
+                                        </span>
+                                        <button
+                                          type="button"
+                                          onClick={() => setShowCopyFormulaDrawer(false)}
+                                          className="p-1 text-slate-400 hover:text-white cursor-pointer"
+                                        >
+                                          <X className="h-3.5 w-3.5" />
+                                        </button>
+                                      </div>
+                                      <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+                                        <div className="flex-1">
+                                          <SearchableSelect
+                                            id="copy-formula-source-select"
+                                            variant="dark"
+                                            value={copySourceProductId}
+                                            onChange={(val) => setCopySourceProductId(val)}
+                                            options={sourceProductsForCopy.map(p => {
+                                              const activeF = formulas.find(f => doesFormulaMatchProduct(f.productId, p));
+                                              const pFormula = activeF || db.productFormulas.find(f => doesFormulaMatchProduct(f.productId, p) && f.ingredients.length > 0);
+                                              const ingCount = pFormula ? pFormula.ingredients.length : 0;
+                                              return {
+                                                value: p.id,
+                                                label: `${p.code} | ${p.name} (${toPersianDigits(ingCount)} ماده مصرفی)`
+                                              };
+                                            })}
+                                            placeholder="-- انتخاب کالای منبع برای الگوبرداری --"
+                                            searchPlaceholder="جستجو بر اساس نام یا کد کالا..."
+                                          />
+                                        </div>
+                                        <button
+                                          type="button"
+                                          onClick={() => handleCopyFormulationFromProduct(copySourceProductId)}
+                                          disabled={!copySourceProductId}
+                                          className={`px-4 py-2.5 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-1.5 shrink-0 ${
+                                            copySourceProductId
+                                              ? 'bg-cyan-600 hover:bg-cyan-500 text-white cursor-pointer'
+                                              : 'bg-slate-800 text-slate-500 border border-slate-700 cursor-not-allowed'
+                                          }`}
+                                        >
+                                          <Copy className="h-3.5 w-3.5" />
+                                          <span>کپی و جایگزینی</span>
+                                        </button>
+                                      </div>
+                                    </div>
+                                  )}
+                                </div>
+
                                 {/* Add / Edit BOM Ingredient Form */}
                                 <form onSubmit={handleAddIngredient} className="bg-slate-950/70 p-3.5 sm:p-4 rounded-2xl border border-slate-800/80 space-y-3">
                                   <div className="w-full text-right space-y-2">
@@ -7030,6 +7174,18 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                                     >
                                       بارگذاری از فرمول فعال
                                     </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => setShowCopyBatchDrawer(prev => !prev)}
+                                      className={`px-3 py-1.5 rounded-xl text-[11px] font-bold transition-all cursor-pointer flex items-center gap-1.5 border ${
+                                        showCopyBatchDrawer
+                                          ? 'bg-cyan-600/20 text-cyan-300 border-cyan-500/40'
+                                          : 'bg-slate-900 hover:bg-slate-800 text-slate-300 border-slate-800 hover:border-cyan-500/40'
+                                      }`}
+                                    >
+                                      <Copy className="h-3.5 w-3.5 text-cyan-400" />
+                                      <span>کپی بچ تولید</span>
+                                    </button>
                                     {batchIngredients.length > 0 && (
                                       <button
                                         type="button"
@@ -7041,6 +7197,64 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                                     )}
                                   </div>
                                 </div>
+
+                                {/* Inline Copy Batch From Another Product Drawer */}
+                                {showCopyBatchDrawer && (
+                                  <div className="bg-slate-900 p-3.5 rounded-xl border border-cyan-500/30 space-y-2.5">
+                                    <div className="flex items-center justify-between gap-2">
+                                      <span className="text-[11px] font-bold text-cyan-300 flex items-center gap-1.5">
+                                        <Copy className="h-3.5 w-3.5" />
+                                        کپی بچ تولید از کالای دیگر
+                                      </span>
+                                      <button
+                                        type="button"
+                                        onClick={() => setShowCopyBatchDrawer(false)}
+                                        className="p-1 text-slate-400 hover:text-white cursor-pointer"
+                                        title="بستن"
+                                      >
+                                        <X className="h-3.5 w-3.5" />
+                                      </button>
+                                    </div>
+                                    {batchIngredients.length > 0 && (
+                                      <p className="text-[10.5px] text-amber-300/90">
+                                        این کالا هم‌اکنون دارای بچ تولید است؛ با اجرای کپی، ابتدا بچ فعلی پاکسازی و سپس بچ انتخاب‌شده جایگزین می‌شود (وزن هدف فعلی حفظ می‌گردد).
+                                      </p>
+                                    )}
+                                    <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+                                      <div className="flex-1">
+                                        <SearchableSelect
+                                          id="copy-batch-source-select"
+                                          variant="dark"
+                                          value={copyBatchSourceProductId}
+                                          onChange={(val) => setCopyBatchSourceProductId(val)}
+                                          options={sourceProductsForBatchCopy.map(({ product: p, batchCount: bCount, outputWeight: outW }) => ({
+                                            value: p.id,
+                                            label: `${p.code} | ${p.name} (${toPersianDigits(bCount)} ماده در بچ${outW ? ` · خروجی ${toPersianDigits(formatWithCommas(outW))} گرم` : ''})`,
+                                          }))}
+                                          placeholder={
+                                            sourceProductsForBatchCopy.length > 0
+                                              ? '-- انتخاب کالای دارای بچ تولید --'
+                                              : 'هیچ کالای دیگری دارای بچ تولید ثبت‌شده نیست'
+                                          }
+                                          searchPlaceholder="جستجو بر اساس نام یا کد کالا..."
+                                        />
+                                      </div>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleCopyBatchFromProduct(copyBatchSourceProductId)}
+                                        disabled={!copyBatchSourceProductId}
+                                        className={`px-4 py-2.5 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-1.5 shrink-0 ${
+                                          copyBatchSourceProductId
+                                            ? 'bg-cyan-600 hover:bg-cyan-500 text-white cursor-pointer'
+                                            : 'bg-slate-800 text-slate-500 border border-slate-700 cursor-not-allowed'
+                                        }`}
+                                      >
+                                        <Copy className="h-3.5 w-3.5" />
+                                        <span>{batchIngredients.length > 0 ? 'پاکسازی و کپی بچ' : 'کپی بچ تولید'}</span>
+                                      </button>
+                                    </div>
+                                  </div>
+                                )}
 
                                 {/* Inline Feedback Banner */}
                                 {batchFeedback && (
