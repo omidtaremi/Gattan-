@@ -59,6 +59,7 @@ import {
   previewOrTransferSamanKolToErpCoa,
   queueSamanAgentCommand,
   recordSamanAgentHeartbeat,
+  recordSamanAgentSyncError,
   rematchSamanStagingRecords,
   rotateSamanAgentApiKey,
   saveSamanEntityMapping,
@@ -432,6 +433,14 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
       res.json({ ok: true, source: SAMAN_SOURCE_ID, summary });
     } catch (err: any) {
       const msg = err?.message || 'خطا در ذخیره جداول کامل حسابداری سامان.';
+      const batchId = typeof req.body?.batchId === 'string' ? req.body.batchId : null;
+      await recordSamanAgentSyncError({
+        installationId: req.samanAgent?.installationId || '',
+        branchId: req.samanAgent?.branchId || null,
+        periodId: req.samanAgent?.periodId || null,
+        errorMessage: msg,
+        batchId,
+      });
       const status = msg.includes('تأیید نشده') || msg.includes('توقف') ? 409 : 400;
       res.status(status).json({ ok: false, error: msg });
     }

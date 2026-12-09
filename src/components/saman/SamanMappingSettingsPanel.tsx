@@ -504,7 +504,7 @@ export const SamanMappingSettingsPanel: React.FC<SamanMappingSettingsPanelProps>
 
           {(kolData?.availableKols || []).length === 0 && (
             <div className="p-3 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 text-xs text-amber-900 dark:text-amber-200">
-              هنوز سرفصل کل (جدول <span className="font-mono font-bold">kol</span>) برای این شعبه همگام‌سازی نشده است. پس از اجرای همگام‌سازی سرویس ویندوزی نسخه ۱.۴.۰، لیست حساب‌های کل اینجا نمایش داده می‌شود.
+              هنوز سرفصل کل (جدول <span className="font-mono font-bold">kol</span>) برای این شعبه همگام‌سازی نشده است. پس از اجرای همگام‌سازی سرویس ویندوزی نسخه ۱.۴.۱، لیست حساب‌های کل اینجا نمایش داده می‌شود.
             </div>
           )}
 

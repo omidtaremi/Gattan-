@@ -436,7 +436,7 @@ export const SamanDocumentsReportPanel: React.FC<SamanDocumentsReportPanelProps>
               ) : docs.length === 0 ? (
                 <tr>
                   <td colSpan={10} className="py-10 text-center text-slate-400">
-                    سند دائمی با این فیلتر یافت نشد. پس از همگام‌سازی جداول خام از سرویس ویندوزی نسخه ۱.۴.۰، اسناد اینجا نمایش داده می‌شوند.
+                    سند دائمی با این فیلتر یافت نشد. پس از همگام‌سازی جداول خام از سرویس ویندوزی نسخه ۱.۴.۱، اسناد اینجا نمایش داده می‌شوند.
                   </td>
                 </tr>
               ) : (

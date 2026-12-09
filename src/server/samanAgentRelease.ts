@@ -15,7 +15,7 @@ import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import type { SamanAgentReleaseFileMeta, SamanAgentReleaseInfo } from '../shared/samanAccounting.ts';
 
-export const SAMAN_AGENT_VERSION = '1.4.0';
+export const SAMAN_AGENT_VERSION = '1.4.1';
 
 export const SAMAN_AGENT_UPDATABLE_FILES = [
   'agent.mjs',

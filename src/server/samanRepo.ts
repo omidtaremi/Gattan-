@@ -102,8 +102,8 @@ import {
   upsertSubledger,
 } from './accountingRepo.ts';
 
-const MAX_BATCH_SANAD = 1500;
-const MAX_BATCH_RADIF = 5000;
+const MAX_BATCH_SANAD = 2500;
+const MAX_BATCH_RADIF = 15000;
 const SYNC_LOCK_SECONDS = 90;
 
 const primarySchemaInitialized = { ready: false };
@@ -2187,6 +2187,48 @@ async function releaseSyncLock(installationId: string, syncSuccess: boolean, err
      WHERE installation_id = $3`,
     [syncSuccess, errorMsg ? clampStr(errorMsg, 500) : null, installationId]
   );
+}
+
+export async function recordSamanAgentSyncError(params: {
+  installationId: string;
+  branchId?: string | null;
+  periodId?: string | null;
+  errorMessage: string;
+  batchId?: string | null;
+  actorUsername?: string;
+}): Promise<void> {
+  const safeErr = clampStr(params.errorMessage || 'خطای نامشخص هنگام دریافت بسته سامان.', 500);
+  try {
+    const ctx = await getPrimaryAndBranchPools();
+    const nowIso = new Date().toISOString();
+    if (!ctx.pg || !ctx.primaryPool) {
+      const found = localStore.agents.find((a) => a.installationId === params.installationId);
+      if (found) {
+        found.lastSyncError = safeErr;
+        found.updatedAt = nowIso;
+      }
+    } else {
+      await ctx.primaryPool.query(
+        `UPDATE saman_agents
+         SET last_sync_error = $1,
+             updated_at = NOW()
+         WHERE installation_id = $2`,
+        [safeErr, params.installationId]
+      );
+    }
+    await logSamanAudit({
+      installationId: params.installationId,
+      branchId: params.branchId || null,
+      periodId: params.periodId || null,
+      action: 'ledger_batch_failed',
+      actorUsername: params.actorUsername || `agent:${params.installationId}`,
+      status: 'error',
+      message: `خطا در دریافت بسته حسابداری سامان${params.batchId ? ` (${params.batchId})` : ''}: ${safeErr}`,
+      details: { batchId: params.batchId || null, error: safeErr },
+    });
+  } catch {
+    // never mask the original sync error
+  }
 }
 
 /**
@@ -5898,62 +5940,44 @@ export async function ingestSamanLedgerBatch(
     radifSkippedBeforeStartDate: 0,
   };
 
-  // 1. Upsert kol
+  // 1. Prepare deduplicated rows for all 6 tables so PostgreSQL multi-row UPSERT never collides within a batch
+  type KolPrepared = { kolCode: string; goroohCode: string | null; title: string; rawJson: string };
+  const kolMap = new Map<string, KolPrepared>();
   for (const rawK of kolList) {
     const kolCode = normalizeSamanIdKey(pickRawField(rawK, 'code', 'Code', 'Kol', 'kol', 'id'), 64);
     if (!kolCode) continue;
     const goroohCode = normalizeSamanIdKey(pickRawField(rawK, 'gorooh', 'Gorooh'), 32) || null;
     const title = normalizeSamanText(pickRawField(rawK, 'name', 'Name', 'Title', 'Sharh') ?? '');
-    if (ctx.pg && ctx.branchPool) {
-      await ctx.branchPool.query(
-        `INSERT INTO saman_raw_kol (source, branch_id, installation_id, kol_code, gorooh_code, title, raw_payload, synced_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,NOW())
-         ON CONFLICT (branch_id, installation_id, kol_code)
-         DO UPDATE SET gorooh_code = EXCLUDED.gorooh_code, title = EXCLUDED.title, raw_payload = EXCLUDED.raw_payload, synced_at = NOW()`,
-        [SAMAN_SOURCE_ID, branchId, installationId, kolCode, goroohCode, title, JSON.stringify(rawK)]
-      );
-    } else {
-      const idx = localStore.rawKol.findIndex(
-        (x) => x.branchId === branchId && x.installationId === installationId && x.kolCode === kolCode
-      );
-      const rec = { branchId, installationId, kolCode, goroohCode, title, syncedAt: nowIso };
-      if (idx >= 0) localStore.rawKol[idx] = rec;
-      else localStore.rawKol.push(rec);
-    }
-    summary.kolUpserted++;
+    kolMap.set(kolCode, { kolCode, goroohCode, title, rawJson: JSON.stringify(rawK) });
   }
 
-  // 2. Upsert moin
+  type MoinPrepared = { kolCode: string; moinCode: string; goroohCode: string | null; title: string; rawJson: string };
+  const moinMap = new Map<string, MoinPrepared>();
   for (const rawM of moinList) {
     const kolCode = normalizeSamanIdKey(pickRawField(rawM, 'kol', 'Kol', 'KolCode'), 64);
     const moinCode = normalizeSamanIdKey(pickRawField(rawM, 'code', 'Code', 'moin', 'Moin', 'MoinCode'), 64);
     if (!kolCode || !moinCode) continue;
     const goroohCode = normalizeSamanIdKey(pickRawField(rawM, 'gorooh', 'Gorooh'), 32) || null;
     const title = normalizeSamanText(pickRawField(rawM, 'name', 'Name', 'Title', 'Sharh') ?? '');
-    if (ctx.pg && ctx.branchPool) {
-      await ctx.branchPool.query(
-        `INSERT INTO saman_raw_moin (source, branch_id, installation_id, kol_code, moin_code, gorooh_code, title, raw_payload, synced_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,NOW())
-         ON CONFLICT (branch_id, installation_id, kol_code, moin_code)
-         DO UPDATE SET gorooh_code = EXCLUDED.gorooh_code, title = EXCLUDED.title, raw_payload = EXCLUDED.raw_payload, synced_at = NOW()`,
-        [SAMAN_SOURCE_ID, branchId, installationId, kolCode, moinCode, goroohCode, title, JSON.stringify(rawM)]
-      );
-    } else {
-      const idx = localStore.rawMoin.findIndex(
-        (x) =>
-          x.branchId === branchId &&
-          x.installationId === installationId &&
-          x.kolCode === kolCode &&
-          x.moinCode === moinCode
-      );
-      const rec = { branchId, installationId, kolCode, moinCode, goroohCode, title, syncedAt: nowIso };
-      if (idx >= 0) localStore.rawMoin[idx] = rec;
-      else localStore.rawMoin.push(rec);
-    }
-    summary.moinUpserted++;
+    moinMap.set(`${kolCode}\u0000${moinCode}`, {
+      kolCode,
+      moinCode,
+      goroohCode,
+      title,
+      rawJson: JSON.stringify(rawM),
+    });
   }
 
-  // 3. Upsert tafsili (with kol & moin hierarchy)
+  type TafsiliPrepared = {
+    tafsiliId: string;
+    tafsiliCode: string | null;
+    title: string;
+    kolCode: string | null;
+    moinCode: string | null;
+    goroohCode: string | null;
+    rawJson: string;
+  };
+  const tafsiliMap = new Map<string, TafsiliPrepared>();
   for (const rawT of tafsiliList) {
     const tafsiliId = normalizeSamanIdKey(pickRawField(rawT, 'id', 'ID', 'Id', 'TafsiliId', 'Tafsili_Id'), 64);
     if (!tafsiliId) continue;
@@ -5966,50 +5990,30 @@ export async function ingestSamanLedgerBatch(
     const kolCode = normalizeSamanIdKey(pickRawField(rawT, 'kol', 'Kol', 'KolCode', 'KolId', 'C_Kol'), 64) || null;
     const moinCode = normalizeSamanIdKey(pickRawField(rawT, 'moin', 'Moin', 'MoinCode', 'MoinId', 'C_Moin'), 64) || null;
     const goroohCode = normalizeSamanIdKey(pickRawField(rawT, 'gorooh', 'Gorooh', 'GoroohCode', 'GoroohId'), 32) || null;
-    if (ctx.pg && ctx.branchPool) {
-      await ctx.branchPool.query(
-        `INSERT INTO saman_raw_tafsili
-           (source, branch_id, installation_id, tafsili_id, tafsili_code, title, kol_code, moin_code, gorooh_code, raw_payload, synced_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,NOW())
-         ON CONFLICT (branch_id, installation_id, tafsili_id)
-         DO UPDATE SET tafsili_code = EXCLUDED.tafsili_code, title = EXCLUDED.title,
-                       kol_code = EXCLUDED.kol_code, moin_code = EXCLUDED.moin_code,
-                       gorooh_code = EXCLUDED.gorooh_code, raw_payload = EXCLUDED.raw_payload, synced_at = NOW()`,
-        [
-          SAMAN_SOURCE_ID,
-          branchId,
-          installationId,
-          tafsiliId,
-          tafsiliCode,
-          title,
-          kolCode,
-          moinCode,
-          goroohCode,
-          JSON.stringify(rawT),
-        ]
-      );
-    } else {
-      const idx = localStore.rawTafsili.findIndex(
-        (x) => x.branchId === branchId && x.installationId === installationId && x.tafsiliId === tafsiliId
-      );
-      const rec = {
-        branchId,
-        installationId,
-        tafsiliId,
-        tafsiliCode,
-        title,
-        kolCode,
-        moinCode,
-        goroohCode,
-        syncedAt: nowIso,
-      };
-      if (idx >= 0) localStore.rawTafsili[idx] = rec;
-      else localStore.rawTafsili.push(rec);
-    }
-    summary.tafsiliUpserted++;
+    tafsiliMap.set(tafsiliId, {
+      tafsiliId,
+      tafsiliCode,
+      title,
+      kolCode,
+      moinCode,
+      goroohCode,
+      rawJson: JSON.stringify(rawT),
+    });
   }
 
-  // 4. Upsert personel
+  type PersonelPrepared = {
+    personelId: string;
+    personelCode: string | null;
+    fullName: string;
+    nationalCode: string | null;
+    mobile: string | null;
+    positionTitle: string | null;
+    department: string | null;
+    isActive: boolean | null;
+    rawJson: string;
+    rawPayloadObj: Record<string, unknown> | null;
+  };
+  const personelMap = new Map<string, PersonelPrepared>();
   for (const rawP of personelList) {
     const personelId = normalizeSamanIdKey(pickRawField(rawP, 'id', 'ID', 'Id', 'code', 'Code'), 64);
     if (!personelId) continue;
@@ -6023,59 +6027,24 @@ export async function ingestSamanLedgerBatch(
     const positionTitle = normalizeSamanText(pickRawField(rawP, 'positionTitle', 'Job', 'Post', 'Semat') ?? '') || null;
     const department = normalizeSamanText(pickRawField(rawP, 'department', 'Department', 'Unit', 'Vahed') ?? '') || null;
     const isActive = parseSamanPersonelActive(pickRawField(rawP, 'isActive', 'Active', 'Status'));
-
-    if (ctx.pg && ctx.branchPool) {
-      await ctx.branchPool.query(
-        `INSERT INTO saman_raw_personel
-           (source, branch_id, installation_id, personel_id, personel_code, full_name, national_code, mobile, position_title, department, is_active, raw_payload, synced_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,NOW())
-         ON CONFLICT (branch_id, installation_id, personel_id)
-         DO UPDATE SET personel_code = EXCLUDED.personel_code, full_name = EXCLUDED.full_name,
-                       national_code = EXCLUDED.national_code, mobile = EXCLUDED.mobile,
-                       position_title = EXCLUDED.position_title, department = EXCLUDED.department,
-                       is_active = EXCLUDED.is_active, raw_payload = EXCLUDED.raw_payload, synced_at = NOW()`,
-        [
-          SAMAN_SOURCE_ID,
-          branchId,
-          installationId,
-          personelId,
-          personelCode,
-          fullName,
-          nationalCode,
-          mobile,
-          positionTitle,
-          department,
-          isActive,
-          JSON.stringify(rawP),
-        ]
-      );
-    } else {
-      const idx = localStore.rawPersonel.findIndex(
-        (x) => x.branchId === branchId && x.installationId === installationId && x.personelId === personelId
-      );
-      const rec = {
-        branchId,
-        installationId,
-        personelId,
-        personelCode,
-        fullName,
-        nationalCode,
-        mobile,
-        positionTitle,
-        department,
-        isActive,
-        syncedAt: nowIso,
-        rawPayload:
-          rawP && typeof rawP === 'object'
-            ? rawP.raw && typeof rawP.raw === 'object'
-              ? rawP.raw
-              : (rawP as unknown as Record<string, unknown>)
-            : null,
-      };
-      if (idx >= 0) localStore.rawPersonel[idx] = rec;
-      else localStore.rawPersonel.push(rec);
-    }
-    summary.personelUpserted++;
+    const rawPayloadObj =
+      rawP && typeof rawP === 'object'
+        ? rawP.raw && typeof rawP.raw === 'object'
+          ? (rawP.raw as Record<string, unknown>)
+          : (rawP as unknown as Record<string, unknown>)
+        : null;
+    personelMap.set(personelId, {
+      personelId,
+      personelCode,
+      fullName,
+      nationalCode,
+      mobile,
+      positionTitle,
+      department,
+      isActive,
+      rawJson: JSON.stringify(rawP),
+      rawPayloadObj,
+    });
   }
 
   // 5. Group radif by sanadCode FIRST so start-date filtering applies at the VOUCHER level
@@ -6111,8 +6080,27 @@ export async function ingestSamanLedgerBatch(
     radifGroups.set(sanadCode, arr);
   }
 
+  type RadifPrepared = {
+    radifSerial: string;
+    rowOrder: number;
+    sanadCode: string;
+    radifId: string | null;
+    goroohCode: string | null;
+    kolCode: string | null;
+    moinCode: string | null;
+    sharh: string | null;
+    qtyCount: number | null;
+    unitRaw: string | null;
+    rtypeRaw: string | null;
+    sumRial: number;
+    dateRaw: string | null;
+    dateJalali: string | null;
+    rateRial: number | null;
+    rawJson: string;
+  };
+  const radifMap = new Map<string, RadifPrepared>();
+
   for (const [sanadCode, entries] of radifGroups.entries()) {
-    // Evaluate voucher date from its earliest/first verified radif line (sorted by rowOrder)
     entries.sort((a, b) => a.rowOrder - b.rowOrder || a.radifSerial.localeCompare(b.radifSerial));
     const voucherVerifiedDate =
       entries.find((e) => e.parsedDate.confidence === 'verified' && e.parsedDate.jalaliDate)?.parsedDate
@@ -6137,98 +6125,60 @@ export async function ingestSamanLedgerBatch(
       const sharh = normalizeSamanText(pickRawField(rawR, 'Sharh', 'sharh') ?? '') || null;
       const qtyCount = safeFiniteNumber(pickRawField(rawR, 'Count', 'count'));
       const rawUnitVal = pickRawField(rawR, 'Unit', 'unit');
-      const unitRaw = rawUnitVal !== undefined && rawUnitVal !== null && String(rawUnitVal).trim() !== ''
-        ? String(rawUnitVal).trim()
-        : null;
+      const unitRaw =
+        rawUnitVal !== undefined && rawUnitVal !== null && String(rawUnitVal).trim() !== ''
+          ? String(rawUnitVal).trim()
+          : null;
       const rawRtypeVal = pickRawField(rawR, 'Rtype', 'rtype');
-      const rtypeRaw = rawRtypeVal !== undefined && rawRtypeVal !== null && String(rawRtypeVal).trim() !== ''
-        ? String(rawRtypeVal).trim()
-        : null;
+      const rtypeRaw =
+        rawRtypeVal !== undefined && rawRtypeVal !== null && String(rawRtypeVal).trim() !== ''
+          ? String(rawRtypeVal).trim()
+          : null;
       const sumRial = safeFiniteNumber(pickRawField(rawR, 'Sum', 'sum')) ?? 0;
       const rateRial = safeFiniteNumber(pickRawField(rawR, 'Rate', 'rate'));
       const dateRaw = parsedDate.rawDate || null;
       const dateJalali = parsedDate.jalaliDate || null;
 
-      if (ctx.pg && ctx.branchPool) {
-        await ctx.branchPool.query(
-          `INSERT INTO saman_raw_radif
-             (source, branch_id, period_id, installation_id, radif_serial, row_order, sanad_code, radif_id,
-              gorooh_code, kol_code, moin_code, sharh, qty_count, unit_raw, rtype_raw, sum_rial,
-              date_raw, date_jalali, rate_rial, raw_payload, synced_at)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20::jsonb,NOW())
-           ON CONFLICT (branch_id, period_id, installation_id, radif_serial)
-           DO UPDATE SET row_order = EXCLUDED.row_order, sanad_code = EXCLUDED.sanad_code, radif_id = EXCLUDED.radif_id,
-                         gorooh_code = EXCLUDED.gorooh_code, kol_code = EXCLUDED.kol_code, moin_code = EXCLUDED.moin_code,
-                         sharh = EXCLUDED.sharh, qty_count = EXCLUDED.qty_count, unit_raw = EXCLUDED.unit_raw,
-                         rtype_raw = EXCLUDED.rtype_raw, sum_rial = EXCLUDED.sum_rial,
-                         date_raw = EXCLUDED.date_raw, date_jalali = EXCLUDED.date_jalali,
-                         rate_rial = EXCLUDED.rate_rial, raw_payload = EXCLUDED.raw_payload, synced_at = NOW()`,
-          [
-            SAMAN_SOURCE_ID,
-            branchId,
-            periodId,
-            installationId,
-            radifSerial,
-            rowOrder,
-            sanadCode,
-            radifId,
-            goroohCode,
-            kolCode,
-            moinCode,
-            sharh,
-            qtyCount,
-            unitRaw,
-            rtypeRaw,
-            sumRial,
-            dateRaw,
-            dateJalali,
-            rateRial,
-            JSON.stringify(rawR),
-          ]
-        );
-      } else {
-        const idx = localStore.rawRadif.findIndex(
-          (x) =>
-            x.branchId === branchId &&
-            x.periodId === periodId &&
-            x.installationId === installationId &&
-            x.radifSerial === radifSerial
-        );
-        const rec = {
-          branchId,
-          periodId,
-          installationId,
-          radifSerial,
-          rowOrder,
-          sanadCode,
-          radifId,
-          goroohCode,
-          kolCode,
-          moinCode,
-          sharh,
-          qtyCount,
-          unitRaw,
-          rtypeRaw,
-          sumRial,
-          dateRaw,
-          dateJalali,
-          rateRial,
-          syncedAt: nowIso,
-        };
-        if (idx >= 0) localStore.rawRadif[idx] = rec;
-        else localStore.rawRadif.push(rec);
-      }
-      summary.radifUpserted++;
+      radifMap.set(radifSerial, {
+        radifSerial,
+        rowOrder,
+        sanadCode,
+        radifId,
+        goroohCode,
+        kolCode,
+        moinCode,
+        sharh,
+        qtyCount,
+        unitRaw,
+        rtypeRaw,
+        sumRial,
+        dateRaw,
+        dateJalali,
+        rateRial,
+        rawJson: JSON.stringify(rawR),
+      });
     }
   }
 
-  // 6. Upsert sanad headers (only those referenced by kept radif rows or when radifList is empty)
+  type SanadPrepared = {
+    sanadCode: string;
+    sanadNumber: string | null;
+    temporaryRaw: string | null;
+    isTemporary: boolean;
+    ref: string | null;
+    ref2: string | null;
+    ref3: string | null;
+    flags: string | null;
+    rawJson: string;
+  };
+  const sanadMap = new Map<string, SanadPrepared>();
   for (const rawS of sanadList) {
     const sanadCode = normalizeSamanIdKey(pickRawField(rawS, 'Code', 'code'), 64);
     if (!sanadCode) continue;
     if (radifList.length > 0 && !keptSanadCodes.has(sanadCode)) continue;
     const sanadNumberVal = pickRawField(rawS, 'number', 'Number');
-    const sanadNumber = sanadNumberVal !== undefined && sanadNumberVal !== null ? String(sanadNumberVal).trim() : null;
+    const sanadNumber =
+      sanadNumberVal !== undefined && sanadNumberVal !== null ? String(sanadNumberVal).trim() : null;
     const tempVal = pickRawField(rawS, 'temporary', 'Temporary');
     const temporaryRaw = tempVal !== undefined && tempVal !== null ? String(tempVal).trim() : null;
     const isTemporary = isSamanTemporaryDoc(tempVal);
@@ -6240,80 +6190,359 @@ export async function ingestSamanLedgerBatch(
     const ref3 = ref3Val !== undefined && ref3Val !== null ? String(ref3Val).trim() : null;
     const flagsVal = pickRawField(rawS, 'flags', 'Flags');
     const flags = flagsVal !== undefined && flagsVal !== null ? String(flagsVal).trim() : null;
+    sanadMap.set(sanadCode, {
+      sanadCode,
+      sanadNumber,
+      temporaryRaw,
+      isTemporary,
+      ref,
+      ref2,
+      ref3,
+      flags,
+      rawJson: JSON.stringify(rawS),
+    });
+  }
 
-    if (ctx.pg && ctx.branchPool) {
-      await ctx.branchPool.query(
-        `INSERT INTO saman_raw_sanad
-           (source, branch_id, period_id, installation_id, sanad_code, sanad_number, temporary_raw, is_temporary,
-            ref, ref2, ref3, flags, raw_payload, synced_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,NOW())
-         ON CONFLICT (branch_id, period_id, installation_id, sanad_code)
-         DO UPDATE SET sanad_number = EXCLUDED.sanad_number, temporary_raw = EXCLUDED.temporary_raw,
-                       is_temporary = EXCLUDED.is_temporary, ref = EXCLUDED.ref, ref2 = EXCLUDED.ref2,
-                       ref3 = EXCLUDED.ref3, flags = EXCLUDED.flags, raw_payload = EXCLUDED.raw_payload, synced_at = NOW()`,
-        [
+  const kolRows = Array.from(kolMap.values());
+  const moinRows = Array.from(moinMap.values());
+  const tafsiliRows = Array.from(tafsiliMap.values());
+  const personelRows = Array.from(personelMap.values());
+  const radifRows = Array.from(radifMap.values());
+  const sanadRows = Array.from(sanadMap.values());
+
+  const cpEntity = clampStr(payload.checkpoint?.entityType || 'ledger_radif', 48);
+  const cpSerial = payload.checkpoint?.lastRadifSerial || lastRadifSerialSeen;
+  const cpSanad = payload.checkpoint?.lastSanadCode || lastSanadCodeSeen;
+
+  if (ctx.pg && ctx.branchPool) {
+    const client = await ctx.branchPool.connect();
+    const runChunkedUpsert = async <T>(
+      items: T[],
+      chunkSize: number,
+      sqlPrefix: string,
+      sqlSuffix: string,
+      mapParams: (item: T) => unknown[],
+      jsonColIdx: number
+    ) => {
+      if (items.length === 0) return;
+      for (let offset = 0; offset < items.length; offset += chunkSize) {
+        const chunk = items.slice(offset, offset + chunkSize);
+        const values: unknown[] = [];
+        const tuples: string[] = [];
+        let pIdx = 1;
+        for (const item of chunk) {
+          const rowVals = mapParams(item);
+          const placeholders: string[] = [];
+          for (let c = 0; c < rowVals.length; c++) {
+            values.push(rowVals[c]);
+            placeholders.push(c === jsonColIdx ? `$${pIdx}::jsonb` : `$${pIdx}`);
+            pIdx++;
+          }
+          placeholders.push('NOW()');
+          tuples.push(`(${placeholders.join(',')})`);
+        }
+        await client.query(`${sqlPrefix} VALUES ${tuples.join(',')} ${sqlSuffix}`, values);
+      }
+    };
+
+    try {
+      await client.query('BEGIN');
+
+      await runChunkedUpsert(
+        kolRows,
+        250,
+        `INSERT INTO saman_raw_kol (source, branch_id, installation_id, kol_code, gorooh_code, title, raw_payload, synced_at)`,
+        `ON CONFLICT (branch_id, installation_id, kol_code)
+         DO UPDATE SET gorooh_code = EXCLUDED.gorooh_code, title = EXCLUDED.title, raw_payload = EXCLUDED.raw_payload, synced_at = NOW()`,
+        (k) => [SAMAN_SOURCE_ID, branchId, installationId, k.kolCode, k.goroohCode, k.title, k.rawJson],
+        6
+      );
+
+      await runChunkedUpsert(
+        moinRows,
+        250,
+        `INSERT INTO saman_raw_moin (source, branch_id, installation_id, kol_code, moin_code, gorooh_code, title, raw_payload, synced_at)`,
+        `ON CONFLICT (branch_id, installation_id, kol_code, moin_code)
+         DO UPDATE SET gorooh_code = EXCLUDED.gorooh_code, title = EXCLUDED.title, raw_payload = EXCLUDED.raw_payload, synced_at = NOW()`,
+        (m) => [SAMAN_SOURCE_ID, branchId, installationId, m.kolCode, m.moinCode, m.goroohCode, m.title, m.rawJson],
+        7
+      );
+
+      await runChunkedUpsert(
+        tafsiliRows,
+        250,
+        `INSERT INTO saman_raw_tafsili (source, branch_id, installation_id, tafsili_id, tafsili_code, title, kol_code, moin_code, gorooh_code, raw_payload, synced_at)`,
+        `ON CONFLICT (branch_id, installation_id, tafsili_id)
+         DO UPDATE SET tafsili_code = EXCLUDED.tafsili_code, title = EXCLUDED.title,
+                       kol_code = EXCLUDED.kol_code, moin_code = EXCLUDED.moin_code,
+                       gorooh_code = EXCLUDED.gorooh_code, raw_payload = EXCLUDED.raw_payload, synced_at = NOW()`,
+        (t) => [
+          SAMAN_SOURCE_ID,
+          branchId,
+          installationId,
+          t.tafsiliId,
+          t.tafsiliCode,
+          t.title,
+          t.kolCode,
+          t.moinCode,
+          t.goroohCode,
+          t.rawJson,
+        ],
+        9
+      );
+
+      await runChunkedUpsert(
+        personelRows,
+        200,
+        `INSERT INTO saman_raw_personel (source, branch_id, installation_id, personel_id, personel_code, full_name, national_code, mobile, position_title, department, is_active, raw_payload, synced_at)`,
+        `ON CONFLICT (branch_id, installation_id, personel_id)
+         DO UPDATE SET personel_code = EXCLUDED.personel_code, full_name = EXCLUDED.full_name,
+                       national_code = EXCLUDED.national_code, mobile = EXCLUDED.mobile,
+                       position_title = EXCLUDED.position_title, department = EXCLUDED.department,
+                       is_active = EXCLUDED.is_active, raw_payload = EXCLUDED.raw_payload, synced_at = NOW()`,
+        (p) => [
+          SAMAN_SOURCE_ID,
+          branchId,
+          installationId,
+          p.personelId,
+          p.personelCode,
+          p.fullName,
+          p.nationalCode,
+          p.mobile,
+          p.positionTitle,
+          p.department,
+          p.isActive,
+          p.rawJson,
+        ],
+        11
+      );
+
+      await runChunkedUpsert(
+        radifRows,
+        200,
+        `INSERT INTO saman_raw_radif
+           (source, branch_id, period_id, installation_id, radif_serial, row_order, sanad_code, radif_id,
+            gorooh_code, kol_code, moin_code, sharh, qty_count, unit_raw, rtype_raw, sum_rial,
+            date_raw, date_jalali, rate_rial, raw_payload, synced_at)`,
+        `ON CONFLICT (branch_id, period_id, installation_id, radif_serial)
+         DO UPDATE SET row_order = EXCLUDED.row_order, sanad_code = EXCLUDED.sanad_code, radif_id = EXCLUDED.radif_id,
+                       gorooh_code = EXCLUDED.gorooh_code, kol_code = EXCLUDED.kol_code, moin_code = EXCLUDED.moin_code,
+                       sharh = EXCLUDED.sharh, qty_count = EXCLUDED.qty_count, unit_raw = EXCLUDED.unit_raw,
+                       rtype_raw = EXCLUDED.rtype_raw, sum_rial = EXCLUDED.sum_rial,
+                       date_raw = EXCLUDED.date_raw, date_jalali = EXCLUDED.date_jalali,
+                       rate_rial = EXCLUDED.rate_rial, raw_payload = EXCLUDED.raw_payload, synced_at = NOW()`,
+        (r) => [
           SAMAN_SOURCE_ID,
           branchId,
           periodId,
           installationId,
-          sanadCode,
-          sanadNumber,
-          temporaryRaw,
-          isTemporary,
-          ref,
-          ref2,
-          ref3,
-          flags,
-          JSON.stringify(rawS),
-        ]
+          r.radifSerial,
+          r.rowOrder,
+          r.sanadCode,
+          r.radifId,
+          r.goroohCode,
+          r.kolCode,
+          r.moinCode,
+          r.sharh,
+          r.qtyCount,
+          r.unitRaw,
+          r.rtypeRaw,
+          r.sumRial,
+          r.dateRaw,
+          r.dateJalali,
+          r.rateRial,
+          r.rawJson,
+        ],
+        19
       );
-    } else {
-      const idx = localStore.rawSanad.findIndex(
+
+      await runChunkedUpsert(
+        sanadRows,
+        250,
+        `INSERT INTO saman_raw_sanad
+           (source, branch_id, period_id, installation_id, sanad_code, sanad_number, temporary_raw, is_temporary,
+            ref, ref2, ref3, flags, raw_payload, synced_at)`,
+        `ON CONFLICT (branch_id, period_id, installation_id, sanad_code)
+         DO UPDATE SET sanad_number = EXCLUDED.sanad_number, temporary_raw = EXCLUDED.temporary_raw,
+                       is_temporary = EXCLUDED.is_temporary, ref = EXCLUDED.ref, ref2 = EXCLUDED.ref2,
+                       ref3 = EXCLUDED.ref3, flags = EXCLUDED.flags, raw_payload = EXCLUDED.raw_payload, synced_at = NOW()`,
+        (s) => [
+          SAMAN_SOURCE_ID,
+          branchId,
+          periodId,
+          installationId,
+          s.sanadCode,
+          s.sanadNumber,
+          s.temporaryRaw,
+          s.isTemporary,
+          s.ref,
+          s.ref2,
+          s.ref3,
+          s.flags,
+          s.rawJson,
+        ],
+        12
+      );
+
+      if (cpSerial || cpSanad) {
+        await client.query(
+          `INSERT INTO saman_sync_checkpoints
+             (source, installation_id, branch_id, period_id, entity_type, last_sanad_code, last_radif_serial, last_batch_id, rows_processed, updated_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,NOW())
+           ON CONFLICT (installation_id, branch_id, period_id, entity_type)
+           DO UPDATE SET last_sanad_code = EXCLUDED.last_sanad_code,
+                         last_radif_serial = EXCLUDED.last_radif_serial,
+                         last_batch_id = EXCLUDED.last_batch_id,
+                         rows_processed = saman_sync_checkpoints.rows_processed + EXCLUDED.rows_processed,
+                         updated_at = NOW()`,
+          [SAMAN_SOURCE_ID, installationId, branchId, periodId, cpEntity, cpSanad, cpSerial, batchId, radifList.length]
+        );
+      }
+
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      throw err;
+    } finally {
+      client.release();
+    }
+
+    if (ctx.primaryPool) {
+      await ctx.primaryPool.query(
+        `UPDATE saman_agents
+         SET last_sync_success_at = NOW(),
+             last_sync_error = NULL,
+             updated_at = NOW()
+         WHERE installation_id = $1`,
+        [installationId]
+      );
+    }
+  } else {
+    for (const k of kolRows) {
+      const idx = localStore.rawKol.findIndex(
+        (x) => x.branchId === branchId && x.installationId === installationId && x.kolCode === k.kolCode
+      );
+      const rec = { branchId, installationId, kolCode: k.kolCode, goroohCode: k.goroohCode, title: k.title, syncedAt: nowIso };
+      if (idx >= 0) localStore.rawKol[idx] = rec;
+      else localStore.rawKol.push(rec);
+    }
+    for (const m of moinRows) {
+      const idx = localStore.rawMoin.findIndex(
+        (x) =>
+          x.branchId === branchId &&
+          x.installationId === installationId &&
+          x.kolCode === m.kolCode &&
+          x.moinCode === m.moinCode
+      );
+      const rec = {
+        branchId,
+        installationId,
+        kolCode: m.kolCode,
+        moinCode: m.moinCode,
+        goroohCode: m.goroohCode,
+        title: m.title,
+        syncedAt: nowIso,
+      };
+      if (idx >= 0) localStore.rawMoin[idx] = rec;
+      else localStore.rawMoin.push(rec);
+    }
+    for (const t of tafsiliRows) {
+      const idx = localStore.rawTafsili.findIndex(
+        (x) => x.branchId === branchId && x.installationId === installationId && x.tafsiliId === t.tafsiliId
+      );
+      const rec = {
+        branchId,
+        installationId,
+        tafsiliId: t.tafsiliId,
+        tafsiliCode: t.tafsiliCode,
+        title: t.title,
+        kolCode: t.kolCode,
+        moinCode: t.moinCode,
+        goroohCode: t.goroohCode,
+        syncedAt: nowIso,
+      };
+      if (idx >= 0) localStore.rawTafsili[idx] = rec;
+      else localStore.rawTafsili.push(rec);
+    }
+    for (const p of personelRows) {
+      const idx = localStore.rawPersonel.findIndex(
+        (x) => x.branchId === branchId && x.installationId === installationId && x.personelId === p.personelId
+      );
+      const rec = {
+        branchId,
+        installationId,
+        personelId: p.personelId,
+        personelCode: p.personelCode,
+        fullName: p.fullName,
+        nationalCode: p.nationalCode,
+        mobile: p.mobile,
+        positionTitle: p.positionTitle,
+        department: p.department,
+        isActive: p.isActive,
+        syncedAt: nowIso,
+        rawPayload: p.rawPayloadObj,
+      };
+      if (idx >= 0) localStore.rawPersonel[idx] = rec;
+      else localStore.rawPersonel.push(rec);
+    }
+    for (const r of radifRows) {
+      const idx = localStore.rawRadif.findIndex(
         (x) =>
           x.branchId === branchId &&
           x.periodId === periodId &&
           x.installationId === installationId &&
-          x.sanadCode === sanadCode
+          x.radifSerial === r.radifSerial
       );
       const rec = {
         branchId,
         periodId,
         installationId,
-        sanadCode,
-        sanadNumber,
-        temporaryRaw,
-        isTemporary,
-        ref,
-        ref2,
-        ref3,
-        flags,
+        radifSerial: r.radifSerial,
+        rowOrder: r.rowOrder,
+        sanadCode: r.sanadCode,
+        radifId: r.radifId,
+        goroohCode: r.goroohCode,
+        kolCode: r.kolCode,
+        moinCode: r.moinCode,
+        sharh: r.sharh,
+        qtyCount: r.qtyCount,
+        unitRaw: r.unitRaw,
+        rtypeRaw: r.rtypeRaw,
+        sumRial: r.sumRial,
+        dateRaw: r.dateRaw,
+        dateJalali: r.dateJalali,
+        rateRial: r.rateRial,
+        syncedAt: nowIso,
+      };
+      if (idx >= 0) localStore.rawRadif[idx] = rec;
+      else localStore.rawRadif.push(rec);
+    }
+    for (const s of sanadRows) {
+      const idx = localStore.rawSanad.findIndex(
+        (x) =>
+          x.branchId === branchId &&
+          x.periodId === periodId &&
+          x.installationId === installationId &&
+          x.sanadCode === s.sanadCode
+      );
+      const rec = {
+        branchId,
+        periodId,
+        installationId,
+        sanadCode: s.sanadCode,
+        sanadNumber: s.sanadNumber,
+        temporaryRaw: s.temporaryRaw,
+        isTemporary: s.isTemporary,
+        ref: s.ref,
+        ref2: s.ref2,
+        ref3: s.ref3,
+        flags: s.flags,
         syncedAt: nowIso,
       };
       if (idx >= 0) localStore.rawSanad[idx] = rec;
       else localStore.rawSanad.push(rec);
     }
-    summary.sanadUpserted++;
-  }
-
-  // 7. Save checkpoint for `ledger_radif`
-  const cpEntity = clampStr(payload.checkpoint?.entityType || 'ledger_radif', 48);
-  const cpSerial = payload.checkpoint?.lastRadifSerial || lastRadifSerialSeen;
-  const cpSanad = payload.checkpoint?.lastSanadCode || lastSanadCodeSeen;
-  if (cpSerial || cpSanad) {
-    if (ctx.pg && ctx.branchPool) {
-      await ctx.branchPool.query(
-        `INSERT INTO saman_sync_checkpoints
-           (source, installation_id, branch_id, period_id, entity_type, last_sanad_code, last_radif_serial, last_batch_id, rows_processed, updated_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,NOW())
-         ON CONFLICT (installation_id, branch_id, period_id, entity_type)
-         DO UPDATE SET last_sanad_code = EXCLUDED.last_sanad_code,
-                       last_radif_serial = EXCLUDED.last_radif_serial,
-                       last_batch_id = EXCLUDED.last_batch_id,
-                       rows_processed = saman_sync_checkpoints.rows_processed + EXCLUDED.rows_processed,
-                       updated_at = NOW()`,
-        [SAMAN_SOURCE_ID, installationId, branchId, periodId, cpEntity, cpSanad, cpSerial, batchId, radifList.length]
-      );
-    } else {
+    if (cpSerial || cpSanad) {
       const idx = localStore.checkpoints.findIndex(
         (c) =>
           c.installationId === installationId &&
@@ -6335,7 +6564,20 @@ export async function ingestSamanLedgerBatch(
       if (idx >= 0) localStore.checkpoints[idx] = cpRow;
       else localStore.checkpoints.push(cpRow);
     }
+    const foundAgent = localStore.agents.find((a) => a.installationId === installationId);
+    if (foundAgent) {
+      foundAgent.lastSyncSuccessAt = nowIso;
+      foundAgent.lastSyncError = null;
+      foundAgent.updatedAt = nowIso;
+    }
   }
+
+  summary.kolUpserted = kolRows.length;
+  summary.moinUpserted = moinRows.length;
+  summary.tafsiliUpserted = tafsiliRows.length;
+  summary.personelUpserted = personelRows.length;
+  summary.radifUpserted = radifRows.length;
+  summary.sanadUpserted = sanadRows.length;
 
   await logSamanAudit({
     installationId,
@@ -6562,7 +6804,7 @@ export async function listSamanAccountingDocuments(params: {
     hintFa = `در دوره مالی انتخاب‌شده سندی یافت نشد، اما ${otherPeriodsCount.toLocaleString('fa-IR')} سند در سایر دوره‌های این شعبه موجود است. برای مشاهده، گزینه «همه دوره‌ها» را فعال کنید.`;
   } else if (sanadRows.length === 0) {
     hintFa =
-      'هنوز سندی در جداول خام سامان (sanad/radif) همگام‌سازی نشده است. از تب «اتصال و کنترل سرویس» سرویس ویندوزی نسخه ۱.۴.۰ را همگام‌سازی کنید.';
+      'هنوز سندی در جداول خام سامان (sanad/radif) همگام‌سازی نشده است. از تب «اتصال و کنترل سرویس» سرویس ویندوزی نسخه ۱.۴.۱ را همگام‌سازی کنید.';
   }
 
   const sanadByCode = new Map<string, SanadRec>();
@@ -7044,7 +7286,7 @@ export async function getSamanAccountTreeReport(params: {
 
     if (rawTafsiliTotal === 0) {
       hintFa =
-        'هنوز هیچ ردیفی از جداول kol، moin و tafsili از سرویس ویندوزی سامان به سرور ارسال نشده است. لطفاً سرویس ویندوزی سامان را به نسخه ۱.۴.۰ بروزرسانی کرده و یک نوبت همگام‌سازی اجرا کنید.';
+        'هنوز هیچ ردیفی از جداول kol، moin و tafsili از سرویس ویندوزی سامان به سرور ارسال نشده است. لطفاً سرویس ویندوزی سامان را به نسخه ۱.۴.۱ بروزرسانی کرده و یک نوبت همگام‌سازی اجرا کنید.';
     }
   } else {
     const rKols = localStore.rawKol.filter((x) => x.branchId === ctx.resolvedBranchId);

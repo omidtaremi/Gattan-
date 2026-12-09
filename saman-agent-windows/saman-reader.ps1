@@ -27,7 +27,9 @@ param(
 
   [string]$SyncStartDate = '',
 
-  [switch]$IncludeReferenceTables
+  [switch]$IncludeReferenceTables,
+
+  [switch]$OnlyReferenceTables
 )
 
 $ErrorActionPreference = 'Stop'
@@ -125,12 +127,14 @@ function Get-TableColumnMeta([System.Data.OleDb.OleDbConnection]$conn, [string]$
       $dt = 0
       try { $dt = [int]$row['DATA_TYPE'] } catch { $dt = 0 }
       $isText = ($dt -in @(129, 130, 200, 201, 202, 203))
+      $isBinary = ($dt -in @(128, 204, 205))
       $normKey = Normalize-IdentKey $colName
       if (-not $meta.ContainsKey($normKey)) {
         $meta[$normKey] = @{
           actualName = $colName
           dataType = $dt
           isText = $isText
+          isBinary = $isBinary
         }
       }
     }
@@ -145,7 +149,9 @@ function Get-TableColumns([System.Data.OleDb.OleDbConnection]$conn, [string]$tab
   $meta = Get-TableColumnMeta $conn $tableName
   $cols = @()
   foreach ($v in $meta.Values) {
-    $cols += [string]$v.actualName
+    if (-not $v.isBinary) {
+      $cols += [string]$v.actualName
+    }
   }
   return $cols
 }
@@ -215,6 +221,8 @@ function Read-QueryRows([System.Data.OleDb.OleDbConnection]$conn, [string]$sql) 
         $colName = $reader.GetName($i)
         $val = $reader.GetValue($i)
         if ($val -is [System.DBNull]) {
+          $item[$colName] = $null
+        } elseif ($val -is [byte[]]) {
           $item[$colName] = $null
         } elseif ($val -is [DateTime]) {
           $item[$colName] = $val.ToString('yyyy-MM-ddTHH:mm:ss')
@@ -636,6 +644,27 @@ try {
       }
     }
 
+    if ($OnlyReferenceTables) {
+      Write-JsonResult @{
+        ok = $true
+        mode = 'export-ledger'
+        referenceOnly = $true
+        bitness = $bitness
+        provider = $usedProvider
+        syncStartDate = $SyncStartDate
+        lastRadifSerial = $LastRadifSerial
+        hasMore = $false
+        kol = $kolRows.ToArray()
+        moin = $moinRows.ToArray()
+        tafsili = $tafsiliLedgerRows.ToArray()
+        personel = $personelRows.ToArray()
+        sanad = @()
+        radif = @()
+        refReadErrors = $refReadErrors
+      }
+      exit 0
+    }
+
     $ledgerWhereParts = @()
     $serialExpr = if ($serialIsText) { "VAL($serialIdent)" } else { $serialIdent }
     if ($LastRadifSerial -and ($LastRadifSerial -match '^\d+$')) {
@@ -936,6 +965,15 @@ try {
     inventory = $inventoryRows
     units = $unitRows
   }
+} catch {
+  Write-JsonResult @{
+    ok = $false
+    errorCode = 'READER_QUERY_ERROR'
+    bitness = $bitness
+    provider = $usedProvider
+    error = "خطا هنگام خواندن جداول فایل .sda: $($_.Exception.Message)"
+  }
+  exit 6
 } finally {
   if ($null -ne $conn) {
     $conn.Close()
