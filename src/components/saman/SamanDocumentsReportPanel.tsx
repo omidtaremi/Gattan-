@@ -1,0 +1,583 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * گزارش اسناد حسابداری سامان (فقط اسناد دائم `temporary = 0`) + مودال جزئیات ردیف‌های سند (`radif`)
+ */
+
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Download,
+  Eye,
+  FileText,
+  RefreshCw,
+  Search,
+  XCircle,
+} from 'lucide-react';
+import { ErpButton, KpiStrip, UnifiedModal } from '../ui/UnifiedErpUi';
+import { useErpFeedback } from '../ui/ToastContext';
+import { toPersianDigits } from '../../utils/persianUtils';
+import {
+  fetchSamanLedgerDocumentDetail,
+  fetchSamanLedgerDocuments,
+} from '../../services/samanService';
+import {
+  SAMAN_REF_CATEGORY_META,
+  type SamanLedgerDocumentDetail,
+  type SamanLedgerDocumentsReportResponse,
+  type SamanRefCategory,
+} from '../../shared/samanAccounting';
+
+interface SamanDocumentsReportPanelProps {
+  activeBranchId: string;
+  activePeriodId: string;
+}
+
+const REF_CATEGORIES: Array<{ id: SamanRefCategory | 'all'; label: string; hint?: string }> = [
+  { id: 'all', label: 'همه اسناد دائم' },
+  { id: 'sale', label: 'فروش', hint: '-ف' },
+  { id: 'purchase', label: 'خرید', hint: '-خ' },
+  { id: 'purchase_return', label: 'برگشت از خرید', hint: 'ب خ-' },
+  { id: 'sale_return', label: 'برگشت از فروش', hint: 'ب ف-' },
+  { id: 'payroll', label: 'سند حقوق', hint: 'پ_' },
+  { id: 'other', label: 'سایر اسناد' },
+];
+
+const CATEGORY_BADGE_CLASS: Record<SamanRefCategory, string> = {
+  sale: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30',
+  purchase: 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/30',
+  purchase_return: 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/35',
+  sale_return: 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30',
+  payroll: 'bg-violet-500/15 text-violet-700 dark:text-violet-300 border-violet-500/30',
+  other: 'bg-slate-500/15 text-slate-700 dark:text-slate-300 border-slate-500/30',
+};
+
+function formatRial(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return '—';
+  const sign = value < 0 ? '-' : '';
+  return `${sign}${toPersianDigits(Math.round(Math.abs(value)).toLocaleString('en-US'))}`;
+}
+
+function downloadCsv(filename: string, headers: string[], rows: Array<Array<string | number | null | undefined>>) {
+  const esc = (v: string | number | null | undefined) => {
+    const s = v === null || v === undefined ? '' : String(v);
+    return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  const lines = [headers.map(esc).join(','), ...rows.map((r) => r.map(esc).join(','))];
+  const blob = new Blob(['\uFEFF' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  try {
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  } finally {
+    setTimeout(() => URL.revokeObjectURL(url), 3000);
+  }
+}
+
+export const SamanDocumentsReportPanel: React.FC<SamanDocumentsReportPanelProps> = ({
+  activeBranchId,
+  activePeriodId,
+}) => {
+  const feedback = useErpFeedback();
+  const [loading, setLoading] = useState(false);
+  const [data, setData] = useState<SamanLedgerDocumentsReportResponse | null>(null);
+  const [refCategory, setRefCategory] = useState<SamanRefCategory | 'all'>('all');
+  const [balanceStatus, setBalanceStatus] = useState<'all' | 'balanced' | 'error'>('all');
+  const [dateFrom, setDateFrom] = useState('');
+  const [dateTo, setDateTo] = useState('');
+  const [search, setSearch] = useState('');
+
+  const [detailLoading, setDetailLoading] = useState(false);
+  const [selectedDoc, setSelectedDoc] = useState<SamanLedgerDocumentDetail | null>(null);
+  const [modalOpen, setModalOpen] = useState(false);
+
+  const loadDocuments = useCallback(async () => {
+    setLoading(true);
+    try {
+      const res = await fetchSamanLedgerDocuments(
+        {
+          periodId: activePeriodId,
+          refCategory,
+          balanceStatus,
+          dateFrom: dateFrom.trim() || undefined,
+          dateTo: dateTo.trim() || undefined,
+          search: search.trim() || undefined,
+          limit: 1000,
+        },
+        activeBranchId
+      );
+      setData(res);
+    } catch (err: any) {
+      feedback.error(err?.message || 'خطا در دریافت گزارش اسناد حسابداری سامان.');
+    } finally {
+      setLoading(false);
+    }
+  }, [activeBranchId, activePeriodId, refCategory, balanceStatus, dateFrom, dateTo, search, feedback]);
+
+  useEffect(() => {
+    void loadDocuments();
+  }, [loadDocuments]);
+
+  const handleOpenDocument = async (sanadCode: string) => {
+    setModalOpen(true);
+    setDetailLoading(true);
+    setSelectedDoc(null);
+    try {
+      const detail = await fetchSamanLedgerDocumentDetail(sanadCode, activePeriodId, activeBranchId);
+      setSelectedDoc(detail);
+    } catch (err: any) {
+      feedback.error(err?.message || 'خطا در بارگذاری ردیف‌های سند.');
+      setModalOpen(false);
+    } finally {
+      setDetailLoading(false);
+    }
+  };
+
+  const handleExportCsv = () => {
+    const docs = data?.documents || [];
+    if (docs.length === 0) {
+      feedback.warning('سندی برای خروجی وجود ندارد.');
+      return;
+    }
+    downloadCsv(
+      `saman-documents-${activeBranchId}-${activePeriodId || 'all'}.csv`,
+      ['شماره سند', 'وضعیت سند', 'تاریخ سند', 'دسته‌بندی مرجع', 'مرجع خام', 'تعداد ردیف', 'جمع بدهکار (ریال)', 'جمع بستانکار (ریال)', 'وضعیت تراز', 'اختلاف (ریال)'],
+      docs.map((d) => [
+        d.sanadCode,
+        d.statusLabelFa,
+        d.docDateJalali || d.docDateRaw || '',
+        d.refCategoryLabelFa,
+        d.refRaw || '',
+        d.lineCount,
+        d.totalDebitRial,
+        d.totalCreditRial,
+        d.balanceLabelFa,
+        d.diffRial,
+      ])
+    );
+  };
+
+  const counts = data?.counts;
+  const docs = data?.documents || [];
+
+  return (
+    <div className="space-y-4">
+      <KpiStrip
+        items={[
+          {
+            label: 'اسناد دائم منتقل‌شده',
+            value: toPersianDigits(String(counts?.totalPermanent ?? 0)),
+            sublabel: counts?.temporaryHiddenCount
+              ? `${toPersianDigits(String(counts.temporaryHiddenCount))} سند موقت مخفی`
+              : 'فقط اسناد دائم',
+            tone: 'info',
+          },
+          {
+            label: 'اسناد تراز',
+            value: toPersianDigits(String(counts?.balancedCount ?? 0)),
+            tone: 'success',
+          },
+          {
+            label: 'اسناد دارای خطای تراز',
+            value: toPersianDigits(String(counts?.unbalancedCount ?? 0)),
+            tone: (counts?.unbalancedCount || 0) > 0 ? 'danger' : 'default',
+          },
+          {
+            label: 'جمع بدهکار فیلترشده',
+            value: formatRial(data?.totals.totalDebitRial ?? 0),
+            sublabel: `بستانکار: ${formatRial(data?.totals.totalCreditRial ?? 0)}`,
+            tone: 'default',
+            isAmount: true,
+          },
+        ]}
+      />
+
+      {/* Category Breakdown Bar */}
+      <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-sm font-black text-slate-900 dark:text-slate-100">
+              تفکیک اسناد حسابداری سامان بر اساس مرجع (ref)
+            </h3>
+            <p className="text-[11px] text-slate-500 mt-0.5">
+              فقط اسناد دائم نمایش داده می‌شوند · تاریخ هر سند از اولین ردیف مرتبط در جدول radif استخراج شده است · برای مشاهده ردیف‌های سند کلیک کنید.
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <ErpButton variant="secondary" size="sm" onClick={handleExportCsv}>
+              <Download className="w-3.5 h-3.5" />
+              خروجی CSV
+            </ErpButton>
+            <ErpButton variant="secondary" size="sm" onClick={() => void loadDocuments()} disabled={loading}>
+              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+              بروزرسانی
+            </ErpButton>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap gap-1.5">
+          {REF_CATEGORIES.map((cat) => {
+            const countVal =
+              cat.id === 'all' ? counts?.totalPermanent ?? 0 : counts?.byCategory?.[cat.id] ?? 0;
+            const active = refCategory === cat.id;
+            return (
+              <button
+                key={cat.id}
+                type="button"
+                onClick={() => setRefCategory(cat.id)}
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-colors flex items-center gap-1.5 ${
+                  active
+                    ? 'bg-emerald-600 text-white border-emerald-600 shadow-sm'
+                    : 'bg-slate-50 dark:bg-slate-800/70 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                }`}
+              >
+                <span>{cat.label}</span>
+                {cat.hint && (
+                  <span className={`text-[10px] font-mono ${active ? 'text-emerald-100' : 'text-slate-400'}`}>
+                    ({cat.hint})
+                  </span>
+                )}
+                <span
+                  className={`px-1.5 py-0.5 rounded-md text-[10px] tabular-nums ${
+                    active ? 'bg-white/20 text-white' : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  {toPersianDigits(String(countVal))}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Search & Date Filters */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5 pt-1">
+          <div className="lg:col-span-2 relative">
+            <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="جستجو بر اساس شماره سند، مرجع، تاریخ..."
+              className="w-full pr-9 pl-3 py-2 text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+            />
+          </div>
+          <input
+            type="text"
+            dir="ltr"
+            value={dateFrom}
+            onChange={(e) => setDateFrom(e.target.value)}
+            placeholder="از تاریخ (1404/01/01)"
+            className="px-3 py-2 text-xs font-mono text-left rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+          />
+          <input
+            type="text"
+            dir="ltr"
+            value={dateTo}
+            onChange={(e) => setDateTo(e.target.value)}
+            placeholder="تا تاریخ (1404/12/29)"
+            className="px-3 py-2 text-xs font-mono text-left rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+          />
+          <select
+            value={balanceStatus}
+            onChange={(e) => setBalanceStatus(e.target.value as 'all' | 'balanced' | 'error')}
+            className="px-3 py-2 text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+          >
+            <option value="all">همه وضعیت‌های تراز</option>
+            <option value="balanced">فقط اسناد تراز</option>
+            <option value="error">فقط اسناد خطادار (عدم تراز)</option>
+          </select>
+        </div>
+      </div>
+
+      {/* Documents Table */}
+      <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden">
+        <div className="overflow-x-auto">
+          <table className="w-full text-xs">
+            <thead>
+              <tr className="bg-slate-50 dark:bg-slate-800/70 text-slate-600 dark:text-slate-300 border-b border-slate-200 dark:border-slate-800">
+                <th className="py-2.5 px-3 text-right font-black">شماره سند</th>
+                <th className="py-2.5 px-3 text-right font-black">وضعیت</th>
+                <th className="py-2.5 px-3 text-right font-black">تاریخ سند</th>
+                <th className="py-2.5 px-3 text-right font-black">نوع مرجع</th>
+                <th className="py-2.5 px-3 text-right font-black">مرجع (ref)</th>
+                <th className="py-2.5 px-3 text-center font-black">ردیف‌ها</th>
+                <th className="py-2.5 px-3 text-left font-black">جمع بدهکار (ریال)</th>
+                <th className="py-2.5 px-3 text-left font-black">جمع بستانکار (ریال)</th>
+                <th className="py-2.5 px-3 text-center font-black">وضعیت تراز</th>
+                <th className="py-2.5 px-3 text-center font-black">مشاهده</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
+              {loading && docs.length === 0 ? (
+                <tr>
+                  <td colSpan={10} className="py-10 text-center text-slate-400">
+                    در حال بارگذاری اسناد حسابداری سامان...
+                  </td>
+                </tr>
+              ) : docs.length === 0 ? (
+                <tr>
+                  <td colSpan={10} className="py-10 text-center text-slate-400">
+                    سند دائمی با این فیلتر یافت نشد. مطمئن شوید ویندوز سرویس سامان نسخه جدید همگام‌سازی جداول را اجرا کرده است.
+                  </td>
+                </tr>
+              ) : (
+                docs.map((doc) => (
+                  <tr
+                    key={doc.sanadCode}
+                    onClick={() => void handleOpenDocument(doc.sanadCode)}
+                    className="cursor-pointer hover:bg-emerald-50/50 dark:hover:bg-emerald-950/20 transition-colors"
+                  >
+                    <td className="py-2.5 px-3 font-mono font-black text-slate-900 dark:text-slate-100">
+                      {toPersianDigits(doc.sanadCode)}
+                    </td>
+                    <td className="py-2.5 px-3">
+                      <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25">
+                        {doc.statusLabelFa}
+                      </span>
+                    </td>
+                    <td className="py-2.5 px-3 font-mono text-slate-700 dark:text-slate-300">
+                      {doc.docDateJalali ? toPersianDigits(doc.docDateJalali) : doc.docDateRaw || '—'}
+                    </td>
+                    <td className="py-2.5 px-3">
+                      <span
+                        className={`inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-bold border ${
+                          CATEGORY_BADGE_CLASS[doc.refCategory]
+                        }`}
+                      >
+                        {doc.refCategoryLabelFa}
+                      </span>
+                    </td>
+                    <td className="py-2.5 px-3 font-mono text-slate-700 dark:text-slate-200">
+                      {doc.refRaw ? toPersianDigits(doc.refRaw) : '—'}
+                    </td>
+                    <td className="py-2.5 px-3 text-center tabular-nums text-slate-600 dark:text-slate-300">
+                      {toPersianDigits(String(doc.lineCount))}
+                    </td>
+                    <td className="py-2.5 px-3 text-left font-mono tabular-nums text-slate-800 dark:text-slate-100">
+                      {formatRial(doc.totalDebitRial)}
+                    </td>
+                    <td className="py-2.5 px-3 text-left font-mono tabular-nums text-slate-800 dark:text-slate-100">
+                      {formatRial(doc.totalCreditRial)}
+                    </td>
+                    <td className="py-2.5 px-3 text-center">
+                      {doc.isBalanced ? (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30">
+                          <CheckCircle2 className="w-3 h-3" />
+                          تراز
+                        </span>
+                      ) : (
+                        <span
+                          title={`اختلاف: ${formatRial(doc.diffRial)} ریال`}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-500/35"
+                        >
+                          <XCircle className="w-3 h-3" />
+                          خطا ({formatRial(Math.abs(doc.diffRial))})
+                        </span>
+                      )}
+                    </td>
+                    <td className="py-2.5 px-3 text-center">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleOpenDocument(doc.sanadCode);
+                        }}
+                        className="p-1.5 rounded-lg text-slate-500 hover:text-emerald-600 hover:bg-emerald-500/10"
+                        title="مشاهده ردیف‌های سند"
+                      >
+                        <Eye className="w-4 h-4" />
+                      </button>
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* Document Detail Modal */}
+      <UnifiedModal
+        open={modalOpen}
+        onClose={() => setModalOpen(false)}
+        title={
+          selectedDoc
+            ? `برگه سند حسابداری سامان · شماره ${toPersianDigits(selectedDoc.sanadCode)}`
+            : 'در حال بارگذاری سند حسابداری...'
+        }
+        subtitle={
+          selectedDoc
+            ? `${selectedDoc.refCategoryLabelFa}${selectedDoc.refRaw ? ` (${toPersianDigits(selectedDoc.refRaw)})` : ''} · تاریخ ${
+                selectedDoc.docDateJalali ? toPersianDigits(selectedDoc.docDateJalali) : selectedDoc.docDateRaw || '—'
+              }`
+            : ''
+        }
+        icon={<FileText className="w-5 h-5" />}
+        maxWidthClass="max-w-5xl"
+      >
+        {detailLoading ? (
+          <div className="py-12 text-center text-xs text-slate-400">در حال بارگذاری ردیف‌های سند...</div>
+        ) : !selectedDoc ? (
+          <div className="py-12 text-center text-xs text-rose-500">اطلاعات سند یافت نشد.</div>
+        ) : (
+          <div className="space-y-4 text-xs">
+            {/* Top Header Info */}
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                <div className="text-[10px] text-slate-500">شماره سند (sanad.code)</div>
+                <div className="font-mono font-black text-sm mt-0.5 text-slate-900 dark:text-slate-100">
+                  {toPersianDigits(selectedDoc.sanadCode)}
+                </div>
+              </div>
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                <div className="text-[10px] text-slate-500">وضعیت سند</div>
+                <div className="font-black mt-0.5 text-emerald-700 dark:text-emerald-300">
+                  {selectedDoc.statusLabelFa}
+                </div>
+              </div>
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                <div className="text-[10px] text-slate-500">تاریخ سند (اولین radif)</div>
+                <div className="font-mono font-black mt-0.5 text-slate-900 dark:text-slate-100">
+                  {selectedDoc.docDateJalali ? toPersianDigits(selectedDoc.docDateJalali) : selectedDoc.docDateRaw || '—'}
+                </div>
+              </div>
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                <div className="text-[10px] text-slate-500">مرجع (sanad.ref)</div>
+                <div className="font-bold mt-0.5 flex items-center gap-1.5 flex-wrap">
+                  <span
+                    className={`px-1.5 py-0.5 rounded text-[10px] border ${
+                      CATEGORY_BADGE_CLASS[selectedDoc.refCategory]
+                    }`}
+                  >
+                    {SAMAN_REF_CATEGORY_META[selectedDoc.refCategory].labelFa}
+                  </span>
+                  <span className="font-mono text-slate-700 dark:text-slate-200">
+                    {selectedDoc.refRaw ? toPersianDigits(selectedDoc.refRaw) : '—'}
+                  </span>
+                </div>
+              </div>
+              <div
+                className={`p-3 rounded-xl border ${
+                  selectedDoc.isBalanced
+                    ? 'bg-emerald-50/70 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800/60'
+                    : 'bg-rose-50/70 dark:bg-rose-950/30 border-rose-200 dark:border-rose-800/60'
+                }`}
+              >
+                <div className="text-[10px] text-slate-500">وضعیت تراز سند</div>
+                <div
+                  className={`font-black mt-0.5 flex items-center gap-1 ${
+                    selectedDoc.isBalanced
+                      ? 'text-emerald-700 dark:text-emerald-300'
+                      : 'text-rose-700 dark:text-rose-300'
+                  }`}
+                >
+                  {selectedDoc.isBalanced ? (
+                    <>
+                      <CheckCircle2 className="w-3.5 h-3.5" />
+                      تراز
+                    </>
+                  ) : (
+                    <>
+                      <AlertTriangle className="w-3.5 h-3.5" />
+                      خطا (اختلاف {formatRial(Math.abs(selectedDoc.diffRial))} ریال)
+                    </>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* Bottom Lines Table (radif) */}
+            <div className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+              <div className="overflow-x-auto max-h-[55vh]">
+                <table className="w-full text-xs">
+                  <thead className="sticky top-0 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-b border-slate-200 dark:border-slate-700">
+                    <tr>
+                      <th className="py-2 px-2.5 text-center font-black">#</th>
+                      <th className="py-2 px-2.5 text-right font-black">کد حساب (radif.id)</th>
+                      <th className="py-2 px-2.5 text-right font-black">عنوان حساب (tafsili)</th>
+                      <th className="py-2 px-2.5 text-right font-black">شرح (sharh)</th>
+                      <th className="py-2 px-2.5 text-center font-black">مقدار</th>
+                      <th className="py-2 px-2.5 text-center font-black">واحد (خام)</th>
+                      <th className="py-2 px-2.5 text-left font-black">بدهکار (ریال)</th>
+                      <th className="py-2 px-2.5 text-left font-black">بستانکار (ریال)</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {selectedDoc.lines.map((line, idx) => (
+                      <tr key={line.radifSerial || idx} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                        <td className="py-2 px-2.5 text-center font-mono text-slate-400">
+                          {toPersianDigits(String(idx + 1))}
+                        </td>
+                        <td className="py-2 px-2.5 font-mono text-slate-700 dark:text-slate-300">
+                          <div>{line.radifId ? toPersianDigits(line.radifId) : '—'}</div>
+                          {(line.kolCode || line.moinCode) && (
+                            <div className="text-[10px] text-slate-400">
+                              کل {toPersianDigits(line.kolCode || '—')} / معین {toPersianDigits(line.moinCode || '—')}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-2 px-2.5 font-bold text-slate-900 dark:text-slate-100">
+                          {line.accountTitle}
+                        </td>
+                        <td className="py-2 px-2.5 text-slate-700 dark:text-slate-300 max-w-xs">
+                          {line.sharh || '—'}
+                        </td>
+                        <td className="py-2 px-2.5 text-center font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                          {line.qtyCount !== null && line.qtyCount !== undefined
+                            ? toPersianDigits(String(line.qtyCount))
+                            : '—'}
+                        </td>
+                        <td className="py-2 px-2.5 text-center font-mono text-slate-600 dark:text-slate-400">
+                          {line.unitRaw ? toPersianDigits(line.unitRaw) : '—'}
+                        </td>
+                        <td className="py-2 px-2.5 text-left font-mono tabular-nums font-bold text-emerald-700 dark:text-emerald-300">
+                          {formatRial(line.debitRial)}
+                        </td>
+                        <td className="py-2 px-2.5 text-left font-mono tabular-nums font-bold text-rose-700 dark:text-rose-300">
+                          {formatRial(line.creditRial)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                  <tfoot className="bg-slate-100 dark:bg-slate-800/90 border-t-2 border-slate-300 dark:border-slate-700 font-black">
+                    <tr>
+                      <td colSpan={6} className="py-2.5 px-3 text-right text-slate-800 dark:text-slate-100">
+                        جمع سند ({toPersianDigits(String(selectedDoc.lines.length))} ردیف) —{' '}
+                        <span
+                          className={
+                            selectedDoc.isBalanced
+                              ? 'text-emerald-700 dark:text-emerald-300'
+                              : 'text-rose-700 dark:text-rose-300'
+                          }
+                        >
+                          وضعیت: {selectedDoc.balanceLabelFa}
+                          {!selectedDoc.isBalanced
+                            ? ` (اختلاف: ${formatRial(Math.abs(selectedDoc.diffRial))} ریال)`
+                            : ''}
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-2.5 text-left font-mono tabular-nums text-emerald-800 dark:text-emerald-200">
+                        {formatRial(selectedDoc.totalDebitRial)}
+                      </td>
+                      <td className="py-2.5 px-2.5 text-left font-mono tabular-nums text-rose-800 dark:text-rose-200">
+                        {formatRial(selectedDoc.totalCreditRial)}
+                      </td>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+            </div>
+          </div>
+        )}
+      </UnifiedModal>
+    </div>
+  );
+};
+
+export default SamanDocumentsReportPanel;

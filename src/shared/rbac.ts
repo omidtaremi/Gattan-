@@ -218,6 +218,9 @@ export const SYSTEM_TABS: SystemTabDefinition[] = [
     label: 'مدیریت اطلاعات حسابداری Saman',
     subTabs: [
       { id: 'overview', label: 'وضعیت اتصال و کنترل سرویس' },
+      { id: 'documents', label: 'گزارش اسناد حسابداری' },
+      { id: 'account_tree', label: 'درخت سرفصل‌های سامان' },
+      { id: 'personel', label: 'گزارش پرسنل سامان' },
       { id: 'matching', label: 'صف تطبیق کالا، محصول و تأمین‌کننده' },
       { id: 'purchases', label: 'گزارش خرید مستقیم (۱۱۲ و ۱۱۴)' },
       { id: 'price_approval', label: 'پیش‌نمایش و تأیید قیمت خرید' },

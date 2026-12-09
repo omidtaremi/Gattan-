@@ -16,14 +16,18 @@ param(
   [Parameter(Mandatory = $true)]
   [string]$SdaPath,
 
-  [ValidateSet('test', 'export')]
+  [ValidateSet('test', 'export', 'export-ledger')]
   [string]$Mode = 'test',
 
   [string]$LastRadifSerial = '',
 
   [int]$MaxRadifRows = 800,
 
-  [string]$PreferredProvider = 'auto'
+  [string]$PreferredProvider = 'auto',
+
+  [string]$SyncStartDate = '',
+
+  [switch]$IncludeReferenceTables
 )
 
 $ErrorActionPreference = 'Stop'
@@ -321,6 +325,55 @@ function Normalize-UnitRow($r) {
   }
 }
 
+function Normalize-KolRow($r) {
+  return [ordered]@{
+    code   = Pick-RowValue $r @('Code', 'Kol', 'code', 'kol', 'id', 'ID', 'کد', 'کل')
+    gorooh = Pick-RowValue $r @('Gorooh', 'gorooh', 'Group', 'گروه')
+    name   = Pick-RowValue $r @('Name', 'name', 'Title', 'title', 'Sharh', 'sharh', 'نام', 'عنوان', 'شرح')
+  }
+}
+
+function Normalize-MoinRow($r) {
+  return [ordered]@{
+    kol    = Pick-RowValue $r @('Kol', 'kol', 'KolCode', 'کل', 'کد کل')
+    code   = Pick-RowValue $r @('Code', 'Moin', 'code', 'moin', 'MoinCode', 'کد', 'معین', 'کد معین')
+    gorooh = Pick-RowValue $r @('Gorooh', 'gorooh', 'Group', 'گروه')
+    name   = Pick-RowValue $r @('Name', 'name', 'Title', 'title', 'Sharh', 'sharh', 'نام', 'عنوان', 'شرح')
+  }
+}
+
+function Normalize-TafsiliLedgerRow($r) {
+  return [ordered]@{
+    id     = Pick-RowValue $r @('id', 'ID', 'Id')
+    code   = Pick-RowValue $r @('code', 'Code', 'کد')
+    name   = Pick-RowValue $r @('name', 'Name', 'Title', 'title', 'Sharh', 'sharh', 'نام', 'عنوان')
+    kol    = Pick-RowValue $r @('Kol', 'kol', 'KolCode', 'کل')
+    moin   = Pick-RowValue $r @('Moin', 'moin', 'MoinCode', 'معین')
+    gorooh = Pick-RowValue $r @('Gorooh', 'gorooh', 'گروه')
+  }
+}
+
+function Normalize-PersonelRow($r) {
+  $fn = [string](Pick-RowValue $r @('FName', 'FirstName', 'Fname', 'نام'))
+  $ln = [string](Pick-RowValue $r @('LName', 'LastName', 'Lname', 'Family', 'نام خانوادگی'))
+  $full = [string](Pick-RowValue $r @('FullName', 'Name', 'name', 'Title', 'نام و نام خانوادگی'))
+  if (-not $full.Trim()) {
+    $full = ($fn.Trim() + ' ' + $ln.Trim()).Trim()
+  }
+  return [ordered]@{
+    id            = Pick-RowValue $r @('id', 'ID', 'Id', 'Code', 'code', 'PerCode', 'PersonCode', 'PersonalCode', 'کد', 'کد پرسنلی')
+    code          = Pick-RowValue $r @('Code', 'code', 'PerCode', 'PersonCode', 'PersonalCode', 'کد', 'کد پرسنلی')
+    fullName      = $full
+    firstName     = $fn
+    lastName      = $ln
+    nationalCode  = Pick-RowValue $r @('NationalCode', 'CodeMeli', 'MeliCode', 'ShMeli', 'Melli', 'کد ملی', 'کدملی')
+    mobile        = Pick-RowValue $r @('Mobile', 'Tel', 'Phone', 'Cell', 'موبایل', 'تلفن', 'همراه')
+    positionTitle = Pick-RowValue $r @('Job', 'Post', 'Position', 'Semat', 'Role', 'سمت', 'شغل')
+    department    = Pick-RowValue $r @('Department', 'Unit', 'Vahed', 'Section', 'واحد', 'بخش')
+    isActive      = Pick-RowValue $r @('Active', 'IsActive', 'Status', 'فعال', 'وضعیت')
+  }
+}
+
 function Build-InList([bool]$isText, [string[]]$values) {
   $parts = @()
   foreach ($v in $values) {
@@ -403,11 +456,14 @@ try {
   $sanadCols = @('Code', 'number', 'temporary', 'ref', 'flags', 'ref2', 'ref3')
   $radifCols = @('Serial', 'Code', 'Gorooh', 'Kol', 'Moin', 'Id', 'Sum', 'Date', 'Sharh', 'Rate', 'Count', 'Rtype', 'Unit', 'Anbar', 'Link', 'Cref', 'Cpre', 'Cnext', 'Count1', 'Unit1', 'T2', 'T3', 'Sum2')
   $invCols = @('Code', 'قيمت_خريد', 'في', 'آخرين_في', 'واحد', 'واحد2', 'وزن خالص', 'Foroosh', 'شمارش')
-  $tafsiliCols = @('id', 'code', 'name', 'Code', 'Name', 'Title', 'Sharh', 'نام', 'کد', 'عنوان')
+  $tafsiliCols = @('id', 'code', 'name', 'Code', 'Name', 'Title', 'Sharh', 'Kol', 'kol', 'Moin', 'moin', 'Gorooh', 'gorooh', 'نام', 'کد', 'عنوان', 'کل', 'معین', 'گروه')
+  $kolCols = @('Code', 'Kol', 'code', 'kol', 'id', 'ID', 'Gorooh', 'gorooh', 'Group', 'Name', 'name', 'Title', 'title', 'Sharh', 'sharh', 'کد', 'کل', 'گروه', 'نام', 'عنوان', 'شرح')
+  $moinCols = @('Kol', 'kol', 'KolCode', 'Code', 'Moin', 'code', 'moin', 'MoinCode', 'Gorooh', 'gorooh', 'Group', 'Name', 'name', 'Title', 'title', 'Sharh', 'sharh', 'کد', 'کل', 'کد کل', 'معین', 'کد معین', 'گروه', 'نام', 'عنوان', 'شرح')
+  $personelCols = @('id', 'ID', 'Id', 'Code', 'code', 'PerCode', 'PersonCode', 'PersonalCode', 'Name', 'name', 'FName', 'FirstName', 'Fname', 'LName', 'LastName', 'Lname', 'Family', 'FullName', 'Title', 'NationalCode', 'CodeMeli', 'MeliCode', 'ShMeli', 'Melli', 'Mobile', 'Tel', 'Phone', 'Cell', 'Job', 'Post', 'Position', 'Semat', 'Role', 'Department', 'Unit', 'Vahed', 'Section', 'Active', 'IsActive', 'Status', 'نام', 'نام خانوادگی', 'نام و نام خانوادگی', 'کد', 'کد پرسنلی', 'کد ملی', 'کدملی', 'موبایل', 'تلفن', 'همراه', 'سمت', 'شغل', 'واحد', 'بخش', 'فعال', 'وضعیت')
   $unitsCols = @('type', 'Title', 'value')
 
   $detectedTables = @{}
-  foreach ($tbl in @('sanad', 'radif', 'Inventory', 'tafsili', 'Units')) {
+  foreach ($tbl in @('sanad', 'radif', 'Inventory', 'tafsili', 'Units', 'kol', 'moin', 'personel')) {
     $c = Get-TableColumns $conn $tbl
     $detectedTables[$tbl] = $c.Count
   }
@@ -508,6 +564,142 @@ try {
         gorooh13Count = $cntReceivable13
         samplePurchaseSanadRefs = $samplePurchaseRefs
       }
+    }
+    exit 0
+  }
+
+  if ($Mode -eq 'export-ledger') {
+    # FULL LEDGER EXPORT MODE:
+    # Reads kol, moin, tafsili, personel (when requested) and ALL sanad/radif rows (including production)
+    # incrementally from SyncStartDate onward. Strictly read-only & whitelisted columns only.
+    $kolRows = @()
+    $moinRows = @()
+    $tafsiliLedgerRows = @()
+    $personelRows = @()
+
+    if ($IncludeReferenceTables) {
+      try {
+        $kSql = Build-WhitelistedSelect $conn 'kol' $kolCols
+        if ($kSql) {
+          foreach ($kr in (Read-QueryRows $conn $kSql)) {
+            $kolRows += (Normalize-KolRow $kr)
+          }
+        }
+      } catch { }
+
+      try {
+        $mSql = Build-WhitelistedSelect $conn 'moin' $moinCols
+        if ($mSql) {
+          foreach ($mr in (Read-QueryRows $conn $mSql)) {
+            $moinRows += (Normalize-MoinRow $mr)
+          }
+        }
+      } catch { }
+
+      try {
+        $tfSql = Build-WhitelistedSelect $conn 'tafsili' $tafsiliCols
+        if ($tfSql) {
+          foreach ($tr in (Read-QueryRows $conn $tfSql)) {
+            $tafsiliLedgerRows += (Normalize-TafsiliLedgerRow $tr)
+          }
+        }
+      } catch { }
+
+      try {
+        $pSql = Build-WhitelistedSelect $conn 'personel' $personelCols
+        if ($pSql) {
+          foreach ($pr in (Read-QueryRows $conn $pSql)) {
+            $personelRows += (Normalize-PersonelRow $pr)
+          }
+        }
+      } catch { }
+    }
+
+    $ledgerWhereParts = @()
+    $serialExpr = if ($serialIsText) { "VAL($serialIdent)" } else { $serialIdent }
+    if ($LastRadifSerial -and ($LastRadifSerial -match '^\d+$')) {
+      if ($serialIsText) {
+        $ledgerWhereParts += "VAL($serialIdent) > $LastRadifSerial"
+      } else {
+        $serialLit = Format-SqlLiteral $false $LastRadifSerial
+        $ledgerWhereParts += "$serialIdent > $serialLit"
+      }
+    }
+
+    # Apply fast Access SQL start-date filter ONLY when Date column is numeric 8-digit Jalali (YYYYMMDD)
+    # Otherwise send rows cleanly and let ERP server apply exact Jalali date filtering via parseSamanRadifDate.
+    if ($SyncStartDate) {
+      $cleanStartDigits = ($SyncStartDate -replace '[^0-9]', '')
+      if ($cleanStartDigits -match '^(1[34]\d{6})$') {
+        $colDate = Get-ActualColInfo $conn 'radif' 'Date'
+        if ($colDate -and (-not $colDate.isText)) {
+          $dateIdent = Escape-AccessIdent $colDate.actualName
+          try {
+            $probeSql = Build-WhitelistedSelect $conn 'radif' @('Date') "$dateIdent IS NOT NULL" "$serialExpr DESC" 1
+            if ($probeSql) {
+              $probeRows = Read-QueryRows $conn $probeSql
+              if ($probeRows.Count -gt 0) {
+                $probeVal = [string](Pick-RowValue $probeRows[0] @('Date'))
+                if ($probeVal -match '^1[34]\d{6}$') {
+                  $ledgerWhereParts += "$dateIdent >= $cleanStartDigits"
+                }
+              }
+            }
+          } catch { }
+        }
+      }
+    }
+
+    $ledgerWhere = ($ledgerWhereParts -join ' AND ')
+    $ledgerRadifSql = Build-WhitelistedSelect $conn 'radif' $radifCols $ledgerWhere "$serialExpr ASC" $MaxRadifRows
+    $rawLedgerRadif = if ($ledgerRadifSql) { Read-QueryRows $conn $ledgerRadifSql } else { @() }
+
+    $ledgerRadifRows = @()
+    $maxLedgerSerial = $LastRadifSerial
+    $ledgerSanadCodes = @()
+    foreach ($r in $rawLedgerRadif) {
+      $norm = Normalize-RadifRow $r
+      $ledgerRadifRows += $norm
+      $sStr = [string]$norm['Serial']
+      if ($sStr -match '^\d+$') {
+        if (-not $maxLedgerSerial -or ([long]$sStr -gt [long]$maxLedgerSerial)) {
+          $maxLedgerSerial = $sStr
+        }
+      }
+      $sc = [string]$norm['Code']
+      if ($sc -and ($ledgerSanadCodes -notcontains $sc)) {
+        $ledgerSanadCodes += $sc
+      }
+    }
+
+    $ledgerSanadRows = @()
+    for ($offset = 0; $offset -lt $ledgerSanadCodes.Count; $offset += 100) {
+      $slice = $ledgerSanadCodes[$offset..([Math]::Min($offset + 99, $ledgerSanadCodes.Count - 1))]
+      $inList = Build-InList $sanadCodeIsText $slice
+      if ($inList) {
+        $sSql = Build-WhitelistedSelect $conn 'sanad' $sanadCols "$sanadCodeIdent IN ($inList)"
+        if ($sSql) {
+          foreach ($sr in (Read-QueryRows $conn $sSql)) {
+            $ledgerSanadRows += (Normalize-SanadRow $sr)
+          }
+        }
+      }
+    }
+
+    Write-JsonResult @{
+      ok = $true
+      mode = 'export-ledger'
+      bitness = $bitness
+      provider = $usedProvider
+      syncStartDate = $SyncStartDate
+      lastRadifSerial = $maxLedgerSerial
+      hasMore = ($ledgerRadifRows.Count -ge $MaxRadifRows)
+      kol = $kolRows
+      moin = $moinRows
+      tafsili = $tafsiliLedgerRows
+      personel = $personelRows
+      sanad = $ledgerSanadRows
+      radif = $ledgerRadifRows
     }
     exit 0
   }

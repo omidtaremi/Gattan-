@@ -8,6 +8,7 @@
 
 import { getAuthToken, getSyncBranchId } from './postgresSyncService';
 import type {
+  SamanAccountTreeReportResponse,
   SamanAgentRecord,
   SamanAgentReleaseInfo,
   SamanAuditLogEntry,
@@ -15,9 +16,15 @@ import type {
   SamanDateFormatHint,
   SamanDiscoveredAccountSummary,
   SamanIngestBatchPayload,
+  SamanLedgerDocumentDetail,
+  SamanLedgerDocumentsReportResponse,
+  SamanLedgerIngestPayload,
+  SamanLedgerIngestSummary,
   SamanMonthlyCogsPriceEntry,
+  SamanPersonelReportResponse,
   SamanPriceHistoryRecord,
   SamanPriceProposal,
+  SamanRefCategory,
   SamanStagingRow,
 } from '../shared/samanAccounting';
 import type { Item, Product, ProductCategory, Supplier } from '../types';
@@ -654,3 +661,90 @@ export async function fetchSamanMonthlyCogsPrices(
   );
   return res.prices || [];
 }
+
+// ==================== FULL LEDGER REPORTS (DOCUMENTS, ACCOUNT TREE, PERSONEL) ====================
+
+export async function runSamanTestIngestLedgerApi(
+  installationId: string,
+  payload: SamanLedgerIngestPayload,
+  branchId?: string
+): Promise<{ ok: boolean; summary: SamanLedgerIngestSummary }> {
+  return samanFetch(
+    '/api/saman/admin/test-ingest-ledger',
+    {
+      method: 'POST',
+      body: JSON.stringify({ installationId, payload }),
+    },
+    branchId
+  );
+}
+
+export async function fetchSamanLedgerDocuments(
+  params: {
+    periodId?: string;
+    refCategory?: SamanRefCategory | 'all';
+    balanceStatus?: 'all' | 'balanced' | 'error';
+    dateFrom?: string;
+    dateTo?: string;
+    search?: string;
+    limit?: number;
+  },
+  branchId?: string
+): Promise<SamanLedgerDocumentsReportResponse> {
+  const qs = new URLSearchParams();
+  if (params.periodId) qs.set('periodId', params.periodId);
+  if (params.refCategory && params.refCategory !== 'all') qs.set('refCategory', params.refCategory);
+  if (params.balanceStatus && params.balanceStatus !== 'all') qs.set('balanceStatus', params.balanceStatus);
+  if (params.dateFrom) qs.set('dateFrom', params.dateFrom);
+  if (params.dateTo) qs.set('dateTo', params.dateTo);
+  if (params.search) qs.set('search', params.search);
+  if (params.limit) qs.set('limit', String(params.limit));
+  return samanFetch<SamanLedgerDocumentsReportResponse & { ok: boolean }>(
+    `/api/saman/admin/ledger/documents?${qs.toString()}`,
+    {},
+    branchId
+  );
+}
+
+export async function fetchSamanLedgerDocumentDetail(
+  sanadCode: string,
+  periodId?: string,
+  branchId?: string
+): Promise<SamanLedgerDocumentDetail> {
+  const qs = new URLSearchParams();
+  if (periodId) qs.set('periodId', periodId);
+  const res = await samanFetch<{ ok: boolean; document: SamanLedgerDocumentDetail }>(
+    `/api/saman/admin/ledger/documents/${encodeURIComponent(sanadCode)}?${qs.toString()}`,
+    {},
+    branchId
+  );
+  return res.document;
+}
+
+export async function fetchSamanAccountTree(
+  branchId?: string
+): Promise<SamanAccountTreeReportResponse> {
+  return samanFetch<SamanAccountTreeReportResponse & { ok: boolean }>(
+    '/api/saman/admin/ledger/account-tree',
+    {},
+    branchId
+  );
+}
+
+export async function fetchSamanPersonel(
+  params: {
+    search?: string;
+    statusFilter?: 'all' | 'active' | 'inactive';
+  } = {},
+  branchId?: string
+): Promise<SamanPersonelReportResponse> {
+  const qs = new URLSearchParams();
+  if (params.search) qs.set('search', params.search);
+  if (params.statusFilter && params.statusFilter !== 'all') qs.set('statusFilter', params.statusFilter);
+  return samanFetch<SamanPersonelReportResponse & { ok: boolean }>(
+    `/api/saman/admin/ledger/personel?${qs.toString()}`,
+    {},
+    branchId
+  );
+}
+

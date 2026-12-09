@@ -28,6 +28,8 @@ import {
   DownloadCloud,
   Eye,
   FileSpreadsheet,
+  FileText,
+  FolderTree,
   History,
   KeyRound,
   LayoutDashboard,
@@ -42,6 +44,7 @@ import {
   ShoppingCart,
   Trash2,
   TrendingUp,
+  Users,
   XCircle,
 } from 'lucide-react';
 import type { AppDatabase, Period, User } from '../types';
@@ -63,6 +66,9 @@ import { SamanDashboardTab } from './SamanDashboardTab';
 import { SamanPriceTrendPanel } from './SamanPriceTrendPanel';
 import { SamanAccountingReadinessPanel } from './SamanAccountingReadinessPanel';
 import { SamanCoaReferencePanel } from './saman/SamanCoaReferencePanel';
+import { SamanDocumentsReportPanel } from './saman/SamanDocumentsReportPanel';
+import { SamanAccountTreePanel } from './saman/SamanAccountTreePanel';
+import { SamanPersonnelReportPanel } from './saman/SamanPersonnelReportPanel';
 import {
   approveSamanPricesApi,
   configureSamanAgentBindingApi,
@@ -103,6 +109,9 @@ import {
 type SamanSubTab =
   | 'dashboard'
   | 'overview'
+  | 'documents'
+  | 'account_tree'
+  | 'personel'
   | 'matching'
   | 'purchases'
   | 'price_approval'
@@ -1106,6 +1115,9 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
   const tabs: TabOption<SamanSubTab>[] = [
     { id: 'dashboard', label: 'داشبورد تحلیلی', icon: LayoutDashboard },
     { id: 'overview', label: 'وضعیت اتصال و کنترل سرویس', icon: Activity },
+    { id: 'documents', label: 'گزارش اسناد حسابداری', icon: FileText },
+    { id: 'account_tree', label: 'درخت سرفصل‌های سامان', icon: FolderTree },
+    { id: 'personel', label: 'گزارش پرسنل سامان', icon: Users },
     {
       id: 'matching',
       label: 'صف تطبیق',
@@ -2997,6 +3009,24 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
             </table>
           </div>
         </div>
+      )}
+
+      {/* ==================== TAB 1b: ACCOUNTING DOCUMENTS REPORT ==================== */}
+      {subTab === 'documents' && (
+        <SamanDocumentsReportPanel
+          activeBranchId={activeBranchId}
+          activePeriodId={activePeriodId}
+        />
+      )}
+
+      {/* ==================== TAB 1c: ACCOUNT TREE REPORT (KOL -> MOIN -> TAFSILI) ==================== */}
+      {subTab === 'account_tree' && (
+        <SamanAccountTreePanel activeBranchId={activeBranchId} />
+      )}
+
+      {/* ==================== TAB 1d: PERSONNEL REPORT (PERSONEL) ==================== */}
+      {subTab === 'personel' && (
+        <SamanPersonnelReportPanel activeBranchId={activeBranchId} />
       )}
 
       {/* ==================== TAB 5b: SAMAN INDEPENDENT REFERENCE COA ==================== */}

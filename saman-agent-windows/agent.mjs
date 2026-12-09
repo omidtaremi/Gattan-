@@ -27,7 +27,7 @@ import { loadEncryptedSamanSecrets } from './dpapi.mjs';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const AGENT_VERSION = '1.2.0';
+const AGENT_VERSION = '1.3.0';
 const UPDATABLE_FILES = ['agent.mjs', 'dpapi.mjs', 'setup.mjs', 'saman-reader.ps1', 'secret-dpapi.ps1'];
 const CONFIG_PATH = path.join(__dirname, 'config.json');
 const LOG_DIR = path.join(__dirname, 'logs');
@@ -160,7 +160,7 @@ function loadApiKeyFromDpapi(cfg) {
   );
 }
 
-function invokeSdaReader(cfg, mode, lastSerial = '') {
+function invokeSdaReader(cfg, mode, lastSerial = '', extra = {}) {
   const script = path.join(__dirname, 'saman-reader.ps1');
   const psExe = resolvePowerShellExe(cfg.powershellExe);
   const args = [
@@ -180,6 +180,12 @@ function invokeSdaReader(cfg, mode, lastSerial = '') {
   ];
   if (lastSerial) {
     args.push('-LastRadifSerial', String(lastSerial));
+  }
+  if (extra.syncStartDate) {
+    args.push('-SyncStartDate', String(extra.syncStartDate));
+  }
+  if (extra.includeReferenceTables) {
+    args.push('-IncludeReferenceTables');
   }
   const res = spawnSync(psExe, args, {
     encoding: 'utf8',
@@ -463,7 +469,95 @@ async function runSyncCycle(cfg, apiKey) {
     );
   }
 
-  return { ok: true, batchesSent };
+  // ==================== FULL LEDGER SYNC (kol, moin, tafsili, personel, sanad, radif) ====================
+  const syncStartDate = serverAgent.syncStartDate || serverAgent.periodStartDate || '';
+  let lastLedgerSerial = localState.lastLedgerRadifSerial || '';
+  try {
+    const cpRes2 = await apiRequest(cfg, apiKey, 'GET', '/api/saman/agent/checkpoints');
+    if (cpRes2 && cpRes2.ok !== false && Array.isArray(cpRes2.checkpoints)) {
+      const lcp = cpRes2.checkpoints.find((c) => c.entityType === 'ledger_radif');
+      if (lcp && lcp.lastRadifSerial) {
+        lastLedgerSerial = String(lcp.lastRadifSerial);
+      } else {
+        lastLedgerSerial = '';
+      }
+    }
+  } catch {
+    // fallback to local checkpoint only on transient network error
+  }
+
+  let ledgerBatchesSent = 0;
+  let ledgerHasMore = true;
+  while (ledgerHasMore && ledgerBatchesSent < 400) {
+    const includeRef = ledgerBatchesSent === 0;
+    const ledgerExport = invokeSdaReader(cfg, 'export-ledger', lastLedgerSerial, {
+      syncStartDate,
+      includeReferenceTables: includeRef,
+    });
+    if (!ledgerExport.ok) {
+      writeLog('WARN', `خطا هنگام استخراج جداول کامل حسابداری از .sda: ${ledgerExport.error}`);
+      break;
+    }
+
+    const lRadif = Array.isArray(ledgerExport.radif) ? ledgerExport.radif : [];
+    const lSanad = Array.isArray(ledgerExport.sanad) ? ledgerExport.sanad : [];
+    const lKol = Array.isArray(ledgerExport.kol) ? ledgerExport.kol : [];
+    const lMoin = Array.isArray(ledgerExport.moin) ? ledgerExport.moin : [];
+    const lTafsili = Array.isArray(ledgerExport.tafsili) ? ledgerExport.tafsili : [];
+    const lPersonel = Array.isArray(ledgerExport.personel) ? ledgerExport.personel : [];
+
+    if (
+      lRadif.length === 0 &&
+      lKol.length === 0 &&
+      lMoin.length === 0 &&
+      lTafsili.length === 0 &&
+      lPersonel.length === 0
+    ) {
+      ledgerHasMore = false;
+      break;
+    }
+
+    const ledgerBatchId = `smn-ledger-${Date.now()}-${ledgerBatchesSent + 1}`;
+    const ledgerRes = await apiRequest(cfg, apiKey, 'POST', '/api/saman/agent/ingest-ledger', {
+      batchId: ledgerBatchId,
+      dateFormatHint: serverAgent.dateFormatHint || cfg.dateFormatHint || 'auto',
+      syncStartDate: syncStartDate || null,
+      kol: lKol,
+      moin: lMoin,
+      tafsili: lTafsili,
+      personel: lPersonel,
+      sanad: lSanad,
+      radif: lRadif,
+      checkpoint: {
+        entityType: 'ledger_radif',
+        lastRadifSerial: ledgerExport.lastRadifSerial || lastLedgerSerial,
+      },
+    });
+
+    const nextLedgerSerial = ledgerExport.lastRadifSerial || lastLedgerSerial;
+    if (nextLedgerSerial === lastLedgerSerial && ledgerExport.hasMore) {
+      ledgerHasMore = false;
+    } else {
+      ledgerHasMore = Boolean(ledgerExport.hasMore);
+    }
+    lastLedgerSerial = nextLedgerSerial;
+    const curState = loadLocalState();
+    saveLocalState({
+      ...curState,
+      lastRadifSerial: lastSerial,
+      lastLedgerRadifSerial: lastLedgerSerial,
+      lastSyncAt: new Date().toISOString(),
+    });
+    ledgerBatchesSent++;
+
+    const ls = ledgerRes.summary || {};
+    writeLog(
+      'INFO',
+      `بسته کامل حسابداری ${ledgerBatchId} ارسال شد (کل: ${ls.kolUpserted || 0}، معین: ${ls.moinUpserted || 0}، تفصیلی: ${ls.tafsiliUpserted || 0}، پرسنل: ${ls.personelUpserted || 0}، سند: ${ls.sanadUpserted || 0}، ردیف: ${ls.radifUpserted || 0}).`
+    );
+  }
+
+  return { ok: true, batchesSent, ledgerBatchesSent };
 }
 
 function acquireInstanceLock() {

@@ -593,6 +593,7 @@ export interface SamanAgentRecord {
   periodName: string | null;
   periodStartDate: string | null;
   periodEndDate: string | null;
+  syncStartDate?: string | null;
   dateFormatHint: SamanDateFormatHint;
   sdaFilePath: string;
   syncIntervalSec: number;
@@ -861,3 +862,595 @@ export interface SamanDashboardSummary {
   topPurchasedItems: SamanDashboardPurchasedItem[];
   topExpenseAccounts: SamanDashboardExpenseItem[];
 }
+
+// ============================================================================
+// FULL SAMAN LEDGER STAGING & REPORTING (kol, moin, tafsili, personel, sanad, radif)
+// ============================================================================
+
+export type SamanRefCategory =
+  | 'sale'
+  | 'purchase'
+  | 'purchase_return'
+  | 'payroll'
+  | 'sale_return'
+  | 'other';
+
+export const SAMAN_REF_CATEGORY_META: Record<
+  SamanRefCategory,
+  { labelFa: string; shortFa: string; markerHint: string }
+> = {
+  sale: { labelFa: 'فروش', shortFa: 'فروش', markerHint: '-ف + عدد' },
+  purchase: { labelFa: 'خرید', shortFa: 'خرید', markerHint: '-خ + عدد' },
+  purchase_return: { labelFa: 'برگشت از خرید', shortFa: 'برگشت خرید', markerHint: 'ب خ- + عدد' },
+  payroll: { labelFa: 'سند حقوق', shortFa: 'سند حقوق', markerHint: 'پ_ + عدد' },
+  sale_return: { labelFa: 'برگشت از فروش', shortFa: 'برگشت فروش', markerHint: 'ب ف- + عدد' },
+  other: { labelFa: 'سایر اسناد', shortFa: 'سایر', markerHint: 'سایر مراجع' },
+};
+
+export interface SamanClassifiedRef {
+  category: SamanRefCategory;
+  categoryLabelFa: string;
+  refNumber: string | null;
+  rawRef: string;
+}
+
+/**
+ * Classifies `sanad.ref` into the 5 explicit Saman document categories (+ `other`):
+ * - `ب خ-` + number => برگشت از خرید (`purchase_return`)
+ * - `ب ف-` + number => برگشت از فروش (`sale_return`)
+ * - `پ_` + number   => سند حقوق (`payroll`)
+ * - `-ف` + number   => فروش (`sale`)
+ * - `-خ` + number   => خرید (`purchase`)
+ *
+ * Handles both LTR and RTL character storage orders, Arabic/Persian digits, ZWNJ, and bidi marks.
+ * Compound markers (`ب خ-`, `ب ف-`) are checked strictly BEFORE single-letter markers (`-خ`, `-ف`).
+ */
+export function classifySamanSanadRef(rawRef: unknown): SamanClassifiedRef {
+  const cleaned = normalizeSamanText(rawRef)
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '')
+    .trim();
+
+  if (!cleaned) {
+    return {
+      category: 'other',
+      categoryLabelFa: SAMAN_REF_CATEGORY_META.other.labelFa,
+      refNumber: null,
+      rawRef: '',
+    };
+  }
+
+  const dash = '[-‐‑–—]';
+
+  // 1. برگشت از خرید: `ب خ-123`, `ب خ - 123`, `123-ب خ`, `-ب خ123`
+  const prLead = cleaned.match(new RegExp(`^(?:${dash}\\s*)?ب\\s*خ\\s*${dash}\\s*(\\d+)(?:\\D.*)?$`));
+  if (prLead) {
+    return {
+      category: 'purchase_return',
+      categoryLabelFa: SAMAN_REF_CATEGORY_META.purchase_return.labelFa,
+      refNumber: prLead[1] || null,
+      rawRef: cleaned,
+    };
+  }
+  const prTrail = cleaned.match(new RegExp(`^(\\d+)\\s*${dash}\\s*ب\\s*خ$`));
+  if (prTrail) {
+    return {
+      category: 'purchase_return',
+      categoryLabelFa: SAMAN_REF_CATEGORY_META.purchase_return.labelFa,
+      refNumber: prTrail[1] || null,
+      rawRef: cleaned,
+    };
+  }
+
+  // 2. برگشت از فروش: `ب ف-123`, `ب ف - 123`, `123-ب ف`, `-ب ف123`
+  const srLead = cleaned.match(new RegExp(`^(?:${dash}\\s*)?ب\\s*ف\\s*${dash}\\s*(\\d+)(?:\\D.*)?$`));
+  if (srLead) {
+    return {
+      category: 'sale_return',
+      categoryLabelFa: SAMAN_REF_CATEGORY_META.sale_return.labelFa,
+      refNumber: srLead[1] || null,
+      rawRef: cleaned,
+    };
+  }
+  const srTrail = cleaned.match(new RegExp(`^(\\d+)\\s*${dash}\\s*ب\\s*ف$`));
+  if (srTrail) {
+    return {
+      category: 'sale_return',
+      categoryLabelFa: SAMAN_REF_CATEGORY_META.sale_return.labelFa,
+      refNumber: srTrail[1] || null,
+      rawRef: cleaned,
+    };
+  }
+
+  // 3. سند حقوق: `پ_123`, `123_پ`, `_پ123`
+  const payLead = cleaned.match(/^(?:_\s*)?پ\s*_\s*(\d+)(?:\D.*)?$/);
+  if (payLead) {
+    return {
+      category: 'payroll',
+      categoryLabelFa: SAMAN_REF_CATEGORY_META.payroll.labelFa,
+      refNumber: payLead[1] || null,
+      rawRef: cleaned,
+    };
+  }
+  const payTrail = cleaned.match(/^(\d+)\s*_\s*پ$/);
+  if (payTrail) {
+    return {
+      category: 'payroll',
+      categoryLabelFa: SAMAN_REF_CATEGORY_META.payroll.labelFa,
+      refNumber: payTrail[1] || null,
+      rawRef: cleaned,
+    };
+  }
+
+  // 4. فروش: `-ف123`, `ف-123`, `123-ف`, `123ف-`
+  const saleLead = cleaned.match(new RegExp(`^(?:${dash}\\s*ف|ف\\s*${dash})\\s*(\\d+)(?:\\D.*)?$`));
+  if (saleLead) {
+    return {
+      category: 'sale',
+      categoryLabelFa: SAMAN_REF_CATEGORY_META.sale.labelFa,
+      refNumber: saleLead[1] || null,
+      rawRef: cleaned,
+    };
+  }
+  const saleTrail = cleaned.match(new RegExp(`^(\\d+)\\s*(?:${dash}\\s*ف|ف\\s*${dash})$`));
+  if (saleTrail) {
+    return {
+      category: 'sale',
+      categoryLabelFa: SAMAN_REF_CATEGORY_META.sale.labelFa,
+      refNumber: saleTrail[1] || null,
+      rawRef: cleaned,
+    };
+  }
+
+  // 5. خرید: `-خ123`, `خ-123`, `123-خ`, `123خ-`
+  const purLead = cleaned.match(new RegExp(`^(?:${dash}\\s*خ|خ\\s*${dash})\\s*(\\d+)(?:\\D.*)?$`));
+  if (purLead) {
+    return {
+      category: 'purchase',
+      categoryLabelFa: SAMAN_REF_CATEGORY_META.purchase.labelFa,
+      refNumber: purLead[1] || null,
+      rawRef: cleaned,
+    };
+  }
+  const purTrail = cleaned.match(new RegExp(`^(\\d+)\\s*(?:${dash}\\s*خ|خ\\s*${dash})$`));
+  if (purTrail) {
+    return {
+      category: 'purchase',
+      categoryLabelFa: SAMAN_REF_CATEGORY_META.purchase.labelFa,
+      refNumber: purTrail[1] || null,
+      rawRef: cleaned,
+    };
+  }
+
+  return {
+    category: 'other',
+    categoryLabelFa: SAMAN_REF_CATEGORY_META.other.labelFa,
+    refNumber: null,
+    rawRef: cleaned,
+  };
+}
+
+export interface SamanRawKolRow {
+  code: string | number;
+  gorooh?: string | number | null;
+  name?: string | null;
+  raw?: Record<string, unknown>;
+}
+
+export interface SamanRawMoinRow {
+  kol: string | number;
+  code: string | number;
+  gorooh?: string | number | null;
+  name?: string | null;
+  raw?: Record<string, unknown>;
+}
+
+export interface SamanRawTafsiliLedgerRow {
+  id: string | number;
+  code?: string | number | null;
+  name?: string | null;
+  kol?: string | number | null;
+  moin?: string | number | null;
+  gorooh?: string | number | null;
+  raw?: Record<string, unknown>;
+}
+
+export interface SamanRawPersonelRow {
+  id: string | number;
+  code?: string | number | null;
+  fullName?: string | null;
+  firstName?: string | null;
+  lastName?: string | null;
+  nationalCode?: string | null;
+  mobile?: string | null;
+  positionTitle?: string | null;
+  department?: string | null;
+  isActive?: boolean | number | string | null;
+  raw?: Record<string, unknown>;
+}
+
+export interface SamanLedgerIngestPayload {
+  installationId?: string;
+  batchId: string;
+  dateFormatHint?: SamanDateFormatHint;
+  syncStartDate?: string | null;
+  kol?: SamanRawKolRow[];
+  moin?: SamanRawMoinRow[];
+  tafsili?: SamanRawTafsiliLedgerRow[];
+  personel?: SamanRawPersonelRow[];
+  sanad?: SamanRawSanad[];
+  radif?: SamanRawRadif[];
+  checkpoint?: {
+    entityType?: string;
+    lastSanadCode?: string;
+    lastRadifSerial?: string;
+  };
+}
+
+export interface SamanLedgerIngestSummary {
+  batchId: string;
+  branchId: string;
+  periodId: string;
+  syncStartDate: string | null;
+  kolUpserted: number;
+  moinUpserted: number;
+  tafsiliUpserted: number;
+  personelUpserted: number;
+  sanadUpserted: number;
+  radifUpserted: number;
+  radifSkippedBeforeStartDate: number;
+}
+
+export interface SamanLedgerLineInput {
+  radifSerial: string;
+  rowOrder: number;
+  radifId: string | null;
+  accountTitle: string;
+  goroohCode: string | null;
+  kolCode: string | null;
+  moinCode: string | null;
+  tafsiliCode: string | null;
+  sharh: string | null;
+  qtyCount: number | null;
+  unitRaw: string | null;
+  rtypeRaw: string | null;
+  sumRial: number;
+  dateRaw: string | null;
+  dateJalali: string | null;
+}
+
+export interface SamanLedgerDocumentLine extends SamanLedgerLineInput {
+  debitRial: number;
+  creditRial: number;
+  sideSource: 'rtype_credit_1' | 'rtype_debit_2' | 'order_fallback_debit' | 'order_fallback_credit';
+}
+
+export interface SamanDocumentBalanceResult {
+  lines: SamanLedgerDocumentLine[];
+  totalDebitRial: number;
+  totalCreditRial: number;
+  diffRial: number;
+  isBalanced: boolean;
+  balanceStatus: 'balanced' | 'error';
+  balanceLabelFa: 'تراز' | 'خطا';
+}
+
+/**
+ * Exact confirmed Saman accounting document line debit/credit rule:
+ * - `Rtype === '1'` => بستانکار (`creditRial = sum`, `debitRial = 0`)
+ * - `Rtype === '2'` => بدهکار (`debitRial = sum`, `creditRial = 0`)
+ * - Any other `Rtype` (not 1 and not 2): alternating by entry order in `radif`:
+ *   1st non-1/2 row => بدهکار, 2nd => بستانکار, 3rd => بدهکار, 4th => بستانکار, ...
+ * - A row can NEVER have both debit and credit simultaneously.
+ * - Document is balanced (`تراز`) iff `totalDebitRial === totalCreditRial` and `lines.length > 0`, else `خطا`.
+ */
+export function computeSamanDocumentLinesWithRtype(
+  rawLines: SamanLedgerLineInput[]
+): SamanDocumentBalanceResult {
+  const ordered = [...rawLines].sort((a, b) => {
+    if (a.rowOrder !== b.rowOrder) return a.rowOrder - b.rowOrder;
+    const na = Number(a.radifSerial);
+    const nb = Number(b.radifSerial);
+    if (Number.isFinite(na) && Number.isFinite(nb) && na !== nb) return na - nb;
+    return String(a.radifSerial).localeCompare(String(b.radifSerial));
+  });
+
+  let fallbackIndex = 0;
+  let totalDebitRial = 0;
+  let totalCreditRial = 0;
+
+  const lines: SamanLedgerDocumentLine[] = ordered.map((row) => {
+    const rtypeNorm = normalizeDigitsToAscii(row.rtypeRaw).replace(/\.0+$/, '').trim();
+    const amount = Number.isFinite(Number(row.sumRial)) ? Math.round(Number(row.sumRial)) : 0;
+
+    let debitRial = 0;
+    let creditRial = 0;
+    let sideSource: SamanLedgerDocumentLine['sideSource'];
+
+    if (rtypeNorm === '1') {
+      // Confirmed rule: Rtype=1 => بستانکار (Credit)
+      debitRial = 0;
+      creditRial = amount;
+      sideSource = 'rtype_credit_1';
+    } else if (rtypeNorm === '2') {
+      // Confirmed rule: Rtype=2 => بدهکار (Debit)
+      debitRial = amount;
+      creditRial = 0;
+      sideSource = 'rtype_debit_2';
+    } else {
+      // Non-1/2 fallback: alternate debit, credit, debit, credit by radif entry order
+      if (fallbackIndex % 2 === 0) {
+        debitRial = amount;
+        creditRial = 0;
+        sideSource = 'order_fallback_debit';
+      } else {
+        debitRial = 0;
+        creditRial = amount;
+        sideSource = 'order_fallback_credit';
+      }
+      fallbackIndex += 1;
+    }
+
+    totalDebitRial += debitRial;
+    totalCreditRial += creditRial;
+
+    return {
+      ...row,
+      debitRial,
+      creditRial,
+      sideSource,
+    };
+  });
+
+  const diffRial = totalDebitRial - totalCreditRial;
+  const isBalanced = lines.length > 0 && diffRial === 0;
+
+  return {
+    lines,
+    totalDebitRial,
+    totalCreditRial,
+    diffRial,
+    isBalanced,
+    balanceStatus: isBalanced ? 'balanced' : 'error',
+    balanceLabelFa: isBalanced ? 'تراز' : 'خطا',
+  };
+}
+
+export interface SamanLedgerDocumentSummary {
+  sanadCode: string;
+  sanadNumber: string | null;
+  temporaryRaw: string | null;
+  isTemporary: boolean;
+  statusLabelFa: 'دائم' | 'موقت';
+  docDateJalali: string | null;
+  docDateRaw: string | null;
+  refRaw: string | null;
+  refCategory: SamanRefCategory;
+  refCategoryLabelFa: string;
+  refNumber: string | null;
+  lineCount: number;
+  totalDebitRial: number;
+  totalCreditRial: number;
+  diffRial: number;
+  isBalanced: boolean;
+  balanceStatus: 'balanced' | 'error';
+  balanceLabelFa: 'تراز' | 'خطا';
+}
+
+export interface SamanLedgerDocumentDetail extends SamanLedgerDocumentSummary {
+  ref2: string | null;
+  ref3: string | null;
+  flags: string | null;
+  lines: SamanLedgerDocumentLine[];
+}
+
+export interface SamanLedgerDocumentsReportResponse {
+  branchId: string;
+  periodId: string;
+  documents: SamanLedgerDocumentSummary[];
+  counts: {
+    totalPermanent: number;
+    temporaryHiddenCount: number;
+    balancedCount: number;
+    unbalancedCount: number;
+    byCategory: Record<SamanRefCategory, number>;
+  };
+  totals: {
+    totalDebitRial: number;
+    totalCreditRial: number;
+  };
+}
+
+export interface SamanAccountTreeTafsiliNode {
+  tafsiliId: string;
+  tafsiliCode: string | null;
+  title: string;
+  kolCode: string;
+  moinCode: string;
+  goroohCode: string | null;
+}
+
+export interface SamanAccountTreeMoinNode {
+  kolCode: string;
+  moinCode: string;
+  title: string;
+  goroohCode: string | null;
+  tafsilis: SamanAccountTreeTafsiliNode[];
+}
+
+export interface SamanAccountTreeKolNode {
+  kolCode: string;
+  title: string;
+  goroohCode: string | null;
+  moins: SamanAccountTreeMoinNode[];
+  tafsiliCount: number;
+}
+
+export interface SamanAccountTreeReportResponse {
+  branchId: string;
+  kols: SamanAccountTreeKolNode[];
+  counts: {
+    kolCount: number;
+    moinCount: number;
+    tafsiliCount: number;
+  };
+}
+
+export interface SamanPersonelRecord {
+  personelId: string;
+  personelCode: string | null;
+  fullName: string;
+  nationalCode: string | null;
+  mobile: string | null;
+  positionTitle: string | null;
+  department: string | null;
+  isActive: boolean | null;
+  syncedAt: string;
+}
+
+export interface SamanPersonelReportResponse {
+  branchId: string;
+  records: SamanPersonelRecord[];
+  counts: {
+    total: number;
+    active: number;
+    inactive: number;
+  };
+}
+
+function compareAccountCode(a: string, b: string): number {
+  const na = Number(a);
+  const nb = Number(b);
+  if (Number.isFinite(na) && Number.isFinite(nb) && na !== nb) return na - nb;
+  return a.localeCompare(b, 'fa');
+}
+
+/**
+ * Builds the 3-level Saman Chart of Accounts hierarchy:
+ *   kol (کل) -> moin (معین) -> tafsili (تفصیلی)
+ * Gracefully preserves any moin/tafsili whose parent kol/moin was missing from the parent table.
+ */
+export function buildSamanAccountTree(params: {
+  kols: Array<{ kolCode: string; title: string; goroohCode?: string | null }>;
+  moins: Array<{ kolCode: string; moinCode: string; title: string; goroohCode?: string | null }>;
+  tafsilis: Array<{
+    tafsiliId: string;
+    tafsiliCode: string | null;
+    title: string;
+    kolCode: string | null;
+    moinCode: string | null;
+    goroohCode?: string | null;
+  }>;
+}): {
+  kols: SamanAccountTreeKolNode[];
+  counts: { kolCount: number; moinCount: number; tafsiliCount: number };
+} {
+  const kolMap = new Map<
+    string,
+    {
+      kolCode: string;
+      title: string;
+      goroohCode: string | null;
+      moinMap: Map<string, SamanAccountTreeMoinNode>;
+    }
+  >();
+
+  const ensureKol = (kolCodeRaw: string | null | undefined, title?: string, goroohCode?: string | null) => {
+    const kolCode = normalizeDigitsToAscii(kolCodeRaw).replace(/\.0+$/, '').trim() || 'نامشخص';
+    let k = kolMap.get(kolCode);
+    if (!k) {
+      k = {
+        kolCode,
+        title: (title || '').trim() || (kolCode === 'نامشخص' ? 'بدون کد کل' : `کل ${kolCode}`),
+        goroohCode: goroohCode ? normalizeDigitsToAscii(goroohCode).replace(/\.0+$/, '').trim() : null,
+        moinMap: new Map(),
+      };
+      kolMap.set(kolCode, k);
+    } else {
+      if (title && title.trim() && (k.title === `کل ${kolCode}` || k.title === 'بدون کد کل')) {
+        k.title = title.trim();
+      }
+      if (!k.goroohCode && goroohCode) {
+        k.goroohCode = normalizeDigitsToAscii(goroohCode).replace(/\.0+$/, '').trim();
+      }
+    }
+    return k;
+  };
+
+  const ensureMoin = (
+    kolCodeRaw: string | null | undefined,
+    moinCodeRaw: string | null | undefined,
+    title?: string,
+    goroohCode?: string | null
+  ) => {
+    const k = ensureKol(kolCodeRaw, undefined, goroohCode);
+    const moinCode = normalizeDigitsToAscii(moinCodeRaw).replace(/\.0+$/, '').trim() || 'نامشخص';
+    let m = k.moinMap.get(moinCode);
+    if (!m) {
+      m = {
+        kolCode: k.kolCode,
+        moinCode,
+        title: (title || '').trim() || (moinCode === 'نامشخص' ? 'بدون کد معین' : `معین ${moinCode}`),
+        goroohCode: goroohCode ? normalizeDigitsToAscii(goroohCode).replace(/\.0+$/, '').trim() : k.goroohCode,
+        tafsilis: [],
+      };
+      k.moinMap.set(moinCode, m);
+    } else if (title && title.trim() && (m.title === `معین ${moinCode}` || m.title === 'بدون کد معین')) {
+      m.title = title.trim();
+    }
+    return m;
+  };
+
+  for (const k of params.kols) {
+    ensureKol(k.kolCode, k.title, k.goroohCode);
+  }
+  for (const m of params.moins) {
+    ensureMoin(m.kolCode, m.moinCode, m.title, m.goroohCode);
+  }
+
+  let tafsiliCount = 0;
+  for (const t of params.tafsilis) {
+    const m = ensureMoin(t.kolCode, t.moinCode, undefined, t.goroohCode);
+    m.tafsilis.push({
+      tafsiliId: t.tafsiliId,
+      tafsiliCode: t.tafsiliCode,
+      title: t.title || `تفصیلی ${t.tafsiliCode || t.tafsiliId}`,
+      kolCode: m.kolCode,
+      moinCode: m.moinCode,
+      goroohCode: t.goroohCode ?? m.goroohCode,
+    });
+    tafsiliCount += 1;
+  }
+
+  let moinCount = 0;
+  const kolNodes: SamanAccountTreeKolNode[] = Array.from(kolMap.values())
+    .sort((a, b) => compareAccountCode(a.kolCode, b.kolCode))
+    .map((k) => {
+      const moins = Array.from(k.moinMap.values())
+        .sort((a, b) => compareAccountCode(a.moinCode, b.moinCode))
+        .map((m) => {
+          m.tafsilis.sort((a, b) =>
+            compareAccountCode(a.tafsiliCode || a.tafsiliId, b.tafsiliCode || b.tafsiliId)
+          );
+          return m;
+        });
+      moinCount += moins.length;
+      const kTafCount = moins.reduce((acc, m) => acc + m.tafsilis.length, 0);
+      return {
+        kolCode: k.kolCode,
+        title: k.title,
+        goroohCode: k.goroohCode,
+        moins,
+        tafsiliCount: kTafCount,
+      };
+    });
+
+  return {
+    kols: kolNodes,
+    counts: {
+      kolCount: kolNodes.length,
+      moinCount,
+      tafsiliCount,
+    },
+  };
+}
+

@@ -18,6 +18,8 @@ import {
   type SamanAgentRecord,
   type SamanDateFormatHint,
   type SamanIngestBatchPayload,
+  type SamanLedgerIngestPayload,
+  type SamanRefCategory,
 } from '../shared/samanAccounting.ts';
 import {
   approveSamanPurchasePrices,
@@ -27,16 +29,21 @@ import {
   confirmSamanAgentBindingFromWizard,
   createSamanAgent,
   deleteSamanAgent,
+  getSamanAccountTreeReport,
+  getSamanAccountingDocumentDetail,
   getSamanDashboardSummary,
   getSamanMonthlyCogsPrices,
   getSamanOverview,
   getSamanTransferReadinessPreview,
   ingestSamanBatch,
+  ingestSamanLedgerBatch,
   listActiveBranchesWithPeriodsForSamanAgent,
+  listSamanAccountingDocuments,
   listSamanAgents,
   listSamanAuditLogs,
   listSamanCheckpoints,
   listSamanDiscoveredAccounts,
+  listSamanPersonelReport,
   listSamanPriceHistory,
   listSamanStagingRecords,
   logSamanAudit,
@@ -236,6 +243,7 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
           periodName: updated.periodName,
           periodStartDate: updated.periodStartDate,
           periodEndDate: updated.periodEndDate,
+          syncStartDate: updated.syncStartDate || updated.periodStartDate || null,
           dateFormatHint: updated.dateFormatHint,
           syncIntervalSec: updated.syncIntervalSec,
           isPaused: updated.isPaused,
@@ -384,6 +392,34 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
     } catch (err: any) {
       const msg = err?.message || 'خطا در ذخیره بسته Saman در staging.';
       const status = msg.includes('تأیید نشده') || msg.includes('در حال اجرا') || msg.includes('توقف') ? 409 : 400;
+      res.status(status).json({ ok: false, error: msg });
+    }
+  });
+
+  app.post('/api/saman/agent/ingest-ledger', requireSamanAgentAuth, async (req: SamanAgentRequest, res: Response) => {
+    try {
+      const agent = req.samanAgent!;
+      if (!agent.branchConfirmed || !agent.branchId) {
+        res.status(409).json({
+          ok: false,
+          error: 'شعبه ERP این نصب Saman هنوز تأیید نشده است؛ تا زمان تأیید در ERP هیچ داده‌ای پذیرفته نمی‌شود.',
+        });
+        return;
+      }
+      if (!agent.periodId) {
+        res.status(409).json({
+          ok: false,
+          error: 'دوره مالی فعال ERP برای این نصب Saman مشخص نشده است.',
+        });
+        return;
+      }
+
+      const payload = (req.body && typeof req.body === 'object' ? req.body : {}) as SamanLedgerIngestPayload;
+      const summary = await ingestSamanLedgerBatch(agent, payload, `agent:${agent.installationId}`);
+      res.json({ ok: true, source: SAMAN_SOURCE_ID, summary });
+    } catch (err: any) {
+      const msg = err?.message || 'خطا در ذخیره جداول کامل حسابداری سامان.';
+      const status = msg.includes('تأیید نشده') || msg.includes('توقف') ? 409 : 400;
       res.status(status).json({ ok: false, error: msg });
     }
   });
@@ -896,6 +932,139 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
         res.json({ ok: true, source: SAMAN_SOURCE_ID, accounts });
       } catch (err: any) {
         res.status(500).json({ ok: false, error: err?.message || 'خطا در استخراج لیست حساب‌های مشاهده‌شده در سامان.' });
+      }
+    }
+  );
+
+  // ==================== 2B. SAMAN FULL LEDGER REPORTS (DOCUMENTS, ACCOUNT TREE, PERSONEL) ====================
+
+  app.post(
+    '/api/saman/admin/test-ingest-ledger',
+    requireAuth,
+    requireAdmin,
+    requireBranchAccess,
+    requireSamanModuleAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = extractBranchId(req);
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const installationId = String(body.installationId || '').trim();
+        const agents = await listSamanAgents(branchId);
+        const agent = agents.find((a) => a.installationId === installationId);
+        if (!agent) {
+          res.status(404).json({ ok: false, error: 'نصب عامل Saman مورد نظر یافت نشد.' });
+          return;
+        }
+        const payload = (body.payload || {}) as SamanLedgerIngestPayload;
+        const summary = await ingestSamanLedgerBatch(agent, payload, `test:${req.authUser?.username || 'admin'}`);
+        res.json({ ok: true, source: SAMAN_SOURCE_ID, summary });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در دریافت آزمایشی جداول حسابداری سامان.' });
+      }
+    }
+  );
+
+  app.get(
+    '/api/saman/admin/ledger/documents',
+    requireAuth,
+    requireBranchAccess,
+    requireSamanModuleAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = extractBranchId(req);
+        const periodId = req.query.periodId ? String(req.query.periodId).trim() : '';
+        const refCatRaw = String(req.query.refCategory || 'all').trim();
+        const validCats = new Set(['all', 'sale', 'purchase', 'purchase_return', 'payroll', 'sale_return', 'other']);
+        const refCategory = (validCats.has(refCatRaw) ? refCatRaw : 'all') as SamanRefCategory | 'all';
+        const balRaw = String(req.query.balanceStatus || 'all').trim();
+        const balanceStatus = (['all', 'balanced', 'error'].includes(balRaw) ? balRaw : 'all') as
+          | 'all'
+          | 'balanced'
+          | 'error';
+        const data = await listSamanAccountingDocuments({
+          branchId,
+          periodId,
+          refCategory,
+          balanceStatus,
+          dateFrom: req.query.dateFrom ? String(req.query.dateFrom).trim() : undefined,
+          dateTo: req.query.dateTo ? String(req.query.dateTo).trim() : undefined,
+          search: req.query.search ? String(req.query.search).trim() : undefined,
+          limit: req.query.limit ? Number(req.query.limit) : 500,
+        });
+        res.json({ ok: true, source: SAMAN_SOURCE_ID, ...data });
+      } catch (err: any) {
+        res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت گزارش اسناد حسابداری سامان.' });
+      }
+    }
+  );
+
+  app.get(
+    '/api/saman/admin/ledger/documents/:sanadCode',
+    requireAuth,
+    requireBranchAccess,
+    requireSamanModuleAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = extractBranchId(req);
+        const periodId = req.query.periodId ? String(req.query.periodId).trim() : '';
+        const sanadCode = String(req.params.sanadCode || '').trim();
+        if (!sanadCode) {
+          res.status(400).json({ ok: false, error: 'شماره سند الزامی است.' });
+          return;
+        }
+        const detail = await getSamanAccountingDocumentDetail({
+          branchId,
+          periodId,
+          sanadCode,
+        });
+        if (!detail) {
+          res.status(404).json({ ok: false, error: 'سند حسابداری مورد نظر در جداول سامان یافت نشد.' });
+          return;
+        }
+        res.json({ ok: true, source: SAMAN_SOURCE_ID, document: detail });
+      } catch (err: any) {
+        res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت جزئیات سند حسابداری سامان.' });
+      }
+    }
+  );
+
+  app.get(
+    '/api/saman/admin/ledger/account-tree',
+    requireAuth,
+    requireBranchAccess,
+    requireSamanModuleAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = extractBranchId(req);
+        const data = await getSamanAccountTreeReport({ branchId });
+        res.json({ ok: true, source: SAMAN_SOURCE_ID, ...data });
+      } catch (err: any) {
+        res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت گزارش درختی سرفصل‌های سامان.' });
+      }
+    }
+  );
+
+  app.get(
+    '/api/saman/admin/ledger/personel',
+    requireAuth,
+    requireBranchAccess,
+    requireSamanModuleAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = extractBranchId(req);
+        const statusRaw = String(req.query.statusFilter || 'all').trim();
+        const statusFilter = (['all', 'active', 'inactive'].includes(statusRaw) ? statusRaw : 'all') as
+          | 'all'
+          | 'active'
+          | 'inactive';
+        const data = await listSamanPersonelReport({
+          branchId,
+          search: req.query.search ? String(req.query.search).trim() : undefined,
+          statusFilter,
+        });
+        res.json({ ok: true, source: SAMAN_SOURCE_ID, ...data });
+      } catch (err: any) {
+        res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت گزارش پرسنل سامان.' });
       }
     }
   );
