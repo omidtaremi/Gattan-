@@ -27,7 +27,7 @@ import { loadEncryptedSamanSecrets } from './dpapi.mjs';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const AGENT_VERSION = '1.3.0';
+const AGENT_VERSION = '1.3.2';
 const UPDATABLE_FILES = ['agent.mjs', 'dpapi.mjs', 'setup.mjs', 'saman-reader.ps1', 'secret-dpapi.ps1'];
 const CONFIG_PATH = path.join(__dirname, 'config.json');
 const LOG_DIR = path.join(__dirname, 'logs');
@@ -488,7 +488,7 @@ async function runSyncCycle(cfg, apiKey) {
 
   let ledgerBatchesSent = 0;
   let ledgerHasMore = true;
-  while (ledgerHasMore && ledgerBatchesSent < 400) {
+  while (ledgerHasMore && ledgerBatchesSent < 2000) {
     const includeRef = ledgerBatchesSent === 0;
     const ledgerExport = invokeSdaReader(cfg, 'export-ledger', lastLedgerSerial, {
       syncStartDate,

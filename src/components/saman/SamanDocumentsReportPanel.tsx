@@ -93,6 +93,7 @@ export const SamanDocumentsReportPanel: React.FC<SamanDocumentsReportPanelProps>
   const [dateTo, setDateTo] = useState('');
   const [search, setSearch] = useState('');
   const [includeAllPeriods, setIncludeAllPeriods] = useState(false);
+  const [includeTemporary, setIncludeTemporary] = useState(false);
 
   const [detailLoading, setDetailLoading] = useState(false);
   const [selectedDoc, setSelectedDoc] = useState<SamanLedgerDocumentDetail | null>(null);
@@ -105,6 +106,7 @@ export const SamanDocumentsReportPanel: React.FC<SamanDocumentsReportPanelProps>
         {
           periodId: activePeriodId,
           includeAllPeriods,
+          includeTemporary,
           refCategory,
           balanceStatus,
           dateFrom: dateFrom.trim() || undefined,
@@ -120,7 +122,7 @@ export const SamanDocumentsReportPanel: React.FC<SamanDocumentsReportPanelProps>
     } finally {
       setLoading(false);
     }
-  }, [activeBranchId, activePeriodId, includeAllPeriods, refCategory, balanceStatus, dateFrom, dateTo, search, feedback]);
+  }, [activeBranchId, activePeriodId, includeAllPeriods, includeTemporary, refCategory, balanceStatus, dateFrom, dateTo, search, feedback]);
 
   useEffect(() => {
     void loadDocuments();
@@ -220,6 +222,30 @@ export const SamanDocumentsReportPanel: React.FC<SamanDocumentsReportPanelProps>
             <div className="inline-flex rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden text-[11px] font-bold">
               <button
                 type="button"
+                onClick={() => setIncludeTemporary(false)}
+                className={`px-2.5 py-1.5 transition-colors cursor-pointer ${
+                  !includeTemporary
+                    ? 'bg-emerald-600 text-white'
+                    : 'bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                فقط دائم
+              </button>
+              <button
+                type="button"
+                onClick={() => setIncludeTemporary(true)}
+                className={`px-2.5 py-1.5 transition-colors cursor-pointer ${
+                  includeTemporary
+                    ? 'bg-amber-600 text-white'
+                    : 'bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                دائم + موقت
+              </button>
+            </div>
+            <div className="inline-flex rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden text-[11px] font-bold">
+              <button
+                type="button"
                 onClick={() => setIncludeAllPeriods(false)}
                 className={`px-2.5 py-1.5 transition-colors cursor-pointer ${
                   !includeAllPeriods
@@ -258,13 +284,32 @@ export const SamanDocumentsReportPanel: React.FC<SamanDocumentsReportPanelProps>
               <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
               <span>{data.diagnostics.hintFa}</span>
             </div>
-            {!includeAllPeriods && (data.diagnostics.otherPeriodsCount || 0) > 0 && (
-              <ErpButton variant="primary" size="sm" onClick={() => setIncludeAllPeriods(true)}>
-                نمایش همه دوره‌ها ({toPersianDigits(String(data.diagnostics.otherPeriodsCount))} سند)
-              </ErpButton>
-            )}
+            <div className="flex items-center gap-1.5">
+              {!includeTemporary && (data.diagnostics.temporaryByCategory?.sale || 0) > 0 && (
+                <ErpButton variant="primary" size="sm" onClick={() => setIncludeTemporary(true)}>
+                  نمایش اسناد موقت ({toPersianDigits(String(data.diagnostics.temporaryByCategory?.sale || 0))} فروش)
+                </ErpButton>
+              )}
+              {!includeAllPeriods && (data.diagnostics.otherPeriodsCount || 0) > 0 && (
+                <ErpButton variant="primary" size="sm" onClick={() => setIncludeAllPeriods(true)}>
+                  نمایش همه دوره‌ها ({toPersianDigits(String(data.diagnostics.otherPeriodsCount))} سند)
+                </ErpButton>
+              )}
+            </div>
           </div>
         )}
+
+        {refCategory === 'sale' &&
+          (counts?.byCategory?.sale ?? 0) === 0 &&
+          data?.diagnostics?.sampleOtherRefs &&
+          data.diagnostics.sampleOtherRefs.length > 0 && (
+            <div className="p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/50 text-[11px] text-slate-600 dark:text-slate-300">
+              نمونه مقادیر <span className="font-mono font-bold">sanad.ref</span> موجود در دسته «سایر اسناد»:{' '}
+              <span className="font-mono" dir="ltr">
+                {data.diagnostics.sampleOtherRefs.join(' , ')}
+              </span>
+            </div>
+          )}
 
         <div className="flex flex-wrap gap-1.5">
           {REF_CATEGORIES.map((cat) => {
@@ -382,7 +427,13 @@ export const SamanDocumentsReportPanel: React.FC<SamanDocumentsReportPanelProps>
                       {toPersianDigits(doc.sanadCode)}
                     </td>
                     <td className="py-2.5 px-3">
-                      <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25">
+                      <span
+                        className={`inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-bold border ${
+                          doc.isTemporary
+                            ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30'
+                            : 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/25'
+                        }`}
+                      >
                         {doc.statusLabelFa}
                       </span>
                     </td>

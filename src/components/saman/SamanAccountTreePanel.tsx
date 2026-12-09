@@ -323,10 +323,10 @@ export const SamanAccountTreePanel: React.FC<SamanAccountTreePanelProps> = ({ ac
             <FolderTree className="w-4 h-4 text-emerald-600" />
             <div>
               <h3 className="text-sm font-black text-slate-900 dark:text-slate-100">
-                گزارش درختی سرفصل‌های سامان (فقط حساب‌های دارای کد تفصیلی)
+                گزارش درختی سرفصل‌های سامان (فقط کل و معین دارای تفصیلی)
               </h3>
               <p className="text-[11px] text-slate-500">
-                حساب‌های بدون کد تفصیلی از این درخت حذف شده‌اند · می‌توانید هر کل سامان را به یک گروه حساب در کدینگ ERP نگاشت و پس از پیش‌نمایش منتقل کنید.
+                سرفصل‌های کل و معین بدون تفصیلی متصل از این درخت حذف شده‌اند · می‌توانید هر کل سامان را به یک گروه حساب در کدینگ ERP نگاشت و پس از پیش‌نمایش منتقل کنید.
               </p>
             </div>
           </div>
@@ -379,14 +379,13 @@ export const SamanAccountTreePanel: React.FC<SamanAccountTreePanelProps> = ({ ac
         ) : filteredKols.length === 0 ? (
           <div className="py-10 text-center text-xs text-slate-400 space-y-1.5">
             <div>
-              حساب دارای کد تفصیلی یافت نشد. پس از اجرای همگام‌سازی جداول کل/معین/تفصیلی از عامل ویندوزی سامان، درخت حساب‌ها اینجا نمایش داده می‌شود.
+              سرفصل دارای تفصیلی یافت نشد. پس از اجرای همگام‌سازی جداول کل/معین/تفصیلی از عامل ویندوزی سامان، درخت حساب‌ها اینجا نمایش داده می‌شود.
             </div>
             {data?.diagnostics && (
               <div className="text-[11px] text-slate-500 font-mono">
                 کل خام: {toPersianDigits(String(data.diagnostics.rawKolCount))} · معین خام:{' '}
                 {toPersianDigits(String(data.diagnostics.rawMoinCount))} · تفصیلی خام:{' '}
-                {toPersianDigits(String(data.diagnostics.rawTafsiliTotal))} (دارای کد:{' '}
-                {toPersianDigits(String(data.diagnostics.rawTafsiliWithCode))})
+                {toPersianDigits(String(data.diagnostics.rawTafsiliTotal))}
               </div>
             )}
           </div>

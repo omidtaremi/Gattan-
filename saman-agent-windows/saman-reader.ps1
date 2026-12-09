@@ -647,8 +647,8 @@ try {
       }
     }
 
-    # Apply fast Access SQL start-date filter ONLY when Date column is numeric 8-digit Jalali (YYYYMMDD)
-    # Otherwise send rows cleanly and let ERP server apply exact Jalali date filtering via parseSamanRadifDate.
+    # Apply fast Access SQL start-date filter ONLY when Date column is numeric 8-digit Jalali (YYYYMMDD),
+    # while ALWAYS retaining rows with Date IS NULL or Date = 0 so multi-line vouchers never lose undated lines.
     if ($SyncStartDate) {
       $cleanStartDigits = ($SyncStartDate -replace '[^0-9]', '')
       if ($cleanStartDigits -match '^(1[34]\d{6})$') {
@@ -656,13 +656,13 @@ try {
         if ($colDate -and (-not $colDate.isText)) {
           $dateIdent = Escape-AccessIdent $colDate.actualName
           try {
-            $probeSql = Build-WhitelistedSelect $conn 'radif' @('Date') "$dateIdent IS NOT NULL" "$serialExpr DESC" 1
+            $probeSql = Build-WhitelistedSelect $conn 'radif' @('Date') "$dateIdent IS NOT NULL AND $dateIdent > 0" "$serialExpr DESC" 1
             if ($probeSql) {
               $probeRows = Read-QueryRows $conn $probeSql
               if ($probeRows.Count -gt 0) {
                 $probeVal = [string](Pick-RowValue $probeRows[0] @('Date'))
                 if ($probeVal -match '^1[34]\d{6}$') {
-                  $ledgerWhereParts += "$dateIdent >= $cleanStartDigits"
+                  $ledgerWhereParts += "(($dateIdent >= $cleanStartDigits) OR ($dateIdent IS NULL) OR ($dateIdent = 0))"
                 }
               }
             }
@@ -675,33 +675,70 @@ try {
     $ledgerRadifSql = Build-WhitelistedSelect $conn 'radif' $radifCols $ledgerWhere "$serialExpr ASC" $MaxRadifRows
     $rawLedgerRadif = if ($ledgerRadifSql) { Read-QueryRows $conn $ledgerRadifSql } else { @() }
 
-    $ledgerRadifRows = @()
+    # Compute checkpoint ($maxLedgerSerial) and pagination ($primaryHasMore) strictly from the primary sequential page
+    $primaryHasMore = ($rawLedgerRadif.Count -ge $MaxRadifRows)
     $maxLedgerSerial = $LastRadifSerial
-    $ledgerSanadCodes = @()
+    $ledgerSanadCodes = New-Object 'System.Collections.Generic.List[string]'
+    $seenSanadCodeSet = @{}
+    $radifBySerial = @{}
+    $ledgerRadifRows = New-Object 'System.Collections.Generic.List[object]'
+
     foreach ($r in $rawLedgerRadif) {
       $norm = Normalize-RadifRow $r
-      $ledgerRadifRows += $norm
       $sStr = [string]$norm['Serial']
       if ($sStr -match '^\d+$') {
         if (-not $maxLedgerSerial -or ([long]$sStr -gt [long]$maxLedgerSerial)) {
           $maxLedgerSerial = $sStr
         }
       }
+      if ($sStr) {
+        if (-not $radifBySerial.ContainsKey($sStr)) {
+          $radifBySerial[$sStr] = $true
+          $ledgerRadifRows.Add($norm)
+        }
+      } else {
+        $ledgerRadifRows.Add($norm)
+      }
       $sc = [string]$norm['Code']
-      if ($sc -and ($ledgerSanadCodes -notcontains $sc)) {
-        $ledgerSanadCodes += $sc
+      if ($sc -and (-not $seenSanadCodeSet.ContainsKey($sc))) {
+        $seenSanadCodeSet[$sc] = $true
+        $ledgerSanadCodes.Add($sc)
       }
     }
 
-    $ledgerSanadRows = @()
-    for ($offset = 0; $offset -lt $ledgerSanadCodes.Count; $offset += 100) {
-      $slice = $ledgerSanadCodes[$offset..([Math]::Min($offset + 99, $ledgerSanadCodes.Count - 1))]
+    # Fetch ALL sibling radif rows for every sanad.Code in this batch (NO date/serial filter)
+    # so multi-row (>2 lines) vouchers and cross-batch vouchers are ALWAYS 100% complete and balanced!
+    $sanadCodeArray = $ledgerSanadCodes.ToArray()
+    for ($offset = 0; $offset -lt $sanadCodeArray.Count; $offset += 100) {
+      $endIdx = [Math]::Min($offset + 99, $sanadCodeArray.Count - 1)
+      $slice = $sanadCodeArray[$offset..$endIdx]
+      $radifInList = Build-InList $radifCodeIsText $slice
+      if ($radifInList) {
+        $sibSql = Build-WhitelistedSelect $conn 'radif' $radifCols "$radifCodeIdent IN ($radifInList)" "$serialExpr ASC" 0
+        if ($sibSql) {
+          foreach ($sr in (Read-QueryRows $conn $sibSql)) {
+            $normSib = Normalize-RadifRow $sr
+            $sibSerial = [string]$normSib['Serial']
+            if ($sibSerial -and $radifBySerial.ContainsKey($sibSerial)) {
+              continue
+            }
+            if ($sibSerial) { $radifBySerial[$sibSerial] = $true }
+            $ledgerRadifRows.Add($normSib)
+          }
+        }
+      }
+    }
+
+    $ledgerSanadRows = New-Object 'System.Collections.Generic.List[object]'
+    for ($offset = 0; $offset -lt $sanadCodeArray.Count; $offset += 100) {
+      $endIdx = [Math]::Min($offset + 99, $sanadCodeArray.Count - 1)
+      $slice = $sanadCodeArray[$offset..$endIdx]
       $inList = Build-InList $sanadCodeIsText $slice
       if ($inList) {
         $sSql = Build-WhitelistedSelect $conn 'sanad' $sanadCols "$sanadCodeIdent IN ($inList)"
         if ($sSql) {
           foreach ($sr in (Read-QueryRows $conn $sSql)) {
-            $ledgerSanadRows += (Normalize-SanadRow $sr)
+            $ledgerSanadRows.Add((Normalize-SanadRow $sr))
           }
         }
       }
@@ -714,13 +751,13 @@ try {
       provider = $usedProvider
       syncStartDate = $SyncStartDate
       lastRadifSerial = $maxLedgerSerial
-      hasMore = ($ledgerRadifRows.Count -ge $MaxRadifRows)
+      hasMore = $primaryHasMore
       kol = $kolRows.ToArray()
       moin = $moinRows.ToArray()
       tafsili = $tafsiliLedgerRows.ToArray()
       personel = $personelRows.ToArray()
-      sanad = $ledgerSanadRows
-      radif = $ledgerRadifRows
+      sanad = $ledgerSanadRows.ToArray()
+      radif = $ledgerRadifRows.ToArray()
       refReadErrors = $refReadErrors
     }
     exit 0

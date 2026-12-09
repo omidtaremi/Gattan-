@@ -987,10 +987,13 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
         const includeAllPeriods =
           String(req.query.includeAllPeriods || '').trim().toLowerCase() === 'true' ||
           periodId.toLowerCase() === 'all';
+        const includeTemporary =
+          String(req.query.includeTemporary || '').trim().toLowerCase() === 'true';
         const data = await listSamanAccountingDocuments({
           branchId,
           periodId,
           includeAllPeriods,
+          includeTemporary,
           refCategory,
           balanceStatus,
           dateFrom: req.query.dateFrom ? String(req.query.dateFrom).trim() : undefined,

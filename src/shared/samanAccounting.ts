@@ -906,7 +906,9 @@ export interface SamanClassifiedRef {
  * Compound markers (`ب خ-`, `ب ف-`) are checked strictly BEFORE single-letter markers (`-خ`, `-ف`).
  */
 export function classifySamanSanadRef(rawRef: unknown): SamanClassifiedRef {
-  const cleaned = normalizeSamanText(rawRef)
+  const cleaned = normalizeSamanText(
+    typeof rawRef === 'string' ? rawRef.normalize('NFKC') : rawRef
+  )
     .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '')
     .trim();
 
@@ -981,7 +983,7 @@ export function classifySamanSanadRef(rawRef: unknown): SamanClassifiedRef {
     };
   }
 
-  // 4. فروش: `-ف123`, `-ف-123`, `ف-123`, `123-ف`, `123ف-`, `-ف 123`, `1404-ف123`
+  // 4. فروش: `-ف123`, `-ف-123`, `ف-123`, `123-ف`, `123ف-`, `-ف 123`, `1404-ف123`, `ف123`
   // (Compound `ب ف` has already been handled strictly above)
   const saleLead = cleaned.match(new RegExp(`(?:${dash}\\s*ف\\s*${dash}?|ف\\s*${dash})\\s*(\\d+)`));
   if (saleLead) {
@@ -1001,8 +1003,17 @@ export function classifySamanSanadRef(rawRef: unknown): SamanClassifiedRef {
       rawRef: cleaned,
     };
   }
+  const saleCompact = cleaned.match(/^ف\s*(\d+)$/) || cleaned.match(/^(\d+)\s*ف$/);
+  if (saleCompact) {
+    return {
+      category: 'sale',
+      categoryLabelFa: SAMAN_REF_CATEGORY_META.sale.labelFa,
+      refNumber: saleCompact[1] || null,
+      rawRef: cleaned,
+    };
+  }
 
-  // 5. خرید: `-خ123`, `-خ-123`, `خ-123`, `123-خ`, `123خ-`
+  // 5. خرید: `-خ123`, `-خ-123`, `خ-123`, `123-خ`, `123خ-`, `خ123`
   // (Compound `ب خ` has already been handled strictly above)
   const purLead = cleaned.match(new RegExp(`(?:${dash}\\s*خ\\s*${dash}?|خ\\s*${dash})\\s*(\\d+)`));
   if (purLead) {
@@ -1019,6 +1030,15 @@ export function classifySamanSanadRef(rawRef: unknown): SamanClassifiedRef {
       category: 'purchase',
       categoryLabelFa: SAMAN_REF_CATEGORY_META.purchase.labelFa,
       refNumber: purTrail[1] || null,
+      rawRef: cleaned,
+    };
+  }
+  const purCompact = cleaned.match(/^خ\s*(\d+)$/) || cleaned.match(/^(\d+)\s*خ$/);
+  if (purCompact) {
+    return {
+      category: 'purchase',
+      categoryLabelFa: SAMAN_REF_CATEGORY_META.purchase.labelFa,
+      refNumber: purCompact[1] || null,
       rawRef: cleaned,
     };
   }
@@ -1125,6 +1145,7 @@ export interface SamanLedgerDocumentLine extends SamanLedgerLineInput {
   creditRial: number;
   sideSource:
     | 'negative_sum_credit'
+    | 'positive_sum_debit'
     | 'rtype_credit_1'
     | 'rtype_debit_2'
     | 'order_fallback_debit'
@@ -1147,8 +1168,11 @@ export interface SamanDocumentBalanceResult {
  * - Non-negative `radif.sum`:
  *   - `Rtype === '1'` => بستانکار (`creditRial = sum`, `debitRial = 0`)
  *   - `Rtype === '2'` => بدهکار (`debitRial = sum`, `creditRial = 0`)
- *   - Any other `Rtype` (not 1 and not 2): alternating by entry order in `radif`:
- *     1st non-1/2 row => بدهکار, 2nd => بستانکار, 3rd => بدهکار, 4th => بستانکار, ...
+ *   - Any other `Rtype` (not 1 and not 2):
+ *     - If the voucher uses signed amounts (contains at least one negative `radif.sum` line),
+ *       non-negative rows represent بدهکار (`debitRial = sum`, `creditRial = 0`) so multi-row signed vouchers balance cleanly.
+ *     - Otherwise (all lines non-negative), alternate by entry order in `radif`:
+ *       1st non-1/2 row => بدهکار, 2nd => بستانکار, 3rd => بدهکار, 4th => بستانکار, ...
  * - A row can NEVER have both debit and credit simultaneously, and amounts are always positive.
  * - Display order: all بدهکار rows first, then all بستانکار rows (preserving relative entry order within each side).
  * - Document is balanced (`تراز`) iff `totalDebitRial === totalCreditRial` and `lines.length > 0`, else `خطا`.
@@ -1162,6 +1186,11 @@ export function computeSamanDocumentLinesWithRtype(
     const nb = Number(b.radifSerial);
     if (Number.isFinite(na) && Number.isFinite(nb) && na !== nb) return na - nb;
     return String(a.radifSerial).localeCompare(String(b.radifSerial));
+  });
+
+  const hasSignedAmounts = ordered.some((r) => {
+    const v = Number.isFinite(Number(r.sumRial)) ? Math.round(Number(r.sumRial)) : 0;
+    return v < 0;
   });
 
   let fallbackIndex = 0;
@@ -1191,8 +1220,13 @@ export function computeSamanDocumentLinesWithRtype(
       debitRial = rawAmount;
       creditRial = 0;
       sideSource = 'rtype_debit_2';
+    } else if (hasSignedAmounts) {
+      // Signed voucher in Saman (+ = debit, - = credit): keep positive non-1/2 lines on debit side
+      debitRial = rawAmount;
+      creditRial = 0;
+      sideSource = 'positive_sum_debit';
     } else {
-      // Non-1/2 fallback: alternate debit, credit, debit, credit by radif entry order
+      // Non-1/2 unsigned fallback: alternate debit, credit, debit, credit by radif entry order
       if (fallbackIndex % 2 === 0) {
         debitRial = rawAmount;
         creditRial = 0;
@@ -1281,6 +1315,8 @@ export interface SamanLedgerDocumentsDiagnostics {
   rawSanadCountInBranch: number;
   otherPeriodsCount: number;
   stagingFallbackCount: number;
+  temporaryByCategory?: Record<SamanRefCategory, number>;
+  sampleOtherRefs?: string[];
   hintFa?: string | null;
 }
 
@@ -1496,14 +1532,17 @@ export function buildSamanAccountTree(params: {
 
   let tafsiliCount = 0;
   for (const t of params.tafsilis) {
-    // Strictly show ONLY accounts that have a non-empty tafsili code
+    // Accept every real tafsili record (using tafsiliCode when populated, else tafsiliId).
+    // Empty kol/moin nodes with zero attached tafsilis are still strictly pruned below.
     const cleanTafCode = normalizeDigitsToAscii(t.tafsiliCode).replace(/\.0+$/, '').trim();
-    if (!cleanTafCode) continue;
+    const cleanTafId = normalizeDigitsToAscii(t.tafsiliId).replace(/\.0+$/, '').trim();
+    const effectiveCode = cleanTafCode || cleanTafId;
+    if (!effectiveCode) continue;
     const m = ensureMoin(t.kolCode, t.moinCode, undefined, t.goroohCode);
     m.tafsilis.push({
-      tafsiliId: t.tafsiliId,
-      tafsiliCode: cleanTafCode,
-      title: t.title || `تفصیلی ${cleanTafCode}`,
+      tafsiliId: cleanTafId || effectiveCode,
+      tafsiliCode: cleanTafCode || null,
+      title: (t.title || '').trim() || `تفصیلی ${effectiveCode}`,
       kolCode: m.kolCode,
       moinCode: m.moinCode,
       goroohCode: t.goroohCode ?? m.goroohCode,

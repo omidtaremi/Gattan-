@@ -685,6 +685,7 @@ export async function fetchSamanLedgerDocuments(
   params: {
     periodId?: string;
     includeAllPeriods?: boolean;
+    includeTemporary?: boolean;
     refCategory?: SamanRefCategory | 'all';
     balanceStatus?: 'all' | 'balanced' | 'error';
     dateFrom?: string;
@@ -697,6 +698,7 @@ export async function fetchSamanLedgerDocuments(
   const qs = new URLSearchParams();
   if (params.periodId && !params.includeAllPeriods) qs.set('periodId', params.periodId);
   if (params.includeAllPeriods) qs.set('includeAllPeriods', 'true');
+  if (params.includeTemporary) qs.set('includeTemporary', 'true');
   if (params.refCategory && params.refCategory !== 'all') qs.set('refCategory', params.refCategory);
   if (params.balanceStatus && params.balanceStatus !== 'all') qs.set('balanceStatus', params.balanceStatus);
   if (params.dateFrom) qs.set('dateFrom', params.dateFrom);
