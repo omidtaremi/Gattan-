@@ -989,11 +989,15 @@ export const VatAndPayrollControlPanel: React.FC<Props> = ({
                               {ln.accountCode} — {ln.accountTitle}
                             </td>
                             <td className="p-2 text-amber-200">
-                              {ln.subledgerCode ? `${ln.subledgerCode} (${ln.subledgerName})` : '—'}
+                              {ln.subledgerCode ? `${ln.subledgerCode} (${ln.subledgerTitle || 'تفصیلی'})` : '—'}
                             </td>
                             <td className="p-2 text-slate-300">{ln.description}</td>
-                            <td className="p-2 font-mono text-emerald-300">{ln.debit > 0 ? formatWithCommas(ln.debit) : '—'}</td>
-                            <td className="p-2 font-mono text-rose-300">{ln.credit > 0 ? formatWithCommas(ln.credit) : '—'}</td>
+                            <td className="p-2 font-mono text-emerald-300">
+                              {ln.side === 'debit' && ln.amountRial > 0 ? formatWithCommas(ln.amountRial) : '—'}
+                            </td>
+                            <td className="p-2 font-mono text-rose-300">
+                              {ln.side === 'credit' && ln.amountRial > 0 ? formatWithCommas(ln.amountRial) : '—'}
+                            </td>
                           </tr>
                         ))}
                       </tbody>
@@ -1032,7 +1036,9 @@ export const VatAndPayrollControlPanel: React.FC<Props> = ({
                   ) : (
                     payrollGlVouchers.map((v) => (
                       <tr key={v.id}>
-                        <td className="p-2.5 font-bold text-white">{v.payrollTitle || `${v.payrollYear}/${v.payrollMonth}`}</td>
+                        <td className="p-2.5 font-bold text-white">
+                          {toPersianDigits(`${v.payrollYear}/${String(v.payrollMonth).padStart(2, '0')}`)}
+                        </td>
                         <td className="p-2.5">{toPersianDigits(v.voucherDate)}</td>
                         <td className="p-2.5 font-mono">{toPersianDigits(v.employeeCount)}</td>
                         <td className="p-2.5 font-mono text-sky-300">

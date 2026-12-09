@@ -139,7 +139,7 @@ export const AccountingReconciliationPanel: React.FC<Props> = ({
               ...erpSnapshot,
               fromDate: fDate || undefined,
               toDate: tDate || undefined,
-              month: m > 0 ? m : undefined,
+              month: m > 0 ? String(m).padStart(2, '0') : undefined,
             },
             activeBranchId
           ),
@@ -269,12 +269,12 @@ export const AccountingReconciliationPanel: React.FC<Props> = ({
             },
             {
               label: 'خلاصه کنترل‌های مغایرت',
-              value: `${toPersianDigits(comprehensive?.summary?.mismatchCount || 0)} مغایرت / ${toPersianDigits(comprehensive?.summary?.incompleteCount || 0)} داده ناقص`,
+              value: `${toPersianDigits(comprehensive?.summary?.mismatchChecksCount || 0)} مغایرت / ${toPersianDigits(comprehensive?.summary?.incompleteChecksCount || 0)} داده ناقص`,
               sublabel: `Drift پس از ثبت: ${toPersianDigits((data.driftAlerts || []).length)} | موجودی منفی: ${toPersianDigits(comprehensive?.summary?.negativeStockItemsCount || 0)}`,
               tone:
-                (comprehensive?.summary?.mismatchCount || 0) > 0 || (data.driftAlerts || []).length > 0
+                (comprehensive?.summary?.mismatchChecksCount || 0) > 0 || (data.driftAlerts || []).length > 0
                   ? 'danger'
-                  : (comprehensive?.summary?.incompleteCount || 0) > 0
+                  : (comprehensive?.summary?.incompleteChecksCount || 0) > 0
                     ? 'warning'
                     : 'success',
             },
@@ -496,7 +496,7 @@ export const AccountingReconciliationPanel: React.FC<Props> = ({
                         <td className="p-2 font-mono text-sky-300">{s.shiftNo}</td>
                         <td className="p-2">{toPersianDigits(s.shiftDate)}</td>
                         <td className="p-2 text-white">
-                          {s.cashDrawerName} ({s.cashierName})
+                          {s.cashDrawerName ? `${s.cashDrawerName} (${s.cashierName})` : s.cashierName}
                         </td>
                         <td className="p-2 font-mono">{formatWithCommas(s.expectedCashRial)}</td>
                         <td className="p-2 font-mono">{formatWithCommas(s.countedCashRial || 0)}</td>
@@ -570,9 +570,9 @@ export const AccountingReconciliationPanel: React.FC<Props> = ({
                 <thead className="bg-slate-900 text-slate-400">
                   <tr>
                     <th className="p-2">شناسه سند در سامان</th>
-                    <th className="p-2">تاریخ سند</th>
+                    <th className="p-2">نوع سند مبدأ</th>
                     <th className="p-2">شماره سند دفترکل ERP</th>
-                    <th className="p-2">جمع بدهکار (ریال)</th>
+                    <th className="p-2">ثبت‌کننده</th>
                     <th className="p-2">وضعیت Drift</th>
                   </tr>
                 </thead>
@@ -587,11 +587,15 @@ export const AccountingReconciliationPanel: React.FC<Props> = ({
                     comprehensive.drillDown.samanPostedLinks.map((l: any) => (
                       <tr key={l.id}>
                         <td className="p-2 font-mono text-indigo-300">{l.sourceDocId}</td>
-                        <td className="p-2">{toPersianDigits(l.docDate || '—')}</td>
+                        <td className="p-2 text-slate-300">{l.sourceDocType || '—'}</td>
                         <td className="p-2 font-mono text-emerald-300">{l.journalVoucherNo || '—'}</td>
-                        <td className="p-2 font-mono">{formatWithCommas(l.amountRial || 0)}</td>
+                        <td className="p-2 text-slate-300">{l.postedBy || '—'}</td>
                         <td className="p-2">
-                          {l.hasDrift ? <span className="text-rose-400 font-bold">تغییر پس از ثبت!</span> : <span className="text-emerald-400">سالم</span>}
+                          {l.driftStatus === 'drift_detected' ? (
+                            <span className="text-rose-400 font-bold">تغییر پس از ثبت!</span>
+                          ) : (
+                            <span className="text-emerald-400">سالم</span>
+                          )}
                         </td>
                       </tr>
                     ))
@@ -607,9 +611,9 @@ export const AccountingReconciliationPanel: React.FC<Props> = ({
                 <thead className="bg-slate-900 text-slate-400">
                   <tr>
                     <th className="p-2">شناسه سند در سپیدار</th>
-                    <th className="p-2">تاریخ سند</th>
+                    <th className="p-2">نوع سند مبدأ</th>
                     <th className="p-2">شماره سند دفترکل ERP</th>
-                    <th className="p-2">مبلغ (ریال)</th>
+                    <th className="p-2">ثبت‌کننده</th>
                     <th className="p-2">وضعیت Drift</th>
                   </tr>
                 </thead>
@@ -624,11 +628,15 @@ export const AccountingReconciliationPanel: React.FC<Props> = ({
                     comprehensive.drillDown.sepidarPostedLinks.map((l: any) => (
                       <tr key={l.id}>
                         <td className="p-2 font-mono text-cyan-300">{l.sourceDocId}</td>
-                        <td className="p-2">{toPersianDigits(l.docDate || '—')}</td>
+                        <td className="p-2 text-slate-300">{l.sourceDocType || '—'}</td>
                         <td className="p-2 font-mono text-emerald-300">{l.journalVoucherNo || '—'}</td>
-                        <td className="p-2 font-mono">{formatWithCommas(l.amountRial || 0)}</td>
+                        <td className="p-2 text-slate-300">{l.postedBy || '—'}</td>
                         <td className="p-2">
-                          {l.hasDrift ? <span className="text-rose-400 font-bold">تغییر پس از ثبت!</span> : <span className="text-emerald-400">سالم</span>}
+                          {l.driftStatus === 'drift_detected' ? (
+                            <span className="text-rose-400 font-bold">تغییر پس از ثبت!</span>
+                          ) : (
+                            <span className="text-emerald-400">سالم</span>
+                          )}
                         </td>
                       </tr>
                     ))

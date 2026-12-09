@@ -3574,9 +3574,8 @@ export async function listPosInvoices(
     const t = normalizeAccountingJalaliDate(filters.toDate);
     if (t) rows = rows.filter((i) => i.saleDate <= t);
   }
-  if (filters?.month) {
-    const m = filters.month.trim();
-    if (m) rows = rows.filter((i) => i.saleDate.startsWith(m));
+  if (filters?.month !== undefined && filters?.month !== null && String(filters.month).trim()) {
+    rows = rows.filter((i) => matchesJalaliMonth(i.saleDate, filters.month));
   }
   if (filters?.search) {
     const q = filters.search.trim().toLowerCase();
@@ -3588,6 +3587,19 @@ export async function listPosInvoices(
     );
   }
   return rows;
+}
+
+function matchesJalaliMonth(dateStr: string | null | undefined, monthFilter: string | number | null | undefined): boolean {
+  if (monthFilter === undefined || monthFilter === null) return true;
+  const m = String(monthFilter).trim();
+  if (!m) return true;
+  const norm = dateStr ? normalizeAccountingJalaliDate(dateStr) : '';
+  if (!norm) return false;
+  if (m.includes('/')) return norm.startsWith(m);
+  const parts = norm.split('/');
+  if (parts.length < 2) return false;
+  const targetMonth = Number(m);
+  return Number.isFinite(targetMonth) && targetMonth >= 1 && targetMonth <= 12 && Number(parts[1]) === targetMonth;
 }
 
 export async function saveSuspendedPosInvoice(
@@ -3705,7 +3717,7 @@ export async function saveSuspendedPosInvoice(
     changeDueRial: 0,
     creditBalanceRial: 0,
     totalCogsRial: computedLines.reduce((s, l) => s + roundRial(l.lineCogsRial), 0),
-    vatRateSnapshot: taxSettings.vatApproved ? taxSettings.vatRatePercent : null,
+    vatRateSnapshot: taxSettings.isApproved ? taxSettings.vatRatePercent : null,
     returnedQtyMap: {},
     childReturnIds: [],
     notes: payload.notes ? clampStr(payload.notes, 400) : null,
@@ -5295,9 +5307,8 @@ export async function listPurchaseVatSnapshots(
     const t = normalizeAccountingJalaliDate(filters.toDate);
     if (t) rows = rows.filter((r) => r.docDate <= t);
   }
-  if (filters?.month) {
-    const m = filters.month.trim();
-    if (m) rows = rows.filter((r) => r.docDate.startsWith(m));
+  if (filters?.month !== undefined && filters?.month !== null && String(filters.month).trim()) {
+    rows = rows.filter((r) => matchesJalaliMonth(r.docDate, filters.month));
   }
   return rows;
 }
@@ -5714,7 +5725,7 @@ export async function getComprehensiveReconciliation(
     if (!norm) return false;
     if (dateFilters.fromDate && norm < normalizeAccountingJalaliDate(dateFilters.fromDate)) return false;
     if (dateFilters.toDate && norm > normalizeAccountingJalaliDate(dateFilters.toDate)) return false;
-    if (dateFilters.month && !norm.startsWith(dateFilters.month.trim())) return false;
+    if (dateFilters.month !== undefined && dateFilters.month !== null && String(dateFilters.month).trim() && !matchesJalaliMonth(norm, dateFilters.month)) return false;
     return true;
   };
 

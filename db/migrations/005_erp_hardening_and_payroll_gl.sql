@@ -26,7 +26,7 @@ ALTER TABLE pos_invoices ADD COLUMN IF NOT EXISTS child_return_ids JSONB NOT NUL
 ALTER TABLE saman_coa_reference ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT TRUE;
 ALTER TABLE saman_coa_reference ADD COLUMN IF NOT EXISTS source_name TEXT NOT NULL DEFAULT '';
 ALTER TABLE saman_coa_reference ADD COLUMN IF NOT EXISTS import_batch_id TEXT NULL;
-ALTER TABLE saman_coa_reference ADD COLUMN IF NOT EXISTS extra_info TEXT NULL;
+ALTER TABLE saman_coa_reference ADD COLUMN IF NOT EXISTS extra_info JSONB NOT NULL DEFAULT '{}'::jsonb;
 
 -- 5. Dedicated Detailed Payroll GL Vouchers (1 active posted voucher per branch+period+payroll_period)
 CREATE TABLE IF NOT EXISTS acc_payroll_gl_vouchers (
@@ -34,28 +34,26 @@ CREATE TABLE IF NOT EXISTS acc_payroll_gl_vouchers (
   branch_id TEXT NOT NULL,
   period_id TEXT NOT NULL,
   payroll_period_id TEXT NOT NULL,
-  payroll_month INTEGER NOT NULL,
   payroll_year INTEGER NOT NULL,
-  payroll_title TEXT NOT NULL,
-  employee_count INTEGER NOT NULL DEFAULT 0,
-  gross_total BIGINT NOT NULL DEFAULT 0,
-  employer_insurance_23 BIGINT NOT NULL DEFAULT 0,
-  worker_insurance_7 BIGINT NOT NULL DEFAULT 0,
-  payroll_tax BIGINT NOT NULL DEFAULT 0,
-  other_deductions BIGINT NOT NULL DEFAULT 0,
-  net_payable BIGINT NOT NULL DEFAULT 0,
+  payroll_month INTEGER NOT NULL,
+  voucher_date TEXT NOT NULL,
   journal_voucher_id TEXT NOT NULL,
   journal_voucher_no TEXT NOT NULL,
-  reversed_voucher_id TEXT NULL,
-  reversed_voucher_no TEXT NULL,
-  reversal_reason TEXT NULL,
   status TEXT NOT NULL DEFAULT 'posted' CHECK (status IN ('posted', 'reversed')),
-  source_key TEXT NOT NULL,
-  posted_by TEXT NOT NULL,
-  posted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  employee_count INTEGER NOT NULL DEFAULT 0,
+  total_gross_rial BIGINT NOT NULL DEFAULT 0,
+  total_employer_insurance_rial BIGINT NOT NULL DEFAULT 0,
+  total_worker_insurance_rial BIGINT NOT NULL DEFAULT 0,
+  total_tax_rial BIGINT NOT NULL DEFAULT 0,
+  total_other_deductions_rial BIGINT NOT NULL DEFAULT 0,
+  total_net_payable_rial BIGINT NOT NULL DEFAULT 0,
+  reversal_voucher_id TEXT NULL,
+  reversal_voucher_no TEXT NULL,
+  reversal_reason TEXT NULL,
   reversed_by TEXT NULL,
   reversed_at TIMESTAMPTZ NULL,
-  UNIQUE (branch_id, period_id, source_key)
+  created_by TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS uq_acc_payroll_gl_active
@@ -63,30 +61,30 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_acc_payroll_gl_active
   WHERE status = 'posted';
 
 CREATE INDEX IF NOT EXISTS idx_acc_payroll_gl_bp
-  ON acc_payroll_gl_vouchers (branch_id, period_id, posted_at DESC);
+  ON acc_payroll_gl_vouchers (branch_id, period_id, created_at DESC);
 
 -- 6. Purchase VAT Snapshot Ledger (Creditable vs Non-Creditable Input VAT + GL Voucher Link)
 CREATE TABLE IF NOT EXISTS acc_purchase_vat_ledger (
   id TEXT PRIMARY KEY,
   branch_id TEXT NOT NULL,
   period_id TEXT NOT NULL,
-  doc_no TEXT NOT NULL,
-  doc_date TEXT NOT NULL,
-  supplier_id TEXT NULL,
+  purchase_doc_id TEXT NOT NULL,
+  purchase_doc_no TEXT NOT NULL,
   supplier_name TEXT NOT NULL DEFAULT '',
-  taxable_base BIGINT NOT NULL DEFAULT 0,
-  exempt_base BIGINT NOT NULL DEFAULT 0,
-  creditable_vat BIGINT NOT NULL DEFAULT 0,
-  non_creditable_vat BIGINT NOT NULL DEFAULT 0,
-  vat_rate_snapshot NUMERIC(6, 2) NULL,
-  lines_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  doc_date TEXT NOT NULL,
+  taxable_base_rial BIGINT NOT NULL DEFAULT 0,
+  exempt_base_rial BIGINT NOT NULL DEFAULT 0,
+  vat_rate_percent NUMERIC(6, 2) NOT NULL DEFAULT 0,
+  vat_amount_rial BIGINT NOT NULL DEFAULT 0,
+  is_creditable BOOLEAN NOT NULL DEFAULT TRUE,
+  creditable_vat_rial BIGINT NOT NULL DEFAULT 0,
+  non_creditable_vat_rial BIGINT NOT NULL DEFAULT 0,
   journal_voucher_id TEXT NULL,
   journal_voucher_no TEXT NULL,
-  source_key TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'posted' CHECK (status IN ('posted', 'reversed')),
+  notes TEXT NULL,
   created_by TEXT NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  UNIQUE (branch_id, period_id, source_key)
+  UNIQUE (branch_id, period_id, purchase_doc_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_acc_purchase_vat_bp
