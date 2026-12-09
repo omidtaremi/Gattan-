@@ -179,6 +179,30 @@ CREATE TABLE IF NOT EXISTS acc_payroll_gl_vouchers (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE IF EXISTS acc_payroll_gl_vouchers ADD COLUMN IF NOT EXISTS payroll_year INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE IF EXISTS acc_payroll_gl_vouchers ADD COLUMN IF NOT EXISTS payroll_month INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE IF EXISTS acc_payroll_gl_vouchers ADD COLUMN IF NOT EXISTS voucher_date TEXT NOT NULL DEFAULT '';
+ALTER TABLE IF EXISTS acc_payroll_gl_vouchers ADD COLUMN IF NOT EXISTS journal_voucher_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE IF EXISTS acc_payroll_gl_vouchers ADD COLUMN IF NOT EXISTS journal_voucher_no TEXT NOT NULL DEFAULT '';
+ALTER TABLE IF EXISTS acc_payroll_gl_vouchers ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'posted';
+ALTER TABLE IF EXISTS acc_payroll_gl_vouchers ADD COLUMN IF NOT EXISTS employee_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE IF EXISTS acc_payroll_gl_vouchers ADD COLUMN IF NOT EXISTS total_gross_rial BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE IF EXISTS acc_payroll_gl_vouchers ADD COLUMN IF NOT EXISTS total_employer_insurance_rial BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE IF EXISTS acc_payroll_gl_vouchers ADD COLUMN IF NOT EXISTS total_worker_insurance_rial BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE IF EXISTS acc_payroll_gl_vouchers ADD COLUMN IF NOT EXISTS total_tax_rial BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE IF EXISTS acc_payroll_gl_vouchers ADD COLUMN IF NOT EXISTS total_other_deductions_rial BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE IF EXISTS acc_payroll_gl_vouchers ADD COLUMN IF NOT EXISTS total_net_payable_rial BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE IF EXISTS acc_payroll_gl_vouchers ADD COLUMN IF NOT EXISTS reversal_voucher_id TEXT NULL;
+ALTER TABLE IF EXISTS acc_payroll_gl_vouchers ADD COLUMN IF NOT EXISTS reversal_voucher_no TEXT NULL;
+ALTER TABLE IF EXISTS acc_payroll_gl_vouchers ADD COLUMN IF NOT EXISTS reversal_reason TEXT NULL;
+ALTER TABLE IF EXISTS acc_payroll_gl_vouchers ADD COLUMN IF NOT EXISTS reversed_by TEXT NULL;
+ALTER TABLE IF EXISTS acc_payroll_gl_vouchers ADD COLUMN IF NOT EXISTS reversed_at TIMESTAMPTZ NULL;
+ALTER TABLE IF EXISTS acc_payroll_gl_vouchers ADD COLUMN IF NOT EXISTS created_by TEXT NOT NULL DEFAULT 'system';
+ALTER TABLE IF EXISTS acc_payroll_gl_vouchers ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
 CREATE UNIQUE INDEX IF NOT EXISTS uq_acc_payroll_gl_active
   ON acc_payroll_gl_vouchers (branch_id, period_id, payroll_period_id)
   WHERE status = 'posted';
+
+CREATE INDEX IF NOT EXISTS idx_acc_payroll_gl_bp
+  ON acc_payroll_gl_vouchers (branch_id, period_id, created_at DESC);

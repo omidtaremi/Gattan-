@@ -6064,12 +6064,12 @@ export async function listSamanAccountingDocuments(params: {
         dateJalali: r.date_jalali ? String(r.date_jalali) : null,
       }));
     } else if (otherPeriodsCount === 0) {
-      // Fallback: if raw sanad/radif tables have not been synced yet by Agent v1.3+, synthesize from saman_staging_rows
+      // Fallback: if raw sanad/radif tables have not been synced yet by Agent v1.3+, synthesize from saman_staging_records
       const stRes = await ctx.branchPool.query(
         `SELECT sanad_code, sanad_number, sanad_ref, sanad_temporary_raw, is_temporary,
                 radif_serial, gorooh, kol, moin, tafsili_id, sharh, quantity, unit_label,
                 rtype_raw, amount_rial, raw_date, jalali_date
-         FROM saman_staging_rows
+         FROM saman_staging_records
          WHERE branch_id = $1 AND ($2 = '' OR period_id = $2)
          ORDER BY sanad_code ASC, radif_serial ASC
          LIMIT 20000`,
@@ -6430,7 +6430,7 @@ export async function getSamanAccountingDocumentDetail(params: {
         `SELECT sanad_code, sanad_number, sanad_ref, sanad_temporary_raw, is_temporary, sanad_flags_raw,
                 radif_serial, gorooh, kol, moin, tafsili_id, tafsili_code, tafsili_name, sharh, quantity,
                 unit_label, rtype_raw, amount_rial, raw_date, jalali_date
-         FROM saman_staging_rows
+         FROM saman_staging_records
          WHERE branch_id = $1 AND ($2 = '' OR period_id = $2) AND sanad_code = $3
          ORDER BY radif_serial ASC`,
         [ctx.resolvedBranchId, periodId, sanadCode]

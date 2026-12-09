@@ -93,6 +93,39 @@ export async function runTrackedBranchMigrations(pool: Pool, branchId: string): 
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
+        if (mig.version === '005') {
+          await client.query(`
+            ALTER TABLE IF EXISTS acc_payroll_gl_vouchers ADD COLUMN IF NOT EXISTS payroll_year INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE IF EXISTS acc_payroll_gl_vouchers ADD COLUMN IF NOT EXISTS payroll_month INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE IF EXISTS acc_payroll_gl_vouchers ADD COLUMN IF NOT EXISTS voucher_date TEXT NOT NULL DEFAULT '';
+            ALTER TABLE IF EXISTS acc_payroll_gl_vouchers ADD COLUMN IF NOT EXISTS journal_voucher_id TEXT NOT NULL DEFAULT '';
+            ALTER TABLE IF EXISTS acc_payroll_gl_vouchers ADD COLUMN IF NOT EXISTS journal_voucher_no TEXT NOT NULL DEFAULT '';
+            ALTER TABLE IF EXISTS acc_payroll_gl_vouchers ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'posted';
+            ALTER TABLE IF EXISTS acc_payroll_gl_vouchers ADD COLUMN IF NOT EXISTS employee_count INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE IF EXISTS acc_payroll_gl_vouchers ADD COLUMN IF NOT EXISTS total_gross_rial BIGINT NOT NULL DEFAULT 0;
+            ALTER TABLE IF EXISTS acc_payroll_gl_vouchers ADD COLUMN IF NOT EXISTS total_employer_insurance_rial BIGINT NOT NULL DEFAULT 0;
+            ALTER TABLE IF EXISTS acc_payroll_gl_vouchers ADD COLUMN IF NOT EXISTS total_worker_insurance_rial BIGINT NOT NULL DEFAULT 0;
+            ALTER TABLE IF EXISTS acc_payroll_gl_vouchers ADD COLUMN IF NOT EXISTS total_tax_rial BIGINT NOT NULL DEFAULT 0;
+            ALTER TABLE IF EXISTS acc_payroll_gl_vouchers ADD COLUMN IF NOT EXISTS total_other_deductions_rial BIGINT NOT NULL DEFAULT 0;
+            ALTER TABLE IF EXISTS acc_payroll_gl_vouchers ADD COLUMN IF NOT EXISTS total_net_payable_rial BIGINT NOT NULL DEFAULT 0;
+            ALTER TABLE IF EXISTS acc_payroll_gl_vouchers ADD COLUMN IF NOT EXISTS reversal_voucher_id TEXT NULL;
+            ALTER TABLE IF EXISTS acc_payroll_gl_vouchers ADD COLUMN IF NOT EXISTS reversal_voucher_no TEXT NULL;
+            ALTER TABLE IF EXISTS acc_payroll_gl_vouchers ADD COLUMN IF NOT EXISTS reversal_reason TEXT NULL;
+            ALTER TABLE IF EXISTS acc_payroll_gl_vouchers ADD COLUMN IF NOT EXISTS reversed_by TEXT NULL;
+            ALTER TABLE IF EXISTS acc_payroll_gl_vouchers ADD COLUMN IF NOT EXISTS reversed_at TIMESTAMPTZ NULL;
+            ALTER TABLE IF EXISTS acc_payroll_gl_vouchers ADD COLUMN IF NOT EXISTS created_by TEXT NOT NULL DEFAULT 'system';
+            ALTER TABLE IF EXISTS acc_payroll_gl_vouchers ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+            ALTER TABLE IF EXISTS acc_purchase_vat_ledger ADD COLUMN IF NOT EXISTS doc_date TEXT NOT NULL DEFAULT '';
+            ALTER TABLE IF EXISTS acc_purchase_vat_ledger ADD COLUMN IF NOT EXISTS created_by TEXT NOT NULL DEFAULT 'system';
+            ALTER TABLE IF EXISTS acc_purchase_vat_ledger ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+            ALTER TABLE IF EXISTS acc_reconciliation_reviews ADD COLUMN IF NOT EXISTS review_status TEXT NOT NULL DEFAULT 'open';
+            ALTER TABLE IF EXISTS acc_reconciliation_reviews ADD COLUMN IF NOT EXISTS note TEXT NULL;
+            ALTER TABLE IF EXISTS acc_reconciliation_reviews ADD COLUMN IF NOT EXISTS updated_by TEXT NOT NULL DEFAULT 'system';
+            ALTER TABLE IF EXISTS acc_reconciliation_reviews ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+          `);
+        }
         await client.query(sql);
         const durationMs = Math.max(0, Date.now() - started);
         await client.query(
