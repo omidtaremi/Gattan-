@@ -533,7 +533,7 @@ export const SamanCoaReferencePanel: React.FC<Props> = ({ activeBranchId, canMan
       {/* IMPORT & DRY-RUN DIFF PREVIEW MODAL */}
       {showImportModal && (
         <UnifiedModal
-          isOpen={showImportModal}
+          open={showImportModal}
           onClose={() => setShowImportModal(false)}
           title="دریافت و پیش‌نمایش تغییرات کدینگ مرجع سامان"
           maxWidthClass="max-w-3xl"
@@ -667,7 +667,7 @@ export const SamanCoaReferencePanel: React.FC<Props> = ({ activeBranchId, canMan
       {/* EXPLICIT ERP ACCOUNT MAPPING MODAL */}
       {mapTarget && (
         <UnifiedModal
-          isOpen={Boolean(mapTarget)}
+          open={Boolean(mapTarget)}
           onClose={() => setMapTarget(null)}
           title={`نگاشت حساب مرجع سامان به کدینگ ERP`}
           maxWidthClass="max-w-lg"

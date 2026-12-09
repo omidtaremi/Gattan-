@@ -32,6 +32,9 @@ import {
   bulkImportExpenseVouchers,
   closeAccountingPeriod,
   createOrUpdateJournalVoucher,
+  createStandardIranianAccountByCode,
+  deleteAccounts,
+  deleteSubledgers,
   getAccountingOverview,
   getCounterpartySubledgerReport,
   getExpenseReports,
@@ -205,12 +208,38 @@ export function mountAccountingRoutes(app: Express, deps: MountAccountingRoutesD
     }
   });
 
+  app.post('/api/accounting/accounts/seed-single', deps.requireAuth, deps.requireBranchAccess, requireAccountingCore, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const code = String(req.body?.code || '').trim();
+      const includeParents = req.body?.includeParents !== false;
+      const result = await createStandardIranianAccountByCode(branchOf(req), code, req.authUser!, { includeParents });
+      const accounts = await listAccounts(branchOf(req));
+      res.json({ ok: true, ...result, accounts });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در ایجاد حساب استاندارد' });
+    }
+  });
+
   app.post('/api/accounting/accounts', deps.requireAuth, deps.requireBranchAccess, requireAccountingCore, async (req: AuthenticatedRequest, res: Response) => {
     try {
       const account = await upsertAccount(branchOf(req), req.body || {}, req.authUser!);
       res.json({ ok: true, account });
     } catch (err: any) {
       res.status(400).json({ ok: false, error: err?.message || 'خطا در ذخیره حساب' });
+    }
+  });
+
+  app.post('/api/accounting/accounts/delete', deps.requireAuth, deps.requireBranchAccess, requireAccountingCore, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const result = await deleteAccounts(
+        branchOf(req),
+        { ids: Array.isArray(req.body?.ids) ? req.body.ids : undefined, deleteAll: Boolean(req.body?.deleteAll) },
+        req.authUser!
+      );
+      const accounts = await listAccounts(branchOf(req));
+      res.json({ ok: true, ...result, accounts });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در حذف حساب‌ها' });
     }
   });
 
@@ -230,6 +259,20 @@ export function mountAccountingRoutes(app: Express, deps: MountAccountingRoutesD
       res.json({ ok: true, subledger });
     } catch (err: any) {
       res.status(400).json({ ok: false, error: err?.message || 'خطا در ذخیره تفصیلی' });
+    }
+  });
+
+  app.post('/api/accounting/subledgers/delete', deps.requireAuth, deps.requireBranchAccess, requireAccountingCore, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const result = await deleteSubledgers(
+        branchOf(req),
+        { ids: Array.isArray(req.body?.ids) ? req.body.ids : undefined, deleteAll: Boolean(req.body?.deleteAll) },
+        req.authUser!
+      );
+      const subledgers = await listSubledgers(branchOf(req));
+      res.json({ ok: true, ...result, subledgers });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در حذف تفصیلی‌ها' });
     }
   });
 

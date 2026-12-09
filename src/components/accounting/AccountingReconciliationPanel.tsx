@@ -75,7 +75,7 @@ export const AccountingReconciliationPanel: React.FC<Props> = ({
   const [savingReviewKey, setSavingReviewKey] = useState<string | null>(null);
 
   const [drillTab, setDrillTab] = useState<
-    'pos' | 'shifts' | 'negative_stock' | 'open_credit' | 'payroll_unmatched' | 'saman_links' | 'sepidar_links'
+    'pos' | 'shifts' | 'negative_stock' | 'open_credit' | 'payroll_unmatched' | 'saman_links' | 'sepidar_links' | 'review_audit'
   >('pos');
 
   const erpSnapshot = useMemo(() => {
@@ -269,12 +269,12 @@ export const AccountingReconciliationPanel: React.FC<Props> = ({
             },
             {
               label: 'خلاصه کنترل‌های مغایرت',
-              value: `${toPersianDigits(comprehensive?.summary?.mismatchChecksCount || 0)} مغایرت / ${toPersianDigits(comprehensive?.summary?.incompleteChecksCount || 0)} داده ناقص`,
+              value: `${toPersianDigits(comprehensive?.summary?.mismatchChecksCount || 0)} مغایرت / ${toPersianDigits(comprehensive?.summary?.incompleteChecksCount || 0)} ناقص / ${toPersianDigits(comprehensive?.summary?.notComparableChecksCount || 0)} غیرقابل مقایسه`,
               sublabel: `Drift پس از ثبت: ${toPersianDigits((data.driftAlerts || []).length)} | موجودی منفی: ${toPersianDigits(comprehensive?.summary?.negativeStockItemsCount || 0)}`,
               tone:
                 (comprehensive?.summary?.mismatchChecksCount || 0) > 0 || (data.driftAlerts || []).length > 0
                   ? 'danger'
-                  : (comprehensive?.summary?.incompleteChecksCount || 0) > 0
+                  : (comprehensive?.summary?.incompleteChecksCount || 0) > 0 || (comprehensive?.summary?.notComparableChecksCount || 0) > 0
                     ? 'warning'
                     : 'success',
             },
@@ -320,22 +320,33 @@ export const AccountingReconciliationPanel: React.FC<Props> = ({
                         className={`p-2.5 font-mono font-black ${
                           status === 'matched'
                             ? 'text-emerald-400'
-                            : status === 'incomplete_data'
-                              ? 'text-amber-300'
-                              : 'text-rose-400'
+                            : status === 'not_comparable'
+                              ? 'text-slate-400'
+                              : status === 'incomplete_data'
+                                ? 'text-amber-300'
+                                : 'text-rose-400'
                         }`}
                       >
-                        {c.diff === null ? 'نامشخص' : formatWithCommas(c.diff)}
+                        {c.diff === null ? (status === 'not_comparable' ? 'قابل مقایسه نیست' : 'نامشخص') : formatWithCommas(c.diff)}
                       </td>
                       <td className="p-2.5">
                         {status === 'matched' ? (
                           <span className="inline-flex items-center gap-1 text-emerald-400 font-bold">
                             <CheckCircle2 className="w-3.5 h-3.5" /> تطبیق کامل
                           </span>
+                        ) : status === 'not_comparable' ? (
+                          <div className="space-y-0.5">
+                            <span className="inline-flex items-center gap-1 text-slate-300 font-bold">
+                              <Scale className="w-3.5 h-3.5 text-sky-400" /> قابل مقایسه نیست
+                            </span>
+                            {c.incompleteReason && (
+                              <div className="text-[10px] text-slate-400 max-w-xs">{c.incompleteReason}</div>
+                            )}
+                          </div>
                         ) : status === 'incomplete_data' ? (
                           <div className="space-y-0.5">
                             <span className="inline-flex items-center gap-1 text-amber-300 font-bold">
-                              <HelpCircle className="w-3.5 h-3.5" /> قابل محاسبه نیست / داده ناقص است
+                              <HelpCircle className="w-3.5 h-3.5" /> داده ناقص است
                             </span>
                             {c.incompleteReason && (
                               <div className="text-[10px] text-amber-200/80 max-w-xs">{c.incompleteReason}</div>
@@ -416,6 +427,7 @@ export const AccountingReconciliationPanel: React.FC<Props> = ({
                 { id: 'payroll_unmatched', label: `پرداخت حقوق تطبیق‌نشده (${toPersianDigits((comprehensive.drillDown?.unmatchedPersonnelPayments || []).length)})` },
                 { id: 'saman_links', label: `اسناد سامان (${toPersianDigits((comprehensive.drillDown?.samanPostedLinks || []).length)})` },
                 { id: 'sepidar_links', label: `اسناد سپیدار (${toPersianDigits((comprehensive.drillDown?.sepidarPostedLinks || []).length)})` },
+                { id: 'review_audit', label: `تاریخچه پیگیری‌ها (${toPersianDigits((comprehensive.reviewAuditHistory || []).length)})` },
               ].map((t) => (
                 <button
                   key={t.id}
@@ -638,6 +650,47 @@ export const AccountingReconciliationPanel: React.FC<Props> = ({
                             <span className="text-emerald-400">سالم</span>
                           )}
                         </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {drillTab === 'review_audit' && (
+            <div className="overflow-x-auto max-h-64 overflow-y-auto">
+              <table className="w-full text-right border-collapse tabular-nums">
+                <thead className="bg-slate-900 text-slate-400">
+                  <tr>
+                    <th className="p-2">زمان ثبت</th>
+                    <th className="p-2">کاربر</th>
+                    <th className="p-2">محور مغایرت</th>
+                    <th className="p-2">وضعیت قبلی ← جدید</th>
+                    <th className="p-2">یادداشت</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70">
+                  {(comprehensive.reviewAuditHistory || []).length === 0 ? (
+                    <tr>
+                      <td colSpan={5} className="p-4 text-center text-slate-500">
+                        هنوز تغییری در وضعیت بررسی مغایرت‌ها ثبت نشده است.
+                      </td>
+                    </tr>
+                  ) : (
+                    comprehensive.reviewAuditHistory.map((a: any) => (
+                      <tr key={a.id}>
+                        <td className="p-2 font-mono text-[11px] text-slate-400" dir="ltr">
+                          {new Date(a.createdAt).toLocaleString('fa-IR')}
+                        </td>
+                        <td className="p-2 font-bold text-white">{a.actorName}</td>
+                        <td className="p-2 font-mono text-sky-300">{a.checkKey}</td>
+                        <td className="p-2">
+                          <span className="text-slate-400">{REVIEW_STATUS_LABELS[a.beforeStatus as ReconciliationReviewStatus] || a.beforeStatus}</span>
+                          {' ← '}
+                          <span className="text-emerald-300 font-bold">{REVIEW_STATUS_LABELS[a.afterStatus as ReconciliationReviewStatus] || a.afterStatus}</span>
+                        </td>
+                        <td className="p-2 text-slate-300">{a.note || '—'}</td>
                       </tr>
                     ))
                   )}

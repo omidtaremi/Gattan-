@@ -17,8 +17,9 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { Pool } from 'pg';
+import type { Pool, PoolClient } from 'pg';
 import { getPgPoolAsync, isPostgresModeActive } from './pgDb.ts';
+import { runTrackedBranchMigrations } from './migrationRunner.ts';
 import { isAdminUser, type AuthUserLike } from '../shared/rbac.ts';
 import {
   DEFAULT_IRANIAN_COA_SEED,
@@ -87,6 +88,32 @@ const localStore: LocalAccountingStore = {
   auditSeq: 1,
 };
 
+export interface LocalAccountingSnapshot {
+  vouchers: AccJournalVoucher[];
+  sequences: Array<[string, number]>;
+  periodControls: AccPeriodControl[];
+  auditLogs: AccAuditLogEntry[];
+  auditSeq: number;
+}
+
+export function snapshotLocalAccountingState(): LocalAccountingSnapshot {
+  return {
+    vouchers: structuredClone(localStore.vouchers),
+    sequences: Array.from(localStore.sequences.entries()),
+    periodControls: structuredClone(localStore.periodControls),
+    auditLogs: structuredClone(localStore.auditLogs),
+    auditSeq: localStore.auditSeq,
+  };
+}
+
+export function restoreLocalAccountingState(snap: LocalAccountingSnapshot): void {
+  localStore.vouchers = structuredClone(snap.vouchers);
+  localStore.sequences = new Map(snap.sequences);
+  localStore.periodControls = structuredClone(snap.periodControls);
+  localStore.auditLogs = structuredClone(snap.auditLogs);
+  localStore.auditSeq = snap.auditSeq;
+}
+
 const ALL_DOCUMENT_FAMILIES: AccDocumentFamily[] = [
   'sales',
   'purchases',
@@ -116,11 +143,6 @@ function actorFullName(actor: AuthUserLike | null | undefined): string | null {
   return n || null;
 }
 
-function getMigrationSql(): string {
-  const migPath = path.resolve(process.cwd(), 'db', 'migrations', '002_erp_accounting_core.sql');
-  return fs.readFileSync(migPath, 'utf8');
-}
-
 async function getBranchAccountingPool(branchId: string): Promise<{ pg: boolean; pool: Pool | null }> {
   if (!isPostgresModeActive()) {
     return { pg: false, pool: null };
@@ -128,8 +150,7 @@ async function getBranchAccountingPool(branchId: string): Promise<{ pg: boolean;
   const pool = await getPgPoolAsync(branchId);
   if (!pool) return { pg: false, pool: null };
   if (!initializedBranchSchemas.has(branchId)) {
-    const sql = getMigrationSql();
-    await pool.query(sql);
+    await runTrackedBranchMigrations(pool, branchId);
     initializedBranchSchemas.add(branchId);
   }
   return { pg: true, pool };
@@ -301,6 +322,181 @@ export async function seedDefaultChartOfAccounts(
     });
   }
   return { inserted, total: byCode.size };
+}
+
+export async function createStandardIranianAccountByCode(
+  branchId: string,
+  code: string,
+  actor: AuthUserLike,
+  options?: { includeParents?: boolean }
+): Promise<{ created: AccAccount[]; target: AccAccount }> {
+  const cleanCode = clampStr(code, 40);
+  const seedByCode = new Map(DEFAULT_IRANIAN_COA_SEED.map((s) => [s.code, s]));
+  const targetSeed = seedByCode.get(cleanCode);
+  if (!targetSeed) {
+    throw new Error(`کد «${cleanCode}» در فهرست کدینگ استاندارد ایران یافت نشد.`);
+  }
+
+  const existing = await listAccounts(branchId);
+  const byCode = new Map<string, AccAccount>(existing.map((a) => [a.code, a]));
+
+  // Build ancestor chain top-down
+  const chain: typeof DEFAULT_IRANIAN_COA_SEED = [];
+  let cur: (typeof DEFAULT_IRANIAN_COA_SEED)[number] | undefined = targetSeed;
+  while (cur) {
+    chain.unshift(cur);
+    cur = cur.parentCode ? seedByCode.get(cur.parentCode) : undefined;
+  }
+
+  const created: AccAccount[] = [];
+  for (const item of chain) {
+    if (byCode.has(item.code)) continue;
+    if (item.code !== targetSeed.code && options?.includeParents === false) {
+      throw new Error(
+        `ابتدا باید حساب والد «${item.code} - ${item.title}» را ایجاد کنید یا گزینه ایجاد خودکار والد را فعال بگذارید.`
+      );
+    }
+    const parent = item.parentCode ? byCode.get(item.parentCode) ?? null : null;
+    const acc = await upsertAccount(
+      branchId,
+      {
+        code: item.code,
+        title: item.title,
+        level: item.level,
+        parentId: parent ? parent.id : null,
+        category: item.category,
+        nature: item.nature,
+        isPostable: item.isPostable,
+        requiresSubledger: Boolean(item.requiresSubledger),
+        allowedSubledgerTypes: item.allowedSubledgerTypes || [],
+        requiresCostCenter: Boolean(item.requiresCostCenter),
+        isSystem: true,
+        isActive: true,
+      },
+      actor,
+      false
+    );
+    byCode.set(acc.code, acc);
+    created.push(acc);
+  }
+
+  return { created, target: byCode.get(targetSeed.code)! };
+}
+
+export async function deleteAccounts(
+  branchId: string,
+  payload: { ids?: string[]; deleteAll?: boolean },
+  actor: AuthUserLike
+): Promise<{ deletedCount: number; skipped: Array<{ id: string; code: string; title: string; reason: string }> }> {
+  const all = await listAccounts(branchId);
+  const targetIds = payload.deleteAll
+    ? new Set(all.map((a) => a.id))
+    : new Set((payload.ids || []).map((x) => clampStr(x, 120)).filter(Boolean));
+  if (targetIds.size === 0) {
+    throw new Error('هیچ حسابی برای حذف انتخاب نشده است.');
+  }
+
+  const targets = all.filter((a) => targetIds.has(a.id));
+  if (targets.length === 0) {
+    return { deletedCount: 0, skipped: [] };
+  }
+
+  // Find accounts referenced in journal lines (any period/status)
+  const { pg, pool } = await getBranchAccountingPool(branchId);
+  const referencedIds = new Set<string>();
+  if (!pg || !pool) {
+    for (const v of localStore.vouchers.filter((x) => x.branchId === branchId)) {
+      for (const ln of v.lines) referencedIds.add(ln.accountId);
+    }
+  } else {
+    const { rows } = await pool.query(
+      `SELECT DISTINCT jl.account_id
+       FROM acc_journal_lines jl
+       INNER JOIN acc_journal_vouchers jv ON jv.id = jl.voucher_id
+       WHERE jv.branch_id = $1 AND jl.account_id = ANY($2::text[])`,
+      [branchId, Array.from(targetIds)]
+    );
+    for (const r of rows) referencedIds.add(String(r.account_id));
+  }
+
+  const skipped: Array<{ id: string; code: string; title: string; reason: string }> = [];
+  const removableSet = new Set<string>();
+  for (const acc of targets) {
+    if (referencedIds.has(acc.id)) {
+      skipped.push({
+        id: acc.id,
+        code: acc.code,
+        title: acc.title,
+        reason: 'این حساب در اسناد حسابداری گردش دارد و قابل حذف نیست.',
+      });
+    } else {
+      removableSet.add(acc.id);
+    }
+  }
+
+  // Iteratively exclude parents whose children will remain in the CoA
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const acc of all) {
+      if (removableSet.has(acc.id)) continue;
+      if (acc.parentId && removableSet.has(acc.parentId)) {
+        const parent = all.find((p) => p.id === acc.parentId);
+        removableSet.delete(acc.parentId);
+        if (parent) {
+          skipped.push({
+            id: parent.id,
+            code: parent.code,
+            title: parent.title,
+            reason: 'این حساب دارای زیرمجموعه فعال/استفاده‌شده است و تا زمان وجود فرزند قابل حذف نیست.',
+          });
+        }
+        changed = true;
+      }
+    }
+  }
+
+  // Delete in leaf-first order (level 4 -> 3 -> 2 -> 1)
+  const toDelete = targets
+    .filter((a) => removableSet.has(a.id))
+    .sort((a, b) => b.level - a.level);
+
+  if (toDelete.length > 0) {
+    const delIds = toDelete.map((a) => a.id);
+    if (!pg || !pool) {
+      localStore.accounts = localStore.accounts.filter(
+        (a) => !(a.branchId === branchId && removableSet.has(a.id))
+      );
+    } else {
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        for (const id of delIds) {
+          await client.query(`DELETE FROM acc_accounts WHERE branch_id = $1 AND id = $2`, [branchId, id]);
+        }
+        await client.query('COMMIT');
+      } catch (err) {
+        await client.query('ROLLBACK');
+        throw err;
+      } finally {
+        client.release();
+      }
+    }
+
+    await logAccountingAudit({
+      branchId,
+      entityType: 'coa',
+      action: payload.deleteAll ? 'bulk_delete_all_accounts' : 'delete_accounts',
+      actor,
+      details: {
+        deletedCount: toDelete.length,
+        deletedCodes: toDelete.slice(0, 30).map((a) => a.code),
+        skippedCount: skipped.length,
+      },
+    });
+  }
+
+  return { deletedCount: toDelete.length, skipped };
 }
 
 export async function upsertAccount(
@@ -606,6 +802,86 @@ export async function upsertSubledger(
     });
   }
   return mapSubledgerRow(rows[0]);
+}
+
+export async function deleteSubledgers(
+  branchId: string,
+  payload: { ids?: string[]; deleteAll?: boolean },
+  actor: AuthUserLike
+): Promise<{ deletedCount: number; skipped: Array<{ id: string; code: string; title: string; reason: string }> }> {
+  const all = await listSubledgers(branchId);
+  const targetIds = payload.deleteAll
+    ? new Set(all.map((s) => s.id))
+    : new Set((payload.ids || []).map((x) => clampStr(x, 120)).filter(Boolean));
+  if (targetIds.size === 0) {
+    throw new Error('هیچ تفصیلی برای حذف انتخاب نشده است.');
+  }
+
+  const targets = all.filter((s) => targetIds.has(s.id));
+  if (targets.length === 0) return { deletedCount: 0, skipped: [] };
+
+  const { pg, pool } = await getBranchAccountingPool(branchId);
+  const referencedIds = new Set<string>();
+  if (!pg || !pool) {
+    for (const v of localStore.vouchers.filter((x) => x.branchId === branchId)) {
+      for (const ln of v.lines) {
+        if (ln.subledgerId) referencedIds.add(ln.subledgerId);
+      }
+    }
+  } else {
+    const { rows } = await pool.query(
+      `SELECT DISTINCT jl.subledger_id
+       FROM acc_journal_lines jl
+       INNER JOIN acc_journal_vouchers jv ON jv.id = jl.voucher_id
+       WHERE jv.branch_id = $1 AND jl.subledger_id = ANY($2::text[])`,
+      [branchId, Array.from(targetIds)]
+    );
+    for (const r of rows) {
+      if (r.subledger_id) referencedIds.add(String(r.subledger_id));
+    }
+  }
+
+  const skipped: Array<{ id: string; code: string; title: string; reason: string }> = [];
+  const removable: AccSubledger[] = [];
+  for (const s of targets) {
+    if (referencedIds.has(s.id)) {
+      skipped.push({
+        id: s.id,
+        code: s.code,
+        title: s.title,
+        reason: 'این تفصیلی در اسناد حسابداری گردش دارد و قابل حذف نیست.',
+      });
+    } else {
+      removable.push(s);
+    }
+  }
+
+  if (removable.length > 0) {
+    const remSet = new Set(removable.map((s) => s.id));
+    if (!pg || !pool) {
+      localStore.subledgers = localStore.subledgers.filter(
+        (s) => !(s.branchId === branchId && remSet.has(s.id))
+      );
+    } else {
+      await pool.query(`DELETE FROM acc_subledgers WHERE branch_id = $1 AND id = ANY($2::text[])`, [
+        branchId,
+        Array.from(remSet),
+      ]);
+    }
+    await logAccountingAudit({
+      branchId,
+      entityType: 'subledger',
+      action: payload.deleteAll ? 'bulk_delete_all_subledgers' : 'delete_subledgers',
+      actor,
+      details: {
+        deletedCount: removable.length,
+        deletedCodes: removable.slice(0, 30).map((s) => s.code),
+        skippedCount: skipped.length,
+      },
+    });
+  }
+
+  return { deletedCount: removable.length, skipped };
 }
 
 export async function syncErpEntitiesToSubledgers(
@@ -1427,7 +1703,8 @@ export async function savePeriodControl(
 async function nextSequenceNumber(
   branchId: string,
   periodId: string,
-  seqKey: 'journal' | 'expense'
+  seqKey: 'journal' | 'expense',
+  txClient?: PoolClient
 ): Promise<number> {
   const { pg, pool } = await getBranchAccountingPool(branchId);
   const k = `${branchId}::${periodId}::${seqKey}`;
@@ -1436,7 +1713,8 @@ async function nextSequenceNumber(
     localStore.sequences.set(k, next);
     return next;
   }
-  const { rows } = await pool.query(
+  const runner = txClient || pool;
+  const { rows } = await runner.query(
     `INSERT INTO acc_voucher_sequences (branch_id, period_id, seq_key, last_number)
      VALUES ($1, $2, $3, 1)
      ON CONFLICT (branch_id, period_id, seq_key)
@@ -1517,7 +1795,8 @@ export async function listJournalVouchers(
     dateFrom?: string;
     dateTo?: string;
     search?: string;
-  }
+  },
+  options?: { txClient?: PoolClient }
 ): Promise<AccJournalVoucher[]> {
   const [accounts, subledgers] = await Promise.all([
     listAccounts(branchId),
@@ -1535,7 +1814,8 @@ export async function listJournalVouchers(
       .map((v) => ({ ...v, lines: hydrateLinesWithMetadata(v.lines, accMap, subMap) }))
       .sort((a, b) => b.voucherNo - a.voucherNo);
   } else {
-    const { rows: vRows } = await pool.query(
+    const runner = options?.txClient || pool;
+    const { rows: vRows } = await runner.query(
       `SELECT * FROM acc_journal_vouchers
        WHERE branch_id = $1 AND period_id = $2
        ORDER BY voucher_no DESC`,
@@ -1543,7 +1823,7 @@ export async function listJournalVouchers(
     );
     if (vRows.length === 0) return [];
     const ids = vRows.map((r) => String(r.id));
-    const { rows: lRows } = await pool.query(
+    const { rows: lRows } = await runner.query(
       `SELECT * FROM acc_journal_lines
        WHERE voucher_id = ANY($1::text[])
        ORDER BY voucher_id, line_no ASC`,
@@ -1606,9 +1886,10 @@ export async function listJournalVouchers(
 export async function getJournalVoucherById(
   branchId: string,
   periodId: string,
-  voucherId: string
+  voucherId: string,
+  options?: { txClient?: PoolClient }
 ): Promise<AccJournalVoucher | null> {
-  const all = await listJournalVouchers(branchId, periodId);
+  const all = await listJournalVouchers(branchId, periodId, undefined, options);
   return all.find((v) => v.id === voucherId) || null;
 }
 
@@ -1723,7 +2004,8 @@ export async function createOrUpdateJournalVoucher(
       sourceLineId?: string | null;
     }>;
   },
-  actor: AuthUserLike
+  actor: AuthUserLike,
+  options?: { txClient?: PoolClient }
 ): Promise<{ voucher: AccJournalVoucher; duplicateCandidates: AccDuplicateCandidate[] }> {
   const voucherDate = normalizeAccountingJalaliDate(payload.voucherDate);
   const effectiveDate = normalizeAccountingJalaliDate(payload.effectiveDate || payload.voucherDate);
@@ -1779,8 +2061,9 @@ export async function createOrUpdateJournalVoucher(
     if (!check.valid) throw new Error(check.errors[0]);
   }
 
+  const txClient = options?.txClient;
   const nowIso = new Date().toISOString();
-  const prev = payload.id ? await getJournalVoucherById(branchId, periodId, payload.id) : null;
+  const prev = payload.id ? await getJournalVoucherById(branchId, periodId, payload.id, { txClient }) : null;
   if (prev && !['draft', 'rejected'].includes(prev.status)) {
     throw new Error(
       'اسناد قطعی، در انتظار تأیید یا برگشتی قابل ویرایش مستقیم نیستند؛ برای اصلاح از سند برگشتی/اصلاحی استفاده کنید.'
@@ -1789,7 +2072,7 @@ export async function createOrUpdateJournalVoucher(
 
   // Idempotency guard for source_key
   if (payload.sourceKey) {
-    const existingList = await listJournalVouchers(branchId, periodId);
+    const existingList = await listJournalVouchers(branchId, periodId, undefined, { txClient });
     const sameKey = existingList.find(
       (v) =>
         v.sourceKey === payload.sourceKey &&
@@ -1803,16 +2086,18 @@ export async function createOrUpdateJournalVoucher(
     }
   }
 
-  const duplicateCandidates = await findDuplicateVoucherCandidates(branchId, periodId, {
-    excludeVoucherId: prev?.id,
-    sourceKey: payload.sourceKey,
-    referenceNo: payload.referenceNo,
-    effectiveDate,
-    totalDebit,
-  });
+  const duplicateCandidates = txClient
+    ? []
+    : await findDuplicateVoucherCandidates(branchId, periodId, {
+        excludeVoucherId: prev?.id,
+        sourceKey: payload.sourceKey,
+        referenceNo: payload.referenceNo,
+        effectiveDate,
+        totalDebit,
+      });
 
   const voucherId = prev?.id || genId('jv');
-  const voucherNo = prev?.voucherNo ?? (await nextSequenceNumber(branchId, periodId, 'journal'));
+  const voucherNo = prev?.voucherNo ?? (await nextSequenceNumber(branchId, periodId, 'journal', txClient));
   const nextStatus: AccVoucherStatus = payload.submitForApproval ? 'pending_approval' : 'draft';
   const nextVersion = prev ? prev.version + 1 : 1;
   const changeHistory = [
@@ -1877,9 +2162,10 @@ export async function createOrUpdateJournalVoucher(
     if (idx >= 0) localStore.vouchers[idx] = voucher;
     else localStore.vouchers.push(voucher);
   } else {
-    const client = await pool.connect();
+    const ownTx = !txClient;
+    const client = txClient || (await pool.connect());
     try {
-      await client.query('BEGIN');
+      if (ownTx) await client.query('BEGIN');
       await client.query(
         `INSERT INTO acc_journal_vouchers (
            id, branch_id, period_id, voucher_no, voucher_date, effective_date, voucher_type,
@@ -1959,26 +2245,28 @@ export async function createOrUpdateJournalVoucher(
           ]
         );
       }
-      await client.query('COMMIT');
+      if (ownTx) await client.query('COMMIT');
     } catch (err) {
-      await client.query('ROLLBACK');
+      if (ownTx) await client.query('ROLLBACK');
       throw err;
     } finally {
-      client.release();
+      if (ownTx) client.release();
     }
   }
 
-  await logAccountingAudit({
-    branchId,
-    periodId,
-    entityType: 'journal_voucher',
-    entityId: voucher.id,
-    action: prev ? 'update_voucher' : 'create_voucher',
-    actor,
-    details: { voucherNo: voucher.voucherNo, status: voucher.status, totalDebit, totalCredit },
-  });
+  if (!txClient) {
+    await logAccountingAudit({
+      branchId,
+      periodId,
+      entityType: 'journal_voucher',
+      entityId: voucher.id,
+      action: prev ? 'update_voucher' : 'create_voucher',
+      actor,
+      details: { voucherNo: voucher.voucherNo, status: voucher.status, totalDebit, totalCredit },
+    });
+  }
 
-  const hydrated = (await getJournalVoucherById(branchId, periodId, voucher.id)) || voucher;
+  const hydrated = (await getJournalVoucherById(branchId, periodId, voucher.id, { txClient })) || voucher;
   return { voucher: hydrated, duplicateCandidates };
 }
 
@@ -2037,9 +2325,10 @@ export async function approveAndPostVoucher(
   periodId: string,
   voucherId: string,
   actor: AuthUserLike,
-  options?: { allowSameUserSystemPost?: boolean }
+  options?: { allowSameUserSystemPost?: boolean; txClient?: PoolClient }
 ): Promise<AccJournalVoucher> {
-  const v = await getJournalVoucherById(branchId, periodId, voucherId);
+  const txClient = options?.txClient;
+  const v = await getJournalVoucherById(branchId, periodId, voucherId, { txClient });
   if (!v) throw new Error('سند حسابداری یافت نشد.');
   if (v.status === 'posted') return v; // Idempotent
   if (!['draft', 'pending_approval'].includes(v.status)) {
@@ -2098,7 +2387,8 @@ export async function approveAndPostVoucher(
       if (pc.historyTransferMode === 'unset') pc.historyTransferMode = 'opening_balance';
     }
   } else {
-    await pool.query(
+    const runner = txClient || pool;
+    await runner.query(
       `UPDATE acc_journal_vouchers
        SET status = 'posted', approved_by = $1, approved_at = NOW(),
            version = version + 1, change_history = $2::jsonb
@@ -2106,7 +2396,7 @@ export async function approveAndPostVoucher(
       [actorName(actor), JSON.stringify(nextHistory), voucherId, branchId]
     );
     if (v.voucherType === 'opening') {
-      await pool.query(
+      await runner.query(
         `UPDATE acc_period_controls
          SET opening_balance_voucher_id = $1,
              opening_balance_verified = TRUE,
@@ -2120,17 +2410,19 @@ export async function approveAndPostVoucher(
     }
   }
 
-  await logAccountingAudit({
-    branchId,
-    periodId,
-    entityType: 'journal_voucher',
-    entityId: voucherId,
-    action: 'post_voucher',
-    actor,
-    details: { voucherNo: v.voucherNo, totalDebit: v.totalDebit, voucherType: v.voucherType },
-  });
+  if (!txClient) {
+    await logAccountingAudit({
+      branchId,
+      periodId,
+      entityType: 'journal_voucher',
+      entityId: voucherId,
+      action: 'post_voucher',
+      actor,
+      details: { voucherNo: v.voucherNo, totalDebit: v.totalDebit, voucherType: v.voucherType },
+    });
+  }
 
-  return (await getJournalVoucherById(branchId, periodId, voucherId))!;
+  return (await getJournalVoucherById(branchId, periodId, voucherId, { txClient }))!;
 }
 
 export async function rejectVoucher(

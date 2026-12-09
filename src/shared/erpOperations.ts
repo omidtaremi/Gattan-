@@ -182,7 +182,7 @@ export function computeInvoiceLineVat(params: {
  * Resolves the effective VAT rule for an item/product on a given Jalali date,
  * respecting rule `effectiveFrom` dates (rules starting after `docDate` are ignored).
  * Exact item/product rule takes precedence over category rule.
- * NEVER falls back to `exempt` — returns `unspecified` when no active rule exists.
+ * Default VAT status for items/products without an explicit rule is `exempt`.
  */
 export function resolveEffectiveVatRuleByDate(
   rules: AccVatItemRule[],
@@ -228,7 +228,7 @@ export function resolveEffectiveVatRuleByDate(
       };
     }
   }
-  return { vatStatus: 'unspecified', specialRatePercent: null, isCreditableInput: true };
+  return { vatStatus: 'exempt', specialRatePercent: null, isCreditableInput: true };
 }
 
 export interface PosLineCalcInput {
@@ -491,28 +491,43 @@ export function computeRealPayrollAccrualSummary(
           : (it.employerPensionShare || 0) + (it.employerUnemploymentShare || 0)
       )
     );
+    // CRITICAL: PayrollItem.deductionsAmount stores TOTAL deductions (workerInsurance7 + payrollTax + supplementaryInsurance + delayFineDeduction).
+    // NEVER use deductionsAmount as otherDeductions (causes double counting). Only include explicit non-statutory deduction components.
     const explicitOtherDed = Math.max(
       0,
-      roundRial(
-        (it.deductionsAmount || 0) +
-          (it.supplementaryInsurance || 0) +
-          (it.delayFineDeduction || 0)
-      )
+      roundRial((it.supplementaryInsurance || 0) + (it.delayFineDeduction || 0))
     );
-
-    const hasStoredGross = it.grossSalary !== undefined && it.grossSalary !== null && roundRial(it.grossSalary) > 0;
-    const itemGross = hasStoredGross ? roundRial(it.grossSalary!) : net + wIns + pTax + explicitOtherDed;
-    const itemCreditExclEmp23 = net + wIns + pTax + explicitOtherDed;
-    const itemBalanceDiff = itemGross - itemCreditExclEmp23;
 
     const rawEmpId = String((it as { employeeId?: string }).employeeId || it.employeeCode || it.id);
     const empInfo = empById.get(rawEmpId) || (employeeDirectory || []).find((e) => e.code && e.code === it.employeeCode);
     const employeeCode = String(empInfo?.code || it.employeeCode || rawEmpId);
     const employeeName = String(empInfo?.fullName || empInfo?.name || (it as { employeeName?: string }).employeeName || `پرسنل ${employeeCode}`);
 
-    if (itemBalanceDiff !== 0) {
+    const hasStoredGross = it.grossSalary !== undefined && it.grossSalary !== null && roundRial(it.grossSalary) > 0;
+    const itemCreditExclEmp23 = net + wIns + pTax + explicitOtherDed;
+
+    if (!hasStoredGross && itemCreditExclEmp23 > 0) {
       itemDiscrepancyMessages.push(
-        `${employeeName} (${employeeCode}): اختلاف ${itemBalanceDiff.toLocaleString('en-US')} ریال بین ناخالص ذخیره‌شده (${itemGross.toLocaleString('en-US')}) و جمع خالص+کسورات (${itemCreditExclEmp23.toLocaleString('en-US')})`
+        `${employeeName} (${employeeCode}): فیلد حقوق ناخالص ذخیره‌شده (grossSalary) خالی است؛ سیستم مقدار ناخالص را حدس نمی‌زند.`
+      );
+    }
+
+    const itemGross = hasStoredGross ? roundRial(it.grossSalary!) : 0;
+    const itemBalanceDiff = itemGross - itemCreditExclEmp23;
+
+    // Also verify stored total deductionsAmount (if present) matches wIns + pTax + explicitOtherDed
+    const hasStoredTotalDed =
+      it.deductionsAmount !== undefined && it.deductionsAmount !== null && roundRial(it.deductionsAmount) > 0;
+    const itemizedTotalDed = wIns + pTax + explicitOtherDed;
+    if (hasStoredTotalDed && roundRial(it.deductionsAmount!) !== itemizedTotalDed) {
+      itemDiscrepancyMessages.push(
+        `${employeeName} (${employeeCode}): جمع کل کسورات ذخیره‌شده (${roundRial(it.deductionsAmount!).toLocaleString('en-US')}) با جمع اجزای کسورات (${itemizedTotalDed.toLocaleString('en-US')} = بیمه ۷٪ + مالیات + بیمه تکمیلی/جریمه) برابر نیست.`
+      );
+    }
+
+    if (hasStoredGross && itemBalanceDiff !== 0) {
+      itemDiscrepancyMessages.push(
+        `${employeeName} (${employeeCode}): اختلاف ${itemBalanceDiff.toLocaleString('en-US')} ریال بین ناخالص ذخیره‌شده (${itemGross.toLocaleString('en-US')}) و جمع خالص+بیمه+مالیات+سایر کسورات (${itemCreditExclEmp23.toLocaleString('en-US')})`
       );
     }
 
@@ -529,7 +544,7 @@ export function computeRealPayrollAccrualSummary(
       payrollTax: pTax,
       otherDeductions: explicitOtherDed,
       netPayable: net,
-      itemBalanceDiff,
+      itemBalanceDiff: hasStoredGross ? itemBalanceDiff : -itemCreditExclEmp23,
     });
 
     grossTotal += itemGross;
@@ -543,7 +558,7 @@ export function computeRealPayrollAccrualSummary(
   const totalDebit = grossTotal + employerInsurance23;
   const totalCredit = netPayable + workerInsurance7 + employerInsurance23 + payrollTax + otherDeductions;
   const balanceDiff = totalDebit - totalCredit;
-  const hasAnyLineDiff = employeeLines.some((l) => l.itemBalanceDiff !== 0);
+  const hasAnyLineDiff = employeeLines.some((l) => l.itemBalanceDiff !== 0) || itemDiscrepancyMessages.length > 0;
   const isBalanced = totalDebit > 0 && balanceDiff === 0 && !hasAnyLineDiff;
 
   const blockReasons: string[] = [];
@@ -555,7 +570,7 @@ export function computeRealPayrollAccrualSummary(
   }
   if ((balanceDiff !== 0 || hasAnyLineDiff) && items.length > 0) {
     blockReasons.push(
-      `عدم تطابق ارقام ذخیره‌شده لیست حقوق (اختلاف کل ${balanceDiff.toLocaleString('en-US')} ریال)؛ سیستم کسورات را حدس نمی‌زند. ابتدا در ماژول حقوق اصلاح کنید: ${itemDiscrepancyMessages.slice(0, 3).join(' | ')}`
+      `عدم تطابق اجزای ذخیره‌شده لیست حقوق (اختلاف کل ${balanceDiff.toLocaleString('en-US')} ریال)؛ سیستم کسورات یا ناخالص را حدس نمی‌زند. ابتدا در ماژول حقوق اصلاح کنید: ${itemDiscrepancyMessages.slice(0, 3).join(' | ')}`
     );
   }
 
@@ -892,6 +907,7 @@ export interface PosInvoiceRecord {
   receiptVoucherId?: string | null;
   receiptVoucherNo?: string | null;
   sourceKey: string;
+  idempotencyKey?: string | null;
   history: Array<{ action: string; actor: string; at: string; reason?: string }>;
   createdBy: string;
   updatedBy: string;
@@ -1035,7 +1051,7 @@ export interface AccPurchaseVatRecord {
   createdAt: string;
 }
 
-export type ReconciliationCheckStatus = 'matched' | 'mismatch' | 'incomplete_data';
+export type ReconciliationCheckStatus = 'matched' | 'mismatch' | 'incomplete_data' | 'not_comparable';
 export type ReconciliationReviewStatus = 'open' | 'investigating' | 'resolved';
 
 export interface ReconciliationReviewRecord {
@@ -1048,3 +1064,16 @@ export interface ReconciliationReviewRecord {
   updatedBy: string;
   updatedAt: string;
 }
+
+export interface ReconciliationReviewAuditEntry {
+  id: string;
+  branchId: string;
+  periodId: string;
+  checkKey: string;
+  beforeStatus: string;
+  afterStatus: string;
+  note?: string | null;
+  actorName: string;
+  createdAt: string;
+}
+

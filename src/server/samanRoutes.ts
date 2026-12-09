@@ -11,7 +11,7 @@
  */
 
 import type { Express, NextFunction, Request, Response } from 'express';
-import { canAccessTab, isAdminUser } from '../shared/rbac.ts';
+import { canAccessAccountingModule, canAccessTab, isAdminUser } from '../shared/rbac.ts';
 import type { PgUserPublic } from './pgDb.ts';
 import {
   SAMAN_SOURCE_ID,
@@ -43,15 +43,18 @@ import {
   listSamanAuditLogs,
   listSamanCheckpoints,
   listSamanDiscoveredAccounts,
+  listSamanKolGroupMappings,
   listSamanPersonelReport,
   listSamanPriceHistory,
   listSamanStagingRecords,
   logSamanAudit,
+  previewOrTransferSamanKolToErpCoa,
   queueSamanAgentCommand,
   recordSamanAgentHeartbeat,
   rematchSamanStagingRecords,
   rotateSamanAgentApiKey,
   saveSamanEntityMapping,
+  saveSamanKolGroupMapping,
   updateSamanAgentSettings,
   updateSamanStagingStatus,
 } from './samanRepo.ts';
@@ -981,9 +984,13 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
           | 'all'
           | 'balanced'
           | 'error';
+        const includeAllPeriods =
+          String(req.query.includeAllPeriods || '').trim().toLowerCase() === 'true' ||
+          periodId.toLowerCase() === 'all';
         const data = await listSamanAccountingDocuments({
           branchId,
           periodId,
+          includeAllPeriods,
           refCategory,
           balanceStatus,
           dateFrom: req.query.dateFrom ? String(req.query.dateFrom).trim() : undefined,
@@ -1007,6 +1014,9 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
       try {
         const branchId = extractBranchId(req);
         const periodId = req.query.periodId ? String(req.query.periodId).trim() : '';
+        const includeAllPeriods =
+          String(req.query.includeAllPeriods || '').trim().toLowerCase() === 'true' ||
+          periodId.toLowerCase() === 'all';
         const sanadCode = String(req.params.sanadCode || '').trim();
         if (!sanadCode) {
           res.status(400).json({ ok: false, error: 'شماره سند الزامی است.' });
@@ -1015,6 +1025,7 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
         const detail = await getSamanAccountingDocumentDetail({
           branchId,
           periodId,
+          includeAllPeriods,
           sanadCode,
         });
         if (!detail) {
@@ -1040,6 +1051,77 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
         res.json({ ok: true, source: SAMAN_SOURCE_ID, ...data });
       } catch (err: any) {
         res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت گزارش درختی سرفصل‌های سامان.' });
+      }
+    }
+  );
+
+  app.get(
+    '/api/saman/admin/ledger/kol-mappings',
+    requireAuth,
+    requireBranchAccess,
+    requireSamanModuleAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = extractBranchId(req);
+        const mappings = await listSamanKolGroupMappings(branchId);
+        res.json({ ok: true, source: SAMAN_SOURCE_ID, mappings });
+      } catch (err: any) {
+        res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت نگاشت کل سامان به گروه ERP.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/saman/admin/ledger/kol-mappings',
+    requireAuth,
+    requireBranchAccess,
+    requireSamanModuleAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = extractBranchId(req);
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const mapping = await saveSamanKolGroupMapping(
+          branchId,
+          {
+            samanKolCode: String(body.samanKolCode || '').trim(),
+            samanKolTitle: body.samanKolTitle ? String(body.samanKolTitle).trim() : null,
+            erpGroupAccountId: String(body.erpGroupAccountId || '').trim(),
+            notes: body.notes ? String(body.notes).trim() : null,
+          },
+          req.authUser!
+        );
+        res.json({ ok: true, source: SAMAN_SOURCE_ID, mapping });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در ذخیره نگاشت کل سامان به گروه ERP.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/saman/admin/ledger/kol-mappings/transfer',
+    requireAuth,
+    requireBranchAccess,
+    requireSamanModuleAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        if (!req.authUser || (!isAdminUser(req.authUser) && !canAccessAccountingModule(req.authUser))) {
+          res.status(403).json({ ok: false, error: 'دسترسی حسابداری یا مدیریت برای انتقال به کدینگ ERP الزامی است.' });
+          return;
+        }
+        const branchId = extractBranchId(req);
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const result = await previewOrTransferSamanKolToErpCoa(
+          branchId,
+          {
+            samanKolCode: String(body.samanKolCode || '').trim(),
+            dryRun: Boolean(body.dryRun),
+            confirm: Boolean(body.confirm),
+          },
+          req.authUser
+        );
+        res.json({ ok: true, source: SAMAN_SOURCE_ID, ...result });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در پیش‌نمایش/انتقال سرفصل‌های سامان به کدینگ ERP.' });
       }
     }
   );

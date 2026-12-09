@@ -3,26 +3,32 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * Chart of Accounts (4-Level Hierarchy) & Subledgers Panel.
+ * Supports:
+ * - Single & bulk deletion of accounts and subledgers (with posted-voucher protection)
+ * - Standard Iranian CoA modal supporting BOTH full seed AND individual account creation by level (گروه / کل / معین)
  */
 
 import React, { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   BookOpen,
-  Layers,
-  Plus,
+  CheckCircle2,
   Edit3,
+  Layers,
+  Link2,
+  Plus,
   RefreshCw,
   Search,
   Sparkles,
-  CheckCircle2,
+  Trash2,
   XCircle,
-  Link2,
 } from 'lucide-react';
 import type { AppDatabase } from '../../types';
 import {
   ACCOUNT_CATEGORY_LABELS_FA,
   ACCOUNT_LEVEL_LABELS_FA,
   ACCOUNT_NATURE_LABELS_FA,
+  DEFAULT_IRANIAN_COA_SEED,
   SUBLEDGER_TYPE_LABELS_FA,
   type AccAccount,
   type AccSubledger,
@@ -32,6 +38,9 @@ import {
   type AccountNature,
 } from '../../shared/accounting';
 import {
+  createSingleStandardAccount,
+  deleteAccountsApi,
+  deleteSubledgersApi,
   saveAccount,
   saveSubledger,
   seedDefaultCoa,
@@ -66,6 +75,23 @@ export const AccountingCoaSubledgerPanel: React.FC<Props> = ({
   const [subTypeFilter, setSubTypeFilter] = useState<string>('all');
   const [busy, setBusy] = useState(false);
 
+  // Selection for bulk delete
+  const [selectedAccIds, setSelectedAccIds] = useState<Set<string>>(new Set());
+  const [selectedSubIds, setSelectedSubIds] = useState<Set<string>>(new Set());
+
+  // Delete confirmation modal
+  const [deleteConfirm, setDeleteConfirm] = useState<{
+    target: 'accounts' | 'subledgers';
+    ids?: string[];
+    deleteAll?: boolean;
+    label: string;
+  } | null>(null);
+
+  // Standard Iranian CoA picker modal (full seed OR single by level)
+  const [stdModalOpen, setStdModalOpen] = useState(false);
+  const [stdLevelTab, setStdLevelTab] = useState<1 | 2 | 3>(1);
+  const [stdSearch, setStdSearch] = useState('');
+
   // Account Modal
   const [accModalOpen, setAccModalOpen] = useState(false);
   const [editingAcc, setEditingAcc] = useState<AccAccount | null>(null);
@@ -90,6 +116,8 @@ export const AccountingCoaSubledgerPanel: React.FC<Props> = ({
   const [subActive, setSubActive] = useState(true);
   const [subNotes, setSubNotes] = useState('');
 
+  const existingAccountCodes = useMemo(() => new Set(accounts.map((a) => a.code)), [accounts]);
+
   const filteredAccounts = useMemo(() => {
     const q = search.trim();
     return accounts.filter((a) => {
@@ -107,6 +135,15 @@ export const AccountingCoaSubledgerPanel: React.FC<Props> = ({
       return matchPersianString(s.title, q) || matchPersianString(s.code, q);
     });
   }, [subledgers, search, subTypeFilter]);
+
+  const filteredStandardSeed = useMemo(() => {
+    const q = stdSearch.trim();
+    return DEFAULT_IRANIAN_COA_SEED.filter((item) => {
+      if (item.level !== stdLevelTab) return false;
+      if (!q) return true;
+      return matchPersianString(item.title, q) || matchPersianString(item.code, q);
+    });
+  }, [stdLevelTab, stdSearch]);
 
   const openAccountModal = (acc?: AccAccount) => {
     if (acc) {
@@ -165,12 +202,69 @@ export const AccountingCoaSubledgerPanel: React.FC<Props> = ({
       feedback.toast(
         res.inserted > 0
           ? `${toPersianDigits(res.inserted)} حساب استاندارد ایرانی با موفقیت اضافه شد.`
-          : 'کدینگ استاندارد قبلاً ایجاد شده است.',
+          : 'کدینگ استاندارد قبلاً به طور کامل ایجاد شده است.',
         'success'
       );
       await onRefresh();
     } catch (err: any) {
       feedback.toast(err?.message || 'خطا در ایجاد کدینگ استاندارد', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCreateSingleStandard = async (code: string) => {
+    setBusy(true);
+    try {
+      const res = await createSingleStandardAccount(code, activeBranchId);
+      feedback.toast(
+        res.created.length > 0
+          ? `حساب استاندارد ${toPersianDigits(res.target.code)} (${res.target.title}) ایجاد شد.`
+          : `حساب ${toPersianDigits(res.target.code)} از قبل در کدینگ موجود است.`,
+        res.created.length > 0 ? 'success' : 'info'
+      );
+      await onRefresh();
+    } catch (err: any) {
+      feedback.toast(err?.message || 'خطا در ایجاد حساب استاندارد', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleExecuteDelete = async () => {
+    if (!deleteConfirm) return;
+    setBusy(true);
+    try {
+      const res =
+        deleteConfirm.target === 'accounts'
+          ? await deleteAccountsApi(
+              { ids: deleteConfirm.ids, deleteAll: deleteConfirm.deleteAll },
+              activeBranchId
+            )
+          : await deleteSubledgersApi(
+              { ids: deleteConfirm.ids, deleteAll: deleteConfirm.deleteAll },
+              activeBranchId
+            );
+
+      const skippedCount = res.skipped?.length || 0;
+      if (res.deletedCount > 0 && skippedCount === 0) {
+        feedback.toast(`${toPersianDigits(res.deletedCount)} مورد با موفقیت حذف شد.`, 'success');
+      } else if (res.deletedCount > 0 && skippedCount > 0) {
+        feedback.toast(
+          `${toPersianDigits(res.deletedCount)} مورد حذف شد و ${toPersianDigits(skippedCount)} مورد به‌دلیل وجود گردش در اسناد یا زیرمجموعه حفظ شد.`,
+          'warning'
+        );
+      } else if (skippedCount > 0) {
+        feedback.toast(res.skipped[0]?.reason || 'هیچ موردی قابل حذف نبود (دارای گردش در اسناد).', 'warning');
+      } else {
+        feedback.toast('موردی برای حذف یافت نشد.', 'info');
+      }
+      setSelectedAccIds(new Set());
+      setSelectedSubIds(new Set());
+      setDeleteConfirm(null);
+      await onRefresh();
+    } catch (err: any) {
+      feedback.toast(err?.message || 'خطا در حذف', 'error');
     } finally {
       setBusy(false);
     }
@@ -328,6 +422,35 @@ export const AccountingCoaSubledgerPanel: React.FC<Props> = ({
     [accounts, accLevel, editingAcc?.id]
   );
 
+  const allVisibleAccSelected =
+    filteredAccounts.length > 0 && filteredAccounts.every((a) => selectedAccIds.has(a.id));
+  const allVisibleSubSelected =
+    filteredSubledgers.length > 0 && filteredSubledgers.every((s) => selectedSubIds.has(s.id));
+
+  const toggleAllVisibleAcc = () => {
+    if (allVisibleAccSelected) {
+      const next = new Set(selectedAccIds);
+      filteredAccounts.forEach((a) => next.delete(a.id));
+      setSelectedAccIds(next);
+    } else {
+      const next = new Set(selectedAccIds);
+      filteredAccounts.forEach((a) => next.add(a.id));
+      setSelectedAccIds(next);
+    }
+  };
+
+  const toggleAllVisibleSub = () => {
+    if (allVisibleSubSelected) {
+      const next = new Set(selectedSubIds);
+      filteredSubledgers.forEach((s) => next.delete(s.id));
+      setSelectedSubIds(next);
+    } else {
+      const next = new Set(selectedSubIds);
+      filteredSubledgers.forEach((s) => next.add(s.id));
+      setSelectedSubIds(next);
+    }
+  };
+
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-50 dark:bg-slate-950/60 p-3 rounded-2xl border border-slate-200 dark:border-slate-800">
@@ -361,12 +484,46 @@ export const AccountingCoaSubledgerPanel: React.FC<Props> = ({
         <div className="flex flex-wrap items-center gap-2">
           {section === 'coa' ? (
             <>
+              {selectedAccIds.size > 0 && (
+                <ErpButton
+                  variant="danger"
+                  size="sm"
+                  icon={<Trash2 className="w-3.5 h-3.5" />}
+                  disabled={busy}
+                  onClick={() =>
+                    setDeleteConfirm({
+                      target: 'accounts',
+                      ids: Array.from(selectedAccIds),
+                      label: `${toPersianDigits(selectedAccIds.size)} حساب انتخاب‌شده`,
+                    })
+                  }
+                >
+                  حذف انتخاب‌شده‌ها ({toPersianDigits(selectedAccIds.size)})
+                </ErpButton>
+              )}
+              {accounts.length > 0 && (
+                <ErpButton
+                  variant="secondary"
+                  size="sm"
+                  icon={<Trash2 className="w-3.5 h-3.5 text-rose-500" />}
+                  disabled={busy}
+                  onClick={() =>
+                    setDeleteConfirm({
+                      target: 'accounts',
+                      deleteAll: true,
+                      label: 'همه حساب‌های بدون گردش این شعبه',
+                    })
+                  }
+                >
+                  حذف کلی
+                </ErpButton>
+              )}
               <ErpButton
                 variant="secondary"
                 size="sm"
                 icon={<Sparkles className="w-3.5 h-3.5 text-amber-500" />}
                 disabled={busy}
-                onClick={handleSeedCoa}
+                onClick={() => setStdModalOpen(true)}
               >
                 ایجاد کدینگ استاندارد ایرانی
               </ErpButton>
@@ -381,6 +538,40 @@ export const AccountingCoaSubledgerPanel: React.FC<Props> = ({
             </>
           ) : (
             <>
+              {selectedSubIds.size > 0 && (
+                <ErpButton
+                  variant="danger"
+                  size="sm"
+                  icon={<Trash2 className="w-3.5 h-3.5" />}
+                  disabled={busy}
+                  onClick={() =>
+                    setDeleteConfirm({
+                      target: 'subledgers',
+                      ids: Array.from(selectedSubIds),
+                      label: `${toPersianDigits(selectedSubIds.size)} تفصیلی انتخاب‌شده`,
+                    })
+                  }
+                >
+                  حذف انتخاب‌شده‌ها ({toPersianDigits(selectedSubIds.size)})
+                </ErpButton>
+              )}
+              {subledgers.length > 0 && (
+                <ErpButton
+                  variant="secondary"
+                  size="sm"
+                  icon={<Trash2 className="w-3.5 h-3.5 text-rose-500" />}
+                  disabled={busy}
+                  onClick={() =>
+                    setDeleteConfirm({
+                      target: 'subledgers',
+                      deleteAll: true,
+                      label: 'همه تفصیلی‌های بدون گردش این شعبه',
+                    })
+                  }
+                >
+                  حذف کلی
+                </ErpButton>
+              )}
               <ErpButton
                 variant="secondary"
                 size="sm"
@@ -450,6 +641,14 @@ export const AccountingCoaSubledgerPanel: React.FC<Props> = ({
             <table className="w-full text-xs">
               <thead className="bg-slate-50 dark:bg-slate-800/70 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300">
                 <tr>
+                  <th className="py-2.5 px-2.5 text-center w-9">
+                    <input
+                      type="checkbox"
+                      checked={allVisibleAccSelected}
+                      onChange={toggleAllVisibleAcc}
+                      aria-label="انتخاب همه حساب‌ها"
+                    />
+                  </th>
                   <th className="py-2.5 px-3 text-right">کد حساب</th>
                   <th className="py-2.5 px-3 text-right">عنوان حساب</th>
                   <th className="py-2.5 px-3 text-center">سطح</th>
@@ -464,7 +663,7 @@ export const AccountingCoaSubledgerPanel: React.FC<Props> = ({
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
                 {filteredAccounts.length === 0 ? (
                   <tr>
-                    <td colSpan={9} className="py-10 text-center text-slate-400">
+                    <td colSpan={10} className="py-10 text-center text-slate-400">
                       هنوز حسابی ثبت نشده است. برای شروع می‌توانید دکمه «ایجاد کدینگ استاندارد ایرانی» را بزنید.
                     </td>
                   </tr>
@@ -480,6 +679,19 @@ export const AccountingCoaSubledgerPanel: React.FC<Props> = ({
                           : ''
                       }`}
                     >
+                      <td className="py-2.5 px-2.5 text-center">
+                        <input
+                          type="checkbox"
+                          checked={selectedAccIds.has(acc.id)}
+                          onChange={(e) => {
+                            const next = new Set(selectedAccIds);
+                            if (e.target.checked) next.add(acc.id);
+                            else next.delete(acc.id);
+                            setSelectedAccIds(next);
+                          }}
+                          aria-label={`انتخاب ${acc.title}`}
+                        />
+                      </td>
                       <td className="py-2.5 px-3 font-mono text-indigo-700 dark:text-indigo-300">
                         {toPersianDigits(acc.code)}
                       </td>
@@ -521,18 +733,34 @@ export const AccountingCoaSubledgerPanel: React.FC<Props> = ({
                         {acc.isActive ? (
                           <span className="text-[10.5px] font-bold text-emerald-600 dark:text-emerald-400">فعال</span>
                         ) : (
-                          <span className="text-[10.5px] font-bold text-slate-400">غیرفعال</span>
+                          <span className="text-[10px] font-bold text-slate-400">غیرفعال</span>
                         )}
                       </td>
                       <td className="py-2.5 px-3 text-center">
-                        <button
-                          type="button"
-                          onClick={() => openAccountModal(acc)}
-                          className="p-1.5 rounded-lg text-slate-500 hover:text-indigo-600 hover:bg-indigo-50 dark:hover:bg-indigo-500/15 cursor-pointer"
-                          title="ویرایش حساب"
-                        >
-                          <Edit3 className="w-3.5 h-3.5" />
-                        </button>
+                        <div className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => openAccountModal(acc)}
+                            className="p-1.5 rounded-lg text-slate-500 hover:text-indigo-600 hover:bg-indigo-50 dark:hover:bg-indigo-500/15 cursor-pointer"
+                            title="ویرایش حساب"
+                          >
+                            <Edit3 className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setDeleteConfirm({
+                                target: 'accounts',
+                                ids: [acc.id],
+                                label: `حساب ${toPersianDigits(acc.code)} (${acc.title})`,
+                              })
+                            }
+                            className="p-1.5 rounded-lg text-slate-500 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-500/15 cursor-pointer"
+                            title="حذف حساب"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   ))
@@ -547,6 +775,14 @@ export const AccountingCoaSubledgerPanel: React.FC<Props> = ({
             <table className="w-full text-xs">
               <thead className="bg-slate-50 dark:bg-slate-800/70 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300">
                 <tr>
+                  <th className="py-2.5 px-2.5 text-center w-9">
+                    <input
+                      type="checkbox"
+                      checked={allVisibleSubSelected}
+                      onChange={toggleAllVisibleSub}
+                      aria-label="انتخاب همه تفصیلی‌ها"
+                    />
+                  </th>
                   <th className="py-2.5 px-3 text-right">کد تفصیلی</th>
                   <th className="py-2.5 px-3 text-right">عنوان</th>
                   <th className="py-2.5 px-3 text-center">نوع تفصیلی</th>
@@ -558,13 +794,26 @@ export const AccountingCoaSubledgerPanel: React.FC<Props> = ({
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
                 {filteredSubledgers.length === 0 ? (
                   <tr>
-                    <td colSpan={6} className="py-10 text-center text-slate-400">
+                    <td colSpan={7} className="py-10 text-center text-slate-400">
                       تفصیلی ثبت نشده است. می‌توانید با دکمه «اتصال مشتریان/تأمین‌کنندگان/بانک/صندوق ERP» تفصیلی‌ها را به‌صورت دقیق متصل کنید.
                     </td>
                   </tr>
                 ) : (
                   filteredSubledgers.map((sub) => (
                     <tr key={sub.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                      <td className="py-2.5 px-2.5 text-center">
+                        <input
+                          type="checkbox"
+                          checked={selectedSubIds.has(sub.id)}
+                          onChange={(e) => {
+                            const next = new Set(selectedSubIds);
+                            if (e.target.checked) next.add(sub.id);
+                            else next.delete(sub.id);
+                            setSelectedSubIds(next);
+                          }}
+                          aria-label={`انتخاب ${sub.title}`}
+                        />
+                      </td>
                       <td className="py-2.5 px-3 font-mono font-bold text-indigo-700 dark:text-indigo-300">
                         {toPersianDigits(sub.code)}
                       </td>
@@ -588,13 +837,30 @@ export const AccountingCoaSubledgerPanel: React.FC<Props> = ({
                         )}
                       </td>
                       <td className="py-2.5 px-3 text-center">
-                        <button
-                          type="button"
-                          onClick={() => openSubledgerModal(sub)}
-                          className="p-1.5 rounded-lg text-slate-500 hover:text-indigo-600 hover:bg-indigo-50 dark:hover:bg-indigo-500/15 cursor-pointer"
-                        >
-                          <Edit3 className="w-3.5 h-3.5" />
-                        </button>
+                        <div className="inline-flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => openSubledgerModal(sub)}
+                            className="p-1.5 rounded-lg text-slate-500 hover:text-indigo-600 hover:bg-indigo-50 dark:hover:bg-indigo-500/15 cursor-pointer"
+                            title="ویرایش تفصیلی"
+                          >
+                            <Edit3 className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setDeleteConfirm({
+                                target: 'subledgers',
+                                ids: [sub.id],
+                                label: `تفصیلی ${toPersianDigits(sub.code)} (${sub.title})`,
+                              })
+                            }
+                            className="p-1.5 rounded-lg text-slate-500 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-500/15 cursor-pointer"
+                            title="حذف تفصیلی"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   ))
@@ -604,6 +870,132 @@ export const AccountingCoaSubledgerPanel: React.FC<Props> = ({
           </div>
         </div>
       )}
+
+      {/* Standard Iranian CoA Picker Modal (Full Seed OR Single by Level) */}
+      <UnifiedModal
+        open={stdModalOpen}
+        onClose={() => setStdModalOpen(false)}
+        title="ایجاد کدینگ استاندارد ایرانی"
+        subtitle="ایجاد یکجا یا انتخاب تک‌تک حساب‌ها به تفکیک گروه، کل و معین"
+        icon={<Sparkles className="w-5 h-5 text-amber-500" />}
+        maxWidthClass="max-w-3xl"
+      >
+        <div className="space-y-4 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60">
+            <div>
+              <div className="font-black text-slate-900 dark:text-slate-100">ایجاد یکجای همه سرفصل‌های استاندارد</div>
+              <div className="text-[11px] text-slate-500">
+                تمام {toPersianDigits(DEFAULT_IRANIAN_COA_SEED.length)} حساب استاندارد (گروه، کل و معین) بدون حذف حساب‌های فعلی اضافه می‌شوند.
+              </div>
+            </div>
+            <ErpButton variant="primary" size="sm" disabled={busy} onClick={() => void handleSeedCoa()}>
+              <Sparkles className="w-3.5 h-3.5" />
+              ایجاد یکجا
+            </ErpButton>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              {([1, 2, 3] as const).map((lvl) => (
+                <button
+                  key={lvl}
+                  type="button"
+                  onClick={() => setStdLevelTab(lvl)}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-colors cursor-pointer ${
+                    stdLevelTab === lvl
+                      ? 'bg-indigo-600 text-white border-indigo-600'
+                      : 'bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                  }`}
+                >
+                  {lvl === 1 ? '۱ - گروه' : lvl === 2 ? '۲ - کل' : '۳ - معین'}
+                </button>
+              ))}
+            </div>
+            <div className="relative flex-1 min-w-[200px] max-w-xs">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute right-2.5 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={stdSearch}
+                onChange={(e) => setStdSearch(e.target.value)}
+                placeholder="جستجوی کد یا عنوان استاندارد..."
+                className="w-full pr-8 pl-2.5 py-1.5 text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+              />
+            </div>
+          </div>
+
+          <div className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden max-h-[45vh] overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800">
+            {filteredStandardSeed.map((item) => {
+              const exists = existingAccountCodes.has(item.code);
+              return (
+                <div
+                  key={item.code}
+                  className="px-3 py-2 flex items-center justify-between gap-2 hover:bg-slate-50 dark:hover:bg-slate-800/40"
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono font-bold text-indigo-700 dark:text-indigo-300">
+                        {toPersianDigits(item.code)}
+                      </span>
+                      <span className="font-bold text-slate-900 dark:text-slate-100 truncate">{item.title}</span>
+                    </div>
+                    <div className="text-[10px] text-slate-500">
+                      {ACCOUNT_CATEGORY_LABELS_FA[item.category]} · {ACCOUNT_NATURE_LABELS_FA[item.nature]}
+                      {item.parentCode ? ` · والد: ${toPersianDigits(item.parentCode)}` : ''}
+                    </div>
+                  </div>
+                  {exists ? (
+                    <span className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10.5px] font-bold shrink-0">
+                      <CheckCircle2 className="w-3 h-3" />
+                      موجود
+                    </span>
+                  ) : (
+                    <ErpButton
+                      variant="secondary"
+                      size="sm"
+                      disabled={busy}
+                      onClick={() => void handleCreateSingleStandard(item.code)}
+                    >
+                      <Plus className="w-3 h-3" />
+                      ایجاد
+                    </ErpButton>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+          <div className="text-[11px] text-slate-500">
+            نکته: هنگام ایجاد تکی حساب‌های سطح «کل» یا «معین»، حساب والد استاندارد آن‌ها نیز در صورت نبود به‌صورت خودکار ایجاد می‌شود.
+          </div>
+        </div>
+      </UnifiedModal>
+
+      {/* Delete Confirmation Modal */}
+      <UnifiedModal
+        open={Boolean(deleteConfirm)}
+        onClose={() => !busy && setDeleteConfirm(null)}
+        title="تأیید حذف از کدینگ ERP"
+        icon={<AlertTriangle className="w-5 h-5 text-rose-500" />}
+        maxWidth="md"
+      >
+        {deleteConfirm && (
+          <div className="space-y-4 text-xs">
+            <p className="text-slate-700 dark:text-slate-200 leading-6">
+              آیا از حذف <strong>{deleteConfirm.label}</strong> اطمینان دارید؟
+            </p>
+            <div className="p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 text-amber-900 dark:text-amber-200 text-[11px]">
+              حساب‌ها و تفصیلی‌هایی که در اسناد حسابداری گردش دارند یا دارای زیرمجموعه فعال هستند به‌صورت خودکار محافظت شده و حذف نمی‌شوند.
+            </div>
+            <div className="flex justify-end gap-2">
+              <ErpButton variant="secondary" size="sm" onClick={() => setDeleteConfirm(null)} disabled={busy}>
+                انصراف
+              </ErpButton>
+              <ErpButton variant="danger" size="sm" onClick={() => void handleExecuteDelete()} disabled={busy}>
+                {busy ? 'در حال حذف...' : 'تأیید حذف'}
+              </ErpButton>
+            </div>
+          </div>
+        )}
+      </UnifiedModal>
 
       {/* Account Form Modal */}
       <UnifiedModal

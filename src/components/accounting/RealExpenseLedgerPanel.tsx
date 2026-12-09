@@ -803,8 +803,15 @@ export const RealExpenseLedgerPanel: React.FC<Props> = ({
             variant="primary"
             size="sm"
             icon={<Plus className="w-4 h-4" />}
-            disabled={accounts.length === 0}
-            onClick={openNewComposer}
+            onClick={() => {
+              if (accounts.length === 0) {
+                feedback.warning(
+                  'هنوز کدینگ حسابداری برای این شعبه ایجاد نشده است. ابتدا از بخش «حسابداری ← کدینگ و تفصیلی» کدینگ استاندارد ایرانی را ایجاد کنید.'
+                );
+                return;
+              }
+              openNewComposer();
+            }}
           >
             ثبت سند / فاکتور هزینه جدید
           </ErpButton>
@@ -1050,7 +1057,7 @@ export const RealExpenseLedgerPanel: React.FC<Props> = ({
       {/* COMPOSER MODAL */}
       {showComposer && (
         <UnifiedModal
-          isOpen={showComposer}
+          open={showComposer}
           onClose={() => setShowComposer(false)}
           title={editingId ? 'ویرایش سند هزینه واقعی' : 'ثبت سند / فاکتور هزینه واقعی جدید'}
           maxWidthClass="max-w-5xl"
@@ -1443,7 +1450,7 @@ export const RealExpenseLedgerPanel: React.FC<Props> = ({
       {/* APPROVE MODAL */}
       {approveTarget && (
         <UnifiedModal
-          isOpen={Boolean(approveTarget)}
+          open={Boolean(approveTarget)}
           onClose={() => setApproveTarget(null)}
           title={`تایید و ثبت در دفترکل — ${approveTarget.expenseNo}`}
           maxWidthClass="max-w-lg"
@@ -1512,7 +1519,7 @@ export const RealExpenseLedgerPanel: React.FC<Props> = ({
       {/* SETTLEMENT PAYMENT MODAL */}
       {settleTarget && (
         <UnifiedModal
-          isOpen={Boolean(settleTarget)}
+          open={Boolean(settleTarget)}
           onClose={() => setSettleTarget(null)}
           title={`ثبت پرداخت تسویه مانده — ${settleTarget.expenseNo}`}
           maxWidthClass="max-w-lg"
@@ -1610,7 +1617,7 @@ export const RealExpenseLedgerPanel: React.FC<Props> = ({
       {/* REJECT / VOID MODAL */}
       {actionTarget && (
         <UnifiedModal
-          isOpen={Boolean(actionTarget)}
+          open={Boolean(actionTarget)}
           onClose={() => setActionTarget(null)}
           title={actionTarget.action === 'reject' ? 'رد سند هزینه' : 'ابطال سند هزینه (با سند برگشتی در دفترکل)'}
           maxWidthClass="max-w-md"
@@ -1638,7 +1645,7 @@ export const RealExpenseLedgerPanel: React.FC<Props> = ({
       {/* DETAIL MODAL */}
       {detailTarget && (
         <UnifiedModal
-          isOpen={Boolean(detailTarget)}
+          open={Boolean(detailTarget)}
           onClose={() => setDetailTarget(null)}
           title={`جزئیات سند هزینه ${detailTarget.expenseNo}`}
           maxWidthClass="max-w-3xl"
@@ -1692,7 +1699,7 @@ export const RealExpenseLedgerPanel: React.FC<Props> = ({
       {/* IMPORT RESULT MODAL */}
       {importResult && (
         <UnifiedModal
-          isOpen={Boolean(importResult)}
+          open={Boolean(importResult)}
           onClose={() => setImportResult(null)}
           title="گزارش ورود گروهی اسناد هزینه از اکسل"
           maxWidthClass="max-w-lg"

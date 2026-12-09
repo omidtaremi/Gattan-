@@ -49,7 +49,10 @@ import {
   type SamanDiscoveredAccountSummary,
   type SamanEntityType,
   type SamanIngestBatchPayload,
+  type SamanKolGroupMapping,
+  type SamanKolTransferPreview,
   type SamanLedgerDocumentDetail,
+  type SamanLedgerDocumentsDiagnostics,
   type SamanLedgerDocumentsReportResponse,
   type SamanLedgerDocumentSummary,
   type SamanLedgerIngestPayload,
@@ -71,6 +74,13 @@ import {
 } from '../shared/samanAccounting.ts';
 import type { Item, Product, ProductCategory, Supplier } from '../types.ts';
 import { resolveProductSupplyType } from '../shared/itemSpecs.ts';
+import {
+  listAccounts,
+  listSubledgers,
+  logAccountingAudit,
+  upsertAccount,
+  upsertSubledger,
+} from './accountingRepo.ts';
 
 const MAX_BATCH_SANAD = 1500;
 const MAX_BATCH_RADIF = 5000;
@@ -187,6 +197,7 @@ interface LocalSamanStore {
     rateRial: number | null;
     syncedAt: string;
   }>;
+  kolGroupMappings: SamanKolGroupMapping[];
   seq: number;
 }
 
@@ -203,6 +214,7 @@ const localStore: LocalSamanStore = {
   rawPersonel: [],
   rawSanad: [],
   rawRadif: [],
+  kolGroupMappings: [],
   seq: 1,
 };
 
@@ -5947,6 +5959,7 @@ export async function ingestSamanLedgerBatch(
 export async function listSamanAccountingDocuments(params: {
   branchId: string;
   periodId?: string;
+  includeAllPeriods?: boolean;
   refCategory?: SamanRefCategory | 'all';
   balanceStatus?: 'all' | 'balanced' | 'error';
   dateFrom?: string;
@@ -5955,7 +5968,9 @@ export async function listSamanAccountingDocuments(params: {
   limit?: number;
 }): Promise<SamanLedgerDocumentsReportResponse> {
   const ctx = await getPrimaryAndBranchPools(params.branchId);
-  const periodId = (params.periodId || '').trim();
+  const requestedPeriodId = (params.periodId || '').trim();
+  const effectivePeriodId =
+    params.includeAllPeriods || requestedPeriodId.toLowerCase() === 'all' ? '' : requestedPeriodId;
   const dateFrom = normalizeJalaliDateString(params.dateFrom);
   const dateTo = normalizeJalaliDateString(params.dateTo);
   const search = normalizeSamanText(params.search || '').toLowerCase();
@@ -5987,14 +6002,34 @@ export async function listSamanAccountingDocuments(params: {
 
   let sanadRows: SanadRec[] = [];
   let radifRows: RadifRec[] = [];
+  let rawSanadCountInPeriod = 0;
+  let rawSanadCountInBranch = 0;
+  let otherPeriodsCount = 0;
+  let stagingFallbackCount = 0;
+  let sourceTable: 'saman_raw_sanad' | 'saman_staging_fallback' = 'saman_raw_sanad';
+  let hintFa: string | null = null;
 
   if (ctx.pg && ctx.branchPool) {
-    const sRes = await ctx.branchPool.query(
-      `SELECT sanad_code, sanad_number, temporary_raw, is_temporary, ref
-       FROM saman_raw_sanad
-       WHERE branch_id = $1 AND ($2 = '' OR period_id = $2)`,
-      [ctx.resolvedBranchId, periodId]
-    );
+    const [sRes, countRes] = await Promise.all([
+      ctx.branchPool.query(
+        `SELECT sanad_code, sanad_number, temporary_raw, is_temporary, ref
+         FROM saman_raw_sanad
+         WHERE branch_id = $1 AND ($2 = '' OR period_id = $2)`,
+        [ctx.resolvedBranchId, effectivePeriodId]
+      ),
+      ctx.branchPool.query(
+        `SELECT
+           COUNT(*)::int AS branch_total,
+           COUNT(*) FILTER (WHERE $2 = '' OR period_id = $2)::int AS period_total
+         FROM saman_raw_sanad
+         WHERE branch_id = $1`,
+        [ctx.resolvedBranchId, effectivePeriodId]
+      ),
+    ]);
+    rawSanadCountInBranch = Number(countRes.rows[0]?.branch_total || 0);
+    rawSanadCountInPeriod = Number(countRes.rows[0]?.period_total || 0);
+    otherPeriodsCount = Math.max(0, rawSanadCountInBranch - rawSanadCountInPeriod);
+
     sanadRows = sRes.rows.map((r: any) => ({
       sanadCode: String(r.sanad_code),
       sanadNumber: r.sanad_number ? String(r.sanad_number) : null,
@@ -6003,43 +6038,147 @@ export async function listSamanAccountingDocuments(params: {
       ref: r.ref ? String(r.ref) : null,
     }));
 
-    const rRes = await ctx.branchPool.query(
-      `SELECT sanad_code, radif_serial, row_order, radif_id, gorooh_code, kol_code, moin_code,
-              sharh, qty_count, unit_raw, rtype_raw, sum_rial, date_raw, date_jalali
-       FROM saman_raw_radif
-       WHERE branch_id = $1 AND ($2 = '' OR period_id = $2)
-       ORDER BY row_order ASC, radif_serial ASC`,
-      [ctx.resolvedBranchId, periodId]
-    );
-    radifRows = rRes.rows.map((r: any) => ({
-      sanadCode: String(r.sanad_code),
-      radifSerial: String(r.radif_serial),
-      rowOrder: Number(r.row_order || 0),
-      radifId: r.radif_id ? String(r.radif_id) : null,
-      goroohCode: r.gorooh_code ? String(r.gorooh_code) : null,
-      kolCode: r.kol_code ? String(r.kol_code) : null,
-      moinCode: r.moin_code ? String(r.moin_code) : null,
-      sharh: r.sharh ? String(r.sharh) : null,
-      qtyCount: r.qty_count !== null && r.qty_count !== undefined ? Number(r.qty_count) : null,
-      unitRaw: r.unit_raw ? String(r.unit_raw) : null,
-      rtypeRaw: r.rtype_raw !== null && r.rtype_raw !== undefined ? String(r.rtype_raw) : null,
-      sumRial: Number(r.sum_rial || 0),
-      dateRaw: r.date_raw ? String(r.date_raw) : null,
-      dateJalali: r.date_jalali ? String(r.date_jalali) : null,
-    }));
-  } else {
-    sanadRows = localStore.rawSanad
-      .filter((s) => s.branchId === ctx.resolvedBranchId && (!periodId || s.periodId === periodId))
-      .map((s) => ({
-        sanadCode: s.sanadCode,
-        sanadNumber: s.sanadNumber,
-        temporaryRaw: s.temporaryRaw,
-        isTemporary: s.isTemporary,
-        ref: s.ref,
+    if (sanadRows.length > 0) {
+      const rRes = await ctx.branchPool.query(
+        `SELECT sanad_code, radif_serial, row_order, radif_id, gorooh_code, kol_code, moin_code,
+                sharh, qty_count, unit_raw, rtype_raw, sum_rial, date_raw, date_jalali
+         FROM saman_raw_radif
+         WHERE branch_id = $1 AND ($2 = '' OR period_id = $2)
+         ORDER BY row_order ASC, radif_serial ASC`,
+        [ctx.resolvedBranchId, effectivePeriodId]
+      );
+      radifRows = rRes.rows.map((r: any) => ({
+        sanadCode: String(r.sanad_code),
+        radifSerial: String(r.radif_serial),
+        rowOrder: Number(r.row_order || 0),
+        radifId: r.radif_id ? String(r.radif_id) : null,
+        goroohCode: r.gorooh_code ? String(r.gorooh_code) : null,
+        kolCode: r.kol_code ? String(r.kol_code) : null,
+        moinCode: r.moin_code ? String(r.moin_code) : null,
+        sharh: r.sharh ? String(r.sharh) : null,
+        qtyCount: r.qty_count !== null && r.qty_count !== undefined ? Number(r.qty_count) : null,
+        unitRaw: r.unit_raw ? String(r.unit_raw) : null,
+        rtypeRaw: r.rtype_raw !== null && r.rtype_raw !== undefined ? String(r.rtype_raw) : null,
+        sumRial: Number(r.sum_rial || 0),
+        dateRaw: r.date_raw ? String(r.date_raw) : null,
+        dateJalali: r.date_jalali ? String(r.date_jalali) : null,
       }));
+    } else if (otherPeriodsCount === 0) {
+      // Fallback: if raw sanad/radif tables have not been synced yet by Agent v1.3+, synthesize from saman_staging_rows
+      const stRes = await ctx.branchPool.query(
+        `SELECT sanad_code, sanad_number, sanad_ref, sanad_temporary_raw, is_temporary,
+                radif_serial, gorooh, kol, moin, tafsili_id, sharh, quantity, unit_label,
+                rtype_raw, amount_rial, raw_date, jalali_date
+         FROM saman_staging_rows
+         WHERE branch_id = $1 AND ($2 = '' OR period_id = $2)
+         ORDER BY sanad_code ASC, radif_serial ASC
+         LIMIT 20000`,
+        [ctx.resolvedBranchId, effectivePeriodId]
+      );
+      if (stRes.rows.length > 0) {
+        sourceTable = 'saman_staging_fallback';
+        const seenSanad = new Map<string, SanadRec>();
+        let idx = 0;
+        for (const r of stRes.rows) {
+          const sCode = String(r.sanad_code || '').trim();
+          if (!sCode) continue;
+          if (!seenSanad.has(sCode)) {
+            seenSanad.set(sCode, {
+              sanadCode: sCode,
+              sanadNumber: r.sanad_number ? String(r.sanad_number) : null,
+              temporaryRaw: r.sanad_temporary_raw !== null && r.sanad_temporary_raw !== undefined ? String(r.sanad_temporary_raw) : '0',
+              isTemporary: Boolean(r.is_temporary),
+              ref: r.sanad_ref ? String(r.sanad_ref) : null,
+            });
+          }
+          radifRows.push({
+            sanadCode: sCode,
+            radifSerial: String(r.radif_serial || idx + 1),
+            rowOrder: idx++,
+            radifId: r.tafsili_id ? String(r.tafsili_id) : null,
+            goroohCode: r.gorooh !== null && r.gorooh !== undefined ? String(r.gorooh) : null,
+            kolCode: r.kol !== null && r.kol !== undefined ? String(r.kol) : null,
+            moinCode: r.moin !== null && r.moin !== undefined ? String(r.moin) : null,
+            sharh: r.sharh ? String(r.sharh) : null,
+            qtyCount: r.quantity !== null && r.quantity !== undefined ? Number(r.quantity) : null,
+            unitRaw: r.unit_label ? String(r.unit_label) : null,
+            rtypeRaw: r.rtype_raw !== null && r.rtype_raw !== undefined ? String(r.rtype_raw) : null,
+            sumRial: Number(r.amount_rial || 0),
+            dateRaw: r.raw_date ? String(r.raw_date) : null,
+            dateJalali: r.jalali_date ? String(r.jalali_date) : null,
+          });
+        }
+        sanadRows = Array.from(seenSanad.values());
+        stagingFallbackCount = sanadRows.length;
+        hintFa =
+          'جدول خام اسناد سامان (sanad/radif) هنوز توسط سرویس ویندوزی نسخه جدید همگام نشده است؛ اسناد فعلی به‌صورت موقت از ردیف‌های Staging نمایش داده می‌شوند.';
+      }
+    }
+  } else {
+    const branchSanads = localStore.rawSanad.filter((s) => s.branchId === ctx.resolvedBranchId);
+    const periodSanads = branchSanads.filter((s) => !effectivePeriodId || s.periodId === effectivePeriodId);
+    rawSanadCountInBranch = branchSanads.length;
+    rawSanadCountInPeriod = periodSanads.length;
+    otherPeriodsCount = Math.max(0, rawSanadCountInBranch - rawSanadCountInPeriod);
+
+    sanadRows = periodSanads.map((s) => ({
+      sanadCode: s.sanadCode,
+      sanadNumber: s.sanadNumber,
+      temporaryRaw: s.temporaryRaw,
+      isTemporary: s.isTemporary,
+      ref: s.ref,
+    }));
     radifRows = localStore.rawRadif
-      .filter((r) => r.branchId === ctx.resolvedBranchId && (!periodId || r.periodId === periodId))
+      .filter((r) => r.branchId === ctx.resolvedBranchId && (!effectivePeriodId || r.periodId === effectivePeriodId))
       .sort((a, b) => a.rowOrder - b.rowOrder || a.radifSerial.localeCompare(b.radifSerial));
+
+    if (sanadRows.length === 0 && otherPeriodsCount === 0) {
+      const stRows = localStore.staging.filter(
+        (r) => r.branchId === ctx.resolvedBranchId && (!effectivePeriodId || r.periodId === effectivePeriodId)
+      );
+      if (stRows.length > 0) {
+        sourceTable = 'saman_staging_fallback';
+        const seenSanad = new Map<string, SanadRec>();
+        let idx = 0;
+        for (const r of stRows) {
+          const sCode = String(r.sanadCode || '').trim();
+          if (!sCode) continue;
+          if (!seenSanad.has(sCode)) {
+            seenSanad.set(sCode, {
+              sanadCode: sCode,
+              sanadNumber: r.sanadNumber,
+              temporaryRaw: r.sanadTemporaryRaw ?? '0',
+              isTemporary: Boolean(r.isTemporary),
+              ref: r.sanadRef,
+            });
+          }
+          radifRows.push({
+            sanadCode: sCode,
+            radifSerial: String(r.radifSerial || idx + 1),
+            rowOrder: idx++,
+            radifId: r.tafsiliId,
+            goroohCode: r.gorooh !== null && r.gorooh !== undefined ? String(r.gorooh) : null,
+            kolCode: r.kol !== null && r.kol !== undefined ? String(r.kol) : null,
+            moinCode: r.moin !== null && r.moin !== undefined ? String(r.moin) : null,
+            sharh: r.sharh,
+            qtyCount: r.quantity,
+            unitRaw: r.unitLabel,
+            rtypeRaw: r.rtypeRaw,
+            sumRial: Number(r.amountRial || 0),
+            dateRaw: r.rawDate,
+            dateJalali: r.jalaliDate,
+          });
+        }
+        sanadRows = Array.from(seenSanad.values());
+        stagingFallbackCount = sanadRows.length;
+        hintFa =
+          'جدول خام اسناد سامان (sanad/radif) هنوز همگام نشده است؛ اسناد فعلی به‌صورت موقت از ردیف‌های Staging نمایش داده می‌شوند.';
+      }
+    }
+  }
+
+  if (sanadRows.length === 0 && otherPeriodsCount > 0) {
+    hintFa = `در دوره مالی انتخاب‌شده سندی یافت نشد، اما ${otherPeriodsCount.toLocaleString('fa-IR')} سند در سایر دوره‌های این شعبه موجود است. برای مشاهده، گزینه «همه دوره‌ها» را فعال کنید.`;
   }
 
   // Deduplicate sanad by sanadCode if multiple installations exist on the same branch/period
@@ -6163,9 +6302,18 @@ export async function listSamanAccountingDocuments(params: {
   const totalDebitRial = filtered.reduce((acc, d) => acc + d.totalDebitRial, 0);
   const totalCreditRial = filtered.reduce((acc, d) => acc + d.totalCreditRial, 0);
 
+  const diagnostics: SamanLedgerDocumentsDiagnostics = {
+    sourceTable,
+    rawSanadCountInPeriod,
+    rawSanadCountInBranch,
+    otherPeriodsCount,
+    stagingFallbackCount,
+    hintFa,
+  };
+
   return {
     branchId: ctx.resolvedBranchId,
-    periodId,
+    periodId: effectivePeriodId,
     documents: filtered.slice(0, limit),
     counts: {
       totalPermanent: allPermanentDocs.length,
@@ -6178,6 +6326,7 @@ export async function listSamanAccountingDocuments(params: {
       totalDebitRial,
       totalCreditRial,
     },
+    diagnostics,
   };
 }
 
@@ -6189,10 +6338,13 @@ export async function listSamanAccountingDocuments(params: {
 export async function getSamanAccountingDocumentDetail(params: {
   branchId: string;
   periodId?: string;
+  includeAllPeriods?: boolean;
   sanadCode: string;
 }): Promise<SamanLedgerDocumentDetail | null> {
   const ctx = await getPrimaryAndBranchPools(params.branchId);
-  const periodId = (params.periodId || '').trim();
+  const requestedPeriodId = (params.periodId || '').trim();
+  const periodId =
+    params.includeAllPeriods || requestedPeriodId.toLowerCase() === 'all' ? '' : requestedPeriodId;
   const sanadCode = normalizeSamanIdKey(params.sanadCode, 64);
   if (!sanadCode) return null;
 
@@ -6236,42 +6388,89 @@ export async function getSamanAccountingDocumentDetail(params: {
        LIMIT 1`,
       [ctx.resolvedBranchId, periodId, sanadCode]
     );
-    if (sRes.rows.length === 0) return null;
-    const sr = sRes.rows[0];
-    sanad = {
-      sanadCode: String(sr.sanad_code),
-      sanadNumber: sr.sanad_number ? String(sr.sanad_number) : null,
-      temporaryRaw: sr.temporary_raw !== null && sr.temporary_raw !== undefined ? String(sr.temporary_raw) : null,
-      isTemporary: Boolean(sr.is_temporary),
-      ref: sr.ref ? String(sr.ref) : null,
-      ref2: sr.ref2 ? String(sr.ref2) : null,
-      ref3: sr.ref3 ? String(sr.ref3) : null,
-      flags: sr.flags ? String(sr.flags) : null,
-    };
+    if (sRes.rows.length > 0) {
+      const sr = sRes.rows[0];
+      sanad = {
+        sanadCode: String(sr.sanad_code),
+        sanadNumber: sr.sanad_number ? String(sr.sanad_number) : null,
+        temporaryRaw: sr.temporary_raw !== null && sr.temporary_raw !== undefined ? String(sr.temporary_raw) : null,
+        isTemporary: Boolean(sr.is_temporary),
+        ref: sr.ref ? String(sr.ref) : null,
+        ref2: sr.ref2 ? String(sr.ref2) : null,
+        ref3: sr.ref3 ? String(sr.ref3) : null,
+        flags: sr.flags ? String(sr.flags) : null,
+      };
 
-    const rRes = await ctx.branchPool.query(
-      `SELECT radif_serial, row_order, radif_id, gorooh_code, kol_code, moin_code,
-              sharh, qty_count, unit_raw, rtype_raw, sum_rial, date_raw, date_jalali
-       FROM saman_raw_radif
-       WHERE branch_id = $1 AND ($2 = '' OR period_id = $2) AND sanad_code = $3
-       ORDER BY row_order ASC, radif_serial ASC`,
-      [ctx.resolvedBranchId, periodId, sanadCode]
-    );
-    radifRows = rRes.rows.map((r: any) => ({
-      radifSerial: String(r.radif_serial),
-      rowOrder: Number(r.row_order || 0),
-      radifId: r.radif_id ? String(r.radif_id) : null,
-      goroohCode: r.gorooh_code ? String(r.gorooh_code) : null,
-      kolCode: r.kol_code ? String(r.kol_code) : null,
-      moinCode: r.moin_code ? String(r.moin_code) : null,
-      sharh: r.sharh ? String(r.sharh) : null,
-      qtyCount: r.qty_count !== null && r.qty_count !== undefined ? Number(r.qty_count) : null,
-      unitRaw: r.unit_raw ? String(r.unit_raw) : null,
-      rtypeRaw: r.rtype_raw !== null && r.rtype_raw !== undefined ? String(r.rtype_raw) : null,
-      sumRial: Number(r.sum_rial || 0),
-      dateRaw: r.date_raw ? String(r.date_raw) : null,
-      dateJalali: r.date_jalali ? String(r.date_jalali) : null,
-    }));
+      const rRes = await ctx.branchPool.query(
+        `SELECT radif_serial, row_order, radif_id, gorooh_code, kol_code, moin_code,
+                sharh, qty_count, unit_raw, rtype_raw, sum_rial, date_raw, date_jalali
+         FROM saman_raw_radif
+         WHERE branch_id = $1 AND ($2 = '' OR period_id = $2) AND sanad_code = $3
+         ORDER BY row_order ASC, radif_serial ASC`,
+        [ctx.resolvedBranchId, periodId, sanadCode]
+      );
+      radifRows = rRes.rows.map((r: any) => ({
+        radifSerial: String(r.radif_serial),
+        rowOrder: Number(r.row_order || 0),
+        radifId: r.radif_id ? String(r.radif_id) : null,
+        goroohCode: r.gorooh_code ? String(r.gorooh_code) : null,
+        kolCode: r.kol_code ? String(r.kol_code) : null,
+        moinCode: r.moin_code ? String(r.moin_code) : null,
+        sharh: r.sharh ? String(r.sharh) : null,
+        qtyCount: r.qty_count !== null && r.qty_count !== undefined ? Number(r.qty_count) : null,
+        unitRaw: r.unit_raw ? String(r.unit_raw) : null,
+        rtypeRaw: r.rtype_raw !== null && r.rtype_raw !== undefined ? String(r.rtype_raw) : null,
+        sumRial: Number(r.sum_rial || 0),
+        dateRaw: r.date_raw ? String(r.date_raw) : null,
+        dateJalali: r.date_jalali ? String(r.date_jalali) : null,
+      }));
+    } else {
+      // Staging fallback detail
+      const stRes = await ctx.branchPool.query(
+        `SELECT sanad_code, sanad_number, sanad_ref, sanad_temporary_raw, is_temporary, sanad_flags_raw,
+                radif_serial, gorooh, kol, moin, tafsili_id, tafsili_code, tafsili_name, sharh, quantity,
+                unit_label, rtype_raw, amount_rial, raw_date, jalali_date
+         FROM saman_staging_rows
+         WHERE branch_id = $1 AND ($2 = '' OR period_id = $2) AND sanad_code = $3
+         ORDER BY radif_serial ASC`,
+        [ctx.resolvedBranchId, periodId, sanadCode]
+      );
+      if (stRes.rows.length === 0) return null;
+      const first = stRes.rows[0];
+      sanad = {
+        sanadCode: String(first.sanad_code),
+        sanadNumber: first.sanad_number ? String(first.sanad_number) : null,
+        temporaryRaw: first.sanad_temporary_raw !== null && first.sanad_temporary_raw !== undefined ? String(first.sanad_temporary_raw) : '0',
+        isTemporary: Boolean(first.is_temporary),
+        ref: first.sanad_ref ? String(first.sanad_ref) : null,
+        ref2: null,
+        ref3: null,
+        flags: first.sanad_flags_raw ? String(first.sanad_flags_raw) : null,
+      };
+      radifRows = stRes.rows.map((r: any, idx: number) => {
+        if (r.tafsili_id && r.tafsili_name) {
+          tafsiliById.set(String(r.tafsili_id), {
+            title: String(r.tafsili_name),
+            code: r.tafsili_code ? String(r.tafsili_code) : null,
+          });
+        }
+        return {
+          radifSerial: String(r.radif_serial || idx + 1),
+          rowOrder: idx,
+          radifId: r.tafsili_id ? String(r.tafsili_id) : null,
+          goroohCode: r.gorooh !== null && r.gorooh !== undefined ? String(r.gorooh) : null,
+          kolCode: r.kol !== null && r.kol !== undefined ? String(r.kol) : null,
+          moinCode: r.moin !== null && r.moin !== undefined ? String(r.moin) : null,
+          sharh: r.sharh ? String(r.sharh) : null,
+          qtyCount: r.quantity !== null && r.quantity !== undefined ? Number(r.quantity) : null,
+          unitRaw: r.unit_label ? String(r.unit_label) : null,
+          rtypeRaw: r.rtype_raw !== null && r.rtype_raw !== undefined ? String(r.rtype_raw) : null,
+          sumRial: Number(r.amount_rial || 0),
+          dateRaw: r.raw_date ? String(r.raw_date) : null,
+          dateJalali: r.jalali_date ? String(r.jalali_date) : null,
+        };
+      });
+    }
 
     const tRes = await ctx.branchPool.query(
       `SELECT tafsili_id, tafsili_code, title FROM saman_raw_tafsili WHERE branch_id = $1`,
@@ -6302,13 +6501,50 @@ export async function getSamanAccountingDocumentDetail(params: {
     const foundS = localStore.rawSanad.find(
       (s) => s.branchId === ctx.resolvedBranchId && (!periodId || s.periodId === periodId) && s.sanadCode === sanadCode
     );
-    if (!foundS) return null;
-    sanad = foundS;
-    radifRows = localStore.rawRadif
-      .filter(
+    if (foundS) {
+      sanad = foundS;
+      radifRows = localStore.rawRadif
+        .filter(
+          (r) => r.branchId === ctx.resolvedBranchId && (!periodId || r.periodId === periodId) && r.sanadCode === sanadCode
+        )
+        .sort((a, b) => a.rowOrder - b.rowOrder || a.radifSerial.localeCompare(b.radifSerial));
+    } else {
+      const stRows = localStore.staging.filter(
         (r) => r.branchId === ctx.resolvedBranchId && (!periodId || r.periodId === periodId) && r.sanadCode === sanadCode
-      )
-      .sort((a, b) => a.rowOrder - b.rowOrder || a.radifSerial.localeCompare(b.radifSerial));
+      );
+      if (stRows.length === 0) return null;
+      const first = stRows[0];
+      sanad = {
+        sanadCode: first.sanadCode,
+        sanadNumber: first.sanadNumber,
+        temporaryRaw: first.sanadTemporaryRaw ?? '0',
+        isTemporary: Boolean(first.isTemporary),
+        ref: first.sanadRef,
+        ref2: null,
+        ref3: null,
+        flags: first.sanadFlagsRaw,
+      };
+      radifRows = stRows.map((r, idx) => {
+        if (r.tafsiliId && r.tafsiliName) {
+          tafsiliById.set(r.tafsiliId, { title: r.tafsiliName, code: r.tafsiliCode });
+        }
+        return {
+          radifSerial: String(r.radifSerial || idx + 1),
+          rowOrder: idx,
+          radifId: r.tafsiliId,
+          goroohCode: r.gorooh !== null && r.gorooh !== undefined ? String(r.gorooh) : null,
+          kolCode: r.kol !== null && r.kol !== undefined ? String(r.kol) : null,
+          moinCode: r.moin !== null && r.moin !== undefined ? String(r.moin) : null,
+          sharh: r.sharh,
+          qtyCount: r.quantity,
+          unitRaw: r.unitLabel,
+          rtypeRaw: r.rtypeRaw,
+          sumRial: Number(r.amountRial || 0),
+          dateRaw: r.rawDate,
+          dateJalali: r.jalaliDate,
+        };
+      });
+    }
 
     for (const tr of localStore.rawTafsili.filter((x) => x.branchId === ctx.resolvedBranchId)) {
       const info = { title: tr.title, code: tr.tafsiliCode };
@@ -6549,6 +6785,377 @@ export async function listSamanPersonelReport(params: {
     },
   };
 }
+
+// ============================================================================
+// Saman Kol -> ERP Group Mapping & Explicit User-Confirmed Transfer to ERP CoA
+// (Strictly isolated from Sepidar; never mutates saman_raw_* tables)
+// ============================================================================
+
+export async function listSamanKolGroupMappings(branchId: string): Promise<SamanKolGroupMapping[]> {
+  const ctx = await getPrimaryAndBranchPools(branchId);
+  if (ctx.pg && ctx.branchPool) {
+    const { rows } = await ctx.branchPool.query(
+      `SELECT id, branch_id, saman_kol_code, saman_kol_title, erp_group_account_id,
+              erp_group_code, erp_group_title, status, transferred_at, transferred_by,
+              created_by, updated_at
+       FROM saman_kol_group_mappings
+       WHERE branch_id = $1
+       ORDER BY saman_kol_code ASC`,
+      [ctx.resolvedBranchId]
+    );
+    return rows.map((r: any) => ({
+      id: String(r.id),
+      branchId: String(r.branch_id),
+      samanKolCode: String(r.saman_kol_code),
+      samanKolTitle: r.saman_kol_title ? String(r.saman_kol_title) : null,
+      erpGroupAccountId: String(r.erp_group_account_id),
+      erpGroupCode: r.erp_group_code ? String(r.erp_group_code) : null,
+      erpGroupTitle: r.erp_group_title ? String(r.erp_group_title) : null,
+      transferStatus: r.status === 'transferred' ? 'transferred' : 'mapped',
+      transferredAt: r.transferred_at ? new Date(r.transferred_at).toISOString() : null,
+      transferredBy: r.transferred_by ? String(r.transferred_by) : null,
+      notes: null,
+      updatedBy: r.created_by ? String(r.created_by) : null,
+      updatedAt: r.updated_at ? new Date(r.updated_at).toISOString() : new Date().toISOString(),
+    }));
+  }
+  return localStore.kolGroupMappings
+    .filter((m) => m.branchId === ctx.resolvedBranchId)
+    .sort((a, b) => a.samanKolCode.localeCompare(b.samanKolCode, 'fa'));
+}
+
+export async function saveSamanKolGroupMapping(
+  branchId: string,
+  payload: {
+    samanKolCode: string;
+    samanKolTitle?: string | null;
+    erpGroupAccountId: string;
+    notes?: string | null;
+  },
+  actor: AuthUserLike
+): Promise<SamanKolGroupMapping> {
+  const ctx = await getPrimaryAndBranchPools(branchId);
+  const samanKolCode = normalizeSamanAccountingCode(payload.samanKolCode) || String(payload.samanKolCode || '').trim();
+  if (!samanKolCode) {
+    throw new Error('کد کل سامان الزامی است.');
+  }
+  const erpGroupAccountId = String(payload.erpGroupAccountId || '').trim();
+  if (!erpGroupAccountId) {
+    throw new Error('انتخاب گروه حساب در کدینگ ERP الزامی است.');
+  }
+
+  const erpAccounts = await listAccounts(ctx.resolvedBranchId);
+  const groupAcc = erpAccounts.find((a) => a.id === erpGroupAccountId);
+  if (!groupAcc || groupAcc.level !== 1) {
+    throw new Error('حساب انتخاب‌شده در کدینگ ERP باید از سطح «گروه» (سطح ۱) باشد.');
+  }
+
+  const samanKolTitle = (payload.samanKolTitle || '').trim() || `کل ${samanKolCode}`;
+  const actorLabel = actor.fullName || actor.username || 'admin';
+  const nowIso = new Date().toISOString();
+  const id = `skm_${ctx.resolvedBranchId}_${samanKolCode}`;
+
+  if (ctx.pg && ctx.branchPool) {
+    const { rows } = await ctx.branchPool.query(
+      `INSERT INTO saman_kol_group_mappings (
+         id, branch_id, installation_id, saman_kol_code, saman_kol_title,
+         erp_group_account_id, erp_group_code, erp_group_title, status, created_by, updated_at
+       )
+       VALUES ($1, $2, 'default', $3, $4, $5, $6, $7, 'mapped', $8, NOW())
+       ON CONFLICT (branch_id, saman_kol_code) DO UPDATE SET
+         saman_kol_title = EXCLUDED.saman_kol_title,
+         erp_group_account_id = EXCLUDED.erp_group_account_id,
+         erp_group_code = EXCLUDED.erp_group_code,
+         erp_group_title = EXCLUDED.erp_group_title,
+         status = CASE
+           WHEN saman_kol_group_mappings.erp_group_account_id = EXCLUDED.erp_group_account_id
+           THEN saman_kol_group_mappings.status
+           ELSE 'mapped'
+         END,
+         updated_at = NOW()
+       RETURNING id, branch_id, saman_kol_code, saman_kol_title, erp_group_account_id,
+                 erp_group_code, erp_group_title, status, transferred_at, transferred_by,
+                 created_by, updated_at`,
+      [id, ctx.resolvedBranchId, samanKolCode, samanKolTitle, groupAcc.id, groupAcc.code, groupAcc.title, actorLabel]
+    );
+    const r = rows[0];
+    return {
+      id: String(r.id),
+      branchId: String(r.branch_id),
+      samanKolCode: String(r.saman_kol_code),
+      samanKolTitle: r.saman_kol_title ? String(r.saman_kol_title) : null,
+      erpGroupAccountId: String(r.erp_group_account_id),
+      erpGroupCode: r.erp_group_code ? String(r.erp_group_code) : null,
+      erpGroupTitle: r.erp_group_title ? String(r.erp_group_title) : null,
+      transferStatus: r.status === 'transferred' ? 'transferred' : 'mapped',
+      transferredAt: r.transferred_at ? new Date(r.transferred_at).toISOString() : null,
+      transferredBy: r.transferred_by ? String(r.transferred_by) : null,
+      notes: payload.notes ? String(payload.notes).trim() : null,
+      updatedBy: r.created_by ? String(r.created_by) : actorLabel,
+      updatedAt: r.updated_at ? new Date(r.updated_at).toISOString() : nowIso,
+    };
+  }
+
+  const existingIdx = localStore.kolGroupMappings.findIndex(
+    (m) => m.branchId === ctx.resolvedBranchId && m.samanKolCode === samanKolCode
+  );
+  const prev = existingIdx >= 0 ? localStore.kolGroupMappings[existingIdx] : null;
+  const sameGroup = prev && prev.erpGroupAccountId === groupAcc.id;
+  const rec: SamanKolGroupMapping = {
+    id: prev?.id || id,
+    branchId: ctx.resolvedBranchId,
+    samanKolCode,
+    samanKolTitle,
+    erpGroupAccountId: groupAcc.id,
+    erpGroupCode: groupAcc.code,
+    erpGroupTitle: groupAcc.title,
+    transferStatus: sameGroup ? prev.transferStatus : 'mapped',
+    transferredAt: sameGroup ? prev.transferredAt : null,
+    transferredBy: sameGroup ? prev.transferredBy : null,
+    notes: payload.notes ? String(payload.notes).trim() : null,
+    updatedBy: actorLabel,
+    updatedAt: nowIso,
+  };
+  if (existingIdx >= 0) localStore.kolGroupMappings[existingIdx] = rec;
+  else localStore.kolGroupMappings.push(rec);
+  return rec;
+}
+
+/**
+ * Preview or execute explicit user-confirmed transfer of a mapped Saman Kol
+ * (only accounts with valid tafsili code) into ERP CoA under the mapped ERP Group.
+ */
+export async function previewOrTransferSamanKolToErpCoa(
+  branchId: string,
+  payload: {
+    samanKolCode: string;
+    dryRun?: boolean;
+    confirm?: boolean;
+  },
+  actor: AuthUserLike
+): Promise<{ preview: SamanKolTransferPreview; transferred: boolean }> {
+  const ctx = await getPrimaryAndBranchPools(branchId);
+  const samanKolCode = normalizeSamanAccountingCode(payload.samanKolCode) || String(payload.samanKolCode || '').trim();
+  if (!samanKolCode) {
+    throw new Error('کد کل سامان الزامی است.');
+  }
+
+  const mappings = await listSamanKolGroupMappings(ctx.resolvedBranchId);
+  const mapping = mappings.find((m) => m.samanKolCode === samanKolCode);
+  if (!mapping) {
+    throw new Error('ابتدا برای این کل سامان یک گروه حساب ERP انتخاب و ذخیره کنید.');
+  }
+
+  const [tree, erpAccounts, erpSubledgers] = await Promise.all([
+    getSamanAccountTreeReport({ branchId: ctx.resolvedBranchId }),
+    listAccounts(ctx.resolvedBranchId),
+    listSubledgers(ctx.resolvedBranchId),
+  ]);
+
+  const groupAcc = erpAccounts.find((a) => a.id === mapping.erpGroupAccountId && a.level === 1);
+  if (!groupAcc) {
+    throw new Error('گروه حساب ERP انتخاب‌شده دیگر در کدینگ یافت نشد.');
+  }
+
+  const kolNode = tree.kols.find((k) => k.kolCode === samanKolCode);
+  if (!kolNode || kolNode.moins.length === 0) {
+    throw new Error('برای این کل سامان هیچ حساب معین/تفصیلی دارای کد تفصیلی یافت نشد.');
+  }
+
+  const accByCode = new Map(erpAccounts.map((a) => [a.code, a]));
+  const subByCode = new Map(erpSubledgers.map((s) => [s.code, s]));
+
+  // Construct deterministic, collision-safe ERP account codes under the mapped ERP group
+  const erpKolCode = `${groupAcc.code}-${kolNode.kolCode}`;
+  const kolExists = accByCode.has(erpKolCode);
+
+  const moinItems = kolNode.moins.map((m) => {
+    const erpMoinCode = `${erpKolCode}-${m.moinCode}`;
+    return {
+      code: erpMoinCode,
+      title: m.title,
+      moinCode: m.moinCode,
+      tafsiliCount: m.tafsilis.length,
+      exists: accByCode.has(erpMoinCode),
+      tafsilis: m.tafsilis,
+    };
+  });
+
+  const tafsiliItems: Array<{ code: string; title: string; tafsiliId: string; moinCode: string; exists: boolean }> = [];
+  const seenSubCodes = new Set<string>();
+  for (const m of moinItems) {
+    for (const t of m.tafsilis) {
+      const cleanCode = (t.tafsiliCode || '').trim();
+      if (!cleanCode) continue;
+      const erpSubCode = `SMN-${cleanCode}`;
+      if (seenSubCodes.has(erpSubCode)) continue;
+      seenSubCodes.add(erpSubCode);
+      tafsiliItems.push({
+        code: erpSubCode,
+        title: t.title,
+        tafsiliId: t.tafsiliId,
+        moinCode: m.moinCode,
+        exists: subByCode.has(erpSubCode),
+      });
+    }
+  }
+
+  const newAccounts = (kolExists ? 0 : 1) + moinItems.filter((m) => !m.exists).length;
+  const existingAccounts = (kolExists ? 1 : 0) + moinItems.filter((m) => m.exists).length;
+  const newSubledgers = tafsiliItems.filter((t) => !t.exists).length;
+  const existingSubledgers = tafsiliItems.filter((t) => t.exists).length;
+
+  const preview: SamanKolTransferPreview = {
+    samanKolCode: kolNode.kolCode,
+    samanKolTitle: kolNode.title,
+    erpGroupAccountId: groupAcc.id,
+    erpGroupCode: groupAcc.code,
+    erpGroupTitle: groupAcc.title,
+    kolAccount: { code: erpKolCode, title: kolNode.title, exists: kolExists },
+    moins: moinItems.map(({ code, title, moinCode, tafsiliCount, exists }) => ({
+      code,
+      title,
+      moinCode,
+      tafsiliCount,
+      exists,
+    })),
+    tafsilis: tafsiliItems,
+    counts: {
+      newAccounts,
+      existingAccounts,
+      newSubledgers,
+      existingSubledgers,
+    },
+  };
+
+  if (payload.dryRun || !payload.confirm) {
+    return { preview, transferred: false };
+  }
+
+  // Execute confirmed transfer into ERP CoA (`acc_accounts` + `acc_subledgers`)
+  let erpKolAcc = accByCode.get(erpKolCode);
+  if (!erpKolAcc) {
+    erpKolAcc = await upsertAccount(
+      ctx.resolvedBranchId,
+      {
+        code: erpKolCode,
+        title: kolNode.title,
+        level: 2,
+        parentId: groupAcc.id,
+        category: groupAcc.category,
+        nature: groupAcc.nature,
+        isPostable: false,
+        requiresSubledger: false,
+        isActive: true,
+        isSystem: false,
+        description: `منتقل‌شده از کل سامان ${kolNode.kolCode}`,
+      },
+      actor,
+      true
+    );
+    accByCode.set(erpKolAcc.code, erpKolAcc);
+  }
+
+  for (const m of moinItems) {
+    if (!accByCode.has(m.code)) {
+      const createdMoin = await upsertAccount(
+        ctx.resolvedBranchId,
+        {
+          code: m.code,
+          title: m.title,
+          level: 3,
+          parentId: erpKolAcc.id,
+          category: groupAcc.category,
+          nature: groupAcc.nature,
+          isPostable: true,
+          requiresSubledger: true,
+          isActive: true,
+          isSystem: false,
+          description: `منتقل‌شده از معین سامان ${kolNode.kolCode}/${m.moinCode}`,
+        },
+        actor,
+        true
+      );
+      accByCode.set(createdMoin.code, createdMoin);
+    }
+  }
+
+  for (const t of tafsiliItems) {
+    if (!subByCode.has(t.code)) {
+      const createdSub = await upsertSubledger(
+        ctx.resolvedBranchId,
+        {
+          code: t.code,
+          title: t.title,
+          subledgerType: 'other',
+          externalSource: 'saman',
+          externalRefId: t.tafsiliId,
+          isActive: true,
+          notes: `منتقل‌شده از تفصیلی سامان (کل ${kolNode.kolCode} / معین ${t.moinCode} / شناسه ${t.tafsiliId})`,
+        },
+        actor,
+        true
+      );
+      subByCode.set(createdSub.code, createdSub);
+    }
+  }
+
+  const actorLabel = actor.fullName || actor.username || 'admin';
+  const nowIso = new Date().toISOString();
+
+  if (ctx.pg && ctx.branchPool) {
+    await ctx.branchPool.query(
+      `UPDATE saman_kol_group_mappings
+       SET status = 'transferred',
+           last_transfer_summary = $3::jsonb,
+           transferred_at = NOW(),
+           transferred_by = $4,
+           updated_at = NOW()
+       WHERE branch_id = $1 AND saman_kol_code = $2`,
+      [ctx.resolvedBranchId, samanKolCode, JSON.stringify(preview.counts), actorLabel]
+    );
+  } else {
+    const idx = localStore.kolGroupMappings.findIndex(
+      (m) => m.branchId === ctx.resolvedBranchId && m.samanKolCode === samanKolCode
+    );
+    if (idx >= 0) {
+      localStore.kolGroupMappings[idx] = {
+        ...localStore.kolGroupMappings[idx],
+        transferStatus: 'transferred',
+        transferredAt: nowIso,
+        transferredBy: actorLabel,
+        updatedAt: nowIso,
+      };
+    }
+  }
+
+  await logAccountingAudit({
+    branchId: ctx.resolvedBranchId,
+    entityType: 'account',
+    action: 'saman_kol_transfer_to_erp_coa',
+    actor,
+    details: {
+      samanKolCode,
+      erpGroupCode: groupAcc.code,
+      erpGroupTitle: groupAcc.title,
+      ...preview.counts,
+    },
+  });
+
+  await logSamanAudit({
+    installationId: null,
+    branchId: ctx.resolvedBranchId,
+    action: 'saman_kol_transferred_to_erp_coa',
+    actorUsername: actor.username || 'admin',
+    actorFullName: actor.fullName || null,
+    status: 'success',
+    message: `کل سامان ${kolNode.kolCode} (${kolNode.title}) زیر گروه ERP ${groupAcc.code} (${groupAcc.title}) منتقل شد.`,
+    details: preview.counts as unknown as Record<string, unknown>,
+  });
+
+  return { preview, transferred: true };
+}
+
 
 
 

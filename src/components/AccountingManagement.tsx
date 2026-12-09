@@ -31,6 +31,7 @@ import {
   GitCompare,
   Boxes,
   Percent,
+  Settings,
 } from 'lucide-react';
 import type { AppDatabase, User } from '../types';
 import {
@@ -91,13 +92,16 @@ type AccountingTabId =
   | 'coa'
   | 'vouchers'
   | 'reports'
+  | 'inventory_waste_cogs'
+  | 'reconciliation'
+  | 'settings';
+
+type AccountingSettingsSubTabId =
+  | 'period_close'
   | 'mapping'
   | 'bridges'
-  | 'inventory_waste_cogs'
   | 'vat_payroll'
-  | 'assets_tax'
-  | 'reconciliation'
-  | 'period_close';
+  | 'assets_tax';
 
 const PERSIAN_MONTHS = [
   'فروردین', 'اردیبهشت', 'خرداد', 'تیر', 'مرداد', 'شهریور',
@@ -119,6 +123,7 @@ export default function AccountingManagement({
 }: Props) {
   const feedback = useErpFeedback();
   const [activeTab, setActiveTab] = useState<AccountingTabId>('dashboard');
+  const [settingsSubTab, setSettingsSubTab] = useState<AccountingSettingsSubTabId>('period_close');
   const [loading, setLoading] = useState(false);
 
   const [overview, setOverview] = useState<AccountingOverviewResponse | null>(null);
@@ -315,13 +320,9 @@ export default function AccountingManagement({
                 badge: overview?.counts.vouchersPending ? toPersianDigits(overview.counts.vouchersPending) : undefined,
               },
               { id: 'reports', label: 'گزارش‌ها و دفاتر', icon: <BarChart3 className="w-4 h-4" /> },
-              { id: 'mapping', label: 'نگاشت و مرجعیت', icon: <ShieldCheck className="w-4 h-4" /> },
-              { id: 'bridges', label: 'پل‌های انتقال سند', icon: <GitMerge className="w-4 h-4" /> },
               { id: 'inventory_waste_cogs', label: 'انبار، ضایعات و COGS', icon: <Boxes className="w-4 h-4" /> },
-              { id: 'vat_payroll', label: 'مالیات کالاها و تسویه حقوق', icon: <Percent className="w-4 h-4" /> },
-              { id: 'assets_tax', label: 'دارایی ثابت و مالیات', icon: <Building2 className="w-4 h-4" /> },
               { id: 'reconciliation', label: 'مغایرت‌گیری جامع', icon: <GitCompare className="w-4 h-4" /> },
-              { id: 'period_close', label: 'کنترل دوره و بستن حساب', icon: <Lock className="w-4 h-4" /> },
+              { id: 'settings', label: 'تنظیمات', icon: <Settings className="w-4 h-4" /> },
             ]}
           />
         </div>
@@ -505,34 +506,7 @@ export default function AccountingManagement({
           />
         )}
 
-        {/* TAB 5: PHASE 0 MAPPING & SOURCE OWNERSHIP */}
-        {activeTab === 'mapping' && (
-          <AccountingGovernancePanel
-            activeBranchId={activeBranchId}
-            activePeriodId={activePeriodId}
-            accounts={accounts}
-            mappingRows={mappingRows}
-            excludedData={excludedData}
-            ownershipRules={ownershipRules}
-            externalMappings={externalMappings}
-            canApprove={canApprove}
-            onRefresh={loadAll}
-          />
-        )}
-
-        {/* TAB 6: STAGE 2 BRIDGES (SAMAN EXCL. PROD, SEPIDAR, ERP SUBSYSTEMS) */}
-        {activeTab === 'bridges' && (
-          <AccountingBridgesPanel
-            db={db}
-            activeBranchId={activeBranchId}
-            activePeriodId={activePeriodId}
-            accounts={accounts}
-            canApprove={canApprove}
-            onRefreshAccounting={loadAll}
-          />
-        )}
-
-        {/* TAB 6b: UNIFIED INVENTORY LEDGER, 5-WAY WASTE/SURPLUS, COGS & SAMAN REF COA */}
+        {/* TAB 5: UNIFIED INVENTORY LEDGER, 5-WAY WASTE/SURPLUS, COGS & SAMAN REF COA */}
         {activeTab === 'inventory_waste_cogs' && (
           <InventoryWasteCogsPanel
             db={db}
@@ -544,30 +518,7 @@ export default function AccountingManagement({
           />
         )}
 
-        {/* TAB 6c: EXPLICIT VAT ITEM RULES, BULK AUDIT & PAYROLL SETTLEMENTS */}
-        {activeTab === 'vat_payroll' && (
-          <VatAndPayrollControlPanel
-            db={db}
-            accounts={accounts}
-            activeBranchId={activeBranchId}
-            activePeriodId={activePeriodId}
-            canApprove={canApprove}
-            onChanged={loadAll}
-          />
-        )}
-
-        {/* TAB 7: PHASE 7 FIXED ASSETS & TAX */}
-        {activeTab === 'assets_tax' && (
-          <AccountingAssetsTaxPanel
-            activeBranchId={activeBranchId}
-            activePeriodId={activePeriodId}
-            accounts={accounts}
-            canApprove={canApprove}
-            onRefreshAccounting={loadAll}
-          />
-        )}
-
-        {/* TAB 8: COMPREHENSIVE RECONCILIATION */}
+        {/* TAB 6: COMPREHENSIVE RECONCILIATION */}
         {activeTab === 'reconciliation' && (
           <AccountingReconciliationPanel
             db={db}
@@ -576,8 +527,80 @@ export default function AccountingManagement({
           />
         )}
 
-        {/* TAB 6: PERIOD CONTROL, CUTOVER & CLOSING */}
-        {activeTab === 'period_close' && (
+        {/* TAB 7: UNIFIED SETTINGS (ALL USER-CONFIGURABLE ACCOUNTING SETTINGS IN ONE PLACE) */}
+        {activeTab === 'settings' && (
+          <div className="space-y-5">
+            <div className="flex flex-wrap items-center gap-2 p-2.5 rounded-2xl bg-slate-950/70 border border-slate-800">
+              {[
+                { id: 'period_close' as const, label: 'کنترل دوره، Cutover و بستن حساب', icon: <Lock className="w-3.5 h-3.5" /> },
+                { id: 'vat_payroll' as const, label: 'مالیات کالاها (VAT) و تسویه حقوق', icon: <Percent className="w-3.5 h-3.5" /> },
+                { id: 'assets_tax' as const, label: 'تنظیمات مالیات دوره و دارایی ثابت', icon: <Building2 className="w-3.5 h-3.5" /> },
+                { id: 'mapping' as const, label: 'نگاشت حساب‌ها و مرجعیت منابع', icon: <ShieldCheck className="w-3.5 h-3.5" /> },
+                { id: 'bridges' as const, label: 'پل‌های انتقال سند (سامان / سپیدار / ERP)', icon: <GitMerge className="w-3.5 h-3.5" /> },
+              ].map((st) => (
+                <button
+                  key={st.id}
+                  type="button"
+                  onClick={() => setSettingsSubTab(st.id)}
+                  className={`px-3 py-2 rounded-xl text-xs font-black flex items-center gap-1.5 transition-colors cursor-pointer ${
+                    settingsSubTab === st.id
+                      ? 'bg-emerald-600 text-white shadow-sm'
+                      : 'bg-slate-900 text-slate-300 border border-slate-800 hover:bg-slate-800'
+                  }`}
+                >
+                  {st.icon}
+                  <span>{st.label}</span>
+                </button>
+              ))}
+            </div>
+
+            {settingsSubTab === 'mapping' && (
+              <AccountingGovernancePanel
+                activeBranchId={activeBranchId}
+                activePeriodId={activePeriodId}
+                accounts={accounts}
+                mappingRows={mappingRows}
+                excludedData={excludedData}
+                ownershipRules={ownershipRules}
+                externalMappings={externalMappings}
+                canApprove={canApprove}
+                onRefresh={loadAll}
+              />
+            )}
+
+            {settingsSubTab === 'bridges' && (
+              <AccountingBridgesPanel
+                db={db}
+                activeBranchId={activeBranchId}
+                activePeriodId={activePeriodId}
+                accounts={accounts}
+                canApprove={canApprove}
+                onRefreshAccounting={loadAll}
+              />
+            )}
+
+            {settingsSubTab === 'vat_payroll' && (
+              <VatAndPayrollControlPanel
+                db={db}
+                accounts={accounts}
+                activeBranchId={activeBranchId}
+                activePeriodId={activePeriodId}
+                canApprove={canApprove}
+                onChanged={loadAll}
+              />
+            )}
+
+            {settingsSubTab === 'assets_tax' && (
+              <AccountingAssetsTaxPanel
+                activeBranchId={activeBranchId}
+                activePeriodId={activePeriodId}
+                accounts={accounts}
+                canApprove={canApprove}
+                onRefreshAccounting={loadAll}
+              />
+            )}
+
+            {settingsSubTab === 'period_close' && (
           <div className="space-y-5">
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
               {/* Settings Form */}
@@ -763,13 +786,15 @@ export default function AccountingManagement({
               </div>
             </div>
           </div>
+            )}
+          </div>
         )}
       </div>
 
       {/* Reopen Period Modal */}
       {showReopenModal && (
         <UnifiedModal
-          isOpen={showReopenModal}
+          open={showReopenModal}
           onClose={() => setShowReopenModal(false)}
           title="بازگشایی دوره مالی بسته‌شده"
           maxWidthClass="max-w-md"

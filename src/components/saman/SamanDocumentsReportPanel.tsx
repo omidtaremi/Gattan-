@@ -92,6 +92,7 @@ export const SamanDocumentsReportPanel: React.FC<SamanDocumentsReportPanelProps>
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
   const [search, setSearch] = useState('');
+  const [includeAllPeriods, setIncludeAllPeriods] = useState(false);
 
   const [detailLoading, setDetailLoading] = useState(false);
   const [selectedDoc, setSelectedDoc] = useState<SamanLedgerDocumentDetail | null>(null);
@@ -103,6 +104,7 @@ export const SamanDocumentsReportPanel: React.FC<SamanDocumentsReportPanelProps>
       const res = await fetchSamanLedgerDocuments(
         {
           periodId: activePeriodId,
+          includeAllPeriods,
           refCategory,
           balanceStatus,
           dateFrom: dateFrom.trim() || undefined,
@@ -118,7 +120,7 @@ export const SamanDocumentsReportPanel: React.FC<SamanDocumentsReportPanelProps>
     } finally {
       setLoading(false);
     }
-  }, [activeBranchId, activePeriodId, refCategory, balanceStatus, dateFrom, dateTo, search, feedback]);
+  }, [activeBranchId, activePeriodId, includeAllPeriods, refCategory, balanceStatus, dateFrom, dateTo, search, feedback]);
 
   useEffect(() => {
     void loadDocuments();
@@ -129,7 +131,12 @@ export const SamanDocumentsReportPanel: React.FC<SamanDocumentsReportPanelProps>
     setDetailLoading(true);
     setSelectedDoc(null);
     try {
-      const detail = await fetchSamanLedgerDocumentDetail(sanadCode, activePeriodId, activeBranchId);
+      const detail = await fetchSamanLedgerDocumentDetail(
+        sanadCode,
+        activePeriodId,
+        activeBranchId,
+        includeAllPeriods
+      );
       setSelectedDoc(detail);
     } catch (err: any) {
       feedback.error(err?.message || 'خطا در بارگذاری ردیف‌های سند.');
@@ -209,7 +216,31 @@ export const SamanDocumentsReportPanel: React.FC<SamanDocumentsReportPanelProps>
               فقط اسناد دائم نمایش داده می‌شوند · تاریخ هر سند از اولین ردیف مرتبط در جدول radif استخراج شده است · برای مشاهده ردیف‌های سند کلیک کنید.
             </p>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden text-[11px] font-bold">
+              <button
+                type="button"
+                onClick={() => setIncludeAllPeriods(false)}
+                className={`px-2.5 py-1.5 transition-colors cursor-pointer ${
+                  !includeAllPeriods
+                    ? 'bg-emerald-600 text-white'
+                    : 'bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                فقط دوره فعال
+              </button>
+              <button
+                type="button"
+                onClick={() => setIncludeAllPeriods(true)}
+                className={`px-2.5 py-1.5 transition-colors cursor-pointer ${
+                  includeAllPeriods
+                    ? 'bg-emerald-600 text-white'
+                    : 'bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                همه دوره‌های شعبه
+              </button>
+            </div>
             <ErpButton variant="secondary" size="sm" onClick={handleExportCsv}>
               <Download className="w-3.5 h-3.5" />
               خروجی CSV
@@ -220,6 +251,20 @@ export const SamanDocumentsReportPanel: React.FC<SamanDocumentsReportPanelProps>
             </ErpButton>
           </div>
         </div>
+
+        {data?.diagnostics?.hintFa && (
+          <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl border border-amber-300 dark:border-amber-700/60 bg-amber-50/80 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200 text-xs">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
+              <span>{data.diagnostics.hintFa}</span>
+            </div>
+            {!includeAllPeriods && (data.diagnostics.otherPeriodsCount || 0) > 0 && (
+              <ErpButton variant="primary" size="sm" onClick={() => setIncludeAllPeriods(true)}>
+                نمایش همه دوره‌ها ({toPersianDigits(String(data.diagnostics.otherPeriodsCount))} سند)
+              </ErpButton>
+            )}
+          </div>
+        )}
 
         <div className="flex flex-wrap gap-1.5">
           {REF_CATEGORIES.map((cat) => {

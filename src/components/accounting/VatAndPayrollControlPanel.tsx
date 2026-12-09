@@ -169,7 +169,7 @@ export const VatAndPayrollControlPanel: React.FC<Props> = ({
     () =>
       (db.products || []).filter((p) => {
         const r = productRuleMap.get(p.id);
-        return !r || r.vatStatus === 'unspecified';
+        return r?.vatStatus === 'unspecified';
       }).length,
     [db.products, productRuleMap]
   );
@@ -566,7 +566,7 @@ export const VatAndPayrollControlPanel: React.FC<Props> = ({
                 <tbody className="divide-y divide-slate-800/70">
                   {filteredProducts.map((p) => {
                     const rule = productRuleMap.get(p.id);
-                    const st: VatItemStatus = rule?.vatStatus || 'unspecified';
+                    const st: VatItemStatus = rule?.vatStatus || 'exempt';
                     return (
                       <tr key={p.id} className="hover:bg-slate-900/50">
                         <td className="p-2.5">
@@ -594,6 +594,7 @@ export const VatAndPayrollControlPanel: React.FC<Props> = ({
                             }`}
                           >
                             {VAT_ITEM_STATUS_LABELS_FA[st]}
+                            {!rule ? ' (پیش‌فرض)' : ''}
                             {st === 'special_rate' && rule?.specialRatePercent !== null
                               ? ` (${toPersianDigits(rule?.specialRatePercent)}٪)`
                               : ''}

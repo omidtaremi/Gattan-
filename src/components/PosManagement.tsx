@@ -131,6 +131,7 @@ export default function PosManagement({ db, currentUser, activeBranchId, activeP
     vatOutputAccountId: null,
   });
   const [stockMap, setStockMap] = useState<Map<string, number>>(new Map());
+  const [costMap, setCostMap] = useState<Map<string, number>>(new Map());
   const [posReport, setPosReport] = useState<any>(null);
 
   // Report date/month filters
@@ -266,14 +267,18 @@ export default function PosManagement({ db, currentUser, activeBranchId, activeP
           itemKind: 'product',
         });
         const sm = new Map<string, number>();
+        const cm = new Map<string, number>();
         for (const r of balRes.rows) {
           if (r.warehouseId === whId) {
             sm.set(r.itemId, r.endingQty);
+            cm.set(r.itemId, roundRial(r.weightedAvgUnitCostRial || 0));
           }
         }
         setStockMap(sm);
+        setCostMap(cm);
       } else {
         setStockMap(new Map());
+        setCostMap(new Map());
       }
 
       try {
@@ -350,14 +355,11 @@ export default function PosManagement({ db, currentUser, activeBranchId, activeP
     });
   }, [rankedProducts, searchQuery, selectedCategory]);
 
-  // Date-aware VAT rule resolver (matches server)
+  // Date-aware VAT rule resolver (matches server — defaults to exempt when no explicit rule exists)
   const getProductVatStatus = useCallback(
     (product: Product): { status: VatItemStatus; specialRate: number | null } => {
       const rule = resolveEffectiveVatRuleByDate(vatRules, product.id, product.categoryId, false, saleDate);
-      if (rule) {
-        return { status: rule.vatStatus, specialRate: rule.specialRatePercent };
-      }
-      return { status: 'unspecified', specialRate: null };
+      return { status: rule.vatStatus, specialRate: rule.specialRatePercent };
     },
     [vatRules, saleDate]
   );
@@ -458,7 +460,7 @@ export default function PosManagement({ db, currentUser, activeBranchId, activeP
     const lines = cart.map((c, idx) => {
       const calcLine = engineResult.lines[idx];
       const baseStockQty = computeBaseStockQty(c.product, c.saleMode, c.qty);
-      const unitCogs = roundRial(c.product.cogsPrice || c.product.purchaseCost || 0);
+      const unitCogs = roundRial(costMap.get(c.product.id) || 0);
       const lineCogs = roundRial(baseStockQty * unitCogs);
       totalCogs += lineCogs;
 
@@ -502,6 +504,7 @@ export default function PosManagement({ db, currentUser, activeBranchId, activeP
     activeWarehouseName,
     invSettings?.allowNegativeStock,
     stockMap,
+    costMap,
     saleDatePeriodError,
   ]);
 
@@ -692,6 +695,7 @@ export default function PosManagement({ db, currentUser, activeBranchId, activeP
         activePeriodId,
         {
           id: suspendedInvoiceId || undefined,
+          idempotencyKey: checkoutKey,
           sourceKey: checkoutKey,
           shiftId: openShift?.id || null,
           saleDate,
@@ -703,7 +707,7 @@ export default function PosManagement({ db, currentUser, activeBranchId, activeP
           warehouseId: activeWarehouseId,
           warehouseName: activeWarehouseName || activeWarehouseId,
           invoiceDiscountRial: invoiceDiscount,
-          lines: computedCart.lines.map(({ draft, baseStockQty, unitCogs }) => ({
+          lines: computedCart.lines.map(({ draft, baseStockQty }) => ({
             lineId: draft.lineId,
             productId: draft.product.id,
             productCode: draft.product.code || draft.product.id,
@@ -716,7 +720,6 @@ export default function PosManagement({ db, currentUser, activeBranchId, activeP
             unitPrice: draft.unitPrice,
             packagingCost: draft.packagingCost,
             lineDiscount: draft.lineDiscount,
-            unitCogsRial: unitCogs,
             note: draft.note,
           })),
           payments: payEntries,

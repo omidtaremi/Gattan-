@@ -819,11 +819,13 @@ export const EmptyPeriodState: React.FC<EmptyPeriodStateProps> = ({
 /* -------------------------------------------------------------------------- */
 
 export interface UnifiedModalProps {
-  open: boolean;
+  open?: boolean;
+  isOpen?: boolean;
   onClose: () => void;
   title: string;
   subtitle?: string;
   icon?: ErpIconProp;
+  maxWidth?: 'sm' | 'md' | 'lg' | 'xl' | '2xl' | '3xl' | '4xl' | '5xl';
   maxWidthClass?: string;
   children: React.ReactNode;
   footer?: React.ReactNode;
@@ -833,13 +835,26 @@ export interface UnifiedModalProps {
   cancelLabel?: string;
 }
 
+const MODAL_WIDTH_MAP: Record<NonNullable<UnifiedModalProps['maxWidth']>, string> = {
+  sm: 'max-w-sm',
+  md: 'max-w-md',
+  lg: 'max-w-lg',
+  xl: 'max-w-xl',
+  '2xl': 'max-w-2xl',
+  '3xl': 'max-w-3xl',
+  '4xl': 'max-w-4xl',
+  '5xl': 'max-w-5xl',
+};
+
 export const UnifiedModal: React.FC<UnifiedModalProps> = ({
   open,
+  isOpen,
   onClose,
   title,
   subtitle,
   icon,
-  maxWidthClass = 'max-w-2xl',
+  maxWidth,
+  maxWidthClass,
   children,
   footer,
   onSave,
@@ -847,16 +862,19 @@ export const UnifiedModal: React.FC<UnifiedModalProps> = ({
   saveDisabled,
   cancelLabel = ERP_BUTTON_LABELS.cancel,
 }) => {
+  const resolvedOpen = Boolean(open ?? isOpen);
+  const resolvedMaxWidthClass = maxWidthClass || (maxWidth ? MODAL_WIDTH_MAP[maxWidth] : 'max-w-2xl');
+
   useEffect(() => {
-    if (!open) return;
+    if (!resolvedOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, onClose]);
+  }, [resolvedOpen, onClose]);
 
-  if (!open) return null;
+  if (!resolvedOpen) return null;
 
   const modalNode = (
     <div
@@ -867,7 +885,7 @@ export const UnifiedModal: React.FC<UnifiedModalProps> = ({
       onClick={onClose}
     >
       <div
-        className={`w-full ${maxWidthClass} max-h-[calc(100dvh-2rem)] my-auto flex flex-col rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden`}
+        className={`w-full ${resolvedMaxWidthClass} max-h-[calc(100dvh-2rem)] my-auto flex flex-col rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xl overflow-hidden`}
         onClick={e => e.stopPropagation()}
       >
         <div className="flex items-center justify-between gap-3 px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 shrink-0">

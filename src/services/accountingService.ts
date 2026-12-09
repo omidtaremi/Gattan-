@@ -134,6 +134,33 @@ export async function seedDefaultCoa(branchId?: string) {
   );
 }
 
+export async function createSingleStandardAccount(
+  code: string,
+  includeParents = true,
+  branchId?: string
+) {
+  return apiFetch<{ ok: boolean; created: AccAccount[]; target: AccAccount; accounts: AccAccount[] }>(
+    '/api/accounting/accounts/seed-single',
+    { method: 'POST', body: { code, includeParents }, branchId }
+  );
+}
+
+export async function deleteAccountsApi(
+  payload: { ids?: string[]; deleteAll?: boolean },
+  branchId?: string
+) {
+  return apiFetch<{
+    ok: boolean;
+    deletedCount: number;
+    skipped: Array<{ id: string; code: string; title: string; reason: string }>;
+    accounts: AccAccount[];
+  }>('/api/accounting/accounts/delete', {
+    method: 'POST',
+    body: payload,
+    branchId,
+  });
+}
+
 export async function saveAccount(
   payload: {
     id?: string;
@@ -180,6 +207,22 @@ export async function saveSubledger(
   branchId?: string
 ) {
   return apiFetch<{ ok: boolean; subledger: AccSubledger }>('/api/accounting/subledgers', {
+    method: 'POST',
+    body: payload,
+    branchId,
+  });
+}
+
+export async function deleteSubledgersApi(
+  payload: { ids?: string[]; deleteAll?: boolean },
+  branchId?: string
+) {
+  return apiFetch<{
+    ok: boolean;
+    deletedCount: number;
+    skipped: Array<{ id: string; code: string; title: string; reason: string }>;
+    subledgers: AccSubledger[];
+  }>('/api/accounting/subledgers/delete', {
     method: 'POST',
     body: payload,
     branchId,

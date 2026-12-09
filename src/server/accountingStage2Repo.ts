@@ -22,6 +22,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { Pool } from 'pg';
 import { getPgPoolAsync, isPostgresModeActive } from './pgDb.ts';
+import { runTrackedBranchMigrations } from './migrationRunner.ts';
 import type { AuthUserLike } from '../shared/rbac.ts';
 import {
   buildStableSourceKey,
@@ -101,18 +102,8 @@ async function getStage2Pool(branchId: string): Promise<Pool | null> {
   const pool = await getPgPoolAsync(branchId);
   if (!pool) return null;
   if (!initializedStage2Schemas.has(branchId)) {
-    try {
-      for (const migFile of ['003_erp_accounting_stage2.sql', '004_erp_operations_core.sql']) {
-        const migPath = path.resolve(process.cwd(), 'db', 'migrations', migFile);
-        if (fs.existsSync(migPath)) {
-          const sql = fs.readFileSync(migPath, 'utf8');
-          await pool.query(sql);
-        }
-      }
-      initializedStage2Schemas.add(branchId);
-    } catch (err) {
-      console.error('[accountingStage2Repo] Schema init warning:', err);
-    }
+    await runTrackedBranchMigrations(pool, branchId);
+    initializedStage2Schemas.add(branchId);
   }
   return pool;
 }

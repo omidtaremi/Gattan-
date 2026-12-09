@@ -16,6 +16,8 @@ import type {
   SamanDateFormatHint,
   SamanDiscoveredAccountSummary,
   SamanIngestBatchPayload,
+  SamanKolGroupMapping,
+  SamanKolTransferPreview,
   SamanLedgerDocumentDetail,
   SamanLedgerDocumentsReportResponse,
   SamanLedgerIngestPayload,
@@ -682,6 +684,7 @@ export async function runSamanTestIngestLedgerApi(
 export async function fetchSamanLedgerDocuments(
   params: {
     periodId?: string;
+    includeAllPeriods?: boolean;
     refCategory?: SamanRefCategory | 'all';
     balanceStatus?: 'all' | 'balanced' | 'error';
     dateFrom?: string;
@@ -692,7 +695,8 @@ export async function fetchSamanLedgerDocuments(
   branchId?: string
 ): Promise<SamanLedgerDocumentsReportResponse> {
   const qs = new URLSearchParams();
-  if (params.periodId) qs.set('periodId', params.periodId);
+  if (params.periodId && !params.includeAllPeriods) qs.set('periodId', params.periodId);
+  if (params.includeAllPeriods) qs.set('includeAllPeriods', 'true');
   if (params.refCategory && params.refCategory !== 'all') qs.set('refCategory', params.refCategory);
   if (params.balanceStatus && params.balanceStatus !== 'all') qs.set('balanceStatus', params.balanceStatus);
   if (params.dateFrom) qs.set('dateFrom', params.dateFrom);
@@ -709,10 +713,12 @@ export async function fetchSamanLedgerDocuments(
 export async function fetchSamanLedgerDocumentDetail(
   sanadCode: string,
   periodId?: string,
-  branchId?: string
+  branchId?: string,
+  includeAllPeriods?: boolean
 ): Promise<SamanLedgerDocumentDetail> {
   const qs = new URLSearchParams();
-  if (periodId) qs.set('periodId', periodId);
+  if (periodId && !includeAllPeriods) qs.set('periodId', periodId);
+  if (includeAllPeriods) qs.set('includeAllPeriods', 'true');
   const res = await samanFetch<{ ok: boolean; document: SamanLedgerDocumentDetail }>(
     `/api/saman/admin/ledger/documents/${encodeURIComponent(sanadCode)}?${qs.toString()}`,
     {},
@@ -727,6 +733,53 @@ export async function fetchSamanAccountTree(
   return samanFetch<SamanAccountTreeReportResponse & { ok: boolean }>(
     '/api/saman/admin/ledger/account-tree',
     {},
+    branchId
+  );
+}
+
+export async function fetchSamanKolGroupMappings(branchId?: string): Promise<SamanKolGroupMapping[]> {
+  const res = await samanFetch<{ ok: boolean; mappings: SamanKolGroupMapping[] }>(
+    '/api/saman/admin/ledger/kol-mappings',
+    {},
+    branchId
+  );
+  return res.mappings || [];
+}
+
+export async function saveSamanKolGroupMappingApi(
+  payload: {
+    samanKolCode: string;
+    samanKolTitle?: string | null;
+    erpGroupAccountId: string;
+    notes?: string | null;
+  },
+  branchId?: string
+): Promise<SamanKolGroupMapping> {
+  const res = await samanFetch<{ ok: boolean; mapping: SamanKolGroupMapping }>(
+    '/api/saman/admin/ledger/kol-mappings',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+    branchId
+  );
+  return res.mapping;
+}
+
+export async function transferSamanKolToErpCoaApi(
+  payload: {
+    samanKolCode: string;
+    dryRun?: boolean;
+    confirm?: boolean;
+  },
+  branchId?: string
+): Promise<{ preview: SamanKolTransferPreview; transferred: boolean }> {
+  return samanFetch<{ ok: boolean; preview: SamanKolTransferPreview; transferred: boolean }>(
+    '/api/saman/admin/ledger/kol-mappings/transfer',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
     branchId
   );
 }

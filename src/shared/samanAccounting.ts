@@ -1243,6 +1243,15 @@ export interface SamanLedgerDocumentDetail extends SamanLedgerDocumentSummary {
   lines: SamanLedgerDocumentLine[];
 }
 
+export interface SamanLedgerDocumentsDiagnostics {
+  sourceTable: 'saman_raw_sanad' | 'saman_staging_fallback';
+  rawSanadCountInPeriod: number;
+  rawSanadCountInBranch: number;
+  otherPeriodsCount: number;
+  stagingFallbackCount: number;
+  hintFa?: string | null;
+}
+
 export interface SamanLedgerDocumentsReportResponse {
   branchId: string;
   periodId: string;
@@ -1257,6 +1266,40 @@ export interface SamanLedgerDocumentsReportResponse {
   totals: {
     totalDebitRial: number;
     totalCreditRial: number;
+  };
+  diagnostics?: SamanLedgerDocumentsDiagnostics;
+}
+
+export interface SamanKolGroupMapping {
+  id: string;
+  branchId: string;
+  samanKolCode: string;
+  samanKolTitle: string | null;
+  erpGroupAccountId: string;
+  erpGroupCode?: string | null;
+  erpGroupTitle?: string | null;
+  transferStatus: 'mapped' | 'transferred';
+  transferredAt: string | null;
+  transferredBy: string | null;
+  notes: string | null;
+  updatedBy: string | null;
+  updatedAt: string;
+}
+
+export interface SamanKolTransferPreview {
+  samanKolCode: string;
+  samanKolTitle: string;
+  erpGroupAccountId: string;
+  erpGroupCode: string;
+  erpGroupTitle: string;
+  kolAccount: { code: string; title: string; exists: boolean };
+  moins: Array<{ code: string; title: string; moinCode: string; tafsiliCount: number; exists: boolean }>;
+  tafsilis: Array<{ code: string; title: string; tafsiliId: string; moinCode: string; exists: boolean }>;
+  counts: {
+    newAccounts: number;
+    existingAccounts: number;
+    newSubledgers: number;
+    existingSubledgers: number;
   };
 }
 
@@ -1409,11 +1452,14 @@ export function buildSamanAccountTree(params: {
 
   let tafsiliCount = 0;
   for (const t of params.tafsilis) {
+    // Strictly show ONLY accounts that have a non-empty tafsili code
+    const cleanTafCode = normalizeDigitsToAscii(t.tafsiliCode).replace(/\.0+$/, '').trim();
+    if (!cleanTafCode) continue;
     const m = ensureMoin(t.kolCode, t.moinCode, undefined, t.goroohCode);
     m.tafsilis.push({
       tafsiliId: t.tafsiliId,
-      tafsiliCode: t.tafsiliCode,
-      title: t.title || `تفصیلی ${t.tafsiliCode || t.tafsiliId}`,
+      tafsiliCode: cleanTafCode,
+      title: t.title || `تفصیلی ${cleanTafCode}`,
       kolCode: m.kolCode,
       moinCode: m.moinCode,
       goroohCode: t.goroohCode ?? m.goroohCode,
@@ -1425,7 +1471,9 @@ export function buildSamanAccountTree(params: {
   const kolNodes: SamanAccountTreeKolNode[] = Array.from(kolMap.values())
     .sort((a, b) => compareAccountCode(a.kolCode, b.kolCode))
     .map((k) => {
+      // Prune any moin that has zero tafsili children
       const moins = Array.from(k.moinMap.values())
+        .filter((m) => m.tafsilis.length > 0)
         .sort((a, b) => compareAccountCode(a.moinCode, b.moinCode))
         .map((m) => {
           m.tafsilis.sort((a, b) =>
@@ -1442,7 +1490,9 @@ export function buildSamanAccountTree(params: {
         moins,
         tafsiliCount: kTafCount,
       };
-    });
+    })
+    // Prune any kol that has zero tafsili children
+    .filter((k) => k.tafsiliCount > 0);
 
   return {
     kols: kolNodes,

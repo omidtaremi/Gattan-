@@ -62,8 +62,9 @@ import { CopyFromPeriodModal } from './ui/CopyFromPeriodModal';
 import { 
   Users, Search, Plus, Trash, Trash2, Printer, CheckCircle, FileSpreadsheet, Sparkles, Layers,
   DollarSign, Briefcase, Calendar, ShieldCheck, Download, Award, ChevronLeft, CreditCard, ChevronDown, CheckSquare, Square, RefreshCcw, AlertTriangle, Tag, Copy,
-  FileCheck, FileText, X, Check, Edit3, Clock, Settings, Receipt, Filter, CheckCircle2, UserMinus, RotateCcw, Unlock, ArrowRight, ArrowUpDown
+  FileCheck, FileText, X, Check, Edit3, Clock, Settings, Receipt, Filter, CheckCircle2, UserMinus, RotateCcw, Unlock, ArrowRight, ArrowUpDown, BookOpen
 } from 'lucide-react';
+import { PayrollDetailedGlModal } from './payroll/PayrollDetailedGlModal';
 
 const AttendanceForm = lazy(() => import('./AttendanceForm'));
 const AttendanceSettingsForm = lazy(() => import('./AttendanceSettingsForm'));
@@ -2033,6 +2034,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
 
   // --- States for Iranian Labor Standard Payslip Modal ---
   const [isPayslipModalOpen, setIsPayslipModalOpen] = useState<boolean>(false);
+  const [isPayrollGlModalOpen, setIsPayrollGlModalOpen] = useState<boolean>(false);
   const [selectedPayslipEmpCode, setSelectedPayslipEmpCode] = useState<string | undefined>(undefined);
   const [showYearlySummaryModal, setShowYearlySummaryModal] = useState<boolean>(false);
 
@@ -14393,6 +14395,18 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                 </button>
               )}
 
+              {isRegistered && (
+                <button
+                  type="button"
+                  onClick={() => setIsPayrollGlModalOpen(true)}
+                  className="w-full px-4 py-3 bg-indigo-600/90 hover:bg-indigo-500 text-white border border-indigo-400/40 rounded-xl text-xs font-extrabold transition-all cursor-pointer flex items-center justify-center gap-2 shadow-md"
+                  title={`پیش‌نمایش و ثبت سند حسابداری تفکیکی حقوق ماه ${curMonthName} در دفترکل`}
+                >
+                  <BookOpen className="h-4 w-4 shrink-0" />
+                  <span>ثبت سند حسابداری تفکیکی</span>
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={handleReevaluateMonthlyShiftScheme}
@@ -14477,6 +14491,21 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
             </div>
           </div>
         </div>
+        <PayrollDetailedGlModal
+          open={isPayrollGlModalOpen}
+          onClose={() => setIsPayrollGlModalOpen(false)}
+          activePeriodId={activePeriodId}
+          payrollPeriod={activeRegisteredPayrollPeriod || null}
+          payrollItems={(db.payrollItems || []).filter(
+            (i) =>
+              i.periodId === activePeriodId &&
+              (i.payrollPeriodId === activeRegisteredPayrollPeriod?.id ||
+                (Number(i.year) === calcYear && Number(i.month) === calcMonth))
+          )}
+          personnel={db.personnel || []}
+          monthName={curMonthName}
+          year={calcYear}
+        />
       </div>
     );
   };
