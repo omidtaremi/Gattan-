@@ -28,12 +28,18 @@ import {
 } from './pgDb.ts';
 import type { AuthUserLike } from '../shared/rbac.ts';
 import {
+  SAMAN_EMPTY_REF_PATTERN_KEY,
+  SAMAN_KOL_ROLE_KEYS,
+  SAMAN_KOL_ROLE_META,
+  SAMAN_REF_CATEGORIES,
   SAMAN_REF_CATEGORY_META,
   SAMAN_SOURCE_ID,
   buildSamanAccountTree,
   classifySamanSanadRef,
+  classifySamanSanadRefWithRules,
   compareJalaliDates,
   computeSamanDocumentLinesWithRtype,
+  extractSamanRefPatternKey,
   getSamanRtypeMeta,
   isSamanTemporaryDoc,
   normalizeJalaliDateString,
@@ -44,13 +50,18 @@ import {
   type SamanAccountTreeReportResponse,
   type SamanAgentRecord,
   type SamanAuditLogEntry,
+  type SamanAvailableKolOption,
   type SamanDashboardSummary,
   type SamanDateFormatHint,
   type SamanDiscoveredAccountSummary,
+  type SamanDiscoveredRefPattern,
   type SamanEntityType,
   type SamanIngestBatchPayload,
   type SamanKolGroupMapping,
+  type SamanKolRoleKey,
+  type SamanKolRoleMappingsResponse,
   type SamanKolTransferPreview,
+  type SamanLedgerApprovePricesResult,
   type SamanLedgerDocumentDetail,
   type SamanLedgerDocumentsDiagnostics,
   type SamanLedgerDocumentsReportResponse,
@@ -58,6 +69,9 @@ import {
   type SamanLedgerIngestPayload,
   type SamanLedgerIngestSummary,
   type SamanLedgerLineInput,
+  type SamanLedgerMatchCandidate,
+  type SamanLedgerPriceProposal,
+  type SamanLedgerPriceWorkspaceResponse,
   type SamanMonthlyCogsPriceEntry,
   type SamanPersonelRecord,
   type SamanPersonelReportResponse,
@@ -69,8 +83,14 @@ import {
   type SamanRawTafsili,
   type SamanRawUnit,
   type SamanRefCategory,
+  type SamanRefMappingRule,
+  type SamanRefMappingsResponse,
   type SamanStagingRow,
   type SamanStagingStatus,
+  type SamanUnifiedReportEntitySummary,
+  type SamanUnifiedReportResponse,
+  type SamanUnifiedReportRow,
+  type SamanUnifiedReportType,
 } from '../shared/samanAccounting.ts';
 import type { Item, Product, ProductCategory, Supplier } from '../types.ts';
 import { resolveProductSupplyType } from '../shared/itemSpecs.ts';
@@ -199,6 +219,21 @@ interface LocalSamanStore {
     syncedAt: string;
   }>;
   kolGroupMappings: SamanKolGroupMapping[];
+  refMappings: Array<{
+    branchId: string;
+    patternKey: string;
+    docCategory: SamanRefCategory;
+    labelFa: string | null;
+    updatedBy: string | null;
+    updatedAt: string;
+  }>;
+  kolRoleMappings: Array<{
+    branchId: string;
+    roleKey: SamanKolRoleKey;
+    kolCode: string;
+    updatedBy: string | null;
+    updatedAt: string;
+  }>;
   seq: number;
 }
 
@@ -216,6 +251,8 @@ const localStore: LocalSamanStore = {
   rawSanad: [],
   rawRadif: [],
   kolGroupMappings: [],
+  refMappings: [],
+  kolRoleMappings: [],
   seq: 1,
 };
 
@@ -319,6 +356,8 @@ async function ensurePrimarySamanSchema(primaryPool: Pool): Promise<void> {
     ALTER TABLE saman_agents ADD COLUMN IF NOT EXISTS last_update_message TEXT;
     ALTER TABLE saman_agents ADD COLUMN IF NOT EXISTS last_updated_at TIMESTAMPTZ;
     ALTER TABLE saman_agents ADD COLUMN IF NOT EXISTS sync_start_date TEXT;
+    ALTER TABLE saman_agents ADD COLUMN IF NOT EXISTS last_synced_agent_version TEXT;
+    ALTER TABLE saman_agents ADD COLUMN IF NOT EXISTS last_synced_agent_hash TEXT;
     CREATE INDEX IF NOT EXISTS idx_saman_agents_branch ON saman_agents (branch_id);
   `);
   primarySchemaInitialized.ready = true;
@@ -603,8 +642,233 @@ async function ensureBranchSamanSchema(branchPool: Pool, branchKey: string): Pro
     );
     CREATE INDEX IF NOT EXISTS idx_saman_raw_radif_sanad ON saman_raw_radif (branch_id, period_id, sanad_code, row_order);
     CREATE INDEX IF NOT EXISTS idx_saman_raw_radif_date ON saman_raw_radif (branch_id, period_id, date_jalali);
+
+    CREATE TABLE IF NOT EXISTS saman_ref_mappings (
+      id BIGSERIAL PRIMARY KEY,
+      source TEXT NOT NULL DEFAULT 'saman',
+      branch_id TEXT NOT NULL,
+      pattern_key TEXT NOT NULL,
+      doc_category TEXT NOT NULL CHECK (
+        doc_category IN (
+          'purchase',
+          'sale',
+          'sale_return',
+          'purchase_return',
+          'warehouse_in',
+          'warehouse_out',
+          'payroll',
+          'general'
+        )
+      ),
+      label_fa TEXT NULL,
+      updated_by TEXT NULL,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      UNIQUE (branch_id, pattern_key)
+    );
+    CREATE INDEX IF NOT EXISTS idx_saman_ref_mappings_branch
+      ON saman_ref_mappings (branch_id, doc_category);
+
+    CREATE TABLE IF NOT EXISTS saman_kol_role_mappings (
+      id BIGSERIAL PRIMARY KEY,
+      source TEXT NOT NULL DEFAULT 'saman',
+      branch_id TEXT NOT NULL,
+      role_key TEXT NOT NULL CHECK (
+        role_key IN (
+          'purchase_raw_material',
+          'purchase_finished_product',
+          'expense_payroll',
+          'expense_other',
+          'supplier',
+          'customer',
+          'sales_revenue',
+          'bank',
+          'cash'
+        )
+      ),
+      kol_code TEXT NOT NULL,
+      updated_by TEXT NULL,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      UNIQUE (branch_id, role_key, kol_code)
+    );
+    CREATE INDEX IF NOT EXISTS idx_saman_kol_role_mappings_branch
+      ON saman_kol_role_mappings (branch_id, role_key);
   `);
   branchSchemaInitialized.add(branchKey);
+}
+
+/**
+ * Wipes ONLY raw Saman ledger tables for the active branch/period (`saman_raw_sanad`, `saman_raw_radif`),
+ * active branch reference tables (`saman_raw_kol`, `saman_raw_moin`, `saman_raw_tafsili`, `saman_raw_personel`),
+ * and `saman_sync_checkpoints`.
+ *
+ * STRICTLY PRESERVES:
+ * - `saman_ref_mappings`
+ * - `saman_kol_role_mappings`
+ * - `saman_kol_group_mappings`
+ * - `saman_entity_mappings`
+ * - `saman_price_history`
+ */
+export async function wipeSamanRawTablesForScope(params: {
+  branchId: string;
+  periodId?: string | null;
+  installationId?: string | null;
+  reason: string;
+  actorUsername?: string;
+  actorFullName?: string | null;
+}): Promise<{
+  wipedSanad: number;
+  wipedRadif: number;
+  wipedKol: number;
+  wipedMoin: number;
+  wipedTafsili: number;
+  wipedPersonel: number;
+  wipedCheckpoints: number;
+}> {
+  const ctx = await getPrimaryAndBranchPools(params.branchId);
+  const effectivePeriodId = (params.periodId || '').trim();
+  const installationId = (params.installationId || '').trim();
+
+  let wipedSanad = 0;
+  let wipedRadif = 0;
+  let wipedKol = 0;
+  let wipedMoin = 0;
+  let wipedTafsili = 0;
+  let wipedPersonel = 0;
+  let wipedCheckpoints = 0;
+
+  if (ctx.pg && ctx.branchPool) {
+    const client = await ctx.branchPool.connect();
+    try {
+      await client.query('BEGIN');
+      if (effectivePeriodId) {
+        const rRad = await client.query(
+          `DELETE FROM saman_raw_radif WHERE branch_id = $1 AND period_id = $2`,
+          [ctx.resolvedBranchId, effectivePeriodId]
+        );
+        wipedRadif = rRad.rowCount || 0;
+        const rSan = await client.query(
+          `DELETE FROM saman_raw_sanad WHERE branch_id = $1 AND period_id = $2`,
+          [ctx.resolvedBranchId, effectivePeriodId]
+        );
+        wipedSanad = rSan.rowCount || 0;
+      } else {
+        const rRad = await client.query(`DELETE FROM saman_raw_radif WHERE branch_id = $1`, [
+          ctx.resolvedBranchId,
+        ]);
+        wipedRadif = rRad.rowCount || 0;
+        const rSan = await client.query(`DELETE FROM saman_raw_sanad WHERE branch_id = $1`, [
+          ctx.resolvedBranchId,
+        ]);
+        wipedSanad = rSan.rowCount || 0;
+      }
+
+      const rKol = await client.query(`DELETE FROM saman_raw_kol WHERE branch_id = $1`, [
+        ctx.resolvedBranchId,
+      ]);
+      wipedKol = rKol.rowCount || 0;
+      const rMoin = await client.query(`DELETE FROM saman_raw_moin WHERE branch_id = $1`, [
+        ctx.resolvedBranchId,
+      ]);
+      wipedMoin = rMoin.rowCount || 0;
+      const rTaf = await client.query(`DELETE FROM saman_raw_tafsili WHERE branch_id = $1`, [
+        ctx.resolvedBranchId,
+      ]);
+      wipedTafsili = rTaf.rowCount || 0;
+      const rPer = await client.query(`DELETE FROM saman_raw_personel WHERE branch_id = $1`, [
+        ctx.resolvedBranchId,
+      ]);
+      wipedPersonel = rPer.rowCount || 0;
+
+      if (installationId) {
+        const rCp = await client.query(
+          `DELETE FROM saman_sync_checkpoints WHERE installation_id = $1`,
+          [installationId]
+        );
+        wipedCheckpoints = rCp.rowCount || 0;
+      } else {
+        const rCp = await client.query(
+          `DELETE FROM saman_sync_checkpoints WHERE branch_id = $1 AND ($2 = '' OR period_id = $2)`,
+          [ctx.resolvedBranchId, effectivePeriodId]
+        );
+        wipedCheckpoints = rCp.rowCount || 0;
+      }
+
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  } else {
+    const beforeSan = localStore.rawSanad.length;
+    localStore.rawSanad = localStore.rawSanad.filter(
+      (s) =>
+        !(
+          s.branchId === ctx.resolvedBranchId &&
+          (!effectivePeriodId || s.periodId === effectivePeriodId)
+        )
+    );
+    wipedSanad = beforeSan - localStore.rawSanad.length;
+
+    const beforeRad = localStore.rawRadif.length;
+    localStore.rawRadif = localStore.rawRadif.filter(
+      (r) =>
+        !(
+          r.branchId === ctx.resolvedBranchId &&
+          (!effectivePeriodId || r.periodId === effectivePeriodId)
+        )
+    );
+    wipedRadif = beforeRad - localStore.rawRadif.length;
+
+    const beforeKol = localStore.rawKol.length;
+    localStore.rawKol = localStore.rawKol.filter((x) => x.branchId !== ctx.resolvedBranchId);
+    wipedKol = beforeKol - localStore.rawKol.length;
+
+    const beforeMoin = localStore.rawMoin.length;
+    localStore.rawMoin = localStore.rawMoin.filter((x) => x.branchId !== ctx.resolvedBranchId);
+    wipedMoin = beforeMoin - localStore.rawMoin.length;
+
+    const beforeTaf = localStore.rawTafsili.length;
+    localStore.rawTafsili = localStore.rawTafsili.filter((x) => x.branchId !== ctx.resolvedBranchId);
+    wipedTafsili = beforeTaf - localStore.rawTafsili.length;
+
+    const beforePer = localStore.rawPersonel.length;
+    localStore.rawPersonel = localStore.rawPersonel.filter((x) => x.branchId !== ctx.resolvedBranchId);
+    wipedPersonel = beforePer - localStore.rawPersonel.length;
+
+    const beforeCp = localStore.checkpoints.length;
+    localStore.checkpoints = localStore.checkpoints.filter((c) =>
+      installationId
+        ? c.installationId !== installationId
+        : !(c.branchId === ctx.resolvedBranchId && (!effectivePeriodId || c.periodId === effectivePeriodId))
+    );
+    wipedCheckpoints = beforeCp - localStore.checkpoints.length;
+  }
+
+  const summary = {
+    wipedSanad,
+    wipedRadif,
+    wipedKol,
+    wipedMoin,
+    wipedTafsili,
+    wipedPersonel,
+    wipedCheckpoints,
+  };
+
+  await logSamanAudit({
+    installationId: installationId || null,
+    branchId: ctx.resolvedBranchId,
+    periodId: effectivePeriodId || null,
+    action: 'saman_raw_tables_wiped',
+    actorUsername: params.actorUsername || 'system',
+    actorFullName: params.actorFullName || null,
+    status: 'success',
+    message: `پاکسازی جداول خام سامان (${params.reason}) انجام شد؛ نگاشت‌ها، تطبیق کالا و تاریخچه قیمت حفظ گردید (سند: ${wipedSanad}، ردیف: ${wipedRadif}، کل: ${wipedKol}، معین: ${wipedMoin}، تفصیلی: ${wipedTafsili}، پرسنل: ${wipedPersonel}).`,
+    details: { reason: params.reason, ...summary },
+  });
+
+  return summary;
 }
 
 async function getPrimaryAndBranchPools(branchId?: string): Promise<{
@@ -1074,11 +1338,16 @@ export async function configureSamanAgentBinding(params: {
     if (params.dateFormatHint) found.dateFormatHint = params.dateFormatHint;
     const shouldResetCp = Boolean(params.resetCheckpoints || datesChanged || periodChanged);
     if (shouldResetCp) {
-      localStore.checkpoints = localStore.checkpoints.filter(
-        (c) => c.installationId !== params.installationId
-      );
+      await wipeSamanRawTablesForScope({
+        branchId: resolvedBranchId,
+        periodId: found.periodId,
+        installationId: params.installationId,
+        reason: 'ذخیره اتصال یا بازه انتقال عامل سامان',
+        actorUsername: params.actor.username || 'admin',
+        actorFullName: actorName,
+      });
     }
-    if (params.triggerSyncNow && found.branchConfirmed) {
+    if ((params.triggerSyncNow || shouldResetCp) && found.branchConfirmed) {
       found.pendingCommand = 'sync_now';
       found.pendingCommandAt = nowIso;
     }
@@ -1092,7 +1361,7 @@ export async function configureSamanAgentBinding(params: {
       actorUsername: params.actor.username || 'admin',
       actorFullName: actorName,
       status: 'success',
-      message: `تنظیمات شعبه (${resolvedBranchName})، دوره (${agent.periodName}) و بازه انتقال (${startNorm || 'بدون محدودیت'} تا ${endNorm || 'بدون محدودیت'}) ذخیره شد${shouldResetCp ? ' و Checkpoint بازنشانی گردید' : ''}.`,
+      message: `تنظیمات شعبه (${resolvedBranchName})، دوره (${agent.periodName}) و بازه انتقال (${startNorm || 'بدون محدودیت'} تا ${endNorm || 'بدون محدودیت'}) ذخیره شد${shouldResetCp ? ' و جداول خام جهت ارسال مجدد پاکسازی گردید' : ''}.`,
     });
     return agent;
   }
@@ -1112,7 +1381,7 @@ export async function configureSamanAgentBinding(params: {
       prevEnd !== endNorm ||
       prevPeriodId !== clampStr(params.periodId, 64)
   );
-  const shouldSyncNow = Boolean(params.triggerSyncNow);
+  const shouldSyncNow = Boolean(params.triggerSyncNow || shouldResetCp);
 
   const { rows } = await ctx.primaryPool.query(
     `UPDATE saman_agents
@@ -1153,11 +1422,15 @@ export async function configureSamanAgentBinding(params: {
   if (rows.length === 0) throw new Error('شناسه نصب عامل Saman یافت نشد.');
   const agent = mapAgentRow(rows[0]);
 
-  if (shouldResetCp && ctx.branchPool) {
-    await ctx.branchPool.query(
-      `DELETE FROM saman_sync_checkpoints WHERE installation_id = $1`,
-      [params.installationId]
-    );
+  if (shouldResetCp) {
+    await wipeSamanRawTablesForScope({
+      branchId: resolvedBranchId,
+      periodId: agent.periodId,
+      installationId: params.installationId,
+      reason: 'ذخیره اتصال یا بازه انتقال عامل سامان',
+      actorUsername: params.actor.username || 'admin',
+      actorFullName: actorName,
+    });
   }
 
   await logSamanAudit({
@@ -1168,7 +1441,7 @@ export async function configureSamanAgentBinding(params: {
     actorUsername: params.actor.username || 'admin',
     actorFullName: actorName,
     status: 'success',
-    message: `اتصال عامل Saman به شعبه «${resolvedBranchName}»، دوره «${agent.periodName}» و بازه انتقال (${startNorm || 'نامحدود'} تا ${endNorm || 'نامحدود'}) ثبت شد${shouldResetCp ? ' و Checkpoint بازنشانی گردید' : ''}.`,
+    message: `اتصال عامل Saman به شعبه «${resolvedBranchName}»، دوره «${agent.periodName}» و بازه انتقال (${startNorm || 'نامحدود'} تا ${endNorm || 'نامحدود'}) ثبت شد${shouldResetCp ? ' و جداول خام جهت ارسال مجدد پاکسازی گردید' : ''}.`,
   });
   return agent;
 }
@@ -1275,18 +1548,30 @@ export async function recordSamanAgentHeartbeat(params: {
   if (!ctx.pg || !ctx.primaryPool) {
     const found = localStore.agents.find((a) => a.installationId === params.installationId);
     if (!found) throw new Error('عامل Saman یافت نشد.');
+    const prevVersion = found.agentVersion || '';
+    const prevHash = found.agentBuildHash || '';
+    const prevUpdateStatus = found.lastUpdateStatus;
+    const nextVersion = params.agentVersion ? clampStr(params.agentVersion, 48) : prevVersion;
+    const nextHash = params.agentBuildHash ? clampStr(params.agentBuildHash, 32) : prevHash;
+    const upgraded = Boolean(
+      found.branchId &&
+        ((prevVersion && nextVersion && prevVersion !== nextVersion) ||
+          (prevHash && nextHash && prevHash !== nextHash) ||
+          (prevUpdateStatus === 'restarting' && !params.lastUpdateStatus))
+    );
+
     found.lastHeartbeatAt = nowIso;
     found.online = true;
     if (params.sdaFilePath) found.sdaFilePath = clampStr(params.sdaFilePath, 500);
     if (params.driverInfo) found.driverInfo = clampStr(params.driverInfo, 240);
-    if (params.agentVersion) found.agentVersion = clampStr(params.agentVersion, 48);
-    if (params.agentBuildHash) found.agentBuildHash = clampStr(params.agentBuildHash, 32);
+    if (params.agentVersion) found.agentVersion = nextVersion;
+    if (params.agentBuildHash) found.agentBuildHash = nextHash;
     if (params.machineName) found.machineName = clampStr(params.machineName, 120);
     if (params.lastError !== undefined) found.lastSyncError = params.lastError ? clampStr(params.lastError, 500) : null;
     const autoCompleteMsg = [
       'راه‌اندازی مجدد سرویس تکمیل شد و نسخه جدید فعال است.',
-      params.agentVersion ? `v${clampStr(params.agentVersion, 48)}` : '',
-      params.agentBuildHash ? `#${clampStr(params.agentBuildHash, 32)}` : '',
+      params.agentVersion ? `v${nextVersion}` : '',
+      params.agentBuildHash ? `#${nextHash}` : '',
     ]
       .filter(Boolean)
       .join(' ');
@@ -1309,16 +1594,47 @@ export async function recordSamanAgentHeartbeat(params: {
       found.pendingCommandAt = null;
       found.forceUpdateRequestedAt = null;
     }
+    if (upgraded && found.branchId) {
+      await wipeSamanRawTablesForScope({
+        branchId: found.branchId,
+        periodId: found.periodId,
+        installationId: params.installationId,
+        reason: `بروزرسانی سرویس ویندوزی سامان (${prevVersion || '?'} -> ${nextVersion || '?'})`,
+        actorUsername: 'saman-agent',
+      });
+      if (found.branchConfirmed) {
+        found.pendingCommand = 'sync_now';
+        found.pendingCommandAt = nowIso;
+      }
+    }
     found.updatedAt = nowIso;
     const { apiKeyHash: _h, syncLockUntil: _l, ...agent } = found;
     return agent;
   }
 
+  const prevRes = await ctx.primaryPool.query(
+    `SELECT branch_id, period_id, branch_confirmed, agent_version, agent_build_hash, last_update_status
+     FROM saman_agents WHERE installation_id = $1 LIMIT 1`,
+    [params.installationId]
+  );
+  if (prevRes.rows.length === 0) throw new Error('عامل Saman یافت نشد.');
+  const prev = prevRes.rows[0];
+  const prevVersion = prev.agent_version ? String(prev.agent_version) : '';
+  const prevHash = prev.agent_build_hash ? String(prev.agent_build_hash) : '';
+  const nextVersion = clampStr(params.agentVersion || '', 48);
+  const nextHash = clampStr(params.agentBuildHash || '', 32);
+  const upgraded = Boolean(
+    prev.branch_id &&
+      ((prevVersion && nextVersion && prevVersion !== nextVersion) ||
+        (prevHash && nextHash && prevHash !== nextHash) ||
+        (prev.last_update_status === 'restarting' && !params.lastUpdateStatus))
+  );
+
   const autoCompleteMsg = clampStr(
     [
       'راه‌اندازی مجدد سرویس تکمیل شد و نسخه جدید فعال است.',
-      params.agentVersion ? `v${clampStr(params.agentVersion, 48)}` : '',
-      params.agentBuildHash ? `#${clampStr(params.agentBuildHash, 32)}` : '',
+      nextVersion ? `v${nextVersion}` : '',
+      nextHash ? `#${nextHash}` : '',
     ]
       .filter(Boolean)
       .join(' '),
@@ -1332,6 +1648,8 @@ export async function recordSamanAgentHeartbeat(params: {
          driver_info = COALESCE(NULLIF($2, ''), driver_info),
          agent_version = COALESCE(NULLIF($3, ''), agent_version),
          agent_build_hash = COALESCE(NULLIF($4, ''), agent_build_hash),
+         last_synced_agent_version = COALESCE(NULLIF($3, ''), last_synced_agent_version),
+         last_synced_agent_hash = COALESCE(NULLIF($4, ''), last_synced_agent_hash),
          machine_name = COALESCE(NULLIF($5, ''), machine_name),
          last_sync_error = CASE WHEN $6::boolean THEN $7 ELSE last_sync_error END,
          last_update_status = CASE
@@ -1349,8 +1667,16 @@ export async function recordSamanAgentHeartbeat(params: {
            WHEN last_update_status = 'restarting' THEN NOW()
            ELSE last_updated_at
          END,
-         pending_command = CASE WHEN $11::boolean THEN NULL ELSE pending_command END,
-         pending_command_at = CASE WHEN $11::boolean THEN NULL ELSE pending_command_at END,
+         pending_command = CASE
+           WHEN $14::boolean AND branch_confirmed THEN 'sync_now'
+           WHEN $11::boolean THEN NULL
+           ELSE pending_command
+         END,
+         pending_command_at = CASE
+           WHEN $14::boolean AND branch_confirmed THEN NOW()
+           WHEN $11::boolean THEN NULL
+           ELSE pending_command_at
+         END,
          force_update_requested_at = CASE WHEN $11::boolean THEN NULL ELSE force_update_requested_at END,
          updated_at = NOW()
      WHERE installation_id = $12
@@ -1358,8 +1684,8 @@ export async function recordSamanAgentHeartbeat(params: {
     [
       clampStr(params.sdaFilePath || '', 500),
       clampStr(params.driverInfo || '', 240),
-      clampStr(params.agentVersion || '', 48),
-      clampStr(params.agentBuildHash || '', 32),
+      nextVersion,
+      nextHash,
       clampStr(params.machineName || '', 120),
       params.lastError !== undefined,
       params.lastError ? clampStr(params.lastError, 500) : null,
@@ -1369,10 +1695,23 @@ export async function recordSamanAgentHeartbeat(params: {
       Boolean(params.ackCommand),
       params.installationId,
       autoCompleteMsg,
+      upgraded,
     ]
   );
   if (rows.length === 0) throw new Error('عامل Saman یافت نشد.');
-  return mapAgentRow(rows[0]);
+  const updatedAgent = mapAgentRow(rows[0]);
+
+  if (upgraded && updatedAgent.branchId) {
+    await wipeSamanRawTablesForScope({
+      branchId: updatedAgent.branchId,
+      periodId: updatedAgent.periodId,
+      installationId: params.installationId,
+      reason: `بروزرسانی سرویس ویندوزی سامان (${prevVersion || '?'} -> ${nextVersion || updatedAgent.agentVersion || '?'})`,
+      actorUsername: 'saman-agent',
+    });
+  }
+
+  return updatedAgent;
 }
 
 export async function updateSamanAgentSettings(params: {
@@ -1428,19 +1767,30 @@ export async function updateSamanAgentSettings(params: {
       found.syncStartDate = startNorm;
     }
     if (hasEndParam) found.periodEndDate = endNorm;
+    const shouldResetCp = Boolean(
+      params.resetCheckpoints || datesChanged || hasStartParam || hasEndParam || params.requestSelfUpdate
+    );
     if (params.requestSelfUpdate) {
       found.pendingCommand = 'self_update';
       found.pendingCommandAt = nowIso;
       found.forceUpdateRequestedAt = nowIso;
-    } else if (params.triggerSyncNow && found.branchConfirmed) {
+    } else if ((params.triggerSyncNow || shouldResetCp) && found.branchConfirmed) {
       found.pendingCommand = 'sync_now';
       found.pendingCommandAt = nowIso;
     }
-    const shouldResetCp = Boolean(params.resetCheckpoints || datesChanged);
-    if (shouldResetCp) {
-      localStore.checkpoints = localStore.checkpoints.filter(
-        (c) => c.installationId !== params.installationId
-      );
+    if (shouldResetCp && found.branchId) {
+      await wipeSamanRawTablesForScope({
+        branchId: found.branchId,
+        periodId: found.periodId,
+        installationId: params.installationId,
+        reason: params.requestSelfUpdate
+          ? 'درخواست بروزرسانی از راه دور سرویس ویندوزی سامان'
+          : hasStartParam || hasEndParam
+          ? 'ذخیره بازه تاریخ انتقال اسناد سامان'
+          : 'بازنشانی و دریافت مجدد جداول خام سامان',
+        actorUsername: params.actor.username || 'admin',
+        actorFullName: params.actor.fullName || params.actor.name || null,
+      });
     }
     found.updatedAt = nowIso;
     const { apiKeyHash: _h, syncLockUntil: _l, ...agent } = found;
@@ -1461,7 +1811,11 @@ export async function updateSamanAgentSettings(params: {
       status: 'success',
       message:
         hasStartParam || hasEndParam
-          ? `بازه تاریخ انتقال اسناد Saman به «${agent.periodStartDate || 'نامحدود'} تا ${agent.periodEndDate || 'نامحدود'}» ویرایش شد${shouldResetCp ? ' و Checkpoint بازنشانی گردید' : ''}.`
+          ? `بازه تاریخ انتقال اسناد Saman به «${agent.periodStartDate || 'نامحدود'} تا ${agent.periodEndDate || 'نامحدود'}» ذخیره شد و جداول خام جهت ارسال مجدد پاکسازی گردید.`
+          : params.requestSelfUpdate
+          ? 'فرمان بروزرسانی سرویس ویندوزی ثبت و جداول خام جهت همگام‌سازی کامل پاکسازی شد.'
+          : shouldResetCp
+          ? 'جداول خام و Checkpoint عامل Saman پاکسازی شد و دریافت مجدد در صف قرار گرفت.'
           : 'تنظیمات سرویس ویندوزی Saman به‌روزرسانی شد.',
     });
     return agent;
@@ -1483,8 +1837,12 @@ export async function updateSamanAgentSettings(params: {
     }
   }
   const datesChanged = (hasStartParam && prevStart !== startNorm) || (hasEndParam && prevEnd !== endNorm);
-  const shouldResetCp = Boolean(params.resetCheckpoints || datesChanged);
-  const shouldTriggerSync = Boolean(params.triggerSyncNow && !params.requestSelfUpdate && prevRes.rows[0].branch_confirmed);
+  const shouldResetCp = Boolean(
+    params.resetCheckpoints || datesChanged || hasStartParam || hasEndParam || params.requestSelfUpdate
+  );
+  const shouldTriggerSync = Boolean(
+    (params.triggerSyncNow || shouldResetCp) && !params.requestSelfUpdate && prevRes.rows[0].branch_confirmed
+  );
 
   const { rows } = await ctx.primaryPool.query(
     `UPDATE saman_agents
@@ -1519,13 +1877,18 @@ export async function updateSamanAgentSettings(params: {
   const agent = mapAgentRow(rows[0]);
 
   if (shouldResetCp && agent.branchId) {
-    const branchCtx = await getPrimaryAndBranchPools(agent.branchId);
-    if (branchCtx.branchPool) {
-      await branchCtx.branchPool.query(
-        `DELETE FROM saman_sync_checkpoints WHERE installation_id = $1`,
-        [params.installationId]
-      );
-    }
+    await wipeSamanRawTablesForScope({
+      branchId: agent.branchId,
+      periodId: agent.periodId,
+      installationId: params.installationId,
+      reason: params.requestSelfUpdate
+        ? 'درخواست بروزرسانی از راه دور سرویس ویندوزی سامان'
+        : hasStartParam || hasEndParam
+        ? 'ذخیره بازه تاریخ انتقال اسناد سامان'
+        : 'بازنشانی و دریافت مجدد جداول خام سامان',
+      actorUsername: params.actor.username || 'admin',
+      actorFullName: params.actor.fullName || params.actor.name || null,
+    });
   }
 
   await logSamanAudit({
@@ -1545,11 +1908,11 @@ export async function updateSamanAgentSettings(params: {
     status: 'success',
     message:
       hasStartParam || hasEndParam
-        ? `بازه تاریخ انتقال اسناد Saman به «${agent.periodStartDate || 'نامحدود'} تا ${agent.periodEndDate || 'نامحدود'}» ویرایش شد${shouldResetCp ? ' و Checkpoint بازنشانی گردید' : ''}${shouldTriggerSync ? ' (دریافت مجدد در صف قرار گرفت)' : ''}.`
+        ? `بازه تاریخ انتقال اسناد Saman به «${agent.periodStartDate || 'نامحدود'} تا ${agent.periodEndDate || 'نامحدود'}» ذخیره شد و جداول خام جهت ارسال مجدد پاکسازی گردید${shouldTriggerSync ? ' (دریافت مجدد در صف قرار گرفت)' : ''}.`
         : params.requestSelfUpdate
-        ? 'فرمان به‌روزرسانی از راه دور (SHA-256) برای عامل ویندوزی Saman ثبت شد.'
+        ? 'فرمان به‌روزرسانی از راه دور (SHA-256) برای عامل ویندوزی Saman ثبت و جداول خام پاکسازی شد.'
         : shouldResetCp
-        ? 'Checkpoint دریافت افزایشی عامل Saman بازنشانی شد تا اسناد مجدداً بررسی شوند.'
+        ? 'جداول خام و Checkpoint عامل Saman پاکسازی شد و دریافت مجدد در صف قرار گرفت.'
         : 'تنظیمات سرویس ویندوزی Saman به‌روزرسانی شد.',
   });
   return agent;
@@ -5988,20 +6351,66 @@ export async function ingestSamanLedgerBatch(
   return summary;
 }
 
-function classifySanadRefFields(ref?: string | null, ref2?: string | null, ref3?: string | null) {
-  const r1 = classifySamanSanadRef(ref);
-  if (r1.category !== 'other') {
+function emptyRefCategoryCounts(): Record<SamanRefCategory, number> {
+  return {
+    purchase: 0,
+    sale: 0,
+    sale_return: 0,
+    purchase_return: 0,
+    warehouse_in: 0,
+    warehouse_out: 0,
+    payroll: 0,
+    general: 0,
+  };
+}
+
+async function loadSamanRefRuleMap(
+  ctx: Awaited<ReturnType<typeof getPrimaryAndBranchPools>>,
+  branchId: string
+): Promise<Map<string, SamanRefCategory>> {
+  const map = new Map<string, SamanRefCategory>();
+  const validSet = new Set<string>(SAMAN_REF_CATEGORIES);
+  if (ctx.pg && ctx.branchPool) {
+    const res = await ctx.branchPool.query(
+      `SELECT pattern_key, doc_category FROM saman_ref_mappings WHERE branch_id = $1`,
+      [branchId]
+    );
+    for (const r of res.rows) {
+      const pk = String(r.pattern_key || '').trim();
+      const cat = String(r.doc_category || '').trim();
+      if (pk && validSet.has(cat)) {
+        map.set(pk, cat as SamanRefCategory);
+      }
+    }
+  } else {
+    for (const r of localStore.refMappings) {
+      if (r.branchId === branchId && validSet.has(r.docCategory)) {
+        map.set(r.patternKey, r.docCategory);
+      }
+    }
+  }
+  return map;
+}
+
+function classifySanadRefFields(
+  ref?: string | null,
+  ref2?: string | null,
+  ref3?: string | null,
+  rulesMap?: Map<string, SamanRefCategory> | null
+) {
+  const r1 = classifySamanSanadRefWithRules(ref, rulesMap);
+  if (r1.matchedBy === 'user_rule' || (r1.category !== 'general' && r1.rawRef)) {
     return { refInfo: r1, displayRef: ref || r1.rawRef || null };
   }
   if (ref2) {
-    const r2 = classifySamanSanadRef(ref2);
-    if (r2.category !== 'other') {
+    const r2 = classifySamanSanadRefWithRules(ref2, rulesMap);
+    if (r2.matchedBy === 'user_rule' || r2.category !== 'general') {
       return { refInfo: r2, displayRef: ref ? `${ref} (${ref2})` : ref2 };
     }
   }
   if (ref3) {
-    const r3 = classifySamanSanadRef(ref3);
-    if (r3.category !== 'other') {
+    const r3 = classifySamanSanadRefWithRules(ref3, rulesMap);
+    if (r3.matchedBy === 'user_rule' || r3.category !== 'general') {
       return { refInfo: r3, displayRef: ref ? `${ref} (${ref3})` : ref3 };
     }
   }
@@ -6009,10 +6418,11 @@ function classifySanadRefFields(ref?: string | null, ref2?: string | null, ref3?
 }
 
 /**
- * Lists Saman accounting documents (default: permanent `temporary = 0` only; optional `includeTemporary`) with:
- * - Date from the FIRST `radif` row matching `radif.code = sanad.code`
- * - Reference breakdown (`sale`, `purchase`, `purchase_return`, `payroll`, `sale_return`, `other`)
- * - Total debit, total credit, and balance status (`تراز` vs `خطا`) computed via confirmed `Rtype`/signed-sum rule.
+ * Lists Saman accounting documents directly from raw `saman_raw_sanad` & `saman_raw_radif`
+ * (default: permanent `temporary = 0` only; optional `includeTemporary`).
+ * - «همه اسناد دائم» shows 100% of permanent documents regardless of `ref`.
+ * - Classification across 8 categories uses user-configured `saman_ref_mappings` first, then built-in defaults,
+ *   falling back to `general` («سند عمومی») when `ref` is empty or unmapped.
  */
 export async function listSamanAccountingDocuments(params: {
   branchId: string;
@@ -6062,13 +6472,12 @@ export async function listSamanAccountingDocuments(params: {
     dateJalali: string | null;
   };
 
+  const refRuleMap = await loadSamanRefRuleMap(ctx, ctx.resolvedBranchId);
   let sanadRows: SanadRec[] = [];
   let radifRows: RadifRec[] = [];
   let rawSanadCountInPeriod = 0;
   let rawSanadCountInBranch = 0;
   let otherPeriodsCount = 0;
-  let stagingFallbackCount = 0;
-  let sourceTable: 'saman_raw_sanad' | 'saman_staging_fallback' = 'saman_raw_sanad';
   let hintFa: string | null = null;
 
   if (ctx.pg && ctx.branchPool) {
@@ -6127,58 +6536,6 @@ export async function listSamanAccountingDocuments(params: {
         dateRaw: r.date_raw ? String(r.date_raw) : null,
         dateJalali: r.date_jalali ? String(r.date_jalali) : null,
       }));
-    } else if (otherPeriodsCount === 0) {
-      // Fallback: if raw sanad/radif tables have not been synced yet by Agent v1.3+, synthesize from saman_staging_records
-      const stRes = await ctx.branchPool.query(
-        `SELECT sanad_code, sanad_number, sanad_ref, sanad_temporary_raw, is_temporary,
-                radif_serial, gorooh, kol, moin, tafsili_id, sharh, quantity, unit_label,
-                rtype_raw, amount_rial, raw_date, jalali_date
-         FROM saman_staging_records
-         WHERE branch_id = $1 AND ($2 = '' OR period_id = $2)
-         ORDER BY sanad_code ASC, radif_serial ASC
-         LIMIT 20000`,
-        [ctx.resolvedBranchId, effectivePeriodId]
-      );
-      if (stRes.rows.length > 0) {
-        sourceTable = 'saman_staging_fallback';
-        const seenSanad = new Map<string, SanadRec>();
-        let idx = 0;
-        for (const r of stRes.rows) {
-          const sCode = String(r.sanad_code || '').trim();
-          if (!sCode) continue;
-          if (!seenSanad.has(sCode)) {
-            seenSanad.set(sCode, {
-              sanadCode: sCode,
-              sanadNumber: r.sanad_number ? String(r.sanad_number) : null,
-              temporaryRaw: r.sanad_temporary_raw !== null && r.sanad_temporary_raw !== undefined ? String(r.sanad_temporary_raw) : '0',
-              isTemporary: Boolean(r.is_temporary),
-              ref: r.sanad_ref ? String(r.sanad_ref) : null,
-              ref2: null,
-              ref3: null,
-            });
-          }
-          radifRows.push({
-            sanadCode: sCode,
-            radifSerial: String(r.radif_serial || idx + 1),
-            rowOrder: idx++,
-            radifId: r.tafsili_id ? String(r.tafsili_id) : null,
-            goroohCode: r.gorooh !== null && r.gorooh !== undefined ? String(r.gorooh) : null,
-            kolCode: r.kol !== null && r.kol !== undefined ? String(r.kol) : null,
-            moinCode: r.moin !== null && r.moin !== undefined ? String(r.moin) : null,
-            sharh: r.sharh ? String(r.sharh) : null,
-            qtyCount: r.quantity !== null && r.quantity !== undefined ? Number(r.quantity) : null,
-            unitRaw: r.unit_label ? String(r.unit_label) : null,
-            rtypeRaw: r.rtype_raw !== null && r.rtype_raw !== undefined ? String(r.rtype_raw) : null,
-            sumRial: Number(r.amount_rial || 0),
-            dateRaw: r.raw_date ? String(r.raw_date) : null,
-            dateJalali: r.jalali_date ? String(r.jalali_date) : null,
-          });
-        }
-        sanadRows = Array.from(seenSanad.values());
-        stagingFallbackCount = sanadRows.length;
-        hintFa =
-          'جدول خام اسناد سامان (sanad/radif) هنوز توسط سرویس ویندوزی همگام نشده است؛ اسناد فعلی از Staging (فقط خرید و هزینه، بدون فاکتورهای فروش -ف) نمایش داده می‌شوند. برای مشاهده کامل فاکتورهای فروش و همه ردیف‌ها، سرویس ویندوزی نسخه ۱.۳.۲ را همگام‌سازی کنید.';
-      }
     }
   } else {
     const branchSanads = localStore.rawSanad.filter((s) => s.branchId === ctx.resolvedBranchId);
@@ -6199,59 +6556,15 @@ export async function listSamanAccountingDocuments(params: {
     radifRows = localStore.rawRadif
       .filter((r) => r.branchId === ctx.resolvedBranchId && (!effectivePeriodId || r.periodId === effectivePeriodId))
       .sort((a, b) => a.rowOrder - b.rowOrder || a.radifSerial.localeCompare(b.radifSerial));
-
-    if (sanadRows.length === 0 && otherPeriodsCount === 0) {
-      const stRows = localStore.staging.filter(
-        (r) => r.branchId === ctx.resolvedBranchId && (!effectivePeriodId || r.periodId === effectivePeriodId)
-      );
-      if (stRows.length > 0) {
-        sourceTable = 'saman_staging_fallback';
-        const seenSanad = new Map<string, SanadRec>();
-        let idx = 0;
-        for (const r of stRows) {
-          const sCode = String(r.sanadCode || '').trim();
-          if (!sCode) continue;
-          if (!seenSanad.has(sCode)) {
-            seenSanad.set(sCode, {
-              sanadCode: sCode,
-              sanadNumber: r.sanadNumber,
-              temporaryRaw: r.sanadTemporaryRaw ?? '0',
-              isTemporary: Boolean(r.isTemporary),
-              ref: r.sanadRef,
-              ref2: null,
-              ref3: null,
-            });
-          }
-          radifRows.push({
-            sanadCode: sCode,
-            radifSerial: String(r.radifSerial || idx + 1),
-            rowOrder: idx++,
-            radifId: r.tafsiliId,
-            goroohCode: r.gorooh !== null && r.gorooh !== undefined ? String(r.gorooh) : null,
-            kolCode: r.kol !== null && r.kol !== undefined ? String(r.kol) : null,
-            moinCode: r.moin !== null && r.moin !== undefined ? String(r.moin) : null,
-            sharh: r.sharh,
-            qtyCount: r.quantity,
-            unitRaw: r.unitLabel,
-            rtypeRaw: r.rtypeRaw,
-            sumRial: Number(r.amountRial || 0),
-            dateRaw: r.rawDate,
-            dateJalali: r.jalaliDate,
-          });
-        }
-        sanadRows = Array.from(seenSanad.values());
-        stagingFallbackCount = sanadRows.length;
-        hintFa =
-          'جدول خام اسناد سامان (sanad/radif) هنوز همگام نشده است؛ اسناد فعلی به‌صورت موقت از ردیف‌های Staging نمایش داده می‌شوند.';
-      }
-    }
   }
 
   if (sanadRows.length === 0 && otherPeriodsCount > 0) {
     hintFa = `در دوره مالی انتخاب‌شده سندی یافت نشد، اما ${otherPeriodsCount.toLocaleString('fa-IR')} سند در سایر دوره‌های این شعبه موجود است. برای مشاهده، گزینه «همه دوره‌ها» را فعال کنید.`;
+  } else if (sanadRows.length === 0) {
+    hintFa =
+      'هنوز سندی در جداول خام سامان (sanad/radif) همگام‌سازی نشده است. از تب «اتصال و کنترل سرویس» سرویس ویندوزی نسخه ۱.۴.۰ را همگام‌سازی کنید.';
   }
 
-  // Deduplicate sanad by sanadCode if multiple installations exist on the same branch/period
   const sanadByCode = new Map<string, SanadRec>();
   for (const s of sanadRows) {
     sanadByCode.set(s.sanadCode, s);
@@ -6265,19 +6578,12 @@ export async function listSamanAccountingDocuments(params: {
   }
 
   let temporaryHiddenCount = 0;
-  const temporaryByCategory: Record<SamanRefCategory, number> = {
-    sale: 0,
-    purchase: 0,
-    purchase_return: 0,
-    payroll: 0,
-    sale_return: 0,
-    other: 0,
-  };
-  const sampleOtherRefsSet = new Set<string>();
+  const temporaryByCategory = emptyRefCategoryCounts();
+  const sampleUnmappedRefsSet = new Set<string>();
   const allEligibleDocs: SamanLedgerDocumentSummary[] = [];
 
   for (const s of sanadByCode.values()) {
-    const { refInfo, displayRef } = classifySanadRefFields(s.ref, s.ref2, s.ref3);
+    const { refInfo, displayRef } = classifySanadRefFields(s.ref, s.ref2, s.ref3, refRuleMap);
     if (s.isTemporary && !includeTemporary) {
       temporaryHiddenCount++;
       temporaryByCategory[refInfo.category]++;
@@ -6297,8 +6603,8 @@ export async function listSamanAccountingDocuments(params: {
       if (cmp !== null && cmp > 0) continue;
     }
 
-    if (refInfo.category === 'other' && displayRef && sampleOtherRefsSet.size < 8) {
-      sampleOtherRefsSet.add(displayRef);
+    if (refInfo.matchedBy === 'unmapped_default' && displayRef && sampleUnmappedRefsSet.size < 8) {
+      sampleUnmappedRefsSet.add(displayRef);
     }
 
     const lineInputs: SamanLedgerLineInput[] = docRadifs.map((r) => ({
@@ -6330,6 +6636,7 @@ export async function listSamanAccountingDocuments(params: {
       docDateJalali,
       docDateRaw,
       refRaw: displayRef,
+      refPatternKey: refInfo.patternKey,
       refCategory: refInfo.category,
       refCategoryLabelFa: refInfo.categoryLabelFa,
       refNumber: refInfo.refNumber,
@@ -6343,14 +6650,7 @@ export async function listSamanAccountingDocuments(params: {
     });
   }
 
-  const byCategory: Record<SamanRefCategory, number> = {
-    sale: 0,
-    purchase: 0,
-    purchase_return: 0,
-    payroll: 0,
-    sale_return: 0,
-    other: 0,
-  };
+  const byCategory = emptyRefCategoryCounts();
   let balancedCount = 0;
   let unbalancedCount = 0;
   for (const d of allEligibleDocs) {
@@ -6360,7 +6660,7 @@ export async function listSamanAccountingDocuments(params: {
   }
 
   if (!hintFa && byCategory.sale === 0 && temporaryByCategory.sale > 0) {
-    hintFa = `تعداد ${temporaryByCategory.sale.toLocaleString('fa-IR')} سند فروش (-ف) در سامان با وضعیت «موقت» ثبت شده و در حالت پیش‌فرض (فقط اسناد دائم) مخفی است. برای مشاهده آن‌ها گزینه «نمایش اسناد موقت» را فعال کنید.`;
+    hintFa = `تعداد ${temporaryByCategory.sale.toLocaleString('fa-IR')} سند فروش در سامان با وضعیت «موقت» ثبت شده و در حالت پیش‌فرض (فقط اسناد دائم) مخفی است. برای مشاهده آن‌ها گزینه «نمایش اسناد موقت» را فعال کنید.`;
   }
 
   const filtered = allEligibleDocs
@@ -6391,13 +6691,12 @@ export async function listSamanAccountingDocuments(params: {
   const totalCreditRial = filtered.reduce((acc, d) => acc + d.totalCreditRial, 0);
 
   const diagnostics: SamanLedgerDocumentsDiagnostics = {
-    sourceTable,
+    sourceTable: 'saman_raw_sanad',
     rawSanadCountInPeriod,
     rawSanadCountInBranch,
     otherPeriodsCount,
-    stagingFallbackCount,
     temporaryByCategory,
-    sampleOtherRefs: Array.from(sampleOtherRefsSet),
+    sampleUnmappedRefs: Array.from(sampleUnmappedRefsSet),
     hintFa,
   };
 
@@ -6478,89 +6777,42 @@ export async function getSamanAccountingDocumentDetail(params: {
        LIMIT 1`,
       [ctx.resolvedBranchId, periodId, sanadCode]
     );
-    if (sRes.rows.length > 0) {
-      const sr = sRes.rows[0];
-      sanad = {
-        sanadCode: String(sr.sanad_code),
-        sanadNumber: sr.sanad_number ? String(sr.sanad_number) : null,
-        temporaryRaw: sr.temporary_raw !== null && sr.temporary_raw !== undefined ? String(sr.temporary_raw) : null,
-        isTemporary: Boolean(sr.is_temporary),
-        ref: sr.ref ? String(sr.ref) : null,
-        ref2: sr.ref2 ? String(sr.ref2) : null,
-        ref3: sr.ref3 ? String(sr.ref3) : null,
-        flags: sr.flags ? String(sr.flags) : null,
-      };
+    if (sRes.rows.length === 0) return null;
+    const sr = sRes.rows[0];
+    sanad = {
+      sanadCode: String(sr.sanad_code),
+      sanadNumber: sr.sanad_number ? String(sr.sanad_number) : null,
+      temporaryRaw: sr.temporary_raw !== null && sr.temporary_raw !== undefined ? String(sr.temporary_raw) : null,
+      isTemporary: Boolean(sr.is_temporary),
+      ref: sr.ref ? String(sr.ref) : null,
+      ref2: sr.ref2 ? String(sr.ref2) : null,
+      ref3: sr.ref3 ? String(sr.ref3) : null,
+      flags: sr.flags ? String(sr.flags) : null,
+    };
 
-      const rRes = await ctx.branchPool.query(
-        `SELECT radif_serial, row_order, radif_id, gorooh_code, kol_code, moin_code,
-                sharh, qty_count, unit_raw, rtype_raw, sum_rial, date_raw, date_jalali
-         FROM saman_raw_radif
-         WHERE branch_id = $1 AND ($2 = '' OR period_id = $2) AND sanad_code = $3
-         ORDER BY row_order ASC, radif_serial ASC`,
-        [ctx.resolvedBranchId, periodId, sanadCode]
-      );
-      radifRows = rRes.rows.map((r: any) => ({
-        radifSerial: String(r.radif_serial),
-        rowOrder: Number(r.row_order || 0),
-        radifId: r.radif_id ? String(r.radif_id) : null,
-        goroohCode: r.gorooh_code ? String(r.gorooh_code) : null,
-        kolCode: r.kol_code ? String(r.kol_code) : null,
-        moinCode: r.moin_code ? String(r.moin_code) : null,
-        sharh: r.sharh ? String(r.sharh) : null,
-        qtyCount: r.qty_count !== null && r.qty_count !== undefined ? Number(r.qty_count) : null,
-        unitRaw: r.unit_raw ? String(r.unit_raw) : null,
-        rtypeRaw: r.rtype_raw !== null && r.rtype_raw !== undefined ? String(r.rtype_raw) : null,
-        sumRial: Number(r.sum_rial || 0),
-        dateRaw: r.date_raw ? String(r.date_raw) : null,
-        dateJalali: r.date_jalali ? String(r.date_jalali) : null,
-      }));
-    } else {
-      // Staging fallback detail
-      const stRes = await ctx.branchPool.query(
-        `SELECT sanad_code, sanad_number, sanad_ref, sanad_temporary_raw, is_temporary, sanad_flags_raw,
-                radif_serial, gorooh, kol, moin, tafsili_id, tafsili_code, tafsili_name, sharh, quantity,
-                unit_label, rtype_raw, amount_rial, raw_date, jalali_date
-         FROM saman_staging_records
-         WHERE branch_id = $1 AND ($2 = '' OR period_id = $2) AND sanad_code = $3
-         ORDER BY radif_serial ASC`,
-        [ctx.resolvedBranchId, periodId, sanadCode]
-      );
-      if (stRes.rows.length === 0) return null;
-      const first = stRes.rows[0];
-      sanad = {
-        sanadCode: String(first.sanad_code),
-        sanadNumber: first.sanad_number ? String(first.sanad_number) : null,
-        temporaryRaw: first.sanad_temporary_raw !== null && first.sanad_temporary_raw !== undefined ? String(first.sanad_temporary_raw) : '0',
-        isTemporary: Boolean(first.is_temporary),
-        ref: first.sanad_ref ? String(first.sanad_ref) : null,
-        ref2: null,
-        ref3: null,
-        flags: first.sanad_flags_raw ? String(first.sanad_flags_raw) : null,
-      };
-      radifRows = stRes.rows.map((r: any, idx: number) => {
-        if (r.tafsili_id && r.tafsili_name) {
-          tafsiliById.set(String(r.tafsili_id), {
-            title: String(r.tafsili_name),
-            code: r.tafsili_code ? String(r.tafsili_code) : null,
-          });
-        }
-        return {
-          radifSerial: String(r.radif_serial || idx + 1),
-          rowOrder: idx,
-          radifId: r.tafsili_id ? String(r.tafsili_id) : null,
-          goroohCode: r.gorooh !== null && r.gorooh !== undefined ? String(r.gorooh) : null,
-          kolCode: r.kol !== null && r.kol !== undefined ? String(r.kol) : null,
-          moinCode: r.moin !== null && r.moin !== undefined ? String(r.moin) : null,
-          sharh: r.sharh ? String(r.sharh) : null,
-          qtyCount: r.quantity !== null && r.quantity !== undefined ? Number(r.quantity) : null,
-          unitRaw: r.unit_label ? String(r.unit_label) : null,
-          rtypeRaw: r.rtype_raw !== null && r.rtype_raw !== undefined ? String(r.rtype_raw) : null,
-          sumRial: Number(r.amount_rial || 0),
-          dateRaw: r.raw_date ? String(r.raw_date) : null,
-          dateJalali: r.jalali_date ? String(r.jalali_date) : null,
-        };
-      });
-    }
+    const rRes = await ctx.branchPool.query(
+      `SELECT radif_serial, row_order, radif_id, gorooh_code, kol_code, moin_code,
+              sharh, qty_count, unit_raw, rtype_raw, sum_rial, date_raw, date_jalali
+       FROM saman_raw_radif
+       WHERE branch_id = $1 AND ($2 = '' OR period_id = $2) AND sanad_code = $3
+       ORDER BY row_order ASC, radif_serial ASC`,
+      [ctx.resolvedBranchId, periodId, sanadCode]
+    );
+    radifRows = rRes.rows.map((r: any) => ({
+      radifSerial: String(r.radif_serial),
+      rowOrder: Number(r.row_order || 0),
+      radifId: r.radif_id ? String(r.radif_id) : null,
+      goroohCode: r.gorooh_code ? String(r.gorooh_code) : null,
+      kolCode: r.kol_code ? String(r.kol_code) : null,
+      moinCode: r.moin_code ? String(r.moin_code) : null,
+      sharh: r.sharh ? String(r.sharh) : null,
+      qtyCount: r.qty_count !== null && r.qty_count !== undefined ? Number(r.qty_count) : null,
+      unitRaw: r.unit_raw ? String(r.unit_raw) : null,
+      rtypeRaw: r.rtype_raw !== null && r.rtype_raw !== undefined ? String(r.rtype_raw) : null,
+      sumRial: Number(r.sum_rial || 0),
+      dateRaw: r.date_raw ? String(r.date_raw) : null,
+      dateJalali: r.date_jalali ? String(r.date_jalali) : null,
+    }));
 
     const tRes = await ctx.branchPool.query(
       `SELECT tafsili_id, tafsili_code, title FROM saman_raw_tafsili WHERE branch_id = $1`,
@@ -6591,50 +6843,13 @@ export async function getSamanAccountingDocumentDetail(params: {
     const foundS = localStore.rawSanad.find(
       (s) => s.branchId === ctx.resolvedBranchId && (!periodId || s.periodId === periodId) && s.sanadCode === sanadCode
     );
-    if (foundS) {
-      sanad = foundS;
-      radifRows = localStore.rawRadif
-        .filter(
-          (r) => r.branchId === ctx.resolvedBranchId && (!periodId || r.periodId === periodId) && r.sanadCode === sanadCode
-        )
-        .sort((a, b) => a.rowOrder - b.rowOrder || a.radifSerial.localeCompare(b.radifSerial));
-    } else {
-      const stRows = localStore.staging.filter(
+    if (!foundS) return null;
+    sanad = foundS;
+    radifRows = localStore.rawRadif
+      .filter(
         (r) => r.branchId === ctx.resolvedBranchId && (!periodId || r.periodId === periodId) && r.sanadCode === sanadCode
-      );
-      if (stRows.length === 0) return null;
-      const first = stRows[0];
-      sanad = {
-        sanadCode: first.sanadCode,
-        sanadNumber: first.sanadNumber,
-        temporaryRaw: first.sanadTemporaryRaw ?? '0',
-        isTemporary: Boolean(first.isTemporary),
-        ref: first.sanadRef,
-        ref2: null,
-        ref3: null,
-        flags: first.sanadFlagsRaw,
-      };
-      radifRows = stRows.map((r, idx) => {
-        if (r.tafsiliId && r.tafsiliName) {
-          tafsiliById.set(r.tafsiliId, { title: r.tafsiliName, code: r.tafsiliCode });
-        }
-        return {
-          radifSerial: String(r.radifSerial || idx + 1),
-          rowOrder: idx,
-          radifId: r.tafsiliId,
-          goroohCode: r.gorooh !== null && r.gorooh !== undefined ? String(r.gorooh) : null,
-          kolCode: r.kol !== null && r.kol !== undefined ? String(r.kol) : null,
-          moinCode: r.moin !== null && r.moin !== undefined ? String(r.moin) : null,
-          sharh: r.sharh,
-          qtyCount: r.quantity,
-          unitRaw: r.unitLabel,
-          rtypeRaw: r.rtypeRaw,
-          sumRial: Number(r.amountRial || 0),
-          dateRaw: r.rawDate,
-          dateJalali: r.jalaliDate,
-        };
-      });
-    }
+      )
+      .sort((a, b) => a.rowOrder - b.rowOrder || a.radifSerial.localeCompare(b.radifSerial));
 
     for (const tr of localStore.rawTafsili.filter((x) => x.branchId === ctx.resolvedBranchId)) {
       const info = { title: tr.title, code: tr.tafsiliCode };
@@ -6675,7 +6890,8 @@ export async function getSamanAccountingDocumentDetail(params: {
 
   const bal = computeSamanDocumentLinesWithRtype(lineInputs);
   const firstRow = radifRows.find((r) => r.dateJalali) || radifRows[0];
-  const { refInfo, displayRef } = classifySanadRefFields(sanad.ref, sanad.ref2, sanad.ref3);
+  const refRuleMap = await loadSamanRefRuleMap(ctx, ctx.resolvedBranchId);
+  const { refInfo, displayRef } = classifySanadRefFields(sanad.ref, sanad.ref2, sanad.ref3, refRuleMap);
 
   return {
     sanadCode: sanad.sanadCode,
@@ -6686,6 +6902,7 @@ export async function getSamanAccountingDocumentDetail(params: {
     docDateJalali: firstRow?.dateJalali || null,
     docDateRaw: firstRow?.dateRaw || null,
     refRaw: displayRef,
+    refPatternKey: refInfo.patternKey,
     refCategory: refInfo.category,
     refCategoryLabelFa: refInfo.categoryLabelFa,
     refNumber: refInfo.refNumber,
@@ -6731,7 +6948,7 @@ export async function getSamanAccountTreeReport(params: {
   let rawTafsiliTotal = 0;
   let rawTafsiliWithCode = 0;
   let rawTafsiliMissingCode = 0;
-  let sourceTable: 'saman_raw_tafsili' | 'saman_staging_fallback' = 'saman_raw_tafsili';
+  const sourceTable: 'saman_raw_tafsili' = 'saman_raw_tafsili';
   let hintFa: string | null = null;
 
   const extractFieldFromRawPayload = (rawPayload: unknown, keys: string[]): string | null => {
@@ -6804,7 +7021,6 @@ export async function getSamanAccountTreeReport(params: {
       });
     }
 
-    // Enrich missing kol_code/moin_code on ALL raw tafsilis (regardless of whether tafsili_code is set) from saman_raw_radif
     const needsHierarchy = Array.from(tafsiliMap.values()).some(
       (t) => (t.tafsiliCode || t.tafsiliId) && (!t.kolCode || !t.moinCode)
     );
@@ -6826,43 +7042,9 @@ export async function getSamanAccountTreeReport(params: {
       }
     }
 
-    // Read-only fallback from saman_staging_records ONLY when raw tafsili table has 0 rows
     if (rawTafsiliTotal === 0) {
-      const stTaf = await ctx.branchPool.query(
-        `SELECT DISTINCT ON (COALESCE(NULLIF(TRIM(tafsili_id), ''), TRIM(tafsili_code)))
-                COALESCE(NULLIF(TRIM(tafsili_id), ''), TRIM(tafsili_code)) AS tid,
-                NULLIF(TRIM(tafsili_code), '') AS tcode,
-                tafsili_name,
-                kol,
-                moin,
-                gorooh
-         FROM saman_staging_records
-         WHERE branch_id = $1 AND (NULLIF(TRIM(tafsili_id), '') IS NOT NULL OR NULLIF(TRIM(tafsili_code), '') IS NOT NULL)
-         ORDER BY COALESCE(NULLIF(TRIM(tafsili_id), ''), TRIM(tafsili_code)), id DESC
-         LIMIT 20000`,
-        [ctx.resolvedBranchId]
-      );
-      if (stTaf.rows.length > 0) {
-        sourceTable = 'saman_staging_fallback';
-        for (const r of stTaf.rows) {
-          const tid = String(r.tid || '').trim();
-          const tcode = r.tcode ? String(r.tcode).trim() : null;
-          if (!tid && !tcode) continue;
-          tafsiliMap.set(tid || tcode!, {
-            tafsiliId: tid || tcode!,
-            tafsiliCode: tcode,
-            title: String(r.tafsili_name || `تفصیلی ${tcode || tid}`),
-            kolCode: r.kol !== null && r.kol !== undefined ? String(r.kol) : null,
-            moinCode: r.moin !== null && r.moin !== undefined ? String(r.moin) : null,
-            goroohCode: r.gorooh !== null && r.gorooh !== undefined ? String(r.gorooh) : null,
-          });
-        }
-        hintFa =
-          'جدول خام سرفصل‌های سامان (kol/moin/tafsili) هنوز از سرویس ویندوزی نسخه جدید دریافت نشده است؛ درخت فعلی به‌صورت موقت از ردیف‌های Staging نمایش داده می‌شود.';
-      } else {
-        hintFa =
-          'هنوز هیچ ردیفی از جداول kol، moin و tafsili از سرویس ویندوزی سامان به سرور ارسال نشده است. لطفاً سرویس ویندوزی سامان را به نسخه ۱.۳.۲ بروزرسانی کرده و یک نوبت همگام‌سازی اجرا کنید.';
-      }
+      hintFa =
+        'هنوز هیچ ردیفی از جداول kol، moin و tafsili از سرویس ویندوزی سامان به سرور ارسال نشده است. لطفاً سرویس ویندوزی سامان را به نسخه ۱.۴.۰ بروزرسانی کرده و یک نوبت همگام‌سازی اجرا کنید.';
     }
   } else {
     const rKols = localStore.rawKol.filter((x) => x.branchId === ctx.resolvedBranchId);
@@ -6904,20 +7086,8 @@ export async function getSamanAccountTreeReport(params: {
       }
     }
     if (rawTafsiliTotal === 0) {
-      for (const s of localStore.staging.filter((x) => x.branchId === ctx.resolvedBranchId)) {
-        const tid = (s.tafsiliId || s.tafsiliCode || '').trim();
-        const tcode = (s.tafsiliCode || '').trim() || null;
-        if (!tid) continue;
-        sourceTable = 'saman_staging_fallback';
-        tafsiliMap.set(tid, {
-          tafsiliId: tid,
-          tafsiliCode: tcode,
-          title: s.tafsiliName || `تفصیلی ${tcode || tid}`,
-          kolCode: s.kol !== null && s.kol !== undefined ? String(s.kol) : null,
-          moinCode: s.moin !== null && s.moin !== undefined ? String(s.moin) : null,
-          goroohCode: s.gorooh !== null && s.gorooh !== undefined ? String(s.gorooh) : null,
-        });
-      }
+      hintFa =
+        'هنوز هیچ ردیفی از جداول kol، moin و tafsili از سرویس ویندوزی سامان همگام‌سازی نشده است.';
     }
   }
 
@@ -7406,6 +7576,1613 @@ export async function previewOrTransferSamanKolToErpCoa(
 
   return { preview, transferred: true };
 }
+
+// ==================== 10. UNIFIED REF MAPPINGS, KOL ROLE MAPPINGS, 7 REPORTS & LEDGER PRICE WORKSPACE ====================
+
+function emptyKolRoleMappings(): Record<SamanKolRoleKey, string[]> {
+  return {
+    purchase_raw_material: [],
+    purchase_finished_product: [],
+    expense_payroll: [],
+    expense_other: [],
+    supplier: [],
+    customer: [],
+    sales_revenue: [],
+    bank: [],
+    cash: [],
+  };
+}
+
+function compareNumericCode(a: string, b: string): number {
+  const na = Number(a);
+  const nb = Number(b);
+  if (Number.isFinite(na) && Number.isFinite(nb) && na !== nb) return na - nb;
+  return a.localeCompare(b, 'fa');
+}
+
+export async function getSamanRefMappings(params: {
+  branchId: string;
+  periodId?: string;
+  includeAllPeriods?: boolean;
+}): Promise<SamanRefMappingsResponse> {
+  const ctx = await getPrimaryAndBranchPools(params.branchId);
+  const requestedPeriodId = (params.periodId || '').trim();
+  const effectivePeriodId =
+    params.includeAllPeriods || requestedPeriodId.toLowerCase() === 'all' ? '' : requestedPeriodId;
+
+  const rules: SamanRefMappingRule[] = [];
+  const ruleMap = new Map<string, SamanRefCategory>();
+  const validCats = new Set<string>(SAMAN_REF_CATEGORIES);
+
+  let rawRefs: Array<{ ref: string | null; ref2: string | null; ref3: string | null }> = [];
+
+  if (ctx.pg && ctx.branchPool) {
+    const [mRes, sRes] = await Promise.all([
+      ctx.branchPool.query(
+        `SELECT pattern_key, doc_category, label_fa, updated_by, updated_at
+         FROM saman_ref_mappings
+         WHERE branch_id = $1
+         ORDER BY pattern_key ASC`,
+        [ctx.resolvedBranchId]
+      ),
+      ctx.branchPool.query(
+        `SELECT ref, ref2, ref3
+         FROM saman_raw_sanad
+         WHERE branch_id = $1 AND ($2 = '' OR period_id = $2) AND is_temporary = FALSE`,
+        [ctx.resolvedBranchId, effectivePeriodId]
+      ),
+    ]);
+    for (const r of mRes.rows) {
+      const pk = String(r.pattern_key || '').trim();
+      const cat = String(r.doc_category || '').trim();
+      if (!pk || !validCats.has(cat)) continue;
+      ruleMap.set(pk, cat as SamanRefCategory);
+      rules.push({
+        patternKey: pk,
+        docCategory: cat as SamanRefCategory,
+        labelFa: r.label_fa ? String(r.label_fa) : null,
+        updatedBy: r.updated_by ? String(r.updated_by) : null,
+        updatedAt: r.updated_at ? new Date(r.updated_at).toISOString() : null,
+      });
+    }
+    rawRefs = sRes.rows.map((r: any) => ({
+      ref: r.ref ? String(r.ref) : null,
+      ref2: r.ref2 ? String(r.ref2) : null,
+      ref3: r.ref3 ? String(r.ref3) : null,
+    }));
+  } else {
+    for (const r of localStore.refMappings) {
+      if (r.branchId !== ctx.resolvedBranchId || !validCats.has(r.docCategory)) continue;
+      ruleMap.set(r.patternKey, r.docCategory);
+      rules.push({
+        patternKey: r.patternKey,
+        docCategory: r.docCategory,
+        labelFa: r.labelFa,
+        updatedBy: r.updatedBy,
+        updatedAt: r.updatedAt,
+      });
+    }
+    rawRefs = localStore.rawSanad
+      .filter(
+        (s) =>
+          s.branchId === ctx.resolvedBranchId &&
+          (!effectivePeriodId || s.periodId === effectivePeriodId) &&
+          !s.isTemporary
+      )
+      .map((s) => ({ ref: s.ref, ref2: s.ref2, ref3: s.ref3 }));
+  }
+
+  const patternStats = new Map<
+    string,
+    { docCount: number; samples: Set<string>; effectiveCategory: SamanRefCategory }
+  >();
+
+  for (const row of rawRefs) {
+    const primaryRef = row.ref || row.ref2 || row.ref3 || '';
+    const pk = extractSamanRefPatternKey(primaryRef);
+    const classified = classifySamanSanadRefWithRules(primaryRef, ruleMap);
+    let entry = patternStats.get(pk);
+    if (!entry) {
+      entry = {
+        docCount: 0,
+        samples: new Set<string>(),
+        effectiveCategory: classified.category,
+      };
+      patternStats.set(pk, entry);
+    }
+    entry.docCount++;
+    if (primaryRef.trim() && entry.samples.size < 4) {
+      entry.samples.add(primaryRef.trim());
+    }
+  }
+
+  // Ensure any saved custom rules that currently have 0 docs still appear for editing
+  for (const r of rules) {
+    if (!patternStats.has(r.patternKey)) {
+      patternStats.set(r.patternKey, {
+        docCount: 0,
+        samples: new Set<string>(),
+        effectiveCategory: r.docCategory,
+      });
+    }
+  }
+
+  const discoveredPatterns: SamanDiscoveredRefPattern[] = Array.from(patternStats.entries())
+    .map(([patternKey, st]) => {
+      const configured = ruleMap.get(patternKey) || null;
+      return {
+        patternKey,
+        docCount: st.docCount,
+        sampleRefs: Array.from(st.samples),
+        effectiveCategory: configured || st.effectiveCategory,
+        configuredCategory: configured,
+        isConfigured: configured !== null,
+      };
+    })
+    .sort((a, b) => {
+      if (a.patternKey === SAMAN_EMPTY_REF_PATTERN_KEY) return 1;
+      if (b.patternKey === SAMAN_EMPTY_REF_PATTERN_KEY) return -1;
+      if (b.docCount !== a.docCount) return b.docCount - a.docCount;
+      return a.patternKey.localeCompare(b.patternKey, 'fa');
+    });
+
+  return {
+    branchId: ctx.resolvedBranchId,
+    periodId: effectivePeriodId,
+    rules,
+    discoveredPatterns,
+  };
+}
+
+export async function saveSamanRefMappings(params: {
+  branchId: string;
+  rules: Array<{ patternKey: string; docCategory: SamanRefCategory; labelFa?: string | null }>;
+  actor: AuthUserLike;
+}): Promise<SamanRefMappingsResponse> {
+  const ctx = await getPrimaryAndBranchPools(params.branchId);
+  const validCats = new Set<string>(SAMAN_REF_CATEGORIES);
+  const actorLabel = params.actor.fullName || params.actor.username || 'admin';
+  const nowIso = new Date().toISOString();
+
+  const deduped = new Map<string, { patternKey: string; docCategory: SamanRefCategory; labelFa: string | null }>();
+  for (const r of params.rules || []) {
+    const rawPk = String(r.patternKey || '').trim();
+    if (!rawPk || rawPk === SAMAN_EMPTY_REF_PATTERN_KEY) continue;
+    const pk = extractSamanRefPatternKey(rawPk);
+    if (!pk || pk === SAMAN_EMPTY_REF_PATTERN_KEY) continue;
+    const cat = String(r.docCategory || '').trim();
+    if (!validCats.has(cat)) continue;
+    deduped.set(pk, {
+      patternKey: pk,
+      docCategory: cat as SamanRefCategory,
+      labelFa: r.labelFa ? clampStr(r.labelFa, 120) : null,
+    });
+  }
+
+  const cleanRules = Array.from(deduped.values());
+
+  if (ctx.pg && ctx.branchPool) {
+    const client = await ctx.branchPool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(`DELETE FROM saman_ref_mappings WHERE branch_id = $1`, [ctx.resolvedBranchId]);
+      for (const r of cleanRules) {
+        await client.query(
+          `INSERT INTO saman_ref_mappings (source, branch_id, pattern_key, doc_category, label_fa, updated_by, updated_at)
+           VALUES ('saman', $1, $2, $3, $4, $5, NOW())`,
+          [ctx.resolvedBranchId, r.patternKey, r.docCategory, r.labelFa, actorLabel]
+        );
+      }
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  } else {
+    localStore.refMappings = localStore.refMappings.filter((m) => m.branchId !== ctx.resolvedBranchId);
+    for (const r of cleanRules) {
+      localStore.refMappings.push({
+        branchId: ctx.resolvedBranchId,
+        patternKey: r.patternKey,
+        docCategory: r.docCategory,
+        labelFa: r.labelFa,
+        updatedBy: actorLabel,
+        updatedAt: nowIso,
+      });
+    }
+  }
+
+  await logSamanAudit({
+    branchId: ctx.resolvedBranchId,
+    action: 'saman_ref_mappings_saved',
+    actorUsername: params.actor.username || 'admin',
+    actorFullName: actorLabel,
+    status: 'success',
+    message: `تعداد ${cleanRules.length} الگوی نگاشت مرجع اسناد (ref) سامان ذخیره شد.`,
+    details: { count: cleanRules.length },
+  });
+
+  return getSamanRefMappings({ branchId: ctx.resolvedBranchId, includeAllPeriods: true });
+}
+
+export async function getSamanKolRoleMappings(params: {
+  branchId: string;
+}): Promise<SamanKolRoleMappingsResponse> {
+  const ctx = await getPrimaryAndBranchPools(params.branchId);
+  const mappings = emptyKolRoleMappings();
+  const validRoles = new Set<string>(SAMAN_KOL_ROLE_KEYS);
+  const kolMap = new Map<string, SamanAvailableKolOption>();
+
+  if (ctx.pg && ctx.branchPool) {
+    const [rRes, kRes, radRes] = await Promise.all([
+      ctx.branchPool.query(
+        `SELECT role_key, kol_code FROM saman_kol_role_mappings WHERE branch_id = $1 ORDER BY kol_code ASC`,
+        [ctx.resolvedBranchId]
+      ),
+      ctx.branchPool.query(
+        `SELECT kol_code, title, gorooh_code FROM saman_raw_kol WHERE branch_id = $1`,
+        [ctx.resolvedBranchId]
+      ),
+      ctx.branchPool.query(
+        `SELECT DISTINCT kol_code FROM saman_raw_radif WHERE branch_id = $1 AND kol_code IS NOT NULL`,
+        [ctx.resolvedBranchId]
+      ),
+    ]);
+    for (const r of rRes.rows) {
+      const role = String(r.role_key || '');
+      const kol = normalizeSamanIdKey(r.kol_code, 64);
+      if (validRoles.has(role) && kol && !mappings[role as SamanKolRoleKey].includes(kol)) {
+        mappings[role as SamanKolRoleKey].push(kol);
+      }
+    }
+    for (const k of kRes.rows) {
+      const kolCode = normalizeSamanIdKey(k.kol_code, 64);
+      if (!kolCode) continue;
+      kolMap.set(kolCode, {
+        kolCode,
+        title: String(k.title || '').trim() || `کل ${kolCode}`,
+        goroohCode: k.gorooh_code ? String(k.gorooh_code) : null,
+      });
+    }
+    for (const rk of radRes.rows) {
+      const kolCode = normalizeSamanIdKey(rk.kol_code, 64);
+      if (kolCode && !kolMap.has(kolCode)) {
+        kolMap.set(kolCode, { kolCode, title: `کل ${kolCode}`, goroohCode: null });
+      }
+    }
+  } else {
+    for (const r of localStore.kolRoleMappings) {
+      if (r.branchId !== ctx.resolvedBranchId) continue;
+      if (validRoles.has(r.roleKey) && !mappings[r.roleKey].includes(r.kolCode)) {
+        mappings[r.roleKey].push(r.kolCode);
+      }
+    }
+    for (const k of localStore.rawKol.filter((x) => x.branchId === ctx.resolvedBranchId)) {
+      kolMap.set(k.kolCode, {
+        kolCode: k.kolCode,
+        title: k.title || `کل ${k.kolCode}`,
+        goroohCode: k.goroohCode,
+      });
+    }
+    for (const rr of localStore.rawRadif.filter((x) => x.branchId === ctx.resolvedBranchId && x.kolCode)) {
+      const kc = normalizeSamanIdKey(rr.kolCode, 64);
+      if (kc && !kolMap.has(kc)) {
+        kolMap.set(kc, { kolCode: kc, title: `کل ${kc}`, goroohCode: rr.goroohCode });
+      }
+    }
+  }
+
+  for (const role of SAMAN_KOL_ROLE_KEYS) {
+    mappings[role].sort(compareNumericCode);
+  }
+
+  const availableKols = Array.from(kolMap.values()).sort((a, b) => compareNumericCode(a.kolCode, b.kolCode));
+
+  return {
+    branchId: ctx.resolvedBranchId,
+    mappings,
+    availableKols,
+  };
+}
+
+export async function saveSamanKolRoleMappings(params: {
+  branchId: string;
+  mappings: Partial<Record<SamanKolRoleKey, string[]>>;
+  actor: AuthUserLike;
+}): Promise<SamanKolRoleMappingsResponse> {
+  const ctx = await getPrimaryAndBranchPools(params.branchId);
+  const actorLabel = params.actor.fullName || params.actor.username || 'admin';
+  const nowIso = new Date().toISOString();
+
+  const pairs: Array<{ roleKey: SamanKolRoleKey; kolCode: string }> = [];
+  for (const roleKey of SAMAN_KOL_ROLE_KEYS) {
+    const rawList = params.mappings?.[roleKey];
+    if (!Array.isArray(rawList)) continue;
+    const seen = new Set<string>();
+    for (const rawKol of rawList) {
+      const kolCode = normalizeSamanIdKey(rawKol, 64);
+      if (!kolCode || seen.has(kolCode)) continue;
+      seen.add(kolCode);
+      pairs.push({ roleKey, kolCode });
+    }
+  }
+
+  if (ctx.pg && ctx.branchPool) {
+    const client = await ctx.branchPool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(`DELETE FROM saman_kol_role_mappings WHERE branch_id = $1`, [ctx.resolvedBranchId]);
+      for (const p of pairs) {
+        await client.query(
+          `INSERT INTO saman_kol_role_mappings (source, branch_id, role_key, kol_code, updated_by, updated_at)
+           VALUES ('saman', $1, $2, $3, $4, NOW())`,
+          [ctx.resolvedBranchId, p.roleKey, p.kolCode, actorLabel]
+        );
+      }
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  } else {
+    localStore.kolRoleMappings = localStore.kolRoleMappings.filter((m) => m.branchId !== ctx.resolvedBranchId);
+    for (const p of pairs) {
+      localStore.kolRoleMappings.push({
+        branchId: ctx.resolvedBranchId,
+        roleKey: p.roleKey,
+        kolCode: p.kolCode,
+        updatedBy: actorLabel,
+        updatedAt: nowIso,
+      });
+    }
+  }
+
+  await logSamanAudit({
+    branchId: ctx.resolvedBranchId,
+    action: 'saman_kol_role_mappings_saved',
+    actorUsername: params.actor.username || 'admin',
+    actorFullName: actorLabel,
+    status: 'success',
+    message: `نگاشت سرفصل‌های کل سامان ذخیره شد (${pairs.length} اتصال فعال در ۹ نقش گزارش‌گیری).`,
+    details: { totalLinks: pairs.length },
+  });
+
+  return getSamanKolRoleMappings({ branchId: ctx.resolvedBranchId });
+}
+
+interface LoadedPermanentLedger {
+  refRuleMap: Map<string, SamanRefCategory>;
+  kolRoles: Record<SamanKolRoleKey, string[]>;
+  kolRoleSets: Record<SamanKolRoleKey, Set<string>>;
+  tafsiliById: Map<string, { id: string; code: string | null; title: string }>;
+  tafsiliByCode: Map<string, { id: string; code: string | null; title: string }>;
+  moinTitleMap: Map<string, string>;
+  kolTitleMap: Map<string, string>;
+  vouchers: Array<{
+    sanadCode: string;
+    sanadNumber: string | null;
+    refRaw: string | null;
+    refCategory: SamanRefCategory;
+    refCategoryLabelFa: string;
+    docDateJalali: string | null;
+    lines: Array<{
+      radifSerial: string;
+      rowOrder: number;
+      radifId: string | null;
+      kolCode: string | null;
+      moinCode: string | null;
+      tafsiliCode: string | null;
+      accountCode: string;
+      accountTitle: string;
+      sharh: string | null;
+      qtyCount: number | null;
+      unitRaw: string | null;
+      debitRial: number;
+      creditRial: number;
+      dateJalali: string | null;
+    }>;
+  }>;
+}
+
+async function loadPermanentLedgerContext(
+  ctx: Awaited<ReturnType<typeof getPrimaryAndBranchPools>>,
+  effectivePeriodId: string
+): Promise<LoadedPermanentLedger> {
+  const [refRuleMap, kolRoleResp] = await Promise.all([
+    loadSamanRefRuleMap(ctx, ctx.resolvedBranchId),
+    getSamanKolRoleMappings({ branchId: ctx.resolvedBranchId }),
+  ]);
+
+  const kolRoles = kolRoleResp.mappings;
+  const kolRoleSets: Record<SamanKolRoleKey, Set<string>> = {
+    purchase_raw_material: new Set(kolRoles.purchase_raw_material),
+    purchase_finished_product: new Set(kolRoles.purchase_finished_product),
+    expense_payroll: new Set(kolRoles.expense_payroll),
+    expense_other: new Set(kolRoles.expense_other),
+    supplier: new Set(kolRoles.supplier),
+    customer: new Set(kolRoles.customer),
+    sales_revenue: new Set(kolRoles.sales_revenue),
+    bank: new Set(kolRoles.bank),
+    cash: new Set(kolRoles.cash),
+  };
+
+  const tafsiliById = new Map<string, { id: string; code: string | null; title: string }>();
+  const tafsiliByCode = new Map<string, { id: string; code: string | null; title: string }>();
+  const moinTitleMap = new Map<string, string>();
+  const kolTitleMap = new Map<string, string>();
+
+  type SanadRaw = {
+    sanadCode: string;
+    sanadNumber: string | null;
+    ref: string | null;
+    ref2: string | null;
+    ref3: string | null;
+  };
+  type RadifRaw = {
+    sanadCode: string;
+    radifSerial: string;
+    rowOrder: number;
+    radifId: string | null;
+    goroohCode: string | null;
+    kolCode: string | null;
+    moinCode: string | null;
+    sharh: string | null;
+    qtyCount: number | null;
+    unitRaw: string | null;
+    rtypeRaw: string | null;
+    sumRial: number;
+    dateRaw: string | null;
+    dateJalali: string | null;
+  };
+
+  const sanadByCode = new Map<string, SanadRaw>();
+  const radifBySanad = new Map<string, RadifRaw[]>();
+
+  if (ctx.pg && ctx.branchPool) {
+    const [sRes, rRes, tRes, mRes, kRes] = await Promise.all([
+      ctx.branchPool.query(
+        `SELECT sanad_code, sanad_number, ref, ref2, ref3
+         FROM saman_raw_sanad
+         WHERE branch_id = $1 AND ($2 = '' OR period_id = $2) AND is_temporary = FALSE`,
+        [ctx.resolvedBranchId, effectivePeriodId]
+      ),
+      ctx.branchPool.query(
+        `SELECT sanad_code, radif_serial, row_order, radif_id, gorooh_code, kol_code, moin_code,
+                sharh, qty_count, unit_raw, rtype_raw, sum_rial, date_raw, date_jalali
+         FROM saman_raw_radif
+         WHERE branch_id = $1 AND ($2 = '' OR period_id = $2)
+         ORDER BY row_order ASC, radif_serial ASC`,
+        [ctx.resolvedBranchId, effectivePeriodId]
+      ),
+      ctx.branchPool.query(
+        `SELECT tafsili_id, tafsili_code, title FROM saman_raw_tafsili WHERE branch_id = $1`,
+        [ctx.resolvedBranchId]
+      ),
+      ctx.branchPool.query(
+        `SELECT kol_code, moin_code, title FROM saman_raw_moin WHERE branch_id = $1`,
+        [ctx.resolvedBranchId]
+      ),
+      ctx.branchPool.query(
+        `SELECT kol_code, title FROM saman_raw_kol WHERE branch_id = $1`,
+        [ctx.resolvedBranchId]
+      ),
+    ]);
+
+    for (const s of sRes.rows) {
+      const code = String(s.sanad_code);
+      sanadByCode.set(code, {
+        sanadCode: code,
+        sanadNumber: s.sanad_number ? String(s.sanad_number) : null,
+        ref: s.ref ? String(s.ref) : null,
+        ref2: s.ref2 ? String(s.ref2) : null,
+        ref3: s.ref3 ? String(s.ref3) : null,
+      });
+    }
+    for (const r of rRes.rows) {
+      const sCode = String(r.sanad_code);
+      if (!sanadByCode.has(sCode)) continue;
+      const arr = radifBySanad.get(sCode) || [];
+      arr.push({
+        sanadCode: sCode,
+        radifSerial: String(r.radif_serial),
+        rowOrder: Number(r.row_order || 0),
+        radifId: r.radif_id ? normalizeSamanIdKey(r.radif_id, 64) : null,
+        goroohCode: r.gorooh_code ? normalizeSamanIdKey(r.gorooh_code, 32) : null,
+        kolCode: r.kol_code ? normalizeSamanIdKey(r.kol_code, 32) : null,
+        moinCode: r.moin_code ? normalizeSamanIdKey(r.moin_code, 32) : null,
+        sharh: r.sharh ? String(r.sharh) : null,
+        qtyCount: r.qty_count !== null && r.qty_count !== undefined ? Number(r.qty_count) : null,
+        unitRaw: r.unit_raw ? String(r.unit_raw) : null,
+        rtypeRaw: r.rtype_raw !== null && r.rtype_raw !== undefined ? String(r.rtype_raw) : null,
+        sumRial: Number(r.sum_rial || 0),
+        dateRaw: r.date_raw ? String(r.date_raw) : null,
+        dateJalali: r.date_jalali ? String(r.date_jalali) : null,
+      });
+      radifBySanad.set(sCode, arr);
+    }
+    for (const tr of tRes.rows) {
+      const id = normalizeSamanIdKey(tr.tafsili_id, 64);
+      const code = tr.tafsili_code ? normalizeSamanIdKey(tr.tafsili_code, 64) : null;
+      const info = { id, code, title: String(tr.title || '').trim() };
+      if (id) tafsiliById.set(id, info);
+      if (code) tafsiliByCode.set(code, info);
+    }
+    for (const mr of mRes.rows) {
+      moinTitleMap.set(`${normalizeSamanIdKey(mr.kol_code, 32)}:${normalizeSamanIdKey(mr.moin_code, 32)}`, String(mr.title || ''));
+    }
+    for (const kr of kRes.rows) {
+      kolTitleMap.set(normalizeSamanIdKey(kr.kol_code, 32), String(kr.title || ''));
+    }
+  } else {
+    for (const s of localStore.rawSanad) {
+      if (s.branchId !== ctx.resolvedBranchId) continue;
+      if (effectivePeriodId && s.periodId !== effectivePeriodId) continue;
+      if (s.isTemporary) continue;
+      sanadByCode.set(s.sanadCode, {
+        sanadCode: s.sanadCode,
+        sanadNumber: s.sanadNumber,
+        ref: s.ref,
+        ref2: s.ref2,
+        ref3: s.ref3,
+      });
+    }
+    for (const r of localStore.rawRadif) {
+      if (r.branchId !== ctx.resolvedBranchId) continue;
+      if (effectivePeriodId && r.periodId !== effectivePeriodId) continue;
+      if (!sanadByCode.has(r.sanadCode)) continue;
+      const arr = radifBySanad.get(r.sanadCode) || [];
+      arr.push({
+        sanadCode: r.sanadCode,
+        radifSerial: r.radifSerial,
+        rowOrder: r.rowOrder,
+        radifId: r.radifId ? normalizeSamanIdKey(r.radifId, 64) : null,
+        goroohCode: r.goroohCode ? normalizeSamanIdKey(r.goroohCode, 32) : null,
+        kolCode: r.kolCode ? normalizeSamanIdKey(r.kolCode, 32) : null,
+        moinCode: r.moinCode ? normalizeSamanIdKey(r.moinCode, 32) : null,
+        sharh: r.sharh,
+        qtyCount: r.qtyCount,
+        unitRaw: r.unitRaw,
+        rtypeRaw: r.rtypeRaw,
+        sumRial: r.sumRial,
+        dateRaw: r.dateRaw,
+        dateJalali: r.dateJalali,
+      });
+      radifBySanad.set(r.sanadCode, arr);
+    }
+    for (const tr of localStore.rawTafsili.filter((x) => x.branchId === ctx.resolvedBranchId)) {
+      const id = normalizeSamanIdKey(tr.tafsiliId, 64);
+      const code = tr.tafsiliCode ? normalizeSamanIdKey(tr.tafsiliCode, 64) : null;
+      const info = { id, code, title: String(tr.title || '').trim() };
+      if (id) tafsiliById.set(id, info);
+      if (code) tafsiliByCode.set(code, info);
+    }
+    for (const mr of localStore.rawMoin.filter((x) => x.branchId === ctx.resolvedBranchId)) {
+      moinTitleMap.set(`${normalizeSamanIdKey(mr.kolCode, 32)}:${normalizeSamanIdKey(mr.moinCode, 32)}`, mr.title);
+    }
+    for (const kr of localStore.rawKol.filter((x) => x.branchId === ctx.resolvedBranchId)) {
+      kolTitleMap.set(normalizeSamanIdKey(kr.kolCode, 32), kr.title);
+    }
+  }
+
+  const vouchers: LoadedPermanentLedger['vouchers'] = [];
+  for (const s of sanadByCode.values()) {
+    const rawLines = radifBySanad.get(s.sanadCode) || [];
+    if (rawLines.length === 0) continue;
+    const { refInfo, displayRef } = classifySanadRefFields(s.ref, s.ref2, s.ref3, refRuleMap);
+    const firstDated = rawLines.find((r) => r.dateJalali) || rawLines[0];
+
+    const lineInputs: SamanLedgerLineInput[] = rawLines.map((r) => {
+      const tafInfo = r.radifId ? tafsiliById.get(r.radifId) || tafsiliByCode.get(r.radifId) : undefined;
+      const moinTitle = r.kolCode && r.moinCode ? moinTitleMap.get(`${r.kolCode}:${r.moinCode}`) : undefined;
+      const kolTitle = r.kolCode ? kolTitleMap.get(r.kolCode) : undefined;
+      const accountTitle = tafInfo?.title || moinTitle || kolTitle || (r.radifId ? `حساب ${r.radifId}` : '—');
+      return {
+        radifSerial: r.radifSerial,
+        rowOrder: r.rowOrder,
+        radifId: r.radifId,
+        accountTitle,
+        goroohCode: r.goroohCode,
+        kolCode: r.kolCode,
+        moinCode: r.moinCode,
+        tafsiliCode: tafInfo?.code || null,
+        sharh: r.sharh,
+        qtyCount: r.qtyCount,
+        unitRaw: r.unitRaw,
+        rtypeRaw: r.rtypeRaw,
+        sumRial: r.sumRial,
+        dateRaw: r.dateRaw,
+        dateJalali: r.dateJalali,
+      };
+    });
+
+    const bal = computeSamanDocumentLinesWithRtype(lineInputs);
+    vouchers.push({
+      sanadCode: s.sanadCode,
+      sanadNumber: s.sanadNumber,
+      refRaw: displayRef,
+      refCategory: refInfo.category,
+      refCategoryLabelFa: refInfo.categoryLabelFa,
+      docDateJalali: firstDated?.dateJalali || null,
+      lines: bal.lines.map((l) => ({
+        radifSerial: l.radifSerial,
+        rowOrder: l.rowOrder,
+        radifId: l.radifId,
+        kolCode: l.kolCode,
+        moinCode: l.moinCode,
+        tafsiliCode: l.tafsiliCode,
+        accountCode:
+          l.tafsiliCode ||
+          l.radifId ||
+          [l.kolCode, l.moinCode].filter(Boolean).join('-') ||
+          '—',
+        accountTitle: l.accountTitle,
+        sharh: l.sharh,
+        qtyCount: l.qtyCount,
+        unitRaw: l.unitRaw,
+        debitRial: l.debitRial,
+        creditRial: l.creditRial,
+        dateJalali: l.dateJalali || firstDated?.dateJalali || null,
+      })),
+    });
+  }
+
+  return {
+    refRuleMap,
+    kolRoles,
+    kolRoleSets,
+    tafsiliById,
+    tafsiliByCode,
+    moinTitleMap,
+    kolTitleMap,
+    vouchers,
+  };
+}
+
+/**
+ * Resolves Counterparty («طرف مقابل») for a voucher line using confirmed priority:
+ * 1) Priority: sibling line in the same `sanad` whose `kol` is mapped to supplier/customer/bank/cash (ordered by report relevance).
+ * 2) Fallback: largest opposite-side sibling line in the same `sanad` (debit vs credit).
+ */
+function resolveVoucherLineCounterparty(
+  voucherLines: LoadedPermanentLedger['vouchers'][number]['lines'],
+  currentLine: LoadedPermanentLedger['vouchers'][number]['lines'][number],
+  kolRoleSets: Record<SamanKolRoleKey, Set<string>>,
+  preferredRoles: SamanKolRoleKey[]
+): { code: string | null; title: string | null; source: 'mapped_role' | 'opposite_line' | 'none' } {
+  const siblings = voucherLines.filter((l) => l.radifSerial !== currentLine.radifSerial);
+  if (siblings.length === 0) {
+    return { code: null, title: null, source: 'none' };
+  }
+
+  // 1) Mapped counterparty role priority
+  for (const role of preferredRoles) {
+    const set = kolRoleSets[role];
+    if (!set || set.size === 0) continue;
+    const matches = siblings
+      .filter((s) => s.kolCode && set.has(s.kolCode))
+      .sort((a, b) => Math.max(b.debitRial, b.creditRial) - Math.max(a.debitRial, a.creditRial));
+    if (matches.length > 0) {
+      return {
+        code: matches[0].accountCode,
+        title: matches[0].accountTitle,
+        source: 'mapped_role',
+      };
+    }
+  }
+
+  // 2) Opposite-side sibling fallback
+  const isCurrentDebit = currentLine.debitRial >= currentLine.creditRial;
+  const oppositeSiblings = siblings
+    .filter((s) => (isCurrentDebit ? s.creditRial > 0 : s.debitRial > 0))
+    .sort((a, b) => (isCurrentDebit ? b.creditRial - a.creditRial : b.debitRial - a.debitRial));
+
+  if (oppositeSiblings.length > 0) {
+    return {
+      code: oppositeSiblings[0].accountCode,
+      title: oppositeSiblings[0].accountTitle,
+      source: 'opposite_line',
+    };
+  }
+
+  return {
+    code: siblings[0].accountCode,
+    title: siblings[0].accountTitle,
+    source: 'opposite_line',
+  };
+}
+
+export async function getSamanUnifiedReport(params: {
+  branchId: string;
+  periodId?: string;
+  includeAllPeriods?: boolean;
+  reportType: SamanUnifiedReportType;
+  subFilter?: string;
+  dateFrom?: string;
+  dateTo?: string;
+  search?: string;
+  limit?: number;
+}): Promise<SamanUnifiedReportResponse> {
+  const ctx = await getPrimaryAndBranchPools(params.branchId);
+  const requestedPeriodId = (params.periodId || '').trim();
+  const effectivePeriodId =
+    params.includeAllPeriods || requestedPeriodId.toLowerCase() === 'all' ? '' : requestedPeriodId;
+  const dateFrom = normalizeJalaliDateString(params.dateFrom);
+  const dateTo = normalizeJalaliDateString(params.dateTo);
+  const search = normalizeSamanText(params.search || '').toLowerCase();
+  const subFilter = (params.subFilter || 'all').trim();
+  const limit = Math.min(3000, Math.max(100, Number(params.limit || 1000)));
+
+  const ledger = await loadPermanentLedgerContext(ctx, effectivePeriodId);
+
+  const reportRoleMap: Record<SamanUnifiedReportType, SamanKolRoleKey[]> = {
+    purchases: ['purchase_raw_material', 'purchase_finished_product'],
+    sales: ['sales_revenue'],
+    expenses: ['expense_payroll', 'expense_other'],
+    suppliers: ['supplier'],
+    customers: ['customer'],
+    bank: ['bank'],
+    cash: ['cash'],
+  };
+
+  const counterpartyPriorityMap: Record<SamanUnifiedReportType, SamanKolRoleKey[]> = {
+    purchases: ['supplier', 'bank', 'cash', 'customer'],
+    sales: ['customer', 'bank', 'cash', 'supplier'],
+    expenses: ['supplier', 'bank', 'cash', 'customer'],
+    suppliers: ['bank', 'cash', 'purchase_raw_material', 'purchase_finished_product'],
+    customers: ['bank', 'cash', 'sales_revenue'],
+    bank: ['supplier', 'customer', 'cash', 'bank'],
+    cash: ['supplier', 'customer', 'bank', 'cash'],
+  };
+
+  const targetRoles = reportRoleMap[params.reportType];
+  const configuredKolCodes = Array.from(
+    new Set(targetRoles.flatMap((r) => ledger.kolRoles[r] || []))
+  ).sort(compareNumericCode);
+
+  const subLabels: Record<SamanUnifiedReportType, [string, string]> = {
+    purchases: ['مواد اولیه', 'محصول نهایی'],
+    sales: ['فروش (بستانکار)', 'برگشت/اصلاح (بدهکار)'],
+    expenses: ['حقوق و دستمزد', 'سایر هزینه‌ها'],
+    suppliers: ['بستانکار (بدهی)', 'بدهکار (تسویه)'],
+    customers: ['بدهکار (فروش)', 'بستانکار (دریافت)'],
+    bank: ['دریافت (بدهکار)', 'پرداخت (بستانکار)'],
+    cash: ['دریافت (بدهکار)', 'پرداخت (بستانکار)'],
+  };
+
+  const [labelA, labelB] = subLabels[params.reportType];
+  const rows: SamanUnifiedReportRow[] = [];
+  const docSet = new Set<string>();
+  const entityMap = new Map<string, SamanUnifiedReportEntitySummary>();
+
+  let totalDebitRial = 0;
+  let totalCreditRial = 0;
+  let totalAmountRial = 0;
+  let totalInRial = 0;
+  let totalOutRial = 0;
+  let subAAmount = 0;
+  let subACount = 0;
+  let subBAmount = 0;
+  let subBCount = 0;
+
+  if (configuredKolCodes.length > 0) {
+    for (const v of ledger.vouchers) {
+      if (dateFrom && v.docDateJalali) {
+        const cmp = compareJalaliDates(v.docDateJalali, dateFrom);
+        if (cmp !== null && cmp < 0) continue;
+      }
+      if (dateTo && v.docDateJalali) {
+        const cmp = compareJalaliDates(v.docDateJalali, dateTo);
+        if (cmp !== null && cmp > 0) continue;
+      }
+
+      for (const line of v.lines) {
+        if (!line.kolCode) continue;
+        let matchedRole: SamanKolRoleKey | null = null;
+        for (const r of targetRoles) {
+          if (ledger.kolRoleSets[r].has(line.kolCode)) {
+            matchedRole = r;
+            break;
+          }
+        }
+        if (!matchedRole) continue;
+
+        let subCategoryFa = SAMAN_KOL_ROLE_META[matchedRole].labelFa;
+        let direction: 'in' | 'out' | 'neutral' = 'neutral';
+        let amountRial = Math.max(line.debitRial, line.creditRial);
+
+        if (params.reportType === 'purchases') {
+          subCategoryFa = matchedRole === 'purchase_raw_material' ? 'مواد اولیه' : 'محصول نهایی';
+          if (subFilter === 'raw_material' && matchedRole !== 'purchase_raw_material') continue;
+          if (subFilter === 'finished_product' && matchedRole !== 'purchase_finished_product') continue;
+          amountRial = line.debitRial > 0 ? line.debitRial : -line.creditRial;
+        } else if (params.reportType === 'sales') {
+          subCategoryFa = line.creditRial > 0 ? 'فروش' : 'برگشت/اصلاح';
+          if (subFilter === 'credit' && line.creditRial <= 0) continue;
+          if (subFilter === 'debit' && line.debitRial <= 0) continue;
+          amountRial = line.creditRial > 0 ? line.creditRial : -line.debitRial;
+        } else if (params.reportType === 'expenses') {
+          subCategoryFa = matchedRole === 'expense_payroll' ? 'حقوق و دستمزد' : 'سایر هزینه‌ها';
+          if (subFilter === 'payroll' && matchedRole !== 'expense_payroll') continue;
+          if (subFilter === 'other' && matchedRole !== 'expense_other') continue;
+          amountRial = line.debitRial > 0 ? line.debitRial : -line.creditRial;
+        } else if (params.reportType === 'bank' || params.reportType === 'cash') {
+          if (line.debitRial > 0 && line.creditRial === 0) {
+            direction = 'in';
+            subCategoryFa = 'دریافت';
+            amountRial = line.debitRial;
+          } else if (line.creditRial > 0 && line.debitRial === 0) {
+            direction = 'out';
+            subCategoryFa = 'پرداخت';
+            amountRial = line.creditRial;
+          } else {
+            direction = 'neutral';
+            subCategoryFa = 'خنثی';
+          }
+          if (subFilter === 'in' && direction !== 'in') continue;
+          if (subFilter === 'out' && direction !== 'out') continue;
+        } else if (params.reportType === 'suppliers' || params.reportType === 'customers') {
+          direction = line.debitRial > 0 ? 'in' : line.creditRial > 0 ? 'out' : 'neutral';
+          subCategoryFa = line.debitRial > 0 ? 'بدهکار' : 'بستانکار';
+          if (subFilter === 'debit' && line.debitRial <= 0) continue;
+          if (subFilter === 'credit' && line.creditRial <= 0) continue;
+          amountRial = Math.max(line.debitRial, line.creditRial);
+        }
+
+        const cp = resolveVoucherLineCounterparty(
+          v.lines,
+          line,
+          ledger.kolRoleSets,
+          counterpartyPriorityMap[params.reportType]
+        );
+
+        if (search) {
+          const hay = [
+            v.sanadCode,
+            v.refRaw || '',
+            line.accountCode,
+            line.accountTitle,
+            cp.code || '',
+            cp.title || '',
+            line.sharh || '',
+            subCategoryFa,
+          ]
+            .join(' ')
+            .toLowerCase();
+          if (!hay.includes(search)) continue;
+        }
+
+        const unitPriceRial =
+          line.qtyCount && line.qtyCount > 0 ? Math.round(Math.abs(amountRial) / line.qtyCount) : null;
+
+        rows.push({
+          radifSerial: line.radifSerial,
+          sanadCode: v.sanadCode,
+          sanadNumber: v.sanadNumber,
+          dateJalali: line.dateJalali || v.docDateJalali,
+          refRaw: v.refRaw,
+          refCategory: v.refCategory,
+          refCategoryLabelFa: v.refCategoryLabelFa,
+          roleKey: matchedRole,
+          subCategoryFa,
+          kolCode: line.kolCode,
+          moinCode: line.moinCode,
+          accountCode: line.accountCode,
+          accountTitle: line.accountTitle,
+          counterpartyCode: cp.code,
+          counterpartyTitle: cp.title,
+          counterpartySource: cp.source,
+          quantity: line.qtyCount,
+          unitRaw: line.unitRaw,
+          unitPriceRial,
+          debitRial: line.debitRial,
+          creditRial: line.creditRial,
+          amountRial,
+          direction,
+          sharh: line.sharh,
+        });
+
+        docSet.add(v.sanadCode);
+        totalDebitRial += line.debitRial;
+        totalCreditRial += line.creditRial;
+        totalAmountRial += amountRial;
+        if (direction === 'in') totalInRial += line.debitRial;
+        if (direction === 'out') totalOutRial += line.creditRial;
+
+        if (params.reportType === 'purchases') {
+          if (matchedRole === 'purchase_raw_material') {
+            subAAmount += amountRial;
+            subACount++;
+          } else {
+            subBAmount += amountRial;
+            subBCount++;
+          }
+        } else if (params.reportType === 'expenses') {
+          if (matchedRole === 'expense_payroll') {
+            subAAmount += amountRial;
+            subACount++;
+          } else {
+            subBAmount += amountRial;
+            subBCount++;
+          }
+        } else if (params.reportType === 'sales') {
+          if (line.creditRial > 0) {
+            subAAmount += line.creditRial;
+            subACount++;
+          } else {
+            subBAmount += line.debitRial;
+            subBCount++;
+          }
+        } else if (params.reportType === 'suppliers') {
+          if (line.creditRial > 0) {
+            subAAmount += line.creditRial;
+            subACount++;
+          } else {
+            subBAmount += line.debitRial;
+            subBCount++;
+          }
+        } else {
+          if (line.debitRial > 0) {
+            subAAmount += line.debitRial;
+            subACount++;
+          } else {
+            subBAmount += line.creditRial;
+            subBCount++;
+          }
+        }
+
+        const entKey = `${line.accountCode}::${line.accountTitle}`;
+        const existingEnt = entityMap.get(entKey);
+        if (existingEnt) {
+          existingEnt.rowCount++;
+          existingEnt.totalDebitRial += line.debitRial;
+          existingEnt.totalCreditRial += line.creditRial;
+          existingEnt.netBalanceRial = existingEnt.totalDebitRial - existingEnt.totalCreditRial;
+        } else {
+          entityMap.set(entKey, {
+            accountCode: line.accountCode,
+            accountTitle: line.accountTitle,
+            rowCount: 1,
+            totalDebitRial: line.debitRial,
+            totalCreditRial: line.creditRial,
+            netBalanceRial: line.debitRial - line.creditRial,
+          });
+        }
+      }
+    }
+  }
+
+  rows.sort((a, b) => {
+    const da = a.dateJalali || '';
+    const db = b.dateJalali || '';
+    if (da !== db) return db.localeCompare(da);
+    return compareNumericCode(b.sanadCode, a.sanadCode);
+  });
+
+  const entitySummaries = Array.from(entityMap.values()).sort(
+    (a, b) =>
+      Math.max(b.totalDebitRial, b.totalCreditRial) - Math.max(a.totalDebitRial, a.totalCreditRial)
+  );
+
+  return {
+    branchId: ctx.resolvedBranchId,
+    periodId: effectivePeriodId,
+    reportType: params.reportType,
+    configuredKolCodes,
+    needsMappingSetup: configuredKolCodes.length === 0,
+    rows: rows.slice(0, limit),
+    entitySummaries,
+    totals: {
+      rowCount: rows.length,
+      docCount: docSet.size,
+      totalDebitRial,
+      totalCreditRial,
+      totalAmountRial,
+      totalInRial,
+      totalOutRial,
+      subBucketA: { labelFa: labelA, amountRial: subAAmount, rowCount: subACount },
+      subBucketB: { labelFa: labelB, amountRial: subBAmount, rowCount: subBCount },
+    },
+  };
+}
+
+export async function getSamanLedgerPriceWorkspace(params: {
+  branchId: string;
+  periodId?: string;
+  includeAllPeriods?: boolean;
+}): Promise<SamanLedgerPriceWorkspaceResponse> {
+  const ctx = await getPrimaryAndBranchPools(params.branchId);
+  const requestedPeriodId = (params.periodId || '').trim();
+  const effectivePeriodId =
+    params.includeAllPeriods || requestedPeriodId.toLowerCase() === 'all' ? '' : requestedPeriodId;
+
+  const ledger = await loadPermanentLedgerContext(ctx, effectivePeriodId);
+  const rawMatKols = ledger.kolRoles.purchase_raw_material;
+  const finProdKols = ledger.kolRoles.purchase_finished_product;
+  const needsMappingSetup = rawMatKols.length === 0 && finProdKols.length === 0;
+
+  // Load existing saman_entity_mappings, ERP items/products, and saman_price_history
+  type EntityMapRec = {
+    id: number;
+    samanKind: 'raw_material' | 'finished_product' | 'supplier';
+    samanTafsiliId: string;
+    samanTafsiliCode: string | null;
+    erpTargetType: 'item' | 'product' | 'supplier';
+    erpTargetId: string;
+    erpTargetName: string | null;
+  };
+  const mappingsList: EntityMapRec[] = [];
+  const approvedKeys = new Set<string>();
+  const latestHistoryDateByTarget = new Map<string, string>();
+
+  if (ctx.pg && ctx.branchPool) {
+    const [mRes, hRes] = await Promise.all([
+      ctx.branchPool.query(
+        `SELECT id, saman_kind, saman_tafsili_id, saman_code, erp_target_type, erp_target_id, erp_target_name
+         FROM saman_entity_mappings
+         WHERE branch_id = $1 AND saman_kind IN ('raw_material', 'purchased_product', 'finished_product')`,
+        [ctx.resolvedBranchId]
+      ),
+      ctx.branchPool.query(
+        `SELECT erp_target_type, erp_target_id, sanad_code, radif_serial, purchase_date_jalali, applied_to_current_price
+         FROM saman_price_history
+         WHERE branch_id = $1`,
+        [ctx.resolvedBranchId]
+      ),
+    ]);
+    for (const r of mRes.rows) {
+      const normalizedKind: 'raw_material' | 'finished_product' =
+        r.saman_kind === 'raw_material' ? 'raw_material' : 'finished_product';
+      mappingsList.push({
+        id: Number(r.id),
+        samanKind: normalizedKind,
+        samanTafsiliId: String(r.saman_tafsili_id),
+        samanTafsiliCode: r.saman_code ? String(r.saman_code) : null,
+        erpTargetType: r.erp_target_type,
+        erpTargetId: String(r.erp_target_id),
+        erpTargetName: r.erp_target_name ? String(r.erp_target_name) : null,
+      });
+    }
+    for (const h of hRes.rows) {
+      approvedKeys.add(`${h.sanad_code}::${h.radif_serial}`);
+      if (h.applied_to_current_price && h.purchase_date_jalali) {
+        const tk = `${h.erp_target_type}:${h.erp_target_id}`;
+        const prev = latestHistoryDateByTarget.get(tk);
+        if (!prev || String(h.purchase_date_jalali) > prev) {
+          latestHistoryDateByTarget.set(tk, String(h.purchase_date_jalali));
+        }
+      }
+    }
+  } else {
+    for (const m of localStore.mappings) {
+      if (
+        m.branchId === ctx.resolvedBranchId &&
+        (m.samanKind === 'raw_material' || m.samanKind === 'purchased_product')
+      ) {
+        const normalizedKind: 'raw_material' | 'finished_product' =
+          m.samanKind === 'raw_material' ? 'raw_material' : 'finished_product';
+        mappingsList.push({
+          id: m.id,
+          samanKind: normalizedKind,
+          samanTafsiliId: m.samanTafsiliId,
+          samanTafsiliCode: m.samanCode || null,
+          erpTargetType: m.erpTargetType,
+          erpTargetId: m.erpTargetId,
+          erpTargetName: m.erpTargetName || null,
+        });
+      }
+    }
+    for (const h of localStore.priceHistory.filter((x) => x.branchId === ctx.resolvedBranchId)) {
+      approvedKeys.add(`${h.sanadCode}::${h.radifSerial}`);
+      if (h.appliedToCurrentPrice && h.purchaseDateJalali) {
+        const tk = `${h.erpTargetType}:${h.erpTargetId}`;
+        const prev = latestHistoryDateByTarget.get(tk);
+        if (!prev || h.purchaseDateJalali > prev) {
+          latestHistoryDateByTarget.set(tk, h.purchaseDateJalali);
+        }
+      }
+    }
+  }
+
+  const mappingByKindAndKey = new Map<string, EntityMapRec>();
+  for (const m of mappingsList) {
+    mappingByKindAndKey.set(`${m.samanKind}::id::${m.samanTafsiliId}`, m);
+    if (m.samanTafsiliCode) {
+      mappingByKindAndKey.set(`${m.samanKind}::code::${normalizeSamanAccountingCode(m.samanTafsiliCode)}`, m);
+    }
+  }
+
+  // Load ERP Items & Products
+  const erpItemsMap = new Map<string, Item>();
+  const erpProductsMap = new Map<string, Product>();
+  const erpItemsByCode = new Map<string, Item>();
+  const erpProductsByCode = new Map<string, Product>();
+
+  if (ctx.pg) {
+    const colData = await loadCollectionsFromPg(
+      { id: 'saman-pricing', username: 'saman-pricing', role: 'admin', name: 'Saman Pricing' },
+      ['items', 'products'],
+      ctx.resolvedBranchId
+    );
+    const itemsArr = (Array.isArray(colData?.collections?.items) ? colData.collections.items : []) as Item[];
+    const productsArr = (Array.isArray(colData?.collections?.products) ? colData.collections.products : []) as Product[];
+    for (const it of itemsArr) {
+      erpItemsMap.set(it.id, it);
+      const nc = normalizeSamanAccountingCode(it.accountId);
+      if (nc) erpItemsByCode.set(nc, it);
+    }
+    for (const pr of productsArr) {
+      erpProductsMap.set(pr.id, pr);
+      const nc = normalizeSamanAccountingCode(pr.accountId);
+      if (nc) erpProductsByCode.set(nc, pr);
+    }
+  }
+
+  const candidateMap = new Map<string, SamanLedgerMatchCandidate>();
+  const proposals: SamanLedgerPriceProposal[] = [];
+
+  if (!needsMappingSetup) {
+    for (const v of ledger.vouchers) {
+      for (const line of v.lines) {
+        if (!line.kolCode || line.debitRial <= 0) continue;
+        let samanKind: 'raw_material' | 'finished_product' | null = null;
+        if (ledger.kolRoleSets.purchase_raw_material.has(line.kolCode)) {
+          samanKind = 'raw_material';
+        } else if (ledger.kolRoleSets.purchase_finished_product.has(line.kolCode)) {
+          samanKind = 'finished_product';
+        }
+        if (!samanKind) continue;
+
+        const tafsiliId = line.radifId || line.accountCode;
+        const tafsiliCode = line.tafsiliCode || line.accountCode;
+        const normCode = normalizeSamanAccountingCode(tafsiliCode);
+
+        const explicitMap =
+          mappingByKindAndKey.get(`${samanKind}::id::${tafsiliId}`) ||
+          (normCode ? mappingByKindAndKey.get(`${samanKind}::code::${normCode}`) : undefined);
+
+        let matchedType: 'item' | 'product' | null = null;
+        let matchedItem: Item | undefined;
+        let matchedProduct: Product | undefined;
+        let mappingId: number | null = null;
+
+        if (explicitMap) {
+          mappingId = explicitMap.id;
+          if (explicitMap.erpTargetType === 'item') {
+            matchedType = 'item';
+            matchedItem = erpItemsMap.get(explicitMap.erpTargetId);
+          } else if (explicitMap.erpTargetType === 'product') {
+            matchedType = 'product';
+            matchedProduct = erpProductsMap.get(explicitMap.erpTargetId);
+          }
+        } else if (normCode) {
+          if (samanKind === 'raw_material' && erpItemsByCode.has(normCode)) {
+            matchedType = 'item';
+            matchedItem = erpItemsByCode.get(normCode);
+          } else if (samanKind === 'finished_product' && erpProductsByCode.has(normCode)) {
+            matchedType = 'product';
+            matchedProduct = erpProductsByCode.get(normCode);
+          }
+        }
+
+        const candKey = `${samanKind}::${tafsiliId}`;
+        const qty = line.qtyCount && line.qtyCount > 0 ? line.qtyCount : 0;
+        const unitPrice = qty > 0 ? Math.round(line.debitRial / qty) : null;
+        const existingCand = candidateMap.get(candKey);
+        if (existingCand) {
+          existingCand.rowCount++;
+          existingCand.totalQuantity += qty;
+          existingCand.totalAmountRial += line.debitRial;
+          if (line.dateJalali && (!existingCand.lastDateJalali || line.dateJalali >= existingCand.lastDateJalali)) {
+            existingCand.lastDateJalali = line.dateJalali;
+            if (unitPrice !== null) existingCand.lastUnitPriceRial = unitPrice;
+          }
+        } else {
+          candidateMap.set(candKey, {
+            samanKind,
+            samanTafsiliId: tafsiliId,
+            samanTafsiliCode: tafsiliCode,
+            samanTafsiliName: line.accountTitle,
+            kolCode: line.kolCode,
+            rowCount: 1,
+            totalQuantity: qty,
+            totalAmountRial: line.debitRial,
+            lastDateJalali: line.dateJalali,
+            lastUnitPriceRial: unitPrice,
+            unitRaw: line.unitRaw,
+            mappedErpType: matchedType,
+            mappedErpId: matchedItem?.id || matchedProduct?.id || explicitMap?.erpTargetId || null,
+            mappedErpName: matchedItem?.name || matchedProduct?.name || explicitMap?.erpTargetName || null,
+            mappedErpCode: matchedItem?.accountId || matchedProduct?.accountId || null,
+            mappingId,
+          });
+        }
+
+        // Build price proposal for matched items/products with valid qty > 0
+        if (qty > 0 && unitPrice && unitPrice > 0 && (matchedItem || matchedProduct || explicitMap)) {
+          const rowKey = `${v.sanadCode}::${line.radifSerial}`;
+          const alreadyApproved = approvedKeys.has(rowKey);
+          const cp = resolveVoucherLineCounterparty(v.lines, line, ledger.kolRoleSets, [
+            'supplier',
+            'bank',
+            'cash',
+          ]);
+
+          const erpTargetType: 'item' | 'product' =
+            matchedItem
+              ? 'item'
+              : matchedProduct
+              ? 'product'
+              : explicitMap!.erpTargetType === 'product'
+              ? 'product'
+              : 'item';
+          const erpTargetId = matchedItem ? matchedItem.id : matchedProduct ? matchedProduct.id : explicitMap!.erpTargetId;
+          const erpTargetName = matchedItem
+            ? matchedItem.name
+            : matchedProduct
+            ? matchedProduct.name
+            : explicitMap!.erpTargetName || line.accountTitle;
+          const erpAccountId = matchedItem
+            ? matchedItem.accountId || ''
+            : matchedProduct
+            ? matchedProduct.accountId || ''
+            : '';
+          const erpSupplyType = matchedProduct ? resolveProductSupplyType(matchedProduct) : null;
+          const linkedItemId = matchedProduct?.linkedItemId || null;
+
+          const currentErpPriceRial = matchedItem
+            ? Math.round(Number(matchedItem.price || 0))
+            : matchedProduct
+            ? Math.round(Number(matchedProduct.purchaseCost || 0))
+            : 0;
+          const currentErpPriceDate =
+            latestHistoryDateByTarget.get(`${erpTargetType}:${erpTargetId}`) ||
+            (matchedItem as any)?.lastPurchaseDate ||
+            null;
+
+          const diffRial = unitPrice - currentErpPriceRial;
+          const diffPercent =
+            currentErpPriceRial > 0 ? Math.round((diffRial / currentErpPriceRial) * 1000) / 10 : null;
+
+          const isOlderThanCurrent = Boolean(
+            currentErpPriceDate &&
+              line.dateJalali &&
+              compareJalaliDates(line.dateJalali, currentErpPriceDate) === -1
+          );
+
+          const warnings: string[] = [];
+          if (erpSupplyType === 'produced') {
+            warnings.push('این محصول «تولیدی» است و قیمت خرید مستقیم روی آن اعمال نمی‌شود.');
+          }
+          if (isOlderThanCurrent) {
+            warnings.push(`تاریخ این سند (${line.dateJalali}) قدیمی‌تر از آخرین قیمت تأییدشده (${currentErpPriceDate}) است.`);
+          }
+
+          proposals.push({
+            rowKey,
+            sanadCode: v.sanadCode,
+            radifSerial: line.radifSerial,
+            samanKind,
+            erpTargetType,
+            erpTargetId,
+            erpTargetName,
+            erpAccountId,
+            erpSupplyType,
+            linkedItemId,
+            currentErpPriceRial,
+            currentErpPriceDate,
+            proposedPriceRial: unitPrice,
+            diffRial,
+            diffPercent,
+            jalaliDate: line.dateJalali,
+            sanadRef: v.refRaw,
+            counterpartyCode: cp.code,
+            counterpartyTitle: cp.title,
+            quantity: qty,
+            amountRial: line.debitRial,
+            unitRaw: line.unitRaw,
+            alreadyApproved,
+            isOlderThanCurrent,
+            warnings,
+            canAutoApproveCleanly: !alreadyApproved && warnings.length === 0,
+          });
+        }
+      }
+    }
+  }
+
+  const candidates = Array.from(candidateMap.values()).sort((a, b) => {
+    if (Boolean(a.mappedErpId) !== Boolean(b.mappedErpId)) {
+      return a.mappedErpId ? 1 : -1; // unmatched first so user sees what needs attention
+    }
+    return b.totalAmountRial - a.totalAmountRial;
+  });
+
+  proposals.sort((a, b) => {
+    if (a.alreadyApproved !== b.alreadyApproved) return a.alreadyApproved ? 1 : -1;
+    return (b.jalaliDate || '').localeCompare(a.jalaliDate || '');
+  });
+
+  const matchedCandidates = candidates.filter((c) => Boolean(c.mappedErpId)).length;
+  const alreadyApprovedCount = proposals.filter((p) => p.alreadyApproved).length;
+
+  return {
+    branchId: ctx.resolvedBranchId,
+    periodId: effectivePeriodId,
+    configuredPurchaseKols: {
+      rawMaterial: rawMatKols,
+      finishedProduct: finProdKols,
+    },
+    needsMappingSetup,
+    candidates,
+    proposals,
+    summary: {
+      totalCandidates: candidates.length,
+      matchedCandidates,
+      unmatchedCandidates: candidates.length - matchedCandidates,
+      pendingProposals: proposals.length - alreadyApprovedCount,
+      alreadyApprovedCount,
+    },
+  };
+}
+
+export async function approveSamanLedgerPrices(params: {
+  branchId: string;
+  periodId: string;
+  rowKeys: string[];
+  allowOlderPriceOverwrite?: boolean;
+  actor: AuthUserLike;
+  ipAddress?: string;
+}): Promise<SamanLedgerApprovePricesResult> {
+  const ctx = await getPrimaryAndBranchPools(params.branchId);
+  const actorName = params.actor.fullName || params.actor.username || 'admin';
+  const selectedSet = new Set((params.rowKeys || []).map((k) => String(k).trim()).filter(Boolean));
+  if (selectedSet.size === 0) {
+    return { approvedCount: 0, historyRecordedCount: 0, erpPricesUpdated: [], skipped: [] };
+  }
+
+  const workspace = await getSamanLedgerPriceWorkspace({
+    branchId: ctx.resolvedBranchId,
+    periodId: params.periodId,
+  });
+
+  const targetProposals = workspace.proposals
+    .filter((p) => selectedSet.has(p.rowKey))
+    .sort((a, b) => (a.jalaliDate || '').localeCompare(b.jalaliDate || ''));
+
+  const erpItemsMap = new Map<string, Item>();
+  const erpProductsMap = new Map<string, Product>();
+  if (ctx.pg) {
+    const colData = await loadCollectionsFromPg(
+      { id: 'saman-pricing', username: params.actor.username, role: 'admin', name: params.actor.fullName || params.actor.username },
+      ['items', 'products'],
+      ctx.resolvedBranchId
+    );
+    for (const it of (Array.isArray(colData?.collections?.items) ? colData.collections.items : []) as Item[]) {
+      erpItemsMap.set(it.id, it);
+    }
+    for (const pr of (Array.isArray(colData?.collections?.products) ? colData.collections.products : []) as Product[]) {
+      erpProductsMap.set(pr.id, pr);
+    }
+  }
+
+  const updatedItemsMap = new Map<string, Item>();
+  const updatedProductsMap = new Map<string, Product>();
+  const erpPricesUpdated: SamanLedgerApprovePricesResult['erpPricesUpdated'] = [];
+  const skipped: Array<{ rowKey: string; reason: string }> = [];
+  let approvedCount = 0;
+  let historyRecordedCount = 0;
+
+  for (const p of targetProposals) {
+    if (p.erpSupplyType === 'produced') {
+      skipped.push({ rowKey: p.rowKey, reason: 'محصول تولیدی است و قیمت خرید مستقیم روی آن اعمال نمی‌شود.' });
+      continue;
+    }
+
+    const parsedDate = p.jalaliDate ? parseSamanRadifDate(p.jalaliDate, 'jalali_slash') : null;
+    const applyCurrent = !p.isOlderThanCurrent || Boolean(params.allowOlderPriceOverwrite);
+
+    let effectiveType: 'item' | 'product' = p.erpTargetType;
+    let effectiveId = p.erpTargetId;
+    let effectiveName = p.erpTargetName;
+    let effectiveAccountId = p.erpAccountId;
+
+    if (p.erpTargetType === 'product' && p.linkedItemId && erpItemsMap.has(p.linkedItemId)) {
+      const linked = erpItemsMap.get(p.linkedItemId)!;
+      effectiveType = 'item';
+      effectiveId = linked.id;
+      effectiveName = linked.name;
+      effectiveAccountId = linked.accountId || effectiveAccountId;
+    }
+
+    if (applyCurrent) {
+      if (effectiveType === 'item') {
+        const it = updatedItemsMap.get(effectiveId) || erpItemsMap.get(effectiveId);
+        if (it) {
+          const oldPrice = Math.round(Number(it.price || 0));
+          const updatedItem: Item = { ...it, price: p.proposedPriceRial };
+          updatedItemsMap.set(effectiveId, updatedItem);
+          erpPricesUpdated.push({
+            erpTargetType: 'item',
+            erpTargetId: effectiveId,
+            erpTargetName: effectiveName,
+            oldPriceRial: oldPrice,
+            newPriceRial: p.proposedPriceRial,
+            purchaseDateJalali: p.jalaliDate,
+          });
+        }
+      } else {
+        const pr = updatedProductsMap.get(effectiveId) || erpProductsMap.get(effectiveId);
+        if (pr) {
+          const oldPrice = Math.round(Number(pr.purchaseCost || 0));
+          const updatedProduct: Product = { ...pr, purchaseCost: p.proposedPriceRial };
+          updatedProductsMap.set(effectiveId, updatedProduct);
+          erpPricesUpdated.push({
+            erpTargetType: 'product',
+            erpTargetId: effectiveId,
+            erpTargetName: effectiveName,
+            oldPriceRial: oldPrice,
+            newPriceRial: p.proposedPriceRial,
+            purchaseDateJalali: p.jalaliDate,
+          });
+        }
+      }
+    }
+
+    const itemKind = p.samanKind === 'raw_material' ? 'raw_material' : 'purchased_product';
+    const historyPeriodId = params.periodId || 'all';
+    if (ctx.pg && ctx.branchPool) {
+      const ins = await ctx.branchPool.query(
+        `INSERT INTO saman_price_history (
+           source, branch_id, period_id, staging_id, erp_target_type, erp_target_id,
+           erp_target_name, erp_account_id, item_kind, unit_price_rial,
+           purchase_date_jalali, jalali_year, jalali_month, sanad_code, radif_serial,
+           purchase_number, sanad_ref, supplier_code, supplier_name, matched_erp_supplier_id,
+           quantity, amount_rial, unit_label, applied_to_current_price, approved_by, approved_at,
+           source_status, notes
+         ) VALUES (
+           'saman', $1, $2, NULL, $3, $4,
+           $5, $6, $7, $8,
+           $9, $10, $11, $12, $13,
+           NULL, $14, $15, $16, NULL,
+           $17, $18, $19, $20, $21, NOW(),
+           'approved', $22
+         )
+         ON CONFLICT (branch_id, period_id, erp_target_type, erp_target_id, sanad_code, radif_serial)
+         DO UPDATE SET
+           unit_price_rial = EXCLUDED.unit_price_rial,
+           applied_to_current_price = saman_price_history.applied_to_current_price OR EXCLUDED.applied_to_current_price,
+           approved_by = EXCLUDED.approved_by,
+           approved_at = NOW()`,
+        [
+          ctx.resolvedBranchId,
+          historyPeriodId,
+          effectiveType,
+          effectiveId,
+          effectiveName,
+          effectiveAccountId || null,
+          itemKind,
+          p.proposedPriceRial,
+          p.jalaliDate,
+          parsedDate?.jalaliYear ?? null,
+          parsedDate?.jalaliMonth ?? null,
+          p.sanadCode,
+          p.radifSerial,
+          p.sanadRef,
+          p.counterpartyCode,
+          p.counterpartyTitle,
+          p.quantity,
+          p.amountRial,
+          p.unitRaw,
+          applyCurrent,
+          actorName,
+          applyCurrent ? 'تأیید قیمت از اسناد دائم سامان و اعمال در شناسنامه کالا' : 'ثبت در تاریخچه قیمت (سند قدیمی‌تر از قیمت جاری)',
+        ]
+      );
+      if ((ins.rowCount || 0) > 0) historyRecordedCount++;
+    } else {
+      const existsIdx = localStore.priceHistory.findIndex(
+        (h) =>
+          h.branchId === ctx.resolvedBranchId &&
+          h.periodId === historyPeriodId &&
+          h.erpTargetType === effectiveType &&
+          h.erpTargetId === effectiveId &&
+          h.sanadCode === p.sanadCode &&
+          h.radifSerial === p.radifSerial
+      );
+      const rec: SamanPriceHistoryRecord = {
+        id: existsIdx >= 0 ? localStore.priceHistory[existsIdx].id : nextLocalId(),
+        source: SAMAN_SOURCE_ID,
+        branchId: ctx.resolvedBranchId,
+        periodId: historyPeriodId,
+        erpTargetType: effectiveType,
+        erpTargetId: effectiveId,
+        erpTargetName: effectiveName,
+        erpAccountId: effectiveAccountId || null,
+        itemKind,
+        unitPriceRial: p.proposedPriceRial,
+        purchaseDateJalali: p.jalaliDate,
+        jalaliYear: parsedDate?.jalaliYear ?? null,
+        jalaliMonth: parsedDate?.jalaliMonth ?? null,
+        sanadCode: p.sanadCode,
+        radifSerial: p.radifSerial,
+        purchaseNumber: null,
+        sanadRef: p.sanadRef,
+        supplierCode: p.counterpartyCode,
+        supplierName: p.counterpartyTitle,
+        matchedErpSupplierId: null,
+        quantity: p.quantity,
+        amountRial: p.amountRial,
+        unitLabel: p.unitRaw,
+        appliedToCurrentPrice: applyCurrent,
+        approvedBy: actorName,
+        approvedAt: new Date().toISOString(),
+        sourceStatus: 'approved',
+        notes: applyCurrent ? 'تأیید قیمت از اسناد دائم سامان' : 'ثبت در تاریخچه قیمت',
+      };
+      if (existsIdx >= 0) localStore.priceHistory[existsIdx] = rec;
+      else localStore.priceHistory.push(rec);
+      historyRecordedCount++;
+    }
+
+    approvedCount++;
+  }
+
+  if (ctx.pg && (updatedItemsMap.size > 0 || updatedProductsMap.size > 0)) {
+    const recordPatches: Record<
+      string,
+      { upserts: Array<{ id: string; periodId?: string; data: Record<string, unknown> }>; deletes: string[] }
+    > = {};
+    if (updatedItemsMap.size > 0) {
+      recordPatches.items = {
+        upserts: Array.from(updatedItemsMap.values()).map((it) => ({
+          id: it.id,
+          periodId: it.periodId,
+          data: it as unknown as Record<string, unknown>,
+        })),
+        deletes: [],
+      };
+    }
+    if (updatedProductsMap.size > 0) {
+      recordPatches.products = {
+        upserts: Array.from(updatedProductsMap.values()).map((pr) => ({
+          id: pr.id,
+          periodId: pr.periodId,
+          data: pr as unknown as Record<string, unknown>,
+        })),
+        deletes: [],
+      };
+    }
+    const syncRes = await syncCollectionsDeltaToPg(
+      params.actor,
+      {},
+      {},
+      params.ipAddress,
+      recordPatches,
+      ctx.resolvedBranchId
+    );
+    if (!syncRes.ok) {
+      throw new Error(syncRes.error || 'خطا در به‌روزرسانی قیمت جاری در جداول ERP.');
+    }
+  }
+
+  await logSamanAudit({
+    branchId: ctx.resolvedBranchId,
+    periodId: params.periodId,
+    action: 'ledger_prices_approved',
+    actorUsername: params.actor.username || 'admin',
+    actorFullName: actorName,
+    status: skipped.length > 0 ? 'warning' : 'success',
+    message: `تعداد ${approvedCount} قیمت خرید از اسناد دائم سامان تأیید شد (${erpPricesUpdated.length} بروزرسانی قیمت شناسنامه کالا، ${historyRecordedCount} ثبت تاریخچه).`,
+    details: { approvedCount, erpPricesUpdatedCount: erpPricesUpdated.length, skipped },
+  });
+
+  return { approvedCount, historyRecordedCount, erpPricesUpdated, skipped };
+}
+
 
 
 

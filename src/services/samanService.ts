@@ -17,17 +17,24 @@ import type {
   SamanDiscoveredAccountSummary,
   SamanIngestBatchPayload,
   SamanKolGroupMapping,
+  SamanKolRoleKey,
+  SamanKolRoleMappingsResponse,
   SamanKolTransferPreview,
+  SamanLedgerApprovePricesResult,
   SamanLedgerDocumentDetail,
   SamanLedgerDocumentsReportResponse,
   SamanLedgerIngestPayload,
   SamanLedgerIngestSummary,
+  SamanLedgerPriceWorkspaceResponse,
   SamanMonthlyCogsPriceEntry,
   SamanPersonelReportResponse,
   SamanPriceHistoryRecord,
   SamanPriceProposal,
   SamanRefCategory,
+  SamanRefMappingsResponse,
   SamanStagingRow,
+  SamanUnifiedReportResponse,
+  SamanUnifiedReportType,
 } from '../shared/samanAccounting';
 import type { Item, Product, ProductCategory, Supplier } from '../types';
 
@@ -802,4 +809,120 @@ export async function fetchSamanPersonel(
     branchId
   );
 }
+
+// ==================== UNIFIED MAPPINGS, 7 REPORTS & LEDGER PRICING ====================
+
+export async function fetchSamanRefMappings(
+  params: { periodId?: string; includeAllPeriods?: boolean } = {},
+  branchId?: string
+): Promise<SamanRefMappingsResponse> {
+  const qs = new URLSearchParams();
+  if (params.periodId && !params.includeAllPeriods) qs.set('periodId', params.periodId);
+  if (params.includeAllPeriods) qs.set('includeAllPeriods', 'true');
+  return samanFetch<SamanRefMappingsResponse & { ok: boolean }>(
+    `/api/saman/admin/ledger/ref-mappings?${qs.toString()}`,
+    {},
+    branchId
+  );
+}
+
+export async function saveSamanRefMappingsApi(
+  rules: Array<{ patternKey: string; docCategory: SamanRefCategory; labelFa?: string | null }>,
+  branchId?: string
+): Promise<SamanRefMappingsResponse> {
+  return samanFetch<SamanRefMappingsResponse & { ok: boolean }>(
+    '/api/saman/admin/ledger/ref-mappings',
+    {
+      method: 'PUT',
+      body: JSON.stringify({ rules }),
+    },
+    branchId
+  );
+}
+
+export async function fetchSamanKolRoleMappings(
+  branchId?: string
+): Promise<SamanKolRoleMappingsResponse> {
+  return samanFetch<SamanKolRoleMappingsResponse & { ok: boolean }>(
+    '/api/saman/admin/ledger/kol-role-mappings',
+    {},
+    branchId
+  );
+}
+
+export async function saveSamanKolRoleMappingsApi(
+  mappings: Partial<Record<SamanKolRoleKey, string[]>>,
+  branchId?: string
+): Promise<SamanKolRoleMappingsResponse> {
+  return samanFetch<SamanKolRoleMappingsResponse & { ok: boolean }>(
+    '/api/saman/admin/ledger/kol-role-mappings',
+    {
+      method: 'PUT',
+      body: JSON.stringify({ mappings }),
+    },
+    branchId
+  );
+}
+
+export async function fetchSamanUnifiedReport(
+  params: {
+    reportType: SamanUnifiedReportType;
+    periodId?: string;
+    includeAllPeriods?: boolean;
+    subFilter?: string;
+    dateFrom?: string;
+    dateTo?: string;
+    search?: string;
+    limit?: number;
+  },
+  branchId?: string
+): Promise<SamanUnifiedReportResponse> {
+  const qs = new URLSearchParams();
+  qs.set('reportType', params.reportType);
+  if (params.periodId && !params.includeAllPeriods) qs.set('periodId', params.periodId);
+  if (params.includeAllPeriods) qs.set('includeAllPeriods', 'true');
+  if (params.subFilter && params.subFilter !== 'all') qs.set('subFilter', params.subFilter);
+  if (params.dateFrom) qs.set('dateFrom', params.dateFrom);
+  if (params.dateTo) qs.set('dateTo', params.dateTo);
+  if (params.search) qs.set('search', params.search);
+  if (params.limit) qs.set('limit', String(params.limit));
+  return samanFetch<SamanUnifiedReportResponse & { ok: boolean }>(
+    `/api/saman/admin/ledger/unified-report?${qs.toString()}`,
+    {},
+    branchId
+  );
+}
+
+export async function fetchSamanLedgerPriceWorkspace(
+  params: { periodId?: string; includeAllPeriods?: boolean } = {},
+  branchId?: string
+): Promise<SamanLedgerPriceWorkspaceResponse> {
+  const qs = new URLSearchParams();
+  if (params.periodId && !params.includeAllPeriods) qs.set('periodId', params.periodId);
+  if (params.includeAllPeriods) qs.set('includeAllPeriods', 'true');
+  return samanFetch<SamanLedgerPriceWorkspaceResponse & { ok: boolean }>(
+    `/api/saman/admin/ledger/price-workspace?${qs.toString()}`,
+    {},
+    branchId
+  );
+}
+
+export async function approveSamanLedgerPricesApi(
+  payload: {
+    periodId: string;
+    rowKeys: string[];
+    allowOlderPriceOverwrite?: boolean;
+  },
+  branchId?: string
+): Promise<SamanLedgerApprovePricesResult> {
+  return samanFetch<SamanLedgerApprovePricesResult & { ok: boolean }>(
+    '/api/saman/admin/ledger/approve-prices',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+    branchId
+  );
+}
+
 

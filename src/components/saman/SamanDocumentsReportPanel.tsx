@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * گزارش اسناد حسابداری سامان (فقط اسناد دائم `temporary = 0`) + مودال جزئیات ردیف‌های سند (`radif`)
+ * تفکیک اسناد بر اساس تنظیمات نگاشت اسناد (ref) اعمال می‌شود.
  */
 
 import React, { useCallback, useEffect, useState } from 'react';
@@ -14,6 +15,7 @@ import {
   FileText,
   RefreshCw,
   Search,
+  SlidersHorizontal,
   XCircle,
 } from 'lucide-react';
 import { ErpButton, KpiStrip, UnifiedModal } from '../ui/UnifiedErpUi';
@@ -33,25 +35,30 @@ import {
 interface SamanDocumentsReportPanelProps {
   activeBranchId: string;
   activePeriodId: string;
+  onOpenMappingSettings?: () => void;
 }
 
 const REF_CATEGORIES: Array<{ id: SamanRefCategory | 'all'; label: string; hint?: string }> = [
   { id: 'all', label: 'همه اسناد دائم' },
-  { id: 'sale', label: 'فروش', hint: '-ف' },
-  { id: 'purchase', label: 'خرید', hint: '-خ' },
-  { id: 'purchase_return', label: 'برگشت از خرید', hint: 'ب خ-' },
+  { id: 'purchase', label: 'اسناد خرید', hint: '-خ' },
+  { id: 'sale', label: 'اسناد فروش', hint: '-ف' },
   { id: 'sale_return', label: 'برگشت از فروش', hint: 'ب ف-' },
-  { id: 'payroll', label: 'سند حقوق', hint: 'پ_' },
-  { id: 'other', label: 'سایر اسناد' },
+  { id: 'purchase_return', label: 'برگشت از خرید', hint: 'ب خ-' },
+  { id: 'warehouse_in', label: 'ورود به انبار' },
+  { id: 'warehouse_out', label: 'خروج از انبار' },
+  { id: 'payroll', label: 'حقوق و دستمزد', hint: 'پ_' },
+  { id: 'general', label: 'سند عمومی' },
 ];
 
 const CATEGORY_BADGE_CLASS: Record<SamanRefCategory, string> = {
-  sale: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30',
   purchase: 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/30',
-  purchase_return: 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/35',
+  sale: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30',
   sale_return: 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30',
+  purchase_return: 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/35',
+  warehouse_in: 'bg-teal-500/15 text-teal-700 dark:text-teal-300 border-teal-500/30',
+  warehouse_out: 'bg-orange-500/15 text-orange-700 dark:text-orange-300 border-orange-500/30',
   payroll: 'bg-violet-500/15 text-violet-700 dark:text-violet-300 border-violet-500/30',
-  other: 'bg-slate-500/15 text-slate-700 dark:text-slate-300 border-slate-500/30',
+  general: 'bg-slate-500/15 text-slate-700 dark:text-slate-300 border-slate-500/30',
 };
 
 function formatRial(value: number | null | undefined): string {
@@ -83,6 +90,7 @@ function downloadCsv(filename: string, headers: string[], rows: Array<Array<stri
 export const SamanDocumentsReportPanel: React.FC<SamanDocumentsReportPanelProps> = ({
   activeBranchId,
   activePeriodId,
+  onOpenMappingSettings,
 }) => {
   const feedback = useErpFeedback();
   const [loading, setLoading] = useState(false);
@@ -174,13 +182,14 @@ export const SamanDocumentsReportPanel: React.FC<SamanDocumentsReportPanelProps>
 
   const counts = data?.counts;
   const docs = data?.documents || [];
+  const sampleUnmappedRefs = data?.diagnostics?.sampleUnmappedRefs || [];
 
   return (
     <div className="space-y-4">
       <KpiStrip
         items={[
           {
-            label: 'اسناد دائم منتقل‌شده',
+            label: 'همه اسناد دائم منتقل‌شده',
             value: toPersianDigits(String(counts?.totalPermanent ?? 0)),
             sublabel: counts?.temporaryHiddenCount
               ? `${toPersianDigits(String(counts.temporaryHiddenCount))} سند موقت مخفی`
@@ -212,13 +221,19 @@ export const SamanDocumentsReportPanel: React.FC<SamanDocumentsReportPanelProps>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h3 className="text-sm font-black text-slate-900 dark:text-slate-100">
-              تفکیک اسناد حسابداری سامان بر اساس مرجع (ref)
+              گزارش همه اسناد دائم و تفکیک بر اساس تنظیمات نگاشت (ref)
             </h3>
             <p className="text-[11px] text-slate-500 mt-0.5">
-              فقط اسناد دائم نمایش داده می‌شوند · تاریخ هر سند از اولین ردیف مرتبط در جدول radif استخراج شده است · برای مشاهده ردیف‌های سند کلیک کنید.
+              در تب «همه اسناد دائم» تمامی اسناد دائم بدون محدودیت مرجع نمایش داده می‌شوند · اسناد بدون مرجع به‌صورت خودکار در «سند عمومی» قرار می‌گیرند · برای مشاهده ردیف‌های سند کلیک کنید.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            {onOpenMappingSettings && (
+              <ErpButton variant="secondary" size="sm" onClick={onOpenMappingSettings}>
+                <SlidersHorizontal className="w-3.5 h-3.5" />
+                تنظیمات نگاشت اسناد
+              </ErpButton>
+            )}
             <div className="inline-flex rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden text-[11px] font-bold">
               <button
                 type="button"
@@ -299,17 +314,25 @@ export const SamanDocumentsReportPanel: React.FC<SamanDocumentsReportPanelProps>
           </div>
         )}
 
-        {refCategory === 'sale' &&
-          (counts?.byCategory?.sale ?? 0) === 0 &&
-          data?.diagnostics?.sampleOtherRefs &&
-          data.diagnostics.sampleOtherRefs.length > 0 && (
-            <div className="p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/50 text-[11px] text-slate-600 dark:text-slate-300">
-              نمونه مقادیر <span className="font-mono font-bold">sanad.ref</span> موجود در دسته «سایر اسناد»:{' '}
+        {sampleUnmappedRefs.length > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/50 text-[11px] text-slate-600 dark:text-slate-300">
+            <div>
+              نمونه مقادیر <span className="font-mono font-bold">sanad.ref</span> نگاشت‌نشده (در دسته «سند عمومی»):{' '}
               <span className="font-mono" dir="ltr">
-                {data.diagnostics.sampleOtherRefs.join(' , ')}
+                {sampleUnmappedRefs.join(' , ')}
               </span>
             </div>
-          )}
+            {onOpenMappingSettings && (
+              <button
+                type="button"
+                onClick={onOpenMappingSettings}
+                className="text-emerald-700 dark:text-emerald-400 font-bold hover:underline cursor-pointer shrink-0"
+              >
+                نگاشت دسته‌ای این مراجع ←
+              </button>
+            )}
+          </div>
+        )}
 
         <div className="flex flex-wrap gap-1.5">
           {REF_CATEGORIES.map((cat) => {
@@ -321,7 +344,7 @@ export const SamanDocumentsReportPanel: React.FC<SamanDocumentsReportPanelProps>
                 key={cat.id}
                 type="button"
                 onClick={() => setRefCategory(cat.id)}
-                className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-colors flex items-center gap-1.5 ${
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-colors flex items-center gap-1.5 cursor-pointer ${
                   active
                     ? 'bg-emerald-600 text-white border-emerald-600 shadow-sm'
                     : 'bg-slate-50 dark:bg-slate-800/70 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
@@ -362,7 +385,7 @@ export const SamanDocumentsReportPanel: React.FC<SamanDocumentsReportPanelProps>
             dir="ltr"
             value={dateFrom}
             onChange={(e) => setDateFrom(e.target.value)}
-            placeholder="از تاریخ (1404/01/01)"
+            placeholder="از تاریخ (1405/01/01)"
             className="px-3 py-2 text-xs font-mono text-left rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
           />
           <input
@@ -370,7 +393,7 @@ export const SamanDocumentsReportPanel: React.FC<SamanDocumentsReportPanelProps>
             dir="ltr"
             value={dateTo}
             onChange={(e) => setDateTo(e.target.value)}
-            placeholder="تا تاریخ (1404/12/29)"
+            placeholder="تا تاریخ (1405/12/29)"
             className="px-3 py-2 text-xs font-mono text-left rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
           />
           <select
@@ -413,7 +436,7 @@ export const SamanDocumentsReportPanel: React.FC<SamanDocumentsReportPanelProps>
               ) : docs.length === 0 ? (
                 <tr>
                   <td colSpan={10} className="py-10 text-center text-slate-400">
-                    سند دائمی با این فیلتر یافت نشد. مطمئن شوید ویندوز سرویس سامان نسخه جدید همگام‌سازی جداول را اجرا کرده است.
+                    سند دائمی با این فیلتر یافت نشد. پس از همگام‌سازی جداول خام از سرویس ویندوزی نسخه ۱.۴.۰، اسناد اینجا نمایش داده می‌شوند.
                   </td>
                 </tr>
               ) : (
@@ -484,7 +507,7 @@ export const SamanDocumentsReportPanel: React.FC<SamanDocumentsReportPanelProps>
                           e.stopPropagation();
                           void handleOpenDocument(doc.sanadCode);
                         }}
-                        className="p-1.5 rounded-lg text-slate-500 hover:text-emerald-600 hover:bg-emerald-500/10"
+                        className="p-1.5 rounded-lg text-slate-500 hover:text-emerald-600 hover:bg-emerald-500/10 cursor-pointer"
                         title="مشاهده ردیف‌های سند"
                       >
                         <Eye className="w-4 h-4" />

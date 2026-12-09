@@ -27,7 +27,7 @@ import { loadEncryptedSamanSecrets } from './dpapi.mjs';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const AGENT_VERSION = '1.3.2';
+const AGENT_VERSION = '1.4.0';
 const UPDATABLE_FILES = ['agent.mjs', 'dpapi.mjs', 'setup.mjs', 'saman-reader.ps1', 'secret-dpapi.ps1'];
 const CONFIG_PATH = path.join(__dirname, 'config.json');
 const LOG_DIR = path.join(__dirname, 'logs');
@@ -343,10 +343,13 @@ async function performSelfUpdate(cfg, apiKey, force = false) {
       fs.renameSync(tmpPath, target);
     }
 
+    // Reset local sync checkpoint so the restarted agent cleanly re-syncs all 6 raw tables after upgrade
+    saveLocalState({ lastLedgerRadifSerial: '', lastSyncAt: null });
+
     await sendHeartbeat(cfg, apiKey, {
       agentBuildHash: bundle.buildHash,
       lastUpdateStatus: 'restarting',
-      lastUpdateMessage: `نسخه v${bundle.version} (#${bundle.buildHash}) با تأیید SHA-256 نصب شد؛ در حال راه‌اندازی مجدد.`,
+      lastUpdateMessage: `نسخه v${bundle.version} (#${bundle.buildHash}) با تأیید SHA-256 نصب شد؛ در حال راه‌اندازی مجدد و همگام‌سازی کامل.`,
       ackCommand: true,
     }).catch(() => {});
 
@@ -396,90 +399,22 @@ async function runSyncCycle(cfg, apiKey) {
     return { ok: true, skipped: true };
   }
 
+  // ==================== UNIFIED FULL LEDGER SYNC (kol, moin, tafsili, personel, sanad, radif) ====================
   const localState = loadLocalState();
-  let lastSerial = localState.lastRadifSerial || '';
-  try {
-    const cpRes = await apiRequest(cfg, apiKey, 'GET', '/api/saman/agent/checkpoints');
-    if (cpRes && cpRes.ok !== false && Array.isArray(cpRes.checkpoints)) {
-      const cp = cpRes.checkpoints.find((c) => c.entityType === 'all');
-      if (cp && cp.lastRadifSerial) {
-        lastSerial = String(cp.lastRadifSerial);
-      } else {
-        // Server checkpoint was cleared/reset -> restart cleanly from beginning
-        if (lastSerial) {
-          writeLog('INFO', 'Checkpoint در سمت سرور بازنشانی شده است؛ استخراج مجدد از ابتدای فایل .sda آغاز می‌شود.');
-        }
-        lastSerial = '';
-        saveLocalState({ lastRadifSerial: '', lastSyncAt: localState.lastSyncAt || null });
-      }
-    }
-  } catch {
-    // fallback to local checkpoint only on transient network error
-  }
-
-  let batchesSent = 0;
-  let hasMore = true;
-
-  while (hasMore && batchesSent < 250) {
-    const exported = invokeSdaReader(cfg, 'export', lastSerial);
-    if (!exported.ok) {
-      writeLog('WARN', `خطا هنگام استخراج بسته از .sda: ${exported.error}`);
-      await sendHeartbeat(cfg, apiKey, { driverInfo, lastError: exported.error }).catch(() => {});
-      return { ok: false, retryable: exported.errorCode === 'FILE_LOCKED' };
-    }
-
-    const radif = Array.isArray(exported.radif) ? exported.radif : [];
-    const sanad = Array.isArray(exported.sanad) ? exported.sanad : [];
-    if (radif.length === 0) {
-      hasMore = false;
-      break;
-    }
-
-    const batchId = `smn-${Date.now()}-${batchesSent + 1}`;
-    const ingestPayload = {
-      batchId,
-      dateFormatHint: serverAgent.dateFormatHint || cfg.dateFormatHint || 'auto',
-      sanad,
-      radif,
-      tafsili: Array.isArray(exported.tafsili) ? exported.tafsili : [],
-      inventory: Array.isArray(exported.inventory) ? exported.inventory : [],
-      units: Array.isArray(exported.units) ? exported.units : [],
-      checkpoint: {
-        entityType: 'all',
-        lastRadifSerial: exported.lastRadifSerial || lastSerial,
-      },
-    };
-
-    const res = await apiRequest(cfg, apiKey, 'POST', '/api/saman/agent/ingest', ingestPayload);
-    const nextSerial = exported.lastRadifSerial || lastSerial;
-    if (nextSerial === lastSerial && exported.hasMore) {
-      writeLog('WARN', `توقف حلقه برای جلوگیری از تکرار (lastRadifSerial بدون تغییر ماند: ${lastSerial}).`);
-      hasMore = false;
-    } else {
-      hasMore = Boolean(exported.hasMore);
-    }
-    lastSerial = nextSerial;
-    saveLocalState({ lastRadifSerial: lastSerial, lastSyncAt: new Date().toISOString() });
-    batchesSent++;
-
-    const s = res.summary || {};
-    writeLog(
-      'INFO',
-      `بسته ${batchId} ارسال شد (${radif.length} ردیف -> مواد اولیه: ${s.rawMaterialPurchases || 0}، محصول آماده: ${s.finishedProductPurchases || 0}، هزینه: ${s.expensesCount || 0} | جدید: ${s.insertedNew || 0}، ویرایش: ${s.updatedExisting || 0}، خارج از بازه تاریخ: ${s.outOfPeriodSkipped || 0}، ردشده ref: ${s.ignoredByPurchaseRef || 0}).`
-    );
-  }
-
-  // ==================== FULL LEDGER SYNC (kol, moin, tafsili, personel, sanad, radif) ====================
   const syncStartDate = serverAgent.syncStartDate || serverAgent.periodStartDate || '';
   let lastLedgerSerial = localState.lastLedgerRadifSerial || '';
   try {
-    const cpRes2 = await apiRequest(cfg, apiKey, 'GET', '/api/saman/agent/checkpoints');
-    if (cpRes2 && cpRes2.ok !== false && Array.isArray(cpRes2.checkpoints)) {
-      const lcp = cpRes2.checkpoints.find((c) => c.entityType === 'ledger_radif');
+    const cpRes = await apiRequest(cfg, apiKey, 'GET', '/api/saman/agent/checkpoints');
+    if (cpRes && cpRes.ok !== false && Array.isArray(cpRes.checkpoints)) {
+      const lcp = cpRes.checkpoints.find((c) => c.entityType === 'ledger_radif');
       if (lcp && lcp.lastRadifSerial) {
         lastLedgerSerial = String(lcp.lastRadifSerial);
       } else {
+        if (lastLedgerSerial) {
+          writeLog('INFO', 'Checkpoint جداول خام در سمت سرور بازنشانی شده است؛ ارسال مجدد کامل ۶ جدول سامان آغاز می‌شود.');
+        }
         lastLedgerSerial = '';
+        saveLocalState({ lastLedgerRadifSerial: '', lastSyncAt: localState.lastSyncAt || null });
       }
     }
   } catch {
@@ -496,7 +431,8 @@ async function runSyncCycle(cfg, apiKey) {
     });
     if (!ledgerExport.ok) {
       writeLog('WARN', `خطا هنگام استخراج جداول کامل حسابداری از .sda: ${ledgerExport.error}`);
-      break;
+      await sendHeartbeat(cfg, apiKey, { driverInfo, lastError: ledgerExport.error }).catch(() => {});
+      return { ok: false, retryable: ledgerExport.errorCode === 'FILE_LOCKED' };
     }
     if (Array.isArray(ledgerExport.refReadErrors) && ledgerExport.refReadErrors.length > 0) {
       writeLog('WARN', `هشدار خواندن جداول پایه سامان: ${ledgerExport.refReadErrors.join(' | ')}`);
@@ -544,10 +480,7 @@ async function runSyncCycle(cfg, apiKey) {
       ledgerHasMore = Boolean(ledgerExport.hasMore);
     }
     lastLedgerSerial = nextLedgerSerial;
-    const curState = loadLocalState();
     saveLocalState({
-      ...curState,
-      lastRadifSerial: lastSerial,
       lastLedgerRadifSerial: lastLedgerSerial,
       lastSyncAt: new Date().toISOString(),
     });
@@ -560,7 +493,7 @@ async function runSyncCycle(cfg, apiKey) {
     );
   }
 
-  return { ok: true, batchesSent, ledgerBatchesSent };
+  return { ok: true, batchesSent: ledgerBatchesSent, ledgerBatchesSent };
 }
 
 function acquireInstanceLock() {

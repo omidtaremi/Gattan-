@@ -868,23 +868,38 @@ export interface SamanDashboardSummary {
 // ============================================================================
 
 export type SamanRefCategory =
-  | 'sale'
   | 'purchase'
-  | 'purchase_return'
-  | 'payroll'
+  | 'sale'
   | 'sale_return'
-  | 'other';
+  | 'purchase_return'
+  | 'warehouse_in'
+  | 'warehouse_out'
+  | 'payroll'
+  | 'general';
+
+export const SAMAN_REF_CATEGORIES: readonly SamanRefCategory[] = [
+  'purchase',
+  'sale',
+  'sale_return',
+  'purchase_return',
+  'warehouse_in',
+  'warehouse_out',
+  'payroll',
+  'general',
+] as const;
 
 export const SAMAN_REF_CATEGORY_META: Record<
   SamanRefCategory,
   { labelFa: string; shortFa: string; markerHint: string }
 > = {
-  sale: { labelFa: 'فروش', shortFa: 'فروش', markerHint: '-ف + عدد' },
-  purchase: { labelFa: 'خرید', shortFa: 'خرید', markerHint: '-خ + عدد' },
-  purchase_return: { labelFa: 'برگشت از خرید', shortFa: 'برگشت خرید', markerHint: 'ب خ- + عدد' },
-  payroll: { labelFa: 'سند حقوق', shortFa: 'سند حقوق', markerHint: 'پ_ + عدد' },
+  purchase: { labelFa: 'اسناد خرید', shortFa: 'خرید', markerHint: '-خ + عدد' },
+  sale: { labelFa: 'اسناد فروش', shortFa: 'فروش', markerHint: '-ف + عدد' },
   sale_return: { labelFa: 'برگشت از فروش', shortFa: 'برگشت فروش', markerHint: 'ب ف- + عدد' },
-  other: { labelFa: 'سایر اسناد', shortFa: 'سایر', markerHint: 'سایر مراجع' },
+  purchase_return: { labelFa: 'برگشت از خرید', shortFa: 'برگشت خرید', markerHint: 'ب خ- + عدد' },
+  warehouse_in: { labelFa: 'ورود به انبار', shortFa: 'ورود انبار', markerHint: 'قابل نگاشت' },
+  warehouse_out: { labelFa: 'خروج از انبار', shortFa: 'خروج انبار', markerHint: 'قابل نگاشت' },
+  payroll: { labelFa: 'حقوق و دستمزد', shortFa: 'حقوق', markerHint: 'پ_ + عدد' },
+  general: { labelFa: 'سند عمومی', shortFa: 'عمومی', markerHint: 'مرجع خالی / نگاشت‌نشده' },
 };
 
 export interface SamanClassifiedRef {
@@ -892,38 +907,98 @@ export interface SamanClassifiedRef {
   categoryLabelFa: string;
   refNumber: string | null;
   rawRef: string;
+  patternKey: string;
+  matchedBy: 'user_rule' | 'empty_default' | 'builtin_default' | 'unmapped_default';
 }
 
+export const SAMAN_EMPTY_REF_PATTERN_KEY = '__EMPTY__' as const;
+
 /**
- * Classifies `sanad.ref` into the 5 explicit Saman document categories (+ `other`):
- * - `ب خ-` + number => برگشت از خرید (`purchase_return`)
- * - `ب ف-` + number => برگشت از فروش (`sale_return`)
- * - `پ_` + number   => سند حقوق (`payroll`)
- * - `-ف` + number   => فروش (`sale`)
- * - `-خ` + number   => خرید (`purchase`)
- *
- * Handles both LTR and RTL character storage orders, Arabic/Persian digits, ZWNJ, and bidi marks.
- * Compound markers (`ب خ-`, `ب ف-`) are checked strictly BEFORE single-letter markers (`-خ`, `-ف`).
+ * Normalizes a raw `sanad.ref` into a stable batch-mapping pattern key so that all refs
+ * sharing the same prefix/suffix structure collapse into one row for user mapping.
+ * Examples:
+ *   "-خ44398"   -> "-خ#"
+ *   "-ف921"     -> "-ف#"
+ *   "ب ف-104"   -> "ب ف-#"
+ *   "ب خ-88"    -> "ب خ-#"
+ *   "پ_140501"  -> "پ_#"
+ *   "921-ف"     -> "#-ف"
+ *   ""          -> "__EMPTY__"
  */
-export function classifySamanSanadRef(rawRef: unknown): SamanClassifiedRef {
+export function extractSamanRefPatternKey(rawRef: unknown): string {
   const cleaned = normalizeSamanText(
     typeof rawRef === 'string' ? rawRef.normalize('NFKC') : rawRef
   )
     .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '')
     .trim();
 
-  if (!cleaned) {
+  if (!cleaned) return SAMAN_EMPTY_REF_PATTERN_KEY;
+
+  // Normalize dashes/minus characters to standard ASCII `-`
+  const normDash = cleaned
+    .replace(/[‐‑–—−]/g, '-')
+    .replace(/\s*-\s*/g, '-')
+    .replace(/\s*_\s*/g, '_')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  // Replace contiguous digit sequences with `#`
+  const pattern = normDash.replace(/\d+/g, '#');
+  return pattern || SAMAN_EMPTY_REF_PATTERN_KEY;
+}
+
+function extractFirstNumberFromRef(cleaned: string): string | null {
+  const m = cleaned.match(/(\d+)/);
+  return m ? m[1] : null;
+}
+
+/**
+ * Classifies `sanad.ref` using user-configured batch pattern rules first, then built-in
+ * Saman defaults (`ب خ-`, `ب ف-`, `پ_`, `-ف`, `-خ`), and falls back cleanly to `'general'`
+ * («سند عمومی») whenever `ref` is empty or unmapped.
+ */
+export function classifySamanSanadRefWithRules(
+  rawRef: unknown,
+  rulesMap?: Map<string, SamanRefCategory> | Record<string, SamanRefCategory> | null
+): SamanClassifiedRef {
+  const cleaned = normalizeSamanText(
+    typeof rawRef === 'string' ? rawRef.normalize('NFKC') : rawRef
+  )
+    .replace(/[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g, '')
+    .trim();
+
+  const patternKey = extractSamanRefPatternKey(cleaned);
+
+  if (!cleaned || patternKey === SAMAN_EMPTY_REF_PATTERN_KEY) {
     return {
-      category: 'other',
-      categoryLabelFa: SAMAN_REF_CATEGORY_META.other.labelFa,
+      category: 'general',
+      categoryLabelFa: SAMAN_REF_CATEGORY_META.general.labelFa,
       refNumber: null,
       rawRef: '',
+      patternKey: SAMAN_EMPTY_REF_PATTERN_KEY,
+      matchedBy: 'empty_default',
     };
+  }
+
+  // 1. User-configured mapping rule takes absolute priority
+  if (rulesMap) {
+    const userCat =
+      rulesMap instanceof Map ? rulesMap.get(patternKey) : rulesMap[patternKey];
+    if (userCat && SAMAN_REF_CATEGORY_META[userCat]) {
+      return {
+        category: userCat,
+        categoryLabelFa: SAMAN_REF_CATEGORY_META[userCat].labelFa,
+        refNumber: extractFirstNumberFromRef(cleaned),
+        rawRef: cleaned,
+        patternKey,
+        matchedBy: 'user_rule',
+      };
+    }
   }
 
   const dash = '[-‐‑–—−ـ_/]';
 
-  // 1. برگشت از خرید: `ب خ-123`, `ب خ - 123`, `123-ب خ`, `-ب خ123`
+  // 2. Built-in defaults (compound markers checked strictly before single-letter markers)
   const prLead = cleaned.match(new RegExp(`(?:^|\\s|${dash})ب\\s*خ\\s*${dash}\\s*(\\d+)`));
   if (prLead) {
     return {
@@ -931,6 +1006,8 @@ export function classifySamanSanadRef(rawRef: unknown): SamanClassifiedRef {
       categoryLabelFa: SAMAN_REF_CATEGORY_META.purchase_return.labelFa,
       refNumber: prLead[1] || null,
       rawRef: cleaned,
+      patternKey,
+      matchedBy: 'builtin_default',
     };
   }
   const prTrail = cleaned.match(new RegExp(`(\\d+)\\s*${dash}\\s*ب\\s*خ(?:$|\\s|${dash})`));
@@ -940,10 +1017,11 @@ export function classifySamanSanadRef(rawRef: unknown): SamanClassifiedRef {
       categoryLabelFa: SAMAN_REF_CATEGORY_META.purchase_return.labelFa,
       refNumber: prTrail[1] || null,
       rawRef: cleaned,
+      patternKey,
+      matchedBy: 'builtin_default',
     };
   }
 
-  // 2. برگشت از فروش: `ب ف-123`, `ب ف - 123`, `123-ب ف`, `-ب ف123`
   const srLead = cleaned.match(new RegExp(`(?:^|\\s|${dash})ب\\s*ف\\s*${dash}\\s*(\\d+)`));
   if (srLead) {
     return {
@@ -951,6 +1029,8 @@ export function classifySamanSanadRef(rawRef: unknown): SamanClassifiedRef {
       categoryLabelFa: SAMAN_REF_CATEGORY_META.sale_return.labelFa,
       refNumber: srLead[1] || null,
       rawRef: cleaned,
+      patternKey,
+      matchedBy: 'builtin_default',
     };
   }
   const srTrail = cleaned.match(new RegExp(`(\\d+)\\s*${dash}\\s*ب\\s*ف(?:$|\\s|${dash})`));
@@ -960,10 +1040,11 @@ export function classifySamanSanadRef(rawRef: unknown): SamanClassifiedRef {
       categoryLabelFa: SAMAN_REF_CATEGORY_META.sale_return.labelFa,
       refNumber: srTrail[1] || null,
       rawRef: cleaned,
+      patternKey,
+      matchedBy: 'builtin_default',
     };
   }
 
-  // 3. سند حقوق: `پ_123`, `123_پ`, `_پ123`
   const payLead = cleaned.match(/(?:^|\s|_)پ\s*_\s*(\d+)/);
   if (payLead) {
     return {
@@ -971,6 +1052,8 @@ export function classifySamanSanadRef(rawRef: unknown): SamanClassifiedRef {
       categoryLabelFa: SAMAN_REF_CATEGORY_META.payroll.labelFa,
       refNumber: payLead[1] || null,
       rawRef: cleaned,
+      patternKey,
+      matchedBy: 'builtin_default',
     };
   }
   const payTrail = cleaned.match(/(\d+)\s*_\s*پ(?:$|\s|_)/);
@@ -980,11 +1063,11 @@ export function classifySamanSanadRef(rawRef: unknown): SamanClassifiedRef {
       categoryLabelFa: SAMAN_REF_CATEGORY_META.payroll.labelFa,
       refNumber: payTrail[1] || null,
       rawRef: cleaned,
+      patternKey,
+      matchedBy: 'builtin_default',
     };
   }
 
-  // 4. فروش: `-ف123`, `-ف-123`, `ف-123`, `123-ف`, `123ف-`, `-ف 123`, `1404-ف123`, `ف123`
-  // (Compound `ب ف` has already been handled strictly above)
   const saleLead = cleaned.match(new RegExp(`(?:${dash}\\s*ف\\s*${dash}?|ف\\s*${dash})\\s*(\\d+)`));
   if (saleLead) {
     return {
@@ -992,6 +1075,8 @@ export function classifySamanSanadRef(rawRef: unknown): SamanClassifiedRef {
       categoryLabelFa: SAMAN_REF_CATEGORY_META.sale.labelFa,
       refNumber: saleLead[1] || null,
       rawRef: cleaned,
+      patternKey,
+      matchedBy: 'builtin_default',
     };
   }
   const saleTrail = cleaned.match(new RegExp(`(\\d+)\\s*(?:${dash}\\s*ف|ف\\s*${dash})(?:$|\\s|${dash}|\\D)`));
@@ -1001,6 +1086,8 @@ export function classifySamanSanadRef(rawRef: unknown): SamanClassifiedRef {
       categoryLabelFa: SAMAN_REF_CATEGORY_META.sale.labelFa,
       refNumber: saleTrail[1] || null,
       rawRef: cleaned,
+      patternKey,
+      matchedBy: 'builtin_default',
     };
   }
   const saleCompact = cleaned.match(/^ف\s*(\d+)$/) || cleaned.match(/^(\d+)\s*ف$/);
@@ -1010,11 +1097,11 @@ export function classifySamanSanadRef(rawRef: unknown): SamanClassifiedRef {
       categoryLabelFa: SAMAN_REF_CATEGORY_META.sale.labelFa,
       refNumber: saleCompact[1] || null,
       rawRef: cleaned,
+      patternKey,
+      matchedBy: 'builtin_default',
     };
   }
 
-  // 5. خرید: `-خ123`, `-خ-123`, `خ-123`, `123-خ`, `123خ-`, `خ123`
-  // (Compound `ب خ` has already been handled strictly above)
   const purLead = cleaned.match(new RegExp(`(?:${dash}\\s*خ\\s*${dash}?|خ\\s*${dash})\\s*(\\d+)`));
   if (purLead) {
     return {
@@ -1022,6 +1109,8 @@ export function classifySamanSanadRef(rawRef: unknown): SamanClassifiedRef {
       categoryLabelFa: SAMAN_REF_CATEGORY_META.purchase.labelFa,
       refNumber: purLead[1] || null,
       rawRef: cleaned,
+      patternKey,
+      matchedBy: 'builtin_default',
     };
   }
   const purTrail = cleaned.match(new RegExp(`(\\d+)\\s*(?:${dash}\\s*خ|خ\\s*${dash})(?:$|\\s|${dash}|\\D)`));
@@ -1031,6 +1120,8 @@ export function classifySamanSanadRef(rawRef: unknown): SamanClassifiedRef {
       categoryLabelFa: SAMAN_REF_CATEGORY_META.purchase.labelFa,
       refNumber: purTrail[1] || null,
       rawRef: cleaned,
+      patternKey,
+      matchedBy: 'builtin_default',
     };
   }
   const purCompact = cleaned.match(/^خ\s*(\d+)$/) || cleaned.match(/^(\d+)\s*خ$/);
@@ -1040,15 +1131,23 @@ export function classifySamanSanadRef(rawRef: unknown): SamanClassifiedRef {
       categoryLabelFa: SAMAN_REF_CATEGORY_META.purchase.labelFa,
       refNumber: purCompact[1] || null,
       rawRef: cleaned,
+      patternKey,
+      matchedBy: 'builtin_default',
     };
   }
 
   return {
-    category: 'other',
-    categoryLabelFa: SAMAN_REF_CATEGORY_META.other.labelFa,
-    refNumber: null,
+    category: 'general',
+    categoryLabelFa: SAMAN_REF_CATEGORY_META.general.labelFa,
+    refNumber: extractFirstNumberFromRef(cleaned),
     rawRef: cleaned,
+    patternKey,
+    matchedBy: 'unmapped_default',
   };
+}
+
+export function classifySamanSanadRef(rawRef: unknown): SamanClassifiedRef {
+  return classifySamanSanadRefWithRules(rawRef, null);
 }
 
 export interface SamanRawKolRow {
@@ -1290,6 +1389,7 @@ export interface SamanLedgerDocumentSummary {
   docDateJalali: string | null;
   docDateRaw: string | null;
   refRaw: string | null;
+  refPatternKey?: string;
   refCategory: SamanRefCategory;
   refCategoryLabelFa: string;
   refNumber: string | null;
@@ -1310,13 +1410,12 @@ export interface SamanLedgerDocumentDetail extends SamanLedgerDocumentSummary {
 }
 
 export interface SamanLedgerDocumentsDiagnostics {
-  sourceTable: 'saman_raw_sanad' | 'saman_staging_fallback';
+  sourceTable: 'saman_raw_sanad';
   rawSanadCountInPeriod: number;
   rawSanadCountInBranch: number;
   otherPeriodsCount: number;
-  stagingFallbackCount: number;
   temporaryByCategory?: Record<SamanRefCategory, number>;
-  sampleOtherRefs?: string[];
+  sampleUnmappedRefs?: string[];
   hintFa?: string | null;
 }
 
@@ -1397,7 +1496,7 @@ export interface SamanAccountTreeKolNode {
 }
 
 export interface SamanAccountTreeDiagnostics {
-  sourceTable: 'saman_raw_tafsili' | 'saman_staging_fallback';
+  sourceTable: 'saman_raw_tafsili';
   rawKolCount: number;
   rawMoinCount: number;
   rawTafsiliTotal: number;
@@ -1586,4 +1685,266 @@ export function buildSamanAccountTree(params: {
     },
   };
 }
+
+// ============================================================================
+// UNIFIED SAMAN MAPPING, FINANCIAL REPORTS & LEDGER PRICE WORKSPACE
+// ============================================================================
+
+export type SamanKolRoleKey =
+  | 'purchase_raw_material'
+  | 'purchase_finished_product'
+  | 'expense_payroll'
+  | 'expense_other'
+  | 'supplier'
+  | 'customer'
+  | 'sales_revenue'
+  | 'bank'
+  | 'cash';
+
+export const SAMAN_KOL_ROLE_KEYS: readonly SamanKolRoleKey[] = [
+  'purchase_raw_material',
+  'purchase_finished_product',
+  'expense_payroll',
+  'expense_other',
+  'supplier',
+  'customer',
+  'sales_revenue',
+  'bank',
+  'cash',
+] as const;
+
+export const SAMAN_KOL_ROLE_META: Record<
+  SamanKolRoleKey,
+  { labelFa: string; groupFa: string; descriptionFa: string }
+> = {
+  purchase_raw_material: {
+    labelFa: 'خرید مستقیم — مواد اولیه',
+    groupFa: 'خرید مستقیم',
+    descriptionFa: 'سرفصل‌های کل خرید مواد اولیه (برای گزارش خرید و بروزرسانی قیمت مواد اولیه)',
+  },
+  purchase_finished_product: {
+    labelFa: 'خرید مستقیم — محصول نهایی',
+    groupFa: 'خرید مستقیم',
+    descriptionFa: 'سرفصل‌های کل خرید کالای آماده/محصول نهایی (برای گزارش خرید و بروزرسانی قیمت محصول)',
+  },
+  expense_payroll: {
+    labelFa: 'هزینه‌ها — حقوق و دستمزد',
+    groupFa: 'هزینه‌ها',
+    descriptionFa: 'سرفصل‌های کل هزینه حقوق، مزایا، بیمه و دستمزد',
+  },
+  expense_other: {
+    labelFa: 'هزینه‌ها — سایر هزینه‌ها',
+    groupFa: 'هزینه‌ها',
+    descriptionFa: 'سرفصل‌های کل هزینه‌های عملیاتی، اداری، اجاره، حمل و سایر هزینه‌ها',
+  },
+  supplier: {
+    labelFa: 'تأمین‌کنندگان',
+    groupFa: 'طرف‌حساب‌ها',
+    descriptionFa: 'حساب‌های پرداختنی و تأمین‌کنندگان (به‌عنوان طرف مقابل خرید و گزارش تأمین‌کنندگان)',
+  },
+  customer: {
+    labelFa: 'مشتریان',
+    groupFa: 'طرف‌حساب‌ها',
+    descriptionFa: 'حساب‌های دریافتنی و مشتریان (به‌عنوان طرف مقابل فروش و گزارش مشتریان)',
+  },
+  sales_revenue: {
+    labelFa: 'فروش و درآمد',
+    groupFa: 'فروش',
+    descriptionFa: 'سرفصل‌های کل درآمد فروش کالا و خدمات',
+  },
+  bank: {
+    labelFa: 'بانک (دریافت و پرداخت)',
+    groupFa: 'خزانه‌داری',
+    descriptionFa: 'سرفصل‌های کل حساب‌های بانکی (بدهکار = دریافت، بستانکار = پرداخت)',
+  },
+  cash: {
+    labelFa: 'صندوق (دریافت و پرداخت)',
+    groupFa: 'خزانه‌داری',
+    descriptionFa: 'سرفصل‌های کل صندوق و تنخواه (بدهکار = دریافت، بستانکار = پرداخت)',
+  },
+};
+
+export interface SamanRefMappingRule {
+  patternKey: string;
+  docCategory: SamanRefCategory;
+  labelFa?: string | null;
+  updatedBy?: string | null;
+  updatedAt?: string | null;
+}
+
+export interface SamanDiscoveredRefPattern {
+  patternKey: string;
+  docCount: number;
+  sampleRefs: string[];
+  effectiveCategory: SamanRefCategory;
+  configuredCategory: SamanRefCategory | null;
+  isConfigured: boolean;
+}
+
+export interface SamanRefMappingsResponse {
+  branchId: string;
+  periodId: string;
+  rules: SamanRefMappingRule[];
+  discoveredPatterns: SamanDiscoveredRefPattern[];
+}
+
+export interface SamanAvailableKolOption {
+  kolCode: string;
+  title: string;
+  goroohCode: string | null;
+}
+
+export interface SamanKolRoleMappingsResponse {
+  branchId: string;
+  mappings: Record<SamanKolRoleKey, string[]>;
+  availableKols: SamanAvailableKolOption[];
+}
+
+export type SamanUnifiedReportType =
+  | 'purchases'
+  | 'sales'
+  | 'expenses'
+  | 'suppliers'
+  | 'customers'
+  | 'bank'
+  | 'cash';
+
+export interface SamanUnifiedReportRow {
+  radifSerial: string;
+  sanadCode: string;
+  sanadNumber: string | null;
+  dateJalali: string | null;
+  refRaw: string | null;
+  refCategory: SamanRefCategory;
+  refCategoryLabelFa: string;
+  roleKey: SamanKolRoleKey;
+  subCategoryFa: string;
+  kolCode: string | null;
+  moinCode: string | null;
+  accountCode: string;
+  accountTitle: string;
+  counterpartyCode: string | null;
+  counterpartyTitle: string | null;
+  counterpartySource: 'mapped_role' | 'opposite_line' | 'none';
+  quantity: number | null;
+  unitRaw: string | null;
+  unitPriceRial: number | null;
+  debitRial: number;
+  creditRial: number;
+  amountRial: number;
+  direction?: 'in' | 'out' | 'neutral';
+  sharh: string | null;
+}
+
+export interface SamanUnifiedReportEntitySummary {
+  accountCode: string;
+  accountTitle: string;
+  rowCount: number;
+  totalDebitRial: number;
+  totalCreditRial: number;
+  netBalanceRial: number;
+}
+
+export interface SamanUnifiedReportResponse {
+  branchId: string;
+  periodId: string;
+  reportType: SamanUnifiedReportType;
+  configuredKolCodes: string[];
+  needsMappingSetup: boolean;
+  rows: SamanUnifiedReportRow[];
+  entitySummaries: SamanUnifiedReportEntitySummary[];
+  totals: {
+    rowCount: number;
+    docCount: number;
+    totalDebitRial: number;
+    totalCreditRial: number;
+    totalAmountRial: number;
+    totalInRial: number;
+    totalOutRial: number;
+    subBucketA: { labelFa: string; amountRial: number; rowCount: number };
+    subBucketB: { labelFa: string; amountRial: number; rowCount: number };
+  };
+}
+
+export interface SamanLedgerMatchCandidate {
+  samanKind: 'raw_material' | 'finished_product';
+  samanTafsiliId: string;
+  samanTafsiliCode: string;
+  samanTafsiliName: string;
+  kolCode: string | null;
+  rowCount: number;
+  totalQuantity: number;
+  totalAmountRial: number;
+  lastDateJalali: string | null;
+  lastUnitPriceRial: number | null;
+  unitRaw: string | null;
+  mappedErpType: 'item' | 'product' | null;
+  mappedErpId: string | null;
+  mappedErpName: string | null;
+  mappedErpCode: string | null;
+  mappingId: number | null;
+}
+
+export interface SamanLedgerPriceProposal {
+  rowKey: string; // `${sanadCode}::${radifSerial}`
+  sanadCode: string;
+  radifSerial: string;
+  samanKind: 'raw_material' | 'finished_product';
+  erpTargetType: 'item' | 'product';
+  erpTargetId: string;
+  erpTargetName: string;
+  erpAccountId: string;
+  erpSupplyType?: 'produced' | 'resale' | 'repackaged' | null;
+  linkedItemId?: string | null;
+  currentErpPriceRial: number;
+  currentErpPriceDate: string | null;
+  proposedPriceRial: number;
+  diffRial: number;
+  diffPercent: number | null;
+  jalaliDate: string | null;
+  sanadRef: string | null;
+  counterpartyCode: string | null;
+  counterpartyTitle: string | null;
+  quantity: number;
+  amountRial: number;
+  unitRaw: string | null;
+  alreadyApproved: boolean;
+  isOlderThanCurrent: boolean;
+  warnings: string[];
+  canAutoApproveCleanly: boolean;
+}
+
+export interface SamanLedgerPriceWorkspaceResponse {
+  branchId: string;
+  periodId: string;
+  configuredPurchaseKols: {
+    rawMaterial: string[];
+    finishedProduct: string[];
+  };
+  needsMappingSetup: boolean;
+  candidates: SamanLedgerMatchCandidate[];
+  proposals: SamanLedgerPriceProposal[];
+  summary: {
+    totalCandidates: number;
+    matchedCandidates: number;
+    unmatchedCandidates: number;
+    pendingProposals: number;
+    alreadyApprovedCount: number;
+  };
+}
+
+export interface SamanLedgerApprovePricesResult {
+  approvedCount: number;
+  historyRecordedCount: number;
+  erpPricesUpdated: Array<{
+    erpTargetType: 'item' | 'product';
+    erpTargetId: string;
+    erpTargetName: string;
+    oldPriceRial: number;
+    newPriceRial: number;
+    purchaseDateJalali: string | null;
+  }>;
+  skipped: Array<{ rowKey: string; reason: string }>;
+}
+
 
