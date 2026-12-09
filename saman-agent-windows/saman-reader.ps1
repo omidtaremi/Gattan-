@@ -204,9 +204,9 @@ function Build-WhitelistedSelect([System.Data.OleDb.OleDbConnection]$conn, [stri
 function Read-QueryRows([System.Data.OleDb.OleDbConnection]$conn, [string]$sql) {
   $cmd = $conn.CreateCommand()
   $cmd.CommandText = $sql
-  $cmd.CommandTimeout = 45
+  $cmd.CommandTimeout = 90
   $reader = $cmd.ExecuteReader()
-  $rows = @()
+  $rows = New-Object 'System.Collections.Generic.List[object]'
   try {
     $fieldCount = $reader.FieldCount
     while ($reader.Read()) {
@@ -222,12 +222,12 @@ function Read-QueryRows([System.Data.OleDb.OleDbConnection]$conn, [string]$sql) 
           $item[$colName] = $val
         }
       }
-      $rows += $item
+      $rows.Add($item)
     }
   } finally {
     $reader.Close()
   }
-  return $rows
+  return $rows.ToArray()
 }
 
 function Read-ScalarCount([System.Data.OleDb.OleDbConnection]$conn, [string]$tableName, [string]$whereClause) {
@@ -344,12 +344,12 @@ function Normalize-MoinRow($r) {
 
 function Normalize-TafsiliLedgerRow($r) {
   return [ordered]@{
-    id     = Pick-RowValue $r @('id', 'ID', 'Id')
-    code   = Pick-RowValue $r @('code', 'Code', 'کد')
-    name   = Pick-RowValue $r @('name', 'Name', 'Title', 'title', 'Sharh', 'sharh', 'نام', 'عنوان')
-    kol    = Pick-RowValue $r @('Kol', 'kol', 'KolCode', 'کل')
-    moin   = Pick-RowValue $r @('Moin', 'moin', 'MoinCode', 'معین')
-    gorooh = Pick-RowValue $r @('Gorooh', 'gorooh', 'گروه')
+    id     = Pick-RowValue $r @('id', 'ID', 'Id', 'TafsiliId', 'Tafsili_Id')
+    code   = Pick-RowValue $r @('code', 'Code', 'TafsiliCode', 'CodeTafsili', 'Tafsili', 'TCode', 'C_Tafsili', 'کد', 'کد تفصیلی', 'تفصیلی')
+    name   = Pick-RowValue $r @('name', 'Name', 'Title', 'title', 'Sharh', 'sharh', 'TafsiliName', 'نام', 'عنوان', 'شرح')
+    kol    = Pick-RowValue $r @('Kol', 'kol', 'KolCode', 'KolId', 'C_Kol', 'کل', 'کد کل')
+    moin   = Pick-RowValue $r @('Moin', 'moin', 'MoinCode', 'MoinId', 'C_Moin', 'معین', 'کد معین')
+    gorooh = Pick-RowValue $r @('Gorooh', 'gorooh', 'GoroohCode', 'GoroohId', 'Group', 'گروه')
   }
 }
 
@@ -371,6 +371,7 @@ function Normalize-PersonelRow($r) {
     positionTitle = Pick-RowValue $r @('Job', 'Post', 'Position', 'Semat', 'Role', 'سمت', 'شغل')
     department    = Pick-RowValue $r @('Department', 'Unit', 'Vahed', 'Section', 'واحد', 'بخش')
     isActive      = Pick-RowValue $r @('Active', 'IsActive', 'Status', 'فعال', 'وضعیت')
+    raw           = $r
   }
 }
 
@@ -456,9 +457,9 @@ try {
   $sanadCols = @('Code', 'number', 'temporary', 'ref', 'flags', 'ref2', 'ref3')
   $radifCols = @('Serial', 'Code', 'Gorooh', 'Kol', 'Moin', 'Id', 'Sum', 'Date', 'Sharh', 'Rate', 'Count', 'Rtype', 'Unit', 'Anbar', 'Link', 'Cref', 'Cpre', 'Cnext', 'Count1', 'Unit1', 'T2', 'T3', 'Sum2')
   $invCols = @('Code', 'قيمت_خريد', 'في', 'آخرين_في', 'واحد', 'واحد2', 'وزن خالص', 'Foroosh', 'شمارش')
-  $tafsiliCols = @('id', 'code', 'name', 'Code', 'Name', 'Title', 'Sharh', 'Kol', 'kol', 'Moin', 'moin', 'Gorooh', 'gorooh', 'نام', 'کد', 'عنوان', 'کل', 'معین', 'گروه')
-  $kolCols = @('Code', 'Kol', 'code', 'kol', 'id', 'ID', 'Gorooh', 'gorooh', 'Group', 'Name', 'name', 'Title', 'title', 'Sharh', 'sharh', 'کد', 'کل', 'گروه', 'نام', 'عنوان', 'شرح')
-  $moinCols = @('Kol', 'kol', 'KolCode', 'Code', 'Moin', 'code', 'moin', 'MoinCode', 'Gorooh', 'gorooh', 'Group', 'Name', 'name', 'Title', 'title', 'Sharh', 'sharh', 'کد', 'کل', 'کد کل', 'معین', 'کد معین', 'گروه', 'نام', 'عنوان', 'شرح')
+  $tafsiliCols = @('id', 'ID', 'TafsiliId', 'Tafsili_Id', 'code', 'Code', 'TafsiliCode', 'CodeTafsili', 'Tafsili', 'TCode', 'C_Tafsili', 'name', 'Name', 'Title', 'Sharh', 'TafsiliName', 'Kol', 'kol', 'KolCode', 'KolId', 'C_Kol', 'Moin', 'moin', 'MoinCode', 'MoinId', 'C_Moin', 'Gorooh', 'gorooh', 'GoroohCode', 'GoroohId', 'Group', 'نام', 'کد', 'کد تفصیلی', 'تفصیلی', 'عنوان', 'شرح', 'کل', 'کد کل', 'معین', 'کد معین', 'گروه')
+  $kolCols = @('Code', 'Kol', 'code', 'kol', 'KolCode', 'KolId', 'C_Kol', 'id', 'ID', 'Gorooh', 'gorooh', 'GoroohCode', 'Group', 'Name', 'name', 'Title', 'title', 'Sharh', 'sharh', 'کد', 'کل', 'کد کل', 'گروه', 'نام', 'عنوان', 'شرح')
+  $moinCols = @('Kol', 'kol', 'KolCode', 'KolId', 'C_Kol', 'Code', 'Moin', 'code', 'moin', 'MoinCode', 'MoinId', 'C_Moin', 'Gorooh', 'gorooh', 'GoroohCode', 'Group', 'Name', 'name', 'Title', 'title', 'Sharh', 'sharh', 'کد', 'کل', 'کد کل', 'معین', 'کد معین', 'گروه', 'نام', 'عنوان', 'شرح')
   $personelCols = @('id', 'ID', 'Id', 'Code', 'code', 'PerCode', 'PersonCode', 'PersonalCode', 'Name', 'name', 'FName', 'FirstName', 'Fname', 'LName', 'LastName', 'Lname', 'Family', 'FullName', 'Title', 'NationalCode', 'CodeMeli', 'MeliCode', 'ShMeli', 'Melli', 'Mobile', 'Tel', 'Phone', 'Cell', 'Job', 'Post', 'Position', 'Semat', 'Role', 'Department', 'Unit', 'Vahed', 'Section', 'Active', 'IsActive', 'Status', 'نام', 'نام خانوادگی', 'نام و نام خانوادگی', 'کد', 'کد پرسنلی', 'کد ملی', 'کدملی', 'موبایل', 'تلفن', 'همراه', 'سمت', 'شغل', 'واحد', 'بخش', 'فعال', 'وضعیت')
   $unitsCols = @('type', 'Title', 'value')
 
@@ -572,47 +573,67 @@ try {
     # FULL LEDGER EXPORT MODE:
     # Reads kol, moin, tafsili, personel (when requested) and ALL sanad/radif rows (including production)
     # incrementally from SyncStartDate onward. Strictly read-only & whitelisted columns only.
-    $kolRows = @()
-    $moinRows = @()
-    $tafsiliLedgerRows = @()
-    $personelRows = @()
+    $kolRows = New-Object 'System.Collections.Generic.List[object]'
+    $moinRows = New-Object 'System.Collections.Generic.List[object]'
+    $tafsiliLedgerRows = New-Object 'System.Collections.Generic.List[object]'
+    $personelRows = New-Object 'System.Collections.Generic.List[object]'
+    $refReadErrors = @()
 
     if ($IncludeReferenceTables) {
       try {
         $kSql = Build-WhitelistedSelect $conn 'kol' $kolCols
         if ($kSql) {
           foreach ($kr in (Read-QueryRows $conn $kSql)) {
-            $kolRows += (Normalize-KolRow $kr)
+            $kolRows.Add((Normalize-KolRow $kr))
           }
         }
-      } catch { }
+      } catch {
+        $refReadErrors += "kol: $($_.Exception.Message)"
+      }
 
       try {
         $mSql = Build-WhitelistedSelect $conn 'moin' $moinCols
         if ($mSql) {
           foreach ($mr in (Read-QueryRows $conn $mSql)) {
-            $moinRows += (Normalize-MoinRow $mr)
+            $moinRows.Add((Normalize-MoinRow $mr))
           }
         }
-      } catch { }
+      } catch {
+        $refReadErrors += "moin: $($_.Exception.Message)"
+      }
 
       try {
         $tfSql = Build-WhitelistedSelect $conn 'tafsili' $tafsiliCols
         if ($tfSql) {
           foreach ($tr in (Read-QueryRows $conn $tfSql)) {
-            $tafsiliLedgerRows += (Normalize-TafsiliLedgerRow $tr)
+            $tafsiliLedgerRows.Add((Normalize-TafsiliLedgerRow $tr))
           }
         }
-      } catch { }
+      } catch {
+        $refReadErrors += "tafsili: $($_.Exception.Message)"
+      }
 
       try {
-        $pSql = Build-WhitelistedSelect $conn 'personel' $personelCols
-        if ($pSql) {
-          foreach ($pr in (Read-QueryRows $conn $pSql)) {
-            $personelRows += (Normalize-PersonelRow $pr)
+        # Read all non-sensitive business columns from personel so ERP Personnel Detail Modal shows full info
+        $allPersonelCols = Get-TableColumns $conn 'personel'
+        $safePersonelCols = @()
+        foreach ($pc in $allPersonelCols) {
+          if ($pc -and ($pc -notmatch '(?i)(pass|pwd|secret|token|pin|hash|key|salt)')) {
+            $safePersonelCols += $pc
           }
         }
-      } catch { }
+        if ($safePersonelCols.Count -eq 0) {
+          $safePersonelCols = $personelCols
+        }
+        $pSql = Build-WhitelistedSelect $conn 'personel' $safePersonelCols
+        if ($pSql) {
+          foreach ($pr in (Read-QueryRows $conn $pSql)) {
+            $personelRows.Add((Normalize-PersonelRow $pr))
+          }
+        }
+      } catch {
+        $refReadErrors += "personel: $($_.Exception.Message)"
+      }
     }
 
     $ledgerWhereParts = @()
@@ -694,12 +715,13 @@ try {
       syncStartDate = $SyncStartDate
       lastRadifSerial = $maxLedgerSerial
       hasMore = ($ledgerRadifRows.Count -ge $MaxRadifRows)
-      kol = $kolRows
-      moin = $moinRows
-      tafsili = $tafsiliLedgerRows
-      personel = $personelRows
+      kol = $kolRows.ToArray()
+      moin = $moinRows.ToArray()
+      tafsili = $tafsiliLedgerRows.ToArray()
+      personel = $personelRows.ToArray()
       sanad = $ledgerSanadRows
       radif = $ledgerRadifRows
+      refReadErrors = $refReadErrors
     }
     exit 0
   }

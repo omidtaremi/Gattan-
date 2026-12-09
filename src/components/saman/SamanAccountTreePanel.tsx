@@ -358,14 +358,37 @@ export const SamanAccountTreePanel: React.FC<SamanAccountTreePanelProps> = ({ ac
             className="w-full pr-9 pl-3 py-2 text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
           />
         </div>
+
+        {data?.diagnostics?.hintFa && (
+          <div className="p-3 rounded-xl bg-amber-50/90 dark:bg-amber-950/30 border border-amber-300/60 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200 space-y-1">
+            <div className="font-bold">{data.diagnostics.hintFa}</div>
+            <div className="text-[11px] opacity-85 font-mono">
+              آمار جداول خام دریافت‌شده از سرویس ویندوزی: کل = {toPersianDigits(String(data.diagnostics.rawKolCount))} · معین ={' '}
+              {toPersianDigits(String(data.diagnostics.rawMoinCount))} · تفصیلی کل ={' '}
+              {toPersianDigits(String(data.diagnostics.rawTafsiliTotal))} (دارای کد:{' '}
+              {toPersianDigits(String(data.diagnostics.rawTafsiliWithCode))} / بدون کد:{' '}
+              {toPersianDigits(String(data.diagnostics.rawTafsiliMissingCode))})
+            </div>
+          </div>
+        )}
       </div>
 
       <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-3 space-y-2">
         {loading && filteredKols.length === 0 ? (
           <div className="py-10 text-center text-xs text-slate-400">در حال بارگذاری درخت سرفصل‌ها...</div>
         ) : filteredKols.length === 0 ? (
-          <div className="py-10 text-center text-xs text-slate-400">
-            حساب دارای کد تفصیلی یافت نشد. پس از اجرای همگام‌سازی جداول کل/معین/تفصیلی از عامل ویندوزی سامان، درخت حساب‌ها اینجا نمایش داده می‌شود.
+          <div className="py-10 text-center text-xs text-slate-400 space-y-1.5">
+            <div>
+              حساب دارای کد تفصیلی یافت نشد. پس از اجرای همگام‌سازی جداول کل/معین/تفصیلی از عامل ویندوزی سامان، درخت حساب‌ها اینجا نمایش داده می‌شود.
+            </div>
+            {data?.diagnostics && (
+              <div className="text-[11px] text-slate-500 font-mono">
+                کل خام: {toPersianDigits(String(data.diagnostics.rawKolCount))} · معین خام:{' '}
+                {toPersianDigits(String(data.diagnostics.rawMoinCount))} · تفصیلی خام:{' '}
+                {toPersianDigits(String(data.diagnostics.rawTafsiliTotal))} (دارای کد:{' '}
+                {toPersianDigits(String(data.diagnostics.rawTafsiliWithCode))})
+              </div>
+            )}
           </div>
         ) : (
           filteredKols.map((kol) => {

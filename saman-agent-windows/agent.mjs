@@ -498,6 +498,9 @@ async function runSyncCycle(cfg, apiKey) {
       writeLog('WARN', `خطا هنگام استخراج جداول کامل حسابداری از .sda: ${ledgerExport.error}`);
       break;
     }
+    if (Array.isArray(ledgerExport.refReadErrors) && ledgerExport.refReadErrors.length > 0) {
+      writeLog('WARN', `هشدار خواندن جداول پایه سامان: ${ledgerExport.refReadErrors.join(' | ')}`);
+    }
 
     const lRadif = Array.isArray(ledgerExport.radif) ? ledgerExport.radif : [];
     const lSanad = Array.isArray(ledgerExport.sanad) ? ledgerExport.sanad : [];

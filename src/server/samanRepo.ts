@@ -161,6 +161,7 @@ interface LocalSamanStore {
     department: string | null;
     isActive: boolean | null;
     syncedAt: string;
+    rawPayload?: Record<string, unknown> | null;
   }>;
   rawSanad: Array<{
     branchId: string;
@@ -5591,13 +5592,17 @@ export async function ingestSamanLedgerBatch(
 
   // 3. Upsert tafsili (with kol & moin hierarchy)
   for (const rawT of tafsiliList) {
-    const tafsiliId = normalizeSamanIdKey(pickRawField(rawT, 'id', 'ID', 'Id'), 64);
+    const tafsiliId = normalizeSamanIdKey(pickRawField(rawT, 'id', 'ID', 'Id', 'TafsiliId', 'Tafsili_Id'), 64);
     if (!tafsiliId) continue;
-    const tafsiliCode = normalizeSamanIdKey(pickRawField(rawT, 'code', 'Code'), 64) || null;
-    const title = normalizeSamanText(pickRawField(rawT, 'name', 'Name', 'Title', 'Sharh') ?? '');
-    const kolCode = normalizeSamanIdKey(pickRawField(rawT, 'kol', 'Kol', 'KolCode'), 64) || null;
-    const moinCode = normalizeSamanIdKey(pickRawField(rawT, 'moin', 'Moin', 'MoinCode'), 64) || null;
-    const goroohCode = normalizeSamanIdKey(pickRawField(rawT, 'gorooh', 'Gorooh'), 32) || null;
+    const tafsiliCode =
+      normalizeSamanIdKey(
+        pickRawField(rawT, 'code', 'Code', 'TafsiliCode', 'CodeTafsili', 'Tafsili', 'TCode', 'C_Tafsili'),
+        64
+      ) || null;
+    const title = normalizeSamanText(pickRawField(rawT, 'name', 'Name', 'Title', 'Sharh', 'TafsiliName') ?? '');
+    const kolCode = normalizeSamanIdKey(pickRawField(rawT, 'kol', 'Kol', 'KolCode', 'KolId', 'C_Kol'), 64) || null;
+    const moinCode = normalizeSamanIdKey(pickRawField(rawT, 'moin', 'Moin', 'MoinCode', 'MoinId', 'C_Moin'), 64) || null;
+    const goroohCode = normalizeSamanIdKey(pickRawField(rawT, 'gorooh', 'Gorooh', 'GoroohCode', 'GoroohId'), 32) || null;
     if (ctx.pg && ctx.branchPool) {
       await ctx.branchPool.query(
         `INSERT INTO saman_raw_tafsili
@@ -5697,6 +5702,12 @@ export async function ingestSamanLedgerBatch(
         department,
         isActive,
         syncedAt: nowIso,
+        rawPayload:
+          rawP && typeof rawP === 'object'
+            ? rawP.raw && typeof rawP.raw === 'object'
+              ? rawP.raw
+              : (rawP as unknown as Record<string, unknown>)
+            : null,
       };
       if (idx >= 0) localStore.rawPersonel[idx] = rec;
       else localStore.rawPersonel.push(rec);
@@ -6615,6 +6626,8 @@ export async function getSamanAccountingDocumentDetail(params: {
 
 /**
  * Builds the 3-level Saman Chart of Accounts hierarchy (`kol` -> `moin` -> `tafsili`).
+ * Strictly displays accounts with a non-empty `tafsiliCode`. Enriches missing kol/moin from `saman_raw_radif`
+ * and falls back read-only to `saman_staging_records` when raw reference tables have not been synced yet.
  */
 export async function getSamanAccountTreeReport(params: {
   branchId: string;
@@ -6634,6 +6647,25 @@ export async function getSamanAccountTreeReport(params: {
     }
   >();
 
+  let rawKolCount = 0;
+  let rawMoinCount = 0;
+  let rawTafsiliTotal = 0;
+  let rawTafsiliWithCode = 0;
+  let rawTafsiliMissingCode = 0;
+  let sourceTable: 'saman_raw_tafsili' | 'saman_staging_fallback' = 'saman_raw_tafsili';
+  let hintFa: string | null = null;
+
+  const extractCodeFromRawPayload = (rawPayload: unknown): string | null => {
+    if (!rawPayload || typeof rawPayload !== 'object') return null;
+    const obj = rawPayload as Record<string, unknown>;
+    const nested = obj.raw && typeof obj.raw === 'object' ? (obj.raw as Record<string, unknown>) : obj;
+    const v =
+      pickRawField(nested, 'code', 'Code', 'TafsiliCode', 'CodeTafsili', 'Tafsili', 'TCode', 'C_Tafsili') ??
+      pickRawField(obj, 'code', 'Code', 'TafsiliCode', 'CodeTafsili', 'Tafsili', 'TCode', 'C_Tafsili');
+    const clean = normalizeSamanIdKey(v, 64);
+    return clean || null;
+  };
+
   if (ctx.pg && ctx.branchPool) {
     const [kRes, mRes, tRes] = await Promise.all([
       ctx.branchPool.query(`SELECT kol_code, gorooh_code, title FROM saman_raw_kol WHERE branch_id = $1`, [
@@ -6643,10 +6675,14 @@ export async function getSamanAccountTreeReport(params: {
         ctx.resolvedBranchId,
       ]),
       ctx.branchPool.query(
-        `SELECT tafsili_id, tafsili_code, title, kol_code, moin_code, gorooh_code FROM saman_raw_tafsili WHERE branch_id = $1`,
+        `SELECT tafsili_id, tafsili_code, title, kol_code, moin_code, gorooh_code, raw_payload FROM saman_raw_tafsili WHERE branch_id = $1`,
         [ctx.resolvedBranchId]
       ),
     ]);
+    rawKolCount = kRes.rows.length;
+    rawMoinCount = mRes.rows.length;
+    rawTafsiliTotal = tRes.rows.length;
+
     for (const r of kRes.rows) {
       kolMap.set(String(r.kol_code), {
         kolCode: String(r.kol_code),
@@ -6663,20 +6699,95 @@ export async function getSamanAccountTreeReport(params: {
       });
     }
     for (const r of tRes.rows) {
+      const code = (r.tafsili_code ? String(r.tafsili_code).trim() : '') || extractCodeFromRawPayload(r.raw_payload) || null;
+      if (code) rawTafsiliWithCode++;
+      else rawTafsiliMissingCode++;
       tafsiliMap.set(String(r.tafsili_id), {
         tafsiliId: String(r.tafsili_id),
-        tafsiliCode: r.tafsili_code ? String(r.tafsili_code) : null,
+        tafsiliCode: code,
         title: String(r.title || ''),
         kolCode: r.kol_code ? String(r.kol_code) : null,
         moinCode: r.moin_code ? String(r.moin_code) : null,
         goroohCode: r.gorooh_code ? String(r.gorooh_code) : null,
       });
     }
+
+    // Enrich missing kol_code/moin_code on raw tafsilis from saman_raw_radif if needed
+    const needsHierarchy = Array.from(tafsiliMap.values()).some(
+      (t) => t.tafsiliCode && (!t.kolCode || !t.moinCode)
+    );
+    if (needsHierarchy) {
+      const rHier = await ctx.branchPool.query(
+        `SELECT DISTINCT ON (radif_id) radif_id, kol_code, moin_code, gorooh_code
+         FROM saman_raw_radif
+         WHERE branch_id = $1 AND radif_id IS NOT NULL AND (kol_code IS NOT NULL OR moin_code IS NOT NULL)
+         ORDER BY radif_id, id DESC`,
+        [ctx.resolvedBranchId]
+      );
+      for (const rr of rHier.rows) {
+        const t = tafsiliMap.get(String(rr.radif_id));
+        if (t) {
+          if (!t.kolCode && rr.kol_code) t.kolCode = String(rr.kol_code);
+          if (!t.moinCode && rr.moin_code) t.moinCode = String(rr.moin_code);
+          if (!t.goroohCode && rr.gorooh_code) t.goroohCode = String(rr.gorooh_code);
+        }
+      }
+    }
+
+    // Read-only fallback from saman_staging_records when raw tafsili table has 0 coded accounts
+    if (rawTafsiliWithCode === 0) {
+      const stTaf = await ctx.branchPool.query(
+        `SELECT DISTINCT ON (COALESCE(NULLIF(TRIM(tafsili_id), ''), TRIM(tafsili_code)))
+                COALESCE(NULLIF(TRIM(tafsili_id), ''), TRIM(tafsili_code)) AS tid,
+                TRIM(tafsili_code) AS tcode,
+                tafsili_name,
+                kol,
+                moin,
+                gorooh
+         FROM saman_staging_records
+         WHERE branch_id = $1 AND tafsili_code IS NOT NULL AND TRIM(tafsili_code) <> ''
+         ORDER BY COALESCE(NULLIF(TRIM(tafsili_id), ''), TRIM(tafsili_code)), id DESC
+         LIMIT 20000`,
+        [ctx.resolvedBranchId]
+      );
+      if (stTaf.rows.length > 0) {
+        sourceTable = 'saman_staging_fallback';
+        for (const r of stTaf.rows) {
+          const tid = String(r.tid || '').trim();
+          const tcode = String(r.tcode || '').trim();
+          if (!tid || !tcode) continue;
+          tafsiliMap.set(tid, {
+            tafsiliId: tid,
+            tafsiliCode: tcode,
+            title: String(r.tafsili_name || `تفصیلی ${tcode}`),
+            kolCode: r.kol !== null && r.kol !== undefined ? String(r.kol) : null,
+            moinCode: r.moin !== null && r.moin !== undefined ? String(r.moin) : null,
+            goroohCode: r.gorooh !== null && r.gorooh !== undefined ? String(r.gorooh) : null,
+          });
+        }
+        hintFa =
+          rawTafsiliTotal === 0
+            ? 'جدول خام سرفصل‌های سامان (kol/moin/tafsili) هنوز از سرویس ویندوزی نسخه جدید دریافت نشده است؛ درخت فعلی به‌صورت موقت از ردیف‌های Staging دارای کد تفصیلی نمایش داده می‌شود. برای دریافت کامل کل، معین و تفصیلی، سرویس ویندوزی سامان را به نسخه ۱.۳.۱ بروزرسانی و یک بار همگام‌سازی کنید.'
+            : `از ${rawTafsiliTotal.toLocaleString('fa-IR')} ردیف جدول خام tafsili، هیچ ردیفی دارای ستون code پر نبود؛ بنابراین ردیف‌های دارای کد تفصیلی از Staging نمایش داده شدند.`;
+      } else if (rawTafsiliTotal === 0) {
+        hintFa =
+          'هنوز هیچ ردیفی از جداول kol، moin و tafsili از سرویس ویندوزی سامان به سرور ارسال نشده است. لطفاً سرویس ویندوزی سامان را به نسخه ۱.۳.۱ بروزرسانی کرده و یک نوبت همگام‌سازی اجرا کنید.';
+      } else {
+        hintFa = `تعداد ${rawTafsiliTotal.toLocaleString('fa-IR')} ردیف از جدول tafsili دریافت شده اما ستون کد تفصیلی (code) در همه آن‌ها خالی بوده است. نسخه ۱.۳.۱ عامل ویندوزی نام‌های جایگزین ستون کد تفصیلی را نیز استخراج می‌کند.`;
+      }
+    }
   } else {
-    for (const r of localStore.rawKol.filter((x) => x.branchId === ctx.resolvedBranchId)) {
+    const rKols = localStore.rawKol.filter((x) => x.branchId === ctx.resolvedBranchId);
+    const rMoins = localStore.rawMoin.filter((x) => x.branchId === ctx.resolvedBranchId);
+    const rTafs = localStore.rawTafsili.filter((x) => x.branchId === ctx.resolvedBranchId);
+    rawKolCount = rKols.length;
+    rawMoinCount = rMoins.length;
+    rawTafsiliTotal = rTafs.length;
+
+    for (const r of rKols) {
       kolMap.set(r.kolCode, { kolCode: r.kolCode, title: r.title, goroohCode: r.goroohCode });
     }
-    for (const r of localStore.rawMoin.filter((x) => x.branchId === ctx.resolvedBranchId)) {
+    for (const r of rMoins) {
       moinMap.set(`${r.kolCode}:${r.moinCode}`, {
         kolCode: r.kolCode,
         moinCode: r.moinCode,
@@ -6684,7 +6795,9 @@ export async function getSamanAccountTreeReport(params: {
         goroohCode: r.goroohCode,
       });
     }
-    for (const r of localStore.rawTafsili.filter((x) => x.branchId === ctx.resolvedBranchId)) {
+    for (const r of rTafs) {
+      if (r.tafsiliCode && r.tafsiliCode.trim()) rawTafsiliWithCode++;
+      else rawTafsiliMissingCode++;
       tafsiliMap.set(r.tafsiliId, {
         tafsiliId: r.tafsiliId,
         tafsiliCode: r.tafsiliCode,
@@ -6693,6 +6806,22 @@ export async function getSamanAccountTreeReport(params: {
         moinCode: r.moinCode,
         goroohCode: r.goroohCode,
       });
+    }
+    if (rawTafsiliWithCode === 0) {
+      for (const s of localStore.staging.filter((x) => x.branchId === ctx.resolvedBranchId)) {
+        const tcode = (s.tafsiliCode || '').trim();
+        if (!tcode) continue;
+        sourceTable = 'saman_staging_fallback';
+        const tid = (s.tafsiliId || tcode).trim();
+        tafsiliMap.set(tid, {
+          tafsiliId: tid,
+          tafsiliCode: tcode,
+          title: s.tafsiliName || `تفصیلی ${tcode}`,
+          kolCode: s.kol !== null && s.kol !== undefined ? String(s.kol) : null,
+          moinCode: s.moin !== null && s.moin !== undefined ? String(s.moin) : null,
+          goroohCode: s.gorooh !== null && s.gorooh !== undefined ? String(s.gorooh) : null,
+        });
+      }
     }
   }
 
@@ -6706,7 +6835,31 @@ export async function getSamanAccountTreeReport(params: {
     branchId: ctx.resolvedBranchId,
     kols: tree.kols,
     counts: tree.counts,
+    diagnostics: {
+      sourceTable,
+      rawKolCount,
+      rawMoinCount,
+      rawTafsiliTotal,
+      rawTafsiliWithCode,
+      rawTafsiliMissingCode,
+      hintFa,
+    },
   };
+}
+
+function sanitizePersonelRawPayload(raw: unknown): Record<string, unknown> | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const inner = obj.raw && typeof obj.raw === 'object' && !Array.isArray(obj.raw)
+    ? (obj.raw as Record<string, unknown>)
+    : obj;
+  const clean: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(inner)) {
+    if (/(pass|pwd|secret|token|pin|hash|salt)/i.test(k)) continue;
+    if (k === 'raw') continue;
+    clean[k] = v;
+  }
+  return Object.keys(clean).length > 0 ? clean : null;
 }
 
 /**
@@ -6724,7 +6877,7 @@ export async function listSamanPersonelReport(params: {
   const recMap = new Map<string, SamanPersonelRecord>();
   if (ctx.pg && ctx.branchPool) {
     const { rows } = await ctx.branchPool.query(
-      `SELECT personel_id, personel_code, full_name, national_code, mobile, position_title, department, is_active, synced_at
+      `SELECT personel_id, personel_code, full_name, national_code, mobile, position_title, department, is_active, raw_payload, synced_at
        FROM saman_raw_personel
        WHERE branch_id = $1
        ORDER BY COALESCE(personel_code, personel_id) ASC`,
@@ -6741,6 +6894,7 @@ export async function listSamanPersonelReport(params: {
         department: r.department ? String(r.department) : null,
         isActive: r.is_active === null || r.is_active === undefined ? null : Boolean(r.is_active),
         syncedAt: r.synced_at ? new Date(r.synced_at).toISOString() : new Date().toISOString(),
+        rawPayload: sanitizePersonelRawPayload(r.raw_payload),
       });
     }
   } else {
@@ -6755,6 +6909,7 @@ export async function listSamanPersonelReport(params: {
         department: r.department,
         isActive: r.isActive,
         syncedAt: r.syncedAt,
+        rawPayload: sanitizePersonelRawPayload(r.rawPayload),
       });
     }
   }

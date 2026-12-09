@@ -919,10 +919,10 @@ export function classifySamanSanadRef(rawRef: unknown): SamanClassifiedRef {
     };
   }
 
-  const dash = '[-‐‑–—]';
+  const dash = '[-‐‑–—−ـ_/]';
 
   // 1. برگشت از خرید: `ب خ-123`, `ب خ - 123`, `123-ب خ`, `-ب خ123`
-  const prLead = cleaned.match(new RegExp(`^(?:${dash}\\s*)?ب\\s*خ\\s*${dash}\\s*(\\d+)(?:\\D.*)?$`));
+  const prLead = cleaned.match(new RegExp(`(?:^|\\s|${dash})ب\\s*خ\\s*${dash}\\s*(\\d+)`));
   if (prLead) {
     return {
       category: 'purchase_return',
@@ -931,7 +931,7 @@ export function classifySamanSanadRef(rawRef: unknown): SamanClassifiedRef {
       rawRef: cleaned,
     };
   }
-  const prTrail = cleaned.match(new RegExp(`^(\\d+)\\s*${dash}\\s*ب\\s*خ$`));
+  const prTrail = cleaned.match(new RegExp(`(\\d+)\\s*${dash}\\s*ب\\s*خ(?:$|\\s|${dash})`));
   if (prTrail) {
     return {
       category: 'purchase_return',
@@ -942,7 +942,7 @@ export function classifySamanSanadRef(rawRef: unknown): SamanClassifiedRef {
   }
 
   // 2. برگشت از فروش: `ب ف-123`, `ب ف - 123`, `123-ب ف`, `-ب ف123`
-  const srLead = cleaned.match(new RegExp(`^(?:${dash}\\s*)?ب\\s*ف\\s*${dash}\\s*(\\d+)(?:\\D.*)?$`));
+  const srLead = cleaned.match(new RegExp(`(?:^|\\s|${dash})ب\\s*ف\\s*${dash}\\s*(\\d+)`));
   if (srLead) {
     return {
       category: 'sale_return',
@@ -951,7 +951,7 @@ export function classifySamanSanadRef(rawRef: unknown): SamanClassifiedRef {
       rawRef: cleaned,
     };
   }
-  const srTrail = cleaned.match(new RegExp(`^(\\d+)\\s*${dash}\\s*ب\\s*ف$`));
+  const srTrail = cleaned.match(new RegExp(`(\\d+)\\s*${dash}\\s*ب\\s*ف(?:$|\\s|${dash})`));
   if (srTrail) {
     return {
       category: 'sale_return',
@@ -962,7 +962,7 @@ export function classifySamanSanadRef(rawRef: unknown): SamanClassifiedRef {
   }
 
   // 3. سند حقوق: `پ_123`, `123_پ`, `_پ123`
-  const payLead = cleaned.match(/^(?:_\s*)?پ\s*_\s*(\d+)(?:\D.*)?$/);
+  const payLead = cleaned.match(/(?:^|\s|_)پ\s*_\s*(\d+)/);
   if (payLead) {
     return {
       category: 'payroll',
@@ -971,7 +971,7 @@ export function classifySamanSanadRef(rawRef: unknown): SamanClassifiedRef {
       rawRef: cleaned,
     };
   }
-  const payTrail = cleaned.match(/^(\d+)\s*_\s*پ$/);
+  const payTrail = cleaned.match(/(\d+)\s*_\s*پ(?:$|\s|_)/);
   if (payTrail) {
     return {
       category: 'payroll',
@@ -981,8 +981,9 @@ export function classifySamanSanadRef(rawRef: unknown): SamanClassifiedRef {
     };
   }
 
-  // 4. فروش: `-ف123`, `ف-123`, `123-ف`, `123ف-`
-  const saleLead = cleaned.match(new RegExp(`^(?:${dash}\\s*ف|ف\\s*${dash})\\s*(\\d+)(?:\\D.*)?$`));
+  // 4. فروش: `-ف123`, `-ف-123`, `ف-123`, `123-ف`, `123ف-`, `-ف 123`, `1404-ف123`
+  // (Compound `ب ف` has already been handled strictly above)
+  const saleLead = cleaned.match(new RegExp(`(?:${dash}\\s*ف\\s*${dash}?|ف\\s*${dash})\\s*(\\d+)`));
   if (saleLead) {
     return {
       category: 'sale',
@@ -991,7 +992,7 @@ export function classifySamanSanadRef(rawRef: unknown): SamanClassifiedRef {
       rawRef: cleaned,
     };
   }
-  const saleTrail = cleaned.match(new RegExp(`^(\\d+)\\s*(?:${dash}\\s*ف|ف\\s*${dash})$`));
+  const saleTrail = cleaned.match(new RegExp(`(\\d+)\\s*(?:${dash}\\s*ف|ف\\s*${dash})(?:$|\\s|${dash}|\\D)`));
   if (saleTrail) {
     return {
       category: 'sale',
@@ -1001,8 +1002,9 @@ export function classifySamanSanadRef(rawRef: unknown): SamanClassifiedRef {
     };
   }
 
-  // 5. خرید: `-خ123`, `خ-123`, `123-خ`, `123خ-`
-  const purLead = cleaned.match(new RegExp(`^(?:${dash}\\s*خ|خ\\s*${dash})\\s*(\\d+)(?:\\D.*)?$`));
+  // 5. خرید: `-خ123`, `-خ-123`, `خ-123`, `123-خ`, `123خ-`
+  // (Compound `ب خ` has already been handled strictly above)
+  const purLead = cleaned.match(new RegExp(`(?:${dash}\\s*خ\\s*${dash}?|خ\\s*${dash})\\s*(\\d+)`));
   if (purLead) {
     return {
       category: 'purchase',
@@ -1011,7 +1013,7 @@ export function classifySamanSanadRef(rawRef: unknown): SamanClassifiedRef {
       rawRef: cleaned,
     };
   }
-  const purTrail = cleaned.match(new RegExp(`^(\\d+)\\s*(?:${dash}\\s*خ|خ\\s*${dash})$`));
+  const purTrail = cleaned.match(new RegExp(`(\\d+)\\s*(?:${dash}\\s*خ|خ\\s*${dash})(?:$|\\s|${dash}|\\D)`));
   if (purTrail) {
     return {
       category: 'purchase',
@@ -1121,7 +1123,12 @@ export interface SamanLedgerLineInput {
 export interface SamanLedgerDocumentLine extends SamanLedgerLineInput {
   debitRial: number;
   creditRial: number;
-  sideSource: 'rtype_credit_1' | 'rtype_debit_2' | 'order_fallback_debit' | 'order_fallback_credit';
+  sideSource:
+    | 'negative_sum_credit'
+    | 'rtype_credit_1'
+    | 'rtype_debit_2'
+    | 'order_fallback_debit'
+    | 'order_fallback_credit';
 }
 
 export interface SamanDocumentBalanceResult {
@@ -1136,11 +1143,14 @@ export interface SamanDocumentBalanceResult {
 
 /**
  * Exact confirmed Saman accounting document line debit/credit rule:
- * - `Rtype === '1'` => بستانکار (`creditRial = sum`, `debitRial = 0`)
- * - `Rtype === '2'` => بدهکار (`debitRial = sum`, `creditRial = 0`)
- * - Any other `Rtype` (not 1 and not 2): alternating by entry order in `radif`:
- *   1st non-1/2 row => بدهکار, 2nd => بستانکار, 3rd => بدهکار, 4th => بستانکار, ...
- * - A row can NEVER have both debit and credit simultaneously.
+ * - Negative `radif.sum` (`sum < 0`) => بستانکار with positive magnitude (`creditRial = Math.abs(sum)`, `debitRial = 0`)
+ * - Non-negative `radif.sum`:
+ *   - `Rtype === '1'` => بستانکار (`creditRial = sum`, `debitRial = 0`)
+ *   - `Rtype === '2'` => بدهکار (`debitRial = sum`, `creditRial = 0`)
+ *   - Any other `Rtype` (not 1 and not 2): alternating by entry order in `radif`:
+ *     1st non-1/2 row => بدهکار, 2nd => بستانکار, 3rd => بدهکار, 4th => بستانکار, ...
+ * - A row can NEVER have both debit and credit simultaneously, and amounts are always positive.
+ * - Display order: all بدهکار rows first, then all بستانکار rows (preserving relative entry order within each side).
  * - Document is balanced (`تراز`) iff `totalDebitRial === totalCreditRial` and `lines.length > 0`, else `خطا`.
  */
 export function computeSamanDocumentLinesWithRtype(
@@ -1158,33 +1168,38 @@ export function computeSamanDocumentLinesWithRtype(
   let totalDebitRial = 0;
   let totalCreditRial = 0;
 
-  const lines: SamanLedgerDocumentLine[] = ordered.map((row) => {
+  const computed: Array<{ line: SamanLedgerDocumentLine; seq: number }> = ordered.map((row, seq) => {
     const rtypeNorm = normalizeDigitsToAscii(row.rtypeRaw).replace(/\.0+$/, '').trim();
-    const amount = Number.isFinite(Number(row.sumRial)) ? Math.round(Number(row.sumRial)) : 0;
+    const rawAmount = Number.isFinite(Number(row.sumRial)) ? Math.round(Number(row.sumRial)) : 0;
 
     let debitRial = 0;
     let creditRial = 0;
     let sideSource: SamanLedgerDocumentLine['sideSource'];
 
-    if (rtypeNorm === '1') {
+    if (rawAmount < 0) {
+      // Negative radif.sum always represents a credit line stored as positive magnitude
+      debitRial = 0;
+      creditRial = Math.abs(rawAmount);
+      sideSource = 'negative_sum_credit';
+    } else if (rtypeNorm === '1') {
       // Confirmed rule: Rtype=1 => بستانکار (Credit)
       debitRial = 0;
-      creditRial = amount;
+      creditRial = rawAmount;
       sideSource = 'rtype_credit_1';
     } else if (rtypeNorm === '2') {
       // Confirmed rule: Rtype=2 => بدهکار (Debit)
-      debitRial = amount;
+      debitRial = rawAmount;
       creditRial = 0;
       sideSource = 'rtype_debit_2';
     } else {
       // Non-1/2 fallback: alternate debit, credit, debit, credit by radif entry order
       if (fallbackIndex % 2 === 0) {
-        debitRial = amount;
+        debitRial = rawAmount;
         creditRial = 0;
         sideSource = 'order_fallback_debit';
       } else {
         debitRial = 0;
-        creditRial = amount;
+        creditRial = rawAmount;
         sideSource = 'order_fallback_credit';
       }
       fallbackIndex += 1;
@@ -1194,13 +1209,30 @@ export function computeSamanDocumentLinesWithRtype(
     totalCreditRial += creditRial;
 
     return {
-      ...row,
-      debitRial,
-      creditRial,
-      sideSource,
+      seq,
+      line: {
+        ...row,
+        debitRial,
+        creditRial,
+        sideSource,
+      },
     };
   });
 
+  // Display order: Debit lines first, then Credit lines, then zero-amount lines (preserving original order within each group)
+  const sideRank = (l: SamanLedgerDocumentLine): number => {
+    if (l.debitRial > 0 && l.creditRial === 0) return 0;
+    if (l.creditRial > 0 && l.debitRial === 0) return 1;
+    return 2;
+  };
+  computed.sort((a, b) => {
+    const ra = sideRank(a.line);
+    const rb = sideRank(b.line);
+    if (ra !== rb) return ra - rb;
+    return a.seq - b.seq;
+  });
+
+  const lines = computed.map((c) => c.line);
   const diffRial = totalDebitRial - totalCreditRial;
   const isBalanced = lines.length > 0 && diffRial === 0;
 
@@ -1328,6 +1360,16 @@ export interface SamanAccountTreeKolNode {
   tafsiliCount: number;
 }
 
+export interface SamanAccountTreeDiagnostics {
+  sourceTable: 'saman_raw_tafsili' | 'saman_staging_fallback';
+  rawKolCount: number;
+  rawMoinCount: number;
+  rawTafsiliTotal: number;
+  rawTafsiliWithCode: number;
+  rawTafsiliMissingCode: number;
+  hintFa?: string | null;
+}
+
 export interface SamanAccountTreeReportResponse {
   branchId: string;
   kols: SamanAccountTreeKolNode[];
@@ -1336,6 +1378,7 @@ export interface SamanAccountTreeReportResponse {
     moinCount: number;
     tafsiliCount: number;
   };
+  diagnostics?: SamanAccountTreeDiagnostics;
 }
 
 export interface SamanPersonelRecord {
@@ -1348,6 +1391,7 @@ export interface SamanPersonelRecord {
   department: string | null;
   isActive: boolean | null;
   syncedAt: string;
+  rawPayload?: Record<string, unknown> | null;
 }
 
 export interface SamanPersonelReportResponse {
