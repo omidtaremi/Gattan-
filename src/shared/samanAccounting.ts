@@ -1267,17 +1267,12 @@ export interface SamanDocumentBalanceResult {
 }
 
 /**
- * Exact confirmed Saman accounting document line debit/credit rule:
+ * Pure sign-based Saman accounting document line debit/credit rule (`Rtype` is row index, NOT side):
+ * - Positive `radif.sum` (`sum > 0`) => بدهکار (`debitRial = sum`, `creditRial = 0`)
  * - Negative `radif.sum` (`sum < 0`) => بستانکار with positive magnitude (`creditRial = Math.abs(sum)`, `debitRial = 0`)
- * - Non-negative `radif.sum`:
- *   - `Rtype === '1'` => بستانکار (`creditRial = sum`, `debitRial = 0`)
- *   - `Rtype === '2'` => بدهکار (`debitRial = sum`, `creditRial = 0`)
- *   - Any other `Rtype` (not 1 and not 2):
- *     - If the voucher uses signed amounts (contains at least one negative `radif.sum` line),
- *       non-negative rows represent بدهکار (`debitRial = sum`, `creditRial = 0`) so multi-row signed vouchers balance cleanly.
- *     - Otherwise (all lines non-negative), alternate by entry order in `radif`:
- *       1st non-1/2 row => بدهکار, 2nd => بستانکار, 3rd => بدهکار, 4th => بستانکار, ...
- * - A row can NEVER have both debit and credit simultaneously, and amounts are always positive.
+ * - Zero `radif.sum` (`sum === 0`) => `debitRial = 0`, `creditRial = 0`
+ * - `Rtype` is completely ignored for debit/credit side classification.
+ * - A row can NEVER have both debit and credit simultaneously, and amounts are always non-negative.
  * - Display order: all بدهکار rows first, then all بستانکار rows (preserving relative entry order within each side).
  * - Document is balanced (`تراز`) iff `totalDebitRial === totalCreditRial` and `lines.length > 0`, else `خطا`.
  */
@@ -1292,17 +1287,10 @@ export function computeSamanDocumentLinesWithRtype(
     return String(a.radifSerial).localeCompare(String(b.radifSerial));
   });
 
-  const hasSignedAmounts = ordered.some((r) => {
-    const v = Number.isFinite(Number(r.sumRial)) ? Math.round(Number(r.sumRial)) : 0;
-    return v < 0;
-  });
-
-  let fallbackIndex = 0;
   let totalDebitRial = 0;
   let totalCreditRial = 0;
 
   const computed: Array<{ line: SamanLedgerDocumentLine; seq: number }> = ordered.map((row, seq) => {
-    const rtypeNorm = normalizeDigitsToAscii(row.rtypeRaw).replace(/\.0+$/, '').trim();
     const rawAmount = Number.isFinite(Number(row.sumRial)) ? Math.round(Number(row.sumRial)) : 0;
 
     let debitRial = 0;
@@ -1310,37 +1298,13 @@ export function computeSamanDocumentLinesWithRtype(
     let sideSource: SamanLedgerDocumentLine['sideSource'];
 
     if (rawAmount < 0) {
-      // Negative radif.sum always represents a credit line stored as positive magnitude
       debitRial = 0;
       creditRial = Math.abs(rawAmount);
       sideSource = 'negative_sum_credit';
-    } else if (rtypeNorm === '1') {
-      // Confirmed rule: Rtype=1 => بستانکار (Credit)
-      debitRial = 0;
-      creditRial = rawAmount;
-      sideSource = 'rtype_credit_1';
-    } else if (rtypeNorm === '2') {
-      // Confirmed rule: Rtype=2 => بدهکار (Debit)
-      debitRial = rawAmount;
-      creditRial = 0;
-      sideSource = 'rtype_debit_2';
-    } else if (hasSignedAmounts) {
-      // Signed voucher in Saman (+ = debit, - = credit): keep positive non-1/2 lines on debit side
+    } else {
       debitRial = rawAmount;
       creditRial = 0;
       sideSource = 'positive_sum_debit';
-    } else {
-      // Non-1/2 unsigned fallback: alternate debit, credit, debit, credit by radif entry order
-      if (fallbackIndex % 2 === 0) {
-        debitRial = rawAmount;
-        creditRial = 0;
-        sideSource = 'order_fallback_debit';
-      } else {
-        debitRial = 0;
-        creditRial = rawAmount;
-        sideSource = 'order_fallback_credit';
-      }
-      fallbackIndex += 1;
     }
 
     totalDebitRial += debitRial;

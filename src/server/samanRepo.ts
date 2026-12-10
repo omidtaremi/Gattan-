@@ -26,6 +26,7 @@ import {
   resolveBranchRecord,
   syncCollectionsDeltaToPg,
 } from './pgDb.ts';
+import { getSamanAgentReleaseManifest } from './samanAgentRelease.ts';
 import type { AuthUserLike } from '../shared/rbac.ts';
 import {
   SAMAN_EMPTY_REF_PATTERN_KEY,
@@ -1530,6 +1531,18 @@ export async function authenticateSamanAgent(
   return mapAgentRow(rows[0]);
 }
 
+function compareSamanAgentSemver(a: string, b: string): number {
+  const pa = a.split('.').map((p) => Number.parseInt(p, 10) || 0);
+  const pb = b.split('.').map((p) => Number.parseInt(p, 10) || 0);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const da = pa[i] || 0;
+    const db = pb[i] || 0;
+    if (da !== db) return da - db;
+  }
+  return 0;
+}
+
 export async function recordSamanAgentHeartbeat(params: {
   installationId: string;
   sdaFilePath?: string;
@@ -1544,6 +1557,14 @@ export async function recordSamanAgentHeartbeat(params: {
 }): Promise<SamanAgentRecord> {
   const ctx = await getPrimaryAndBranchPools();
   const nowIso = new Date().toISOString();
+  const serverManifest = getSamanAgentReleaseManifest();
+  const serverBuildHash = serverManifest?.buildHash || '';
+
+  const isPreOrFailedUpdateStatus =
+    params.lastUpdateStatus === 'downloading' ||
+    params.lastUpdateStatus === 'restarting' ||
+    params.lastUpdateStatus === 'rolled_back' ||
+    params.lastUpdateStatus === 'failed';
 
   if (!ctx.pg || !ctx.primaryPool) {
     const found = localStore.agents.find((a) => a.installationId === params.installationId);
@@ -1553,19 +1574,34 @@ export async function recordSamanAgentHeartbeat(params: {
     const prevUpdateStatus = found.lastUpdateStatus;
     const nextVersion = params.agentVersion ? clampStr(params.agentVersion, 48) : prevVersion;
     const nextHash = params.agentBuildHash ? clampStr(params.agentBuildHash, 32) : prevHash;
+    const isAtServerBuild = Boolean(serverBuildHash && nextHash && nextHash === serverBuildHash);
+    const isDowngrade = Boolean(prevVersion && nextVersion && compareSamanAgentSemver(nextVersion, prevVersion) < 0);
+    const versionStrictlyUpgraded = Boolean(
+      prevVersion && nextVersion && compareSamanAgentSemver(nextVersion, prevVersion) > 0
+    );
+    const sameVersionUpgradedToServer = Boolean(
+      prevVersion &&
+        nextVersion &&
+        prevVersion === nextVersion &&
+        prevHash &&
+        nextHash &&
+        prevHash !== nextHash &&
+        isAtServerBuild
+    );
+    const completedRestart = Boolean(prevUpdateStatus === 'restarting' && !params.lastUpdateStatus);
     const upgraded = Boolean(
       found.branchId &&
-        ((prevVersion && nextVersion && prevVersion !== nextVersion) ||
-          (prevHash && nextHash && prevHash !== nextHash) ||
-          (prevUpdateStatus === 'restarting' && !params.lastUpdateStatus))
+        !isPreOrFailedUpdateStatus &&
+        !isDowngrade &&
+        (completedRestart || versionStrictlyUpgraded || sameVersionUpgradedToServer)
     );
 
     found.lastHeartbeatAt = nowIso;
     found.online = true;
     if (params.sdaFilePath) found.sdaFilePath = clampStr(params.sdaFilePath, 500);
     if (params.driverInfo) found.driverInfo = clampStr(params.driverInfo, 240);
-    if (params.agentVersion) found.agentVersion = nextVersion;
-    if (params.agentBuildHash) found.agentBuildHash = nextHash;
+    if (params.agentVersion && !isDowngrade) found.agentVersion = nextVersion;
+    if (params.agentBuildHash && !isDowngrade && !isPreOrFailedUpdateStatus) found.agentBuildHash = nextHash;
     if (params.machineName) found.machineName = clampStr(params.machineName, 120);
     if (params.lastError !== undefined) found.lastSyncError = params.lastError ? clampStr(params.lastError, 500) : null;
     const autoCompleteMsg = [
@@ -1579,7 +1615,7 @@ export async function recordSamanAgentHeartbeat(params: {
     if (params.lastUpdateStatus) {
       found.lastUpdateStatus = params.lastUpdateStatus;
       found.lastUpdatedAt = nowIso;
-    } else if (found.lastUpdateStatus === 'restarting') {
+    } else if (found.lastUpdateStatus === 'restarting' && !isDowngrade) {
       found.lastUpdateStatus = 'updated';
       found.lastUpdatedAt = nowIso;
       if (params.lastUpdateMessage === undefined) {
@@ -1593,6 +1629,12 @@ export async function recordSamanAgentHeartbeat(params: {
       found.pendingCommand = null;
       found.pendingCommandAt = null;
       found.forceUpdateRequestedAt = null;
+    } else if (isAtServerBuild) {
+      found.forceUpdateRequestedAt = null;
+      if (found.pendingCommand === 'self_update') {
+        found.pendingCommand = null;
+        found.pendingCommandAt = null;
+      }
     }
     if (upgraded && found.branchId) {
       await wipeSamanRawTablesForScope({
@@ -1623,12 +1665,29 @@ export async function recordSamanAgentHeartbeat(params: {
   const prevHash = prev.agent_build_hash ? String(prev.agent_build_hash) : '';
   const nextVersion = clampStr(params.agentVersion || '', 48);
   const nextHash = clampStr(params.agentBuildHash || '', 32);
+  const isAtServerBuild = Boolean(serverBuildHash && nextHash && nextHash === serverBuildHash);
+  const isDowngrade = Boolean(prevVersion && nextVersion && compareSamanAgentSemver(nextVersion, prevVersion) < 0);
+  const versionStrictlyUpgraded = Boolean(
+    prevVersion && nextVersion && compareSamanAgentSemver(nextVersion, prevVersion) > 0
+  );
+  const sameVersionUpgradedToServer = Boolean(
+    prevVersion &&
+      nextVersion &&
+      prevVersion === nextVersion &&
+      prevHash &&
+      nextHash &&
+      prevHash !== nextHash &&
+      isAtServerBuild
+  );
+  const completedRestart = Boolean(prev.last_update_status === 'restarting' && !params.lastUpdateStatus);
   const upgraded = Boolean(
     prev.branch_id &&
-      ((prevVersion && nextVersion && prevVersion !== nextVersion) ||
-        (prevHash && nextHash && prevHash !== nextHash) ||
-        (prev.last_update_status === 'restarting' && !params.lastUpdateStatus))
+      !isPreOrFailedUpdateStatus &&
+      !isDowngrade &&
+      (completedRestart || versionStrictlyUpgraded || sameVersionUpgradedToServer)
   );
+  const storeVersion = isDowngrade ? '' : nextVersion;
+  const storeHash = isDowngrade || isPreOrFailedUpdateStatus ? '' : nextHash;
 
   const autoCompleteMsg = clampStr(
     [
@@ -1654,38 +1713,40 @@ export async function recordSamanAgentHeartbeat(params: {
          last_sync_error = CASE WHEN $6::boolean THEN $7 ELSE last_sync_error END,
          last_update_status = CASE
            WHEN NULLIF($8, '') IS NOT NULL THEN $8
-           WHEN last_update_status = 'restarting' THEN 'updated'
+           WHEN last_update_status = 'restarting' AND NOT $16::boolean THEN 'updated'
            ELSE last_update_status
          END,
          last_update_message = CASE
            WHEN $9::boolean THEN $10
-           WHEN NULLIF($8, '') IS NULL AND last_update_status = 'restarting' THEN $13
+           WHEN NULLIF($8, '') IS NULL AND last_update_status = 'restarting' AND NOT $16::boolean THEN $13
            ELSE last_update_message
          END,
          last_updated_at = CASE
            WHEN NULLIF($8, '') IS NOT NULL THEN NOW()
-           WHEN last_update_status = 'restarting' THEN NOW()
+           WHEN last_update_status = 'restarting' AND NOT $16::boolean THEN NOW()
            ELSE last_updated_at
          END,
          pending_command = CASE
            WHEN $14::boolean AND branch_confirmed THEN 'sync_now'
            WHEN $11::boolean THEN NULL
+           WHEN $15::boolean AND pending_command = 'self_update' THEN NULL
            ELSE pending_command
          END,
          pending_command_at = CASE
            WHEN $14::boolean AND branch_confirmed THEN NOW()
            WHEN $11::boolean THEN NULL
+           WHEN $15::boolean AND pending_command = 'self_update' THEN NULL
            ELSE pending_command_at
          END,
-         force_update_requested_at = CASE WHEN $11::boolean THEN NULL ELSE force_update_requested_at END,
+         force_update_requested_at = CASE WHEN ($11::boolean OR $15::boolean) THEN NULL ELSE force_update_requested_at END,
          updated_at = NOW()
      WHERE installation_id = $12
      RETURNING *`,
     [
       clampStr(params.sdaFilePath || '', 500),
       clampStr(params.driverInfo || '', 240),
-      nextVersion,
-      nextHash,
+      storeVersion,
+      storeHash,
       clampStr(params.machineName || '', 120),
       params.lastError !== undefined,
       params.lastError ? clampStr(params.lastError, 500) : null,
@@ -1696,6 +1757,8 @@ export async function recordSamanAgentHeartbeat(params: {
       params.installationId,
       autoCompleteMsg,
       upgraded,
+      isAtServerBuild,
+      isDowngrade,
     ]
   );
   if (rows.length === 0) throw new Error('عامل Saman یافت نشد.');
@@ -1767,9 +1830,7 @@ export async function updateSamanAgentSettings(params: {
       found.syncStartDate = startNorm;
     }
     if (hasEndParam) found.periodEndDate = endNorm;
-    const shouldResetCp = Boolean(
-      params.resetCheckpoints || datesChanged || hasStartParam || hasEndParam || params.requestSelfUpdate
-    );
+    const shouldResetCp = Boolean(params.resetCheckpoints || datesChanged || hasStartParam || hasEndParam);
     if (params.requestSelfUpdate) {
       found.pendingCommand = 'self_update';
       found.pendingCommandAt = nowIso;
@@ -1837,9 +1898,7 @@ export async function updateSamanAgentSettings(params: {
     }
   }
   const datesChanged = (hasStartParam && prevStart !== startNorm) || (hasEndParam && prevEnd !== endNorm);
-  const shouldResetCp = Boolean(
-    params.resetCheckpoints || datesChanged || hasStartParam || hasEndParam || params.requestSelfUpdate
-  );
+  const shouldResetCp = Boolean(params.resetCheckpoints || datesChanged || hasStartParam || hasEndParam);
   const shouldTriggerSync = Boolean(
     (params.triggerSyncNow || shouldResetCp) && !params.requestSelfUpdate && prevRes.rows[0].branch_confirmed
   );

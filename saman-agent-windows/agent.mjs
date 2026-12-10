@@ -27,12 +27,13 @@ import { loadEncryptedSamanSecrets } from './dpapi.mjs';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const AGENT_VERSION = '1.4.2';
+const AGENT_VERSION = '1.4.3';
 const UPDATABLE_FILES = ['agent.mjs', 'dpapi.mjs', 'setup.mjs', 'saman-reader.ps1', 'secret-dpapi.ps1'];
 const CONFIG_PATH = path.join(__dirname, 'config.json');
 const LOG_DIR = path.join(__dirname, 'logs');
 const STATE_PATH = path.join(__dirname, 'state.json');
 const LOCK_PATH = path.join(__dirname, 'agent.lock');
+const DAEMON_LOCK_PATH = path.join(__dirname, 'daemon.lock');
 const LEGACY_SECRET_PATH = path.join(process.env.ProgramData || __dirname, 'GatanSamanAgent', 'api-key.dpapi');
 
 function ensureDir(dir) {
@@ -365,12 +366,20 @@ async function performSelfUpdate(cfg, apiKey, force = false) {
     // Reset local sync checkpoint so the restarted agent cleanly re-syncs all 6 raw tables after upgrade
     saveLocalState({ lastLedgerRadifSerial: '', lastSyncAt: null });
 
-    await sendHeartbeat(cfg, apiKey, {
-      agentBuildHash: bundle.buildHash,
-      lastUpdateStatus: 'restarting',
-      lastUpdateMessage: `نسخه v${bundle.version} (#${bundle.buildHash}) با تأیید SHA-256 نصب شد؛ در حال راه‌اندازی مجدد و همگام‌سازی کامل.`,
-      ackCommand: true,
-    }).catch(() => {});
+    // Report restarting with current LOCAL_BUILD_HASH (not bundle.buildHash) so the server wipes
+    // raw tables exactly ONCE when the newly booted process reports the new version & hash.
+    for (let ackTry = 0; ackTry < 2; ackTry++) {
+      try {
+        await sendHeartbeat(cfg, apiKey, {
+          lastUpdateStatus: 'restarting',
+          lastUpdateMessage: `نسخه v${bundle.version} (#${bundle.buildHash}) با تأیید SHA-256 نصب شد؛ در حال راه‌اندازی مجدد و همگام‌سازی کامل.`,
+          ackCommand: true,
+        });
+        break;
+      } catch {
+        if (ackTry === 0) await new Promise((r) => setTimeout(r, 1500));
+      }
+    }
 
     writeLog('INFO', `به‌روزرسانی به v${bundle.version} (#${bundle.buildHash}) با موفقیت انجام شد. خروج با کد 42 برای راه‌اندازی مجدد.`);
     return true;
@@ -649,6 +658,44 @@ function releaseInstanceLock() {
   }
 }
 
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+function acquireDaemonLock() {
+  ensureDir(path.dirname(DAEMON_LOCK_PATH));
+  try {
+    if (fs.existsSync(DAEMON_LOCK_PATH)) {
+      const existingPid = Number.parseInt(fs.readFileSync(DAEMON_LOCK_PATH, 'utf8').trim(), 10);
+      if (existingPid && existingPid !== process.pid && isProcessAlive(existingPid)) {
+        return { acquired: false, existingPid };
+      }
+    }
+    fs.writeFileSync(DAEMON_LOCK_PATH, String(process.pid), 'utf8');
+    return { acquired: true, existingPid: null };
+  } catch {
+    return { acquired: true, existingPid: null };
+  }
+}
+
+function releaseDaemonLock() {
+  try {
+    if (!fs.existsSync(DAEMON_LOCK_PATH)) return;
+    const lockedPid = Number.parseInt(fs.readFileSync(DAEMON_LOCK_PATH, 'utf8').trim(), 10);
+    if (!lockedPid || lockedPid === process.pid) {
+      fs.unlinkSync(DAEMON_LOCK_PATH);
+    }
+  } catch {
+    // ignore
+  }
+}
+
 async function main() {
   const modeArg = process.argv[2] || 'daemon';
   const cfg = loadConfig();
@@ -691,9 +738,27 @@ async function main() {
     process.exit(0);
   }
 
+  const daemonLock = acquireDaemonLock();
+  if (!daemonLock.acquired) {
+    writeLog(
+      'WARN',
+      `نمونه فعال دیگری از سرویس Saman در حال اجرا است (PID ${daemonLock.existingPid})؛ برای جلوگیری از تداخل و پاکسازی مجدد جداول، این نمونه متوقف شد.`
+    );
+    process.exit(0);
+  }
+  process.on('exit', releaseDaemonLock);
+  process.on('SIGINT', () => {
+    releaseDaemonLock();
+    process.exit(0);
+  });
+  process.on('SIGTERM', () => {
+    releaseDaemonLock();
+    process.exit(0);
+  });
+
   writeLog(
     'INFO',
-    `عامل ویندوزی Saman نسخه ${AGENT_VERSION} (#${LOCAL_BUILD_HASH || 'local'}) شروع به کار کرد (Installation: ${cfg.installationId}).`
+    `عامل ویندوزی Saman نسخه ${AGENT_VERSION} (#${LOCAL_BUILD_HASH || 'local'}) شروع به کار کرد (Installation: ${cfg.installationId} | PID: ${process.pid}).`
   );
   let retryDelayMs = 15000;
   let lastSyncTs = 0;
@@ -708,18 +773,28 @@ async function main() {
       const serverBuildHash = hb.serverRelease?.buildHash || null;
 
       // Remote secure self-update check (explicit command or autoUpdateEnabled)
-      const shouldSelfUpdate =
-        pendingCmd === 'self_update' ||
-        Boolean(serverAgent.forceUpdateRequestedAt) ||
-        (Boolean(serverAgent.autoUpdateEnabled) &&
-          Boolean(serverBuildHash) &&
-          Boolean(LOCAL_BUILD_HASH) &&
-          serverBuildHash !== LOCAL_BUILD_HASH);
+      const explicitUpdateRequested = pendingCmd === 'self_update' || Boolean(serverAgent.forceUpdateRequestedAt);
+      const autoUpdateNeeded =
+        Boolean(serverAgent.autoUpdateEnabled) &&
+        Boolean(serverBuildHash) &&
+        Boolean(LOCAL_BUILD_HASH) &&
+        serverBuildHash !== LOCAL_BUILD_HASH;
+      const shouldSelfUpdate = explicitUpdateRequested || autoUpdateNeeded;
 
       if (shouldSelfUpdate) {
-        const updated = await performSelfUpdate(cfg, apiKey, pendingCmd === 'self_update' || Boolean(serverAgent.forceUpdateRequestedAt));
-        if (updated) {
-          process.exit(42);
+        if (explicitUpdateRequested && serverBuildHash && LOCAL_BUILD_HASH && serverBuildHash === LOCAL_BUILD_HASH) {
+          // Already on exact server build: acknowledge command without restarting or wiping
+          await sendHeartbeat(cfg, apiKey, {
+            lastUpdateStatus: 'updated',
+            lastUpdateMessage: `سرویس روی آخرین نسخه سرور (v${AGENT_VERSION} #${LOCAL_BUILD_HASH}) فعال است.`,
+            ackCommand: true,
+          }).catch(() => {});
+        } else {
+          const updated = await performSelfUpdate(cfg, apiKey, explicitUpdateRequested);
+          if (updated) {
+            releaseDaemonLock();
+            process.exit(42);
+          }
         }
       }
 
