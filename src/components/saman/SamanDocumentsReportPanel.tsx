@@ -102,10 +102,17 @@ export const SamanDocumentsReportPanel: React.FC<SamanDocumentsReportPanelProps>
   const [search, setSearch] = useState('');
   const [includeAllPeriods, setIncludeAllPeriods] = useState(false);
   const [includeTemporary, setIncludeTemporary] = useState(false);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(100);
 
   const [detailLoading, setDetailLoading] = useState(false);
   const [selectedDoc, setSelectedDoc] = useState<SamanLedgerDocumentDetail | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
+
+  // Reset to page 1 whenever filters or scope change
+  useEffect(() => {
+    setPage(1);
+  }, [activeBranchId, activePeriodId, includeAllPeriods, includeTemporary, refCategory, balanceStatus, dateFrom, dateTo, search, pageSize]);
 
   const loadDocuments = useCallback(async () => {
     setLoading(true);
@@ -120,7 +127,8 @@ export const SamanDocumentsReportPanel: React.FC<SamanDocumentsReportPanelProps>
           dateFrom: dateFrom.trim() || undefined,
           dateTo: dateTo.trim() || undefined,
           search: search.trim() || undefined,
-          limit: 1000,
+          page,
+          pageSize,
         },
         activeBranchId
       );
@@ -130,7 +138,7 @@ export const SamanDocumentsReportPanel: React.FC<SamanDocumentsReportPanelProps>
     } finally {
       setLoading(false);
     }
-  }, [activeBranchId, activePeriodId, includeAllPeriods, includeTemporary, refCategory, balanceStatus, dateFrom, dateTo, search, feedback]);
+  }, [activeBranchId, activePeriodId, includeAllPeriods, includeTemporary, refCategory, balanceStatus, dateFrom, dateTo, search, page, pageSize, feedback]);
 
   useEffect(() => {
     void loadDocuments();
@@ -182,6 +190,12 @@ export const SamanDocumentsReportPanel: React.FC<SamanDocumentsReportPanelProps>
 
   const counts = data?.counts;
   const docs = data?.documents || [];
+  const pagination = data?.pagination;
+  const currentPage = pagination?.page ?? page;
+  const totalPages = pagination?.totalPages ?? 1;
+  const totalFiltered = pagination?.totalFiltered ?? docs.length;
+  const rangeStart = totalFiltered === 0 ? 0 : (currentPage - 1) * pageSize + 1;
+  const rangeEnd = Math.min(totalFiltered, currentPage * pageSize);
   const sampleUnmappedRefs = data?.diagnostics?.sampleUnmappedRefs || [];
 
   return (
@@ -436,7 +450,7 @@ export const SamanDocumentsReportPanel: React.FC<SamanDocumentsReportPanelProps>
               ) : docs.length === 0 ? (
                 <tr>
                   <td colSpan={10} className="py-10 text-center text-slate-400">
-                    سند دائمی با این فیلتر یافت نشد. پس از همگام‌سازی جداول خام از سرویس ویندوزی نسخه ۱.۴.۱، اسناد اینجا نمایش داده می‌شوند.
+                    سند دائمی با این فیلتر یافت نشد. پس از همگام‌سازی جداول خام از سرویس ویندوزی نسخه ۱.۴.۲، اسناد اینجا نمایش داده می‌شوند.
                   </td>
                 </tr>
               ) : (
@@ -518,6 +532,76 @@ export const SamanDocumentsReportPanel: React.FC<SamanDocumentsReportPanelProps>
               )}
             </tbody>
           </table>
+        </div>
+
+        {/* Pagination Bar */}
+        <div className="px-4 py-3 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="text-slate-600 dark:text-slate-400">
+            نمایش{' '}
+            <strong className="text-slate-900 dark:text-slate-100 tabular-nums">
+              {toPersianDigits(String(rangeStart))} تا {toPersianDigits(String(rangeEnd))}
+            </strong>{' '}
+            از{' '}
+            <strong className="text-slate-900 dark:text-slate-100 tabular-nums">
+              {toPersianDigits(String(totalFiltered))}
+            </strong>{' '}
+            سند
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <label className="flex items-center gap-1.5 text-slate-600 dark:text-slate-400">
+              <span>تعداد در صفحه:</span>
+              <select
+                value={pageSize}
+                onChange={(e) => setPageSize(Number(e.target.value) || 100)}
+                className="px-2 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-bold text-slate-800 dark:text-slate-100"
+              >
+                {[50, 100, 200, 500].map((sz) => (
+                  <option key={sz} value={sz}>
+                    {toPersianDigits(String(sz))}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                disabled={loading || currentPage <= 1}
+                onClick={() => setPage(1)}
+                className="px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+              >
+                اول
+              </button>
+              <button
+                type="button"
+                disabled={loading || currentPage <= 1}
+                onClick={() => setPage((p) => Math.max(1, p - 1))}
+                className="px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+              >
+                قبلی
+              </button>
+              <span className="px-2.5 py-1 font-bold text-slate-700 dark:text-slate-200 tabular-nums">
+                صفحه {toPersianDigits(String(currentPage))} از {toPersianDigits(String(totalPages))}
+              </span>
+              <button
+                type="button"
+                disabled={loading || currentPage >= totalPages}
+                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                className="px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+              >
+                بعدی
+              </button>
+              <button
+                type="button"
+                disabled={loading || currentPage >= totalPages}
+                onClick={() => setPage(totalPages)}
+                className="px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+              >
+                آخر
+              </button>
+            </div>
+          </div>
         </div>
       </div>
 

@@ -130,6 +130,7 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
     'payment',
   ]);
   const [deleteAgentTarget, setDeleteAgentTarget] = useState<SepidarAgentSummary | null>(null);
+  const [intervalDrafts, setIntervalDrafts] = useState<Record<string, number>>({});
 
   const tryParseDatePreview = (raw: string): { iso: string | null; dual: { jalali: string; gregorian: string } | null; error?: string } => {
     if (!raw.trim()) return { iso: null, dual: null };
@@ -263,6 +264,29 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
       await onChanged();
     } catch (err: any) {
       onNotify(err?.message || 'خطا در ثبت دریافت دستی', 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleSaveSyncInterval = async (agent: SepidarAgentSummary) => {
+    const rawVal = Math.round(Number(intervalDrafts[agent.agentId] ?? agent.syncIntervalSec ?? 120));
+    if (!Number.isFinite(rawVal) || rawVal < 30 || rawVal > 86400) {
+      onNotify('بازه همگام‌سازی باید بین ۳۰ تا ۸۶۴۰۰ ثانیه (۲۴ ساعت) باشد.', 'error');
+      return;
+    }
+    setBusyId(agent.agentId);
+    try {
+      await updateSepidarAgentApi(agent.agentId, { syncIntervalSec: rawVal }, branchId);
+      setIntervalDrafts((prev) => {
+        const next = { ...prev };
+        delete next[agent.agentId];
+        return next;
+      });
+      onNotify(`بازه همگام‌سازی سرویس صندوق به هر ${rawVal} ثانیه ذخیره شد.`);
+      await onChanged();
+    } catch (err: any) {
+      onNotify(err?.message || 'خطا در ذخیره بازه همگام‌سازی سرویس صندوق', 'error');
     } finally {
       setBusyId(null);
     }
@@ -679,6 +703,9 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
                       })()}
                     </span>
                   </div>
+                  <div className="text-[11px] text-slate-600 dark:text-slate-400">
+                    بازه همگام‌سازی: <strong className="font-mono">هر {agent.syncIntervalSec || 120} ثانیه</strong>
+                  </div>
                 </div>
               </div>
 
@@ -763,6 +790,75 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
                         </ErpButton>
                       </div>
                     )}
+                  </div>
+                );
+              })()}
+
+              {/* Direct Editable Sync Interval Strip */}
+              {(() => {
+                const currentSec = agent.syncIntervalSec || 120;
+                const draftSec = intervalDrafts[agent.agentId] ?? currentSec;
+                const isIntervalDirty = Number(draftSec) !== Number(currentSec);
+                const presets = [
+                  { sec: 60, label: '۱ دقیقه' },
+                  { sec: 120, label: '۲ دقیقه' },
+                  { sec: 300, label: '۵ دقیقه' },
+                  { sec: 900, label: '۱۵ دقیقه' },
+                  { sec: 1800, label: '۳۰ دقیقه' },
+                  { sec: 3600, label: '۱ ساعت' },
+                ];
+                return (
+                  <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-2.5 text-xs">
+                    <div className="space-y-1">
+                      <div className="font-bold text-slate-800 dark:text-slate-200">
+                        بازه همگام‌سازی خودکار سرویس صندوق (سپیدار)
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {presets.map((p) => (
+                          <button
+                            key={p.sec}
+                            type="button"
+                            onClick={() =>
+                              setIntervalDrafts((prev) => ({ ...prev, [agent.agentId]: p.sec }))
+                            }
+                            className={`px-2 py-0.5 rounded-lg text-[10px] font-bold border cursor-pointer transition-colors ${
+                              Number(draftSec) === p.sec
+                                ? 'bg-cyan-600 text-white border-cyan-600'
+                                : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                            }`}
+                          >
+                            {p.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <label className="flex items-center gap-1.5 text-[11px] font-bold text-slate-600 dark:text-slate-300">
+                        <span>ثانیه:</span>
+                        <input
+                          type="number"
+                          min={30}
+                          max={86400}
+                          dir="ltr"
+                          value={draftSec}
+                          onChange={(e) =>
+                            setIntervalDrafts((prev) => ({
+                              ...prev,
+                              [agent.agentId]: Number(e.target.value) || 0,
+                            }))
+                          }
+                          className="w-24 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono text-left text-slate-900 dark:text-slate-100"
+                        />
+                      </label>
+                      <ErpButton
+                        size="sm"
+                        variant={isIntervalDirty ? 'primary' : 'secondary'}
+                        disabled={busyId === agent.agentId}
+                        onClick={() => handleSaveSyncInterval(agent)}
+                      >
+                        ذخیره بازه همگام‌سازی
+                      </ErpButton>
+                    </div>
                   </div>
                 );
               })()}

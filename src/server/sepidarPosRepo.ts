@@ -732,7 +732,7 @@ export async function createSepidarAgent(params: {
   const keyHash = sha256Hex(plainApiKey);
   const keyPrefix = plainApiKey.slice(0, 14);
   const sourceDbName = String(params.sourceDbName || SEPIDAR_DEFAULT_DB_NAME).trim() || SEPIDAR_DEFAULT_DB_NAME;
-  const syncIntervalSec = Math.max(30, Math.min(3600, Math.floor(Number(params.syncIntervalSec || 120))));
+  const syncIntervalSec = Math.max(30, Math.min(86400, Math.floor(Number(params.syncIntervalSec || 120))));
   const syncStartDate = normalizeSyncStartDate(params.syncStartDate);
   const syncEndDate = normalizeSyncStartDate(params.syncEndDate);
   if (syncStartDate && syncEndDate && syncStartDate > syncEndDate) {
@@ -1061,7 +1061,7 @@ export async function updateSepidarAgentAdmin(params: {
       : Boolean(existing.auto_update_enabled);
   const nextInterval =
     params.syncIntervalSec !== undefined
-      ? Math.max(30, Math.min(3600, Math.floor(Number(params.syncIntervalSec))))
+      ? Math.max(30, Math.min(86400, Math.floor(Number(params.syncIntervalSec))))
       : Number(existing.sync_interval_sec || 120);
 
   const hasSyncStartUpdate = params.syncStartDate !== undefined;

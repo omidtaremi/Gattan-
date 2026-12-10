@@ -27,6 +27,8 @@ param(
 
   [string]$SyncStartDate = '',
 
+  [string]$SyncEndDate = '',
+
   [switch]$IncludeReferenceTables,
 
   [switch]$OnlyReferenceTables
@@ -85,6 +87,44 @@ function Resolve-CandidateProviders([string]$preferred) {
 function Normalize-IdentKey([string]$name) {
   if (-not $name) { return '' }
   return $name.Trim().Replace([char]0x064A, [char]0x06CC).Replace([char]0x0643, [char]0x06A9).ToLowerInvariant()
+}
+
+function Convert-ToAsciiDigits([string]$val) {
+  if (-not $val) { return '' }
+  $sb = New-Object System.Text.StringBuilder
+  foreach ($ch in $val.ToCharArray()) {
+    $code = [int]$ch
+    if ($code -ge 0x06F0 -and $code -le 0x06F9) {
+      [void]$sb.Append([char](48 + ($code - 0x06F0)))
+    } elseif ($code -ge 0x0660 -and $code -le 0x0669) {
+      [void]$sb.Append([char](48 + ($code - 0x0660)))
+    } else {
+      [void]$sb.Append($ch)
+    }
+  }
+  return $sb.ToString().Trim()
+}
+
+function Parse-JalaliDigits8([string]$raw) {
+  $s = Convert-ToAsciiDigits $raw
+  if (-not $s) { return '' }
+  if ($s -match '^(1[34]\d{2})[/\-](\d{1,2})[/\-](\d{1,2})(?:[T\s].*)?$') {
+    $y = $Matches[1]
+    $m = $Matches[2].PadLeft(2, '0')
+    $d = $Matches[3].PadLeft(2, '0')
+    return "$y$m$d"
+  }
+  if ($s -match '^(\d{1,2})[/\-](\d{1,2})[/\-](1[34]\d{2})(?:[T\s].*)?$') {
+    $d = $Matches[1].PadLeft(2, '0')
+    $m = $Matches[2].PadLeft(2, '0')
+    $y = $Matches[3]
+    return "$y$m$d"
+  }
+  $digits = ($s -replace '[^0-9]', '')
+  if ($digits -match '^(1[34]\d{6})$') {
+    return $digits
+  }
+  return ''
 }
 
 $script:ActualTableNames = @{}
@@ -665,74 +705,144 @@ try {
       exit 0
     }
 
-    $ledgerWhereParts = @()
-    $serialExpr = if ($serialIsText) { "VAL($serialIdent)" } else { $serialIdent }
-    if ($LastRadifSerial -and ($LastRadifSerial -match '^\d+$')) {
-      if ($serialIsText) {
-        $ledgerWhereParts += "VAL($serialIdent) > $LastRadifSerial"
-      } else {
-        $serialLit = Format-SqlLiteral $false $LastRadifSerial
-        $ledgerWhereParts += "$serialIdent > $serialLit"
-      }
-    }
+    $start8 = Parse-JalaliDigits8 $SyncStartDate
+    $end8 = Parse-JalaliDigits8 $SyncEndDate
+    $startSlash = if ($start8) { "$($start8.Substring(0,4))/$($start8.Substring(4,2))/$($start8.Substring(6,2))" } else { '' }
+    $endSlash = if ($end8) { "$($end8.Substring(0,4))/$($end8.Substring(4,2))/$($end8.Substring(6,2))" } else { '' }
+    $startDash = if ($start8) { "$($start8.Substring(0,4))-$($start8.Substring(4,2))-$($start8.Substring(6,2))" } else { '' }
+    $endDash = if ($end8) { "$($end8.Substring(0,4))-$($end8.Substring(4,2))-$($end8.Substring(6,2))" } else { '' }
 
-    # Apply fast Access SQL start-date filter ONLY when Date column is numeric 8-digit Jalali (YYYYMMDD),
-    # while ALWAYS retaining rows with Date IS NULL or Date = 0 so multi-line vouchers never lose undated lines.
-    if ($SyncStartDate) {
-      $cleanStartDigits = ($SyncStartDate -replace '[^0-9]', '')
-      if ($cleanStartDigits -match '^(1[34]\d{6})$') {
-        $colDate = Get-ActualColInfo $conn 'radif' 'Date'
-        if ($colDate -and (-not $colDate.isText)) {
-          $dateIdent = Escape-AccessIdent $colDate.actualName
-          try {
-            $probeSql = Build-WhitelistedSelect $conn 'radif' @('Date') "$dateIdent IS NOT NULL AND $dateIdent > 0" "$serialExpr DESC" 1
-            if ($probeSql) {
-              $probeRows = Read-QueryRows $conn $probeSql
-              if ($probeRows.Count -gt 0) {
-                $probeVal = [string](Pick-RowValue $probeRows[0] @('Date'))
-                if ($probeVal -match '^1[34]\d{6}$') {
-                  $ledgerWhereParts += "(($dateIdent >= $cleanStartDigits) OR ($dateIdent IS NULL) OR ($dateIdent = 0))"
-                }
+    $dateFilterMode = 'none'
+    $sqlDateWhere = ''
+    $serialExpr = if ($serialIsText) { "VAL($serialIdent)" } else { $serialIdent }
+
+    # Probe up to 10 recent non-empty Date values so we only apply SQL date filtering when the column
+    # uses a strictly fixed-width comparable format (numeric 8-digit, text 8-digit, or zero-padded YYYY/MM/DD / YYYY-MM-DD).
+    # We intentionally do NOT include (Date IS NULL OR Date = 0) in the primary scan because sibling lookup below
+    # fetches 100% of sibling rows for every matched sanad.Code without any date filter.
+    if ($start8 -or $end8) {
+      $colDate = Get-ActualColInfo $conn 'radif' 'Date'
+      if ($colDate) {
+        $dateIdent = Escape-AccessIdent $colDate.actualName
+        try {
+          $probeWhere = if ($colDate.isText) { "$dateIdent IS NOT NULL AND $dateIdent <> ''" } else { "$dateIdent IS NOT NULL AND $dateIdent > 0" }
+          $probeSql = Build-WhitelistedSelect $conn 'radif' @('Date') $probeWhere "$serialExpr DESC" 10
+          if ($probeSql) {
+            $probeRows = Read-QueryRows $conn $probeSql
+            $probeVals = @()
+            foreach ($pr in $probeRows) {
+              $pv = Convert-ToAsciiDigits ([string](Pick-RowValue $pr @('Date')))
+              if ($pv) { $probeVals += $pv }
+            }
+            if ($probeVals.Count -gt 0) {
+              $allNum8 = (-not $colDate.isText) -and (@($probeVals | Where-Object { $_ -notmatch '^1[34]\d{6}$' }).Count -eq 0)
+              $allTxt8 = $colDate.isText -and (@($probeVals | Where-Object { $_ -notmatch '^1[34]\d{6}$' }).Count -eq 0)
+              $allTxtSlash = $colDate.isText -and (@($probeVals | Where-Object { $_ -notmatch '^1[34]\d{2}/\d{2}/\d{2}$' }).Count -eq 0)
+              $allTxtDash = $colDate.isText -and (@($probeVals | Where-Object { $_ -notmatch '^1[34]\d{2}-\d{2}-\d{2}$' }).Count -eq 0)
+
+              $conds = @()
+              if ($allNum8) {
+                $dateFilterMode = 'sql_num8'
+                if ($start8) { $conds += "$dateIdent >= $start8" }
+                if ($end8) { $conds += "$dateIdent <= $end8" }
+              } elseif ($allTxt8) {
+                $dateFilterMode = 'sql_txt8'
+                if ($start8) { $conds += "$dateIdent >= '$start8'" }
+                if ($end8) { $conds += "$dateIdent <= '$end8'" }
+              } elseif ($allTxtSlash) {
+                $dateFilterMode = 'sql_txt_slash'
+                if ($startSlash) { $conds += "$dateIdent >= '$startSlash'" }
+                if ($endSlash) { $conds += "$dateIdent <= '$endSlash'" }
+              } elseif ($allTxtDash) {
+                $dateFilterMode = 'sql_txt_dash'
+                if ($startDash) { $conds += "$dateIdent >= '$startDash'" }
+                if ($endDash) { $conds += "$dateIdent <= '$endDash'" }
+              } else {
+                $dateFilterMode = 'memory_fallback'
+              }
+              if ($conds.Count -gt 0) {
+                $sqlDateWhere = '(' + ($conds -join ' AND ') + ')'
               }
             }
-          } catch { }
+          }
+        } catch {
+          $dateFilterMode = 'memory_fallback'
         }
       }
     }
 
-    $ledgerWhere = ($ledgerWhereParts -join ' AND ')
-    $ledgerRadifSql = Build-WhitelistedSelect $conn 'radif' $radifCols $ledgerWhere "$serialExpr ASC" $MaxRadifRows
-    $rawLedgerRadif = if ($ledgerRadifSql) { Read-QueryRows $conn $ledgerRadifSql } else { @() }
-
-    # Compute checkpoint ($maxLedgerSerial) and pagination ($primaryHasMore) strictly from the primary sequential page
-    $primaryHasMore = ($rawLedgerRadif.Count -ge $MaxRadifRows)
+    # Scan sequentially inside the same open OLEDB connection; if memory fallback skips an entire old page,
+    # advance up to 12 internal pages in one invocation so historical rows are skipped in milliseconds.
+    $cursorSerial = $LastRadifSerial
+    $primaryHasMore = $false
     $maxLedgerSerial = $LastRadifSerial
     $ledgerSanadCodes = New-Object 'System.Collections.Generic.List[string]'
     $seenSanadCodeSet = @{}
     $radifBySerial = @{}
     $ledgerRadifRows = New-Object 'System.Collections.Generic.List[object]'
+    $skippedByDateCount = 0
+    $maxInternalScans = if ($dateFilterMode -eq 'memory_fallback') { 12 } else { 1 }
 
-    foreach ($r in $rawLedgerRadif) {
-      $norm = Normalize-RadifRow $r
-      $sStr = [string]$norm['Serial']
-      if ($sStr -match '^\d+$') {
-        if (-not $maxLedgerSerial -or ([long]$sStr -gt [long]$maxLedgerSerial)) {
-          $maxLedgerSerial = $sStr
+    for ($scanIdx = 0; $scanIdx -lt $maxInternalScans; $scanIdx++) {
+      $ledgerWhereParts = @()
+      if ($cursorSerial -and ($cursorSerial -match '^\d+$')) {
+        if ($serialIsText) {
+          $ledgerWhereParts += "VAL($serialIdent) > $cursorSerial"
+        } else {
+          $serialLit = Format-SqlLiteral $false $cursorSerial
+          $ledgerWhereParts += "$serialIdent > $serialLit"
         }
       }
-      if ($sStr) {
-        if (-not $radifBySerial.ContainsKey($sStr)) {
-          $radifBySerial[$sStr] = $true
+      if ($sqlDateWhere) {
+        $ledgerWhereParts += $sqlDateWhere
+      }
+
+      $ledgerWhere = ($ledgerWhereParts -join ' AND ')
+      $ledgerRadifSql = Build-WhitelistedSelect $conn 'radif' $radifCols $ledgerWhere "$serialExpr ASC" $MaxRadifRows
+      $rawLedgerRadif = if ($ledgerRadifSql) { Read-QueryRows $conn $ledgerRadifSql } else { @() }
+
+      $primaryHasMore = ($rawLedgerRadif.Count -ge $MaxRadifRows)
+      $pageMaxSerial = $cursorSerial
+
+      foreach ($r in $rawLedgerRadif) {
+        $norm = Normalize-RadifRow $r
+        $sStr = [string]$norm['Serial']
+        if ($sStr -match '^\d+$') {
+          if (-not $pageMaxSerial -or ([long]$sStr -gt [long]$pageMaxSerial)) {
+            $pageMaxSerial = $sStr
+          }
+        }
+
+        if ($dateFilterMode -eq 'memory_fallback' -and ($start8 -or $end8)) {
+          $rowD8 = Parse-JalaliDigits8 ([string]$norm['Date'])
+          if ($rowD8) {
+            if (($start8 -and ($rowD8 -lt $start8)) -or ($end8 -and ($rowD8 -gt $end8))) {
+              $skippedByDateCount++
+              continue
+            }
+          }
+        }
+
+        if ($sStr) {
+          if (-not $radifBySerial.ContainsKey($sStr)) {
+            $radifBySerial[$sStr] = $true
+            $ledgerRadifRows.Add($norm)
+          }
+        } else {
           $ledgerRadifRows.Add($norm)
         }
-      } else {
-        $ledgerRadifRows.Add($norm)
+        $sc = [string]$norm['Code']
+        if ($sc -and (-not $seenSanadCodeSet.ContainsKey($sc))) {
+          $seenSanadCodeSet[$sc] = $true
+          $ledgerSanadCodes.Add($sc)
+        }
       }
-      $sc = [string]$norm['Code']
-      if ($sc -and (-not $seenSanadCodeSet.ContainsKey($sc))) {
-        $seenSanadCodeSet[$sc] = $true
-        $ledgerSanadCodes.Add($sc)
+
+      $maxLedgerSerial = $pageMaxSerial
+      if ($ledgerRadifRows.Count -gt 0 -or (-not $primaryHasMore) -or ($pageMaxSerial -eq $cursorSerial)) {
+        break
       }
+      $cursorSerial = $pageMaxSerial
     }
 
     # Fetch ALL sibling radif rows for every sanad.Code in this batch (NO date/serial filter)
@@ -779,6 +889,9 @@ try {
       bitness = $bitness
       provider = $usedProvider
       syncStartDate = $SyncStartDate
+      syncEndDate = $SyncEndDate
+      dateFilterMode = $dateFilterMode
+      skippedByDateCount = $skippedByDateCount
       lastRadifSerial = $maxLedgerSerial
       hasMore = $primaryHasMore
       kol = $kolRows.ToArray()

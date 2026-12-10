@@ -1018,7 +1018,8 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
           dateFrom: req.query.dateFrom ? String(req.query.dateFrom).trim() : undefined,
           dateTo: req.query.dateTo ? String(req.query.dateTo).trim() : undefined,
           search: req.query.search ? String(req.query.search).trim() : undefined,
-          limit: req.query.limit ? Number(req.query.limit) : 500,
+          page: req.query.page ? Number(req.query.page) : 1,
+          pageSize: req.query.pageSize ? Number(req.query.pageSize) : req.query.limit ? Number(req.query.limit) : 100,
         });
         res.json({ ok: true, source: SAMAN_SOURCE_ID, ...data });
       } catch (err: any) {

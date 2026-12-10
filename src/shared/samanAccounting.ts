@@ -1194,6 +1194,7 @@ export interface SamanLedgerIngestPayload {
   batchId: string;
   dateFormatHint?: SamanDateFormatHint;
   syncStartDate?: string | null;
+  syncEndDate?: string | null;
   kol?: SamanRawKolRow[];
   moin?: SamanRawMoinRow[];
   tafsili?: SamanRawTafsiliLedgerRow[];
@@ -1212,6 +1213,7 @@ export interface SamanLedgerIngestSummary {
   branchId: string;
   periodId: string;
   syncStartDate: string | null;
+  syncEndDate?: string | null;
   kolUpserted: number;
   moinUpserted: number;
   tafsiliUpserted: number;
@@ -1219,6 +1221,9 @@ export interface SamanLedgerIngestSummary {
   sanadUpserted: number;
   radifUpserted: number;
   radifSkippedBeforeStartDate: number;
+  radifSkippedAfterEndDate?: number;
+  receivedSanadCount?: number;
+  receivedRadifCount?: number;
 }
 
 export interface SamanLedgerLineInput {
@@ -1423,6 +1428,12 @@ export interface SamanLedgerDocumentsReportResponse {
   branchId: string;
   periodId: string;
   documents: SamanLedgerDocumentSummary[];
+  pagination?: {
+    page: number;
+    pageSize: number;
+    totalFiltered: number;
+    totalPages: number;
+  };
   counts: {
     totalPermanent: number;
     temporaryHiddenCount: number;

@@ -27,7 +27,7 @@ import { loadEncryptedSamanSecrets } from './dpapi.mjs';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const AGENT_VERSION = '1.4.1';
+const AGENT_VERSION = '1.4.2';
 const UPDATABLE_FILES = ['agent.mjs', 'dpapi.mjs', 'setup.mjs', 'saman-reader.ps1', 'secret-dpapi.ps1'];
 const CONFIG_PATH = path.join(__dirname, 'config.json');
 const LOG_DIR = path.join(__dirname, 'logs');
@@ -183,6 +183,9 @@ function invokeSdaReader(cfg, mode, lastSerial = '', extra = {}) {
   }
   if (extra.syncStartDate) {
     args.push('-SyncStartDate', String(extra.syncStartDate));
+  }
+  if (extra.syncEndDate) {
+    args.push('-SyncEndDate', String(extra.syncEndDate));
   }
   if (extra.includeReferenceTables) {
     args.push('-IncludeReferenceTables');
@@ -463,6 +466,7 @@ async function runSyncCycle(cfg, apiKey) {
     // ==================== UNIFIED FULL LEDGER SYNC (kol, moin, tafsili, personel, sanad, radif) ====================
     const localState = loadLocalState();
     const syncStartDate = serverAgent.syncStartDate || serverAgent.periodStartDate || '';
+    const syncEndDate = serverAgent.periodEndDate || '';
     let lastLedgerSerial = localState.lastLedgerRadifSerial || '';
     try {
       const cpRes = await apiRequest(cfg, apiKey, 'GET', '/api/saman/agent/checkpoints');
@@ -487,6 +491,7 @@ async function runSyncCycle(cfg, apiKey) {
     // Step 1: Send reference tables (kol, moin, tafsili, personel) in a dedicated lightweight request first
     const refExport = invokeSdaReader(cfg, 'export-ledger', lastLedgerSerial, {
       syncStartDate,
+      syncEndDate,
       includeReferenceTables: true,
       onlyReferenceTables: true,
     });
@@ -508,6 +513,7 @@ async function runSyncCycle(cfg, apiKey) {
         batchId: refBatchId,
         dateFormatHint: serverAgent.dateFormatHint || cfg.dateFormatHint || 'auto',
         syncStartDate: syncStartDate || null,
+        syncEndDate: syncEndDate || null,
         kol: rKol,
         moin: rMoin,
         tafsili: rTafsili,
@@ -530,6 +536,7 @@ async function runSyncCycle(cfg, apiKey) {
     while (ledgerHasMore && pageCounter < 2000) {
       const ledgerExport = invokeSdaReader(cfg, 'export-ledger', lastLedgerSerial, {
         syncStartDate,
+        syncEndDate,
         includeReferenceTables: false,
         maxRadifRows: ledgerPageSize,
       });
@@ -541,13 +548,23 @@ async function runSyncCycle(cfg, apiKey) {
 
       const lRadif = Array.isArray(ledgerExport.radif) ? ledgerExport.radif : [];
       const lSanad = Array.isArray(ledgerExport.sanad) ? ledgerExport.sanad : [];
+      const nextLedgerSerial = ledgerExport.lastRadifSerial || lastLedgerSerial;
 
       if (lRadif.length === 0 && lSanad.length === 0) {
-        ledgerHasMore = false;
-        break;
+        if (!ledgerExport.hasMore || nextLedgerSerial === lastLedgerSerial) {
+          ledgerHasMore = false;
+          break;
+        }
+        // Page was entirely outside [syncStartDate, syncEndDate]; advance cursor and continue scanning!
+        lastLedgerSerial = nextLedgerSerial;
+        saveLocalState({
+          lastLedgerRadifSerial: lastLedgerSerial,
+          lastSyncAt: new Date().toISOString(),
+        });
+        pageCounter++;
+        continue;
       }
 
-      const nextLedgerSerial = ledgerExport.lastRadifSerial || lastLedgerSerial;
       const subBatches = splitLedgerByVoucher(lSanad, lRadif, 1200, 3500);
       for (let subIdx = 0; subIdx < subBatches.length; subIdx++) {
         const sub = subBatches[subIdx];
@@ -557,6 +574,7 @@ async function runSyncCycle(cfg, apiKey) {
           batchId: ledgerBatchId,
           dateFormatHint: serverAgent.dateFormatHint || cfg.dateFormatHint || 'auto',
           syncStartDate: syncStartDate || null,
+          syncEndDate: syncEndDate || null,
           kol: [],
           moin: [],
           tafsili: [],
@@ -573,9 +591,10 @@ async function runSyncCycle(cfg, apiKey) {
             : {}),
         });
         const ls = ledgerRes.summary || {};
+        const skipped = (ls.radifSkippedBeforeStartDate || 0) + (ls.radifSkippedAfterEndDate || 0);
         writeLog(
           'INFO',
-          `بسته اسناد ${ledgerBatchId} ارسال شد (سند: ${ls.sanadUpserted || 0}، ردیف: ${ls.radifUpserted || 0}).`
+          `بسته اسناد ${ledgerBatchId} ارسال شد (فیلتر: ${ledgerExport.dateFilterMode || 'auto'} | سند: ${ls.sanadUpserted || 0}، ردیف: ${ls.radifUpserted || 0}${skipped > 0 ? `، خارج از بازه: ${skipped}` : ''}).`
         );
         ledgerBatchesSent++;
       }

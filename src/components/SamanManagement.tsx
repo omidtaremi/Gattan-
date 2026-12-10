@@ -143,6 +143,7 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
   const [dateRangeDrafts, setDateRangeDrafts] = useState<
     Record<string, { startDate: string; endDate: string; resetAndSync: boolean }>
   >({});
+  const [intervalDrafts, setIntervalDrafts] = useState<Record<string, number>>({});
 
   const isAdmin = isAdminUser(currentUser);
 
@@ -283,6 +284,32 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
       endDate: ag.periodEndDate || '',
       resetAndSync: true,
     };
+
+  const getAgentIntervalDraft = (ag: SamanAgentRecord) =>
+    intervalDrafts[ag.installationId] ?? (ag.syncIntervalSec || 300);
+
+  const handleSaveSamanInterval = async (ag: SamanAgentRecord) => {
+    const rawVal = Math.round(Number(getAgentIntervalDraft(ag)));
+    if (!Number.isFinite(rawVal) || rawVal < 30 || rawVal > 86400) {
+      feedback.warning('بازه همگام‌سازی باید بین ۳۰ تا ۸۶۴۰۰ ثانیه (۲۴ ساعت) باشد.');
+      return;
+    }
+    setAgentBusyId(ag.installationId);
+    try {
+      await updateSamanAgentSettingsApi(ag.installationId, { syncIntervalSec: rawVal }, activeBranchId);
+      setIntervalDrafts((prev) => {
+        const next = { ...prev };
+        delete next[ag.installationId];
+        return next;
+      });
+      feedback.success(`بازه همگام‌سازی سرویس سامان به هر ${toPersianDigits(String(rawVal))} ثانیه ذخیره شد.`);
+      await loadShellData('service');
+    } catch (err: any) {
+      feedback.error(err?.message || 'خطا در ذخیره بازه همگام‌سازی سرویس سامان.');
+    } finally {
+      setAgentBusyId(null);
+    }
+  };
 
   const patchAgentDateDraft = (
     ag: SamanAgentRecord,
@@ -1049,6 +1076,74 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
                       );
                     })()}
 
+                    {/* Direct Editable Sync Interval Strip (without wiping raw tables) */}
+                    {(() => {
+                      const currentSec = ag.syncIntervalSec || 300;
+                      const draftSec = getAgentIntervalDraft(ag);
+                      const isIntervalDirty = Number(draftSec) !== Number(currentSec);
+                      const presets = [
+                        { sec: 60, label: '۱ دقیقه' },
+                        { sec: 300, label: '۵ دقیقه' },
+                        { sec: 900, label: '۱۵ دقیقه' },
+                        { sec: 1800, label: '۳۰ دقیقه' },
+                        { sec: 3600, label: '۱ ساعت' },
+                      ];
+                      return (
+                        <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-white/80 dark:bg-slate-900/70 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-2.5 text-xs">
+                          <div className="space-y-1">
+                            <div className="font-bold text-slate-800 dark:text-slate-100">
+                              بازه همگام‌سازی خودکار سرویس سامان (بدون پاکسازی جداول خام)
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {presets.map((p) => (
+                                <button
+                                  key={p.sec}
+                                  type="button"
+                                  onClick={() =>
+                                    setIntervalDrafts((prev) => ({ ...prev, [ag.installationId]: p.sec }))
+                                  }
+                                  className={`px-2 py-0.5 rounded-lg text-[10px] font-bold border cursor-pointer transition-colors ${
+                                    Number(draftSec) === p.sec
+                                      ? 'bg-emerald-600 text-white border-emerald-600'
+                                      : 'bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-700'
+                                  }`}
+                                >
+                                  {p.label}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2 shrink-0">
+                            <label className="flex items-center gap-1.5 text-[11px] font-bold text-slate-600 dark:text-slate-300">
+                              <span>ثانیه:</span>
+                              <input
+                                type="number"
+                                min={30}
+                                max={86400}
+                                dir="ltr"
+                                value={draftSec}
+                                onChange={(e) =>
+                                  setIntervalDrafts((prev) => ({
+                                    ...prev,
+                                    [ag.installationId]: Number(e.target.value) || 0,
+                                  }))
+                                }
+                                className="w-24 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs font-mono text-left text-slate-900 dark:text-slate-100"
+                              />
+                            </label>
+                            <ErpButton
+                              size="sm"
+                              variant={isIntervalDirty ? 'primary' : 'secondary'}
+                              disabled={agentBusyId === ag.installationId}
+                              onClick={() => void handleSaveSamanInterval(ag)}
+                            >
+                              ذخیره بازه همگام‌سازی
+                            </ErpButton>
+                          </div>
+                        </div>
+                      );
+                    })()}
+
                     {/* Inline Branch & Period Binding Form */}
                     {editingAgentId === ag.installationId && (
                       <div className="mt-3 pt-3 border-t border-slate-200 dark:border-slate-800 space-y-3 bg-white dark:bg-slate-900 p-4 rounded-xl">
@@ -1144,7 +1239,7 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
                             </label>
                             <input
                               type="number"
-                              min={60}
+                              min={30}
                               max={86400}
                               dir="ltr"
                               value={bindIntervalSec}

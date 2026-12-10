@@ -1728,7 +1728,7 @@ export async function updateSamanAgentSettings(params: {
   const ctx = await getPrimaryAndBranchPools();
   const safeInterval =
     params.syncIntervalSec !== undefined
-      ? Math.max(30, Math.min(3600, Math.round(Number(params.syncIntervalSec) || 300)))
+      ? Math.max(30, Math.min(86400, Math.round(Number(params.syncIntervalSec) || 300)))
       : null;
 
   const hasStartParam = params.periodStartDate !== undefined;
@@ -5909,6 +5909,9 @@ export async function ingestSamanLedgerBatch(
   const effectiveStartDate = normalizeJalaliDateString(
     payload.syncStartDate || agent.syncStartDate || agent.periodStartDate || null
   );
+  const effectiveEndDate = normalizeJalaliDateString(
+    payload.syncEndDate || agent.periodEndDate || null
+  );
 
   const kolList = Array.isArray(payload.kol) ? payload.kol : [];
   const moinList = Array.isArray(payload.moin) ? payload.moin : [];
@@ -5931,6 +5934,7 @@ export async function ingestSamanLedgerBatch(
     branchId,
     periodId,
     syncStartDate: effectiveStartDate,
+    syncEndDate: effectiveEndDate,
     kolUpserted: 0,
     moinUpserted: 0,
     tafsiliUpserted: 0,
@@ -5938,6 +5942,9 @@ export async function ingestSamanLedgerBatch(
     sanadUpserted: 0,
     radifUpserted: 0,
     radifSkippedBeforeStartDate: 0,
+    radifSkippedAfterEndDate: 0,
+    receivedSanadCount: sanadList.length,
+    receivedRadifCount: radifList.length,
   };
 
   // 1. Prepare deduplicated rows for all 6 tables so PostgreSQL multi-row UPSERT never collides within a batch
@@ -6110,6 +6117,13 @@ export async function ingestSamanLedgerBatch(
       const cmp = compareJalaliDates(voucherVerifiedDate, effectiveStartDate);
       if (cmp !== null && cmp < 0) {
         summary.radifSkippedBeforeStartDate += entries.length;
+        continue;
+      }
+    }
+    if (effectiveEndDate && voucherVerifiedDate) {
+      const cmpEnd = compareJalaliDates(voucherVerifiedDate, effectiveEndDate);
+      if (cmpEnd !== null && cmpEnd > 0) {
+        summary.radifSkippedAfterEndDate = (summary.radifSkippedAfterEndDate || 0) + entries.length;
         continue;
       }
     }
@@ -6579,6 +6593,13 @@ export async function ingestSamanLedgerBatch(
   summary.radifUpserted = radifRows.length;
   summary.sanadUpserted = sanadRows.length;
 
+  const skippedTotal =
+    (summary.radifSkippedBeforeStartDate || 0) + (summary.radifSkippedAfterEndDate || 0);
+  const receivedNote =
+    sanadList.length > 0 || radifList.length > 0
+      ? ` [دریافتی: ${sanadList.length} سند، ${radifList.length} ردیف${skippedTotal > 0 ? ` | خارج از بازه تاریخ: ${skippedTotal} ردیف` : ''}]`
+      : '';
+
   await logSamanAudit({
     installationId,
     branchId,
@@ -6586,7 +6607,7 @@ export async function ingestSamanLedgerBatch(
     action: 'ledger_batch_ingested',
     actorUsername: actorLabel,
     status: 'success',
-    message: `انتقال جداول حسابداری سامان (${batchId}): کل ${summary.kolUpserted}، معین ${summary.moinUpserted}، تفصیلی ${summary.tafsiliUpserted}، پرسنل ${summary.personelUpserted}، سند ${summary.sanadUpserted}، ردیف ${summary.radifUpserted}.`,
+    message: `انتقال جداول حسابداری سامان (${batchId}): کل ${summary.kolUpserted}، معین ${summary.moinUpserted}، تفصیلی ${summary.tafsiliUpserted}، پرسنل ${summary.personelUpserted}، سند ${summary.sanadUpserted}، ردیف ${summary.radifUpserted}.${receivedNote}`,
     details: summary as unknown as Record<string, unknown>,
   });
 
@@ -6676,6 +6697,8 @@ export async function listSamanAccountingDocuments(params: {
   dateFrom?: string;
   dateTo?: string;
   search?: string;
+  page?: number;
+  pageSize?: number;
   limit?: number;
 }): Promise<SamanLedgerDocumentsReportResponse> {
   const ctx = await getPrimaryAndBranchPools(params.branchId);
@@ -6686,7 +6709,9 @@ export async function listSamanAccountingDocuments(params: {
   const dateFrom = normalizeJalaliDateString(params.dateFrom);
   const dateTo = normalizeJalaliDateString(params.dateTo);
   const search = normalizeSamanText(params.search || '').toLowerCase();
-  const limit = Math.min(2000, Math.max(50, Number(params.limit || 500)));
+  const rawPageSize = params.pageSize ?? params.limit ?? 100;
+  const pageSize = Math.min(2000, Math.max(10, Math.floor(Number(rawPageSize) || 100)));
+  const requestedPage = Math.max(1, Math.floor(Number(params.page) || 1));
 
   type SanadRec = {
     sanadCode: string;
@@ -6804,7 +6829,7 @@ export async function listSamanAccountingDocuments(params: {
     hintFa = `در دوره مالی انتخاب‌شده سندی یافت نشد، اما ${otherPeriodsCount.toLocaleString('fa-IR')} سند در سایر دوره‌های این شعبه موجود است. برای مشاهده، گزینه «همه دوره‌ها» را فعال کنید.`;
   } else if (sanadRows.length === 0) {
     hintFa =
-      'هنوز سندی در جداول خام سامان (sanad/radif) همگام‌سازی نشده است. از تب «اتصال و کنترل سرویس» سرویس ویندوزی نسخه ۱.۴.۱ را همگام‌سازی کنید.';
+      'هنوز سندی در جداول خام سامان (sanad/radif) همگام‌سازی نشده است. از تب «اتصال و کنترل سرویس» سرویس ویندوزی نسخه ۱.۴.۲ را همگام‌سازی کنید.';
   }
 
   const sanadByCode = new Map<string, SanadRec>();
@@ -6942,10 +6967,22 @@ export async function listSamanAccountingDocuments(params: {
     hintFa,
   };
 
+  const totalFiltered = filtered.length;
+  const totalPages = Math.max(1, Math.ceil(totalFiltered / pageSize));
+  const safePage = Math.min(requestedPage, totalPages);
+  const startIdx = (safePage - 1) * pageSize;
+  const pageDocs = filtered.slice(startIdx, startIdx + pageSize);
+
   return {
     branchId: ctx.resolvedBranchId,
     periodId: effectivePeriodId,
-    documents: filtered.slice(0, limit),
+    documents: pageDocs,
+    pagination: {
+      page: safePage,
+      pageSize,
+      totalFiltered,
+      totalPages,
+    },
     counts: {
       totalPermanent: allEligibleDocs.length,
       temporaryHiddenCount,

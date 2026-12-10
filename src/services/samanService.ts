@@ -698,6 +698,8 @@ export async function fetchSamanLedgerDocuments(
     dateFrom?: string;
     dateTo?: string;
     search?: string;
+    page?: number;
+    pageSize?: number;
     limit?: number;
   },
   branchId?: string
@@ -711,6 +713,8 @@ export async function fetchSamanLedgerDocuments(
   if (params.dateFrom) qs.set('dateFrom', params.dateFrom);
   if (params.dateTo) qs.set('dateTo', params.dateTo);
   if (params.search) qs.set('search', params.search);
+  if (params.page) qs.set('page', String(params.page));
+  if (params.pageSize) qs.set('pageSize', String(params.pageSize));
   if (params.limit) qs.set('limit', String(params.limit));
   return samanFetch<SamanLedgerDocumentsReportResponse & { ok: boolean }>(
     `/api/saman/admin/ledger/documents?${qs.toString()}`,
