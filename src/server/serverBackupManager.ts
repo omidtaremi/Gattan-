@@ -16,14 +16,19 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import crypto from 'node:crypto';
+import readline from 'node:readline';
 import type { Pool } from 'pg';
 import {
   exportFullDatabaseFromPg,
   getPgPoolAsync,
   getPublicBranchesFromPg,
-  importFullDatabaseToPg,
+  importStreamedCollectionsToPg,
   isPostgresModeActive,
 } from './pgDb.ts';
+import {
+  streamSplitBackupFile,
+  type StreamedTableFile,
+} from './streamingBackupParser.ts';
 import type { AuthUserLike } from '../shared/rbac.ts';
 import { DEFAULT_BRANCH_ID } from '../shared/branches.ts';
 
@@ -581,9 +586,9 @@ async function sortTablesByForeignKeys(pool: Pool, tableNames: string[]): Promis
   return ordered;
 }
 
-async function restoreBranchRelationalTables(
+async function restoreBranchRelationalTablesFromDisk(
   pool: Pool,
-  relationalTables: Record<string, Array<Record<string, unknown>>>,
+  tableFiles: StreamedTableFile[],
   onProgress?: (progress: { stage: string; percent: number; detail?: string }) => void
 ): Promise<{ tablesRestored: number; rowsRestored: number }> {
   const existingRes = await pool.query<{ table_name: string }>(
@@ -591,9 +596,13 @@ async function restoreBranchRelationalTables(
      WHERE table_schema = 'public' AND table_type = 'BASE TABLE'`
   );
   const existingSet = new Set(existingRes.rows.map((r) => r.table_name));
-  const targetTables = Object.keys(relationalTables).filter(
-    (t) => existingSet.has(t) && !SYSTEM_EXCLUDED_TABLES.has(t)
-  );
+  const tableFileMap = new Map<string, StreamedTableFile>();
+  for (const tf of tableFiles) {
+    if (existingSet.has(tf.tableName) && !SYSTEM_EXCLUDED_TABLES.has(tf.tableName)) {
+      tableFileMap.set(tf.tableName, tf);
+    }
+  }
+  const targetTables = Array.from(tableFileMap.keys());
   if (targetTables.length === 0) {
     return { tablesRestored: 0, rowsRestored: 0 };
   }
@@ -616,7 +625,6 @@ async function restoreBranchRelationalTables(
   }
 
   // Detect self-referencing foreign keys (e.g., acc_accounts.parent_id -> acc_accounts.id)
-  // so rows within the same table are inserted parent-first in dependency order.
   const selfFkMap = new Map<string, Array<{ childCol: string; parentCol: string }>>();
   try {
     const selfFkRes = await pool.query<{
@@ -663,7 +671,7 @@ async function restoreBranchRelationalTables(
       }
     }
 
-    const visited = new Uint8Array(rows.length); // 0=unvisited, 1=visiting, 2=done
+    const visited = new Uint8Array(rows.length);
     const ordered: Array<Record<string, unknown>> = [];
 
     const visitIdx = (idx: number) => {
@@ -688,71 +696,116 @@ async function restoreBranchRelationalTables(
 
   const client = await pool.connect();
   let rowsRestored = 0;
+
+  const insertRowBatch = async (
+    tableName: string,
+    colMeta: Map<string, { dataType: string; udtName: string }>,
+    batch: Array<Record<string, unknown>>
+  ): Promise<number> => {
+    if (batch.length === 0) return 0;
+    const validColSet = new Set<string>();
+    for (const row of batch) {
+      for (const col of Object.keys(row)) {
+        if (colMeta.has(col)) validColSet.add(col);
+      }
+    }
+    const validCols = Array.from(validColSet);
+    if (validCols.length === 0) return 0;
+
+    const colList = validCols.map(quoteIdent).join(', ');
+    const maxChunk = Math.max(1, Math.min(250, Math.floor(45000 / validCols.length)));
+    let inserted = 0;
+
+    for (let start = 0; start < batch.length; start += maxChunk) {
+      const sub = batch.slice(start, start + maxChunk);
+      const valueTuples: string[] = [];
+      const values: unknown[] = [];
+      let paramIdx = 1;
+
+      for (const row of sub) {
+        const placeholders: string[] = [];
+        for (const col of validCols) {
+          const meta = colMeta.get(col)!;
+          const rawVal = row[col];
+          if (meta.dataType === 'jsonb' || meta.dataType === 'json') {
+            placeholders.push(`$${paramIdx++}::${meta.dataType}`);
+            values.push(rawVal === null || rawVal === undefined ? null : JSON.stringify(rawVal));
+          } else {
+            placeholders.push(`$${paramIdx++}`);
+            values.push(rawVal === undefined ? null : rawVal);
+          }
+        }
+        valueTuples.push(`(${placeholders.join(', ')})`);
+      }
+
+      if (valueTuples.length > 0) {
+        await client.query(
+          `INSERT INTO public.${quoteIdent(tableName)} (${colList}) VALUES ${valueTuples.join(', ')} ON CONFLICT DO NOTHING`,
+          values
+        );
+        inserted += valueTuples.length;
+      }
+    }
+    return inserted;
+  };
+
   try {
     await client.query('BEGIN');
-    // Single TRUNCATE with CASCADE clears all target relational tables cleanly without FK order violations
     const truncateList = orderedTables.map((t) => `public.${quoteIdent(t)}`).join(', ');
     await client.query(`TRUNCATE TABLE ${truncateList} RESTART IDENTITY CASCADE`);
 
     for (let tIdx = 0; tIdx < orderedTables.length; tIdx++) {
       const tableName = orderedTables[tIdx];
-      const rawRows = Array.isArray(relationalTables[tableName]) ? relationalTables[tableName] : [];
-      if (rawRows.length === 0) continue;
-      const rows = orderRowsForSelfFk(tableName, rawRows);
+      const tf = tableFileMap.get(tableName)!;
+      if (tf.rowCount === 0 || !fs.existsSync(tf.filePath)) continue;
       const colMeta = colMetaMap.get(tableName)!;
+      const isSelfFk = (selfFkMap.get(tableName)?.length || 0) > 0;
 
       onProgress?.({
         stage: 'در حال بازیابی جداول رابطه‌ای',
-        percent: 55 + Math.round(((tIdx + 1) / Math.max(1, orderedTables.length)) * 38),
-        detail: `${tableName} (${rows.length.toLocaleString('fa-IR')} ردیف)`,
+        percent: 62 + Math.round(((tIdx + 1) / Math.max(1, orderedTables.length)) * 32),
+        detail: `${tableName} (${tf.rowCount.toLocaleString('fa-IR')} ردیف)`,
       });
 
-      // Use consistent union of valid columns present in rows so multi-row VALUES batching works cleanly
-      const validColSet = new Set<string>();
-      for (const row of rows) {
-        if (!row || typeof row !== 'object') continue;
-        for (const col of Object.keys(row)) {
-          if (colMeta.has(col)) validColSet.add(col);
+      if (isSelfFk) {
+        const allRows: Array<Record<string, unknown>> = [];
+        const rl = readline.createInterface({
+          input: fs.createReadStream(tf.filePath, { encoding: 'utf8' }),
+          crlfDelay: Infinity,
+        });
+        for await (const line of rl) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          const parsedRow = JSON.parse(trimmed);
+          if (parsedRow && typeof parsedRow === 'object' && !Array.isArray(parsedRow)) {
+            allRows.push(parsedRow);
+          }
         }
-      }
-      const validCols = Array.from(validColSet);
-      if (validCols.length === 0) continue;
-
-      const colList = validCols.map(quoteIdent).join(', ');
-      // For self-referencing tables insert row-by-row (usually small like acc_accounts) so parent rows are visible immediately;
-      // for all other tables use fast multi-row batched INSERTs well below PostgreSQL's 65,535 bind parameter limit.
-      const isSelfFk = (selfFkMap.get(tableName)?.length || 0) > 0;
-      const maxBatchRows = isSelfFk ? 1 : Math.max(1, Math.min(250, Math.floor(45000 / validCols.length)));
-
-      for (let start = 0; start < rows.length; start += maxBatchRows) {
-        const chunk = rows.slice(start, start + maxBatchRows);
-        const valueTuples: string[] = [];
-        const values: unknown[] = [];
-        let paramIdx = 1;
-
-        for (const row of chunk) {
-          if (!row || typeof row !== 'object') continue;
-          const placeholders: string[] = [];
-          for (const col of validCols) {
-            const meta = colMeta.get(col)!;
-            const rawVal = row[col];
-            if (meta.dataType === 'jsonb' || meta.dataType === 'json') {
-              placeholders.push(`$${paramIdx++}::${meta.dataType}`);
-              values.push(rawVal === null || rawVal === undefined ? null : JSON.stringify(rawVal));
-            } else {
-              placeholders.push(`$${paramIdx++}`);
-              values.push(rawVal === undefined ? null : rawVal);
+        const sortedRows = orderRowsForSelfFk(tableName, allRows);
+        for (const row of sortedRows) {
+          rowsRestored += await insertRowBatch(tableName, colMeta, [row]);
+        }
+      } else {
+        const batch: Array<Record<string, unknown>> = [];
+        const rl = readline.createInterface({
+          input: fs.createReadStream(tf.filePath, { encoding: 'utf8' }),
+          crlfDelay: Infinity,
+        });
+        for await (const line of rl) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          const parsedRow = JSON.parse(trimmed);
+          if (parsedRow && typeof parsedRow === 'object' && !Array.isArray(parsedRow)) {
+            batch.push(parsedRow);
+            if (batch.length >= 250) {
+              rowsRestored += await insertRowBatch(tableName, colMeta, batch);
+              batch.length = 0;
             }
           }
-          valueTuples.push(`(${placeholders.join(', ')})`);
         }
-
-        if (valueTuples.length > 0) {
-          await client.query(
-            `INSERT INTO public.${quoteIdent(tableName)} (${colList}) VALUES ${valueTuples.join(', ')} ON CONFLICT DO NOTHING`,
-            values
-          );
-          rowsRestored += valueTuples.length;
+        if (batch.length > 0) {
+          rowsRestored += await insertRowBatch(tableName, colMeta, batch);
+          batch.length = 0;
         }
       }
 
@@ -770,8 +823,9 @@ async function restoreBranchRelationalTables(
           ).catch(() => {});
         }
       }
-      // Free table rows immediately after inserting so V8 GC can reclaim memory progressively
-      delete relationalTables[tableName];
+
+      // Remove processed NDJSON temp file right away
+      await fs.promises.unlink(tf.filePath).catch(() => {});
     }
 
     await client.query('COMMIT');
@@ -782,43 +836,6 @@ async function restoreBranchRelationalTables(
   } finally {
     client.release();
   }
-}
-
-/**
- * Stream-reads and decompresses a backup file while computing SHA-256 on the fly
- * to avoid holding both compressed and uncompressed buffers simultaneously in RAM.
- */
-async function readAndParseBackupFileAsync(filePath: string): Promise<{
-  parsed: ReturnType<typeof parseServerBackupEnvelope>;
-  sha256: string;
-  fileSizeBytes: number;
-}> {
-  const stat = await fs.promises.stat(filePath);
-  const hash = crypto.createHash('sha256');
-  const chunks: Buffer[] = [];
-
-  await new Promise<void>((resolve, reject) => {
-    const fileStream = fs.createReadStream(filePath);
-    const sourceStream: NodeJS.ReadableStream = filePath.endsWith('.gz')
-      ? fileStream.pipe(zlib.createGunzip())
-      : fileStream;
-
-    fileStream.once('error', reject);
-    sourceStream.once('error', reject);
-    sourceStream.on('data', (chunk: Buffer) => {
-      hash.update(chunk);
-      chunks.push(chunk);
-    });
-    sourceStream.once('end', resolve);
-  });
-
-  const sha256 = hash.digest('hex');
-  let rawText: string | null = Buffer.concat(chunks).toString('utf-8');
-  chunks.length = 0;
-
-  const parsed = parseServerBackupEnvelope(rawText);
-  rawText = null;
-  return { parsed, sha256, fileSizeBytes: stat.size };
 }
 
 /**
@@ -1145,8 +1162,8 @@ export async function restoreServerBackupFromDisk(options: {
   const indexEntry = readIndexMap()[safeName];
   const initialBranchId = (options.branchId || indexEntry?.branchId || inferBranchIdFromFilename(safeName) || DEFAULT_BRANCH_ID).trim();
 
-  // 1) Automatic pre-restore safety snapshot FIRST (before loading the restore file into RAM to halve peak memory!)
-  options.onProgress?.({ stage: 'تهیه نسخه ایمنی خودکار پیش از بازیابی', percent: 12, detail: safeName });
+  // 1) Automatic pre-restore safety snapshot FIRST
+  options.onProgress?.({ stage: 'تهیه نسخه ایمنی خودکار پیش از بازیابی', percent: 10, detail: safeName });
   let safetyFilename: string | undefined;
   try {
     const safety = await createServerBackupOnDisk({
@@ -1162,81 +1179,106 @@ export async function restoreServerBackupFromDisk(options: {
     console.warn('[ServerBackup] Pre-restore safety snapshot warning:', safetyErr?.message || safetyErr);
   }
 
-  // 2) Stream-decompress, hash, and parse the backup file cleanly with minimal peak RAM
-  options.onProgress?.({ stage: 'خواندن، بازگشایی و بررسی سلامت فایل پشتیبان', percent: 30, detail: safeName });
-  const { parsed, sha256: fileStreamSha256, fileSizeBytes } = await readAndParseBackupFileAsync(filePath);
+  const tmpDir = path.join(BACKUPS_DIR, `_restore_tmp_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`);
 
-  if (!parsed.database || Object.keys(parsed.database).length === 0) {
-    throw new Error('محتوای دیتابیس داخل فایل پشتیبان خالی است.');
-  }
+  try {
+    // 2) Constant-memory streaming split of .json / .json.gz backup into per-collection JSON & per-table NDJSON files
+    //    (skips legacy excluded tables like app_collection_records at token level with O(1) RAM)
+    options.onProgress?.({
+      stage: 'بازگشایی و تفکیک جریانی فایل پشتیبان',
+      percent: 18,
+      detail: safeName,
+    });
 
-  // Verify integrity checksum without duplicating huge JSON strings in RAM
-  if (indexEntry?.sha256 && !parsed.sha256Expected && indexEntry.sha256 !== fileStreamSha256) {
-    throw new Error('امضای سلامت فایل پشتیبان (SHA-256) معتبر نیست. فایل ممکن است آسیب دیده باشد.');
-  } else if (parsed.sha256Expected && parsed.relationalTables && fileSizeBytes < 8 * 1024 * 1024) {
-    const computed = crypto
-      .createHash('sha256')
-      .update(JSON.stringify({ database: parsed.database, relationalTables: parsed.relationalTables }))
-      .digest('hex');
-    if (computed !== parsed.sha256Expected) {
+    const split = await streamSplitBackupFile({
+      filePath,
+      tmpDir,
+      excludedTables: SYSTEM_EXCLUDED_TABLES,
+      onProgress: ({ bytesRead, totalBytes, label }) => {
+        const ratio = totalBytes > 0 ? Math.min(1, bytesRead / totalBytes) : 0;
+        options.onProgress?.({
+          stage: 'بازگشایی و تفکیک جریانی فایل پشتیبان',
+          percent: 18 + Math.round(ratio * 24),
+          detail: label ? `${label} (${Math.round(ratio * 100)}%)` : safeName,
+        });
+      },
+    });
+
+    if (split.collections.length === 0) {
+      throw new Error('محتوای دیتابیس داخل فایل پشتیبان یافت نشد یا خالی است.');
+    }
+
+    // Verify stream SHA-256 checksum for v3.1 backups (zero extra memory)
+    if (indexEntry?.sha256 && !split.header.payloadSha256 && indexEntry.sha256 !== split.sha256) {
       throw new Error('امضای سلامت فایل پشتیبان (SHA-256) معتبر نیست. فایل ممکن است آسیب دیده باشد.');
     }
-  }
 
-  const targetBranchId = (options.branchId || parsed.branchId || DEFAULT_BRANCH_ID).trim();
+    const targetBranchId = (options.branchId || split.header.branchId || DEFAULT_BRANCH_ID).trim();
 
-  // 3) Restore JSON collections (+ users/roles), then immediately release parsed.database from RAM
-  options.onProgress?.({ stage: 'بازیابی کالکشن‌های اصلی ERP', percent: 45 });
-  await importFullDatabaseToPg(
-    options.actor,
-    parsed.database,
-    `بازیابی سرور: ${safeName}`,
-    options.ipAddress,
-    targetBranchId
-  );
-  (parsed as any).database = null;
+    // 3) Restore JSON collections (+ users/roles) ONE FILE AT A TIME inside a single PG transaction
+    options.onProgress?.({ stage: 'بازیابی کالکشن‌های اصلی ERP', percent: 44 });
+    await importStreamedCollectionsToPg(
+      options.actor,
+      split.collections,
+      `بازیابی سرور: ${safeName}`,
+      options.ipAddress,
+      targetBranchId,
+      ({ index, total, key }) => {
+        options.onProgress?.({
+          stage: 'بازیابی کالکشن‌های اصلی ERP',
+          percent: 44 + Math.round((index / Math.max(1, total)) * 16),
+          detail: `${key} (${index}/${total})`,
+        });
+      }
+    );
 
-  // 4) Restore relational PostgreSQL tables atomically using fast batched inserts (if included in backup)
-  let tablesRestored = 0;
-  let rowsRestored = 0;
-  if (parsed.relationalTables && Object.keys(parsed.relationalTables).length > 0) {
-    const branchPool = await getPgPoolAsync(targetBranchId);
-    if (branchPool) {
-      const relRes = await restoreBranchRelationalTables(branchPool, parsed.relationalTables, options.onProgress);
-      tablesRestored = relRes.tablesRestored;
-      rowsRestored = relRes.rowsRestored;
+    // 4) Restore relational PostgreSQL tables via line-by-line NDJSON streaming in 250-row batches
+    let tablesRestored = 0;
+    let rowsRestored = 0;
+    if (split.tables.length > 0) {
+      const branchPool = await getPgPoolAsync(targetBranchId);
+      if (branchPool) {
+        const relRes = await restoreBranchRelationalTablesFromDisk(
+          branchPool,
+          split.tables,
+          options.onProgress
+        );
+        tablesRestored = relRes.tablesRestored;
+        rowsRestored = relRes.rowsRestored;
+      }
     }
-    (parsed as any).relationalTables = undefined;
-  }
 
-  // Refresh branch fingerprint so 30m scheduler starts cleanly after restore
-  options.onProgress?.({ stage: 'بروزرسانی وضعیت شعبه و پایان بازیابی', percent: 96 });
-  try {
-    const branchPool = await getPgPoolAsync(targetBranchId);
-    if (branchPool) {
-      const fp = await computeBranchChangeFingerprint(branchPool);
-      const state = readSchedulerState();
-      state.lastFingerprintByBranch = {
-        ...(state.lastFingerprintByBranch || {}),
-        [targetBranchId]: fp,
-      };
-      writeSchedulerState(state);
+    // Refresh branch fingerprint so 30m scheduler starts cleanly after restore
+    options.onProgress?.({ stage: 'بروزرسانی وضعیت شعبه و پایان بازیابی', percent: 96 });
+    try {
+      const branchPool = await getPgPoolAsync(targetBranchId);
+      if (branchPool) {
+        const fp = await computeBranchChangeFingerprint(branchPool);
+        const state = readSchedulerState();
+        state.lastFingerprintByBranch = {
+          ...(state.lastFingerprintByBranch || {}),
+          [targetBranchId]: fp,
+        };
+        writeSchedulerState(state);
+      }
+    } catch {
+      // non-fatal
     }
-  } catch {
-    // non-fatal
-  }
 
-  options.onProgress?.({ stage: 'تکمیل شد', percent: 100 });
-  return {
-    ok: true,
-    safetyBackupFilename: safetyFilename,
-    tablesRestored,
-    rowsRestored,
-    message:
-      tablesRestored > 0
-        ? `دیتابیس با موفقیت از ${safeName} بازیابی شد (${tablesRestored} جدول رابطه‌ای و ${rowsRestored} رکورد بازیابی گردید).`
-        : `دیتابیس با موفقیت از ${safeName} بازیابی شد.`,
-  };
+    options.onProgress?.({ stage: 'تکمیل شد', percent: 100 });
+    return {
+      ok: true,
+      safetyBackupFilename: safetyFilename,
+      tablesRestored,
+      rowsRestored,
+      message:
+        tablesRestored > 0
+          ? `دیتابیس با موفقیت از ${safeName} بازیابی شد (${tablesRestored} جدول رابطه‌ای و ${rowsRestored} رکورد بازیابی گردید).`
+          : `دیتابیس با موفقیت از ${safeName} بازیابی شد.`,
+    };
+  } finally {
+    await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
 }
 
 export function startServerBackupJob(options: {

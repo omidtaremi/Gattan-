@@ -2597,6 +2597,112 @@ export async function importFullDatabaseToPg(
   }
 }
 
+/**
+ * Memory-safe streaming restore for ERP collections: reads and imports ONE collection temp file
+ * at a time inside a single PostgreSQL transaction so peak RAM stays tiny even on huge backups.
+ */
+export async function importStreamedCollectionsToPg(
+  actor: AuthUserLike,
+  collectionFiles: Array<{ key: string; filePath: string }>,
+  source: string,
+  ipAddress?: string,
+  branchId?: string,
+  onProgress?: (info: { index: number; total: number; key: string }) => void
+): Promise<{ versions: Record<string, number>; importedCollections: number }> {
+  if (!pool) throw new Error('PostgreSQL متصل نیست.');
+  if (!isAdminUser(actor)) {
+    throw new Error('فقط مدیر ارشد مجاز به انتقال یا بازیابی کامل پایگاه داده است.');
+  }
+
+  const { targetPool, branch } = await getBranchContext(branchId);
+  const isCentralSameAsBranch = targetPool === pool;
+
+  const readJsonFile = async (filePath: string): Promise<unknown> => {
+    const raw = await fs.promises.readFile(filePath, 'utf-8');
+    return JSON.parse(raw);
+  };
+
+  const rolesFile = collectionFiles.find((f) => f.key === 'roles');
+  const usersFile = collectionFiles.find((f) => f.key === 'users');
+
+  if (!isCentralSameAsBranch && (rolesFile || usersFile)) {
+    const rolesVal = rolesFile ? await readJsonFile(rolesFile.filePath) : undefined;
+    const usersVal = usersFile ? await readJsonFile(usersFile.filePath) : undefined;
+    await upsertUsersAndRolesCentrally(usersVal, rolesVal);
+  }
+
+  const dataFiles = collectionFiles.filter(
+    (f) => !CLIENT_ONLY_DB_KEYS.has(f.key) && f.key !== 'users' && f.key !== 'roles'
+  );
+
+  const client = await targetPool.connect();
+  try {
+    await client.query('BEGIN');
+
+    if (isCentralSameAsBranch) {
+      if (rolesFile) {
+        const rolesVal = await readJsonFile(rolesFile.filePath);
+        await upsertImportedRolesInTx(client, rolesVal);
+      }
+      if (usersFile) {
+        const usersVal = await readJsonFile(usersFile.filePath);
+        await upsertImportedUsersInTx(client, usersVal);
+      }
+    }
+
+    const versions: Record<string, number> = {};
+    for (let idx = 0; idx < dataFiles.length; idx++) {
+      const { key, filePath } = dataFiles[idx];
+      onProgress?.({ index: idx + 1, total: dataFiles.length, key });
+      const parsedVal = await readJsonFile(filePath);
+      if (parsedVal === undefined) continue;
+      versions[key] = await saveCollectionInTx(
+        client,
+        key,
+        parsedVal,
+        actor.username || 'admin',
+        branch.id
+      );
+      // Remove processed temp file early to keep disk footprint low
+      await fs.promises.unlink(filePath).catch(() => {});
+    }
+
+    await client.query(
+      `INSERT INTO app_metadata (meta_key, meta_value, updated_at)
+       VALUES ('seed_state', $1::jsonb, NOW())
+       ON CONFLICT (meta_key) DO UPDATE
+       SET meta_value = EXCLUDED.meta_value, updated_at = NOW()`,
+      [
+        safePgJsonStringify({
+          initializedByUser: true,
+          source,
+          updatedAt: new Date().toISOString(),
+        }),
+      ]
+    );
+
+    await logAuditAction(
+      client,
+      actor.id || null,
+      actor.username || 'admin',
+      'IMPORT',
+      '*',
+      dataFiles.length,
+      { source, branchId: branch.id, streaming: true },
+      ipAddress
+    );
+
+    await client.query('COMMIT');
+    invalidatePublicDigitalMenuCache(branch.id);
+    return { versions, importedCollections: dataFiles.length };
+  } catch (err: any) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
 export interface StagedCollectionChunkInput {
   collectionKey: string;
   chunkIndex: number;
