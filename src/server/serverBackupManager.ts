@@ -120,6 +120,11 @@ const SCHEDULER_STATE_FILE = path.join(BACKUPS_DIR, '_scheduler_state.json');
 
 const SYSTEM_EXCLUDED_TABLES = new Set([
   'app_collections',
+  'app_collection_records',
+  'app_collection_chunks',
+  'app_collection_tombstones',
+  'app_import_staging',
+  'app_metadata',
   'app_users',
   'app_roles',
   'app_sessions',
@@ -338,11 +343,13 @@ function inferBranchIdFromFilename(filename: string): string {
 async function computeBranchChangeFingerprint(pool: Pool): Promise<string> {
   const parts: string[] = [];
   try {
-    const colRes = await pool.query<{ key: string; version: number; updated_at: string }>(
-      `SELECT key, version, COALESCE(updated_at::text, '') AS updated_at FROM app_collections ORDER BY key ASC`
+    const colRes = await pool.query<{ collection_key: string; version: string; updated_at: string }>(
+      `SELECT collection_key, version::text AS version, COALESCE(updated_at::text, '') AS updated_at
+       FROM app_collections
+       ORDER BY collection_key ASC`
     );
     for (const r of colRes.rows) {
-      parts.push(`c:${r.key}:${r.version}:${r.updated_at}`);
+      parts.push(`c:${r.collection_key}:${r.version}:${r.updated_at}`);
     }
   } catch {
     // ignore if table absent
@@ -505,6 +512,77 @@ async function restoreBranchRelationalTables(
     colMetaMap.set(t, m);
   }
 
+  // Detect self-referencing foreign keys (e.g., acc_accounts.parent_id -> acc_accounts.id)
+  // so rows within the same table are inserted parent-first in dependency order.
+  const selfFkMap = new Map<string, Array<{ childCol: string; parentCol: string }>>();
+  try {
+    const selfFkRes = await pool.query<{
+      table_name: string;
+      child_col: string;
+      parent_col: string;
+    }>(
+      `SELECT
+         tc.table_name,
+         kcu.column_name AS child_col,
+         ccu.column_name AS parent_col
+       FROM information_schema.table_constraints AS tc
+       JOIN information_schema.key_column_usage AS kcu
+         ON kcu.constraint_name = tc.constraint_name
+        AND kcu.table_schema = tc.table_schema
+       JOIN information_schema.constraint_column_usage AS ccu
+         ON ccu.constraint_name = tc.constraint_name
+        AND ccu.table_schema = tc.table_schema
+       WHERE tc.constraint_type = 'FOREIGN KEY'
+         AND tc.table_schema = 'public'
+         AND tc.table_name = ccu.table_name`
+    );
+    for (const r of selfFkRes.rows) {
+      if (!selfFkMap.has(r.table_name)) selfFkMap.set(r.table_name, []);
+      selfFkMap.get(r.table_name)!.push({ childCol: r.child_col, parentCol: r.parent_col });
+    }
+  } catch {
+    // non-fatal
+  }
+
+  const orderRowsForSelfFk = (
+    tableName: string,
+    rows: Array<Record<string, unknown>>
+  ): Array<Record<string, unknown>> => {
+    const fks = selfFkMap.get(tableName);
+    if (!fks || fks.length === 0 || rows.length <= 1) return rows;
+
+    const fk = fks[0];
+    const byKey = new Map<string, number>();
+    for (let i = 0; i < rows.length; i++) {
+      const pkVal = rows[i]?.[fk.parentCol];
+      if (pkVal !== null && pkVal !== undefined && String(pkVal) !== '') {
+        byKey.set(String(pkVal), i);
+      }
+    }
+
+    const visited = new Uint8Array(rows.length); // 0=unvisited, 1=visiting, 2=done
+    const ordered: Array<Record<string, unknown>> = [];
+
+    const visitIdx = (idx: number) => {
+      if (visited[idx] !== 0) return;
+      visited[idx] = 1;
+      const parentVal = rows[idx]?.[fk.childCol];
+      if (parentVal !== null && parentVal !== undefined && String(parentVal) !== '') {
+        const parentIdx = byKey.get(String(parentVal));
+        if (parentIdx !== undefined && parentIdx !== idx && visited[parentIdx] === 0) {
+          visitIdx(parentIdx);
+        }
+      }
+      visited[idx] = 2;
+      ordered.push(rows[idx]);
+    };
+
+    for (let i = 0; i < rows.length; i++) {
+      visitIdx(i);
+    }
+    return ordered;
+  };
+
   const client = await pool.connect();
   let rowsRestored = 0;
   try {
@@ -515,8 +593,9 @@ async function restoreBranchRelationalTables(
 
     for (let tIdx = 0; tIdx < orderedTables.length; tIdx++) {
       const tableName = orderedTables[tIdx];
-      const rows = Array.isArray(relationalTables[tableName]) ? relationalTables[tableName] : [];
-      if (rows.length === 0) continue;
+      const rawRows = Array.isArray(relationalTables[tableName]) ? relationalTables[tableName] : [];
+      if (rawRows.length === 0) continue;
+      const rows = orderRowsForSelfFk(tableName, rawRows);
       const colMeta = colMetaMap.get(tableName)!;
 
       onProgress?.({
@@ -537,8 +616,10 @@ async function restoreBranchRelationalTables(
       if (validCols.length === 0) continue;
 
       const colList = validCols.map(quoteIdent).join(', ');
-      // Keep well below PostgreSQL's 65,535 bind parameter limit
-      const maxBatchRows = Math.max(1, Math.min(250, Math.floor(45000 / validCols.length)));
+      // For self-referencing tables insert row-by-row (usually small like acc_accounts) so parent rows are visible immediately;
+      // for all other tables use fast multi-row batched INSERTs well below PostgreSQL's 65,535 bind parameter limit.
+      const isSelfFk = (selfFkMap.get(tableName)?.length || 0) > 0;
+      const maxBatchRows = isSelfFk ? 1 : Math.max(1, Math.min(250, Math.floor(45000 / validCols.length)));
 
       for (let start = 0; start < rows.length; start += maxBatchRows) {
         const chunk = rows.slice(start, start + maxBatchRows);
@@ -569,6 +650,21 @@ async function restoreBranchRelationalTables(
             values
           );
           rowsRestored += valueTuples.length;
+        }
+      }
+
+      // Sync serial/identity sequence on `id` if present so future inserts don't collide
+      if (colMeta.has('id')) {
+        const idType = colMeta.get('id')!.dataType;
+        if (idType === 'bigint' || idType === 'integer' || idType === 'smallint') {
+          await client.query(
+            `SELECT setval(
+               pg_get_serial_sequence($1, 'id'),
+               COALESCE((SELECT MAX(id) FROM public.${quoteIdent(tableName)}), 1),
+               TRUE
+             ) WHERE pg_get_serial_sequence($1, 'id') IS NOT NULL`,
+            [`public.${tableName}`]
+          ).catch(() => {});
         }
       }
     }

@@ -2556,7 +2556,8 @@ export async function importFullDatabaseToPg(
         client,
         key,
         fullDb[key],
-        actor.username || 'admin'
+        actor.username || 'admin',
+        branch.id
       );
     }
 

@@ -257,6 +257,12 @@ function ErpApplication({
     message: string;
     onConfirm: () => void;
   } | null>(null);
+  const [excelRestoreProgress, setExcelRestoreProgress] = useState<{
+    title: string;
+    stage: string;
+    percent: number;
+    detail?: string;
+  } | null>(null);
 
   const askConfirm = (title: string, message: string, action: () => void) => {
     setConfirmModal({
@@ -2260,83 +2266,123 @@ function ErpApplication({
       'بازیابی کل اطلاعات از فایل اکسل (Excel)',
       'هشدار حساس: بارگذاری فایل اکسل تمامی داده‌های فعلی شما را بازنویسی و اطلاعات داخل ورقه‌های اکسل بارگذاری شده را جایگزین خواهد کرد. مایل به نهایی‌سازی هستید؟',
       () => {
+        setExcelRestoreProgress({
+          title: 'در حال بازیابی دیتابیس از فایل اکسل',
+          stage: 'خواندن فایل اکسل از سیستم...',
+          percent: 15,
+          detail: file.name,
+        });
         const reader = new FileReader();
         reader.onerror = () => {
+          setExcelRestoreProgress(null);
           feedback.error('خطا در خواندن فایل از سیستم. لطفا مجدداً فایل را انتخاب نمایید.');
         };
         reader.onload = async (event) => {
-          const buffer = event.target?.result as ArrayBuffer;
-          if (!buffer) {
-            feedback.error('محتوای فایل اکسل خالی یا غیرقابل خواندن است.');
-            return;
-          }
-
-          let sanitized: AppDatabase;
           try {
-            const { importExcelToDatabase } = await import('./utils/excelService');
-            const restoredDb = importExcelToDatabase(buffer, db);
-            sanitized = sanitizeAndMergeDatabase(restoredDb);
-          } catch (excelErr: any) {
-            console.error('Error parsing Excel backup:', excelErr);
-            const detail = excelErr?.message ? ` — ${excelErr.message}` : '';
-            feedback.error(
-              `خطا در ساختار فایل اکسل وارد شده. لطفا فایل پشتیبان معتبر انتخاب کنید${detail}`
-            );
-            return;
-          }
+            const buffer = event.target?.result as ArrayBuffer;
+            if (!buffer) {
+              feedback.error('محتوای فایل اکسل خالی یا غیرقابل خواندن است.');
+              return;
+            }
 
-          latestDbRef.current = sanitized;
-          setDb(sanitized);
-          saveDatabase(sanitized, { branchId: activeBranchIdRef.current });
+            setExcelRestoreProgress({
+              title: 'در حال بازیابی دیتابیس از فایل اکسل',
+              stage: 'تحلیل شیت‌ها و اعتبارسنجی رکوردهای اکسل...',
+              percent: 42,
+              detail: file.name,
+            });
+            // Yield a brief frame so the loading overlay renders before synchronous XLSX parsing
+            await new Promise((r) => setTimeout(r, 50));
 
-          if (serverMode === 'postgres') {
+            let sanitized: AppDatabase;
             try {
-              const pgRes = await importDatabaseToPostgres(sanitized, 'excel_full_restore');
-              if (!pgRes.ok) {
+              const { importExcelToDatabase } = await import('./utils/excelService');
+              const restoredDb = importExcelToDatabase(buffer, db);
+              sanitized = sanitizeAndMergeDatabase(restoredDb);
+            } catch (excelErr: any) {
+              console.error('Error parsing Excel backup:', excelErr);
+              const detail = excelErr?.message ? ` — ${excelErr.message}` : '';
+              feedback.error(
+                `خطا در ساختار فایل اکسل وارد شده. لطفا فایل پشتیبان معتبر انتخاب کنید${detail}`
+              );
+              return;
+            }
+
+            setExcelRestoreProgress({
+              title: 'در حال بازیابی دیتابیس از فایل اکسل',
+              stage: 'ذخیره‌سازی اطلاعات در حافظه محلی...',
+              percent: 65,
+            });
+            latestDbRef.current = sanitized;
+            setDb(sanitized);
+            saveDatabase(sanitized, { branchId: activeBranchIdRef.current });
+
+            if (serverMode === 'postgres') {
+              setExcelRestoreProgress({
+                title: 'در حال بازیابی دیتابیس از فایل اکسل',
+                stage: 'ارسال و همگام‌سازی کامل با سرور PostgreSQL...',
+                percent: 82,
+              });
+              try {
+                const pgRes = await importDatabaseToPostgres(sanitized, 'excel_full_restore');
+                if (!pgRes.ok) {
+                  feedback.error(
+                    `فایل اکسل خوانده شد، اما ذخیره در PostgreSQL با خطا مواجه شد: ${
+                      pgRes.error || 'خطای نامشخص سرور'
+                    }`
+                  );
+                  return;
+                }
+                if (pgRes.versions) {
+                  collectionVersionsRef.current = pgRes.versions;
+                  persistBranchSyncMeta(activeBranchIdRef.current, pgRes.versions, true);
+                }
+                await clearOfflineOutboxInIDB(activeBranchIdRef.current);
+                lastSyncedDbRef.current = sanitized;
+                setShowLocalMigrationBanner(false);
+                setPgSyncState('synced');
+                setLastPgSyncTime(new Date().toLocaleTimeString('fa-IR'));
+                fetchPostgresStatus().then(setServerStatus).catch(() => {});
+              } catch (pgErr: any) {
+                console.error('Error syncing Excel backup to Postgres:', pgErr);
                 feedback.error(
-                  `فایل اکسل خوانده شد، اما ذخیره در PostgreSQL با خطا مواجه شد: ${
-                    pgRes.error || 'خطای نامشخص سرور'
+                  `فایل اکسل خوانده شد، اما ارسال به سرور PostgreSQL با خطا مواجه شد: ${
+                    pgErr?.message || String(pgErr)
                   }`
                 );
                 return;
               }
-              if (pgRes.versions) collectionVersionsRef.current = pgRes.versions;
-              lastSyncedDbRef.current = sanitized;
-              setShowLocalMigrationBanner(false);
-              setPgSyncState('synced');
-              setLastPgSyncTime(new Date().toLocaleTimeString('fa-IR'));
-              fetchPostgresStatus().then(setServerStatus).catch(() => {});
-            } catch (pgErr: any) {
-              console.error('Error syncing Excel backup to Postgres:', pgErr);
-              feedback.error(
-                `فایل اکسل خوانده شد، اما ارسال به سرور PostgreSQL با خطا مواجه شد: ${
-                  pgErr?.message || String(pgErr)
-                }`
-              );
-              return;
             }
+
+            setExcelRestoreProgress({
+              title: 'در حال بازیابی دیتابیس از فایل اکسل',
+              stage: 'تکمیل بازیابی و آماده‌سازی دوره مالی...',
+              percent: 100,
+            });
+
+            // Switch to a valid period
+            if (sanitized.periods.length > 0) {
+              const matched = sanitized.periods.find(p => p.id === activePeriodId) || sanitized.periods[0];
+              setActivePeriodId(matched.id);
+            }
+
+            const treasuryTotal =
+              (sanitized.treasuryReceipts?.length || 0) +
+              (sanitized.treasuryPayments?.length || 0) +
+              (sanitized.bankAccounts?.length || 0);
+            const summaryParts = [
+              `${(sanitized.items?.length || 0).toLocaleString('fa-IR')} کالا`,
+              `${(sanitized.products?.length || 0).toLocaleString('fa-IR')} محصول`,
+              `${(sanitized.customers?.length || 0).toLocaleString('fa-IR')} مشتری`,
+              `${(sanitized.personnel?.length || 0).toLocaleString('fa-IR')} پرسنل`,
+              treasuryTotal > 0 ? `${treasuryTotal.toLocaleString('fa-IR')} رکورد خزانه` : '',
+            ].filter(Boolean);
+
+            feedback.success(`کل دیتابیس با موفقیت از فایل اکسل بازیابی شد (${summaryParts.join(' · ')}).`);
+            setShowBackupPanel(false);
+          } finally {
+            setExcelRestoreProgress(null);
           }
-
-          // Switch to a valid period
-          if (sanitized.periods.length > 0) {
-            const matched = sanitized.periods.find(p => p.id === activePeriodId) || sanitized.periods[0];
-            setActivePeriodId(matched.id);
-          }
-
-          const treasuryTotal =
-            (sanitized.treasuryReceipts?.length || 0) +
-            (sanitized.treasuryPayments?.length || 0) +
-            (sanitized.bankAccounts?.length || 0);
-          const summaryParts = [
-            `${(sanitized.items?.length || 0).toLocaleString('fa-IR')} کالا`,
-            `${(sanitized.products?.length || 0).toLocaleString('fa-IR')} محصول`,
-            `${(sanitized.customers?.length || 0).toLocaleString('fa-IR')} مشتری`,
-            `${(sanitized.personnel?.length || 0).toLocaleString('fa-IR')} پرسنل`,
-            treasuryTotal > 0 ? `${treasuryTotal.toLocaleString('fa-IR')} رکورد خزانه` : '',
-          ].filter(Boolean);
-
-          feedback.success(`کل دیتابیس با موفقیت از فایل اکسل بازیابی شد (${summaryParts.join(' · ')}).`);
-          setShowBackupPanel(false);
         };
         reader.readAsArrayBuffer(file);
       }
@@ -2356,25 +2402,51 @@ function ErpApplication({
 
   const handleImportDibalExcelBackup = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file || !db) return;
 
     askConfirm(
       'بازیابی اطلاعات مدیریت ترازو دیبال M-525 از فایل اکسل',
       'آیا از بارگذاری فایل اکسل و به‌روزرسانی تنظیمات ترازو، جدول کالاها (PLU)، کلیدهای مستقیم کیپد و قبوض ترازو دیبال اطمینان دارید؟',
       () => {
+        setExcelRestoreProgress({
+          title: 'در حال بازیابی اطلاعات ترازوی دیبال از اکسل',
+          stage: 'خواندن فایل اکسل ترازو...',
+          percent: 20,
+          detail: file.name,
+        });
         const reader = new FileReader();
+        reader.onerror = () => {
+          setExcelRestoreProgress(null);
+          feedback.error('خطا در خواندن فایل اکسل ترازو دیبال.');
+        };
         reader.onload = async (event) => {
-          const buffer = event.target?.result as ArrayBuffer;
-          if (!buffer) return;
-
           try {
+            const buffer = event.target?.result as ArrayBuffer;
+            if (!buffer) return;
+
+            setExcelRestoreProgress({
+              title: 'در حال بازیابی اطلاعات ترازوی دیبال از اکسل',
+              stage: 'تحلیل کدهای PLU و کلیدهای ترازو...',
+              percent: 55,
+              detail: file.name,
+            });
+            await new Promise((r) => setTimeout(r, 50));
+
             const { importDibalDataFromExcel } = await import('./utils/excelService');
             const restoredDb = importDibalDataFromExcel(buffer, db);
+            setExcelRestoreProgress({
+              title: 'در حال بازیابی اطلاعات ترازوی دیبال از اکسل',
+              stage: 'ذخیره و همگام‌سازی اطلاعات ترازو...',
+              percent: 90,
+            });
             handleUpdateDatabase(restoredDb);
             feedback.success('اطلاعات فرم مدیریت ترازو دیبال M-525 با موفقیت از فایل اکسل بازیابی گردید.');
           } catch (err) {
             console.error('Error importing Dibal Excel:', err);
             feedback.error('خطا در ساختار ورقه اکسل ترازو دیبال.');
+          } finally {
+            setExcelRestoreProgress(null);
           }
         };
         reader.readAsArrayBuffer(file);
@@ -3578,8 +3650,53 @@ function ErpApplication({
       )}
 
 
+      {excelRestoreProgress && (
+        <div
+          className="fixed inset-0 z-[320] flex items-center justify-center bg-slate-950/75 backdrop-blur-sm p-4 font-sans text-right"
+          dir="rtl"
+        >
+          <div className="w-full max-w-md rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 p-6 shadow-2xl space-y-4">
+            <div className="flex items-center gap-3">
+              <div className="w-11 h-11 rounded-2xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center shrink-0">
+                <RefreshCw className="w-5 h-5 text-emerald-600 dark:text-emerald-400 animate-spin" />
+              </div>
+              <div className="min-w-0">
+                <h3 className="text-sm font-black text-slate-900 dark:text-white truncate">
+                  {excelRestoreProgress.title}
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 truncate">
+                  {excelRestoreProgress.stage}
+                </p>
+              </div>
+            </div>
+            {excelRestoreProgress.detail && (
+              <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 bg-slate-100 dark:bg-slate-800/80 px-3 py-1.5 rounded-xl truncate">
+                {excelRestoreProgress.detail}
+              </div>
+            )}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-xs font-bold text-emerald-700 dark:text-emerald-400">
+                <span>پیشرفت عملیات</span>
+                <span className="font-mono tabular-nums">
+                  {toPersianDigits(Math.round(excelRestoreProgress.percent))}%
+                </span>
+              </div>
+              <div className="w-full h-2.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                <div
+                  className="h-full bg-emerald-600 transition-all duration-300"
+                  style={{ width: `${Math.max(5, Math.min(100, excelRestoreProgress.percent))}%` }}
+                />
+              </div>
+            </div>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 text-center">
+              لطفاً تا پایان عملیات صفحه را نبندید یا بروزرسانی نکنید.
+            </p>
+          </div>
+        </div>
+      )}
+
       {confirmModal && (
-        <div className="fixed inset-0 z-[150] flex items-center justify-center bg-black/70 backdrop-blur-sm p-4 animate-fadeIn animate-duration-200 font-sans text-right" dir="rtl">
+        <div className="fixed inset-0 z-[350] flex items-center justify-center bg-black/70 backdrop-blur-sm p-4 animate-fadeIn animate-duration-200 font-sans text-right" dir="rtl">
           <div className="bg-zinc-900 border border-zinc-800 rounded-3xl p-6 max-w-sm w-full shadow-2xl">
             <div className="flex items-center gap-3 text-rose-500 mb-4">
               <div className="p-2.5 bg-rose-500/10 border border-rose-500/20 rounded-2xl">

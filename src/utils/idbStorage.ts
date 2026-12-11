@@ -192,6 +192,41 @@ export async function deleteBranchFromIndexedDB(branchId: string): Promise<boole
   }
 }
 
+/**
+ * پاکسازی کامل کش محلی شعبه (حتی شعبه مرکزی) پیش از رفرش پس از بازیابی دیتابیس از سرور
+ * تا مرورگر پس از ریلود، داده‌های تازه را مستقیماً از PostgreSQL بارگذاری کند.
+ */
+export async function clearBranchCacheForReload(branchId?: string): Promise<boolean> {
+  const cleanId = String(branchId || DEFAULT_BRANCH_ID).trim() || DEFAULT_BRANCH_ID;
+  const recordKey = getBranchRecordKey(cleanId);
+  try {
+    localStorage.removeItem(recordKey);
+    if (cleanId === DEFAULT_BRANCH_ID) {
+      localStorage.removeItem(RECORD_KEY);
+    }
+  } catch {
+    // ignore storage restriction
+  }
+  try {
+    const db = await getGatanIDB();
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction([STORE_NAME, SYNC_META_STORE, OFFLINE_OUTBOX_STORE], 'readwrite');
+        tx.objectStore(STORE_NAME).delete(recordKey);
+        tx.objectStore(SYNC_META_STORE).delete(`sync_meta_${cleanId}`);
+        tx.objectStore(OFFLINE_OUTBOX_STORE).delete(`outbox_${cleanId}`);
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => resolve(false);
+        tx.onabort = () => resolve(false);
+      } catch {
+        resolve(false);
+      }
+    });
+  } catch {
+    return false;
+  }
+}
+
 export async function saveSharedMetaToIndexedDB<T>(key: string, value: T): Promise<boolean> {
   try {
     const db = await getGatanIDB();

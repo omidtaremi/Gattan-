@@ -58,6 +58,8 @@ import {
   type ServerBackupScheduleConfig,
   type ServerBackupSchedulerStatus,
 } from '../services/backupService';
+import { clearBranchCacheForReload } from '../utils/idbStorage';
+import { getSyncBranchId } from '../services/postgresSyncService';
 
 interface DatabaseBackupModalProps {
   isOpen: boolean;
@@ -262,6 +264,16 @@ export default function DatabaseBackupModal({
     if (!file || !isAdmin) return;
     setIsBusy(true);
     setStatusBanner(null);
+    setActiveJob({
+      jobId: 'upload',
+      type: 'backup',
+      status: 'running',
+      branchId: '',
+      stage: 'در حال ارسال و اعتبارسنجی فایل پشتیبان روی سرور...',
+      detail: file.name,
+      percent: 45,
+      startedAt: new Date().toISOString(),
+    });
     try {
       const res = await uploadServerBackupFile(file);
       if (!res.ok) {
@@ -274,6 +286,7 @@ export default function DatabaseBackupModal({
         text: 'فایل پشتیبان روی سرور آپلود و تأیید شد. اکنون می‌توانید از لیست زیر آن را بازیابی کنید.',
       });
     } finally {
+      setActiveJob(null);
       setIsBusy(false);
     }
   };
@@ -299,12 +312,14 @@ export default function DatabaseBackupModal({
       async () => {
         setIsBusy(true);
         setStatusBanner(null);
+        let reloadScheduled = false;
         setActiveJob({
           jobId: 'pending',
           type: 'restore',
           status: 'running',
           branchId: '',
           stage: 'ارسال درخواست بازیابی به سرور...',
+          detail: item.filename,
           percent: 5,
           startedAt: new Date().toISOString(),
         });
@@ -316,14 +331,33 @@ export default function DatabaseBackupModal({
             setStatusBanner({ type: 'error', text: res.error || 'خطا در بازیابی پشتیبان سرور' });
             return;
           }
+          setActiveJob({
+            jobId: 'reloading',
+            type: 'restore',
+            status: 'running',
+            branchId: '',
+            stage: 'پاکسازی حافظه کش مرورگر و بارگذاری مجدد داده‌های بازیابی‌شده...',
+            detail: res.message,
+            percent: 99,
+            startedAt: new Date().toISOString(),
+          });
+          // Wipe stale IndexedDB cache, sync versions, and offline outbox so reload reads fresh PostgreSQL data
+          const activeBranch = getSyncBranchId();
+          await clearBranchCacheForReload(activeBranch);
+          if (item.branchId && item.branchId !== activeBranch) {
+            await clearBranchCacheForReload(item.branchId);
+          }
           setStatusBanner({
             type: 'success',
             text: `${res.message || 'بازیابی با موفقیت انجام شد.'} صفحه در حال بروزرسانی است...`,
           });
-          setTimeout(() => window.location.reload(), 1100);
+          reloadScheduled = true;
+          setTimeout(() => window.location.reload(), 900);
         } finally {
-          setActiveJob(null);
-          setIsBusy(false);
+          if (!reloadScheduled) {
+            setActiveJob(null);
+            setIsBusy(false);
+          }
         }
       }
     );
@@ -445,12 +479,23 @@ export default function DatabaseBackupModal({
       'هشدار مهم: تمامی اطلاعات فعلی با این نسخه پشتیبان جایگزین خواهد شد. آیا مطمئن هستید؟',
       async () => {
         setIsBusy(true);
+        setActiveJob({
+          jobId: 'vault-restore',
+          type: 'restore',
+          status: 'running',
+          branchId: '',
+          stage: 'در حال بازیابی دیتابیس و همگام‌سازی اطلاعات...',
+          detail: `نسخه ${item.jalaliDate}`,
+          percent: 55,
+          startedAt: new Date().toISOString(),
+        });
         try {
           const ok = await onRestoreDatabase(validation.database!, `بازیابی از تاریخ ${item.jalaliDate}`);
           if (ok) {
             setStatusBanner({ type: 'success', text: 'دیتابیس با موفقیت بازیابی شد.' });
           }
         } finally {
+          setActiveJob(null);
           setIsBusy(false);
         }
       }
@@ -487,12 +532,23 @@ export default function DatabaseBackupModal({
           'هشدار: تمامی داده‌های فعلی سامانه با داده‌های این فایل جایگزین خواهد شد. آیا ادامه می‌دهید؟',
           async () => {
             setIsBusy(true);
+            setActiveJob({
+              jobId: 'json-restore',
+              type: 'restore',
+              status: 'running',
+              branchId: '',
+              stage: 'در حال بازیابی دیتابیس از فایل JSON و همگام‌سازی...',
+              detail: file.name,
+              percent: 55,
+              startedAt: new Date().toISOString(),
+            });
             try {
               const ok = await onRestoreDatabase(validation.database!, 'بازیابی از فایل انتخابی');
               if (ok) {
                 setStatusBanner({ type: 'success', text: 'دیتابیس با موفقیت از فایل بارگذاری و بازیابی شد.' });
               }
             } finally {
+              setActiveJob(null);
               setIsBusy(false);
             }
           }
@@ -509,7 +565,9 @@ export default function DatabaseBackupModal({
   return (
     <UnifiedModal
       open={isOpen}
-      onClose={onClose}
+      onClose={() => {
+        if (!activeJob) onClose();
+      }}
       title="مرکز حرفه‌ای پشتیبان‌گیری، زمان‌بندی خودکار و بازیابی دیتابیس"
       subtitle="پشتیبان جامع PostgreSQL (کالکشن‌ها + جداول حسابداری، انبار و فروش)، فشرده‌سازی Gzip و بازیابی امن با نسخه ایمنی"
       icon={<Database className="w-5 h-5 text-emerald-500" />}
@@ -1112,6 +1170,53 @@ export default function DatabaseBackupModal({
                   <input type="file" accept=".xlsx, .xls, .csv" onChange={onImportDibalExcelBackup} className="hidden" />
                 </label>
               </div>
+            </div>
+          </div>
+        )}
+        {/* Blocking Centered Loading Overlay for Backup & Restore Operations */}
+        {activeJob && (
+          <div
+            className="fixed inset-0 z-[260] flex items-center justify-center bg-slate-950/75 backdrop-blur-sm p-4 font-sans text-right"
+            dir="rtl"
+          >
+            <div className="w-full max-w-md rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 p-6 shadow-2xl space-y-4">
+              <div className="flex items-center gap-3">
+                <div className="w-11 h-11 rounded-2xl bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center shrink-0">
+                  <RefreshCw className="w-5 h-5 text-emerald-600 dark:text-emerald-400 animate-spin" />
+                </div>
+                <div className="min-w-0">
+                  <h3 className="text-sm font-black text-slate-900 dark:text-white truncate">
+                    {activeJob.type === 'restore'
+                      ? 'در حال بازیابی دیتابیس...'
+                      : 'در حال پشتیبان‌گیری روی سرور...'}
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 truncate">
+                    {activeJob.stage}
+                  </p>
+                </div>
+              </div>
+              {activeJob.detail && (
+                <div className="text-[11px] font-mono text-slate-600 dark:text-slate-300 bg-slate-100 dark:bg-slate-800/80 px-3 py-1.5 rounded-xl truncate">
+                  {activeJob.detail}
+                </div>
+              )}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-xs font-bold text-emerald-700 dark:text-emerald-400">
+                  <span>پیشرفت عملیات</span>
+                  <span className="font-mono tabular-nums">
+                    {toPersianDigits(Math.round(activeJob.percent))}%
+                  </span>
+                </div>
+                <div className="w-full h-2.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                  <div
+                    className="h-full bg-emerald-600 transition-all duration-300"
+                    style={{ width: `${Math.max(4, Math.min(100, activeJob.percent))}%` }}
+                  />
+                </div>
+              </div>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 text-center">
+                لطفاً تا پایان عملیات پنجره را نبندید یا صفحه را بروزرسانی نکنید.
+              </p>
             </div>
           </div>
         )}
