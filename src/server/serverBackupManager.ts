@@ -1,0 +1,1052 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Enterprise Server-Side PostgreSQL Backup, Restore & Tehran Scheduler Engine
+ * - Full-fidelity branch backups: JSON collections + ALL relational PostgreSQL tables
+ * - Gzip compression (.json.gz) + SHA-256 integrity checksum + backward-compat legacy .json unwrap
+ * - Atomic pre-restore safety snapshot + topologically ordered transactional restore (no superuser needed)
+ * - Tehran-timezone (Asia/Tehran) automated schedulers:
+ *     1) Daily 06:00 AM full backup (30-day retention)
+ *     2) Daily 23:59 (11:59 PM) full backup (30-day retention)
+ *     3) Change-triggered 30-minute backup (3-day / 72-hour retention)
+ */
+
+import fs from 'node:fs';
+import path from 'node:path';
+import zlib from 'node:zlib';
+import crypto from 'node:crypto';
+import type { Pool } from 'pg';
+import {
+  exportFullDatabaseFromPg,
+  getPgPoolAsync,
+  getPublicBranchesFromPg,
+  importFullDatabaseToPg,
+  isPostgresModeActive,
+} from './pgDb.ts';
+import type { AuthUserLike } from '../shared/rbac.ts';
+import { DEFAULT_BRANCH_ID } from '../shared/branches.ts';
+
+export type ServerBackupKind =
+  | 'manual'
+  | 'scheduled_0600'
+  | 'scheduled_2359'
+  | 'incremental_30m'
+  | 'pre_restore'
+  | 'uploaded';
+
+export interface ServerBackupScheduleConfig {
+  enabled0600: boolean;
+  enabled2359: boolean;
+  enabled30mOnChange: boolean;
+  retentionDailyDays: number;
+  retention30mDays: number;
+  allActiveBranches: boolean;
+}
+
+export interface ServerBackupMetaEntry {
+  filename: string;
+  kind: ServerBackupKind;
+  branchId: string;
+  branchName: string;
+  sizeBytes: number;
+  createdAt: string;
+  createdBy: string;
+  compressed: boolean;
+  sha256?: string;
+  changeFingerprint?: string;
+  note?: string;
+  stats?: {
+    collectionsCount: number;
+    relationalTablesCount: number;
+    relationalRowsCount: number;
+    items?: number;
+    products?: number;
+    personnel?: number;
+  };
+}
+
+export interface ServerBackupSchedulerStatus {
+  config: ServerBackupScheduleConfig;
+  tehranNow: string;
+  lastRun0600?: string | null;
+  lastRun2359?: string | null;
+  lastRun30m?: string | null;
+  last30mResult?: string | null;
+  totalFilesCount: number;
+  totalSizeBytes: number;
+  postgresActive: boolean;
+}
+
+interface StoredSchedulerState {
+  config: ServerBackupScheduleConfig;
+  lastDate0600?: string;
+  lastDate2359?: string;
+  lastSlot30m?: string;
+  lastRun0600?: string | null;
+  lastRun2359?: string | null;
+  lastRun30m?: string | null;
+  last30mResult?: string | null;
+  lastFingerprintByBranch?: Record<string, string>;
+}
+
+const BACKUPS_DIR = path.join(process.cwd(), 'backups');
+const INDEX_FILE = path.join(BACKUPS_DIR, '_backups_index.json');
+const SCHEDULER_STATE_FILE = path.join(BACKUPS_DIR, '_scheduler_state.json');
+
+const SYSTEM_EXCLUDED_TABLES = new Set([
+  'app_collections',
+  'app_users',
+  'app_roles',
+  'app_sessions',
+  'app_branches',
+  'app_audit_logs',
+  'schema_migrations',
+  'erp_schema_migrations',
+]);
+
+const DEFAULT_SCHEDULE_CONFIG: ServerBackupScheduleConfig = {
+  enabled0600: true,
+  enabled2359: true,
+  enabled30mOnChange: true,
+  retentionDailyDays: 30,
+  retention30mDays: 3,
+  allActiveBranches: true,
+};
+
+let backupOpLock = false;
+let schedulerTimer: NodeJS.Timeout | null = null;
+
+function ensureBackupsDir(): void {
+  if (!fs.existsSync(BACKUPS_DIR)) {
+    fs.mkdirSync(BACKUPS_DIR, { recursive: true });
+  }
+}
+
+function getTehranClockParts(date = new Date()): {
+  dateStr: string;
+  hour: number;
+  minute: number;
+  second: number;
+  timeStr: string;
+  fullLabel: string;
+} {
+  const fmt = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Tehran',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  });
+  const parts = fmt.formatToParts(date);
+  const get = (type: string) => parts.find((p) => p.type === type)?.value || '00';
+  const y = get('year');
+  const m = get('month');
+  const d = get('day');
+  let h = Number(get('hour'));
+  if (h === 24) h = 0;
+  const min = Number(get('minute'));
+  const sec = Number(get('second'));
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return {
+    dateStr: `${y}-${m}-${d}`,
+    hour: h,
+    minute: min,
+    second: sec,
+    timeStr: `${pad(h)}-${pad(min)}-${pad(sec)}`,
+    fullLabel: `${y}-${m}-${d} ${pad(h)}:${pad(min)}:${pad(sec)}`,
+  };
+}
+
+function readSchedulerState(): StoredSchedulerState {
+  ensureBackupsDir();
+  try {
+    if (fs.existsSync(SCHEDULER_STATE_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(SCHEDULER_STATE_FILE, 'utf-8'));
+      return {
+        config: {
+          ...DEFAULT_SCHEDULE_CONFIG,
+          ...(parsed?.config || {}),
+        },
+        lastDate0600: parsed?.lastDate0600,
+        lastDate2359: parsed?.lastDate2359,
+        lastSlot30m: parsed?.lastSlot30m,
+        lastRun0600: parsed?.lastRun0600 ?? null,
+        lastRun2359: parsed?.lastRun2359 ?? null,
+        lastRun30m: parsed?.lastRun30m ?? null,
+        last30mResult: parsed?.last30mResult ?? null,
+        lastFingerprintByBranch: parsed?.lastFingerprintByBranch || {},
+      };
+    }
+  } catch {
+    // fallback to default
+  }
+  return {
+    config: { ...DEFAULT_SCHEDULE_CONFIG },
+    lastFingerprintByBranch: {},
+  };
+}
+
+function writeSchedulerState(state: StoredSchedulerState): void {
+  ensureBackupsDir();
+  fs.writeFileSync(SCHEDULER_STATE_FILE, JSON.stringify(state, null, 2), 'utf-8');
+}
+
+function readIndexMap(): Record<string, ServerBackupMetaEntry> {
+  ensureBackupsDir();
+  try {
+    if (fs.existsSync(INDEX_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(INDEX_FILE, 'utf-8'));
+      if (parsed && typeof parsed === 'object') return parsed;
+    }
+  } catch {
+    // ignore corrupt index and rebuild on scan
+  }
+  return {};
+}
+
+function writeIndexMap(map: Record<string, ServerBackupMetaEntry>): void {
+  ensureBackupsDir();
+  fs.writeFileSync(INDEX_FILE, JSON.stringify(map, null, 2), 'utf-8');
+}
+
+function quoteIdent(ident: string): string {
+  return `"${String(ident).replace(/"/g, '""')}"`;
+}
+
+function inferBackupKindFromFilename(filename: string): ServerBackupKind {
+  const lower = filename.toLowerCase();
+  if (lower.includes('_0600_') || lower.includes('_scheduled_0600_')) return 'scheduled_0600';
+  if (lower.includes('_2359_') || lower.includes('_scheduled_2359_')) return 'scheduled_2359';
+  if (lower.includes('_30m_') || lower.includes('_incremental_30m_')) return 'incremental_30m';
+  if (lower.includes('_prerestore_') || lower.includes('_pre_restore_')) return 'pre_restore';
+  if (lower.includes('_uploaded_')) return 'uploaded';
+  return 'manual';
+}
+
+function inferBranchIdFromFilename(filename: string): string {
+  const m = filename.match(/__br_([a-zA-Z0-9_-]+)__/);
+  return m?.[1] || DEFAULT_BRANCH_ID;
+}
+
+/**
+ * Computes a fast, deterministic fingerprint of all branch data (app_collections versions + relational table stats)
+ * so the 30-minute incremental backup only creates a snapshot when user changes actually occurred.
+ */
+async function computeBranchChangeFingerprint(pool: Pool): Promise<string> {
+  const parts: string[] = [];
+  try {
+    const colRes = await pool.query<{ key: string; version: number; updated_at: string }>(
+      `SELECT key, version, COALESCE(updated_at::text, '') AS updated_at FROM app_collections ORDER BY key ASC`
+    );
+    for (const r of colRes.rows) {
+      parts.push(`c:${r.key}:${r.version}:${r.updated_at}`);
+    }
+  } catch {
+    // ignore if table absent
+  }
+
+  try {
+    const tblRes = await pool.query<{ table_name: string }>(
+      `SELECT table_name FROM information_schema.tables
+       WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
+       ORDER BY table_name ASC`
+    );
+    for (const { table_name } of tblRes.rows) {
+      if (SYSTEM_EXCLUDED_TABLES.has(table_name)) continue;
+      try {
+        const statsRes = await pool.query<{ cnt: string }>(
+          `SELECT COUNT(*)::text AS cnt FROM public.${quoteIdent(table_name)}`
+        );
+        // Check if table has updated_at or created_at to detect in-place edits as well as inserts/deletes
+        const colsRes = await pool.query<{ column_name: string }>(
+          `SELECT column_name FROM information_schema.columns
+           WHERE table_schema = 'public' AND table_name = $1
+             AND column_name IN ('updated_at', 'created_at', 'last_value')`,
+          [table_name]
+        );
+        const colNames = colsRes.rows.map((c) => c.column_name);
+        let extra = '';
+        if (colNames.includes('updated_at')) {
+          const r = await pool.query<{ m: string }>(`SELECT COALESCE(MAX(updated_at)::text, '') AS m FROM public.${quoteIdent(table_name)}`);
+          extra = r.rows[0]?.m || '';
+        } else if (colNames.includes('created_at')) {
+          const r = await pool.query<{ m: string }>(`SELECT COALESCE(MAX(created_at)::text, '') AS m FROM public.${quoteIdent(table_name)}`);
+          extra = r.rows[0]?.m || '';
+        } else if (colNames.includes('last_value')) {
+          const r = await pool.query<{ m: string }>(`SELECT COALESCE(SUM(last_value)::text, '0') AS m FROM public.${quoteIdent(table_name)}`);
+          extra = r.rows[0]?.m || '';
+        }
+        parts.push(`t:${table_name}:${statsRes.rows[0]?.cnt || '0'}:${extra}`);
+      } catch {
+        // skip inaccessible table
+      }
+    }
+  } catch {
+    // ignore
+  }
+
+  return crypto.createHash('sha256').update(parts.join('|')).digest('hex');
+}
+
+async function exportBranchRelationalTables(
+  pool: Pool
+): Promise<{ tables: Record<string, Array<Record<string, unknown>>>; totalRows: number }> {
+  const tables: Record<string, Array<Record<string, unknown>>> = {};
+  let totalRows = 0;
+
+  const { rows: tblRows } = await pool.query<{ table_name: string }>(
+    `SELECT table_name FROM information_schema.tables
+     WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
+     ORDER BY table_name ASC`
+  );
+
+  for (const { table_name } of tblRows) {
+    if (SYSTEM_EXCLUDED_TABLES.has(table_name)) continue;
+    try {
+      const { rows } = await pool.query(`SELECT * FROM public.${quoteIdent(table_name)}`);
+      tables[table_name] = rows;
+      totalRows += rows.length;
+    } catch (err: any) {
+      console.warn(`[ServerBackup] Skipping relational table ${table_name}:`, err?.message || err);
+    }
+  }
+
+  return { tables, totalRows };
+}
+
+/**
+ * Topologically sorts relational tables so parent tables (referenced by FKs) are inserted before child tables.
+ */
+async function sortTablesByForeignKeys(pool: Pool, tableNames: string[]): Promise<string[]> {
+  const tableSet = new Set(tableNames);
+  const deps = new Map<string, Set<string>>();
+  for (const t of tableNames) deps.set(t, new Set());
+
+  try {
+    const { rows } = await pool.query<{ child_table: string; parent_table: string }>(
+      `SELECT
+         tc.table_name AS child_table,
+         ccu.table_name AS parent_table
+       FROM information_schema.table_constraints AS tc
+       JOIN information_schema.constraint_column_usage AS ccu
+         ON ccu.constraint_name = tc.constraint_name
+        AND ccu.table_schema = tc.table_schema
+       WHERE tc.constraint_type = 'FOREIGN KEY'
+         AND tc.table_schema = 'public'`
+    );
+    for (const r of rows) {
+      if (
+        tableSet.has(r.child_table) &&
+        tableSet.has(r.parent_table) &&
+        r.child_table !== r.parent_table
+      ) {
+        deps.get(r.child_table)!.add(r.parent_table);
+      }
+    }
+  } catch {
+    return [...tableNames].sort();
+  }
+
+  const visited = new Set<string>();
+  const visiting = new Set<string>();
+  const ordered: string[] = [];
+
+  const visit = (t: string) => {
+    if (visited.has(t) || visiting.has(t)) return;
+    visiting.add(t);
+    for (const parent of deps.get(t) || []) {
+      visit(parent);
+    }
+    visiting.delete(t);
+    visited.add(t);
+    ordered.push(t);
+  };
+
+  for (const t of [...tableNames].sort()) {
+    visit(t);
+  }
+  return ordered;
+}
+
+async function restoreBranchRelationalTables(
+  pool: Pool,
+  relationalTables: Record<string, Array<Record<string, unknown>>>
+): Promise<{ tablesRestored: number; rowsRestored: number }> {
+  const existingRes = await pool.query<{ table_name: string }>(
+    `SELECT table_name FROM information_schema.tables
+     WHERE table_schema = 'public' AND table_type = 'BASE TABLE'`
+  );
+  const existingSet = new Set(existingRes.rows.map((r) => r.table_name));
+  const targetTables = Object.keys(relationalTables).filter(
+    (t) => existingSet.has(t) && !SYSTEM_EXCLUDED_TABLES.has(t)
+  );
+  if (targetTables.length === 0) {
+    return { tablesRestored: 0, rowsRestored: 0 };
+  }
+
+  const orderedTables = await sortTablesByForeignKeys(pool, targetTables);
+  const colMetaMap = new Map<string, Map<string, { dataType: string; udtName: string }>>();
+
+  for (const t of orderedTables) {
+    const colRes = await pool.query<{ column_name: string; data_type: string; udt_name: string }>(
+      `SELECT column_name, data_type, udt_name
+       FROM information_schema.columns
+       WHERE table_schema = 'public' AND table_name = $1`,
+      [t]
+    );
+    const m = new Map<string, { dataType: string; udtName: string }>();
+    for (const c of colRes.rows) {
+      m.set(c.column_name, { dataType: c.data_type, udtName: c.udt_name });
+    }
+    colMetaMap.set(t, m);
+  }
+
+  const client = await pool.connect();
+  let rowsRestored = 0;
+  try {
+    await client.query('BEGIN');
+    // Single TRUNCATE with CASCADE clears all target relational tables cleanly without FK order violations
+    const truncateList = orderedTables.map((t) => `public.${quoteIdent(t)}`).join(', ');
+    await client.query(`TRUNCATE TABLE ${truncateList} RESTART IDENTITY CASCADE`);
+
+    for (const tableName of orderedTables) {
+      const rows = Array.isArray(relationalTables[tableName]) ? relationalTables[tableName] : [];
+      if (rows.length === 0) continue;
+      const colMeta = colMetaMap.get(tableName)!;
+
+      for (const row of rows) {
+        if (!row || typeof row !== 'object') continue;
+        const validCols = Object.keys(row).filter((col) => colMeta.has(col));
+        if (validCols.length === 0) continue;
+
+        const colList = validCols.map(quoteIdent).join(', ');
+        const placeholders: string[] = [];
+        const values: unknown[] = [];
+
+        validCols.forEach((col, i) => {
+          const meta = colMeta.get(col)!;
+          const rawVal = row[col];
+          if (meta.dataType === 'jsonb' || meta.dataType === 'json') {
+            placeholders.push(`$${i + 1}::${meta.dataType}`);
+            values.push(rawVal === null || rawVal === undefined ? null : JSON.stringify(rawVal));
+          } else {
+            placeholders.push(`$${i + 1}`);
+            values.push(rawVal === undefined ? null : rawVal);
+          }
+        });
+
+        await client.query(
+          `INSERT INTO public.${quoteIdent(tableName)} (${colList}) VALUES (${placeholders.join(', ')}) ON CONFLICT DO NOTHING`,
+          values
+        );
+        rowsRestored++;
+      }
+    }
+
+    await client.query('COMMIT');
+    return { tablesRestored: orderedTables.length, rowsRestored };
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+function readBackupFileContent(filePath: string): { rawText: string; sha256: string } {
+  const buf = fs.readFileSync(filePath);
+  const rawBuf = filePath.endsWith('.gz') ? zlib.gunzipSync(buf) : buf;
+  const rawText = rawBuf.toString('utf-8');
+  const sha256 = crypto.createHash('sha256').update(rawBuf).digest('hex');
+  return { rawText, sha256 };
+}
+
+/**
+ * Unwraps both v3.0 backups, standard v2.x backups, AND legacy double-wrapped server backups (`database.database`).
+ */
+export function parseServerBackupEnvelope(rawText: string): {
+  database: Record<string, unknown>;
+  relationalTables?: Record<string, Array<Record<string, unknown>>>;
+  branchId?: string;
+  branchName?: string;
+  createdAt?: string;
+  kind?: ServerBackupKind;
+  sha256Expected?: string;
+} {
+  const parsed = JSON.parse(rawText);
+  if (!parsed || typeof parsed !== 'object') {
+    throw new Error('ساختار فایل پشتیبان نامعتبر است.');
+  }
+
+  let dbCandidate: any = parsed.database || parsed;
+  // Handle legacy bug where exportFullDatabaseFromPg's return object was wrapped inside `database`
+  if (
+    dbCandidate &&
+    typeof dbCandidate === 'object' &&
+    dbCandidate.database &&
+    typeof dbCandidate.database === 'object' &&
+    !Array.isArray(dbCandidate.database) &&
+    ('exportedAt' in dbCandidate || 'branchId' in dbCandidate)
+  ) {
+    dbCandidate = dbCandidate.database;
+  }
+
+  if (!dbCandidate || typeof dbCandidate !== 'object' || Array.isArray(dbCandidate)) {
+    throw new Error('محتوای دیتابیس داخل فایل پشتیبان یافت نشد.');
+  }
+
+  const relationalTables =
+    parsed.relationalTables && typeof parsed.relationalTables === 'object' && !Array.isArray(parsed.relationalTables)
+      ? (parsed.relationalTables as Record<string, Array<Record<string, unknown>>>)
+      : undefined;
+
+  return {
+    database: dbCandidate,
+    relationalTables,
+    branchId: parsed.branchId || parsed.database?.branchId,
+    branchName: parsed.branchName || parsed.database?.branchName,
+    createdAt: parsed.createdAt || parsed.exportedAt,
+    kind: parsed.kind,
+    sha256Expected: typeof parsed.payloadSha256 === 'string' ? parsed.payloadSha256 : undefined,
+  };
+}
+
+export async function createServerBackupOnDisk(options: {
+  actor: AuthUserLike;
+  ipAddress?: string;
+  branchId?: string;
+  kind: ServerBackupKind;
+  note?: string;
+  onlyIfChanged?: boolean;
+}): Promise<{ created: boolean; skipped?: boolean; reason?: string; backup?: ServerBackupMetaEntry }> {
+  if (!isPostgresModeActive()) {
+    throw new Error('پشتیبان‌گیری روی سرور نیازمند فعال بودن حالت PostgreSQL است.');
+  }
+  ensureBackupsDir();
+
+  const branchId = (options.branchId || DEFAULT_BRANCH_ID).trim();
+  const branchPool = await getPgPoolAsync(branchId);
+  if (!branchPool) {
+    throw new Error(`اتصال پایگاه داده شعبه (${branchId}) در دسترس نیست.`);
+  }
+
+  const fingerprint = await computeBranchChangeFingerprint(branchPool);
+  if (options.onlyIfChanged) {
+    const state = readSchedulerState();
+    const prevFp = state.lastFingerprintByBranch?.[branchId];
+    if (prevFp && prevFp === fingerprint) {
+      return { created: false, skipped: true, reason: 'بدون تغییر جدید نسبت به آخرین بکاپ' };
+    }
+  }
+
+  const exported = await exportFullDatabaseFromPg(options.actor, options.ipAddress, branchId);
+  const rel = await exportBranchRelationalTables(branchPool);
+
+  const now = new Date();
+  const tehran = getTehranClockParts(now);
+  const safeBranchSlug = exported.branchId.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const kindTagMap: Record<ServerBackupKind, string> = {
+    manual: 'manual',
+    scheduled_0600: '0600',
+    scheduled_2359: '2359',
+    incremental_30m: '30m',
+    pre_restore: 'prerestore',
+    uploaded: 'uploaded',
+  };
+  const filename = `Gatan_Backup_${kindTagMap[options.kind]}__br_${safeBranchSlug}__${tehran.dateStr}_${tehran.timeStr}.json.gz`;
+  const filePath = path.join(BACKUPS_DIR, filename);
+
+  const corePayload = {
+    database: exported.database,
+    relationalTables: rel.tables,
+  };
+  const payloadSha256 = crypto
+    .createHash('sha256')
+    .update(JSON.stringify(corePayload))
+    .digest('hex');
+
+  const stats = {
+    collectionsCount: Object.keys(exported.database || {}).length,
+    relationalTablesCount: Object.keys(rel.tables).length,
+    relationalRowsCount: rel.totalRows,
+    items: Array.isArray((exported.database as any)?.items) ? (exported.database as any).items.length : 0,
+    products: Array.isArray((exported.database as any)?.products) ? (exported.database as any).products.length : 0,
+    personnel: Array.isArray((exported.database as any)?.personnel) ? (exported.database as any).personnel.length : 0,
+  };
+
+  const envelope = {
+    format: 'gatan-db-backup',
+    version: '3.0',
+    kind: options.kind,
+    branchId: exported.branchId,
+    branchName: exported.branchName,
+    createdAt: now.toISOString(),
+    tehranTime: tehran.fullLabel,
+    createdBy: options.actor.username || 'system',
+    note: options.note || undefined,
+    changeFingerprint: fingerprint,
+    payloadSha256,
+    stats,
+    database: exported.database,
+    relationalTables: rel.tables,
+  };
+
+  const jsonBuf = Buffer.from(JSON.stringify(envelope), 'utf-8');
+  const gzBuf = zlib.gzipSync(jsonBuf, { level: 6 });
+  fs.writeFileSync(filePath, gzBuf);
+
+  const meta: ServerBackupMetaEntry = {
+    filename,
+    kind: options.kind,
+    branchId: exported.branchId,
+    branchName: exported.branchName,
+    sizeBytes: gzBuf.length,
+    createdAt: now.toISOString(),
+    createdBy: options.actor.username || 'system',
+    compressed: true,
+    sha256: payloadSha256,
+    changeFingerprint: fingerprint,
+    note: options.note,
+    stats,
+  };
+
+  const indexMap = readIndexMap();
+  indexMap[filename] = meta;
+  writeIndexMap(indexMap);
+
+  // Record latest fingerprint for this branch so 30m scheduler knows the baseline
+  const state = readSchedulerState();
+  state.lastFingerprintByBranch = {
+    ...(state.lastFingerprintByBranch || {}),
+    [exported.branchId]: fingerprint,
+  };
+  writeSchedulerState(state);
+
+  return { created: true, backup: meta };
+}
+
+export function listServerBackupsOnDisk(branchId?: string): ServerBackupMetaEntry[] {
+  ensureBackupsDir();
+  const files = fs
+    .readdirSync(BACKUPS_DIR)
+    .filter((f) => (f.endsWith('.json') || f.endsWith('.json.gz')) && !f.startsWith('_'));
+
+  const indexMap = readIndexMap();
+  let indexDirty = false;
+  const list: ServerBackupMetaEntry[] = [];
+
+  for (const filename of files) {
+    const filePath = path.join(BACKUPS_DIR, filename);
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(filePath);
+    } catch {
+      continue;
+    }
+
+    let entry = indexMap[filename];
+    if (!entry) {
+      entry = {
+        filename,
+        kind: inferBackupKindFromFilename(filename),
+        branchId: inferBranchIdFromFilename(filename),
+        branchName: inferBranchIdFromFilename(filename),
+        sizeBytes: stat.size,
+        createdAt: stat.mtime.toISOString(),
+        createdBy: filename.includes('_0600_') || filename.includes('_2359_') || filename.includes('_30m_') ? 'system_auto' : 'admin',
+        compressed: filename.endsWith('.gz'),
+      };
+      indexMap[filename] = entry;
+      indexDirty = true;
+    } else if (entry.sizeBytes !== stat.size) {
+      entry.sizeBytes = stat.size;
+      indexDirty = true;
+    }
+
+    if (!branchId || branchId === 'all' || entry.branchId === branchId) {
+      list.push(entry);
+    }
+  }
+
+  // Clean orphaned index entries
+  const fileSet = new Set(files);
+  for (const key of Object.keys(indexMap)) {
+    if (!fileSet.has(key)) {
+      delete indexMap[key];
+      indexDirty = true;
+    }
+  }
+  if (indexDirty) writeIndexMap(indexMap);
+
+  return list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+}
+
+export async function restoreServerBackupFromDisk(options: {
+  filename: string;
+  actor: AuthUserLike;
+  ipAddress?: string;
+  branchId?: string;
+}): Promise<{
+  ok: boolean;
+  safetyBackupFilename?: string;
+  tablesRestored: number;
+  rowsRestored: number;
+  message: string;
+}> {
+  if (!isPostgresModeActive()) {
+    throw new Error('بازیابی روی سرور نیازمند فعال بودن حالت PostgreSQL است.');
+  }
+
+  const safeName = path.basename(options.filename || '');
+  const filePath = path.join(BACKUPS_DIR, safeName);
+  if (!safeName || !fs.existsSync(filePath)) {
+    throw new Error('فایل پشتیبان مورد نظر روی سرور یافت نشد.');
+  }
+
+  const { rawText } = readBackupFileContent(filePath);
+  const parsed = parseServerBackupEnvelope(rawText);
+
+  // Verify integrity checksum if embedded in v3.0 backup
+  if (parsed.sha256Expected && parsed.relationalTables) {
+    const computed = crypto
+      .createHash('sha256')
+      .update(JSON.stringify({ database: parsed.database, relationalTables: parsed.relationalTables }))
+      .digest('hex');
+    if (computed !== parsed.sha256Expected) {
+      throw new Error('امضای سلامت فایل پشتیبان (SHA-256) معتبر نیست. فایل ممکن است آسیب دیده باشد.');
+    }
+  }
+
+  const targetBranchId = (options.branchId || parsed.branchId || DEFAULT_BRANCH_ID).trim();
+
+  // 1) Automatic pre-restore safety snapshot before overwriting live data
+  let safetyFilename: string | undefined;
+  try {
+    const safety = await createServerBackupOnDisk({
+      actor: options.actor,
+      ipAddress: options.ipAddress,
+      branchId: targetBranchId,
+      kind: 'pre_restore',
+      note: `بکاپ ایمنی خودکار پیش از بازیابی ${safeName}`,
+    });
+    safetyFilename = safety.backup?.filename;
+  } catch (safetyErr: any) {
+    console.warn('[ServerBackup] Pre-restore safety snapshot warning:', safetyErr?.message || safetyErr);
+  }
+
+  // 2) Restore JSON collections (+ users/roles)
+  await importFullDatabaseToPg(
+    options.actor,
+    parsed.database,
+    `بازیابی سرور: ${safeName}`,
+    options.ipAddress,
+    targetBranchId
+  );
+
+  // 3) Restore relational PostgreSQL tables atomically (if included in backup)
+  let tablesRestored = 0;
+  let rowsRestored = 0;
+  if (parsed.relationalTables && Object.keys(parsed.relationalTables).length > 0) {
+    const branchPool = await getPgPoolAsync(targetBranchId);
+    if (branchPool) {
+      const relRes = await restoreBranchRelationalTables(branchPool, parsed.relationalTables);
+      tablesRestored = relRes.tablesRestored;
+      rowsRestored = relRes.rowsRestored;
+    }
+  }
+
+  // Refresh branch fingerprint so 30m scheduler starts cleanly after restore
+  try {
+    const branchPool = await getPgPoolAsync(targetBranchId);
+    if (branchPool) {
+      const fp = await computeBranchChangeFingerprint(branchPool);
+      const state = readSchedulerState();
+      state.lastFingerprintByBranch = {
+        ...(state.lastFingerprintByBranch || {}),
+        [targetBranchId]: fp,
+      };
+      writeSchedulerState(state);
+    }
+  } catch {
+    // non-fatal
+  }
+
+  return {
+    ok: true,
+    safetyBackupFilename: safetyFilename,
+    tablesRestored,
+    rowsRestored,
+    message:
+      tablesRestored > 0
+        ? `دیتابیس با موفقیت از ${safeName} بازیابی شد (${tablesRestored} جدول رابطه‌ای و ${rowsRestored} رکورد بازیابی گردید).`
+        : `دیتابیس با موفقیت از ${safeName} بازیابی شد.`,
+  };
+}
+
+export async function saveUploadedBackupToServer(options: {
+  rawBuffer: Buffer;
+  originalFilename: string;
+  actor: AuthUserLike;
+  branchId?: string;
+}): Promise<ServerBackupMetaEntry> {
+  ensureBackupsDir();
+  const isGz = options.originalFilename.toLowerCase().endsWith('.gz');
+  const rawText = isGz ? zlib.gunzipSync(options.rawBuffer).toString('utf-8') : options.rawBuffer.toString('utf-8');
+
+  // Validate before saving to disk
+  const parsed = parseServerBackupEnvelope(rawText);
+  const now = new Date();
+  const tehran = getTehranClockParts(now);
+  const branchId = (options.branchId || parsed.branchId || DEFAULT_BRANCH_ID).trim();
+  const safeBranchSlug = branchId.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const filename = `Gatan_Backup_uploaded__br_${safeBranchSlug}__${tehran.dateStr}_${tehran.timeStr}.json.gz`;
+  const filePath = path.join(BACKUPS_DIR, filename);
+
+  const gzBuf = isGz ? options.rawBuffer : zlib.gzipSync(Buffer.from(rawText, 'utf-8'), { level: 6 });
+  fs.writeFileSync(filePath, gzBuf);
+
+  const meta: ServerBackupMetaEntry = {
+    filename,
+    kind: 'uploaded',
+    branchId,
+    branchName: parsed.branchName || branchId,
+    sizeBytes: gzBuf.length,
+    createdAt: now.toISOString(),
+    createdBy: options.actor.username || 'admin',
+    compressed: true,
+    note: `آپلود دستی از فایل ${path.basename(options.originalFilename || 'backup')}`,
+    stats: {
+      collectionsCount: Object.keys(parsed.database || {}).length,
+      relationalTablesCount: parsed.relationalTables ? Object.keys(parsed.relationalTables).length : 0,
+      relationalRowsCount: parsed.relationalTables
+        ? Object.values(parsed.relationalTables).reduce((s, r) => s + (Array.isArray(r) ? r.length : 0), 0)
+        : 0,
+    },
+  };
+
+  const indexMap = readIndexMap();
+  indexMap[filename] = meta;
+  writeIndexMap(indexMap);
+  return meta;
+}
+
+export function deleteServerBackupFromDisk(filename: string): boolean {
+  const safeName = path.basename(filename || '');
+  if (!safeName || safeName.startsWith('_')) return false;
+  const filePath = path.join(BACKUPS_DIR, safeName);
+  if (fs.existsSync(filePath)) {
+    fs.unlinkSync(filePath);
+  }
+  const indexMap = readIndexMap();
+  if (indexMap[safeName]) {
+    delete indexMap[safeName];
+    writeIndexMap(indexMap);
+  }
+  return true;
+}
+
+export function resolveServerBackupDownloadPath(filename: string): string | null {
+  const safeName = path.basename(filename || '');
+  if (!safeName || safeName.startsWith('_')) return null;
+  const filePath = path.join(BACKUPS_DIR, safeName);
+  return fs.existsSync(filePath) ? filePath : null;
+}
+
+export function pruneExpiredServerBackups(configOverride?: ServerBackupScheduleConfig): number {
+  const state = readSchedulerState();
+  const cfg = configOverride || state.config;
+  const nowMs = Date.now();
+  const maxAge30mMs = Math.max(1, cfg.retention30mDays) * 24 * 60 * 60 * 1000;
+  const maxAgeDailyMs = Math.max(1, cfg.retentionDailyDays) * 24 * 60 * 60 * 1000;
+  const maxAgePreRestoreMs = 14 * 24 * 60 * 60 * 1000;
+
+  const all = listServerBackupsOnDisk('all');
+  let removed = 0;
+
+  // Keep at least 5 pre_restore files regardless of age
+  const preRestoreFiles = all.filter((b) => b.kind === 'pre_restore');
+  const keepPreRestore = new Set(preRestoreFiles.slice(0, 5).map((b) => b.filename));
+
+  for (const item of all) {
+    const ageMs = nowMs - new Date(item.createdAt).getTime();
+    if (!Number.isFinite(ageMs) || ageMs < 0) continue;
+
+    if (item.kind === 'incremental_30m' && ageMs > maxAge30mMs) {
+      if (deleteServerBackupFromDisk(item.filename)) removed++;
+    } else if ((item.kind === 'scheduled_0600' || item.kind === 'scheduled_2359') && ageMs > maxAgeDailyMs) {
+      if (deleteServerBackupFromDisk(item.filename)) removed++;
+    } else if (item.kind === 'pre_restore' && ageMs > maxAgePreRestoreMs && !keepPreRestore.has(item.filename)) {
+      if (deleteServerBackupFromDisk(item.filename)) removed++;
+    }
+  }
+
+  return removed;
+}
+
+export function getServerBackupSchedulerStatus(): ServerBackupSchedulerStatus {
+  const state = readSchedulerState();
+  const all = listServerBackupsOnDisk('all');
+  return {
+    config: state.config,
+    tehranNow: getTehranClockParts().fullLabel,
+    lastRun0600: state.lastRun0600 ?? null,
+    lastRun2359: state.lastRun2359 ?? null,
+    lastRun30m: state.lastRun30m ?? null,
+    last30mResult: state.last30mResult ?? null,
+    totalFilesCount: all.length,
+    totalSizeBytes: all.reduce((s, b) => s + (b.sizeBytes || 0), 0),
+    postgresActive: isPostgresModeActive(),
+  };
+}
+
+export function updateServerBackupScheduleConfig(
+  patch: Partial<ServerBackupScheduleConfig>
+): ServerBackupScheduleConfig {
+  const state = readSchedulerState();
+  const next: ServerBackupScheduleConfig = {
+    enabled0600: typeof patch.enabled0600 === 'boolean' ? patch.enabled0600 : state.config.enabled0600,
+    enabled2359: typeof patch.enabled2359 === 'boolean' ? patch.enabled2359 : state.config.enabled2359,
+    enabled30mOnChange:
+      typeof patch.enabled30mOnChange === 'boolean' ? patch.enabled30mOnChange : state.config.enabled30mOnChange,
+    retentionDailyDays:
+      patch.retentionDailyDays !== undefined
+        ? Math.min(365, Math.max(1, Math.round(Number(patch.retentionDailyDays))))
+        : state.config.retentionDailyDays,
+    retention30mDays:
+      patch.retention30mDays !== undefined
+        ? Math.min(30, Math.max(1, Math.round(Number(patch.retention30mDays))))
+        : state.config.retention30mDays,
+    allActiveBranches:
+      typeof patch.allActiveBranches === 'boolean' ? patch.allActiveBranches : state.config.allActiveBranches,
+  };
+  state.config = next;
+  writeSchedulerState(state);
+  return next;
+}
+
+async function resolveTargetBranchIds(allActiveBranches: boolean): Promise<string[]> {
+  if (!allActiveBranches) return [DEFAULT_BRANCH_ID];
+  try {
+    const branches = await getPublicBranchesFromPg();
+    const ids = branches.filter((b) => b.isActive).map((b) => b.id);
+    return ids.length > 0 ? ids : [DEFAULT_BRANCH_ID];
+  } catch {
+    return [DEFAULT_BRANCH_ID];
+  }
+}
+
+async function runScheduledBatch(kind: 'scheduled_0600' | 'scheduled_2359' | 'incremental_30m'): Promise<void> {
+  if (!isPostgresModeActive() || backupOpLock) return;
+  backupOpLock = true;
+  try {
+    const state = readSchedulerState();
+    const actor: AuthUserLike = {
+      id: 'system',
+      username: 'system_auto_backup',
+      fullName: 'زمان‌بند خودکار سرور',
+      role: 'مدیر ارشد',
+      permissions: ['*'],
+    };
+    const branchIds = await resolveTargetBranchIds(state.config.allActiveBranches);
+    let createdCount = 0;
+    let skippedCount = 0;
+
+    for (const branchId of branchIds) {
+      try {
+        const res = await createServerBackupOnDisk({
+          actor,
+          ipAddress: '127.0.0.1',
+          branchId,
+          kind,
+          onlyIfChanged: kind === 'incremental_30m',
+          note:
+            kind === 'scheduled_0600'
+              ? 'پشتیبان‌گیری خودکار ساعت ۶:۰۰ صبح (تهران)'
+              : kind === 'scheduled_2359'
+                ? 'پشتیبان‌گیری خودکار ساعت ۲۳:۵۹ شب (تهران)'
+                : 'پشتیبان‌گیری خودکار تغییرات ۳۰ دقیقه‌ای',
+        });
+        if (res.created) createdCount++;
+        else if (res.skipped) skippedCount++;
+      } catch (err: any) {
+        console.error(`[ServerBackupScheduler] ${kind} failed for branch ${branchId}:`, err?.message || err);
+      }
+    }
+
+    const pruned = pruneExpiredServerBackups(state.config);
+    const refreshed = readSchedulerState();
+    const nowIso = new Date().toISOString();
+    if (kind === 'scheduled_0600') refreshed.lastRun0600 = nowIso;
+    if (kind === 'scheduled_2359') refreshed.lastRun2359 = nowIso;
+    if (kind === 'incremental_30m') {
+      refreshed.lastRun30m = nowIso;
+      refreshed.last30mResult =
+        createdCount > 0
+          ? `${createdCount} بکاپ جدید ایجاد شد`
+          : `بدون تغییر جدید (${skippedCount} شعبه بررسی شد)`;
+    }
+    writeSchedulerState(refreshed);
+
+    if (createdCount > 0 || pruned > 0) {
+      console.log(
+        `[ServerBackupScheduler] ${kind}: created=${createdCount}, skipped=${skippedCount}, pruned=${pruned}`
+      );
+    }
+  } finally {
+    backupOpLock = false;
+  }
+}
+
+async function schedulerTick(): Promise<void> {
+  if (!isPostgresModeActive() || backupOpLock) return;
+  const state = readSchedulerState();
+  const cfg = state.config;
+  const tehran = getTehranClockParts();
+
+  // 1) Daily 06:00 AM Tehran full backup (window 06:00..06:04)
+  if (cfg.enabled0600 && tehran.hour === 6 && tehran.minute <= 4 && state.lastDate0600 !== tehran.dateStr) {
+    state.lastDate0600 = tehran.dateStr;
+    writeSchedulerState(state);
+    await runScheduledBatch('scheduled_0600');
+    return;
+  }
+
+  // 2) Daily 23:59 PM Tehran full backup
+  if (cfg.enabled2359 && tehran.hour === 23 && tehran.minute === 59 && state.lastDate2359 !== tehran.dateStr) {
+    state.lastDate2359 = tehran.dateStr;
+    writeSchedulerState(state);
+    await runScheduledBatch('scheduled_2359');
+    return;
+  }
+
+  // 3) Every 30 minutes change-triggered backup (minute 00 or 30; skips if no changes; keeps 3 days)
+  if (cfg.enabled30mOnChange && (tehran.minute === 0 || tehran.minute === 30)) {
+    const slotKey = `${tehran.dateStr}_${String(tehran.hour).padStart(2, '0')}-${String(tehran.minute).padStart(2, '0')}`;
+    if (state.lastSlot30m !== slotKey) {
+      state.lastSlot30m = slotKey;
+      writeSchedulerState(state);
+      await runScheduledBatch('incremental_30m');
+    }
+  }
+}
+
+export function startServerBackupSchedulers(): void {
+  ensureBackupsDir();
+  if (schedulerTimer) return;
+  // Prune any expired files shortly after server boot, then tick every 30s for precise 06:00 / 23:59 / 30m triggers
+  setTimeout(() => {
+    try {
+      pruneExpiredServerBackups();
+    } catch {
+      // ignore
+    }
+  }, 10000);
+
+  schedulerTimer = setInterval(() => {
+    void schedulerTick();
+  }, 30 * 1000);
+}

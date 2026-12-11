@@ -3,14 +3,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { AppDatabase, User } from '../types';
 import {
   Database,
   Download,
   Upload,
   CheckCircle,
-  ShieldAlert,
   FolderOpen,
   CalendarClock,
   RotateCcw,
@@ -24,19 +23,18 @@ import {
   Server,
   CloudUpload,
   FileSpreadsheet,
-  Layers,
   ShieldCheck,
-  Check
+  Clock,
+  Sparkles,
 } from 'lucide-react';
 import { isAdminUser } from '../shared/rbac';
 import { toPersianDigits } from '../utils/persianUtils';
-import { ERP_BUTTON_LABELS, ErpButton, UnifiedModal } from './ui/UnifiedErpUi';
+import { ErpButton, UnifiedModal } from './ui/UnifiedErpUi';
 import {
   type DailyBackupSettings,
   type DailyBackupMetadata,
   DEFAULT_DAILY_BACKUP_SETTINGS,
   getDailyBackupSettings,
-  saveDailyBackupSettings,
   listDailyBackupsMeta,
   getDailyBackupRecordById,
   deleteDailyBackupById,
@@ -48,9 +46,16 @@ import {
   parseAndValidateBackupJson,
   fetchServerBackups,
   createServerBackup,
+  uploadServerBackupFile,
   restoreServerBackup,
+  downloadServerBackup,
   deleteServerBackup,
+  updateServerBackupSchedule,
+  pruneExpiredServerBackupsApi,
   type ServerBackupItem,
+  type ServerBackupKind,
+  type ServerBackupScheduleConfig,
+  type ServerBackupSchedulerStatus,
 } from '../services/backupService';
 
 interface DatabaseBackupModalProps {
@@ -69,11 +74,58 @@ interface DatabaseBackupModalProps {
   askConfirm: (title: string, message: string, onConfirm: () => void) => void;
 }
 
+const BACKUP_KIND_META: Record<
+  ServerBackupKind,
+  { label: string; badgeClass: string }
+> = {
+  manual: {
+    label: 'بکاپ دستی',
+    badgeClass: 'bg-sky-100 dark:bg-sky-500/20 text-sky-700 dark:text-sky-300 border-sky-200 dark:border-sky-500/30',
+  },
+  scheduled_0600: {
+    label: 'خودکار ۰۶:۰۰ صبح',
+    badgeClass: 'bg-amber-100 dark:bg-amber-500/20 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-500/30',
+  },
+  scheduled_2359: {
+    label: 'خودکار ۲۳:۵۹ شب',
+    badgeClass: 'bg-indigo-100 dark:bg-indigo-500/20 text-indigo-700 dark:text-indigo-300 border-indigo-200 dark:border-indigo-500/30',
+  },
+  incremental_30m: {
+    label: 'تغییرات ۳۰ دقیقه‌ای',
+    badgeClass: 'bg-emerald-100 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-500/30',
+  },
+  pre_restore: {
+    label: 'ایمنی پیش از بازیابی',
+    badgeClass: 'bg-rose-100 dark:bg-rose-500/20 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-500/30',
+  },
+  uploaded: {
+    label: 'آپلود دستی',
+    badgeClass: 'bg-violet-100 dark:bg-violet-500/20 text-violet-700 dark:text-violet-300 border-violet-200 dark:border-violet-500/30',
+  },
+};
+
 function formatBytes(bytes?: number): string {
   if (!bytes || bytes <= 0) return '۰ بایت';
   if (bytes < 1024) return `${toPersianDigits(bytes)} بایت`;
   if (bytes < 1024 * 1024) return `${toPersianDigits((bytes / 1024).toFixed(1))} KB`;
   return `${toPersianDigits((bytes / (1024 * 1024)).toFixed(2))} MB`;
+}
+
+function fmtFaDateTime(iso?: string | null): string {
+  if (!iso) return 'هنوز اجرا نشده';
+  try {
+    return toPersianDigits(
+      new Date(iso).toLocaleString('fa-IR', {
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+      })
+    );
+  } catch {
+    return String(iso);
+  }
 }
 
 export default function DatabaseBackupModal({
@@ -88,31 +140,43 @@ export default function DatabaseBackupModal({
   onImportExcelBackup,
   onExportDibalExcelBackup,
   onImportDibalExcelBackup,
-  onPurgeAllDatabase,
   askConfirm,
 }: DatabaseBackupModalProps) {
   const isAdmin = isAdminUser(currentUser);
   const fsSupported = isFileSystemAccessSupported();
 
-  const [activeTab, setActiveTab] = useState<'local' | 'server' | 'excel'>('local');
+  const [activeTab, setActiveTab] = useState<'server' | 'local' | 'excel'>(
+    serverMode === 'postgres' ? 'server' : 'local'
+  );
   const [settings, setSettings] = useState<DailyBackupSettings>(DEFAULT_DAILY_BACKUP_SETTINGS);
   const [history, setHistory] = useState<DailyBackupMetadata[]>([]);
   const [serverBackups, setServerBackups] = useState<ServerBackupItem[]>([]);
+  const [scheduler, setScheduler] = useState<ServerBackupSchedulerStatus | null>(null);
+  const [backupScope, setBackupScope] = useState<'branch' | 'all'>('branch');
+  const [kindFilter, setKindFilter] = useState<ServerBackupKind | 'all'>('all');
+  const [manualNote, setManualNote] = useState('');
   const [isBusy, setIsBusy] = useState(false);
+  const [savingSchedule, setSavingSchedule] = useState(false);
   const [statusBanner, setStatusBanner] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
 
-  const loadBackupState = async () => {
+  const loadBackupState = async (scopeOverride?: 'branch' | 'all') => {
     if (!isAdmin) return;
     setIsBusy(true);
     try {
+      const targetScope = scopeOverride ?? backupScope;
       const [s, h, srv] = await Promise.all([
         getDailyBackupSettings(),
         listDailyBackupsMeta(),
-        fetchServerBackups()
+        fetchServerBackups(targetScope),
       ]);
       setSettings(s);
       setHistory(h);
-      setServerBackups(srv);
+      if (srv.ok) {
+        setServerBackups(srv.backups);
+        if (srv.scheduler) setScheduler(srv.scheduler);
+      } else if (srv.error && serverMode === 'postgres') {
+        setStatusBanner({ type: 'error', text: srv.error });
+      }
     } finally {
       setIsBusy(false);
     }
@@ -120,15 +184,159 @@ export default function DatabaseBackupModal({
 
   useEffect(() => {
     if (isOpen && isAdmin) {
-      loadBackupState();
+      void loadBackupState();
     }
   }, [isOpen, isAdmin, backupRevision]);
 
+  const filteredServerBackups = useMemo(() => {
+    if (kindFilter === 'all') return serverBackups;
+    return serverBackups.filter((b) => b.kind === kindFilter);
+  }, [serverBackups, kindFilter]);
+
   if (!isOpen) return null;
 
-  const handleToggleSetting = async (patch: Partial<DailyBackupSettings>) => {
-    const updated = await saveDailyBackupSettings(patch);
-    setSettings(updated);
+  const handleScopeChange = async (nextScope: 'branch' | 'all') => {
+    setBackupScope(nextScope);
+    await loadBackupState(nextScope);
+  };
+
+  const handleUpdateSchedule = async (patch: Partial<ServerBackupScheduleConfig>) => {
+    setSavingSchedule(true);
+    setStatusBanner(null);
+    try {
+      const res = await updateServerBackupSchedule(patch);
+      if (!res.ok) {
+        setStatusBanner({ type: 'error', text: res.error || 'خطا در ذخیره تنظیمات زمان‌بندی' });
+        return;
+      }
+      if (res.scheduler) setScheduler(res.scheduler);
+      setStatusBanner({ type: 'success', text: 'تنظیمات زمان‌بندی پشتیبان‌گیری خودکار روی سرور ذخیره شد.' });
+    } finally {
+      setSavingSchedule(false);
+    }
+  };
+
+  const handleCreateServerBackup = async (opts?: { kind?: ServerBackupKind; onlyIfChanged?: boolean }) => {
+    if (!isAdmin) return;
+    setIsBusy(true);
+    setStatusBanner(null);
+    try {
+      const res = await createServerBackup({
+        kind: opts?.kind || 'manual',
+        onlyIfChanged: opts?.onlyIfChanged,
+        note: manualNote.trim() || undefined,
+      });
+      if (!res.ok) {
+        setStatusBanner({ type: 'error', text: res.error || 'خطا در ایجاد پشتیبان روی سرور' });
+        return;
+      }
+      setManualNote('');
+      await loadBackupState();
+      setStatusBanner({
+        type: res.skipped ? 'info' : 'success',
+        text: res.message || 'نسخه پشتیبان جامع روی سرور ذخیره شد.',
+      });
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleUploadServerBackup = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !isAdmin) return;
+    setIsBusy(true);
+    setStatusBanner(null);
+    try {
+      const res = await uploadServerBackupFile(file);
+      if (!res.ok) {
+        setStatusBanner({ type: 'error', text: res.error || 'فایل پشتیبان نامعتبر است.' });
+        return;
+      }
+      await loadBackupState();
+      setStatusBanner({
+        type: 'success',
+        text: 'فایل پشتیبان روی سرور آپلود و تأیید شد. اکنون می‌توانید از لیست زیر آن را بازیابی کنید.',
+      });
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleDownloadServerBackupItem = async (item: ServerBackupItem) => {
+    setIsBusy(true);
+    setStatusBanner(null);
+    try {
+      const res = await downloadServerBackup(item.filename);
+      if (!res.ok) {
+        setStatusBanner({ type: 'error', text: res.error || 'خطا در دانلود فایل پشتیبان' });
+      }
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleRestoreServerBackupItem = async (item: ServerBackupItem) => {
+    if (!isAdmin) return;
+    askConfirm(
+      'بازیابی جامع دیتابیس از سرور',
+      `هشدار مهم: با بازیابی فایل «${item.filename}»، تمام اطلاعات شعبه فعلی (شامل کالاها، اسناد حسابداری، انبار و فروش) به این نسخه بازگردانده می‌شود. پیش از بازیابی، یک بکاپ ایمنی خودکار از وضعیت فعلی ذخیره خواهد شد. آیا ادامه می‌دهید؟`,
+      async () => {
+        setIsBusy(true);
+        setStatusBanner(null);
+        try {
+          const res = await restoreServerBackup(item.filename);
+          if (!res.ok) {
+            setStatusBanner({ type: 'error', text: res.error || 'خطا در بازیابی پشتیبان سرور' });
+            return;
+          }
+          setStatusBanner({
+            type: 'success',
+            text: `${res.message || 'بازیابی با موفقیت انجام شد.'} صفحه در حال بروزرسانی است...`,
+          });
+          setTimeout(() => window.location.reload(), 1100);
+        } finally {
+          setIsBusy(false);
+        }
+      }
+    );
+  };
+
+  const handleDeleteServerBackupItem = async (item: ServerBackupItem) => {
+    askConfirm(
+      'حذف نسخه پشتیبان سرور',
+      `آیا از حذف دائمی فایل ${item.filename} از دیسک سرور مطمئن هستید؟`,
+      async () => {
+        setIsBusy(true);
+        try {
+          const res = await deleteServerBackup(item.filename);
+          if (!res.ok) {
+            setStatusBanner({ type: 'error', text: res.error || 'خطا در حذف فایل پشتیبان' });
+          } else {
+            await loadBackupState();
+            setStatusBanner({ type: 'info', text: 'فایل پشتیبان از سرور حذف شد.' });
+          }
+        } finally {
+          setIsBusy(false);
+        }
+      }
+    );
+  };
+
+  const handlePruneExpired = async () => {
+    setIsBusy(true);
+    setStatusBanner(null);
+    try {
+      const res = await pruneExpiredServerBackupsApi();
+      if (!res.ok) {
+        setStatusBanner({ type: 'error', text: res.error || 'خطا در پاکسازی فایل‌های منقضی' });
+        return;
+      }
+      await loadBackupState();
+      setStatusBanner({ type: 'info', text: res.message || 'پاکسازی انجام شد.' });
+    } finally {
+      setIsBusy(false);
+    }
   };
 
   const handlePickFolder = async () => {
@@ -149,10 +357,7 @@ export default function DatabaseBackupModal({
   const handleDisconnectFolder = async () => {
     await clearBackupDirectory();
     await loadBackupState();
-    setStatusBanner({
-      type: 'info',
-      text: 'اتصال پوشه سیستم قطع شد.',
-    });
+    setStatusBanner({ type: 'info', text: 'اتصال پوشه سیستم قطع شد.' });
   };
 
   const handleRunManualLocalBackup = async (forceDownload = false) => {
@@ -182,60 +387,6 @@ export default function DatabaseBackupModal({
     }
   };
 
-  const handleCreateServerBackup = async () => {
-    if (!isAdmin) return;
-    setIsBusy(true);
-    setStatusBanner(null);
-    try {
-      const res = await createServerBackup();
-      if (!res.ok) {
-        setStatusBanner({ type: 'error', text: res.error || 'خطا در ایجاد پشتیبان روی سرور' });
-        return;
-      }
-      await loadBackupState();
-      setStatusBanner({
-        type: 'success',
-        text: 'نسخه پشتیبان دیتابیس با موفقیت روی سرور (VPS) ذخیره شد.',
-      });
-    } finally {
-      setIsBusy(false);
-    }
-  };
-
-  const handleRestoreServerBackupItem = async (item: ServerBackupItem) => {
-    if (!isAdmin) return;
-    askConfirm(
-      'بازیابی دیتابیس از سرور',
-      `هشدار مهم: با بازیابی نسخه سرور (${item.filename})، تمام اطلاعات فعلی جایگزین خواهد شد. آیا مطمئن هستید؟`,
-      async () => {
-        setIsBusy(true);
-        setStatusBanner(null);
-        try {
-          const res = await restoreServerBackup(item.filename);
-          if (!res.ok) {
-            setStatusBanner({ type: 'error', text: res.error || 'خطا در بازیابی پشتیبان سرور' });
-            return;
-          }
-          // Reload full database from server or refresh page state
-          window.location.reload();
-        } finally {
-          setIsBusy(false);
-        }
-      }
-    );
-  };
-
-  const handleDeleteServerBackupItem = async (item: ServerBackupItem) => {
-    askConfirm(
-      'حذف نسخه پشتیبان سرور',
-      `آیا از حذف فایل ${item.filename} از سرور مطمئن هستید؟`,
-      async () => {
-        await deleteServerBackup(item.filename);
-        await loadBackupState();
-      }
-    );
-  };
-
   const handleDownloadVaultItem = async (item: DailyBackupMetadata) => {
     setIsBusy(true);
     try {
@@ -257,22 +408,20 @@ export default function DatabaseBackupModal({
       setStatusBanner({ type: 'error', text: 'محتوای این نسخه پشتیبان یافت نشد.' });
       return;
     }
-
     const validation = parseAndValidateBackupJson(full.payloadJson);
     if (!validation.ok || !validation.database) {
       setStatusBanner({ type: 'error', text: validation.error || 'ساختار نسخه پشتیبان معتبر نیست.' });
       return;
     }
-
     askConfirm(
       `بازیابی دیتابیس از تاریخ ${item.jalaliDate}`,
-      `هشدار مهم: تمامی اطلاعات فعلی با این نسخه پشتیبان جایگزین خواهد شد. آیا مطمئن هستید؟`,
+      'هشدار مهم: تمامی اطلاعات فعلی با این نسخه پشتیبان جایگزین خواهد شد. آیا مطمئن هستید؟',
       async () => {
         setIsBusy(true);
         try {
           const ok = await onRestoreDatabase(validation.database!, `بازیابی از تاریخ ${item.jalaliDate}`);
           if (ok) {
-            setStatusBanner({ type: 'success', text: `دیتابیس با موفقیت بازیابی شد.` });
+            setStatusBanner({ type: 'success', text: 'دیتابیس با موفقیت بازیابی شد.' });
           }
         } finally {
           setIsBusy(false);
@@ -282,7 +431,7 @@ export default function DatabaseBackupModal({
   };
 
   const handleDeleteVaultItem = async (item: DailyBackupMetadata) => {
-    askConfirm('حذف نسخه پشتیبان', `آیا از حذف این مورد از تاریخچه مطمئن هستید؟`, async () => {
+    askConfirm('حذف نسخه پشتیبان', 'آیا از حذف این مورد از تاریخچه مطمئن هستید؟', async () => {
       await deleteDailyBackupById(item.id);
       await loadBackupState();
     });
@@ -293,12 +442,12 @@ export default function DatabaseBackupModal({
     e.target.value = '';
     if (!file) return;
     if (!isAdmin) {
-      alert('فقط مدیر ارشد مجاز به بازیابی است.');
+      setStatusBanner({ type: 'error', text: 'فقط مدیر ارشد مجاز به بازیابی است.' });
       return;
     }
 
     const reader = new FileReader();
-    reader.onload = async event => {
+    reader.onload = async (event) => {
       try {
         const text = event.target?.result as string;
         const validation = parseAndValidateBackupJson(text);
@@ -306,7 +455,6 @@ export default function DatabaseBackupModal({
           setStatusBanner({ type: 'error', text: validation.error || 'فایل پشتیبان نامعتبر است.' });
           return;
         }
-
         askConfirm(
           'بازیابی از فایل JSON',
           'هشدار: تمامی داده‌های فعلی سامانه با داده‌های این فایل جایگزین خواهد شد. آیا ادامه می‌دهید؟',
@@ -329,99 +477,407 @@ export default function DatabaseBackupModal({
     reader.readAsText(file);
   };
 
+  const schedCfg = scheduler?.config;
+
   return (
     <UnifiedModal
       open={isOpen}
       onClose={onClose}
-      title="مدیریت پیشرفته پشتیبان‌گیری و بازیابی دیتابیس"
-      subtitle="حفاظت از اطلاعات، پشتیبان‌گیری روی سرور VPS و بازیابی امن"
+      title="مرکز حرفه‌ای پشتیبان‌گیری، زمان‌بندی خودکار و بازیابی دیتابیس"
+      subtitle="پشتیبان جامع PostgreSQL (کالکشن‌ها + جداول حسابداری، انبار و فروش)، فشرده‌سازی Gzip و بازیابی امن با نسخه ایمنی"
       icon={<Database className="w-5 h-5 text-emerald-500" />}
-      maxWidthClass="max-w-4xl"
+      maxWidthClass="max-w-5xl"
     >
-      <div className="space-y-6 text-right" dir="rtl">
+      <div className="space-y-5 text-right" dir="rtl">
         {/* Status Banner */}
         {statusBanner && (
           <div
-            className={`p-4 rounded-xl border text-xs sm:text-sm flex items-center justify-between gap-3 ${
+            className={`p-3.5 rounded-xl border text-xs flex items-center justify-between gap-3 font-medium ${
               statusBanner.type === 'success'
-                ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
+                ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-700/50 text-emerald-800 dark:text-emerald-200'
                 : statusBanner.type === 'error'
-                ? 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200'
-                : 'bg-sky-50 dark:bg-sky-950/40 border-sky-200 dark:border-sky-800 text-sky-800 dark:text-sky-200'
+                  ? 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-700/50 text-rose-800 dark:text-rose-200'
+                  : 'bg-sky-50 dark:bg-sky-950/40 border-sky-200 dark:border-sky-700/50 text-sky-800 dark:text-sky-200'
             }`}
           >
             <div className="flex items-center gap-2">
-              {statusBanner.type === 'success' ? <CheckCircle className="w-4 h-4 shrink-0" /> : <AlertTriangle className="w-4 h-4 shrink-0" />}
+              {statusBanner.type === 'success' ? (
+                <CheckCircle className="w-4 h-4 shrink-0" />
+              ) : (
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+              )}
               <span>{statusBanner.text}</span>
             </div>
-            <button type="button" onClick={() => setStatusBanner(null)} className="opacity-70 hover:opacity-100">
+            <button type="button" onClick={() => setStatusBanner(null)} className="opacity-70 hover:opacity-100 cursor-pointer">
               <X className="w-4 h-4" />
             </button>
           </div>
         )}
 
-        {/* Tabs */}
-        <div className="flex flex-wrap gap-2 border-b border-slate-200 dark:border-zinc-800 pb-3">
-          <button
-            type="button"
-            onClick={() => setActiveTab('local')}
-            className={`px-4 py-2 rounded-xl text-xs sm:text-sm font-medium flex items-center gap-2 transition-colors ${
-              activeTab === 'local'
-                ? 'bg-emerald-600 text-white shadow-md'
-                : 'bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-zinc-300 hover:bg-slate-200 dark:hover:bg-zinc-700'
-            }`}
+        {/* Unified Primary Tabs */}
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 pb-3">
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => setActiveTab('server')}
+              className={`px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-2 transition-colors cursor-pointer ${
+                activeTab === 'server'
+                  ? 'bg-emerald-600 text-white shadow-sm'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+              }`}
+            >
+              <Server className="w-4 h-4" />
+              <span>پشتیبان‌گیری روی سرور و زمان‌بندی</span>
+              {serverBackups.length > 0 && (
+                <span className="px-1.5 py-0.5 rounded-md bg-black/15 text-[10px] font-mono">
+                  {toPersianDigits(serverBackups.length)}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('local')}
+              className={`px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-2 transition-colors cursor-pointer ${
+                activeTab === 'local'
+                  ? 'bg-emerald-600 text-white shadow-sm'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+              }`}
+            >
+              <HardDrive className="w-4 h-4" />
+              <span>پشتیبان محلی و پوشه سیستم</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('excel')}
+              className={`px-3.5 py-2 rounded-xl text-xs font-bold flex items-center gap-2 transition-colors cursor-pointer ${
+                activeTab === 'excel'
+                  ? 'bg-emerald-600 text-white shadow-sm'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+              }`}
+            >
+              <FileSpreadsheet className="w-4 h-4" />
+              <span>اکسل و ترازو</span>
+            </button>
+          </div>
+          <ErpButton
+            variant="secondary"
+            size="sm"
+            disabled={isBusy}
+            icon={<RefreshCw className={`w-3.5 h-3.5 ${isBusy ? 'animate-spin' : ''}`} />}
+            onClick={() => void loadBackupState()}
           >
-            <HardDrive className="w-4 h-4" />
-            پشتیبان‌گیری محلی و مرورگر
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab('server')}
-            className={`px-4 py-2 rounded-xl text-xs sm:text-sm font-medium flex items-center gap-2 transition-colors ${
-              activeTab === 'server'
-                ? 'bg-emerald-600 text-white shadow-md'
-                : 'bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-zinc-300 hover:bg-slate-200 dark:hover:bg-zinc-700'
-            }`}
-          >
-            <Server className="w-4 h-4" />
-            پشتیبان‌گیری روی سرور (VPS)
-            {serverBackups.length > 0 && (
-              <span className="px-1.5 py-0.5 rounded-full bg-emerald-500 text-white text-[10px]">
-                {toPersianDigits(serverBackups.length)}
-              </span>
-            )}
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab('excel')}
-            className={`px-4 py-2 rounded-xl text-xs sm:text-sm font-medium flex items-center gap-2 transition-colors ${
-              activeTab === 'excel'
-                ? 'bg-emerald-600 text-white shadow-md'
-                : 'bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-zinc-300 hover:bg-slate-200 dark:hover:bg-zinc-700'
-            }`}
-          >
-            <FileSpreadsheet className="w-4 h-4" />
-            پشتیبان‌گیری اکسل و ترازو
-          </button>
+            بروزرسانی
+          </ErpButton>
         </div>
 
-        {/* TAB 1: LOCAL & BROWSER */}
-        {activeTab === 'local' && (
-          <div className="space-y-6">
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div className="p-5 rounded-2xl bg-slate-50 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 space-y-3">
-                <div className="flex items-center gap-2 text-emerald-600 dark:text-emerald-400 font-bold text-sm">
-                  <Download className="w-5 h-5" />
-                  <span>ایجاد نسخه پشتیبان فوری</span>
+        {/* TAB 1: PROFESSIONAL SERVER BACKUP, RESTORE & TEHRAN SCHEDULERS */}
+        {activeTab === 'server' && (
+          <div className="space-y-4">
+            {/* Manual Backup + Upload Bar */}
+            <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-emerald-600 dark:text-emerald-400 font-black text-sm">
+                  <ShieldCheck className="w-5 h-5" />
+                  <span>پشتیبان‌گیری جامع PostgreSQL روی سرور (Gzip + SHA-256)</span>
                 </div>
-                <p className="text-xs text-slate-600 dark:text-zinc-400 leading-relaxed">
-                  یک فایل فشرده JSON شامل کل اطلاعات دیتابیس (دوره‌ها، کالاها، انبار، فروش، پرسنل، حقوق، اسناد خزانه و تنظیمات) دانلود کنید.
-                </p>
-                <div className="pt-2 flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                  {scheduler && (
+                    <>
+                      <span>زمان تهران: <strong className="font-mono text-slate-700 dark:text-slate-200">{toPersianDigits(scheduler.tehranNow)}</strong></span>
+                      <span>·</span>
+                      <span>حجم کل سرور: <strong className="font-mono text-slate-700 dark:text-slate-200">{formatBytes(scheduler.totalSizeBytes)}</strong></span>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                <input
+                  type="text"
+                  value={manualNote}
+                  onChange={(e) => setManualNote(e.target.value)}
+                  placeholder="توضیح اختیاری برای این نسخه پشتیبان (مثلاً: قبل از بستن ماه یا تغییر کدینگ)..."
+                  className="flex-1 h-9 px-3 rounded-xl bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-xs text-slate-800 dark:text-slate-100 outline-none focus:border-emerald-500"
+                />
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
                   <ErpButton
                     variant="primary"
+                    size="sm"
+                    disabled={isBusy || serverMode !== 'postgres'}
+                    onClick={() => void handleCreateServerBackup({ kind: 'manual' })}
+                    icon={<CloudUpload className="w-4 h-4" />}
+                  >
+                    تهیه بکاپ جامع فوری
+                  </ErpButton>
+                  <ErpButton
+                    variant="secondary"
+                    size="sm"
+                    disabled={isBusy || serverMode !== 'postgres'}
+                    onClick={() => void handleCreateServerBackup({ kind: 'incremental_30m', onlyIfChanged: true })}
+                    icon={<Sparkles className="w-3.5 h-3.5" />}
+                  >
+                    بررسی تغییرات و بکاپ سریع
+                  </ErpButton>
+                  <label className="inline-flex items-center gap-1.5 h-9 px-3 rounded-xl bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold cursor-pointer transition-colors">
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>آپلود فایل روی سرور</span>
+                    <input type="file" accept=".json,.gz,.json.gz" onChange={handleUploadServerBackup} className="hidden" />
+                  </label>
+                </div>
+              </div>
+            </div>
+
+            {/* Automated Tehran Scheduler Control Grid */}
+            {schedCfg && (
+              <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 font-black text-xs sm:text-sm text-slate-800 dark:text-slate-100">
+                    <Clock className="w-4 h-4 text-sky-500" />
+                    <span>زمان‌بندی پشتیبان‌گیری خودکار روی سرور (به وقت تهران)</span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <label className="inline-flex items-center gap-1.5 text-[11px] font-bold text-slate-600 dark:text-slate-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        disabled={savingSchedule}
+                        checked={schedCfg.allActiveBranches}
+                        onChange={(e) => void handleUpdateSchedule({ allActiveBranches: e.target.checked })}
+                      />
+                      <span>پوشش خودکار همه شعب فعال</span>
+                    </label>
+                    <ErpButton
+                      variant="secondary"
+                      size="sm"
+                      disabled={isBusy}
+                      onClick={() => void handlePruneExpired()}
+                    >
+                      پاکسازی منقضی‌ها
+                    </ErpButton>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+                  {/* 06:00 AM Schedule */}
+                  <div className="p-3 rounded-xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-black text-amber-700 dark:text-amber-300">بکاپ روزانه ۰۶:۰۰ صبح</span>
+                      <input
+                        type="checkbox"
+                        disabled={savingSchedule}
+                        checked={schedCfg.enabled0600}
+                        onChange={(e) => void handleUpdateSchedule({ enabled0600: e.target.checked })}
+                        className="w-4 h-4 accent-emerald-600 cursor-pointer"
+                      />
+                    </div>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                      بکاپ کامل اول صبح پیش از شروع شیفت (نگهداری {toPersianDigits(schedCfg.retentionDailyDays)} روز).
+                    </p>
+                    <div className="text-[10.5px] text-slate-500 pt-1 border-t border-slate-100 dark:border-slate-800/80">
+                      آخرین اجرا: <strong className="text-slate-700 dark:text-slate-200">{fmtFaDateTime(scheduler?.lastRun0600)}</strong>
+                    </div>
+                  </div>
+
+                  {/* 23:59 PM Schedule */}
+                  <div className="p-3 rounded-xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-black text-indigo-700 dark:text-indigo-300">بکاپ روزانه ۲۳:۵۹ شب</span>
+                      <input
+                        type="checkbox"
+                        disabled={savingSchedule}
+                        checked={schedCfg.enabled2359}
+                        onChange={(e) => void handleUpdateSchedule({ enabled2359: e.target.checked })}
+                        className="w-4 h-4 accent-emerald-600 cursor-pointer"
+                      />
+                    </div>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                      بکاپ کامل پایان روز در ساعت ۱۱:۵۹ شب (نگهداری {toPersianDigits(schedCfg.retentionDailyDays)} روز).
+                    </p>
+                    <div className="text-[10.5px] text-slate-500 pt-1 border-t border-slate-100 dark:border-slate-800/80">
+                      آخرین اجرا: <strong className="text-slate-700 dark:text-slate-200">{fmtFaDateTime(scheduler?.lastRun2359)}</strong>
+                    </div>
+                  </div>
+
+                  {/* 30-Minute Change-Triggered Schedule */}
+                  <div className="p-3 rounded-xl bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-black text-emerald-700 dark:text-emerald-300">بکاپ تغییرات هر ۳۰ دقیقه</span>
+                      <input
+                        type="checkbox"
+                        disabled={savingSchedule}
+                        checked={schedCfg.enabled30mOnChange}
+                        onChange={(e) => void handleUpdateSchedule({ enabled30mOnChange: e.target.checked })}
+                        className="w-4 h-4 accent-emerald-600 cursor-pointer"
+                      />
+                    </div>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                      در صورت ثبت تغییر توسط کاربران، هر ۳۰ دقیقه ذخیره و تا <strong>{toPersianDigits(schedCfg.retention30mDays)} روز</strong> نگهداری می‌شود.
+                    </p>
+                    <div className="text-[10.5px] text-slate-500 pt-1 border-t border-slate-100 dark:border-slate-800/80">
+                      آخرین بررسی: <strong className="text-slate-700 dark:text-slate-200">{fmtFaDateTime(scheduler?.lastRun30m)}</strong>
+                      {scheduler?.last30mResult && (
+                        <div className="text-[10px] text-emerald-600 dark:text-emerald-400 mt-0.5">{scheduler.last30mResult}</div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Filter Bar + Server Backups List */}
+            <div className="space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                  {(
+                    [
+                      ['all', 'همه نسخه‌ها'],
+                      ['manual', 'دستی'],
+                      ['scheduled_0600', '۰۶:۰۰ صبح'],
+                      ['scheduled_2359', '۲۳:۵۹ شب'],
+                      ['incremental_30m', '۳۰ دقیقه‌ای'],
+                      ['pre_restore', 'ایمنی بازیابی'],
+                    ] as Array<[ServerBackupKind | 'all', string]>
+                  ).map(([k, label]) => (
+                    <button
+                      key={k}
+                      type="button"
+                      onClick={() => setKindFilter(k)}
+                      className={`px-2.5 py-1 rounded-lg font-bold transition-colors cursor-pointer ${
+                        kindFilter === k
+                          ? 'bg-slate-800 dark:bg-slate-200 text-white dark:text-slate-900'
+                          : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="flex items-center gap-1 bg-slate-100 dark:bg-slate-900 p-0.5 rounded-lg border border-slate-200 dark:border-slate-800 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => void handleScopeChange('branch')}
+                    className={`px-2.5 py-1 rounded-md font-bold cursor-pointer ${
+                      backupScope === 'branch'
+                        ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-sm'
+                        : 'text-slate-500'
+                    }`}
+                  >
+                    شعبه فعال
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleScopeChange('all')}
+                    className={`px-2.5 py-1 rounded-md font-bold cursor-pointer ${
+                      backupScope === 'all'
+                        ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-sm'
+                        : 'text-slate-500'
+                    }`}
+                  >
+                    همه شعب
+                  </button>
+                </div>
+              </div>
+
+              {filteredServerBackups.length === 0 ? (
+                <div className="p-8 text-center rounded-2xl bg-slate-50 dark:bg-slate-900 border border-dashed border-slate-300 dark:border-slate-800 text-slate-500 dark:text-slate-400 text-xs">
+                  نسخه پشتیبانی با این فیلتر روی سرور یافت نشد.
+                </div>
+              ) : (
+                <div className="space-y-2 max-h-80 overflow-y-auto pl-1">
+                  {filteredServerBackups.map((item) => {
+                    const meta = BACKUP_KIND_META[item.kind] || BACKUP_KIND_META.manual;
+                    return (
+                      <div
+                        key={item.filename}
+                        className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+                      >
+                        <div className="space-y-1 min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <FileJson className="w-4 h-4 text-emerald-500 shrink-0" />
+                            <span className={`px-2 py-0.5 rounded-md border text-[10px] font-bold ${meta.badgeClass}`}>
+                              {meta.label}
+                            </span>
+                            <span className="font-bold text-slate-800 dark:text-slate-100 truncate">
+                              {item.branchName || item.branchId}
+                            </span>
+                            <span className="text-[10px] px-2 py-0.5 rounded-md bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-mono">
+                              {formatBytes(item.sizeBytes)}
+                            </span>
+                            {item.compressed && (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded-md bg-emerald-100 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-mono">
+                                GZIP
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-3 gap-y-0.5">
+                            <span>تاریخ: {fmtFaDateTime(item.createdAt)}</span>
+                            {item.stats && (
+                              <span>
+                                {toPersianDigits(item.stats.collectionsCount)} کالکشن ·{' '}
+                                {toPersianDigits(item.stats.relationalTablesCount)} جدول SQL (
+                                {toPersianDigits(item.stats.relationalRowsCount)} رکورد)
+                              </span>
+                            )}
+                            {item.note && <span className="text-sky-600 dark:text-sky-400">یادداشت: {item.note}</span>}
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void handleDownloadServerBackupItem(item)}
+                            className="px-2.5 py-1.5 rounded-lg bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-bold flex items-center gap-1 transition-colors cursor-pointer"
+                          >
+                            <Download className="w-3.5 h-3.5" />
+                            <span>دانلود</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusy || serverMode !== 'postgres'}
+                            onClick={() => void handleRestoreServerBackupItem(item)}
+                            className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold flex items-center gap-1 transition-colors cursor-pointer"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                            <span>بازیابی</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void handleDeleteServerBackupItem(item)}
+                            title="حذف از سرور"
+                            className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition-colors cursor-pointer"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* TAB 2: LOCAL & BROWSER */}
+        {activeTab === 'local' && (
+          <div className="space-y-5">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div className="p-5 rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3">
+                <div className="flex items-center gap-2 text-emerald-600 dark:text-emerald-400 font-bold text-sm">
+                  <Download className="w-5 h-5" />
+                  <span>ایجاد نسخه پشتیبان فوری (محلی)</span>
+                </div>
+                <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                  یک فایل JSON شامل اطلاعات دیتابیس دانلود و در تاریخچه مرورگر ذخیره کنید.
+                </p>
+                <div className="pt-1">
+                  <ErpButton
+                    variant="primary"
+                    size="sm"
                     disabled={isBusy}
-                    onClick={() => handleRunManualLocalBackup(true)}
+                    onClick={() => void handleRunManualLocalBackup(true)}
                     icon={<Download className="w-4 h-4" />}
                   >
                     دانلود فایل پشتیبان (JSON)
@@ -429,16 +885,16 @@ export default function DatabaseBackupModal({
                 </div>
               </div>
 
-              <div className="p-5 rounded-2xl bg-slate-50 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 space-y-3">
+              <div className="p-5 rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3">
                 <div className="flex items-center gap-2 text-sky-600 dark:text-sky-400 font-bold text-sm">
                   <Upload className="w-5 h-5" />
-                  <span>بازیابی دیتابیس از فایل</span>
+                  <span>بازیابی دیتابیس از فایل محلی</span>
                 </div>
-                <p className="text-xs text-slate-600 dark:text-zinc-400 leading-relaxed">
-                  فایل پشتیبان قبلی خود را انتخاب کنید تا کل اطلاعات سامانه جایگزین و همگام‌سازی شود.
+                <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                  فایل پشتیبان قبلی JSON خود را انتخاب کنید تا داده‌های سامانه همگام‌سازی و جایگزین شود.
                 </p>
-                <div className="pt-2">
-                  <label className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-semibold cursor-pointer transition-colors shadow-sm">
+                <div className="pt-1">
+                  <label className="inline-flex items-center gap-2 px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold cursor-pointer transition-colors shadow-sm">
                     <Upload className="w-4 h-4" />
                     <span>انتخاب فایل و بازیابی</span>
                     <input type="file" accept=".json" onChange={handleImportJsonBackup} className="hidden" />
@@ -447,23 +903,22 @@ export default function DatabaseBackupModal({
               </div>
             </div>
 
-            {/* Folder auto-backup settings */}
-            <div className="p-5 rounded-2xl bg-slate-50 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 space-y-4">
-              <div className="flex items-center justify-between">
+            <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <h4 className="text-sm font-bold text-slate-800 dark:text-zinc-100">اتصال به پوشه سیستم برای ذخیره خودکار</h4>
-                  <p className="text-xs text-slate-500 dark:text-zinc-400 mt-0.5">
+                  <h4 className="text-sm font-bold text-slate-800 dark:text-slate-100">اتصال به پوشه سیستم برای ذخیره خودکار</h4>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                     ذخیره مستقیم فایل‌های پشتیبان روزانه در پوشه انتخابی روی کامپیوتر شما
                   </p>
                 </div>
                 {fsSupported && (
                   <div className="flex items-center gap-2">
                     {settings.directoryName ? (
-                      <ErpButton variant="danger" size="sm" onClick={handleDisconnectFolder}>
+                      <ErpButton variant="danger" size="sm" onClick={() => void handleDisconnectFolder()}>
                         قطع اتصال پوشه
                       </ErpButton>
                     ) : (
-                      <ErpButton variant="primary" size="sm" onClick={handlePickFolder} icon={<FolderOpen className="w-4 h-4" />}>
+                      <ErpButton variant="primary" size="sm" onClick={() => void handlePickFolder()} icon={<FolderOpen className="w-4 h-4" />}>
                         انتخاب پوشه
                       </ErpButton>
                     )}
@@ -471,38 +926,37 @@ export default function DatabaseBackupModal({
                 )}
               </div>
               {settings.directoryName && (
-                <div className="flex items-center gap-2 text-xs text-emerald-600 dark:text-emerald-400 font-medium bg-emerald-50 dark:bg-emerald-950/30 p-2.5 rounded-xl border border-emerald-200 dark:border-emerald-800">
+                <div className="flex items-center gap-2 text-xs text-emerald-700 dark:text-emerald-400 font-medium bg-emerald-50 dark:bg-emerald-950/30 p-2.5 rounded-xl border border-emerald-200 dark:border-emerald-800">
                   <FolderCheck className="w-4 h-4 shrink-0" />
                   <span>پوشه متصل: <strong>{settings.directoryName}</strong></span>
                 </div>
               )}
             </div>
 
-            {/* Browser Vault History */}
-            <div className="space-y-3">
-              <h4 className="text-sm font-bold text-slate-800 dark:text-zinc-100 flex items-center gap-2">
+            <div className="space-y-2.5">
+              <h4 className="text-sm font-bold text-slate-800 dark:text-slate-100 flex items-center gap-2">
                 <CalendarClock className="w-4 h-4 text-emerald-500" />
                 <span>تاریخچه نسخه‌های پشتیبان در حافظه مرورگر</span>
               </h4>
               {history.length === 0 ? (
-                <div className="p-8 text-center rounded-2xl bg-slate-50 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 text-slate-500 dark:text-zinc-400 text-xs">
+                <div className="p-8 text-center rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400 text-xs">
                   هیچ سابقه پشتیبانی در مرورگر ثبت نشده است.
                 </div>
               ) : (
-                <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
-                  {history.map(item => (
+                <div className="space-y-2 max-h-64 overflow-y-auto pl-1">
+                  {history.map((item) => (
                     <div
                       key={item.id}
-                      className="p-3.5 rounded-xl bg-slate-50 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 flex items-center justify-between gap-3 text-xs"
+                      className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 text-xs"
                     >
                       <div className="space-y-1">
-                        <div className="font-bold text-slate-800 dark:text-zinc-100 flex items-center gap-2">
+                        <div className="font-bold text-slate-800 dark:text-slate-100 flex items-center gap-2">
                           <span>{item.jalaliDate}</span>
-                          <span className="text-[10px] px-2 py-0.5 rounded-full bg-slate-200 dark:bg-zinc-800 text-slate-600 dark:text-zinc-400">
+                          <span className="text-[10px] px-2 py-0.5 rounded-md bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-mono">
                             {formatBytes(item.sizeBytes)}
                           </span>
                         </div>
-                        <div className="text-slate-500 dark:text-zinc-400 flex items-center gap-3">
+                        <div className="text-slate-500 dark:text-slate-400 flex items-center gap-3">
                           <span>مواد اولیه: {toPersianDigits(item.stats.items)}</span>
                           <span>محصولات: {toPersianDigits(item.stats.products)}</span>
                           <span>پرسنل: {toPersianDigits(item.stats.personnel)}</span>
@@ -511,108 +965,24 @@ export default function DatabaseBackupModal({
                       <div className="flex items-center gap-1.5 shrink-0">
                         <button
                           type="button"
-                          onClick={() => handleDownloadVaultItem(item)}
-                          className="px-3 py-1.5 rounded-lg bg-slate-200 dark:bg-zinc-800 hover:bg-slate-300 dark:hover:bg-zinc-700 text-slate-700 dark:text-zinc-200 font-medium flex items-center gap-1 transition-colors"
+                          onClick={() => void handleDownloadVaultItem(item)}
+                          className="px-2.5 py-1.5 rounded-lg bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 font-bold flex items-center gap-1 cursor-pointer"
                         >
                           <Download className="w-3.5 h-3.5" />
                           <span>دانلود</span>
                         </button>
                         <button
                           type="button"
-                          onClick={() => handleRestoreVaultItem(item)}
-                          className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-medium flex items-center gap-1 transition-colors"
+                          onClick={() => void handleRestoreVaultItem(item)}
+                          className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold flex items-center gap-1 cursor-pointer"
                         >
                           <RotateCcw className="w-3.5 h-3.5" />
                           <span>بازیابی</span>
                         </button>
                         <button
                           type="button"
-                          onClick={() => handleDeleteVaultItem(item)}
-                          className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition-colors"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
-        )}
-
-        {/* TAB 2: SERVER-SIDE BACKUPS */}
-        {activeTab === 'server' && (
-          <div className="space-y-6">
-            <div className="p-5 rounded-2xl bg-slate-50 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 space-y-3">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2 text-emerald-600 dark:text-emerald-400 font-bold text-sm">
-                  <Server className="w-5 h-5" />
-                  <span>پشتیبان‌گیری روی سرور (VPS)</span>
-                </div>
-                <ErpButton
-                  variant="primary"
-                  disabled={isBusy}
-                  onClick={handleCreateServerBackup}
-                  icon={<CloudUpload className="w-4 h-4" />}
-                >
-                  تهیه پشتیبان جدید روی سرور
-                </ErpButton>
-              </div>
-              <p className="text-xs text-slate-600 dark:text-zinc-400 leading-relaxed">
-                این قابلیت نسخه پشتیبان کامل پایگاه داده را مستقیماً در فضای ذخیره‌سازی سرور ابری (VPS) شما ذخیره می‌کند تا امنیت اطلاعات کاملاً تضمین شود.
-              </p>
-            </div>
-
-            <div className="space-y-3">
-              <h4 className="text-sm font-bold text-slate-800 dark:text-zinc-100 flex items-center gap-2">
-                <Database className="w-4 h-4 text-emerald-500" />
-                <span>فایل‌های پشتیبان ذخیره‌شده روی سرور</span>
-              </h4>
-              {serverBackups.length === 0 ? (
-                <div className="p-8 text-center rounded-2xl bg-slate-50 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 text-slate-500 dark:text-zinc-400 text-xs">
-                  هیچ نسخه پشتیبانی روی سرور یافت نشد. برای شروع دکمه بالا را بزنید.
-                </div>
-              ) : (
-                <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
-                  {serverBackups.map(item => (
-                    <div
-                      key={item.filename}
-                      className="p-3.5 rounded-xl bg-slate-50 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 flex items-center justify-between gap-3 text-xs"
-                    >
-                      <div className="space-y-1">
-                        <div className="font-bold text-slate-800 dark:text-zinc-100 flex items-center gap-2">
-                          <FileJson className="w-4 h-4 text-emerald-500" />
-                          <span>{item.filename}</span>
-                          <span className="text-[10px] px-2 py-0.5 rounded-full bg-slate-200 dark:bg-zinc-800 text-slate-600 dark:text-zinc-400">
-                            {formatBytes(item.sizeBytes)}
-                          </span>
-                        </div>
-                        <div className="text-slate-500 dark:text-zinc-400">
-                          تاریخ ایجاد: {toPersianDigits(new Date(item.createdAt).toLocaleString('fa-IR'))}
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        <a
-                          href={`/api/server-backups/download/${encodeURIComponent(item.filename)}`}
-                          download
-                          className="px-3 py-1.5 rounded-lg bg-slate-200 dark:bg-zinc-800 hover:bg-slate-300 dark:hover:bg-zinc-700 text-slate-700 dark:text-zinc-200 font-medium flex items-center gap-1 transition-colors"
-                        >
-                          <Download className="w-3.5 h-3.5" />
-                          <span>دانلود</span>
-                        </a>
-                        <button
-                          type="button"
-                          onClick={() => handleRestoreServerBackupItem(item)}
-                          className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-medium flex items-center gap-1 transition-colors"
-                        >
-                          <RotateCcw className="w-3.5 h-3.5" />
-                          <span>بازیابی از سرور</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteServerBackupItem(item)}
-                          className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition-colors"
+                          onClick={() => void handleDeleteVaultItem(item)}
+                          className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/50 cursor-pointer"
                         >
                           <Trash2 className="w-4 h-4" />
                         </button>
@@ -627,46 +997,44 @@ export default function DatabaseBackupModal({
 
         {/* TAB 3: EXCEL & DIBAL */}
         {activeTab === 'excel' && (
-          <div className="space-y-6">
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div className="p-5 rounded-2xl bg-slate-50 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 space-y-3">
-                <div className="flex items-center gap-2 text-emerald-600 dark:text-emerald-400 font-bold text-sm">
-                  <FileSpreadsheet className="w-5 h-5" />
-                  <span>پشتیبان‌گیری اکسل اطلاعات</span>
-                </div>
-                <p className="text-xs text-slate-600 dark:text-zinc-400 leading-relaxed">
-                  خروجی و ورود اطلاعات پایه، انبار و فروش در قالب فایل‌های اکسل استاندارد.
-                </p>
-                <div className="pt-2 flex flex-wrap gap-2">
-                  <ErpButton variant="primary" size="sm" onClick={onExportExcelBackup} icon={<Download className="w-4 h-4" />}>
-                    خروجی اکسل کل اطلاعات
-                  </ErpButton>
-                  <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-200 dark:bg-zinc-800 hover:bg-slate-300 dark:hover:bg-zinc-700 text-slate-700 dark:text-zinc-200 text-xs font-semibold cursor-pointer transition-colors">
-                    <Upload className="w-4 h-4" />
-                    <span>بارگذاری اکسل</span>
-                    <input type="file" accept=".xlsx, .xls, .csv" onChange={onImportExcelBackup} className="hidden" />
-                  </label>
-                </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div className="p-5 rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3">
+              <div className="flex items-center gap-2 text-emerald-600 dark:text-emerald-400 font-bold text-sm">
+                <FileSpreadsheet className="w-5 h-5" />
+                <span>پشتیبان‌گیری اکسل اطلاعات</span>
               </div>
+              <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                خروجی و ورود اطلاعات پایه، انبار و فروش در قالب فایل‌های اکسل استاندارد.
+              </p>
+              <div className="pt-2 flex flex-wrap gap-2">
+                <ErpButton variant="primary" size="sm" onClick={onExportExcelBackup} icon={<Download className="w-4 h-4" />}>
+                  خروجی اکسل کل اطلاعات
+                </ErpButton>
+                <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold cursor-pointer transition-colors">
+                  <Upload className="w-4 h-4" />
+                  <span>بارگذاری اکسل</span>
+                  <input type="file" accept=".xlsx, .xls, .csv" onChange={onImportExcelBackup} className="hidden" />
+                </label>
+              </div>
+            </div>
 
-              <div className="p-5 rounded-2xl bg-slate-50 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 space-y-3">
-                <div className="flex items-center gap-2 text-purple-600 dark:text-purple-400 font-bold text-sm">
-                  <Database className="w-5 h-5" />
-                  <span>پشتیبان‌گیری ترازوهای دیبال</span>
-                </div>
-                <p className="text-xs text-slate-600 dark:text-zinc-400 leading-relaxed">
-                  مدیریت و پشتیبان‌گیری کدهای PLU و تنظیمات ترازوهای فروشگاهی دیبال.
-                </p>
-                <div className="pt-2 flex flex-wrap gap-2">
-                  <ErpButton variant="secondary" size="sm" onClick={onExportDibalExcelBackup} icon={<Download className="w-4 h-4" />}>
-                    خروجی اکسل دیبال
-                  </ErpButton>
-                  <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-200 dark:bg-zinc-800 hover:bg-slate-300 dark:hover:bg-zinc-700 text-slate-700 dark:text-zinc-200 text-xs font-semibold cursor-pointer transition-colors">
-                    <Upload className="w-4 h-4" />
-                    <span>بارگذاری اکسل دیبال</span>
-                    <input type="file" accept=".xlsx, .xls, .csv" onChange={onImportDibalExcelBackup} className="hidden" />
-                  </label>
-                </div>
+            <div className="p-5 rounded-2xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3">
+              <div className="flex items-center gap-2 text-purple-600 dark:text-purple-400 font-bold text-sm">
+                <Database className="w-5 h-5" />
+                <span>پشتیبان‌گیری ترازوهای دیبال</span>
+              </div>
+              <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                مدیریت و پشتیبان‌گیری کدهای PLU و تنظیمات ترازوهای فروشگاهی دیبال.
+              </p>
+              <div className="pt-2 flex flex-wrap gap-2">
+                <ErpButton variant="secondary" size="sm" onClick={onExportDibalExcelBackup} icon={<Download className="w-4 h-4" />}>
+                  خروجی اکسل دیبال
+                </ErpButton>
+                <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-200 dark:bg-slate-800 hover:bg-slate-300 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold cursor-pointer transition-colors">
+                  <Upload className="w-4 h-4" />
+                  <span>بارگذاری اکسل</span>
+                  <input type="file" accept=".xlsx, .xls, .csv" onChange={onImportDibalExcelBackup} className="hidden" />
+                </label>
               </div>
             </div>
           </div>

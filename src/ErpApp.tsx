@@ -2,7 +2,7 @@
  * @license
  * SPDX-License-Identifier: Apache-2.0
  */
-import React, { Suspense, lazy, useState, useEffect, useRef } from 'react';
+import React, { Suspense, useState, useEffect, useRef } from 'react';
 import { AppDatabase, User, Period } from './types';
 import {
   loadDatabase,
@@ -36,29 +36,33 @@ import { GattanBrandMark } from './components/GattanBrandMark';
 import { performDatabaseBackup } from './services/backupService';
 import { testSqlServerConnection, pushToSqlServer, pullFromSqlServer, downloadSqlServerDDLScript } from './services/sqlServerService';
 
-// Lazy-load heavy ERP tab modules on demand so initial /erp boot stays fast
-const ItemManagement = lazy(() => import('./components/ItemManagement'));
-const SupplierManagement = lazy(() => import('./components/SupplierManagement'));
-const SalesManagement = lazy(() => import('./components/SalesManagement'));
-const CogsManagement = lazy(() => import('./components/CogsManagement'));
-const ProcurementManagement = lazy(() => import('./components/ProcurementManagement'));
-const PayrollManagement = lazy(() => import('./components/PayrollManagement'));
-const ExpenseManagement = lazy(() => import('./components/ExpenseManagement'));
-const ProductionPlanning = lazy(() => import('./components/ProductionPlanning'));
-const DibalScaleManagement = lazy(() => import('./components/DibalScaleManagement'));
-const CustomerManagement = lazy(() => import('./components/CustomerManagement'));
-const TreasuryManagement = lazy(() => import('./components/TreasuryManagement'));
-const DatabaseServerPanel = lazy(() => import('./components/DatabaseServerPanel'));
-const DatabaseBackupModal = lazy(() => import('./components/DatabaseBackupModal'));
-const OnlineChannelsHub = lazy(() => import('./components/OnlineChannelsHub'));
-const SepidarPosManagement = lazy(() =>
-  import('./components/SepidarPosManagement').then((m) => ({ default: m.SepidarPosManagement }))
+import { lazyWithRetry } from './utils/lazyWithRetry';
+
+// Lazy-load heavy ERP tab modules on demand with automatic retry on transient chunk/module fetch errors
+const ItemManagement = lazyWithRetry(() => import('./components/ItemManagement'), 'item_mgmt');
+const SupplierManagement = lazyWithRetry(() => import('./components/SupplierManagement'), 'supplier_mgmt');
+const SalesManagement = lazyWithRetry(() => import('./components/SalesManagement'), 'sales_mgmt');
+const CogsManagement = lazyWithRetry(() => import('./components/CogsManagement'), 'cogs_mgmt');
+const ProcurementManagement = lazyWithRetry(() => import('./components/ProcurementManagement'), 'procurement_mgmt');
+const PayrollManagement = lazyWithRetry(() => import('./components/PayrollManagement'), 'payroll_mgmt');
+const ExpenseManagement = lazyWithRetry(() => import('./components/ExpenseManagement'), 'expense_mgmt');
+const ProductionPlanning = lazyWithRetry(() => import('./components/ProductionPlanning'), 'production_mgmt');
+const DibalScaleManagement = lazyWithRetry(() => import('./components/DibalScaleManagement'), 'dibal_mgmt');
+const CustomerManagement = lazyWithRetry(() => import('./components/CustomerManagement'), 'customer_mgmt');
+const TreasuryManagement = lazyWithRetry(() => import('./components/TreasuryManagement'), 'treasury_mgmt');
+const DatabaseServerPanel = lazyWithRetry(() => import('./components/DatabaseServerPanel'), 'db_server_panel');
+const DatabaseBackupModal = lazyWithRetry(() => import('./components/DatabaseBackupModal'), 'db_backup_modal');
+const OnlineChannelsHub = lazyWithRetry(() => import('./components/OnlineChannelsHub'), 'online_channels');
+const SepidarPosManagement = lazyWithRetry(
+  () => import('./components/SepidarPosManagement').then((m) => ({ default: m.SepidarPosManagement })),
+  'sepidar_pos'
 );
-const SamanManagement = lazy(() =>
-  import('./components/SamanManagement').then((m) => ({ default: m.SamanManagement }))
+const SamanManagement = lazyWithRetry(
+  () => import('./components/SamanManagement').then((m) => ({ default: m.SamanManagement })),
+  'saman_mgmt'
 );
-const AccountingManagement = lazy(() => import('./components/AccountingManagement'));
-const PosManagement = lazy(() => import('./components/PosManagement'));
+const AccountingManagement = lazyWithRetry(() => import('./components/AccountingManagement'), 'accounting_mgmt');
+const PosManagement = lazyWithRetry(() => import('./components/PosManagement'), 'pos_mgmt');
 import {
   canAccessTab,
   getFirstAllowedTab,

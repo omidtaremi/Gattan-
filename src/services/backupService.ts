@@ -10,7 +10,11 @@ import {
   DAILY_BACKUPS_STORE,
   getGatanIDB,
 } from '../utils/idbStorage';
-import { fetchFullBackupFromPostgres } from './postgresSyncService';
+import {
+  fetchFullBackupFromPostgres,
+  getAuthToken,
+  getSyncBranchId,
+} from './postgresSyncService';
 
 const SETTINGS_KEY = 'daily_backup_settings';
 const DIR_HANDLE_KEY = 'daily_backup_dir_handle';
@@ -642,81 +646,257 @@ export async function performDatabaseBackup(params: {
   return backupExecutionInFlight;
 }
 
+export type ServerBackupKind =
+  | 'manual'
+  | 'scheduled_0600'
+  | 'scheduled_2359'
+  | 'incremental_30m'
+  | 'pre_restore'
+  | 'uploaded';
+
+export interface ServerBackupScheduleConfig {
+  enabled0600: boolean;
+  enabled2359: boolean;
+  enabled30mOnChange: boolean;
+  retentionDailyDays: number;
+  retention30mDays: number;
+  allActiveBranches: boolean;
+}
+
+export interface ServerBackupSchedulerStatus {
+  config: ServerBackupScheduleConfig;
+  tehranNow: string;
+  lastRun0600?: string | null;
+  lastRun2359?: string | null;
+  lastRun30m?: string | null;
+  last30mResult?: string | null;
+  totalFilesCount: number;
+  totalSizeBytes: number;
+  postgresActive: boolean;
+}
+
 export interface ServerBackupItem {
   filename: string;
+  kind: ServerBackupKind;
+  branchId: string;
+  branchName: string;
   sizeBytes: number;
   createdAt: string;
-  updatedAt: string;
+  createdBy?: string;
+  compressed?: boolean;
+  sha256?: string;
+  note?: string;
+  stats?: {
+    collectionsCount: number;
+    relationalTablesCount: number;
+    relationalRowsCount: number;
+    items?: number;
+    products?: number;
+    personnel?: number;
+  };
 }
 
-export async function fetchServerBackups(): Promise<ServerBackupItem[]> {
+function buildServerBackupHeaders(json = false): Record<string, string> {
+  const headers: Record<string, string> = {
+    'X-Branch-Id': getSyncBranchId(),
+  };
+  if (json) headers['Content-Type'] = 'application/json';
+  const token = getAuthToken();
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+  return headers;
+}
+
+export async function fetchServerBackups(scope: 'branch' | 'all' = 'branch'): Promise<{
+  ok: boolean;
+  backups: ServerBackupItem[];
+  scheduler?: ServerBackupSchedulerStatus;
+  error?: string;
+}> {
   try {
-    const token = localStorage.getItem('gatan_token') || '';
-    const headers: Record<string, string> = {};
-    if (token) headers['Authorization'] = `Bearer ${token}`;
-    const res = await fetch('/api/server-backups', { headers });
-    const contentType = res.headers.get('content-type');
-    if (!contentType || !contentType.includes('application/json')) {
-      return [];
+    const query = scope === 'all' ? '?scope=all' : '';
+    const res = await fetch(`/api/server-backups${query}`, {
+      headers: buildServerBackupHeaders(false),
+    });
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      return { ok: false, backups: [], error: 'پاسخ معتبری از سرور دریافت نشد.' };
     }
     const data = await res.json();
-    if (data.ok && Array.isArray(data.backups)) {
-      return data.backups;
+    if (!res.ok || !data.ok) {
+      return { ok: false, backups: [], error: data.error || 'خطا در دریافت لیست پشتیبان‌های سرور' };
     }
-  } catch (err) {
-    console.error('Error fetching server backups', err);
+    return {
+      ok: true,
+      backups: Array.isArray(data.backups) ? data.backups : [],
+      scheduler: data.scheduler,
+    };
+  } catch (err: any) {
+    return { ok: false, backups: [], error: err?.message || 'خطا در ارتباط با سرور' };
   }
-  return [];
 }
 
-export async function createServerBackup(): Promise<{ ok: boolean; error?: string; backup?: ServerBackupItem }> {
+export async function createServerBackup(options?: {
+  kind?: ServerBackupKind;
+  note?: string;
+  onlyIfChanged?: boolean;
+}): Promise<{
+  ok: boolean;
+  skipped?: boolean;
+  message?: string;
+  error?: string;
+  backup?: ServerBackupItem;
+  scheduler?: ServerBackupSchedulerStatus;
+}> {
   try {
-    const token = localStorage.getItem('gatan_token') || '';
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (token) headers['Authorization'] = `Bearer ${token}`;
-    const res = await fetch('/api/server-backups', { method: 'POST', headers });
-    const contentType = res.headers.get('content-type');
-    if (!contentType || !contentType.includes('application/json')) {
-      return { ok: false, error: 'سرور پاسخ معتبری نگفت (پشتیبان‌گیری روی سرور نیازمند حالت PostgreSQL است).' };
+    const res = await fetch('/api/server-backups', {
+      method: 'POST',
+      headers: buildServerBackupHeaders(true),
+      body: JSON.stringify({
+        kind: options?.kind || 'manual',
+        note: options?.note || undefined,
+        onlyIfChanged: Boolean(options?.onlyIfChanged),
+      }),
+    });
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      return { ok: false, error: 'سرور پاسخ معتبری نداد (پشتیبان‌گیری روی سرور نیازمند حالت PostgreSQL است).' };
     }
     const data = await res.json();
-    return data;
+    return res.ok ? data : { ok: false, error: data.error || 'خطا در ایجاد پشتیبان روی سرور' };
   } catch (err: any) {
     return { ok: false, error: err?.message || 'خطا در ارتباط با سرور' };
   }
 }
 
-export async function restoreServerBackup(filename: string): Promise<{ ok: boolean; error?: string }> {
+export async function uploadServerBackupFile(file: File): Promise<{
+  ok: boolean;
+  message?: string;
+  error?: string;
+  backup?: ServerBackupItem;
+}> {
   try {
-    const token = localStorage.getItem('gatan_token') || '';
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (token) headers['Authorization'] = `Bearer ${token}`;
-    const res = await fetch(`/api/server-backups/restore/${encodeURIComponent(filename)}`, { method: 'POST', headers });
-    const contentType = res.headers.get('content-type');
-    if (!contentType || !contentType.includes('application/json')) {
-      return { ok: false, error: 'سرور پاسخ معتبری نگفت (بازیابی نیازمند حالت PostgreSQL است).' };
+    const isGz = file.name.toLowerCase().endsWith('.gz');
+    let bodyPayload: Record<string, string>;
+    if (isGz) {
+      const buf = await file.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      let binary = '';
+      const chunkSize = 0x8000;
+      for (let i = 0; i < bytes.length; i += chunkSize) {
+        binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+      }
+      bodyPayload = { filename: file.name, contentBase64: btoa(binary) };
+    } else {
+      const text = await file.text();
+      bodyPayload = { filename: file.name, contentText: text };
+    }
+
+    const res = await fetch('/api/server-backups/upload', {
+      method: 'POST',
+      headers: buildServerBackupHeaders(true),
+      body: JSON.stringify(bodyPayload),
+    });
+    const data = await res.json().catch(() => ({}));
+    return res.ok && data.ok ? data : { ok: false, error: data.error || 'خطا در آپلود فایل پشتیبان' };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'خطا در خواندن یا ارسال فایل پشتیبان' };
+  }
+}
+
+export async function restoreServerBackup(filename: string): Promise<{
+  ok: boolean;
+  message?: string;
+  safetyBackupFilename?: string;
+  tablesRestored?: number;
+  rowsRestored?: number;
+  error?: string;
+}> {
+  try {
+    const res = await fetch(`/api/server-backups/restore/${encodeURIComponent(filename)}`, {
+      method: 'POST',
+      headers: buildServerBackupHeaders(true),
+    });
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      return { ok: false, error: 'سرور پاسخ معتبری نداد (بازیابی نیازمند حالت PostgreSQL است).' };
     }
     const data = await res.json();
-    return data;
+    return res.ok ? data : { ok: false, error: data.error || 'خطا در بازیابی پشتیبان سرور' };
   } catch (err: any) {
     return { ok: false, error: err?.message || 'خطا در ارتباط با سرور' };
   }
 }
 
-export async function deleteServerBackup(filename: string): Promise<boolean> {
+export async function downloadServerBackup(filename: string): Promise<{ ok: boolean; error?: string }> {
   try {
-    const token = localStorage.getItem('gatan_token') || '';
-    const headers: Record<string, string> = {};
-    if (token) headers['Authorization'] = `Bearer ${token}`;
-    const res = await fetch(`/api/server-backups/${encodeURIComponent(filename)}`, { method: 'DELETE', headers });
-    const contentType = res.headers.get('content-type');
-    if (!contentType || !contentType.includes('application/json')) {
-      return false;
+    const res = await fetch(`/api/server-backups/download/${encodeURIComponent(filename)}`, {
+      method: 'GET',
+      headers: buildServerBackupHeaders(false),
+    });
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      return { ok: false, error: errData.error || 'خطا در دانلود فایل پشتیبان' };
     }
-    const data = await res.json();
-    return data.ok;
-  } catch {
-    return false;
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+    return { ok: true };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'خطا در دانلود فایل پشتیبان' };
+  }
+}
+
+export async function deleteServerBackup(filename: string): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const res = await fetch(`/api/server-backups/${encodeURIComponent(filename)}`, {
+      method: 'DELETE',
+      headers: buildServerBackupHeaders(false),
+    });
+    const data = await res.json().catch(() => ({}));
+    return res.ok && data.ok ? { ok: true } : { ok: false, error: data.error || 'خطا در حذف فایل پشتیبان' };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'خطا در ارتباط با سرور' };
+  }
+}
+
+export async function updateServerBackupSchedule(
+  patch: Partial<ServerBackupScheduleConfig>
+): Promise<{ ok: boolean; scheduler?: ServerBackupSchedulerStatus; error?: string }> {
+  try {
+    const res = await fetch('/api/server-backups/schedule', {
+      method: 'PUT',
+      headers: buildServerBackupHeaders(true),
+      body: JSON.stringify(patch),
+    });
+    const data = await res.json().catch(() => ({}));
+    return res.ok && data.ok ? data : { ok: false, error: data.error || 'خطا در ذخیره تنظیمات زمان‌بندی' };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'خطا در ارتباط با سرور' };
+  }
+}
+
+export async function pruneExpiredServerBackupsApi(): Promise<{
+  ok: boolean;
+  removed?: number;
+  message?: string;
+  scheduler?: ServerBackupSchedulerStatus;
+  error?: string;
+}> {
+  try {
+    const res = await fetch('/api/server-backups/prune', {
+      method: 'POST',
+      headers: buildServerBackupHeaders(true),
+    });
+    const data = await res.json().catch(() => ({}));
+    return res.ok && data.ok ? data : { ok: false, error: data.error || 'خطا در پاکسازی پشتیبان‌های منقضی' };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'خطا در ارتباط با سرور' };
   }
 }
 
