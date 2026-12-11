@@ -115,8 +115,10 @@ interface StoredSchedulerState {
 }
 
 const BACKUPS_DIR = path.join(process.cwd(), 'backups');
+const JOBS_DIR = path.join(BACKUPS_DIR, '_jobs');
 const INDEX_FILE = path.join(BACKUPS_DIR, '_backups_index.json');
 const SCHEDULER_STATE_FILE = path.join(BACKUPS_DIR, '_scheduler_state.json');
+const SAFE_JOB_ID_RE = /^[a-zA-Z0-9_-]{6,80}$/;
 
 const SYSTEM_EXCLUDED_TABLES = new Set([
   'app_collections',
@@ -164,23 +166,124 @@ const DEFAULT_SCHEDULE_CONFIG: ServerBackupScheduleConfig = {
   includeRawSyncTables: false,
 };
 
+type PersistedServerBackupJob = ServerBackupJobStatus & {
+  workerPid?: number;
+  updatedAt?: string;
+};
+
 let backupOpLock = false;
 let schedulerTimer: NodeJS.Timeout | null = null;
-const activeJobs = new Map<string, ServerBackupJobStatus>();
+const activeJobs = new Map<string, PersistedServerBackupJob>();
+
+function ensureJobsDir(): void {
+  ensureBackupsDir();
+  if (!fs.existsSync(JOBS_DIR)) {
+    fs.mkdirSync(JOBS_DIR, { recursive: true });
+  }
+}
+
+function getJobFilePath(jobId: string): string | null {
+  const cleanId = String(jobId || '').trim();
+  if (!SAFE_JOB_ID_RE.test(cleanId)) return null;
+  return path.join(JOBS_DIR, `${cleanId}.json`);
+}
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err: any) {
+    // EPERM means process exists but belongs to another user; ESRCH means dead
+    return err?.code === 'EPERM';
+  }
+}
+
+function persistJobToDisk(job: PersistedServerBackupJob): void {
+  try {
+    ensureJobsDir();
+    const jobPath = getJobFilePath(job.jobId);
+    if (!jobPath) return;
+    job.updatedAt = new Date().toISOString();
+    const tmpPath = `${jobPath}.${process.pid}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(job), 'utf-8');
+    fs.renameSync(tmpPath, jobPath);
+  } catch {
+    // non-fatal; in-memory map still serves current worker
+  }
+}
+
+function readJobFromDisk(jobId: string): PersistedServerBackupJob | null {
+  try {
+    const jobPath = getJobFilePath(jobId);
+    if (!jobPath || !fs.existsSync(jobPath)) return null;
+    const raw = fs.readFileSync(jobPath, 'utf-8');
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && typeof parsed.jobId === 'string') {
+      return parsed as PersistedServerBackupJob;
+    }
+  } catch {
+    // ignore partially written or corrupt job file
+  }
+  return null;
+}
 
 function pruneOldJobs(): void {
-  const cutoff = Date.now() - 30 * 60 * 1000;
+  const cutoff = Date.now() - 60 * 60 * 1000;
   for (const [id, job] of activeJobs.entries()) {
-    const ts = new Date(job.finishedAt || job.startedAt).getTime();
+    const ts = new Date(job.finishedAt || job.updatedAt || job.startedAt).getTime();
     if (Number.isFinite(ts) && ts < cutoff && (job.status === 'completed' || job.status === 'failed')) {
       activeJobs.delete(id);
     }
+  }
+  try {
+    if (!fs.existsSync(JOBS_DIR)) return;
+    for (const file of fs.readdirSync(JOBS_DIR)) {
+      if (!file.endsWith('.json') && !file.endsWith('.tmp')) continue;
+      const fullPath = path.join(JOBS_DIR, file);
+      try {
+        const stat = fs.statSync(fullPath);
+        if (stat.mtimeMs < cutoff) {
+          fs.unlinkSync(fullPath);
+        }
+      } catch {
+        // ignore
+      }
+    }
+  } catch {
+    // ignore
   }
 }
 
 export function getServerBackupJob(jobId: string): ServerBackupJobStatus | null {
   pruneOldJobs();
-  return activeJobs.get(String(jobId || '').trim()) || null;
+  const cleanId = String(jobId || '').trim();
+  if (!SAFE_JOB_ID_RE.test(cleanId)) return null;
+
+  const memJob = activeJobs.get(cleanId);
+  if (memJob) return memJob;
+
+  // Fallback to disk-backed job file (supports PM2 cluster workers & survives server restarts)
+  const diskJob = readJobFromDisk(cleanId);
+  if (!diskJob) return null;
+
+  if (diskJob.status === 'running' || diskJob.status === 'queued') {
+    const lastBeatMs = new Date(diskJob.updatedAt || diskJob.startedAt).getTime();
+    const isStale = Number.isFinite(lastBeatMs) && Date.now() - lastBeatMs > 10 * 60 * 1000;
+    const ownerDead =
+      typeof diskJob.workerPid === 'number' &&
+      diskJob.workerPid !== process.pid &&
+      !isProcessAlive(diskJob.workerPid);
+
+    if (ownerDead || isStale) {
+      diskJob.status = 'failed';
+      diskJob.finishedAt = new Date().toISOString();
+      diskJob.error = `فرآیند سرور در میانه مرحله «${diskJob.stage}» متوقف یا ری‌استارت شد (احتمالاً به‌دلیل محدودیت حافظه RAM یا ری‌استارت سرویس). لطفاً مجدداً تلاش کنید.`;
+      persistJobToDisk(diskJob);
+    }
+  }
+
+  return diskJob;
 }
 
 function writeStreamChunk(stream: NodeJS.WritableStream, chunk: string | Buffer): Promise<void> {
@@ -667,6 +770,8 @@ async function restoreBranchRelationalTables(
           ).catch(() => {});
         }
       }
+      // Free table rows immediately after inserting so V8 GC can reclaim memory progressively
+      delete relationalTables[tableName];
     }
 
     await client.query('COMMIT');
@@ -679,12 +784,41 @@ async function restoreBranchRelationalTables(
   }
 }
 
-async function readBackupFileContentAsync(filePath: string): Promise<{ rawText: string; sha256: string }> {
-  const buf = await fs.promises.readFile(filePath);
-  const rawBuf = filePath.endsWith('.gz') ? await gunzipAsync(buf) : buf;
-  const rawText = rawBuf.toString('utf-8');
-  const sha256 = crypto.createHash('sha256').update(rawBuf).digest('hex');
-  return { rawText, sha256 };
+/**
+ * Stream-reads and decompresses a backup file while computing SHA-256 on the fly
+ * to avoid holding both compressed and uncompressed buffers simultaneously in RAM.
+ */
+async function readAndParseBackupFileAsync(filePath: string): Promise<{
+  parsed: ReturnType<typeof parseServerBackupEnvelope>;
+  sha256: string;
+  fileSizeBytes: number;
+}> {
+  const stat = await fs.promises.stat(filePath);
+  const hash = crypto.createHash('sha256');
+  const chunks: Buffer[] = [];
+
+  await new Promise<void>((resolve, reject) => {
+    const fileStream = fs.createReadStream(filePath);
+    const sourceStream: NodeJS.ReadableStream = filePath.endsWith('.gz')
+      ? fileStream.pipe(zlib.createGunzip())
+      : fileStream;
+
+    fileStream.once('error', reject);
+    sourceStream.once('error', reject);
+    sourceStream.on('data', (chunk: Buffer) => {
+      hash.update(chunk);
+      chunks.push(chunk);
+    });
+    sourceStream.once('end', resolve);
+  });
+
+  const sha256 = hash.digest('hex');
+  let rawText: string | null = Buffer.concat(chunks).toString('utf-8');
+  chunks.length = 0;
+
+  const parsed = parseServerBackupEnvelope(rawText);
+  rawText = null;
+  return { parsed, sha256, fileSizeBytes: stat.size };
 }
 
 /**
@@ -1008,34 +1142,17 @@ export async function restoreServerBackupFromDisk(options: {
     throw new Error('فایل پشتیبان مورد نظر روی سرور یافت نشد.');
   }
 
-  options.onProgress?.({ stage: 'خواندن و بررسی سلامت فایل پشتیبان', percent: 10, detail: safeName });
-  const { rawText, sha256: fileStreamSha256 } = await readBackupFileContentAsync(filePath);
-  const parsed = parseServerBackupEnvelope(rawText);
-
-  // Verify integrity checksum (supports both v3.1 stream SHA-256 in index and legacy v3.0 embedded payloadSha256)
   const indexEntry = readIndexMap()[safeName];
-  if (parsed.sha256Expected && parsed.relationalTables) {
-    const computed = crypto
-      .createHash('sha256')
-      .update(JSON.stringify({ database: parsed.database, relationalTables: parsed.relationalTables }))
-      .digest('hex');
-    if (computed !== parsed.sha256Expected) {
-      throw new Error('امضای سلامت فایل پشتیبان (SHA-256) معتبر نیست. فایل ممکن است آسیب دیده باشد.');
-    }
-  } else if (indexEntry?.sha256 && !parsed.sha256Expected && indexEntry.sha256 !== fileStreamSha256) {
-    throw new Error('امضای سلامت فایل پشتیبان (SHA-256) معتبر نیست. فایل ممکن است آسیب دیده باشد.');
-  }
+  const initialBranchId = (options.branchId || indexEntry?.branchId || inferBranchIdFromFilename(safeName) || DEFAULT_BRANCH_ID).trim();
 
-  const targetBranchId = (options.branchId || parsed.branchId || DEFAULT_BRANCH_ID).trim();
-
-  // 1) Automatic pre-restore safety snapshot before overwriting live data (fast, without raw mirror tables)
-  options.onProgress?.({ stage: 'تهیه نسخه ایمنی خودکار پیش از بازیابی', percent: 25 });
+  // 1) Automatic pre-restore safety snapshot FIRST (before loading the restore file into RAM to halve peak memory!)
+  options.onProgress?.({ stage: 'تهیه نسخه ایمنی خودکار پیش از بازیابی', percent: 12, detail: safeName });
   let safetyFilename: string | undefined;
   try {
     const safety = await createServerBackupOnDisk({
       actor: options.actor,
       ipAddress: options.ipAddress,
-      branchId: targetBranchId,
+      branchId: initialBranchId,
       kind: 'pre_restore',
       includeRawSyncTables: false,
       note: `بکاپ ایمنی خودکار پیش از بازیابی ${safeName}`,
@@ -1045,7 +1162,30 @@ export async function restoreServerBackupFromDisk(options: {
     console.warn('[ServerBackup] Pre-restore safety snapshot warning:', safetyErr?.message || safetyErr);
   }
 
-  // 2) Restore JSON collections (+ users/roles)
+  // 2) Stream-decompress, hash, and parse the backup file cleanly with minimal peak RAM
+  options.onProgress?.({ stage: 'خواندن، بازگشایی و بررسی سلامت فایل پشتیبان', percent: 30, detail: safeName });
+  const { parsed, sha256: fileStreamSha256, fileSizeBytes } = await readAndParseBackupFileAsync(filePath);
+
+  if (!parsed.database || Object.keys(parsed.database).length === 0) {
+    throw new Error('محتوای دیتابیس داخل فایل پشتیبان خالی است.');
+  }
+
+  // Verify integrity checksum without duplicating huge JSON strings in RAM
+  if (indexEntry?.sha256 && !parsed.sha256Expected && indexEntry.sha256 !== fileStreamSha256) {
+    throw new Error('امضای سلامت فایل پشتیبان (SHA-256) معتبر نیست. فایل ممکن است آسیب دیده باشد.');
+  } else if (parsed.sha256Expected && parsed.relationalTables && fileSizeBytes < 8 * 1024 * 1024) {
+    const computed = crypto
+      .createHash('sha256')
+      .update(JSON.stringify({ database: parsed.database, relationalTables: parsed.relationalTables }))
+      .digest('hex');
+    if (computed !== parsed.sha256Expected) {
+      throw new Error('امضای سلامت فایل پشتیبان (SHA-256) معتبر نیست. فایل ممکن است آسیب دیده باشد.');
+    }
+  }
+
+  const targetBranchId = (options.branchId || parsed.branchId || DEFAULT_BRANCH_ID).trim();
+
+  // 3) Restore JSON collections (+ users/roles), then immediately release parsed.database from RAM
   options.onProgress?.({ stage: 'بازیابی کالکشن‌های اصلی ERP', percent: 45 });
   await importFullDatabaseToPg(
     options.actor,
@@ -1054,8 +1194,9 @@ export async function restoreServerBackupFromDisk(options: {
     options.ipAddress,
     targetBranchId
   );
+  (parsed as any).database = null;
 
-  // 3) Restore relational PostgreSQL tables atomically using fast batched inserts (if included in backup)
+  // 4) Restore relational PostgreSQL tables atomically using fast batched inserts (if included in backup)
   let tablesRestored = 0;
   let rowsRestored = 0;
   if (parsed.relationalTables && Object.keys(parsed.relationalTables).length > 0) {
@@ -1065,6 +1206,7 @@ export async function restoreServerBackupFromDisk(options: {
       tablesRestored = relRes.tablesRestored;
       rowsRestored = relRes.rowsRestored;
     }
+    (parsed as any).relationalTables = undefined;
   }
 
   // Refresh branch fingerprint so 30m scheduler starts cleanly after restore
@@ -1109,7 +1251,7 @@ export function startServerBackupJob(options: {
   pruneOldJobs();
   const branchId = (options.branchId || DEFAULT_BRANCH_ID).trim();
   const jobId = `bkp_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
-  const job: ServerBackupJobStatus = {
+  const job: PersistedServerBackupJob = {
     jobId,
     type: 'backup',
     status: 'running',
@@ -1117,8 +1259,10 @@ export function startServerBackupJob(options: {
     stage: 'آماده‌سازی پشتیبان‌گیری...',
     percent: 2,
     startedAt: new Date().toISOString(),
+    workerPid: process.pid,
   };
   activeJobs.set(jobId, job);
+  persistJobToDisk(job);
 
   setImmediate(async () => {
     try {
@@ -1129,6 +1273,7 @@ export function startServerBackupJob(options: {
           job.stage = p.stage;
           job.percent = p.percent;
           job.detail = p.detail;
+          persistJobToDisk(job);
         },
       });
       job.status = 'completed';
@@ -1147,10 +1292,12 @@ export function startServerBackupJob(options: {
               : 'نسخه پشتیبان جامع ERP (کالکشن‌ها + جداول حسابداری، انبار، فروش و تطبیق‌ها) با موفقیت روی سرور ذخیره شد.',
             backup: res.backup,
           };
+      persistJobToDisk(job);
     } catch (err: any) {
       job.status = 'failed';
       job.finishedAt = new Date().toISOString();
       job.error = err?.message || 'خطا در ایجاد پشتیبان روی سرور';
+      persistJobToDisk(job);
       console.error('[ServerBackupJob] Failed:', err);
     }
   });
@@ -1168,7 +1315,7 @@ export function startServerRestoreJob(options: {
   pruneOldJobs();
   const branchId = (options.branchId || DEFAULT_BRANCH_ID).trim();
   const jobId = `rst_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
-  const job: ServerBackupJobStatus = {
+  const job: PersistedServerBackupJob = {
     jobId,
     type: 'restore',
     status: 'running',
@@ -1176,8 +1323,10 @@ export function startServerRestoreJob(options: {
     stage: 'شروع فرآیند بازیابی...',
     percent: 2,
     startedAt: new Date().toISOString(),
+    workerPid: process.pid,
   };
   activeJobs.set(jobId, job);
+  persistJobToDisk(job);
 
   setImmediate(async () => {
     try {
@@ -1190,6 +1339,7 @@ export function startServerRestoreJob(options: {
           job.stage = p.stage;
           job.percent = p.percent;
           job.detail = p.detail;
+          persistJobToDisk(job);
         },
       });
       job.status = 'completed';
@@ -1202,6 +1352,7 @@ export function startServerRestoreJob(options: {
         tablesRestored: res.tablesRestored,
         rowsRestored: res.rowsRestored,
       };
+      persistJobToDisk(job);
       try {
         options.onCompleted?.();
       } catch {
@@ -1211,6 +1362,7 @@ export function startServerRestoreJob(options: {
       job.status = 'failed';
       job.finishedAt = new Date().toISOString();
       job.error = err?.message || 'خطا در بازیابی پشتیبان سرور';
+      persistJobToDisk(job);
       console.error('[ServerRestoreJob] Failed:', err);
     }
   });

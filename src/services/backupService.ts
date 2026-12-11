@@ -767,11 +767,12 @@ async function pollServerBackupJob(
     try {
       const res = await fetch(`/api/server-backups/jobs/${encodeURIComponent(jobId)}`, {
         headers: buildServerBackupHeaders(false),
+        cache: 'no-store',
       });
       const contentType = res.headers.get('content-type') || '';
       if (!contentType.includes('application/json')) {
         transientErrors++;
-        if (transientErrors >= 5) {
+        if (transientErrors >= 6) {
           return { ok: false, error: await formatNonJsonServerError(res, 'پیگیری وضعیت عملیات') };
         }
         continue;
