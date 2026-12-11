@@ -698,6 +698,7 @@ export async function fetchSamanLedgerDocuments(
     dateFrom?: string;
     dateTo?: string;
     search?: string;
+    activeFilter?: 'all' | 'active' | 'disabled';
     page?: number;
     pageSize?: number;
     limit?: number;
@@ -708,6 +709,7 @@ export async function fetchSamanLedgerDocuments(
   if (params.periodId && !params.includeAllPeriods) qs.set('periodId', params.periodId);
   if (params.includeAllPeriods) qs.set('includeAllPeriods', 'true');
   if (params.includeTemporary) qs.set('includeTemporary', 'true');
+  if (params.activeFilter && params.activeFilter !== 'all') qs.set('activeFilter', params.activeFilter);
   if (params.refCategory && params.refCategory !== 'all') qs.set('refCategory', params.refCategory);
   if (params.balanceStatus && params.balanceStatus !== 'all') qs.set('balanceStatus', params.balanceStatus);
   if (params.dateFrom) qs.set('dateFrom', params.dateFrom);
@@ -738,6 +740,29 @@ export async function fetchSamanLedgerDocumentDetail(
     branchId
   );
   return res.document;
+}
+
+export async function setSamanDocumentDisabledApi(params: {
+  sanadCode: string;
+  disabled: boolean;
+  reason?: string;
+  periodId?: string;
+  includeAllPeriods?: boolean;
+  branchId?: string;
+}): Promise<{ ok: boolean; sanadCode: string; isDisabled: boolean; disabledReason: string | null }> {
+  return samanFetch(
+    `/api/saman/admin/ledger/documents/${encodeURIComponent(params.sanadCode)}/status`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify({
+        disabled: params.disabled,
+        reason: params.reason,
+        periodId: params.periodId,
+        includeAllPeriods: params.includeAllPeriods,
+      }),
+    },
+    params.branchId
+  );
 }
 
 export async function fetchSamanAccountTree(

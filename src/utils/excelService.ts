@@ -1593,6 +1593,105 @@ export function exportDatabaseToExcel(db: AppDatabase) {
     addSheet([{ payload: JSON.stringify(db.sqlServerConfig) }], "Sql_Server_Config");
   }
 
+  // Helper to export array collections with human-readable preview columns + lossless JSON payload
+  const addPayloadCollectionSheet = (rows: any[] | undefined, sheetName: string) => {
+    if (!Array.isArray(rows) || rows.length === 0) return;
+    addSheet(
+      rows.map((rec: any, idx: number) => ({
+        id: rec?.id ?? String(idx + 1),
+        periodId: rec?.periodId ?? '',
+        nameOrTitle: rec?.name ?? rec?.title ?? rec?.code ?? rec?.docNumber ?? rec?.date ?? '',
+        payload: JSON.stringify(rec),
+      })),
+      sheetName
+    );
+  };
+
+  // 62–72. Treasury (خزانه، بانک، صندوق، پوز، چک، دریافت و پرداخت، تهاتر و بستن شیفت)
+  addPayloadCollectionSheet(db.bankAccounts, "Bank_Accounts");
+  addPayloadCollectionSheet(db.cashDrawers, "Cash_Drawers");
+  addPayloadCollectionSheet(db.posTerminals, "Pos_Terminals");
+  addPayloadCollectionSheet(db.cashiers, "Cashiers");
+  addPayloadCollectionSheet(db.chequeBooks, "Cheque_Books");
+  addPayloadCollectionSheet(db.chequeLeaves, "Cheque_Leaves");
+  addPayloadCollectionSheet(db.treasuryReceipts, "Treasury_Receipts");
+  addPayloadCollectionSheet(db.treasuryPayments, "Treasury_Payments");
+  addPayloadCollectionSheet(db.barterTransactions, "Barter_Transactions");
+  addPayloadCollectionSheet(db.counterpartySettlements, "Counterparty_Settlements");
+  addPayloadCollectionSheet(db.cashierShiftCloseouts, "Cashier_Shift_Closeouts");
+
+  // 73–75. Units, Packaging, Leave Buyout Items
+  addPayloadCollectionSheet(db.unitsOfMeasurement, "Units_Of_Measurement");
+  addPayloadCollectionSheet(db.packagingTypes, "Packaging_Types");
+  addPayloadCollectionSheet(db.leaveBuyoutSalaryItems, "Leave_Buyout_Items");
+
+  // 76–81. Barcode, Production Planning, Daily Orders, EOD Surplus & Customer Orders
+  if (db.barcodeSettings || (db.barcodeSettingsByPeriod && Object.keys(db.barcodeSettingsByPeriod).length > 0)) {
+    addSheet(
+      [{
+        barcodeSettingsJson: db.barcodeSettings ? JSON.stringify(db.barcodeSettings) : '',
+        barcodeSettingsByPeriodJson: db.barcodeSettingsByPeriod ? JSON.stringify(db.barcodeSettingsByPeriod) : '',
+      }],
+      "Barcode_Settings"
+    );
+  }
+  if (
+    db.productionPlanningSettings ||
+    (db.productionPlanningSettingsByPeriod && Object.keys(db.productionPlanningSettingsByPeriod).length > 0)
+  ) {
+    addSheet(
+      [{
+        settingsJson: db.productionPlanningSettings ? JSON.stringify(db.productionPlanningSettings) : '',
+        settingsByPeriodJson: db.productionPlanningSettingsByPeriod
+          ? JSON.stringify(db.productionPlanningSettingsByPeriod)
+          : '',
+      }],
+      "Prod_Planning_Settings"
+    );
+  }
+  addPayloadCollectionSheet(db.productionPlanningOrders, "Prod_Planning_Orders");
+  addPayloadCollectionSheet(db.dailyDepartmentOrders, "Daily_Department_Orders");
+  addPayloadCollectionSheet(db.endOfDaySurplusRecords, "Eod_Surplus_Records");
+  if (Array.isArray(db.customerOrderPurposes) && db.customerOrderPurposes.length > 0) {
+    addSheet(
+      db.customerOrderPurposes.map((purpose, idx) => ({ id: String(idx + 1), purpose })),
+      "Customer_Order_Purposes"
+    );
+  }
+
+  // 83. Period-Scoped Extra Configs (قابلیت‌های پرسنل، قالب قرارداد و قوانین حقوق به تفکیک دوره)
+  const hasPeriodScopedConfigs =
+    (db.personnelCapabilitiesByPeriod && Object.keys(db.personnelCapabilitiesByPeriod).length > 0) ||
+    (db.contractTemplatesByPeriod && Object.keys(db.contractTemplatesByPeriod).length > 0) ||
+    (db.payrollCalculationRulesByPeriod && Object.keys(db.payrollCalculationRulesByPeriod).length > 0);
+  if (hasPeriodScopedConfigs) {
+    addSheet(
+      [{
+        personnelCapabilitiesByPeriodJson: db.personnelCapabilitiesByPeriod
+          ? JSON.stringify(db.personnelCapabilitiesByPeriod)
+          : '',
+        contractTemplatesByPeriodJson: db.contractTemplatesByPeriod
+          ? JSON.stringify(db.contractTemplatesByPeriod)
+          : '',
+        payrollCalculationRulesByPeriodJson: db.payrollCalculationRulesByPeriod
+          ? JSON.stringify(db.payrollCalculationRulesByPeriod)
+          : '',
+      }],
+      "Period_Scoped_Configs"
+    );
+  }
+
+  // 84. Backup Metadata
+  addSheet(
+    [{
+      schemaVersion: '2.0',
+      exportedAt: new Date().toISOString(),
+      selectedPeriodId: db.selectedPeriodId || '',
+      sheetsCount: wb.SheetNames.length + 1,
+    }],
+    "Backup_Meta"
+  );
+
   // Generate Excel workbook as compressed binary
   const blob = writeWorkbookToBlob(wb);
   
@@ -1605,6 +1704,8 @@ export function exportDatabaseToExcel(db: AppDatabase) {
   link.click();
   document.body.removeChild(link);
   URL.revokeObjectURL(url);
+
+  return { sheetCount: wb.SheetNames.length };
 }
 
 export function importExcelToDatabase(fileBuffer: ArrayBuffer, currentDb: AppDatabase): AppDatabase {
@@ -1630,7 +1731,14 @@ export function importExcelToDatabase(fileBuffer: ArrayBuffer, currentDb: AppDat
     'dibal_tickets', 'customer_categories', 'customers', 'personnel_settlements',
     'settlement_monthly_details', 'approved_shift_mismatches', 'payroll_settings',
     'payroll_manual_overrides', 'personnel_capabilities', 'attendance_device_config',
-    'sql_server_config', 'لیست حقوق', 'دوره های حقوق', 'محاسبه حقوق و دستمزد',
+    'sql_server_config', 'bank_accounts', 'cash_drawers', 'pos_terminals', 'cashiers',
+    'cheque_books', 'cheque_leaves', 'treasury_receipts', 'treasury_payments',
+    'barter_transactions', 'counterparty_settlements', 'cashier_shift_closeouts',
+    'units_of_measurement', 'packaging_types', 'leave_buyout_items', 'barcode_settings',
+    'prod_planning_settings', 'prod_planning_orders', 'daily_department_orders',
+    'eod_surplus_records', 'customer_prod_orders', 'customer_order_purposes',
+    'digital_menu_config', 'period_scoped_configs', 'backup_meta',
+    'لیست حقوق', 'دوره های حقوق', 'محاسبه حقوق و دستمزد',
     'ریز اقلام حقوق', 'تایید مغایرت ها', 'تاییدات مغایرت شیفت', 'approvedmismatches',
   ]);
   const hasAnyBackupSheet = wb.SheetNames.some((n) =>
@@ -3122,6 +3230,107 @@ export function importExcelToDatabase(fileBuffer: ArrayBuffer, currentDb: AppDat
   if (sqlConfigRows && sqlConfigRows.length > 0) {
     const parsedSql = sqlConfigRows[0].payload ? parseJSON(sqlConfigRows[0].payload, null) : sqlConfigRows[0];
     if (parsedSql) result.sqlServerConfig = parsedSql;
+  }
+
+  // Helper to restore lossless JSON payload collections while remaining backward-compatible with older backups
+  const restorePayloadCollection = <T,>(sheetName: string, fallback: T[] | undefined): T[] => {
+    const rows = getSheetData(sheetName);
+    if (rows && rows.length > 0) {
+      return rows
+        .map((r: any) => (r.payload ? parseJSON(r.payload, null) : r))
+        .filter((item: any): item is T => Boolean(item && typeof item === 'object'));
+    }
+    return Array.isArray(fallback) ? fallback : [];
+  };
+
+  // 62–72. Treasury
+  result.bankAccounts = restorePayloadCollection("Bank_Accounts", currentDb.bankAccounts);
+  result.cashDrawers = restorePayloadCollection("Cash_Drawers", currentDb.cashDrawers);
+  result.posTerminals = restorePayloadCollection("Pos_Terminals", currentDb.posTerminals);
+  result.cashiers = restorePayloadCollection("Cashiers", currentDb.cashiers);
+  result.chequeBooks = restorePayloadCollection("Cheque_Books", currentDb.chequeBooks);
+  result.chequeLeaves = restorePayloadCollection("Cheque_Leaves", currentDb.chequeLeaves);
+  result.treasuryReceipts = restorePayloadCollection("Treasury_Receipts", currentDb.treasuryReceipts);
+  result.treasuryPayments = restorePayloadCollection("Treasury_Payments", currentDb.treasuryPayments);
+  result.barterTransactions = restorePayloadCollection("Barter_Transactions", currentDb.barterTransactions);
+  result.counterpartySettlements = restorePayloadCollection("Counterparty_Settlements", currentDb.counterpartySettlements);
+  result.cashierShiftCloseouts = restorePayloadCollection("Cashier_Shift_Closeouts", currentDb.cashierShiftCloseouts);
+
+  // 73–75. Units, Packaging, Leave Buyout Items
+  result.unitsOfMeasurement = restorePayloadCollection("Units_Of_Measurement", currentDb.unitsOfMeasurement);
+  result.packagingTypes = restorePayloadCollection("Packaging_Types", currentDb.packagingTypes);
+  result.leaveBuyoutSalaryItems = restorePayloadCollection("Leave_Buyout_Items", currentDb.leaveBuyoutSalaryItems);
+
+  // 76. Barcode Settings
+  const barcodeRows = getSheetData("Barcode_Settings");
+  if (barcodeRows && barcodeRows.length > 0) {
+    const row = barcodeRows[0];
+    if (row.barcodeSettingsJson) {
+      const parsed = parseJSON(row.barcodeSettingsJson, null);
+      if (parsed) result.barcodeSettings = parsed;
+    }
+    if (row.barcodeSettingsByPeriodJson) {
+      const parsedMap = parseJSON(row.barcodeSettingsByPeriodJson, null);
+      if (parsedMap && typeof parsedMap === 'object') result.barcodeSettingsByPeriod = parsedMap;
+    }
+  } else {
+    if (currentDb.barcodeSettings) result.barcodeSettings = currentDb.barcodeSettings;
+    if (currentDb.barcodeSettingsByPeriod) result.barcodeSettingsByPeriod = currentDb.barcodeSettingsByPeriod;
+  }
+
+  // 77. Production Planning Settings
+  const prodSettingsRows = getSheetData("Prod_Planning_Settings");
+  if (prodSettingsRows && prodSettingsRows.length > 0) {
+    const row = prodSettingsRows[0];
+    if (row.settingsJson) {
+      const parsed = parseJSON(row.settingsJson, null);
+      if (parsed) result.productionPlanningSettings = parsed;
+    }
+    if (row.settingsByPeriodJson) {
+      const parsedMap = parseJSON(row.settingsByPeriodJson, null);
+      if (parsedMap && typeof parsedMap === 'object') result.productionPlanningSettingsByPeriod = parsedMap;
+    }
+  } else {
+    if (currentDb.productionPlanningSettings) result.productionPlanningSettings = currentDb.productionPlanningSettings;
+    if (currentDb.productionPlanningSettingsByPeriod) {
+      result.productionPlanningSettingsByPeriod = currentDb.productionPlanningSettingsByPeriod;
+    }
+  }
+
+  // 78–80. Production Planning Orders, Daily Orders, EOD Surplus & Customer Order Purposes
+  result.productionPlanningOrders = restorePayloadCollection("Prod_Planning_Orders", currentDb.productionPlanningOrders);
+  result.dailyDepartmentOrders = restorePayloadCollection("Daily_Department_Orders", currentDb.dailyDepartmentOrders);
+  result.endOfDaySurplusRecords = restorePayloadCollection("Eod_Surplus_Records", currentDb.endOfDaySurplusRecords);
+
+  const purposesRows = getSheetData("Customer_Order_Purposes");
+  if (purposesRows && purposesRows.length > 0) {
+    result.customerOrderPurposes = purposesRows
+      .map((r: any) => String(r.purpose || '').trim())
+      .filter(Boolean);
+  } else if (currentDb.customerOrderPurposes) {
+    result.customerOrderPurposes = currentDb.customerOrderPurposes;
+  }
+
+  // 83. Period-Scoped Extra Configs
+  const periodConfigsRows = getSheetData("Period_Scoped_Configs");
+  if (periodConfigsRows && periodConfigsRows.length > 0) {
+    const row = periodConfigsRows[0];
+    if (row.personnelCapabilitiesByPeriodJson) {
+      const parsed = parseJSON(row.personnelCapabilitiesByPeriodJson, null);
+      if (parsed && typeof parsed === 'object') result.personnelCapabilitiesByPeriod = parsed;
+    }
+    if (row.contractTemplatesByPeriodJson) {
+      const parsed = parseJSON(row.contractTemplatesByPeriodJson, null);
+      if (parsed && typeof parsed === 'object') result.contractTemplatesByPeriod = parsed;
+    }
+    if (row.payrollCalculationRulesByPeriodJson) {
+      const parsed = parseJSON(row.payrollCalculationRulesByPeriodJson, null);
+      if (parsed && typeof parsed === 'object') result.payrollCalculationRulesByPeriod = parsed;
+    }
+  } else {
+    if (currentDb.personnelCapabilitiesByPeriod) result.personnelCapabilitiesByPeriod = currentDb.personnelCapabilitiesByPeriod;
+    if (currentDb.contractTemplatesByPeriod) result.contractTemplatesByPeriod = currentDb.contractTemplatesByPeriod;
+    if (currentDb.payrollCalculationRulesByPeriod) result.payrollCalculationRulesByPeriod = currentDb.payrollCalculationRulesByPeriod;
   }
 
   return result;

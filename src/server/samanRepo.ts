@@ -235,6 +235,14 @@ interface LocalSamanStore {
     updatedBy: string | null;
     updatedAt: string;
   }>;
+  disabledSanads: Array<{
+    branchId: string;
+    periodId: string | null;
+    sanadCode: string;
+    reason: string | null;
+    disabledBy: string | null;
+    disabledAt: string;
+  }>;
   seq: number;
 }
 
@@ -254,6 +262,7 @@ const localStore: LocalSamanStore = {
   kolGroupMappings: [],
   refMappings: [],
   kolRoleMappings: [],
+  disabledSanads: [],
   seq: 1,
 };
 
@@ -615,6 +624,17 @@ async function ensureBranchSamanSchema(branchPool: Pool, branchKey: string): Pro
       UNIQUE (branch_id, period_id, installation_id, sanad_code)
     );
     CREATE INDEX IF NOT EXISTS idx_saman_raw_sanad_branch_period ON saman_raw_sanad (branch_id, period_id, is_temporary, sanad_code);
+
+    CREATE TABLE IF NOT EXISTS saman_disabled_sanad (
+      branch_id TEXT NOT NULL,
+      period_id TEXT NOT NULL DEFAULT '',
+      sanad_code TEXT NOT NULL,
+      reason TEXT NOT NULL DEFAULT '',
+      disabled_by TEXT NOT NULL DEFAULT '',
+      disabled_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      PRIMARY KEY (branch_id, period_id, sanad_code)
+    );
+    CREATE INDEX IF NOT EXISTS idx_saman_disabled_sanad_branch ON saman_disabled_sanad (branch_id, sanad_code);
 
     CREATE TABLE IF NOT EXISTS saman_raw_radif (
       id BIGSERIAL PRIMARY KEY,
@@ -6751,6 +6771,7 @@ export async function listSamanAccountingDocuments(params: {
   periodId?: string;
   includeAllPeriods?: boolean;
   includeTemporary?: boolean;
+  activeFilter?: 'all' | 'active' | 'disabled';
   refCategory?: SamanRefCategory | 'all';
   balanceStatus?: 'all' | 'balanced' | 'error';
   dateFrom?: string;
@@ -6765,6 +6786,7 @@ export async function listSamanAccountingDocuments(params: {
   const effectivePeriodId =
     params.includeAllPeriods || requestedPeriodId.toLowerCase() === 'all' ? '' : requestedPeriodId;
   const includeTemporary = Boolean(params.includeTemporary);
+  const activeFilter = params.activeFilter || 'all';
   const dateFrom = normalizeJalaliDateString(params.dateFrom);
   const dateTo = normalizeJalaliDateString(params.dateTo);
   const search = normalizeSamanText(params.search || '').toLowerCase();
@@ -6799,6 +6821,7 @@ export async function listSamanAccountingDocuments(params: {
   };
 
   const refRuleMap = await loadSamanRefRuleMap(ctx, ctx.resolvedBranchId);
+  const disabledMap = await loadDisabledSamanSanadMap(ctx, ctx.resolvedBranchId, effectivePeriodId);
   let sanadRows: SanadRec[] = [];
   let radifRows: RadifRec[] = [];
   let rawSanadCountInPeriod = 0;
@@ -6953,12 +6976,17 @@ export async function listSamanAccountingDocuments(params: {
 
     const bal = computeSamanDocumentLinesWithRtype(lineInputs);
 
+    const disabledInfo = disabledMap.get(s.sanadCode);
     allEligibleDocs.push({
       sanadCode: s.sanadCode,
       sanadNumber: s.sanadNumber,
       temporaryRaw: s.temporaryRaw,
       isTemporary: s.isTemporary,
       statusLabelFa: s.isTemporary ? 'موقت' : 'دائم',
+      isDisabled: Boolean(disabledInfo),
+      disabledReason: disabledInfo?.reason || null,
+      disabledBy: disabledInfo?.disabledBy || null,
+      disabledAt: disabledInfo?.disabledAt || null,
       docDateJalali,
       docDateRaw,
       refRaw: displayRef,
@@ -6979,7 +7007,12 @@ export async function listSamanAccountingDocuments(params: {
   const byCategory = emptyRefCategoryCounts();
   let balancedCount = 0;
   let unbalancedCount = 0;
+  let disabledCount = 0;
   for (const d of allEligibleDocs) {
+    if (d.isDisabled) {
+      disabledCount++;
+      continue;
+    }
     byCategory[d.refCategory]++;
     if (d.isBalanced) balancedCount++;
     else unbalancedCount++;
@@ -6991,6 +7024,8 @@ export async function listSamanAccountingDocuments(params: {
 
   const filtered = allEligibleDocs
     .filter((d) => {
+      if (activeFilter === 'active' && d.isDisabled) return false;
+      if (activeFilter === 'disabled' && !d.isDisabled) return false;
       if (params.refCategory && params.refCategory !== 'all' && d.refCategory !== params.refCategory) {
         return false;
       }
@@ -6998,7 +7033,7 @@ export async function listSamanAccountingDocuments(params: {
         return false;
       }
       if (search) {
-        const hay = `${d.sanadCode} ${d.sanadNumber || ''} ${d.refRaw || ''} ${d.refCategoryLabelFa} ${d.docDateJalali || ''}`.toLowerCase();
+        const hay = `${d.sanadCode} ${d.sanadNumber || ''} ${d.refRaw || ''} ${d.refCategoryLabelFa} ${d.docDateJalali || ''} ${d.disabledReason || ''}`.toLowerCase();
         if (!hay.includes(search)) return false;
       }
       return true;
@@ -7013,8 +7048,9 @@ export async function listSamanAccountingDocuments(params: {
       return b.sanadCode.localeCompare(a.sanadCode);
     });
 
-  const totalDebitRial = filtered.reduce((acc, d) => acc + d.totalDebitRial, 0);
-  const totalCreditRial = filtered.reduce((acc, d) => acc + d.totalCreditRial, 0);
+  const totalsPool = activeFilter === 'disabled' ? filtered : filtered.filter((d) => !d.isDisabled);
+  const totalDebitRial = totalsPool.reduce((acc, d) => acc + d.totalDebitRial, 0);
+  const totalCreditRial = totalsPool.reduce((acc, d) => acc + d.totalCreditRial, 0);
 
   const diagnostics: SamanLedgerDocumentsDiagnostics = {
     sourceTable: 'saman_raw_sanad',
@@ -7043,8 +7079,9 @@ export async function listSamanAccountingDocuments(params: {
       totalPages,
     },
     counts: {
-      totalPermanent: allEligibleDocs.length,
+      totalPermanent: allEligibleDocs.length - disabledCount,
       temporaryHiddenCount,
+      disabledCount,
       balancedCount,
       unbalancedCount,
       byCategory,
@@ -7054,6 +7091,106 @@ export async function listSamanAccountingDocuments(params: {
       totalCreditRial,
     },
     diagnostics,
+  };
+}
+
+async function loadDisabledSamanSanadMap(
+  ctx: Awaited<ReturnType<typeof getPrimaryAndBranchPools>>,
+  branchId: string,
+  effectivePeriodId: string
+): Promise<Map<string, { reason: string; disabledBy: string; disabledAt: string }>> {
+  const map = new Map<string, { reason: string; disabledBy: string; disabledAt: string }>();
+  if (ctx.pg && ctx.branchPool) {
+    const res = await ctx.branchPool.query(
+      `SELECT sanad_code, reason, disabled_by, disabled_at
+       FROM saman_disabled_sanad
+       WHERE branch_id = $1 AND ($2 = '' OR period_id = '' OR period_id = $2)`,
+      [branchId, effectivePeriodId]
+    );
+    for (const r of res.rows) {
+      map.set(String(r.sanad_code), {
+        reason: String(r.reason || ''),
+        disabledBy: String(r.disabled_by || ''),
+        disabledAt: r.disabled_at instanceof Date ? r.disabled_at.toISOString() : String(r.disabled_at || ''),
+      });
+    }
+  } else {
+    for (const item of localStore.disabledSanads) {
+      if (item.branchId !== branchId) continue;
+      if (effectivePeriodId && item.periodId && item.periodId !== effectivePeriodId) continue;
+      map.set(item.sanadCode, {
+        reason: item.reason,
+        disabledBy: item.disabledBy,
+        disabledAt: item.disabledAt,
+      });
+    }
+  }
+  return map;
+}
+
+export async function setSamanAccountingDocumentDisabled(params: {
+  branchId: string;
+  periodId?: string;
+  sanadCode: string;
+  disabled: boolean;
+  reason?: string;
+  actorUsername: string;
+}): Promise<{ sanadCode: string; isDisabled: boolean; disabledReason: string | null; disabledBy: string | null; disabledAt: string | null }> {
+  const ctx = await getPrimaryAndBranchPools(params.branchId);
+  const sanadCode = normalizeSamanIdKey(params.sanadCode, 64);
+  if (!sanadCode) {
+    throw new Error('شماره سند الزامی است.');
+  }
+  const periodId = String(params.periodId || '').trim();
+  const reason = String(params.reason || '').trim().slice(0, 300);
+  const actor = String(params.actorUsername || 'system').trim();
+  const nowIso = new Date().toISOString();
+
+  if (ctx.pg && ctx.branchPool) {
+    if (params.disabled) {
+      await ctx.branchPool.query(
+        `INSERT INTO saman_disabled_sanad (branch_id, period_id, sanad_code, reason, disabled_by, disabled_at)
+         VALUES ($1, $2, $3, $4, $5, NOW())
+         ON CONFLICT (branch_id, period_id, sanad_code) DO UPDATE SET
+           reason = EXCLUDED.reason,
+           disabled_by = EXCLUDED.disabled_by,
+           disabled_at = NOW()`,
+        [ctx.resolvedBranchId, periodId, sanadCode, reason, actor]
+      );
+    } else {
+      await ctx.branchPool.query(
+        `DELETE FROM saman_disabled_sanad
+         WHERE branch_id = $1 AND sanad_code = $2 AND ($3 = '' OR period_id = '' OR period_id = $3)`,
+        [ctx.resolvedBranchId, sanadCode, periodId]
+      );
+    }
+  } else {
+    localStore.disabledSanads = localStore.disabledSanads.filter(
+      (x) =>
+        !(
+          x.branchId === ctx.resolvedBranchId &&
+          x.sanadCode === sanadCode &&
+          (!periodId || !x.periodId || x.periodId === periodId)
+        )
+    );
+    if (params.disabled) {
+      localStore.disabledSanads.push({
+        branchId: ctx.resolvedBranchId,
+        periodId,
+        sanadCode,
+        reason,
+        disabledBy: actor,
+        disabledAt: nowIso,
+      });
+    }
+  }
+
+  return {
+    sanadCode,
+    isDisabled: params.disabled,
+    disabledReason: params.disabled ? reason || null : null,
+    disabledBy: params.disabled ? actor : null,
+    disabledAt: params.disabled ? nowIso : null,
   };
 }
 
@@ -7229,6 +7366,8 @@ export async function getSamanAccountingDocumentDetail(params: {
   const bal = computeSamanDocumentLinesWithRtype(lineInputs);
   const firstRow = radifRows.find((r) => r.dateJalali) || radifRows[0];
   const refRuleMap = await loadSamanRefRuleMap(ctx, ctx.resolvedBranchId);
+  const disabledMap = await loadDisabledSamanSanadMap(ctx, ctx.resolvedBranchId, periodId);
+  const disabledInfo = disabledMap.get(sanad.sanadCode);
   const { refInfo, displayRef } = classifySanadRefFields(sanad.ref, sanad.ref2, sanad.ref3, refRuleMap);
 
   return {
@@ -7237,6 +7376,10 @@ export async function getSamanAccountingDocumentDetail(params: {
     temporaryRaw: sanad.temporaryRaw,
     isTemporary: sanad.isTemporary,
     statusLabelFa: sanad.isTemporary ? 'موقت' : 'دائم',
+    isDisabled: Boolean(disabledInfo),
+    disabledReason: disabledInfo?.reason || null,
+    disabledBy: disabledInfo?.disabledBy || null,
+    disabledAt: disabledInfo?.disabledAt || null,
     docDateJalali: firstRow?.dateJalali || null,
     docDateRaw: firstRow?.dateRaw || null,
     refRaw: displayRef,
@@ -8379,6 +8522,7 @@ async function loadPermanentLedgerContext(
 
   const sanadByCode = new Map<string, SanadRaw>();
   const radifBySanad = new Map<string, RadifRaw[]>();
+  const disabledUnifiedMap = await loadDisabledSamanSanadMap(ctx, ctx.resolvedBranchId, effectivePeriodId);
 
   if (ctx.pg && ctx.branchPool) {
     const [sRes, rRes, tRes, mRes, kRes] = await Promise.all([
@@ -8412,6 +8556,7 @@ async function loadPermanentLedgerContext(
 
     for (const s of sRes.rows) {
       const code = String(s.sanad_code);
+      if (disabledUnifiedMap.has(code)) continue;
       sanadByCode.set(code, {
         sanadCode: code,
         sanadNumber: s.sanad_number ? String(s.sanad_number) : null,
@@ -8460,6 +8605,7 @@ async function loadPermanentLedgerContext(
       if (s.branchId !== ctx.resolvedBranchId) continue;
       if (effectivePeriodId && s.periodId !== effectivePeriodId) continue;
       if (s.isTemporary) continue;
+      if (disabledUnifiedMap.has(s.sanadCode)) continue;
       sanadByCode.set(s.sanadCode, {
         sanadCode: s.sanadCode,
         sanadNumber: s.sanadNumber,

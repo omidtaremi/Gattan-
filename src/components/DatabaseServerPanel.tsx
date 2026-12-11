@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { toPersianDigits } from '../utils/persianUtils';
 import { nextSimpleId } from '../utils/simpleId';
+import { useErpFeedback } from './ui/ToastContext';
 import {
   DEFAULT_USER_ROLES,
   SYSTEM_TABS,
@@ -250,6 +251,7 @@ export default function DatabaseServerPanel({
   onRestoreFromSqlServer,
   onDownloadSqlServerScript,
 }: DatabaseServerPanelProps) {
+  const feedback = useErpFeedback();
   const isAdmin = isAdminUser(currentUser);
   const isPgConnected = Boolean(serverStatus?.mode === 'postgres' && serverStatus?.connected);
 
@@ -526,11 +528,11 @@ export default function DatabaseServerPanel({
 
   const handleDeleteBranch = async (b: BranchStatusItem) => {
     if (b.isDefault || b.id === DEFAULT_BRANCH_ID) {
-      alert('شعبه اصلی (پیش‌فرض) قابل حذف نیست.');
+      feedback.warning('شعبه اصلی (پیش‌فرض) قابل حذف نیست.');
       return;
     }
     if (b.id === activeBranchId) {
-      alert('ابتدا به شعبه دیگری وارد شوید و سپس این شعبه را حذف کنید.');
+      feedback.warning('ابتدا به شعبه دیگری وارد شوید و سپس این شعبه را حذف کنید.');
       return;
     }
     if (!window.confirm(`آیا از حذف شعبه «${b.name}» از فهرست شعبه‌ها اطمینان دارید؟`)) {
@@ -542,7 +544,7 @@ export default function DatabaseServerPanel({
       try {
         const res = await deleteAdminBranch(b.id);
         if (!res.ok) {
-          alert(res.error || 'خطا در حذف شعبه');
+          feedback.error(res.error || 'خطا در حذف شعبه');
           return;
         }
         const bRes = await fetchBranches();
@@ -550,6 +552,7 @@ export default function DatabaseServerPanel({
           setBranchList(bRes.branches);
           onBranchesChanged?.(bRes.branches);
         }
+        feedback.success(`شعبه «${b.name}» با موفقیت حذف شد.`);
       } finally {
         setIsBusy(false);
       }
@@ -559,8 +562,9 @@ export default function DatabaseServerPanel({
         const nextLocalBranches = getLocalBranches();
         setBranchList(nextLocalBranches);
         onBranchesChanged?.(nextLocalBranches);
+        feedback.success(`شعبه «${b.name}» با موفقیت حذف شد.`);
       } catch (err: any) {
-        alert(err?.message || 'خطا در حذف شعبه');
+        feedback.error(err?.message || 'خطا در حذف شعبه');
       }
     }
   };
@@ -701,12 +705,12 @@ export default function DatabaseServerPanel({
 
   const handleDeleteRole = async (role: UserRoleDefinition) => {
     if (role.isSystem || role.name === 'مدیر ارشد') {
-      alert('نقش سیستمی «مدیر ارشد» قابل حذف نیست.');
+      feedback.warning('نقش سیستمی «مدیر ارشد» قابل حذف نیست.');
       return;
     }
     const assignedCount = userCountByRole.get(role.name) || 0;
     if (assignedCount > 0) {
-      alert(`این نقش هم‌اکنون به ${toPersianDigits(assignedCount)} کاربر اختصاص دارد. ابتدا نقش کاربران مرتبط را تغییر دهید.`);
+      feedback.warning(`این نقش هم‌اکنون به ${toPersianDigits(assignedCount)} کاربر اختصاص دارد. ابتدا نقش کاربران مرتبط را تغییر دهید.`);
       return;
     }
     if (!window.confirm(`آیا از حذف نقش «${role.name}» اطمینان دارید؟`)) {
@@ -718,10 +722,11 @@ export default function DatabaseServerPanel({
       try {
         const res = await deleteAdminRole(role.id);
         if (!res.ok) {
-          alert(res.error || 'خطا در حذف نقش کاربری');
+          feedback.error(res.error || 'خطا در حذف نقش کاربری');
           return;
         }
         await loadPgAdminData();
+        feedback.success(`نقش «${role.name}» حذف شد.`);
       } finally {
         setIsBusy(false);
       }
@@ -729,6 +734,7 @@ export default function DatabaseServerPanel({
       const nextRoles = getEffectiveLocalRoles(db).filter((r) => r.id !== role.id);
       saveSharedLocalAuth(db.users || [], nextRoles);
       onUpdateDb({ ...db, roles: nextRoles });
+      feedback.success(`نقش «${role.name}» حذف شد.`);
     }
   };
 
@@ -847,7 +853,7 @@ export default function DatabaseServerPanel({
 
   const handleDeleteUser = async (u: User) => {
     if (u.id === currentUser.id || u.username === currentUser.username) {
-      alert('شما نمی‌توانید کاربر جاری خودتان را حذف کنید.');
+      feedback.warning('شما نمی‌توانید کاربر جاری خودتان را حذف کنید.');
       return;
     }
     if (!window.confirm(`آیا از حذف کاربر "${u.fullName || u.username}" اطمینان دارید؟`)) {
@@ -858,10 +864,11 @@ export default function DatabaseServerPanel({
       try {
         const res = await deleteAdminUser(u.id);
         if (!res.ok) {
-          alert(res.error || 'خطا در حذف کاربر');
+          feedback.error(res.error || 'خطا در حذف کاربر');
           return;
         }
         await loadPgAdminData();
+        feedback.success(`کاربر «${u.fullName || u.username}» حذف شد.`);
       } finally {
         setIsBusy(false);
       }
@@ -872,6 +879,7 @@ export default function DatabaseServerPanel({
         ...db,
         users: remaining,
       });
+      feedback.success(`کاربر «${u.fullName || u.username}» حذف شد.`);
     }
   };
 

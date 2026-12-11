@@ -9,11 +9,13 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
+  Ban,
   CheckCircle2,
   Download,
   Eye,
   FileText,
   RefreshCw,
+  RotateCcw,
   Search,
   SlidersHorizontal,
   XCircle,
@@ -24,6 +26,7 @@ import { toPersianDigits } from '../../utils/persianUtils';
 import {
   fetchSamanLedgerDocumentDetail,
   fetchSamanLedgerDocuments,
+  setSamanDocumentDisabledApi,
 } from '../../services/samanService';
 import {
   SAMAN_REF_CATEGORY_META,
@@ -35,6 +38,7 @@ import {
 interface SamanDocumentsReportPanelProps {
   activeBranchId: string;
   activePeriodId: string;
+  canManageDisabled?: boolean;
   onOpenMappingSettings?: () => void;
 }
 
@@ -90,6 +94,7 @@ function downloadCsv(filename: string, headers: string[], rows: Array<Array<stri
 export const SamanDocumentsReportPanel: React.FC<SamanDocumentsReportPanelProps> = ({
   activeBranchId,
   activePeriodId,
+  canManageDisabled = true,
   onOpenMappingSettings,
 }) => {
   const feedback = useErpFeedback();
@@ -102,6 +107,7 @@ export const SamanDocumentsReportPanel: React.FC<SamanDocumentsReportPanelProps>
   const [search, setSearch] = useState('');
   const [includeAllPeriods, setIncludeAllPeriods] = useState(false);
   const [includeTemporary, setIncludeTemporary] = useState(false);
+  const [activeFilter, setActiveFilter] = useState<'all' | 'active' | 'disabled'>('all');
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(100);
 
@@ -109,10 +115,14 @@ export const SamanDocumentsReportPanel: React.FC<SamanDocumentsReportPanelProps>
   const [selectedDoc, setSelectedDoc] = useState<SamanLedgerDocumentDetail | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
 
+  const [toggleTarget, setToggleTarget] = useState<{ sanadCode: string; nextDisabled: boolean } | null>(null);
+  const [toggleReason, setToggleReason] = useState('');
+  const [togglingStatus, setTogglingStatus] = useState(false);
+
   // Reset to page 1 whenever filters or scope change
   useEffect(() => {
     setPage(1);
-  }, [activeBranchId, activePeriodId, includeAllPeriods, includeTemporary, refCategory, balanceStatus, dateFrom, dateTo, search, pageSize]);
+  }, [activeBranchId, activePeriodId, includeAllPeriods, includeTemporary, activeFilter, refCategory, balanceStatus, dateFrom, dateTo, search, pageSize]);
 
   const loadDocuments = useCallback(async () => {
     setLoading(true);
@@ -122,6 +132,7 @@ export const SamanDocumentsReportPanel: React.FC<SamanDocumentsReportPanelProps>
           periodId: activePeriodId,
           includeAllPeriods,
           includeTemporary,
+          activeFilter,
           refCategory,
           balanceStatus,
           dateFrom: dateFrom.trim() || undefined,
@@ -138,7 +149,7 @@ export const SamanDocumentsReportPanel: React.FC<SamanDocumentsReportPanelProps>
     } finally {
       setLoading(false);
     }
-  }, [activeBranchId, activePeriodId, includeAllPeriods, includeTemporary, refCategory, balanceStatus, dateFrom, dateTo, search, page, pageSize, feedback]);
+  }, [activeBranchId, activePeriodId, includeAllPeriods, includeTemporary, activeFilter, refCategory, balanceStatus, dateFrom, dateTo, search, page, pageSize, feedback]);
 
   useEffect(() => {
     void loadDocuments();
@@ -161,6 +172,43 @@ export const SamanDocumentsReportPanel: React.FC<SamanDocumentsReportPanelProps>
       setModalOpen(false);
     } finally {
       setDetailLoading(false);
+    }
+  };
+
+  const handleConfirmToggleDocument = async () => {
+    if (!toggleTarget) return;
+    setTogglingStatus(true);
+    try {
+      await setSamanDocumentDisabledApi({
+        sanadCode: toggleTarget.sanadCode,
+        disabled: toggleTarget.nextDisabled,
+        reason: toggleTarget.nextDisabled ? toggleReason.trim() : '',
+        periodId: activePeriodId,
+        includeAllPeriods,
+        branchId: activeBranchId,
+      });
+      feedback.success(
+        toggleTarget.nextDisabled
+          ? `سند شماره ${toPersianDigits(toggleTarget.sanadCode)} غیرفعال شد و از محاسبات گزارش‌ها کنار گذاشته شد.`
+          : `سند شماره ${toPersianDigits(toggleTarget.sanadCode)} مجدداً فعال شد.`
+      );
+      const changedCode = toggleTarget.sanadCode;
+      setToggleTarget(null);
+      setToggleReason('');
+      await loadDocuments();
+      if (modalOpen && selectedDoc?.sanadCode === changedCode) {
+        const refreshed = await fetchSamanLedgerDocumentDetail(
+          changedCode,
+          activePeriodId,
+          activeBranchId,
+          includeAllPeriods
+        );
+        setSelectedDoc(refreshed);
+      }
+    } catch (err: any) {
+      feedback.error(err?.message || 'خطا در تغییر وضعیت سند.');
+    } finally {
+      setTogglingStatus(false);
     }
   };
 
@@ -203,11 +251,14 @@ export const SamanDocumentsReportPanel: React.FC<SamanDocumentsReportPanelProps>
       <KpiStrip
         items={[
           {
-            label: 'همه اسناد دائم منتقل‌شده',
+            label: 'اسناد دائم فعال',
             value: toPersianDigits(String(counts?.totalPermanent ?? 0)),
-            sublabel: counts?.temporaryHiddenCount
-              ? `${toPersianDigits(String(counts.temporaryHiddenCount))} سند موقت مخفی`
-              : 'فقط اسناد دائم',
+            sublabel: [
+              counts?.disabledCount ? `${toPersianDigits(String(counts.disabledCount))} غیرفعال` : null,
+              counts?.temporaryHiddenCount ? `${toPersianDigits(String(counts.temporaryHiddenCount))} موقت مخفی` : null,
+            ]
+              .filter(Boolean)
+              .join(' · ') || 'فقط اسناد دائم فعال',
             tone: 'info',
           },
           {
@@ -271,6 +322,30 @@ export const SamanDocumentsReportPanel: React.FC<SamanDocumentsReportPanelProps>
               >
                 دائم + موقت
               </button>
+            </div>
+            <div className="inline-flex rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden text-[11px] font-bold">
+              {(
+                [
+                  { id: 'all', label: 'همه' },
+                  { id: 'active', label: 'فعال' },
+                  { id: 'disabled', label: `غیرفعال (${toPersianDigits(String(counts?.disabledCount ?? 0))})` },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setActiveFilter(opt.id)}
+                  className={`px-2.5 py-1.5 transition-colors cursor-pointer ${
+                    activeFilter === opt.id
+                      ? opt.id === 'disabled'
+                        ? 'bg-rose-600 text-white'
+                        : 'bg-emerald-600 text-white'
+                      : 'bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
             </div>
             <div className="inline-flex rounded-xl border border-slate-200 dark:border-slate-700 overflow-hidden text-[11px] font-bold">
               <button
@@ -437,7 +512,7 @@ export const SamanDocumentsReportPanel: React.FC<SamanDocumentsReportPanelProps>
                 <th className="py-2.5 px-3 text-left font-black">جمع بدهکار (ریال)</th>
                 <th className="py-2.5 px-3 text-left font-black">جمع بستانکار (ریال)</th>
                 <th className="py-2.5 px-3 text-center font-black">وضعیت تراز</th>
-                <th className="py-2.5 px-3 text-center font-black">مشاهده</th>
+                <th className="py-2.5 px-3 text-center font-black">عملیات</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
@@ -458,21 +533,36 @@ export const SamanDocumentsReportPanel: React.FC<SamanDocumentsReportPanelProps>
                   <tr
                     key={doc.sanadCode}
                     onClick={() => void handleOpenDocument(doc.sanadCode)}
-                    className="cursor-pointer hover:bg-emerald-50/50 dark:hover:bg-emerald-950/20 transition-colors"
+                    className={`cursor-pointer transition-colors ${
+                      doc.isDisabled
+                        ? 'bg-rose-50/40 dark:bg-rose-950/15 opacity-75 hover:bg-rose-50/70 dark:hover:bg-rose-950/25'
+                        : 'hover:bg-emerald-50/50 dark:hover:bg-emerald-950/20'
+                    }`}
                   >
                     <td className="py-2.5 px-3 font-mono font-black text-slate-900 dark:text-slate-100">
-                      {toPersianDigits(doc.sanadCode)}
+                      <span className={doc.isDisabled ? 'line-through text-rose-700 dark:text-rose-300' : ''}>
+                        {toPersianDigits(doc.sanadCode)}
+                      </span>
                     </td>
                     <td className="py-2.5 px-3">
-                      <span
-                        className={`inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-bold border ${
-                          doc.isTemporary
-                            ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30'
-                            : 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/25'
-                        }`}
-                      >
-                        {doc.statusLabelFa}
-                      </span>
+                      <div className="flex flex-wrap items-center gap-1">
+                        <span
+                          className={`inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-bold border ${
+                            doc.isDisabled
+                              ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/35'
+                              : doc.isTemporary
+                              ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30'
+                              : 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-emerald-500/25'
+                          }`}
+                        >
+                          {doc.isDisabled ? 'غیرفعال' : doc.statusLabelFa}
+                        </span>
+                      </div>
+                      {doc.isDisabled && doc.disabledReason && (
+                        <div className="text-[10px] text-rose-600 dark:text-rose-400 mt-0.5 truncate max-w-[140px]" title={doc.disabledReason}>
+                          {doc.disabledReason}
+                        </div>
+                      )}
                     </td>
                     <td className="py-2.5 px-3 font-mono text-slate-700 dark:text-slate-300">
                       {doc.docDateJalali ? toPersianDigits(doc.docDateJalali) : doc.docDateRaw || '—'}
@@ -514,18 +604,38 @@ export const SamanDocumentsReportPanel: React.FC<SamanDocumentsReportPanelProps>
                         </span>
                       )}
                     </td>
-                    <td className="py-2.5 px-3 text-center">
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void handleOpenDocument(doc.sanadCode);
-                        }}
-                        className="p-1.5 rounded-lg text-slate-500 hover:text-emerald-600 hover:bg-emerald-500/10 cursor-pointer"
-                        title="مشاهده ردیف‌های سند"
-                      >
-                        <Eye className="w-4 h-4" />
-                      </button>
+                    <td className="py-2.5 px-3 text-center whitespace-nowrap">
+                      <div className="inline-flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleOpenDocument(doc.sanadCode);
+                          }}
+                          className="p-1.5 rounded-lg text-slate-500 hover:text-emerald-600 hover:bg-emerald-500/10 cursor-pointer"
+                          title="مشاهده ردیف‌های سند"
+                        >
+                          <Eye className="w-4 h-4" />
+                        </button>
+                        {canManageDisabled && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setToggleReason('');
+                              setToggleTarget({ sanadCode: doc.sanadCode, nextDisabled: !doc.isDisabled });
+                            }}
+                            className={`p-1.5 rounded-lg cursor-pointer ${
+                              doc.isDisabled
+                                ? 'text-emerald-600 hover:bg-emerald-500/10'
+                                : 'text-rose-600 hover:bg-rose-500/10'
+                            }`}
+                            title={doc.isDisabled ? 'فعال‌سازی مجدد سند' : 'غیرفعال کردن سند'}
+                          >
+                            {doc.isDisabled ? <RotateCcw className="w-4 h-4" /> : <Ban className="w-4 h-4" />}
+                          </button>
+                        )}
+                      </div>
                     </td>
                   </tr>
                 ))
@@ -640,8 +750,14 @@ export const SamanDocumentsReportPanel: React.FC<SamanDocumentsReportPanelProps>
               </div>
               <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
                 <div className="text-[10px] text-slate-500">وضعیت سند</div>
-                <div className="font-black mt-0.5 text-emerald-700 dark:text-emerald-300">
-                  {selectedDoc.statusLabelFa}
+                <div
+                  className={`font-black mt-0.5 ${
+                    selectedDoc.isDisabled
+                      ? 'text-rose-700 dark:text-rose-300'
+                      : 'text-emerald-700 dark:text-emerald-300'
+                  }`}
+                >
+                  {selectedDoc.isDisabled ? 'غیرفعال (خارج از گزارش‌ها)' : selectedDoc.statusLabelFa}
                 </div>
               </div>
               <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
@@ -693,6 +809,36 @@ export const SamanDocumentsReportPanel: React.FC<SamanDocumentsReportPanelProps>
                   )}
                 </div>
               </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50">
+              <div className="text-[11px] text-slate-600 dark:text-slate-300">
+                {selectedDoc.isDisabled
+                  ? `این سند غیرفعال است${selectedDoc.disabledBy ? ` (توسط ${selectedDoc.disabledBy})` : ''}${selectedDoc.disabledReason ? ` · علت: ${selectedDoc.disabledReason}` : ''}`
+                  : 'این سند در وضعیت فعال است و در گزارش‌های مالی و قیمت‌گذاری محاسبه می‌شود.'}
+              </div>
+              {canManageDisabled && (
+                <ErpButton
+                  size="sm"
+                  variant={selectedDoc.isDisabled ? 'primary' : 'danger'}
+                  onClick={() => {
+                    setToggleReason(selectedDoc.disabledReason || '');
+                    setToggleTarget({ sanadCode: selectedDoc.sanadCode, nextDisabled: !selectedDoc.isDisabled });
+                  }}
+                >
+                  {selectedDoc.isDisabled ? (
+                    <>
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      فعال‌سازی مجدد سند
+                    </>
+                  ) : (
+                    <>
+                      <Ban className="w-3.5 h-3.5" />
+                      غیرفعال کردن این سند
+                    </>
+                  )}
+                </ErpButton>
+              )}
             </div>
 
             {/* Bottom Lines Table (radif) */}
@@ -778,6 +924,70 @@ export const SamanDocumentsReportPanel: React.FC<SamanDocumentsReportPanelProps>
             </div>
           </div>
         )}
+      </UnifiedModal>
+
+      {/* Deactivate / Reactivate Permanent Document Modal */}
+      <UnifiedModal
+        open={Boolean(toggleTarget)}
+        onClose={() => {
+          if (!togglingStatus) setToggleTarget(null);
+        }}
+        title={
+          toggleTarget?.nextDisabled
+            ? `غیرفعال کردن سند دائم شماره ${toPersianDigits(toggleTarget.sanadCode)}`
+            : `فعال‌سازی مجدد سند شماره ${toPersianDigits(toggleTarget?.sanadCode || '')}`
+        }
+        subtitle={
+          toggleTarget?.nextDisabled
+            ? 'سند غیرفعال‌شده از گزارش‌های مالی و قیمت‌گذاری حذف می‌شود ولی اطلاعات خام آن پاک نمی‌شود و هر زمان قابل بازگشت است.'
+            : 'با فعال‌سازی مجدد، این سند دوباره در گزارش‌های مالی و محاسبات لحاظ خواهد شد.'
+        }
+        icon={toggleTarget?.nextDisabled ? <Ban className="w-5 h-5" /> : <RotateCcw className="w-5 h-5" />}
+        maxWidthClass="max-w-lg"
+        footer={
+          <div className="flex items-center justify-end gap-2">
+            <ErpButton
+              size="sm"
+              variant="secondary"
+              disabled={togglingStatus}
+              onClick={() => setToggleTarget(null)}
+            >
+              انصراف
+            </ErpButton>
+            <ErpButton
+              size="sm"
+              variant={toggleTarget?.nextDisabled ? 'danger' : 'primary'}
+              disabled={togglingStatus}
+              onClick={() => void handleConfirmToggleDocument()}
+            >
+              {togglingStatus
+                ? 'در حال اعمال...'
+                : toggleTarget?.nextDisabled
+                ? 'تایید و غیرفعال کردن سند'
+                : 'تایید و فعال‌سازی مجدد'}
+            </ErpButton>
+          </div>
+        }
+      >
+        <div className="space-y-3 text-xs">
+          {toggleTarget?.nextDisabled && (
+            <div className="space-y-1.5">
+              <label className="block font-bold text-slate-700 dark:text-slate-200">
+                علت غیرفعال کردن سند (اختیاری)
+              </label>
+              <input
+                type="text"
+                value={toggleReason}
+                onChange={(e) => setToggleReason(e.target.value)}
+                placeholder="مثلاً: سند تکراری، اصلاحی یا خارج از گزارش مدیریتی..."
+                className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs text-slate-900 dark:text-slate-100"
+              />
+            </div>
+          )}
+          <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900 text-slate-600 dark:text-slate-300">
+            وضعیت غیرفعال در جدول جداگانه ذخیره می‌شود و با همگام‌سازی‌های بعدی سرویس ویندوزی پاک یا بازنویسی نخواهد شد.
+          </div>
+        </div>
       </UnifiedModal>
     </div>
   );

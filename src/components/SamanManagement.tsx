@@ -44,7 +44,7 @@ import {
 } from 'lucide-react';
 import type { AppDatabase, Period, User } from '../types';
 import type { BranchStatusItem } from '../services/postgresSyncService';
-import { isAdminUser } from '../shared/rbac';
+import { canManageSamanDisabledDocs, isAdminUser } from '../shared/rbac';
 import {
   ModuleHeader,
   ModulePrimaryTabs,
@@ -517,6 +517,7 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
         <SamanDocumentsReportPanel
           activeBranchId={activeBranchId}
           activePeriodId={activePeriodId}
+          canManageDisabled={canManageSamanDisabledDocs(currentUser)}
           onOpenMappingSettings={() => setSubTab('mappings')}
         />
       )}

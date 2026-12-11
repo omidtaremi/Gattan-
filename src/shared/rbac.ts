@@ -43,6 +43,7 @@ export const SYSTEM_TABS: SystemTabDefinition[] = [
       { id: 'categories', label: 'دسته‌بندی مواد اولیه' },
       { id: 'units', label: 'واحدهای سنجش' },
       { id: 'purchases', label: 'فاکتور خرید کالا' },
+      { id: 'kardex_ops', label: 'موجودی، کارتکس و ورود/خروج' },
       { id: 'inventory', label: 'انبارگردانی و شمارش' },
       { id: 'warehouses', label: 'مدیریت انبارها' },
     ],
@@ -168,6 +169,7 @@ export const SYSTEM_TABS: SystemTabDefinition[] = [
       { id: 'approve', label: 'تأیید، قطعی‌سازی و برگشت اسناد (Checker)' },
       { id: 'reports', label: 'دفتر روزنامه، دفترکل، تراز و صورت‌های مالی' },
       { id: 'mapping', label: 'ماتریس نگاشت داده، منبع مرجع و نگاشت خارجی' },
+      { id: 'inventory_waste_cogs', label: 'FIFO، ضایعات و بهای تمام‌شده' },
       { id: 'numbering', label: 'تنظیمات شماره‌گذاری اسناد' },
       { id: 'period_close', label: 'برش تاریخی، افتتاحیه و بستن دوره' },
     ],
@@ -203,6 +205,7 @@ export const SYSTEM_TABS: SystemTabDefinition[] = [
     label: 'مدیریت سرویس صندوق سپیدار',
     subTabs: [
       { id: 'daily_dashboard', label: 'داشبورد روزانه فروش و صندوق' },
+      { id: 'daily_reconcile', label: 'ثبت و تأیید مغایرت روزانه صندوق' },
       { id: 'connection', label: 'تنظیم اتصال و وضعیت سرویس' },
       { id: 'master_queue', label: 'اطلاعات پایه و صف بررسی' },
       { id: 'sales_docs', label: 'اسناد فروش دریافت‌شده' },
@@ -221,6 +224,7 @@ export const SYSTEM_TABS: SystemTabDefinition[] = [
     subTabs: [
       { id: 'overview', label: 'وضعیت اتصال و کنترل سرویس' },
       { id: 'documents', label: 'گزارش اسناد حسابداری' },
+      { id: 'manage_disabled_docs', label: 'غیرفعال‌سازی و فعال‌سازی اسناد دائم' },
       { id: 'account_tree', label: 'درخت سرفصل‌های سامان' },
       { id: 'personel', label: 'گزارش پرسنل سامان' },
       { id: 'matching', label: 'صف تطبیق کالا، محصول و تأمین‌کننده' },
@@ -234,6 +238,13 @@ export const SYSTEM_TABS: SystemTabDefinition[] = [
   {
     id: 'cloud_sync',
     label: 'دیتابیس، کاربران و سرور (PostgreSQL)',
+    subTabs: [
+      { id: 'server_backups', label: 'پشتیبان‌گیری و بازیابی سرور' },
+      { id: 'excel_backup', label: 'پشتیبان‌گیری و بازیابی اکسل' },
+      { id: 'users_roles', label: 'مدیریت کاربران و نقش‌ها' },
+      { id: 'branches', label: 'مدیریت شعب' },
+      { id: 'db_settings', label: 'تنظیمات پایگاه داده و همگام‌سازی' },
+    ],
   },
 ];
 
@@ -257,8 +268,51 @@ export const DEFAULT_USER_ROLES: UserRoleDefinition[] = [
   {
     id: 'role-accountant',
     name: 'حسابدار',
-    description: 'مدیریت اسناد مالی، حسابداری و دفترکل، فروش، بهای تمام شده، خزانه، حقوق و هزینه‌ها',
-    permissions: ['items', 'suppliers', 'customers', 'sales', 'cogs', 'procurement', 'treasury', 'payroll', 'expenses', 'accounting'],
+    description: 'مدیریت اسناد مالی، حسابداری و دفترکل، فروش، بهای تمام شده، خزانه، حقوق، هزینه‌ها و گزارش‌های سپیدار/سامان',
+    permissions: [
+      'items',
+      'suppliers',
+      'customers',
+      'sales',
+      'cogs',
+      'procurement',
+      'treasury',
+      'payroll',
+      'expenses',
+      'accounting',
+      'sepidar_pos:daily_dashboard',
+      'sepidar_pos:daily_reconcile',
+      'sepidar_pos:monthly_report',
+      'saman_accounting:documents',
+      'saman_accounting:account_tree',
+    ],
+    isSystem: false,
+  },
+  {
+    id: 'role-sepidar-treasury',
+    name: 'مسئول خزانه و سپیدار',
+    description: 'مدیریت خزانه، مغایرت‌گیری روزانه صندوق سپیدار، تطبیق اسناد فروش و تحویل شیفت‌ها',
+    permissions: [
+      'treasury',
+      'sepidar_pos',
+      'pos:shifts',
+      'pos:reports',
+      'sales:records',
+      'sales:analysis',
+    ],
+    isSystem: false,
+  },
+  {
+    id: 'role-cashier',
+    name: 'صندوقدار / فروش سریع',
+    description: 'ثبت فروش سریع (POS)، تحویل شیفت، مشتریان و ثبت مغایرت روزانه صندوق',
+    permissions: [
+      'pos',
+      'customers:list',
+      'customers:orders',
+      'sepidar_pos:daily_dashboard',
+      'sepidar_pos:daily_reconcile',
+    ],
     isSystem: false,
   },
   {
@@ -356,6 +410,13 @@ export function canAccessTab(user: AuthUserLike | null | undefined, tabId: Syste
  * Checks whether a user has access to a specific sub-menu within a module.
  * Backward compatible: bare module permission ('procurement') grants access to ALL sub-menus.
  */
+const SEPIDAR_GROUP_SUBTABS: Record<string, string[]> = {
+  dashboard: ['daily_dashboard', 'daily_reconcile', 'monthly_report'],
+  documents: ['sales_docs', 'purchase_docs', 'treasury_docs'],
+  reconcile: ['master_reconcile', 'master_queue', 'document_transfer'],
+  settings: ['connection', 'operations_logs', 'transfer_history'],
+};
+
 export function canAccessSubTab(
   user: AuthUserLike | null | undefined,
   tabId: SystemTabId,
@@ -365,7 +426,14 @@ export function canAccessSubTab(
   if (isAdminUser(user)) return true;
   const perms = normalizePermissions(user.permissions);
   if (perms.includes(tabId)) return true;
-  return perms.includes(`${tabId}:${subTabId}`);
+  if (perms.includes(`${tabId}:${subTabId}`)) return true;
+  if (tabId === 'sepidar_pos' && SEPIDAR_GROUP_SUBTABS[subTabId]) {
+    return SEPIDAR_GROUP_SUBTABS[subTabId].some((st) => perms.includes(`sepidar_pos:${st}`));
+  }
+  if (tabId === 'sepidar_pos' && subTabId === 'daily_dashboard' && perms.includes('sepidar_pos:daily_reconcile')) {
+    return true;
+  }
+  return false;
 }
 
 export function getAllowedSubTabIds(
@@ -544,11 +612,14 @@ export const COLLECTION_WRITE_PERMISSIONS: Record<string, string[]> = {
   customerCategories: ['customers', 'sales', 'treasury', 'online_store'],
   customers: ['customers', 'sales', 'treasury', 'online_store'],
 
-  // Sales & Barcode
+  // Sales, POS & Barcode
   salesPeriods: ['sales', 'cogs'],
-  productSales: ['sales', 'cogs'],
-  salesTransactions: ['sales', 'treasury'],
+  productSales: ['sales', 'cogs', 'pos'],
+  salesTransactions: ['sales', 'treasury', 'pos'],
+  posInvoices: ['pos', 'sales', 'treasury'],
+  posCashShifts: ['pos', 'treasury'],
   barcodeSettings: ['sales', 'items', 'dibal_scale', 'production_planning'],
+  barcodeSettingsByPeriod: ['sales', 'items', 'dibal_scale', 'production_planning'],
 
   // Products, COGS & Formulas
   productCategories: ['cogs', 'items', 'sales', 'production_planning'],
@@ -562,31 +633,40 @@ export const COLLECTION_WRITE_PERMISSIONS: Record<string, string[]> = {
   // Production Planning
   dailyProductionSegments: ['production_planning', 'cogs'],
   productionPlanningSettings: ['production_planning'],
+  productionPlanningSettingsByPeriod: ['production_planning'],
   productionPlanningOrders: ['production_planning'],
   dailyDepartmentOrders: ['production_planning'],
   endOfDaySurplusRecords: ['production_planning', 'sales'],
-  customerProductionOrders: ['customers', 'production_planning', 'sales', 'online_store'],
-  customerOrderPurposes: ['customers', 'production_planning', 'sales', 'online_store'],
+  customerProductionOrders: ['customers', 'production_planning', 'sales', 'online_store', 'pos'],
+  customerOrderPurposes: ['customers', 'production_planning', 'sales', 'online_store', 'pos'],
 
   // Public Digital Menu (QR)
   digitalMenu: ['digital_menu', 'sales', 'cogs', 'online_store'],
+  digitalMenuByPeriod: ['digital_menu', 'sales', 'cogs', 'online_store'],
 
   // Procurement
   procurementOrders: ['procurement', 'items'],
 
   // Treasury
   bankAccounts: ['treasury', 'payroll'],
-  cashDrawers: ['treasury', 'sales'],
-  posTerminals: ['treasury', 'sales', 'online_store'],
-  cashiers: ['treasury', 'sales'],
+  cashDrawers: ['treasury', 'sales', 'pos'],
+  posTerminals: ['treasury', 'sales', 'online_store', 'pos'],
+  cashiers: ['treasury', 'sales', 'pos'],
   chequeBooks: ['treasury'],
   chequeLeaves: ['treasury'],
-  treasuryReceipts: ['treasury', 'online_store'],
+  treasuryReceipts: ['treasury', 'online_store', 'pos'],
   treasuryPayments: ['treasury'],
   barterTransactions: ['treasury'],
   counterpartySettlements: ['treasury'],
-  cashierShiftCloseouts: ['treasury', 'sales'],
+  cashierShiftCloseouts: ['treasury', 'sales', 'pos'],
   customBanks: ['treasury', 'suppliers', 'customers', 'payroll'],
+
+  // Accounting & Inventory movements
+  accountingAccounts: ['accounting'],
+  accountingVouchers: ['accounting', 'expenses', 'treasury'],
+  expenseVouchers: ['expenses', 'accounting'],
+  stockMovements: ['items', 'accounting', 'production_planning'],
+  stockTransfers: ['items', 'accounting'],
 
   // Payroll, HR & Attendance
   personnel: ['payroll', 'expenses', 'cogs'],
@@ -605,6 +685,7 @@ export const COLLECTION_WRITE_PERMISSIONS: Record<string, string[]> = {
   monthlyWorkdaySettings: ['payroll'],
   payrollSettings: ['payroll'],
   payrollCalculationRules: ['payroll'],
+  payrollCalculationRulesByPeriod: ['payroll'],
   officialHolidays: ['payroll'],
   contractTemplateText: ['payroll'],
   contractIntroText: ['payroll'],
@@ -614,13 +695,16 @@ export const COLLECTION_WRITE_PERMISSIONS: Record<string, string[]> = {
   contractRestText: ['payroll'],
   contractHolidayText: ['payroll'],
   contractPersonnelText: ['payroll'],
+  contractTemplatesByPeriod: ['payroll'],
   taxExemptions: ['payroll'],
   taxBrackets: ['payroll'],
   taxableSalaryItems: ['payroll'],
   personnelSettlements: ['payroll', 'treasury'],
   personnelCapabilities: ['payroll', 'production_planning'],
+  personnelCapabilitiesByPeriod: ['payroll', 'production_planning'],
   attendanceDeviceConfig: ['payroll'],
   approvedMismatches: ['payroll'],
+  approvedMismatchesByPeriod: ['payroll'],
   payrollManualOverrides: ['payroll'],
 
   // Dibal Scale
@@ -706,6 +790,21 @@ export function canApproveExpenseVouchers(user: AuthUserLike | null | undefined)
     canAccessSubTabOrModule(user, 'accounting', 'approve')
   );
 }
+
+export function canReconcileSepidarDaily(user: AuthUserLike | null | undefined): boolean {
+  return (
+    isAdminUser(user) ||
+    canAccessSubTabOrModule(user, 'sepidar_pos', 'daily_reconcile')
+  );
+}
+
+export function canManageSamanDisabledDocs(user: AuthUserLike | null | undefined): boolean {
+  return (
+    isAdminUser(user) ||
+    canAccessSubTabOrModule(user, 'saman_accounting', 'manage_disabled_docs')
+  );
+}
+
 
 
 

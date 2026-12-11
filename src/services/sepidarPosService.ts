@@ -524,3 +524,50 @@ export async function saveSepidarDailyCashEntryApi(params: {
   });
 }
 
+export async function saveSepidarDailyReconciliationApi(params: {
+  entryDate: string;
+  posActuals: Record<string, { actualAmountRial: number | null; notes?: string } | number | null>;
+  bankTransferActualRial?: number | null;
+  cashEntries?: Array<{
+    cashSourceId: string;
+    handedOverRial: number;
+    actualCountRial: number | null;
+    notes?: string;
+  }>;
+  notes?: string;
+  filterCashId?: string;
+  branchId?: string;
+}): Promise<{ ok: true; report: SepidarDailyDashboardReport }> {
+  return sepidarFetch('/api/sepidar/daily-dashboard/reconciliation', {
+    method: 'PUT',
+    body: {
+      entryDate: params.entryDate,
+      posActuals: params.posActuals,
+      bankTransferActualRial: params.bankTransferActualRial,
+      cashEntries: params.cashEntries,
+      notes: params.notes,
+      filterCashId: params.filterCashId,
+    },
+    branchId: params.branchId,
+  });
+}
+
+export async function setSepidarDailyReconciliationLockApi(params: {
+  entryDate: string;
+  locked: boolean;
+  lockNotes?: string;
+  filterCashId?: string;
+  branchId?: string;
+}): Promise<{ ok: true; report: SepidarDailyDashboardReport }> {
+  return sepidarFetch('/api/sepidar/daily-dashboard/reconciliation/lock', {
+    method: 'POST',
+    body: {
+      entryDate: params.entryDate,
+      locked: params.locked,
+      lockNotes: params.lockNotes,
+      filterCashId: params.filterCashId,
+    },
+    branchId: params.branchId,
+  });
+}
+

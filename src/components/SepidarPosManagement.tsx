@@ -100,6 +100,7 @@ import { SepidarAgentsAndSettingsView } from './sepidar/SepidarAgentsAndSettings
 import { SepidarDailyDashboardView } from './sepidar/SepidarDailyDashboardView';
 import { SepidarMonthlyReconciliationView } from './sepidar/SepidarMonthlyReconciliationView';
 import { SepidarGlReadinessPanel } from './sepidar/SepidarGlReadinessPanel';
+import { canAccessSubTab } from '../shared/rbac';
 
 type SepidarSubTab =
   | 'daily_dashboard'
@@ -1362,7 +1363,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
     ];
   }, [overview]);
 
-  const subTabsForActiveGroup: TabOption<SepidarSubTab>[] = useMemo(() => {
+  const allSubTabsByGroup: Record<SepidarPrimaryGroup, TabOption<SepidarSubTab>[]> = useMemo(() => {
     const c = overview?.countsByEntity || {};
     const masterPending = SEPIDAR_MASTER_ENTITY_TYPES.reduce(
       (sum, et) => sum + (c[et]?.pending || 0) + (c[et]?.needsReview || 0),
@@ -1374,14 +1375,12 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
       (c.receipt?.pending || 0) +
       (c.payment?.pending || 0);
 
-    if (activePrimaryGroup === 'dashboard') {
-      return [
+    const groups: Record<SepidarPrimaryGroup, TabOption<SepidarSubTab>[]> = {
+      dashboard: [
         { id: 'daily_dashboard', label: 'داشبورد روزانه فروش و صندوق', icon: LayoutDashboard },
         { id: 'monthly_report', label: 'گزارش ماهانه تطبیق فروش', icon: BarChart3 },
-      ];
-    }
-    if (activePrimaryGroup === 'documents') {
-      return [
+      ],
+      documents: [
         { id: 'sales_docs', label: 'اسناد فروش', icon: ShoppingCart, count: c.sale_invoice?.total },
         { id: 'purchase_docs', label: 'اسناد خرید', icon: ShoppingBag, count: c.purchase_invoice?.total },
         {
@@ -1390,10 +1389,8 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
           icon: Wallet,
           count: (c.receipt?.total || 0) + (c.payment?.total || 0),
         },
-      ];
-    }
-    if (activePrimaryGroup === 'reconcile') {
-      return [
+      ],
+      reconcile: [
         {
           id: 'master_reconcile',
           label: 'تطبیق و نگاشت اطلاعات پایه',
@@ -1402,19 +1399,45 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
         },
         { id: 'master_queue', label: 'صف بررسی اطلاعات پایه', icon: Package, count: masterPending },
         { id: 'document_transfer', label: 'تأیید و انتقال اسناد به ERP', icon: FileCheck2, count: docPending },
-      ];
+      ],
+      settings: [
+        { id: 'connection', label: 'اتصال و وضعیت سرویس ویندوزی', icon: Server, count: overview?.agents.length },
+        {
+          id: 'operations_logs',
+          label: 'عملیات و خطاها',
+          icon: AlertTriangle,
+          count: overview?.unresolvedErrorsCount,
+        },
+        { id: 'transfer_history', label: 'سابقه تأییدها و انتقال', icon: History },
+      ],
+    };
+
+    if (!currentUser) return groups;
+    const filtered: Record<SepidarPrimaryGroup, TabOption<SepidarSubTab>[]> = {
+      dashboard: groups.dashboard.filter((t) => canAccessSubTab(currentUser, 'sepidar_pos', t.id)),
+      documents: groups.documents.filter((t) => canAccessSubTab(currentUser, 'sepidar_pos', t.id)),
+      reconcile: groups.reconcile.filter((t) => canAccessSubTab(currentUser, 'sepidar_pos', t.id)),
+      settings: groups.settings.filter((t) => canAccessSubTab(currentUser, 'sepidar_pos', t.id)),
+    };
+    return filtered;
+  }, [overview, currentUser]);
+
+  const subTabsForActiveGroup: TabOption<SepidarSubTab>[] = useMemo(() => {
+    return allSubTabsByGroup[activePrimaryGroup] || [];
+  }, [allSubTabsByGroup, activePrimaryGroup]);
+
+  useEffect(() => {
+    if (!currentUser) return;
+    if (canAccessSubTab(currentUser, 'sepidar_pos', activeTab)) return;
+    const firstAllowed =
+      allSubTabsByGroup.dashboard[0]?.id ||
+      allSubTabsByGroup.documents[0]?.id ||
+      allSubTabsByGroup.reconcile[0]?.id ||
+      allSubTabsByGroup.settings[0]?.id;
+    if (firstAllowed && firstAllowed !== activeTab) {
+      setActiveTab(firstAllowed);
     }
-    return [
-      { id: 'connection', label: 'اتصال و وضعیت سرویس ویندوزی', icon: Server, count: overview?.agents.length },
-      {
-        id: 'operations_logs',
-        label: 'عملیات و خطاها',
-        icon: AlertTriangle,
-        count: overview?.unresolvedErrorsCount,
-      },
-      { id: 'transfer_history', label: 'سابقه تأییدها و انتقال', icon: History },
-    ];
-  }, [overview, activePrimaryGroup]);
+  }, [currentUser, activeTab, allSubTabsByGroup]);
 
   const activeBranchName =
     overview?.branchName || branches.find((b) => b.id === activeBranchId)?.name || activeBranchId;
@@ -1520,7 +1543,8 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
           activeTab={activePrimaryGroup}
           onChange={(group) => {
             if (group !== activePrimaryGroup) {
-              setActiveTab(GROUP_DEFAULT_SUBTAB[group]);
+              const firstInGroup = allSubTabsByGroup[group]?.[0]?.id || GROUP_DEFAULT_SUBTAB[group];
+              setActiveTab(firstInGroup);
             }
           }}
         />

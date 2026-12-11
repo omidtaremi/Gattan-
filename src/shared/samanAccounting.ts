@@ -1355,6 +1355,10 @@ export interface SamanLedgerDocumentSummary {
   temporaryRaw: string | null;
   isTemporary: boolean;
   statusLabelFa: 'دائم' | 'موقت';
+  isDisabled?: boolean;
+  disabledReason?: string | null;
+  disabledBy?: string | null;
+  disabledAt?: string | null;
   docDateJalali: string | null;
   docDateRaw: string | null;
   refRaw: string | null;
@@ -1401,6 +1405,7 @@ export interface SamanLedgerDocumentsReportResponse {
   counts: {
     totalPermanent: number;
     temporaryHiddenCount: number;
+    disabledCount?: number;
     balancedCount: number;
     unbalancedCount: number;
     byCategory: Record<SamanRefCategory, number>;

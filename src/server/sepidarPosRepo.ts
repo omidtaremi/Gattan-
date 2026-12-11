@@ -63,6 +63,9 @@ import {
   type SepidarDailyControlCheckRecord,
   type SepidarDailyCreditDebtor,
   type SepidarDailyDashboardReport,
+  type SepidarDailyPosActualEntry,
+  type SepidarDailyReconciliationHistoryItem,
+  type SepidarDailyReconciliationSummary,
   type SepidarDailyDrilldownDoc,
   type SepidarDailyHealthStatus,
   type SepidarDailyPosDeviceBreakdown,
@@ -433,6 +436,24 @@ CREATE TABLE IF NOT EXISTS sepidar_daily_cash_entries (
   PRIMARY KEY (branch_id, cash_source_id, entry_date)
 );
 CREATE INDEX IF NOT EXISTS idx_sepidar_daily_cash_entries_branch_date ON sepidar_daily_cash_entries (branch_id, entry_date DESC);
+CREATE TABLE IF NOT EXISTS sepidar_daily_reconciliations (
+  branch_id TEXT NOT NULL,
+  entry_date TEXT NOT NULL,
+  pos_actuals_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+  bank_actual_rial BIGINT,
+  notes TEXT NOT NULL DEFAULT '',
+  is_locked BOOLEAN NOT NULL DEFAULT FALSE,
+  locked_by TEXT,
+  locked_by_name TEXT,
+  locked_at TIMESTAMPTZ,
+  lock_notes TEXT NOT NULL DEFAULT '',
+  updated_by TEXT NOT NULL DEFAULT '',
+  updated_by_name TEXT NOT NULL DEFAULT '',
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  history_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  PRIMARY KEY (branch_id, entry_date)
+);
+CREATE INDEX IF NOT EXISTS idx_sepidar_daily_reconciliations_branch_date ON sepidar_daily_reconciliations (branch_id, entry_date DESC);
 `;
 
 async function ensureSepidarTables(pool: Pool, key: string): Promise<void> {
@@ -4557,8 +4578,8 @@ export async function getSepidarDailyDashboard(params: {
   const targetJalali = extractJalaliDateInfo(targetDate).jalaliDate || targetDate;
   const selectedCashId = String(params.cashId || 'all').trim() || 'all';
 
-  // Fetch metadata, agents, status mappings, settings, and target-day documents in parallel
-  const [agentsRes, errCountRes, mappingsRes, mastersRes, cashSettingsRes, dayDocsRes, allEntriesRes] =
+  // Fetch metadata, agents, status mappings, settings, target-day documents, and daily reconciliation in parallel
+  const [agentsRes, errCountRes, mappingsRes, mastersRes, cashSettingsRes, dayDocsRes, allEntriesRes, reconRes] =
     await Promise.all([
       primaryPool.query(
         `SELECT * FROM sepidar_agents WHERE branch_id = $1 AND status <> 'revoked' ORDER BY created_at DESC`,
@@ -4588,6 +4609,12 @@ export async function getSepidarDailyDashboard(params: {
         `SELECT * FROM sepidar_daily_cash_entries
          WHERE branch_id = $1 AND entry_date <= $2
          ORDER BY entry_date ASC`,
+        [branch.id, targetDate]
+      ),
+      branchPool.query(
+        `SELECT * FROM sepidar_daily_reconciliations
+         WHERE branch_id = $1 AND entry_date = $2
+         LIMIT 1`,
         [branch.id, targetDate]
       ),
     ]);
@@ -6125,6 +6152,184 @@ export async function getSepidarDailyDashboard(params: {
   }
 
   // ==========================================================================
+  // 7B) DAILY RECONCILIATION SUMMARY (POS TERMINALS + BANK + CASH BOXES) & CONTROL #7
+  // ==========================================================================
+  const reconRow = reconRes.rows[0] || null;
+  const savedPosActualsRaw =
+    reconRow?.pos_actuals_json && typeof reconRow.pos_actuals_json === 'object'
+      ? (reconRow.pos_actuals_json as Record<string, any>)
+      : {};
+  const savedBankActualRial =
+    reconRow?.bank_actual_rial !== null && reconRow?.bank_actual_rial !== undefined
+      ? Number(reconRow.bank_actual_rial)
+      : null;
+
+  const posByIdMap = new Map(posByDevice.map((d) => [d.posSourceId, d]));
+  const allPosIds = new Set<string>([
+    ...posByDevice.map((d) => d.posSourceId),
+    ...posLookup.keys(),
+    ...Object.keys(savedPosActualsRaw),
+  ]);
+
+  const posEntries: SepidarDailyPosActualEntry[] = Array.from(allPosIds)
+    .map((pid) => {
+      const dev = posByIdMap.get(pid);
+      const lookup = posLookup.get(pid);
+      const saved = savedPosActualsRaw[pid];
+      const rawVal =
+        saved && typeof saved === 'object' ? saved.actualAmountRial : saved;
+      const actualAmountRial =
+        rawVal !== null && rawVal !== undefined && rawVal !== '' && Number.isFinite(Number(rawVal))
+          ? toRialInteger(rawVal)
+          : null;
+      const entryNotes = saved && typeof saved === 'object' ? String(saved.notes || '') : '';
+      const systemAmountRial = dev?.amountRial || 0;
+      const varianceRial = actualAmountRial !== null ? actualAmountRial - systemAmountRial : null;
+      return {
+        posSourceId: pid,
+        posTitle: dev?.title || lookup?.title || `کارت‌خوان #${pid}`,
+        terminalNumber: dev?.terminalNumber || lookup?.terminalNumber || null,
+        systemAmountRial,
+        actualAmountRial,
+        varianceRial,
+        notes: entryNotes,
+      };
+    })
+    .sort((a, b) => b.systemAmountRial - a.systemAmountRial || a.posTitle.localeCompare(b.posTitle, 'fa'));
+
+  const enteredPosEntries = posEntries.filter((e) => e.actualAmountRial !== null);
+  const posSystemTotalRial = posEntries.reduce((s, e) => s + e.systemAmountRial, 0);
+  const posActualTotalRial =
+    enteredPosEntries.length > 0
+      ? enteredPosEntries.reduce((s, e) => s + (e.actualAmountRial || 0), 0)
+      : null;
+  const posVarianceTotalRial =
+    enteredPosEntries.length > 0
+      ? enteredPosEntries.reduce((s, e) => s + (e.varianceRial || 0), 0)
+      : null;
+
+  const bankTransferVarianceRial =
+    savedBankActualRial !== null ? savedBankActualRial - bankTransferRial : null;
+
+  const enteredCashBoxes = cashBoxes.filter((cb) => cb.actualCountRial !== null);
+  const cashExpectedTotalRial = cashBoxes.reduce((s, cb) => s + cb.computedClosingRial, 0);
+  const cashActualTotalRial =
+    enteredCashBoxes.length > 0
+      ? enteredCashBoxes.reduce((s, cb) => s + (cb.actualCountRial || 0), 0)
+      : null;
+  const cashVarianceTotalRial =
+    enteredCashBoxes.length > 0
+      ? enteredCashBoxes.reduce((s, cb) => s + (cb.countVarianceRial || 0), 0)
+      : null;
+
+  const hasAnyActual =
+    enteredPosEntries.length > 0 || enteredCashBoxes.length > 0 || savedBankActualRial !== null;
+  const totalExpectedRial = posSystemTotalRial + bankTransferRial + cashExpectedTotalRial;
+  const totalActualRial = hasAnyActual
+    ? (posActualTotalRial || 0) + (savedBankActualRial || 0) + (cashActualTotalRial || 0)
+    : null;
+  const totalVarianceRial = hasAnyActual
+    ? (posVarianceTotalRial || 0) + (bankTransferVarianceRial || 0) + (cashVarianceTotalRial || 0)
+    : null;
+
+  const reconciliation: SepidarDailyReconciliationSummary = {
+    entryDate: targetDate,
+    isLocked: Boolean(reconRow?.is_locked),
+    lockedBy: reconRow?.locked_by ? String(reconRow.locked_by) : null,
+    lockedByName: reconRow?.locked_by_name ? String(reconRow.locked_by_name) : null,
+    lockedAt:
+      reconRow?.locked_at instanceof Date
+        ? reconRow.locked_at.toISOString()
+        : reconRow?.locked_at
+        ? String(reconRow.locked_at)
+        : null,
+    lockNotes: String(reconRow?.lock_notes || ''),
+    posEntries,
+    bankTransferSystemRial: bankTransferRial,
+    bankTransferActualRial: savedBankActualRial,
+    bankTransferVarianceRial,
+    posSystemTotalRial,
+    posActualTotalRial,
+    posVarianceTotalRial,
+    cashExpectedTotalRial,
+    cashActualTotalRial,
+    cashVarianceTotalRial,
+    totalExpectedRial,
+    totalActualRial,
+    totalVarianceRial,
+    enteredPosCount: enteredPosEntries.length,
+    totalPosCount: posEntries.length,
+    enteredCashCount: enteredCashBoxes.length,
+    totalCashCount: cashBoxes.length,
+    notes: String(reconRow?.notes || ''),
+    updatedBy: reconRow?.updated_by ? String(reconRow.updated_by) : null,
+    updatedByName: reconRow?.updated_by_name ? String(reconRow.updated_by_name) : null,
+    updatedAt:
+      reconRow?.updated_at instanceof Date
+        ? reconRow.updated_at.toISOString()
+        : reconRow?.updated_at
+        ? String(reconRow.updated_at)
+        : null,
+    history: Array.isArray(reconRow?.history_json) ? reconRow.history_json : [],
+  };
+
+  // Control 7: مغایرت مبلغ واقعی دستگاه‌های پوز و واریز بانکی با مبالغ ثبت‌شده در سپیدار
+  {
+    const badPosRows: SepidarDailyControlCheckRecord[] = [];
+    let absDiffSum = 0;
+    for (const pe of enteredPosEntries) {
+      if (pe.varianceRial && pe.varianceRial !== 0) {
+        absDiffSum += Math.abs(pe.varianceRial);
+        badPosRows.push({
+          sourceId: pe.posSourceId,
+          label: pe.terminalNumber ? `${pe.posTitle} (${pe.terminalNumber})` : pe.posTitle,
+          expectedRial: pe.systemAmountRial,
+          actualRial: pe.actualAmountRial,
+          diffRial: pe.varianceRial,
+          reason:
+            pe.varianceRial < 0
+              ? `کسری دستگاه کارت‌خوان به مبلغ ${Math.abs(pe.varianceRial).toLocaleString('fa-IR')} ریال نسبت به سپیدار.`
+              : `اضافه دستگاه کارت‌خوان به مبلغ ${pe.varianceRial.toLocaleString('fa-IR')} ریال نسبت به سپیدار.`,
+        });
+      }
+    }
+    if (bankTransferVarianceRial !== null && bankTransferVarianceRial !== 0) {
+      absDiffSum += Math.abs(bankTransferVarianceRial);
+      badPosRows.push({
+        sourceId: 'bank_transfer',
+        label: 'واریز بانکی / کارت‌به‌کارت',
+        expectedRial: bankTransferRial,
+        actualRial: savedBankActualRial,
+        diffRial: bankTransferVarianceRial,
+        reason:
+          bankTransferVarianceRial < 0
+            ? `کسری واریز بانکی به مبلغ ${Math.abs(bankTransferVarianceRial).toLocaleString('fa-IR')} ریال نسبت به سپیدار.`
+            : `اضافه واریز بانکی به مبلغ ${bankTransferVarianceRial.toLocaleString('fa-IR')} ریال نسبت به سپیدار.`,
+      });
+    }
+
+    const anyEntered = enteredPosEntries.length > 0 || savedBankActualRial !== null;
+    controlChecks.push({
+      id: 'pos_actual_vs_system',
+      title: '۷. مغایرت مبلغ واقعی دستگاه‌های پوز و واریز بانکی با سپیدار',
+      status: !anyEntered ? 'not_checkable' : badPosRows.length > 0 ? 'discrepancy' : 'ok',
+      discrepancyCount: badPosRows.length,
+      discrepancyAmountRial: !anyEntered ? null : badPosRows.length > 0 ? absDiffSum : 0,
+      summary: !anyEntered
+        ? 'مبلغ واقعی تسویه دستگاه‌های کارت‌خوان هنوز در پنل مغایرت‌گیری روزانه ثبت نشده است.'
+        : badPosRows.length > 0
+        ? `${badPosRows.length.toLocaleString('fa-IR')} مورد اختلاف بین مبلغ واقعی پوز/بانک و ثبت سپیدار وجود دارد.`
+        : `مبلغ واقعی ${enteredPosEntries.length.toLocaleString('fa-IR')} دستگاه پوز${savedBankActualRial !== null ? ' و واریز بانکی' : ''} با سپیدار کاملاً تطابق دارد.`,
+      probableCause: !anyEntered
+        ? 'برای کنترل مغایرت، مبالغ تسویه پایان روز دستگاه‌های پوز را در بخش مغایرت‌گیری روزانه وارد و ذخیره کنید.'
+        : badPosRows.length > 0
+        ? 'احتمال ثبت اشتباه نوع پرداخت (نقد به‌جای پوز)، جابجایی بین دو دستگاه پوز یا تراکنش ناموفق/ثبت‌نشده در صندوق.'
+        : 'تطابق کامل برقرار است.',
+      records: badPosRows,
+    });
+  }
+
+  // ==========================================================================
   // 8) OVERALL DAY HEALTH STATUS («تطبیق‌شده» / «دارای مغایرت» / «نیازمند بررسی»)
   // ==========================================================================
   const overallStatusReasons: string[] = [];
@@ -6194,6 +6399,13 @@ export async function getSepidarDailyDashboard(params: {
       isDataFresh,
       freshnessReason,
       unresolvedSyncErrorsCount,
+      agents: agents.map((a) => ({
+        agentId: a.agentId,
+        agentName: a.agentName,
+        online: a.online,
+        lastSeenAt: a.lastSeenAt || null,
+        lastSuccessfulSyncAt: a.lastSuccessfulSyncAt || null,
+      })),
     },
     overallStatus,
     overallStatusReasons,
@@ -6248,6 +6460,7 @@ export async function getSepidarDailyDashboard(params: {
       unlinkedOrNeedsReviewDocs,
     },
     cashBoxes,
+    reconciliation,
     controlChecks,
   };
 }
@@ -6333,6 +6546,13 @@ export async function saveSepidarDailyCashEntry(params: {
   if (!normalizedDate) {
     throw new Error('تاریخ ثبت شمارش صندوق نامعتبر است.');
   }
+  const lockCheck = await pool.query(
+    `SELECT is_locked FROM sepidar_daily_reconciliations WHERE branch_id = $1 AND entry_date = $2 LIMIT 1`,
+    [params.branchId, normalizedDate]
+  );
+  if (lockCheck.rows[0]?.is_locked) {
+    throw new Error('مغایرت‌گیری این تاریخ قفل و تایید نهایی شده است. برای ویرایش ابتدا باید توسط مدیر بازگشایی شود.');
+  }
   const handedOverRial = Math.max(0, toRialInteger(params.handedOverRial));
   const actualCountRial =
     params.actualCountRial === null || params.actualCountRial === undefined
@@ -6399,5 +6619,234 @@ export async function saveSepidarDailyCashEntry(params: {
   });
 
   return getSepidarDailyDashboard({ branchId: params.branchId, date: normalizedDate });
+}
+
+export async function saveSepidarDailyReconciliation(params: {
+  branchId: string;
+  entryDate: string;
+  posActuals: Record<string, { actualAmountRial: number | null; notes?: string } | number | null>;
+  bankTransferActualRial?: number | null;
+  cashEntries?: Array<{
+    cashSourceId: string;
+    handedOverRial: number;
+    actualCountRial: number | null;
+    notes?: string;
+  }>;
+  notes?: string;
+  filterCashId?: string;
+  actor: PgUserPublic;
+  ipAddress?: string;
+}): Promise<SepidarDailyDashboardReport> {
+  const pool = await getBranchSepidarPool(params.branchId);
+  const normalizedDate = normalizeSyncStartDate(params.entryDate);
+  if (!normalizedDate) {
+    throw new Error('تاریخ مغایرت‌گیری روزانه نامعتبر است.');
+  }
+
+  const existingRes = await pool.query(
+    `SELECT is_locked, history_json FROM sepidar_daily_reconciliations
+     WHERE branch_id = $1 AND entry_date = $2 LIMIT 1`,
+    [params.branchId, normalizedDate]
+  );
+  if (existingRes.rows[0]?.is_locked) {
+    throw new Error('مغایرت‌گیری این تاریخ قفل و تایید نهایی شده است. برای ویرایش ابتدا توسط مدیر بازگشایی شود.');
+  }
+
+  const sanitizedPosActuals: Record<string, { actualAmountRial: number | null; notes: string }> = {};
+  const historyPosSummary: Record<string, number | null> = {};
+  for (const [rawPid, rawVal] of Object.entries(params.posActuals || {})) {
+    const pid = String(rawPid || '').trim().slice(0, 80);
+    if (!pid) continue;
+    let amount: number | null = null;
+    let entryNote = '';
+    if (rawVal !== null && rawVal !== undefined && typeof rawVal === 'object') {
+      const n = (rawVal as any).actualAmountRial;
+      amount = n === null || n === undefined || n === '' ? null : toRialInteger(n);
+      entryNote = String((rawVal as any).notes || '').trim().slice(0, 250);
+    } else if (rawVal !== null && rawVal !== undefined && (rawVal as any) !== '') {
+      amount = toRialInteger(rawVal);
+    }
+    if (amount !== null || entryNote) {
+      sanitizedPosActuals[pid] = { actualAmountRial: amount, notes: entryNote };
+      historyPosSummary[pid] = amount;
+    }
+  }
+
+  const bankActualRial =
+    params.bankTransferActualRial === null || params.bankTransferActualRial === undefined
+      ? null
+      : toRialInteger(params.bankTransferActualRial);
+  const notes = String(params.notes || '').trim().slice(0, 500);
+  const actorName = String(params.actor.fullName || params.actor.username || '').trim();
+  const nowIso = new Date().toISOString();
+
+  const prevHistory: SepidarDailyReconciliationHistoryItem[] = Array.isArray(existingRes.rows[0]?.history_json)
+    ? existingRes.rows[0].history_json
+    : [];
+  const nextHistory: SepidarDailyReconciliationHistoryItem[] = [
+    {
+      posActuals: historyPosSummary,
+      bankTransferActualRial: bankActualRial,
+      notes,
+      updatedBy: params.actor.username,
+      updatedByName: actorName,
+      updatedAt: nowIso,
+    },
+    ...prevHistory,
+  ].slice(0, 50);
+
+  await pool.query(
+    `INSERT INTO sepidar_daily_reconciliations
+      (branch_id, entry_date, pos_actuals_json, bank_actual_rial, notes, updated_by, updated_by_name, updated_at, history_json)
+     VALUES ($1, $2, $3::jsonb, $4, $5, $6, $7, NOW(), $8::jsonb)
+     ON CONFLICT (branch_id, entry_date) DO UPDATE SET
+      pos_actuals_json = EXCLUDED.pos_actuals_json,
+      bank_actual_rial = EXCLUDED.bank_actual_rial,
+      notes = EXCLUDED.notes,
+      updated_by = EXCLUDED.updated_by,
+      updated_by_name = EXCLUDED.updated_by_name,
+      updated_at = NOW(),
+      history_json = EXCLUDED.history_json`,
+    [
+      params.branchId,
+      normalizedDate,
+      JSON.stringify(sanitizedPosActuals),
+      bankActualRial,
+      notes,
+      params.actor.username,
+      actorName,
+      JSON.stringify(nextHistory),
+    ]
+  );
+
+  // Also persist any batch cash drawer counts sent alongside POS actuals
+  if (Array.isArray(params.cashEntries) && params.cashEntries.length > 0) {
+    for (const ce of params.cashEntries) {
+      const cid = String(ce.cashSourceId || '').trim();
+      if (!cid) continue;
+      const handedOverRial = Math.max(0, toRialInteger(ce.handedOverRial));
+      const actualCountRial =
+        ce.actualCountRial === null || ce.actualCountRial === undefined
+          ? null
+          : toRialInteger(ce.actualCountRial);
+      const cNotes = String(ce.notes || '').trim().slice(0, 500);
+      const exCash = await pool.query(
+        `SELECT history_json FROM sepidar_daily_cash_entries
+         WHERE branch_id = $1 AND cash_source_id = $2 AND entry_date = $3 LIMIT 1`,
+        [params.branchId, cid, normalizedDate]
+      );
+      const prevCashHist: SepidarDailyCashEntryHistoryItem[] = Array.isArray(exCash.rows[0]?.history_json)
+        ? exCash.rows[0].history_json
+        : [];
+      const nextCashHist: SepidarDailyCashEntryHistoryItem[] = [
+        {
+          handedOverRial,
+          actualCountRial,
+          notes: cNotes,
+          updatedBy: params.actor.username,
+          updatedByName: actorName,
+          updatedAt: nowIso,
+        },
+        ...prevCashHist,
+      ].slice(0, 50);
+
+      await pool.query(
+        `INSERT INTO sepidar_daily_cash_entries
+          (branch_id, cash_source_id, entry_date, handed_over_rial, actual_count_rial, notes, updated_by, updated_by_name, updated_at, history_json)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW(), $9::jsonb)
+         ON CONFLICT (branch_id, cash_source_id, entry_date) DO UPDATE SET
+          handed_over_rial = EXCLUDED.handed_over_rial,
+          actual_count_rial = EXCLUDED.actual_count_rial,
+          notes = EXCLUDED.notes,
+          updated_by = EXCLUDED.updated_by,
+          updated_by_name = EXCLUDED.updated_by_name,
+          updated_at = NOW(),
+          history_json = EXCLUDED.history_json`,
+        [
+          params.branchId,
+          cid,
+          normalizedDate,
+          handedOverRial,
+          actualCountRial,
+          cNotes,
+          params.actor.username,
+          actorName,
+          JSON.stringify(nextCashHist),
+        ]
+      );
+    }
+  }
+
+  await writeSepidarAuditLog({
+    branchId: params.branchId,
+    actorUserId: params.actor.id,
+    actorUsername: params.actor.username,
+    action: 'daily_reconciliation_saved',
+    entityType: 'pos',
+    targetId: normalizedDate,
+    details: {
+      entryDate: normalizedDate,
+      posCount: Object.keys(sanitizedPosActuals).length,
+      bankActualRial,
+      cashCount: params.cashEntries?.length || 0,
+      notes,
+    },
+    ipAddress: params.ipAddress,
+  });
+
+  return getSepidarDailyDashboard({
+    branchId: params.branchId,
+    date: normalizedDate,
+    cashId: params.filterCashId,
+  });
+}
+
+export async function setSepidarDailyReconciliationLock(params: {
+  branchId: string;
+  entryDate: string;
+  locked: boolean;
+  lockNotes?: string;
+  filterCashId?: string;
+  actor: PgUserPublic;
+  ipAddress?: string;
+}): Promise<SepidarDailyDashboardReport> {
+  const pool = await getBranchSepidarPool(params.branchId);
+  const normalizedDate = normalizeSyncStartDate(params.entryDate);
+  if (!normalizedDate) {
+    throw new Error('تاریخ قفل/بازگشایی مغایرت روزانه نامعتبر است.');
+  }
+  const actorName = String(params.actor.fullName || params.actor.username || '').trim();
+  const lockNotes = String(params.lockNotes || '').trim().slice(0, 400);
+
+  await pool.query(
+    `INSERT INTO sepidar_daily_reconciliations
+      (branch_id, entry_date, is_locked, locked_by, locked_by_name, locked_at, lock_notes, updated_by, updated_by_name, updated_at)
+     VALUES ($1, $2, $3, $4, $5, CASE WHEN $3 THEN NOW() ELSE NULL END, $6, $4, $5, NOW())
+     ON CONFLICT (branch_id, entry_date) DO UPDATE SET
+      is_locked = EXCLUDED.is_locked,
+      locked_by = CASE WHEN EXCLUDED.is_locked THEN EXCLUDED.locked_by ELSE NULL END,
+      locked_by_name = CASE WHEN EXCLUDED.is_locked THEN EXCLUDED.locked_by_name ELSE NULL END,
+      locked_at = CASE WHEN EXCLUDED.is_locked THEN NOW() ELSE NULL END,
+      lock_notes = CASE WHEN EXCLUDED.is_locked THEN EXCLUDED.lock_notes ELSE '' END,
+      updated_at = NOW()`,
+    [params.branchId, normalizedDate, params.locked, params.actor.username, actorName, lockNotes]
+  );
+
+  await writeSepidarAuditLog({
+    branchId: params.branchId,
+    actorUserId: params.actor.id,
+    actorUsername: params.actor.username,
+    action: params.locked ? 'daily_reconciliation_locked' : 'daily_reconciliation_unlocked',
+    entityType: 'pos',
+    targetId: normalizedDate,
+    details: { entryDate: normalizedDate, locked: params.locked, lockNotes },
+    ipAddress: params.ipAddress,
+  });
+
+  return getSepidarDailyDashboard({
+    branchId: params.branchId,
+    date: normalizedDate,
+    cashId: params.filterCashId,
+  });
 }
 

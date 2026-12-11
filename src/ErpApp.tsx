@@ -521,7 +521,7 @@ function ErpApplication({
 
   const handleTestSqlServerConnection = async () => {
     if (!sqlServerUrl.trim()) {
-      alert('لطفاً ابتدا آدرس سرور فروشگاه را وارد نمایید (مانند: http://localhost:5000/api یا http://192.168.1.100:5000/api)');
+      feedback.warning('لطفاً ابتدا آدرس سرور فروشگاه را وارد نمایید (مانند: http://localhost:5000/api یا http://192.168.1.100:5000/api)');
       return;
     }
     setIsSqlServerTesting(true);
@@ -556,7 +556,7 @@ function ErpApplication({
 
   const handleSaveToSqlServer = async () => {
     if (!sqlServerUrl.trim()) {
-      alert('لطفاً ابتدا آدرس سرور فروشگاه را وارد نمایید.');
+      feedback.warning('لطفاً ابتدا آدرس سرور فروشگاه را وارد نمایید.');
       return;
     }
     if (!db) return;
@@ -578,15 +578,15 @@ function ErpApplication({
           }
         };
         handleUpdateDatabase(updated);
-        alert('بانک اطلاعاتی با موفقیت در SQL Server فروشگاه ذخیره گردید.');
+        feedback.success('بانک اطلاعاتی با موفقیت در SQL Server فروشگاه ذخیره گردید.');
       } else {
         setSqlServerStatusMessage({ type: 'error', text: result.message });
-        alert(result.message);
+        feedback.error(result.message);
       }
     } catch (err: any) {
       const msg = err.message || 'خطا در ذخیره‌سازی';
       setSqlServerStatusMessage({ type: 'error', text: msg });
-      alert(`خطا در ذخیره داده در SQL Server: ${msg}`);
+      feedback.error(`خطا در ذخیره داده در SQL Server: ${msg}`);
     } finally {
       setIsSqlServerSyncing(false);
     }
@@ -594,31 +594,34 @@ function ErpApplication({
 
   const handleRestoreFromSqlServer = async () => {
     if (!sqlServerUrl.trim()) {
-      alert('لطفاً ابتدا آدرس سرور فروشگاه را وارد نمایید.');
+      feedback.warning('لطفاً ابتدا آدرس سرور فروشگاه را وارد نمایید.');
       return;
     }
-    const confirmed = window.confirm('آیا از بازیابی داده‌ها از SQL Server فروشگاه اطمینان دارید؟ تمام داده‌های محلی فعلی با داده‌های سرور جایگزین خواهند شد.');
-    if (!confirmed) return;
-
-    setIsSqlServerSyncing(true);
-    setSqlServerStatusMessage({ type: 'info', text: 'درحال بارگیری داده‌ها از SQL Server فروشگاه...' });
-    try {
-      const result = await pullFromSqlServer(sqlServerUrl.trim(), sqlServerApiKey.trim());
-      if (result.success && result.data) {
-        handleUpdateDatabase(result.data);
-        setSqlServerStatusMessage({ type: 'success', text: result.message });
-        alert('بانک اطلاعاتی با موفقیت از SQL Server بازیابی و سیستم به‌روزرسانی شد.');
-      } else {
-        setSqlServerStatusMessage({ type: 'error', text: result.message });
-        alert(result.message);
+    askConfirm(
+      'بازیابی از SQL Server فروشگاه',
+      'آیا از بازیابی داده‌ها از SQL Server فروشگاه اطمینان دارید؟ تمام داده‌های محلی فعلی با داده‌های سرور جایگزین خواهند شد.',
+      async () => {
+        setIsSqlServerSyncing(true);
+        setSqlServerStatusMessage({ type: 'info', text: 'درحال بارگیری داده‌ها از SQL Server فروشگاه...' });
+        try {
+          const result = await pullFromSqlServer(sqlServerUrl.trim(), sqlServerApiKey.trim());
+          if (result.success && result.data) {
+            handleUpdateDatabase(result.data);
+            setSqlServerStatusMessage({ type: 'success', text: result.message });
+            feedback.success('بانک اطلاعاتی با موفقیت از SQL Server بازیابی و سیستم به‌روزرسانی شد.');
+          } else {
+            setSqlServerStatusMessage({ type: 'error', text: result.message });
+            feedback.error(result.message);
+          }
+        } catch (err: any) {
+          const msg = err.message || 'خطا در بازیابی';
+          setSqlServerStatusMessage({ type: 'error', text: msg });
+          feedback.error(`خطا در بازیابی از SQL Server: ${msg}`);
+        } finally {
+          setIsSqlServerSyncing(false);
+        }
       }
-    } catch (err: any) {
-      const msg = err.message || 'خطا در بازیابی';
-      setSqlServerStatusMessage({ type: 'error', text: msg });
-      alert(`خطا در بازیابی از SQL Server: ${msg}`);
-    } finally {
-      setIsSqlServerSyncing(false);
-    }
+    );
   };
 
   const handleDownloadSqlServerScript = () => {
@@ -1316,12 +1319,12 @@ function ErpApplication({
         setLastPgSyncTime(new Date().toLocaleTimeString('fa-IR'));
         const refreshed = await fetchPostgresStatus(targetBranch);
         setServerStatus(refreshed);
-        alert('تمامی داده‌های محلی با موفقیت به پایگاه داده مشترک PostgreSQL منتقل شدند.');
+        feedback.success('تمامی داده‌های محلی با موفقیت به پایگاه داده مشترک PostgreSQL منتقل شدند.');
       } else {
-        alert(res.error || 'خطا در انتقال داده‌ها به PostgreSQL');
+        feedback.error(res.error || 'خطا در انتقال داده‌ها به PostgreSQL');
       }
     } catch (err: any) {
-      alert(`خطا در انتقال داده‌ها به PostgreSQL: ${err?.message || String(err)}`);
+      feedback.error(`خطا در انتقال داده‌ها به PostgreSQL: ${err?.message || String(err)}`);
     }
   };
 
@@ -2166,7 +2169,7 @@ function ErpApplication({
     sourceLabel: string
   ): Promise<boolean> => {
     if (!isAdminUser(currentUser)) {
-      alert('فقط مدیر ارشد مجاز به بازیابی کامل پایگاه داده است.');
+      feedback.warning('فقط مدیر ارشد مجاز به بازیابی کامل پایگاه داده است.');
       return false;
     }
 
@@ -2179,8 +2182,8 @@ function ErpApplication({
       try {
         const pgRes = await importDatabaseToPostgres(sanitized, sourceLabel);
         if (!pgRes.ok) {
-          alert(
-            `فایل پشتیبان خوانده شد، اما ذخیره در PostgreSQL با خطا مواجه شد:\n${
+          feedback.error(
+            `فایل پشتیبان خوانده شد، اما ذخیره در PostgreSQL با خطا مواجه شد: ${
               pgRes.error || 'خطای نامشخص سرور'
             }`
           );
@@ -2193,7 +2196,7 @@ function ErpApplication({
         setLastPgSyncTime(new Date().toLocaleTimeString('fa-IR'));
         fetchPostgresStatus().then(setServerStatus).catch(() => {});
       } catch (pgErr: any) {
-        alert(
+        feedback.error(
           `ارسال داده‌های بازیابی‌شده به PostgreSQL با خطا مواجه شد: ${
             pgErr?.message || String(pgErr)
           }`
@@ -2222,13 +2225,13 @@ function ErpApplication({
     if (res.ok) {
       setPendingBackupFolderPrompt(false);
       setBackupRevision((prev) => prev + 1);
-      alert(
+      feedback.success(
         res.method === 'folder'
           ? 'نسخه پشتیبان روزانه امروز با موفقیت در پوشه متصل سیستم ذخیره شد.'
           : `فایل پشتیبان (${res.filename}) با موفقیت ذخیره شد.`
       );
     } else if (res.error) {
-      alert(res.error);
+      feedback.error(res.error);
     }
   };
 
@@ -2236,9 +2239,11 @@ function ErpApplication({
     if (!db) return;
     try {
       const { exportDatabaseToExcel } = await import('./utils/excelService');
-      exportDatabaseToExcel(db);
-    } catch (e) {
-      alert('خطا در خروجی گرفتن اکسل: ' + String(e));
+      const meta = exportDatabaseToExcel(db);
+      const sheetCount = meta?.sheetCount ? ` (${meta.sheetCount.toLocaleString('fa-IR')} ورقه)` : '';
+      feedback.success(`فایل پشتیبان کامل اکسل با موفقیت دانلود شد${sheetCount}.`);
+    } catch (e: any) {
+      feedback.error(`خطا در خروجی گرفتن اکسل: ${e?.message || String(e)}`);
     }
   };
 
@@ -2247,7 +2252,7 @@ function ErpApplication({
     e.target.value = '';
     if (!file || !db) return;
     if (!isAdminUser(currentUser)) {
-      alert('فقط مدیر ارشد مجاز به بازیابی کامل فایل اکسل است.');
+      feedback.warning('فقط مدیر ارشد مجاز به بازیابی کامل فایل اکسل است.');
       return;
     }
 
@@ -2257,12 +2262,12 @@ function ErpApplication({
       () => {
         const reader = new FileReader();
         reader.onerror = () => {
-          alert('خطا در خواندن فایل از سیستم. لطفا مجدداً فایل را انتخاب نمایید.');
+          feedback.error('خطا در خواندن فایل از سیستم. لطفا مجدداً فایل را انتخاب نمایید.');
         };
         reader.onload = async (event) => {
           const buffer = event.target?.result as ArrayBuffer;
           if (!buffer) {
-            alert('محتوای فایل اکسل خالی یا غیرقابل خواندن است.');
+            feedback.error('محتوای فایل اکسل خالی یا غیرقابل خواندن است.');
             return;
           }
 
@@ -2273,9 +2278,9 @@ function ErpApplication({
             sanitized = sanitizeAndMergeDatabase(restoredDb);
           } catch (excelErr: any) {
             console.error('Error parsing Excel backup:', excelErr);
-            const detail = excelErr?.message ? `\nجزئیات: ${excelErr.message}` : '';
-            alert(
-              `خطا در ساختار ورقه اکسل وارد شده. لطفا یک فایل معتبر خروجی گرفته شده بارگذاری کنید.${detail}`
+            const detail = excelErr?.message ? ` — ${excelErr.message}` : '';
+            feedback.error(
+              `خطا در ساختار فایل اکسل وارد شده. لطفا فایل پشتیبان معتبر انتخاب کنید${detail}`
             );
             return;
           }
@@ -2288,8 +2293,8 @@ function ErpApplication({
             try {
               const pgRes = await importDatabaseToPostgres(sanitized, 'excel_full_restore');
               if (!pgRes.ok) {
-                alert(
-                  `فایل اکسل خوانده شد، اما ذخیره در PostgreSQL با خطا مواجه شد:\n${
+                feedback.error(
+                  `فایل اکسل خوانده شد، اما ذخیره در PostgreSQL با خطا مواجه شد: ${
                     pgRes.error || 'خطای نامشخص سرور'
                   }`
                 );
@@ -2303,8 +2308,8 @@ function ErpApplication({
               fetchPostgresStatus().then(setServerStatus).catch(() => {});
             } catch (pgErr: any) {
               console.error('Error syncing Excel backup to Postgres:', pgErr);
-              alert(
-                `فایل اکسل با موفقیت خوانده شد، اما ارسال به سرور PostgreSQL با خطا مواجه شد: ${
+              feedback.error(
+                `فایل اکسل خوانده شد، اما ارسال به سرور PostgreSQL با خطا مواجه شد: ${
                   pgErr?.message || String(pgErr)
                 }`
               );
@@ -2318,7 +2323,19 @@ function ErpApplication({
             setActivePeriodId(matched.id);
           }
 
-          alert('کل دیتابیس با موفقیت از فایل اکسل بازیابی و همگام گردید.');
+          const treasuryTotal =
+            (sanitized.treasuryReceipts?.length || 0) +
+            (sanitized.treasuryPayments?.length || 0) +
+            (sanitized.bankAccounts?.length || 0);
+          const summaryParts = [
+            `${(sanitized.items?.length || 0).toLocaleString('fa-IR')} کالا`,
+            `${(sanitized.products?.length || 0).toLocaleString('fa-IR')} محصول`,
+            `${(sanitized.customers?.length || 0).toLocaleString('fa-IR')} مشتری`,
+            `${(sanitized.personnel?.length || 0).toLocaleString('fa-IR')} پرسنل`,
+            treasuryTotal > 0 ? `${treasuryTotal.toLocaleString('fa-IR')} رکورد خزانه` : '',
+          ].filter(Boolean);
+
+          feedback.success(`کل دیتابیس با موفقیت از فایل اکسل بازیابی شد (${summaryParts.join(' · ')}).`);
           setShowBackupPanel(false);
         };
         reader.readAsArrayBuffer(file);
@@ -2331,8 +2348,9 @@ function ErpApplication({
     try {
       const { exportDibalDataToExcel } = await import('./utils/excelService');
       exportDibalDataToExcel(db);
-    } catch (e) {
-      alert('خطا در خروجی گرفتن اکسل ترازو دیبال: ' + String(e));
+      feedback.success('فایل پشتیبان اکسل ترازوی دیبال با موفقیت دانلود شد.');
+    } catch (e: any) {
+      feedback.error(`خطا در خروجی گرفتن اکسل ترازو دیبال: ${e?.message || String(e)}`);
     }
   };
 
@@ -2353,10 +2371,10 @@ function ErpApplication({
             const { importDibalDataFromExcel } = await import('./utils/excelService');
             const restoredDb = importDibalDataFromExcel(buffer, db);
             handleUpdateDatabase(restoredDb);
-            alert('اطلاعات فرم مدیریت ترازو دیبال M-525 با موفقیت از فایل اکسل بازیابی گردید.');
+            feedback.success('اطلاعات فرم مدیریت ترازو دیبال M-525 با موفقیت از فایل اکسل بازیابی گردید.');
           } catch (err) {
             console.error('Error importing Dibal Excel:', err);
-            alert('خطا در ساختار ورقه اکسل ترازو دیبال.');
+            feedback.error('خطا در ساختار ورقه اکسل ترازو دیبال.');
           }
         };
         reader.readAsArrayBuffer(file);
@@ -2366,7 +2384,7 @@ function ErpApplication({
 
   const handlePurgeAllDatabase = () => {
     if (!isAdminUser(currentUser)) {
-      alert('فقط مدیر ارشد مجاز به بازنشانی کل دیتابیس است.');
+      feedback.warning('فقط مدیر ارشد مجاز به بازنشانی کل دیتابیس است.');
       return;
     }
     askConfirm(
@@ -2389,7 +2407,7 @@ function ErpApplication({
               if (pgRes.versions) collectionVersionsRef.current = pgRes.versions;
               lastSyncedDbRef.current = freshDb;
             }
-            alert('کل بانک اطلاعاتی نرم‌افزار گاتان با موفقیت کاملاً فرمت و بازنشانی گردید.');
+            feedback.success('کل بانک اطلاعاتی نرم‌افزار گاتان با موفقیت کاملاً فرمت و بازنشانی گردید.');
             setShowBackupPanel(false);
             if (freshDb.periods[0]) {
               setActivePeriodId(freshDb.periods[0].id);

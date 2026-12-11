@@ -11,7 +11,7 @@
  */
 
 import type { Express, NextFunction, Request, Response } from 'express';
-import { canAccessAccountingModule, canAccessTab, isAdminUser } from '../shared/rbac.ts';
+import { canAccessAccountingModule, canAccessTab, canManageSamanDisabledDocs, isAdminUser } from '../shared/rbac.ts';
 import type { PgUserPublic } from './pgDb.ts';
 import {
   SAMAN_REF_CATEGORIES,
@@ -47,6 +47,7 @@ import {
   ingestSamanLedgerBatch,
   listActiveBranchesWithPeriodsForSamanAgent,
   listSamanAccountingDocuments,
+  setSamanAccountingDocumentDisabled,
   listSamanAgents,
   listSamanAuditLogs,
   listSamanCheckpoints,
@@ -1008,11 +1009,17 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
           periodId.toLowerCase() === 'all';
         const includeTemporary =
           String(req.query.includeTemporary || '').trim().toLowerCase() === 'true';
+        const activeFilterRaw = String(req.query.activeFilter || 'all').trim();
+        const activeFilter = (['all', 'active', 'disabled'].includes(activeFilterRaw) ? activeFilterRaw : 'all') as
+          | 'all'
+          | 'active'
+          | 'disabled';
         const data = await listSamanAccountingDocuments({
           branchId,
           periodId,
           includeAllPeriods,
           includeTemporary,
+          activeFilter,
           refCategory,
           balanceStatus,
           dateFrom: req.query.dateFrom ? String(req.query.dateFrom).trim() : undefined,
@@ -1058,6 +1065,39 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
         res.json({ ok: true, source: SAMAN_SOURCE_ID, document: detail });
       } catch (err: any) {
         res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت جزئیات سند حسابداری سامان.' });
+      }
+    }
+  );
+
+  app.patch(
+    '/api/saman/admin/ledger/documents/:sanadCode/status',
+    requireAuth,
+    requireBranchAccess,
+    requireSamanModuleAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        if (!canManageSamanDisabledDocs(req.authUser)) {
+          res.status(403).json({ ok: false, error: 'شما مجوز غیرفعال‌سازی یا فعال‌سازی اسناد دائم سامان را ندارید.' });
+          return;
+        }
+        const branchId = extractBranchId(req);
+        const sanadCode = String(req.params.sanadCode || '').trim();
+        if (!sanadCode) {
+          res.status(400).json({ ok: false, error: 'شماره سند الزامی است.' });
+          return;
+        }
+        const body = req.body || {};
+        const result = await setSamanAccountingDocumentDisabled({
+          branchId,
+          periodId: body.includeAllPeriods ? '' : String(body.periodId || '').trim(),
+          sanadCode,
+          disabled: Boolean(body.disabled),
+          reason: body.reason !== undefined ? String(body.reason) : undefined,
+          actorUsername: req.authUser?.fullName || req.authUser?.username || 'system',
+        });
+        res.json({ ok: true, source: SAMAN_SOURCE_ID, ...result });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در تغییر وضعیت فعال/غیرفعال سند.' });
       }
     }
   );

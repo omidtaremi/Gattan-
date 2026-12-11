@@ -55,7 +55,9 @@ import {
   rotateSepidarAgentKey,
   saveSepidarCashBoxSetting,
   saveSepidarDailyCashEntry,
+  saveSepidarDailyReconciliation,
   saveSepidarMonthlyControlFigures,
+  setSepidarDailyReconciliationLock,
   updateSepidarAgentAdmin,
   upsertSepidarStatusMapping,
   writeSepidarErrorLog,
@@ -1260,6 +1262,98 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
         res.json({ ok: true, report });
       } catch (err: any) {
         res.status(400).json({ ok: false, error: err?.message || 'خطا در ثبت شمارش و تحویل روزانه صندوق' });
+      }
+    }
+  );
+
+  app.put(
+    '/api/sepidar/daily-dashboard/reconciliation',
+    requirePostgresForSepidar,
+    requireAuth,
+    requireBranchAccess,
+    (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+      const user = req.authUser;
+      if (
+        !user ||
+        !(
+          isAdminUser(user) ||
+          canAccessSubTabOrModule(user, 'sepidar_pos', 'daily_reconcile') ||
+          canAccessSubTabOrModule(user, 'sepidar_pos', 'daily_dashboard')
+        )
+      ) {
+        res.status(403).json({ ok: false, error: 'دسترسی ثبت مغایرت‌گیری روزانه صندوق سپیدار برای شما فعال نیست.' });
+        return;
+      }
+      next();
+    },
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = req.branchId || extractBranchId(req) || DEFAULT_BRANCH_ID;
+        const body = req.body || {};
+        const rawBank = body.bankTransferActualRial;
+        const bankTransferActualRial =
+          rawBank === null || rawBank === undefined || rawBank === '' ? null : Number(rawBank);
+        if (bankTransferActualRial !== null && !Number.isFinite(bankTransferActualRial)) {
+          res.status(400).json({ ok: false, error: 'مبلغ واقعی واریز بانکی نامعتبر است.' });
+          return;
+        }
+        const posActuals =
+          body.posActuals && typeof body.posActuals === 'object' ? body.posActuals : {};
+        const cashEntries = Array.isArray(body.cashEntries) ? body.cashEntries : undefined;
+        const report = await saveSepidarDailyReconciliation({
+          branchId,
+          entryDate: String(body.entryDate || '').trim(),
+          posActuals,
+          bankTransferActualRial,
+          cashEntries,
+          notes: body.notes !== undefined ? String(body.notes) : undefined,
+          filterCashId: typeof body.filterCashId === 'string' ? body.filterCashId.trim() : undefined,
+          actor: req.authUser!,
+          ipAddress: getClientIp(req),
+        });
+        res.json({ ok: true, report });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در ذخیره مغایرت‌گیری روزانه' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/sepidar/daily-dashboard/reconciliation/lock',
+    requirePostgresForSepidar,
+    requireAuth,
+    requireBranchAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const user = req.authUser!;
+        const body = req.body || {};
+        const locked = Boolean(body.locked);
+        if (!locked && !isAdminUser(user)) {
+          res.status(403).json({ ok: false, error: 'بازگشایی قفل مغایرت روزانه فقط توسط مدیر سیستم مجاز است.' });
+          return;
+        }
+        if (
+          locked &&
+          !isAdminUser(user) &&
+          !canAccessSubTabOrModule(user, 'sepidar_pos', 'daily_reconcile') &&
+          !canAccessSubTabOrModule(user, 'sepidar_pos', 'daily_dashboard')
+        ) {
+          res.status(403).json({ ok: false, error: 'دسترسی تایید و قفل مغایرت روزانه برای شما فعال نیست.' });
+          return;
+        }
+        const branchId = req.branchId || extractBranchId(req) || DEFAULT_BRANCH_ID;
+        const report = await setSepidarDailyReconciliationLock({
+          branchId,
+          entryDate: String(body.entryDate || '').trim(),
+          locked,
+          lockNotes: body.lockNotes !== undefined ? String(body.lockNotes) : undefined,
+          filterCashId: typeof body.filterCashId === 'string' ? body.filterCashId.trim() : undefined,
+          actor: user,
+          ipAddress: getClientIp(req),
+        });
+        res.json({ ok: true, report });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در تغییر وضعیت قفل روز' });
       }
     }
   );

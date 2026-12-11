@@ -30,16 +30,24 @@ import {
   History,
   Info,
   Landmark,
+  Lock,
+  Printer,
   Receipt,
   RefreshCw,
+  Save,
+  Scale,
   Settings2,
   ShieldCheck,
+  Unlock,
   Users,
   Wallet,
+  Wifi,
+  WifiOff,
   XCircle,
+  Zap,
 } from 'lucide-react';
 import type { BranchDefinition, User } from '../../types';
-import { isAdminUser } from '../../shared/rbac';
+import { canReconcileSepidarDaily, isAdminUser } from '../../shared/rbac';
 import {
   SEPIDAR_ENTITY_LABELS_FA,
   SEPIDAR_MAPPED_MEANING_LABELS_FA,
@@ -58,6 +66,9 @@ import {
   fetchSepidarDailyDashboard,
   saveSepidarCashBoxSettingApi,
   saveSepidarDailyCashEntryApi,
+  saveSepidarDailyReconciliationApi,
+  setSepidarDailyReconciliationLockApi,
+  updateSepidarAgentApi,
 } from '../../services/sepidarPosService';
 import { ErpButton, UnifiedModal, UnifiedSearchInput } from '../ui/UnifiedErpUi';
 
@@ -204,6 +215,8 @@ export const SepidarDailyDashboardView: React.FC<SepidarDailyDashboardViewProps>
   onNotify,
   onJumpToTab,
 }) => {
+  const canReconcile = useMemo(() => canReconcileSepidarDaily(currentUser), [currentUser]);
+
   const accessibleBranches = useMemo(() => {
     if (!currentUser || isAdminUser(currentUser)) return branches;
     const allowed = Array.isArray(currentUser.allowedBranches) ? currentUser.allowedBranches : [];
@@ -220,6 +233,7 @@ export const SepidarDailyDashboardView: React.FC<SepidarDailyDashboardViewProps>
   const [selectedCashId, setSelectedCashId] = useState<string>('all');
 
   const [report, setReport] = useState<SepidarDailyDashboardReport | null>(null);
+  const reconReadOnly = Boolean(report?.reconciliation?.isLocked) || !canReconcile;
   const [loading, setLoading] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -255,6 +269,40 @@ export const SepidarDailyDashboardView: React.FC<SepidarDailyDashboardViewProps>
   const [openingDateInput, setOpeningDateInput] = useState<string>('');
   const [openingNotesInput, setOpeningNotesInput] = useState<string>('');
   const [savingOpening, setSavingOpening] = useState<boolean>(false);
+
+  // Daily Reconciliation (POS terminals + Bank transfer + End-of-day Cash drawers)
+  const [posDraft, setPosDraft] = useState<Record<string, string>>({});
+  const [bankDraft, setBankDraft] = useState<string>('');
+  const [cashDraft, setCashDraft] = useState<Record<string, { handedOver: string; actualCount: string }>>({});
+  const [reconNotes, setReconNotes] = useState<string>('');
+  const [savingRecon, setSavingRecon] = useState<boolean>(false);
+  const [togglingLock, setTogglingLock] = useState<boolean>(false);
+  const [reconHistoryOpen, setReconHistoryOpen] = useState<boolean>(false);
+  const [syncingNow, setSyncingNow] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (!report) return;
+    const nextPos: Record<string, string> = {};
+    for (const pe of report.reconciliation?.posEntries || []) {
+      nextPos[pe.posSourceId] = pe.actualAmountRial !== null ? String(pe.actualAmountRial) : '';
+    }
+    setPosDraft(nextPos);
+    setBankDraft(
+      report.reconciliation?.bankTransferActualRial !== null &&
+        report.reconciliation?.bankTransferActualRial !== undefined
+        ? String(report.reconciliation.bankTransferActualRial)
+        : ''
+    );
+    const nextCash: Record<string, { handedOver: string; actualCount: string }> = {};
+    for (const cb of report.cashBoxes || []) {
+      nextCash[cb.cashSourceId] = {
+        handedOver: String(cb.handedOverRial || 0),
+        actualCount: cb.actualCountRial !== null ? String(cb.actualCountRial) : '',
+      };
+    }
+    setCashDraft(nextCash);
+    setReconNotes(report.reconciliation?.notes || '');
+  }, [report]);
 
   useEffect(() => {
     setDocModalSearch('');
@@ -392,6 +440,273 @@ export const SepidarDailyDashboardView: React.FC<SepidarDailyDashboardViewProps>
       setSelectedDate(iso);
     } catch (err: any) {
       onNotify(err?.message || 'فرمت تاریخ نامعتبر است (مثال: 1405/01/15)', 'error');
+    }
+  };
+
+  const parseDraftAmount = (raw: string | undefined): number | null => {
+    const clean = String(raw ?? '').replace(/[,،\s]/g, '').trim();
+    if (!clean) return null;
+    const ascii = clean.replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d))).replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)));
+    const num = Number(ascii);
+    return Number.isFinite(num) ? Math.round(num) : null;
+  };
+
+  const liveReconStats = useMemo(() => {
+    if (!report) return null;
+    const posRows = (report.reconciliation?.posEntries || []).map((pe) => {
+      const actual = parseDraftAmount(posDraft[pe.posSourceId]);
+      const variance = actual !== null ? actual - pe.systemAmountRial : null;
+      return { ...pe, draftActual: actual, draftVariance: variance };
+    });
+    const bankActual = parseDraftAmount(bankDraft);
+    const bankSystem = report.reconciliation?.bankTransferSystemRial ?? report.receiptsSummary.bankTransferRial;
+    const bankVariance = bankActual !== null ? bankActual - bankSystem : null;
+
+    const cashRows = (report.cashBoxes || []).map((cb) => {
+      const entry = cashDraft[cb.cashSourceId];
+      const handedOver = Math.max(0, parseDraftAmount(entry?.handedOver) ?? cb.handedOverRial ?? 0);
+      const computedClosing = cb.openingBalanceRial + cb.cashReceiptsRial - cb.cashPaymentsRial - handedOver;
+      const actual = parseDraftAmount(entry?.actualCount);
+      const variance = actual !== null ? actual - computedClosing : null;
+      return {
+        ...cb,
+        draftHandedOver: handedOver,
+        draftComputedClosing: computedClosing,
+        draftActual: actual,
+        draftVariance: variance,
+      };
+    });
+
+    const enteredPos = posRows.filter((r) => r.draftActual !== null);
+    const enteredCash = cashRows.filter((r) => r.draftActual !== null);
+    const posSystemTotal = posRows.reduce((s, r) => s + r.systemAmountRial, 0);
+    const posActualTotal = enteredPos.length > 0 ? enteredPos.reduce((s, r) => s + (r.draftActual || 0), 0) : null;
+    const posVarianceTotal = enteredPos.length > 0 ? enteredPos.reduce((s, r) => s + (r.draftVariance || 0), 0) : null;
+
+    const cashExpectedTotal = cashRows.reduce((s, r) => s + r.draftComputedClosing, 0);
+    const cashActualTotal = enteredCash.length > 0 ? enteredCash.reduce((s, r) => s + (r.draftActual || 0), 0) : null;
+    const cashVarianceTotal = enteredCash.length > 0 ? enteredCash.reduce((s, r) => s + (r.draftVariance || 0), 0) : null;
+
+    const hasAnyActual = enteredPos.length > 0 || enteredCash.length > 0 || bankActual !== null;
+    const totalExpected = posSystemTotal + bankSystem + cashExpectedTotal;
+    const totalActual = hasAnyActual
+      ? (posActualTotal || 0) + (bankActual || 0) + (cashActualTotal || 0)
+      : null;
+    const totalVariance = hasAnyActual
+      ? (posVarianceTotal || 0) + (bankVariance || 0) + (cashVarianceTotal || 0)
+      : null;
+
+    return {
+      posRows,
+      bankSystem,
+      bankActual,
+      bankVariance,
+      cashRows,
+      posSystemTotal,
+      posActualTotal,
+      posVarianceTotal,
+      cashExpectedTotal,
+      cashActualTotal,
+      cashVarianceTotal,
+      totalExpected,
+      totalActual,
+      totalVariance,
+      hasAnyActual,
+    };
+  }, [report, posDraft, bankDraft, cashDraft]);
+
+  const handleSaveDailyReconciliation = async () => {
+    if (!report || !liveReconStats) return;
+    setSavingRecon(true);
+    try {
+      const posActuals: Record<string, { actualAmountRial: number | null }> = {};
+      for (const row of liveReconStats.posRows) {
+        if (row.draftActual !== null && row.draftActual < 0) {
+          onNotify(`مبلغ واقعی کارت‌خوان «${row.posTitle}» نمی‌تواند منفی باشد.`, 'error');
+          setSavingRecon(false);
+          return;
+        }
+        posActuals[row.posSourceId] = { actualAmountRial: row.draftActual };
+      }
+      if (liveReconStats.bankActual !== null && liveReconStats.bankActual < 0) {
+        onNotify('مبلغ واقعی واریز بانکی نمی‌تواند منفی باشد.', 'error');
+        setSavingRecon(false);
+        return;
+      }
+      const cashEntries = liveReconStats.cashRows.map((cb) => ({
+        cashSourceId: cb.cashSourceId,
+        handedOverRial: cb.draftHandedOver,
+        actualCountRial: cb.draftActual,
+        notes: cb.notes || '',
+      }));
+      const res = await saveSepidarDailyReconciliationApi({
+        branchId: selectedBranchId,
+        entryDate: report.date,
+        posActuals,
+        bankTransferActualRial: liveReconStats.bankActual,
+        cashEntries,
+        notes: reconNotes,
+        filterCashId: selectedCashId,
+      });
+      setReport(res.report);
+      onNotify('مغایرت‌گیری روزانه (پوزها، واریز بانکی و صندوق) با موفقیت ذخیره شد.');
+    } catch (err: any) {
+      onNotify(err?.message || 'خطا در ذخیره مغایرت‌گیری روزانه', 'error');
+    } finally {
+      setSavingRecon(false);
+    }
+  };
+
+  const handleToggleDayLock = async (lock: boolean) => {
+    if (!report) return;
+    setTogglingLock(true);
+    try {
+      const res = await setSepidarDailyReconciliationLockApi({
+        branchId: selectedBranchId,
+        entryDate: report.date,
+        locked: lock,
+        lockNotes: reconNotes,
+        filterCashId: selectedCashId,
+      });
+      setReport(res.report);
+      onNotify(lock ? 'مغایرت‌گیری این روز تایید نهایی و قفل شد.' : 'قفل مغایرت‌گیری روز توسط مدیر بازگشایی شد.');
+    } catch (err: any) {
+      onNotify(err?.message || 'خطا در تغییر وضعیت قفل روز', 'error');
+    } finally {
+      setTogglingLock(false);
+    }
+  };
+
+  const handleTriggerAgentSyncNow = async () => {
+    const firstAgent = report?.syncStatus.agents?.[0];
+    if (!firstAgent) {
+      onNotify('هیچ سرویس عامل فعالی برای این شعبه ثبت نشده است.', 'error');
+      return;
+    }
+    setSyncingNow(true);
+    try {
+      await updateSepidarAgentApi(firstAgent.agentId, { requestManualSync: true }, selectedBranchId);
+      onNotify(`درخواست همگام‌سازی فوری برای «${firstAgent.agentName}» ثبت شد.`);
+      setTimeout(() => {
+        void loadDashboard();
+      }, 2500);
+    } catch (err: any) {
+      onNotify(err?.message || 'خطا در ارسال درخواست همگام‌سازی فوری', 'error');
+    } finally {
+      setSyncingNow(false);
+    }
+  };
+
+  const handlePrintDailyReconciliation = () => {
+    if (!report || !liveReconStats) return;
+    const escHtml = (s: unknown) =>
+      String(s ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+
+    const posRowsHtml = liveReconStats.posRows
+      .map(
+        (r) => `<tr>
+          <td>${escHtml(r.posTitle)}${r.terminalNumber ? ` (${escHtml(r.terminalNumber)})` : ''}</td>
+          <td class="num">${escHtml(fmtRial(r.systemAmountRial))}</td>
+          <td class="num">${escHtml(r.draftActual !== null ? fmtRial(r.draftActual) : 'ثبت نشده')}</td>
+          <td class="num ${r.draftVariance && r.draftVariance !== 0 ? 'bad' : 'ok'}">${escHtml(r.draftVariance !== null ? fmtSignedRial(r.draftVariance) : '—')}</td>
+        </tr>`
+      )
+      .join('');
+
+    const cashRowsHtml = liveReconStats.cashRows
+      .map(
+        (c) => `<tr>
+          <td>${escHtml(c.cashTitle)}</td>
+          <td class="num">${escHtml(fmtRial(c.draftComputedClosing))}</td>
+          <td class="num">${escHtml(c.draftActual !== null ? fmtRial(c.draftActual) : 'ثبت نشده')}</td>
+          <td class="num ${c.draftVariance && c.draftVariance !== 0 ? 'bad' : 'ok'}">${escHtml(c.draftVariance !== null ? fmtSignedRial(c.draftVariance) : '—')}</td>
+        </tr>`
+      )
+      .join('');
+
+    const html = `<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8" />
+<title>گزارش مغایرت‌گیری روزانه ${escHtml(report.jalaliDate)}</title>
+<style>
+  body { font-family: Vazirmatn, Tahoma, sans-serif; margin: 20px; color: #0f172a; font-size: 12px; }
+  h1 { font-size: 16px; margin: 0 0 6px; }
+  .meta { color: #475569; margin-bottom: 14px; font-size: 11px; }
+  .summary { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 14px; }
+  .box { border: 1px solid #cbd5e1; border-radius: 8px; padding: 8px 10px; }
+  .box .lbl { font-size: 10px; color: #64748b; }
+  .box .val { font-size: 13px; font-weight: 700; margin-top: 3px; }
+  table { width: 100%; border-collapse: collapse; margin: 8px 0 14px; }
+  th, td { border: 1px solid #cbd5e1; padding: 6px 8px; text-align: right; }
+  th { background: #f1f5f9; font-weight: 700; }
+  .num { font-family: monospace; text-align: left; direction: ltr; }
+  .ok { color: #047857; font-weight: 700; }
+  .bad { color: #be123c; font-weight: 700; }
+  .sign { display: flex; justify-content: space-between; margin-top: 28px; font-size: 11px; }
+  @media print { body { margin: 8mm; } }
+</style>
+</head>
+<body>
+  <h1>گزارش مغایرت‌گیری پایان روز صندوق سپیدار (Z-Report)</h1>
+  <div class="meta">شعبه: ${escHtml(report.branchName)} · تاریخ: ${escHtml(report.jalaliDate)} (${escHtml(report.date)}) · وضعیت: ${escHtml(report.reconciliation?.isLocked ? 'تایید و قفل‌شده' : 'باز')}</div>
+  <div class="summary">
+    <div class="box"><div class="lbl">فروش خالص روز</div><div class="val">${escHtml(fmtRial(report.salesSummary.netSalesRial))}</div></div>
+    <div class="box"><div class="lbl">جمع دریافت‌های تاییدشده</div><div class="val">${escHtml(fmtRial(report.receiptsSummary.totalConfirmedReceiptsRial))}</div></div>
+    <div class="box"><div class="lbl">مغایرت کل پایان روز</div><div class="val ${liveReconStats.totalVariance && liveReconStats.totalVariance !== 0 ? 'bad' : 'ok'}">${escHtml(liveReconStats.totalVariance !== null ? fmtSignedRial(liveReconStats.totalVariance) : 'ثبت نشده')}</div></div>
+  </div>
+  <h3>دستگاه‌های کارت‌خوان (POS) و واریز بانکی</h3>
+  <table>
+    <thead><tr><th>کانال / دستگاه</th><th>مبلغ ثبت سپیدار</th><th>مبلغ واقعی پایان روز</th><th>مغایرت</th></tr></thead>
+    <tbody>
+      ${posRowsHtml || '<tr><td colspan="4">دستگاه کارت‌خوانی ثبت نشده است</td></tr>'}
+      <tr>
+        <td>واریز بانکی / کارت‌به‌کارت</td>
+        <td class="num">${escHtml(fmtRial(liveReconStats.bankSystem))}</td>
+        <td class="num">${escHtml(liveReconStats.bankActual !== null ? fmtRial(liveReconStats.bankActual) : 'ثبت نشده')}</td>
+        <td class="num ${liveReconStats.bankVariance && liveReconStats.bankVariance !== 0 ? 'bad' : 'ok'}">${escHtml(liveReconStats.bankVariance !== null ? fmtSignedRial(liveReconStats.bankVariance) : '—')}</td>
+      </tr>
+    </tbody>
+  </table>
+  <h3>صندوق‌های نقدی (آخر وقت)</h3>
+  <table>
+    <thead><tr><th>صندوق</th><th>مانده محاسباتی</th><th>شمارش واقعی آخر وقت</th><th>مغایرت</th></tr></thead>
+    <tbody>${cashRowsHtml || '<tr><td colspan="4">صندوق نقدی یافت نشد</td></tr>'}</tbody>
+  </table>
+  ${reconNotes ? `<div class="meta">توضیحات: ${escHtml(reconNotes)}</div>` : ''}
+  <div class="sign">
+    <div>امضای صندوقدار: ........................</div>
+    <div>امضای حسابدار / مدیر شعبه: ........................</div>
+  </div>
+</body>
+</html>`;
+
+    const iframe = document.createElement('iframe');
+    iframe.style.position = 'fixed';
+    iframe.style.right = '0';
+    iframe.style.bottom = '0';
+    iframe.style.width = '0';
+    iframe.style.height = '0';
+    iframe.style.border = '0';
+    document.body.appendChild(iframe);
+    const doc = iframe.contentWindow?.document;
+    if (doc) {
+      doc.open();
+      doc.write(html);
+      doc.close();
+      setTimeout(() => {
+        iframe.contentWindow?.focus();
+        iframe.contentWindow?.print();
+        setTimeout(() => {
+          document.body.removeChild(iframe);
+        }, 1200);
+      }, 200);
+    } else {
+      document.body.removeChild(iframe);
     }
   };
 
@@ -575,6 +890,38 @@ export const SepidarDailyDashboardView: React.FC<SepidarDailyDashboardViewProps>
     }));
     XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(debtorRows), 'بدهکاران اعتباری روز');
 
+    const reconRows = [
+      ...(report.reconciliation?.posEntries || []).map((pe) => ({
+        'نوع کانال': 'کارت‌خوان POS',
+        'عنوان': pe.terminalNumber ? `${pe.posTitle} (${pe.terminalNumber})` : pe.posTitle,
+        'مبلغ سیستم سپیدار (ریال)': pe.systemAmountRial,
+        'مبلغ واقعی پایان روز (ریال)': pe.actualAmountRial ?? '',
+        'مغایرت (ریال)': pe.varianceRial ?? '',
+      })),
+      {
+        'نوع کانال': 'واریز بانکی / کارت‌به‌کارت',
+        'عنوان': 'واریز بانکی روز',
+        'مبلغ سیستم سپیدار (ریال)': report.reconciliation?.bankTransferSystemRial ?? report.receiptsSummary.bankTransferRial,
+        'مبلغ واقعی پایان روز (ریال)': report.reconciliation?.bankTransferActualRial ?? '',
+        'مغایرت (ریال)': report.reconciliation?.bankTransferVarianceRial ?? '',
+      },
+      ...report.cashBoxes.map((b) => ({
+        'نوع کانال': 'صندوق نقدی',
+        'عنوان': b.cashTitle,
+        'مبلغ سیستم سپیدار (ریال)': b.computedClosingRial,
+        'مبلغ واقعی پایان روز (ریال)': b.actualCountRial ?? '',
+        'مغایرت (ریال)': b.countVarianceRial ?? '',
+      })),
+      {
+        'نوع کانال': 'جمع کل روز',
+        'عنوان': report.reconciliation?.isLocked ? 'تایید و قفل‌شده' : 'باز',
+        'مبلغ سیستم سپیدار (ریال)': report.reconciliation?.totalExpectedRial ?? 0,
+        'مبلغ واقعی پایان روز (ریال)': report.reconciliation?.totalActualRial ?? '',
+        'مغایرت (ریال)': report.reconciliation?.totalVarianceRial ?? '',
+      },
+    ];
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(reconRows), 'مغایرت‌گیری روزانه');
+
     const safeDate = report.jalaliDate.replace(/\//g, '-');
     XLSX.writeFile(wb, `sepidar-daily-dashboard-${report.branchId}-${safeDate}.xlsx`);
     onNotify('فایل اکسل داشبورد روزانه فروش و صندوق ذخیره شد.');
@@ -600,8 +947,13 @@ export const SepidarDailyDashboardView: React.FC<SepidarDailyDashboardViewProps>
     lines.push([esc('فروش روز'), esc('فاکتورهای تسویه‌نشده'), esc(report.salesSummary.unsettledInvoiceCount), esc(report.salesSummary.unsettledRemainingRial)].join(','));
     lines.push([esc('دریافت وجه روز'), esc('نقدی'), esc(report.receiptsSummary.cashCount), esc(report.receiptsSummary.cashRial)].join(','));
     lines.push([esc('دریافت وجه روز'), esc('کارت‌خوان (کل)'), esc(report.receiptsSummary.posTotalCount), esc(report.receiptsSummary.posTotalRial)].join(','));
-    for (const dev of report.receiptsSummary.posByDevice) {
-      lines.push([esc('کارت‌خوان به تفکیک دستگاه'), esc(dev.title), esc(dev.receiptCount), esc(dev.amountRial)].join(','));
+    for (const pe of report.reconciliation?.posEntries || []) {
+      lines.push([
+        esc('مغایرت کارت‌خوان'),
+        esc(pe.posTitle),
+        esc(`سپیدار: ${pe.systemAmountRial} | واقعی: ${pe.actualAmountRial ?? 'ثبت نشده'}`),
+        esc(`مغایرت: ${pe.varianceRial ?? '—'}`),
+      ].join(','));
     }
     lines.push([esc('دریافت وجه روز'), esc('حواله یا واریز بانکی'), esc(report.receiptsSummary.bankTransferCount), esc(report.receiptsSummary.bankTransferRial)].join(','));
     lines.push([esc('دریافت وجه روز'), esc('سایر روش‌های شناسایی‌شده'), esc(report.receiptsSummary.otherIdentifiedCount), esc(report.receiptsSummary.otherIdentifiedRial)].join(','));
@@ -614,6 +966,12 @@ export const SepidarDailyDashboardView: React.FC<SepidarDailyDashboardViewProps>
         esc(`اختلاف: ${b.countVarianceRial ?? '—'}`),
       ].join(','));
     }
+    lines.push([
+      esc('مغایرت کل پایان روز'),
+      esc(report.reconciliation?.isLocked ? 'قفل‌شده' : 'باز'),
+      esc(`انتظار سیستم: ${report.reconciliation?.totalExpectedRial ?? 0} | واقعی: ${report.reconciliation?.totalActualRial ?? 'ثبت نشده'}`),
+      esc(`مغایرت کل: ${report.reconciliation?.totalVarianceRial ?? '—'}`),
+    ].join(','));
     for (const c of report.controlChecks) {
       lines.push([
         esc('کنترل و مغایرت'),
@@ -749,6 +1107,26 @@ export const SepidarDailyDashboardView: React.FC<SepidarDailyDashboardViewProps>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            {(report?.syncStatus.agents?.length || 0) > 0 && (
+              <ErpButton
+                size="sm"
+                variant="secondary"
+                icon={<Zap className={`w-3.5 h-3.5 ${syncingNow ? 'animate-pulse' : ''}`} />}
+                onClick={handleTriggerAgentSyncNow}
+                disabled={syncingNow}
+              >
+                همگام‌سازی فوری
+              </ErpButton>
+            )}
+            <ErpButton
+              size="sm"
+              variant="secondary"
+              icon={<Printer className="w-3.5 h-3.5" />}
+              onClick={handlePrintDailyReconciliation}
+              disabled={!report}
+            >
+              چاپ مغایرت روز
+            </ErpButton>
             <ErpButton
               size="sm"
               variant="secondary"
@@ -756,7 +1134,7 @@ export const SepidarDailyDashboardView: React.FC<SepidarDailyDashboardViewProps>
               onClick={() => openOpeningBalanceModal()}
               disabled={!report}
             >
-              موجودی اول دوره صندوق
+              موجودی اول دوره
             </ErpButton>
             <ErpButton
               size="sm"
@@ -765,7 +1143,7 @@ export const SepidarDailyDashboardView: React.FC<SepidarDailyDashboardViewProps>
               onClick={handleExportExcel}
               disabled={!report}
             >
-              خروجی اکسل
+              اکسل
             </ErpButton>
             <ErpButton
               size="sm"
@@ -774,7 +1152,7 @@ export const SepidarDailyDashboardView: React.FC<SepidarDailyDashboardViewProps>
               onClick={handleExportCsv}
               disabled={!report}
             >
-              خروجی CSV
+              CSV
             </ErpButton>
             <ErpButton
               size="sm"
@@ -788,13 +1166,36 @@ export const SepidarDailyDashboardView: React.FC<SepidarDailyDashboardViewProps>
           </div>
         </div>
 
-        <div className="text-[11px] text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-2 gap-y-1 pt-2 border-t border-slate-100 dark:border-slate-800/80">
-          <ShieldCheck className="w-3.5 h-3.5 text-slate-400 dark:text-slate-500 shrink-0" />
-          <span>نمای فقط‌خواندنی از داده‌های دریافت‌شده صندوق (staging)</span>
-          <span aria-hidden="true">·</span>
-          <span>بدون تغییر در ماژول‌های عملیاتی ERP</span>
-          <span aria-hidden="true">·</span>
-          <span>تمامی مبالغ به ریال</span>
+        <div className="text-[11px] text-slate-500 dark:text-slate-400 flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800/80">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+            <ShieldCheck className="w-3.5 h-3.5 text-slate-400 dark:text-slate-500 shrink-0" />
+            <span>نمای فقط‌خواندنی از داده‌های دریافت‌شده صندوق (staging)</span>
+            <span aria-hidden="true">·</span>
+            <span>بدون تغییر در ماژول‌های عملیاتی ERP</span>
+            <span aria-hidden="true">·</span>
+            <span>تمامی مبالغ به ریال</span>
+          </div>
+          {report && (
+            <div className="flex items-center gap-2 font-bold">
+              {report.syncStatus.onlineAgentsCount > 0 ? (
+                <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-300">
+                  <Wifi className="w-3.5 h-3.5" />
+                  <span>سرویس عامل آنلاین ({fmtCount(report.syncStatus.onlineAgentsCount)}/{fmtCount(report.syncStatus.totalAgentsCount)})</span>
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-300">
+                  <WifiOff className="w-3.5 h-3.5" />
+                  <span>سرویس عامل آفلاین ({fmtCount(report.syncStatus.totalAgentsCount)} عامل ثبت‌شده)</span>
+                </span>
+              )}
+              {report.syncStatus.lastSuccessfulSyncAt && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span>آخرین همگام‌سازی: {fmtDateTimeFa(report.syncStatus.lastSuccessfulSyncAt)}</span>
+                </>
+              )}
+            </div>
+          )}
         </div>
       </div>
 
@@ -1697,13 +2098,372 @@ export const SepidarDailyDashboardView: React.FC<SepidarDailyDashboardViewProps>
             )}
           </section>
 
-          {/* 5. SIX-POINT DISCREPANCY CONTROL CHECKS */}
+          {/* 4B. DAILY END-OF-DAY RECONCILIATION (POS TERMINALS + BANK + CASH DRAWER) */}
+          {liveReconStats && (
+            <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 space-y-4">
+              <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3 pb-3 border-b border-slate-100 dark:border-slate-800">
+                <div className="space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Scale className="w-4 h-4 text-slate-600 dark:text-slate-300" />
+                    <h3 className="text-sm font-black text-slate-900 dark:text-slate-100">
+                      مغایرت‌گیری روزانه (مبلغ واقعی پوزها + واریز بانکی + موجودی آخر وقت صندوق)
+                    </h3>
+                    {report.reconciliation?.isLocked && (
+                      <span className="inline-flex items-center gap-1 text-[11px] font-black text-emerald-700 dark:text-emerald-300">
+                        <Lock className="w-3.5 h-3.5" />
+                        <span>قفل و تایید نهایی شده</span>
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    مبلغ گزارش پایان روز هر دستگاه کارت‌خوان، واریز بانکی و شمارش آخر وقت صندوق را وارد کنید تا مغایرت هر کانال و جمع کل روز به‌صورت آنی مشخص و ثبت شود.
+                    {report.reconciliation?.updatedAt && (
+                      <>
+                        {' '}· آخرین ثبت: {report.reconciliation.updatedByName || report.reconciliation.updatedBy} ({fmtDateTimeFa(report.reconciliation.updatedAt)})
+                      </>
+                    )}
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {(report.reconciliation?.history?.length || 0) > 0 && (
+                    <ErpButton
+                      size="sm"
+                      variant="secondary"
+                      icon={<History className="w-3.5 h-3.5" />}
+                      onClick={() => setReconHistoryOpen(true)}
+                    >
+                      سابقه ({fmtCount(report.reconciliation.history.length)})
+                    </ErpButton>
+                  )}
+                  <ErpButton
+                    size="sm"
+                    variant="secondary"
+                    icon={<Printer className="w-3.5 h-3.5" />}
+                    onClick={handlePrintDailyReconciliation}
+                  >
+                    چاپ Z-Report
+                  </ErpButton>
+                  {canReconcile && !report.reconciliation?.isLocked ? (
+                    <>
+                      <ErpButton
+                        size="sm"
+                        variant="primary"
+                        icon={<Save className="w-3.5 h-3.5" />}
+                        onClick={handleSaveDailyReconciliation}
+                        disabled={savingRecon}
+                      >
+                        {savingRecon ? 'در حال ذخیره...' : 'ذخیره مغایرت‌گیری روز'}
+                      </ErpButton>
+                      <ErpButton
+                        size="sm"
+                        variant="secondary"
+                        icon={<Lock className="w-3.5 h-3.5" />}
+                        onClick={() => handleToggleDayLock(true)}
+                        disabled={togglingLock}
+                      >
+                        تایید و قفل روز
+                      </ErpButton>
+                    </>
+                  ) : report.reconciliation?.isLocked && isAdminUser(currentUser) ? (
+                    <ErpButton
+                      size="sm"
+                      variant="secondary"
+                      icon={<Unlock className="w-3.5 h-3.5" />}
+                      onClick={() => handleToggleDayLock(false)}
+                      disabled={togglingLock}
+                    >
+                      بازگشایی قفل (مدیر)
+                    </ErpButton>
+                  ) : null}
+                </div>
+              </div>
+
+              {/* Live KPI Summary Bar */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3">
+                  <div className="text-[11px] font-bold text-slate-500 dark:text-slate-400">مغایرت دستگاه‌های پوز (POS)</div>
+                  <div
+                    className={`mt-1 font-mono text-sm font-black tabular-nums ${
+                      liveReconStats.posVarianceTotal === null
+                        ? 'text-slate-500 dark:text-slate-400'
+                        : liveReconStats.posVarianceTotal === 0
+                        ? 'text-emerald-700 dark:text-emerald-300'
+                        : 'text-rose-700 dark:text-rose-300'
+                    }`}
+                  >
+                    {liveReconStats.posVarianceTotal === null
+                      ? 'ثبت نشده'
+                      : liveReconStats.posVarianceTotal === 0
+                      ? '۰ ریال (تطبیق کامل)'
+                      : fmtSignedRial(liveReconStats.posVarianceTotal)}
+                  </div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
+                    سپیدار: {fmtRial(liveReconStats.posSystemTotal)}
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3">
+                  <div className="text-[11px] font-bold text-slate-500 dark:text-slate-400">مغایرت واریز بانکی / کارت‌به‌کارت</div>
+                  <div
+                    className={`mt-1 font-mono text-sm font-black tabular-nums ${
+                      liveReconStats.bankVariance === null
+                        ? 'text-slate-500 dark:text-slate-400'
+                        : liveReconStats.bankVariance === 0
+                        ? 'text-emerald-700 dark:text-emerald-300'
+                        : 'text-rose-700 dark:text-rose-300'
+                    }`}
+                  >
+                    {liveReconStats.bankVariance === null
+                      ? 'ثبت نشده'
+                      : liveReconStats.bankVariance === 0
+                      ? '۰ ریال (تطبیق کامل)'
+                      : fmtSignedRial(liveReconStats.bankVariance)}
+                  </div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
+                    سپیدار: {fmtRial(liveReconStats.bankSystem)}
+                  </div>
+                </div>
+
+                <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 p-3">
+                  <div className="text-[11px] font-bold text-slate-500 dark:text-slate-400">مغایرت نقدی آخر وقت صندوق‌ها</div>
+                  <div
+                    className={`mt-1 font-mono text-sm font-black tabular-nums ${
+                      liveReconStats.cashVarianceTotal === null
+                        ? 'text-slate-500 dark:text-slate-400'
+                        : liveReconStats.cashVarianceTotal === 0
+                        ? 'text-emerald-700 dark:text-emerald-300'
+                        : 'text-rose-700 dark:text-rose-300'
+                    }`}
+                  >
+                    {liveReconStats.cashVarianceTotal === null
+                      ? 'ثبت نشده'
+                      : liveReconStats.cashVarianceTotal === 0
+                      ? '۰ ریال (تطبیق کامل)'
+                      : fmtSignedRial(liveReconStats.cashVarianceTotal)}
+                  </div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
+                    مانده محاسباتی: {fmtRial(liveReconStats.cashExpectedTotal)}
+                  </div>
+                </div>
+
+                <div
+                  className={`rounded-xl border p-3 ${
+                    liveReconStats.totalVariance === null
+                      ? 'border-amber-200 dark:border-amber-800/60 bg-amber-50/50 dark:bg-amber-950/20'
+                      : liveReconStats.totalVariance === 0
+                      ? 'border-emerald-200 dark:border-emerald-800/60 bg-emerald-50/60 dark:bg-emerald-950/25'
+                      : 'border-rose-200 dark:border-rose-800/60 bg-rose-50/60 dark:bg-rose-950/25'
+                  }`}
+                >
+                  <div className="text-[11px] font-bold text-slate-600 dark:text-slate-300">جمع کل مغایرت روزانه</div>
+                  <div
+                    className={`mt-1 font-mono text-base font-black tabular-nums ${
+                      liveReconStats.totalVariance === null
+                        ? 'text-amber-700 dark:text-amber-300'
+                        : liveReconStats.totalVariance === 0
+                        ? 'text-emerald-700 dark:text-emerald-300'
+                        : 'text-rose-700 dark:text-rose-300'
+                    }`}
+                  >
+                    {liveReconStats.totalVariance === null
+                      ? 'در انتظار ثبت مبالغ واقعی'
+                      : liveReconStats.totalVariance === 0
+                      ? '۰ ریال · تطبیق کامل روز'
+                      : `${fmtSignedRial(liveReconStats.totalVariance)} (${liveReconStats.totalVariance > 0 ? 'اضافه' : 'کسری'})`}
+                  </div>
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
+                    جمع واقعی ثبت‌شده: {liveReconStats.totalActual !== null ? fmtRial(liveReconStats.totalActual) : '—'}
+                  </div>
+                </div>
+              </div>
+
+              {/* Unified Input Table: POS Terminals + Bank Transfer + Cash Boxes */}
+              <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800">
+                <table className="w-full text-xs text-right">
+                  <thead className="bg-slate-50 dark:bg-slate-950/80 text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800">
+                    <tr>
+                      <th className="py-2.5 px-3 font-bold">کانال / دستگاه / صندوق</th>
+                      <th className="py-2.5 px-3 font-bold">مبلغ سیستم سپیدار (ریال)</th>
+                      <th className="py-2.5 px-3 font-bold">تحویل به مدیر/بانک (فقط صندوق)</th>
+                      <th className="py-2.5 px-3 font-bold">مبلغ واقعی پایان روز (ریال)</th>
+                      <th className="py-2.5 px-3 font-bold">مغایرت روزانه</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                    {liveReconStats.posRows.map((row) => (
+                      <tr key={`pos-${row.posSourceId}`} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                        <td className="py-2.5 px-3">
+                          <div className="font-bold text-slate-900 dark:text-slate-100">{row.posTitle}</div>
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                            کارت‌خوان POS · {row.terminalNumber || `#${row.posSourceId}`}
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-3 font-mono font-bold tabular-nums text-slate-800 dark:text-slate-200">
+                          {fmtRial(row.systemAmountRial)}
+                        </td>
+                        <td className="py-2.5 px-3 text-slate-400">—</td>
+                        <td className="py-2.5 px-3">
+                          <input
+                            type="number"
+                            min={0}
+                            step={1000}
+                            dir="ltr"
+                            disabled={reconReadOnly}
+                            value={posDraft[row.posSourceId] ?? ''}
+                            onChange={(e) =>
+                              setPosDraft((prev) => ({ ...prev, [row.posSourceId]: e.target.value }))
+                            }
+                            placeholder="مبلغ تسویه دستگاه پوز..."
+                            className="w-44 h-9 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-xs font-bold text-slate-900 dark:text-slate-100 disabled:opacity-60"
+                          />
+                        </td>
+                        <td className="py-2.5 px-3 font-mono font-black tabular-nums whitespace-nowrap">
+                          {row.draftVariance === null ? (
+                            <span className="text-slate-400">ثبت نشده</span>
+                          ) : row.draftVariance === 0 ? (
+                            <span className="text-emerald-700 dark:text-emerald-300">۰ ریال (تطبیق)</span>
+                          ) : (
+                            <span className="text-rose-700 dark:text-rose-300">
+                              {fmtSignedRial(row.draftVariance)} ({row.draftVariance > 0 ? 'اضافه' : 'کسری'})
+                            </span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+
+                    {/* Bank Transfer / Card-to-Card Row */}
+                    <tr className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40 bg-slate-50/40 dark:bg-slate-950/30">
+                      <td className="py-2.5 px-3">
+                        <div className="font-bold text-slate-900 dark:text-slate-100">واریز بانکی / کارت‌به‌کارت</div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400">حواله‌ها و واریزهای مستقیم بانکی روز</div>
+                      </td>
+                      <td className="py-2.5 px-3 font-mono font-bold tabular-nums text-slate-800 dark:text-slate-200">
+                        {fmtRial(liveReconStats.bankSystem)}
+                      </td>
+                      <td className="py-2.5 px-3 text-slate-400">—</td>
+                      <td className="py-2.5 px-3">
+                        <input
+                          type="number"
+                          min={0}
+                          step={1000}
+                          dir="ltr"
+                          disabled={reconReadOnly}
+                          value={bankDraft}
+                          onChange={(e) => setBankDraft(e.target.value)}
+                          placeholder="مبلغ واقعی واریز بانکی..."
+                          className="w-44 h-9 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-xs font-bold text-slate-900 dark:text-slate-100 disabled:opacity-60"
+                        />
+                      </td>
+                      <td className="py-2.5 px-3 font-mono font-black tabular-nums whitespace-nowrap">
+                        {liveReconStats.bankVariance === null ? (
+                          <span className="text-slate-400">ثبت نشده</span>
+                        ) : liveReconStats.bankVariance === 0 ? (
+                          <span className="text-emerald-700 dark:text-emerald-300">۰ ریال (تطبیق)</span>
+                        ) : (
+                          <span className="text-rose-700 dark:text-rose-300">
+                            {fmtSignedRial(liveReconStats.bankVariance)} ({liveReconStats.bankVariance > 0 ? 'اضافه' : 'کسری'})
+                          </span>
+                        )}
+                      </td>
+                    </tr>
+
+                    {/* Cash Boxes Rows */}
+                    {liveReconStats.cashRows.map((cb) => (
+                      <tr key={`cash-${cb.cashSourceId}`} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                        <td className="py-2.5 px-3">
+                          <div className="font-bold text-slate-900 dark:text-slate-100">{cb.cashTitle}</div>
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                            صندوق نقدی · اول روز {fmtRial(cb.openingBalanceRial)} + دریافت {fmtRial(cb.cashReceiptsRial)} − پرداخت {fmtRial(cb.cashPaymentsRial)}
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-3 font-mono font-bold tabular-nums text-slate-800 dark:text-slate-200">
+                          {fmtRial(cb.draftComputedClosing)}
+                        </td>
+                        <td className="py-2.5 px-3">
+                          <input
+                            type="number"
+                            min={0}
+                            step={1000}
+                            dir="ltr"
+                            disabled={reconReadOnly}
+                            value={cashDraft[cb.cashSourceId]?.handedOver ?? '0'}
+                            onChange={(e) =>
+                              setCashDraft((prev) => ({
+                                ...prev,
+                                [cb.cashSourceId]: {
+                                  handedOver: e.target.value,
+                                  actualCount: prev[cb.cashSourceId]?.actualCount ?? '',
+                                },
+                              }))
+                            }
+                            placeholder="۰"
+                            className="w-36 h-9 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-xs font-bold text-slate-900 dark:text-slate-100 disabled:opacity-60"
+                          />
+                        </td>
+                        <td className="py-2.5 px-3">
+                          <input
+                            type="number"
+                            min={0}
+                            step={1000}
+                            dir="ltr"
+                            disabled={reconReadOnly}
+                            value={cashDraft[cb.cashSourceId]?.actualCount ?? ''}
+                            onChange={(e) =>
+                              setCashDraft((prev) => ({
+                                ...prev,
+                                [cb.cashSourceId]: {
+                                  handedOver: prev[cb.cashSourceId]?.handedOver ?? '0',
+                                  actualCount: e.target.value,
+                                },
+                              }))
+                            }
+                            placeholder="موجودی آخر وقت صندوق..."
+                            className="w-44 h-9 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-xs font-bold text-slate-900 dark:text-slate-100 disabled:opacity-60"
+                          />
+                        </td>
+                        <td className="py-2.5 px-3 font-mono font-black tabular-nums whitespace-nowrap">
+                          {cb.draftVariance === null ? (
+                            <span className="text-slate-400">ثبت نشده</span>
+                          ) : cb.draftVariance === 0 ? (
+                            <span className="text-emerald-700 dark:text-emerald-300">۰ ریال (تطبیق)</span>
+                          ) : (
+                            <span className="text-rose-700 dark:text-rose-300">
+                              {fmtSignedRial(cb.draftVariance)} ({cb.draftVariance > 0 ? 'اضافه' : 'کسری'})
+                            </span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3">
+                <input
+                  type="text"
+                  disabled={reconReadOnly}
+                  value={reconNotes}
+                  onChange={(e) => setReconNotes(e.target.value)}
+                  placeholder="توضیحات مغایرت‌گیری روز (مثلاً علت کسری یا اضافه پوز / صندوق)..."
+                  className="flex-1 h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs text-slate-900 dark:text-slate-100 disabled:opacity-60"
+                />
+                {report.reconciliation?.isLocked && report.reconciliation.lockedByName && (
+                  <span className="text-[11px] font-bold text-emerald-700 dark:text-emerald-300 whitespace-nowrap">
+                    تاییدکننده: {report.reconciliation.lockedByName} ({fmtDateTimeFa(report.reconciliation.lockedAt)})
+                  </span>
+                )}
+              </div>
+            </section>
+          )}
+
+          {/* 5. SEVEN-POINT DISCREPANCY CONTROL CHECKS */}
           <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 pb-3 border-b border-slate-100 dark:border-slate-800">
               <div className="flex items-center gap-2">
                 <ShieldCheck className="w-4 h-4 text-slate-600 dark:text-slate-300" />
                 <h3 className="text-sm font-black text-slate-900 dark:text-slate-100">
-                  کنترل‌ها و مغایرت‌های روز (۶ بررسی کنترلی)
+                  کنترل‌ها و مغایرت‌های روز ({fmtCount(report.controlChecks.length)} بررسی کنترلی)
                 </h3>
               </div>
               <span className="text-[11px] text-slate-500 dark:text-slate-400">
@@ -2318,6 +3078,45 @@ export const SepidarDailyDashboardView: React.FC<SepidarDailyDashboardViewProps>
               className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs text-slate-900 dark:text-slate-100"
             />
           </div>
+        </div>
+      </UnifiedModal>
+
+      {/* Daily Reconciliation History Modal */}
+      <UnifiedModal
+        open={reconHistoryOpen}
+        onClose={() => setReconHistoryOpen(false)}
+        title={`سابقه ثبت مغایرت‌گیری روز ${report?.jalaliDate || ''}`}
+        subtitle="فهرست آخرین تغییرات ثبت‌شده برای دستگاه‌های پوز و واریز بانکی"
+        icon={<History className="w-5 h-5" />}
+        maxWidthClass="max-w-3xl"
+      >
+        <div className="space-y-2 text-xs">
+          {(report?.reconciliation?.history || []).length === 0 ? (
+            <div className="py-8 text-center text-slate-400">سابقه‌ای ثبت نشده است.</div>
+          ) : (
+            (report?.reconciliation?.history || []).map((item, idx) => (
+              <div
+                key={`${item.updatedAt}-${idx}`}
+                className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 space-y-1.5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2 font-bold text-slate-800 dark:text-slate-100">
+                  <span>{item.updatedByName || item.updatedBy}</span>
+                  <span className="font-mono text-[11px] text-slate-500">{fmtDateTimeFa(item.updatedAt)}</span>
+                </div>
+                <div className="flex flex-wrap gap-3 text-[11px] text-slate-600 dark:text-slate-300 font-mono">
+                  {Object.entries(item.posActuals || {}).map(([pid, val]) => (
+                    <span key={pid}>
+                      POS #{pid}: {typeof val === 'number' ? fmtRial(val) : '—'}
+                    </span>
+                  ))}
+                  {item.bankTransferActualRial !== null && (
+                    <span>واریز بانکی: {fmtRial(item.bankTransferActualRial)}</span>
+                  )}
+                </div>
+                {item.notes && <div className="text-[11px] text-slate-500">توضیح: {item.notes}</div>}
+              </div>
+            ))
+          )}
         </div>
       </UnifiedModal>
     </div>

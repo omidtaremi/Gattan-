@@ -1650,6 +1650,56 @@ export interface SepidarDailyControlCheckRecord {
   reason: string;
 }
 
+export interface SepidarDailyPosActualEntry {
+  posSourceId: string;
+  posTitle: string;
+  terminalNumber: string | null;
+  systemAmountRial: number;
+  actualAmountRial: number | null;
+  varianceRial: number | null;
+  notes: string;
+}
+
+export interface SepidarDailyReconciliationHistoryItem {
+  posActuals: Record<string, number | null>;
+  bankTransferActualRial: number | null;
+  notes: string;
+  updatedBy: string;
+  updatedByName: string;
+  updatedAt: string;
+}
+
+export interface SepidarDailyReconciliationSummary {
+  entryDate: string;
+  isLocked: boolean;
+  lockedBy: string | null;
+  lockedByName: string | null;
+  lockedAt: string | null;
+  lockNotes: string;
+  posEntries: SepidarDailyPosActualEntry[];
+  bankTransferSystemRial: number;
+  bankTransferActualRial: number | null;
+  bankTransferVarianceRial: number | null;
+  posSystemTotalRial: number;
+  posActualTotalRial: number | null;
+  posVarianceTotalRial: number | null;
+  cashExpectedTotalRial: number;
+  cashActualTotalRial: number | null;
+  cashVarianceTotalRial: number | null;
+  totalExpectedRial: number;
+  totalActualRial: number | null;
+  totalVarianceRial: number | null;
+  enteredPosCount: number;
+  totalPosCount: number;
+  enteredCashCount: number;
+  totalCashCount: number;
+  notes: string;
+  updatedBy: string | null;
+  updatedByName: string | null;
+  updatedAt: string | null;
+  history: SepidarDailyReconciliationHistoryItem[];
+}
+
 export interface SepidarDailyControlCheck {
   id:
     | 'invoice_items_vs_header'
@@ -1657,6 +1707,7 @@ export interface SepidarDailyControlCheck {
     | 'pos_item_vs_receipt_pos'
     | 'bank_item_vs_receipt_bank'
     | 'cash_computed_vs_actual'
+    | 'pos_actual_vs_system'
     | 'invalid_duplicate_or_unmapped';
   title: string;
   status: SepidarCheckStatus;
@@ -1689,6 +1740,13 @@ export interface SepidarDailyDashboardReport {
     isDataFresh: boolean;
     freshnessReason: string | null;
     unresolvedSyncErrorsCount: number;
+    agents?: Array<{
+      agentId: string;
+      agentName: string;
+      online: boolean;
+      lastSeenAt: string | null;
+      lastSuccessfulSyncAt: string | null;
+    }>;
   };
   overallStatus: SepidarDailyHealthStatus;
   overallStatusReasons: string[];
@@ -1743,6 +1801,7 @@ export interface SepidarDailyDashboardReport {
     unlinkedOrNeedsReviewDocs: SepidarDailyDrilldownDoc[];
   };
   cashBoxes: SepidarDailyCashBoxLedger[];
+  reconciliation: SepidarDailyReconciliationSummary;
   controlChecks: SepidarDailyControlCheck[];
 }
 
