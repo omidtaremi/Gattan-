@@ -414,6 +414,41 @@ export async function reverseJournalVoucherApi(
   );
 }
 
+export async function deleteDraftJournalVoucherApi(
+  periodId: string,
+  id: string,
+  reason?: string,
+  branchId?: string
+) {
+  return apiFetch<{ ok: boolean; deletedId: string; voucherNo: number }>(
+    `/api/accounting/vouchers/${encodeURIComponent(id)}${qs({ periodId, reason })}`,
+    { method: 'DELETE', body: { periodId, reason }, branchId }
+  );
+}
+
+export async function bulkProcessJournalVouchersApi(
+  periodId: string,
+  ids: string[],
+  action: 'submit' | 'approve' | 'delete',
+  reason?: string,
+  branchId?: string
+) {
+  return apiFetch<{
+    ok: boolean;
+    report: {
+      action: string;
+      totalRequested: number;
+      succeeded: number;
+      failed: number;
+      results: Array<{ id: string; docNo?: string; ok: boolean; error?: string }>;
+    };
+  }>('/api/accounting/vouchers/bulk', {
+    method: 'POST',
+    body: { periodId, ids, action, reason },
+    branchId,
+  });
+}
+
 // ==================== REPORTS ====================
 export async function fetchJournalBook(
   periodId: string,

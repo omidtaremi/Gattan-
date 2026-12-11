@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useMemo, useRef } from 'react';
+import React, { useState, useMemo, useRef, useCallback } from 'react';
 import { 
   AppDatabase, Item, ItemCategory, Supplier, PurchaseInvoice, 
   StockCountAudit, StockCount, StockCountUnitMode, PurchaseInvoiceItem, UnitOfMeasurement 
@@ -46,6 +46,9 @@ import { CopySectionKey } from '../utils/periodCopyEngine';
 import { useErpFeedback } from './ui/ToastContext';
 import { ItemExtendedSpecsFields } from './ItemExtendedSpecsFields';
 import { PurchasePriceHistorySection } from './saman/PurchasePriceHistorySection';
+import { PurchaseInvoiceWorkspace } from './erp/PurchaseInvoiceWorkspace';
+import { InventoryWasteCogsPanel } from './accounting/InventoryWasteCogsPanel';
+import { postUnitStockCountApi } from '../services/erpSuiteService';
 import {
   DEFAULT_PACKAGE_TYPES,
   DEFAULT_PURCHASE_UNITS,
@@ -318,7 +321,32 @@ interface ItemManagementProps {
 export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeBranchId }: ItemManagementProps) {
   const { toast } = useErpFeedback();
   // Navigation tabs under Item Management
-  const [activeTab, setActiveTab] = useState<'items' | 'categories' | 'units' | 'purchases' | 'inventory' | 'warehouses'>('items');
+  const [activeTab, setActiveTab] = useState<'items' | 'categories' | 'units' | 'purchases' | 'kardex_ops' | 'inventory' | 'warehouses'>('items');
+  const [showLegacyPurchases, setShowLegacyPurchases] = useState(false);
+  const [officialPurchaseStats, setOfficialPurchaseStats] = useState<{ count: number; totalRial: number } | null>(null);
+  const erpWarehouses = useMemo(
+    () =>
+      db.warehouses && db.warehouses.length > 0
+        ? db.warehouses.map((w) => ({ id: w.id, name: w.name }))
+        : [
+            { id: 'wh_raw', name: 'انبار مواد اولیه' },
+            { id: 'wh_finished', name: 'انبار محصول نهایی' },
+            { id: 'wh_pos', name: 'انبار فروش / فروشگاه' },
+          ],
+    [db.warehouses]
+  );
+  const [officialCountWarehouseId, setOfficialCountWarehouseId] = useState<string>(
+    db.warehouses?.[0]?.id || 'wh_raw'
+  );
+  const [officialCountPostToGl, setOfficialCountPostToGl] = useState<boolean>(true);
+  const [officialCountBusy, setOfficialCountBusy] = useState<boolean>(false);
+  const [officialCountReport, setOfficialCountReport] = useState<{
+    total: number;
+    adjusted: number;
+    unchanged: number;
+    failed: number;
+    errors: string[];
+  } | null>(null);
   const [copySection, setCopySection] = useState<CopySectionKey | null>(null);
 
   // Custom confirmation modal state
@@ -2584,6 +2612,155 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
     return result;
   }, [activeCounts, itemMap]);
 
+  const handleSetAuditStatus = useCallback(
+    (nextStatus: 'draft' | 'approved') => {
+      if (!activeAuditData) return;
+      if (activeAuditData.status === 'adjusted') {
+        toast('سند سرک/کسری این انبارگردانی صادر و قفل شده است.', 'warning');
+        return;
+      }
+      if (nextStatus === 'approved' && aggregatedCounts.length === 0) {
+        toast('قبل از تأیید انبارگردانی، حداقل یک ردیف شمارش ثبت کنید.', 'warning');
+        return;
+      }
+      const updatedAudits = db.stockCountAudits.map((a) =>
+        a.id === activeAuditData.id
+          ? {
+              ...a,
+              status: nextStatus,
+              approvedAt: nextStatus === 'approved' ? getTodayJalali() : undefined,
+            }
+          : a
+      );
+      onUpdateDb({ ...db, stockCountAudits: updatedAudits });
+      toast(
+        nextStatus === 'approved'
+          ? 'انبارگردانی تأیید شد. اکنون امکان صدور سند سرک/کسری انبار و سند حسابداری فعال است.'
+          : 'انبارگردانی به حالت پیش‌نویس بازگردانده شد.',
+        'success'
+      );
+    },
+    [activeAuditData, aggregatedCounts.length, db, onUpdateDb, toast]
+  );
+
+  const handleSyncAuditToOfficialInventory = useCallback(() => {
+    if (!activeAuditData || aggregatedCounts.length === 0 || officialCountBusy) return;
+    if (activeAuditData.status !== 'approved') {
+      toast(
+        activeAuditData.status === 'adjusted'
+          ? 'سند سرک و کسری این انبارگردانی قبلاً صادر و قفل شده است.'
+          : 'ابتدا باید انبارگردانی را تأیید کنید تا امکان صدور سند سرک/کسری و سند حسابداری فعال شود.',
+        'warning'
+      );
+      return;
+    }
+    const whObj = erpWarehouses.find((w) => w.id === officialCountWarehouseId);
+    const whLabel =
+      whObj?.name ||
+      (officialCountWarehouseId === 'wh_finished'
+        ? 'انبار محصول نهایی'
+        : officialCountWarehouseId === 'wh_pos'
+          ? 'انبار فروش'
+          : 'انبار مواد اولیه');
+
+    askConfirm(
+      'صدور سند سرک/کسری انبار و سند حسابداری متناظر',
+      `آیا مقادیر تجمیعی ${toPersianDigits(aggregatedCounts.length)} قلم کالا از انبارگردانی تأییدشده «${activeAuditData.title}» به‌عنوان موجودی واقعی در «${whLabel}» اعمال و سند سرک/کسری در کارتکس${officialCountPostToGl ? ' و سند حسابداری تعدیل' : ''} صادر شود؟ پس از صدور، این انبارگردانی قفل خواهد شد.`,
+      async () => {
+        setOfficialCountBusy(true);
+        setOfficialCountReport(null);
+        let adjusted = 0;
+        let unchanged = 0;
+        let failed = 0;
+        const errors: string[] = [];
+
+        for (const row of aggregatedCounts) {
+          const itemObj = row.itemObj;
+          if (!itemObj) {
+            failed += 1;
+            errors.push(`شناسه کالا یافت نشد (${row.itemId})`);
+            continue;
+          }
+          try {
+            const res = await postUnitStockCountApi(
+              activePeriodId,
+              {
+                itemKind: 'item',
+                itemId: itemObj.id,
+                itemCode: itemObj.code || '',
+                itemName: itemObj.name,
+                warehouseId: officialCountWarehouseId,
+                warehouseName: whLabel,
+                enteredQty: row.totalCalculatedQty,
+                enteredUnit: itemObj.unit || 'کیلو',
+                conversionFactor: 1,
+                baseUnit: itemObj.unit || 'کیلو',
+                unitCostRial: Math.max(0, Math.round(itemObj.price || 0)),
+                effectiveDate: activeAuditData.date || getTodayJalali(),
+                reason: `سند سرک/کسری انبارگردانی تأییدشده: ${activeAuditData.title}`,
+                postToGl: officialCountPostToGl,
+              },
+              activeBranchId
+            );
+            if (Math.abs(res.varianceQty || 0) > 0.0001) {
+              adjusted += 1;
+            } else {
+              unchanged += 1;
+            }
+          } catch (err: any) {
+            failed += 1;
+            errors.push(`${itemObj.name}: ${err?.message || 'خطا در ثبت تعدیل'}`);
+          }
+        }
+
+        const summaryText = `کل ${toPersianDigits(aggregatedCounts.length)} قلم · ${toPersianDigits(adjusted)} تعدیل سرک/کسری · ${toPersianDigits(unchanged)} مطابق سیستم`;
+        setOfficialCountReport({
+          total: aggregatedCounts.length,
+          adjusted,
+          unchanged,
+          failed,
+          errors: errors.slice(0, 8),
+        });
+        setOfficialCountBusy(false);
+        if (failed === 0) {
+          const lockedAudits = db.stockCountAudits.map((a) =>
+            a.id === activeAuditData.id
+              ? {
+                  ...a,
+                  status: 'adjusted' as const,
+                  adjustedAt: getTodayJalali(),
+                  adjustedWarehouseId: officialCountWarehouseId,
+                  adjustedSummary: summaryText,
+                }
+              : a
+          );
+          onUpdateDb({ ...db, stockCountAudits: lockedAudits });
+          toast(
+            `سند سرک/کسری و تعدیل رسمی صادر و انبارگردانی قفل شد: ${summaryText}`,
+            'success'
+          );
+        } else {
+          toast(
+            `ثبت تعدیل با ${toPersianDigits(failed)} خطا به پایان رسید (${toPersianDigits(adjusted)} قلم تعدیل شد).`,
+            'warning'
+          );
+        }
+      }
+    );
+  }, [
+    activeAuditData,
+    activeBranchId,
+    activePeriodId,
+    aggregatedCounts,
+    db,
+    erpWarehouses,
+    officialCountBusy,
+    officialCountPostToGl,
+    officialCountWarehouseId,
+    onUpdateDb,
+    toast,
+  ]);
+
   // Filtered detailed counts for active table view
   const filteredActiveCounts = useMemo(() => {
     let result = activeCounts;
@@ -2839,11 +3016,15 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
   const handleAddOrUpdateCount = (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedAuditId) {
-      alert('ابتدا یک دوره انبارگردانی معتبر را انتخاب یا ایجاد نمایید.');
+      toast('ابتدا یک دوره انبارگردانی معتبر را انتخاب یا ایجاد نمایید.', 'warning');
+      return;
+    }
+    if (activeAuditData?.status === 'approved' || activeAuditData?.status === 'adjusted') {
+      toast('این دوره انبارگردانی تأیید/قفل شده است و امکان افزودن یا ویرایش ردیف شمارش وجود ندارد.', 'warning');
       return;
     }
     if (!countItemId) {
-      alert('نام کالا را جهت شمارش انتخاب کنید.');
+      toast('نام کالا را جهت شمارش انتخاب کنید.', 'warning');
       focusBarcodeScannerInput();
       return;
     }
@@ -4098,7 +4279,8 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
             { id: 'items', label: 'تعریف و شناسنامه کالا', count: items.length },
             { id: 'categories', label: 'دسته‌بندی مواد اولیه', count: categories.length },
             { id: 'units', label: 'واحدهای سنجش', count: unitsOfMeasurementList.length },
-            { id: 'purchases', label: 'فاکتور خرید کالا', count: purchases.length },
+            { id: 'purchases', label: 'فاکتور خرید کالا', count: officialPurchaseStats ? officialPurchaseStats.count : purchases.length },
+            { id: 'kardex_ops', label: 'موجودی، کارتکس و ورود/خروج' },
             { id: 'inventory', label: 'انبارگردانی و شمارش', count: audits.length },
             { id: 'warehouses', label: 'مدیریت انبارها', count: warehouses.length },
           ]}
@@ -4112,7 +4294,12 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
             items={[
               { label: 'کل مواد اولیه و کالاها', value: toPersianDigits(items.length), sublabel: `${toPersianDigits(activeItemsCount)} قلم فعال`, tone: 'default' },
               { label: 'دسته‌بندی‌ها و انبارها', value: `${toPersianDigits(categories.length)} / ${toPersianDigits(warehouses.length)}`, sublabel: 'گروه / انبار فعال', tone: 'info' },
-              { label: 'فاکتورهای خرید دوره', value: toPersianDigits(purchases.length), sublabel: `${formatWithCommas(totalPurchasesAmount)} ریال`, tone: 'success' },
+              {
+                label: 'فاکتورهای خرید رسمی دوره',
+                value: toPersianDigits(officialPurchaseStats ? officialPurchaseStats.count : purchases.length),
+                sublabel: `${formatWithCommas(officialPurchaseStats ? officialPurchaseStats.totalRial : totalPurchasesAmount)} ریال`,
+                tone: 'success',
+              },
               { label: 'دوره‌های انبارگردانی', value: toPersianDigits(audits.length), sublabel: totalSystemValue > 0 ? `${formatWithCommas(Math.round(totalSystemValue))} ریال ارزش` : 'ثبت شمارش', tone: 'warning' },
             ]}
           />
@@ -5957,6 +6144,36 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
       {/* ==================== TAB 3: REGISTER PURCHASE FACTOR ==================== */}
       {activeTab === 'purchases' && (
         <div className="space-y-6 animate-fade-in">
+          <PurchaseInvoiceWorkspace
+            db={db}
+            onUpdateDb={onUpdateDb}
+            activeBranchId={activeBranchId || 'main'}
+            activePeriodId={activePeriodId}
+            canApprove={true}
+            onOfficialStatsChange={setOfficialPurchaseStats}
+          />
+
+          <div className="border-t border-zinc-800 pt-4 space-y-4">
+            <div className="flex items-center justify-between">
+              <div>
+                <div className="text-xs font-black text-zinc-300">
+                  آرشیو خرید دوره‌ای قبلی و ورود گروهی اکسل ({toPersianDigits(purchases.length)} رکورد)
+                </div>
+                <div className="text-[11px] text-zinc-500">
+                  برای ثبت خریدهای رسمی متصل به انبار، مالیات خرید (VAT)، تفصیلی تأمین‌کننده و دفترکل، از سامانه رسمی بالا استفاده کنید.
+                </div>
+              </div>
+              <ErpButton
+                type="button"
+                variant="secondary"
+                size="sm"
+                onClick={() => setShowLegacyPurchases((prev) => !prev)}
+              >
+                {showLegacyPurchases ? 'بستن آرشیو خرید قبلی' : 'مشاهده آرشیو خرید قبلی / ورود اکسل'}
+              </ErpButton>
+            </div>
+          {showLegacyPurchases && (
+          <>
           {isPurchaseFormOpen ? (
           <div className="relative z-20 bg-zinc-900/40 border border-zinc-800 backdrop-blur-md p-6 rounded-2xl space-y-4 shadow-xl">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 pb-3">
@@ -6386,7 +6603,21 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
             </div>
           </div>
           )}
+          </>
+          )}
+          </div>
         </div>
+      )}
+
+      {/* ==================== TAB 3.5: LIVE STOCK, KARDEX, INBOUND/OUTBOUND & TRANSFERS ==================== */}
+      {activeTab === 'kardex_ops' && (
+        <InventoryWasteCogsPanel
+          db={db}
+          activeBranchId={activeBranchId || 'main'}
+          activePeriodId={activePeriodId}
+          canApprove={true}
+          mode="operations"
+        />
       )}
 
       {/* ==================== TAB 4: STOCK COUNT AUDITING ==================== */}
@@ -6939,6 +7170,123 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                       {formatWithCommas(roundTo2Decimals(auditValuation))} <span className="text-[11px] font-bold text-emerald-400/80">ریال</span>
                     </span>
                   </div>
+
+                  {/* Official ERP Stock Count Approval & Shortage/Overage Voucher Bar */}
+                  {activeAuditData && aggregatedCounts.length > 0 && (() => {
+                    const auditStatus = activeAuditData.status || 'draft';
+                    return (
+                      <div className="bg-indigo-950/25 border border-indigo-500/35 rounded-xl p-3.5 space-y-3">
+                        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                          <div className="space-y-1">
+                            <div className="text-xs font-extrabold text-indigo-200 flex flex-wrap items-center gap-2">
+                              <CheckCircle className="h-4 w-4 text-indigo-400 shrink-0" />
+                              <span>چرخه تأیید انبارگردانی و صدور سند سرک/کسری انبار</span>
+                              <span
+                                className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                                  auditStatus === 'adjusted'
+                                    ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                                    : auditStatus === 'approved'
+                                      ? 'bg-sky-500/20 text-sky-300 border-sky-500/40'
+                                      : 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                                }`}
+                              >
+                                {auditStatus === 'adjusted'
+                                  ? `تعدیل صادر و قفل شد (${toPersianDigits(activeAuditData.adjustedAt || '')})`
+                                  : auditStatus === 'approved'
+                                    ? `تأییدشده (${toPersianDigits(activeAuditData.approvedAt || '')}) — آماده صدور سند سرک/کسری`
+                                    : 'پیش‌نویس (نیازمند تأیید پیش از صدور سند سرک/کسری)'}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-zinc-400">
+                              {auditStatus === 'draft'
+                                ? `ابتدا شمارش ${toPersianDigits(aggregatedCounts.length)} قلم کالا را تأیید نهایی کنید تا امکان صدور سند سرک/کسری انبار و سند حسابداری فعال شود.`
+                                : auditStatus === 'approved'
+                                  ? `انبارگردانی تأیید شده است. اکنون می‌توانید سند سرک/کسری ${toPersianDigits(aggregatedCounts.length)} قلم کالا و سند تعدیل حسابداری متناظر را صادر کنید.`
+                                  : activeAuditData.adjustedSummary || 'سند سرک/کسری و سند حسابداری این دوره انبارگردانی صادر شده و جهت جلوگیری از ثبت مجدد قفل است.'}
+                            </p>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2 shrink-0">
+                            {auditStatus === 'draft' && (
+                              <button
+                                type="button"
+                                onClick={() => handleSetAuditStatus('approved')}
+                                className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-extrabold flex items-center gap-1.5 cursor-pointer transition-colors"
+                              >
+                                <CheckCircle className="h-3.5 w-3.5" />
+                                <span>تأیید نهایی انبارگردانی</span>
+                              </button>
+                            )}
+                            {auditStatus === 'approved' && (
+                              <>
+                                <select
+                                  value={officialCountWarehouseId}
+                                  onChange={(e) => setOfficialCountWarehouseId(e.target.value)}
+                                  className="px-2.5 py-2 text-xs bg-zinc-950 border border-indigo-500/40 rounded-xl text-zinc-100 font-bold focus:outline-none"
+                                  title="انبار رسمی مقصد برای ثبت سند سرک/کسری"
+                                >
+                                  {erpWarehouses.map((w) => (
+                                    <option key={w.id} value={w.id}>
+                                      {w.name}
+                                    </option>
+                                  ))}
+                                </select>
+                                <label className="flex items-center gap-1.5 text-[11px] font-bold text-zinc-300 bg-zinc-950/70 border border-zinc-800 px-2.5 py-2 rounded-xl cursor-pointer">
+                                  <input
+                                    type="checkbox"
+                                    checked={officialCountPostToGl}
+                                    onChange={(e) => setOfficialCountPostToGl(e.target.checked)}
+                                    className="rounded border-zinc-600"
+                                  />
+                                  <span>صدور سند حسابداری متناظر</span>
+                                </label>
+                                <button
+                                  type="button"
+                                  disabled={officialCountBusy}
+                                  onClick={handleSyncAuditToOfficialInventory}
+                                  className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 text-white text-xs font-extrabold flex items-center gap-1.5 cursor-pointer transition-colors"
+                                >
+                                  <CheckCircle className="h-3.5 w-3.5" />
+                                  <span>
+                                    {officialCountBusy
+                                      ? 'در حال صدور سند سرک/کسری...'
+                                      : 'صدور سند سرک/کسری و سند حسابداری'}
+                                  </span>
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={officialCountBusy}
+                                  onClick={() => handleSetAuditStatus('draft')}
+                                  className="px-3 py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-300 text-xs font-bold cursor-pointer"
+                                >
+                                  بازگشایی به پیش‌نویس
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                        {officialCountReport && (
+                          <div className="text-[11px] bg-zinc-950/80 border border-indigo-500/30 rounded-lg px-3 py-2 space-y-1">
+                            <div className="flex flex-wrap items-center gap-3 font-bold">
+                              <span className="text-zinc-300">کل اقلام: {toPersianDigits(officialCountReport.total)}</span>
+                              <span className="text-emerald-400">سند سرک/کسری ثبت‌شده: {toPersianDigits(officialCountReport.adjusted)}</span>
+                              <span className="text-sky-400">مطابق سیستم (بدون مغایرت): {toPersianDigits(officialCountReport.unchanged)}</span>
+                              {officialCountReport.failed > 0 && (
+                                <span className="text-rose-400">ناموفق: {toPersianDigits(officialCountReport.failed)}</span>
+                              )}
+                            </div>
+                            {officialCountReport.errors.length > 0 && (
+                              <div className="text-rose-300/90 space-y-0.5 pt-1 border-t border-zinc-800">
+                                {officialCountReport.errors.map((er, i) => (
+                                  <div key={i}>• {er}</div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
 
                   {/* List of counts */}
                   <div className="space-y-3 pt-3">

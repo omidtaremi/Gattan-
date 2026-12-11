@@ -15,6 +15,9 @@ import {
   BarChart3,
   Calendar,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Code2,
   Database,
   Edit3,
   Eye,
@@ -110,6 +113,29 @@ type SepidarSubTab =
   | 'operations_logs'
   | 'monthly_report'
   | 'transfer_history';
+
+type SepidarPrimaryGroup = 'dashboard' | 'documents' | 'reconcile' | 'settings';
+
+const SUBTAB_TO_GROUP: Record<SepidarSubTab, SepidarPrimaryGroup> = {
+  daily_dashboard: 'dashboard',
+  monthly_report: 'dashboard',
+  sales_docs: 'documents',
+  purchase_docs: 'documents',
+  treasury_docs: 'documents',
+  master_queue: 'reconcile',
+  master_reconcile: 'reconcile',
+  document_transfer: 'reconcile',
+  connection: 'settings',
+  operations_logs: 'settings',
+  transfer_history: 'settings',
+};
+
+const GROUP_DEFAULT_SUBTAB: Record<SepidarPrimaryGroup, SepidarSubTab> = {
+  dashboard: 'daily_dashboard',
+  documents: 'sales_docs',
+  reconcile: 'master_reconcile',
+  settings: 'connection',
+};
 
 export interface SepidarPosManagementProps {
   currentUser: User | null;
@@ -266,6 +292,510 @@ function getCandidateListForEntity(
   }
 }
 
+const SEPIDAR_FIELD_LABELS_FA: Record<string, string> = {
+  SaleInvoiceID: 'شناسه فاکتور فروش',
+  PurchaseInvoiceID: 'شناسه فاکتور خرید',
+  ReceiptID: 'شناسه رسید دریافت',
+  PaymentID: 'شناسه برگه پرداخت',
+  ItemID: 'شناسه کالا',
+  PartyID: 'شناسه طرف‌حساب',
+  BankAccountID: 'شناسه حساب بانکی',
+  POSID: 'شناسه کارتخوان',
+  CashId: 'شناسه صندوق',
+  StockID: 'شناسه انبار',
+  PaymentTypeId: 'شناسه نوع پرداخت',
+  Number: 'شماره سند',
+  InvoiceNumber: 'شماره فاکتور تأمین‌کننده',
+  Code: 'کد',
+  Title: 'عنوان',
+  Name: 'نام',
+  FirstName: 'نام',
+  LastName: 'نام خانوادگی',
+  Barcode: 'بارکد',
+  Date: 'تاریخ سند',
+  SaleType: 'کد نوع فروش',
+  Type: 'کد نوع سند',
+  State: 'کد وضعیت سند',
+  VoucherType: 'نوع برگه',
+  IsReturn: 'برگشتی است؟',
+  IsSettled: 'تسویه‌شده؟',
+  IsEdited: 'ویرایش‌شده؟',
+  IsActive: 'فعال',
+  IsMain: 'اصلی',
+  TotalPrice: 'جمع ناخالص',
+  TotalDiscount: 'تخفیف کل',
+  TotalLoyaltyDiscount: 'تخفیف وفاداری',
+  TotalTax: 'مالیات کل',
+  TotalDuty: 'عوارض کل',
+  TotalNetPrice: 'جمع خالص قابل پرداخت',
+  ChangeReduction: 'کسر/رند مبلغ',
+  RemainingPrice: 'مانده تسویه‌نشده',
+  SettlementValue: 'مبلغ تسویه‌شده',
+  Amount: 'مبلغ',
+  Total: 'مبلغ کل',
+  Cash: 'مبلغ نقد',
+  CashAmount: 'مبلغ نقد',
+  POSAmount: 'مبلغ کارتخوان (پوز)',
+  BankAmount: 'مبلغ فیش/حواله بانکی',
+  DraftAmount: 'مبلغ حواله',
+  ChequeAmount: 'مبلغ چک',
+  CashDiscount: 'تخفیف نقدی',
+  SalePrice: 'قیمت فروش',
+  PurchasePrice: 'قیمت خرید',
+  ConsumerPrice: 'قیمت مصرف‌کننده',
+  PartyRef: 'کد مرجع طرف‌حساب',
+  PartyRealName: 'نام طرف‌حساب / مشتری',
+  OtherPartyName: 'نام طرف‌حساب متفرقه',
+  PartyPhone: 'تلفن طرف‌حساب',
+  SellerPartyRef: 'کد مرجع فروشنده',
+  StockRef: 'کد مرجع انبار',
+  CashRef: 'کد مرجع صندوق',
+  BankAccountRef: 'کد مرجع حساب بانکی',
+  FiscalPeriodRef: 'کد دوره مالی سپیدار',
+  OriginalSaleInvoiceRef: 'مرجع فاکتور فروش اصلی',
+  OriginalPurchaseInvoiceRef: 'مرجع فاکتور خرید اصلی',
+  TransmitReceiptRef: 'مرجع رسید انتقال',
+  CashierRef: 'کد صندوقدار',
+  AccountNumberMasked: 'شماره حساب (ماسک‌شده)',
+  BankTitle: 'نام بانک',
+  BankBranchTitle: 'نام شعبه بانک',
+  Owner: 'صاحب حساب',
+  TerminalNumber: 'شماره پایانه',
+  TerminalNo: 'شماره پایانه',
+  MerchantNumber: 'شماره پذیرنده',
+  Phone: 'تلفن',
+  Mobile: 'موبایل',
+  NationalCode: 'کد ملی',
+  EconomicCode: 'کد اقتصادی',
+  Address: 'نشانی',
+  Description: 'شرح / توضیحات',
+  LastModificationDate: 'آخرین ویرایش در سپیدار',
+  HasUnverifiedAuxItems: 'دارای اقلام فرعی تأییدنشده',
+};
+
+const SEPIDAR_MONEY_KEYS = new Set([
+  'TotalPrice',
+  'TotalDiscount',
+  'TotalLoyaltyDiscount',
+  'TotalTax',
+  'TotalDuty',
+  'TotalNetPrice',
+  'ChangeReduction',
+  'RemainingPrice',
+  'SettlementValue',
+  'Amount',
+  'Total',
+  'Cash',
+  'CashAmount',
+  'POSAmount',
+  'BankAmount',
+  'DraftAmount',
+  'ChequeAmount',
+  'CashDiscount',
+  'SalePrice',
+  'PurchasePrice',
+  'ConsumerPrice',
+  'Fee',
+  'Price',
+  'Discount',
+  'LoyaltyDiscount',
+  'Tax',
+  'Duty',
+  'NetPrice',
+  'TransportPrice',
+  'TransportTax',
+  'TransportDuty',
+  'MainUnitFee',
+  'TotalAmount',
+  'RemainingSettlementAmount',
+  'RemainingAmount',
+]);
+
+const SEPIDAR_SKIP_KEYS = new Set([
+  'Guid',
+  'Items',
+  'PosItems',
+  'BankReceiptItems',
+  'BankItems',
+  'Settlements',
+  'ChequeItems',
+  'DraftItems',
+  'Phones',
+]);
+
+function formatSepidarValueFa(key: string, val: unknown): string {
+  if (val === null || val === undefined || val === '') return '—';
+  if (typeof val === 'boolean') return val ? 'بله' : 'خیر';
+  if (typeof val === 'number') {
+    if (SEPIDAR_MONEY_KEYS.has(key)) return fmtRial(val);
+    return val.toLocaleString('fa-IR');
+  }
+  if (typeof val === 'string') {
+    if (key.toLowerCase().includes('date') && /^\d{4}-\d{2}-\d{2}/.test(val)) {
+      const dual = formatSyncStartDateDualFa(val.slice(0, 10));
+      return dual?.jalali ? `${dual.jalali}` : fmtDateFa(val);
+    }
+    return val;
+  }
+  return String(val);
+}
+
+const SepidarReadablePayloadView: React.FC<{
+  record: SepidarStagingRecord;
+  searchQuery: string;
+}> = ({ record, searchQuery }) => {
+  const payload = (record.payload && typeof record.payload === 'object' ? record.payload : {}) as Record<string, any>;
+  const isInvoice = record.entityType === 'sale_invoice' || record.entityType === 'purchase_invoice';
+  const isTreasury = record.entityType === 'receipt' || record.entityType === 'payment';
+
+  const itemsList: any[] = Array.isArray(payload.Items) ? payload.Items : [];
+  const posItems: any[] = Array.isArray(payload.PosItems) ? payload.PosItems : [];
+  const bankItems: any[] = Array.isArray(payload.BankReceiptItems)
+    ? payload.BankReceiptItems
+    : Array.isArray(payload.BankItems)
+    ? payload.BankItems
+    : [];
+  const chequeItems: any[] = Array.isArray(payload.ChequeItems) ? payload.ChequeItems : [];
+  const draftItems: any[] = Array.isArray(payload.DraftItems) ? payload.DraftItems : [];
+  const settlements: any[] = Array.isArray(payload.Settlements) ? payload.Settlements : [];
+
+  const docDateJalali =
+    record.jalaliDate ||
+    (typeof payload.Date === 'string' ? formatSyncStartDateDualFa(payload.Date.slice(0, 10))?.jalali : null) ||
+    '—';
+  const docNumber = payload.Number ?? payload.InvoiceNumber ?? record.sourceCode ?? record.sourceId;
+  const partyLabel =
+    payload.PartyRealName ||
+    payload.OtherPartyName ||
+    (payload.PartyRef ? `کد طرف‌حساب ${payload.PartyRef}` : 'مشتری عمومی / متفرقه');
+
+  const filteredItems = useMemo(() => {
+    if (!searchQuery.trim()) return itemsList;
+    return itemsList.filter((it) =>
+      matchesSepidarSearchQuery(
+        searchQuery,
+        [it.ItemTitle, it.Title, it.ItemCode, it.Code, it.ItemRef, it.Description, it.ScaleInvoiceBarcode],
+        [it.Fee, it.Price, it.NetPrice, it.TotalPrice, it.Quantity]
+      )
+    );
+  }, [itemsList, searchQuery]);
+
+  const scalarEntries = useMemo(() => {
+    const entries = Object.entries(payload)
+      .filter(([key, val]) => {
+        if (SEPIDAR_SKIP_KEYS.has(key)) return false;
+        if (val === null || val === undefined || val === '') return false;
+        if (typeof val === 'object') return false;
+        // Hide noisy zero values for non-critical discount/tax fields in summary grid
+        if (isInvoice && ['TotalPrice', 'TotalDiscount', 'TotalLoyaltyDiscount', 'TotalTax', 'TotalDuty', 'TotalNetPrice', 'RemainingPrice', 'Number', 'Date', 'Description', 'PartyRealName', 'PartyPhone'].includes(key)) {
+          return false;
+        }
+        if (isTreasury && ['Total', 'Amount', 'Cash', 'CashAmount', 'POSAmount', 'BankAmount', 'DraftAmount', 'ChequeAmount', 'CashDiscount', 'Number', 'Date', 'Description', 'OtherPartyName'].includes(key)) {
+          return false;
+        }
+        return true;
+      })
+      .map(([key, val]) => ({
+        key,
+        label: SEPIDAR_FIELD_LABELS_FA[key] || key,
+        formatted: formatSepidarValueFa(key, val),
+        raw: val,
+      }));
+
+    if (!searchQuery.trim()) return entries;
+    return entries.filter((e) =>
+      matchesSepidarSearchQuery(searchQuery, [e.label, e.key, e.formatted], typeof e.raw === 'number' ? [e.raw] : [])
+    );
+  }, [payload, isInvoice, isTreasury, searchQuery]);
+
+  return (
+    <div className="space-y-4">
+      {/* Document Header Banner */}
+      {(isInvoice || isTreasury) && (
+        <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 p-3.5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 dark:border-slate-800 pb-2.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-black text-sm text-slate-900 dark:text-white">
+                {SEPIDAR_ENTITY_LABELS_FA[record.entityType]} شماره {String(docNumber)}
+              </span>
+              {payload.IsReturn ? (
+                <span className="px-2 py-0.5 rounded-md text-[11px] font-bold bg-rose-100 dark:bg-rose-500/20 text-rose-700 dark:text-rose-300">
+                  برگشتی
+                </span>
+              ) : null}
+              {typeof payload.IsSettled === 'boolean' && (
+                <span
+                  className={`px-2 py-0.5 rounded-md text-[11px] font-bold ${
+                    payload.IsSettled
+                      ? 'bg-emerald-100 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300'
+                      : 'bg-amber-100 dark:bg-amber-500/20 text-amber-700 dark:text-amber-300'
+                  }`}
+                >
+                  {payload.IsSettled ? 'تسویه‌شده' : 'دارای مانده / باز'}
+                </span>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-600 dark:text-slate-300 font-bold">
+              <span>تاریخ: {docDateJalali}</span>
+              <span>طرف‌حساب: {partyLabel}</span>
+              {payload.PartyPhone && <span dir="ltr">{payload.PartyPhone}</span>}
+            </div>
+          </div>
+
+          {/* Financial Summary Cards */}
+          {isInvoice && (
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+              <div className="rounded-lg bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 px-3 py-2">
+                <div className="text-[10px] text-slate-500">جمع ناخالص</div>
+                <div className="font-black text-slate-800 dark:text-slate-100 tabular-nums mt-0.5">
+                  {fmtRial(Number(payload.TotalPrice ?? 0))}
+                </div>
+              </div>
+              <div className="rounded-lg bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 px-3 py-2">
+                <div className="text-[10px] text-slate-500">تخفیف کل</div>
+                <div className="font-black text-rose-600 dark:text-rose-400 tabular-nums mt-0.5">
+                  {fmtRial(Number(payload.TotalDiscount ?? 0) + Number(payload.TotalLoyaltyDiscount ?? 0))}
+                </div>
+              </div>
+              <div className="rounded-lg bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 px-3 py-2">
+                <div className="text-[10px] text-slate-500">مالیات و عوارض</div>
+                <div className="font-black text-slate-700 dark:text-slate-200 tabular-nums mt-0.5">
+                  {fmtRial(Number(payload.TotalTax ?? 0) + Number(payload.TotalDuty ?? 0))}
+                </div>
+              </div>
+              <div className="rounded-lg bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-500/30 px-3 py-2">
+                <div className="text-[10px] text-emerald-700 dark:text-emerald-300 font-bold">مبلغ خالص سند</div>
+                <div className="font-black text-emerald-800 dark:text-emerald-200 tabular-nums mt-0.5">
+                  {fmtRial(Number(payload.TotalNetPrice ?? record.netAmountRial ?? 0))}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {isTreasury && (
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+              <div className="rounded-lg bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-500/30 px-3 py-2">
+                <div className="text-[10px] text-emerald-700 dark:text-emerald-300 font-bold">جمع کل سند</div>
+                <div className="font-black text-emerald-800 dark:text-emerald-200 tabular-nums mt-0.5">
+                  {fmtRial(Number(payload.Total ?? payload.Amount ?? record.netAmountRial ?? 0))}
+                </div>
+              </div>
+              <div className="rounded-lg bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 px-3 py-2">
+                <div className="text-[10px] text-slate-500">نقد</div>
+                <div className="font-black text-slate-800 dark:text-slate-100 tabular-nums mt-0.5">
+                  {fmtRial(Number(payload.CashAmount ?? payload.Cash ?? 0))}
+                </div>
+              </div>
+              <div className="rounded-lg bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 px-3 py-2">
+                <div className="text-[10px] text-slate-500">کارتخوان (پوز)</div>
+                <div className="font-black text-sky-700 dark:text-sky-300 tabular-nums mt-0.5">
+                  {fmtRial(
+                    Number(
+                      payload.POSAmount ??
+                        posItems.reduce((s, p) => s + Number(p.Amount || 0), 0)
+                    )
+                  )}
+                </div>
+              </div>
+              <div className="rounded-lg bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 px-3 py-2">
+                <div className="text-[10px] text-slate-500">بانک / حواله / چک</div>
+                <div className="font-black text-indigo-700 dark:text-indigo-300 tabular-nums mt-0.5">
+                  {fmtRial(
+                    Number(payload.BankAmount ?? 0) +
+                      Number(payload.DraftAmount ?? 0) +
+                      Number(payload.ChequeAmount ?? 0) ||
+                      bankItems.reduce((s, b) => s + Number(b.Amount || 0), 0) +
+                        chequeItems.reduce((s, c) => s + Number(c.Amount || 0), 0)
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {payload.Description && (
+            <div className="text-[11px] text-slate-600 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-200/70 dark:border-slate-800 rounded-lg px-3 py-2">
+              <span className="font-bold text-slate-500 ml-1">شرح سند:</span>
+              {String(payload.Description)}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Formatted Invoice Line Items Table */}
+      {itemsList.length > 0 && (
+        <div className="space-y-1.5">
+          <div className="font-bold text-slate-700 dark:text-slate-200 flex items-center justify-between">
+            <span>اقلام فاکتور ({filteredItems.length.toLocaleString('fa-IR')} ردیف)</span>
+          </div>
+          <div className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-x-auto">
+            <table className="w-full text-xs text-right">
+              <thead className="bg-slate-50 dark:bg-slate-950 text-slate-500 font-bold">
+                <tr>
+                  <th className="py-2 px-2.5">#</th>
+                  <th className="py-2 px-2.5">کالا / کد مرجع</th>
+                  <th className="py-2 px-2.5">مقدار</th>
+                  <th className="py-2 px-2.5">فی (ریال)</th>
+                  <th className="py-2 px-2.5">تخفیف</th>
+                  <th className="py-2 px-2.5">مالیات/عوارض</th>
+                  <th className="py-2 px-2.5">جمع کل ردیف</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {filteredItems.length === 0 ? (
+                  <tr>
+                    <td colSpan={7} className="py-4 text-center text-slate-400">
+                      ردیفی مطابق جستجو یافت نشد.
+                    </td>
+                  </tr>
+                ) : (
+                  filteredItems.map((it, idx) => {
+                    const rowDiscount = Number(it.Discount || 0) + Number(it.LoyaltyDiscount || 0);
+                    const rowTax = Number(it.Tax || 0) + Number(it.Duty || 0);
+                    const rowNet = Number(it.NetPrice ?? it.TotalPrice ?? it.Price ?? 0);
+                    const qty = it.Quantity ?? it.ScaleQuantity ?? 0;
+                    const itemLabel =
+                      it.ItemTitle || it.Title || (it.ItemCode ? `کد ${it.ItemCode}` : `مرجع کالا #${it.ItemRef ?? '—'}`);
+                    return (
+                      <tr key={it.SaleInvoiceItemID || it.PurchaseInvoiceItemID || idx} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                        <td className="py-2 px-2.5 text-slate-400 tabular-nums">{it.RowNumber ?? idx + 1}</td>
+                        <td className="py-2 px-2.5 font-bold text-slate-800 dark:text-slate-100">
+                          <div>{itemLabel}</div>
+                          {it.ItemRef && (it.ItemTitle || it.Title) && (
+                            <div className="text-[10px] text-slate-400 font-normal">مرجع سپیدار: {it.ItemRef}</div>
+                          )}
+                          {it.IsReturn ? (
+                            <span className="inline-block mt-0.5 px-1.5 py-0.5 rounded bg-rose-100 dark:bg-rose-500/20 text-rose-700 dark:text-rose-300 text-[10px]">
+                              برگشتی
+                            </span>
+                          ) : null}
+                        </td>
+                        <td className="py-2 px-2.5 font-bold tabular-nums">{Number(qty).toLocaleString('fa-IR')}</td>
+                        <td className="py-2 px-2.5 tabular-nums">{fmtRial(Number(it.Fee ?? it.MainUnitFee ?? 0))}</td>
+                        <td className="py-2 px-2.5 tabular-nums text-rose-600 dark:text-rose-400">
+                          {rowDiscount > 0 ? fmtRial(rowDiscount) : '—'}
+                        </td>
+                        <td className="py-2 px-2.5 tabular-nums text-slate-500">
+                          {rowTax > 0 ? fmtRial(rowTax) : '—'}
+                        </td>
+                        <td className="py-2 px-2.5 font-black text-slate-900 dark:text-white tabular-nums">
+                          {fmtRial(rowNet)}
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* Formatted POS / Bank / Cheque / Settlement Detail Tables */}
+      {(posItems.length > 0 || bankItems.length > 0 || chequeItems.length > 0 || draftItems.length > 0) && (
+        <div className="space-y-1.5">
+          <div className="font-bold text-slate-700 dark:text-slate-200">جزئیات ردیف‌های دریافت / پرداخت</div>
+          <div className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-x-auto">
+            <table className="w-full text-xs text-right">
+              <thead className="bg-slate-50 dark:bg-slate-950 text-slate-500 font-bold">
+                <tr>
+                  <th className="py-2 px-3">نوع کانال</th>
+                  <th className="py-2 px-3">مرجع دستگاه / حساب</th>
+                  <th className="py-2 px-3">شماره پیگیری / فیش</th>
+                  <th className="py-2 px-3">مبلغ (ریال)</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {posItems.map((p, i) => (
+                  <tr key={`pos-${i}`}>
+                    <td className="py-2 px-3 font-bold text-sky-700 dark:text-sky-300">کارتخوان (پوز)</td>
+                    <td className="py-2 px-3">پایانه #{p.POSRef ?? '—'}</td>
+                    <td className="py-2 px-3 font-mono">{p.TransactionNumber || '—'}</td>
+                    <td className="py-2 px-3 font-black tabular-nums">{fmtRial(Number(p.Amount || 0))}</td>
+                  </tr>
+                ))}
+                {bankItems.map((b, i) => (
+                  <tr key={`bank-${i}`}>
+                    <td className="py-2 px-3 font-bold text-indigo-700 dark:text-indigo-300">فیش / واریز بانکی</td>
+                    <td className="py-2 px-3">حساب بانکی #{b.BankAccountRef ?? '—'}</td>
+                    <td className="py-2 px-3 font-mono">{b.Number || '—'}</td>
+                    <td className="py-2 px-3 font-black tabular-nums">{fmtRial(Number(b.Amount || 0))}</td>
+                  </tr>
+                ))}
+                {chequeItems.map((c, i) => (
+                  <tr key={`chq-${i}`}>
+                    <td className="py-2 px-3 font-bold text-amber-700 dark:text-amber-300">چک</td>
+                    <td className="py-2 px-3">{c.BankTitle || `حساب #${c.BankAccountRef ?? '—'}`}</td>
+                    <td className="py-2 px-3 font-mono">{c.Number || c.SayadNumber || '—'}</td>
+                    <td className="py-2 px-3 font-black tabular-nums">{fmtRial(Number(c.Amount || 0))}</td>
+                  </tr>
+                ))}
+                {draftItems.map((d, i) => (
+                  <tr key={`drf-${i}`}>
+                    <td className="py-2 px-3 font-bold text-violet-700 dark:text-violet-300">حواله بانکی</td>
+                    <td className="py-2 px-3">حساب #{d.BankAccountRef ?? '—'}</td>
+                    <td className="py-2 px-3 font-mono">{d.Number || '—'}</td>
+                    <td className="py-2 px-3 font-black tabular-nums">{fmtRial(Number(d.Amount || 0))}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {settlements.length > 0 && (
+        <div className="space-y-1.5">
+          <div className="font-bold text-slate-700 dark:text-slate-200">تسویه فاکتورهای مرتبط ({settlements.length.toLocaleString('fa-IR')})</div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            {settlements.map((st, idx) => (
+              <div
+                key={st.PartySettlementID || idx}
+                className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-2.5 flex items-center justify-between gap-2"
+              >
+                <div>
+                  <div className="font-bold text-slate-800 dark:text-slate-100">
+                    تسویه #{st.PartySettlementID || idx + 1}
+                  </div>
+                  {st.SaleInvoiceRef && (
+                    <div className="text-[10px] text-slate-500">مرجع فاکتور فروش: {st.SaleInvoiceRef}</div>
+                  )}
+                </div>
+                <div className="font-black text-emerald-700 dark:text-emerald-300 tabular-nums">
+                  {fmtRial(Number(st.TotalAmount || 0))}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Clean Persian Key-Value Grid for Master Records & Additional Attributes */}
+      {scalarEntries.length > 0 && (
+        <div className="space-y-1.5">
+          <div className="font-bold text-slate-700 dark:text-slate-200">
+            {isInvoice || isTreasury ? 'سایر مشخصات تکمیلی سند' : 'مشخصات رکورد دریافتی از سپیدار'}
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            {scalarEntries.map((entry) => (
+              <div
+                key={entry.key}
+                className="flex items-center justify-between gap-3 px-3 py-2 rounded-xl border border-slate-200/80 dark:border-slate-800 bg-white dark:bg-slate-900"
+              >
+                <span className="text-[11px] font-bold text-slate-500 dark:text-slate-400 shrink-0">
+                  {entry.label}
+                </span>
+                <span className="text-xs font-bold text-slate-800 dark:text-slate-100 text-left break-all">
+                  {entry.formatted}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
 export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
   currentUser,
   branches,
@@ -351,6 +881,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
   // Modals & interactive selection
   const [inspectRecord, setInspectRecord] = useState<SepidarStagingRecord | null>(null);
   const [inspectSearch, setInspectSearch] = useState('');
+  const [showRawJson, setShowRawJson] = useState(false);
   const [opsSearchText, setOpsSearchText] = useState('');
   const [historySearchText, setHistorySearchText] = useState('');
   const [linkRecord, setLinkRecord] = useState<SepidarStagingRecord | null>(null);
@@ -377,6 +908,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
 
   useEffect(() => {
     setInspectSearch('');
+    setShowRawJson(false);
   }, [inspectRecord]);
 
   const filteredErrorsList = useMemo(() => {
@@ -792,7 +1324,45 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
     }
   };
 
-  const tabs: TabOption<SepidarSubTab>[] = useMemo(() => {
+  const activePrimaryGroup: SepidarPrimaryGroup = SUBTAB_TO_GROUP[activeTab];
+
+  const primaryGroupTabs: TabOption<SepidarPrimaryGroup>[] = useMemo(() => {
+    const c = overview?.countsByEntity || {};
+    const masterPending = SEPIDAR_MASTER_ENTITY_TYPES.reduce(
+      (sum, et) => sum + (c[et]?.pending || 0) + (c[et]?.needsReview || 0),
+      0
+    );
+    const docPending =
+      (c.sale_invoice?.pending || 0) +
+      (c.purchase_invoice?.pending || 0) +
+      (c.receipt?.pending || 0) +
+      (c.payment?.pending || 0);
+    const totalDocs =
+      (c.sale_invoice?.total || 0) +
+      (c.purchase_invoice?.total || 0) +
+      (c.receipt?.total || 0) +
+      (c.payment?.total || 0);
+
+    return [
+      { id: 'dashboard', label: 'داشبورد و گزارش فروش', icon: LayoutDashboard },
+      { id: 'documents', label: 'اسناد و گردش‌ها', icon: ShoppingCart, count: totalDocs || undefined },
+      {
+        id: 'reconcile',
+        label: 'تطبیق و انتقال به ERP',
+        icon: GitCompare,
+        count: masterPending + docPending || undefined,
+        badge: overview?.unmappedCodesCount ? `${overview.unmappedCodesCount} نگاشت‌نشده` : undefined,
+      },
+      {
+        id: 'settings',
+        label: 'تنظیمات سرویس و خطاها',
+        icon: Server,
+        count: overview?.unresolvedErrorsCount || undefined,
+      },
+    ];
+  }, [overview]);
+
+  const subTabsForActiveGroup: TabOption<SepidarSubTab>[] = useMemo(() => {
     const c = overview?.countsByEntity || {};
     const masterPending = SEPIDAR_MASTER_ENTITY_TYPES.reduce(
       (sum, et) => sum + (c[et]?.pending || 0) + (c[et]?.needsReview || 0),
@@ -804,35 +1374,47 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
       (c.receipt?.pending || 0) +
       (c.payment?.pending || 0);
 
+    if (activePrimaryGroup === 'dashboard') {
+      return [
+        { id: 'daily_dashboard', label: 'داشبورد روزانه فروش و صندوق', icon: LayoutDashboard },
+        { id: 'monthly_report', label: 'گزارش ماهانه تطبیق فروش', icon: BarChart3 },
+      ];
+    }
+    if (activePrimaryGroup === 'documents') {
+      return [
+        { id: 'sales_docs', label: 'اسناد فروش', icon: ShoppingCart, count: c.sale_invoice?.total },
+        { id: 'purchase_docs', label: 'اسناد خرید', icon: ShoppingBag, count: c.purchase_invoice?.total },
+        {
+          id: 'treasury_docs',
+          label: 'دریافت‌ها و پرداخت‌ها',
+          icon: Wallet,
+          count: (c.receipt?.total || 0) + (c.payment?.total || 0),
+        },
+      ];
+    }
+    if (activePrimaryGroup === 'reconcile') {
+      return [
+        {
+          id: 'master_reconcile',
+          label: 'تطبیق و نگاشت اطلاعات پایه',
+          icon: GitCompare,
+          badge: overview?.unmappedCodesCount ? `${overview.unmappedCodesCount} کد خام` : undefined,
+        },
+        { id: 'master_queue', label: 'صف بررسی اطلاعات پایه', icon: Package, count: masterPending },
+        { id: 'document_transfer', label: 'تأیید و انتقال اسناد به ERP', icon: FileCheck2, count: docPending },
+      ];
+    }
     return [
-      { id: 'daily_dashboard', label: 'داشبورد روزانه فروش و صندوق', icon: LayoutDashboard },
-      { id: 'connection', label: 'تنظیم اتصال و وضعیت سرویس', icon: Server, count: overview?.agents.length },
-      { id: 'master_queue', label: 'اطلاعات پایه و صف بررسی', icon: Package, count: masterPending },
-      { id: 'sales_docs', label: 'اسناد فروش', icon: ShoppingCart, count: c.sale_invoice?.total },
-      { id: 'purchase_docs', label: 'اسناد خرید', icon: ShoppingBag, count: c.purchase_invoice?.total },
-      {
-        id: 'treasury_docs',
-        label: 'دریافت‌ها و پرداخت‌ها',
-        icon: Wallet,
-        count: (c.receipt?.total || 0) + (c.payment?.total || 0),
-      },
-      {
-        id: 'master_reconcile',
-        label: 'تطبیق و تأیید اطلاعات پایه',
-        icon: GitCompare,
-        badge: overview?.unmappedCodesCount ? `${overview.unmappedCodesCount} کد نگاشت‌نشده` : undefined,
-      },
-      { id: 'document_transfer', label: 'تأیید و انتقال اسناد به ERP', icon: FileCheck2, count: docPending },
+      { id: 'connection', label: 'اتصال و وضعیت سرویس ویندوزی', icon: Server, count: overview?.agents.length },
       {
         id: 'operations_logs',
-        label: 'گزارش عملیات و خطاها',
+        label: 'عملیات و خطاها',
         icon: AlertTriangle,
         count: overview?.unresolvedErrorsCount,
       },
-      { id: 'monthly_report', label: 'گزارش ماهانه تطبیق فروش', icon: BarChart3 },
       { id: 'transfer_history', label: 'سابقه تأییدها و انتقال', icon: History },
     ];
-  }, [overview]);
+  }, [overview, activePrimaryGroup]);
 
   const activeBranchName =
     overview?.branchName || branches.find((b) => b.id === activeBranchId)?.name || activeBranchId;
@@ -931,12 +1513,55 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
         />
       )}
 
-      <ModulePrimaryTabs
-        moduleId="sepidar_pos"
-        tabs={tabs}
-        activeTab={activeTab}
-        onChange={(t) => setActiveTab(t)}
-      />
+      <div className="space-y-2.5">
+        <ModulePrimaryTabs
+          moduleId="sepidar_pos"
+          tabs={primaryGroupTabs}
+          activeTab={activePrimaryGroup}
+          onChange={(group) => {
+            if (group !== activePrimaryGroup) {
+              setActiveTab(GROUP_DEFAULT_SUBTAB[group]);
+            }
+          }}
+        />
+        <div className="flex flex-wrap items-center gap-1.5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900/70 p-1.5">
+          {subTabsForActiveGroup.map((sub) => {
+            const Icon = sub.icon;
+            const isActive = activeTab === sub.id;
+            return (
+              <button
+                key={sub.id}
+                type="button"
+                onClick={() => setActiveTab(sub.id)}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold transition-all ${
+                  isActive
+                    ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-sm border border-slate-200 dark:border-slate-700'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200 hover:bg-white/60 dark:hover:bg-slate-800/50 border border-transparent'
+                }`}
+              >
+                {Icon && <Icon className="w-3.5 h-3.5" />}
+                <span>{sub.label}</span>
+                {typeof sub.count === 'number' && sub.count > 0 && (
+                  <span
+                    className={`px-1.5 py-0.5 rounded-md text-[10px] font-black tabular-nums ${
+                      isActive
+                        ? 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900'
+                        : 'bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
+                    }`}
+                  >
+                    {sub.count.toLocaleString('fa-IR')}
+                  </span>
+                )}
+                {sub.badge && (
+                  <span className="px-1.5 py-0.5 rounded-md text-[10px] font-bold bg-amber-100 dark:bg-amber-500/20 text-amber-800 dark:text-amber-300">
+                    {sub.badge}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      </div>
 
       {/* Global Date / Financial Period Filter Bar (all tabs except Daily Dashboard & Connection) */}
       {!postgresRequired && activeTab !== 'daily_dashboard' && activeTab !== 'connection' && (
@@ -1965,10 +2590,14 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
       <UnifiedModal
         open={Boolean(inspectRecord)}
         onClose={() => setInspectRecord(null)}
-        title={`جزئیات رکورد staging — ${inspectRecord ? SEPIDAR_ENTITY_LABELS_FA[inspectRecord.entityType] : ''}`}
-        subtitle={inspectRecord ? `SourceID: ${inspectRecord.sourceId} | وضعیت: ${SEPIDAR_MATCH_STATUS_LABELS_FA[inspectRecord.matchStatus]}` : ''}
+        title={`جزئیات سند / رکورد — ${inspectRecord ? SEPIDAR_ENTITY_LABELS_FA[inspectRecord.entityType] : ''}`}
+        subtitle={
+          inspectRecord
+            ? `شناسه سپیدار: ${inspectRecord.sourceId} | وضعیت تطبیق: ${SEPIDAR_MATCH_STATUS_LABELS_FA[inspectRecord.matchStatus]}`
+            : ''
+        }
         icon={<Receipt className="w-5 h-5" />}
-        maxWidthClass="max-w-3xl"
+        maxWidthClass="max-w-4xl"
       >
         {inspectRecord && (
           <div className="space-y-4 text-xs">
@@ -2011,25 +2640,40 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
               </div>
             )}
 
-            <div className="space-y-2">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                <div className="font-bold text-slate-700 dark:text-slate-300">
-                  داده پاک‌سازی‌شده دریافتی از {inspectRecord.sourceDbName || SEPIDAR_DEFAULT_DB_NAME} (شماره حساب‌ها ماسک شده و فیلدهای حساس حذف شده‌اند):
-                </div>
-                <div className="w-full sm:w-64">
-                  <UnifiedSearchInput
-                    value={inspectSearch}
-                    onChange={setInspectSearch}
-                    placeholder="جستجوی مبلغ (ریال) یا فیلد..."
-                  />
-                </div>
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                نمایش خوانای اطلاعات دریافتی از {inspectRecord.sourceDbName || SEPIDAR_DEFAULT_DB_NAME} (اطلاعات حساس ماسک شده‌اند)
               </div>
-              <pre
-                dir="ltr"
-                className="p-3 rounded-xl bg-slate-950 text-slate-200 text-[11px] font-mono overflow-x-auto max-h-80"
+              <div className="w-full sm:w-64">
+                <UnifiedSearchInput
+                  value={inspectSearch}
+                  onChange={setInspectSearch}
+                  placeholder="جستجوی کالا، مبلغ (ریال) یا فیلد..."
+                />
+              </div>
+            </div>
+
+            <SepidarReadablePayloadView record={inspectRecord} searchQuery={inspectSearch} />
+
+            {/* Collapsed Technical JSON View (Hidden by Default) */}
+            <div className="pt-2 border-t border-slate-200 dark:border-slate-800">
+              <button
+                type="button"
+                onClick={() => setShowRawJson((v) => !v)}
+                className="inline-flex items-center gap-1.5 text-[11px] font-bold text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 transition-colors"
               >
-                {filteredInspectPayloadLines}
-              </pre>
+                <Code2 className="w-3.5 h-3.5" />
+                <span>مشاهده داده فنی خام (JSON — ویژه پشتیبانی)</span>
+                {showRawJson ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+              </button>
+              {showRawJson && (
+                <pre
+                  dir="ltr"
+                  className="mt-2 p-3 rounded-xl bg-slate-950 text-slate-200 text-[11px] font-mono overflow-x-auto max-h-72"
+                >
+                  {filteredInspectPayloadLines}
+                </pre>
+              )}
             </div>
           </div>
         )}

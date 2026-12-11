@@ -48,6 +48,11 @@ import {
 } from '../utils/tableIoUtils';
 import CopyFromPeriodModal from './ui/CopyFromPeriodModal';
 import {
+  createErpPurchaseInvoiceApi,
+  recordErpPurchaseReceiptApi,
+} from '../services/erpSuiteService';
+import type { PurchaseWorkflowMode } from '../shared/erpSuite';
+import {
   FileText,
   Search,
   Plus,
@@ -330,6 +335,230 @@ export default function ProcurementManagement({
   const showToast = useCallback((type: 'success' | 'warning' | 'info', message: string) => {
     setToast({ type, message });
   }, []);
+
+  // Direct Conversion of Procurement Order -> Official ERP Purchase Receipt / Purchase Invoice
+  const erpWarehouses = useMemo(
+    () =>
+      db.warehouses && db.warehouses.length > 0
+        ? db.warehouses.map((w) => ({ id: w.id, name: w.name }))
+        : [
+            { id: 'wh_raw', name: 'انبار مواد اولیه' },
+            { id: 'wh_finished', name: 'انبار محصول نهایی' },
+            { id: 'wh_pos', name: 'انبار فروش / فروشگاه' },
+          ],
+    [db.warehouses]
+  );
+  const [convertOrderModal, setConvertOrderModal] = useState<{
+    order: ProcurementOrder;
+    mode: 'invoice' | 'receipt';
+    warehouseId: string;
+    effectiveDate: string;
+    vendorInvoiceNo: string;
+    workflowMode: PurchaseWorkflowMode;
+    finalizeImmediately: boolean;
+    onlyPurchasedOrReceived: boolean;
+    busy: boolean;
+  } | null>(null);
+
+  const openConvertOrderModal = useCallback(
+    (order: ProcurementOrder, mode: 'invoice' | 'receipt') => {
+      const defaultWh = erpWarehouses[0]?.id || 'wh_raw';
+      const hasAnyPurchasedOrReceived = (order.items || []).some((it) => {
+        const st = resolveLineStatus(it);
+        return st === 'purchased' || st === 'received';
+      });
+      setConvertOrderModal({
+        order,
+        mode,
+        warehouseId: defaultWh,
+        effectiveDate: todayJalali,
+        vendorInvoiceNo: '',
+        workflowMode: 'combined',
+        finalizeImmediately: true,
+        onlyPurchasedOrReceived: hasAnyPurchasedOrReceived,
+        busy: false,
+      });
+    },
+    [erpWarehouses, todayJalali]
+  );
+
+  const handleConfirmConvertOrder = useCallback(
+    async (e: React.FormEvent) => {
+      e.preventDefault();
+      if (!convertOrderModal || convertOrderModal.busy) return;
+      const {
+        order,
+        mode,
+        warehouseId,
+        effectiveDate,
+        vendorInvoiceNo,
+        workflowMode,
+        finalizeImmediately,
+        onlyPurchasedOrReceived,
+      } = convertOrderModal;
+
+      const candidateLines = (order.items || []).filter((it) => {
+        const st = resolveLineStatus(it);
+        if (st === 'carried_over') return false;
+        if (onlyPurchasedOrReceived) return st === 'purchased' || st === 'received';
+        return true;
+      });
+      if (candidateLines.length === 0) {
+        showToast('warning', 'ردیف معتبری در این سفارش برای تبدیل یافت نشد.');
+        return;
+      }
+
+      const firstSupplierId =
+        candidateLines.map((it) => resolveOrderRowSupplierId(order, it)).find((sid) => Boolean(sid)) || '';
+      const supplierObj = firstSupplierId ? (db.suppliers || []).find((s) => s.id === firstSupplierId) : undefined;
+      const supplierName = supplierObj?.name || 'تامین‌کننده سفارش تدارکات';
+      const whObj = erpWarehouses.find((w) => w.id === warehouseId);
+      const warehouseName = whObj?.name || (warehouseId === 'wh_finished' ? 'انبار محصول نهایی' : warehouseId === 'wh_pos' ? 'انبار فروش' : 'انبار مواد اولیه');
+      const itemsById = new Map((db.items || []).map((x) => [x.id, x]));
+      const productsById = new Map((db.products || []).map((x) => [x.id, x]));
+
+      setConvertOrderModal((prev) => (prev ? { ...prev, busy: true } : null));
+      try {
+        if (mode === 'receipt') {
+          const receiptLines = candidateLines
+            .map((it) => {
+              const isProduct = !!it.productId;
+              const itemId = isProduct ? it.productId! : it.rawMaterialId || '';
+              const refObj = isProduct ? productsById.get(itemId) : itemsById.get(itemId);
+              const baseUnit = refObj?.unit || 'کیلو';
+              const enteredUnit = (it.orderUnit || (!isProduct && refObj ? (refObj as Item).packageType : '') || baseUnit).trim();
+              const enteredQty =
+                it.receivedQty && it.receivedQty > 0
+                  ? it.receivedQty
+                  : it.qtyProposed > 0
+                    ? it.qtyProposed
+                    : 0;
+              if (!itemId || enteredQty <= 0) return null;
+              const conv =
+                enteredUnit === baseUnit
+                  ? 1
+                  : !isProduct && refObj
+                    ? Math.max(0.0001, calculateItemPackageTotalWeight((refObj as Item).qtyPerPackage, resolveItemPackWeight(refObj as Item), baseUnit) || 1)
+                    : 1;
+              const unitCostRial = Math.max(
+                0,
+                Math.round(it.estimatedCostPerUnit || it.lastPurchasePrice || (!isProduct && refObj ? (refObj as Item).price || 0 : 0))
+              );
+              return {
+                itemKind: (isProduct ? 'product' : 'item') as 'item' | 'product',
+                itemId,
+                itemCode: refObj?.code || '',
+                itemName: refObj?.name || it.itemName || 'کالا',
+                enteredUnit,
+                enteredQty,
+                conversionFactor: conv,
+                baseUnit,
+                unitCostRial,
+                note: `تبدیل از سفارش تدارکات ${order.title || order.id}`,
+              };
+            })
+            .filter((x): x is NonNullable<typeof x> => Boolean(x));
+
+          if (receiptLines.length === 0) {
+            showToast('warning', 'هیچ ردیف دارای شناسه و مقدار معتبر برای رسید وجود ندارد.');
+            setConvertOrderModal((prev) => (prev ? { ...prev, busy: false } : null));
+            return;
+          }
+
+          const res = await recordErpPurchaseReceiptApi(activePeriodId, {
+            effectiveDate: effectiveDate || todayJalali,
+            supplierId: firstSupplierId || null,
+            supplierName,
+            warehouseId,
+            warehouseName,
+            description: `رسید انبار از سفارش تدارکات: ${order.title || order.id}`,
+            lines: receiptLines,
+          });
+          showToast(
+            res.alreadyExisted ? 'info' : 'success',
+            res.alreadyExisted
+              ? `رسید انبار ${res.receipt.receiptNo} قبلاً ثبت شده بود.`
+              : `رسید انبار رسمی ${res.receipt.receiptNo} با موفقیت ثبت و وارد کارتکس انبار شد.`
+          );
+          setConvertOrderModal(null);
+        } else {
+          const invoiceLines = candidateLines
+            .map((it) => {
+              const isProduct = !!it.productId;
+              const itemId = isProduct ? it.productId! : it.rawMaterialId || '';
+              const refObj = isProduct ? productsById.get(itemId) : itemsById.get(itemId);
+              const baseUnit = refObj?.unit || 'کیلو';
+              const enteredUnit = (it.orderUnit || (!isProduct && refObj ? (refObj as Item).packageType : '') || baseUnit).trim();
+              const enteredQty =
+                it.receivedQty && it.receivedQty > 0
+                  ? it.receivedQty
+                  : it.qtyProposed > 0
+                    ? it.qtyProposed
+                    : 0;
+              if (!itemId || enteredQty <= 0) return null;
+              const conv =
+                enteredUnit === baseUnit
+                  ? 1
+                  : !isProduct && refObj
+                    ? Math.max(0.0001, calculateItemPackageTotalWeight((refObj as Item).qtyPerPackage, resolveItemPackWeight(refObj as Item), baseUnit) || 1)
+                    : 1;
+              const unitPriceBase = Math.max(
+                0,
+                Math.round(it.estimatedCostPerUnit || it.lastPurchasePrice || (!isProduct && refObj ? (refObj as Item).price || 0 : 0))
+              );
+              return {
+                itemKind: (isProduct ? 'product' : 'item') as 'item' | 'product',
+                itemId,
+                itemCode: refObj?.code || '',
+                itemName: refObj?.name || it.itemName || 'کالا',
+                enteredUnit,
+                enteredQty,
+                conversionFactor: conv,
+                baseUnit,
+                unitPriceRial: Math.round(unitPriceBase * conv),
+                discountRial: 0,
+                vatStatus: 'exempt' as const,
+                vatRatePercent: 0,
+                vatCreditable: true,
+                note: `سفارش تدارکات ${order.title || order.id}`,
+              };
+            })
+            .filter((x): x is NonNullable<typeof x> => Boolean(x));
+
+          if (invoiceLines.length === 0) {
+            showToast('warning', 'هیچ ردیف دارای شناسه و مقدار معتبر برای فاکتور خرید وجود ندارد.');
+            setConvertOrderModal((prev) => (prev ? { ...prev, busy: false } : null));
+            return;
+          }
+
+          const res = await createErpPurchaseInvoiceApi(activePeriodId, {
+            vendorInvoiceNo: vendorInvoiceNo.trim() || null,
+            effectiveDate: effectiveDate || todayJalali,
+            supplierId: firstSupplierId || null,
+            supplierName,
+            warehouseId,
+            warehouseName,
+            workflowMode,
+            finalizeImmediately,
+            description: `فاکتور خرید تبدیل‌شده از سفارش تدارکات: ${order.title || order.id}`,
+            lines: invoiceLines,
+            sourceKey: `proc_order_inv:${order.id}:${onlyPurchasedOrReceived ? 'recv' : 'all'}`,
+          });
+          showToast(
+            res.alreadyExisted ? 'warning' : 'success',
+            res.alreadyExisted
+              ? `برای این سفارش قبلاً فاکتور خرید رسمی ${res.invoice.docNo} ثبت شده است (جلوگیری از ثبت تکراری).`
+              : `فاکتور خرید رسمی ${res.invoice.docNo}${res.receipt ? ` و رسید ${res.receipt.receiptNo}` : ''} با موفقیت ثبت شد.`
+          );
+          setConvertOrderModal(null);
+        }
+      } catch (err: any) {
+        showToast('warning', err?.message || 'خطا در تبدیل سفارش تدارکات به سند رسمی.');
+        setConvertOrderModal((prev) => (prev ? { ...prev, busy: false } : null));
+      }
+    },
+    [activePeriodId, convertOrderModal, db.items, db.products, db.suppliers, erpWarehouses, showToast, todayJalali]
+  );
 
   // Order Editor State (2-Step Auto-Save Flow)
   const [editingOrderId, setEditingOrderId] = useState<string | null>(null);
@@ -5413,6 +5642,24 @@ export default function ProcurementManagement({
                         )}
                         <button
                           type="button"
+                          onClick={() => void openConvertOrderModal(order, 'receipt')}
+                          className="px-3 py-2 rounded-xl bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-300 dark:border-emerald-500/35 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-600 hover:text-white text-[11px] font-bold flex items-center gap-1 cursor-pointer transition-colors"
+                          title="ثبت مستقیم رسید انبار رسمی در سیستم یکپارچه انبار و کارتکس"
+                        >
+                          <ClipboardCheck className="h-3.5 w-3.5" />
+                          <span>رسید انبار رسمی</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void openConvertOrderModal(order, 'invoice')}
+                          className="px-3 py-2 rounded-xl bg-indigo-50 dark:bg-indigo-500/10 border border-indigo-300 dark:border-indigo-500/35 text-indigo-800 dark:text-indigo-300 hover:bg-indigo-600 hover:text-white text-[11px] font-bold flex items-center gap-1 cursor-pointer transition-colors"
+                          title="تبدیل سفارش تدارکات به فاکتور خرید رسمی با کلید ضدتکرار و صدور سند حسابداری"
+                        >
+                          <FileText className="h-3.5 w-3.5" />
+                          <span>فاکتور خرید رسمی</span>
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => printOrderProposalSheet(order)}
                           className="px-3 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold flex items-center gap-1 cursor-pointer"
                         >
@@ -6102,6 +6349,178 @@ export default function ProcurementManagement({
         );
       })()}
       </div>
+      {convertOrderModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-2xl w-full max-w-lg shadow-2xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                {convertOrderModal.mode === 'receipt' ? (
+                  <ClipboardCheck className="h-5 w-5 text-emerald-600" />
+                ) : (
+                  <FileText className="h-5 w-5 text-indigo-600" />
+                )}
+                <h3 className="text-sm font-black text-slate-900 dark:text-white">
+                  {convertOrderModal.mode === 'receipt'
+                    ? 'تبدیل سفارش تدارکات به رسید انبار رسمی'
+                    : 'تبدیل سفارش تدارکات به فاکتور خرید رسمی'}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => !convertOrderModal.busy && setConvertOrderModal(null)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-white cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <form onSubmit={handleConfirmConvertOrder} className="p-5 space-y-4 text-xs">
+              <div className="rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 px-3.5 py-2.5 text-[11px] text-slate-600 dark:text-slate-300">
+                سفارش مبدأ: <strong className="text-slate-900 dark:text-white">{convertOrderModal.order.title || convertOrderModal.order.id}</strong>
+                {' · '}
+                {toPersianDigits((convertOrderModal.order.items || []).length)} قلم
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                    انبار مقصد
+                  </label>
+                  <select
+                    value={convertOrderModal.warehouseId}
+                    onChange={(e) =>
+                      setConvertOrderModal({ ...convertOrderModal, warehouseId: e.target.value })
+                    }
+                    className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white text-xs font-bold"
+                  >
+                    {(erpWarehouses.length > 0
+                      ? erpWarehouses
+                      : [
+                          { id: 'wh_raw', name: 'انبار مواد اولیه' },
+                          { id: 'wh_finished', name: 'انبار محصول نهایی' },
+                          { id: 'wh_pos', name: 'انبار فروش / فروشگاه' },
+                        ]
+                    ).map((w) => (
+                      <option key={w.id} value={w.id}>
+                        {w.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <ShamsiDatePicker
+                    label="تاریخ مؤثر سند"
+                    value={convertOrderModal.effectiveDate}
+                    onChange={(val) =>
+                      setConvertOrderModal({ ...convertOrderModal, effectiveDate: val })
+                    }
+                  />
+                </div>
+              </div>
+
+              {convertOrderModal.mode === 'invoice' && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                      شماره فاکتور فروشنده (اختیاری)
+                    </label>
+                    <input
+                      type="text"
+                      value={convertOrderModal.vendorInvoiceNo}
+                      onChange={(e) =>
+                        setConvertOrderModal({ ...convertOrderModal, vendorInvoiceNo: e.target.value })
+                      }
+                      placeholder="مثلاً INV-1405-102"
+                      className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white text-xs font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                      الگوی ورود به انبار
+                    </label>
+                    <select
+                      value={convertOrderModal.workflowMode}
+                      onChange={(e) =>
+                        setConvertOrderModal({
+                          ...convertOrderModal,
+                          workflowMode: e.target.value as PurchaseWorkflowMode,
+                        })
+                      }
+                      className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white text-xs font-bold"
+                    >
+                      <option value="combined">فاکتور + رسید انبار همزمان</option>
+                      <option value="invoice_only">فقط فاکتور خرید (رسید جداگانه)</option>
+                    </select>
+                  </div>
+                </div>
+              )}
+
+              <div className="space-y-2 pt-1">
+                <label className="flex items-center gap-2 text-[11px] font-bold text-slate-700 dark:text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={convertOrderModal.onlyPurchasedOrReceived}
+                    onChange={(e) =>
+                      setConvertOrderModal({
+                        ...convertOrderModal,
+                        onlyPurchasedOrReceived: e.target.checked,
+                      })
+                    }
+                    className="rounded border-slate-400"
+                  />
+                  <span>فقط اقلام «خریداری‌شده» یا «دریافت‌شده» منتقل شوند</span>
+                </label>
+
+                {convertOrderModal.mode === 'invoice' && (
+                  <label className="flex items-center gap-2 text-[11px] font-bold text-slate-700 dark:text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={convertOrderModal.finalizeImmediately}
+                      onChange={(e) =>
+                        setConvertOrderModal({
+                          ...convertOrderModal,
+                          finalizeImmediately: e.target.checked,
+                        })
+                      }
+                      className="rounded border-slate-400"
+                    />
+                    <span>نهایی‌سازی فوری (صدور خودکار رسید، کارتکس و سند حسابداری)</span>
+                  </label>
+                )}
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-3 border-t border-slate-200 dark:border-slate-800">
+                <button
+                  type="button"
+                  disabled={convertOrderModal.busy}
+                  onClick={() => setConvertOrderModal(null)}
+                  className="px-4 py-2 rounded-xl border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 text-xs font-bold hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  انصراف
+                </button>
+                <button
+                  type="submit"
+                  disabled={convertOrderModal.busy}
+                  className={`px-5 py-2 rounded-xl text-white text-xs font-extrabold flex items-center gap-1.5 cursor-pointer disabled:opacity-60 ${
+                    convertOrderModal.mode === 'receipt'
+                      ? 'bg-emerald-600 hover:bg-emerald-500'
+                      : 'bg-indigo-600 hover:bg-indigo-500'
+                  }`}
+                >
+                  <Check className="h-4 w-4" />
+                  <span>
+                    {convertOrderModal.busy
+                      ? 'در حال ثبت...'
+                      : convertOrderModal.mode === 'receipt'
+                        ? 'ثبت رسید انبار رسمی'
+                        : 'ایجاد فاکتور خرید رسمی'}
+                  </span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
       <CopyFromPeriodModal
         open={showCopyModal}
         onClose={() => setShowCopyModal(false)}

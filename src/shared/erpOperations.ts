@@ -649,7 +649,7 @@ export interface AccPayrollSettlementLink {
 // 3. UNIFIED INVENTORY LEDGER & VALUATION
 // ============================================================================
 
-export type InventoryValuationMethod = 'weighted_average' | 'standard_cost';
+export type InventoryValuationMethod = 'weighted_average' | 'fifo' | 'standard_cost';
 
 export type InventoryMovementType =
   | 'opening_balance'
@@ -691,6 +691,9 @@ export interface AccInventorySettings {
   posWarehouseId?: string | null;
   allowNegativeStock?: boolean;
   autoPostCogsOnPos?: boolean;
+  productionGlMode?: 'per_order' | 'daily_batch' | 'monthly_batch';
+  productionCostAllocationBasis?: 'qty' | 'weight' | 'material_cost';
+  autoUpdateCatalogPriceOnPurchase?: boolean;
   cogsAccountId: string | null;
   inventoryRawAccountId: string | null;
   inventoryFinishedAccountId: string | null;
@@ -698,6 +701,13 @@ export interface AccInventorySettings {
   wasteLossAccountId: string | null;
   shrinkageAccountId: string | null;
   overageAccountId: string | null;
+  purchaseFreightAccountId?: string | null;
+  purchaseDiscountAccountId?: string | null;
+  goodsInTransitAccountId?: string | null;
+  productionLaborAppliedAccountId?: string | null;
+  productionOverheadAppliedAccountId?: string | null;
+  byproductAccountId?: string | null;
+  valuationLockedAt?: string | null;
   notes?: string | null;
   approvedBy?: string | null;
   approvedAt?: string | null;
@@ -719,9 +729,21 @@ export interface AccInventoryMovement {
   counterpartWarehouseId?: string | null;
   qtyDelta: number; // positive = in, negative = out
   unit: string;
+  enteredUnit?: string | null;
+  enteredQty?: number | null;
   conversionFactor: number;
   unitCostRial: number;
   totalCostRial: number;
+  fifoAllocations?: Array<{
+    layerId: string;
+    sourceDocNo: string;
+    effectiveDate: string;
+    allocatedQty: number;
+    unitCostRial: number;
+    totalCostRial: number;
+  }>;
+  negativeOverrideReason?: string | null;
+  negativeOverrideBy?: string | null;
   effectiveDate: string;
   sourceType: string;
   sourceId: string;
@@ -875,6 +897,7 @@ export interface PosInvoiceRecord {
   customerId?: string | null;
   customerCode?: string | null;
   customerName: string;
+  customerPhone?: string | null;
   cashierId?: string | null;
   cashierName: string;
   warehouseId: string;

@@ -32,6 +32,7 @@ import {
   Boxes,
   Percent,
   Settings,
+  Hash,
 } from 'lucide-react';
 import type { AppDatabase, User } from '../types';
 import {
@@ -86,6 +87,7 @@ import { AccountingAssetsTaxPanel } from './accounting/AccountingAssetsTaxPanel'
 import { AccountingReconciliationPanel } from './accounting/AccountingReconciliationPanel';
 import { InventoryWasteCogsPanel } from './accounting/InventoryWasteCogsPanel';
 import { VatAndPayrollControlPanel } from './accounting/VatAndPayrollControlPanel';
+import { DocumentNumberingSettingsPanel } from './erp/DocumentNumberingSettingsPanel';
 
 type AccountingTabId =
   | 'dashboard'
@@ -98,6 +100,7 @@ type AccountingTabId =
 
 type AccountingSettingsSubTabId =
   | 'period_close'
+  | 'numbering'
   | 'mapping'
   | 'bridges'
   | 'vat_payroll'
@@ -320,7 +323,7 @@ export default function AccountingManagement({
                 badge: overview?.counts.vouchersPending ? toPersianDigits(overview.counts.vouchersPending) : undefined,
               },
               { id: 'reports', label: 'گزارش‌ها و دفاتر', icon: <BarChart3 className="w-4 h-4" /> },
-              { id: 'inventory_waste_cogs', label: 'انبار، ضایعات و COGS', icon: <Boxes className="w-4 h-4" /> },
+              { id: 'inventory_waste_cogs', label: 'FIFO، ضایعات و بهای تمام‌شده', icon: <Boxes className="w-4 h-4" /> },
               { id: 'reconciliation', label: 'مغایرت‌گیری جامع', icon: <GitCompare className="w-4 h-4" /> },
               { id: 'settings', label: 'تنظیمات', icon: <Settings className="w-4 h-4" /> },
             ]}
@@ -514,6 +517,7 @@ export default function AccountingManagement({
             activeBranchId={activeBranchId}
             activePeriodId={activePeriodId}
             canApprove={canApprove}
+            mode="accounting"
             onChanged={loadAll}
           />
         )}
@@ -533,6 +537,7 @@ export default function AccountingManagement({
             <div className="flex flex-wrap items-center gap-2 p-2.5 rounded-2xl bg-slate-950/70 border border-slate-800">
               {[
                 { id: 'period_close' as const, label: 'کنترل دوره، Cutover و بستن حساب', icon: <Lock className="w-3.5 h-3.5" /> },
+                { id: 'numbering' as const, label: 'شماره‌گذاری یکتا اسناد', icon: <Hash className="w-3.5 h-3.5" /> },
                 { id: 'vat_payroll' as const, label: 'مالیات کالاها (VAT) و تسویه حقوق', icon: <Percent className="w-3.5 h-3.5" /> },
                 { id: 'assets_tax' as const, label: 'تنظیمات مالیات دوره و دارایی ثابت', icon: <Building2 className="w-3.5 h-3.5" /> },
                 { id: 'mapping' as const, label: 'نگاشت حساب‌ها و مرجعیت منابع', icon: <ShieldCheck className="w-3.5 h-3.5" /> },
@@ -553,6 +558,14 @@ export default function AccountingManagement({
                 </button>
               ))}
             </div>
+
+            {settingsSubTab === 'numbering' && (
+              <DocumentNumberingSettingsPanel
+                activeBranchId={activeBranchId}
+                activePeriodId={activePeriodId}
+                canApprove={canApprove}
+              />
+            )}
 
             {settingsSubTab === 'mapping' && (
               <AccountingGovernancePanel

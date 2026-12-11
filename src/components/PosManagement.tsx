@@ -18,14 +18,12 @@ import {
   ShoppingCart,
   Barcode,
   Plus,
-  Minus,
   Trash2,
   PauseCircle,
   PlayCircle,
   CreditCard,
   Printer,
   RotateCcw,
-  Pin,
   Lock,
   Unlock,
   BarChart3,
@@ -35,7 +33,11 @@ import {
   RefreshCw,
   Wallet,
   Calendar,
-  Warehouse,
+  Phone,
+  SlidersHorizontal,
+  Star,
+  Search,
+  X,
 } from 'lucide-react';
 import type { AppDatabase, Product, User } from '../types';
 import { roundRial } from '../shared/accounting';
@@ -70,6 +72,7 @@ import {
   savePosQuickItemsApi,
   suspendPosInvoiceApi,
 } from '../services/erpOperationsService';
+import { bulkPosInvoicesApi } from '../services/erpSuiteService';
 import { formatWithCommas, getTodayJalali, toPersianDigits } from '../utils/persianUtils';
 import ShamsiDatePicker from './ShamsiDatePicker';
 import { ErpButton, KpiStrip, ModuleHeader, ModulePrimaryTabs, UnifiedModal } from './ui/UnifiedErpUi';
@@ -143,14 +146,50 @@ export default function PosManagement({ db, currentUser, activeBranchId, activeP
   const [saleDate, setSaleDate] = useState(getTodayJalali());
   const [checkoutKey, setCheckoutKey] = useState<string>(() => createCheckoutIdempotencyKey());
   const [searchQuery, setSearchQuery] = useState('');
-  const [selectedCategory, setSelectedCategory] = useState<string>('all');
+  const [mobileSearchQuery, setMobileSearchQuery] = useState('');
+  const [rightPanelTab, setRightPanelTab] = useState<'bestsellers' | 'suspended'>('bestsellers');
   const [cart, setCart] = useState<CartLineDraft[]>([]);
   const [suspendedInvoiceId, setSuspendedInvoiceId] = useState<string | null>(null);
   const [isWalkIn, setIsWalkIn] = useState(true);
   const [customerId, setCustomerId] = useState('');
+  const [guestPhone, setGuestPhone] = useState('');
   const [invoiceDiscount, setInvoiceDiscount] = useState(0);
   const [invoiceNotes, setInvoiceNotes] = useState('');
-  const [pinEditMode, setPinEditMode] = useState(false);
+  const [invoiceSearchQuery, setInvoiceSearchQuery] = useState('');
+
+  // User-configurable product grid dimensions (persisted in localStorage) + Best-Seller Layout Modal state
+  const [gridCols, setGridCols] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('pos_grid_cols') || '2');
+      return saved >= 1 && saved <= 4 ? saved : 2;
+    } catch {
+      return 2;
+    }
+  });
+  const [gridRows, setGridRows] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('pos_grid_rows') || '6');
+      return saved >= 2 && saved <= 20 ? saved : 6;
+    } catch {
+      return 6;
+    }
+  });
+  const [showBestSellerModal, setShowBestSellerModal] = useState(false);
+  const [modalCols, setModalCols] = useState<number>(2);
+  const [modalRows, setModalRows] = useState<number>(6);
+  const [modalSlots, setModalSlots] = useState<Array<string | null>>([]);
+  const [activeSlotIdx, setActiveSlotIdx] = useState<number | null>(null);
+  const [slotPickerQuery, setSlotPickerQuery] = useState('');
+  const [savingBestSellers, setSavingBestSellers] = useState(false);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('pos_grid_cols', String(gridCols));
+      localStorage.setItem('pos_grid_rows', String(gridRows));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [gridCols, gridRows]);
 
   // Payment modal state
   const [showPayModal, setShowPayModal] = useState(false);
@@ -181,6 +220,9 @@ export default function PosManagement({ db, currentUser, activeBranchId, activeP
   const [reverseReason, setReverseReason] = useState('');
   const [reverseDamaged, setReverseDamaged] = useState(false);
   const [reverseRefundMethod, setReverseRefundMethod] = useState<'auto' | 'cash' | 'bank_transfer' | 'credit_note'>('auto');
+  const [selectedPosInvIds, setSelectedPosInvIds] = useState<Set<string>>(new Set());
+  const [posBulkBusy, setPosBulkBusy] = useState(false);
+  const [posBulkReport, setPosBulkReport] = useState<{ succeeded: number; failed: number; results: Array<{ id: string; docNo?: string; ok: boolean; error?: string }> } | null>(null);
   const [partialQtyMap, setPartialQtyMap] = useState<Record<string, number>>({});
 
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -190,12 +232,14 @@ export default function PosManagement({ db, currentUser, activeBranchId, activeP
     [db.periods, activePeriodId]
   );
 
-  // Explicit single-warehouse binding from Inventory Settings (NEVER fallback to warehouses[0])
-  const activeWarehouseId = invSettings?.posWarehouseId || '';
+  // Sales departments act as sales stock partitioning; silently bind backend warehouse for COGS/inventory posting
+  const activeWarehouseId = invSettings?.posWarehouseId || 'sales_dept_default';
   const activeWarehouseName = useMemo(() => {
-    if (!activeWarehouseId) return null;
-    return (db.warehouses || []).find((w) => w.id === activeWarehouseId)?.name || activeWarehouseId;
-  }, [activeWarehouseId, db.warehouses]);
+    if (invSettings?.posWarehouseId) {
+      return (db.warehouses || []).find((w) => w.id === invSettings.posWarehouseId)?.name || 'فروشگاه';
+    }
+    return 'دپارتمان فروش';
+  }, [invSettings?.posWarehouseId, db.warehouses]);
 
   const openShift = useMemo(() => shifts.find((s) => s.status === 'open') || null, [shifts]);
   const suspendedInvoices = useMemo(() => invoices.filter((i) => i.status === 'suspended'), [invoices]);
@@ -342,10 +386,39 @@ export default function PosManagement({ db, currentUser, activeBranchId, activeP
     });
   }, [db.products, quickItems, invoices]);
 
+  const productById = useMemo(() => {
+    const m = new Map<string, Product>();
+    for (const p of db.products || []) m.set(p.id, p);
+    return m;
+  }, [db.products]);
+
+  // Best-seller slots ordered by saved sortOrder (1..gridCols*gridRows)
+  const configuredBestSellers = useMemo(() => {
+    const maxSlots = gridCols * gridRows;
+    return [...quickItems]
+      .filter((q) => q.isPinned)
+      .sort((a, b) => a.sortOrder - b.sortOrder)
+      .map((q) => productById.get(q.productId))
+      .filter((p): p is Product => Boolean(p))
+      .slice(0, maxSlots);
+  }, [quickItems, productById, gridCols, gridRows]);
+
+  // Global search across ALL products whenever cashier types in barcode/search box
   const filteredProducts = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
+    if (!q) return configuredBestSellers;
+    return rankedProducts.filter(
+      (p) =>
+        p.name.toLowerCase().includes(q) ||
+        String(p.code || '').toLowerCase().includes(q) ||
+        String(p.barcode || '').toLowerCase().includes(q)
+    );
+  }, [rankedProducts, configuredBestSellers, searchQuery]);
+
+  // Products available for assignment inside the Best-Seller Layout Modal (flat list, no department/category split)
+  const modalPickerProducts = useMemo(() => {
+    const q = slotPickerQuery.trim().toLowerCase();
     return rankedProducts.filter((p) => {
-      if (selectedCategory !== 'all' && p.categoryId !== selectedCategory) return false;
       if (!q) return true;
       return (
         p.name.toLowerCase().includes(q) ||
@@ -353,7 +426,32 @@ export default function PosManagement({ db, currentUser, activeBranchId, activeP
         String(p.barcode || '').toLowerCase().includes(q)
       );
     });
-  }, [rankedProducts, searchQuery, selectedCategory]);
+  }, [rankedProducts, slotPickerQuery]);
+
+  const mobileSearchSuggestions = useMemo(() => {
+    const q = mobileSearchQuery.trim().toLowerCase();
+    if (!q) return [];
+    return rankedProducts
+      .filter(
+        (p) =>
+          p.name.toLowerCase().includes(q) ||
+          String(p.code || '').toLowerCase().includes(q) ||
+          String(p.barcode || '').toLowerCase().includes(q)
+      )
+      .slice(0, 8);
+  }, [rankedProducts, mobileSearchQuery]);
+
+  const filteredInvoicesList = useMemo(() => {
+    const q = invoiceSearchQuery.trim().toLowerCase();
+    if (!q) return invoices;
+    return invoices.filter(
+      (inv) =>
+        inv.invoiceNo.toLowerCase().includes(q) ||
+        inv.customerName.toLowerCase().includes(q) ||
+        (inv.customerPhone || '').toLowerCase().includes(q) ||
+        (inv.saleDate || '').includes(q)
+    );
+  }, [invoices, invoiceSearchQuery]);
 
   // Date-aware VAT rule resolver (matches server — defaults to exempt when no explicit rule exists)
   const getProductVatStatus = useCallback(
@@ -364,9 +462,11 @@ export default function PosManagement({ db, currentUser, activeBranchId, activeP
     [vatRules, saleDate]
   );
 
+  // Derive saleMode strictly from product's primary unit (read-only in cart)
   const defaultSaleModeForProduct = (p: Product): PosSaleMode => {
-    if (p.unit === 'کیلو') return 'weight';
-    if (p.packageType && (p.qtyPerPackage || 0) > 1) return 'package';
+    const u = String(p.unit || '').trim();
+    if (u === 'کیلو' || u === 'کیلوگرم' || u === 'گرم') return 'weight';
+    if (u === 'بسته' || u === 'کارتن' || u === 'جعبه') return 'package';
     return 'unit';
   };
 
@@ -383,6 +483,7 @@ export default function PosManagement({ db, currentUser, activeBranchId, activeP
   const resetCartSession = () => {
     setCart([]);
     setSuspendedInvoiceId(null);
+    setGuestPhone('');
     setInvoiceDiscount(0);
     setInvoiceNotes('');
     setCheckoutKey(createCheckoutIdempotencyKey());
@@ -464,11 +565,11 @@ export default function PosManagement({ db, currentUser, activeBranchId, activeP
       const lineCogs = roundRial(baseStockQty * unitCogs);
       totalCogs += lineCogs;
 
-      if (activeWarehouseId && !invSettings?.allowNegativeStock) {
+      if (invSettings?.posWarehouseId && !invSettings?.allowNegativeStock) {
         const available = stockMap.get(c.product.id) ?? 0;
         if (baseStockQty > available + 1e-6) {
           stockBlockers.push(
-            `موجودی «${c.product.name}» در ${activeWarehouseName || activeWarehouseId} (${toPersianDigits(available)}) کمتر از مقدار فروش (${toPersianDigits(baseStockQty)}) است.`
+            `موجودی «${c.product.name}» (${toPersianDigits(available)}) کمتر از مقدار فروش (${toPersianDigits(baseStockQty)}) است.`
           );
         }
       }
@@ -478,9 +579,6 @@ export default function PosManagement({ db, currentUser, activeBranchId, activeP
 
     const blockers = [...engineResult.blockers, ...stockBlockers];
     if (saleDatePeriodError) blockers.unshift(saleDatePeriodError);
-    if (!activeWarehouseId) {
-      blockers.unshift('انبار پیش‌فرض صندوق فروش در تنظیمات انبار و COGS تعیین نشده است.');
-    }
 
     return {
       lines,
@@ -520,31 +618,83 @@ export default function PosManagement({ db, currentUser, activeBranchId, activeP
       .reduce((s, i) => s + i.creditBalanceRial, 0);
   }, [invoices, selectedCustomer]);
 
-  const togglePinProduct = async (productId: string) => {
-    const isPinned = quickItems.some((q) => q.productId === productId && q.isPinned);
-    const next = isPinned
-      ? quickItems.filter((q) => q.productId !== productId)
-      : [
-          ...quickItems,
-          {
-            id: productId,
-            branchId: activeBranchId,
-            productId,
-            sortOrder: quickItems.length + 1,
-            isPinned: true,
-            updatedBy: '',
-            updatedAt: '',
-          },
-        ];
+  const openBestSellerLayoutModal = () => {
+    const cols = gridCols;
+    const rows = gridRows;
+    const total = cols * rows;
+    const slots: Array<string | null> = Array(total).fill(null);
+    const sorted = [...quickItems].filter((q) => q.isPinned).sort((a, b) => a.sortOrder - b.sortOrder);
+    let fallbackCursor = 0;
+    for (const q of sorted) {
+      if (!productById.has(q.productId)) continue;
+      const preferredIdx = q.sortOrder >= 1 && q.sortOrder <= total ? q.sortOrder - 1 : -1;
+      if (preferredIdx >= 0 && !slots[preferredIdx]) {
+        slots[preferredIdx] = q.productId;
+      } else {
+        while (fallbackCursor < total && slots[fallbackCursor]) fallbackCursor++;
+        if (fallbackCursor < total) {
+          slots[fallbackCursor] = q.productId;
+          fallbackCursor++;
+        }
+      }
+    }
+    setModalCols(cols);
+    setModalRows(rows);
+    setModalSlots(slots);
+    setActiveSlotIdx(null);
+    setSlotPickerQuery('');
+    setShowBestSellerModal(true);
+  };
+
+  const resizeModalSlots = (nextCols: number, nextRows: number) => {
+    const safeCols = Math.min(4, Math.max(1, nextCols));
+    const safeRows = Math.min(20, Math.max(2, nextRows));
+    const total = safeCols * safeRows;
+    setModalCols(safeCols);
+    setModalRows(safeRows);
+    setModalSlots((prev) => {
+      if (prev.length === total) return prev;
+      if (prev.length > total) return prev.slice(0, total);
+      return [...prev, ...Array(total - prev.length).fill(null)];
+    });
+    if (activeSlotIdx !== null && activeSlotIdx >= total) {
+      setActiveSlotIdx(null);
+    }
+  };
+
+  const assignProductToModalSlot = (slotIndex: number, productId: string) => {
+    setModalSlots((prev) => {
+      const next = prev.map((pid, idx) => (pid === productId && idx !== slotIndex ? null : pid));
+      next[slotIndex] = productId;
+      return next;
+    });
+    // Auto-advance to the next empty slot for fast batch setup
+    setModalSlots((curr) => {
+      const nextEmpty = curr.findIndex((pid, idx) => idx > slotIndex && !pid);
+      setActiveSlotIdx(nextEmpty >= 0 ? nextEmpty : null);
+      return curr;
+    });
+    setSlotPickerQuery('');
+  };
+
+  const handleSaveBestSellerLayout = async () => {
+    setSavingBestSellers(true);
     try {
-      const res = await savePosQuickItemsApi(
-        next.map((q, idx) => ({ productId: q.productId, sortOrder: idx + 1, isPinned: true })),
-        activeBranchId
-      );
+      const itemsToSave = modalSlots
+        .map((productId, idx) => (productId ? { productId, sortOrder: idx + 1, isPinned: true } : null))
+        .filter((x): x is { productId: string; sortOrder: number; isPinned: boolean } => Boolean(x));
+      const res = await savePosQuickItemsApi(itemsToSave, activeBranchId);
       setQuickItems(res.items);
-      feedback.success(isPinned ? 'کالا از پرفروش‌های سنجاق‌شده حذف شد.' : 'کالا در ابتدای کارت‌های پرفروش سنجاق شد.');
+      setGridCols(modalCols);
+      setGridRows(modalRows);
+      setShowBestSellerModal(false);
+      feedback.success(
+        `چینش پرفروش‌ها ذخیره شد (${toPersianDigits(modalCols)}×${toPersianDigits(modalRows)} — ${toPersianDigits(itemsToSave.length)} کالا).`
+      );
     } catch (err: any) {
-      feedback.error(err?.message || 'خطا در ذخیره پرفروش‌ها');
+      feedback.error(err?.message || 'خطا در ذخیره چینش پرفروش‌ها');
+    } finally {
+      setSavingBestSellers(false);
     }
   };
 
@@ -552,10 +702,6 @@ export default function PosManagement({ db, currentUser, activeBranchId, activeP
     if (cart.length === 0) return;
     if (saleDatePeriodError) {
       feedback.error(saleDatePeriodError);
-      return;
-    }
-    if (!activeWarehouseId) {
-      feedback.error('ابتدا انبار پیش‌فرض صندوق فروش را در تنظیمات انبار و COGS تعیین کنید.');
       return;
     }
     try {
@@ -568,6 +714,7 @@ export default function PosManagement({ db, currentUser, activeBranchId, activeP
           isWalkIn,
           customerId: isWalkIn ? null : selectedCustomer?.id || null,
           customerName: isWalkIn ? 'مشتری عمومی' : selectedCustomer?.name || 'مشتری',
+          customerPhone: isWalkIn ? (guestPhone.trim() || null) : ((selectedCustomer as any)?.phone || (selectedCustomer as any)?.mobile || null),
           warehouseId: activeWarehouseId,
           invoiceDiscountRial: invoiceDiscount,
           notes: invoiceNotes,
@@ -634,6 +781,7 @@ export default function PosManagement({ db, currentUser, activeBranchId, activeP
     setSaleDate(inv.saleDate || getTodayJalali());
     setIsWalkIn(inv.isWalkIn);
     setCustomerId(inv.customerId || '');
+    setGuestPhone(inv.customerPhone || '');
     setInvoiceDiscount(inv.invoiceDiscountRial || 0);
     setInvoiceNotes(inv.notes || '');
     setCheckoutKey(`pos-resume-${inv.id}-${Date.now()}`);
@@ -647,10 +795,6 @@ export default function PosManagement({ db, currentUser, activeBranchId, activeP
     }
     if (saleDatePeriodError) {
       feedback.error(saleDatePeriodError);
-      return;
-    }
-    if (!activeWarehouseId) {
-      feedback.error('انبار پیش‌فرض صندوق فروش در تنظیمات انبار و COGS مشخص نشده است.');
       return;
     }
     if (!isWalkIn && !selectedCustomer) {
@@ -703,9 +847,10 @@ export default function PosManagement({ db, currentUser, activeBranchId, activeP
           customerId: isWalkIn ? null : selectedCustomer?.id || null,
           customerCode: isWalkIn ? null : selectedCustomer?.code || null,
           customerName: isWalkIn ? 'مشتری عمومی' : selectedCustomer?.name || 'مشتری',
+          customerPhone: isWalkIn ? (guestPhone.trim() || null) : ((selectedCustomer as any)?.phone || (selectedCustomer as any)?.mobile || null),
           customerCreditLimit: !isWalkIn && selectedCustomer ? selectedCustomer.creditLimit ?? null : null,
           warehouseId: activeWarehouseId,
-          warehouseName: activeWarehouseName || activeWarehouseId,
+          warehouseName: activeWarehouseName,
           invoiceDiscountRial: invoiceDiscount,
           lines: computedCart.lines.map(({ draft, baseStockQty }) => ({
             lineId: draft.lineId,
@@ -959,159 +1104,365 @@ export default function PosManagement({ db, currentUser, activeBranchId, activeP
         </div>
       </div>
 
-      {/* Explicit POS Warehouse Configuration Warning */}
-      {!loading && !activeWarehouseId && (
-        <div className="bg-amber-500/15 border border-amber-500/40 rounded-2xl p-3.5 flex items-start gap-2.5 text-xs text-amber-200">
-          <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-          <div>
-            <strong>انبار پیش‌فرض صندوق فروش تعیین نشده است:</strong> برای جلوگیری از کسر موجودی از انبار اشتباه، لطفاً از ماژول «حسابداری ← انبار، ضایعات و COGS ← روش ارزش‌گذاری و حساب‌های COGS»، انبار پیش‌فرض فروش صندوقی (POS) این شعبه را انتخاب و ذخیره کنید.
-          </div>
-        </div>
-      )}
-
-      {/* TAB 1: FAST CHECKOUT WORKSPACE */}
+      {/* TAB 1: FAST CHECKOUT WORKSPACE — RTL: Product Picker on RIGHT (desktop-only, 5 cols, default 2-col grid) + Spacious Invoice Cart on LEFT (7 cols, full width on mobile) */}
       {tab === 'checkout' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
-          {/* LEFT / PRODUCT PICKER & QUICK BEST-SELLER CARDS (7 cols) */}
-          <div className="lg:col-span-7 bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-3 text-slate-100">
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="relative flex-1 min-w-[220px]">
-                <Barcode className="w-4 h-4 text-sky-400 absolute right-3 top-3" />
-                <input
-                  ref={searchInputRef}
-                  type="text"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  onKeyDown={handleBarcodeEnter}
-                  placeholder="اسکن بارکد، کد یا نام کالا (Enter برای افزودن سریع)..."
-                  className="w-full bg-slate-950 border border-slate-700 focus:border-sky-500 rounded-xl pr-10 pl-3 py-2.5 text-sm text-white outline-none"
-                />
-              </div>
-              {activeWarehouseName && (
-                <div className="inline-flex items-center gap-1.5 px-2.5 py-2 rounded-xl bg-slate-950 border border-slate-800 text-[11px] text-sky-300 font-bold">
-                  <Warehouse className="w-3.5 h-3.5" />
-                  <span>انبار فروش: {activeWarehouseName}</span>
-                </div>
-              )}
-              {canManagePos && (
-                <ErpButton
-                  variant={pinEditMode ? 'primary' : 'secondary'}
-                  size="sm"
-                  icon={<Pin className="w-3.5 h-3.5" />}
-                  onClick={() => setPinEditMode((v) => !v)}
+          {/* RIGHT PANEL (Desktop-only >= lg): TOP FULL-WIDTH BARCODE INPUT + TABS (BEST-SELLERS / SUSPENDED INVOICES) */}
+          <div className="hidden lg:flex lg:flex-col lg:col-span-5 bg-slate-900 border border-slate-800 rounded-2xl p-3.5 space-y-3 text-slate-100">
+            {/* Full-Width Barcode / Global Product Search Input at the very top */}
+            <div className="relative w-full">
+              <Barcode className="w-4 h-4 text-sky-400 absolute right-3 top-3 pointer-events-none" />
+              <input
+                ref={searchInputRef}
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                onKeyDown={handleBarcodeEnter}
+                placeholder="اسکن بارکد یا جستجوی کد و نام کالا در کل محصولات (Enter برای افزودن سریع)..."
+                className="w-full bg-slate-950 border border-slate-700 focus:border-sky-500 rounded-xl pr-10 pl-9 py-2.5 text-xs font-bold text-white outline-none transition-colors"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  title="پاک کردن جستجو"
+                  className="absolute left-2.5 top-2.5 text-slate-400 hover:text-white cursor-pointer"
                 >
-                  {pinEditMode ? 'پایان چینش پرفروش' : 'تنظیم پرفروش‌ها'}
-                </ErpButton>
+                  <X className="w-4 h-4" />
+                </button>
               )}
             </div>
 
-            {/* Category filter strip */}
-            <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
-              <button
-                type="button"
-                onClick={() => setSelectedCategory('all')}
-                className={`px-3 py-1.5 rounded-lg text-xs font-bold shrink-0 ${
-                  selectedCategory === 'all' ? 'bg-sky-600 text-white' : 'bg-slate-950 text-slate-400 border border-slate-800'
-                }`}
-              >
-                همه کالاها
-              </button>
-              {(db.productCategories || []).map((cat) => (
+            {/* Sub-Tabs Strip: Best-Sellers & Suspended Invoices + Layout Modal Trigger */}
+            <div className="flex items-center justify-between gap-2 border-b border-slate-800 pb-2.5">
+              <div className="flex items-center gap-1.5 bg-slate-950 p-1 rounded-xl border border-slate-800">
                 <button
-                  key={cat.id}
                   type="button"
-                  onClick={() => setSelectedCategory(cat.id)}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold shrink-0 ${
-                    selectedCategory === cat.id ? 'bg-sky-600 text-white' : 'bg-slate-950 text-slate-400 border border-slate-800'
+                  onClick={() => setRightPanelTab('bestsellers')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                    rightPanelTab === 'bestsellers'
+                      ? 'bg-sky-600 text-white shadow-sm'
+                      : 'text-slate-400 hover:text-slate-200'
                   }`}
                 >
-                  {cat.name}
+                  <Star className={`w-3.5 h-3.5 ${rightPanelTab === 'bestsellers' ? 'fill-amber-300 text-amber-300' : ''}`} />
+                  <span>پرفروش‌ها</span>
+                  {configuredBestSellers.length > 0 && (
+                    <span className="px-1.5 py-0.2 rounded-md text-[10px] font-mono bg-slate-900/60">
+                      {toPersianDigits(configuredBestSellers.length)}
+                    </span>
+                  )}
                 </button>
-              ))}
+                <button
+                  type="button"
+                  onClick={() => setRightPanelTab('suspended')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                    rightPanelTab === 'suspended'
+                      ? 'bg-amber-600 text-white shadow-sm'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <PauseCircle className="w-3.5 h-3.5" />
+                  <span>فاکتورهای معلق</span>
+                  {suspendedInvoices.length > 0 && (
+                    <span className="px-1.5 py-0.2 rounded-md text-[10px] font-mono bg-slate-950/60 text-amber-200">
+                      {toPersianDigits(suspendedInvoices.length)}
+                    </span>
+                  )}
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={openBestSellerLayoutModal}
+                title="تنظیم تعداد ستون، ردیف و انتساب کالا به هر خانه پرفروش"
+                className="h-8 px-2.5 rounded-xl bg-slate-950 border border-slate-700 hover:border-sky-500 text-[11px] font-bold text-slate-200 hover:text-sky-300 inline-flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5 text-sky-400" />
+                <span>تنظیم پرفروش‌ها</span>
+              </button>
             </div>
 
-            {/* Suspended quick resume bar */}
-            {suspendedInvoices.length > 0 && (
-              <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl p-2.5 flex flex-wrap items-center gap-2 text-xs">
-                <span className="font-bold text-amber-300">فاکتورهای معلق:</span>
-                {suspendedInvoices.map((inv) => (
+            {/* Active Search Results Across ALL Products (works immediately regardless of active tab) */}
+            {searchQuery.trim() ? (
+              <div className="space-y-2">
+                <div className="flex items-center justify-between text-[11px] text-slate-400 px-0.5">
+                  <span>نتایج جستجو در کل کالاها ({toPersianDigits(filteredProducts.length)} مورد)</span>
                   <button
-                    key={inv.id}
                     type="button"
-                    onClick={() => handleResumeSuspended(inv)}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-900 border border-amber-500/40 text-amber-200 hover:bg-amber-500/20"
+                    onClick={() => setSearchQuery('')}
+                    className="text-sky-400 hover:underline font-bold cursor-pointer"
                   >
-                    <PlayCircle className="w-3.5 h-3.5" />
-                    <span>
-                      {inv.invoiceNo} ({inv.customerName} — {toPersianDigits(inv.saleDate)})
-                    </span>
+                    بازگشت به پرفروش‌ها
                   </button>
-                ))}
-              </div>
-            )}
-
-            {/* Touch-friendly large product cards */}
-            <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 gap-2.5 max-h-[62vh] overflow-y-auto pr-0.5">
-              {filteredProducts.slice(0, 60).map((p) => {
-                const isPinned = quickItems.some((q) => q.productId === p.id && q.isPinned);
-                const price = roundRial(p.approvedPrice || p.salePrice || 0);
-                const vatSt = getProductVatStatus(p).status;
-                const liveStock = activeWarehouseId ? stockMap.get(p.id) ?? 0 : undefined;
-                return (
+                </div>
+                {filteredProducts.length === 0 ? (
+                  <div className="py-10 text-center text-xs text-slate-500 border border-dashed border-slate-800 rounded-xl">
+                    کالایی با این نام، کد یا بارکد یافت نشد.
+                  </div>
+                ) : (
                   <div
-                    key={p.id}
-                    onClick={() => (pinEditMode ? void togglePinProduct(p.id) : addProductToCart(p))}
-                    className={`cursor-pointer select-none rounded-xl border p-3 transition-all flex flex-col justify-between min-h-[104px] ${
-                      isPinned
-                        ? 'bg-slate-950 border-sky-500/60 hover:border-sky-400'
-                        : 'bg-slate-950/70 border-slate-800 hover:border-slate-600'
+                    className={`grid gap-2 max-h-[64vh] overflow-y-auto pl-0.5 ${
+                      gridCols === 1
+                        ? 'grid-cols-1'
+                        : gridCols === 3
+                          ? 'grid-cols-3'
+                          : gridCols === 4
+                            ? 'grid-cols-4'
+                            : 'grid-cols-2'
                     }`}
                   >
-                    <div className="flex items-start justify-between gap-1">
-                      <div className="text-xs font-black text-white leading-snug line-clamp-2">{p.name}</div>
-                      {isPinned && <Pin className="w-3.5 h-3.5 text-sky-400 shrink-0" />}
-                    </div>
-                    <div className="pt-2 space-y-1">
-                      <div className="flex items-center justify-between text-[11px] tabular-nums">
-                        <span className="font-mono font-black text-emerald-300">{formatWithCommas(price)}</span>
-                        <span className="text-slate-400">{p.unit || 'عدد'}</span>
-                      </div>
-                      <div className="flex items-center justify-between text-[10px]">
-                        <span className={vatSt === 'unspecified' ? 'text-amber-400 font-bold' : 'text-slate-400'}>
-                          {vatSt === 'taxable'
-                            ? 'مشمول VAT'
-                            : vatSt === 'exempt'
-                              ? 'معاف'
-                              : vatSt === 'special_rate'
-                                ? 'نرخ خاص'
-                                : 'VAT نامشخص!'}
-                        </span>
-                        {liveStock !== undefined && (
-                          <span className={liveStock <= 0 ? 'text-rose-400 font-mono font-bold' : 'text-slate-400 font-mono'}>
-                            موجودی: {toPersianDigits(liveStock)}
-                          </span>
-                        )}
-                      </div>
-                    </div>
+                    {filteredProducts.slice(0, 40).map((p) => {
+                      const price = roundRial(p.approvedPrice || p.salePrice || 0);
+                      return (
+                        <button
+                          type="button"
+                          key={p.id}
+                          onClick={() => {
+                            addProductToCart(p);
+                            setSearchQuery('');
+                          }}
+                          className="text-right cursor-pointer select-none rounded-xl border p-2.5 transition-all flex flex-col justify-between min-h-[76px] active:scale-[0.98] bg-slate-950/80 border-slate-800 hover:border-sky-500"
+                        >
+                          <div className="text-xs font-black text-white leading-snug line-clamp-2">{p.name}</div>
+                          <div className="pt-2 w-full flex items-baseline justify-between gap-1 text-[11px] tabular-nums">
+                            <span className="font-mono font-black text-emerald-300">{formatWithCommas(price)}</span>
+                            <span className="text-[10px] text-slate-400 truncate">{p.unit || 'عدد'}</span>
+                          </div>
+                        </button>
+                      );
+                    })}
                   </div>
-                );
-              })}
-            </div>
+                )}
+              </div>
+            ) : rightPanelTab === 'bestsellers' ? (
+              /* TAB A: CONFIGURED BEST-SELLERS GRID */
+              configuredBestSellers.length === 0 ? (
+                <div className="py-12 px-4 text-center text-xs text-slate-400 border border-dashed border-slate-800 rounded-xl space-y-3">
+                  <div className="font-bold text-slate-300">هنوز کالای پرفروشی برای این صندوق تنظیم نشده است.</div>
+                  <div className="text-[11px] text-slate-500">
+                    ابعاد جدول ({toPersianDigits(gridCols)} ستون × {toPersianDigits(gridRows)} ردیف) را تنظیم کرده و کالاهای پرفروش را به هر خانه اختصاص دهید.
+                  </div>
+                  <ErpButton
+                    variant="primary"
+                    size="sm"
+                    icon={<SlidersHorizontal className="w-3.5 h-3.5" />}
+                    onClick={openBestSellerLayoutModal}
+                  >
+                    تنظیم چینش پرفروش‌ها
+                  </ErpButton>
+                </div>
+              ) : (
+                <div
+                  className={`grid gap-2 max-h-[64vh] overflow-y-auto pl-0.5 ${
+                    gridCols === 1
+                      ? 'grid-cols-1'
+                      : gridCols === 3
+                        ? 'grid-cols-3'
+                        : gridCols === 4
+                          ? 'grid-cols-4'
+                          : 'grid-cols-2'
+                  }`}
+                >
+                  {configuredBestSellers.map((p) => {
+                    const price = roundRial(p.approvedPrice || p.salePrice || 0);
+                    return (
+                      <button
+                        type="button"
+                        key={p.id}
+                        onClick={() => addProductToCart(p)}
+                        className="text-right cursor-pointer select-none rounded-xl border p-2.5 transition-all flex flex-col justify-between min-h-[78px] active:scale-[0.98] bg-slate-950 border-amber-500/35 hover:border-sky-400"
+                      >
+                        <div className="flex items-start justify-between gap-1 w-full">
+                          <span className="text-xs font-black text-white leading-snug line-clamp-2">{p.name}</span>
+                          <Star className="w-3.5 h-3.5 text-amber-400 fill-amber-400 shrink-0 mt-0.5" />
+                        </div>
+                        <div className="pt-2 w-full flex items-baseline justify-between gap-1 text-[11px] tabular-nums">
+                          <span className="font-mono font-black text-emerald-300">{formatWithCommas(price)}</span>
+                          <span className="text-[10px] text-slate-400 truncate">{p.unit || 'عدد'}</span>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )
+            ) : (
+              /* TAB B: SUSPENDED INVOICES WITH ONE-CLICK RESUME */
+              <div className="space-y-2 max-h-[64vh] overflow-y-auto pl-0.5">
+                {suspendedInvoices.length === 0 ? (
+                  <div className="py-12 text-center text-xs text-slate-500 border border-dashed border-slate-800 rounded-xl">
+                    هیچ فاکتور معلقی برای بازگشت وجود ندارد.
+                  </div>
+                ) : (
+                  suspendedInvoices.map((inv) => (
+                    <div
+                      key={inv.id}
+                      className="rounded-xl border border-amber-500/30 bg-slate-950 p-3 flex items-center justify-between gap-2 hover:border-amber-400/60 transition-colors"
+                    >
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono font-black text-xs text-amber-300">{inv.invoiceNo}</span>
+                          <span className="text-[10.5px] text-slate-400">{toPersianDigits(inv.saleDate)}</span>
+                        </div>
+                        <div className="text-xs font-bold text-white truncate">
+                          {inv.customerName}
+                          {inv.customerPhone ? (
+                            <span className="mr-1.5 text-[11px] font-mono text-emerald-300" dir="ltr">
+                              ({toPersianDigits(inv.customerPhone)})
+                            </span>
+                          ) : null}
+                        </div>
+                        <div className="text-[11px] text-slate-400 tabular-nums">
+                          {toPersianDigits(inv.lines.length)} قلم · جمع خالص:{' '}
+                          <strong className="font-mono text-emerald-300">{formatWithCommas(inv.netTotal)} ریال</strong>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          handleResumeSuspended(inv);
+                          setRightPanelTab('bestsellers');
+                        }}
+                        className="shrink-0 inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold cursor-pointer transition-colors"
+                      >
+                        <PlayCircle className="w-3.5 h-3.5" />
+                        <span>بازگشت به فاکتور</span>
+                      </button>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
           </div>
 
-          {/* RIGHT / LIVE INVOICE CART & SUMMARY (5 cols) */}
-          <div className="lg:col-span-5 bg-slate-900 border border-slate-800 rounded-2xl p-4 space-y-3 text-slate-100 sticky top-3">
-            {/* Invoice Date Picker + Active Period Validation */}
-            <div className="bg-slate-950 border border-slate-800 rounded-xl p-2.5 space-y-1.5 text-xs">
-              <div className="flex items-center justify-between gap-2">
-                <label className="font-bold text-slate-300 flex items-center gap-1.5 shrink-0">
-                  <Calendar className="w-3.5 h-3.5 text-sky-400" />
-                  <span>تاریخ فاکتور:</span>
-                </label>
-                <div className="w-44">
-                  <ShamsiDatePicker value={saleDate} onChange={setSaleDate} />
+          {/* LEFT PANEL (Desktop 7 cols, Mobile Full Width): CLEAN & SPACIOUS INVOICE WORKSPACE */}
+          <div className="col-span-1 lg:col-span-7 bg-slate-900 border border-slate-800 rounded-2xl p-3.5 sm:p-4 space-y-3 text-slate-100 sticky top-3">
+            {/* Mobile-only Fast Barcode & Quick Product Dropdown (since product card grid is desktop-only) */}
+            <div className="lg:hidden relative">
+              <div className="relative">
+                <Search className="w-4 h-4 text-sky-400 absolute right-3 top-2.5 pointer-events-none" />
+                <input
+                  type="text"
+                  value={mobileSearchQuery}
+                  onChange={(e) => setMobileSearchQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && mobileSearchSuggestions[0]) {
+                      addProductToCart(mobileSearchSuggestions[0]);
+                      setMobileSearchQuery('');
+                    }
+                  }}
+                  placeholder="اسکن بارکد یا جستجوی سریع کالا برای افزودن به فاکتور..."
+                  className="w-full bg-slate-950 border border-slate-700 focus:border-sky-500 rounded-xl pr-9 pl-8 py-2.5 text-xs text-white outline-none"
+                />
+                {mobileSearchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setMobileSearchQuery('')}
+                    className="absolute left-2.5 top-2.5 text-slate-400 hover:text-white"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                )}
+              </div>
+              {mobileSearchSuggestions.length > 0 && (
+                <div className="absolute z-30 left-0 right-0 mt-1 rounded-xl bg-slate-950 border border-slate-700 shadow-2xl divide-y divide-slate-800 max-h-60 overflow-y-auto">
+                  {mobileSearchSuggestions.map((p) => (
+                    <button
+                      type="button"
+                      key={p.id}
+                      onClick={() => {
+                        addProductToCart(p);
+                        setMobileSearchQuery('');
+                      }}
+                      className="w-full px-3 py-2.5 flex items-center justify-between gap-2 text-right hover:bg-slate-900 text-xs cursor-pointer"
+                    >
+                      <span className="font-bold text-white truncate">{p.name}</span>
+                      <span className="font-mono font-black text-emerald-300 shrink-0">
+                        {formatWithCommas(roundRial(p.approvedPrice || p.salePrice || 0))} ریال
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Compact Single-Bar Invoice Meta: Date + Customer Mode + Optional Guest Mobile */}
+            <div className="bg-slate-950 border border-slate-800 rounded-xl p-2.5 space-y-2 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsWalkIn(true);
+                      setCustomerId('');
+                    }}
+                    className={`px-2.5 py-1.5 rounded-lg font-bold cursor-pointer ${
+                      isWalkIn ? 'bg-sky-600 text-white' : 'bg-slate-900 text-slate-400 border border-slate-800'
+                    }`}
+                  >
+                    مشتری عمومی
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setIsWalkIn(false)}
+                    className={`px-2.5 py-1.5 rounded-lg font-bold inline-flex items-center gap-1 cursor-pointer ${
+                      !isWalkIn ? 'bg-sky-600 text-white' : 'bg-slate-900 text-slate-400 border border-slate-800'
+                    }`}
+                  >
+                    <UserCheck className="w-3.5 h-3.5" />
+                    مشتری پرونده‌دار
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <Calendar className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                  <div className="w-36">
+                    <ShamsiDatePicker value={saleDate} onChange={setSaleDate} />
+                  </div>
                 </div>
               </div>
+
+              {isWalkIn ? (
+                <div className="flex items-center gap-2">
+                  <div className="relative flex-1">
+                    <Phone className="w-3.5 h-3.5 text-emerald-400 absolute right-2.5 top-2.5 pointer-events-none" />
+                    <input
+                      type="tel"
+                      dir="ltr"
+                      value={guestPhone}
+                      onChange={(e) => setGuestPhone(e.target.value)}
+                      placeholder="شماره موبایل مشتری (اختیاری — بدون نیاز به ثبت در لیست مشتریان)"
+                      className="w-full bg-slate-900 border border-slate-800 focus:border-sky-500 rounded-lg pr-8 pl-3 py-1.5 text-xs font-mono text-white text-right outline-none placeholder:text-right placeholder:font-sans"
+                    />
+                  </div>
+                </div>
+              ) : (
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    value={customerId}
+                    onChange={(e) => setCustomerId(e.target.value)}
+                    className="flex-1 min-w-[180px] bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white"
+                  >
+                    <option value="">-- انتخاب مشتری تعریف‌شده --</option>
+                    {(db.customers || []).map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name} {c.creditLimit ? `(سقف: ${formatWithCommas(c.creditLimit)})` : ''}
+                      </option>
+                    ))}
+                  </select>
+                  {selectedCustomer && (
+                    <div className="flex items-center gap-3 text-[11px] tabular-nums">
+                      <span className="text-slate-400">
+                        نسیه باز: <strong className="text-amber-300 font-mono">{formatWithCommas(selectedCustomerOpenCredit)}</strong>
+                      </span>
+                      <span className="text-slate-400">
+                        سقف: <strong className="text-emerald-300 font-mono">{formatWithCommas(selectedCustomer.creditLimit || 0)}</strong>
+                      </span>
+                    </div>
+                  )}
+                </div>
+              )}
+
               {saleDatePeriodError && (
                 <div className="text-[11px] text-rose-300 flex items-center gap-1">
                   <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
@@ -1120,229 +1471,208 @@ export default function PosManagement({ db, currentUser, activeBranchId, activeP
               )}
             </div>
 
-            {/* Customer selector */}
-            <div className="flex flex-wrap items-center gap-2 text-xs pb-2 border-b border-slate-800">
-              <button
-                type="button"
-                onClick={() => {
-                  setIsWalkIn(true);
-                  setCustomerId('');
-                }}
-                className={`px-3 py-1.5 rounded-lg font-bold ${
-                  isWalkIn ? 'bg-sky-600 text-white' : 'bg-slate-950 text-slate-400 border border-slate-800'
-                }`}
-              >
-                مشتری عمومی
-              </button>
-              <button
-                type="button"
-                onClick={() => setIsWalkIn(false)}
-                className={`px-3 py-1.5 rounded-lg font-bold inline-flex items-center gap-1 ${
-                  !isWalkIn ? 'bg-sky-600 text-white' : 'bg-slate-950 text-slate-400 border border-slate-800'
-                }`}
-              >
-                <UserCheck className="w-3.5 h-3.5" />
-                مشتری تعریف‌شده / اعتباری
-              </button>
-              {!isWalkIn && (
-                <select
-                  value={customerId}
-                  onChange={(e) => setCustomerId(e.target.value)}
-                  className="flex-1 bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white"
-                >
-                  <option value="">-- انتخاب مشتری --</option>
-                  {(db.customers || []).map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name} {c.creditLimit ? `(سقف: ${formatWithCommas(c.creditLimit)})` : ''}
-                    </option>
-                  ))}
-                </select>
-              )}
-            </div>
-
-            {!isWalkIn && selectedCustomer && (
-              <div className="bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 flex items-center justify-between text-[11px] tabular-nums">
-                <span className="text-slate-400">
-                  مانده نسیه باز: <strong className="text-amber-300 font-mono">{formatWithCommas(selectedCustomerOpenCredit)} ریال</strong>
-                </span>
-                <span className="text-slate-400">
-                  سقف اعتبار: <strong className="text-emerald-300 font-mono">{formatWithCommas(selectedCustomer.creditLimit || 0)} ریال</strong>
-                </span>
+            {/* Mobile-only Suspended quick resume bar (Desktop uses the right panel 'فاکتورهای معلق' tab) */}
+            {suspendedInvoices.length > 0 && (
+              <div className="lg:hidden bg-amber-500/10 border border-amber-500/30 rounded-xl px-2.5 py-2 flex flex-wrap items-center gap-1.5 text-[11px]">
+                <span className="font-bold text-amber-300">فاکتورهای معلق:</span>
+                {suspendedInvoices.map((inv) => (
+                  <button
+                    key={inv.id}
+                    type="button"
+                    onClick={() => handleResumeSuspended(inv)}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-900 border border-amber-500/40 text-amber-200 hover:bg-amber-500/20 cursor-pointer"
+                  >
+                    <PlayCircle className="w-3 h-3" />
+                    <span>
+                      {inv.invoiceNo} ({inv.customerPhone || inv.customerName})
+                    </span>
+                  </button>
+                ))}
               </div>
             )}
 
-            {/* Cart Lines */}
-            <div className="space-y-2 max-h-[36vh] overflow-y-auto">
-              {computedCart.lines.length === 0 ? (
-                <div className="py-10 text-center text-xs text-slate-500 border border-dashed border-slate-800 rounded-xl">
-                  کالا را از کارت‌های سمت راست انتخاب کنید یا بارکد را اسکن نمایید.
-                </div>
-              ) : (
-                computedCart.lines.map(({ draft, calcLine }) => (
-                  <div
-                    key={draft.lineId}
-                    className="bg-slate-950/80 border border-slate-800 rounded-xl p-2.5 space-y-2 text-xs"
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <div>
-                        <div className="font-bold text-white">{draft.product.name}</div>
-                        <div className="text-[10px] text-slate-400">
-                          فی: {formatWithCommas(draft.unitPrice)} ریال
-                          {calcLine.allocatedInvoiceDiscount > 0
-                            ? ` | سهم تخفیف کل: ${formatWithCommas(calcLine.allocatedInvoiceDiscount)}`
-                            : ''}
-                          {calcLine.vatAmount > 0 ? ` | مالیات: ${formatWithCommas(calcLine.vatAmount)}` : ''}
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => setCart((prev) => prev.filter((x) => x.lineId !== draft.lineId))}
-                        className="text-rose-400 hover:text-rose-300 p-1"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setCart((prev) =>
-                              prev.map((x) =>
-                                x.lineId === draft.lineId ? { ...x, qty: Math.max(0.1, Number((x.qty - 1).toFixed(3))) } : x
-                              )
-                            )
-                          }
-                          className="w-7 h-7 rounded-lg bg-slate-800 hover:bg-slate-700 flex items-center justify-center"
-                        >
-                          <Minus className="w-3.5 h-3.5" />
-                        </button>
-                        <input
-                          type="number"
-                          step="0.05"
-                          value={draft.qty}
-                          onChange={(e) =>
-                            setCart((prev) =>
-                              prev.map((x) =>
-                                x.lineId === draft.lineId ? { ...x, qty: Math.max(0.01, Number(e.target.value || 0)) } : x
-                              )
-                            )
-                          }
-                          className="w-16 text-center bg-slate-900 border border-slate-700 rounded-lg py-1 font-mono text-white"
-                        />
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setCart((prev) =>
-                              prev.map((x) =>
-                                x.lineId === draft.lineId ? { ...x, qty: Number((x.qty + 1).toFixed(3)) } : x
-                              )
-                            )
-                          }
-                          className="w-7 h-7 rounded-lg bg-slate-800 hover:bg-slate-700 flex items-center justify-center"
-                        >
-                          <Plus className="w-3.5 h-3.5" />
-                        </button>
-                        <select
-                          value={draft.saleMode}
-                          onChange={(e) =>
-                            setCart((prev) =>
-                              prev.map((x) =>
-                                x.lineId === draft.lineId ? { ...x, saleMode: e.target.value as PosSaleMode } : x
-                              )
-                            )
-                          }
-                          className="bg-slate-900 border border-slate-700 rounded-lg px-2 py-1 text-[11px] text-white"
-                        >
-                          <option value="unit">تعداد</option>
-                          <option value="package">بسته/جعبه</option>
-                          <option value="weight">وزنی (کیلو)</option>
-                        </select>
-                      </div>
-                      <div className="font-mono font-black text-emerald-300 tabular-nums">
-                        {formatWithCommas(calcLine.lineNet)} ریال
-                      </div>
-                    </div>
-                    <div className="grid grid-cols-2 gap-2 text-[10px]">
-                      <div className="flex items-center gap-1">
-                        <span className="text-slate-400 shrink-0">بسته‌بندی:</span>
-                        <input
-                          type="number"
-                          min={0}
-                          value={draft.packagingCost}
-                          onChange={(e) =>
-                            setCart((prev) =>
-                              prev.map((x) =>
-                                x.lineId === draft.lineId ? { ...x, packagingCost: Math.max(0, roundRial(Number(e.target.value || 0))) } : x
-                              )
-                            )
-                          }
-                          className="w-full bg-slate-900 border border-slate-800 rounded px-1.5 py-0.5 font-mono text-white text-left"
-                        />
-                      </div>
-                      <div className="flex items-center gap-1">
-                        <span className="text-slate-400 shrink-0">تخفیف ردیف:</span>
-                        <input
-                          type="number"
-                          min={0}
-                          value={draft.lineDiscount}
-                          onChange={(e) =>
-                            setCart((prev) =>
-                              prev.map((x) =>
-                                x.lineId === draft.lineId ? { ...x, lineDiscount: Math.max(0, roundRial(Number(e.target.value || 0))) } : x
-                              )
-                            )
-                          }
-                          className="w-full bg-slate-900 border border-slate-800 rounded px-1.5 py-0.5 font-mono text-white text-left"
-                        />
-                      </div>
-                    </div>
-                    {calcLine.blockReason && (
-                      <div className="text-[10px] text-amber-300 flex items-center gap-1">
-                        <AlertTriangle className="w-3 h-3 shrink-0" />
-                        <span>{calcLine.blockReason}</span>
-                      </div>
+            {/* Spacious Professional Invoice Lines Table */}
+            <div className="rounded-xl border border-slate-800 bg-slate-950/60 overflow-hidden">
+              <div className="overflow-x-auto max-h-[44vh] overflow-y-auto">
+                <table className="w-full text-xs text-right border-collapse tabular-nums">
+                  <thead className="bg-slate-950 text-slate-400 border-b border-slate-800 sticky top-0 z-10">
+                    <tr>
+                      <th className="py-2 px-2.5 w-8 text-center">#</th>
+                      <th className="py-2 px-2.5">شرح کالا و فی (ریال)</th>
+                      <th className="py-2 px-2.5 text-center">مقدار / واحد</th>
+                      <th className="py-2 px-2.5 text-center hidden sm:table-cell">تخفیف / بسته‌بندی</th>
+                      <th className="py-2 px-2.5 text-left">جمع خالص (ریال)</th>
+                      <th className="py-2 px-2 w-8 text-center"></th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/70">
+                    {computedCart.lines.length === 0 ? (
+                      <tr>
+                        <td colSpan={6} className="py-12 text-center text-slate-500">
+                          کالا را از لیست سمت راست انتخاب کنید یا بارکد را اسکن نمایید.
+                        </td>
+                      </tr>
+                    ) : (
+                      computedCart.lines.map(({ draft, calcLine }, idx) => (
+                        <tr key={draft.lineId} className="hover:bg-slate-900/60">
+                          <td className="py-2 px-2 text-center font-mono text-slate-500">
+                            {toPersianDigits(idx + 1)}
+                          </td>
+                          <td className="py-2 px-2.5 min-w-[140px]">
+                            <div className="font-bold text-white leading-snug">{draft.product.name}</div>
+                            <div className="text-[10.5px] text-slate-400 font-mono">
+                              فی: {formatWithCommas(draft.unitPrice)}
+                              {calcLine.vatAmount > 0 ? ` · VAT: ${formatWithCommas(calcLine.vatAmount)}` : ''}
+                            </div>
+                            {calcLine.blockReason && (
+                              <div className="text-[10px] text-amber-300 flex items-center gap-1 mt-0.5">
+                                <AlertTriangle className="w-3 h-3 shrink-0" />
+                                <span>{calcLine.blockReason}</span>
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-2 px-2">
+                            <div className="flex items-center justify-center gap-1.5">
+                              <input
+                                type="number"
+                                step="0.05"
+                                min="0.01"
+                                value={draft.qty}
+                                onChange={(e) =>
+                                  setCart((prev) =>
+                                    prev.map((x) =>
+                                      x.lineId === draft.lineId
+                                        ? { ...x, qty: Math.max(0.01, Number(e.target.value || 0)) }
+                                        : x
+                                    )
+                                  )
+                                }
+                                className="w-16 text-center bg-slate-900 border border-slate-700 focus:border-sky-500 rounded-lg py-1 font-mono font-bold text-white outline-none"
+                              />
+                              <span className="px-2 py-1 rounded-lg bg-slate-900/90 border border-slate-800 text-[11px] font-bold text-slate-300 select-none shrink-0">
+                                {draft.product.unit || 'عدد'}
+                              </span>
+                            </div>
+                          </td>
+                          <td className="py-2 px-2 hidden sm:table-cell">
+                            <div className="flex items-center justify-center gap-1">
+                              <input
+                                type="number"
+                                min={0}
+                                placeholder="تخفیف"
+                                title="تخفیف ردیف (ریال)"
+                                value={draft.lineDiscount || ''}
+                                onChange={(e) =>
+                                  setCart((prev) =>
+                                    prev.map((x) =>
+                                      x.lineId === draft.lineId
+                                        ? { ...x, lineDiscount: Math.max(0, roundRial(Number(e.target.value || 0))) }
+                                        : x
+                                    )
+                                  )
+                                }
+                                className="w-20 bg-slate-900 border border-slate-800 rounded px-1.5 py-0.5 font-mono text-[11px] text-white text-left"
+                              />
+                              <input
+                                type="number"
+                                min={0}
+                                placeholder="بسته‌بندی"
+                                title="هزینه بسته‌بندی (ریال)"
+                                value={draft.packagingCost || ''}
+                                onChange={(e) =>
+                                  setCart((prev) =>
+                                    prev.map((x) =>
+                                      x.lineId === draft.lineId
+                                        ? { ...x, packagingCost: Math.max(0, roundRial(Number(e.target.value || 0))) }
+                                        : x
+                                    )
+                                  )
+                                }
+                                className="w-20 bg-slate-900 border border-slate-800 rounded px-1.5 py-0.5 font-mono text-[11px] text-white text-left"
+                              />
+                            </div>
+                          </td>
+                          <td className="py-2 px-2.5 text-left font-mono font-black text-emerald-300 whitespace-nowrap">
+                            {formatWithCommas(calcLine.lineNet)}
+                          </td>
+                          <td className="py-2 px-1.5 text-center">
+                            <button
+                              type="button"
+                              onClick={() => setCart((prev) => prev.filter((x) => x.lineId !== draft.lineId))}
+                              className="text-rose-400 hover:text-rose-300 p-1 cursor-pointer"
+                              title="حذف ردیف"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </td>
+                        </tr>
+                      ))
                     )}
-                  </div>
-                ))
-              )}
+                  </tbody>
+                </table>
+              </div>
             </div>
 
-            {/* Totals Breakdown (100% identical to server) */}
-            <div className="bg-slate-950 border border-slate-800 rounded-xl p-3 space-y-1.5 text-xs tabular-nums">
-              <div className="flex justify-between text-slate-400">
-                <span>جمع ناخالص ردیف‌ها (با بسته‌بندی):</span>
-                <span className="font-mono">{formatWithCommas(computedCart.grossTotal)} ریال</span>
-              </div>
-              <div className="flex items-center justify-between text-slate-400">
-                <span>تخفیف کل فاکتور (تخصیص متناسب پیش از VAT):</span>
-                <input
-                  type="number"
-                  min={0}
-                  value={invoiceDiscount}
-                  onChange={(e) => setInvoiceDiscount(Math.max(0, roundRial(Number(e.target.value || 0))))}
-                  className="w-28 text-left bg-slate-900 border border-slate-700 rounded-lg px-2 py-0.5 font-mono text-white"
-                />
-              </div>
-              {computedCart.discountTotal > 0 && (
-                <div className="flex justify-between text-slate-400 text-[11px]">
-                  <span>جمع کل تخفیفات (ردیف + فاکتور):</span>
-                  <span className="font-mono text-rose-300">-{formatWithCommas(computedCart.discountTotal)} ریال</span>
+            {/* Clean Totals & Quick Checkout Footer */}
+            <div className="bg-slate-950 border border-slate-800 rounded-xl p-3 space-y-2 text-xs tabular-nums">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 items-center text-[11px] text-slate-400">
+                <div className="flex items-center justify-between sm:justify-start gap-2">
+                  <span>جمع ناخالص ({toPersianDigits(computedCart.lines.length)} قلم):</span>
+                  <strong className="font-mono text-slate-200">{formatWithCommas(computedCart.grossTotal)}</strong>
                 </div>
-              )}
-              <div className="flex justify-between text-slate-400 text-[11px]">
-                <span>مشمول VAT / معاف (پس از تخفیف):</span>
-                <span className="font-mono">
-                  {formatWithCommas(computedCart.taxableTotal)} / {formatWithCommas(computedCart.exemptTotal)}
-                </span>
+                <div className="flex items-center justify-between sm:justify-center gap-2">
+                  <span>تخفیف کل:</span>
+                  <input
+                    type="number"
+                    min={0}
+                    value={invoiceDiscount || ''}
+                    placeholder="0"
+                    onChange={(e) => setInvoiceDiscount(Math.max(0, roundRial(Number(e.target.value || 0))))}
+                    className="w-24 text-left bg-slate-900 border border-slate-700 rounded-lg px-2 py-0.5 font-mono text-white"
+                  />
+                </div>
+                <div className="flex items-center justify-between sm:justify-end gap-2">
+                  <span>مالیات (VAT):</span>
+                  <strong className="font-mono text-amber-300">{formatWithCommas(computedCart.vatTotal)} ریال</strong>
+                </div>
               </div>
-              <div className="flex justify-between text-slate-400">
-                <span>مالیات بر ارزش افزوده:</span>
-                <span className="font-mono text-amber-300">{formatWithCommas(computedCart.vatTotal)} ریال</span>
-              </div>
-              <div className="flex justify-between items-center pt-2 border-t border-slate-800 text-base font-black">
-                <span className="text-white">مبلغ قابل پرداخت:</span>
-                <span className="font-mono text-emerald-400">{formatWithCommas(computedCart.netTotal)} ریال</span>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800">
+                <div>
+                  <span className="text-[11px] text-slate-400 block">مبلغ قابل پرداخت</span>
+                  <span className="text-xl font-black font-mono text-emerald-400">
+                    {formatWithCommas(computedCart.netTotal)} <span className="text-xs font-sans font-bold text-slate-400">ریال</span>
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {cart.length > 0 && (
+                    <ErpButton
+                      variant="secondary"
+                      size="sm"
+                      onClick={resetCartSession}
+                    >
+                      پاک کردن
+                    </ErpButton>
+                  )}
+                  <ErpButton
+                    variant="secondary"
+                    size="md"
+                    icon={<PauseCircle className="w-4 h-4" />}
+                    disabled={cart.length === 0 || Boolean(saleDatePeriodError)}
+                    onClick={handleSuspendCart}
+                  >
+                    معلق‌سازی
+                  </ErpButton>
+                  <ErpButton
+                    variant="primary"
+                    size="md"
+                    icon={<CreditCard className="w-4 h-4" />}
+                    disabled={cart.length === 0 || computedCart.blockers.length > 0}
+                    onClick={openPaymentModal}
+                  >
+                    تسویه و ثبت نهایی
+                  </ErpButton>
+                </div>
               </div>
             </div>
 
@@ -1356,60 +1686,179 @@ export default function PosManagement({ db, currentUser, activeBranchId, activeP
                 ))}
               </div>
             )}
-
-            {/* Actions */}
-            <div className="grid grid-cols-2 gap-2">
-              <ErpButton
-                variant="secondary"
-                size="md"
-                icon={<PauseCircle className="w-4 h-4" />}
-                disabled={cart.length === 0 || Boolean(saleDatePeriodError) || !activeWarehouseId}
-                onClick={handleSuspendCart}
-              >
-                معلق‌سازی فاکتور
-              </ErpButton>
-              <ErpButton
-                variant="primary"
-                size="md"
-                icon={<CreditCard className="w-4 h-4" />}
-                disabled={cart.length === 0 || computedCart.blockers.length > 0}
-                onClick={openPaymentModal}
-              >
-                تسویه و ثبت نهایی
-              </ErpButton>
-            </div>
           </div>
         </div>
       )}
 
       {/* TAB 2: INVOICES LIST, PRINT, VOID & FULL/PARTIAL RETURN */}
       {tab === 'invoices' && (
-        <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden text-slate-100">
+        <div className="bg-slate-900 border border-slate-800 rounded-2xl overflow-hidden text-slate-100 space-y-2">
+          {selectedPosInvIds.size > 0 && canManagePos && (
+            <div className="m-3 mb-0 p-2.5 rounded-xl bg-indigo-500/10 border border-indigo-500/35 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="font-bold text-indigo-200">
+                {toPersianDigits(selectedPosInvIds.size)} فاکتور فروش انتخاب شده:
+              </span>
+              <div className="flex flex-wrap gap-1.5">
+                <ErpButton
+                  variant="primary"
+                  size="sm"
+                  disabled={posBulkBusy}
+                  onClick={async () => {
+                    setPosBulkBusy(true);
+                    try {
+                      const res = await bulkPosInvoicesApi(
+                        activePeriodId,
+                        { action: 'post_gl', invoiceIds: Array.from(selectedPosInvIds) },
+                        activeBranchId
+                      );
+                      setPosBulkReport({ succeeded: res.report.succeeded, failed: res.report.failed, results: res.report.results });
+                      setSelectedPosInvIds(new Set());
+                      feedback.success(`صدور سند دسته‌جمعی: ${toPersianDigits(res.report.succeeded)} موفق · ${toPersianDigits(res.report.failed)} خطا`);
+                      await loadAll();
+                    } catch (err: any) {
+                      feedback.error(err?.message || 'خطا در صدور سند گروهی');
+                    } finally {
+                      setPosBulkBusy(false);
+                    }
+                  }}
+                >
+                  صدور سند حسابداری دسته‌جمعی
+                </ErpButton>
+                <ErpButton
+                  variant="secondary"
+                  size="sm"
+                  disabled={posBulkBusy}
+                  onClick={async () => {
+                    setPosBulkBusy(true);
+                    try {
+                      const res = await bulkPosInvoicesApi(
+                        activePeriodId,
+                        { action: 'return', invoiceIds: Array.from(selectedPosInvIds), reason: 'برگشت/مرجوعی دسته‌جمعی از جدول فاکتور فروش' },
+                        activeBranchId
+                      );
+                      setPosBulkReport({ succeeded: res.report.succeeded, failed: res.report.failed, results: res.report.results });
+                      setSelectedPosInvIds(new Set());
+                      feedback.success(`برگشت سند دسته‌جمعی: ${toPersianDigits(res.report.succeeded)} موفق · ${toPersianDigits(res.report.failed)} خطا`);
+                      await loadAll();
+                    } catch (err: any) {
+                      feedback.error(err?.message || 'خطا در برگشت گروهی فاکتورها');
+                    } finally {
+                      setPosBulkBusy(false);
+                    }
+                  }}
+                >
+                  برگشت سند (مرجوعی) دسته‌جمعی
+                </ErpButton>
+                <ErpButton
+                  variant="danger"
+                  size="sm"
+                  disabled={posBulkBusy}
+                  onClick={async () => {
+                    setPosBulkBusy(true);
+                    try {
+                      const res = await bulkPosInvoicesApi(
+                        activePeriodId,
+                        { action: 'void', invoiceIds: Array.from(selectedPosInvIds), reason: 'ابطال دسته‌جمعی از جدول فاکتور فروش' },
+                        activeBranchId
+                      );
+                      setPosBulkReport({ succeeded: res.report.succeeded, failed: res.report.failed, results: res.report.results });
+                      setSelectedPosInvIds(new Set());
+                      feedback.success(`ابطال دسته‌جمعی: ${toPersianDigits(res.report.succeeded)} موفق · ${toPersianDigits(res.report.failed)} خطا`);
+                      await loadAll();
+                    } catch (err: any) {
+                      feedback.error(err?.message || 'خطا در ابطال گروهی فاکتورها');
+                    } finally {
+                      setPosBulkBusy(false);
+                    }
+                  }}
+                >
+                  ابطال (حذف حسابداری) دسته‌جمعی
+                </ErpButton>
+                <ErpButton variant="secondary" size="sm" onClick={() => setSelectedPosInvIds(new Set())}>
+                  لغو
+                </ErpButton>
+              </div>
+            </div>
+          )}
+          {posBulkReport && (
+            <div className="mx-3 p-2.5 rounded-xl bg-slate-950 border border-slate-800 text-xs space-y-1">
+              <div className="flex justify-between font-bold text-slate-200">
+                <span>
+                  نتیجه عملیات گروهی صندوق: {toPersianDigits(posBulkReport.succeeded)} موفق · {toPersianDigits(posBulkReport.failed)} خطا
+                </span>
+                <button type="button" onClick={() => setPosBulkReport(null)} className="text-slate-400 hover:text-white cursor-pointer">
+                  بستن
+                </button>
+              </div>
+              {posBulkReport.results.filter((r) => !r.ok).map((r) => (
+                <div key={r.id} className="text-rose-400 text-[11px]">
+                  {r.docNo || r.id}: {r.error}
+                </div>
+              ))}
+            </div>
+          )}
+          <div className="p-3 pb-0 flex flex-wrap items-center justify-between gap-2">
+            <div className="relative flex-1 max-w-sm">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute right-3 top-2.5 pointer-events-none" />
+              <input
+                type="text"
+                value={invoiceSearchQuery}
+                onChange={(e) => setInvoiceSearchQuery(e.target.value)}
+                placeholder="جستجو با شماره فاکتور، نام مشتری یا شماره موبایل..."
+                className="w-full bg-slate-950 border border-slate-800 rounded-xl pr-8 pl-3 py-1.5 text-xs text-white outline-none focus:border-sky-500"
+              />
+            </div>
+            <span className="text-[11px] text-slate-400">
+              {toPersianDigits(filteredInvoicesList.length)} فاکتور
+            </span>
+          </div>
           <div className="overflow-x-auto">
             <table className="w-full text-xs text-right border-collapse tabular-nums">
               <thead className="bg-slate-950 text-slate-400 border-b border-slate-800">
                 <tr>
+                  <th className="p-3 w-8 text-center">
+                    <input
+                      type="checkbox"
+                      checked={filteredInvoicesList.length > 0 && filteredInvoicesList.every((inv) => selectedPosInvIds.has(inv.id))}
+                      onChange={(e) => {
+                        if (e.target.checked) setSelectedPosInvIds(new Set(filteredInvoicesList.map((i) => i.id)));
+                        else setSelectedPosInvIds(new Set());
+                      }}
+                    />
+                  </th>
                   <th className="p-3">شماره فاکتور</th>
                   <th className="p-3">تاریخ فروش / ساعت</th>
-                  <th className="p-3">مشتری</th>
+                  <th className="p-3">مشتری / موبایل</th>
                   <th className="p-3">مبلغ کل (ریال)</th>
                   <th className="p-3">مالیات</th>
                   <th className="p-3">نسیه باز</th>
-                  <th className="p-3">اسناد دفترکل (فروش / COGS)</th>
-                  <th className="p-3">وضعیت</th>
+                  <th className="p-3">اسناد رسمی (فروش / دریافت / COGS / خروج انبار)</th>
+                  <th className="p-3">وضعیت (غیرقابل حذف)</th>
                   <th className="p-3">عملیات</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/70">
-                {invoices.length === 0 ? (
+                {filteredInvoicesList.length === 0 ? (
                   <tr>
-                    <td colSpan={9} className="p-8 text-center text-slate-500">
-                      هنوز فاکتور صندوقی ثبت نشده است.
+                    <td colSpan={10} className="p-8 text-center text-slate-500">
+                      هنوز فاکتور صندوقی مطابق فیلتر ثبت نشده است.
                     </td>
                   </tr>
                 ) : (
-                  invoices.map((inv) => (
+                  filteredInvoicesList.map((inv) => (
                     <tr key={inv.id} className="hover:bg-slate-800/30">
+                      <td className="p-3 text-center">
+                        <input
+                          type="checkbox"
+                          checked={selectedPosInvIds.has(inv.id)}
+                          onChange={(e) => {
+                            const next = new Set(selectedPosInvIds);
+                            if (e.target.checked) next.add(inv.id);
+                            else next.delete(inv.id);
+                            setSelectedPosInvIds(next);
+                          }}
+                        />
+                      </td>
                       <td className="p-3 font-mono font-bold text-sky-300">
                         <div>{inv.invoiceNo}</div>
                         {inv.parentInvoiceId && (
@@ -1419,16 +1868,59 @@ export default function PosManagement({ db, currentUser, activeBranchId, activeP
                       <td className="p-3">
                         {toPersianDigits(inv.saleDate)} {inv.saleTime}
                       </td>
-                      <td className="p-3 font-bold text-white">{inv.customerName}</td>
+                      <td className="p-3">
+                        <div className="font-bold text-white">{inv.customerName}</div>
+                        {inv.customerPhone && (
+                          <div className="text-[10.5px] font-mono text-emerald-400" dir="ltr">
+                            {toPersianDigits(inv.customerPhone)}
+                          </div>
+                        )}
+                      </td>
                       <td className="p-3 font-mono font-bold text-emerald-300">{formatWithCommas(inv.netTotal)}</td>
                       <td className="p-3 font-mono text-amber-300">{formatWithCommas(inv.vatTotal)}</td>
                       <td className="p-3 font-mono text-rose-300">{formatWithCommas(inv.creditBalanceRial)}</td>
-                      <td className="p-3 font-mono text-[11px] text-slate-300">
-                        {inv.saleVoucherNo || '—'} / {inv.cogsVoucherNo || '—'}
+                      <td className="p-3">
+                        <div className="flex flex-wrap gap-1 font-mono text-[10px]">
+                          <span
+                            className={`px-1.5 py-0.5 rounded border ${
+                              inv.saleVoucherNo
+                                ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
+                                : 'bg-slate-800 border-slate-700 text-slate-400'
+                            }`}
+                          >
+                            فروش: {inv.saleVoucherNo || '—'}
+                          </span>
+                          <span
+                            className={`px-1.5 py-0.5 rounded border ${
+                              inv.receiptVoucherNo
+                                ? 'bg-sky-500/15 border-sky-500/30 text-sky-300'
+                                : 'bg-slate-800 border-slate-700 text-slate-400'
+                            }`}
+                          >
+                            دریافت: {inv.receiptVoucherNo || (inv.creditBalanceRial > 0 ? 'نسیه' : 'همراه فروش')}
+                          </span>
+                          <span
+                            className={`px-1.5 py-0.5 rounded border ${
+                              inv.cogsVoucherNo
+                                ? 'bg-amber-500/15 border-amber-500/30 text-amber-300'
+                                : 'bg-slate-800 border-slate-700 text-slate-400'
+                            }`}
+                          >
+                            COGS: {inv.cogsVoucherNo || '—'}
+                          </span>
+                          {(inv.status === 'finalized' || inv.status === 'partially_returned') && (
+                            <span className="px-1.5 py-0.5 rounded border bg-indigo-500/15 border-indigo-500/30 text-indigo-300">
+                              خروج انبار: ثبت شد
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td className="p-3 font-bold">
                         {inv.status === 'finalized' ? (
-                          <span className="text-emerald-400">نهایی</span>
+                          <div>
+                            <span className="text-emerald-400">نهایی</span>
+                            <div className="text-[9.5px] font-normal text-slate-400">فقط مرجوعی/ابطال مجاز است</div>
+                          </div>
                         ) : inv.status === 'partially_returned' ? (
                           <span className="text-amber-300">مرجوعی جزئی</span>
                         ) : inv.status === 'suspended' ? (
@@ -2121,7 +2613,10 @@ export default function PosManagement({ db, currentUser, activeBranchId, activeP
               <div className="text-[11px] text-slate-600">
                 شماره: {receiptInvoice.invoiceNo} | تاریخ فروش: {toPersianDigits(receiptInvoice.saleDate)} {receiptInvoice.saleTime}
               </div>
-              <div className="text-[11px] text-slate-600">مشتری: {receiptInvoice.customerName}</div>
+              <div className="text-[11px] text-slate-600">
+                مشتری: {receiptInvoice.customerName}
+                {receiptInvoice.customerPhone ? ` · موبایل: ${toPersianDigits(receiptInvoice.customerPhone)}` : ''}
+              </div>
             </div>
             <div className="divide-y divide-slate-200 tabular-nums">
               {receiptInvoice.lines.map((l) => (
@@ -2167,6 +2662,210 @@ export default function PosManagement({ db, currentUser, activeBranchId, activeP
               </ErpButton>
               <ErpButton variant="primary" size="sm" icon={<Printer className="w-3.5 h-3.5" />} onClick={() => window.print()}>
                 چاپ رسید
+              </ErpButton>
+            </div>
+          </div>
+        </UnifiedModal>
+      )}
+
+      {/* BEST-SELLER SLOT-BASED LAYOUT CONFIG MODAL */}
+      {showBestSellerModal && (
+        <UnifiedModal
+          isOpen={showBestSellerModal}
+          onClose={() => setShowBestSellerModal(false)}
+          title="تنظیم چینش و انتساب کالاهای پرفروش"
+          subtitle="ابتدا تعداد ستون و ردیف را مشخص کنید و سپس روی هر خانه کلیک کرده و کالای مورد نظر را به آن اختصاص دهید."
+          icon={<SlidersHorizontal className="w-5 h-5" />}
+          maxWidthClass="max-w-4xl"
+        >
+          <div className="space-y-4 text-xs text-right" dir="rtl">
+            {/* Dimensions Controls */}
+            <div className="p-3 rounded-xl bg-slate-950 border border-slate-800 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-4">
+                <div className="flex items-center gap-1.5">
+                  <span className="text-slate-400 font-bold">تعداد ستون (عرض):</span>
+                  {[1, 2, 3, 4].map((c) => (
+                    <button
+                      key={c}
+                      type="button"
+                      onClick={() => resizeModalSlots(c, modalRows)}
+                      className={`w-8 h-8 rounded-lg font-mono font-black cursor-pointer transition-colors ${
+                        modalCols === c
+                          ? 'bg-sky-600 text-white'
+                          : 'bg-slate-900 border border-slate-700 text-slate-300 hover:bg-slate-800'
+                      }`}
+                    >
+                      {toPersianDigits(c)}
+                    </button>
+                  ))}
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <span className="text-slate-400 font-bold">تعداد ردیف (طول):</span>
+                  <input
+                    type="number"
+                    min={2}
+                    max={20}
+                    value={modalRows}
+                    onChange={(e) => resizeModalSlots(modalCols, Number(e.target.value || 6))}
+                    className="w-16 h-8 px-2 rounded-lg bg-slate-900 border border-slate-700 text-center font-mono font-bold text-white"
+                  />
+                </div>
+                <span className="text-[11px] font-bold text-sky-300">
+                  ظرفیت کل: {toPersianDigits(modalCols * modalRows)} خانه ({toPersianDigits(modalSlots.filter(Boolean).length)} پرشده)
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setModalSlots(Array(modalCols * modalRows).fill(null));
+                  setActiveSlotIdx(0);
+                }}
+                className="text-[11px] font-bold text-rose-400 hover:text-rose-300 cursor-pointer"
+              >
+                پاک کردن همه خانه‌ها
+              </button>
+            </div>
+
+            {/* Active Slot Product Assignment Picker */}
+            {activeSlotIdx !== null && (
+              <div className="p-3 rounded-xl bg-sky-950/35 border border-sky-500/40 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-black text-sky-200">
+                    انتخاب کالا برای خانه شماره {toPersianDigits(activeSlotIdx + 1)}:
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setActiveSlotIdx(null)}
+                    className="text-slate-400 hover:text-white cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+                <div className="relative">
+                  <Search className="w-4 h-4 text-sky-400 absolute right-3 top-2.5 pointer-events-none" />
+                  <input
+                    type="text"
+                    autoFocus
+                    value={slotPickerQuery}
+                    onChange={(e) => setSlotPickerQuery(e.target.value)}
+                    placeholder="جستجوی نام، کد یا بارکد کالا..."
+                    className="w-full bg-slate-950 border border-slate-700 focus:border-sky-500 rounded-xl pr-9 pl-3 py-2 text-xs text-white outline-none"
+                  />
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-1.5 max-h-44 overflow-y-auto pl-0.5">
+                  {modalPickerProducts.slice(0, 60).map((p) => {
+                    const assignedIdx = modalSlots.indexOf(p.id);
+                    const price = roundRial(p.approvedPrice || p.salePrice || 0);
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onClick={() => assignProductToModalSlot(activeSlotIdx, p.id)}
+                        className={`text-right px-2.5 py-2 rounded-lg border transition-colors cursor-pointer flex items-center justify-between gap-2 ${
+                          assignedIdx === activeSlotIdx
+                            ? 'bg-sky-600/30 border-sky-400 text-white'
+                            : assignedIdx >= 0
+                              ? 'bg-slate-950/70 border-amber-500/40 text-amber-200 hover:border-sky-400'
+                              : 'bg-slate-950 border-slate-800 text-slate-100 hover:border-sky-500'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div className="font-bold truncate">{p.name}</div>
+                          <div className="text-[10px] text-slate-400 font-mono">
+                            {formatWithCommas(price)} ریال · {p.unit || 'عدد'}
+                          </div>
+                        </div>
+                        {assignedIdx >= 0 && (
+                          <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 shrink-0">
+                            خانه {toPersianDigits(assignedIdx + 1)}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* Visual Grid of Numbered Slots */}
+            <div
+              className={`grid gap-2 max-h-[45vh] overflow-y-auto pl-0.5 ${
+                modalCols === 1
+                  ? 'grid-cols-1'
+                  : modalCols === 3
+                    ? 'grid-cols-3'
+                    : modalCols === 4
+                      ? 'grid-cols-4'
+                      : 'grid-cols-2'
+              }`}
+            >
+              {modalSlots.map((productId, idx) => {
+                const prod = productId ? productById.get(productId) || null : null;
+                const isSelected = activeSlotIdx === idx;
+                return (
+                  <div
+                    key={idx}
+                    onClick={() => {
+                      setActiveSlotIdx(idx);
+                      setSlotPickerQuery('');
+                    }}
+                    className={`rounded-xl border p-2.5 min-h-[76px] flex flex-col justify-between cursor-pointer transition-all ${
+                      isSelected
+                        ? 'bg-sky-950/50 border-sky-400 ring-1 ring-sky-400/50'
+                        : prod
+                          ? 'bg-slate-950 border-amber-500/40 hover:border-sky-400'
+                          : 'bg-slate-950/50 border-dashed border-slate-700 hover:border-sky-500'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-1">
+                      <span className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-800 text-[10px] font-mono text-slate-400">
+                        خانه {toPersianDigits(idx + 1)}
+                      </span>
+                      {prod && (
+                        <button
+                          type="button"
+                          title="حذف کالا از این خانه"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setModalSlots((prev) => prev.map((x, i) => (i === idx ? null : x)));
+                          }}
+                          className="p-0.5 rounded hover:bg-rose-500/20 text-slate-400 hover:text-rose-400 cursor-pointer"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                    {prod ? (
+                      <div className="pt-1.5">
+                        <div className="font-black text-xs text-white line-clamp-1">{prod.name}</div>
+                        <div className="flex items-center justify-between text-[10.5px] text-slate-400 mt-0.5 tabular-nums">
+                          <span className="font-mono text-emerald-300 font-bold">
+                            {formatWithCommas(roundRial(prod.approvedPrice || prod.salePrice || 0))}
+                          </span>
+                          <span>{prod.unit || 'عدد'}</span>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="pt-2 text-center text-[11px] text-slate-500 font-bold">
+                        + کلیک برای انتساب کالا
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-800">
+              <ErpButton variant="secondary" size="sm" onClick={() => setShowBestSellerModal(false)}>
+                انصراف
+              </ErpButton>
+              <ErpButton
+                variant="primary"
+                size="sm"
+                disabled={savingBestSellers}
+                onClick={handleSaveBestSellerLayout}
+              >
+                {savingBestSellers ? 'در حال ذخیره...' : 'ذخیره چینش پرفروش‌ها'}
               </ErpButton>
             </div>
           </div>

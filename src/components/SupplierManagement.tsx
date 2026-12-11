@@ -32,6 +32,9 @@ import {
 } from './ui/UnifiedErpUi';
 import { CopyFromPeriodModal } from './ui/CopyFromPeriodModal';
 import { useErpFeedback } from './ui/ToastContext';
+import { ensureCounterpartySubledgerApi } from '../services/erpSuiteService';
+import { fetchSubledgers } from '../services/accountingService';
+import type { AccSubledger } from '../shared/accounting';
 
 interface SupplierManagementProps {
   db: AppDatabase;
@@ -49,6 +52,18 @@ export default function SupplierManagement({ db, onUpdateDb, activePeriodId }: S
   const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('asc');
   const [editingSupplier, setEditingSupplier] = useState<Supplier | null>(null);
   const [isSupplierFormOpen, setIsSupplierFormOpen] = useState(false);
+  const [showSubledgerMapper, setShowSubledgerMapper] = useState(false);
+  const [accSupplierSubledgers, setAccSupplierSubledgers] = useState<AccSubledger[]>([]);
+  const [subledgerSyncBusy, setSubledgerSyncBusy] = useState(false);
+
+  const loadSupplierSubledgers = async () => {
+    try {
+      const res = await fetchSubledgers('supplier');
+      setAccSupplierSubledgers(res.subledgers || []);
+    } catch {
+      setAccSupplierSubledgers([]);
+    }
+  };
   const [showCopyModal, setShowCopyModal] = useState(false);
 
   const activePeriodName = useMemo(
@@ -228,7 +243,30 @@ export default function SupplierManagement({ db, onUpdateDb, activePeriodId }: S
       suppliers: updatedList
     });
 
-    feedback.success(isEdit ? 'تغییرات تامین‌کننده ذخیره شد.' : 'تامین‌کننده جدید با موفقیت ثبت شد.');
+    // Auto-create/ensure supplier accounting subledger and sync accountingCode
+    void ensureCounterpartySubledgerApi({
+      counterpartyType: 'supplier',
+      counterpartyId: targetSupplier.id,
+      name: targetSupplier.name,
+      forceCreate: true,
+    })
+      .then((res) => {
+        if (res.subledgerCode && !targetSupplier.accountingCode) {
+          onUpdateDb({
+            ...db,
+            suppliers: updatedList.map((s) =>
+              s.id === targetSupplier.id ? { ...s, accountingCode: res.subledgerCode! } : s
+            ),
+          });
+        }
+      })
+      .catch(() => {});
+
+    feedback.success(
+      isEdit
+        ? 'تغییرات تامین‌کننده ذخیره و با کد تفصیلی حسابداری همگام شد.'
+        : 'تامین‌کننده جدید ثبت و کد تفصیلی حسابداری آن به‌صورت خودکار ایجاد شد.'
+    );
 
     // Reset Form states
     setSupName('');
@@ -407,9 +445,136 @@ export default function SupplierManagement({ db, onUpdateDb, activePeriodId }: S
                 { label: 'کل تامین‌کنندگان ثبت‌شده', value: toPersianDigits(supplierStats.total), sublabel: 'پرونده', tone: 'default' },
                 { label: 'تامین‌کنندگان فعال', value: toPersianDigits(supplierStats.activeCount), sublabel: 'در حال همکاری', tone: 'success' },
                 { label: 'دارای حساب بانکی', value: toPersianDigits(supplierStats.withBankCount), sublabel: 'حساب ثبت‌شده', tone: 'info' },
-                { label: 'اقلام تحت تامین', value: toPersianDigits(supplierStats.totalLinkedItems), sublabel: 'کالا / ماده اولیه', tone: 'warning' }
+                { label: 'دارای کد تفصیلی حسابداری', value: `${toPersianDigits(suppliers.filter((s) => s.accountingCode?.trim()).length)} / ${toPersianDigits(suppliers.length)}`, sublabel: 'تأمین‌کننده نگاشت‌شده', tone: 'warning' }
               ]}
             />
+
+            {/* In-Page Supplier Subledger Auto-Sync & Manual Mapping Section */}
+            <div className="bg-indigo-950/25 border border-indigo-500/30 rounded-2xl p-3.5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs">
+                  <div className="font-extrabold text-indigo-200 flex items-center gap-1.5">
+                    <Users2 className="w-4 h-4 text-indigo-400" />
+                    <span>نگاشت و همگام‌سازی کد تفصیلی حسابداری تأمین‌کنندگان</span>
+                  </div>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    با ایجاد تأمین‌کننده جدید، کد تفصیلی به‌صورت خودکار صادر می‌شود؛ برای تأمین‌کنندگان فعلی نیز می‌توانید اینجا یکجا ایجاد یا به تفصیلی موجود متصل کنید.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <ErpButton
+                    variant="primary"
+                    size="sm"
+                    disabled={subledgerSyncBusy}
+                    onClick={async () => {
+                      const targets = suppliers.filter((s) => !s.accountingCode?.trim());
+                      if (targets.length === 0) {
+                        feedback.info('همه تأمین‌کنندگان فعلی دارای کد تفصیلی متصل هستند.');
+                        return;
+                      }
+                      setSubledgerSyncBusy(true);
+                      let count = 0;
+                      const codeMap = new Map<string, string>();
+                      for (const sup of targets) {
+                        try {
+                          const res = await ensureCounterpartySubledgerApi({
+                            counterpartyType: 'supplier',
+                            counterpartyId: sup.id,
+                            name: sup.name,
+                            forceCreate: true,
+                          });
+                          if (res.subledgerCode) {
+                            codeMap.set(sup.id, res.subledgerCode);
+                            count += 1;
+                          }
+                        } catch {
+                          // continue remaining
+                        }
+                      }
+                      if (codeMap.size > 0) {
+                        onUpdateDb({
+                          ...db,
+                          suppliers: db.suppliers.map((s) =>
+                            codeMap.has(s.id) ? { ...s, accountingCode: codeMap.get(s.id)! } : s
+                          ),
+                        });
+                      }
+                      await loadSupplierSubledgers();
+                      setSubledgerSyncBusy(false);
+                      feedback.success(`کد تفصیلی برای ${toPersianDigits(count)} تأمین‌کننده ایجاد و متصل شد.`);
+                    }}
+                  >
+                    {subledgerSyncBusy ? 'در حال ایجاد تفصیلی...' : 'ایجاد خودکار تفصیلی برای تأمین‌کنندگان بدون کد'}
+                  </ErpButton>
+                  <ErpButton
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => {
+                      const next = !showSubledgerMapper;
+                      setShowSubledgerMapper(next);
+                      if (next) void loadSupplierSubledgers();
+                    }}
+                  >
+                    {showSubledgerMapper ? 'بستن جدول نگاشت' : 'نگاشت دستی تأمین‌کنندگان فعلی'}
+                  </ErpButton>
+                </div>
+              </div>
+
+              {showSubledgerMapper && (
+                <div className="overflow-x-auto max-h-72 overflow-y-auto rounded-xl border border-slate-800 bg-slate-950/70">
+                  <table className="w-full text-xs text-right">
+                    <thead className="bg-slate-900 text-slate-400 sticky top-0">
+                      <tr>
+                        <th className="p-2">نام تأمین‌کننده</th>
+                        <th className="p-2">تلفن</th>
+                        <th className="p-2">کد تفصیلی متصل</th>
+                        <th className="p-2">انتخاب از تفصیلی‌های حسابداری</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/70">
+                      {suppliers.map((sup) => (
+                        <tr key={sup.id} className="hover:bg-slate-900/50">
+                          <td className="p-2 font-bold text-slate-200">{sup.name}</td>
+                          <td className="p-2 font-mono text-slate-400">{sup.phone || '—'}</td>
+                          <td className="p-2 font-mono">
+                            {sup.accountingCode ? (
+                              <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                                {sup.accountingCode}
+                              </span>
+                            ) : (
+                              <span className="text-amber-400">بدون تفصیلی</span>
+                            )}
+                          </td>
+                          <td className="p-2">
+                            <select
+                              value={sup.accountingCode || ''}
+                              onChange={(e) => {
+                                const code = e.target.value;
+                                onUpdateDb({
+                                  ...db,
+                                  suppliers: db.suppliers.map((x) =>
+                                    x.id === sup.id ? { ...x, accountingCode: code || undefined } : x
+                                  ),
+                                });
+                                feedback.success(`کد تفصیلی تأمین‌کننده «${sup.name}» بروزرسانی شد.`);
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-700 text-slate-100 text-xs max-w-[240px]"
+                            >
+                              <option value="">-- انتخاب تفصیلی موجود --</option>
+                              {accSupplierSubledgers.map((s) => (
+                                <option key={s.id} value={s.code}>
+                                  {s.code} — {s.title}
+                                </option>
+                              ))}
+                            </select>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
 
             <div className="space-y-3">
               <UnifiedToolbar

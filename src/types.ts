@@ -100,6 +100,12 @@ export interface StockCountAudit {
   periodId: string;
   title: string;
   date: string; // Jalali
+  status?: 'draft' | 'approved' | 'adjusted';
+  approvedBy?: string;
+  approvedAt?: string;
+  adjustedAt?: string;
+  adjustedWarehouseId?: string;
+  adjustedSummary?: string;
 }
 
 export type StockCountUnitMode = 'purchase' | 'primary';

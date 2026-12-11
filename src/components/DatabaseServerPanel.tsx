@@ -900,7 +900,7 @@ export default function DatabaseServerPanel({
     : 0;
 
   return (
-    <div className="bg-[#121214] p-3.5 sm:p-6 rounded-2xl sm:rounded-3xl border border-zinc-800/80 shadow-2xl text-right space-y-4 sm:space-y-6 animate-fade-in font-sans" dir="rtl">
+    <div className="bg-slate-900 p-3.5 sm:p-6 rounded-2xl sm:rounded-3xl border border-slate-800 shadow-xl text-right space-y-4 sm:space-y-6 animate-fade-in font-sans" dir="rtl">
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 sm:gap-4">
         <div>
           <h2 className="text-base sm:text-xl font-black text-white flex items-center gap-2">

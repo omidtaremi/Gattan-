@@ -103,6 +103,7 @@ export const SYSTEM_TABS: SystemTabDefinition[] = [
     label: 'برنامه‌ریزی تولید و سفارشات',
     subTabs: [
       { id: 'daily_orders', label: 'سفارش روزانه' },
+      { id: 'execution', label: 'ثبت تولید واقعی و سفارش تولید' },
       { id: 'eod_surplus', label: 'مازاد پایان روز و ضایعات برگشتی' },
       { id: 'eod_surplus_manage_approved', label: 'برگشت از تأیید، ویرایش و حذف شمارش مازاد تأییدشده' },
       { id: 'planning', label: 'برنامه‌ریزی و تایم‌لاین' },
@@ -167,6 +168,7 @@ export const SYSTEM_TABS: SystemTabDefinition[] = [
       { id: 'approve', label: 'تأیید، قطعی‌سازی و برگشت اسناد (Checker)' },
       { id: 'reports', label: 'دفتر روزنامه، دفترکل، تراز و صورت‌های مالی' },
       { id: 'mapping', label: 'ماتریس نگاشت داده، منبع مرجع و نگاشت خارجی' },
+      { id: 'numbering', label: 'تنظیمات شماره‌گذاری اسناد' },
       { id: 'period_close', label: 'برش تاریخی، افتتاحیه و بستن دوره' },
     ],
   },

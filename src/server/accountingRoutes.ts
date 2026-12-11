@@ -30,10 +30,12 @@ import {
   approveExpenseVoucher,
   buildExpenseJournalPreview,
   bulkImportExpenseVouchers,
+  bulkProcessJournalVouchers,
   closeAccountingPeriod,
   createOrUpdateJournalVoucher,
   createStandardIranianAccountByCode,
   deleteAccounts,
+  deleteDraftVoucher,
   deleteSubledgers,
   getAccountingOverview,
   getCounterpartySubledgerReport,
@@ -428,6 +430,42 @@ export function mountAccountingRoutes(app: Express, deps: MountAccountingRoutesD
       res.json({ ok: true, ...result });
     } catch (err: any) {
       res.status(400).json({ ok: false, error: err?.message || 'خطا در صدور سند برگشتی' });
+    }
+  });
+
+  app.delete('/api/accounting/vouchers/:id', deps.requireAuth, deps.requireBranchAccess, requireAccountingCore, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const result = await deleteDraftVoucher(
+        branchOf(req),
+        getPeriodId(req),
+        req.params.id,
+        String(req.body?.reason || req.query.reason || ''),
+        req.authUser!
+      );
+      res.json({ ok: true, ...result });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در حذف سند پیش‌نویس' });
+    }
+  });
+
+  app.post('/api/accounting/vouchers/bulk', deps.requireAuth, deps.requireBranchAccess, requireAccountingCore, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const action = req.body?.action as 'submit' | 'approve' | 'delete';
+      if (action === 'approve' && !canApproveAccountingVouchers(req.authUser)) {
+        res.status(403).json({ ok: false, error: 'مجوز تأیید و قطعی‌سازی گروهی اسناد ندارید.' });
+        return;
+      }
+      const report = await bulkProcessJournalVouchers(
+        branchOf(req),
+        getPeriodId(req),
+        Array.isArray(req.body?.ids) ? req.body.ids : [],
+        action,
+        req.authUser!,
+        req.body?.reason ? String(req.body.reason) : undefined
+      );
+      res.json({ ok: true, report });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در اجرای عملیات گروهی اسناد' });
     }
   });
 

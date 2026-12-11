@@ -1334,6 +1334,24 @@ function ErpApplication({
     }
   };
 
+  const handleQuickPostgresSyncClick = async () => {
+    if (pgSyncState === 'syncing') return;
+    setPgSyncState('syncing');
+    try {
+      await handleRefreshStatusAndPull();
+      setPgSyncState('idle');
+      setSyncNotice('اطلاعات پایگاه داده PostgreSQL با موفقیت بروزرسانی شد.');
+      window.setTimeout(() => {
+        setSyncNotice((prev) =>
+          prev === 'اطلاعات پایگاه داده PostgreSQL با موفقیت بروزرسانی شد.' ? null : prev
+        );
+      }, 3500);
+    } catch (err: any) {
+      setPgSyncState('error');
+      setSyncNotice(err?.message || 'خطا در بروزرسانی اطلاعات از PostgreSQL.');
+    }
+  };
+
   // Refresh full (non-light) server status when opening Database & Server dashboard so exact DB sizes display
   useEffect(() => {
     if (activeTab !== 'cloud_sync' || serverMode !== 'postgres' || !currentUser) return;
@@ -2587,10 +2605,9 @@ function ErpApplication({
               <button
                 type="button"
                 onClick={() => {
-                  if (canAccessTab(currentUser, 'cloud_sync')) {
-                    handleSelectNavTab('cloud_sync');
-                  }
+                  void handleQuickPostgresSyncClick();
                 }}
+                disabled={pgSyncState === 'syncing'}
                 className={`h-8 px-2 rounded-lg border flex items-center gap-1 text-[10px] font-bold shrink-0 transition-colors cursor-pointer ${
                   serverMode === 'postgres'
                     ? pgSyncState === 'error'
@@ -2600,8 +2617,8 @@ function ErpApplication({
                 }`}
                 title={
                   serverMode === 'postgres'
-                    ? (lastPgSyncTime ? `PostgreSQL متصل — آخرین همگام‌سازی: ${lastPgSyncTime}` : 'PostgreSQL متصل')
-                    : 'ذخیره محلی (آفلاین)'
+                    ? (lastPgSyncTime ? `کلیک برای بروزرسانی از PostgreSQL — آخرین همگام‌سازی: ${lastPgSyncTime}` : 'کلیک برای بروزرسانی اطلاعات از PostgreSQL')
+                    : 'کلیک برای بررسی اتصال و بروزرسانی از PostgreSQL'
                 }
               >
                 {serverMode === 'postgres' ? (
@@ -2714,11 +2731,13 @@ function ErpApplication({
               <span>{isDark ? 'تم روشن' : 'تم تیره'}</span>
             </button>
 
-            {/* PostgreSQL / Local Mode Status Indicator */}
+            {/* PostgreSQL / Local Mode Status Indicator — Direct Sync Trigger */}
             <button
+              type="button"
               onClick={() => {
-                if (canAccessTab(currentUser, 'cloud_sync')) setActiveTab('cloud_sync');
+                void handleQuickPostgresSyncClick();
               }}
+              disabled={pgSyncState === 'syncing'}
               className={`p-2 px-3 rounded-xl border flex items-center gap-1.5 transition-all shadow-xs cursor-pointer ${
                 serverMode === 'postgres'
                   ? pgSyncState === 'error'
@@ -2726,7 +2745,7 @@ function ErpApplication({
                     : 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-500/30 hover:bg-emerald-100 dark:hover:bg-emerald-950/60'
                   : 'bg-slate-100 dark:bg-zinc-900 text-slate-700 dark:text-zinc-300 border-slate-200 dark:border-zinc-800 hover:bg-slate-200 dark:hover:bg-zinc-800'
               }`}
-              title={lastPgSyncTime ? `آخرین همگام‌سازی: ${lastPgSyncTime}` : 'وضعیت پایگاه داده'}
+              title={lastPgSyncTime ? `کلیک برای بروزرسانی اطلاعات دیتابیس — آخرین همگام‌سازی: ${lastPgSyncTime}` : 'کلیک برای بروزرسانی اطلاعات دیتابیس PostgreSQL'}
             >
               {serverMode === 'postgres' ? (
                 <>

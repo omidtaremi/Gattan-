@@ -100,10 +100,45 @@ interface LocalOpsStore {
   purchaseVat: AccPurchaseVatRecord[];
   reconciliationReviews: ReconciliationReviewRecord[];
   reconciliationReviewAudits: ReconciliationReviewAuditEntry[];
+  fifoLayers: Array<{
+    id: string;
+    branchId: string;
+    periodId: string;
+    itemKind: 'item' | 'product';
+    itemId: string;
+    itemCode: string;
+    itemName: string;
+    warehouseId: string;
+    warehouseName: string;
+    effectiveDate: string;
+    sourceMovementId: string;
+    sourceType: string;
+    sourceId: string;
+    sourceDocNo: string;
+    initialQty: number;
+    remainingQty: number;
+    unit: string;
+    unitCostRial: number;
+    totalInitialCostRial: number;
+    status: 'open' | 'exhausted' | 'reversed';
+    createdAt: string;
+    updatedAt: string;
+  }>;
+  fifoAllocations: Array<{
+    id: string;
+    branchId: string;
+    periodId: string;
+    outboundMovementId: string;
+    layerId: string;
+    allocatedQty: number;
+    unitCostRial: number;
+    totalCostRial: number;
+    createdAt: string;
+  }>;
   seq: Map<string, number>;
 }
 
-const localOps: LocalOpsStore = {
+export const localOps: LocalOpsStore = {
   vatRules: [],
   vatAudit: [],
   samanCoa: [],
@@ -118,6 +153,8 @@ const localOps: LocalOpsStore = {
   purchaseVat: [],
   reconciliationReviews: [],
   reconciliationReviewAudits: [],
+  fifoLayers: [],
+  fifoAllocations: [],
   seq: new Map<string, number>(),
 };
 
@@ -140,7 +177,7 @@ function nextLocalSeq(key: string): number {
   return n;
 }
 
-async function nextAtomicDocSeq(
+export async function nextAtomicDocSeq(
   branchId: string,
   periodId: string,
   seqType: string,
@@ -170,6 +207,8 @@ async function nextAtomicDocSeq(
 function snapshotLocalOpsAndAccounting() {
   return {
     inventoryMovements: structuredClone(localOps.inventoryMovements),
+    fifoLayers: structuredClone(localOps.fifoLayers),
+    fifoAllocations: structuredClone(localOps.fifoAllocations),
     posInvoices: structuredClone(localOps.posInvoices),
     posShifts: structuredClone(localOps.posShifts),
     seq: Array.from(localOps.seq.entries()),
@@ -179,13 +218,15 @@ function snapshotLocalOpsAndAccounting() {
 
 function restoreLocalOpsAndAccounting(snap: ReturnType<typeof snapshotLocalOpsAndAccounting>) {
   localOps.inventoryMovements = structuredClone(snap.inventoryMovements);
+  localOps.fifoLayers = structuredClone(snap.fifoLayers);
+  localOps.fifoAllocations = structuredClone(snap.fifoAllocations);
   localOps.posInvoices = structuredClone(snap.posInvoices);
   localOps.posShifts = structuredClone(snap.posShifts);
   localOps.seq = new Map(snap.seq);
   restoreLocalAccountingState(snap.acc);
 }
 
-async function getOpsPool(branchId: string): Promise<{ pg: boolean; pool: Pool | null }> {
+export async function getOpsPool(branchId: string): Promise<{ pg: boolean; pool: Pool | null }> {
   if (!isPostgresModeActive()) return { pg: false, pool: null };
   const pool = await getPgPoolAsync(branchId);
   if (!pool) return { pg: false, pool: null };
@@ -284,7 +325,7 @@ export async function assertDateInActiveFiscalPeriod(
   return norm;
 }
 
-async function ensureAccountsForBranch(branchId: string, actor: AuthUserLike): Promise<AccAccount[]> {
+export async function ensureAccountsForBranch(branchId: string, actor: AuthUserLike): Promise<AccAccount[]> {
   let accounts = await listAccounts(branchId);
   if (accounts.length === 0) {
     await seedDefaultChartOfAccounts(branchId, actor);
@@ -293,7 +334,7 @@ async function ensureAccountsForBranch(branchId: string, actor: AuthUserLike): P
   return accounts;
 }
 
-function findAccountByCodeOrId(
+export function findAccountByCodeOrId(
   accounts: AccAccount[],
   preferredId: string | null | undefined,
   fallbackCodes: string[]
@@ -309,7 +350,7 @@ function findAccountByCodeOrId(
   return null;
 }
 
-async function ensureAutoSubledger(
+export async function ensureAutoSubledger(
   branchId: string,
   subledgerType: AccSubledgerType,
   code: string,
@@ -1984,6 +2025,12 @@ export async function getInventorySettings(branchId: string, periodId: string): 
               wip_account_id, waste_loss_account_id, shrinkage_account_id, overage_account_id,
               pos_warehouse_id, COALESCE(allow_negative_stock, FALSE) AS allow_negative_stock,
               COALESCE(auto_post_cogs_on_pos, TRUE) AS auto_post_cogs_on_pos,
+              COALESCE(production_gl_mode, 'per_order') AS production_gl_mode,
+              COALESCE(production_cost_allocation_basis, 'qty') AS production_cost_allocation_basis,
+              COALESCE(auto_update_catalog_price_on_purchase, FALSE) AS auto_update_catalog_price_on_purchase,
+              purchase_freight_account_id, purchase_discount_account_id, goods_in_transit_account_id,
+              production_labor_applied_account_id, production_overhead_applied_account_id, byproduct_account_id,
+              valuation_locked_at,
               notes, approved_by, approved_at, updated_at
        FROM acc_inventory_settings WHERE branch_id = $1 AND period_id = $2`,
       [branchId, periodId]
@@ -1994,7 +2041,7 @@ export async function getInventorySettings(branchId: string, periodId: string): 
         id: r.id,
         branchId: r.branch_id,
         periodId: r.period_id,
-        valuationMethod: r.valuation_method === 'standard_cost' ? 'weighted_average' : r.valuation_method,
+        valuationMethod: r.valuation_method === 'fifo' ? 'fifo' : 'weighted_average',
         isApproved: Boolean(r.is_approved),
         cogsAccountId: r.cogs_account_id || null,
         inventoryRawAccountId: r.inventory_raw_account_id || null,
@@ -2006,6 +2053,22 @@ export async function getInventorySettings(branchId: string, periodId: string): 
         posWarehouseId: r.pos_warehouse_id || null,
         allowNegativeStock: Boolean(r.allow_negative_stock),
         autoPostCogsOnPos: r.auto_post_cogs_on_pos !== false,
+        productionGlMode:
+          r.production_gl_mode === 'daily_batch' || r.production_gl_mode === 'monthly_batch'
+            ? r.production_gl_mode
+            : 'per_order',
+        productionCostAllocationBasis:
+          r.production_cost_allocation_basis === 'weight' || r.production_cost_allocation_basis === 'material_cost'
+            ? r.production_cost_allocation_basis
+            : 'qty',
+        autoUpdateCatalogPriceOnPurchase: Boolean(r.auto_update_catalog_price_on_purchase),
+        purchaseFreightAccountId: r.purchase_freight_account_id || null,
+        purchaseDiscountAccountId: r.purchase_discount_account_id || null,
+        goodsInTransitAccountId: r.goods_in_transit_account_id || null,
+        productionLaborAppliedAccountId: r.production_labor_applied_account_id || null,
+        productionOverheadAppliedAccountId: r.production_overhead_applied_account_id || null,
+        byproductAccountId: r.byproduct_account_id || null,
+        valuationLockedAt: r.valuation_locked_at ? new Date(r.valuation_locked_at).toISOString() : null,
         notes: r.notes || null,
         approvedBy: r.approved_by || null,
         approvedAt: r.approved_at ? new Date(r.approved_at).toISOString() : null,
@@ -2029,6 +2092,16 @@ export async function getInventorySettings(branchId: string, periodId: string): 
     posWarehouseId: null,
     allowNegativeStock: false,
     autoPostCogsOnPos: true,
+    productionGlMode: 'per_order',
+    productionCostAllocationBasis: 'qty',
+    autoUpdateCatalogPriceOnPurchase: false,
+    purchaseFreightAccountId: null,
+    purchaseDiscountAccountId: null,
+    goodsInTransitAccountId: null,
+    productionLaborAppliedAccountId: null,
+    productionOverheadAppliedAccountId: null,
+    byproductAccountId: null,
+    valuationLockedAt: null,
     notes: null,
     approvedBy: null,
     approvedAt: null,
@@ -2044,13 +2117,31 @@ export async function saveInventorySettings(
 ): Promise<AccInventorySettings> {
   if (payload.valuationMethod === 'standard_cost') {
     throw new Error(
-      'روش ارزش‌گذاری «هزینه استاندارد» تا زمان پیاده‌سازی کامل موتور انحراف قیمت و مصرف (PPV) غیرفعال است؛ روش مجاز و رسمی فعلی «میانگین موزون» است.'
+      'روش ارزش‌گذاری «هزینه استاندارد» غیرفعال است؛ روش‌های رسمی و پشتیبانی‌شده «میانگین موزون (Weighted Average)» و «FIFO (اولین وارده اولین صادره)» هستند.'
     );
   }
   const prev = await getInventorySettings(branchId, periodId);
   const nowIso = new Date().toISOString();
   const actorStr = actorName(actor);
-  const valuationMethod: InventoryValuationMethod = 'weighted_average';
+  const valuationMethod: InventoryValuationMethod =
+    payload.valuationMethod === 'fifo'
+      ? 'fifo'
+      : payload.valuationMethod === 'weighted_average'
+        ? 'weighted_average'
+        : prev.valuationMethod === 'fifo'
+          ? 'fifo'
+          : 'weighted_average';
+
+  // Phase 5: Prevent changing valuation method mid-period after movements exist unless approver/admin explicitly changes with audit
+  if (valuationMethod !== prev.valuationMethod) {
+    const existingMovs = await listInventoryMovements(branchId, periodId, { limit: 1 });
+    if (existingMovs.length > 0 && !isAdminUser(actor) && !canApproveAccountingVouchers(actor)) {
+      throw new Error(
+        'پس از ثبت گردش انبار در دوره مالی، تغییر روش ارزش‌گذاری (میانگین موزون / FIFO) فقط توسط مدیر سیستم یا تاییدکننده حسابداری با ثبت لاگ ممیزی مجاز است.'
+      );
+    }
+  }
+
   const isApproved = payload.isApproved !== undefined ? Boolean(payload.isApproved) : prev.isApproved;
   const allowNegativeStock =
     payload.allowNegativeStock !== undefined ? Boolean(payload.allowNegativeStock) : Boolean(prev.allowNegativeStock);
@@ -2058,6 +2149,20 @@ export async function saveInventorySettings(
   if (allowNegativeStock && !prev.allowNegativeStock && !isAdminUser(actor) && !canApproveAccountingVouchers(actor)) {
     throw new Error('فعال‌سازی مجوز خروج با موجودی منفی فقط توسط مدیر سیستم یا تاییدکننده حسابداری مجاز است.');
   }
+
+  const productionGlMode =
+    payload.productionGlMode === 'daily_batch' ||
+    payload.productionGlMode === 'monthly_batch' ||
+    payload.productionGlMode === 'per_order'
+      ? payload.productionGlMode
+      : prev.productionGlMode || 'per_order';
+
+  const productionCostAllocationBasis =
+    payload.productionCostAllocationBasis === 'weight' ||
+    payload.productionCostAllocationBasis === 'material_cost' ||
+    payload.productionCostAllocationBasis === 'qty'
+      ? payload.productionCostAllocationBasis
+      : prev.productionCostAllocationBasis || 'qty';
 
   const next: AccInventorySettings = {
     ...prev,
@@ -2087,6 +2192,35 @@ export async function saveInventorySettings(
       payload.autoPostCogsOnPos !== undefined
         ? Boolean(payload.autoPostCogsOnPos)
         : prev.autoPostCogsOnPos !== false,
+    productionGlMode,
+    productionCostAllocationBasis,
+    autoUpdateCatalogPriceOnPurchase:
+      payload.autoUpdateCatalogPriceOnPurchase !== undefined
+        ? Boolean(payload.autoUpdateCatalogPriceOnPurchase)
+        : Boolean(prev.autoUpdateCatalogPriceOnPurchase),
+    purchaseFreightAccountId:
+      payload.purchaseFreightAccountId !== undefined
+        ? payload.purchaseFreightAccountId
+        : prev.purchaseFreightAccountId ?? null,
+    purchaseDiscountAccountId:
+      payload.purchaseDiscountAccountId !== undefined
+        ? payload.purchaseDiscountAccountId
+        : prev.purchaseDiscountAccountId ?? null,
+    goodsInTransitAccountId:
+      payload.goodsInTransitAccountId !== undefined
+        ? payload.goodsInTransitAccountId
+        : prev.goodsInTransitAccountId ?? null,
+    productionLaborAppliedAccountId:
+      payload.productionLaborAppliedAccountId !== undefined
+        ? payload.productionLaborAppliedAccountId
+        : prev.productionLaborAppliedAccountId ?? null,
+    productionOverheadAppliedAccountId:
+      payload.productionOverheadAppliedAccountId !== undefined
+        ? payload.productionOverheadAppliedAccountId
+        : prev.productionOverheadAppliedAccountId ?? null,
+    byproductAccountId:
+      payload.byproductAccountId !== undefined ? payload.byproductAccountId : prev.byproductAccountId ?? null,
+    valuationLockedAt: prev.valuationLockedAt ?? null,
     notes: payload.notes !== undefined ? (payload.notes ? clampStr(payload.notes, 400) : null) : prev.notes,
     approvedBy: isApproved ? actorStr : null,
     approvedAt: isApproved ? nowIso : null,
@@ -2105,8 +2239,11 @@ export async function saveInventorySettings(
          cogs_account_id, inventory_raw_account_id, inventory_finished_account_id,
          wip_account_id, waste_loss_account_id, shrinkage_account_id, overage_account_id,
          pos_warehouse_id, allow_negative_stock, auto_post_cogs_on_pos,
+         production_gl_mode, production_cost_allocation_basis, auto_update_catalog_price_on_purchase,
+         purchase_freight_account_id, purchase_discount_account_id, goods_in_transit_account_id,
+         production_labor_applied_account_id, production_overhead_applied_account_id, byproduct_account_id,
          notes, approved_by, approved_at, updated_at
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,NOW())
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,NOW())
        ON CONFLICT (branch_id, period_id) DO UPDATE SET
          valuation_method = EXCLUDED.valuation_method,
          is_approved = EXCLUDED.is_approved,
@@ -2120,6 +2257,15 @@ export async function saveInventorySettings(
          pos_warehouse_id = EXCLUDED.pos_warehouse_id,
          allow_negative_stock = EXCLUDED.allow_negative_stock,
          auto_post_cogs_on_pos = EXCLUDED.auto_post_cogs_on_pos,
+         production_gl_mode = EXCLUDED.production_gl_mode,
+         production_cost_allocation_basis = EXCLUDED.production_cost_allocation_basis,
+         auto_update_catalog_price_on_purchase = EXCLUDED.auto_update_catalog_price_on_purchase,
+         purchase_freight_account_id = EXCLUDED.purchase_freight_account_id,
+         purchase_discount_account_id = EXCLUDED.purchase_discount_account_id,
+         goods_in_transit_account_id = EXCLUDED.goods_in_transit_account_id,
+         production_labor_applied_account_id = EXCLUDED.production_labor_applied_account_id,
+         production_overhead_applied_account_id = EXCLUDED.production_overhead_applied_account_id,
+         byproduct_account_id = EXCLUDED.byproduct_account_id,
          notes = EXCLUDED.notes,
          approved_by = EXCLUDED.approved_by,
          approved_at = EXCLUDED.approved_at,
@@ -2140,6 +2286,15 @@ export async function saveInventorySettings(
         next.posWarehouseId,
         next.allowNegativeStock,
         next.autoPostCogsOnPos,
+        next.productionGlMode,
+        next.productionCostAllocationBasis,
+        next.autoUpdateCatalogPriceOnPurchase,
+        next.purchaseFreightAccountId,
+        next.purchaseDiscountAccountId,
+        next.goodsInTransitAccountId,
+        next.productionLaborAppliedAccountId,
+        next.productionOverheadAppliedAccountId,
+        next.byproductAccountId,
         next.notes,
         next.approvedBy,
         next.approvedAt,
@@ -2156,13 +2311,19 @@ export async function saveInventorySettings(
     actor,
     details: {
       before: {
+        valuationMethod: prev.valuationMethod,
+        productionGlMode: prev.productionGlMode || 'per_order',
         posWarehouseId: prev.posWarehouseId ?? null,
         allowNegativeStock: Boolean(prev.allowNegativeStock),
+        autoUpdateCatalogPriceOnPurchase: Boolean(prev.autoUpdateCatalogPriceOnPurchase),
         isApproved: prev.isApproved,
       },
       after: {
+        valuationMethod: next.valuationMethod,
+        productionGlMode: next.productionGlMode || 'per_order',
         posWarehouseId: next.posWarehouseId ?? null,
         allowNegativeStock: Boolean(next.allowNegativeStock),
+        autoUpdateCatalogPriceOnPurchase: Boolean(next.autoUpdateCatalogPriceOnPurchase),
         isApproved: next.isApproved,
       },
     },
@@ -2180,6 +2341,10 @@ export async function listInventoryMovements(
     warehouseId?: string;
     movementType?: InventoryMovementType;
     asOfDate?: string;
+    dateFrom?: string;
+    dateTo?: string;
+    createdBy?: string;
+    docNo?: string;
     limit?: number;
   },
   options?: { txClient?: PoolClient }
@@ -2193,9 +2358,11 @@ export async function listInventoryMovements(
     const res = await runner.query(
       `SELECT id, movement_no, branch_id, period_id, movement_type, item_kind, item_id, item_code,
               item_name, warehouse_id, warehouse_name, counterpart_warehouse_id, qty_delta, unit,
-              conversion_factor, unit_cost_rial, total_cost_rial, effective_date, source_type,
-              source_id, source_key, status, reversed_by_movement_id, journal_voucher_id,
-              journal_voucher_no, reason, created_by, approved_by, created_at
+              entered_unit, entered_qty, conversion_factor, unit_cost_rial, total_cost_rial,
+              COALESCE(fifo_allocations_json, '[]'::jsonb) AS fifo_allocations_json,
+              negative_override_reason, negative_override_by,
+              effective_date, source_type, source_id, source_key, status, reversed_by_movement_id,
+              journal_voucher_id, journal_voucher_no, reason, created_by, approved_by, created_at
        FROM acc_inventory_movements
        WHERE branch_id = $1 AND period_id = $2
        ORDER BY effective_date ASC, created_at ASC`,
@@ -2216,9 +2383,14 @@ export async function listInventoryMovements(
       counterpartWarehouseId: r.counterpart_warehouse_id || null,
       qtyDelta: Number(r.qty_delta || 0),
       unit: r.unit || 'عدد',
+      enteredUnit: r.entered_unit || null,
+      enteredQty: r.entered_qty !== null && r.entered_qty !== undefined ? Number(r.entered_qty) : null,
       conversionFactor: Number(r.conversion_factor || 1),
       unitCostRial: roundRial(r.unit_cost_rial),
       totalCostRial: roundRial(r.total_cost_rial),
+      fifoAllocations: Array.isArray(r.fifo_allocations_json) ? r.fifo_allocations_json : [],
+      negativeOverrideReason: r.negative_override_reason || null,
+      negativeOverrideBy: r.negative_override_by || null,
       effectiveDate: r.effective_date,
       sourceType: r.source_type,
       sourceId: r.source_id,
@@ -2238,17 +2410,39 @@ export async function listInventoryMovements(
   if (filters?.itemId) rows = rows.filter((m) => m.itemId === filters.itemId);
   if (filters?.warehouseId) rows = rows.filter((m) => m.warehouseId === filters.warehouseId);
   if (filters?.movementType) rows = rows.filter((m) => m.movementType === filters.movementType);
+  if (filters?.dateFrom) {
+    const df = normalizeAccountingJalaliDate(filters.dateFrom);
+    if (df) rows = rows.filter((m) => m.effectiveDate >= df);
+  }
+  if (filters?.dateTo) {
+    const dt = normalizeAccountingJalaliDate(filters.dateTo);
+    if (dt) rows = rows.filter((m) => m.effectiveDate <= dt);
+  }
   if (filters?.asOfDate) {
     const asOf = normalizeAccountingJalaliDate(filters.asOfDate);
     if (asOf) rows = rows.filter((m) => m.effectiveDate <= asOf);
+  }
+  if (filters?.createdBy) {
+    const needle = filters.createdBy.trim().toLowerCase();
+    rows = rows.filter((m) => m.createdBy.toLowerCase().includes(needle));
+  }
+  if (filters?.docNo) {
+    const needle = filters.docNo.trim().toLowerCase();
+    rows = rows.filter(
+      (m) =>
+        m.movementNo.toLowerCase().includes(needle) ||
+        m.sourceId.toLowerCase().includes(needle) ||
+        String(m.journalVoucherNo || '').toLowerCase().includes(needle)
+    );
   }
   if (filters?.limit) rows = rows.slice(-Math.max(1, filters.limit));
   return rows;
 }
 
 /**
- * Computes live inventory balances and moving weighted-average unit cost per (itemKind, itemId, warehouseId)
+ * Computes live inventory balances and unit cost per (itemKind, itemId, warehouseId)
  * strictly on the server, optionally bounded up to `asOfDate`.
+ * Respects configured valuation method (`weighted_average` or `fifo`).
  */
 export async function getInventoryBalances(
   branchId: string,
@@ -2362,17 +2556,219 @@ const OUTGOING_MOVEMENT_TYPES = new Set<InventoryMovementType>([
   'internal_consumption',
 ]);
 
-async function removeUncommittedMovement(branchId: string, movementId: string): Promise<void> {
-  const { pg, pool } = await getOpsPool(branchId);
+async function allocateFromFifoLayers(params: {
+  branchId: string;
+  periodId: string;
+  itemKind: 'item' | 'product';
+  itemId: string;
+  itemName: string;
+  warehouseId: string;
+  outboundMovementId: string;
+  qtyToConsume: number;
+  allowNegativeOverride: boolean;
+  txClient?: PoolClient;
+}): Promise<{
+  totalCostRial: number;
+  unitCostRial: number;
+  allocations: Array<{
+    layerId: string;
+    sourceDocNo: string;
+    effectiveDate: string;
+    allocatedQty: number;
+    unitCostRial: number;
+    totalCostRial: number;
+  }>;
+}> {
+  const { pg, pool } = await getOpsPool(params.branchId);
+  let remaining = Number(params.qtyToConsume);
+  const allocations: Array<{
+    layerId: string;
+    sourceDocNo: string;
+    effectiveDate: string;
+    allocatedQty: number;
+    unitCostRial: number;
+    totalCostRial: number;
+  }> = [];
+  let totalCostRial = 0;
+
   if (!pg || !pool) {
-    const idx = localOps.inventoryMovements.findIndex((m) => m.id === movementId);
-    if (idx >= 0) localOps.inventoryMovements.splice(idx, 1);
+    const openLayers = localOps.fifoLayers
+      .filter(
+        (l) =>
+          l.branchId === params.branchId &&
+          l.periodId === params.periodId &&
+          l.itemKind === params.itemKind &&
+          l.itemId === params.itemId &&
+          l.warehouseId === params.warehouseId &&
+          l.status === 'open' &&
+          l.remainingQty > 0.00001
+      )
+      .sort((a, b) =>
+        a.effectiveDate !== b.effectiveDate
+          ? a.effectiveDate.localeCompare(b.effectiveDate)
+          : a.createdAt.localeCompare(b.createdAt)
+      );
+
+    for (const layer of openLayers) {
+      if (remaining <= 0.00001) break;
+      const take = Number(Math.min(layer.remainingQty, remaining).toFixed(4));
+      const cost = roundRial(take * layer.unitCostRial);
+      layer.remainingQty = Number((layer.remainingQty - take).toFixed(4));
+      if (layer.remainingQty <= 0.00001) {
+        layer.remainingQty = 0;
+        layer.status = 'exhausted';
+      }
+      layer.updatedAt = new Date().toISOString();
+      remaining = Number((remaining - take).toFixed(4));
+      totalCostRial += cost;
+      allocations.push({
+        layerId: layer.id,
+        sourceDocNo: layer.sourceDocNo,
+        effectiveDate: layer.effectiveDate,
+        allocatedQty: take,
+        unitCostRial: layer.unitCostRial,
+        totalCostRial: cost,
+      });
+      localOps.fifoAllocations.push({
+        id: genId('fifoal'),
+        branchId: params.branchId,
+        periodId: params.periodId,
+        outboundMovementId: params.outboundMovementId,
+        layerId: layer.id,
+        allocatedQty: take,
+        unitCostRial: layer.unitCostRial,
+        totalCostRial: cost,
+        createdAt: new Date().toISOString(),
+      });
+    }
+  } else {
+    const runner = params.txClient || pool;
+    const res = await runner.query(
+      `SELECT id, source_doc_no, effective_date, remaining_qty, unit_cost_rial
+       FROM acc_inventory_fifo_layers
+       WHERE branch_id = $1 AND period_id = $2 AND item_kind = $3 AND item_id = $4
+         AND warehouse_id = $5 AND status = 'open' AND remaining_qty > 0
+       ORDER BY effective_date ASC, created_at ASC
+       ${params.txClient ? 'FOR UPDATE' : ''}`,
+      [params.branchId, params.periodId, params.itemKind, params.itemId, params.warehouseId]
+    );
+
+    for (const r of res.rows) {
+      if (remaining <= 0.00001) break;
+      const layerRem = Number(r.remaining_qty || 0);
+      const take = Number(Math.min(layerRem, remaining).toFixed(4));
+      const unitCost = roundRial(r.unit_cost_rial);
+      const cost = roundRial(take * unitCost);
+      const nextRem = Number((layerRem - take).toFixed(4));
+      const nextStatus = nextRem <= 0.00001 ? 'exhausted' : 'open';
+
+      await runner.query(
+        `UPDATE acc_inventory_fifo_layers
+         SET remaining_qty = $1, status = $2, updated_at = NOW()
+         WHERE id = $3`,
+        [nextRem <= 0.00001 ? 0 : nextRem, nextStatus, r.id]
+      );
+      await runner.query(
+        `INSERT INTO acc_inventory_fifo_allocations (
+           id, branch_id, period_id, outbound_movement_id, layer_id, allocated_qty, unit_cost_rial, total_cost_rial, created_at
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NOW())`,
+        [genId('fifoal'), params.branchId, params.periodId, params.outboundMovementId, r.id, take, unitCost, cost]
+      );
+
+      remaining = Number((remaining - take).toFixed(4));
+      totalCostRial += cost;
+      allocations.push({
+        layerId: String(r.id),
+        sourceDocNo: String(r.source_doc_no || ''),
+        effectiveDate: String(r.effective_date || ''),
+        allocatedQty: take,
+        unitCostRial: unitCost,
+        totalCostRial: cost,
+      });
+    }
+  }
+
+  if (remaining > 0.0001 && !params.allowNegativeOverride) {
+    throw new Error(
+      `در روش ارزش‌گذاری FIFO، لایه موجودی کافی برای کالا «${params.itemName}» جهت خروج ${params.qtyToConsume} وجود ندارد (کمبود: ${remaining}). خروج منفی در FIFO به‌صورت پیش‌فرض مسدود است.`
+    );
+  }
+
+  const consumed = params.qtyToConsume - Math.max(0, remaining);
+  const unitCostRial = consumed > 0 ? roundRial(totalCostRial / consumed) : 0;
+  if (remaining > 0.0001 && unitCostRial > 0) {
+    totalCostRial += roundRial(remaining * unitCostRial);
+  }
+  return { totalCostRial, unitCostRial, allocations };
+}
+
+async function createFifoInboundLayer(params: {
+  branchId: string;
+  periodId: string;
+  movement: AccInventoryMovement;
+  txClient?: PoolClient;
+}): Promise<void> {
+  const m = params.movement;
+  if (!(m.qtyDelta > 0)) return;
+  const layerId = genId('fifolay');
+  const nowIso = new Date().toISOString();
+  const { pg, pool } = await getOpsPool(params.branchId);
+  if (!pg || !pool) {
+    localOps.fifoLayers.push({
+      id: layerId,
+      branchId: params.branchId,
+      periodId: params.periodId,
+      itemKind: m.itemKind,
+      itemId: m.itemId,
+      itemCode: m.itemCode,
+      itemName: m.itemName,
+      warehouseId: m.warehouseId,
+      warehouseName: m.warehouseName,
+      effectiveDate: m.effectiveDate,
+      sourceMovementId: m.id,
+      sourceType: m.sourceType,
+      sourceId: m.sourceId,
+      sourceDocNo: m.movementNo,
+      initialQty: m.qtyDelta,
+      remainingQty: m.qtyDelta,
+      unit: m.unit,
+      unitCostRial: m.unitCostRial,
+      totalInitialCostRial: m.totalCostRial,
+      status: 'open',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    });
     return;
   }
-  await pool.query(`DELETE FROM acc_inventory_movements WHERE id = $1 AND branch_id = $2`, [
-    movementId,
-    branchId,
-  ]);
+  const runner = params.txClient || pool;
+  await runner.query(
+    `INSERT INTO acc_inventory_fifo_layers (
+       id, branch_id, period_id, item_kind, item_id, item_code, item_name,
+       warehouse_id, warehouse_name, effective_date, source_movement_id, source_type,
+       source_id, source_doc_no, initial_qty, remaining_qty, unit, unit_cost_rial,
+       total_initial_cost_rial, status, created_at, updated_at
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$15,$16,$17,$18,'open',NOW(),NOW())`,
+    [
+      layerId,
+      params.branchId,
+      params.periodId,
+      m.itemKind,
+      m.itemId,
+      m.itemCode,
+      m.itemName,
+      m.warehouseId,
+      m.warehouseName,
+      m.effectiveDate,
+      m.id,
+      m.sourceType,
+      m.sourceId,
+      m.movementNo,
+      m.qtyDelta,
+      m.unit,
+      m.unitCostRial,
+      m.totalCostRial,
+    ]
+  );
 }
 
 export async function postInventoryMovement(
@@ -2389,6 +2785,8 @@ export async function postInventoryMovement(
     counterpartWarehouseId?: string | null;
     qty: number;
     unit?: string;
+    enteredUnit?: string | null;
+    enteredQty?: number | null;
     conversionFactor?: number;
     unitCostRial?: number;
     effectiveDate: string;
@@ -2398,6 +2796,8 @@ export async function postInventoryMovement(
     reason?: string | null;
     postToGl?: boolean;
     allowNegativeOverride?: boolean;
+    negativeOverrideReason?: string | null;
+    customMovementNo?: string | null;
   },
   actor: AuthUserLike,
   options?: { txClient?: PoolClient }
@@ -2434,6 +2834,7 @@ export async function postInventoryMovement(
   const currentBal = balances.rows.find((r) => r.itemId === payload.itemId);
   const availableQty = currentBal ? currentBal.endingQty : 0;
 
+  let usedNegativeOverride = false;
   // Enforce strict default block on insufficient stock (stock_count_shortage is exempt since it reconciles physical count)
   if (isOutgoing && payload.movementType !== 'stock_count_shortage' && availableQty - absQty < -0.0001) {
     const canOverride =
@@ -2445,6 +2846,7 @@ export async function postInventoryMovement(
         `موجودی کالا «${payload.itemName}» در انبار «${payload.warehouseName || payload.warehouseId}» کافی نیست (موجود: ${availableQty}، درخواستی: ${absQty}). خروج با موجودی منفی در تنظیمات تاییدشده غیرفعال است یا کاربر مجوز ندارد.`
       );
     }
+    usedNegativeOverride = true;
     if (!txClient) {
       await logAccountingAudit({
         branchId,
@@ -2461,18 +2863,42 @@ export async function postInventoryMovement(
           availableQty,
           requestedQty: absQty,
           resultingQty: Number((availableQty - absQty).toFixed(4)),
-          reason: payload.reason || null,
+          reason: payload.negativeOverrideReason || payload.reason || null,
         },
       });
     }
   }
 
-  // Server-authoritative real moving weighted-average valuation:
-  // For ALL outgoing movements, NEVER trust browser-supplied unitCostRial — compute strictly from server ledger.
-  let unitCostRial: number;
-  if (isOutgoing) {
+  const movementId = genId('invmov');
+  let unitCostRial = 0;
+  let totalCostRial = 0;
+  let fifoAllocations: AccInventoryMovement['fifoAllocations'] = [];
+
+  if (settings.valuationMethod === 'fifo' && isOutgoing) {
+    const fifoRes = await allocateFromFifoLayers({
+      branchId,
+      periodId,
+      itemKind: payload.itemKind,
+      itemId: payload.itemId,
+      itemName: payload.itemName,
+      warehouseId: payload.warehouseId,
+      outboundMovementId: movementId,
+      qtyToConsume: absQty,
+      allowNegativeOverride: usedNegativeOverride || payload.movementType === 'stock_count_shortage',
+      txClient,
+    });
+    fifoAllocations = fifoRes.allocations;
+    unitCostRial = fifoRes.unitCostRial;
+    totalCostRial = fifoRes.totalCostRial;
+    if (totalCostRial === 0 && currentBal && currentBal.weightedAvgUnitCostRial > 0 && payload.movementType === 'stock_count_shortage') {
+      unitCostRial = currentBal.weightedAvgUnitCostRial;
+      totalCostRial = roundRial(absQty * unitCostRial);
+    }
+  } else if (isOutgoing) {
+    // Server-authoritative moving weighted-average valuation (never trust client-supplied outbound cost)
     unitCostRial =
       currentBal && currentBal.weightedAvgUnitCostRial > 0 ? currentBal.weightedAvgUnitCostRial : 0;
+    totalCostRial = roundRial(absQty * unitCostRial);
   } else {
     const suppliedCost = Math.max(0, roundRial(payload.unitCostRial || 0));
     unitCostRial =
@@ -2481,9 +2907,8 @@ export async function postInventoryMovement(
         : currentBal && currentBal.weightedAvgUnitCostRial > 0
           ? currentBal.weightedAvgUnitCostRial
           : 0;
+    totalCostRial = roundRial(absQty * unitCostRial);
   }
-
-  const totalCostRial = roundRial(absQty * unitCostRial);
 
   let journalVoucherId: string | null = null;
   let journalVoucherNo: string | null = null;
@@ -2500,12 +2925,17 @@ export async function postInventoryMovement(
     const wasteAcc = findAccountByCodeOrId(accounts, settings.wasteLossAccountId, ['6102', '7103', '6101']);
     const shrinkAcc = findAccountByCodeOrId(accounts, settings.shrinkageAccountId, ['6102', '7301', '6101']);
     const overAcc = findAccountByCodeOrId(accounts, settings.overageAccountId, ['7501', '5101']);
+    const equityOpeningAcc = findAccountByCodeOrId(accounts, null, ['3101', '3201', '3301']);
 
     let drAcc: AccAccount | null = null;
     let crAcc: AccAccount | null = null;
     let glDesc = `سند انبار (${payload.movementType}) — ${payload.itemName}`;
 
-    if (payload.movementType === 'sale_issue') {
+    if (payload.movementType === 'opening_balance') {
+      drAcc = invAcc;
+      crAcc = equityOpeningAcc;
+      glDesc = `ثبت موجودی اول دوره انبار — ${payload.itemName}`;
+    } else if (payload.movementType === 'sale_issue') {
       drAcc = cogsAcc;
       crAcc = invAcc;
       glDesc = `ثبت بهای تمام‌شده کالای فروش‌رفته — ${payload.itemName}`;
@@ -2546,7 +2976,7 @@ export async function postInventoryMovement(
         {
           voucherDate: effDate,
           effectiveDate: effDate,
-          voucherType: 'normal',
+          voucherType: payload.movementType === 'opening_balance' ? 'opening' : 'normal',
           description: glDesc,
           referenceNo: payload.sourceId,
           sourceSystem: 'erp',
@@ -2584,10 +3014,25 @@ export async function postInventoryMovement(
     }
   }
 
-  const seqNo = await nextAtomicDocSeq(branchId, periodId, 'inv_movement', 0, txClient);
+  let resolvedMovementNo = payload.customMovementNo ? clampStr(payload.customMovementNo, 60) : '';
+  if (!resolvedMovementNo) {
+    const { allocateFormattedDocumentNumber } = await import('./erpSuiteRepo.ts');
+    const mappedDocType =
+      payload.movementType === 'warehouse_transfer_in' || payload.movementType === 'warehouse_transfer_out'
+        ? 'warehouse_transfer'
+        : payload.movementType === 'purchase_receipt'
+          ? 'purchase_receipt'
+          : payload.movementType === 'waste_disposal'
+            ? 'waste_surplus'
+            : payload.movementType === 'stock_count_overage' || payload.movementType === 'stock_count_shortage'
+              ? 'stock_count'
+              : 'inventory_issue';
+    const allocated = await allocateFormattedDocumentNumber(branchId, periodId, mappedDocType, txClient);
+    resolvedMovementNo = allocated.docNo;
+  }
   const movement: AccInventoryMovement = {
-    id: genId('invmov'),
-    movementNo: `INV-${String(seqNo).padStart(5, '0')}`,
+    id: movementId,
+    movementNo: resolvedMovementNo,
     branchId,
     periodId,
     movementType: payload.movementType,
@@ -2600,9 +3045,16 @@ export async function postInventoryMovement(
     counterpartWarehouseId: payload.counterpartWarehouseId ? clampStr(payload.counterpartWarehouseId, 120) : null,
     qtyDelta,
     unit: clampStr(payload.unit || 'عدد', 40),
+    enteredUnit: payload.enteredUnit ? clampStr(payload.enteredUnit, 40) : null,
+    enteredQty: payload.enteredQty !== undefined && payload.enteredQty !== null ? Number(payload.enteredQty) : null,
     conversionFactor: Number(payload.conversionFactor || 1),
     unitCostRial,
     totalCostRial,
+    fifoAllocations,
+    negativeOverrideReason: usedNegativeOverride
+      ? clampStr(payload.negativeOverrideReason || payload.reason || 'مجوز مدیر', 300)
+      : null,
+    negativeOverrideBy: usedNegativeOverride ? actorName(actor) : null,
     effectiveDate: effDate,
     sourceType: clampStr(payload.sourceType, 80),
     sourceId: clampStr(payload.sourceId, 120),
@@ -2626,10 +3078,11 @@ export async function postInventoryMovement(
       `INSERT INTO acc_inventory_movements (
          id, movement_no, branch_id, period_id, movement_type, item_kind, item_id, item_code,
          item_name, warehouse_id, warehouse_name, counterpart_warehouse_id, qty_delta, unit,
-         conversion_factor, unit_cost_rial, total_cost_rial, effective_date, source_type,
-         source_id, source_key, status, journal_voucher_id, journal_voucher_no, reason,
-         created_by, approved_by, created_at
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,'posted',$22,$23,$24,$25,$26,NOW())`,
+         entered_unit, entered_qty, conversion_factor, unit_cost_rial, total_cost_rial,
+         fifo_allocations_json, negative_override_reason, negative_override_by,
+         effective_date, source_type, source_id, source_key, status, journal_voucher_id,
+         journal_voucher_no, reason, created_by, approved_by, created_at
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20::jsonb,$21,$22,$23,$24,$25,$26,'posted',$27,$28,$29,$30,$31,NOW())`,
       [
         movement.id,
         movement.movementNo,
@@ -2645,9 +3098,14 @@ export async function postInventoryMovement(
         movement.counterpartWarehouseId,
         movement.qtyDelta,
         movement.unit,
+        movement.enteredUnit,
+        movement.enteredQty,
         movement.conversionFactor,
         movement.unitCostRial,
         movement.totalCostRial,
+        JSON.stringify(movement.fifoAllocations || []),
+        movement.negativeOverrideReason,
+        movement.negativeOverrideBy,
         movement.effectiveDate,
         movement.sourceType,
         movement.sourceId,
@@ -2659,6 +3117,11 @@ export async function postInventoryMovement(
         movement.approvedBy,
       ]
     );
+  }
+
+  // Always record FIFO inbound layer on positive movements so switching or inspecting FIFO layers stays traceable
+  if (qtyDelta > 0) {
+    await createFifoInboundLayer({ branchId, periodId, movement, txClient });
   }
 
   return { movement, alreadyExisted: false };
@@ -3706,6 +4169,7 @@ export async function listPosInvoices(
       customerId: r.customer_id || null,
       customerCode: r.customer_code || null,
       customerName: r.customer_name || 'مشتری عمومی',
+      customerPhone: r.customer_phone || null,
       cashierId: r.cashier_id || null,
       cashierName: r.cashier_name || '',
       warehouseId: r.warehouse_id || '',
@@ -3766,6 +4230,7 @@ export async function listPosInvoices(
       (i) =>
         i.invoiceNo.toLowerCase().includes(q) ||
         i.customerName.toLowerCase().includes(q) ||
+        (i.customerPhone || '').toLowerCase().includes(q) ||
         i.cashierName.toLowerCase().includes(q)
     );
   }
@@ -3797,6 +4262,7 @@ export async function saveSuspendedPosInvoice(
     customerId?: string | null;
     customerCode?: string | null;
     customerName?: string;
+    customerPhone?: string | null;
     warehouseId?: string;
     invoiceDiscountRial?: number;
     lines: PosInvoiceLine[];
@@ -3883,9 +4349,10 @@ export async function saveSuspendedPosInvoice(
     customerId: payload.customerId || null,
     customerCode: payload.customerCode || null,
     customerName: clampStr(payload.customerName || 'مشتری عمومی', 160),
+    customerPhone: payload.customerPhone ? clampStr(payload.customerPhone.trim(), 32) : null,
     cashierId: actorStr,
     cashierName: actorStr,
-    warehouseId: clampStr(payload.warehouseId || '', 80),
+    warehouseId: clampStr(payload.warehouseId || 'sales_dept_default', 80),
     lines: computedLines,
     payments: [],
     grossTotal,
@@ -3921,17 +4388,18 @@ export async function saveSuspendedPosInvoice(
     await pool.query(
       `INSERT INTO pos_invoices (
          id, invoice_no, branch_id, period_id, shift_id, status, sale_date, sale_time,
-         is_walk_in, customer_id, customer_code, customer_name, cashier_id, cashier_name,
+         is_walk_in, customer_id, customer_code, customer_name, customer_phone, cashier_id, cashier_name,
          warehouse_id, lines_json, payments_json, gross_total, discount_total, invoice_discount_rial,
          taxable_total, exempt_total, vat_total, net_total, total_cogs_rial, notes, source_key,
          history_json, created_by, updated_by, created_at, updated_at
-       ) VALUES ($1,$2,$3,$4,$5,'suspended',$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,'[]'::jsonb,
-                 $16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26::jsonb,$27,$27,NOW(),NOW())
+       ) VALUES ($1,$2,$3,$4,$5,'suspended',$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::jsonb,'[]'::jsonb,
+                 $17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27::jsonb,$28,$28,NOW(),NOW())
        ON CONFLICT (id) DO UPDATE SET
          sale_date = EXCLUDED.sale_date,
          warehouse_id = EXCLUDED.warehouse_id,
          customer_id = EXCLUDED.customer_id,
          customer_name = EXCLUDED.customer_name,
+         customer_phone = EXCLUDED.customer_phone,
          is_walk_in = EXCLUDED.is_walk_in,
          lines_json = EXCLUDED.lines_json,
          gross_total = EXCLUDED.gross_total,
@@ -3957,6 +4425,7 @@ export async function saveSuspendedPosInvoice(
         inv.customerId,
         inv.customerCode,
         inv.customerName,
+        inv.customerPhone || null,
         inv.cashierId,
         inv.cashierName,
         inv.warehouseId,
@@ -4001,6 +4470,7 @@ export async function finalizePosInvoice(
     customerId?: string | null;
     customerCode?: string | null;
     customerName?: string;
+    customerPhone?: string | null;
     customerCreditLimit?: number | null;
     warehouseId?: string;
     invoiceDiscountRial?: number;
@@ -4065,12 +4535,7 @@ export async function finalizePosInvoice(
   );
 
   const invSettings = await getInventorySettings(branchId, periodId);
-  const warehouseId = clampStr(payload.warehouseId || invSettings.posWarehouseId || '', 80);
-  if (!warehouseId) {
-    throw new Error(
-      'انبار فروش صندوق مشخص نشده است؛ لطفاً ابتدا در تنظیمات انبارداری/صندوق، انبار فروش شعبه را صریحاً انتخاب کنید.'
-    );
-  }
+  const warehouseId = clampStr(payload.warehouseId || invSettings.posWarehouseId || 'sales_dept_default', 80);
 
   const [taxSettings, vatRules, accounts, invBalances] = await Promise.all([
     getTaxSettings(branchId, periodId),
@@ -4271,13 +4736,29 @@ export async function finalizePosInvoice(
     }
   }
 
-  const custSubId = await ensureAutoSubledger(
-    branchId,
-    'customer',
-    payload.customerId ? `CUST-${payload.customerId}` : 'CUST-WALKIN',
-    payload.customerName || 'مشتری عمومی صندوق',
-    actor
-  );
+  const { allocateFormattedDocumentNumber, ensureCounterpartySubledger } = await import('./erpSuiteRepo.ts');
+  let custSubId: string | null = null;
+  if (payload.customerId) {
+    const ensured = await ensureCounterpartySubledger(
+      branchId,
+      {
+        counterpartyType: 'customer',
+        counterpartyId: String(payload.customerId),
+        name: payload.customerName || `مشتری ${payload.customerId}`,
+      },
+      actor
+    );
+    custSubId = ensured.subledgerId;
+  }
+  if (!custSubId) {
+    custSubId = await ensureAutoSubledger(
+      branchId,
+      'customer',
+      payload.customerId ? `CUST-${payload.customerId}` : 'CUST-WALKIN',
+      payload.customerName || 'مشتری عمومی صندوق',
+      actor
+    );
+  }
   const cashSubId = await ensureAutoSubledger(branchId, 'cash', 'CASH-POS', 'صندوق نقدی فروش', actor);
   const bankSubId = await ensureAutoSubledger(branchId, 'bank', 'BANK-POS', 'حساب بانکی فروش', actor);
   const posSubId = await ensureAutoSubledger(branchId, 'pos', 'POS-TERMINAL', 'کارتخوان فروشگاهی (POS)', actor);
@@ -4286,8 +4767,13 @@ export async function finalizePosInvoice(
   const finalizedCountFloor = allInvoices.filter((i) => i.status !== 'suspended').length;
 
   const runAtomicBody = async (txClient?: PoolClient): Promise<PosInvoiceRecord> => {
-    const seqNo = await nextAtomicDocSeq(branchId, periodId, 'pos_invoice', finalizedCountFloor, txClient);
-    const invoiceNo = `POS-${String(seqNo).padStart(5, '0')}`;
+    const { docNo: invoiceNo } = await allocateFormattedDocumentNumber(
+      branchId,
+      periodId,
+      'sale_invoice',
+      txClient,
+      finalizedCountFloor
+    );
 
     // 1) Deduct inventory ONCE per line inside the same transaction
     for (const ln of computedLines) {
@@ -4513,6 +4999,7 @@ export async function finalizePosInvoice(
       customerId: payload.customerId || null,
       customerCode: payload.customerCode || null,
       customerName: clampStr(payload.customerName || 'مشتری عمومی', 160),
+      customerPhone: payload.customerPhone ? clampStr(payload.customerPhone.trim(), 32) : null,
       cashierId: actorStr,
       cashierName: actorStr,
       warehouseId,
@@ -4560,18 +5047,19 @@ export async function finalizePosInvoice(
       await txClient.query(
         `INSERT INTO pos_invoices (
            id, invoice_no, branch_id, period_id, shift_id, status, sale_date, sale_time,
-           is_walk_in, customer_id, customer_code, customer_name, cashier_id, cashier_name,
+           is_walk_in, customer_id, customer_code, customer_name, customer_phone, cashier_id, cashier_name,
            warehouse_id, lines_json, payments_json, gross_total, discount_total, invoice_discount_rial,
            taxable_total, exempt_total, vat_total, net_total, paid_total, cash_received_rial,
            change_due_rial, credit_balance_rial, total_cogs_rial, vat_rate_snapshot, notes,
            sale_voucher_id, sale_voucher_no, cogs_voucher_id, cogs_voucher_no,
            receipt_voucher_id, receipt_voucher_no, source_key, idempotency_key, history_json,
            created_by, updated_by, created_at, updated_at
-         ) VALUES ($1,$2,$3,$4,$5,'finalized',$6,$7,$8,$9,$10,$11,$12,$13,$14,$15::jsonb,$16::jsonb,
-                   $17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39::jsonb,$40,$40,NOW(),NOW())
+         ) VALUES ($1,$2,$3,$4,$5,'finalized',$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::jsonb,$17::jsonb,
+                   $18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40::jsonb,$41,$41,NOW(),NOW())
          ON CONFLICT (id) DO UPDATE SET
            invoice_no = EXCLUDED.invoice_no, status = 'finalized',
            sale_date = EXCLUDED.sale_date,
+           customer_phone = EXCLUDED.customer_phone,
            warehouse_id = EXCLUDED.warehouse_id,
            lines_json = EXCLUDED.lines_json, payments_json = EXCLUDED.payments_json,
            gross_total = EXCLUDED.gross_total, discount_total = EXCLUDED.discount_total,
@@ -4599,6 +5087,7 @@ export async function finalizePosInvoice(
           inv.customerId,
           inv.customerCode,
           inv.customerName,
+          inv.customerPhone || null,
           inv.cashierId,
           inv.cashierName,
           inv.warehouseId,

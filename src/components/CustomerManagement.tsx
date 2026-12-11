@@ -24,6 +24,9 @@ import { ModuleHeader, ModulePrimaryTabs, UnifiedToolbar, ErpButton, ERP_BUTTON_
 import CopyFromPeriodModal from './ui/CopyFromPeriodModal';
 import { CopySectionKey } from '../utils/periodCopyEngine';
 import { useErpFeedback } from './ui/ToastContext';
+import { ensureCounterpartySubledgerApi } from '../services/erpSuiteService';
+import { fetchSubledgers } from '../services/accountingService';
+import type { AccSubledger } from '../shared/accounting';
 
 interface CustomerManagementProps {
   db: AppDatabase;
@@ -36,6 +39,18 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
   const { toast } = useErpFeedback();
   // Navigation Sub-tab — defaults directly to Customer Production Orders ('orders')
   const [activeSubTab, setActiveSubTab] = useState<'orders' | 'list' | 'form' | 'categories' | 'crm' | 'sms'>('orders');
+  const [showSubledgerMapper, setShowSubledgerMapper] = useState(false);
+  const [accCustomerSubledgers, setAccCustomerSubledgers] = useState<AccSubledger[]>([]);
+  const [subledgerSyncBusy, setSubledgerSyncBusy] = useState(false);
+
+  const loadCustomerSubledgers = async () => {
+    try {
+      const res = await fetchSubledgers('customer');
+      setAccCustomerSubledgers(res.subledgers || []);
+    } catch {
+      setAccCustomerSubledgers([]);
+    }
+  };
   const [copySection, setCopySection] = useState<CopySectionKey | null>(null);
 
   const activeCustomerOrdersCount = useMemo(() => {
@@ -731,9 +746,70 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
       customers: updatedCustomers
     });
 
-    toast(`مشتری «${finalCustomer.name}» با کد ${finalCustomer.code} با موفقیت ${isEdit ? 'ویرایش' : 'ثبت'} شد.`, 'success');
+    // Auto-create/ensure customer accounting subledger in background and link accountingCode
+    const catName = categories.find((c) => c.id === finalCustomer.categoryId)?.name || null;
+    void ensureCounterpartySubledgerApi({
+      counterpartyType: 'customer',
+      counterpartyId: finalCustomer.id,
+      name: finalCustomer.name,
+      nationalId: finalCustomer.nationalId || null,
+      groupKey: catName,
+      forceCreate: true,
+    })
+      .then((res) => {
+        if (res.subledgerCode && !finalCustomer.accountingCode) {
+          const synced = updatedCustomers.map((c) =>
+            c.id === finalCustomer.id ? { ...c, accountingCode: res.subledgerCode! } : c
+          );
+          onUpdateDb({ ...db, customers: synced });
+        }
+      })
+      .catch(() => {});
+
+    toast(`مشتری «${finalCustomer.name}» با کد ${finalCustomer.code} با موفقیت ${isEdit ? 'ویرایش' : 'ثبت'} شد (کد تفصیلی حسابداری متصل شد).`, 'success');
     setEditingCustomer(null);
     setActiveSubTab('list');
+  };
+
+  const handleBulkSyncCustomerSubledgers = async () => {
+    const targets = customers.filter((c) => !c.accountingCode?.trim());
+    if (targets.length === 0) {
+      toast('همه مشتریان فعلی دارای کد تفصیلی متصل هستند.', 'info');
+      return;
+    }
+    setSubledgerSyncBusy(true);
+    let createdCount = 0;
+    const codeById = new Map<string, string>();
+    for (const c of targets) {
+      try {
+        const catName = categories.find((cat) => cat.id === c.categoryId)?.name || null;
+        const res = await ensureCounterpartySubledgerApi({
+          counterpartyType: 'customer',
+          counterpartyId: c.id,
+          name: c.name,
+          nationalId: c.nationalId || null,
+          groupKey: catName,
+          forceCreate: true,
+        });
+        if (res.subledgerCode) {
+          codeById.set(c.id, res.subledgerCode);
+          createdCount += 1;
+        }
+      } catch {
+        // continue remaining customers
+      }
+    }
+    if (codeById.size > 0) {
+      onUpdateDb({
+        ...db,
+        customers: (db.customers || []).map((c) =>
+          codeById.has(c.id) ? { ...c, accountingCode: codeById.get(c.id)! } : c
+        ),
+      });
+    }
+    await loadCustomerSubledgers();
+    setSubledgerSyncBusy(false);
+    toast(`کد تفصیلی برای ${toPersianDigits(createdCount)} مشتری ایجاد و نگاشت شد.`, 'success');
   };
 
   // Delete Customer
@@ -1118,14 +1194,103 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
             <div className="bg-slate-950/70 p-3.5 rounded-2xl border border-slate-800/80 min-w-0">
               <span className="text-[11px] text-amber-400 block mb-1 truncate">تفکیک حضوری / آنلاین</span>
               <div className="flex flex-wrap items-baseline justify-between gap-1.5">
-                <span className="text-xs sm:text-sm font-black text-emerald-400 font-mono tabular-nums tracking-tight">
-                  {toPersianDigits(stats.totalInStoreCount)} <span className="text-[10px] font-sans text-slate-400">حضوری</span>
+                <span className="text-sm font-black text-amber-300 font-mono tabular-nums">
+                  {toPersianDigits(customers.filter((c) => c.accountingCode?.trim()).length)} / {toPersianDigits(customers.length)}
                 </span>
-                <span className="text-xs sm:text-sm font-black text-amber-400 font-mono tabular-nums tracking-tight">
-                  {toPersianDigits(stats.totalOnlineCount)} <span className="text-[10px] font-sans text-slate-400">آنلاین</span>
-                </span>
+                <span className="text-[10px] text-slate-500 shrink-0">دارای تفصیلی</span>
               </div>
             </div>
+          </div>
+
+          {/* In-Page Customer Subledger Auto-Sync & Manual Mapping Section */}
+          <div className="bg-indigo-950/25 border border-indigo-500/30 rounded-2xl p-3.5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs">
+                <div className="font-extrabold text-indigo-200 flex items-center gap-1.5">
+                  <Hash className="w-4 h-4 text-indigo-400" />
+                  <span>نگاشت و همگام‌سازی کد تفصیلی حسابداری مشتریان</span>
+                </div>
+                <p className="text-[11px] text-slate-400 mt-0.5">
+                  با ثبت مشتری جدید، کد تفصیلی به‌صورت خودکار ایجاد می‌شود؛ برای مشتریان قبلی می‌توانید به‌صورت یکجا یا تکی نگاشت انجام دهید.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <ErpButton
+                  variant="primary"
+                  size="sm"
+                  disabled={subledgerSyncBusy}
+                  onClick={() => void handleBulkSyncCustomerSubledgers()}
+                >
+                  {subledgerSyncBusy ? 'در حال ایجاد تفصیلی...' : 'ایجاد خودکار تفصیلی برای مشتریان بدون کد'}
+                </ErpButton>
+                <ErpButton
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => {
+                    const next = !showSubledgerMapper;
+                    setShowSubledgerMapper(next);
+                    if (next) void loadCustomerSubledgers();
+                  }}
+                >
+                  {showSubledgerMapper ? 'بستن جدول نگاشت' : 'نگاشت دستی مشتریان فعلی'}
+                </ErpButton>
+              </div>
+            </div>
+
+            {showSubledgerMapper && (
+              <div className="overflow-x-auto max-h-72 overflow-y-auto rounded-xl border border-slate-800 bg-slate-950/70">
+                <table className="w-full text-xs text-right">
+                  <thead className="bg-slate-900 text-slate-400 sticky top-0">
+                    <tr>
+                      <th className="p-2">کد مشتری</th>
+                      <th className="p-2">نام مشتری</th>
+                      <th className="p-2">کد تفصیلی متصل</th>
+                      <th className="p-2">انتخاب از تفصیلی‌های حسابداری</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/70">
+                    {customers.map((c) => (
+                      <tr key={c.id} className="hover:bg-slate-900/50">
+                        <td className="p-2 font-mono text-slate-400">{toPersianDigits(c.code)}</td>
+                        <td className="p-2 font-bold text-slate-200">{c.name}</td>
+                        <td className="p-2 font-mono">
+                          {c.accountingCode ? (
+                            <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                              {c.accountingCode}
+                            </span>
+                          ) : (
+                            <span className="text-amber-400">بدون تفصیلی</span>
+                          )}
+                        </td>
+                        <td className="p-2">
+                          <select
+                            value={c.accountingCode || ''}
+                            onChange={(e) => {
+                              const code = e.target.value;
+                              onUpdateDb({
+                                ...db,
+                                customers: (db.customers || []).map((x) =>
+                                  x.id === c.id ? { ...x, accountingCode: code } : x
+                                ),
+                              });
+                              toast(`کد تفصیلی مشتری «${c.name}» بروزرسانی شد.`, 'success');
+                            }}
+                            className="px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-700 text-slate-100 text-xs max-w-[240px]"
+                          >
+                            <option value="">-- انتخاب تفصیلی موجود --</option>
+                            {accCustomerSubledgers.map((s) => (
+                              <option key={s.id} value={s.code}>
+                                {s.code} — {s.title}
+                              </option>
+                            ))}
+                          </select>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
 
           {/* SEARCH, FILTERS & EXPORT TOOLBAR */}

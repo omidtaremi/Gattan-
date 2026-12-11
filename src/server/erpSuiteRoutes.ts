@@ -1,0 +1,739 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Express Routes for ERP Operations Suite (`/api/erp-suite/*`):
+ * - Configurable Atomic Document Numbering Series (10 types)
+ * - Official Purchase Invoices & Partial/Multi-Stage Physical Goods Receipts
+ * - Enhanced Inventory Kardex, FIFO Layers, Controlled Recalculation, Unit Stock Count & Bulk Ops
+ * - Real Production Orders, Material Issue/Return, Completion, Previous-Day Sales Suggestions,
+ *   Production GL Batches (Daily/Monthly), Period-End COGS Adj & Inventory-GL Reconciliation
+ * - Counterparty (Customer & Supplier) Subledger & Control-Account Policies + Audit
+ * - Daily Surplus / Returns / Waste Expandable Tree Report
+ */
+
+import type { Express, NextFunction, Request, Response } from 'express';
+import type { PgUserPublic } from './pgDb.ts';
+import {
+  canAccessAccountingModule,
+  canAccessTab,
+  canApproveAccountingVouchers,
+  isAdminUser,
+} from '../shared/rbac.ts';
+import type { InventoryMovementType, WasteSurplusCategory } from '../shared/erpOperations.ts';
+import {
+  bulkProcessInventoryMovements,
+  bulkProcessPosInvoices,
+  bulkProcessPurchaseInvoices,
+  completeProductionOrder,
+  createProductionOrder,
+  createPurchaseInvoice,
+  deleteDraftPurchaseInvoice,
+  ensureCounterpartySubledger,
+  generateSalesBasedProductionDrafts,
+  getCounterpartySubledgerAudit,
+  getDailyWasteSurplusTreeReport,
+  getInventoryGlReconciliation,
+  getInventoryKardex,
+  listCounterpartyPolicies,
+  listDocSequenceConfigs,
+  listFifoLayers,
+  listProductionGlBatches,
+  listProductionOrders,
+  listPurchaseInvoices,
+  listPurchaseReceipts,
+  postPeriodEndCogsAdjustment,
+  postProductionGlBatch,
+  postStockCountWithUnitConversion,
+  previewProductionGlBatch,
+  recalculateFifoForItem,
+  recordProductionConsumption,
+  recordProductionReturn,
+  recordPurchaseReceipt,
+  reversePurchaseInvoice,
+  saveCounterpartyPolicy,
+  saveDocSequenceConfig,
+  updateProductionOrderStatus,
+} from './erpSuiteRepo.ts';
+
+interface AuthenticatedRequest extends Request {
+  authUser?: PgUserPublic;
+  branchId?: string;
+}
+
+export interface ErpSuiteRouteDeps {
+  requireAuth: (req: AuthenticatedRequest, res: Response, next: NextFunction) => void;
+  requireAdmin: (req: AuthenticatedRequest, res: Response, next: NextFunction) => void;
+  requireBranchAccess: (req: AuthenticatedRequest, res: Response, next: NextFunction) => void;
+  extractBranchId: (req: Request) => string;
+}
+
+function getPeriodId(req: Request): string {
+  const p = String(req.query.periodId || req.body?.periodId || 'p-default').trim();
+  return p || 'p-default';
+}
+
+export function mountErpSuiteRoutes(app: Express, deps: ErpSuiteRouteDeps): void {
+  const branchOf = (req: AuthenticatedRequest) => req.branchId || deps.extractBranchId(req);
+
+  const requireApproverOrAdmin = (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    const u = req.authUser;
+    if (!u || (!isAdminUser(u) && !canApproveAccountingVouchers(u))) {
+      res.status(403).json({ ok: false, error: 'این عملیات نیازمند مجوز مدیر سیستم یا تاییدکننده حسابداری است.' });
+      return;
+    }
+    next();
+  };
+
+  const requirePurchaseAccess = (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    const u = req.authUser;
+    if (
+      !u ||
+      (!isAdminUser(u) &&
+        !canAccessTab(u, 'items') &&
+        !canAccessTab(u, 'procurement') &&
+        !canAccessTab(u, 'suppliers') &&
+        !canAccessAccountingModule(u))
+    ) {
+      res.status(403).json({ ok: false, error: 'دسترسی به ماژول فاکتور خرید و رسید انبار مجاز نیست.' });
+      return;
+    }
+    next();
+  };
+
+  const requireInventoryAccess = (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    const u = req.authUser;
+    if (
+      !u ||
+      (!isAdminUser(u) &&
+        !canAccessTab(u, 'items') &&
+        !canAccessTab(u, 'production_planning') &&
+        !canAccessTab(u, 'pos') &&
+        !canAccessAccountingModule(u))
+    ) {
+      res.status(403).json({ ok: false, error: 'دسترسی به دفتر انبار و کاردکس مجاز نیست.' });
+      return;
+    }
+    next();
+  };
+
+  const requireProductionAccess = (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    const u = req.authUser;
+    if (
+      !u ||
+      (!isAdminUser(u) &&
+        !canAccessTab(u, 'production_planning') &&
+        !canAccessTab(u, 'cogs') &&
+        !canAccessAccountingModule(u))
+    ) {
+      res.status(403).json({ ok: false, error: 'دسترسی به سفارش‌های تولید و اجرای تولید مجاز نیست.' });
+      return;
+    }
+    next();
+  };
+
+  const requireCounterpartyAccess = (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    const u = req.authUser;
+    if (
+      !u ||
+      (!isAdminUser(u) &&
+        !canAccessTab(u, 'customers') &&
+        !canAccessTab(u, 'suppliers') &&
+        !canAccessTab(u, 'items') &&
+        !canAccessTab(u, 'pos') &&
+        !canAccessAccountingModule(u))
+    ) {
+      res.status(403).json({ ok: false, error: 'دسترسی به تنظیمات تفصیلی طرف‌حساب‌ها مجاز نیست.' });
+      return;
+    }
+    next();
+  };
+
+  // ==================== 1. DOCUMENT NUMBERING CONFIGS ====================
+  app.get(
+    '/api/erp-suite/doc-sequences',
+    deps.requireAuth,
+    deps.requireBranchAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const configs = await listDocSequenceConfigs(branchOf(req), getPeriodId(req));
+        res.json({ ok: true, configs });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در دریافت تنظیمات شماره‌گذاری' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/erp-suite/doc-sequences',
+    deps.requireAuth,
+    deps.requireBranchAccess,
+    requireApproverOrAdmin,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const config = await saveDocSequenceConfig(branchOf(req), getPeriodId(req), req.body || {}, req.authUser!);
+        res.json({ ok: true, config });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در ذخیره تنظیمات شماره‌گذاری' });
+      }
+    }
+  );
+
+  // ==================== 2. PURCHASE INVOICES & PHYSICAL RECEIPTS ====================
+  app.get(
+    '/api/erp-suite/purchases',
+    deps.requireAuth,
+    deps.requireBranchAccess,
+    requirePurchaseAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const invoices = await listPurchaseInvoices(branchOf(req), getPeriodId(req), {
+          status: req.query.status ? String(req.query.status) : undefined,
+          supplierId: req.query.supplierId ? String(req.query.supplierId) : undefined,
+          dateFrom: req.query.dateFrom ? String(req.query.dateFrom) : undefined,
+          dateTo: req.query.dateTo ? String(req.query.dateTo) : undefined,
+          search: req.query.search ? String(req.query.search) : undefined,
+        });
+        res.json({ ok: true, invoices });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در دریافت لیست فاکتورهای خرید' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/erp-suite/purchases',
+    deps.requireAuth,
+    deps.requireBranchAccess,
+    requirePurchaseAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const result = await createPurchaseInvoice(branchOf(req), getPeriodId(req), req.body || {}, req.authUser!);
+        res.json({ ok: true, ...result });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در ثبت فاکتور خرید' });
+      }
+    }
+  );
+
+  app.delete(
+    '/api/erp-suite/purchases/:id',
+    deps.requireAuth,
+    deps.requireBranchAccess,
+    requirePurchaseAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const result = await deleteDraftPurchaseInvoice(branchOf(req), getPeriodId(req), req.params.id, req.authUser!);
+        res.json({ ok: true, ...result });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در حذف پیش‌نویس فاکتور خرید' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/erp-suite/purchases/:id/reverse',
+    deps.requireAuth,
+    deps.requireBranchAccess,
+    requireApproverOrAdmin,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const invoice = await reversePurchaseInvoice(
+          branchOf(req),
+          getPeriodId(req),
+          req.params.id,
+          String(req.body?.reason || ''),
+          req.body?.reversalDate ? String(req.body.reversalDate) : undefined,
+          req.authUser!
+        );
+        res.json({ ok: true, invoice });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در برگشت فاکتور خرید' });
+      }
+    }
+  );
+
+  app.get(
+    '/api/erp-suite/purchase-receipts',
+    deps.requireAuth,
+    deps.requireBranchAccess,
+    requirePurchaseAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const receipts = await listPurchaseReceipts(
+          branchOf(req),
+          getPeriodId(req),
+          req.query.purchaseInvoiceId ? String(req.query.purchaseInvoiceId) : undefined
+        );
+        res.json({ ok: true, receipts });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در دریافت رسیدهای انبار' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/erp-suite/purchase-receipts',
+    deps.requireAuth,
+    deps.requireBranchAccess,
+    requirePurchaseAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const result = await recordPurchaseReceipt(branchOf(req), getPeriodId(req), req.body || {}, req.authUser!);
+        res.json({ ok: true, ...result });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در ثبت رسید انبار' });
+      }
+    }
+  );
+
+  // ==================== 3. KARDEX, FIFO LAYERS, STOCK COUNT & BULK MOVEMENTS ====================
+  app.get(
+    '/api/erp-suite/inventory/kardex',
+    deps.requireAuth,
+    deps.requireBranchAccess,
+    requireInventoryAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const data = await getInventoryKardex(branchOf(req), getPeriodId(req), {
+          itemKind: req.query.itemKind === 'item' || req.query.itemKind === 'product' ? req.query.itemKind : undefined,
+          itemId: req.query.itemId ? String(req.query.itemId) : undefined,
+          warehouseId: req.query.warehouseId ? String(req.query.warehouseId) : undefined,
+          movementType: req.query.movementType ? (String(req.query.movementType) as InventoryMovementType) : undefined,
+          dateFrom: req.query.dateFrom ? String(req.query.dateFrom) : undefined,
+          dateTo: req.query.dateTo ? String(req.query.dateTo) : undefined,
+          asOfDate: req.query.asOfDate ? String(req.query.asOfDate) : undefined,
+          docNo: req.query.docNo ? String(req.query.docNo) : undefined,
+          createdBy: req.query.createdBy ? String(req.query.createdBy) : undefined,
+        });
+        res.json({ ok: true, ...data });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در دریافت کاردکس انبار' });
+      }
+    }
+  );
+
+  app.get(
+    '/api/erp-suite/inventory/fifo-layers',
+    deps.requireAuth,
+    deps.requireBranchAccess,
+    requireInventoryAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const layers = await listFifoLayers(branchOf(req), getPeriodId(req), {
+          itemKind: req.query.itemKind === 'item' || req.query.itemKind === 'product' ? req.query.itemKind : undefined,
+          itemId: req.query.itemId ? String(req.query.itemId) : undefined,
+          warehouseId: req.query.warehouseId ? String(req.query.warehouseId) : undefined,
+          onlyOpen: req.query.onlyOpen === 'true',
+        });
+        res.json({ ok: true, layers });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در دریافت لایه‌های FIFO' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/erp-suite/inventory/fifo-recalculate',
+    deps.requireAuth,
+    deps.requireBranchAccess,
+    requireApproverOrAdmin,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const result = await recalculateFifoForItem(branchOf(req), getPeriodId(req), req.body || {}, req.authUser!);
+        res.json({ ok: true, ...result });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در بازمحاسبه لایه‌های FIFO' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/erp-suite/inventory/stock-count-unit',
+    deps.requireAuth,
+    deps.requireBranchAccess,
+    requireApproverOrAdmin,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const result = await postStockCountWithUnitConversion(
+          branchOf(req),
+          getPeriodId(req),
+          req.body || {},
+          req.authUser!
+        );
+        res.json({ ok: true, ...result });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در ثبت تعدیل انبارگردانی' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/erp-suite/inventory/bulk',
+    deps.requireAuth,
+    deps.requireBranchAccess,
+    requireApproverOrAdmin,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const report = await bulkProcessInventoryMovements(
+          branchOf(req),
+          getPeriodId(req),
+          req.body || {},
+          req.authUser!
+        );
+        res.json({ ok: true, report });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در عملیات گروهی انبار' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/erp-suite/purchases/bulk',
+    deps.requireAuth,
+    deps.requireBranchAccess,
+    requireApproverOrAdmin,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const report = await bulkProcessPurchaseInvoices(
+          branchOf(req),
+          getPeriodId(req),
+          req.body || {},
+          req.authUser!
+        );
+        res.json({ ok: true, report });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در عملیات گروهی فاکتور خرید' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/erp-suite/pos/bulk',
+    deps.requireAuth,
+    deps.requireBranchAccess,
+    requireApproverOrAdmin,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const report = await bulkProcessPosInvoices(
+          branchOf(req),
+          getPeriodId(req),
+          req.body || {},
+          req.authUser!
+        );
+        res.json({ ok: true, report });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در عملیات گروهی فاکتورهای فروش صندوق' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/erp-suite/inventory/cogs-adjustment',
+    deps.requireAuth,
+    deps.requireBranchAccess,
+    requireApproverOrAdmin,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const voucher = await postPeriodEndCogsAdjustment(
+          branchOf(req),
+          getPeriodId(req),
+          req.body || {},
+          req.authUser!
+        );
+        res.json({ ok: true, voucher });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در ثبت تعدیل بهای تمام‌شده پایان دوره' });
+      }
+    }
+  );
+
+  app.get(
+    '/api/erp-suite/inventory/gl-reconciliation',
+    deps.requireAuth,
+    deps.requireBranchAccess,
+    requireInventoryAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const reconciliation = await getInventoryGlReconciliation(
+          branchOf(req),
+          getPeriodId(req),
+          req.query.asOfDate ? String(req.query.asOfDate) : undefined
+        );
+        res.json({ ok: true, reconciliation });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در تطبیق انبار با دفترکل' });
+      }
+    }
+  );
+
+  // ==================== 4. REAL PRODUCTION ORDERS, EXECUTION & GL BATCHES ====================
+  app.get(
+    '/api/erp-suite/production/orders',
+    deps.requireAuth,
+    deps.requireBranchAccess,
+    requireProductionAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const orders = await listProductionOrders(branchOf(req), getPeriodId(req), {
+          status: req.query.status ? String(req.query.status) : undefined,
+          productId: req.query.productId ? String(req.query.productId) : undefined,
+          dateFrom: req.query.dateFrom ? String(req.query.dateFrom) : undefined,
+          dateTo: req.query.dateTo ? String(req.query.dateTo) : undefined,
+        });
+        res.json({ ok: true, orders });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در دریافت سفارش‌های تولید' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/erp-suite/production/orders',
+    deps.requireAuth,
+    deps.requireBranchAccess,
+    requireProductionAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const result = await createProductionOrder(branchOf(req), getPeriodId(req), req.body || {}, req.authUser!);
+        res.json({ ok: true, ...result });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در ایجاد سفارش تولید' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/erp-suite/production/orders/:id/status',
+    deps.requireAuth,
+    deps.requireBranchAccess,
+    requireProductionAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const order = await updateProductionOrderStatus(
+          branchOf(req),
+          getPeriodId(req),
+          req.params.id,
+          req.body?.status,
+          req.body?.note,
+          req.authUser!
+        );
+        res.json({ ok: true, order });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در تغییر وضعیت سفارش تولید' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/erp-suite/production/orders/:id/consume',
+    deps.requireAuth,
+    deps.requireBranchAccess,
+    requireProductionAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const order = await recordProductionConsumption(
+          branchOf(req),
+          getPeriodId(req),
+          req.params.id,
+          req.body || {},
+          req.authUser!
+        );
+        res.json({ ok: true, order });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در ثبت مصرف مواد تولید' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/erp-suite/production/orders/:id/return',
+    deps.requireAuth,
+    deps.requireBranchAccess,
+    requireProductionAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const order = await recordProductionReturn(
+          branchOf(req),
+          getPeriodId(req),
+          req.params.id,
+          req.body || {},
+          req.authUser!
+        );
+        res.json({ ok: true, order });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در برگشت مواد مصرف‌نشده' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/erp-suite/production/orders/:id/complete',
+    deps.requireAuth,
+    deps.requireBranchAccess,
+    requireProductionAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const order = await completeProductionOrder(
+          branchOf(req),
+          getPeriodId(req),
+          req.params.id,
+          req.body || {},
+          req.authUser!
+        );
+        res.json({ ok: true, order });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در تکمیل سفارش تولید' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/erp-suite/production/suggestions',
+    deps.requireAuth,
+    deps.requireBranchAccess,
+    requireProductionAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const result = await generateSalesBasedProductionDrafts(
+          branchOf(req),
+          getPeriodId(req),
+          req.body || {},
+          req.authUser!
+        );
+        res.json({ ok: true, ...result });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در محاسبه پیشنهاد تولید روز بعد' });
+      }
+    }
+  );
+
+  app.get(
+    '/api/erp-suite/production/gl-batches',
+    deps.requireAuth,
+    deps.requireBranchAccess,
+    requireProductionAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const batches = await listProductionGlBatches(branchOf(req), getPeriodId(req));
+        res.json({ ok: true, batches });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در دریافت دسته‌های اسناد تولید' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/erp-suite/production/gl-batches/preview',
+    deps.requireAuth,
+    deps.requireBranchAccess,
+    requireProductionAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const preview = await previewProductionGlBatch(branchOf(req), getPeriodId(req), req.body || {});
+        res.json({ ok: true, preview });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در پیش‌نمایش سند تجمیعی تولید' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/erp-suite/production/gl-batches/post',
+    deps.requireAuth,
+    deps.requireBranchAccess,
+    requireApproverOrAdmin,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const batch = await postProductionGlBatch(branchOf(req), getPeriodId(req), req.body || {}, req.authUser!);
+        res.json({ ok: true, batch });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در ثبت سند تجمیعی تولید' });
+      }
+    }
+  );
+
+  // ==================== 5. COUNTERPARTY SUBLEDGER POLICIES & AUDIT ====================
+  app.get(
+    '/api/erp-suite/counterparty-policies',
+    deps.requireAuth,
+    deps.requireBranchAccess,
+    requireCounterpartyAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const policies = await listCounterpartyPolicies(branchOf(req));
+        res.json({ ok: true, policies });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در دریافت سیاست‌های تفصیلی طرف‌حساب' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/erp-suite/counterparty-policies',
+    deps.requireAuth,
+    deps.requireBranchAccess,
+    requireApproverOrAdmin,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const policy = await saveCounterpartyPolicy(branchOf(req), getPeriodId(req), req.body || {}, req.authUser!);
+        res.json({ ok: true, policy });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در ذخیره سیاست تفصیلی طرف‌حساب' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/erp-suite/counterparty-subledger/ensure',
+    deps.requireAuth,
+    deps.requireBranchAccess,
+    requireCounterpartyAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const result = await ensureCounterpartySubledger(branchOf(req), req.body || {}, req.authUser!);
+        res.json({ ok: true, ...result });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در ایجاد/اتصال حساب تفصیلی طرف‌حساب' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/erp-suite/counterparty-subledger/audit',
+    deps.requireAuth,
+    deps.requireBranchAccess,
+    requireCounterpartyAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const audit = await getCounterpartySubledgerAudit(branchOf(req), req.body || {});
+        res.json({ ok: true, audit });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در گزارش ممیزی تفصیلی طرف‌حساب‌ها' });
+      }
+    }
+  );
+
+  // ==================== 6. DAILY WASTE / SURPLUS / RETURNS TREE REPORT ====================
+  app.get(
+    '/api/erp-suite/waste-surplus/daily-tree',
+    deps.requireAuth,
+    deps.requireBranchAccess,
+    requireInventoryAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const report = await getDailyWasteSurplusTreeReport(branchOf(req), getPeriodId(req), {
+          dateFrom: req.query.dateFrom ? String(req.query.dateFrom) : undefined,
+          dateTo: req.query.dateTo ? String(req.query.dateTo) : undefined,
+          departmentId: req.query.departmentId ? String(req.query.departmentId) : undefined,
+          itemId: req.query.itemId ? String(req.query.itemId) : undefined,
+          status: req.query.status ? String(req.query.status) : undefined,
+          category: req.query.category ? (String(req.query.category) as WasteSurplusCategory) : '',
+        });
+        res.json({ ok: true, report });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در دریافت گزارش روزانه مازاد، برگشتی و ضایعات' });
+      }
+    }
+  );
+}

@@ -45,6 +45,9 @@ import {
   Save,
   Zap,
   Coins,
+  ChevronDown,
+  ChevronLeft,
+  FolderTree,
 } from 'lucide-react';
 import type {
   AppDatabase,
@@ -1100,6 +1103,8 @@ function EndOfDaySurplusWasteTabInner({
   );
   const [historyDeptFilter, setHistoryDeptFilter] = useState<string>('all');
   const [historySearch, setHistorySearch] = useState<string>('');
+  const [historyViewMode, setHistoryViewMode] = useState<'daily_tree' | 'flat_table'>('daily_tree');
+  const [expandedHistoryDays, setExpandedHistoryDays] = useState<Set<string>>(new Set());
 
   const filteredHistoryRecords = useMemo(() => {
     const normFilterDate = historyDateFilter ? normalizeJalaliDateStr(historyDateFilter) : '';
@@ -1225,6 +1230,103 @@ function EndOfDaySurplusWasteTabInner({
       deptCount: historyDeptSummaries.length,
     };
   }, [historyDeptSummaries]);
+
+  const dailyHistoryGroups = useMemo(() => {
+    interface DailyHistoryGroup {
+      dateKey: string;
+      records: EndOfDaySurplusRecord[];
+      approvedRecords: EndOfDaySurplusRecord[];
+      pendingRecords: EndOfDaySurplusRecord[];
+      rejectedRecords: EndOfDaySurplusRecord[];
+      departments: string[];
+      recordedQtyByUnit: Record<string, number>;
+      approvedQtyByUnit: Record<string, number>;
+      recordedCogsRial: number;
+      approvedWasteCogsRial: number;
+      missingCogsCount: number;
+      recorders: string[];
+      approvers: string[];
+    }
+
+    const map = new Map<string, DailyHistoryGroup>();
+    for (const r of filteredHistoryRecords) {
+      const dateKey = normalizeJalaliDateStr(r.productionDate) || r.productionDate || 'نامشخص';
+      let g = map.get(dateKey);
+      if (!g) {
+        g = {
+          dateKey,
+          records: [],
+          approvedRecords: [],
+          pendingRecords: [],
+          rejectedRecords: [],
+          departments: [],
+          recordedQtyByUnit: {},
+          approvedQtyByUnit: {},
+          recordedCogsRial: 0,
+          approvedWasteCogsRial: 0,
+          missingCogsCount: 0,
+          recorders: [],
+          approvers: [],
+        };
+        map.set(dateKey, g);
+      }
+
+      g.records.push(r);
+      if (r.departmentName && !g.departments.includes(r.departmentName)) {
+        g.departments.push(r.departmentName);
+      }
+      if (r.recordedBy && !g.recorders.includes(r.recordedBy)) {
+        g.recorders.push(r.recordedBy);
+      }
+      if (r.approvedBy && !g.approvers.includes(r.approvedBy)) {
+        g.approvers.push(r.approvedBy);
+      }
+
+      const unit = r.unit || 'عدد';
+      const recQty = Number(r.recordedQty) || 0;
+      const appQty = Number(r.approvedQty ?? r.recordedQty) || 0;
+
+      if (r.status !== 'rejected') {
+        g.recordedQtyByUnit[unit] = roundSurplusQty((g.recordedQtyByUnit[unit] || 0) + recQty, 3);
+      }
+
+      const cogs = computeRecordCogsRial(r);
+      if (cogs.missingCogs && r.status !== 'rejected') {
+        g.missingCogsCount += 1;
+      }
+
+      if (r.status === 'approved') {
+        g.approvedRecords.push(r);
+        g.approvedQtyByUnit[unit] = roundSurplusQty((g.approvedQtyByUnit[unit] || 0) + appQty, 3);
+        g.approvedWasteCogsRial += cogs.amountRial;
+        g.recordedCogsRial += cogs.amountRial;
+      } else if (r.status === 'pending_approval') {
+        g.pendingRecords.push(r);
+        g.recordedCogsRial += cogs.amountRial;
+      } else {
+        g.rejectedRecords.push(r);
+      }
+    }
+
+    return Array.from(map.values()).sort((a, b) => b.dateKey.localeCompare(a.dateKey));
+  }, [filteredHistoryRecords, surplusProductLookup]);
+
+  const toggleHistoryDay = (dateKey: string) => {
+    setExpandedHistoryDays((prev) => {
+      const next = new Set(prev);
+      if (next.has(dateKey)) next.delete(dateKey);
+      else next.add(dateKey);
+      return next;
+    });
+  };
+
+  const expandAllHistoryDays = () => {
+    setExpandedHistoryDays(new Set(dailyHistoryGroups.map((d) => d.dateKey)));
+  };
+
+  const collapseAllHistoryDays = () => {
+    setExpandedHistoryDays(new Set());
+  };
 
   const departmentFilterOptions = useMemo(() => {
     const map = new Map<string, string>();
@@ -2427,15 +2529,53 @@ function EndOfDaySurplusWasteTabInner({
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
-              <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                نمایش <strong>{toPersianDigits(filteredHistoryRecords.length)}</strong> رکورد
+              <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                <span>
+                  نمایش <strong>{toPersianDigits(dailyHistoryGroups.length)}</strong> روز (
+                  <strong>{toPersianDigits(filteredHistoryRecords.length)}</strong> رکورد)
+                </span>
                 {canManageApproved && (
-                  <span className="mr-2 px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-bold">
+                  <span className="px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-bold">
                     مجوز برگشت از تأیید / ویرایش / حذف فعال است
                   </span>
                 )}
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
+                <div className="inline-flex rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setHistoryViewMode('daily_tree')}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-black transition-colors cursor-pointer flex items-center gap-1 ${
+                      historyViewMode === 'daily_tree'
+                        ? 'bg-rose-600 text-white'
+                        : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    <FolderTree className="w-3.5 h-3.5" />
+                    <span>نمای درختی روزانه</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setHistoryViewMode('flat_table')}
+                    className={`px-2.5 py-1 rounded-lg text-[11px] font-black transition-colors cursor-pointer ${
+                      historyViewMode === 'flat_table'
+                        ? 'bg-rose-600 text-white'
+                        : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    جدول کامل
+                  </button>
+                </div>
+                {historyViewMode === 'daily_tree' && dailyHistoryGroups.length > 0 && (
+                  <>
+                    <ErpButton variant="secondary" size="sm" onClick={expandAllHistoryDays}>
+                      باز کردن همه روزها
+                    </ErpButton>
+                    <ErpButton variant="secondary" size="sm" onClick={collapseAllHistoryDays}>
+                      بستن همه
+                    </ErpButton>
+                  </>
+                )}
                 <ErpButton
                   variant="secondary"
                   size="sm"
@@ -2563,11 +2703,318 @@ function EndOfDaySurplusWasteTabInner({
             </div>
           )}
 
-          {/* Full Audit Table */}
-          <div className="rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden">
-            <div className="overflow-x-auto">
-              <table className="w-full text-xs">
-                <thead className="bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300">
+          {/* Daily Expandable Tree View (1 Row Per Day -> Expandable Surplus & Returns/Waste Tree) */}
+          {historyViewMode === 'daily_tree' ? (
+            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden bg-white dark:bg-slate-900">
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs">
+                  <thead className="bg-slate-50 dark:bg-slate-800/70 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300">
+                    <tr>
+                      <th className="py-3 px-3 text-right">تاریخ روز و دپارتمان‌ها</th>
+                      <th className="py-3 px-3 text-center">اقلام روز</th>
+                      <th className="py-3 px-3 text-center">سرجمع مقدار مازاد ثبت‌شده</th>
+                      <th className="py-3 px-3 text-center">سرجمع مقدار برگشتی / ضایعات تأییدشده</th>
+                      <th className="py-3 px-3 text-center">مبلغ برگشتی / ضایعات روز (ریال)</th>
+                      <th className="py-3 px-3 text-center">ارزش کل مازاد روز (ریال)</th>
+                      <th className="py-3 px-3 text-right">کاربران</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {dailyHistoryGroups.length === 0 ? (
+                      <tr>
+                        <td colSpan={7} className="py-10 text-center text-slate-400 font-bold">
+                          رکوردی مطابق با فیلترهای انتخاب‌شده یافت نشد.
+                        </td>
+                      </tr>
+                    ) : (
+                      dailyHistoryGroups.map((day) => {
+                        const isExpanded =
+                          Boolean(historySearch.trim()) || expandedHistoryDays.has(day.dateKey);
+                        const renderTreeItemRow = (rec: EndOfDaySurplusRecord) => {
+                          const statusMeta = getStatusMeta(rec.status);
+                          const bcMeta = getBarcodeTypeMeta(rec.barcodeType);
+                          const cogs = computeRecordCogsRial(rec);
+                          const isPending = rec.status === 'pending_approval';
+                          const canEditOrDelete = isPending || canManageApproved;
+                          const hasBreakdown =
+                            Array.isArray(rec.packBreakdown) && rec.packBreakdown.length > 0;
+                          return (
+                            <div
+                              key={rec.id}
+                              className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs hover:bg-slate-50 dark:hover:bg-slate-900/70"
+                            >
+                              <div className="flex flex-wrap items-center gap-2 min-w-0">
+                                <span className="font-black text-slate-900 dark:text-white">
+                                  {rec.productName}
+                                </span>
+                                <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[10px] font-bold text-slate-600 dark:text-slate-300">
+                                  {rec.departmentName}
+                                </span>
+                                <span className="text-[10px] text-slate-400">{bcMeta.label}</span>
+                                {hasBreakdown && (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setViewingBreakdownRecord(rec);
+                                    }}
+                                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-sky-50 dark:bg-sky-500/15 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-500/30 text-[10px] font-black cursor-pointer"
+                                  >
+                                    <Boxes className="w-3 h-3" />
+                                    <span>تفکیک بسته‌ها</span>
+                                  </button>
+                                )}
+                                <span
+                                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-black ${statusMeta.badgeClass}`}
+                                >
+                                  {rec.status === 'approved' && <Lock className="w-2.5 h-2.5" />}
+                                  {statusMeta.label}
+                                </span>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-3">
+                                <div className="text-[11px] text-slate-600 dark:text-slate-300 tabular-nums">
+                                  ثبت:{' '}
+                                  <strong>
+                                    {toPersianDigits(formatWithCommas(rec.recordedQty))} {rec.unit}
+                                  </strong>
+                                  {rec.status === 'approved' && (
+                                    <span className="mr-2 text-rose-700 dark:text-rose-300 font-black">
+                                      نهایی:{' '}
+                                      {toPersianDigits(
+                                        formatWithCommas(rec.approvedQty ?? rec.recordedQty)
+                                      )}{' '}
+                                      {rec.unit}
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="font-mono tabular-nums font-black text-emerald-700 dark:text-emerald-300 text-[11px]">
+                                  {cogs.amountRial > 0
+                                    ? `${toPersianDigits(formatWithCommas(cogs.amountRial))} ریال`
+                                    : 'بدون بهای تمام‌شده'}
+                                </div>
+                                <div className="flex items-center gap-1">
+                                  {!isPending && canManageApproved && (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setRevertingRecord(rec);
+                                      }}
+                                      title="برگشت از تأیید"
+                                      className="p-1 rounded-lg text-amber-600 hover:bg-amber-50 dark:hover:bg-amber-950/40 cursor-pointer"
+                                    >
+                                      <RotateCcw className="w-3.5 h-3.5" />
+                                    </button>
+                                  )}
+                                  {canEditOrDelete && (
+                                    <>
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          openEditRecordModal(rec);
+                                        }}
+                                        title="ویرایش"
+                                        className="p-1 rounded-lg text-slate-500 hover:text-sky-600 hover:bg-sky-50 dark:hover:bg-sky-950/40 cursor-pointer"
+                                      >
+                                        <Edit3 className="w-3.5 h-3.5" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          setDeletingRecord(rec);
+                                        }}
+                                        title="حذف"
+                                        className="p-1 rounded-lg text-slate-500 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 cursor-pointer"
+                                      >
+                                        <Trash2 className="w-3.5 h-3.5" />
+                                      </button>
+                                    </>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        };
+
+                        return (
+                          <React.Fragment key={day.dateKey}>
+                            <tr
+                              onClick={() => toggleHistoryDay(day.dateKey)}
+                              className="cursor-pointer hover:bg-slate-50/90 dark:hover:bg-slate-800/50 transition-colors"
+                            >
+                              <td className="py-3 px-3">
+                                <div className="flex items-center gap-2">
+                                  {isExpanded ? (
+                                    <ChevronDown className="w-4 h-4 text-rose-600 shrink-0" />
+                                  ) : (
+                                    <ChevronLeft className="w-4 h-4 text-slate-400 shrink-0" />
+                                  )}
+                                  <div>
+                                    <div className="font-black text-slate-900 dark:text-white font-mono tabular-nums flex items-center gap-2">
+                                      <span>{toPersianDigits(day.dateKey)}</span>
+                                      <span className="text-[10px] font-sans font-bold px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
+                                        {toPersianDigits(day.departments.length)} دپارتمان
+                                      </span>
+                                    </div>
+                                    <div className="text-[10.5px] text-slate-500 dark:text-slate-400 truncate max-w-[260px]">
+                                      {day.departments.join('، ')}
+                                    </div>
+                                  </div>
+                                </div>
+                              </td>
+                              <td className="py-3 px-3 text-center whitespace-nowrap">
+                                <div className="flex flex-wrap items-center justify-center gap-1">
+                                  {day.approvedRecords.length > 0 && (
+                                    <span className="px-1.5 py-0.5 rounded-md text-[10px] font-black bg-rose-50 dark:bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-500/30">
+                                      {toPersianDigits(day.approvedRecords.length)} برگشتی/ضایعات
+                                    </span>
+                                  )}
+                                  {day.pendingRecords.length > 0 && (
+                                    <span className="px-1.5 py-0.5 rounded-md text-[10px] font-black bg-amber-50 dark:bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-500/30">
+                                      {toPersianDigits(day.pendingRecords.length)} مازاد در انتظار
+                                    </span>
+                                  )}
+                                  {day.rejectedRecords.length > 0 && (
+                                    <span className="px-1.5 py-0.5 rounded-md text-[10px] font-bold bg-slate-100 dark:bg-slate-800 text-slate-500">
+                                      {toPersianDigits(day.rejectedRecords.length)} ردشده
+                                    </span>
+                                  )}
+                                </div>
+                              </td>
+                              <td className="py-3 px-3 text-center">
+                                <div className="flex flex-wrap justify-center gap-1">
+                                  {(Object.entries(day.recordedQtyByUnit) as [string, number][]).map(
+                                    ([u, q]) => (
+                                      <span
+                                        key={u}
+                                        className="px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-[11px] font-bold text-slate-700 dark:text-slate-200 tabular-nums"
+                                      >
+                                        {toPersianDigits(formatWithCommas(q))} {u}
+                                      </span>
+                                    )
+                                  )}
+                                </div>
+                              </td>
+                              <td className="py-3 px-3 text-center">
+                                {Object.keys(day.approvedQtyByUnit).length > 0 ? (
+                                  <div className="flex flex-wrap justify-center gap-1">
+                                    {(
+                                      Object.entries(day.approvedQtyByUnit) as [string, number][]
+                                    ).map(([u, q]) => (
+                                      <span
+                                        key={u}
+                                        className="px-2 py-0.5 rounded-md bg-rose-50 dark:bg-rose-500/15 border border-rose-200 dark:border-rose-500/30 text-[11px] font-black text-rose-700 dark:text-rose-300 tabular-nums"
+                                      >
+                                        {toPersianDigits(formatWithCommas(q))} {u}
+                                      </span>
+                                    ))}
+                                  </div>
+                                ) : (
+                                  <span className="text-slate-400">—</span>
+                                )}
+                              </td>
+                              <td className="py-3 px-3 text-center whitespace-nowrap">
+                                <div className="font-mono font-black text-rose-700 dark:text-rose-300 tabular-nums">
+                                  {toPersianDigits(formatWithCommas(day.approvedWasteCogsRial))}
+                                </div>
+                                {day.missingCogsCount > 0 && (
+                                  <div className="text-[10px] text-amber-600 dark:text-amber-400">
+                                    {toPersianDigits(day.missingCogsCount)} قلم بدون قیمت
+                                  </div>
+                                )}
+                              </td>
+                              <td className="py-3 px-3 text-center whitespace-nowrap font-mono font-bold text-emerald-700 dark:text-emerald-300 tabular-nums">
+                                {toPersianDigits(formatWithCommas(day.recordedCogsRial))}
+                              </td>
+                              <td className="py-3 px-3 text-[11px] text-slate-600 dark:text-slate-300">
+                                <div className="truncate max-w-[160px]">
+                                  ثبت: <strong>{day.recorders.join('، ') || '—'}</strong>
+                                </div>
+                                {day.approvers.length > 0 && (
+                                  <div className="truncate max-w-[160px] text-emerald-700 dark:text-emerald-400">
+                                    تأیید: <strong>{day.approvers.join('، ')}</strong>
+                                  </div>
+                                )}
+                              </td>
+                            </tr>
+
+                            {isExpanded && (
+                              <tr className="bg-slate-50/70 dark:bg-slate-950/60">
+                                <td colSpan={7} className="p-3 pr-8">
+                                  <div className="space-y-2.5 border-r-2 border-rose-300 dark:border-rose-700/70 pr-3">
+                                    {/* Branch 1: Approved Returned / Waste Items */}
+                                    {day.approvedRecords.length > 0 && (
+                                      <div className="rounded-xl border border-rose-200/80 dark:border-rose-800/60 overflow-hidden bg-white dark:bg-slate-900">
+                                        <div className="px-3 py-2 bg-rose-50/70 dark:bg-rose-950/30 flex flex-wrap items-center justify-between gap-2 border-b border-rose-100 dark:border-rose-900/50">
+                                          <div className="flex items-center gap-2 text-xs font-black text-rose-800 dark:text-rose-200">
+                                            <span className="px-1.5 py-0.5 rounded bg-rose-600/15 border border-rose-500/30 text-[10px]">
+                                              برگشتی / ضایعات تأییدشده
+                                            </span>
+                                            <span>
+                                              ({toPersianDigits(day.approvedRecords.length)} قلم)
+                                            </span>
+                                          </div>
+                                          <span className="text-xs font-mono font-black text-rose-700 dark:text-rose-300 tabular-nums">
+                                            جمع روز: {toPersianDigits(formatWithCommas(day.approvedWasteCogsRial))} ریال
+                                          </span>
+                                        </div>
+                                        <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                                          {day.approvedRecords.map(renderTreeItemRow)}
+                                        </div>
+                                      </div>
+                                    )}
+
+                                    {/* Branch 2: Pending Surplus Items */}
+                                    {day.pendingRecords.length > 0 && (
+                                      <div className="rounded-xl border border-amber-200/80 dark:border-amber-800/60 overflow-hidden bg-white dark:bg-slate-900">
+                                        <div className="px-3 py-2 bg-amber-50/70 dark:bg-amber-950/30 flex flex-wrap items-center justify-between gap-2 border-b border-amber-100 dark:border-amber-900/50">
+                                          <div className="flex items-center gap-2 text-xs font-black text-amber-800 dark:text-amber-200">
+                                            <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-[10px]">
+                                              مازاد کالاها (در انتظار تأیید سرپرست)
+                                            </span>
+                                            <span>
+                                              ({toPersianDigits(day.pendingRecords.length)} قلم)
+                                            </span>
+                                          </div>
+                                        </div>
+                                        <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                                          {day.pendingRecords.map(renderTreeItemRow)}
+                                        </div>
+                                      </div>
+                                    )}
+
+                                    {/* Branch 3: Rejected Items */}
+                                    {day.rejectedRecords.length > 0 && (
+                                      <div className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden bg-white dark:bg-slate-900">
+                                        <div className="px-3 py-2 bg-slate-100/80 dark:bg-slate-800/60 flex items-center gap-2 text-xs font-bold text-slate-600 dark:text-slate-300 border-b border-slate-200 dark:border-slate-800">
+                                          <span>اقلام ردشده</span>
+                                          <span>({toPersianDigits(day.rejectedRecords.length)} قلم)</span>
+                                        </div>
+                                        <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                                          {day.rejectedRecords.map(renderTreeItemRow)}
+                                        </div>
+                                      </div>
+                                    )}
+                                  </div>
+                                </td>
+                              </tr>
+                            )}
+                          </React.Fragment>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          ) : (
+            /* Full Flat Audit Table */
+            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden">
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs">
+                  <thead className="bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300">
                   <tr>
                     <th className="py-3 px-3 text-right">تاریخ تولید</th>
                     <th className="py-3 px-3 text-right">محصول و دپارتمان</th>
@@ -2713,6 +3160,7 @@ function EndOfDaySurplusWasteTabInner({
               </table>
             </div>
           </div>
+          )}
         </div>
       )}
 

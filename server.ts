@@ -82,6 +82,7 @@ import { mountSepidarPosRoutes } from './src/server/sepidarPosRoutes.ts';
 import { mountSamanRoutes } from './src/server/samanRoutes.ts';
 import { mountAccountingRoutes } from './src/server/accountingRoutes.ts';
 import { mountErpOperationsRoutes } from './src/server/erpOperationsRoutes.ts';
+import { mountErpSuiteRoutes } from './src/server/erpSuiteRoutes.ts';
 import { reconcileOnlineStoreCustomersInErp } from './src/server/onlineStoreRepo.ts';
 
 interface AuthenticatedRequest extends Request {
@@ -1433,6 +1434,14 @@ async function startServer() {
 
   // 4i. ERP Operations Core (VAT Rules, Unified Inventory Ledger, Waste/Surplus, Fast POS, Payroll Settlements, Reconciliation)
   mountErpOperationsRoutes(app, {
+    requireAuth,
+    requireAdmin,
+    requireBranchAccess,
+    extractBranchId,
+  });
+
+  // 4j. ERP Full Operations Suite (Purchase Invoices/Receipts, Doc Numbering, FIFO/Kardex, Production Execution, Counterparty Subledgers)
+  mountErpSuiteRoutes(app, {
     requireAuth,
     requireAdmin,
     requireBranchAccess,

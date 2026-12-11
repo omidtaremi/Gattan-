@@ -2069,6 +2069,11 @@ export async function createOrUpdateJournalVoucher(
       'اسناد قطعی، در انتظار تأیید یا برگشتی قابل ویرایش مستقیم نیستند؛ برای اصلاح از سند برگشتی/اصلاحی استفاده کنید.'
     );
   }
+  if (prev && (prev.sourceSystem !== 'erp' || Boolean(prev.sourceKey))) {
+    throw new Error(
+      'اسناد صادرشده توسط زیرسیستم‌های عملیاتی (فروش، خرید، انبار، خزانه، حقوق، تولید) در بخش حسابداری قابل ویرایش مستقیم نیستند؛ اصلاح فقط از زیرسیستم مبدا یا از طریق صدور سند برگشتی مجاز است.'
+    );
+  }
 
   // Idempotency guard for source_key
   if (payload.sourceKey) {
@@ -2521,6 +2526,120 @@ export async function voidUnpostedVoucher(
     details: { voucherNo: v.voucherNo, reason: cleanReason },
   });
   return (await getJournalVoucherById(branchId, periodId, voucherId))!;
+}
+
+/**
+ * Criterion #11: Non-finalized manual drafts (`draft` or `rejected` with `sourceSystem === 'erp_manual'`)
+ * may be physically deleted without reusing sequence numbers. Posted/reversed/subsystem vouchers are strictly blocked.
+ */
+export async function deleteDraftVoucher(
+  branchId: string,
+  periodId: string,
+  voucherId: string,
+  reason: string,
+  actor: AuthUserLike
+): Promise<{ deletedId: string; voucherNo: number }> {
+  const cleanReason = clampStr(reason || 'حذف پیش‌نویس سند غیرقطعی', 400);
+  const v = await getJournalVoucherById(branchId, periodId, voucherId);
+  if (!v) throw new Error('سند حسابداری یافت نشد.');
+  if (v.status === 'posted' || v.status === 'reversed') {
+    throw new Error('سند قطعی هرگز قابل حذف فیزیکی نیست؛ برای اصلاح باید «سند برگشتی» صادر کنید.');
+  }
+  if (!['draft', 'rejected'].includes(v.status)) {
+    throw new Error('فقط اسناد غیرقطعی در وضعیت پیش‌نویس یا برگشت‌خورده قابل حذف هستند.');
+  }
+  if (v.sourceSystem !== 'erp' || Boolean(v.sourceKey)) {
+    throw new Error(
+      'سند صادرشده از زیرسیستم‌های عملیاتی قابل حذف در حسابداری نیست؛ لطفاً سند مبدا را در زیرسیستم مربوطه اصلاح یا ابطال کنید.'
+    );
+  }
+
+  const { pg, pool } = await getBranchAccountingPool(branchId);
+  if (!pg || !pool) {
+    const idx = localStore.vouchers.findIndex((x) => x.id === voucherId && x.branchId === branchId);
+    if (idx >= 0) localStore.vouchers.splice(idx, 1);
+  } else {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(`DELETE FROM acc_journal_lines WHERE voucher_id = $1`, [voucherId]);
+      await client.query(
+        `DELETE FROM acc_journal_vouchers WHERE id = $1 AND branch_id = $2 AND period_id = $3 AND status IN ('draft', 'rejected')`,
+        [voucherId, branchId, periodId]
+      );
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  await logAccountingAudit({
+    branchId,
+    periodId,
+    entityType: 'journal_voucher',
+    entityId: voucherId,
+    action: 'delete_draft_voucher',
+    actor,
+    details: { voucherNo: v.voucherNo, status: v.status, reason: cleanReason, totalDebit: v.totalDebit },
+  });
+
+  return { deletedId: voucherId, voucherNo: v.voucherNo };
+}
+
+/**
+ * Bulk voucher operations with independent per-voucher execution and per-row success/error reporting.
+ */
+export async function bulkProcessJournalVouchers(
+  branchId: string,
+  periodId: string,
+  ids: string[],
+  action: 'submit' | 'approve' | 'delete',
+  actor: AuthUserLike,
+  reason?: string
+): Promise<{
+  action: string;
+  totalRequested: number;
+  succeeded: number;
+  failed: number;
+  results: Array<{ id: string; docNo?: string; ok: boolean; error?: string }>;
+}> {
+  const uniqueIds = Array.from(new Set((ids || []).map((x) => String(x || '').trim()).filter(Boolean)));
+  const results: Array<{ id: string; docNo?: string; ok: boolean; error?: string }> = [];
+
+  for (const id of uniqueIds) {
+    const v = await getJournalVoucherById(branchId, periodId, id);
+    const docNo = v ? `#${v.voucherNo}` : id;
+    try {
+      if (!v) throw new Error('سند یافت نشد.');
+      if (action === 'submit') {
+        await submitVoucherForApproval(branchId, periodId, id, actor);
+      } else if (action === 'approve') {
+        if (v.status === 'draft') {
+          await submitVoucherForApproval(branchId, periodId, id, actor);
+        }
+        await approveAndPostVoucher(branchId, periodId, id, actor);
+      } else if (action === 'delete') {
+        await deleteDraftVoucher(branchId, periodId, id, reason || 'حذف گروهی پیش‌نویس‌های غیرقطعی', actor);
+      } else {
+        throw new Error('عملیات گروهی نامعتبر است.');
+      }
+      results.push({ id, docNo, ok: true });
+    } catch (err: any) {
+      results.push({ id, docNo, ok: false, error: err?.message || 'خطا در اجرای عملیات روی سند' });
+    }
+  }
+
+  const succeeded = results.filter((r) => r.ok).length;
+  return {
+    action,
+    totalRequested: uniqueIds.length,
+    succeeded,
+    failed: results.length - succeeded,
+    results,
+  };
 }
 
 export async function reversePostedVoucher(

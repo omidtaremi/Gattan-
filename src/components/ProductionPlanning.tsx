@@ -5,7 +5,7 @@ import {
   Layers, Info, AlertTriangle, CheckCircle, RefreshCcw, HelpCircle, 
   Play, Calendar, HelpCircle as HelpIcon, Flame, Thermometer, Wind,
   Sliders, Shuffle, Sparkles, Printer, FileSpreadsheet, ChevronDown, Check, X, Search,
-  ClipboardList, ScanBarcode
+  ClipboardList, ScanBarcode, Factory
 } from 'lucide-react';
 import { AppDatabase, Product, ProductionOven, ProductionTray, ProductTrayAssignment, ProductionPlanningSettings, ProductionPlanningOrder, ProductionRackDefinition, User } from '../types';
 import { toPersianDigits, formatWithCommas, getTodayJalali, printElement, getDefaultYearMonthFromPeriod } from '../utils/persianUtils';
@@ -24,6 +24,8 @@ import CopyFromPeriodModal from './ui/CopyFromPeriodModal';
 import { CopySectionKey } from '../utils/periodCopyEngine';
 import DailyDepartmentOrdersTab from './DailyDepartmentOrdersTab';
 import EndOfDaySurplusWasteTab from './EndOfDaySurplusWasteTab';
+import { ProductionExecutionPanel } from './erp/ProductionExecutionPanel';
+import { canApproveAccountingVouchers } from '../shared/rbac';
 
 interface ProductionPlanningProps {
   db: AppDatabase;
@@ -44,7 +46,7 @@ export default function ProductionPlanning({
   activeBranchId = '',
   activeBranchName = '',
 }: ProductionPlanningProps) {
-  const [activeTab, setActiveTab] = useState<'daily_orders' | 'eod_surplus' | 'planning' | 'settings' | 'optimization'>('daily_orders');
+  const [activeTab, setActiveTab] = useState<'daily_orders' | 'execution' | 'eod_surplus' | 'planning' | 'settings' | 'optimization'>('daily_orders');
   const [copySection, setCopySection] = useState<CopySectionKey | null>(null);
   const activePeriodObj = useMemo(() => db.periods.find(p => p.id === activePeriodId), [db.periods, activePeriodId]);
   const activeDailyOrdersCount = useMemo(
@@ -2370,7 +2372,8 @@ export default function ProductionPlanning({
           activeId={activeTab}
           onChange={(id) => setActiveTab(id as typeof activeTab)}
           tabs={[
-            { id: 'daily_orders', label: 'سفارش روزانه', icon: <ClipboardList className="h-4 w-4" />, count: activeDailyOrdersCount },
+            { id: 'daily_orders', label: 'سفارش روزانه (برنامه‌ریزی)', icon: <ClipboardList className="h-4 w-4" />, count: activeDailyOrdersCount },
+            { id: 'execution', label: 'ثبت تولید واقعی و سفارش تولید', icon: <Factory className="h-4 w-4" /> },
             { id: 'eod_surplus', label: 'مازاد پایان روز و ضایعات برگشتی', icon: <ScanBarcode className="h-4 w-4" />, count: pendingSurplusCount },
             { id: 'planning', label: 'برنامه‌ریزی و تایم‌لاین', count: orders.length },
             { id: 'optimization', label: 'بهینه‌سازی تولید', icon: <Sparkles className="h-4 w-4" /> },
@@ -2388,6 +2391,13 @@ export default function ProductionPlanning({
           currentUserName={currentUserName}
           activeBranchName={activeBranchName}
           onOpenCopyFromPeriod={() => setCopySection('dailyDepartmentOrders')}
+        />
+      ) : activeTab === 'execution' ? (
+        <ProductionExecutionPanel
+          db={db}
+          activeBranchId={activeBranchId || 'main'}
+          activePeriodId={activePeriodId}
+          canApprove={currentUser ? canApproveAccountingVouchers(currentUser) : true}
         />
       ) : activeTab === 'eod_surplus' ? (
         <EndOfDaySurplusWasteTab

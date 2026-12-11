@@ -2,10 +2,12 @@
  * @license
  * SPDX-License-Identifier: Apache-2.0
  *
- * Unified Inventory Ledger, 5-Way Waste/Surplus & COGS GL Panel + Saman Reference CoA Browser.
+ * Unified Inventory Ledger, Kardex, FIFO Layers, Unit-Aware Stock Count,
+ * 5-Way Daily Expandable Waste/Surplus Tree & COGS/Production GL Settings Panel.
+ * (Phase 9: Saman Reference CoA tab is completely removed from daily ERP Accounting.)
  */
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Boxes,
   RefreshCw,
@@ -14,81 +16,122 @@ import {
   ClipboardCheck,
   Trash2,
   CheckCircle2,
-  AlertTriangle,
-  Database,
   Save,
-  Search,
+  Layers,
+  ChevronDown,
+  ChevronLeft,
+  Download,
+  Printer,
+  RotateCcw,
 } from 'lucide-react';
 import type { AppDatabase } from '../../types';
 import type { AccAccount } from '../../shared/accounting';
 import {
   INVENTORY_MOVEMENT_LABELS_FA,
   WASTE_SURPLUS_CATEGORY_LABELS_FA,
-  type AccInventoryMovement,
   type AccInventorySettings,
   type AccWasteSurplusEntry,
   type InventoryBalanceRow,
   type InventoryMovementType,
-  type SamanCoaReferenceEntry,
   type WasteSurplusCategory,
 } from '../../shared/erpOperations';
+import {
+  PRODUCTION_GL_MODE_LABELS_FA,
+  type AccInventoryFifoLayer,
+  type DailyWasteSurplusDayRow,
+  type InventoryKardexRow,
+} from '../../shared/erpSuite';
+
+type ProductionGlPostingMode = keyof typeof PRODUCTION_GL_MODE_LABELS_FA;
 import {
   approveWasteSurplusApi,
   createWasteSurplusApi,
   fetchInventoryBalances,
-  fetchInventoryMovements,
   fetchInventorySettings,
-  fetchSamanCoaReference,
   fetchWasteSurplusData,
   postInventoryMovementApi,
-  postStockCountAdjustApi,
   postWarehouseTransferApi,
   saveInventorySettingsApi,
 } from '../../services/erpOperationsService';
-import { formatWithCommas, getTodayJalali, toPersianDigits } from '../../utils/persianUtils';
+import {
+  bulkInventoryMovementsApi,
+  fetchDailyWasteSurplusTree,
+  fetchFifoLayers,
+  fetchInventoryKardex,
+  postUnitStockCountApi,
+  recalculateFifoApi,
+} from '../../services/erpSuiteService';
+import {
+  downloadCSV,
+  formatWithCommas,
+  getTodayJalali,
+  printElement,
+  toPersianDigits,
+} from '../../utils/persianUtils';
 import ShamsiDatePicker from '../ShamsiDatePicker';
 import { ErpButton, KpiStrip } from '../ui/UnifiedErpUi';
 import { useErpFeedback } from '../ui/ToastContext';
 
 interface Props {
   db: AppDatabase;
-  accounts: AccAccount[];
+  accounts?: AccAccount[];
   activeBranchId: string;
   activePeriodId: string;
   canApprove: boolean;
+  mode?: 'full' | 'operations' | 'accounting';
   onChanged?: () => void;
 }
 
-type SubTab = 'balances' | 'movements' | 'waste' | 'settings' | 'saman_coa';
+type SubTab = 'balances' | 'inbound' | 'outbound' | 'movements' | 'fifo_layers' | 'waste' | 'settings';
 
 export const InventoryWasteCogsPanel: React.FC<Props> = ({
   db,
-  accounts,
+  accounts = [],
   activeBranchId,
   activePeriodId,
   canApprove,
+  mode = 'full',
   onChanged,
 }) => {
   const feedback = useErpFeedback();
-  const [subTab, setSubTab] = useState<SubTab>('balances');
+  const [subTab, setSubTab] = useState<SubTab>(mode === 'accounting' ? 'fifo_layers' : 'balances');
   const [loading, setLoading] = useState(false);
+  const [busy, setBusy] = useState(false);
 
   const [invSettings, setInvSettings] = useState<AccInventorySettings | null>(null);
   const [balances, setBalances] = useState<InventoryBalanceRow[]>([]);
   const [totalInvValue, setTotalInvValue] = useState(0);
   const [negativeCount, setNegativeCount] = useState(0);
-  const [movements, setMovements] = useState<AccInventoryMovement[]>([]);
+
+  // Full Kardex & filters (Phase 3)
+  const [kardexRows, setKardexRows] = useState<InventoryKardexRow[]>([]);
+  const [kardexWhFilter, setKardexWhFilter] = useState('');
+  const [kardexTypeFilter, setKardexTypeFilter] = useState('');
+  const [kardexDocSearch, setKardexDocSearch] = useState('');
+  const [kardexDateFrom, setKardexDateFrom] = useState('');
+  const [kardexDateTo, setKardexDateTo] = useState('');
+  const [selectedMovIds, setSelectedMovIds] = useState<Set<string>>(new Set());
+  const [bulkMovReport, setBulkMovReport] = useState<{
+    succeeded: number;
+    failed: number;
+    results: Array<{ id: string; ok: boolean; error?: string }>;
+  } | null>(null);
+
+  // FIFO Layers (Phase 5)
+  const [fifoLayers, setFifoLayers] = useState<AccInventoryFifoLayer[]>([]);
+  const [fifoShowExhausted, setFifoShowExhausted] = useState(false);
+  const [fifoRecalcItemId, setFifoRecalcItemId] = useState('');
+  const [fifoRecalcReason, setFifoRecalcReason] = useState('');
+
+  // Waste / Surplus + Daily Expandable Tree (Phase 7)
   const [wasteEntries, setWasteEntries] = useState<AccWasteSurplusEntry[]>([]);
   const [wasteRecon, setWasteRecon] = useState<any>(null);
-
-  // Saman Reference CoA paginated state
-  const [samanCoa, setSamanCoa] = useState<SamanCoaReferenceEntry[]>([]);
-  const [samanCoaTotal, setSamanCoaTotal] = useState(0);
-  const [samanCoaPage, setSamanCoaPage] = useState(1);
-  const [samanCoaTable, setSamanCoaTable] = useState('');
-  const [samanCoaGorooh, setSamanCoaGorooh] = useState('');
-  const [samanCoaGoroohList, setSamanCoaGoroohList] = useState<string[]>([]);
-  const [samanCoaSearch, setSamanCoaSearch] = useState('');
+  const [dailyTree, setDailyTree] = useState<DailyWasteSurplusDayRow[]>([]);
+  const [expandedDays, setExpandedDays] = useState<Set<string>>(new Set());
+  const [treeDateFrom, setTreeDateFrom] = useState('');
+  const [treeDateTo, setTreeDateTo] = useState('');
+  const [treeCategoryFilter, setTreeCategoryFilter] = useState('');
+  const [treeOnlyApproved, setTreeOnlyApproved] = useState(false);
 
   // New movement form
   const [movType, setMovType] = useState<InventoryMovementType>('opening_balance');
@@ -102,10 +145,13 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
   const [movReason, setMovReason] = useState('');
   const [movPostGl, setMovPostGl] = useState(true);
 
-  // Stock count adjustment quick form
+  // Unit-aware Stock Count adjustment form (Phase 3)
   const [scItemId, setScItemId] = useState('');
   const [scSystemQty, setScSystemQty] = useState('0');
   const [scCountedQty, setScCountedQty] = useState('0');
+  const [scUnitMode, setScUnitMode] = useState<'main' | 'purchase'>('main');
+  const [scConversionFactor, setScConversionFactor] = useState('1');
+  const [scPurchaseUnitName, setScPurchaseUnitName] = useState('کارتن');
   const [scReason, setScReason] = useState('');
 
   // Waste / Surplus form
@@ -126,69 +172,97 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
-      const [setRes, balRes, movRes, wsRes] = await Promise.all([
+      const [setRes, balRes, kardexRes, wsRes, treeRes, fifoRes] = await Promise.all([
         fetchInventorySettings(activePeriodId, activeBranchId),
         fetchInventoryBalances(activePeriodId, activeBranchId),
-        fetchInventoryMovements(activePeriodId, activeBranchId, { limit: 150 }),
+        fetchInventoryKardex(
+          activePeriodId,
+          {
+            warehouseId: kardexWhFilter || undefined,
+            movementType: (kardexTypeFilter || undefined) as InventoryMovementType | undefined,
+            dateFrom: kardexDateFrom || undefined,
+            dateTo: kardexDateTo || undefined,
+            docNo: kardexDocSearch || undefined,
+          },
+          activeBranchId
+        ),
         fetchWasteSurplusData(activePeriodId, activeBranchId),
+        fetchDailyWasteSurplusTree(
+          activePeriodId,
+          {
+            dateFrom: treeDateFrom || undefined,
+            dateTo: treeDateTo || undefined,
+            category: (treeCategoryFilter || undefined) as WasteSurplusCategory | undefined,
+            status: treeOnlyApproved ? 'approved' : undefined,
+          },
+          activeBranchId
+        ),
+        fetchFifoLayers(activePeriodId, { onlyOpen: !fifoShowExhausted }, activeBranchId),
       ]);
       setInvSettings(setRes.settings);
       setBalances(balRes.rows);
       setTotalInvValue(balRes.totalInventoryValueRial);
       setNegativeCount(balRes.negativeCount);
-      setMovements(movRes.movements);
+      setKardexRows(kardexRes.rows || []);
       setWasteEntries(wsRes.entries);
       setWasteRecon(wsRes.reconciliation);
+      setDailyTree(treeRes.report?.days || []);
+      setFifoLayers(fifoRes.layers || []);
     } catch (err: any) {
       feedback.error(err?.message || 'خطا در بارگذاری دفترکل یکپارچه انبار و ضایعات');
     } finally {
       setLoading(false);
     }
-  }, [activeBranchId, activePeriodId, feedback]);
-
-  const loadSamanCoa = useCallback(async () => {
-    try {
-      const res = await fetchSamanCoaReference(
-        {
-          sourceTable: samanCoaTable || undefined,
-          goroohCode: samanCoaGorooh || undefined,
-          search: samanCoaSearch || undefined,
-          page: samanCoaPage,
-          pageSize: 30,
-        },
-        activeBranchId
-      );
-      setSamanCoa(res.items);
-      setSamanCoaTotal(res.total);
-      setSamanCoaGoroohList(res.goroohList);
-    } catch {
-      // Optional view
-    }
-  }, [activeBranchId, samanCoaGorooh, samanCoaPage, samanCoaSearch, samanCoaTable]);
+  }, [
+    activeBranchId,
+    activePeriodId,
+    feedback,
+    fifoShowExhausted,
+    kardexDateFrom,
+    kardexDateTo,
+    kardexDocSearch,
+    kardexTypeFilter,
+    kardexWhFilter,
+    treeCategoryFilter,
+    treeDateFrom,
+    treeDateTo,
+    treeOnlyApproved,
+  ]);
 
   useEffect(() => {
     void loadData();
   }, [loadData]);
 
-  useEffect(() => {
-    if (subTab === 'saman_coa') void loadSamanCoa();
-  }, [subTab, loadSamanCoa]);
+  const catalogOptions = useMemo(
+    () =>
+      movItemKind === 'product'
+        ? (db.products || []).map((p) => ({
+            id: p.id,
+            code: p.code || p.id,
+            name: p.name,
+            unit: p.unit || 'عدد',
+            purchaseUnit: (p as any).purchaseUnit || 'کارتن',
+            packFactor: Number((p as any).packWeight || (p as any).conversionFactor || 1) || 1,
+            cost: p.cogsPrice || p.purchaseCost || 0,
+          }))
+        : (db.items || []).map((i) => ({
+            id: i.id,
+            code: i.code || i.id,
+            name: i.name,
+            unit: i.unit || 'کیلو',
+            purchaseUnit: i.purchaseUnit || 'کیسه',
+            packFactor: Number(i.packWeight || i.conversionFactor || 1) || 1,
+            cost: i.unitPrice || 0,
+          })),
+    [db.items, db.products, movItemKind]
+  );
 
-  const catalogOptions = movItemKind === 'product'
-    ? (db.products || []).map((p) => ({
-        id: p.id,
-        code: p.code || p.id,
-        name: p.name,
-        unit: p.unit || 'عدد',
-        cost: p.cogsPrice || p.purchaseCost || 0,
-      }))
-    : (db.items || []).map((i) => ({
-        id: i.id,
-        code: i.code || i.id,
-        name: i.name,
-        unit: i.unit || 'کیلو',
-        cost: i.unitPrice || 0,
-      }));
+  const selectedScItem = catalogOptions.find((x) => x.id === scItemId);
+  const scConvertedMainQty = useMemo(() => {
+    const entered = Number(scCountedQty || 0);
+    const factor = scUnitMode === 'purchase' ? Math.max(0.0001, Number(scConversionFactor || 1)) : 1;
+    return Math.round(entered * factor * 10000) / 10000;
+  }, [scConversionFactor, scCountedQty, scUnitMode]);
 
   const handlePostMovement = async () => {
     const item = catalogOptions.find((x) => x.id === movItemId);
@@ -197,6 +271,7 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
       return;
     }
     const wh = warehouses.find((w) => w.id === movWarehouseId);
+    setBusy(true);
     try {
       if (movType === 'warehouse_transfer_out') {
         const toWh = warehouses.find((w) => w.id === movToWarehouseId);
@@ -249,44 +324,125 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
       onChanged?.();
     } catch (err: any) {
       feedback.error(err?.message || 'خطا در ثبت گردش انبار');
+    } finally {
+      setBusy(false);
     }
   };
 
-  const handleStockCountAdjust = async () => {
+  const handleUnitStockCountAdjust = async () => {
     const item = catalogOptions.find((x) => x.id === scItemId);
     if (!item) {
       feedback.error('کالا برای تعدیل انبارگردانی را انتخاب کنید.');
       return;
     }
+    const wh = warehouses.find((w) => w.id === movWarehouseId);
+    setBusy(true);
     try {
-      const res = await postStockCountAdjustApi(
+      const res = await postUnitStockCountApi(
         activePeriodId,
         {
-          stockCountId: `SC-${Date.now()}`,
           itemKind: movItemKind,
           itemId: item.id,
           itemCode: item.code,
           itemName: item.name,
           warehouseId: movWarehouseId,
-          systemQty: Number(scSystemQty),
-          countedQty: Number(scCountedQty),
-          unit: item.unit,
+          warehouseName: wh?.name || movWarehouseId,
+          enteredQty: Number(scCountedQty),
+          enteredUnit: scUnitMode === 'purchase' ? scPurchaseUnitName : item.unit,
+          conversionFactor: scUnitMode === 'purchase' ? Number(scConversionFactor || 1) : 1,
+          baseUnit: item.unit,
           unitCostRial: item.cost,
           effectiveDate: movDate,
           reason: scReason || 'تعدیل تاییدشده انبارگردانی',
-          isApprovedByManager: canApprove,
+          postToGl: canApprove,
         },
         activeBranchId
       );
       if (!res.movement) {
         feedback.success('اختلافی بین موجودی سیستم و شمارش وجود نداشت.');
       } else {
-        feedback.success(`تعدیل انبارگردانی ثبت شد (${res.movement.journalVoucherNo || res.movement.movementNo}).`);
+        feedback.success(
+          `تعدیل انبارگردانی ثبت شد (${res.movement.journalVoucherNo || res.movement.movementNo}) — معادل واحد اصلی: ${toPersianDigits(res.countedBaseQty)} ${item.unit}.`
+        );
       }
       await loadData();
       onChanged?.();
     } catch (err: any) {
       feedback.error(err?.message || 'خطا در ثبت تعدیل انبارگردانی');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleBulkMovementsAction = async (action: 'post_gl' | 'reverse_gl' | 'reverse') => {
+    const ids = Array.from(selectedMovIds) as string[];
+    if (ids.length === 0) return;
+    setBusy(true);
+    try {
+      const reasonText =
+        action === 'post_gl'
+          ? 'صدور دسته‌جمعی سند حسابداری گردش‌های انبار'
+          : action === 'reverse_gl'
+            ? 'برگشت دسته‌جمعی سند حسابداری گردش‌های انبار'
+            : 'برگشت دسته‌جمعی گردش‌ها و سند حسابداری از کاردکس';
+      const res = await bulkInventoryMovementsApi(
+        activePeriodId,
+        { action, movementIds: ids, reason: reasonText },
+        activeBranchId
+      );
+      setBulkMovReport({
+        succeeded: res.report.succeeded,
+        failed: res.report.failed,
+        results: res.report.results,
+      });
+      setSelectedMovIds(new Set());
+      feedback.success(
+        `عملیات دسته‌جمعی: ${toPersianDigits(res.report.succeeded)} موفق، ${toPersianDigits(res.report.failed)} خطا.`
+      );
+      await loadData();
+      onChanged?.();
+    } catch (err: any) {
+      feedback.error(err?.message || 'خطا در عملیات دسته‌جمعی گردش‌های انبار');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRecalculateFifo = async () => {
+    if (fifoRecalcReason.trim().length < 5) {
+      feedback.warning('لطفاً علت بازمحاسبه FIFO را حداقل در ۵ کاراکتر وارد کنید.');
+      return;
+    }
+    const targetLayer = fifoRecalcItemId
+      ? fifoLayers.find((l) => l.itemId === fifoRecalcItemId)
+      : fifoLayers[0];
+    const targetItemId = fifoRecalcItemId || targetLayer?.itemId;
+    if (!targetItemId) {
+      feedback.warning('کالای دارای لایه FIFO برای بازمحاسبه انتخاب یا یافت نشد.');
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await recalculateFifoApi(
+        activePeriodId,
+        {
+          itemKind: targetLayer?.itemKind || movItemKind,
+          itemId: targetItemId,
+          warehouseId: targetLayer?.warehouseId || movWarehouseId,
+          reason: fifoRecalcReason.trim(),
+        },
+        activeBranchId
+      );
+      feedback.success(
+        `بازمحاسبه FIFO تکمیل شد: ${toPersianDigits(res.rebuiltLayers)} لایه و ${toPersianDigits(res.rebuiltAllocations)} تخصیص پردازش شد (اختلاف بها: ${formatWithCommas(res.costDeltaRial)} ریال).`
+      );
+      setFifoRecalcReason('');
+      await loadData();
+      onChanged?.();
+    } catch (err: any) {
+      feedback.error(err?.message || 'خطا در بازمحاسبه لایه‌های FIFO');
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -296,6 +452,7 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
       feedback.error('لطفاً محصول را انتخاب کنید.');
       return;
     }
+    setBusy(true);
     try {
       await createWasteSurplusApi(
         activePeriodId,
@@ -321,10 +478,13 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
       await loadData();
     } catch (err: any) {
       feedback.error(err?.message || 'خطا در ثبت مازاد/ضایعات');
+    } finally {
+      setBusy(false);
     }
   };
 
   const handleApproveWaste = async (id: string) => {
+    setBusy(true);
     try {
       const res = await approveWasteSurplusApi(activePeriodId, id, activeBranchId);
       feedback.success(
@@ -336,36 +496,104 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
       onChanged?.();
     } catch (err: any) {
       feedback.error(err?.message || 'خطا در تأیید مازاد/ضایعات');
+    } finally {
+      setBusy(false);
     }
   };
 
   const handleSaveSettings = async () => {
     if (!invSettings) return;
+    setBusy(true);
     try {
       await saveInventorySettingsApi(activePeriodId, invSettings, activeBranchId);
-      feedback.success('تنظیمات ارزش‌گذاری انبار و حساب‌های بهای تمام‌شده ذخیره شد.');
+      feedback.success('تنظیمات ارزش‌گذاری انبار، FIFO/میانگین و حساب‌های تولید/COGS ذخیره شد.');
       await loadData();
     } catch (err: any) {
       feedback.error(err?.message || 'خطا در ذخیره تنظیمات انبار');
+    } finally {
+      setBusy(false);
     }
   };
+
+  const handleExportDailyTreeCsv = () => {
+    const header = [
+      'تاریخ',
+      'مازاد پایان روز (مقدار)',
+      'مازاد پایان روز (ریال)',
+      'برگشت به تولید (مقدار)',
+      'برگشت به تولید (ریال)',
+      'ضایعات کارگاهی (مقدار)',
+      'ضایعات کارگاهی (ریال)',
+      'ضایعات فروشگاهی (مقدار)',
+      'ضایعات فروشگاهی (ریال)',
+      'کسری تولید (مقدار)',
+      'کسری تولید (ریال)',
+      'جمع کل ریالی',
+    ];
+    const rows = dailyTree.map((d) => [
+      d.date,
+      d.eodSurplus.qty,
+      d.eodSurplus.valueRial,
+      d.returnToProduction.qty,
+      d.returnToProduction.valueRial,
+      d.workshopWaste.qty,
+      d.workshopWaste.valueRial,
+      d.customerReturnWaste.qty,
+      d.customerReturnWaste.valueRial,
+      d.productionShortage.qty,
+      d.productionShortage.valueRial,
+      d.totalValueRial,
+    ]);
+    downloadCSV(`daily_waste_surplus_tree_${activePeriodId}.csv`, header, rows);
+  };
+
+  const toggleDayExpand = (date: string) => {
+    setExpandedDays((prev) => {
+      const next = new Set(prev);
+      if (next.has(date)) next.delete(date);
+      else next.add(date);
+      return next;
+    });
+  };
+
+  const valuationLabel =
+    invSettings?.valuationMethod === 'fifo'
+      ? 'FIFO (اولین صادره از اولین وارده)'
+      : invSettings?.valuationMethod === 'standard_cost'
+      ? 'هزینه استاندارد'
+      : 'میانگین موزون';
 
   return (
     <div className="space-y-5 text-right" dir="rtl">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-1.5 bg-slate-950/70 p-1 rounded-xl border border-slate-800">
           {[
-            { id: 'balances', label: 'موجودی و ارزش لحظه‌ای', icon: <Boxes className="w-3.5 h-3.5" /> },
-            { id: 'movements', label: 'کاردکس، انتقال و انبارگردانی', icon: <ArrowLeftRight className="w-3.5 h-3.5" /> },
-            { id: 'waste', label: 'مازاد، برگشتی و ضایعات (۵گانه)', icon: <Trash2 className="w-3.5 h-3.5" /> },
-            { id: 'settings', label: 'روش ارزش‌گذاری و حساب‌های COGS', icon: <ClipboardCheck className="w-3.5 h-3.5" /> },
-            { id: 'saman_coa', label: 'کدینگ مرجع سامان (فقط‌خواندنی)', icon: <Database className="w-3.5 h-3.5" /> },
+            ...(mode !== 'accounting'
+              ? [
+                  { id: 'balances', label: 'موجودی و ارزش لحظه‌ای', icon: <Boxes className="w-3.5 h-3.5" /> },
+                  { id: 'inbound', label: 'مدیریت ورود کالا', icon: <Plus className="w-3.5 h-3.5 text-emerald-400" /> },
+                  { id: 'outbound', label: 'مدیریت خروج کالا', icon: <ArrowLeftRight className="w-3.5 h-3.5 text-rose-400" /> },
+                  { id: 'movements', label: 'کاردکس کامل، انتقال و تعدیل', icon: <ArrowLeftRight className="w-3.5 h-3.5" /> },
+                ]
+              : []),
+            ...(mode !== 'operations'
+              ? [
+                  { id: 'fifo_layers', label: 'لایه‌های FIFO و بازمحاسبه', icon: <Layers className="w-3.5 h-3.5" /> },
+                  { id: 'waste', label: 'گزارش درختی روزانه و مازاد/ضایعات (۵گانه)', icon: <Trash2 className="w-3.5 h-3.5" /> },
+                  { id: 'settings', label: 'تنظیمات FIFO، تطبیق دفترکل و COGS', icon: <ClipboardCheck className="w-3.5 h-3.5" /> },
+                ]
+              : []),
           ].map((t) => (
             <button
               key={t.id}
               type="button"
-              onClick={() => setSubTab(t.id as SubTab)}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors ${
+              onClick={() => {
+                setSubTab(t.id as SubTab);
+                setSelectedMovIds(new Set());
+                if (t.id === 'inbound') setMovType('purchase_receipt');
+                if (t.id === 'outbound') setMovType('internal_consumption');
+              }}
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer ${
                 subTab === t.id
                   ? 'bg-sky-600 text-white'
                   : 'text-slate-400 hover:text-white hover:bg-slate-800/60'
@@ -391,7 +619,7 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
           {
             label: 'ارزش کل موجودی انبار (دفترکل انبار)',
             value: formatWithCommas(totalInvValue),
-            sublabel: `ریال | روش: ${invSettings?.valuationMethod === 'standard_cost' ? 'هزینه استاندارد' : 'میانگین موزون'}`,
+            sublabel: `ریال | روش فعال: ${valuationLabel}`,
             tone: 'default',
           },
           {
@@ -466,7 +694,273 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
         </div>
       )}
 
-      {/* TAB 2: KARDEX + MOVEMENT ENTRY + STOCK COUNT ADJUSTMENT */}
+      {/* DEDICATED INBOUND & OUTBOUND MANAGEMENT TABLES WITH BULK GL POST / REVERSE */}
+      {(subTab === 'inbound' || subTab === 'outbound') && (() => {
+        const isInTab = subTab === 'inbound';
+        const filteredRows = [...kardexRows]
+          .reverse()
+          .filter((m) => (isInTab ? m.inQty > 0 : m.outQty > 0));
+        const allSelected =
+          filteredRows.length > 0 && filteredRows.every((r) => selectedMovIds.has(r.id));
+
+        return (
+          <div className="space-y-4 text-xs">
+            <div className="bg-slate-950/70 border border-slate-800 rounded-2xl p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h4 className="font-black text-white flex items-center gap-2">
+                  {isInTab ? (
+                    <Plus className="w-4 h-4 text-emerald-400" />
+                  ) : (
+                    <ArrowLeftRight className="w-4 h-4 text-rose-400" />
+                  )}
+                  <span>
+                    {isInTab
+                      ? 'ثبت سریع ورود کالا به انبار (رسید خرید، تولید، اول دوره، اضافی)'
+                      : 'ثبت سریع خروج کالا از انبار (مصرف داخلی، فروش، تولید، ضایعات)'}
+                  </span>
+                </h4>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5">
+                <select
+                  value={movType}
+                  onChange={(e) => setMovType(e.target.value as InventoryMovementType)}
+                  className="bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white"
+                >
+                  {isInTab ? (
+                    <>
+                      <option value="purchase_receipt">رسید خرید کالا</option>
+                      <option value="opening_balance">موجودی اول دوره</option>
+                      <option value="production_receipt">رسید محصول از تولید</option>
+                      <option value="sale_return_in">برگشت از فروش (ورود)</option>
+                      <option value="stock_count_overage">اضافی انبارگردانی</option>
+                      <option value="surplus_gain">مازاد قابل استفاده</option>
+                    </>
+                  ) : (
+                    <>
+                      <option value="internal_consumption">مصرف داخلی / حواله خروج</option>
+                      <option value="sale_issue">خروج بابت فروش</option>
+                      <option value="production_consumption">مصرف مواد در تولید</option>
+                      <option value="waste_loss">خروج ضایعات</option>
+                      <option value="stock_count_shortage">کسری انبارگردانی</option>
+                    </>
+                  )}
+                </select>
+                <select
+                  value={movItemKind}
+                  onChange={(e) => {
+                    setMovItemKind(e.target.value as 'product' | 'item');
+                    setMovItemId('');
+                  }}
+                  className="bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white"
+                >
+                  <option value="item">ماده اولیه / کالا</option>
+                  <option value="product">محصول فروش</option>
+                </select>
+                <select
+                  value={movItemId}
+                  onChange={(e) => setMovItemId(e.target.value)}
+                  className="bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white"
+                >
+                  <option value="">-- انتخاب کالا/محصول --</option>
+                  {(movItemKind === 'product' ? db.products || [] : db.items || []).map((x: any) => (
+                    <option key={x.id} value={x.id}>
+                      {x.code} — {x.name}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={movWarehouseId}
+                  onChange={(e) => setMovWarehouseId(e.target.value)}
+                  className="bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white"
+                >
+                  {warehouses.map((w) => (
+                    <option key={w.id} value={w.id}>
+                      {w.name}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="number"
+                  step="any"
+                  value={movQty}
+                  onChange={(e) => setMovQty(e.target.value)}
+                  placeholder="مقدار"
+                  className="bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white font-mono"
+                />
+                <input
+                  type="number"
+                  step="any"
+                  value={movUnitCost}
+                  onChange={(e) => setMovUnitCost(e.target.value)}
+                  placeholder="بهای واحد (ریال)"
+                  className="bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white font-mono"
+                />
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[260px]">
+                  <ShamsiDatePicker value={movDate} onChange={setMovDate} />
+                  <input
+                    type="text"
+                    value={movReason}
+                    onChange={(e) => setMovReason(e.target.value)}
+                    placeholder="شرح ورود/خروج..."
+                    className="flex-1 min-w-[180px] bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-white"
+                  />
+                  <label className="flex items-center gap-1.5 text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={movPostGl}
+                      onChange={(e) => setMovPostGl(e.target.checked)}
+                    />
+                    <span>صدور همزمان سند حسابداری</span>
+                  </label>
+                </div>
+                <ErpButton variant="primary" size="sm" disabled={busy} onClick={() => void handlePostMovement()}>
+                  {isInTab ? 'ثبت ورود کالا' : 'ثبت خروج کالا'}
+                </ErpButton>
+              </div>
+            </div>
+
+            {selectedMovIds.size > 0 && canApprove && (
+              <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl bg-indigo-500/10 border border-indigo-500/35">
+                <span className="font-bold text-indigo-200">
+                  {toPersianDigits(selectedMovIds.size)} ردیف {isInTab ? 'ورود کالا' : 'خروج کالا'} انتخاب شده:
+                </span>
+                <div className="flex flex-wrap gap-2">
+                  <ErpButton
+                    variant="primary"
+                    size="sm"
+                    disabled={busy}
+                    onClick={() => void handleBulkMovementsAction('post_gl')}
+                  >
+                    صدور سند حسابداری دسته‌جمعی
+                  </ErpButton>
+                  <ErpButton
+                    variant="secondary"
+                    size="sm"
+                    disabled={busy}
+                    onClick={() => void handleBulkMovementsAction('reverse_gl')}
+                  >
+                    برگشت/حذف سند حسابداری دسته‌جمعی
+                  </ErpButton>
+                  <ErpButton
+                    variant="danger"
+                    size="sm"
+                    disabled={busy}
+                    icon={<RotateCcw className="w-3.5 h-3.5" />}
+                    onClick={() => void handleBulkMovementsAction('reverse')}
+                  >
+                    برگشت کامل گردش و سند
+                  </ErpButton>
+                  <ErpButton variant="secondary" size="sm" onClick={() => setSelectedMovIds(new Set())}>
+                    لغو
+                  </ErpButton>
+                </div>
+              </div>
+            )}
+
+            {bulkMovReport && (
+              <div className="p-2.5 rounded-xl bg-slate-900 border border-slate-800 space-y-1">
+                <div className="flex justify-between font-bold text-slate-200">
+                  <span>
+                    گزارش عملیات دسته‌جمعی: {toPersianDigits(bulkMovReport.succeeded)} موفق · {toPersianDigits(bulkMovReport.failed)} خطا
+                  </span>
+                  <button type="button" onClick={() => setBulkMovReport(null)} className="text-slate-400 hover:text-white cursor-pointer">
+                    بستن
+                  </button>
+                </div>
+                {bulkMovReport.results.filter((r) => !r.ok).map((r) => (
+                  <div key={r.id} className="text-rose-400 text-[11px]">
+                    {r.id}: {r.error}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="bg-slate-950/60 border border-slate-800 rounded-2xl overflow-hidden">
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs text-right border-collapse">
+                  <thead className="bg-slate-900 text-slate-400 border-b border-slate-800">
+                    <tr>
+                      <th className="p-2.5 w-8 text-center">
+                        <input
+                          type="checkbox"
+                          checked={allSelected}
+                          onChange={(e) => {
+                            if (e.target.checked) setSelectedMovIds(new Set(filteredRows.map((r) => r.id)));
+                            else setSelectedMovIds(new Set());
+                          }}
+                        />
+                      </th>
+                      <th className="p-2.5">شماره / تاریخ</th>
+                      <th className="p-2.5">نوع {isInTab ? 'ورود' : 'خروج'}</th>
+                      <th className="p-2.5">کالا / انبار</th>
+                      <th className="p-2.5">مقدار</th>
+                      <th className="p-2.5">بهای واحد / کل (ریال)</th>
+                      <th className="p-2.5">سند حسابداری</th>
+                      <th className="p-2.5">شرح / مبدأ</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/70 tabular-nums">
+                    {filteredRows.length === 0 ? (
+                      <tr>
+                        <td colSpan={8} className="p-6 text-center text-slate-500">
+                          هیچ سندی در جدول {isInTab ? 'ورود کالا' : 'خروج کالا'} ثبت نشده است.
+                        </td>
+                      </tr>
+                    ) : (
+                      filteredRows.map((m) => (
+                        <tr key={m.id} className="hover:bg-slate-900/50">
+                          <td className="p-2.5 text-center">
+                            <input
+                              type="checkbox"
+                              checked={selectedMovIds.has(m.id)}
+                              onChange={(e) => {
+                                const next = new Set(selectedMovIds);
+                                if (e.target.checked) next.add(m.id);
+                                else next.delete(m.id);
+                                setSelectedMovIds(next);
+                              }}
+                            />
+                          </td>
+                          <td className="p-2.5">
+                            <div className="font-mono text-sky-300 font-bold">{m.movementNo}</div>
+                            <div className="text-[10px] text-slate-400">{toPersianDigits(m.effectiveDate)}</div>
+                          </td>
+                          <td className="p-2.5 font-bold text-slate-200">{INVENTORY_MOVEMENT_LABELS_FA[m.movementType]}</td>
+                          <td className="p-2.5">
+                            <div className="font-bold text-white">{m.itemName}</div>
+                            <div className="text-[10px] text-slate-400">{m.warehouseName}</div>
+                          </td>
+                          <td className={`p-2.5 font-mono font-black ${isInTab ? 'text-emerald-400' : 'text-rose-400'}`}>
+                            {isInTab ? `+${toPersianDigits(m.inQty)}` : `-${toPersianDigits(m.outQty)}`} {m.unit}
+                          </td>
+                          <td className="p-2.5 font-mono">
+                            <div className="text-amber-300 font-bold">{formatWithCommas(m.totalCostRial)}</div>
+                            <div className="text-[10px] text-slate-400">واحد: {formatWithCommas(m.unitCostRial)}</div>
+                          </td>
+                          <td className="p-2.5 font-mono">
+                            {m.journalVoucherNo ? (
+                              <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                                سند {m.journalVoucherNo}
+                              </span>
+                            ) : (
+                              <span className="text-amber-400 text-[11px]">بدون سند</span>
+                            )}
+                          </td>
+                          <td className="p-2.5 text-slate-400 max-w-[220px] truncate">{m.reason || m.sourceType}</td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* TAB 2: COMPLETE KARDEX + MOVEMENT ENTRY + UNIT-AWARE STOCK COUNT */}
       {subTab === 'movements' && (
         <div className="space-y-5">
           {canApprove && (
@@ -500,6 +994,7 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
                       onChange={(e) => {
                         setMovItemKind(e.target.value as 'product' | 'item');
                         setMovItemId('');
+                        setScItemId('');
                       }}
                       className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white"
                     >
@@ -565,7 +1060,7 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
                     <label className="block text-[11px] text-slate-400 mb-1">مقدار</label>
                     <input
                       type="number"
-                      step="0.01"
+                      step="any"
                       value={movQty}
                       onChange={(e) => setMovQty(e.target.value)}
                       className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white font-mono"
@@ -601,21 +1096,18 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
                     />
                     <span>صدور خودکار سند دفترکل (در صورت اثر مالی)</span>
                   </label>
-                  <ErpButton variant="primary" size="sm" onClick={handlePostMovement}>
+                  <ErpButton variant="primary" size="sm" disabled={busy} onClick={handlePostMovement}>
                     ثبت گردش
                   </ErpButton>
                 </div>
               </div>
 
-              {/* Approved Stock Count Adjustment */}
+              {/* Unit-Aware Stock Count Adjustment (Main OR Purchase Unit) */}
               <div className="bg-slate-950/70 border border-slate-800 rounded-2xl p-4 space-y-3 text-xs">
                 <div className="font-black text-amber-300 flex items-center gap-1.5">
                   <ClipboardCheck className="w-4 h-4" />
-                  تعدیل رسمی انبارگردانی (کسری / اضافی با سند دفترکل)
+                  تعدیل رسمی انبارگردانی (شمارش با واحد اصلی یا واحد خرید + ضریب تبدیل دقیق)
                 </div>
-                <p className="text-[11px] text-slate-400 leading-relaxed">
-                  ثبت شمارش به تنهایی موجودی را تغییر نمی‌دهد؛ تنها پس از تایید مدیر/حسابدار، اختلاف شمارش به‌صورت سند کسری یا اضافی انبارگردانی ثبت می‌شود.
-                </p>
                 <div className="grid grid-cols-2 gap-2.5">
                   <div className="col-span-2">
                     <label className="block text-[11px] text-slate-400 mb-1">کالا / محصول</label>
@@ -625,36 +1117,73 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
                         setScItemId(e.target.value);
                         const b = balances.find((x) => x.itemId === e.target.value && x.warehouseId === movWarehouseId);
                         setScSystemQty(String(b?.endingQty || 0));
+                        const found = catalogOptions.find((x) => x.id === e.target.value);
+                        if (found) {
+                          setScPurchaseUnitName(found.purchaseUnit);
+                          setScConversionFactor(String(found.packFactor || 1));
+                        }
                       }}
                       className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white"
                     >
                       <option value="">-- انتخاب کالا --</option>
                       {catalogOptions.map((c) => (
                         <option key={c.id} value={c.id}>
-                          {c.name}
+                          {c.name} ({c.unit})
                         </option>
                       ))}
                     </select>
                   </div>
                   <div>
-                    <label className="block text-[11px] text-slate-400 mb-1">موجودی سیستم</label>
-                    <input
-                      type="number"
-                      step="0.01"
-                      value={scSystemQty}
-                      onChange={(e) => setScSystemQty(e.target.value)}
-                      className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white font-mono"
-                    />
+                    <label className="block text-[11px] text-slate-400 mb-1">واحد شمارش فیزیکی</label>
+                    <select
+                      value={scUnitMode}
+                      onChange={(e) => setScUnitMode(e.target.value as 'main' | 'purchase')}
+                      className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white"
+                    >
+                      <option value="main">واحد اصلی ({selectedScItem?.unit || 'اصلی'})</option>
+                      <option value="purchase">واحد خرید / بسته ({scPurchaseUnitName})</option>
+                    </select>
                   </div>
+                  {scUnitMode === 'purchase' ? (
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">ضریب تبدیل به واحد اصلی</label>
+                      <input
+                        type="number"
+                        step="any"
+                        value={scConversionFactor}
+                        onChange={(e) => setScConversionFactor(e.target.value)}
+                        className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white font-mono"
+                      />
+                    </div>
+                  ) : (
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">موجودی سیستم (واحد اصلی)</label>
+                      <input
+                        type="number"
+                        step="any"
+                        value={scSystemQty}
+                        onChange={(e) => setScSystemQty(e.target.value)}
+                        className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white font-mono"
+                      />
+                    </div>
+                  )}
                   <div>
-                    <label className="block text-[11px] text-slate-400 mb-1">موجودی شمارش‌شده</label>
+                    <label className="block text-[11px] text-slate-400 mb-1">
+                      مقدار شمارش‌شده ({scUnitMode === 'purchase' ? scPurchaseUnitName : selectedScItem?.unit || 'اصلی'})
+                    </label>
                     <input
                       type="number"
-                      step="0.01"
+                      step="any"
                       value={scCountedQty}
                       onChange={(e) => setScCountedQty(e.target.value)}
                       className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white font-mono"
                     />
+                  </div>
+                  <div className="flex flex-col justify-center bg-slate-900/70 border border-slate-800 rounded-xl px-2.5 py-1.5">
+                    <span className="text-[10px] text-slate-400">معادل دقیق به واحد اصلی:</span>
+                    <span className="font-mono font-black text-emerald-300">
+                      {toPersianDigits(scConvertedMainQty)} {selectedScItem?.unit || ''}
+                    </span>
                   </div>
                   <div className="col-span-2">
                     <label className="block text-[11px] text-slate-400 mb-1">علت تعدیل انبارگردانی</label>
@@ -668,7 +1197,7 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
                   </div>
                 </div>
                 <div className="flex justify-end pt-2">
-                  <ErpButton variant="primary" size="sm" onClick={handleStockCountAdjust}>
+                  <ErpButton variant="primary" size="sm" disabled={busy} onClick={handleUnitStockCountAdjust}>
                     تأیید و صدور سند تعدیل انبارگردانی
                   </ErpButton>
                 </div>
@@ -676,45 +1205,172 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
             </div>
           )}
 
-          {/* Kardex Table */}
+          {/* Kardex Filter Bar & Bulk Reverse */}
+          <div className="bg-slate-950/70 border border-slate-800 rounded-2xl p-3.5 space-y-3 text-xs">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
+              <select
+                value={kardexWhFilter}
+                onChange={(e) => setKardexWhFilter(e.target.value)}
+                className="bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white"
+              >
+                <option value="">همه انبارها</option>
+                {warehouses.map((w) => (
+                  <option key={w.id} value={w.id}>
+                    {w.name}
+                  </option>
+                ))}
+              </select>
+              <select
+                value={kardexTypeFilter}
+                onChange={(e) => setKardexTypeFilter(e.target.value)}
+                className="bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white"
+              >
+                <option value="">همه انواع گردش</option>
+                {Object.entries(INVENTORY_MOVEMENT_LABELS_FA).map(([k, lbl]) => (
+                  <option key={k} value={k}>
+                    {lbl}
+                  </option>
+                ))}
+              </select>
+              <input
+                type="text"
+                value={kardexDocSearch}
+                onChange={(e) => setKardexDocSearch(e.target.value)}
+                placeholder="جستجو شماره گردش / سند..."
+                className="bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white"
+              />
+              <ShamsiDatePicker value={kardexDateFrom} onChange={setKardexDateFrom} placeholder="از تاریخ" />
+              <ShamsiDatePicker value={kardexDateTo} onChange={setKardexDateTo} placeholder="تا تاریخ" />
+            </div>
+
+            {selectedMovIds.size > 0 && canApprove && (
+              <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30">
+                <span className="font-bold text-amber-200">
+                  {toPersianDigits(selectedMovIds.size)} گردش انتخاب شده:
+                </span>
+                <div className="flex flex-wrap gap-2">
+                  <ErpButton
+                    variant="primary"
+                    size="sm"
+                    disabled={busy}
+                    onClick={() => void handleBulkMovementsAction('post_gl')}
+                  >
+                    صدور سند دسته‌جمعی
+                  </ErpButton>
+                  <ErpButton
+                    variant="secondary"
+                    size="sm"
+                    disabled={busy}
+                    onClick={() => void handleBulkMovementsAction('reverse_gl')}
+                  >
+                    برگشت سند حسابداری
+                  </ErpButton>
+                  <ErpButton
+                    variant="danger"
+                    size="sm"
+                    disabled={busy}
+                    icon={<RotateCcw className="w-3.5 h-3.5" />}
+                    onClick={() => void handleBulkMovementsAction('reverse')}
+                  >
+                    برگشت کامل گردش‌ها
+                  </ErpButton>
+                  <ErpButton variant="secondary" size="sm" onClick={() => setSelectedMovIds(new Set())}>
+                    لغو
+                  </ErpButton>
+                </div>
+              </div>
+            )}
+
+            {bulkMovReport && (
+              <div className="p-2.5 rounded-xl bg-slate-900 border border-slate-800 space-y-1">
+                <div className="flex justify-between font-bold text-slate-200">
+                  <span>
+                    نتیجه عملیات گروهی کاردکس: {toPersianDigits(bulkMovReport.succeeded)} موفق · {toPersianDigits(bulkMovReport.failed)} خطا
+                  </span>
+                  <button type="button" onClick={() => setBulkMovReport(null)} className="text-slate-400 hover:text-white cursor-pointer">
+                    بستن
+                  </button>
+                </div>
+                {bulkMovReport.results.filter((r) => !r.ok).map((r) => (
+                  <div key={r.id} className="text-rose-400 text-[11px]">
+                    {r.id}: {r.error}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Complete Kardex Table with Running Balances */}
           <div className="bg-slate-950/60 border border-slate-800 rounded-2xl overflow-hidden">
             <div className="overflow-x-auto">
               <table className="w-full text-xs text-right border-collapse">
                 <thead className="bg-slate-900 text-slate-400 border-b border-slate-800">
                   <tr>
-                    <th className="p-2.5">شماره گردش</th>
-                    <th className="p-2.5">تاریخ</th>
+                    <th className="p-2.5 w-8 text-center">✓</th>
+                    <th className="p-2.5">شماره / تاریخ</th>
                     <th className="p-2.5">نوع گردش</th>
                     <th className="p-2.5">کالا / انبار</th>
-                    <th className="p-2.5">مقدار</th>
-                    <th className="p-2.5">بهای واحد</th>
-                    <th className="p-2.5">بهای کل (ریال)</th>
-                    <th className="p-2.5">شماره سند دفترکل</th>
+                    <th className="p-2.5">مانده قبل</th>
+                    <th className="p-2.5">وارده</th>
+                    <th className="p-2.5">صادره</th>
+                    <th className="p-2.5">مانده بعد</th>
+                    <th className="p-2.5">بهای واحد / کل (ریال)</th>
+                    <th className="p-2.5">سند دفترکل / FIFO</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800/70 tabular-nums">
-                  {movements.length === 0 ? (
+                  {kardexRows.length === 0 ? (
                     <tr>
-                      <td colSpan={8} className="p-6 text-center text-slate-500">
-                        گردش انباری ثبت نشده است.
+                      <td colSpan={10} className="p-6 text-center text-slate-500">
+                        گردش انباری با این فیلتر یافت نشد.
                       </td>
                     </tr>
                   ) : (
-                    [...movements].reverse().map((m) => (
+                    [...kardexRows].reverse().map((m) => (
                       <tr key={m.id} className="hover:bg-slate-900/50">
-                        <td className="p-2.5 font-mono text-sky-300">{m.movementNo}</td>
-                        <td className="p-2.5">{toPersianDigits(m.effectiveDate)}</td>
+                        <td className="p-2.5 text-center">
+                          <input
+                            type="checkbox"
+                            checked={selectedMovIds.has(m.id)}
+                            onChange={(e) => {
+                              const next = new Set(selectedMovIds);
+                              if (e.target.checked) next.add(m.id);
+                              else next.delete(m.id);
+                              setSelectedMovIds(next);
+                            }}
+                          />
+                        </td>
+                        <td className="p-2.5">
+                          <div className="font-mono text-sky-300 font-bold">{m.movementNo}</div>
+                          <div className="text-[10px] text-slate-400">{toPersianDigits(m.effectiveDate)}</div>
+                        </td>
                         <td className="p-2.5 font-bold text-slate-200">{INVENTORY_MOVEMENT_LABELS_FA[m.movementType]}</td>
                         <td className="p-2.5">
                           <div className="font-bold text-white">{m.itemName}</div>
                           <div className="text-[10px] text-slate-400">{m.warehouseName}</div>
                         </td>
-                        <td className={`p-2.5 font-mono font-bold ${m.qtyDelta >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                          {m.qtyDelta >= 0 ? '+' : ''}{toPersianDigits(m.qtyDelta)} {m.unit}
+                        <td className="p-2.5 font-mono text-slate-400">{toPersianDigits(m.beforeQty)}</td>
+                        <td className="p-2.5 font-mono text-emerald-400">
+                          {m.inQty > 0 ? `+${toPersianDigits(m.inQty)}` : '—'}
                         </td>
-                        <td className="p-2.5 font-mono">{formatWithCommas(m.unitCostRial)}</td>
-                        <td className="p-2.5 font-mono font-bold text-amber-300">{formatWithCommas(m.totalCostRial)}</td>
-                        <td className="p-2.5 font-mono text-emerald-300">{m.journalVoucherNo || '—'}</td>
+                        <td className="p-2.5 font-mono text-rose-400">
+                          {m.outQty > 0 ? `-${toPersianDigits(m.outQty)}` : '—'}
+                        </td>
+                        <td className="p-2.5 font-mono font-black text-white">
+                          {toPersianDigits(m.afterQty)} {m.unit}
+                        </td>
+                        <td className="p-2.5 font-mono">
+                          <div className="text-amber-300 font-bold">{formatWithCommas(m.totalCostRial)}</div>
+                          <div className="text-[10px] text-slate-400">واحد: {formatWithCommas(m.unitCostRial)}</div>
+                        </td>
+                        <td className="p-2.5 font-mono">
+                          <div className="text-emerald-300">{m.journalVoucherNo || '—'}</div>
+                          {m.fifoAllocations && m.fifoAllocations.length > 0 && (
+                            <div className="text-[10px] text-sky-400">
+                              FIFO: {toPersianDigits(m.fifoAllocations.length)} لایه
+                            </div>
+                          )}
+                        </td>
                       </tr>
                     ))
                   )}
@@ -725,9 +1381,234 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
         </div>
       )}
 
-      {/* TAB 3: 5-WAY WASTE, SURPLUS & PRODUCTION RETURNS */}
+      {/* TAB 3: FIFO LAYERS & CONTROLLED RECALCULATION (PHASE 5) */}
+      {subTab === 'fifo_layers' && (
+        <div className="space-y-4 text-xs">
+          <div className="bg-slate-950/70 border border-slate-800 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3">
+            <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={fifoShowExhausted}
+                onChange={(e) => setFifoShowExhausted(e.target.checked)}
+              />
+              <span>نمایش لایه‌های مصرف‌شده (مانده صفر)</span>
+            </label>
+            {canApprove && (
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={fifoRecalcItemId}
+                  onChange={(e) => setFifoRecalcItemId(e.target.value)}
+                  className="bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-1.5 text-white"
+                >
+                  <option value="">-- انتخاب کالا از لایه‌ها --</option>
+                  {Array.from(new Map<string, AccInventoryFifoLayer>(fifoLayers.map((l) => [l.itemId, l])).values()).map((l) => (
+                    <option key={l.itemId} value={l.itemId}>
+                      {l.itemName} ({l.warehouseId})
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="text"
+                  value={fifoRecalcReason}
+                  onChange={(e) => setFifoRecalcReason(e.target.value)}
+                  placeholder="علت بازمحاسبه کنترل‌شده لایه‌های FIFO..."
+                  className="bg-slate-900 border border-slate-700 rounded-xl px-3 py-1.5 text-white w-56"
+                />
+                <ErpButton variant="primary" size="sm" disabled={busy} onClick={() => void handleRecalculateFifo()}>
+                  بازمحاسبه کنترل‌شده FIFO (با لاگ ممیزی)
+                </ErpButton>
+              </div>
+            )}
+          </div>
+
+          <div className="bg-slate-950/60 border border-slate-800 rounded-2xl overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs text-right border-collapse">
+                <thead className="bg-slate-900 text-slate-400 border-b border-slate-800">
+                  <tr>
+                    <th className="p-2.5">تاریخ ورود لایه</th>
+                    <th className="p-2.5">کالا / انبار</th>
+                    <th className="p-2.5">مقدار اولیه</th>
+                    <th className="p-2.5">مانده فعلی لایه</th>
+                    <th className="p-2.5">بهای واحد لایه (ریال)</th>
+                    <th className="p-2.5">ارزش باقی‌مانده (ریال)</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70 tabular-nums">
+                  {fifoLayers.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="p-6 text-center text-slate-500">
+                        لایه FIFO فعالی در این دوره ثبت نشده است.
+                      </td>
+                    </tr>
+                  ) : (
+                    fifoLayers.map((l) => (
+                      <tr key={l.id} className="hover:bg-slate-900/50">
+                        <td className="p-2.5 font-mono text-sky-300">{toPersianDigits(l.layerDate)}</td>
+                        <td className="p-2.5">
+                          <div className="font-bold text-white">{l.itemName}</div>
+                          <div className="text-[10px] text-slate-400">{l.warehouseId}</div>
+                        </td>
+                        <td className="p-2.5 font-mono">{toPersianDigits(l.originalQty)}</td>
+                        <td className={`p-2.5 font-mono font-bold ${l.remainingQty > 0 ? 'text-emerald-400' : 'text-slate-500'}`}>
+                          {toPersianDigits(l.remainingQty)}
+                        </td>
+                        <td className="p-2.5 font-mono">{formatWithCommas(l.unitCostRial)}</td>
+                        <td className="p-2.5 font-mono font-bold text-amber-300">
+                          {formatWithCommas(Math.round(l.remainingQty * l.unitCostRial))}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 4: 5-WAY DAILY EXPANDABLE TREE + WASTE/SURPLUS ENTRY (PHASE 7) */}
       {subTab === 'waste' && (
         <div className="space-y-5">
+          {/* Phase 7: Daily Expandable Tree Report */}
+          <div id="daily-waste-surplus-tree-report" className="bg-slate-950/70 border border-slate-800 rounded-2xl p-4 space-y-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="font-black text-emerald-300 text-sm">
+                  گزارش درختی روزانه مازاد پایان روز، برگشتی و ضایعات (تفکیک ۵گانه مقداری و ریالی بدون دوباره‌شماری)
+                </div>
+                <div className="text-[11px] text-slate-400">
+                  هر روز شمسی در یک ردیف خلاصه؛ برای مشاهده ریز محصولات، انبار و سند دفترکل هر روز کلیک کنید.
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <ErpButton variant="secondary" size="sm" icon={<Download className="w-3.5 h-3.5" />} onClick={handleExportDailyTreeCsv}>
+                  خروجی CSV
+                </ErpButton>
+                <ErpButton
+                  variant="secondary"
+                  size="sm"
+                  icon={<Printer className="w-3.5 h-3.5" />}
+                  onClick={() => printElement('daily-waste-surplus-tree-report', 'گزارش درختی روزانه مازاد، برگشتی و ضایعات')}
+                >
+                  چاپ
+                </ErpButton>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5">
+              <ShamsiDatePicker value={treeDateFrom} onChange={setTreeDateFrom} placeholder="از تاریخ" />
+              <ShamsiDatePicker value={treeDateTo} onChange={setTreeDateTo} placeholder="تا تاریخ" />
+              <select
+                value={treeCategoryFilter}
+                onChange={(e) => setTreeCategoryFilter(e.target.value)}
+                className="bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white"
+              >
+                <option value="">همه دسته‌های ۵گانه</option>
+                {Object.entries(WASTE_SURPLUS_CATEGORY_LABELS_FA).map(([k, lbl]) => (
+                  <option key={k} value={k}>
+                    {lbl}
+                  </option>
+                ))}
+              </select>
+              <label className="flex items-center gap-2 text-slate-300 px-2.5 py-2 rounded-xl bg-slate-900 border border-slate-800 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={treeOnlyApproved}
+                  onChange={(e) => setTreeOnlyApproved(e.target.checked)}
+                />
+                <span>فقط ردیف‌های تأییدشده مالی</span>
+              </label>
+            </div>
+
+            <div className="overflow-x-auto border border-slate-800 rounded-xl">
+              <table className="w-full text-xs text-right border-collapse">
+                <thead className="bg-slate-900 text-slate-400 border-b border-slate-800">
+                  <tr>
+                    <th className="p-2.5">تاریخ شمسی</th>
+                    <th className="p-2.5">مازاد پایان روز</th>
+                    <th className="p-2.5">برگشت به تولید</th>
+                    <th className="p-2.5">ضایعات کارگاهی</th>
+                    <th className="p-2.5">ضایعات فروشگاهی</th>
+                    <th className="p-2.5">کسری تولید</th>
+                    <th className="p-2.5">جمع ریالی روز</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70 tabular-nums">
+                  {dailyTree.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="p-6 text-center text-slate-500">
+                        رکوردی در این بازه برای گزارش درختی روزانه یافت نشد.
+                      </td>
+                    </tr>
+                  ) : (
+                    dailyTree.map((day) => {
+                      const isOpen = expandedDays.has(day.date);
+                      return (
+                        <React.Fragment key={day.date}>
+                          <tr
+                            onClick={() => toggleDayExpand(day.date)}
+                            className="hover:bg-slate-900/70 cursor-pointer font-bold"
+                          >
+                            <td className="p-2.5 text-sky-300 flex items-center gap-1.5">
+                              {isOpen ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronLeft className="w-3.5 h-3.5" />}
+                              <span>{toPersianDigits(day.date)}</span>
+                              <span className="text-[10px] text-slate-400 font-normal">
+                                ({toPersianDigits(day.entries.length)} ردیف)
+                              </span>
+                            </td>
+                            <td className="p-2.5 text-emerald-300">
+                              {toPersianDigits(day.eodSurplus.qty)} / {formatWithCommas(day.eodSurplus.valueRial)}
+                            </td>
+                            <td className="p-2.5 text-sky-300">
+                              {toPersianDigits(day.returnToProduction.qty)} / {formatWithCommas(day.returnToProduction.valueRial)}
+                            </td>
+                            <td className="p-2.5 text-amber-300">
+                              {toPersianDigits(day.workshopWaste.qty)} / {formatWithCommas(day.workshopWaste.valueRial)}
+                            </td>
+                            <td className="p-2.5 text-rose-300">
+                              {toPersianDigits(day.customerReturnWaste.qty)} / {formatWithCommas(day.customerReturnWaste.valueRial)}
+                            </td>
+                            <td className="p-2.5 text-rose-400">
+                              {toPersianDigits(day.productionShortage.qty)} / {formatWithCommas(day.productionShortage.valueRial)}
+                            </td>
+                            <td className="p-2.5 font-mono text-white">{formatWithCommas(day.totalValueRial)} ریال</td>
+                          </tr>
+                          {isOpen && (
+                            <tr className="bg-slate-900/40">
+                              <td colSpan={7} className="p-3">
+                                <div className="space-y-1.5 pr-4 border-r-2 border-sky-500/40">
+                                  {day.entries.map((it) => (
+                                    <div
+                                      key={it.id}
+                                      className="flex flex-wrap items-center justify-between gap-2 p-2 rounded-lg bg-slate-950/70 border border-slate-800/80 text-[11px]"
+                                    >
+                                      <div>
+                                        <span className="font-bold text-white">{it.itemName}</span>{' '}
+                                        <span className="text-sky-300">[{WASTE_SURPLUS_CATEGORY_LABELS_FA[it.category]}]</span>
+                                        <span className="text-slate-400 mr-2">{it.departmentName || 'عمومی'} · {it.reason}</span>
+                                      </div>
+                                      <div className="flex items-center gap-3 font-mono">
+                                        <span>{toPersianDigits(it.qty)} {it.unit}</span>
+                                        <span className="text-amber-300">{formatWithCommas(it.totalValueRial)} ریال</span>
+                                        <span className="text-emerald-300">{it.journalVoucherNo || 'بدون سند'}</span>
+                                      </div>
+                                    </div>
+                                  ))}
+                                </div>
+                              </td>
+                            </tr>
+                          )}
+                        </React.Fragment>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* Entry Form */}
           <div className="bg-slate-950/70 border border-slate-800 rounded-2xl p-4 space-y-3 text-xs">
             <div className="font-black text-white">ثبت تفکیکی مازاد، برگشتی، ضایعات و کسری تولید (۵ دسته مستقل)</div>
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
@@ -790,7 +1671,7 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
                 <label className="block text-[11px] text-slate-400 mb-1">مقدار</label>
                 <input
                   type="number"
-                  step="0.01"
+                  step="any"
                   value={wsQty}
                   onChange={(e) => setWsQty(e.target.value)}
                   className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white font-mono"
@@ -827,7 +1708,7 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
               </div>
             </div>
             <div className="flex justify-end">
-              <ErpButton variant="primary" size="sm" onClick={handleCreateWaste}>
+              <ErpButton variant="primary" size="sm" disabled={busy} onClick={handleCreateWaste}>
                 ثبت در دفتر مازاد و ضایعات
               </ErpButton>
             </div>
@@ -872,7 +1753,7 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
                               <CheckCircle2 className="w-3.5 h-3.5" /> تایید و ثبت‌شده
                             </span>
                           ) : canApprove ? (
-                            <ErpButton variant="primary" size="sm" onClick={() => void handleApproveWaste(w.id)}>
+                            <ErpButton variant="primary" size="sm" disabled={busy} onClick={() => void handleApproveWaste(w.id)}>
                               تأیید و ثبت مالی
                             </ErpButton>
                           ) : (
@@ -889,11 +1770,13 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
         </div>
       )}
 
-      {/* TAB 4: VALUATION & COGS GL SETTINGS */}
+      {/* TAB 5: VALUATION (FIFO / WA), PRODUCTION GL MODE & COGS GL SETTINGS */}
       {subTab === 'settings' && invSettings && (
         <div className="bg-slate-950/70 border border-slate-800 rounded-2xl p-5 space-y-4 text-xs">
           <div className="flex items-center justify-between">
-            <h4 className="text-sm font-black text-white">تنظیمات روش ارزش‌گذاری انبار، انبار صندوق (POS) و حساب‌های COGS (دوره‌محور)</h4>
+            <h4 className="text-sm font-black text-white">
+              تنظیمات روش ارزش‌گذاری انبار (میانگین موزون / FIFO)، نحوه صدور سند تولید و حساب‌های COGS
+            </h4>
             <span className={invSettings.isApproved ? 'text-emerald-400 font-bold' : 'text-amber-300 font-bold'}>
               {invSettings.isApproved ? 'تأییدشده توسط حسابدار' : 'در انتظار تأیید'}
             </span>
@@ -907,9 +1790,25 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
                 className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-white"
               >
                 <option value="weighted_average">میانگین موزون (Weighted Average — فعال)</option>
-                <option value="standard_cost" disabled>
-                  هزینه استاندارد (غیرفعال تا پیاده‌سازی موتور انحراف قیمت خرید)
-                </option>
+                <option value="fifo">FIFO — اولین صادره از اولین وارده (لایه‌ای)</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-[11px] text-emerald-300 font-bold mb-1">
+                حالت صدور سند حسابداری تولید (Production GL Mode)
+              </label>
+              <select
+                value={invSettings.productionGlMode || 'per_order'}
+                onChange={(e) =>
+                  setInvSettings({ ...invSettings, productionGlMode: e.target.value as ProductionGlPostingMode })
+                }
+                className="w-full bg-slate-900 border border-emerald-500/40 rounded-xl px-3 py-2 text-white"
+              >
+                {(Object.keys(PRODUCTION_GL_MODE_LABELS_FA) as ProductionGlPostingMode[]).map((m) => (
+                  <option key={m} value={m}>
+                    {PRODUCTION_GL_MODE_LABELS_FA[m]}
+                  </option>
+                ))}
               </select>
             </div>
             <div>
@@ -937,6 +1836,10 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
               { key: 'wasteLossAccountId', label: 'حساب هزینه ضایعات' },
               { key: 'shrinkageAccountId', label: 'حساب کسری انبارگردانی' },
               { key: 'overageAccountId', label: 'حساب اضافی انبارگردانی' },
+              { key: 'purchaseVatAccountId', label: 'حساب مالیات ارزش افزوده خرید قابل‌کسر' },
+              { key: 'grniAccountId', label: 'حساب کالای رسیدشده بدون فاکتور (GRNI)' },
+              { key: 'directLaborAppliedAccountId', label: 'حساب جذب دستمزد مستقیم تولید' },
+              { key: 'overheadAppliedAccountId', label: 'حساب جذب سربار تولید' },
             ].map((field) => (
               <div key={field.key}>
                 <label className="block text-[11px] text-slate-400 mb-1">{field.label}</label>
@@ -956,7 +1859,7 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
             ))}
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2 border-t border-slate-800/80">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-2 border-t border-slate-800/80">
             <label className="flex items-start gap-2 text-slate-300 cursor-pointer bg-slate-900/60 border border-slate-800 rounded-xl p-3">
               <input
                 type="checkbox"
@@ -965,9 +1868,9 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
                 className="mt-0.5"
               />
               <span>
-                <strong className="text-amber-300 block">اجازه فروش/خروج با موجودی منفی (فقط با نقش مجاز)</strong>
+                <strong className="text-amber-300 block">اجازه خروج با موجودی منفی (فقط با نقش مجاز)</strong>
                 <span className="text-[11px] text-slate-400">
-                  به‌صورت پیش‌فرض خاموش است؛ در صورت فعال‌سازی، خروج بیش از موجودی فقط برای مدیر/تأییدکننده مجاز بوده و در لاگ ممیزی ثبت می‌شود.
+                  در روش FIFO پیش‌فرض مسدود است تا صف لایه‌های بهای تمام‌شده مخدوش نشود.
                 </span>
               </span>
             </label>
@@ -979,9 +1882,25 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
                 className="mt-0.5"
               />
               <span>
-                <strong className="text-emerald-300 block">صدور خودکار سند COGS هم‌زمان با نهایی‌سازی فاکتور POS</strong>
+                <strong className="text-emerald-300 block">صدور خودکار سند COGS هم‌زمان با فاکتور POS</strong>
                 <span className="text-[11px] text-slate-400">
-                  بهای تمام‌شده میانگین موزون هر کالا هم‌زمان با خروج انبار در دفترکل ثبت می‌شود.
+                  بهای تمام‌شده (میانگین موزون یا FIFO) هم‌زمان با خروج انبار ثبت می‌شود.
+                </span>
+              </span>
+            </label>
+            <label className="flex items-start gap-2 text-slate-300 cursor-pointer bg-slate-900/60 border border-slate-800 rounded-xl p-3">
+              <input
+                type="checkbox"
+                checked={Boolean(invSettings.autoUpdateCatalogPriceOnPurchase)}
+                onChange={(e) =>
+                  setInvSettings({ ...invSettings, autoUpdateCatalogPriceOnPurchase: e.target.checked })
+                }
+                className="mt-0.5"
+              />
+              <span>
+                <strong className="text-sky-300 block">بروزرسانی پیش‌فرض قیمت کالا پس از فاکتور خرید</strong>
+                <span className="text-[11px] text-slate-400">
+                  قابل کنترل روی هر فاکتور خرید به‌صورت اختیاری با ثبت تاریخچه قیمت.
                 </span>
               </span>
             </label>
@@ -997,122 +1916,9 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
               <span>تأیید رسمی روش ارزش‌گذاری و حساب‌های انبار/COGS برای این دوره</span>
             </label>
             {canApprove && (
-              <ErpButton variant="primary" size="sm" icon={<Save className="w-4 h-4" />} onClick={handleSaveSettings}>
+              <ErpButton variant="primary" size="sm" disabled={busy} icon={<Save className="w-4 h-4" />} onClick={handleSaveSettings}>
                 ذخیره تنظیمات انبار و COGS
               </ErpButton>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* TAB 5: SAMAN INDEPENDENT READ-ONLY REFERENCE COA */}
-      {subTab === 'saman_coa' && (
-        <div className="space-y-4">
-          <div className="bg-slate-950/70 border border-slate-800 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="relative">
-                <Search className="w-3.5 h-3.5 text-slate-400 absolute right-3 top-2.5" />
-                <input
-                  type="text"
-                  value={samanCoaSearch}
-                  onChange={(e) => {
-                    setSamanCoaSearch(e.target.value);
-                    setSamanCoaPage(1);
-                  }}
-                  placeholder="جستجو در کد یا عنوان حساب سامان..."
-                  className="bg-slate-900 border border-slate-700 rounded-xl pr-8 pl-3 py-2 text-white w-64"
-                />
-              </div>
-              <select
-                value={samanCoaTable}
-                onChange={(e) => {
-                  setSamanCoaTable(e.target.value);
-                  setSamanCoaPage(1);
-                }}
-                className="bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-white"
-              >
-                <option value="">همه جداول مرجع (kol/moin/tafsili)</option>
-                <option value="kol">حساب کل (kol)</option>
-                <option value="moin">حساب معین (moin)</option>
-                <option value="tafsili">حساب تفصیلی (tafsili)</option>
-                <option value="Accounts">حساب‌ها (Accounts)</option>
-              </select>
-              <select
-                value={samanCoaGorooh}
-                onChange={(e) => {
-                  setSamanCoaGorooh(e.target.value);
-                  setSamanCoaPage(1);
-                }}
-                className="bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-white"
-              >
-                <option value="">همه گروه‌ها (Gorooh)</option>
-                {samanCoaGoroohList.map((g) => (
-                  <option key={g} value={g}>
-                    گروه {toPersianDigits(g)}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div className="text-slate-400">
-              مجموع ردیف‌های کدینگ مرجع سامان: <strong className="text-white">{toPersianDigits(samanCoaTotal)}</strong>
-            </div>
-          </div>
-
-          <div className="bg-slate-950/60 border border-slate-800 rounded-2xl overflow-hidden">
-            <div className="overflow-x-auto">
-              <table className="w-full text-xs text-right border-collapse">
-                <thead className="bg-slate-900 text-slate-400 border-b border-slate-800">
-                  <tr>
-                    <th className="p-2.5">جدول منبع</th>
-                    <th className="p-2.5">گروه (Gorooh)</th>
-                    <th className="p-2.5">کد کل / معین / تفصیلی</th>
-                    <th className="p-2.5">عنوان حساب در سامان</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-800/70">
-                  {samanCoa.length === 0 ? (
-                    <tr>
-                      <td colSpan={4} className="p-6 text-center text-slate-500">
-                        کدینگ مرجع سامان هنوز همگام‌سازی نشده است (این جدول کاملاً مستقل از کدینگ ERP و Staging اسناد است).
-                      </td>
-                    </tr>
-                  ) : (
-                    samanCoa.map((row) => (
-                      <tr key={row.id} className="hover:bg-slate-900/50">
-                        <td className="p-2.5 font-mono text-sky-300">{row.sourceTable}</td>
-                        <td className="p-2.5 font-mono">{row.goroohCode || '—'}</td>
-                        <td className="p-2.5 font-mono text-amber-300">
-                          {[row.kolCode, row.moinCode, row.tafsiliCode].filter(Boolean).join(' / ') || '—'}
-                        </td>
-                        <td className="p-2.5 font-bold text-white">{row.title}</td>
-                      </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
-            </div>
-            {samanCoaTotal > 30 && (
-              <div className="p-3 border-t border-slate-800 flex items-center justify-between text-xs">
-                <ErpButton
-                  variant="secondary"
-                  size="sm"
-                  disabled={samanCoaPage <= 1}
-                  onClick={() => setSamanCoaPage((p) => Math.max(1, p - 1))}
-                >
-                  صفحه قبل
-                </ErpButton>
-                <span className="text-slate-400">
-                  صفحه {toPersianDigits(samanCoaPage)} از {toPersianDigits(Math.ceil(samanCoaTotal / 30))}
-                </span>
-                <ErpButton
-                  variant="secondary"
-                  size="sm"
-                  disabled={samanCoaPage * 30 >= samanCoaTotal}
-                  onClick={() => setSamanCoaPage((p) => p + 1)}
-                >
-                  صفحه بعد
-                </ErpButton>
-              </div>
             )}
           </div>
         </div>
