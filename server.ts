@@ -66,13 +66,16 @@ import {
 import {
   createServerBackupOnDisk,
   deleteServerBackupFromDisk,
+  getServerBackupJob,
   getServerBackupSchedulerStatus,
   listServerBackupsOnDisk,
   pruneExpiredServerBackups,
   resolveServerBackupDownloadPath,
   restoreServerBackupFromDisk,
   saveUploadedBackupToServer,
+  startServerBackupJob,
   startServerBackupSchedulers,
+  startServerRestoreJob,
   updateServerBackupScheduleConfig,
   type ServerBackupKind,
 } from './src/server/serverBackupManager.ts';
@@ -1308,6 +1311,23 @@ async function startServer() {
     }
   });
 
+  app.get('/api/server-backups/jobs/:jobId', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const job = getServerBackupJob(req.params.jobId || '');
+      if (!job) {
+        res.status(404).json({ ok: false, error: 'شناسه عملیات پشتیبان‌گیری/بازیابی یافت نشد یا منقضی شده است.' });
+        return;
+      }
+      res.json({
+        ok: true,
+        job,
+        scheduler: job.status === 'completed' ? getServerBackupSchedulerStatus() : undefined,
+      });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err?.message || 'خطا در بررسی وضعیت عملیات سرور' });
+    }
+  });
+
   app.post('/api/server-backups', requireAuth, requireAdmin, requireBranchAccess, async (req: AuthenticatedRequest, res: Response) => {
     try {
       if (!isPostgresModeActive()) {
@@ -1322,6 +1342,22 @@ async function startServer() {
       const kind: ServerBackupKind = allowedKinds.includes(requestedKind) ? requestedKind : 'manual';
       const note = typeof req.body?.note === 'string' ? req.body.note.trim().slice(0, 200) : undefined;
       const onlyIfChanged = Boolean(req.body?.onlyIfChanged);
+      const includeRawSyncTables = Boolean(req.body?.includeRawSyncTables);
+
+      // Background job mode prevents reverse-proxy (Nginx/Cloud Run) 504 timeouts on large databases
+      if (req.body?.async === true) {
+        const job = startServerBackupJob({
+          actor,
+          ipAddress: ip,
+          branchId,
+          kind,
+          note,
+          onlyIfChanged,
+          includeRawSyncTables,
+        });
+        res.status(202).json({ ok: true, async: true, job });
+        return;
+      }
 
       const result = await createServerBackupOnDisk({
         actor,
@@ -1330,6 +1366,7 @@ async function startServer() {
         kind,
         note,
         onlyIfChanged,
+        includeRawSyncTables,
       });
 
       if (result.skipped) {
@@ -1344,7 +1381,9 @@ async function startServer() {
 
       res.json({
         ok: true,
-        message: 'نسخه پشتیبان جامع (کالکشن‌ها + جداول حسابداری، انبار و فروش) روی سرور ایجاد شد.',
+        message: includeRawSyncTables
+          ? 'نسخه پشتیبان جامع (شامل داده‌های خام سپیدار و سامان) روی سرور ایجاد شد.'
+          : 'نسخه پشتیبان جامع ERP (کالکشن‌ها + جداول حسابداری، انبار، فروش و تطبیق‌ها) روی سرور ایجاد شد.',
         backup: result.backup,
         scheduler: getServerBackupSchedulerStatus(),
       });
@@ -1390,6 +1429,24 @@ async function startServer() {
       const actor = req.authUser || { id: 'admin', username: 'admin', fullName: 'Admin', role: 'مدیر ارشد' };
       const ip = getClientIp(req);
       const branchId = req.branchId || DEFAULT_BRANCH_ID;
+
+      if (req.body?.async === true) {
+        const job = startServerRestoreJob({
+          filename: req.params.filename || '',
+          actor,
+          ipAddress: ip,
+          branchId,
+          onCompleted: () => {
+            broadcastBranchUpdate(branchId, {
+              type: 'db_update',
+              keys: ['*'],
+              actorUsername: actor.username || 'admin',
+            });
+          },
+        });
+        res.status(202).json({ ok: true, async: true, job });
+        return;
+      }
 
       const result = await restoreServerBackupFromDisk({
         filename: req.params.filename || '',

@@ -42,6 +42,7 @@ export interface ServerBackupScheduleConfig {
   retentionDailyDays: number;
   retention30mDays: number;
   allActiveBranches: boolean;
+  includeRawSyncTables?: boolean;
 }
 
 export interface ServerBackupMetaEntry {
@@ -53,6 +54,7 @@ export interface ServerBackupMetaEntry {
   createdAt: string;
   createdBy: string;
   compressed: boolean;
+  includesRawSyncTables?: boolean;
   sha256?: string;
   changeFingerprint?: string;
   note?: string;
@@ -63,6 +65,28 @@ export interface ServerBackupMetaEntry {
     items?: number;
     products?: number;
     personnel?: number;
+  };
+}
+
+export interface ServerBackupJobStatus {
+  jobId: string;
+  type: 'backup' | 'restore';
+  status: 'queued' | 'running' | 'completed' | 'failed';
+  branchId: string;
+  stage: string;
+  percent: number;
+  detail?: string;
+  startedAt: string;
+  finishedAt?: string;
+  error?: string;
+  result?: {
+    ok: boolean;
+    skipped?: boolean;
+    message?: string;
+    backup?: ServerBackupMetaEntry;
+    safetyBackupFilename?: string;
+    tablesRestored?: number;
+    rowsRestored?: number;
   };
 }
 
@@ -105,6 +129,26 @@ const SYSTEM_EXCLUDED_TABLES = new Set([
   'erp_schema_migrations',
 ]);
 
+/**
+ * Large re-syncable raw mirror/staging/log tables from Sepidar POS & Saman Accounting Windows agents.
+ * User-authored decisions (reconciliations, cash entries, mappings, disabled permanent docs, price history,
+ * agent bindings) are NOT in this set and are ALWAYS included in every backup.
+ */
+const RAW_SYNC_MIRROR_TABLES = new Set([
+  'saman_raw_sanad',
+  'saman_raw_radif',
+  'saman_raw_kol',
+  'saman_raw_moin',
+  'saman_raw_tafsili',
+  'saman_raw_personel',
+  'saman_staging_records',
+  'saman_audit_logs',
+  'sepidar_staging_records',
+  'sepidar_audit_logs',
+  'sepidar_error_logs',
+  'sepidar_transfer_history',
+]);
+
 const DEFAULT_SCHEDULE_CONFIG: ServerBackupScheduleConfig = {
   enabled0600: true,
   enabled2359: true,
@@ -112,10 +156,65 @@ const DEFAULT_SCHEDULE_CONFIG: ServerBackupScheduleConfig = {
   retentionDailyDays: 30,
   retention30mDays: 3,
   allActiveBranches: true,
+  includeRawSyncTables: false,
 };
 
 let backupOpLock = false;
 let schedulerTimer: NodeJS.Timeout | null = null;
+const activeJobs = new Map<string, ServerBackupJobStatus>();
+
+function pruneOldJobs(): void {
+  const cutoff = Date.now() - 30 * 60 * 1000;
+  for (const [id, job] of activeJobs.entries()) {
+    const ts = new Date(job.finishedAt || job.startedAt).getTime();
+    if (Number.isFinite(ts) && ts < cutoff && (job.status === 'completed' || job.status === 'failed')) {
+      activeJobs.delete(id);
+    }
+  }
+}
+
+export function getServerBackupJob(jobId: string): ServerBackupJobStatus | null {
+  pruneOldJobs();
+  return activeJobs.get(String(jobId || '').trim()) || null;
+}
+
+function writeStreamChunk(stream: NodeJS.WritableStream, chunk: string | Buffer): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const onErr = (err: Error) => {
+      stream.removeListener('drain', onDrain);
+      reject(err);
+    };
+    const onDrain = () => {
+      stream.removeListener('error', onErr);
+      resolve();
+    };
+    const ok = stream.write(chunk);
+    if (ok) {
+      resolve();
+    } else {
+      stream.once('error', onErr);
+      stream.once('drain', onDrain);
+    }
+  });
+}
+
+function gunzipAsync(buf: Buffer): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    zlib.gunzip(buf, (err, out) => {
+      if (err) reject(err);
+      else resolve(out);
+    });
+  });
+}
+
+function gzipAsync(buf: Buffer, level = 4): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    zlib.gzip(buf, { level }, (err, out) => {
+      if (err) reject(err);
+      else resolve(out);
+    });
+  });
+}
 
 function ensureBackupsDir(): void {
   if (!fs.existsSync(BACKUPS_DIR)) {
@@ -256,7 +355,7 @@ async function computeBranchChangeFingerprint(pool: Pool): Promise<string> {
        ORDER BY table_name ASC`
     );
     for (const { table_name } of tblRes.rows) {
-      if (SYSTEM_EXCLUDED_TABLES.has(table_name)) continue;
+      if (SYSTEM_EXCLUDED_TABLES.has(table_name) || RAW_SYNC_MIRROR_TABLES.has(table_name)) continue;
       try {
         const statsRes = await pool.query<{ cnt: string }>(
           `SELECT COUNT(*)::text AS cnt FROM public.${quoteIdent(table_name)}`
@@ -374,7 +473,8 @@ async function sortTablesByForeignKeys(pool: Pool, tableNames: string[]): Promis
 
 async function restoreBranchRelationalTables(
   pool: Pool,
-  relationalTables: Record<string, Array<Record<string, unknown>>>
+  relationalTables: Record<string, Array<Record<string, unknown>>>,
+  onProgress?: (progress: { stage: string; percent: number; detail?: string }) => void
 ): Promise<{ tablesRestored: number; rowsRestored: number }> {
   const existingRes = await pool.query<{ table_name: string }>(
     `SELECT table_name FROM information_schema.tables
@@ -413,37 +513,63 @@ async function restoreBranchRelationalTables(
     const truncateList = orderedTables.map((t) => `public.${quoteIdent(t)}`).join(', ');
     await client.query(`TRUNCATE TABLE ${truncateList} RESTART IDENTITY CASCADE`);
 
-    for (const tableName of orderedTables) {
+    for (let tIdx = 0; tIdx < orderedTables.length; tIdx++) {
+      const tableName = orderedTables[tIdx];
       const rows = Array.isArray(relationalTables[tableName]) ? relationalTables[tableName] : [];
       if (rows.length === 0) continue;
       const colMeta = colMetaMap.get(tableName)!;
 
+      onProgress?.({
+        stage: 'در حال بازیابی جداول رابطه‌ای',
+        percent: 55 + Math.round(((tIdx + 1) / Math.max(1, orderedTables.length)) * 38),
+        detail: `${tableName} (${rows.length.toLocaleString('fa-IR')} ردیف)`,
+      });
+
+      // Use consistent union of valid columns present in rows so multi-row VALUES batching works cleanly
+      const validColSet = new Set<string>();
       for (const row of rows) {
         if (!row || typeof row !== 'object') continue;
-        const validCols = Object.keys(row).filter((col) => colMeta.has(col));
-        if (validCols.length === 0) continue;
+        for (const col of Object.keys(row)) {
+          if (colMeta.has(col)) validColSet.add(col);
+        }
+      }
+      const validCols = Array.from(validColSet);
+      if (validCols.length === 0) continue;
 
-        const colList = validCols.map(quoteIdent).join(', ');
-        const placeholders: string[] = [];
+      const colList = validCols.map(quoteIdent).join(', ');
+      // Keep well below PostgreSQL's 65,535 bind parameter limit
+      const maxBatchRows = Math.max(1, Math.min(250, Math.floor(45000 / validCols.length)));
+
+      for (let start = 0; start < rows.length; start += maxBatchRows) {
+        const chunk = rows.slice(start, start + maxBatchRows);
+        const valueTuples: string[] = [];
         const values: unknown[] = [];
+        let paramIdx = 1;
 
-        validCols.forEach((col, i) => {
-          const meta = colMeta.get(col)!;
-          const rawVal = row[col];
-          if (meta.dataType === 'jsonb' || meta.dataType === 'json') {
-            placeholders.push(`$${i + 1}::${meta.dataType}`);
-            values.push(rawVal === null || rawVal === undefined ? null : JSON.stringify(rawVal));
-          } else {
-            placeholders.push(`$${i + 1}`);
-            values.push(rawVal === undefined ? null : rawVal);
+        for (const row of chunk) {
+          if (!row || typeof row !== 'object') continue;
+          const placeholders: string[] = [];
+          for (const col of validCols) {
+            const meta = colMeta.get(col)!;
+            const rawVal = row[col];
+            if (meta.dataType === 'jsonb' || meta.dataType === 'json') {
+              placeholders.push(`$${paramIdx++}::${meta.dataType}`);
+              values.push(rawVal === null || rawVal === undefined ? null : JSON.stringify(rawVal));
+            } else {
+              placeholders.push(`$${paramIdx++}`);
+              values.push(rawVal === undefined ? null : rawVal);
+            }
           }
-        });
+          valueTuples.push(`(${placeholders.join(', ')})`);
+        }
 
-        await client.query(
-          `INSERT INTO public.${quoteIdent(tableName)} (${colList}) VALUES (${placeholders.join(', ')}) ON CONFLICT DO NOTHING`,
-          values
-        );
-        rowsRestored++;
+        if (valueTuples.length > 0) {
+          await client.query(
+            `INSERT INTO public.${quoteIdent(tableName)} (${colList}) VALUES ${valueTuples.join(', ')} ON CONFLICT DO NOTHING`,
+            values
+          );
+          rowsRestored += valueTuples.length;
+        }
       }
     }
 
@@ -457,9 +583,9 @@ async function restoreBranchRelationalTables(
   }
 }
 
-function readBackupFileContent(filePath: string): { rawText: string; sha256: string } {
-  const buf = fs.readFileSync(filePath);
-  const rawBuf = filePath.endsWith('.gz') ? zlib.gunzipSync(buf) : buf;
+async function readBackupFileContentAsync(filePath: string): Promise<{ rawText: string; sha256: string }> {
+  const buf = await fs.promises.readFile(filePath);
+  const rawBuf = filePath.endsWith('.gz') ? await gunzipAsync(buf) : buf;
   const rawText = rawBuf.toString('utf-8');
   const sha256 = crypto.createHash('sha256').update(rawBuf).digest('hex');
   return { rawText, sha256 };
@@ -522,6 +648,8 @@ export async function createServerBackupOnDisk(options: {
   kind: ServerBackupKind;
   note?: string;
   onlyIfChanged?: boolean;
+  includeRawSyncTables?: boolean;
+  onProgress?: (progress: { stage: string; percent: number; detail?: string }) => void;
 }): Promise<{ created: boolean; skipped?: boolean; reason?: string; backup?: ServerBackupMetaEntry }> {
   if (!isPostgresModeActive()) {
     throw new Error('پشتیبان‌گیری روی سرور نیازمند فعال بودن حالت PostgreSQL است.');
@@ -534,6 +662,9 @@ export async function createServerBackupOnDisk(options: {
     throw new Error(`اتصال پایگاه داده شعبه (${branchId}) در دسترس نیست.`);
   }
 
+  const includeRawSyncTables = Boolean(options.includeRawSyncTables);
+
+  options.onProgress?.({ stage: 'بررسی تغییرات پایگاه داده', percent: 5 });
   const fingerprint = await computeBranchChangeFingerprint(branchPool);
   if (options.onlyIfChanged) {
     const state = readSchedulerState();
@@ -543,8 +674,17 @@ export async function createServerBackupOnDisk(options: {
     }
   }
 
+  options.onProgress?.({ stage: 'استخراج کالکشن‌های اصلی ERP', percent: 15 });
   const exported = await exportFullDatabaseFromPg(options.actor, options.ipAddress, branchId);
-  const rel = await exportBranchRelationalTables(branchPool);
+
+  const { rows: tblRows } = await branchPool.query<{ table_name: string }>(
+    `SELECT table_name FROM information_schema.tables
+     WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
+     ORDER BY table_name ASC`
+  );
+  const targetRelationalTables = tblRows
+    .map((r) => r.table_name)
+    .filter((t) => !SYSTEM_EXCLUDED_TABLES.has(t) && (includeRawSyncTables || !RAW_SYNC_MIRROR_TABLES.has(t)));
 
   const now = new Date();
   const tehran = getTehranClockParts(now);
@@ -559,74 +699,138 @@ export async function createServerBackupOnDisk(options: {
   };
   const filename = `Gatan_Backup_${kindTagMap[options.kind]}__br_${safeBranchSlug}__${tehran.dateStr}_${tehran.timeStr}.json.gz`;
   const filePath = path.join(BACKUPS_DIR, filename);
+  const tmpPath = `${filePath}.tmp`;
 
-  const corePayload = {
-    database: exported.database,
-    relationalTables: rel.tables,
-  };
-  const payloadSha256 = crypto
-    .createHash('sha256')
-    .update(JSON.stringify(corePayload))
-    .digest('hex');
+  const gzip = zlib.createGzip({ level: 4 });
+  const outStream = fs.createWriteStream(tmpPath);
+  const shaHash = crypto.createHash('sha256');
 
-  const stats = {
-    collectionsCount: Object.keys(exported.database || {}).length,
-    relationalTablesCount: Object.keys(rel.tables).length,
-    relationalRowsCount: rel.totalRows,
-    items: Array.isArray((exported.database as any)?.items) ? (exported.database as any).items.length : 0,
-    products: Array.isArray((exported.database as any)?.products) ? (exported.database as any).products.length : 0,
-    personnel: Array.isArray((exported.database as any)?.personnel) ? (exported.database as any).personnel.length : 0,
-  };
+  const streamDone = new Promise<void>((resolve, reject) => {
+    outStream.once('finish', resolve);
+    outStream.once('error', reject);
+    gzip.once('error', reject);
+  });
+  gzip.pipe(outStream);
 
-  const envelope = {
-    format: 'gatan-db-backup',
-    version: '3.0',
-    kind: options.kind,
-    branchId: exported.branchId,
-    branchName: exported.branchName,
-    createdAt: now.toISOString(),
-    tehranTime: tehran.fullLabel,
-    createdBy: options.actor.username || 'system',
-    note: options.note || undefined,
-    changeFingerprint: fingerprint,
-    payloadSha256,
-    stats,
-    database: exported.database,
-    relationalTables: rel.tables,
+  const writeJsonText = async (text: string): Promise<void> => {
+    shaHash.update(text, 'utf-8');
+    await writeStreamChunk(gzip, text);
   };
 
-  const jsonBuf = Buffer.from(JSON.stringify(envelope), 'utf-8');
-  const gzBuf = zlib.gzipSync(jsonBuf, { level: 6 });
-  fs.writeFileSync(filePath, gzBuf);
+  let relationalTablesCount = 0;
+  let relationalRowsCount = 0;
 
-  const meta: ServerBackupMetaEntry = {
-    filename,
-    kind: options.kind,
-    branchId: exported.branchId,
-    branchName: exported.branchName,
-    sizeBytes: gzBuf.length,
-    createdAt: now.toISOString(),
-    createdBy: options.actor.username || 'system',
-    compressed: true,
-    sha256: payloadSha256,
-    changeFingerprint: fingerprint,
-    note: options.note,
-    stats,
-  };
+  try {
+    // 1) Stream envelope header + collections object key-by-key to avoid giant peak string allocation
+    const headerMeta = {
+      format: 'gatan-db-backup',
+      version: '3.1',
+      kind: options.kind,
+      branchId: exported.branchId,
+      branchName: exported.branchName,
+      createdAt: now.toISOString(),
+      tehranTime: tehran.fullLabel,
+      createdBy: options.actor.username || 'system',
+      includesRawSyncTables: includeRawSyncTables,
+      note: options.note || undefined,
+      changeFingerprint: fingerprint,
+    };
+    const headerJson = JSON.stringify(headerMeta);
+    await writeJsonText(`${headerJson.slice(0, -1)},"database":{`);
 
-  const indexMap = readIndexMap();
-  indexMap[filename] = meta;
-  writeIndexMap(indexMap);
+    const dbEntries = Object.entries(exported.database || {});
+    for (let i = 0; i < dbEntries.length; i++) {
+      const [k, v] = dbEntries[i];
+      const prefix = i === 0 ? '' : ',';
+      await writeJsonText(`${prefix}${JSON.stringify(k)}:${JSON.stringify(v)}`);
+    }
+    await writeJsonText('},"relationalTables":{');
 
-  // Record latest fingerprint for this branch so 30m scheduler knows the baseline
-  const state = readSchedulerState();
-  state.lastFingerprintByBranch = {
-    ...(state.lastFingerprintByBranch || {}),
-    [exported.branchId]: fingerprint,
-  };
-  writeSchedulerState(state);
+    // 2) Stream each relational table directly into gzip (one table at a time, zero full-DB RAM hold)
+    for (let tIdx = 0; tIdx < targetRelationalTables.length; tIdx++) {
+      const tableName = targetRelationalTables[tIdx];
+      options.onProgress?.({
+        stage: 'فشرده‌سازی جریانی جداول SQL',
+        percent: 25 + Math.round(((tIdx + 1) / Math.max(1, targetRelationalTables.length)) * 68),
+        detail: `${tableName} (${tIdx + 1}/${targetRelationalTables.length})`,
+      });
+      try {
+        const { rows } = await branchPool.query(`SELECT * FROM public.${quoteIdent(tableName)}`);
+        const tblPrefix = relationalTablesCount === 0 ? '' : ',';
+        await writeJsonText(`${tblPrefix}${JSON.stringify(tableName)}:[`);
+        for (let rIdx = 0; rIdx < rows.length; rIdx++) {
+          const rPrefix = rIdx === 0 ? '' : ',';
+          await writeJsonText(`${rPrefix}${JSON.stringify(rows[rIdx])}`);
+        }
+        await writeJsonText(']');
+        relationalTablesCount++;
+        relationalRowsCount += rows.length;
+      } catch (err: any) {
+        console.warn(`[ServerBackup] Skipping relational table ${tableName}:`, err?.message || err);
+      }
+    }
 
-  return { created: true, backup: meta };
+    const stats = {
+      collectionsCount: dbEntries.length,
+      relationalTablesCount,
+      relationalRowsCount,
+      items: Array.isArray((exported.database as any)?.items) ? (exported.database as any).items.length : 0,
+      products: Array.isArray((exported.database as any)?.products) ? (exported.database as any).products.length : 0,
+      personnel: Array.isArray((exported.database as any)?.personnel) ? (exported.database as any).personnel.length : 0,
+    };
+
+    await writeJsonText(`},"stats":${JSON.stringify(stats)}}`);
+    options.onProgress?.({ stage: 'نهایی‌سازی و ثبت فایل روی دیسک', percent: 96 });
+    gzip.end();
+    await streamDone;
+    fs.renameSync(tmpPath, filePath);
+
+    const finalStat = fs.statSync(filePath);
+    const streamSha256 = shaHash.digest('hex');
+
+    const meta: ServerBackupMetaEntry = {
+      filename,
+      kind: options.kind,
+      branchId: exported.branchId,
+      branchName: exported.branchName,
+      sizeBytes: finalStat.size,
+      createdAt: now.toISOString(),
+      createdBy: options.actor.username || 'system',
+      compressed: true,
+      includesRawSyncTables: includeRawSyncTables,
+      sha256: streamSha256,
+      changeFingerprint: fingerprint,
+      note: options.note,
+      stats,
+    };
+
+    const indexMap = readIndexMap();
+    indexMap[filename] = meta;
+    writeIndexMap(indexMap);
+
+    const state = readSchedulerState();
+    state.lastFingerprintByBranch = {
+      ...(state.lastFingerprintByBranch || {}),
+      [exported.branchId]: fingerprint,
+    };
+    writeSchedulerState(state);
+
+    options.onProgress?.({ stage: 'تکمیل شد', percent: 100 });
+    return { created: true, backup: meta };
+  } catch (err) {
+    try {
+      gzip.destroy();
+      outStream.destroy();
+    } catch {
+      // ignore
+    }
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
 }
 
 export function listServerBackupsOnDisk(branchId?: string): ServerBackupMetaEntry[] {
@@ -690,6 +894,7 @@ export async function restoreServerBackupFromDisk(options: {
   actor: AuthUserLike;
   ipAddress?: string;
   branchId?: string;
+  onProgress?: (progress: { stage: string; percent: number; detail?: string }) => void;
 }): Promise<{
   ok: boolean;
   safetyBackupFilename?: string;
@@ -707,10 +912,12 @@ export async function restoreServerBackupFromDisk(options: {
     throw new Error('فایل پشتیبان مورد نظر روی سرور یافت نشد.');
   }
 
-  const { rawText } = readBackupFileContent(filePath);
+  options.onProgress?.({ stage: 'خواندن و بررسی سلامت فایل پشتیبان', percent: 10, detail: safeName });
+  const { rawText, sha256: fileStreamSha256 } = await readBackupFileContentAsync(filePath);
   const parsed = parseServerBackupEnvelope(rawText);
 
-  // Verify integrity checksum if embedded in v3.0 backup
+  // Verify integrity checksum (supports both v3.1 stream SHA-256 in index and legacy v3.0 embedded payloadSha256)
+  const indexEntry = readIndexMap()[safeName];
   if (parsed.sha256Expected && parsed.relationalTables) {
     const computed = crypto
       .createHash('sha256')
@@ -719,11 +926,14 @@ export async function restoreServerBackupFromDisk(options: {
     if (computed !== parsed.sha256Expected) {
       throw new Error('امضای سلامت فایل پشتیبان (SHA-256) معتبر نیست. فایل ممکن است آسیب دیده باشد.');
     }
+  } else if (indexEntry?.sha256 && !parsed.sha256Expected && indexEntry.sha256 !== fileStreamSha256) {
+    throw new Error('امضای سلامت فایل پشتیبان (SHA-256) معتبر نیست. فایل ممکن است آسیب دیده باشد.');
   }
 
   const targetBranchId = (options.branchId || parsed.branchId || DEFAULT_BRANCH_ID).trim();
 
-  // 1) Automatic pre-restore safety snapshot before overwriting live data
+  // 1) Automatic pre-restore safety snapshot before overwriting live data (fast, without raw mirror tables)
+  options.onProgress?.({ stage: 'تهیه نسخه ایمنی خودکار پیش از بازیابی', percent: 25 });
   let safetyFilename: string | undefined;
   try {
     const safety = await createServerBackupOnDisk({
@@ -731,6 +941,7 @@ export async function restoreServerBackupFromDisk(options: {
       ipAddress: options.ipAddress,
       branchId: targetBranchId,
       kind: 'pre_restore',
+      includeRawSyncTables: false,
       note: `بکاپ ایمنی خودکار پیش از بازیابی ${safeName}`,
     });
     safetyFilename = safety.backup?.filename;
@@ -739,6 +950,7 @@ export async function restoreServerBackupFromDisk(options: {
   }
 
   // 2) Restore JSON collections (+ users/roles)
+  options.onProgress?.({ stage: 'بازیابی کالکشن‌های اصلی ERP', percent: 45 });
   await importFullDatabaseToPg(
     options.actor,
     parsed.database,
@@ -747,19 +959,20 @@ export async function restoreServerBackupFromDisk(options: {
     targetBranchId
   );
 
-  // 3) Restore relational PostgreSQL tables atomically (if included in backup)
+  // 3) Restore relational PostgreSQL tables atomically using fast batched inserts (if included in backup)
   let tablesRestored = 0;
   let rowsRestored = 0;
   if (parsed.relationalTables && Object.keys(parsed.relationalTables).length > 0) {
     const branchPool = await getPgPoolAsync(targetBranchId);
     if (branchPool) {
-      const relRes = await restoreBranchRelationalTables(branchPool, parsed.relationalTables);
+      const relRes = await restoreBranchRelationalTables(branchPool, parsed.relationalTables, options.onProgress);
       tablesRestored = relRes.tablesRestored;
       rowsRestored = relRes.rowsRestored;
     }
   }
 
   // Refresh branch fingerprint so 30m scheduler starts cleanly after restore
+  options.onProgress?.({ stage: 'بروزرسانی وضعیت شعبه و پایان بازیابی', percent: 96 });
   try {
     const branchPool = await getPgPoolAsync(targetBranchId);
     if (branchPool) {
@@ -775,6 +988,7 @@ export async function restoreServerBackupFromDisk(options: {
     // non-fatal
   }
 
+  options.onProgress?.({ stage: 'تکمیل شد', percent: 100 });
   return {
     ok: true,
     safetyBackupFilename: safetyFilename,
@@ -787,6 +1001,127 @@ export async function restoreServerBackupFromDisk(options: {
   };
 }
 
+export function startServerBackupJob(options: {
+  actor: AuthUserLike;
+  ipAddress?: string;
+  branchId?: string;
+  kind: ServerBackupKind;
+  note?: string;
+  onlyIfChanged?: boolean;
+  includeRawSyncTables?: boolean;
+}): ServerBackupJobStatus {
+  pruneOldJobs();
+  const branchId = (options.branchId || DEFAULT_BRANCH_ID).trim();
+  const jobId = `bkp_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+  const job: ServerBackupJobStatus = {
+    jobId,
+    type: 'backup',
+    status: 'running',
+    branchId,
+    stage: 'آماده‌سازی پشتیبان‌گیری...',
+    percent: 2,
+    startedAt: new Date().toISOString(),
+  };
+  activeJobs.set(jobId, job);
+
+  setImmediate(async () => {
+    try {
+      const res = await createServerBackupOnDisk({
+        ...options,
+        branchId,
+        onProgress: (p) => {
+          job.stage = p.stage;
+          job.percent = p.percent;
+          job.detail = p.detail;
+        },
+      });
+      job.status = 'completed';
+      job.percent = 100;
+      job.finishedAt = new Date().toISOString();
+      job.result = res.skipped
+        ? {
+            ok: true,
+            skipped: true,
+            message: res.reason || 'تغییر جدیدی نسبت به آخرین بکاپ وجود ندارد.',
+          }
+        : {
+            ok: true,
+            message: options.includeRawSyncTables
+              ? 'نسخه پشتیبان جامع (شامل داده‌های خام سپیدار و سامان) با موفقیت روی سرور ذخیره شد.'
+              : 'نسخه پشتیبان جامع ERP (کالکشن‌ها + جداول حسابداری، انبار، فروش و تطبیق‌ها) با موفقیت روی سرور ذخیره شد.',
+            backup: res.backup,
+          };
+    } catch (err: any) {
+      job.status = 'failed';
+      job.finishedAt = new Date().toISOString();
+      job.error = err?.message || 'خطا در ایجاد پشتیبان روی سرور';
+      console.error('[ServerBackupJob] Failed:', err);
+    }
+  });
+
+  return job;
+}
+
+export function startServerRestoreJob(options: {
+  filename: string;
+  actor: AuthUserLike;
+  ipAddress?: string;
+  branchId?: string;
+  onCompleted?: () => void;
+}): ServerBackupJobStatus {
+  pruneOldJobs();
+  const branchId = (options.branchId || DEFAULT_BRANCH_ID).trim();
+  const jobId = `rst_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+  const job: ServerBackupJobStatus = {
+    jobId,
+    type: 'restore',
+    status: 'running',
+    branchId,
+    stage: 'شروع فرآیند بازیابی...',
+    percent: 2,
+    startedAt: new Date().toISOString(),
+  };
+  activeJobs.set(jobId, job);
+
+  setImmediate(async () => {
+    try {
+      const res = await restoreServerBackupFromDisk({
+        filename: options.filename,
+        actor: options.actor,
+        ipAddress: options.ipAddress,
+        branchId,
+        onProgress: (p) => {
+          job.stage = p.stage;
+          job.percent = p.percent;
+          job.detail = p.detail;
+        },
+      });
+      job.status = 'completed';
+      job.percent = 100;
+      job.finishedAt = new Date().toISOString();
+      job.result = {
+        ok: true,
+        message: res.message,
+        safetyBackupFilename: res.safetyBackupFilename,
+        tablesRestored: res.tablesRestored,
+        rowsRestored: res.rowsRestored,
+      };
+      try {
+        options.onCompleted?.();
+      } catch {
+        // non-fatal
+      }
+    } catch (err: any) {
+      job.status = 'failed';
+      job.finishedAt = new Date().toISOString();
+      job.error = err?.message || 'خطا در بازیابی پشتیبان سرور';
+      console.error('[ServerRestoreJob] Failed:', err);
+    }
+  });
+
+  return job;
+}
+
 export async function saveUploadedBackupToServer(options: {
   rawBuffer: Buffer;
   originalFilename: string;
@@ -795,7 +1130,8 @@ export async function saveUploadedBackupToServer(options: {
 }): Promise<ServerBackupMetaEntry> {
   ensureBackupsDir();
   const isGz = options.originalFilename.toLowerCase().endsWith('.gz');
-  const rawText = isGz ? zlib.gunzipSync(options.rawBuffer).toString('utf-8') : options.rawBuffer.toString('utf-8');
+  const rawBuf = isGz ? await gunzipAsync(options.rawBuffer) : options.rawBuffer;
+  const rawText = rawBuf.toString('utf-8');
 
   // Validate before saving to disk
   const parsed = parseServerBackupEnvelope(rawText);
@@ -806,8 +1142,8 @@ export async function saveUploadedBackupToServer(options: {
   const filename = `Gatan_Backup_uploaded__br_${safeBranchSlug}__${tehran.dateStr}_${tehran.timeStr}.json.gz`;
   const filePath = path.join(BACKUPS_DIR, filename);
 
-  const gzBuf = isGz ? options.rawBuffer : zlib.gzipSync(Buffer.from(rawText, 'utf-8'), { level: 6 });
-  fs.writeFileSync(filePath, gzBuf);
+  const gzBuf = isGz ? options.rawBuffer : await gzipAsync(rawBuf, 4);
+  await fs.promises.writeFile(filePath, gzBuf);
 
   const meta: ServerBackupMetaEntry = {
     filename,
@@ -922,6 +1258,10 @@ export function updateServerBackupScheduleConfig(
         : state.config.retention30mDays,
     allActiveBranches:
       typeof patch.allActiveBranches === 'boolean' ? patch.allActiveBranches : state.config.allActiveBranches,
+    includeRawSyncTables:
+      typeof patch.includeRawSyncTables === 'boolean'
+        ? patch.includeRawSyncTables
+        : Boolean(state.config.includeRawSyncTables),
   };
   state.config = next;
   writeSchedulerState(state);
@@ -963,6 +1303,7 @@ async function runScheduledBatch(kind: 'scheduled_0600' | 'scheduled_2359' | 'in
           branchId,
           kind,
           onlyIfChanged: kind === 'incremental_30m',
+          includeRawSyncTables: Boolean(state.config.includeRawSyncTables),
           note:
             kind === 'scheduled_0600'
               ? 'پشتیبان‌گیری خودکار ساعت ۶:۰۰ صبح (تهران)'

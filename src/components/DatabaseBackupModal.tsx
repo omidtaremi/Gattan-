@@ -53,6 +53,7 @@ import {
   updateServerBackupSchedule,
   pruneExpiredServerBackupsApi,
   type ServerBackupItem,
+  type ServerBackupJobStatus,
   type ServerBackupKind,
   type ServerBackupScheduleConfig,
   type ServerBackupSchedulerStatus,
@@ -155,6 +156,8 @@ export default function DatabaseBackupModal({
   const [backupScope, setBackupScope] = useState<'branch' | 'all'>('branch');
   const [kindFilter, setKindFilter] = useState<ServerBackupKind | 'all'>('all');
   const [manualNote, setManualNote] = useState('');
+  const [includeRawSyncTables, setIncludeRawSyncTables] = useState(false);
+  const [activeJob, setActiveJob] = useState<ServerBackupJobStatus | null>(null);
   const [isBusy, setIsBusy] = useState(false);
   const [savingSchedule, setSavingSchedule] = useState(false);
   const [statusBanner, setStatusBanner] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
@@ -220,11 +223,22 @@ export default function DatabaseBackupModal({
     if (!isAdmin) return;
     setIsBusy(true);
     setStatusBanner(null);
+    setActiveJob({
+      jobId: 'pending',
+      type: 'backup',
+      status: 'running',
+      branchId: '',
+      stage: 'ارسال درخواست پشتیبان‌گیری به سرور...',
+      percent: 5,
+      startedAt: new Date().toISOString(),
+    });
     try {
       const res = await createServerBackup({
         kind: opts?.kind || 'manual',
         onlyIfChanged: opts?.onlyIfChanged,
+        includeRawSyncTables,
         note: manualNote.trim() || undefined,
+        onProgress: (job) => setActiveJob(job),
       });
       if (!res.ok) {
         setStatusBanner({ type: 'error', text: res.error || 'خطا در ایجاد پشتیبان روی سرور' });
@@ -237,6 +251,7 @@ export default function DatabaseBackupModal({
         text: res.message || 'نسخه پشتیبان جامع روی سرور ذخیره شد.',
       });
     } finally {
+      setActiveJob(null);
       setIsBusy(false);
     }
   };
@@ -284,8 +299,19 @@ export default function DatabaseBackupModal({
       async () => {
         setIsBusy(true);
         setStatusBanner(null);
+        setActiveJob({
+          jobId: 'pending',
+          type: 'restore',
+          status: 'running',
+          branchId: '',
+          stage: 'ارسال درخواست بازیابی به سرور...',
+          percent: 5,
+          startedAt: new Date().toISOString(),
+        });
         try {
-          const res = await restoreServerBackup(item.filename);
+          const res = await restoreServerBackup(item.filename, {
+            onProgress: (job) => setActiveJob(job),
+          });
           if (!res.ok) {
             setStatusBanner({ type: 'error', text: res.error || 'خطا در بازیابی پشتیبان سرور' });
             return;
@@ -296,6 +322,7 @@ export default function DatabaseBackupModal({
           });
           setTimeout(() => window.location.reload(), 1100);
         } finally {
+          setActiveJob(null);
           setIsBusy(false);
         }
       }
@@ -625,6 +652,41 @@ export default function DatabaseBackupModal({
                   </label>
                 </div>
               </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <label className="inline-flex items-center gap-2 text-[11.5px] font-bold text-slate-700 dark:text-slate-300 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    disabled={isBusy}
+                    checked={includeRawSyncTables}
+                    onChange={(e) => setIncludeRawSyncTables(e.target.checked)}
+                    className="w-4 h-4 accent-emerald-600 rounded cursor-pointer"
+                  />
+                  <span>شامل داده‌های خام همگام‌سازی سپیدار و سامان (حجیم‌تر)</span>
+                </label>
+                <span className="text-[10.5px] text-slate-500 dark:text-slate-400">
+                  تطبیق‌ها، مغایرت‌های روزانه و اسناد غیرفعال همیشه به‌طور خودکار در بکاپ ذخیره می‌شوند.
+                </span>
+              </div>
+
+              {activeJob && (
+                <div className="p-3 rounded-xl bg-white dark:bg-slate-950 border border-emerald-200 dark:border-emerald-800/60 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2 text-xs font-bold text-emerald-700 dark:text-emerald-300">
+                    <span>
+                      {activeJob.type === 'restore' ? 'در حال بازیابی روی سرور:' : 'در حال پشتیبان‌گیری روی سرور:'}{' '}
+                      {activeJob.stage}
+                      {activeJob.detail ? ` — ${activeJob.detail}` : ''}
+                    </span>
+                    <span className="font-mono tabular-nums">{toPersianDigits(Math.round(activeJob.percent))}%</span>
+                  </div>
+                  <div className="w-full h-2 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                    <div
+                      className="h-full bg-emerald-600 transition-all duration-300"
+                      style={{ width: `${Math.max(4, Math.min(100, activeJob.percent))}%` }}
+                    />
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Automated Tehran Scheduler Control Grid */}
@@ -635,7 +697,7 @@ export default function DatabaseBackupModal({
                     <Clock className="w-4 h-4 text-sky-500" />
                     <span>زمان‌بندی پشتیبان‌گیری خودکار روی سرور (به وقت تهران)</span>
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-3">
                     <label className="inline-flex items-center gap-1.5 text-[11px] font-bold text-slate-600 dark:text-slate-300 cursor-pointer">
                       <input
                         type="checkbox"
@@ -643,7 +705,16 @@ export default function DatabaseBackupModal({
                         checked={schedCfg.allActiveBranches}
                         onChange={(e) => void handleUpdateSchedule({ allActiveBranches: e.target.checked })}
                       />
-                      <span>پوشش خودکار همه شعب فعال</span>
+                      <span>پوشش همه شعب فعال</span>
+                    </label>
+                    <label className="inline-flex items-center gap-1.5 text-[11px] font-bold text-slate-600 dark:text-slate-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        disabled={savingSchedule}
+                        checked={Boolean(schedCfg.includeRawSyncTables)}
+                        onChange={(e) => void handleUpdateSchedule({ includeRawSyncTables: e.target.checked })}
+                      />
+                      <span>شامل خام سپیدار/سامان</span>
                     </label>
                     <ErpButton
                       variant="secondary"
@@ -806,6 +877,11 @@ export default function DatabaseBackupModal({
                             {item.compressed && (
                               <span className="text-[10px] px-1.5 py-0.5 rounded-md bg-emerald-100 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-mono">
                                 GZIP
+                              </span>
+                            )}
+                            {item.includesRawSyncTables && (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded-md bg-sky-100 dark:bg-sky-500/15 text-sky-700 dark:text-sky-300 font-bold">
+                                شامل خام سپیدار/سامان
                               </span>
                             )}
                           </div>

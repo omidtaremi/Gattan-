@@ -661,6 +661,7 @@ export interface ServerBackupScheduleConfig {
   retentionDailyDays: number;
   retention30mDays: number;
   allActiveBranches: boolean;
+  includeRawSyncTables?: boolean;
 }
 
 export interface ServerBackupSchedulerStatus {
@@ -684,6 +685,7 @@ export interface ServerBackupItem {
   createdAt: string;
   createdBy?: string;
   compressed?: boolean;
+  includesRawSyncTables?: boolean;
   sha256?: string;
   note?: string;
   stats?: {
@@ -696,6 +698,28 @@ export interface ServerBackupItem {
   };
 }
 
+export interface ServerBackupJobStatus {
+  jobId: string;
+  type: 'backup' | 'restore';
+  status: 'queued' | 'running' | 'completed' | 'failed';
+  branchId: string;
+  stage: string;
+  percent: number;
+  detail?: string;
+  startedAt: string;
+  finishedAt?: string;
+  error?: string;
+  result?: {
+    ok: boolean;
+    skipped?: boolean;
+    message?: string;
+    backup?: ServerBackupItem;
+    safetyBackupFilename?: string;
+    tablesRestored?: number;
+    rowsRestored?: number;
+  };
+}
+
 function buildServerBackupHeaders(json = false): Record<string, string> {
   const headers: Record<string, string> = {
     'X-Branch-Id': getSyncBranchId(),
@@ -704,6 +728,75 @@ function buildServerBackupHeaders(json = false): Record<string, string> {
   const token = getAuthToken();
   if (token) headers['Authorization'] = `Bearer ${token}`;
   return headers;
+}
+
+async function formatNonJsonServerError(res: Response, actionFa: string): Promise<string> {
+  const status = res.status;
+  if (status === 504) {
+    return `${actionFa} با خطای انقضای زمان پروکسی (HTTP 504) مواجه شد. لطفاً مجدداً تلاش کنید یا تیک داده‌های خام سپیدار/سامان را غیرفعال بگذارید.`;
+  }
+  if (status === 502 || status === 503) {
+    return `سرور موقتاً در دسترس نبود یا در حال راه‌اندازی مجدد است (HTTP ${status}). چند ثانیه بعد مجدداً تلاش کنید.`;
+  }
+  if (status === 413) {
+    return 'حجم فایل ارسالی بیشتر از سقف مجاز وب‌سرور (HTTP 413) است.';
+  }
+  if (status === 404) {
+    return `مسیر ${actionFa} روی سرور یافت نشد (HTTP 404). لطفاً از بروز بودن و راه‌اندازی مجدد سرویس سرور اطمینان حاصل کنید.`;
+  }
+  let snippet = '';
+  try {
+    const text = (await res.text()).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    if (text) snippet = ` — ${text.slice(0, 140)}`;
+  } catch {
+    // ignore
+  }
+  return `پاسخ غیرمنتظره از سرور هنگام ${actionFa} (HTTP ${status})${snippet}`;
+}
+
+async function pollServerBackupJob(
+  jobId: string,
+  onProgress?: (job: ServerBackupJobStatus) => void
+): Promise<{ ok: boolean; job?: ServerBackupJobStatus; scheduler?: ServerBackupSchedulerStatus; error?: string }> {
+  const maxWaitMs = 15 * 60 * 1000;
+  const startedAt = Date.now();
+  let transientErrors = 0;
+
+  while (Date.now() - startedAt < maxWaitMs) {
+    await new Promise((r) => setTimeout(r, 1100));
+    try {
+      const res = await fetch(`/api/server-backups/jobs/${encodeURIComponent(jobId)}`, {
+        headers: buildServerBackupHeaders(false),
+      });
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        transientErrors++;
+        if (transientErrors >= 5) {
+          return { ok: false, error: await formatNonJsonServerError(res, 'پیگیری وضعیت عملیات') };
+        }
+        continue;
+      }
+      transientErrors = 0;
+      const data = await res.json();
+      if (!res.ok || !data.ok || !data.job) {
+        return { ok: false, error: data.error || 'خطا در پیگیری وضعیت عملیات سرور' };
+      }
+      const job: ServerBackupJobStatus = data.job;
+      onProgress?.(job);
+      if (job.status === 'completed') {
+        return { ok: true, job, scheduler: data.scheduler };
+      }
+      if (job.status === 'failed') {
+        return { ok: false, job, error: job.error || 'عملیات روی سرور با خطا متوقف شد.' };
+      }
+    } catch (err: any) {
+      transientErrors++;
+      if (transientErrors >= 5) {
+        return { ok: false, error: err?.message || 'ارتباط با سرور هنگام پیگیری عملیات قطع شد.' };
+      }
+    }
+  }
+  return { ok: false, error: 'زمان انتظار برای تکمیل عملیات سرور به پایان رسید. لطفاً دکمه بروزرسانی را بزنید.' };
 }
 
 export async function fetchServerBackups(scope: 'branch' | 'all' = 'branch'): Promise<{
@@ -719,7 +812,7 @@ export async function fetchServerBackups(scope: 'branch' | 'all' = 'branch'): Pr
     });
     const contentType = res.headers.get('content-type') || '';
     if (!contentType.includes('application/json')) {
-      return { ok: false, backups: [], error: 'پاسخ معتبری از سرور دریافت نشد.' };
+      return { ok: false, backups: [], error: await formatNonJsonServerError(res, 'دریافت لیست پشتیبان‌ها') };
     }
     const data = await res.json();
     if (!res.ok || !data.ok) {
@@ -739,6 +832,8 @@ export async function createServerBackup(options?: {
   kind?: ServerBackupKind;
   note?: string;
   onlyIfChanged?: boolean;
+  includeRawSyncTables?: boolean;
+  onProgress?: (job: ServerBackupJobStatus) => void;
 }): Promise<{
   ok: boolean;
   skipped?: boolean;
@@ -755,14 +850,31 @@ export async function createServerBackup(options?: {
         kind: options?.kind || 'manual',
         note: options?.note || undefined,
         onlyIfChanged: Boolean(options?.onlyIfChanged),
+        includeRawSyncTables: Boolean(options?.includeRawSyncTables),
+        async: true,
       }),
     });
     const contentType = res.headers.get('content-type') || '';
     if (!contentType.includes('application/json')) {
-      return { ok: false, error: 'سرور پاسخ معتبری نداد (پشتیبان‌گیری روی سرور نیازمند حالت PostgreSQL است).' };
+      return { ok: false, error: await formatNonJsonServerError(res, 'ایجاد پشتیبان روی سرور') };
     }
     const data = await res.json();
-    return res.ok ? data : { ok: false, error: data.error || 'خطا در ایجاد پشتیبان روی سرور' };
+    if (!res.ok || !data.ok) {
+      return { ok: false, error: data.error || 'خطا در ایجاد پشتیبان روی سرور' };
+    }
+    // Async background job flow (202 Accepted)
+    if (data.async && data.job?.jobId) {
+      options?.onProgress?.(data.job);
+      const polled = await pollServerBackupJob(data.job.jobId, options?.onProgress);
+      if (!polled.ok || !polled.job?.result) {
+        return { ok: false, error: polled.error || 'خطا در ایجاد پشتیبان روی سرور' };
+      }
+      return {
+        ...polled.job.result,
+        scheduler: polled.scheduler,
+      };
+    }
+    return data;
   } catch (err: any) {
     return { ok: false, error: err?.message || 'خطا در ارتباط با سرور' };
   }
@@ -796,6 +908,10 @@ export async function uploadServerBackupFile(file: File): Promise<{
       headers: buildServerBackupHeaders(true),
       body: JSON.stringify(bodyPayload),
     });
+    const contentType = res.headers.get('content-type') || '';
+    if (!contentType.includes('application/json')) {
+      return { ok: false, error: await formatNonJsonServerError(res, 'آپلود فایل پشتیبان') };
+    }
     const data = await res.json().catch(() => ({}));
     return res.ok && data.ok ? data : { ok: false, error: data.error || 'خطا در آپلود فایل پشتیبان' };
   } catch (err: any) {
@@ -803,7 +919,10 @@ export async function uploadServerBackupFile(file: File): Promise<{
   }
 }
 
-export async function restoreServerBackup(filename: string): Promise<{
+export async function restoreServerBackup(
+  filename: string,
+  options?: { onProgress?: (job: ServerBackupJobStatus) => void }
+): Promise<{
   ok: boolean;
   message?: string;
   safetyBackupFilename?: string;
@@ -815,13 +934,25 @@ export async function restoreServerBackup(filename: string): Promise<{
     const res = await fetch(`/api/server-backups/restore/${encodeURIComponent(filename)}`, {
       method: 'POST',
       headers: buildServerBackupHeaders(true),
+      body: JSON.stringify({ async: true }),
     });
     const contentType = res.headers.get('content-type') || '';
     if (!contentType.includes('application/json')) {
-      return { ok: false, error: 'سرور پاسخ معتبری نداد (بازیابی نیازمند حالت PostgreSQL است).' };
+      return { ok: false, error: await formatNonJsonServerError(res, 'بازیابی پشتیبان سرور') };
     }
     const data = await res.json();
-    return res.ok ? data : { ok: false, error: data.error || 'خطا در بازیابی پشتیبان سرور' };
+    if (!res.ok || !data.ok) {
+      return { ok: false, error: data.error || 'خطا در بازیابی پشتیبان سرور' };
+    }
+    if (data.async && data.job?.jobId) {
+      options?.onProgress?.(data.job);
+      const polled = await pollServerBackupJob(data.job.jobId, options?.onProgress);
+      if (!polled.ok || !polled.job?.result) {
+        return { ok: false, error: polled.error || 'خطا در بازیابی پشتیبان سرور' };
+      }
+      return polled.job.result;
+    }
+    return data;
   } catch (err: any) {
     return { ok: false, error: err?.message || 'خطا در ارتباط با سرور' };
   }
