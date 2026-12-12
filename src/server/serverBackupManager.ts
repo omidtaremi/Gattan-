@@ -1160,7 +1160,14 @@ export async function restoreServerBackupFromDisk(options: {
   }
 
   const indexEntry = readIndexMap()[safeName];
-  const initialBranchId = (options.branchId || indexEntry?.branchId || inferBranchIdFromFilename(safeName) || DEFAULT_BRANCH_ID).trim();
+  const requestedBranchId = (options.branchId || '').trim();
+  const knownBackupBranchId = (indexEntry?.branchId || inferBranchIdFromFilename(safeName) || '').trim();
+  if (requestedBranchId && knownBackupBranchId && requestedBranchId !== knownBackupBranchId) {
+    throw new Error(
+      `عدم تطابق شعبه: این نسخه پشتیبان متعلق به شعبه «${indexEntry?.branchName || knownBackupBranchId}» است و نمی‌توان آن را روی شعبه فعال «${requestedBranchId}» بازیابی کرد. لطفاً ابتدا به شعبه مربوطه تغییر وضعیت دهید.`
+    );
+  }
+  const initialBranchId = (requestedBranchId || knownBackupBranchId || DEFAULT_BRANCH_ID).trim();
 
   // 1) Automatic pre-restore safety snapshot FIRST
   options.onProgress?.({ stage: 'تهیه نسخه ایمنی خودکار پیش از بازیابی', percent: 10, detail: safeName });
@@ -1213,7 +1220,13 @@ export async function restoreServerBackupFromDisk(options: {
       throw new Error('امضای سلامت فایل پشتیبان (SHA-256) معتبر نیست. فایل ممکن است آسیب دیده باشد.');
     }
 
-    const targetBranchId = (options.branchId || split.header.branchId || DEFAULT_BRANCH_ID).trim();
+    const headerBranchId = (split.header.branchId || '').trim();
+    if (requestedBranchId && headerBranchId && requestedBranchId !== headerBranchId) {
+      throw new Error(
+        `عدم تطابق شعبه داخل فایل پشتیبان: این فایل متعلق به شعبه «${split.header.branchName || headerBranchId}» است و نمی‌توان آن را روی شعبه «${requestedBranchId}» بازیابی کرد.`
+      );
+    }
+    const targetBranchId = (requestedBranchId || headerBranchId || DEFAULT_BRANCH_ID).trim();
 
     // 3) Restore JSON collections (+ users/roles) ONE FILE AT A TIME inside a single PG transaction
     options.onProgress?.({ stage: 'بازیابی کالکشن‌های اصلی ERP', percent: 44 });

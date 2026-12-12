@@ -17,6 +17,8 @@ import {
   sanitizeChangedCollections,
   getActiveBranchId,
   setActiveBranchId,
+  getSavedPeriodIdForBranch,
+  setSavedPeriodIdForBranch,
   getLocalBranches,
   createBlankBranchDatabase,
   flushBrowserDatabaseSaveNow,
@@ -78,6 +80,7 @@ import {
   getAllowedBranches,
 } from './shared/branches';
 import {
+  BRANCH_SYNC_META_CACHE_VERSION,
   loadBranchSyncMetaFromIDB,
   saveBranchSyncMetaToIDB,
   loadOfflineOutboxFromIDB,
@@ -217,6 +220,7 @@ function ErpApplication({
   const outboxFlushPromiseRef = useRef<Promise<{ ok: boolean; flushed: boolean; mergedKeys: string[] }> | null>(null);
   const autoRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const bgArchiveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hydrationSeqRef = useRef<number>(0);
   const currentUserRef = useRef<User | null>(null);
   const manualLoginStartedRef = useRef(false);
   const [isBootCheckingAuth, setIsBootCheckingAuth] = useState(true);
@@ -634,6 +638,27 @@ function ErpApplication({
     downloadSqlServerDDLScript();
   };
 
+  const selectActivePeriod = (periodId: string, branchIdOverride?: string) => {
+    const cleanPeriod = String(periodId || '').trim();
+    if (!cleanPeriod) return;
+    const targetBranch = String(branchIdOverride || activeBranchIdRef.current || DEFAULT_BRANCH_ID).trim() || DEFAULT_BRANCH_ID;
+    setActivePeriodId(cleanPeriod);
+    setSavedPeriodIdForBranch(targetBranch, cleanPeriod);
+  };
+
+  const resolveValidPeriodIdForBranch = (targetDb: AppDatabase, branchId: string): string => {
+    const periods = Array.isArray(targetDb.periods) ? targetDb.periods : [];
+    if (periods.length === 0) return 'p-1';
+    const savedForBranch = getSavedPeriodIdForBranch(branchId);
+    if (savedForBranch && periods.some((p) => p.id === savedForBranch)) {
+      return savedForBranch;
+    }
+    if (targetDb.selectedPeriodId && periods.some((p) => p.id === targetDb.selectedPeriodId)) {
+      return targetDb.selectedPeriodId;
+    }
+    return periods[0].id;
+  };
+
   const persistBranchSyncMeta = (
     branchId: string,
     versions: Record<string, number>,
@@ -644,6 +669,7 @@ function ErpApplication({
       versions: { ...versions },
       hydratedFull,
       lastSyncedAt: new Date().toISOString(),
+      cacheVersion: BRANCH_SYNC_META_CACHE_VERSION,
     }).catch(() => {});
   };
 
@@ -696,15 +722,23 @@ function ErpApplication({
     const targetBranchId = activeBranchIdRef.current || DEFAULT_BRANCH_ID;
     isPullInFlightRef.current = true;
     try {
-      const deltaRes = await fetchDatabaseDeltasFromPostgres(collectionVersionsRef.current);
+      const deltaRes = await fetchDatabaseDeltasFromPostgres(
+        collectionVersionsRef.current,
+        targetBranchId
+      );
       if (deltaRes.status === 401) {
         setCurrentUser(null);
         return false;
       }
       if (!deltaRes.ok) return false;
 
-      // Ensure branch didn't switch while request was in flight
-      if (activeBranchIdRef.current !== targetBranchId) return false;
+      // Ensure branch didn't switch while request was in flight AND server confirmed same branch
+      if (
+        activeBranchIdRef.current !== targetBranchId ||
+        (deltaRes.branchId && deltaRes.branchId !== targetBranchId)
+      ) {
+        return false;
+      }
 
       const latestBase = latestDbRef.current || base;
       const { nextDb, changedKeys } = applyServerDeltasToDb(
@@ -727,6 +761,12 @@ function ErpApplication({
         saveDatabase(sanitized, { skipLocalStorage: true, branchId: targetBranchId });
         persistBranchSyncMeta(targetBranchId, mergedVersions, true);
         setLastPgSyncTime(new Date().toLocaleTimeString('fa-IR'));
+        if (sanitized.periods && sanitized.periods.length > 0) {
+          const validPid = resolveValidPeriodIdForBranch(sanitized, targetBranchId);
+          if (!sanitized.periods.some((p) => p.id === activePeriodId)) {
+            selectActivePeriod(validPid, targetBranchId);
+          }
+        }
       }
       return true;
     } catch {
@@ -747,7 +787,9 @@ function ErpApplication({
       const branchId = branchIdOverride || activeBranchIdRef.current || DEFAULT_BRANCH_ID;
       const outbox = await loadOfflineOutboxFromIDB(branchId);
       const pendingCount = countOutboxPendingOperations(outbox);
-      setPendingOutboxCount(pendingCount);
+      if (activeBranchIdRef.current === branchId) {
+        setPendingOutboxCount(pendingCount);
+      }
       if (!outbox || pendingCount === 0) {
         return { ok: true, flushed: false, mergedKeys: [] };
       }
@@ -760,20 +802,23 @@ function ErpApplication({
       const { changes, recordPatches, baseVersions, touchedKeys } = buildSyncPayloadsFromOutbox(outbox);
       if (touchedKeys.length === 0) {
         await clearOfflineOutboxInIDB(branchId);
-        setPendingOutboxCount(0);
+        if (activeBranchIdRef.current === branchId) {
+          setPendingOutboxCount(0);
+        }
         return { ok: true, flushed: false, mergedKeys: [] };
       }
 
       setPgSyncState('syncing');
       try {
-        const res = await syncDeltaToPostgres(changes, baseVersions, recordPatches);
+        const res = await syncDeltaToPostgres(changes, baseVersions, recordPatches, branchId);
         if (res.status === 401) {
           setCurrentUser(null);
           setPgSyncState('offline');
           return { ok: false, flushed: false, mergedKeys: [] };
         }
 
-        if (res.versions && Object.keys(res.versions).length > 0) {
+        const isStillSameBranch = activeBranchIdRef.current === branchId;
+        if (isStillSameBranch && res.versions && Object.keys(res.versions).length > 0) {
           collectionVersionsRef.current = {
             ...collectionVersionsRef.current,
             ...res.versions,
@@ -782,31 +827,37 @@ function ErpApplication({
 
         if (res.ok) {
           await clearOfflineOutboxInIDB(branchId);
-          setPendingOutboxCount(0);
-          persistBranchSyncMeta(branchId, collectionVersionsRef.current, true);
-          setPgSyncState('synced');
-          setLastPgSyncTime(new Date().toLocaleTimeString('fa-IR'));
-          setSyncNotice(null);
+          if (isStillSameBranch) {
+            setPendingOutboxCount(0);
+            persistBranchSyncMeta(branchId, collectionVersionsRef.current, true);
+            setPgSyncState('synced');
+            setLastPgSyncTime(new Date().toLocaleTimeString('fa-IR'));
+            setSyncNotice(null);
+          }
           return { ok: true, flushed: true, mergedKeys: res.mergedKeys || [] };
         }
 
         if (res.status === 409 && res.conflicts.length > 0) {
-          const currentLatest = latestDbRef.current;
-          if (currentLatest) {
-            const reconciled = sanitizeChangedCollections(currentLatest, {
-              ...currentLatest,
-              ...res.conflictedCollections,
-            } as AppDatabase);
-            lastSyncedDbRef.current = reconciled;
-            latestDbRef.current = reconciled;
-            setDb(reconciled);
-            saveDatabase(reconciled, { skipLocalStorage: true, branchId });
+          if (isStillSameBranch) {
+            const currentLatest = latestDbRef.current;
+            if (currentLatest) {
+              const reconciled = sanitizeChangedCollections(currentLatest, {
+                ...currentLatest,
+                ...res.conflictedCollections,
+              } as AppDatabase);
+              lastSyncedDbRef.current = reconciled;
+              latestDbRef.current = reconciled;
+              setDb(reconciled);
+              saveDatabase(reconciled, { skipLocalStorage: true, branchId });
+            }
           }
           await clearOfflineOutboxInIDB(branchId);
-          setPendingOutboxCount(0);
-          persistBranchSyncMeta(branchId, collectionVersionsRef.current, true);
-          setPgSyncState('synced');
-          setSyncNotice('تغییرات هم‌زمان کاربر دیگر از سرور بارگیری و ادغام شد.');
+          if (isStillSameBranch) {
+            setPendingOutboxCount(0);
+            persistBranchSyncMeta(branchId, collectionVersionsRef.current, true);
+            setPgSyncState('synced');
+            setSyncNotice('تغییرات هم‌زمان کاربر دیگر از سرور بارگیری و ادغام شد.');
+          }
           return { ok: true, flushed: true, mergedKeys: [] };
         }
 
@@ -871,6 +922,10 @@ function ErpApplication({
     mode?: 'delta' | 'full' | 'partial' | 'empty' | 'offline_cache';
   }> => {
     const targetBranchId = branchIdOverride || activeBranchIdRef.current || DEFAULT_BRANCH_ID;
+    const myHydrationSeq = ++hydrationSeqRef.current;
+    const isStaleHydration = () =>
+      hydrationSeqRef.current !== myHydrationSeq || activeBranchIdRef.current !== targetBranchId;
+
     if (bgArchiveTimerRef.current) {
       clearTimeout(bgArchiveTimerRef.current);
       bgArchiveTimerRef.current = null;
@@ -893,6 +948,9 @@ function ErpApplication({
         loadBranchSyncMetaFromIDB(targetBranchId),
         loadOfflineOutboxFromIDB(targetBranchId),
       ]);
+      if (isStaleHydration()) {
+        return { ok: false, error: 'درخواست قبلی به‌دلیل تغییر شعبه لغو شد.' };
+      }
 
       // 2) Flush durable offline outbox BEFORE pulling from server so offline entries are NEVER overwritten
       const outboxPending = countOutboxPendingOperations(existingOutbox);
@@ -909,9 +967,13 @@ function ErpApplication({
           setDb(cachedLocal);
         }
         const flushRes = await flushOfflineOutboxNow(targetBranchId);
+        if (isStaleHydration()) {
+          return { ok: false, error: 'درخواست قبلی به‌دلیل تغییر شعبه لغو شد.' };
+        }
         if (!flushRes.ok) {
           // Server still unreachable; keep user seamlessly working on cached local data
           if (cachedLocal) {
+            selectActivePeriod(resolveValidPeriodIdForBranch(cachedLocal, targetBranchId), targetBranchId);
             options?.onStage?.('workspace', 'اتصال ناپایدار بود؛ ادامه با حافظه محلی شعبه', 94);
             return { ok: true, mode: 'offline_cache', statsDetail: formatDbSummary(cachedLocal) };
           }
@@ -919,17 +981,26 @@ function ErpApplication({
         }
       }
 
-      // 3) Fast Version-Diff Hydration when this device already has a synced full cache
+      // 3) Fast Version-Diff Hydration when this device already has a synced, branch-verified full cache
       const hasUsableCache =
         !options?.forceFull &&
         Boolean(cachedLocal) &&
         Boolean(cachedMeta?.hydratedFull) &&
+        cachedMeta?.branchId === targetBranchId &&
+        cachedMeta?.cacheVersion === BRANCH_SYNC_META_CACHE_VERSION &&
         Object.keys(cachedMeta?.versions || {}).length > 0;
 
       if (hasUsableCache && cachedLocal && cachedMeta) {
         options?.onStage?.('load_data', 'دریافت تغییرات جدید از سرور PostgreSQL...', 72);
-        const deltaRes = await fetchDatabaseDeltasFromPostgres(cachedMeta.versions);
-        if (deltaRes.ok && Object.keys(deltaRes.versions || {}).length > 0) {
+        const deltaRes = await fetchDatabaseDeltasFromPostgres(cachedMeta.versions, targetBranchId);
+        if (isStaleHydration()) {
+          return { ok: false, error: 'درخواست قبلی به‌دلیل تغییر شعبه لغو شد.' };
+        }
+        if (
+          deltaRes.ok &&
+          (!deltaRes.branchId || deltaRes.branchId === targetBranchId) &&
+          Object.keys(deltaRes.versions || {}).length > 0
+        ) {
           options?.onStage?.('workspace', 'تطبیق نسخه‌ها و آماده‌سازی دوره مالی فعال...', 90);
           const { nextDb, changedKeys } = applyServerDeltasToDb(
             cachedLocal,
@@ -955,12 +1026,7 @@ function ErpApplication({
           setLastPgSyncTime(new Date().toLocaleTimeString('fa-IR'));
 
           if (merged.periods && merged.periods.length > 0) {
-            const preferredId = merged.selectedPeriodId || activePeriodId;
-            const matched =
-              merged.periods.find((p) => p.id === preferredId) ||
-              merged.periods.find((p) => p.id === activePeriodId) ||
-              merged.periods[0];
-            setActivePeriodId(matched.id);
+            selectActivePeriod(resolveValidPeriodIdForBranch(merged, targetBranchId), targetBranchId);
           }
           const statsDetail = formatDbSummary(merged);
           options?.onStage?.('workspace', statsDetail, 96);
@@ -968,12 +1034,9 @@ function ErpApplication({
         }
       }
 
-      // 4) Active-Period-First Cold Load (fast first paint on fresh device/tab)
-      const preferredPeriodId =
-        cachedLocal?.selectedPeriodId ||
-        latestDbRef.current?.selectedPeriodId ||
-        activePeriodId ||
-        'p-1';
+      // 4) Active-Period-First Cold Load (strictly scoped to targetBranchId — never borrow period from another branch)
+      const savedBranchPeriod = getSavedPeriodIdForBranch(targetBranchId);
+      const preferredPeriodId = savedBranchPeriod || cachedLocal?.selectedPeriodId || 'p-1';
       const useActivePeriodFirst = !options?.forceFull && Boolean(preferredPeriodId);
 
       options?.onStage?.(
@@ -984,10 +1047,13 @@ function ErpApplication({
         70
       );
 
-      const res = await loadSharedDatabaseFromPostgres(
-        undefined,
-        useActivePeriodFirst ? { periodId: preferredPeriodId } : undefined
-      );
+      const res = await loadSharedDatabaseFromPostgres(undefined, {
+        ...(useActivePeriodFirst ? { periodId: preferredPeriodId } : {}),
+        branchId: targetBranchId,
+      });
+      if (isStaleHydration()) {
+        return { ok: false, error: 'درخواست قبلی به‌دلیل تغییر شعبه لغو شد.' };
+      }
       if (!res.ok) {
         setPgSyncState('error');
         return {
@@ -995,18 +1061,28 @@ function ErpApplication({
           error: res.error || 'خطا در دریافت اطلاعات از پایگاه داده PostgreSQL.',
         };
       }
+      if (res.branchId && res.branchId !== targetBranchId) {
+        setPgSyncState('error');
+        return {
+          ok: false,
+          error: 'عدم تطابق شناسه شعبه در پاسخ سرور. لطفاً مجدداً تلاش کنید.',
+        };
+      }
 
       options?.onStage?.('workspace', 'اعتبارسنجی ساختار جداول و انتخاب دوره مالی فعال...', 90);
 
       if (res.isEmpty) {
         if (targetBranchId === DEFAULT_BRANCH_ID) {
-          const localSource = cachedLocal || latestDbRef.current || db || getInitialDatabase();
+          const localSource = cachedLocal || getInitialDatabase();
           const sanitizedLocal = sanitizeAndMergeDatabase(localSource);
           latestDbRef.current = sanitizedLocal;
           lastSyncedDbRef.current = null;
           collectionVersionsRef.current = res.versions || {};
           setDb(sanitizedLocal);
           setPgSyncState('synced');
+          if (sanitizedLocal.periods && sanitizedLocal.periods.length > 0) {
+            selectActivePeriod(resolveValidPeriodIdForBranch(sanitizedLocal, targetBranchId), targetBranchId);
+          }
           if (isAdminUser(user)) {
             setShowLocalMigrationBanner(true);
           }
@@ -1015,8 +1091,8 @@ function ErpApplication({
           return { ok: true, mode: 'empty', statsDetail };
         } else {
           const blankBranchDb = createBlankBranchDatabase(
-            latestDbRef.current?.users || db?.users,
-            latestDbRef.current?.roles || db?.roles
+            (res.collections?.users as User[] | undefined) || db?.users,
+            (res.collections?.roles as any) || db?.roles
           );
           latestDbRef.current = blankBranchDb;
           lastSyncedDbRef.current = blankBranchDb;
@@ -1028,7 +1104,7 @@ function ErpApplication({
           setPgSyncState('synced');
           setLastPgSyncTime(new Date().toLocaleTimeString('fa-IR'));
           if (blankBranchDb.periods[0]) {
-            setActivePeriodId(blankBranchDb.periods[0].id);
+            selectActivePeriod(blankBranchDb.periods[0].id, targetBranchId);
           }
           const statsDetail = formatDbSummary(blankBranchDb);
           options?.onStage?.('workspace', statsDetail, 96);
@@ -1040,8 +1116,8 @@ function ErpApplication({
         targetBranchId === DEFAULT_BRANCH_ID
           ? getInitialDatabase()
           : createBlankBranchDatabase(
-              latestDbRef.current?.users || db?.users,
-              latestDbRef.current?.roles || db?.roles
+              (res.collections?.users as User[] | undefined) || db?.users,
+              (res.collections?.roles as any) || db?.roles
             );
       const { db: merged, migrated } = sanitizeAndMergeDatabaseWithMeta({
         ...baseScaffold,
@@ -1059,27 +1135,31 @@ function ErpApplication({
       setLastPgSyncTime(new Date().toLocaleTimeString('fa-IR'));
 
       if (merged.periods && merged.periods.length > 0) {
-        const preferredId = merged.selectedPeriodId || activePeriodId;
-        const matched =
-          merged.periods.find((p) => p.id === preferredId) ||
-          merged.periods.find((p) => p.id === activePeriodId) ||
-          merged.periods[0];
-        setActivePeriodId(matched.id);
+        selectActivePeriod(resolveValidPeriodIdForBranch(merged, targetBranchId), targetBranchId);
       }
 
       // 5) If we did Active-Period-First cold load, silently hydrate historical periods in background
       if (res.partialPeriodId) {
         bgArchiveTimerRef.current = setTimeout(async () => {
           bgArchiveTimerRef.current = null;
-          if (activeBranchIdRef.current !== targetBranchId) return;
+          if (isStaleHydration()) return;
           if (isPgSyncInFlightRef.current || pgSyncTimeoutRef.current) return;
           try {
-            const fullRes = await loadSharedDatabaseFromPostgres();
-            if (!fullRes.ok || fullRes.isEmpty || activeBranchIdRef.current !== targetBranchId) return;
+            const fullRes = await loadSharedDatabaseFromPostgres(undefined, {
+              branchId: targetBranchId,
+            });
+            if (
+              !fullRes.ok ||
+              fullRes.isEmpty ||
+              isStaleHydration() ||
+              (fullRes.branchId && fullRes.branchId !== targetBranchId)
+            ) {
+              return;
+            }
             // Avoid clobbering any unsaved local writes
             if (isPgSyncInFlightRef.current || pgSyncTimeoutRef.current) return;
             const outboxCheck = await loadOfflineOutboxFromIDB(targetBranchId);
-            if (countOutboxPendingOperations(outboxCheck) > 0) return;
+            if (countOutboxPendingOperations(outboxCheck) > 0 || isStaleHydration()) return;
 
             const fullMerged = sanitizeAndMergeDatabase({
               ...baseScaffold,
@@ -1091,6 +1171,9 @@ function ErpApplication({
             setDb(fullMerged);
             saveDatabase(fullMerged, { skipLocalStorage: true, branchId: targetBranchId });
             persistBranchSyncMeta(targetBranchId, fullRes.versions || {}, true);
+            if (fullMerged.periods && fullMerged.periods.length > 0) {
+              selectActivePeriod(resolveValidPeriodIdForBranch(fullMerged, targetBranchId), targetBranchId);
+            }
           } catch {
             // silent background archive hydration retry on next load
           }
@@ -1099,9 +1182,9 @@ function ErpApplication({
 
       // If legacy primary keys or period isolation were upgraded on load, persist back to PostgreSQL cleanly
       if (migrated && !res.partialPeriodId && isAdminUser(user)) {
-        importDatabaseToPostgres(merged, 'legacy_simple_id_migration')
+        importDatabaseToPostgres(merged, 'legacy_simple_id_migration', targetBranchId)
           .then((migRes) => {
-            if (migRes.ok) {
+            if (migRes.ok && !isStaleHydration()) {
               if (migRes.versions) {
                 collectionVersionsRef.current = migRes.versions;
                 persistBranchSyncMeta(targetBranchId, migRes.versions, true);
@@ -1236,7 +1319,10 @@ function ErpApplication({
       }
     } finally {
       isPgSyncInFlightRef.current = false;
-      if (pendingResyncRef.current) {
+      if (activeBranchIdRef.current !== branchId) {
+        pendingResyncRef.current = false;
+        pendingRemotePullRef.current = false;
+      } else if (pendingResyncRef.current) {
         pendingResyncRef.current = false;
         flushDeltaToPostgres();
       } else if (pendingRemotePullRef.current) {
@@ -1311,7 +1397,7 @@ function ErpApplication({
     if (!targetDb) return;
     const targetBranch = activeBranchIdRef.current || DEFAULT_BRANCH_ID;
     try {
-      const res = await importDatabaseToPostgres(targetDb, 'browser_local_migration');
+      const res = await importDatabaseToPostgres(targetDb, 'browser_local_migration', targetBranch);
       if (res.ok) {
         if (res.versions) {
           collectionVersionsRef.current = res.versions;
@@ -1399,16 +1485,27 @@ function ErpApplication({
 
     setIsSwitchingBranch(true);
     try {
-      // Flush pending writes for the outgoing branch before switching context
+      // Cancel any pending background archive hydration for the outgoing branch
+      if (bgArchiveTimerRef.current) {
+        clearTimeout(bgArchiveTimerRef.current);
+        bgArchiveTimerRef.current = null;
+      }
+      // Flush pending writes and wait for any in-flight sync of the outgoing branch before switching context
       if (pgSyncTimeoutRef.current) {
         clearTimeout(pgSyncTimeoutRef.current);
         pgSyncTimeoutRef.current = null;
         await flushDeltaToPostgres();
       }
+      if (outboxFlushPromiseRef.current) {
+        await outboxFlushPromiseRef.current.catch(() => {});
+      }
       await flushBrowserDatabaseSaveNow();
 
+      // Invalidate any stale in-flight hydration and clear previous branch refs before switching
+      hydrationSeqRef.current += 1;
       applyActiveBranchSelection(cleanTarget);
       lastSyncedDbRef.current = null;
+      latestDbRef.current = null;
       collectionVersionsRef.current = {};
       setShowLocalMigrationBanner(false);
       setSyncNotice(null);
@@ -1427,10 +1524,7 @@ function ErpApplication({
         lastSyncedDbRef.current = loadedBranchDb;
         setDb(loadedBranchDb);
         if (loadedBranchDb.periods && loadedBranchDb.periods.length > 0) {
-          const preferred = loadedBranchDb.selectedPeriodId || loadedBranchDb.periods[0].id;
-          const matched =
-            loadedBranchDb.periods.find((p) => p.id === preferred) || loadedBranchDb.periods[0];
-          setActivePeriodId(matched.id);
+          selectActivePeriod(resolveValidPeriodIdForBranch(loadedBranchDb, cleanTarget), cleanTarget);
         }
       }
 
@@ -1705,10 +1799,7 @@ function ErpApplication({
       lastSyncedDbRef.current = loadedBranchDb;
       setDb(loadedBranchDb);
       if (loadedBranchDb.periods && loadedBranchDb.periods.length > 0) {
-        const preferred = loadedBranchDb.selectedPeriodId || loadedBranchDb.periods[0].id;
-        const matched =
-          loadedBranchDb.periods.find((p) => p.id === preferred) || loadedBranchDb.periods[0];
-        setActivePeriodId(matched.id);
+        selectActivePeriod(resolveValidPeriodIdForBranch(loadedBranchDb, targetBranch), targetBranch);
       }
 
       const summary = `${toPersianDigits(loadedBranchDb.products?.length || 0)} کالا · ${toPersianDigits(
@@ -1796,9 +1887,7 @@ function ErpApplication({
       setPendingOutboxCount(countOutboxPendingOperations(existingOutbox));
 
       if (loadedLocal && loadedLocal.periods && loadedLocal.periods.length > 0) {
-        const defaultPeriod = loadedLocal.selectedPeriodId || loadedLocal.periods[0].id;
-        const matched = loadedLocal.periods.find((p) => p.id === defaultPeriod) || loadedLocal.periods[0];
-        setActivePeriodId(matched.id);
+        selectActivePeriod(resolveValidPeriodIdForBranch(loadedLocal, initialBranch), initialBranch);
       }
 
       try {
@@ -1968,6 +2057,9 @@ function ErpApplication({
     if (!currentUser) return;
 
     const handleRealtimeEvent = (evt: DbRealtimeEventMessage) => {
+      if (evt.branchId && evt.branchId !== activeBranchIdRef.current && evt.type !== 'roles_update') {
+        return;
+      }
       if (evt.type === 'db_update') {
         const incomingVersions = evt.versions || {};
         const hasNewer = Object.entries(incomingVersions).some(
@@ -2002,7 +2094,7 @@ function ErpApplication({
 
     let unsubscribeSse: (() => void) | null = null;
     if (serverMode === 'postgres') {
-      unsubscribeSse = subscribeToDatabaseEvents(handleRealtimeEvent, setSseConnected);
+      unsubscribeSse = subscribeToDatabaseEvents(handleRealtimeEvent, setSseConnected, activeBranchId);
     } else {
       setSseConnected(false);
     }
@@ -2213,7 +2305,7 @@ function ErpApplication({
 
     if (sanitized.periods.length > 0) {
       const matched = sanitized.periods.find((p) => p.id === activePeriodId) || sanitized.periods[0];
-      setActivePeriodId(matched.id);
+      selectActivePeriod(matched.id, activeBranchIdRef.current);
     }
     setBackupRevision((prev) => prev + 1);
     return true;
@@ -2363,7 +2455,7 @@ function ErpApplication({
             // Switch to a valid period
             if (sanitized.periods.length > 0) {
               const matched = sanitized.periods.find(p => p.id === activePeriodId) || sanitized.periods[0];
-              setActivePeriodId(matched.id);
+              selectActivePeriod(matched.id, activeBranchIdRef.current);
             }
 
             const treasuryTotal =
@@ -2482,7 +2574,7 @@ function ErpApplication({
             feedback.success('کل بانک اطلاعاتی نرم‌افزار گاتان با موفقیت کاملاً فرمت و بازنشانی گردید.');
             setShowBackupPanel(false);
             if (freshDb.periods[0]) {
-              setActivePeriodId(freshDb.periods[0].id);
+              selectActivePeriod(freshDb.periods[0].id, activeBranchIdRef.current);
             }
           }
         );
@@ -2503,7 +2595,7 @@ function ErpApplication({
 
     handleUpdateDatabase(updatedDb);
     setNewPeriodName('');
-    setActivePeriodId(newPeriod.id);
+    selectActivePeriod(newPeriod.id, activeBranchIdRef.current);
     setShowPeriodManager(false);
     feedback.success(
       `دوره مالی «${newPeriod.name}» با شناسه ${newPeriod.id} به‌صورت کاملاً مستقل و خالی ایجاد شد. در صورت نیاز از دکمه «کپی از دوره» در هر بخش استفاده کنید.`
@@ -2532,7 +2624,7 @@ function ErpApplication({
     const { updatedDb, nextPeriodId, removedCount } = purgePeriodData(db, targetPeriodId);
 
     if (activePeriodId === targetPeriodId && nextPeriodId) {
-      setActivePeriodId(nextPeriodId);
+      selectActivePeriod(nextPeriodId, activeBranchIdRef.current);
     }
 
     handleUpdateDatabase(updatedDb);
@@ -2764,7 +2856,7 @@ function ErpApplication({
                   aria-label="دوره کاری"
                   className="mobile-compact-select bg-zinc-900 text-zinc-100 font-bold max-w-[125px] truncate outline-none"
                   value={activePeriodId}
-                  onChange={(e) => setActivePeriodId(e.target.value)}
+                  onChange={(e) => selectActivePeriod(e.target.value, activeBranchIdRef.current)}
                 >
                   {db.periods.map(p => (
                     <option key={p.id} value={p.id} className="bg-zinc-950 text-zinc-100">{p.name}</option>
@@ -2912,7 +3004,7 @@ function ErpApplication({
                 className="bg-white dark:bg-zinc-900 text-slate-900 dark:text-zinc-150 p-1.5 px-2.5 rounded-lg border border-slate-300 dark:border-zinc-800 text-xs font-bold focus:border-emerald-500 outline-none"
                 value={activePeriodId}
                 onChange={(e) => {
-                  setActivePeriodId(e.target.value);
+                  selectActivePeriod(e.target.value, activeBranchIdRef.current);
                 }}
               >
                 {db.periods.map(p => (

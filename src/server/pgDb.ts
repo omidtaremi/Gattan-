@@ -1849,6 +1849,7 @@ export async function loadCollectionDeltasFromPg(
   clientVersions: Record<string, number>,
   branchId?: string
 ): Promise<{
+  branchId?: string;
   recordDeltas: Record<string, CollectionRecordDelta>;
   fullCollections: Record<string, unknown>;
   versions: Record<string, number>;
@@ -1857,7 +1858,7 @@ export async function loadCollectionDeltasFromPg(
     return { recordDeltas: {}, fullCollections: {}, versions: {} };
   }
 
-  const { targetPool } = await getBranchContext(branchId);
+  const { targetPool, branch } = await getBranchContext(branchId);
   const { rows } = await targetPool.query<{
     collection_key: string;
     data: unknown;
@@ -1881,7 +1882,8 @@ export async function loadCollectionDeltasFromPg(
         ? Math.floor(rawClientVer)
         : 0;
 
-    if (clientVer >= serverVer) continue;
+    // Only skip when versions match EXACTLY; if clientVer > serverVer (e.g. after restore or stale cache), reload full collection
+    if (clientVer === serverVer) continue;
 
     const markerData = isRecordStoreMarker(row.data) ? (row.data as Record<string, unknown>) : null;
     const fullResetVer = markerData ? Number(markerData.fullResetVersion || 0) : 0;
@@ -1889,6 +1891,7 @@ export async function loadCollectionDeltasFromPg(
     if (
       markerData &&
       clientVer > 0 &&
+      clientVer < serverVer &&
       clientVer >= fullResetVer &&
       serverVer - clientVer <= 300
     ) {
@@ -1937,7 +1940,7 @@ export async function loadCollectionDeltasFromPg(
     fullCollections = loaded.collections;
   }
 
-  return { recordDeltas, fullCollections, versions };
+  return { branchId: branch.id, recordDeltas, fullCollections, versions };
 }
 
 export async function loadCollectionsFromPg(
@@ -1946,6 +1949,7 @@ export async function loadCollectionsFromPg(
   branchId?: string,
   options?: { periodId?: string }
 ): Promise<{
+  branchId?: string;
   collections: Record<string, unknown>;
   versions: Record<string, number>;
   isEmpty: boolean;
@@ -1955,7 +1959,7 @@ export async function loadCollectionsFromPg(
     return { collections: {}, versions: {}, isEmpty: true };
   }
 
-  const { targetPool } = await getBranchContext(branchId);
+  const { targetPool, branch } = await getBranchContext(branchId);
   const filterKeys = Array.isArray(keys) && keys.length > 0 ? keys : null;
   const targetPeriodId = options?.periodId ? String(options.periodId).trim() : '';
 
@@ -2061,6 +2065,7 @@ export async function loadCollectionsFromPg(
   }
 
   return {
+    branchId: branch.id,
     collections,
     versions,
     isEmpty,

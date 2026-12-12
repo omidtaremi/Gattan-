@@ -46,28 +46,73 @@ const LOCAL_BRANCHES_STORAGE_KEY = 'gatan_local_branches_v1';
 const LOCAL_SHARED_AUTH_KEY = 'gatan_local_shared_auth_v1';
 
 let activeBranchIdCache: string = DEFAULT_BRANCH_ID;
+let activeBranchIdInitialized = false;
 
 export function getActiveBranchId(): string {
+  if (activeBranchIdInitialized && activeBranchIdCache) {
+    return activeBranchIdCache;
+  }
   try {
-    if (typeof window !== 'undefined' && window.localStorage) {
-      const saved = (window.localStorage.getItem(ACTIVE_BRANCH_STORAGE_KEY) || '').trim();
-      if (saved) {
-        activeBranchIdCache = saved;
-        return saved;
+    if (typeof window !== 'undefined') {
+      // Per-tab sessionStorage takes precedence so another tab switching branches never hijacks this tab
+      const tabSaved = (window.sessionStorage?.getItem(ACTIVE_BRANCH_STORAGE_KEY) || '').trim();
+      if (tabSaved) {
+        activeBranchIdCache = tabSaved;
+        activeBranchIdInitialized = true;
+        return tabSaved;
+      }
+      const lsSaved = (window.localStorage?.getItem(ACTIVE_BRANCH_STORAGE_KEY) || '').trim();
+      if (lsSaved) {
+        activeBranchIdCache = lsSaved;
+        activeBranchIdInitialized = true;
+        try {
+          window.sessionStorage?.setItem(ACTIVE_BRANCH_STORAGE_KEY, lsSaved);
+        } catch {
+          // ignore
+        }
+        return lsSaved;
       }
     }
   } catch {
     // ignore
   }
+  activeBranchIdInitialized = true;
   return activeBranchIdCache || DEFAULT_BRANCH_ID;
 }
 
 export function setActiveBranchId(branchId: string): void {
   const clean = String(branchId || '').trim() || DEFAULT_BRANCH_ID;
   activeBranchIdCache = clean;
+  activeBranchIdInitialized = true;
+  try {
+    if (typeof window !== 'undefined') {
+      window.sessionStorage?.setItem(ACTIVE_BRANCH_STORAGE_KEY, clean);
+      window.localStorage?.setItem(ACTIVE_BRANCH_STORAGE_KEY, clean);
+    }
+  } catch {
+    // ignore
+  }
+}
+
+export function getSavedPeriodIdForBranch(branchId?: string): string {
+  const cleanBranch = String(branchId || getActiveBranchId() || DEFAULT_BRANCH_ID).trim() || DEFAULT_BRANCH_ID;
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
-      window.localStorage.setItem(ACTIVE_BRANCH_STORAGE_KEY, clean);
+      return (window.localStorage.getItem(`gatan_branch_period_${cleanBranch}`) || '').trim();
+    }
+  } catch {
+    // ignore
+  }
+  return '';
+}
+
+export function setSavedPeriodIdForBranch(branchId: string, periodId: string): void {
+  const cleanBranch = String(branchId || DEFAULT_BRANCH_ID).trim() || DEFAULT_BRANCH_ID;
+  const cleanPeriod = String(periodId || '').trim();
+  if (!cleanPeriod) return;
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(`gatan_branch_period_${cleanBranch}`, cleanPeriod);
     }
   } catch {
     // ignore
@@ -1700,14 +1745,14 @@ let unloadFlushRegistered = false;
 
 let browserSaveSkipLocalStorage = false;
 
-export function flushBrowserDatabaseSaveNow() {
+export function flushBrowserDatabaseSaveNow(): Promise<void> {
   if (browserSaveDebounceTimeout) {
     clearTimeout(browserSaveDebounceTimeout);
     browserSaveDebounceTimeout = null;
   }
   const dbToFlush = pendingBrowserPersistDb;
   const branchToFlush = pendingBrowserPersistBranchId || getActiveBranchId();
-  if (!dbToFlush) return;
+  if (!dbToFlush) return Promise.resolve();
   pendingBrowserPersistDb = null;
 
   // Keep local shared users/roles synced across all local branches
@@ -1716,9 +1761,11 @@ export function flushBrowserDatabaseSaveNow() {
   }
 
   // 1. High-capacity, robust persistence in browser IndexedDB (isolated per branch)
-  saveToIndexedDB(dbToFlush, branchToFlush).catch(err => {
-    console.warn('IndexedDB save notice:', err);
-  });
+  const idbPromise = saveToIndexedDB(dbToFlush, branchToFlush)
+    .then(() => undefined)
+    .catch((err) => {
+      console.warn('IndexedDB save notice:', err);
+    });
 
   // 2. Safe local storage write (skipped in PostgreSQL server mode or once quota is exceeded)
   const lsKey = getBranchLocalStorageKey(branchToFlush);
@@ -1740,6 +1787,7 @@ export function flushBrowserDatabaseSaveNow() {
       } catch (_) {}
     }
   }
+  return idbPromise;
 }
 
 export function saveDatabase(

@@ -306,9 +306,17 @@ export default function DatabaseBackupModal({
 
   const handleRestoreServerBackupItem = async (item: ServerBackupItem) => {
     if (!isAdmin) return;
+    const currentActiveBranchId = getSyncBranchId();
+    if (item.branchId && currentActiveBranchId && item.branchId !== currentActiveBranchId) {
+      setStatusBanner({
+        type: 'error',
+        text: `این نسخه پشتیبان متعلق به شعبه «${item.branchName || item.branchId}» است. برای جلوگیری از تداخل اطلاعات شعبه‌ها، لطفاً ابتدا از نوار بالای صفحه وارد شعبه «${item.branchName || item.branchId}» شوید و سپس بازیابی را انجام دهید.`,
+      });
+      return;
+    }
     askConfirm(
       'بازیابی جامع دیتابیس از سرور',
-      `هشدار مهم: با بازیابی فایل «${item.filename}»، تمام اطلاعات شعبه فعلی (شامل کالاها، اسناد حسابداری، انبار و فروش) به این نسخه بازگردانده می‌شود. پیش از بازیابی، یک بکاپ ایمنی خودکار از وضعیت فعلی ذخیره خواهد شد. آیا ادامه می‌دهید؟`,
+      `هشدار مهم: با بازیابی فایل «${item.filename}»، تمام اطلاعات شعبه فعلی (${item.branchName || currentActiveBranchId}) به این نسخه بازگردانده می‌شود. پیش از بازیابی، یک بکاپ ایمنی خودکار از وضعیت فعلی ذخیره خواهد شد. آیا ادامه می‌دهید؟`,
       async () => {
         setIsBusy(true);
         setStatusBanner(null);

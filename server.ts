@@ -836,6 +836,7 @@ async function startServer() {
   });
 
   app.get('/api/db', requireAuth, requireBranchAccess, async (req: AuthenticatedRequest, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
     try {
       const keysParam = typeof req.query.keys === 'string' ? req.query.keys : '';
       const keys = keysParam
@@ -859,6 +860,7 @@ async function startServer() {
   });
 
   app.get('/api/db/delta', requireAuth, requireBranchAccess, async (req: AuthenticatedRequest, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
     try {
       let clientVersions: Record<string, number> = {};
       if (typeof req.query.versions === 'string' && req.query.versions.trim()) {
@@ -1439,7 +1441,7 @@ async function startServer() {
           branchId,
           onCompleted: () => {
             broadcastBranchUpdate(branchId, {
-              type: 'db_update',
+              type: 'db_full_reload',
               keys: ['*'],
               actorUsername: actor.username || 'admin',
             });
@@ -1457,7 +1459,7 @@ async function startServer() {
       });
 
       broadcastBranchUpdate(branchId, {
-        type: 'db_update',
+        type: 'db_full_reload',
         keys: ['*'],
         actorUsername: actor.username || 'admin',
       });

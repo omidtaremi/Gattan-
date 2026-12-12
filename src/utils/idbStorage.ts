@@ -27,11 +27,14 @@ export function getBranchRecordKey(branchId?: string): string {
   return `gatan_branch_db_${clean}`;
 }
 
+export const BRANCH_SYNC_META_CACHE_VERSION = 2;
+
 export interface BranchSyncMeta {
   branchId: string;
   versions: Record<string, number>;
   hydratedFull: boolean;
   lastSyncedAt: string;
+  cacheVersion?: number;
 }
 
 export interface OfflineOutboxRecordPatch {

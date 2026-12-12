@@ -61,24 +61,44 @@ export interface AuditLogItem {
 }
 
 let currentSyncBranchId = DEFAULT_BRANCH_ID;
+let syncBranchInitialized = false;
 
 export function getSyncBranchId(): string {
+  if (syncBranchInitialized && currentSyncBranchId) {
+    return currentSyncBranchId;
+  }
   try {
+    // Prefer per-tab sessionStorage so opening another branch in a second tab never alters this tab's X-Branch-Id
+    const tabStored = (sessionStorage.getItem(ACTIVE_BRANCH_KEY) || '').trim();
+    if (tabStored) {
+      currentSyncBranchId = tabStored;
+      syncBranchInitialized = true;
+      return tabStored;
+    }
     const stored = (localStorage.getItem(ACTIVE_BRANCH_KEY) || '').trim();
     if (stored) {
       currentSyncBranchId = stored;
+      syncBranchInitialized = true;
+      try {
+        sessionStorage.setItem(ACTIVE_BRANCH_KEY, stored);
+      } catch {
+        // ignore
+      }
       return stored;
     }
   } catch {
     // ignore
   }
+  syncBranchInitialized = true;
   return currentSyncBranchId || DEFAULT_BRANCH_ID;
 }
 
 export function setSyncBranchId(branchId: string): void {
   const clean = String(branchId || '').trim() || DEFAULT_BRANCH_ID;
   currentSyncBranchId = clean;
+  syncBranchInitialized = true;
   try {
+    sessionStorage.setItem(ACTIVE_BRANCH_KEY, clean);
     localStorage.setItem(ACTIVE_BRANCH_KEY, clean);
   } catch {
     // ignore
@@ -141,10 +161,14 @@ export function clearAuthToken(): void {
   setCachedAuthUser(null);
 }
 
-function authHeaders(extra?: Record<string, string>): Record<string, string> {
+function authHeaders(
+  extra?: Record<string, string>,
+  branchIdOverride?: string
+): Record<string, string> {
+  const resolvedBranch = String(branchIdOverride || '').trim() || getSyncBranchId();
   const headers: Record<string, string> = {
     Accept: 'application/json',
-    'X-Branch-Id': getSyncBranchId(),
+    'X-Branch-Id': resolvedBranch,
     ...extra,
   };
   const token = getAuthToken();
@@ -169,7 +193,8 @@ const GZIP_MIN_BYTES = 2048;
 
 async function buildCompressedJsonBody(
   payload: unknown,
-  preSerializedJson?: string
+  preSerializedJson?: string,
+  branchIdOverride?: string
 ): Promise<{
   body: BodyInit;
   headers: Record<string, string>;
@@ -185,10 +210,13 @@ async function buildCompressedJsonBody(
       if (compressedBuffer.byteLength > 0 && compressedBuffer.byteLength < encoded.byteLength) {
         return {
           body: new Uint8Array(compressedBuffer),
-          headers: authHeaders({
-            'Content-Type': 'application/json',
-            'Content-Encoding': 'gzip',
-          }),
+          headers: authHeaders(
+            {
+              'Content-Type': 'application/json',
+              'Content-Encoding': 'gzip',
+            },
+            branchIdOverride
+          ),
           wireByteLength: compressedBuffer.byteLength,
           jsonText,
         };
@@ -199,7 +227,7 @@ async function buildCompressedJsonBody(
   }
   return {
     body: jsonText,
-    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    headers: authHeaders({ 'Content-Type': 'application/json' }, branchIdOverride),
     wireByteLength: encoded.byteLength,
     jsonText,
   };
@@ -488,9 +516,10 @@ export interface DbRealtimeEventMessage {
 
 export async function loadSharedDatabaseFromPostgres(
   keys?: string[],
-  options?: { periodId?: string }
+  options?: { periodId?: string; branchId?: string }
 ): Promise<{
   ok: boolean;
+  branchId?: string;
   collections: Record<string, unknown>;
   versions: Record<string, number>;
   isEmpty: boolean;
@@ -504,7 +533,8 @@ export async function loadSharedDatabaseFromPostgres(
   const qs = params.toString() ? `?${params.toString()}` : '';
   const res = await fetch(`/api/db${qs}`, {
     method: 'GET',
-    headers: authHeaders(),
+    headers: authHeaders(undefined, options?.branchId),
+    cache: 'no-store',
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
@@ -519,6 +549,7 @@ export async function loadSharedDatabaseFromPostgres(
   }
   return {
     ok: true,
+    branchId: typeof data.branchId === 'string' ? data.branchId : undefined,
     collections: data.collections || {},
     versions: data.versions || {},
     isEmpty: Boolean(data.isEmpty),
@@ -527,9 +558,11 @@ export async function loadSharedDatabaseFromPostgres(
 }
 
 export async function fetchDatabaseDeltasFromPostgres(
-  clientVersions: Record<string, number>
+  clientVersions: Record<string, number>,
+  branchIdOverride?: string
 ): Promise<{
   ok: boolean;
+  branchId?: string;
   recordDeltas: Record<string, CollectionRecordDelta>;
   fullCollections: Record<string, unknown>;
   versions: Record<string, number>;
@@ -540,7 +573,8 @@ export async function fetchDatabaseDeltasFromPostgres(
     const qs = `?versions=${encodeURIComponent(JSON.stringify(clientVersions || {}))}`;
     const res = await fetch(`/api/db/delta${qs}`, {
       method: 'GET',
-      headers: authHeaders(),
+      headers: authHeaders(undefined, branchIdOverride),
+      cache: 'no-store',
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
@@ -555,6 +589,7 @@ export async function fetchDatabaseDeltasFromPostgres(
     }
     return {
       ok: true,
+      branchId: typeof data.branchId === 'string' ? data.branchId : undefined,
       recordDeltas: data.recordDeltas || {},
       fullCollections: data.fullCollections || {},
       versions: data.versions || {},
@@ -618,8 +653,10 @@ export async function uploadImageToServer(
  */
 export function subscribeToDatabaseEvents(
   onEvent: (event: DbRealtimeEventMessage) => void,
-  onStatusChange?: (connected: boolean) => void
+  onStatusChange?: (connected: boolean) => void,
+  branchIdOverride?: string
 ): () => void {
+  const lockedBranchId = String(branchIdOverride || '').trim() || getSyncBranchId();
   let stopped = false;
   let retryDelayMs = 1500;
   let activeController: AbortController | null = null;
@@ -652,7 +689,7 @@ export function subscribeToDatabaseEvents(
     try {
       const res = await fetch('/api/db/events', {
         method: 'GET',
-        headers: authHeaders({ Accept: 'text/event-stream' }),
+        headers: authHeaders({ Accept: 'text/event-stream' }, lockedBranchId),
         cache: 'no-store',
         signal: activeController.signal,
       });
@@ -694,6 +731,9 @@ export function subscribeToDatabaseEvents(
           if (dataText) {
             try {
               const parsed = JSON.parse(dataText) as DbRealtimeEventMessage;
+              if (parsed.branchId && parsed.branchId !== lockedBranchId && parsed.type !== 'roles_update') {
+                continue;
+              }
               onEvent(parsed);
             } catch {
               // ignore malformed keepalive chunk
@@ -809,14 +849,15 @@ const MIN_SYNC_STAGE_CHUNK_CHARS = 48_000;
 
 async function postSyncDirectOnce(
   payload: Record<string, unknown>,
-  preSerializedJson?: string
+  preSerializedJson?: string,
+  branchIdOverride?: string
 ): Promise<SyncDeltaResult> {
   let lastError = 'خطای موقت در ارتباط با سرور پایگاه داده';
   for (let attempt = 0; attempt < 2; attempt++) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 25_000);
     try {
-      const { body, headers } = await buildCompressedJsonBody(payload, preSerializedJson);
+      const { body, headers } = await buildCompressedJsonBody(payload, preSerializedJson, branchIdOverride);
       const res = await fetch('/api/db/sync', {
         method: 'POST',
         headers,
@@ -874,7 +915,8 @@ async function postSyncDirectOnce(
 async function syncSplitByCollectionFallback(
   changes: Record<string, unknown>,
   baseVersions: Record<string, number>,
-  recordPatches?: Record<string, RecordPatchPayload>
+  recordPatches?: Record<string, RecordPatchPayload>,
+  branchIdOverride?: string
 ): Promise<SyncDeltaResult> {
   const workingVersions: Record<string, number> = { ...(baseVersions || {}) };
   const mergedVersions: Record<string, number> = {};
@@ -912,26 +954,34 @@ async function syncSplitByCollectionFallback(
     if (currentBatch.length > 0) upsertBatches.push(currentBatch);
 
     if (upsertBatches.length === 0 && deletes.length > 0) {
-      const stepRes = await postSyncDirectOnce({
-        changes: {},
-        baseVersions: workingVersions[key] ? { [key]: workingVersions[key] } : {},
-        recordPatches: { [key]: { upserts: [], deletes } },
-      });
+      const stepRes = await postSyncDirectOnce(
+        {
+          changes: {},
+          baseVersions: workingVersions[key] ? { [key]: workingVersions[key] } : {},
+          recordPatches: { [key]: { upserts: [], deletes } },
+        },
+        undefined,
+        branchIdOverride
+      );
       applyStepResult(stepRes);
       if (!stepRes.ok && stepRes.status !== 409) return stepRes;
     } else {
       for (let i = 0; i < upsertBatches.length; i++) {
         const isLast = i === upsertBatches.length - 1;
-        const stepRes = await postSyncDirectOnce({
-          changes: {},
-          baseVersions: workingVersions[key] ? { [key]: workingVersions[key] } : {},
-          recordPatches: {
-            [key]: {
-              upserts: upsertBatches[i],
-              deletes: isLast ? deletes : [],
+        const stepRes = await postSyncDirectOnce(
+          {
+            changes: {},
+            baseVersions: workingVersions[key] ? { [key]: workingVersions[key] } : {},
+            recordPatches: {
+              [key]: {
+                upserts: upsertBatches[i],
+                deletes: isLast ? deletes : [],
+              },
             },
           },
-        });
+          undefined,
+          branchIdOverride
+        );
         applyStepResult(stepRes);
         if (!stepRes.ok && stepRes.status !== 409) return stepRes;
       }
@@ -939,10 +989,14 @@ async function syncSplitByCollectionFallback(
   }
 
   for (const [key, val] of Object.entries(changes || {})) {
-    const stepRes = await postSyncDirectOnce({
-      changes: { [key]: val },
-      baseVersions: workingVersions[key] ? { [key]: workingVersions[key] } : {},
-    });
+    const stepRes = await postSyncDirectOnce(
+      {
+        changes: { [key]: val },
+        baseVersions: workingVersions[key] ? { [key]: workingVersions[key] } : {},
+      },
+      undefined,
+      branchIdOverride
+    );
     applyStepResult(stepRes);
     if (!stepRes.ok && stepRes.status !== 409) return stepRes;
   }
@@ -965,7 +1019,8 @@ async function syncSplitByCollectionFallback(
  */
 async function syncStagedDeltaToPostgres(
   jsonText: string,
-  initialChunkChars: number
+  initialChunkChars: number,
+  branchIdOverride?: string
 ): Promise<SyncDeltaResult & { stageUnsupported?: boolean }> {
   let chunkChars = Math.max(MIN_SYNC_STAGE_CHUNK_CHARS, Math.floor(initialChunkChars));
 
@@ -983,12 +1038,16 @@ async function syncStagedDeltaToPostgres(
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 25_000);
         try {
-          const { body, headers } = await buildCompressedJsonBody({
-            syncId,
-            chunkIndex: idx,
-            totalChunks: parts.length,
-            textPart: parts[idx],
-          });
+          const { body, headers } = await buildCompressedJsonBody(
+            {
+              syncId,
+              chunkIndex: idx,
+              totalChunks: parts.length,
+              textPart: parts[idx],
+            },
+            undefined,
+            branchIdOverride
+          );
           const res = await fetch('/api/db/sync/stage', {
             method: 'POST',
             headers,
@@ -1092,7 +1151,7 @@ async function syncStagedDeltaToPostgres(
       try {
         const res = await fetch('/api/db/sync/commit', {
           method: 'POST',
-          headers: authHeaders({ 'Content-Type': 'application/json' }),
+          headers: authHeaders({ 'Content-Type': 'application/json' }, branchIdOverride),
           body: JSON.stringify({ syncId }),
           signal: controller.signal,
         });
@@ -1143,28 +1202,31 @@ async function syncStagedDeltaToPostgres(
 export async function syncDeltaToPostgres(
   changes: Record<string, unknown>,
   baseVersions: Record<string, number>,
-  recordPatches?: Record<string, RecordPatchPayload>
+  recordPatches?: Record<string, RecordPatchPayload>,
+  branchIdOverride?: string
 ): Promise<SyncDeltaResult> {
+  const targetBranch = String(branchIdOverride || '').trim() || getSyncBranchId();
   const payload: Record<string, unknown> = { changes, baseVersions };
   if (recordPatches && Object.keys(recordPatches).length > 0) {
     payload.recordPatches = recordPatches;
   }
 
-  const prepared = await buildCompressedJsonBody(payload);
+  const prepared = await buildCompressedJsonBody(payload, undefined, targetBranch);
 
   // Small payload fast path: 1 fast request to /api/db/sync
   if (prepared.wireByteLength <= DIRECT_SYNC_MAX_WIRE_BYTES) {
-    const directRes = await postSyncDirectOnce(payload, prepared.jsonText);
+    const directRes = await postSyncDirectOnce(payload, prepared.jsonText, targetBranch);
     if (directRes.status !== 413) {
       return directRes;
     }
     // Proxy returned 413 despite small wire size -> automatically switch to smaller staged chunks
     const stagedRetry = await syncStagedDeltaToPostgres(
       prepared.jsonText,
-      Math.min(120_000, Math.max(MIN_SYNC_STAGE_CHUNK_CHARS, Math.floor(prepared.jsonText.length / 3)))
+      Math.min(120_000, Math.max(MIN_SYNC_STAGE_CHUNK_CHARS, Math.floor(prepared.jsonText.length / 3))),
+      targetBranch
     );
     if (stagedRetry.stageUnsupported) {
-      return syncSplitByCollectionFallback(changes, baseVersions, recordPatches);
+      return syncSplitByCollectionFallback(changes, baseVersions, recordPatches, targetBranch);
     }
     return stagedRetry;
   }
@@ -1172,10 +1234,11 @@ export async function syncDeltaToPostgres(
   // Large payload path: upload in proxy-safe chunks and commit atomically on server
   const stagedRes = await syncStagedDeltaToPostgres(
     prepared.jsonText,
-    DEFAULT_SYNC_STAGE_CHUNK_CHARS
+    DEFAULT_SYNC_STAGE_CHUNK_CHARS,
+    targetBranch
   );
   if (stagedRes.stageUnsupported) {
-    return syncSplitByCollectionFallback(changes, baseVersions, recordPatches);
+    return syncSplitByCollectionFallback(changes, baseVersions, recordPatches, targetBranch);
   }
   return stagedRes;
 }
@@ -1192,13 +1255,15 @@ const MAX_STAGE_BATCH_BYTES = 350_000;
 
 export async function importDatabaseToPostgres(
   database: AppDatabase,
-  source = 'manual_migration'
+  source = 'manual_migration',
+  branchIdOverride?: string
 ): Promise<{
   ok: boolean;
   versions?: Record<string, number>;
   importedCollections?: number;
   error?: string;
 }> {
+  const targetBranch = String(branchIdOverride || '').trim() || getSyncBranchId();
   try {
     const dbRecord = database as unknown as Record<string, unknown>;
     const keys = Object.keys(dbRecord).filter(
@@ -1298,7 +1363,7 @@ export async function importDatabaseToPostgres(
     // Try single /api/db/import only when compressed wire size is safely small (< 350KB)
     const totalEstimatedBytes = chunks.reduce((sum, c) => sum + c.byteEstimate, 0);
     if (totalEstimatedBytes < 450_000) {
-      const prepared = await buildCompressedJsonBody({ database, source });
+      const prepared = await buildCompressedJsonBody({ database, source }, undefined, targetBranch);
       if (prepared.wireByteLength <= 350_000) {
         const res = await fetch('/api/db/import', {
           method: 'POST',
@@ -1330,7 +1395,7 @@ export async function importDatabaseToPostgres(
 
     const flushBatch = async (batch: StagedChunkPayload[]) => {
       if (batch.length === 0) return;
-      const { body, headers } = await buildCompressedJsonBody({ importId, chunks: batch });
+      const { body, headers } = await buildCompressedJsonBody({ importId, chunks: batch }, undefined, targetBranch);
       const stageRes = await fetch('/api/db/import/stage', {
         method: 'POST',
         headers,
@@ -1364,7 +1429,7 @@ export async function importDatabaseToPostgres(
 
     const commitRes = await fetch('/api/db/import/commit', {
       method: 'POST',
-      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      headers: authHeaders({ 'Content-Type': 'application/json' }, targetBranch),
       body: JSON.stringify({
         importId,
         source,
