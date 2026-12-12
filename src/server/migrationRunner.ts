@@ -35,6 +35,7 @@ const ORDERED_BRANCH_MIGRATIONS: ReadonlyArray<{ version: string; filename: stri
   { version: '008', filename: '008_saman_unified_mappings.sql' },
   { version: '009', filename: '009_erp_full_operations_suite.sql' },
   { version: '010', filename: '010_daily_waste_conversion_and_sales.sql' },
+  { version: '011', filename: '011_subitems_monthly_cogs_and_saman_drafts.sql' },
 ];
 
 const completedBranchRuns = new Set<string>();

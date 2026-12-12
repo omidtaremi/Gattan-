@@ -519,6 +519,59 @@ export async function fetchSamanDiscoveredAccounts(
   return res.accounts || [];
 }
 
+export async function fetchSamanPurchaseDraftsApi(
+  payload: {
+    periodId: string;
+    installationId?: string;
+    erpItems?: Item[];
+  },
+  branchId?: string
+): Promise<import('../shared/erpOperations').SamanPurchaseDraftRow[]> {
+  const res = await samanFetch<{ ok: boolean; drafts: import('../shared/erpOperations').SamanPurchaseDraftRow[] }>(
+    '/api/saman/admin/purchase-drafts',
+    { method: 'POST', body: JSON.stringify(payload) },
+    branchId
+  );
+  return res.drafts || [];
+}
+
+export async function approveSamanPurchaseDraftsApi(
+  payload: {
+    periodId: string;
+    warehouseId?: string;
+    warehouseName?: string;
+    drafts: Array<{
+      stagingId?: number | null;
+      installationId?: string;
+      sanadCode: string;
+      radifSerial: string;
+      purchaseDateJalali: string;
+      samanTafsiliId?: string;
+      samanCode: string;
+      samanName: string;
+      samanUnit: string;
+      samanQty: number;
+      samanTotalAmountRial: number;
+      supplierName?: string | null;
+      erpItemId: string;
+      erpItemCode?: string;
+      erpItemName: string;
+      erpItemUnit: string;
+      conversionFactor: number;
+    }>;
+  },
+  branchId?: string
+): Promise<{
+  imported: Array<{ sourceKey: string; docNo: string; invoiceId: string; convertedQty: number }>;
+  skipped: Array<{ sourceKey: string; reason: string }>;
+}> {
+  return samanFetch(
+    '/api/saman/admin/purchase-drafts/approve',
+    { method: 'POST', body: JSON.stringify(payload) },
+    branchId
+  );
+}
+
 export async function fetchSamanAuditLogs(
   limit = 150,
   branchId?: string

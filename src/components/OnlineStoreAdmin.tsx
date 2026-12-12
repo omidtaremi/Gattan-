@@ -41,6 +41,7 @@ import {
   Tag,
   MessageSquare,
   Receipt,
+  Lock,
 } from 'lucide-react';
 import { OnlinePromoCodesAdminPanel, OnlineReviewsAdminPanel } from './OnlineStoreEngagementAdminPanel';
 import type { AppDatabase } from '../types';
@@ -92,6 +93,7 @@ import {
 import {
   resolveLiveErpPriceRials,
   isProductEnabledForChannel,
+  resolveDigitalMenuPeriod,
 } from '../shared/digitalMenu';
 import { ModuleHeader, ModulePrimaryTabs, UnifiedToolbar, ErpButton } from './ui/UnifiedErpUi';
 import { useErpFeedback } from './ui/ToastContext';
@@ -245,11 +247,33 @@ export default function OnlineStoreAdmin({
     loadAll();
   }, [loadAll, refreshTrigger]);
 
-  // Active ERP products & shared catalog channel settings (Single Source of Truth)
+  // Designated period for Online Menu & Online Sales (Single Source of Truth + cross-period lock)
+  const savedDesignatedPeriodId = db.digitalMenu?.appearance?.sourcePeriodId || '';
+  const designatedPeriod = useMemo(
+    () =>
+      resolveDigitalMenuPeriod(
+        db.periods || [],
+        db.products || [],
+        savedDesignatedPeriodId || activePeriodId
+      ),
+    [db.periods, db.products, savedDesignatedPeriodId, activePeriodId]
+  );
+  const effectiveStorePeriodId = designatedPeriod.id || activePeriodId;
+  const isPeriodLockedForStore = Boolean(
+    savedDesignatedPeriodId && activePeriodId && savedDesignatedPeriodId !== activePeriodId
+  );
+  const designatedPeriodName =
+    (db.periods || []).find((p) => p.id === savedDesignatedPeriodId)?.name ||
+    designatedPeriod.name ||
+    savedDesignatedPeriodId;
+  const activePeriodName =
+    (db.periods || []).find((p) => p.id === activePeriodId)?.name || activePeriodId;
+
+  // Active ERP products & shared catalog channel settings strictly from the designated period
   const erpProducts = useMemo(() => {
     const dmProducts = db.digitalMenu?.products || {};
     return (db.products || [])
-      .filter((p) => p && !p.isWip && (!activePeriodId || p.periodId === activePeriodId))
+      .filter((p) => p && !p.isWip && (!effectiveStorePeriodId || p.periodId === effectiveStorePeriodId))
       .map((p) => {
         const setting = dmProducts[p.id];
         const inOnlineStore = Boolean(setting && isProductEnabledForChannel(setting, 'online'));
@@ -289,7 +313,7 @@ export default function OnlineStoreAdmin({
           Number(b.inOnlineStore) - Number(a.inOnlineStore) ||
           Number(b.inCafeMenu) - Number(a.inCafeMenu)
       );
-  }, [db.products, db.digitalMenu, activePeriodId, inventoryMap, activeBranchId, settings?.defaultPrepMinutes, invSearch]);
+  }, [db.products, db.digitalMenu, effectiveStorePeriodId, inventoryMap, activeBranchId, settings?.defaultPrepMinutes, invSearch]);
 
   const activePosTerminals = useMemo(() => {
     return (db.posTerminals || []).filter((t) => t && t.isActive !== false);
@@ -481,6 +505,10 @@ export default function OnlineStoreAdmin({
     productId: string,
     patch: Partial<OnlineProductInventoryRecord>
   ) => {
+    if (isPeriodLockedForStore) {
+      toast.error(`قفل دوره: ویرایش موجودی آنلاین فقط در دوره مرجع «${designatedPeriodName}» مجاز است.`);
+      return;
+    }
     const current = inventoryMap[productId] || {
       branchId: activeBranchId,
       productId,
@@ -509,6 +537,10 @@ export default function OnlineStoreAdmin({
   };
 
   const handleResetDailyCap = async () => {
+    if (isPeriodLockedForStore) {
+      toast.error(`قفل دوره: بازنشانی سقف فروش فقط در دوره مرجع «${designatedPeriodName}» مجاز است.`);
+      return;
+    }
     try {
       const res = await resetDailyInventoryApi();
       toast.success(`سقف فروش روزانه برای ${toFaDigits(res.updatedCount)} محصول بازنشانی شد.`);
@@ -519,6 +551,10 @@ export default function OnlineStoreAdmin({
   };
 
   const handleSaveSettings = async () => {
+    if (isPeriodLockedForStore) {
+      toast.error(`قفل دوره: ویرایش تنظیمات فروشگاه آنلاین فقط در دوره مرجع «${designatedPeriodName}» مجاز است.`);
+      return;
+    }
     if (!settings) return;
     setSavingSettings(true);
     try {
@@ -533,6 +569,10 @@ export default function OnlineStoreAdmin({
   };
 
   const handleSaveGateway = async (provider: PaymentGatewayProvider) => {
+    if (isPeriodLockedForStore) {
+      toast.error(`قفل دوره: ویرایش درگاه پرداخت فقط در دوره مرجع «${designatedPeriodName}» مجاز است.`);
+      return;
+    }
     const form = gwForms[provider];
     setSavingGw(provider);
     try {
@@ -669,6 +709,25 @@ export default function OnlineStoreAdmin({
           </button>
         </div>
       )}
+
+      {isPeriodLockedForStore ? (
+        <div className="p-3.5 rounded-2xl border border-amber-300 dark:border-amber-500/40 bg-amber-50 dark:bg-amber-950/35 text-amber-900 dark:text-amber-100 flex items-start gap-2.5 text-xs">
+          <Lock className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+          <div className="space-y-0.5">
+            <div className="font-black">
+              قفل دوره در فروشگاه آنلاین: دوره مرجع «{designatedPeriodName}» است
+            </div>
+            <p className="opacity-90">
+              محصولات و قیمت‌های آنلاین از دوره «{designatedPeriodName}» خوانده می‌شوند. در دوره فعلی ({activePeriodName}) امکان تغییر موجودی آنلاین، تنظیمات شعبه یا درگاه پرداخت وجود ندارد؛ برای ویرایش به دوره «{designatedPeriodName}» بروید.
+            </p>
+          </div>
+        </div>
+      ) : savedDesignatedPeriodId ? (
+        <div className="px-3.5 py-2 rounded-xl border border-emerald-200 dark:border-emerald-800/50 bg-emerald-50/70 dark:bg-emerald-950/20 text-emerald-800 dark:text-emerald-200 flex items-center gap-2 text-xs font-bold">
+          <ShieldCheck className="w-4 h-4 shrink-0" />
+          <span>دوره مرجع فعال منوی آنلاین و فروشگاه آنلاین: {designatedPeriodName}</span>
+        </div>
+      ) : null}
 
       {activeTab === 'promos' && (
         <OnlinePromoCodesAdminPanel currencyMode={currencyMode} />
@@ -1118,10 +1177,10 @@ export default function OnlineStoreAdmin({
                         <ErpButton
                           variant="primary"
                           size="sm"
-                          disabled={savingProdId === product.id}
+                          disabled={isPeriodLockedForStore || savingProdId === product.id}
                           onClick={() => handleSaveInventoryRow(product.id, inv)}
                         >
-                          <Save className="w-3.5 h-3.5" />
+                          {isPeriodLockedForStore ? <Lock className="w-3.5 h-3.5" /> : <Save className="w-3.5 h-3.5" />}
                         </ErpButton>
                       </td>
                     </tr>
@@ -1597,9 +1656,15 @@ export default function OnlineStoreAdmin({
               })()}
 
               <div className="pt-1">
-                <ErpButton variant="primary" onClick={handleSaveSettings} disabled={savingSettings}>
-                  <Save className="w-4 h-4" />
-                  <span>{savingSettings ? 'در حال ذخیره...' : 'ذخیره تنظیمات شعبه و تعرفه خودکار پیک'}</span>
+                <ErpButton variant="primary" onClick={handleSaveSettings} disabled={isPeriodLockedForStore || savingSettings}>
+                  {isPeriodLockedForStore ? <Lock className="w-4 h-4" /> : <Save className="w-4 h-4" />}
+                  <span>
+                    {isPeriodLockedForStore
+                      ? 'قفل (فقط در دوره مرجع)'
+                      : savingSettings
+                        ? 'در حال ذخیره...'
+                        : 'ذخیره تنظیمات شعبه و تعرفه خودکار پیک'}
+                  </span>
                 </ErpButton>
               </div>
             </div>
@@ -1718,11 +1783,15 @@ export default function OnlineStoreAdmin({
                   <ErpButton
                     variant="primary"
                     size="sm"
-                    disabled={savingGw === gw.provider}
+                    disabled={isPeriodLockedForStore || savingGw === gw.provider}
                     onClick={() => handleSaveGateway(gw.provider)}
                   >
-                    <Save className="w-3.5 h-3.5" />
-                    <span>ذخیره تنظیمات {gw.provider === 'zarinpal' ? 'زرین‌پال' : 'آیدی‌پی'}</span>
+                    {isPeriodLockedForStore ? <Lock className="w-3.5 h-3.5" /> : <Save className="w-3.5 h-3.5" />}
+                    <span>
+                      {isPeriodLockedForStore
+                        ? 'قفل (فقط در دوره مرجع)'
+                        : `ذخیره تنظیمات ${gw.provider === 'zarinpal' ? 'زرین‌پال' : 'آیدی‌پی'}`}
+                    </span>
                   </ErpButton>
                 </div>
               );

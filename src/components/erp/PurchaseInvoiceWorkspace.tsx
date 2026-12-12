@@ -64,6 +64,7 @@ import {
   isPurchaseUnitDef,
   resolveItemPackWeight,
 } from '../../shared/itemSpecs';
+import { getPurchasableItems } from '../../shared/itemHierarchy';
 import {
   formatWithCommas,
   getTodayJalali,
@@ -217,8 +218,10 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
 
   const periodItems = useMemo(
     () =>
-      (db.items || []).filter(
-        (i) => (!i.periodId || i.periodId === activePeriodId) && i.isActive !== false
+      getPurchasableItems(
+        (db.items || []).filter(
+          (i) => (!i.periodId || i.periodId === activePeriodId) && i.isActive !== false
+        )
       ),
     [db.items, activePeriodId]
   );

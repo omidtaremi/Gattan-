@@ -65,6 +65,14 @@ import {
   upsertVatItemRule,
   voidOrReturnPosInvoice,
 } from './erpOperationsRepo.ts';
+import {
+  executeMonthlyCogsCloseout,
+  listDailyCogsLedger,
+  listItemConversionAudits,
+  listMonthlyCogsCloseouts,
+  recordItemConversionAudit,
+  reverseMonthlyCogsCloseout,
+} from './monthlyCogsRepo.ts';
 
 interface AuthenticatedRequest extends Request {
   authUser?: PgUserPublic;
@@ -127,6 +135,19 @@ export function mountErpOperationsRoutes(app: Express, deps: MountErpOperationsR
       !canAccessTab(req.authUser, 'saman_accounting')
     ) {
       res.status(403).json({ ok: false, error: 'دسترسی به ماژول حسابداری سامان مجاز نیست.' });
+      return;
+    }
+    next();
+  };
+
+  const requireCogsOrItemsAccess = (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    if (
+      !isAdminUser(req.authUser) &&
+      !canAccessAccountingModule(req.authUser) &&
+      !canAccessTab(req.authUser, 'cogs') &&
+      !canAccessTab(req.authUser, 'items')
+    ) {
+      res.status(403).json({ ok: false, error: 'دسترسی به بخش بهای تمام‌شده و کالا مجاز نیست.' });
       return;
     }
     next();
@@ -489,6 +510,72 @@ export function mountErpOperationsRoutes(app: Express, deps: MountErpOperationsR
       res.json({ ok: true, invoice });
     } catch (err: any) {
       res.status(400).json({ ok: false, error: err?.message || 'خطا در برگشت فاکتور فروش ضایعات' });
+    }
+  });
+
+  // ==================== 5C. DAILY PROVISIONAL COGS & MONTHLY CONSOLIDATED CLOSEOUT ====================
+  app.get('/api/erp-ops/cogs/daily-ledger', deps.requireAuth, deps.requireBranchAccess, requireCogsOrItemsAccess, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const entries = await listDailyCogsLedger(branchOf(req), periodOf(req), {
+        jalaliYear: req.query.jalaliYear ? Number(req.query.jalaliYear) : undefined,
+        jalaliMonth: req.query.jalaliMonth ? Number(req.query.jalaliMonth) : undefined,
+        costingStatus: req.query.costingStatus ? String(req.query.costingStatus) : undefined,
+      });
+      res.json({ ok: true, entries });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در دریافت دفتر بهای تمام‌شده روزانه' });
+    }
+  });
+
+  app.get('/api/erp-ops/cogs/monthly-closeouts', deps.requireAuth, deps.requireBranchAccess, requireCogsOrItemsAccess, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const closeouts = await listMonthlyCogsCloseouts(branchOf(req), periodOf(req));
+      res.json({ ok: true, closeouts });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در دریافت سوابق بستن ماهانه بهای تمام‌شده' });
+    }
+  });
+
+  app.post('/api/erp-ops/cogs/monthly-close', deps.requireAuth, deps.requireBranchAccess, requireCogsOrItemsAccess, requireApprover, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const closeout = await executeMonthlyCogsCloseout(branchOf(req), periodOf(req), req.body || {}, actorOf(req));
+      res.json({ ok: true, closeout });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در اجرای بستن ماهانه بهای تمام‌شده' });
+    }
+  });
+
+  app.post('/api/erp-ops/cogs/monthly-closeouts/:id/reverse', deps.requireAuth, deps.requireBranchAccess, requireCogsOrItemsAccess, requireApprover, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const closeout = await reverseMonthlyCogsCloseout(
+        branchOf(req),
+        periodOf(req),
+        String(req.params.id),
+        String(req.body?.reason || ''),
+        actorOf(req)
+      );
+      res.json({ ok: true, closeout });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در برگشت سند بستن ماهانه بهای تمام‌شده' });
+    }
+  });
+
+  // ==================== 5D. ITEM <-> SUB-ITEM CONVERSION AUDIT LOG ====================
+  app.get('/api/erp-ops/items/conversion-audit', deps.requireAuth, deps.requireBranchAccess, requireCogsOrItemsAccess, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const audits = await listItemConversionAudits(branchOf(req), periodOf(req));
+      res.json({ ok: true, audits });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در دریافت سوابق تبدیل کالا' });
+    }
+  });
+
+  app.post('/api/erp-ops/items/conversion-audit', deps.requireAuth, deps.requireBranchAccess, requireCogsOrItemsAccess, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const audit = await recordItemConversionAudit(branchOf(req), periodOf(req), req.body || {}, actorOf(req));
+      res.json({ ok: true, audit });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در ثبت سابقه تبدیل کالا' });
     }
   });
 

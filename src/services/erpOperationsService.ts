@@ -673,6 +673,67 @@ export const reverseWasteSaleInvoiceApi = (
     branchId
   );
 
+// Daily Provisional COGS Ledger & Monthly Consolidated Closeout
+export const fetchDailyCogsLedger = (
+  periodId: string,
+  branchId?: string,
+  filters?: { jalaliYear?: number; jalaliMonth?: number; costingStatus?: string }
+) =>
+  opsFetch<{ ok: true; entries: import('../shared/erpOperations').DailyCogsLedgerEntry[] }>(
+    `/api/erp-ops/cogs/daily-ledger${qs({ periodId, ...filters })}`,
+    undefined,
+    branchId
+  );
+
+export const fetchMonthlyCogsCloseouts = (periodId: string, branchId?: string) =>
+  opsFetch<{ ok: true; closeouts: import('../shared/erpOperations').MonthlyCogsCloseoutRecord[] }>(
+    `/api/erp-ops/cogs/monthly-closeouts${qs({ periodId })}`,
+    undefined,
+    branchId
+  );
+
+export const executeMonthlyCogsCloseoutApi = (
+  periodId: string,
+  payload: Record<string, unknown>,
+  branchId?: string
+) =>
+  opsFetch<{ ok: true; closeout: import('../shared/erpOperations').MonthlyCogsCloseoutRecord }>(
+    `/api/erp-ops/cogs/monthly-close`,
+    { method: 'POST', body: JSON.stringify({ periodId, ...payload }) },
+    branchId
+  );
+
+export const reverseMonthlyCogsCloseoutApi = (
+  periodId: string,
+  closeoutId: string,
+  reason: string,
+  branchId?: string
+) =>
+  opsFetch<{ ok: true; closeout: import('../shared/erpOperations').MonthlyCogsCloseoutRecord }>(
+    `/api/erp-ops/cogs/monthly-closeouts/${encodeURIComponent(closeoutId)}/reverse`,
+    { method: 'POST', body: JSON.stringify({ periodId, reason }) },
+    branchId
+  );
+
+// Item <-> Sub-Item Conversion Audit
+export const fetchItemConversionAudits = (periodId: string, branchId?: string) =>
+  opsFetch<{ ok: true; audits: import('../types').ItemConversionAuditRecord[] }>(
+    `/api/erp-ops/items/conversion-audit${qs({ periodId })}`,
+    undefined,
+    branchId
+  );
+
+export const recordItemConversionAuditApi = (
+  periodId: string,
+  payload: Record<string, unknown>,
+  branchId?: string
+) =>
+  opsFetch<{ ok: true; audit: import('../types').ItemConversionAuditRecord }>(
+    `/api/erp-ops/items/conversion-audit`,
+    { method: 'POST', body: JSON.stringify({ periodId, ...payload }) },
+    branchId
+  );
+
 // Fast POS & Shifts
 export const fetchPosShifts = (periodId: string, branchId?: string) =>
   opsFetch<{ ok: true; shifts: PosShiftRecord[] }>(

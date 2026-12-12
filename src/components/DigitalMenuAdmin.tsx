@@ -45,6 +45,7 @@ import {
   ShieldCheck,
   Tag,
   CornerDownLeft,
+  Lock,
 } from 'lucide-react';
 import { OnlineSalePackagingManagerModal } from './OnlineSalePackagingManagerModal';
 import { CatalogAttributesCollectionsPanel } from './CatalogAttributesCollectionsPanel';
@@ -312,10 +313,34 @@ export default function DigitalMenuAdmin({
     }, 3800);
   }, []);
 
-  const updateConfig = useCallback((updater: (prev: DigitalMenuConfig) => DigitalMenuConfig) => {
-    setConfig((prev) => updater(prev));
-    setHasUnsavedChanges(true);
-  }, []);
+  // Designated period lock: once sourcePeriodId is saved in digitalMenu, edits are ONLY permitted inside that period
+  const savedDesignatedPeriodId = db.digitalMenu?.appearance?.sourcePeriodId || '';
+  const isPeriodLockedForMenu = Boolean(
+    savedDesignatedPeriodId && activePeriodId && savedDesignatedPeriodId !== activePeriodId
+  );
+  const designatedPeriodName = useMemo(() => {
+    if (!savedDesignatedPeriodId) return '';
+    return (db.periods || []).find((p) => p.id === savedDesignatedPeriodId)?.name || savedDesignatedPeriodId;
+  }, [db.periods, savedDesignatedPeriodId]);
+  const activePeriodName = useMemo(
+    () => (db.periods || []).find((p) => p.id === activePeriodId)?.name || activePeriodId,
+    [db.periods, activePeriodId]
+  );
+
+  const updateConfig = useCallback(
+    (updater: (prev: DigitalMenuConfig) => DigitalMenuConfig) => {
+      if (isPeriodLockedForMenu) {
+        showToast(
+          'error',
+          `قفل دوره: ویرایش منو و فروش آنلاین فقط در دوره مرجع «${designatedPeriodName}» مجاز است.`
+        );
+        return;
+      }
+      setConfig((prev) => updater(prev));
+      setHasUnsavedChanges(true);
+    },
+    [isPeriodLockedForMenu, designatedPeriodName, showToast]
+  );
 
   // Resolve source ERP period for live pricing
   const resolvedPeriod = useMemo(
@@ -1054,6 +1079,13 @@ export default function DigitalMenuAdmin({
 
   // Persist changes to ERP state + PostgreSQL API (if connected) — always sending URLs, never Base64
   const handleSaveConfig = async () => {
+    if (isPeriodLockedForMenu) {
+      showToast(
+        'error',
+        `قفل دوره: امکان ذخیره تغییرات منو و فروش آنلاین در دوره فعلی وجود ندارد. لطفاً به دوره مرجع «${designatedPeriodName}» بروید.`
+      );
+      return;
+    }
     if (activeImageUploadCount > 0) {
       showToast('error', 'آپلود یک یا چند تصویر هنوز در حال انجام است. لطفاً چند لحظه صبر کنید.');
       return;
@@ -1704,9 +1736,11 @@ export default function DigitalMenuAdmin({
                   variant="primary"
                   size="sm"
                   onClick={handleSaveConfig}
-                  disabled={isSaving || activeImageUploadCount > 0}
+                  disabled={isPeriodLockedForMenu || isSaving || activeImageUploadCount > 0}
                   icon={
-                    isSaving || activeImageUploadCount > 0 ? (
+                    isPeriodLockedForMenu ? (
+                      <Lock className="h-3.5 w-3.5" />
+                    ) : isSaving || activeImageUploadCount > 0 ? (
                       <RefreshCw className="h-3.5 w-3.5 animate-spin" />
                     ) : (
                       <Save className="h-3.5 w-3.5" />
@@ -1771,16 +1805,20 @@ export default function DigitalMenuAdmin({
               variant="primary"
               size="sm"
               onClick={handleSaveConfig}
-              disabled={isSaving || activeImageUploadCount > 0}
+              disabled={isPeriodLockedForMenu || isSaving || activeImageUploadCount > 0}
               icon={
-                isSaving || activeImageUploadCount > 0 ? (
+                isPeriodLockedForMenu ? (
+                  <Lock className="h-3.5 w-3.5" />
+                ) : isSaving || activeImageUploadCount > 0 ? (
                   <RefreshCw className="h-3.5 w-3.5 animate-spin" />
                 ) : (
                   <Save className="h-3.5 w-3.5" />
                 )
               }
             >
-              {isSaving
+              {isPeriodLockedForMenu
+                ? 'قفل (فقط در دوره مرجع)'
+                : isSaving
                 ? 'در حال ذخیره...'
                 : activeImageUploadCount > 0
                 ? `در حال آپلود ${toPersianDigits(activeImageUploadCount)} تصویر...`
@@ -1794,6 +1832,76 @@ export default function DigitalMenuAdmin({
 
       {/* Main Content Card */}
       <div className="bg-slate-900 border border-slate-800 text-slate-100 rounded-2xl sm:rounded-3xl shadow-xl p-3.5 sm:p-6 space-y-5 font-sans text-right" dir="rtl">
+        {/* Designated Period Lock / Reference Period Banner */}
+        {isPeriodLockedForMenu ? (
+          <div className="p-3.5 sm:p-4 rounded-2xl border border-amber-500/40 bg-amber-950/40 text-amber-100 flex flex-wrap items-start justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <Lock className="h-5 w-5 text-amber-400 shrink-0 mt-0.5" />
+              <div className="space-y-1 text-xs">
+                <div className="font-black text-amber-300">
+                  قفل ویرایش دوره: دوره مرجع منوی آنلاین و فروش آنلاین «{designatedPeriodName}» است
+                </div>
+                <p className="text-amber-100/90 leading-relaxed">
+                  شما هم‌اکنون در دوره «{activePeriodName}» هستید. تغییر کاتالوگ، قیمت‌ها، تنظیمات منو و فروشگاه آنلاین و همچنین تغییر دوره مرجع در دوره‌های غیرمرجع قفل است. برای ویرایش لطفاً از نوار بالای سیستم به دوره «{designatedPeriodName}» جابه‌جا شوید.
+                </p>
+              </div>
+            </div>
+          </div>
+        ) : (
+          <div className="p-3.5 rounded-2xl border border-emerald-500/30 bg-emerald-950/25 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5 text-xs">
+              <ShieldCheck className="h-4 w-4 text-emerald-400 shrink-0 mt-0.5" />
+              <div>
+                <div className="font-bold text-emerald-200">
+                  دوره مرجع اطلاعات منوی آنلاین و فروشگاه آنلاین:
+                  <span className="mr-1.5 text-white font-black">
+                    {config.appearance.sourcePeriodId
+                      ? (db.periods || []).find((p) => p.id === config.appearance.sourcePeriodId)?.name ||
+                        config.appearance.sourcePeriodId
+                      : `خودکار (${resolvedPeriod.name || activePeriodName})`}
+                  </span>
+                </div>
+                <p className="text-[11px] text-emerald-200/75 mt-0.5">
+                  با تعیین و ذخیره دوره مرجع، اطلاعات منو و فروش آنلاین از همان دوره خوانده می‌شود و امکان تغییر در سایر دوره‌ها قفل خواهد شد.
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                value={config.appearance.sourcePeriodId}
+                onChange={(e) =>
+                  updateConfig((prev) => ({
+                    ...prev,
+                    appearance: { ...prev.appearance, sourcePeriodId: e.target.value },
+                  }))
+                }
+                className="px-3 py-1.5 rounded-xl border border-emerald-500/40 bg-slate-950 text-xs font-bold text-slate-100"
+              >
+                <option value="">خودکار (قفل دوره غیرفعال)</option>
+                {(db.periods || []).map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                    {p.id === activePeriodId ? ' (دوره فعلی)' : ''}
+                  </option>
+                ))}
+              </select>
+              {config.appearance.sourcePeriodId !== activePeriodId && activePeriodId && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    updateConfig((prev) => ({
+                      ...prev,
+                      appearance: { ...prev.appearance, sourcePeriodId: activePeriodId },
+                    }))
+                  }
+                  className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition-colors cursor-pointer"
+                >
+                  تعیین دوره فعلی به‌عنوان مرجع
+                </button>
+              )}
+            </div>
+          </div>
+        )}
         <KpiStrip
           items={[
             { label: 'کل کاتالوگ آنلاین', value: `${toPersianDigits(overviewStats.selectedMenuProducts)} / ${toPersianDigits(overviewStats.totalErpProducts)}`, sublabel: `${toPersianDigits(overviewStats.activeCategories)} دسته‌بندی مشترک`, tone: 'default' },
@@ -4426,17 +4534,18 @@ export default function DigitalMenuAdmin({
 
               <div>
                 <label className="block text-[11px] font-bold text-slate-500 dark:text-zinc-400 mb-1">
-                  دوره مالی منبع قیمت‌ها در ERP
+                  دوره مالی مرجع منوی آنلاین و فروش آنلاین (قفل در سایر دوره‌ها)
                 </label>
                 <select
                   value={config.appearance.sourcePeriodId}
+                  disabled={isPeriodLockedForMenu}
                   onChange={(e) =>
                     updateConfig((prev) => ({
                       ...prev,
                       appearance: { ...prev.appearance, sourcePeriodId: e.target.value },
                     }))
                   }
-                  className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs font-bold"
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs font-bold disabled:opacity-60 disabled:cursor-not-allowed"
                 >
                   <option value="">خودکار (آخرین دوره فعال دارای محصول)</option>
                   {(db.periods || []).map((p) => (

@@ -71,6 +71,10 @@ import {
   updateSamanStagingStatus,
 } from './samanRepo.ts';
 import {
+  approveAndImportSamanPurchaseDrafts,
+  listSamanPurchaseDrafts,
+} from './samanPurchaseTransferRepo.ts';
+import {
   buildSamanAgentZipPackageWithMeta,
   getSamanAgentReleaseBundle,
   getSamanAgentReleaseManifest,
@@ -816,10 +820,14 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
         }
         const result = await saveSamanEntityMapping({
           branchId,
+          installationId: body.installationId ? String(body.installationId) : 'default',
+          periodId: body.periodId ? String(body.periodId) : '',
           samanKind: samanKind as 'raw_material' | 'purchased_product' | 'supplier',
           samanTafsiliId: String(body.samanTafsiliId),
           samanCode: body.samanCode ? String(body.samanCode) : undefined,
           samanName: body.samanName ? String(body.samanName) : undefined,
+          samanUnit: body.samanUnit ? String(body.samanUnit) : undefined,
+          conversionFactor: body.conversionFactor ? Number(body.conversionFactor) : 1,
           erpTargetType: erpTargetType as 'item' | 'product' | 'supplier',
           erpTargetId: String(body.erpTargetId),
           erpTargetName: String(body.erpTargetName || ''),
@@ -829,6 +837,66 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
         res.json({ ok: true, ...result });
       } catch (err: any) {
         res.status(400).json({ ok: false, error: err?.message || 'خطا در ذخیره تطبیق دستی.' });
+      }
+    }
+  );
+
+  // Scoped Saman Purchase Drafts Preview (strictly requires user review before creating ERP receipts)
+  app.post(
+    '/api/saman/admin/purchase-drafts',
+    requireAuth,
+    requireBranchAccess,
+    requireSamanModuleAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = extractBranchId(req);
+        const periodId = String(req.body?.periodId || req.query.periodId || '').trim();
+        if (!periodId) {
+          res.status(400).json({ ok: false, error: 'شناسه دوره مالی (periodId) الزامی است.' });
+          return;
+        }
+        const installationId = req.body?.installationId ? String(req.body.installationId) : undefined;
+        const erpItems = Array.isArray(req.body?.erpItems) ? req.body.erpItems : [];
+        const drafts = await listSamanPurchaseDrafts({
+          branchId,
+          periodId,
+          installationId,
+          erpItems,
+        });
+        res.json({ ok: true, drafts });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در دریافت پیش‌نویس خریدهای سامان.' });
+      }
+    }
+  );
+
+  // User-Confirmed Transfer of Saman Purchase Drafts -> ERP Purchase Invoices + Receipts (idempotent)
+  app.post(
+    '/api/saman/admin/purchase-drafts/approve',
+    requireAuth,
+    requireBranchAccess,
+    requireSamanModuleAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = extractBranchId(req);
+        const periodId = String(req.body?.periodId || '').trim();
+        if (!periodId) {
+          res.status(400).json({ ok: false, error: 'شناسه دوره مالی (periodId) الزامی است.' });
+          return;
+        }
+        const result = await approveAndImportSamanPurchaseDrafts(
+          branchId,
+          periodId,
+          {
+            warehouseId: req.body?.warehouseId,
+            warehouseName: req.body?.warehouseName,
+            drafts: Array.isArray(req.body?.drafts) ? req.body.drafts : [],
+          },
+          req.authUser!
+        );
+        res.json({ ok: true, ...result });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در تأیید و انتقال خریدهای سامان به ERP.' });
       }
     }
   );

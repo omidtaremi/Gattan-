@@ -24,6 +24,11 @@ import {
   flushBrowserDatabaseSaveNow,
 } from './db';
 import { createBlankPeriod, purgePeriodData, getPeriodRecordCounts } from './utils/periodIsolation';
+import {
+  executeFullPeriodCopy,
+  getPeriodRecordSummary,
+  type FullPeriodCopyScope,
+} from './utils/periodCopyEngine';
 import { ToastProvider, useErpFeedback } from './components/ui/ToastContext';
 import { RbacModuleProvider } from './components/ui/UnifiedErpUi';
 import { PWAInstallButton, PWAMobileInstallBanner, PWAUpdateToast } from './components/ui/PWAInstallButton';
@@ -289,6 +294,23 @@ function ErpApplication({
   const [editPeriodName, setEditPeriodName] = useState<string>('');
   const [editPeriodStartDate, setEditPeriodStartDate] = useState<string>('');
   const [editPeriodEndDate, setEditPeriodEndDate] = useState<string>('');
+
+  // Full Period-to-Period Copy modal sub-view state
+  const [showFullCopyPanel, setShowFullCopyPanel] = useState<boolean>(false);
+  const [fullCopySourcePeriodId, setFullCopySourcePeriodId] = useState<string>('');
+  const [fullCopyTargetPeriodId, setFullCopyTargetPeriodId] = useState<string>('');
+  const [fullCopyScope, setFullCopyScope] = useState<FullPeriodCopyScope>('all');
+  const [fullCopyMode, setFullCopyMode] = useState<'replace' | 'append'>('replace');
+  const [fullCopyConfirmText, setFullCopyConfirmText] = useState<string>('');
+  const [fullCopyResultMsg, setFullCopyResultMsg] = useState<{
+    sourceName: string;
+    targetId: string;
+    targetName: string;
+    totalCopied: number;
+    totalSkipped: number;
+    sectionsCount: number;
+    breakdown: Array<{ section: string; title: string; copied: number; skipped: number }>;
+  } | null>(null);
 
   const [openDatePickerId, setOpenDatePickerId] = useState<string | null>(null);
   const [pickerYear, setPickerYear] = useState<number>(1405);
@@ -2604,7 +2626,88 @@ function ErpApplication({
     selectActivePeriod(newPeriod.id, activeBranchIdRef.current);
     setShowPeriodManager(false);
     feedback.success(
-      `دوره مالی «${newPeriod.name}» با شناسه ${newPeriod.id} به‌صورت کاملاً مستقل و خالی ایجاد شد. در صورت نیاز از دکمه «کپی از دوره» در هر بخش استفاده کنید.`
+      `دوره مالی «${newPeriod.name}» با شناسه ${newPeriod.id} به‌صورت کاملاً مستقل و خالی ایجاد شد. در صورت نیاز می‌توانید از بخش «کپی کامل دوره به دوره» یا دکمه «کپی از دوره» در هر بخش استفاده کنید.`
+    );
+  };
+
+  const handleOpenFullPeriodCopy = (preferredSourceId?: string) => {
+    if (!db) return;
+    if ((db.periods || []).length < 2) {
+      feedback.warning('برای کپی اطلاعات بین دوره‌ها، ابتدا حداقل دو دوره مالی تعریف کنید.');
+      return;
+    }
+    const srcId = preferredSourceId || activePeriodId || db.periods[0]?.id || '';
+    const otherPeriod = db.periods.find((p) => p.id !== srcId);
+    setEditingPeriod(null);
+    setFullCopySourcePeriodId(srcId);
+    setFullCopyTargetPeriodId(otherPeriod?.id || '');
+    setFullCopyScope('all');
+    setFullCopyMode('replace');
+    setFullCopyConfirmText('');
+    setFullCopyResultMsg(null);
+    setShowFullCopyPanel(true);
+  };
+
+  const handleExecuteFullPeriodCopy = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!db) return;
+    if (!fullCopySourcePeriodId || !fullCopyTargetPeriodId) {
+      feedback.warning('لطفاً دوره مبدأ و دوره مقصد را انتخاب نمایید.');
+      return;
+    }
+    if (fullCopySourcePeriodId === fullCopyTargetPeriodId) {
+      feedback.warning('دوره مبدأ و دوره مقصد نمی‌توانند یکسان باشند.');
+      return;
+    }
+
+    const srcPeriod = db.periods.find((p) => p.id === fullCopySourcePeriodId);
+    const tgtPeriod = db.periods.find((p) => p.id === fullCopyTargetPeriodId);
+    const srcName = srcPeriod?.name || fullCopySourcePeriodId;
+    const tgtName = tgtPeriod?.name || fullCopyTargetPeriodId;
+
+    const srcSummary = getPeriodRecordSummary(db, fullCopySourcePeriodId);
+    const relevantSrcCount =
+      fullCopyScope === 'all' ? srcSummary.totalRecords : srcSummary.masterRecords;
+    if (relevantSrcCount === 0) {
+      feedback.warning(`در دوره مبدأ «${srcName}» رکوردی در دامنه انتخاب‌شده برای کپی یافت نشد.`);
+      return;
+    }
+
+    const tgtSummary = getPeriodRecordSummary(db, fullCopyTargetPeriodId);
+    const needsOverwriteConfirm = fullCopyMode === 'replace' && tgtSummary.totalRecords > 0;
+    if (needsOverwriteConfirm && fullCopyConfirmText.trim() !== 'کپی کامل') {
+      feedback.warning('به دلیل وجود داده در دوره مقصد و انتخاب حالت جایگزینی کامل، لطفاً عبارت «کپی کامل» را جهت تأیید وارد نمایید.');
+      return;
+    }
+
+    const res = executeFullPeriodCopy(db, {
+      sourcePeriodId: fullCopySourcePeriodId,
+      targetPeriodId: fullCopyTargetPeriodId,
+      scope: fullCopyScope,
+      mode: fullCopyMode,
+    });
+
+    handleUpdateDatabase(res.updatedDb);
+    setFullCopyConfirmText('');
+    setFullCopyResultMsg({
+      sourceName: srcName,
+      targetId: fullCopyTargetPeriodId,
+      targetName: tgtName,
+      totalCopied: res.totalCopiedCount,
+      totalSkipped: res.totalSkippedCount,
+      sectionsCount: res.sectionsCopiedCount,
+      breakdown: res.sectionBreakdown,
+    });
+
+    const scopeLabel =
+      fullCopyScope === 'all' ? 'کل اطلاعات دوره' : 'اطلاعات پایه و تنظیمات دوره';
+    const modeLabel = fullCopyMode === 'replace' ? 'جایگزینی کامل' : 'ادغام موارد جدید';
+    feedback.success(
+      `عملیات کپی ${scopeLabel} (${modeLabel}) از «${srcName}» به «${tgtName}» با موفقیت انجام شد: ${toPersianDigits(
+        res.totalCopiedCount
+      )} رکورد در ${toPersianDigits(res.sectionsCopiedCount)} بخش کپی شد${
+        res.totalSkippedCount > 0 ? ` (${toPersianDigits(res.totalSkippedCount)} مورد تکراری رد شد)` : ''
+      }.`
     );
   };
 
@@ -3634,18 +3737,284 @@ function ErpApplication({
         </Suspense>
       )}
 
-      {/* ================= MODAL WINDOW B: NEW TIME PERIOD POPUP ================= */}
+      {/* ================= MODAL WINDOW B: TIME PERIODS MANAGER & FULL PERIOD COPY ================= */}
       {showPeriodManager && (
         <div className="fixed inset-0 bg-zinc-950/80 backdrop-blur-md flex items-center justify-center p-4 z-50 animate-fade-in font-sans" dir="rtl">
-          <div className="glass-card rounded-3xl p-6 max-w-lg w-full space-y-5 text-zinc-100">
-            <div>
-              <h3 className="text-sm font-extrabold text-white flex items-center gap-1.5">
-                <FolderKanban className="h-5 w-5 text-emerald-500" /> مدیریت دوره‌های زمانی و مالی
-              </h3>
-              <p className="text-[10.5px] text-zinc-400 mt-1">بخش‌های بهای تمام شده، انبارداری، تردد پرسنل و فروش محصولات بر اساس این دوره‌ها تفکیک می‌گردند.</p>
+          <div className="glass-card rounded-3xl p-6 max-w-xl w-full max-h-[90vh] overflow-y-auto space-y-5 text-zinc-100">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-extrabold text-white flex items-center gap-1.5">
+                  <FolderKanban className="h-5 w-5 text-emerald-500" /> مدیریت دوره‌های زمانی و مالی
+                </h3>
+                <p className="text-[10.5px] text-zinc-400 mt-1">بخش‌های بهای تمام شده، انبارداری، تردد پرسنل و فروش محصولات بر اساس این دوره‌ها تفکیک می‌گردند.</p>
+              </div>
+              <div className="flex items-center gap-1.5">
+                {db.periods.length >= 2 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (showFullCopyPanel) {
+                        setShowFullCopyPanel(false);
+                        setFullCopyResultMsg(null);
+                      } else {
+                        handleOpenFullPeriodCopy();
+                      }
+                    }}
+                    className={`px-3 py-1.5 rounded-xl text-[11px] font-bold flex items-center gap-1.5 cursor-pointer transition-colors ${
+                      showFullCopyPanel
+                        ? 'bg-zinc-800 text-zinc-200 hover:bg-zinc-700'
+                        : 'bg-sky-600/20 border border-sky-500/40 text-sky-300 hover:bg-sky-600/30'
+                    }`}
+                  >
+                    <Copy className="h-3.5 w-3.5" />
+                    <span>{showFullCopyPanel ? 'بازگشت به ایجاد دوره' : 'کپی کامل دوره به دوره'}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowPeriodManager(false);
+                    setShowFullCopyPanel(false);
+                    setEditingPeriod(null);
+                  }}
+                  className="p-1.5 rounded-xl text-zinc-400 hover:text-white hover:bg-zinc-800 cursor-pointer"
+                  title="بستن"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
             </div>
 
-            {editingPeriod ? (
+            {showFullCopyPanel ? (
+              (() => {
+                const srcSummary = getPeriodRecordSummary(db, fullCopySourcePeriodId);
+                const tgtSummary = getPeriodRecordSummary(db, fullCopyTargetPeriodId);
+                const needsOverwriteConfirm = fullCopyMode === 'replace' && tgtSummary.totalRecords > 0;
+                return (
+                  <form
+                    onSubmit={handleExecuteFullPeriodCopy}
+                    className="space-y-4 bg-zinc-900/50 p-4 rounded-2xl border border-sky-500/30"
+                  >
+                    <div className="text-xs font-black text-sky-300 border-b border-zinc-800 pb-2 flex items-center justify-between">
+                      <span className="flex items-center gap-1.5">
+                        <Copy className="h-4 w-4" />
+                        کپی کامل اطلاعات یک دوره به دوره دیگر
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowFullCopyPanel(false);
+                          setFullCopyResultMsg(null);
+                        }}
+                        className="text-[10.5px] text-zinc-400 hover:text-white cursor-pointer"
+                      >
+                        انصراف
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-[10.5px] font-bold text-zinc-300 mb-1">
+                          از دوره (مبدأ) *
+                        </label>
+                        <select
+                          value={fullCopySourcePeriodId}
+                          onChange={(e) => {
+                            const nextSrc = e.target.value;
+                            setFullCopySourcePeriodId(nextSrc);
+                            if (nextSrc === fullCopyTargetPeriodId) {
+                              const other = db.periods.find((p) => p.id !== nextSrc);
+                              setFullCopyTargetPeriodId(other?.id || '');
+                            }
+                            setFullCopyResultMsg(null);
+                            setFullCopyConfirmText('');
+                          }}
+                          className="w-full px-3 py-2 bg-zinc-950 border border-zinc-700 rounded-xl text-xs text-zinc-100 font-bold"
+                        >
+                          <option value="">-- انتخاب دوره مبدأ --</option>
+                          {db.periods.map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.name} {p.id === activePeriodId ? '(جاری)' : ''}
+                            </option>
+                          ))}
+                        </select>
+                        {fullCopySourcePeriodId && (
+                          <div className="mt-1 text-[10px] text-emerald-400">
+                            {toPersianDigits(srcSummary.totalRecords)} رکورد در {toPersianDigits(srcSummary.activeSectionCount)} بخش
+                            ({toPersianDigits(srcSummary.masterRecords)} پایه + {toPersianDigits(srcSummary.operationalRecords)} عملیاتی)
+                          </div>
+                        )}
+                      </div>
+
+                      <div>
+                        <label className="block text-[10.5px] font-bold text-zinc-300 mb-1">
+                          به دوره (مقصد) *
+                        </label>
+                        <select
+                          value={fullCopyTargetPeriodId}
+                          onChange={(e) => {
+                            setFullCopyTargetPeriodId(e.target.value);
+                            setFullCopyResultMsg(null);
+                            setFullCopyConfirmText('');
+                          }}
+                          className="w-full px-3 py-2 bg-zinc-950 border border-zinc-700 rounded-xl text-xs text-zinc-100 font-bold"
+                        >
+                          <option value="">-- انتخاب دوره مقصد --</option>
+                          {db.periods
+                            .filter((p) => p.id !== fullCopySourcePeriodId)
+                            .map((p) => (
+                              <option key={p.id} value={p.id}>
+                                {p.name} {p.id === activePeriodId ? '(جاری)' : ''}
+                              </option>
+                            ))}
+                        </select>
+                        {fullCopyTargetPeriodId && (
+                          <div
+                            className={`mt-1 text-[10px] ${
+                              tgtSummary.totalRecords > 0 ? 'text-amber-400' : 'text-emerald-400'
+                            }`}
+                          >
+                            {tgtSummary.totalRecords > 0
+                              ? `دارای ${toPersianDigits(tgtSummary.totalRecords)} رکورد فعلی`
+                              : 'دوره مقصد خالی و آماده کپی است'}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-[10.5px] font-bold text-zinc-300 mb-1">
+                          دامنه کپی اطلاعات
+                        </label>
+                        <select
+                          value={fullCopyScope}
+                          onChange={(e) => setFullCopyScope(e.target.value as FullPeriodCopyScope)}
+                          className="w-full px-3 py-2 bg-zinc-950 border border-zinc-700 rounded-xl text-xs text-zinc-100"
+                        >
+                          <option value="all">کپی کامل تمام اطلاعات دوره (پایه + اسناد عملیاتی)</option>
+                          <option value="master_only">فقط اطلاعات پایه و تنظیمات (بدون فاکتور، فروش، تردد و شمارش)</option>
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="block text-[10.5px] font-bold text-zinc-300 mb-1">
+                          نحوه اعمال در دوره مقصد
+                        </label>
+                        <select
+                          value={fullCopyMode}
+                          onChange={(e) => {
+                            setFullCopyMode(e.target.value as 'replace' | 'append');
+                            setFullCopyConfirmText('');
+                          }}
+                          className="w-full px-3 py-2 bg-zinc-950 border border-zinc-700 rounded-xl text-xs text-zinc-100"
+                        >
+                          <option value="replace">جایگزینی کامل دوره مقصد</option>
+                          <option value="append">ادغام (افزودن موارد جدید بدون حذف داده‌های قبلی)</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    <div className="p-2.5 rounded-xl bg-sky-950/35 border border-sky-700/40 text-[10.5px] text-sky-200 leading-5">
+                      روابط کالا و زیرکالا، فرمول‌های بهای تمام‌شده، دسته‌بندی‌ها، انبارها و تنظیمات به‌صورت خودکار با شناسه‌های مستقل در دوره مقصد نگاشت می‌شوند. اسناد رسمی حسابداری و گردش‌های انبار سمت سرور (جهت جلوگیری از دوباره‌ثبتی مالی) کپی نمی‌شوند و مانده اول دوره از طریق افتتاحیه وارد می‌گردد.
+                    </div>
+
+                    {needsOverwriteConfirm && (
+                      <div className="p-3 rounded-xl bg-rose-950/45 border border-rose-600/50 space-y-2 text-[11px] text-rose-200">
+                        <div className="flex items-start gap-2 font-bold">
+                          <AlertTriangle className="h-4 w-4 text-rose-400 shrink-0 mt-0.5" />
+                          <span>
+                            هشدار جایگزینی کامل: دوره مقصد دارای {toPersianDigits(tgtSummary.totalRecords)} رکورد است و در این حالت اطلاعات قبلی آن (در بخش‌های انتخاب‌شده) پاک و با اطلاعات دوره مبدأ جایگزین می‌شود. برای تأیید، عبارت <strong className="text-white">کپی کامل</strong> را وارد کنید:
+                          </span>
+                        </div>
+                        <input
+                          type="text"
+                          value={fullCopyConfirmText}
+                          onChange={(e) => setFullCopyConfirmText(e.target.value)}
+                          placeholder="عبارت «کپی کامل» را تایپ کنید..."
+                          className="w-full px-3 py-1.5 bg-zinc-950 border border-rose-500/60 rounded-xl text-xs text-white font-bold"
+                        />
+                      </div>
+                    )}
+
+                    {fullCopyResultMsg && (
+                      <div className="p-3 rounded-xl bg-emerald-950/45 border border-emerald-600/50 space-y-2 text-[11px] text-emerald-200">
+                        <div className="flex items-center gap-1.5 font-black text-emerald-300">
+                          <CheckCircle className="h-4 w-4 shrink-0" />
+                          <span>
+                            کپی کامل از «{fullCopyResultMsg.sourceName}» به «{fullCopyResultMsg.targetName}» با موفقیت انجام شد!
+                          </span>
+                        </div>
+                        <div>
+                          مجموعاً <strong>{toPersianDigits(fullCopyResultMsg.totalCopied)} رکورد</strong> در{' '}
+                          <strong>{toPersianDigits(fullCopyResultMsg.sectionsCount)} بخش</strong> منتقل شد
+                          {fullCopyResultMsg.totalSkipped > 0
+                            ? ` (${toPersianDigits(fullCopyResultMsg.totalSkipped)} مورد تکراری حفظ شد)`
+                            : ''}.
+                        </div>
+                        {fullCopyResultMsg.breakdown.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5 pt-1">
+                            {fullCopyResultMsg.breakdown.slice(0, 10).map((b) => (
+                              <span
+                                key={b.section}
+                                className="px-2 py-0.5 rounded-md bg-emerald-900/50 border border-emerald-700/50 text-[10px]"
+                              >
+                                {b.title}: {toPersianDigits(b.copied)}
+                              </span>
+                            ))}
+                            {fullCopyResultMsg.breakdown.length > 10 && (
+                              <span className="text-[10px] text-emerald-300">
+                                و {toPersianDigits(fullCopyResultMsg.breakdown.length - 10)} بخش دیگر...
+                              </span>
+                            )}
+                          </div>
+                        )}
+                        {activePeriodId !== fullCopyResultMsg.targetId && (
+                          <div className="pt-1">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                selectActivePeriod(fullCopyResultMsg.targetId, activeBranchIdRef.current);
+                                setShowFullCopyPanel(false);
+                                setShowPeriodManager(false);
+                              }}
+                              className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold cursor-pointer"
+                            >
+                              ورود به دوره مقصد ({fullCopyResultMsg.targetName})
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    <div className="flex gap-2 pt-1">
+                      <button
+                        type="submit"
+                        disabled={
+                          !fullCopySourcePeriodId ||
+                          !fullCopyTargetPeriodId ||
+                          fullCopySourcePeriodId === fullCopyTargetPeriodId ||
+                          (needsOverwriteConfirm && fullCopyConfirmText.trim() !== 'کپی کامل')
+                        }
+                        className="flex-grow bg-sky-600 hover:bg-sky-500 disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-bold py-2.5 rounded-xl shadow cursor-pointer transition-colors"
+                      >
+                        اجرای کپی کامل اطلاعات دوره
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowFullCopyPanel(false);
+                          setFullCopyResultMsg(null);
+                        }}
+                        className="px-4 py-2 bg-zinc-900 border border-zinc-800 text-zinc-300 rounded-xl text-xs font-bold cursor-pointer hover:bg-zinc-800"
+                      >
+                        بازگشت
+                      </button>
+                    </div>
+                  </form>
+                );
+              })()
+            ) : editingPeriod ? (
               <form onSubmit={handleSaveEditPeriod} className="space-y-4 bg-zinc-900/40 p-4 rounded-2xl border border-zinc-800">
                 <div className="text-xs font-bold text-emerald-400 border-b border-zinc-800 pb-2 flex items-center justify-between">
                   <span>ویرایش دوره: {editingPeriod.name}</span>
@@ -3712,7 +4081,7 @@ function ErpApplication({
                 </div>
 
                 <div className="p-2.5 rounded-xl bg-emerald-950/25 border border-emerald-800/40 text-[11px] text-emerald-300 leading-5">
-                  دوره جدید به‌صورت کاملاً ایزوله و خالی ایجاد می‌شود تا هیچ تداخلی با دوره‌های قبلی رخ ندهد. برای انتقال هر بخش می‌توانید از دکمه «کپی از دوره» در همان بخش استفاده کنید.
+                  دوره جدید به‌صورت کاملاً ایزوله و خالی ایجاد می‌شود تا هیچ تداخلی با دوره‌های قبلی رخ ندهد. سپس می‌توانید کل اطلاعات یک دوره قبلی را یک‌جا با دکمه «کپی کامل دوره به دوره» منتقل کنید یا هر بخش را جداگانه کپی نمایید.
                 </div>
 
                 <div className="flex gap-2 pt-1 border-b border-zinc-800 pb-3">
@@ -3733,7 +4102,7 @@ function ErpApplication({
               </form>
             )}
 
-            {/* Existing periods listing with Delete action */}
+            {/* Existing periods listing with Copy, Edit & Delete actions */}
             <div className="space-y-2 pt-1 text-right">
               <span className="block text-[10.5px] font-bold text-zinc-400">دوره‌های مالی تعریف شده:</span>
               <div className="max-h-52 overflow-y-auto space-y-2 pr-1 border border-zinc-900 bg-zinc-900/25 p-2 rounded-xl">
@@ -3744,9 +4113,22 @@ function ErpApplication({
                         {p.name} {p.id === activePeriodId && ' (جاری)'}
                       </span>
                       <div className="flex items-center gap-1.5">
+                        {db.periods.length >= 2 && (
+                          <button
+                            type="button"
+                            onClick={() => handleOpenFullPeriodCopy(p.id)}
+                            className="p-1 hover:bg-sky-950/40 text-sky-400 rounded cursor-pointer transition-colors"
+                            title="کپی کامل اطلاعات این دوره به دوره دیگر"
+                          >
+                            <Copy className="h-4 w-4" />
+                          </button>
+                        )}
                         <button
                           type="button"
-                          onClick={() => handleStartEditPeriod(p)}
+                          onClick={() => {
+                            setShowFullCopyPanel(false);
+                            handleStartEditPeriod(p);
+                          }}
                           className="p-1 hover:bg-indigo-950/40 text-indigo-400 rounded cursor-pointer transition-colors"
                           title="ویرایش تاریخ‌های دوره"
                         >

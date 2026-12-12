@@ -79,6 +79,48 @@ export interface Item {
   recipeConsumptionFactor?: number; // ضریب مصرف نسبت به واحد سنجش اصلی (پیش‌فرض 1)
   vatStatus?: 'exempt' | 'taxable' | 'special_rate'; // وضعیت مالیات بر ارزش افزوده پیش‌فرض کالا
   vatSpecialRatePercent?: number; // درصد مالیات خاص (در صورت انتخاب نرخ خاص)
+  // Parent / Sub-item hierarchy & Saman integration fields (additive, backward-compatible)
+  parentItemId?: string | null; // اگر مقدار داشته باشد، این رکورد زیرکالای کالای اصلی مشخص‌شده است
+  isParentItem?: boolean; // نشانگر کالای اصلی (سطح فرمول و حساب کنترل حسابداری)
+  controlAccountId?: string; // کد/شناسه حساب کنترل حسابداری در سطح کالا اصلی
+  defaultSupplierId?: string; // تأمین‌کننده پیش‌فرض زیرکالا
+  samanAccountingCode?: string; // کد حسابداری/تفصیلی سامان جهت تطبیق و انتقال خرید
+  formulaBackupRefs?: ItemFormulaBackupRef[]; // سابقه ارجاعات فرمول بهای تمام‌شده پیش از تبدیل به زیرکالا جهت بازگشت دقیق
+}
+
+export interface ItemFormulaBackupRef {
+  formulaId: string;
+  productId: string;
+  location: 'ingredients' | 'batchSpec';
+  index: number;
+  originalMaterialKey: string;
+  replacedWithParentId: string;
+  savedAt: string;
+}
+
+export type ItemConversionMode = 'to_sub_item' | 'to_standalone';
+
+export interface ItemConversionAuditRecord {
+  id: string;
+  periodId: string;
+  itemId: string;
+  itemCode: string;
+  itemName: string;
+  mode: ItemConversionMode;
+  fromParentItemId?: string | null;
+  toParentItemId?: string | null;
+  mergeStrategy?: 'keep_history_on_self' | 'repoint_formulas_to_parent' | 'detach_sub_items' | 'transfer_stock_to_target';
+  impactSummary: {
+    affectedFormulaCount: number;
+    affectedPurchaseCount: number;
+    affectedStockCountRows: number;
+    affectedSubItemCount: number;
+    hadBarcode: boolean;
+    hadSamanCode: boolean;
+  };
+  performedBy: string;
+  performedAt: string;
+  notes?: string;
 }
 
 export interface PurchaseInvoiceItem {
@@ -103,6 +145,11 @@ export interface StockCountAudit {
   periodId: string;
   title: string;
   date: string; // Jalali
+  auditType?: 'opening' | 'closing' | 'mid_period' | 'interim'; // پایان ماه | میان‌دوره | ابتدای ماه (قدیمی)
+  jalaliYear?: number;
+  jalaliMonth?: number;
+  carriedToPeriodId?: string;
+  carriedToAuditId?: string;
   status?: 'draft' | 'approved' | 'adjusted';
   approvedBy?: string;
   approvedAt?: string;
@@ -118,10 +165,14 @@ export interface StockCount {
   auditId: string;
   periodId: string;
   itemId: string;
+  entityKind?: 'item' | 'product'; // پیش‌فرض item (زیرکالا/ماده اولیه)؛ product برای محصولات نهایی
   countUnitMode?: StockCountUnitMode; // واحد شمارش: purchase (واحد شمارش خرید - پیش‌فرض) | primary (واحد شمارش اصلی)
   fullPackages: number; // تعداد بسته کامل یا مقدار کامل
-  looseQty: number; // مقدار جزئی
+  looseQty: number; // مقدار جزئی / بسته‌های باز در واحد اصلی
+  openPackageRemainderQty?: number; // مقدار باقی‌مانده بسته‌های باز در واحد اصلی (جهت شفافیت)
   totalCalculatedQty: number; // مجموع حجم شمارش شده بر حسب واحد اصلی
+  bookQtySnapshot?: number; // موجودی دفتری در لحظه شمارش
+  varianceQty?: number; // مغایرت شمارش (واقعی منهای دفتری)
   value: number; // value in Rials
   warehouse?: string; // انبار محل شمارش
   shelfLocation?: string; // قفسه یا جایگاه در انبار
@@ -746,6 +797,7 @@ export interface AppDatabase {
   stockCountAudits: StockCountAudit[];
   stockCounts: StockCount[];
   purchaseInvoices: PurchaseInvoice[];
+  itemConversionAudits?: ItemConversionAuditRecord[];
   dailyProductionSegments?: DailyProductionSegment[];
   shiftAssignments?: ShiftAssignment[];
   productionSections?: ProductionSection[];

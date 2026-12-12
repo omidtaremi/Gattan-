@@ -61,6 +61,7 @@ import { SamanUnifiedReportsPanel } from './saman/SamanUnifiedReportsPanel';
 import { SamanPricingPanel } from './saman/SamanPricingPanel';
 import { SamanAccountTreePanel } from './saman/SamanAccountTreePanel';
 import { SamanPersonnelReportPanel } from './saman/SamanPersonnelReportPanel';
+import { SamanPurchaseDraftsPanel } from './saman/SamanPurchaseDraftsPanel';
 import {
   configureSamanAgentBindingApi,
   createSamanAgentApi,
@@ -85,6 +86,7 @@ type SamanSubTab =
   | 'mappings'
   | 'reports'
   | 'pricing'
+  | 'purchase_drafts'
   | 'reference'
   | 'logs';
 
@@ -456,6 +458,7 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
     { id: 'documents', label: 'اسناد حسابداری دائم', icon: FileText },
     { id: 'reports', label: 'گزارش‌های مالی', icon: BarChart3 },
     { id: 'pricing', label: 'قیمت‌گذاری و تطبیق کالا', icon: TrendingUp },
+    { id: 'purchase_drafts', label: 'انتقال پیش‌نویس خرید به ERP', icon: DownloadCloud },
     { id: 'mappings', label: 'تنظیمات نگاشت', icon: SlidersHorizontal },
     { id: 'reference', label: 'سرفصل‌ها و پرسنل', icon: FolderTree },
     { id: 'service', label: 'اتصال و کنترل سرویس', icon: Activity },
@@ -540,6 +543,22 @@ export const SamanManagement: React.FC<SamanManagementProps> = ({
           activePeriodId={activePeriodId}
           onOpenMappingSettings={() => setSubTab('mappings')}
           onRefreshFromServer={onRefreshFromServer}
+        />
+      )}
+
+      {/* ==================== TAB 3B: SCOPED PURCHASE DRAFT TRANSFER TO ERP ==================== */}
+      {subTab === 'purchase_drafts' && (
+        <SamanPurchaseDraftsPanel
+          db={db}
+          activeBranchId={activeBranchId}
+          activePeriodId={activePeriodId}
+          agents={overview?.agents || []}
+          onImportedSuccess={async () => {
+            await loadShellData('purchase_drafts');
+            if (onRefreshFromServer) {
+              await onRefreshFromServer();
+            }
+          }}
         />
       )}
 

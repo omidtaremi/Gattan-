@@ -2096,7 +2096,7 @@ export async function getInventorySettings(branchId: string, periodId: string): 
     overageAccountId: null,
     posWarehouseId: null,
     allowNegativeStock: false,
-    autoPostCogsOnPos: true,
+    autoPostCogsOnPos: false,
     productionGlMode: 'per_order',
     productionCostAllocationBasis: 'qty',
     autoUpdateCatalogPriceOnPurchase: false,
@@ -5545,9 +5545,8 @@ export async function finalizePosInvoice(
   if (vatTotal > 0 && !vatOutputAcc) {
     throw new Error('حساب مالیات بر ارزش افزوده فروش (3204) در کدینگ فعال نیست.');
   }
-  if (totalCogsRial > 0 && invSettings.autoPostCogsOnPos !== false && (!cogsAcc || !invFinAcc)) {
-    throw new Error('حساب‌های بهای تمام‌شده (6101) یا موجودی کالای ساخته شده (1303) برای ثبت سند COGS فعال نیست.');
-  }
+  // Monthly consolidated COGS policy: daily POS sales never post daily COGS GL vouchers;
+  // provisional operational COGS is recorded on the invoice & daily COGS ledger instead.
 
   const qtyByProduct = new Map<string, { name: string; qty: number }>();
   for (const ln of computedLines) {
@@ -5705,37 +5704,39 @@ export async function finalizePosInvoice(
       throw new Error('خطای شبیه‌سازی‌شده در ثبت اسناد میانی جهت آزمون اتمیک بودن');
     }
 
-    // 3) Post COGS Voucher inside the same transaction
-    let cogsVoucherId: string | null = null;
-    let cogsVoucherNo: string | null = null;
-    if (totalCogsRial > 0 && invSettings.autoPostCogsOnPos !== false && cogsAcc && invFinAcc) {
-      const { voucher } = await createOrUpdateJournalVoucher(
-        branchId,
-        periodId,
-        {
-          voucherDate: saleDate,
-          effectiveDate: saleDate,
-          voucherType: 'normal',
-          description: `سند بهای تمام‌شده فروش صندوقی ${invoiceNo}`,
-          referenceNo: invoiceNo,
-          sourceSystem: 'erp',
-          sourceType: 'pos_cogs',
-          sourceDocumentId: invId,
-          sourceKey: `pos_gl_cogs:${sourceKey}`,
-          lines: [
-            { accountId: cogsAcc.id, debit: totalCogsRial, credit: 0, description: `بهای تمام‌شده فاکتور ${invoiceNo}` },
-            { accountId: invFinAcc.id, debit: 0, credit: totalCogsRial, description: `کاهش موجودی کالا فاکتور ${invoiceNo}` },
-          ],
-        },
-        actor,
-        { txClient }
-      );
-      const postedCogs = await approveAndPostVoucher(branchId, periodId, voucher.id, actor, {
-        allowSameUserSystemPost: true,
-        txClient,
-      });
-      cogsVoucherId = postedCogs.id;
-      cogsVoucherNo = String(postedCogs.voucherNo);
+    // 3) Monthly Consolidated COGS Policy:
+    // NEVER issue a daily COGS GL journal voucher per POS invoice!
+    // Instead, record traceable provisional daily COGS rows in `acc_daily_cogs_ledger`
+    // (re-valued & posted in ONE consolidated monthly GL voucher during month-end closeout).
+    const cogsVoucherId: string | null = null;
+    const cogsVoucherNo: string | null = null;
+    try {
+      const { recordDailyProvisionalCogsEntry } = await import('./monthlyCogsRepo.ts');
+      for (const ln of computedLines) {
+        if (Math.abs(ln.baseStockQty) <= 0) continue;
+        await recordDailyProvisionalCogsEntry(
+          branchId,
+          periodId,
+          {
+            effectiveDate: saleDate,
+            sourceType: 'pos_sale',
+            sourceDocId: invId,
+            sourceDocNo: invoiceNo,
+            itemKind: 'product',
+            itemId: ln.productId,
+            itemCode: ln.productCode || '',
+            itemName: ln.productName,
+            unit: ln.unit || 'عدد',
+            qty: ln.baseStockQty,
+            provisionalUnitCostRial: roundRial(ln.unitCogsRial || 0),
+            provisionalTotalCogsRial: roundRial(ln.lineCogsRial || 0),
+          },
+          actor,
+          txClient
+        );
+      }
+    } catch {
+      // Do not block POS finalization if operational COGS log write encounters transient fallback
     }
 
     // 4) Post Receipt Settlement Voucher inside the same transaction
@@ -6227,10 +6228,12 @@ export async function voidOrReturnPosInvoice(
       saleVoucherNo = String(posted.voucherNo);
     }
 
-    // 2) Proportional COGS reversal voucher
+    // 2) Proportional COGS reversal:
+    // Only reverse a daily GL COGS voucher if the original legacy invoice actually had one;
+    // otherwise record a negative operational `pos_return` row in `acc_daily_cogs_ledger`.
     let cogsVoucherId: string | null = null;
     let cogsVoucherNo: string | null = null;
-    if (totalRetCogs > 0 && cogsAcc && invFinAcc) {
+    if (inv.cogsVoucherId && totalRetCogs > 0 && cogsAcc && invFinAcc) {
       const { voucher } = await createOrUpdateJournalVoucher(
         branchId,
         periodId,
@@ -6256,6 +6259,34 @@ export async function voidOrReturnPosInvoice(
       });
       cogsVoucherId = posted.id;
       cogsVoucherNo = String(posted.voucherNo);
+    }
+    try {
+      const { recordDailyProvisionalCogsEntry } = await import('./monthlyCogsRepo.ts');
+      for (const rln of retLinesComputed) {
+        await recordDailyProvisionalCogsEntry(
+          branchId,
+          periodId,
+          {
+            effectiveDate: revDate,
+            sourceType: 'pos_return',
+            sourceDocId: retId,
+            sourceDocNo: retNo,
+            itemKind: 'product',
+            itemId: rln.origLine.productId,
+            itemCode: rln.origLine.productCode || '',
+            itemName: rln.origLine.productName,
+            unit: rln.origLine.unit || 'عدد',
+            qty: -Math.abs(rln.retBaseQty),
+            provisionalUnitCostRial: roundRial(rln.origLine.unitCogsRial || 0),
+            provisionalTotalCogsRial: -Math.abs(roundRial(rln.retCogs || 0)),
+            legacyDailyVoucherId: cogsVoucherId,
+            legacyDailyVoucherNo: cogsVoucherNo,
+          },
+          actor
+        );
+      }
+    } catch {
+      // non-blocking
     }
 
     // 3) Refund voucher (unless credit_note reduces customer AR directly)
@@ -6553,6 +6584,12 @@ export async function voidOrReturnPosInvoice(
   }
   if (inv.cogsVoucherId) {
     await reversePostedVoucher(branchId, periodId, inv.cogsVoucherId, revReason, revDate, actor);
+  }
+  try {
+    const { markDailyCogsReversedForDoc } = await import('./monthlyCogsRepo.ts');
+    await markDailyCogsReversedForDoc(branchId, periodId, inv.id);
+  } catch {
+    // non-blocking
   }
   if (inv.receiptVoucherId) {
     await reversePostedVoucher(branchId, periodId, inv.receiptVoucherId, revReason, revDate, actor);
@@ -7474,12 +7511,19 @@ export async function getComprehensiveReconciliation(
     }),
     makeCheck({
       key: 'cogs_vs_gl',
-      title: 'بهای تمام‌شده فروش صندوقی در برابر حساب بهای تمام‌شده دفترکل (6101)',
-      basis: 'گردش دوره',
+      title: 'بهای تمام‌شده تجمیعی ماهانه در برابر حساب بهای تمام‌شده دفترکل (6101)',
+      basis: 'تجمیع ماهانه (پس از بستن ماه)',
       subsystemAmount: posRep.totals.totalCogsRial,
-      glAmount: hasDateRangeFilter || !hasCoaPrefix('6101') ? null : glCogsNetDebit,
-      drillDownCount: posInvoices.filter((i) => i.status === 'finalized' && i.cogsVoucherNo).length,
-      notComparableReason: hasDateRangeFilter ? 'تراز بهای تمام‌شده (6101) صرفاً در نمای کل دوره قابل مقایسه است.' : null,
+      glAmount:
+        hasDateRangeFilter || !hasCoaPrefix('6101') || (glCogsNetDebit === 0 && posRep.totals.totalCogsRial > 0)
+          ? null
+          : glCogsNetDebit,
+      drillDownCount: posInvoices.filter((i) => i.status === 'finalized').length,
+      notComparableReason: hasDateRangeFilter
+        ? 'تراز بهای تمام‌شده (6101) صرفاً در نمای کل دوره قابل مقایسه است.'
+        : glCogsNetDebit === 0 && posRep.totals.totalCogsRial > 0
+          ? 'بهای تمام‌شده روزانه به‌صورت موقت/برآوردی محاسبه شده و سند دفترکل آن در پایان ماه پس از تأیید انبارگردانی به‌صورت تجمیعی صادر می‌شود.'
+          : null,
       incompleteReason: !hasCoaPrefix('6101') ? 'حساب بهای تمام‌شده (6101) در کدینگ ERP تعریف نشده است.' : null,
     }),
     makeCheck({

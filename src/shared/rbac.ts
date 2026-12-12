@@ -657,6 +657,7 @@ export const COLLECTION_WRITE_PERMISSIONS: Record<string, string[]> = {
   dailyDepartmentOrders: ['production_planning', 'daily_waste_surplus'],
   endOfDaySurplusRecords: ['daily_waste_surplus', 'production_planning', 'sales', 'pos'],
   wasteConversionStandards: ['daily_waste_surplus', 'production_planning', 'cogs'],
+  itemConversionAudits: ['items', 'cogs'],
   customerProductionOrders: ['customers', 'production_planning', 'sales', 'online_store', 'pos'],
   customerOrderPurposes: ['customers', 'production_planning', 'sales', 'online_store', 'pos'],
 

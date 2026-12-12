@@ -767,6 +767,37 @@ export function executeCopyFromPeriod(
           ensureTargetRef('warehouses', row.warehouse, (s, t) => norm(s.name) === norm(t.name), 'انبارها') ||
           row.warehouse;
       }
+      if (row.defaultSupplierId) {
+        cloned.defaultSupplierId =
+          findTargetRef('suppliers', row.defaultSupplierId, (s, t) => norm(s.name) === norm(t.name)) ||
+          row.defaultSupplierId;
+      }
+    } else if (section === 'productFormulas') {
+      cloned.productId =
+        findTargetRef(
+          'products',
+          row.productId,
+          (s, t) => norm(s.accountId || s.code || s.name) === norm(t.accountId || t.code || t.name)
+        ) || row.productId;
+      const remapIngList = (list: any[]) =>
+        list.map((ing) => ({
+          ...ing,
+          rawMaterialId:
+            findTargetRef(
+              'items',
+              ing.rawMaterialId,
+              (s, t) => norm(s.accountId || s.code || s.name) === norm(t.accountId || t.code || t.name)
+            ) || ing.rawMaterialId,
+        }));
+      if (Array.isArray(row.ingredients)) {
+        cloned.ingredients = remapIngList(row.ingredients);
+      }
+      if (row.batchSpec && Array.isArray(row.batchSpec.ingredients)) {
+        cloned.batchSpec = {
+          ...row.batchSpec,
+          ingredients: remapIngList(row.batchSpec.ingredients),
+        };
+      }
     } else if (section === 'productCategories') {
       if (row.departmentId) {
         cloned.departmentId = ensureTargetRef(
@@ -925,6 +956,30 @@ export function executeCopyFromPeriod(
     if (sig) existingSignatures.add(sig);
   }
 
+  // Second pass for self-referencing parent/sub-item hierarchy (`parentItemId`)
+  if (section === 'items' && copiedRows.length > 0) {
+    for (const row of copiedRows) {
+      if (row.parentItemId) {
+        if (copiedIdMap.has(row.parentItemId)) {
+          row.parentItemId = copiedIdMap.get(row.parentItemId)!;
+        } else {
+          row.parentItemId =
+            findTargetRef(
+              'items',
+              row.parentItemId,
+              (s, t) => norm(s.accountId || s.code || s.name) === norm(t.accountId || t.code || t.name)
+            ) || row.parentItemId;
+        }
+      }
+      if (Array.isArray(row.formulaBackupRefs) && row.formulaBackupRefs.length > 0) {
+        row.formulaBackupRefs = row.formulaBackupRefs.map((ref: any) => ({
+          ...ref,
+          replacedWithParentId: copiedIdMap.get(ref.replacedWithParentId) || ref.replacedWithParentId,
+        }));
+      }
+    }
+  }
+
   working[section] = [...baseCollection, ...copiedRows];
 
   // Copy child collections for composite parents
@@ -956,7 +1011,9 @@ export function executeCopyFromPeriod(
         periodId: targetPeriodId,
         auditId: copiedIdMap.get(c.auditId)!,
         itemId:
-          findTargetRef('items', c.itemId, (s, t) => norm(s.code || s.name) === norm(t.code || t.name)) || c.itemId,
+          c.entityKind === 'product'
+            ? findTargetRef('products', c.itemId, (s, t) => norm(s.code || s.name) === norm(t.code || t.name)) || c.itemId
+            : findTargetRef('items', c.itemId, (s, t) => norm(s.code || s.name) === norm(t.code || t.name)) || c.itemId,
       }));
       working.stockCounts = [...existingCounts, ...clonedCounts];
     } else if (section === 'salesPeriods') {
@@ -1086,4 +1143,253 @@ export function executeCopyFromAnotherBranch(
     updatedDb: cleaned as AppDatabase,
   };
 }
+
+// ==================== FULL PERIOD-TO-PERIOD COPY ORCHESTRATOR ====================
+
+export type FullPeriodCopyScope = 'all' | 'master_only';
+
+export const MASTER_DATA_COPY_SECTIONS: CopySectionKey[] = [
+  'unitsOfMeasurement',
+  'warehouses',
+  'itemCategories',
+  'packagingTypes',
+  'departments',
+  'productCategories',
+  'customerCategories',
+  'personnelCategories',
+  'productionSections',
+  'suppliers',
+  'items',
+  'products',
+  'customers',
+  'unitConversions',
+  'productFormulas',
+  'dailyProductionSegments',
+  'barcodeSettings',
+  'productionPlanningSettings',
+  'bankAccounts',
+  'cashDrawers',
+  'cashiers',
+  'posTerminals',
+  'chequeBooks',
+  'personnel',
+  'personnelCapabilities',
+  'personnelContracts',
+  'personnelAllocations',
+  'salaryBaseRates',
+  'monthlyWorkdaySettings',
+  'officialHolidays',
+  'payrollCalculationRules',
+  'taxExemptions',
+  'taxBrackets',
+  'seniorityRateRules',
+  'insuredSalaryItems',
+  'leaveBuyoutSalaryItems',
+  'taxableSalaryItems',
+  'periodOverheads',
+  'dibalScales',
+  'dibalPLUs',
+];
+
+export const OPERATIONAL_COPY_SECTIONS: CopySectionKey[] = [
+  'purchaseInvoices',
+  'stockCountAudits',
+  'customerProductionOrders',
+  'salesPeriods',
+  'salesTransactions',
+  'productionPlanningOrders',
+  'dailyDepartmentOrders',
+  'procurementOrders',
+  'treasuryReceipts',
+  'treasuryPayments',
+  'barterTransactions',
+  'counterpartySettlements',
+  'cashierShiftCloseouts',
+  'shiftAssignments',
+  'payrollPeriods',
+  'attendanceRecords',
+  'personnelSettlements',
+  'dibalTickets',
+];
+
+export const ALL_PERIOD_COPY_SECTIONS: CopySectionKey[] = [
+  ...MASTER_DATA_COPY_SECTIONS,
+  ...OPERATIONAL_COPY_SECTIONS,
+];
+
+export interface PeriodRecordSummary {
+  totalRecords: number;
+  masterRecords: number;
+  operationalRecords: number;
+  activeSectionCount: number;
+}
+
+export function getPeriodRecordSummary(db: AppDatabase, periodId: string): PeriodRecordSummary {
+  if (!periodId) {
+    return { totalRecords: 0, masterRecords: 0, operationalRecords: 0, activeSectionCount: 0 };
+  }
+  let masterRecords = 0;
+  let operationalRecords = 0;
+  let activeSectionCount = 0;
+
+  for (const sec of MASTER_DATA_COPY_SECTIONS) {
+    const cnt = getCopyPreviewItems(db, sec, periodId).length;
+    if (cnt > 0) {
+      masterRecords += cnt;
+      activeSectionCount += 1;
+    }
+  }
+  for (const sec of OPERATIONAL_COPY_SECTIONS) {
+    const cnt = getCopyPreviewItems(db, sec, periodId).length;
+    if (cnt > 0) {
+      operationalRecords += cnt;
+      activeSectionCount += 1;
+    }
+  }
+  const eodCount = (db.endOfDaySurplusRecords || []).filter((r) => r?.periodId === periodId).length;
+  if (eodCount > 0) {
+    operationalRecords += eodCount;
+    activeSectionCount += 1;
+  }
+
+  return {
+    totalRecords: masterRecords + operationalRecords,
+    masterRecords,
+    operationalRecords,
+    activeSectionCount,
+  };
+}
+
+export interface FullPeriodCopyResult {
+  updatedDb: AppDatabase;
+  totalCopiedCount: number;
+  totalSkippedCount: number;
+  sectionsCopiedCount: number;
+  sectionBreakdown: Array<{ section: string; title: string; copied: number; skipped: number }>;
+}
+
+/**
+ * Copies an entire fiscal/time period into another period in topological dependency order,
+ * preserving parent/sub-item links, BOM formula references, categories, warehouses, and child rows.
+ */
+export function executeFullPeriodCopy(
+  db: AppDatabase,
+  options: {
+    sourcePeriodId: string;
+    targetPeriodId: string;
+    scope: FullPeriodCopyScope;
+    mode: 'replace' | 'append';
+  }
+): FullPeriodCopyResult {
+  const { sourcePeriodId, targetPeriodId, scope, mode } = options;
+  if (!sourcePeriodId || !targetPeriodId || sourcePeriodId === targetPeriodId) {
+    return {
+      updatedDb: db,
+      totalCopiedCount: 0,
+      totalSkippedCount: 0,
+      sectionsCopiedCount: 0,
+      sectionBreakdown: [],
+    };
+  }
+
+  const sectionsToRun = scope === 'all' ? ALL_PERIOD_COPY_SECTIONS : MASTER_DATA_COPY_SECTIONS;
+  let workingDb: AppDatabase = db;
+  let totalCopiedCount = 0;
+  let totalSkippedCount = 0;
+  const sectionBreakdown: FullPeriodCopyResult['sectionBreakdown'] = [];
+
+  for (const section of sectionsToRun) {
+    const previewItems = getCopyPreviewItems(workingDb, section, sourcePeriodId);
+    if (previewItems.length === 0) {
+      // In replace mode, clear stale target records for this section even when source has none
+      if (mode === 'replace' && !COPY_SECTION_META[section]?.isSingleton && section !== 'personnelCapabilities') {
+        const rawArr = (workingDb as any)[section];
+        if (Array.isArray(rawArr)) {
+          const nextWorking: any = {
+            ...workingDb,
+            [section]: rawArr.filter((r: any) => r?.periodId !== targetPeriodId),
+          };
+          if (section === 'chequeBooks') {
+            nextWorking.chequeLeaves = (nextWorking.chequeLeaves || []).filter((l: any) => l?.periodId !== targetPeriodId);
+          } else if (section === 'stockCountAudits') {
+            nextWorking.stockCounts = (nextWorking.stockCounts || []).filter((c: any) => c?.periodId !== targetPeriodId);
+          } else if (section === 'salesPeriods') {
+            nextWorking.productSales = (nextWorking.productSales || []).filter((s: any) => s?.periodId !== targetPeriodId);
+          } else if (section === 'payrollPeriods') {
+            nextWorking.payrollItems = (nextWorking.payrollItems || []).filter((p: any) => p?.periodId !== targetPeriodId);
+          }
+          workingDb = nextWorking as AppDatabase;
+        }
+      }
+      continue;
+    }
+
+    const res = executeCopyFromPeriod(workingDb, {
+      section,
+      sourcePeriodId,
+      targetPeriodId,
+      selectedIds: previewItems.map((p) => p.id),
+      mode,
+    });
+    workingDb = res.updatedDb;
+    totalCopiedCount += res.copiedCount;
+    totalSkippedCount += res.skippedCount;
+    if (res.copiedCount > 0 || res.skippedCount > 0) {
+      sectionBreakdown.push({
+        section,
+        title: COPY_SECTION_META[section]?.title || section,
+        copied: res.copiedCount,
+        skipped: res.skippedCount,
+      });
+    }
+  }
+
+  // Also copy endOfDaySurplusRecords when copying full period data
+  if (scope === 'all') {
+    const allEod = Array.isArray(workingDb.endOfDaySurplusRecords) ? workingDb.endOfDaySurplusRecords : [];
+    const srcEod = allEod.filter((r) => r?.periodId === sourcePeriodId);
+    const baseEod = mode === 'replace' ? allEod.filter((r) => r?.periodId !== targetPeriodId) : [...allEod];
+    if (srcEod.length > 0 || mode === 'replace') {
+      const nextEodId = createSimpleIdGenerator(allEod, 'eod');
+      const srcProdsById = new Map(
+        (workingDb.products || []).filter((p) => p.periodId === sourcePeriodId).map((p) => [p.id, p])
+      );
+      const tgtProds = (workingDb.products || []).filter((p) => p.periodId === targetPeriodId);
+      const clonedEod = srcEod.map((rec) => {
+        const sp = srcProdsById.get(rec.productId);
+        const tp = sp
+          ? tgtProds.find((p) => norm(p.accountId || p.code || p.name) === norm(sp.accountId || sp.code || sp.name))
+          : null;
+        return {
+          ...rec,
+          id: nextEodId(),
+          periodId: targetPeriodId,
+          productId: tp?.id || rec.productId,
+        };
+      });
+      workingDb = {
+        ...workingDb,
+        endOfDaySurplusRecords: [...baseEod, ...clonedEod],
+      };
+      if (clonedEod.length > 0) {
+        totalCopiedCount += clonedEod.length;
+        sectionBreakdown.push({
+          section: 'endOfDaySurplusRecords',
+          title: 'ثبت مازاد و برگشتی پایان روز',
+          copied: clonedEod.length,
+          skipped: 0,
+        });
+      }
+    }
+  }
+
+  return {
+    updatedDb: workingDb,
+    totalCopiedCount,
+    totalSkippedCount,
+    sectionsCopiedCount: sectionBreakdown.length,
+    sectionBreakdown,
+  };
+}
+
 

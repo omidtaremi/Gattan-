@@ -47,6 +47,9 @@ import {
 } from '../shared/itemSpecs';
 import { fetchSamanMonthlyCogsPrices } from '../services/samanService';
 import type { SamanMonthlyCogsPriceEntry } from '../shared/samanAccounting';
+import { isSubItem } from '../shared/itemHierarchy';
+import { canApproveAccountingVouchers } from '../shared/rbac';
+import MonthlyCogsCloseoutPanel from './erp/MonthlyCogsCloseoutPanel';
 
 interface CogsManagementProps {
   db: AppDatabase;
@@ -76,7 +79,7 @@ const getPayrollItemTotalCost = (pi: PayrollItem): number => {
 };
 
 export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeBranchId }: CogsManagementProps) {
-  const [activeTab, setActiveTab] = useState<'formulas' | 'conversions' | 'timeline' | 'analytics' | 'comparison' | 'pricing' | 'wip'>('formulas');
+  const [activeTab, setActiveTab] = useState<'formulas' | 'conversions' | 'timeline' | 'analytics' | 'comparison' | 'pricing' | 'wip' | 'monthly_close'>('formulas');
   const [showCopyModal, setShowCopyModal] = useState(false);
 
   const activeCopySection: CopySectionKey = useMemo(() => {
@@ -3507,9 +3510,15 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
   const baseRawMaterialOptions = useMemo(() => {
     return activeRawItems
       .filter(i => {
-        if (i.usableInRecipe !== false) return true;
         const key = getMaterialFormulaKey(i);
-        return key === draftMaterialId || key === editingMaterialId || key === editingBomSelectedMatId || key === editingBatchMatSelectedId;
+        const isCurrentEditingKey =
+          key === draftMaterialId ||
+          key === editingMaterialId ||
+          key === editingBomSelectedMatId ||
+          key === editingBatchMatSelectedId;
+        if (isSubItem(i)) return isCurrentEditingKey;
+        if (i.usableInRecipe !== false) return true;
+        return isCurrentEditingKey;
       })
       .map(i => ({
         value: getMaterialFormulaKey(i),
@@ -5158,12 +5167,23 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
             { id: 'analytics', label: 'تحلیل سود و زیان', icon: <DollarSign className="h-4 w-4" /> },
             { id: 'comparison', label: 'مقایسه عملکرد', icon: <Activity className="h-4 w-4" /> },
             { id: 'pricing', label: 'شبیه‌ساز قیمت‌گذاری', icon: <TrendingUp className="h-4 w-4" /> },
-            { id: 'wip', label: 'کالای در جریان ساخت (WIP)', icon: <Layers className="h-4 w-4" />, count: products.filter(p => p.isWip).length }
+            { id: 'wip', label: 'کالای در جریان ساخت (WIP)', icon: <Layers className="h-4 w-4" />, count: products.filter(p => p.isWip).length },
+            { id: 'monthly_close', label: 'بهای برآوردی و بستن ماه', icon: <Scale className="h-4 w-4" /> }
           ]}
         />
       </div>
 
       {/* Main Content Card */}
+      {activeTab === 'monthly_close' ? (
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl sm:rounded-3xl shadow-sm p-4 sm:p-6">
+          <MonthlyCogsCloseoutPanel
+            db={db}
+            activeBranchId={activeBranchId || 'main'}
+            activePeriodId={activePeriodId}
+            canApprove={canApproveAccountingVouchers(db.currentUser)}
+          />
+        </div>
+      ) : (
       <div className="bg-slate-900 border border-slate-800 text-slate-100 rounded-2xl sm:rounded-3xl shadow-xl p-3.5 sm:p-6 space-y-5 font-sans text-right" dir="rtl">
         <KpiStrip
           items={[
@@ -10940,6 +10960,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
       )}
 
       </div>
+      )}
 
       <CopyFromPeriodModal
         isOpen={showCopyModal}

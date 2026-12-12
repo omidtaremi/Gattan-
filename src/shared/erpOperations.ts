@@ -1186,3 +1186,162 @@ export interface ReconciliationReviewAuditEntry {
   createdAt: string;
 }
 
+// ============================================================================
+// 8. DAILY PROVISIONAL COGS LEDGER & MONTHLY ACTUAL COGS CLOSEOUT
+// ============================================================================
+
+export type DailyCogsStatus = 'provisional' | 'finalized' | 'reversed';
+
+export interface DailyCogsLedgerEntry {
+  id: string;
+  branchId: string;
+  periodId: string;
+  jalaliYear: number;
+  jalaliMonth: number;
+  effectiveDate: string;
+  sourceType: 'pos_sale' | 'pos_return' | 'waste_sale' | 'inventory_issue';
+  sourceDocId: string;
+  sourceDocNo: string;
+  sourceMovementId?: string | null;
+  itemKind: 'item' | 'product';
+  itemId: string;
+  itemCode: string;
+  itemName: string;
+  parentItemId?: string | null;
+  unit: string;
+  qty: number;
+  provisionalUnitCostRial: number;
+  provisionalTotalCogsRial: number;
+  finalUnitCostRial?: number | null;
+  finalTotalCogsRial?: number | null;
+  adjustmentDeltaRial: number;
+  costingStatus: DailyCogsStatus;
+  legacyDailyVoucherId?: string | null;
+  legacyDailyVoucherNo?: string | null;
+  monthlyCloseId?: string | null;
+  monthlyCloseVoucherId?: string | null;
+  monthlyCloseVoucherNo?: string | null;
+  consumedSubItemsJson?: Array<{
+    subItemId: string;
+    subItemName: string;
+    parentItemId?: string | null;
+    qty: number;
+    unitCostRial: number;
+    totalCostRial: number;
+  }>;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type MaterialVarianceDisposition =
+  | 'pending_review'
+  | 'normal_production_variance'
+  | 'waste_or_spoilage'
+  | 'shortage_or_unrecorded';
+
+export interface MonthlySubItemConsumptionRow {
+  itemId: string;
+  itemCode: string;
+  itemName: string;
+  parentItemId: string | null;
+  parentItemName: string | null;
+  unit: string;
+  openingQty: number;
+  openingValueRial: number;
+  purchaseAndInQty: number;
+  purchaseAndInValueRial: number;
+  otherOutAndReturnQty: number;
+  otherOutAndReturnValueRial: number;
+  closingActualQty: number;
+  closingBookQty: number;
+  stockCountVarianceQty: number;
+  actualConsumptionQty: number;
+  weightedAvgUnitCostRial: number;
+  actualConsumptionValueRial: number;
+}
+
+export interface MonthlyParentVarianceRow {
+  parentItemId: string;
+  parentItemCode: string;
+  parentItemName: string;
+  unit: string;
+  subItemCount: number;
+  openingQty: number;
+  purchaseAndInQty: number;
+  closingActualQty: number;
+  actualConsumptionQty: number;
+  theoreticalFormulaQty: number;
+  varianceQty: number;
+  weightedAvgUnitCostRial: number;
+  theoreticalCostRial: number;
+  actualCostRial: number;
+  varianceCostRial: number;
+  varianceClassification: MaterialVarianceDisposition;
+  reviewNote?: string;
+}
+
+export interface MonthlyCogsCloseoutRecord {
+  id: string;
+  closeNo: string;
+  branchId: string;
+  periodId: string;
+  jalaliYear: number;
+  jalaliMonth: number;
+  monthLabel: string;
+  openingAuditId?: string | null;
+  closingAuditId?: string | null;
+  status: 'finalized' | 'reversed';
+  totalProvisionalCogsRial: number;
+  totalFinalStandardCogsRial: number;
+  totalVarianceCogsRial: number;
+  totalFinalCogsRial: number;
+  legacyAlreadyPostedCogsRial: number;
+  netPostedMonthlyGlRial: number;
+  adjustedDailyRecordCount: number;
+  consolidatedVoucherId?: string | null;
+  consolidatedVoucherNo?: string | null;
+  reversalVoucherId?: string | null;
+  reversalVoucherNo?: string | null;
+  reversalReason?: string | null;
+  subItemBreakdown: MonthlySubItemConsumptionRow[];
+  parentVarianceBreakdown: MonthlyParentVarianceRow[];
+  notes?: string | null;
+  closedBy: string;
+  closedAt: string;
+  reversedBy?: string | null;
+  reversedAt?: string | null;
+}
+
+export interface SamanPurchaseDraftRow {
+  stagingId: number;
+  sourceKey: string;
+  installationId: string;
+  branchId: string;
+  periodId: string;
+  sanadCode: string;
+  radifSerial: string;
+  purchaseDateJalali: string;
+  samanTafsiliId: string;
+  samanCode: string;
+  samanName: string;
+  samanUnit: string;
+  samanQty: number;
+  samanUnitPriceRial: number;
+  samanTotalAmountRial: number;
+  supplierSamanCode?: string | null;
+  supplierName?: string | null;
+  mappedErpItemId?: string | null;
+  mappedErpItemName?: string | null;
+  mappedErpItemUnit?: string | null;
+  mappedParentItemId?: string | null;
+  mappedParentItemName?: string | null;
+  conversionFactor: number;
+  convertedErpQty: number;
+  convertedErpUnitCostRial: number;
+  alreadyImported: boolean;
+  importedPurchaseDocNo?: string | null;
+  importedPurchaseId?: string | null;
+}
+
+

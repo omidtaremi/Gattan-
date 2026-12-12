@@ -3859,10 +3859,14 @@ export async function listSamanStagingRecords(params: {
  */
 export async function saveSamanEntityMapping(params: {
   branchId: string;
+  installationId?: string;
+  periodId?: string;
   samanKind: 'raw_material' | 'purchased_product' | 'supplier';
   samanTafsiliId: string;
   samanCode?: string;
   samanName?: string;
+  samanUnit?: string;
+  conversionFactor?: number;
   erpTargetType: 'item' | 'product' | 'supplier';
   erpTargetId: string;
   erpTargetName: string;
@@ -3871,23 +3875,30 @@ export async function saveSamanEntityMapping(params: {
 }): Promise<{ updatedStagingCount: number }> {
   const ctx = await getPrimaryAndBranchPools(params.branchId);
   const actorName = params.actor.fullName || params.actor.name || params.actor.username || 'admin';
+  const installationId = String(params.installationId || 'default').trim() || 'default';
+  const periodId = String(params.periodId || '').trim();
+  const conversionFactor = Math.max(0.0001, Number(params.conversionFactor || 1) || 1);
 
   if (ctx.pg && ctx.branchPool) {
     await ctx.branchPool.query(
       `INSERT INTO saman_entity_mappings
-        (source, branch_id, saman_kind, saman_tafsili_id, saman_code, saman_name,
-         erp_target_type, erp_target_id, erp_target_name, erp_account_code, match_method, confirmed_by, confirmed_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'manual',$11,NOW())
-       ON CONFLICT (branch_id, saman_kind, saman_tafsili_id)
+        (source, branch_id, installation_id, period_id, saman_kind, saman_tafsili_id, saman_code, saman_name,
+         erp_target_type, erp_target_id, erp_target_name, erp_account_code, conversion_factor, saman_unit, match_method, confirmed_by, confirmed_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'manual',$15,NOW())
+       ON CONFLICT (branch_id, installation_id, period_id, saman_kind, saman_tafsili_id)
        DO UPDATE SET erp_target_type = EXCLUDED.erp_target_type,
                      erp_target_id = EXCLUDED.erp_target_id,
                      erp_target_name = EXCLUDED.erp_target_name,
                      erp_account_code = EXCLUDED.erp_account_code,
+                     conversion_factor = EXCLUDED.conversion_factor,
+                     saman_unit = COALESCE(EXCLUDED.saman_unit, saman_entity_mappings.saman_unit),
                      confirmed_by = EXCLUDED.confirmed_by,
                      confirmed_at = NOW()`,
       [
         SAMAN_SOURCE_ID,
         ctx.resolvedBranchId,
+        installationId,
+        periodId,
         params.samanKind,
         params.samanTafsiliId,
         params.samanCode || null,
@@ -3896,6 +3907,8 @@ export async function saveSamanEntityMapping(params: {
         params.erpTargetId,
         params.erpTargetName,
         params.erpAccountCode || null,
+        conversionFactor,
+        params.samanUnit || null,
         actorName,
       ]
     );

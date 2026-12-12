@@ -54,6 +54,8 @@ import { ItemExtendedSpecsFields } from './ItemExtendedSpecsFields';
 import { PurchasePriceHistorySection } from './saman/PurchasePriceHistorySection';
 import { PurchaseInvoiceWorkspace } from './erp/PurchaseInvoiceWorkspace';
 import { InventoryWasteCogsPanel } from './accounting/InventoryWasteCogsPanel';
+import { ItemHierarchyAndConversionPanel } from './erp/ItemHierarchyAndConversionPanel';
+import { hasSubItems } from '../shared/itemHierarchy';
 import { postUnitStockCountApi } from '../services/erpSuiteService';
 import {
   GENERAL_WAREHOUSE_CODE,
@@ -332,7 +334,7 @@ interface ItemManagementProps {
 export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeBranchId }: ItemManagementProps) {
   const { toast } = useErpFeedback();
   // Navigation tabs under Item Management
-  const [activeTab, setActiveTab] = useState<'items' | 'categories' | 'units' | 'purchases' | 'kardex_ops' | 'inventory' | 'warehouses'>('items');
+  const [activeTab, setActiveTab] = useState<'items' | 'sub_items' | 'categories' | 'units' | 'purchases' | 'kardex_ops' | 'inventory' | 'warehouses'>('items');
   const [showLegacyPurchases, setShowLegacyPurchases] = useState(false);
   const [officialPurchaseStats, setOfficialPurchaseStats] = useState<{ count: number; totalRial: number } | null>(null);
   const erpWarehouses = useMemo(
@@ -2545,6 +2547,35 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
   const [selectedAuditId, setSelectedAuditId] = useState(latestAudit?.id || '');
   const [newAuditTitle, setNewAuditTitle] = useState('');
   const [newAuditDate, setNewAuditDate] = useState(getTodayJalali());
+  const [newAuditType, setNewAuditType] = useState<'closing' | 'mid_period'>('closing');
+  const [newAuditMonth, setNewAuditMonth] = useState<number>(() => {
+    const parts = getTodayJalali().split('/');
+    return Math.min(12, Math.max(1, Number(parts[1]) || 1));
+  });
+  const [countEntityKind, setCountEntityKind] = useState<'item' | 'product'>('item');
+  const [countOpenRemainderQty, setCountOpenRemainderQty] = useState<number>(0);
+
+  const periodFinishedProducts = useMemo(
+    () =>
+      (db.products || []).filter(
+        (p) => (!p.periodId || p.periodId === activePeriodId) && !p.isWip
+      ),
+    [db.products, activePeriodId]
+  );
+
+  const productCountMap = useMemo(() => {
+    const m: Record<string, (typeof periodFinishedProducts)[number]> = {};
+    periodFinishedProducts.forEach((p) => {
+      m[p.id] = p;
+    });
+    return m;
+  }, [periodFinishedProducts]);
+
+  // Exclude parent items that have sub-items (or pure wrapper parents) so stock is NEVER double-counted
+  const countableRawItemsList = useMemo(
+    () => activeItemsList.filter((i) => !i.isParentItem && !hasSubItems(activeItemsList, i.id)),
+    [activeItemsList]
+  );
 
   // Always default to the latest inventory audit when entering the stock count tab or switching period
   React.useEffect(() => {
@@ -2849,12 +2880,14 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
     if (countSearchQuery.trim()) {
       const q = countSearchQuery.trim();
       result = result.filter(c => {
-        const raw = itemMap[c.itemId];
+        const isProd = c.entityKind === 'product';
+        const raw = isProd ? undefined : itemMap[c.itemId];
+        const prod = isProd ? productCountMap[c.itemId] : undefined;
         const wh = c.warehouse || raw?.warehouse || '';
         const cat = raw ? categoryMap[raw.categoryId] || '' : '';
         return (
-          matchPersianString(raw?.name || '', q) ||
-          matchPersianString(raw?.code || '', q) ||
+          matchPersianString(prod?.name || raw?.name || '', q) ||
+          matchPersianString(prod?.code || raw?.code || '', q) ||
           matchPersianString(raw?.accountId || '', q) ||
           matchPersianString(raw?.barcode || '', q) ||
           matchPersianString(raw?.systemBarcode || '', q) ||
@@ -2924,29 +2957,47 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
   }, [activeCounts]);
 
   const selectedCountItemData = useMemo(() => {
+    if (countEntityKind === 'product') return undefined;
     return activeItemsList.find(i => i.id === countItemId);
-  }, [activeItemsList, countItemId]);
+  }, [activeItemsList, countItemId, countEntityKind]);
+
+  const selectedCountProductData = useMemo(() => {
+    if (countEntityKind !== 'product') return undefined;
+    return productCountMap[countItemId];
+  }, [productCountMap, countItemId, countEntityKind]);
 
   const calculatedLiveCountVal = useMemo(() => {
+    if (countEntityKind === 'product') {
+      if (!selectedCountProductData) return { qty: 0, val: 0 };
+      const qty = roundTo2Decimals(Math.max(0, Number(countPacks || 0)) + Math.max(0, Number(countLoose || 0)));
+      const unitP = Number(selectedCountProductData.salePrice || selectedCountProductData.approvedPrice || 0);
+      return { qty, val: roundTo2Decimals(qty * unitP) };
+    }
     if (!selectedCountItemData) return { qty: 0, val: 0 };
-    const roundedQty = calculateStockCountQuantity(selectedCountItemData, countPacks, countLoose, countUnitMode);
+    const baseQty = calculateStockCountQuantity(selectedCountItemData, countPacks, countLoose, countUnitMode);
+    const openRem = countUnitMode === 'purchase' ? Math.max(0, Number(countOpenRemainderQty || 0)) : 0;
+    const roundedQty = roundTo2Decimals(baseQty + openRem);
     const val = roundTo2Decimals(roundedQty * (selectedCountItemData.price || 0));
     return { qty: roundedQty, val };
-  }, [selectedCountItemData, countPacks, countLoose, countUnitMode]);
+  }, [countEntityKind, selectedCountProductData, selectedCountItemData, countPacks, countLoose, countUnitMode, countOpenRemainderQty]);
 
   const createNewAudit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!newAuditTitle.trim()) return;
     if (!newAuditDate.trim()) {
-      alert('لطفاً تاریخ ثبتی انبارگردانی را از تقویم شمسی انتخاب نمایید.');
+      toast('لطفاً تاریخ ثبتی انبارگردانی را از تقویم شمسی انتخاب نمایید.', 'warning');
       return;
     }
+    const parsedYear = Number(toEnglishDigits(newAuditDate).split('/')[0]) || 1405;
 
     const newAuditObj: StockCountAudit = {
       id: nextSimpleId(db.stockCountAudits, 'aud'),
       periodId: activePeriodId,
       title: newAuditTitle.trim(),
-      date: newAuditDate
+      date: newAuditDate,
+      auditType: newAuditType,
+      jalaliYear: newAuditType === 'closing' ? parsedYear : undefined,
+      jalaliMonth: newAuditType === 'closing' ? newAuditMonth : undefined,
     };
 
     onUpdateDb({
@@ -2958,12 +3009,15 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
   };
 
   const handleStartEditCount = (count: StockCount) => {
-    const raw = itemMap[count.itemId];
+    const isProd = count.entityKind === 'product';
+    const raw = isProd ? undefined : itemMap[count.itemId];
     setEditingCountId(count.id);
+    setCountEntityKind(isProd ? 'product' : 'item');
     setCountItemId(count.itemId);
-    setCountUnitMode(count.countUnitMode || 'purchase');
+    setCountUnitMode(count.countUnitMode || (isProd ? 'primary' : 'purchase'));
     setCountPacks(count.fullPackages || 0);
     setCountLoose(count.looseQty || 0);
+    setCountOpenRemainderQty(Number(count.openPackageRemainderQty || 0));
     setCountRecordWarehouse(count.warehouse || raw?.warehouse || '');
     setCountShelfLocation(count.shelfLocation || '');
     setCountNotes(count.notes || '');
@@ -3112,10 +3166,12 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
       // Update specific existing count record
       updatedCounts = updatedCounts.map(c => c.id === editingCountId ? {
         ...c,
+        entityKind: countEntityKind,
         itemId: countItemId,
-        countUnitMode,
+        countUnitMode: countEntityKind === 'product' ? 'primary' : countUnitMode,
         fullPackages: countPacks,
         looseQty: countLoose,
+        openPackageRemainderQty: countEntityKind === 'item' && countUnitMode === 'purchase' ? Math.max(0, Number(countOpenRemainderQty || 0)) : 0,
         totalCalculatedQty: roundedQty,
         value: roundedVal,
         warehouse: resolvedWarehouse,
@@ -3129,10 +3185,12 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
         id: nextSimpleId(db.stockCounts, 'sc'),
         auditId: selectedAuditId,
         periodId: activePeriodId,
+        entityKind: countEntityKind,
         itemId: countItemId,
-        countUnitMode,
+        countUnitMode: countEntityKind === 'product' ? 'primary' : countUnitMode,
         fullPackages: countPacks,
         looseQty: countLoose,
+        openPackageRemainderQty: countEntityKind === 'item' && countUnitMode === 'purchase' ? Math.max(0, Number(countOpenRemainderQty || 0)) : 0,
         totalCalculatedQty: roundedQty,
         value: roundedVal,
         warehouse: resolvedWarehouse,
@@ -3146,9 +3204,10 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
     
     // Clear item selector and inputs, then immediately re-focus barcode scanner input
     setCountItemId('');
-    setCountUnitMode('purchase');
+    setCountUnitMode(countEntityKind === 'product' ? 'primary' : 'purchase');
     setCountPacks(0);
     setCountLoose(0);
+    setCountOpenRemainderQty(0);
     setCountRecordWarehouse('');
     setCountShelfLocation('');
     setCountNotes('');
@@ -4327,9 +4386,11 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
               onClick={() => {
                 const map: Record<typeof activeTab, CopySectionKey> = {
                   items: 'items',
+                  sub_items: 'items',
                   categories: 'itemCategories',
                   units: 'unitsOfMeasurement',
                   purchases: 'purchaseInvoices',
+                  kardex_ops: 'items',
                   inventory: 'stockCountAudits',
                   warehouses: 'warehouses',
                 };
@@ -4350,6 +4411,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
           }}
           tabs={[
             { id: 'items', label: 'تعریف و شناسنامه کالا', count: items.length },
+            { id: 'sub_items', label: 'مدیریت کالا و زیرکالا', count: items.filter((i) => Boolean(i.parentItemId)).length },
             { id: 'categories', label: 'دسته‌بندی مواد اولیه', count: categories.length },
             { id: 'units', label: 'واحدهای سنجش', count: unitsOfMeasurementList.length },
             { id: 'purchases', label: 'فاکتور خرید کالا', count: officialPurchaseStats ? officialPurchaseStats.count : purchases.length },
@@ -6817,9 +6879,19 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                     onChange={(e) => setSelectedAuditId(e.target.value)}
                   >
                     <option value="" className="bg-zinc-950 text-zinc-400">-- گزینش انبارگردانی فعال --</option>
-                    {audits.map(a => (
-                      <option key={a.id} value={a.id} className="bg-zinc-950 text-zinc-100">{a.title} ({toPersianDigits(a.date)})</option>
-                    ))}
+                    {audits.map(a => {
+                      const typeBadge =
+                        a.auditType === 'closing'
+                          ? ` [پایان ماه${a.jalaliMonth ? ` ${toPersianDigits(a.jalaliMonth)}` : ''}]`
+                          : a.auditType === 'mid_period'
+                          ? ' [میان‌دوره]'
+                          : '';
+                      return (
+                        <option key={a.id} value={a.id} className="bg-zinc-950 text-zinc-100">
+                          {a.title}{typeBadge} ({toPersianDigits(a.date)})
+                        </option>
+                      );
+                    })}
                   </select>
                   {audits.length > 0 && (
                     <button
@@ -6834,7 +6906,18 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                 </div>
                 {activeAuditData && (
                   <div className="flex flex-wrap items-center justify-between gap-2 text-2xs text-zinc-400 pt-1">
-                    <span>تعداد ردیف‌های ثبت‌شده: <strong className="text-zinc-200 font-mono font-bold">{toPersianDigits(activeCounts.length)}</strong></span>
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className={`px-2 py-0.5 rounded-md font-bold ${
+                        activeAuditData.auditType === 'closing'
+                          ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                          : 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
+                      }`}>
+                        {activeAuditData.auditType === 'closing'
+                          ? `پایان ماه ${activeAuditData.jalaliMonth ? toPersianDigits(activeAuditData.jalaliMonth) : ''} (مبنای بستن بها و ابتدای ماه بعد)`
+                          : 'انبارگردانی میان‌دوره (کنترل داخلی)'}
+                      </span>
+                      <span>تعداد ردیف: <strong className="text-zinc-200 font-mono font-bold">{toPersianDigits(activeCounts.length)}</strong></span>
+                    </span>
                     <span>ارزش لحظه‌ای: <strong className="text-emerald-400 font-mono font-bold">{formatWithCommas(roundTo2Decimals(auditValuation))} ریال</strong></span>
                   </div>
                 )}
@@ -6844,10 +6927,10 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
               <div className="lg:col-span-7 min-w-0 w-full max-w-full bg-zinc-950/40 p-3.5 sm:p-4 rounded-xl border border-zinc-850 space-y-3">
                 <h4 className="text-[11px] font-extrabold text-zinc-300 flex items-center gap-1.5">
                   <Plus className="h-3.5 w-3.5 text-rose-500 shrink-0" />
-                  <span>ایجاد انبارگردانی جدید برای این دوره مالی:</span>
+                  <span>ایجاد انبارگردانی جدید (پایان ماه / میان‌دوره):</span>
                 </h4>
-                <form onSubmit={createNewAudit} className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
-                  <div className="sm:col-span-5 min-w-0">
+                <form onSubmit={createNewAudit} className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+                  <div className="sm:col-span-4 min-w-0">
                     <label htmlFor="audit-title-input" className="block text-[10px] font-bold text-zinc-400 mb-1">
                       عنوان انبارگردانی <span className="text-rose-500">*</span>
                     </label>
@@ -6855,18 +6938,47 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                       id="audit-title-input"
                       type="text"
                       className="w-full min-w-0 px-3 py-2 bg-zinc-950 border border-zinc-800 rounded-xl text-zinc-100 text-xs focus:outline-none focus:ring-2 focus:ring-rose-500/20 placeholder-zinc-650"
-                      placeholder="مانند: انبارگردانی پایان سال یا میاندوره"
+                      placeholder="مانند: پایان فروردین یا کنترل میان‌دوره"
                       value={newAuditTitle}
                       onChange={(e) => setNewAuditTitle(e.target.value)}
                       required
                     />
                   </div>
-                  <div className="sm:col-span-4 min-w-0">
+                  <div className="sm:col-span-3 min-w-0">
+                    <label className="block text-[10px] font-bold text-zinc-400 mb-1">
+                      نوع انبارگردانی
+                    </label>
+                    <select
+                      value={newAuditType}
+                      onChange={(e) => setNewAuditType(e.target.value as 'closing' | 'mid_period')}
+                      className="w-full px-2.5 py-2 bg-zinc-950 border border-zinc-800 rounded-xl text-zinc-100 text-xs font-bold"
+                    >
+                      <option value="closing">پایان ماه (مبنای بستن بها)</option>
+                      <option value="mid_period">میان‌دوره (کنترل داخلی)</option>
+                    </select>
+                  </div>
+                  {newAuditType === 'closing' && (
+                    <div className="sm:col-span-2 min-w-0">
+                      <label className="block text-[10px] font-bold text-zinc-400 mb-1">
+                        ماه شمسی
+                      </label>
+                      <select
+                        value={newAuditMonth}
+                        onChange={(e) => setNewAuditMonth(Number(e.target.value) || 1)}
+                        className="w-full px-2 py-2 bg-zinc-950 border border-zinc-800 rounded-xl text-zinc-100 text-xs font-bold"
+                      >
+                        {['فروردین','اردیبهشت','خرداد','تیر','مرداد','شهریور','مهر','آبان','آذر','دی','بهمن','اسفند'].map((m, idx) => (
+                          <option key={idx + 1} value={idx + 1}>{m}</option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                  <div className={newAuditType === 'closing' ? 'sm:col-span-3 min-w-0' : 'sm:col-span-3 min-w-0'}>
                     <ShamsiDatePicker
                       id="audit-date-input"
                       label={
                         <>
-                          تاریخ ثبتی (انتخابگر شمسی) <span className="text-rose-500">*</span>
+                          تاریخ ثبتی <span className="text-rose-500">*</span>
                         </>
                       }
                       value={newAuditDate}
@@ -6876,13 +6988,13 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                       buttonClassName="w-full flex items-center justify-between px-3 py-2 bg-zinc-950 border border-zinc-800 rounded-xl text-zinc-100 text-xs font-bold cursor-pointer hover:bg-zinc-900 transition-all focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500"
                     />
                   </div>
-                  <div className="sm:col-span-3 min-w-0">
+                  <div className={newAuditType === 'closing' ? 'sm:col-span-12 flex justify-end' : 'sm:col-span-2 min-w-0'}>
                     <button
                       type="submit"
-                      className="w-full bg-rose-600 hover:bg-rose-500 text-white font-bold py-2 rounded-xl text-xs transition-all shadow-md shadow-rose-600/10 cursor-pointer flex items-center justify-center gap-1.5"
+                      className={`${newAuditType === 'closing' ? 'px-5' : 'w-full'} bg-rose-600 hover:bg-rose-500 text-white font-bold py-2 rounded-xl text-xs transition-all shadow-md shadow-rose-600/10 cursor-pointer flex items-center justify-center gap-1.5`}
                     >
                       <Plus className="h-4 w-4 shrink-0" />
-                      <span>ثبت دوره</span>
+                      <span>ثبت دوره انبارگردانی</span>
                     </button>
                   </div>
                 </form>
@@ -7031,21 +7143,67 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                     )}
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 items-start">
-                      {/* Item Selector + Compact Item Specs & Edit Button Directly Underneath */}
+                      {/* Item / Finished Product Selector + Compact Item Specs */}
                       <div className="sm:col-span-2 text-zinc-100 space-y-2">
-                        <div>
-                          <label htmlFor="cnt-item-select" className="block text-[11px] font-bold text-zinc-400 mb-1.5">
-                            انتخاب کالا / ماده اولیه جهت شمارش (امکان ثبت مکرر و چندباره فراهم است)
+                        <div className="flex items-center justify-between gap-2">
+                          <label htmlFor="cnt-item-select" className="block text-[11px] font-bold text-zinc-400">
+                            {countEntityKind === 'product'
+                              ? 'انتخاب محصول نهایی جهت شمارش پایان ماه'
+                              : 'انتخاب زیرکالا / ماده اولیه (کالاهای اصلی دارای زیرکالا جهت جلوگیری از دوباره‌شماری مخفی شده‌اند)'}
                           </label>
+                          <div className="inline-flex rounded-lg border border-zinc-800 bg-zinc-950 p-0.5 text-[10px] shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setCountEntityKind('item');
+                                setCountItemId('');
+                                setCountUnitMode('purchase');
+                              }}
+                              className={`px-2 py-1 rounded-md font-bold cursor-pointer ${
+                                countEntityKind === 'item' ? 'bg-rose-600 text-white' : 'text-zinc-400 hover:text-zinc-200'
+                              }`}
+                            >
+                              مواد و زیرکالاها ({toPersianDigits(countableRawItemsList.length)})
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setCountEntityKind('product');
+                                setCountItemId('');
+                                setCountUnitMode('primary');
+                              }}
+                              className={`px-2 py-1 rounded-md font-bold cursor-pointer ${
+                                countEntityKind === 'product' ? 'bg-emerald-600 text-white' : 'text-zinc-400 hover:text-zinc-200'
+                              }`}
+                            >
+                              محصولات نهایی ({toPersianDigits(periodFinishedProducts.length)})
+                            </button>
+                          </div>
+                        </div>
+                        <div>
                           <SearchableSelect
                             id="cnt-item-select"
                             value={countItemId}
                             onChange={(val) => setCountItemId(val)}
-                            options={activeItemsList.map(i => ({
-                              value: i.id,
-                              label: `${i.code} | ${i.name}${i.systemBarcode ? ` [بارکد: ${i.systemBarcode}]` : ''}${i.accountId ? ` (${i.accountId})` : ''}`
-                            }))}
-                            placeholder="-- جستجو در نام، کد کالا، بارکد سیستمی یا کد حسابداری --"
+                            options={
+                              countEntityKind === 'product'
+                                ? periodFinishedProducts.map((p) => ({
+                                    value: p.id,
+                                    label: `[محصول] ${p.code || p.id} | ${p.name} (${p.unit || 'عدد'})`,
+                                  }))
+                                : countableRawItemsList.map(i => {
+                                    const parentName = i.parentItemId ? itemMap[i.parentItemId]?.name : '';
+                                    return {
+                                      value: i.id,
+                                      label: `${parentName ? `[${parentName} ⟵] ` : ''}${i.code} | ${i.name}${i.systemBarcode ? ` [بارکد: ${i.systemBarcode}]` : ''}${i.accountId ? ` (${i.accountId})` : ''}`
+                                    };
+                                  })
+                            }
+                            placeholder={
+                              countEntityKind === 'product'
+                                ? '-- جستجو در نام یا کد محصول نهایی --'
+                                : '-- جستجو در نام زیرکالا، کد کالا، بارکد سیستمی یا کد حسابداری --'
+                            }
                           />
                         </div>
 
@@ -7191,17 +7349,17 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                                 </div>
                               </div>
 
-                              {/* Full & Loose Inputs side-by-side */}
-                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                              {/* Full, Loose & Direct Open-Package Remainder (primary unit) Inputs */}
+                              <div className={`grid grid-cols-1 ${countEntityKind === 'item' && countUnitMode === 'purchase' ? 'sm:grid-cols-3' : 'sm:grid-cols-2'} gap-3`}>
                                 <div>
                                   <label htmlFor="cnt-packs" className="block text-[11px] font-bold text-zinc-400 mb-1.5">
-                                    {fullFieldLabel}
+                                    {countEntityKind === 'product' ? 'تعداد / مقدار شمارش' : fullFieldLabel}
                                   </label>
                                   <input
                                     ref={countPacksInputRef}
                                     id="cnt-packs"
                                     type="number"
-                                    step={countUnitMode === 'primary' ? 'any' : 'any'}
+                                    step="any"
                                     onFocus={handleFocus}
                                     className="w-full px-3.5 py-2 bg-zinc-950 border border-zinc-800 rounded-xl text-zinc-100 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-rose-500/20"
                                     value={countPacks}
@@ -7212,7 +7370,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
 
                                 <div>
                                   <label htmlFor="cnt-loose" className="block text-[11px] font-bold text-zinc-400 mb-1.5">
-                                    {looseFieldLabel}
+                                    {countEntityKind === 'product' ? 'مقدار جزئی اضافه' : looseFieldLabel}
                                   </label>
                                   <input
                                     id="cnt-loose"
@@ -7225,6 +7383,25 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                                     min={0}
                                   />
                                 </div>
+
+                                {countEntityKind === 'item' && countUnitMode === 'purchase' && (
+                                  <div>
+                                    <label htmlFor="cnt-open-rem" className="block text-[11px] font-bold text-emerald-400 mb-1.5">
+                                      مانده باز بسته ({primaryUnitLabel} مستقیم)
+                                    </label>
+                                    <input
+                                      id="cnt-open-rem"
+                                      type="number"
+                                      step="any"
+                                      onFocus={handleFocus}
+                                      placeholder="مثلاً 7 کیلو باز"
+                                      className="w-full px-3.5 py-2 bg-zinc-950 border border-emerald-500/40 rounded-xl text-emerald-100 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-emerald-500/25"
+                                      value={countOpenRemainderQty}
+                                      onChange={(e) => setCountOpenRemainderQty(parseNumber(e.target.value))}
+                                      min={0}
+                                    />
+                                  </div>
+                                )}
                               </div>
                             </div>
 
@@ -7661,22 +7838,27 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                                 </tr>
                               ) : (
                                 paginatedActiveCounts.map((c, idx) => {
-                                  const raw = itemMap[c.itemId];
+                                  const isProd = c.entityKind === 'product';
+                                  const raw = isProd ? undefined : itemMap[c.itemId];
+                                  const prod = isProd ? productCountMap[c.itemId] : undefined;
                                   const isBeingEdited = editingCountId === c.id;
                                   const overallIdx = countPageSize === 'all' ? idx : (countPage - 1) * countPageSize + idx;
-                                  const itemWarehouse = c.warehouse || raw?.warehouse || 'فاقد انبار';
+                                  const itemWarehouse = c.warehouse || raw?.warehouse || (isProd ? 'انبار محصول نهایی' : 'فاقد انبار');
 
                                   return (
                                     <tr key={`${c.id}-${idx}`} className={`hover:bg-zinc-900/10 transition-colors ${isBeingEdited ? 'bg-amber-950/20 border-l-4 border-l-amber-500' : ''}`}>
                                       <td className="px-4 py-4.5 font-bold" style={{ color: '#fafafa' }}>
-                                        <div className="font-extrabold text-[#fafafa] flex items-center gap-1.5">
-                                          <span>{raw?.name || 'کالای نامشخص'}</span>
+                                        <div className="font-extrabold text-[#fafafa] flex items-center gap-1.5 flex-wrap">
+                                          {isProd && (
+                                            <span className="text-[9.5px] bg-emerald-500/20 text-emerald-300 px-1.5 py-0.5 rounded font-bold">محصول نهایی</span>
+                                          )}
+                                          <span>{prod?.name || raw?.name || 'کالای نامشخص'}</span>
                                           {isBeingEdited && (
                                             <span className="text-[10px] bg-amber-500/20 text-amber-300 px-1.5 py-0.5 rounded font-mono font-bold">در حال ویرایش</span>
                                           )}
                                         </div>
                                         <div className="text-2xs text-zinc-500 font-mono mt-0.5">
-                                          کد: {raw?.code} {raw?.accountId ? `| حسابداری: ${raw.accountId}` : ''}
+                                          کد: {prod?.code || raw?.code} {raw?.accountId ? `| حسابداری: ${raw.accountId}` : ''}
                                         </div>
                                       </td>
                                       <td className="px-3 py-3 text-center text-xs">
@@ -7693,15 +7875,15 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                                         )}
                                       </td>
                                       <td className="px-4 py-3 text-center text-2xs text-zinc-450">
-                                        {raw?.unit} | {raw?.packageType}
+                                        {isProd ? (prod?.unit || 'عدد') : `${raw?.unit} | ${raw?.packageType}`}
                                       </td>
                                       <td className="px-4 py-3 text-center font-mono text-zinc-300">
                                         <div>
                                           {c.countUnitMode === 'primary'
-                                            ? isCountableUnit(raw?.unit)
+                                            ? isCountableUnit(prod?.unit || raw?.unit)
                                               ? `${toPersianDigits(c.fullPackages)} عدد کامل + ${toPersianDigits(c.looseQty)} جزئی`
                                               : `${toPersianDigits(c.fullPackages)} کیلو کامل + ${toPersianDigits(c.looseQty)} جزئی`
-                                            : `${toPersianDigits(c.fullPackages)} ${raw?.packageType || 'بسته'} + ${toPersianDigits(c.looseQty)} جزئی`}
+                                            : `${toPersianDigits(c.fullPackages)} ${raw?.packageType || 'بسته'}${c.looseQty ? ` + ${toPersianDigits(c.looseQty)} جزئی` : ''}${c.openPackageRemainderQty ? ` + ${toPersianDigits(c.openPackageRemainderQty)} ${raw?.unit || ''} باز` : ''}`}
                                         </div>
                                         <span className={`inline-block mt-1 px-1.5 py-0.5 rounded text-[9.5px] font-sans font-bold border ${
                                           c.countUnitMode === 'primary'
@@ -7891,6 +8073,17 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
               )}
             </div>
         </div>
+      )}
+
+      {/* ==================== TAB 1B: SUB-ITEMS, CONVERSION WIZARD & MONTHLY STOCK COUNT ==================== */}
+      {activeTab === 'sub_items' && (
+        <ItemHierarchyAndConversionPanel
+          db={db}
+          onUpdateDb={onUpdateDb}
+          activeBranchId={activeBranchId || 'main'}
+          activePeriodId={activePeriodId}
+          currentUserName={db.currentUser?.fullName || db.currentUser?.name || db.currentUser?.username || 'کاربر سیستم'}
+        />
       )}
 
       {/* ==================== TAB 5: WAREHOUSE MANAGEMENT ==================== */}
