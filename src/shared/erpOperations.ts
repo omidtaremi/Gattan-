@@ -786,7 +786,8 @@ export type WasteSurplusCategory =
   | 'return_to_production'
   | 'workshop_waste'
   | 'customer_return_waste'
-  | 'production_shortage';
+  | 'production_shortage'
+  | 'accidental_production_waste';
 
 export const WASTE_SURPLUS_CATEGORY_LABELS_FA: Record<WasteSurplusCategory, string> = {
   eod_surplus: 'محصول اضافه پایان روز',
@@ -794,6 +795,22 @@ export const WASTE_SURPLUS_CATEGORY_LABELS_FA: Record<WasteSurplusCategory, stri
   workshop_waste: 'ضایعات کارگاه',
   customer_return_waste: 'ضایعات ناشی از برگشتی مشتری',
   production_shortage: 'کسری تولید',
+  accidental_production_waste: 'ضایعات اتفاقی حین تولید',
+};
+
+export type WasteSurplusDisposition =
+  | 'restock_usable'
+  | 'dispose_sellable_waste'
+  | 'dispose_waste'
+  | 'convert_to_product'
+  | 'shortage_writeoff';
+
+export const WASTE_SURPLUS_DISPOSITION_LABELS_FA: Record<WasteSurplusDisposition, string> = {
+  restock_usable: 'بازگشت قابل‌استفاده به انبار (بدون زیان)',
+  dispose_sellable_waste: 'حذف به صورت ضایعات با قابلیت فروش (تبدیل با ضریب استاندارد)',
+  dispose_waste: 'حذف به صورت ضایعات بدون فروش (هزینه ضایعات)',
+  convert_to_product: 'تبدیل به محصول دیگر (انتقال بین انبارها)',
+  shortage_writeoff: 'ثبت کسری تولید (سند کسری)',
 };
 
 export interface AccWasteSurplusEntry {
@@ -802,7 +819,7 @@ export interface AccWasteSurplusEntry {
   branchId: string;
   periodId: string;
   category: WasteSurplusCategory;
-  disposition: 'restock_usable' | 'dispose_waste' | 'shortage_writeoff';
+  disposition: WasteSurplusDisposition;
   itemKind: 'item' | 'product';
   itemId: string;
   itemCode: string;
@@ -818,14 +835,83 @@ export interface AccWasteSurplusEntry {
   valuationMethod: InventoryValuationMethod;
   unitCostRial: number;
   totalValueRial: number;
+  /** فیلدهای تبدیل/انتقال (برای ضایعات با قابلیت فروش و تبدیل به محصول دیگر) */
+  targetItemKind?: 'item' | 'product' | null;
+  targetItemId?: string | null;
+  targetItemCode?: string | null;
+  targetItemName?: string | null;
+  targetWarehouseId?: string | null;
+  targetQty?: number | null;
+  targetUnit?: string | null;
+  conversionFactor?: number | null;
+  targetUnitCostRial?: number | null;
+  transferInMovementId?: string | null;
   status: 'pending_approval' | 'approved' | 'rejected' | 'reversed';
   sourceKey: string;
   inventoryMovementId?: string | null;
   journalVoucherId?: string | null;
   journalVoucherNo?: string | null;
+  reversedBy?: string | null;
+  reversedAt?: string | null;
+  reversalReason?: string | null;
+  reversalJournalVoucherId?: string | null;
+  reversalJournalVoucherNo?: string | null;
   recordedBy: string;
   approvedBy?: string | null;
   approvedAt?: string | null;
+  createdAt: string;
+}
+
+export interface WasteSaleInvoiceLine {
+  lineId: string;
+  itemKind: 'item' | 'product';
+  itemId: string;
+  itemCode: string;
+  itemName: string;
+  unit: string;
+  qty: number;
+  unitPriceRial: number;
+  lineDiscountRial: number;
+  lineGrossRial: number;
+  lineNetRial: number;
+  vatRatePercent: number;
+  vatAmountRial: number;
+  lineTotalRial: number;
+  unitCogsRial: number;
+  lineCogsRial: number;
+  inventoryMovementId?: string | null;
+}
+
+export interface WasteSaleInvoice {
+  id: string;
+  invoiceNo: string;
+  branchId: string;
+  periodId: string;
+  saleDate: string;
+  customerId?: string | null;
+  customerName: string;
+  customerPhone?: string | null;
+  warehouseId: string;
+  warehouseName: string;
+  paymentMethod: 'cash' | 'pos' | 'bank_transfer' | 'credit';
+  lines: WasteSaleInvoiceLine[];
+  grossTotalRial: number;
+  discountTotalRial: number;
+  netBeforeVatRial: number;
+  vatTotalRial: number;
+  payableTotalRial: number;
+  totalCogsRial: number;
+  grossProfitRial: number;
+  status: 'finalized' | 'reversed';
+  journalVoucherId?: string | null;
+  journalVoucherNo?: string | null;
+  reversalVoucherId?: string | null;
+  reversalVoucherNo?: string | null;
+  reversalReason?: string | null;
+  reversedBy?: string | null;
+  reversedAt?: string | null;
+  notes?: string | null;
+  createdBy: string;
   createdAt: string;
 }
 

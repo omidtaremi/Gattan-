@@ -48,6 +48,7 @@ import {
   ChevronDown,
   ChevronLeft,
   FolderTree,
+  RefreshCw,
 } from 'lucide-react';
 import type {
   AppDatabase,
@@ -541,8 +542,9 @@ function EndOfDaySurplusWasteTabInner({
     [entryDateRecords]
   );
 
-  // ==================== FAST-ENTRY MODAL («افزودن ثبت مازاد پایان روز») ====================
+  // ==================== FAST-ENTRY MODAL («افزودن ثبت مازاد پایان روز / ضایعات اتفاقی تولید») ====================
   const [fastEntryOpen, setFastEntryOpen] = useState<boolean>(false);
+  const [fastEntryMode, setFastEntryMode] = useState<'eod_surplus' | 'accidental_production_waste'>('eod_surplus');
   const [sessionItems, setSessionItems] = useState<FastEntrySessionItem[]>([]);
   const [fastBarcodeInput, setFastBarcodeInput] = useState<string>('');
   const [lastScanFeedback, setLastScanFeedback] = useState<{
@@ -595,7 +597,8 @@ function EndOfDaySurplusWasteTabInner({
     [periodProducts, db.productCategories, db.departments, activePeriodId]
   );
 
-  const openFastEntryModal = () => {
+  const openFastEntryModal = (mode: 'eod_surplus' | 'accidental_production_waste' = 'eod_surplus') => {
+    setFastEntryMode(mode);
     setSessionItems([]);
     setFastBarcodeInput('');
     setLastScanFeedback(null);
@@ -847,14 +850,16 @@ function EndOfDaySurplusWasteTabInner({
     let mergedCount = 0;
 
     for (const item of validItems) {
-      // Auto-merge with existing pending_approval record for the SAME product + productionDate
+      // Auto-merge with existing pending_approval record for the SAME product + productionDate + category
+      const targetCat = fastEntryMode === 'accidental_production_waste' ? 'accidental_production_waste' : 'eod_surplus';
       const existingIdx = nextRecords.findIndex(
         (r) =>
           r &&
           (!r.periodId || r.periodId === activePeriodId) &&
           r.status === 'pending_approval' &&
           r.productId === item.product.id &&
-          normalizeJalaliDateStr(r.productionDate) === targetDate
+          normalizeJalaliDateStr(r.productionDate) === targetDate &&
+          (r.wasteSurplusCategory || 'eod_surplus') === targetCat
       );
 
       if (existingIdx !== -1) {
@@ -870,7 +875,8 @@ function EndOfDaySurplusWasteTabInner({
           rawBarcode: item.rawBarcode || prevRec.rawBarcode,
           packBreakdown: mergedBreakdown.length > 0 ? mergedBreakdown : undefined,
           notes: mergedNotes || undefined,
-          wasteSurplusCategory: prevRec.wasteSurplusCategory || 'eod_surplus',
+          sourceType: prevRec.sourceType || (targetCat === 'accidental_production_waste' ? 'accidental_production_waste' : 'eod_surplus'),
+          wasteSurplusCategory: prevRec.wasteSurplusCategory || targetCat,
           dispositionStatus: prevRec.dispositionStatus || 'pending_disposition',
         };
         mergedCount += 1;
@@ -903,7 +909,8 @@ function EndOfDaySurplusWasteTabInner({
           packBreakdown: cleanBreakdown.length > 0 ? cleanBreakdown : undefined,
           notes: item.note.trim() || undefined,
           status: 'pending_approval',
-          wasteSurplusCategory: 'eod_surplus',
+          sourceType: targetCat === 'accidental_production_waste' ? 'accidental_production_waste' : 'eod_surplus',
+          wasteSurplusCategory: targetCat,
           dispositionStatus: 'pending_disposition',
         };
         nextRecords = [newRecord, ...nextRecords];
@@ -918,8 +925,12 @@ function EndOfDaySurplusWasteTabInner({
 
     setFastEntryOpen(false);
     setSessionItems([]);
+    const modeLabel =
+      fastEntryMode === 'accidental_production_waste'
+        ? 'ضایعات اتفاقی حین تولید'
+        : 'مازاد پایان روز';
     toast.success(
-      `${toPersianDigits(createdCount + mergedCount)} قلم مازاد پایان روز ثبت شد${
+      `${toPersianDigits(createdCount + mergedCount)} قلم ${modeLabel} ثبت شد${
         mergedCount > 0 ? ` (${toPersianDigits(mergedCount)} مورد با ثبت قبلی همان روز جمع شد)` : ''
       }.`
     );
@@ -1200,6 +1211,56 @@ function EndOfDaySurplusWasteTabInner({
       missingCogs: false,
       usedSaleFallback,
     };
+  };
+
+  /** محاسبه مجدد بهای تمام‌شده برای همه رکوردهای دوره فعال که هنوز سند قطعی تعیین تکلیف ندارند */
+  const handleRecalculateUnpostedCosts = () => {
+    const nowIso = new Date().toISOString();
+    let updatedCount = 0;
+    let skippedFinalizedCount = 0;
+    let totalRecalcRial = 0;
+
+    const nextRecords = (db.endOfDaySurplusRecords || []).map((rec) => {
+      if (!rec || (rec.periodId && rec.periodId !== activePeriodId)) return rec;
+      const hasFinalDoc = rec.dispositionStatus === 'disposed' && Boolean(rec.dispositionEntryId);
+      if (hasFinalDoc) {
+        skippedFinalizedCount += 1;
+        return rec;
+      }
+      const cogs = computeRecordCogsRial(rec);
+      updatedCount += 1;
+      totalRecalcRial += cogs.amountRial;
+      return {
+        ...rec,
+        unitCostRial: cogs.unitCogs,
+        totalCostRial: cogs.amountRial,
+        costSource: (cogs.usedSaleFallback ? 'sale_price' : 'formula') as 'sale_price' | 'formula',
+        recalculatedAt: nowIso,
+      };
+    });
+
+    if (updatedCount === 0) {
+      toast.warning(
+        skippedFinalizedCount > 0
+          ? `همه ${toPersianDigits(skippedFinalizedCount)} رکورد این دوره دارای سند قطعی هستند و نیازی به بازمحاسبه ندارند.`
+          : 'رکوردی در دوره فعال برای محاسبه مجدد یافت نشد.'
+      );
+      return;
+    }
+
+    onUpdateDb({
+      ...db,
+      endOfDaySurplusRecords: nextRecords,
+    });
+    toast.success(
+      `بهای تمام‌شده ${toPersianDigits(updatedCount)} رکورد بدون سند قطعی با موفقیت بازمحاسبه شد (جمع: ${toPersianDigits(
+        formatWithCommas(totalRecalcRial)
+      )} ریال${
+        skippedFinalizedCount > 0
+          ? ` · ${toPersianDigits(skippedFinalizedCount)} سند قطعی بدون تغییر ماند`
+          : ''
+      }).`
+    );
   };
 
   const historyDeptSummaries = useMemo(() => {
@@ -1983,10 +2044,18 @@ function EndOfDaySurplusWasteTabInner({
                   <ErpButton
                     variant="primary"
                     size="sm"
-                    onClick={openFastEntryModal}
+                    onClick={() => openFastEntryModal('eod_surplus')}
                     icon={<Plus className="w-3.5 h-3.5" />}
                   >
                     افزودن ثبت مازاد پایان روز
+                  </ErpButton>
+                  <ErpButton
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => openFastEntryModal('accidental_production_waste')}
+                    icon={<AlertTriangle className="w-3.5 h-3.5 text-amber-600" />}
+                  >
+                    ثبت ضایعات اتفاقی حین تولید
                   </ErpButton>
                   <ErpButton
                     variant="secondary"
@@ -2012,19 +2081,27 @@ function EndOfDaySurplusWasteTabInner({
               <div className="p-10 rounded-2xl border-2 border-dashed border-slate-200 dark:border-slate-800 text-center space-y-3">
                 <ScanBarcode className="w-10 h-10 text-slate-300 dark:text-slate-600 mx-auto" />
                 <div className="text-sm font-black text-slate-800 dark:text-slate-100">
-                  برای تاریخ {toPersianDigits(normalizedEntryDate)} هنوز مازادی ثبت نشده است
+                  برای تاریخ {toPersianDigits(normalizedEntryDate)} هنوز مازاد یا ضایعاتی ثبت نشده است
                 </div>
                 <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto">
-                  دکمه «افزودن ثبت مازاد پایان روز» را بزنید تا با بارکدخوان پیوسته (بدون نیاز به تأیید هر قلم) یا انتخاب دستی، اقلام مازاد را با سرعت بالا ثبت کنید.
+                  دکمه «افزودن ثبت مازاد پایان روز» یا «ثبت ضایعات اتفاقی حین تولید» را بزنید تا با بارکدخوان پیوسته یا انتخاب دستی ثبت کنید.
                 </p>
-                <div className="pt-1">
+                <div className="pt-1 flex flex-wrap items-center justify-center gap-2">
                   <ErpButton
                     variant="primary"
                     size="md"
-                    onClick={openFastEntryModal}
+                    onClick={() => openFastEntryModal('eod_surplus')}
                     icon={<Plus className="w-4 h-4" />}
                   >
                     افزودن ثبت مازاد پایان روز
+                  </ErpButton>
+                  <ErpButton
+                    variant="secondary"
+                    size="md"
+                    onClick={() => openFastEntryModal('accidental_production_waste')}
+                    icon={<AlertTriangle className="w-4 h-4 text-amber-600" />}
+                  >
+                    ثبت ضایعات اتفاقی حین تولید
                   </ErpButton>
                 </div>
               </div>
@@ -2599,6 +2676,14 @@ function EndOfDaySurplusWasteTabInner({
                     </ErpButton>
                   </>
                 )}
+                <ErpButton
+                  variant="primary"
+                  size="sm"
+                  onClick={handleRecalculateUnpostedCosts}
+                  icon={<RefreshCw className="w-3.5 h-3.5" />}
+                >
+                  محاسبه مجدد
+                </ErpButton>
                 <ErpButton
                   variant="secondary"
                   size="sm"

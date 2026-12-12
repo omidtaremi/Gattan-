@@ -95,6 +95,7 @@ const ALL_DOC_TYPES: ErpDocumentType[] = [
   'production_receipt',
   'stock_count',
   'waste_surplus',
+  'waste_sale_invoice',
   'expense_voucher',
   'item_catalog',
   'product_catalog',
@@ -4101,6 +4102,7 @@ export async function purgeFiscalPeriodData(
       'erp_production_gl_batches',
       'erp_production_orders',
       'erp_production_suggestions',
+      'acc_waste_sale_invoices',
       'acc_waste_surplus_ledger',
       'acc_inventory_movements',
       'pos_invoices',
@@ -4326,6 +4328,14 @@ export async function resequenceServerDocuments(
         { label: 'ارجاع اسناد حسابداری', table: 'acc_journal_vouchers', col: 'reference_no' },
       ],
     },
+    waste_sale_invoice: {
+      table: 'acc_waste_sale_invoices',
+      noCol: 'invoice_no',
+      dateCol: 'sale_date',
+      cascades: [
+        { label: 'ارجاع اسناد حسابداری', table: 'acc_journal_vouchers', col: 'reference_no' },
+      ],
+    },
     expense_voucher: {
       table: 'acc_expense_vouchers',
       noCol: 'expense_no',
@@ -4370,6 +4380,11 @@ export async function resequenceServerDocuments(
         return localOps.wasteSurplus
           .filter((r) => r.branchId === branchId && r.periodId === periodId)
           .map((r) => ({ id: r.id, getNo: () => r.docNo, setNo: (v) => { r.docNo = v; }, date: r.effectiveDate, createdAt: r.createdAt }));
+      }
+      if (docType === 'waste_sale_invoice') {
+        return localOps.wasteSaleInvoices
+          .filter((r) => r.branchId === branchId && r.periodId === periodId)
+          .map((r) => ({ id: r.id, getNo: () => r.invoiceNo, setNo: (v) => { r.invoiceNo = v; }, date: r.saleDate, createdAt: r.createdAt }));
       }
       if (['inventory_issue', 'warehouse_transfer', 'production_receipt', 'stock_count'].includes(docType)) {
         const matchTypes: Record<string, string[]> = {

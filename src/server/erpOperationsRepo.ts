@@ -56,7 +56,10 @@ import {
   type SamanCoaReferenceEntry,
   type VatItemStatus,
   type VatRuleTargetType,
+  type WasteSaleInvoice,
+  type WasteSaleInvoiceLine,
   type WasteSurplusCategory,
+  type WasteSurplusDisposition,
 } from '../shared/erpOperations.ts';
 import {
   approveAndPostVoucher,
@@ -92,6 +95,7 @@ interface LocalOpsStore {
   inventorySettings: AccInventorySettings[];
   inventoryMovements: AccInventoryMovement[];
   wasteSurplus: AccWasteSurplusEntry[];
+  wasteSaleInvoices: WasteSaleInvoice[];
   posShifts: PosShiftRecord[];
   posInvoices: PosInvoiceRecord[];
   posQuickItems: PosQuickItemConfig[];
@@ -145,6 +149,7 @@ export const localOps: LocalOpsStore = {
   inventorySettings: [],
   inventoryMovements: [],
   wasteSurplus: [],
+  wasteSaleInvoices: [],
   posShifts: [],
   posInvoices: [],
   posQuickItems: [],
@@ -3364,8 +3369,14 @@ export async function listWasteSurplusEntries(
       `SELECT id, doc_no, branch_id, period_id, category, disposition, item_kind, item_id,
               item_code, item_name, warehouse_id, qty, unit, effective_date, shift_name,
               department_id, department_name, reason, valuation_method, unit_cost_rial,
-              total_value_rial, status, source_key, inventory_movement_id, journal_voucher_id,
-              journal_voucher_no, recorded_by, approved_by, approved_at, created_at
+              total_value_rial,
+              target_item_kind, target_item_id, target_item_code, target_item_name,
+              target_warehouse_id, target_qty, target_unit, conversion_factor,
+              target_unit_cost_rial, transfer_in_movement_id,
+              status, source_key, inventory_movement_id, journal_voucher_id,
+              journal_voucher_no, reversed_by, reversed_at, reversal_reason,
+              reversal_journal_voucher_id, reversal_journal_voucher_no,
+              recorded_by, approved_by, approved_at, created_at
        FROM acc_waste_surplus_ledger
        WHERE branch_id = $1 AND period_id = $2
        ORDER BY effective_date DESC, created_at DESC`,
@@ -3393,11 +3404,30 @@ export async function listWasteSurplusEntries(
       valuationMethod: r.valuation_method,
       unitCostRial: roundRial(r.unit_cost_rial),
       totalValueRial: roundRial(r.total_value_rial),
+      targetItemKind: r.target_item_kind || null,
+      targetItemId: r.target_item_id || null,
+      targetItemCode: r.target_item_code || null,
+      targetItemName: r.target_item_name || null,
+      targetWarehouseId: r.target_warehouse_id || null,
+      targetQty: r.target_qty !== null && r.target_qty !== undefined ? Number(r.target_qty) : null,
+      targetUnit: r.target_unit || null,
+      conversionFactor:
+        r.conversion_factor !== null && r.conversion_factor !== undefined ? Number(r.conversion_factor) : null,
+      targetUnitCostRial:
+        r.target_unit_cost_rial !== null && r.target_unit_cost_rial !== undefined
+          ? roundRial(r.target_unit_cost_rial)
+          : null,
+      transferInMovementId: r.transfer_in_movement_id || null,
       status: r.status,
       sourceKey: r.source_key,
       inventoryMovementId: r.inventory_movement_id || null,
       journalVoucherId: r.journal_voucher_id || null,
       journalVoucherNo: r.journal_voucher_no || null,
+      reversedBy: r.reversed_by || null,
+      reversedAt: r.reversed_at ? new Date(r.reversed_at).toISOString() : null,
+      reversalReason: r.reversal_reason || null,
+      reversalJournalVoucherId: r.reversal_journal_voucher_id || null,
+      reversalJournalVoucherNo: r.reversal_journal_voucher_no || null,
       recordedBy: r.recorded_by,
       approvedBy: r.approved_by || null,
       approvedAt: r.approved_at ? new Date(r.approved_at).toISOString() : null,
@@ -3416,7 +3446,7 @@ export async function createWasteSurplusEntry(
   periodId: string,
   payload: {
     category: WasteSurplusCategory;
-    disposition: 'restock_usable' | 'dispose_waste' | 'shortage_writeoff';
+    disposition: WasteSurplusDisposition;
     itemKind: 'item' | 'product';
     itemId: string;
     itemCode?: string;
@@ -3430,6 +3460,14 @@ export async function createWasteSurplusEntry(
     departmentName?: string | null;
     reason: string;
     unitCostRial?: number;
+    targetItemKind?: 'item' | 'product' | null;
+    targetItemId?: string | null;
+    targetItemCode?: string | null;
+    targetItemName?: string | null;
+    targetWarehouseId?: string | null;
+    targetQty?: number | null;
+    targetUnit?: string | null;
+    conversionFactor?: number | null;
     sourceKey?: string;
     autoApprove?: boolean;
   },
@@ -3441,6 +3479,31 @@ export async function createWasteSurplusEntry(
   if (qty <= 0) throw new Error('مقدار باید بزرگ‌تر از صفر باشد.');
   const effDate = normalizeAccountingJalaliDate(payload.effectiveDate);
   if (!effDate) throw new Error('تاریخ مؤثر معتبر الزامی است.');
+
+  const isConversionDisposition =
+    payload.disposition === 'dispose_sellable_waste' || payload.disposition === 'convert_to_product';
+  let targetQty: number | null = null;
+  let conversionFactor: number | null = null;
+  if (isConversionDisposition) {
+    if (!payload.targetItemId || !payload.targetItemName) {
+      throw new Error('انتخاب محصول/کالای مقصد برای تبدیل یا ضایعات با قابلیت فروش الزامی است.');
+    }
+    if (!payload.targetWarehouseId) {
+      throw new Error('انتخاب انبار مقصد برای صدور برگ انتقال تبدیل الزامی است.');
+    }
+    const cf = Number(payload.conversionFactor || 0);
+    const rawTargetQty = Number(payload.targetQty || 0);
+    if (rawTargetQty > 0) {
+      targetQty = Number(rawTargetQty.toFixed(4));
+      conversionFactor = cf > 0 ? Number(cf.toFixed(6)) : Number((targetQty / qty).toFixed(6));
+    } else if (cf > 0) {
+      conversionFactor = Number(cf.toFixed(6));
+      targetQty = Number((qty * conversionFactor).toFixed(4));
+    }
+    if (!targetQty || targetQty <= 0) {
+      throw new Error('مقدار تبدیل‌شده مقصد یا ضریب تبدیل استاندارد باید بزرگ‌تر از صفر باشد.');
+    }
+  }
 
   const sourceKey =
     payload.sourceKey ||
@@ -3461,11 +3524,18 @@ export async function createWasteSurplusEntry(
       ? roundRial(payload.unitCostRial || 0)
       : bal?.weightedAvgUnitCostRial || 0;
   const totalValueRial = roundRial(qty * unitCostRial);
+  // Option B: full source cost transferred to destination quantity (realized P&L upon actual waste sale)
+  const targetUnitCostRial =
+    isConversionDisposition && targetQty && targetQty > 0
+      ? roundRial(totalValueRial / targetQty)
+      : null;
 
-  const seqNo = nextLocalSeq(`ws:${branchId}:${periodId}`);
+  const { allocateFormattedDocumentNumber } = await import('./erpSuiteRepo.ts');
+  const allocated = await allocateFormattedDocumentNumber(branchId, periodId, 'waste_surplus');
+
   const entry: AccWasteSurplusEntry = {
     id: genId('wsdoc'),
-    docNo: `WS-${String(seqNo).padStart(5, '0')}`,
+    docNo: allocated.docNo,
     branchId,
     periodId,
     category: payload.category,
@@ -3485,11 +3555,26 @@ export async function createWasteSurplusEntry(
     valuationMethod: settings.valuationMethod,
     unitCostRial,
     totalValueRial,
+    targetItemKind: isConversionDisposition ? payload.targetItemKind || 'product' : null,
+    targetItemId: isConversionDisposition && payload.targetItemId ? clampStr(payload.targetItemId, 120) : null,
+    targetItemCode: isConversionDisposition && payload.targetItemCode ? clampStr(payload.targetItemCode, 80) : null,
+    targetItemName: isConversionDisposition && payload.targetItemName ? clampStr(payload.targetItemName, 200) : null,
+    targetWarehouseId: isConversionDisposition && payload.targetWarehouseId ? clampStr(payload.targetWarehouseId, 120) : null,
+    targetQty,
+    targetUnit: isConversionDisposition && payload.targetUnit ? clampStr(payload.targetUnit, 40) : null,
+    conversionFactor,
+    targetUnitCostRial,
+    transferInMovementId: null,
     status: 'pending_approval',
     sourceKey,
     inventoryMovementId: null,
     journalVoucherId: null,
     journalVoucherNo: null,
+    reversedBy: null,
+    reversedAt: null,
+    reversalReason: null,
+    reversalJournalVoucherId: null,
+    reversalJournalVoucherNo: null,
     recordedBy: actorName(actor),
     approvedBy: null,
     approvedAt: null,
@@ -3500,18 +3585,16 @@ export async function createWasteSurplusEntry(
   if (!pg || !pool) {
     localOps.wasteSurplus.unshift(entry);
   } else {
-    const seqRes = await pool.query(
-      `SELECT COUNT(*)::int AS cnt FROM acc_waste_surplus_ledger WHERE branch_id = $1 AND period_id = $2`,
-      [branchId, periodId]
-    );
-    entry.docNo = `WS-${String(Number(seqRes.rows[0]?.cnt || 0) + 1).padStart(5, '0')}`;
     await pool.query(
       `INSERT INTO acc_waste_surplus_ledger (
          id, doc_no, branch_id, period_id, category, disposition, item_kind, item_id,
          item_code, item_name, warehouse_id, qty, unit, effective_date, shift_name,
          department_id, department_name, reason, valuation_method, unit_cost_rial,
-         total_value_rial, status, source_key, recorded_by, created_at
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,'pending_approval',$22,$23,NOW())`,
+         total_value_rial,
+         target_item_kind, target_item_id, target_item_code, target_item_name,
+         target_warehouse_id, target_qty, target_unit, conversion_factor, target_unit_cost_rial,
+         status, source_key, recorded_by, created_at
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,'pending_approval',$31,$32,NOW())`,
       [
         entry.id,
         entry.docNo,
@@ -3534,6 +3617,15 @@ export async function createWasteSurplusEntry(
         entry.valuationMethod,
         entry.unitCostRial,
         entry.totalValueRial,
+        entry.targetItemKind,
+        entry.targetItemId,
+        entry.targetItemCode,
+        entry.targetItemName,
+        entry.targetWarehouseId,
+        entry.targetQty,
+        entry.targetUnit,
+        entry.conversionFactor,
+        entry.targetUnitCostRial,
         entry.sourceKey,
         entry.recordedBy,
       ]
@@ -3557,44 +3649,127 @@ export async function approveWasteSurplusEntry(
   const entry = all.find((x) => x.id === entryId);
   if (!entry) throw new Error('رکورد مازاد/ضایعات یافت نشد.');
   if (entry.status === 'approved') return entry; // Idempotent
+  if (entry.status === 'reversed') throw new Error('این سند برگشت خورده است و قابل تأیید مجدد نیست.');
 
-  // Determine exact inventory movement type according to 5-way separation & disposition
-  let movementType: InventoryMovementType;
-  let postToGl = true;
-  if (entry.disposition === 'restock_usable') {
-    movementType =
-      entry.category === 'return_to_production' ? 'production_receipt' : 'production_receipt';
-    postToGl = false; // Usable EOD surplus/return stays valued in inventory (no fake loss)
-  } else if (entry.disposition === 'shortage_writeoff' || entry.category === 'production_shortage') {
-    movementType = 'stock_count_shortage';
-    postToGl = true;
+  let outboundMovementId: string | null = null;
+  let inboundMovementId: string | null = null;
+  let journalVoucherId: string | null = null;
+  let journalVoucherNo: string | null = null;
+
+  if (entry.disposition === 'dispose_sellable_waste' || entry.disposition === 'convert_to_product') {
+    if (!entry.targetItemId || !entry.targetItemName || !entry.targetWarehouseId || !entry.targetQty || entry.targetQty <= 0) {
+      throw new Error('مشخصات کالای مقصد و مقدار تبدیل برای صدور برگ انتقال بین انبار کامل نیست.');
+    }
+    const { allocateFormattedDocumentNumber } = await import('./erpSuiteRepo.ts');
+    const trfAlloc = await allocateFormattedDocumentNumber(branchId, periodId, 'warehouse_transfer');
+    const transferDocNo = trfAlloc.docNo;
+    const convLabel =
+      entry.disposition === 'dispose_sellable_waste'
+        ? `تبدیل ضایعات با قابلیت فروش (${entry.docNo})`
+        : `تبدیل به محصول دیگر (${entry.docNo})`;
+
+    const outMov = await postInventoryMovement(
+      branchId,
+      periodId,
+      {
+        movementType: 'warehouse_transfer_out',
+        itemKind: entry.itemKind,
+        itemId: entry.itemId,
+        itemCode: entry.itemCode,
+        itemName: entry.itemName,
+        warehouseId: entry.warehouseId,
+        counterpartWarehouseId: entry.targetWarehouseId,
+        qty: entry.qty,
+        unit: entry.unit,
+        unitCostRial: entry.unitCostRial,
+        effectiveDate: entry.effectiveDate,
+        sourceType: `waste_conv_out_${entry.disposition}`,
+        sourceId: entry.id,
+        sourceKey: `ws_trf_out:${entry.sourceKey}`,
+        reason: `${convLabel} -> ${entry.targetItemName}: ${entry.reason}`,
+        postToGl: false,
+        customMovementNo: `${transferDocNo}-OUT`,
+        allowNegativeOverride: true,
+        negativeOverrideReason: convLabel,
+      },
+      actor
+    );
+
+    const destUnitCost =
+      entry.targetUnitCostRial !== null && entry.targetUnitCostRial !== undefined && entry.targetUnitCostRial > 0
+        ? entry.targetUnitCostRial
+        : roundRial(entry.totalValueRial / entry.targetQty);
+
+    const inMov = await postInventoryMovement(
+      branchId,
+      periodId,
+      {
+        movementType: 'warehouse_transfer_in',
+        itemKind: entry.targetItemKind || 'product',
+        itemId: entry.targetItemId,
+        itemCode: entry.targetItemCode || '',
+        itemName: entry.targetItemName,
+        warehouseId: entry.targetWarehouseId,
+        counterpartWarehouseId: entry.warehouseId,
+        qty: entry.targetQty,
+        unit: entry.targetUnit || 'کیلوگرم',
+        conversionFactor: entry.conversionFactor || 1,
+        unitCostRial: destUnitCost,
+        effectiveDate: entry.effectiveDate,
+        sourceType: `waste_conv_in_${entry.disposition}`,
+        sourceId: entry.id,
+        sourceKey: `ws_trf_in:${entry.sourceKey}`,
+        reason: `${convLabel} از ${entry.itemName} (ضریب ${entry.conversionFactor || 1}): ${entry.reason}`,
+        postToGl: false,
+        customMovementNo: `${transferDocNo}-IN`,
+      },
+      actor
+    );
+
+    outboundMovementId = outMov.movement.id;
+    inboundMovementId = inMov.movement.id;
   } else {
-    movementType = 'waste_disposal';
-    postToGl = true;
-  }
+    let movementType: InventoryMovementType;
+    let postToGl = true;
+    if (entry.disposition === 'restock_usable') {
+      movementType = 'production_receipt';
+      postToGl = false;
+    } else if (entry.disposition === 'shortage_writeoff' || entry.category === 'production_shortage') {
+      movementType = 'stock_count_shortage';
+      postToGl = true;
+    } else {
+      movementType = 'waste_disposal';
+      postToGl = true;
+    }
 
-  const movRes = await postInventoryMovement(
-    branchId,
-    periodId,
-    {
-      movementType,
-      itemKind: entry.itemKind,
-      itemId: entry.itemId,
-      itemCode: entry.itemCode,
-      itemName: entry.itemName,
-      warehouseId: entry.warehouseId,
-      qty: entry.qty,
-      unit: entry.unit,
-      unitCostRial: entry.unitCostRial,
-      effectiveDate: entry.effectiveDate,
-      sourceType: `waste_surplus_${entry.category}`,
-      sourceId: entry.id,
-      sourceKey: `ws_mov:${entry.sourceKey}`,
-      reason: `${entry.category}: ${entry.reason}`,
-      postToGl,
-    },
-    actor
-  );
+    const movRes = await postInventoryMovement(
+      branchId,
+      periodId,
+      {
+        movementType,
+        itemKind: entry.itemKind,
+        itemId: entry.itemId,
+        itemCode: entry.itemCode,
+        itemName: entry.itemName,
+        warehouseId: entry.warehouseId,
+        qty: entry.qty,
+        unit: entry.unit,
+        unitCostRial: entry.unitCostRial,
+        effectiveDate: entry.effectiveDate,
+        sourceType: `waste_surplus_${entry.category}`,
+        sourceId: entry.id,
+        sourceKey: `ws_mov:${entry.sourceKey}`,
+        reason: `${entry.category}: ${entry.reason}`,
+        postToGl,
+        allowNegativeOverride: movementType === 'waste_disposal' || movementType === 'stock_count_shortage',
+        negativeOverrideReason: 'ثبت ضایعات/کسری تأییدشده',
+      },
+      actor
+    );
+    outboundMovementId = movRes.movement.id;
+    journalVoucherId = movRes.movement.journalVoucherId || null;
+    journalVoucherNo = movRes.movement.journalVoucherNo || null;
+  }
 
   const nowIso = new Date().toISOString();
   const actorStr = actorName(actor);
@@ -3603,9 +3778,10 @@ export async function approveWasteSurplusEntry(
   if (!pg || !pool) {
     const target = localOps.wasteSurplus.find((x) => x.id === entryId)!;
     target.status = 'approved';
-    target.inventoryMovementId = movRes.movement.id;
-    target.journalVoucherId = movRes.movement.journalVoucherId || null;
-    target.journalVoucherNo = movRes.movement.journalVoucherNo || null;
+    target.inventoryMovementId = outboundMovementId;
+    target.transferInMovementId = inboundMovementId;
+    target.journalVoucherId = journalVoucherId;
+    target.journalVoucherNo = journalVoucherNo;
     target.approvedBy = actorStr;
     target.approvedAt = nowIso;
     return target;
@@ -3615,15 +3791,17 @@ export async function approveWasteSurplusEntry(
     `UPDATE acc_waste_surplus_ledger
      SET status = 'approved',
          inventory_movement_id = $1,
-         journal_voucher_id = $2,
-         journal_voucher_no = $3,
-         approved_by = $4,
+         transfer_in_movement_id = $2,
+         journal_voucher_id = $3,
+         journal_voucher_no = $4,
+         approved_by = $5,
          approved_at = NOW()
-     WHERE id = $5 AND branch_id = $6`,
+     WHERE id = $6 AND branch_id = $7`,
     [
-      movRes.movement.id,
-      movRes.movement.journalVoucherId || null,
-      movRes.movement.journalVoucherNo || null,
+      outboundMovementId,
+      inboundMovementId,
+      journalVoucherId,
+      journalVoucherNo,
       actorStr,
       entryId,
       branchId,
@@ -3633,11 +3811,664 @@ export async function approveWasteSurplusEntry(
   return {
     ...entry,
     status: 'approved',
-    inventoryMovementId: movRes.movement.id,
-    journalVoucherId: movRes.movement.journalVoucherId || null,
-    journalVoucherNo: movRes.movement.journalVoucherNo || null,
+    inventoryMovementId: outboundMovementId,
+    transferInMovementId: inboundMovementId,
+    journalVoucherId,
+    journalVoucherNo,
     approvedBy: actorStr,
     approvedAt: nowIso,
+  };
+}
+
+export async function reverseWasteSurplusEntry(
+  branchId: string,
+  periodId: string,
+  entryId: string,
+  reasonInput: string,
+  actor: AuthUserLike
+): Promise<AccWasteSurplusEntry> {
+  const all = await listWasteSurplusEntries(branchId, periodId);
+  const entry = all.find((x) => x.id === entryId);
+  if (!entry) throw new Error('رکورد مازاد/ضایعات یافت نشد.');
+  if (entry.status === 'reversed') return entry;
+  const reason = clampStr(reasonInput || 'برگشت سند ضایعات جهت اصلاح', 350);
+
+  let revVoucherId: string | null = null;
+  let revVoucherNo: string | null = null;
+
+  if (entry.status === 'approved') {
+    if (entry.journalVoucherId) {
+      const revV = await reversePostedVoucher(
+        branchId,
+        periodId,
+        entry.journalVoucherId,
+        `برگشت سند ${entry.docNo}: ${reason}`,
+        entry.effectiveDate,
+        actor
+      );
+      revVoucherId = revV.reversal.id;
+      revVoucherNo = String(revV.reversal.voucherNo);
+    }
+
+    if (entry.disposition === 'dispose_sellable_waste' || entry.disposition === 'convert_to_product') {
+      // Compensate outbound source item (restore source warehouse)
+      await postInventoryMovement(
+        branchId,
+        periodId,
+        {
+          movementType: 'warehouse_transfer_in',
+          itemKind: entry.itemKind,
+          itemId: entry.itemId,
+          itemCode: entry.itemCode,
+          itemName: entry.itemName,
+          warehouseId: entry.warehouseId,
+          counterpartWarehouseId: entry.targetWarehouseId || undefined,
+          qty: entry.qty,
+          unit: entry.unit,
+          unitCostRial: entry.unitCostRial,
+          effectiveDate: entry.effectiveDate,
+          sourceType: 'waste_conv_rev_restore_src',
+          sourceId: entry.id,
+          sourceKey: `ws_rev_src:${entry.id}`,
+          reason: `برگشت تبدیل ${entry.docNo}: ${reason}`,
+          postToGl: false,
+        },
+        actor
+      );
+      // Compensate inbound destination item (deduct destination warehouse)
+      if (entry.targetItemId && entry.targetWarehouseId && entry.targetQty && entry.targetQty > 0) {
+        await postInventoryMovement(
+          branchId,
+          periodId,
+          {
+            movementType: 'warehouse_transfer_out',
+            itemKind: entry.targetItemKind || 'product',
+            itemId: entry.targetItemId,
+            itemCode: entry.targetItemCode || '',
+            itemName: entry.targetItemName || '',
+            warehouseId: entry.targetWarehouseId,
+            counterpartWarehouseId: entry.warehouseId,
+            qty: entry.targetQty,
+            unit: entry.targetUnit || 'کیلوگرم',
+            unitCostRial: entry.targetUnitCostRial || 0,
+            effectiveDate: entry.effectiveDate,
+            sourceType: 'waste_conv_rev_deduct_dst',
+            sourceId: entry.id,
+            sourceKey: `ws_rev_dst:${entry.id}`,
+            reason: `برگشت تبدیل ${entry.docNo}: ${reason}`,
+            postToGl: false,
+            allowNegativeOverride: true,
+            negativeOverrideReason: reason,
+          },
+          actor
+        );
+      }
+    } else if (entry.disposition === 'restock_usable') {
+      await postInventoryMovement(
+        branchId,
+        periodId,
+        {
+          movementType: 'internal_consumption',
+          itemKind: entry.itemKind,
+          itemId: entry.itemId,
+          itemCode: entry.itemCode,
+          itemName: entry.itemName,
+          warehouseId: entry.warehouseId,
+          qty: entry.qty,
+          unit: entry.unit,
+          unitCostRial: entry.unitCostRial,
+          effectiveDate: entry.effectiveDate,
+          sourceType: 'waste_restock_rev',
+          sourceId: entry.id,
+          sourceKey: `ws_rev_restock:${entry.id}`,
+          reason: `برگشت بازگشت انبار ${entry.docNo}: ${reason}`,
+          postToGl: false,
+          allowNegativeOverride: true,
+          negativeOverrideReason: reason,
+        },
+        actor
+      );
+    } else {
+      // dispose_waste or shortage_writeoff -> restore deducted inventory
+      await postInventoryMovement(
+        branchId,
+        periodId,
+        {
+          movementType: 'stock_count_overage',
+          itemKind: entry.itemKind,
+          itemId: entry.itemId,
+          itemCode: entry.itemCode,
+          itemName: entry.itemName,
+          warehouseId: entry.warehouseId,
+          qty: entry.qty,
+          unit: entry.unit,
+          unitCostRial: entry.unitCostRial,
+          effectiveDate: entry.effectiveDate,
+          sourceType: 'waste_disposal_rev',
+          sourceId: entry.id,
+          sourceKey: `ws_rev_disp:${entry.id}`,
+          reason: `برگشت سند هزینه ضایعات ${entry.docNo}: ${reason}`,
+          postToGl: false,
+        },
+        actor
+      );
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  const actorStr = actorName(actor);
+
+  const { pg, pool } = await getOpsPool(branchId);
+  if (!pg || !pool) {
+    const target = localOps.wasteSurplus.find((x) => x.id === entryId)!;
+    target.status = 'reversed';
+    target.reversedBy = actorStr;
+    target.reversedAt = nowIso;
+    target.reversalReason = reason;
+    target.reversalJournalVoucherId = revVoucherId;
+    target.reversalJournalVoucherNo = revVoucherNo;
+    return target;
+  }
+
+  await pool.query(
+    `UPDATE acc_waste_surplus_ledger
+     SET status = 'reversed',
+         reversed_by = $1,
+         reversed_at = NOW(),
+         reversal_reason = $2,
+         reversal_journal_voucher_id = $3,
+         reversal_journal_voucher_no = $4
+     WHERE id = $5 AND branch_id = $6`,
+    [actorStr, reason, revVoucherId, revVoucherNo, entryId, branchId]
+  );
+
+  return {
+    ...entry,
+    status: 'reversed',
+    reversedBy: actorStr,
+    reversedAt: nowIso,
+    reversalReason: reason,
+    reversalJournalVoucherId: revVoucherId,
+    reversalJournalVoucherNo: revVoucherNo,
+  };
+}
+
+// ============================================================================
+// 5B. WASTE SALES INVOICES (فروش ضایعات + حواله خروج + سند حسابداری)
+// ============================================================================
+
+export async function listWasteSaleInvoices(
+  branchId: string,
+  periodId: string
+): Promise<WasteSaleInvoice[]> {
+  const { pg, pool } = await getOpsPool(branchId);
+  if (!pg || !pool) {
+    return localOps.wasteSaleInvoices.filter((w) => w.branchId === branchId && w.periodId === periodId);
+  }
+  const res = await pool.query(
+    `SELECT id, invoice_no, branch_id, period_id, sale_date, customer_id, customer_name,
+            customer_phone, warehouse_id, warehouse_name, payment_method, lines_json,
+            gross_total_rial, discount_total_rial, net_before_vat_rial, vat_total_rial,
+            payable_total_rial, total_cogs_rial, gross_profit_rial, status,
+            journal_voucher_id, journal_voucher_no, reversal_voucher_id, reversal_voucher_no,
+            reversal_reason, reversed_by, reversed_at, notes, created_by, created_at
+     FROM acc_waste_sale_invoices
+     WHERE branch_id = $1 AND period_id = $2
+     ORDER BY sale_date DESC, created_at DESC`,
+    [branchId, periodId]
+  );
+  return res.rows.map((r: any) => ({
+    id: r.id,
+    invoiceNo: r.invoice_no,
+    branchId: r.branch_id,
+    periodId: r.period_id,
+    saleDate: r.sale_date,
+    customerId: r.customer_id || null,
+    customerName: r.customer_name || '',
+    customerPhone: r.customer_phone || null,
+    warehouseId: r.warehouse_id,
+    warehouseName: r.warehouse_name || '',
+    paymentMethod: r.payment_method || 'cash',
+    lines: Array.isArray(r.lines_json) ? r.lines_json : [],
+    grossTotalRial: roundRial(r.gross_total_rial),
+    discountTotalRial: roundRial(r.discount_total_rial),
+    netBeforeVatRial: roundRial(r.net_before_vat_rial),
+    vatTotalRial: roundRial(r.vat_total_rial),
+    payableTotalRial: roundRial(r.payable_total_rial),
+    totalCogsRial: roundRial(r.total_cogs_rial),
+    grossProfitRial: roundRial(r.gross_profit_rial),
+    status: r.status || 'finalized',
+    journalVoucherId: r.journal_voucher_id || null,
+    journalVoucherNo: r.journal_voucher_no || null,
+    reversalVoucherId: r.reversal_voucher_id || null,
+    reversalVoucherNo: r.reversal_voucher_no || null,
+    reversalReason: r.reversal_reason || null,
+    reversedBy: r.reversed_by || null,
+    reversedAt: r.reversed_at ? new Date(r.reversed_at).toISOString() : null,
+    notes: r.notes || null,
+    createdBy: r.created_by,
+    createdAt: new Date(r.created_at).toISOString(),
+  }));
+}
+
+export async function createWasteSaleInvoice(
+  branchId: string,
+  periodId: string,
+  payload: {
+    saleDate: string;
+    customerId?: string | null;
+    customerName: string;
+    customerPhone?: string | null;
+    warehouseId: string;
+    warehouseName?: string;
+    paymentMethod?: 'cash' | 'pos' | 'bank_transfer' | 'credit';
+    notes?: string | null;
+    lines: Array<{
+      itemKind?: 'item' | 'product';
+      itemId: string;
+      itemCode?: string;
+      itemName: string;
+      unit?: string;
+      qty: number;
+      unitPriceRial: number;
+      lineDiscountRial?: number;
+      vatRatePercent?: number;
+      unitCogsRial?: number;
+    }>;
+  },
+  actor: AuthUserLike
+): Promise<WasteSaleInvoice> {
+  const saleDate = await assertDateInActiveFiscalPeriod(
+    branchId,
+    periodId,
+    payload.saleDate,
+    'تاریخ فاکتور فروش ضایعات'
+  );
+  const customerName = clampStr(payload.customerName, 160);
+  if (!customerName) throw new Error('نام خریدار ضایعات الزامی است.');
+  if (!Array.isArray(payload.lines) || payload.lines.length === 0) {
+    throw new Error('حداقل یک ردیف کالای ضایعاتی باید در فاکتور ثبت شود.');
+  }
+
+  const warehouseId = clampStr(payload.warehouseId || '0', 120);
+  const warehouseName = clampStr(payload.warehouseName || 'انبار عمومی', 160);
+  const paymentMethod = payload.paymentMethod || 'cash';
+  const invoiceId = genId('wsale');
+
+  const { allocateFormattedDocumentNumber } = await import('./erpSuiteRepo.ts');
+  const allocated = await allocateFormattedDocumentNumber(branchId, periodId, 'waste_sale_invoice');
+  const invoiceNo = allocated.docNo;
+
+  const balances = await getInventoryBalances(branchId, periodId, { warehouseId });
+  const balMap = new Map<string, InventoryBalanceRow>();
+  for (const b of balances.rows) balMap.set(`${b.itemKind}:${b.itemId}`, b);
+
+  const computedLines: WasteSaleInvoiceLine[] = [];
+  let grossTotalRial = 0;
+  let discountTotalRial = 0;
+  let netBeforeVatRial = 0;
+  let vatTotalRial = 0;
+  let payableTotalRial = 0;
+  let totalCogsRial = 0;
+
+  for (let idx = 0; idx < payload.lines.length; idx++) {
+    const raw = payload.lines[idx];
+    const qty = Number(raw.qty || 0);
+    const unitPriceRial = roundRial(raw.unitPriceRial || 0);
+    if (!raw.itemId || qty <= 0 || unitPriceRial < 0) {
+      throw new Error(`ردیف ${idx + 1} فاکتور فروش ضایعات معتبر نیست.`);
+    }
+    const itemKind = raw.itemKind === 'item' ? 'item' : 'product';
+    const lineId = `wsl-${idx + 1}-${genId('l').slice(-6)}`;
+    const lineGrossRial = roundRial(qty * unitPriceRial);
+    const lineDiscountRial = Math.min(lineGrossRial, Math.max(0, roundRial(raw.lineDiscountRial || 0)));
+    const lineNetRial = Math.max(0, lineGrossRial - lineDiscountRial);
+    const vatRatePercent = Math.max(0, Number(raw.vatRatePercent || 0));
+    const vatAmountRial = roundRial((lineNetRial * vatRatePercent) / 100);
+    const lineTotalRial = lineNetRial + vatAmountRial;
+
+    const bal = balMap.get(`${itemKind}:${raw.itemId}`);
+    const unitCogsRial =
+      bal && bal.weightedAvgUnitCostRial > 0
+        ? bal.weightedAvgUnitCostRial
+        : roundRial(raw.unitCogsRial || 0);
+    const lineCogsRial = roundRial(qty * unitCogsRial);
+
+    // Post outbound inventory issue movement for each sold waste line
+    const movRes = await postInventoryMovement(
+      branchId,
+      periodId,
+      {
+        movementType: 'sale_issue',
+        itemKind,
+        itemId: raw.itemId,
+        itemCode: raw.itemCode || '',
+        itemName: raw.itemName,
+        warehouseId,
+        warehouseName,
+        qty,
+        unit: raw.unit || 'کیلوگرم',
+        unitCostRial: unitCogsRial,
+        effectiveDate: saleDate,
+        sourceType: 'waste_sale_invoice',
+        sourceId: invoiceId,
+        sourceKey: `wsale_mov:${invoiceId}:${lineId}`,
+        reason: `خروج فروش ضایعات ${invoiceNo} — خریدار: ${customerName}`,
+        postToGl: false,
+        allowNegativeOverride: true,
+        negativeOverrideReason: `فروش ضایعات ${invoiceNo}`,
+      },
+      actor
+    );
+
+    computedLines.push({
+      lineId,
+      itemKind,
+      itemId: clampStr(raw.itemId, 120),
+      itemCode: clampStr(raw.itemCode || '', 80),
+      itemName: clampStr(raw.itemName, 200),
+      unit: clampStr(raw.unit || 'کیلوگرم', 40),
+      qty,
+      unitPriceRial,
+      lineDiscountRial,
+      lineGrossRial,
+      lineNetRial,
+      vatRatePercent,
+      vatAmountRial,
+      lineTotalRial,
+      unitCogsRial,
+      lineCogsRial,
+      inventoryMovementId: movRes.movement.id,
+    });
+
+    grossTotalRial += lineGrossRial;
+    discountTotalRial += lineDiscountRial;
+    netBeforeVatRial += lineNetRial;
+    vatTotalRial += vatAmountRial;
+    payableTotalRial += lineTotalRial;
+    totalCogsRial += lineCogsRial;
+  }
+
+  const grossProfitRial = netBeforeVatRial - totalCogsRial;
+
+  // Post GL Voucher for waste sale revenue + COGS
+  let journalVoucherId: string | null = null;
+  let journalVoucherNo: string | null = null;
+  const accounts = await ensureAccountsForBranch(branchId, actor);
+  const invSettings = await getInventorySettings(branchId, periodId);
+  const taxSettings = await getTaxSettings(branchId, periodId);
+
+  const debitAcc =
+    paymentMethod === 'cash'
+      ? findAccountByCodeOrId(accounts, null, ['1101', '1102'])
+      : paymentMethod === 'credit'
+        ? findAccountByCodeOrId(accounts, null, ['1201', '1101'])
+        : findAccountByCodeOrId(accounts, null, ['1102', '1101']);
+  const revenueAcc = findAccountByCodeOrId(accounts, null, ['6102', '6101', '6201']);
+  const vatOutAcc = findAccountByCodeOrId(accounts, taxSettings.vatOutputAccountId, ['3204', '3203', '3102']);
+  const cogsAcc = findAccountByCodeOrId(accounts, invSettings.cogsAccountId, ['7101', '7102']);
+  const invAcc = findAccountByCodeOrId(
+    accounts,
+    invSettings.inventoryFinishedAccountId || invSettings.inventoryRawAccountId,
+    ['1302', '1301']
+  );
+
+  const glLines: Array<{
+    accountId: string;
+    subledgerId?: string | null;
+    warehouseId?: string | null;
+    debit: number;
+    credit: number;
+    description: string;
+  }> = [];
+
+  const desc = `فاکتور فروش ضایعات ${invoiceNo} — ${customerName}`;
+  if (debitAcc && revenueAcc && payableTotalRial > 0) {
+    let debitSubId: string | null = null;
+    if (debitAcc.requiresSubledger) {
+      debitSubId = await ensureAutoSubledger(
+        branchId,
+        paymentMethod === 'credit' ? 'customer' : paymentMethod === 'cash' ? 'cash' : 'bank',
+        paymentMethod === 'credit'
+          ? `CUST-${payload.customerId || 'WASTE'}`
+          : paymentMethod === 'cash'
+            ? 'CASH-MAIN'
+            : 'BANK-MAIN',
+        paymentMethod === 'credit' ? customerName : paymentMethod === 'cash' ? 'صندوق نقدی اصلی' : 'حساب بانکی اصلی',
+        actor
+      );
+    }
+    glLines.push({
+      accountId: debitAcc.id,
+      subledgerId: debitSubId,
+      debit: payableTotalRial,
+      credit: 0,
+      description: desc,
+    });
+    if (netBeforeVatRial > 0) {
+      glLines.push({
+        accountId: revenueAcc.id,
+        debit: 0,
+        credit: netBeforeVatRial,
+        description: `درآمد فروش ضایعات — ${invoiceNo}`,
+      });
+    }
+    if (vatTotalRial > 0 && vatOutAcc) {
+      glLines.push({
+        accountId: vatOutAcc.id,
+        debit: 0,
+        credit: vatTotalRial,
+        description: `مالیات بر ارزش افزوده فروش ضایعات — ${invoiceNo}`,
+      });
+    }
+  }
+  if (cogsAcc && invAcc && totalCogsRial > 0) {
+    glLines.push({
+      accountId: cogsAcc.id,
+      warehouseId,
+      debit: totalCogsRial,
+      credit: 0,
+      description: `بهای تمام‌شده ضایعات فروخته‌شده — ${invoiceNo}`,
+    });
+    glLines.push({
+      accountId: invAcc.id,
+      warehouseId,
+      debit: 0,
+      credit: totalCogsRial,
+      description: `کسر موجودی ضایعات فروخته‌شده — ${invoiceNo}`,
+    });
+  }
+
+  const totalDr = glLines.reduce((s, l) => s + l.debit, 0);
+  const totalCr = glLines.reduce((s, l) => s + l.credit, 0);
+  if (glLines.length >= 2 && totalDr === totalCr && totalDr > 0) {
+    const { voucher } = await createOrUpdateJournalVoucher(
+      branchId,
+      periodId,
+      {
+        voucherDate: saleDate,
+        effectiveDate: saleDate,
+        voucherType: 'normal',
+        description: desc,
+        referenceNo: invoiceNo,
+        sourceSystem: 'erp',
+        sourceType: 'waste_sale_invoice',
+        sourceDocumentId: invoiceId,
+        sourceKey: `wsale_gl:${invoiceId}`,
+        lines: glLines,
+      },
+      actor
+    );
+    const posted = await approveAndPostVoucher(branchId, periodId, voucher.id, actor, {
+      allowSameUserSystemPost: true,
+    });
+    journalVoucherId = posted.id;
+    journalVoucherNo = String(posted.voucherNo);
+  }
+
+  const record: WasteSaleInvoice = {
+    id: invoiceId,
+    invoiceNo,
+    branchId,
+    periodId,
+    saleDate,
+    customerId: payload.customerId ? clampStr(payload.customerId, 120) : null,
+    customerName,
+    customerPhone: payload.customerPhone ? clampStr(payload.customerPhone, 40) : null,
+    warehouseId,
+    warehouseName,
+    paymentMethod,
+    lines: computedLines,
+    grossTotalRial,
+    discountTotalRial,
+    netBeforeVatRial,
+    vatTotalRial,
+    payableTotalRial,
+    totalCogsRial,
+    grossProfitRial,
+    status: 'finalized',
+    journalVoucherId,
+    journalVoucherNo,
+    reversalVoucherId: null,
+    reversalVoucherNo: null,
+    reversalReason: null,
+    reversedBy: null,
+    reversedAt: null,
+    notes: payload.notes ? clampStr(payload.notes, 400) : null,
+    createdBy: actorName(actor),
+    createdAt: new Date().toISOString(),
+  };
+
+  const { pg, pool } = await getOpsPool(branchId);
+  if (!pg || !pool) {
+    localOps.wasteSaleInvoices.unshift(record);
+  } else {
+    await pool.query(
+      `INSERT INTO acc_waste_sale_invoices (
+         id, invoice_no, branch_id, period_id, sale_date, customer_id, customer_name,
+         customer_phone, warehouse_id, warehouse_name, payment_method, lines_json,
+         gross_total_rial, discount_total_rial, net_before_vat_rial, vat_total_rial,
+         payable_total_rial, total_cogs_rial, gross_profit_rial, status,
+         journal_voucher_id, journal_voucher_no, notes, created_by, created_at
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13,$14,$15,$16,$17,$18,$19,'finalized',$20,$21,$22,$23,NOW())`,
+      [
+        record.id,
+        record.invoiceNo,
+        branchId,
+        periodId,
+        record.saleDate,
+        record.customerId,
+        record.customerName,
+        record.customerPhone,
+        record.warehouseId,
+        record.warehouseName,
+        record.paymentMethod,
+        JSON.stringify(record.lines),
+        record.grossTotalRial,
+        record.discountTotalRial,
+        record.netBeforeVatRial,
+        record.vatTotalRial,
+        record.payableTotalRial,
+        record.totalCogsRial,
+        record.grossProfitRial,
+        record.journalVoucherId,
+        record.journalVoucherNo,
+        record.notes,
+        record.createdBy,
+      ]
+    );
+  }
+  return record;
+}
+
+export async function reverseWasteSaleInvoice(
+  branchId: string,
+  periodId: string,
+  invoiceId: string,
+  reasonInput: string,
+  actor: AuthUserLike
+): Promise<WasteSaleInvoice> {
+  const all = await listWasteSaleInvoices(branchId, periodId);
+  const inv = all.find((x) => x.id === invoiceId);
+  if (!inv) throw new Error('فاکتور فروش ضایعات یافت نشد.');
+  if (inv.status === 'reversed') return inv;
+  const reason = clampStr(reasonInput || 'برگشت فاکتور فروش ضایعات', 350);
+
+  let reversalVoucherId: string | null = null;
+  let reversalVoucherNo: string | null = null;
+  if (inv.journalVoucherId) {
+    const revV = await reversePostedVoucher(
+      branchId,
+      periodId,
+      inv.journalVoucherId,
+      `برگشت فاکتور فروش ضایعات ${inv.invoiceNo}: ${reason}`,
+      inv.saleDate,
+      actor
+    );
+    reversalVoucherId = revV.reversal.id;
+    reversalVoucherNo = String(revV.reversal.voucherNo);
+  }
+
+  for (const ln of inv.lines) {
+    await postInventoryMovement(
+      branchId,
+      periodId,
+      {
+        movementType: 'sale_return',
+        itemKind: ln.itemKind,
+        itemId: ln.itemId,
+        itemCode: ln.itemCode,
+        itemName: ln.itemName,
+        warehouseId: inv.warehouseId,
+        warehouseName: inv.warehouseName,
+        qty: ln.qty,
+        unit: ln.unit,
+        unitCostRial: ln.unitCogsRial,
+        effectiveDate: inv.saleDate,
+        sourceType: 'waste_sale_invoice_reversal',
+        sourceId: inv.id,
+        sourceKey: `wsale_rev_mov:${inv.id}:${ln.lineId}`,
+        reason: `برگشت فروش ضایعات ${inv.invoiceNo}: ${reason}`,
+        postToGl: false,
+      },
+      actor
+    );
+  }
+
+  const nowIso = new Date().toISOString();
+  const actorStr = actorName(actor);
+  const { pg, pool } = await getOpsPool(branchId);
+  if (!pg || !pool) {
+    const target = localOps.wasteSaleInvoices.find((x) => x.id === invoiceId)!;
+    target.status = 'reversed';
+    target.reversalVoucherId = reversalVoucherId;
+    target.reversalVoucherNo = reversalVoucherNo;
+    target.reversalReason = reason;
+    target.reversedBy = actorStr;
+    target.reversedAt = nowIso;
+    return target;
+  }
+
+  await pool.query(
+    `UPDATE acc_waste_sale_invoices
+     SET status = 'reversed',
+         reversal_voucher_id = $1,
+         reversal_voucher_no = $2,
+         reversal_reason = $3,
+         reversed_by = $4,
+         reversed_at = NOW()
+     WHERE id = $5 AND branch_id = $6`,
+    [reversalVoucherId, reversalVoucherNo, reason, actorStr, invoiceId, branchId]
+  );
+
+  return {
+    ...inv,
+    status: 'reversed',
+    reversalVoucherId,
+    reversalVoucherNo,
+    reversalReason: reason,
+    reversedBy: actorStr,
+    reversedAt: nowIso,
   };
 }
 
@@ -3654,10 +4485,14 @@ export async function getProductionSalesWasteReconciliation(branchId: string, pe
     workshop_waste: { count: 0, qty: 0, valueRial: 0 },
     customer_return_waste: { count: 0, qty: 0, valueRial: 0 },
     production_shortage: { count: 0, qty: 0, valueRial: 0 },
+    accidental_production_waste: { count: 0, qty: 0, valueRial: 0 },
   };
   const byDepartment = new Map<string, { departmentName: string; wasteRial: number; surplusRial: number; shortageRial: number }>();
 
   for (const e of entries.filter((x) => x.status === 'approved')) {
+    if (!byCategory[e.category]) {
+      byCategory[e.category] = { count: 0, qty: 0, valueRial: 0 };
+    }
     byCategory[e.category].count += 1;
     byCategory[e.category].qty += e.qty;
     byCategory[e.category].valueRial += e.totalValueRial;
@@ -5489,29 +6324,28 @@ export async function voidOrReturnPosInvoice(
         actor
       );
 
-      if (r.isDamagedWaste) {
-        await createWasteSurplusEntry(
-          branchId,
-          periodId,
-          {
-            category: 'customer_return_waste',
-            disposition: 'dispose_waste',
-            itemKind: 'product',
-            itemId: r.origLine.productId,
-            itemCode: r.origLine.productCode,
-            itemName: r.origLine.productName,
-            warehouseId: inv.warehouseId,
-            qty: r.retBaseQty,
-            unit: r.origLine.unit,
-            effectiveDate: revDate,
-            reason: `ضایعات مرجوعی جزئی ${retNo} از فاکتور ${inv.invoiceNo}: ${reason}`,
-            unitCostRial: r.origLine.unitCogsRial,
-            sourceKey: `pos_pret_waste:${retId}:${r.origLine.lineId}`,
-            autoApprove: true,
-          },
-          actor
-        );
-      }
+      // Always queue returned goods for explicit disposition in Daily Waste & Surplus
+      await createWasteSurplusEntry(
+        branchId,
+        periodId,
+        {
+          category: 'customer_return_waste',
+          disposition: r.isDamagedWaste ? 'dispose_waste' : 'restock_usable',
+          itemKind: 'product',
+          itemId: r.origLine.productId,
+          itemCode: r.origLine.productCode,
+          itemName: r.origLine.productName,
+          warehouseId: inv.warehouseId,
+          qty: r.retBaseQty,
+          unit: r.origLine.unit,
+          effectiveDate: revDate,
+          reason: `برگشت از فروش جزئی ${retNo} از فاکتور ${inv.invoiceNo}: ${reason}`,
+          unitCostRial: r.origLine.unitCogsRial,
+          sourceKey: `pos_pret_waste:${retId}:${r.origLine.lineId}`,
+          autoApprove: false,
+        },
+        actor
+      );
 
       prevReturnedMap[r.origLine.lineId] = Number(
         ((prevReturnedMap[r.origLine.lineId] || 0) + r.retQty).toFixed(4)
@@ -5749,13 +6583,13 @@ export async function voidOrReturnPosInvoice(
       actor
     );
 
-    if (payload.isDamagedWaste) {
+    if (payload.action === 'return') {
       await createWasteSurplusEntry(
         branchId,
         periodId,
         {
           category: 'customer_return_waste',
-          disposition: 'dispose_waste',
+          disposition: payload.isDamagedWaste ? 'dispose_waste' : 'restock_usable',
           itemKind: 'product',
           itemId: ln.productId,
           itemCode: ln.productCode,
@@ -5764,10 +6598,10 @@ export async function voidOrReturnPosInvoice(
           qty: ln.baseStockQty,
           unit: ln.unit,
           effectiveDate: revDate,
-          reason: `ضایعات برگشتی مشتری از فاکتور ${inv.invoiceNo}: ${reason}`,
+          reason: `برگشت از فروش فاکتور ${inv.invoiceNo}: ${reason}`,
           unitCostRial: ln.unitCogsRial,
           sourceKey: `pos_ret_waste:${inv.id}:${ln.lineId}`,
-          autoApprove: true,
+          autoApprove: false,
         },
         actor
       );

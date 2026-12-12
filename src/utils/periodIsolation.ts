@@ -47,6 +47,7 @@ export const ISOLATED_ARRAY_COLLECTIONS: ReadonlyArray<keyof AppDatabase> = [
   'productionPlanningOrders',
   'dailyDepartmentOrders',
   'endOfDaySurplusRecords',
+  'wasteConversionStandards',
   'procurementOrders',
   'periodOverheads',
   'bankAccounts',

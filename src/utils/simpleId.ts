@@ -28,6 +28,7 @@ export const COLLECTION_ID_PREFIXES: Record<string, string> = {
   productionPlanningOrders: 'ppo',
   dailyDepartmentOrders: 'ddo',
   endOfDaySurplusRecords: 'eod',
+  wasteConversionStandards: 'wcs',
   customerProductionOrders: 'cpo',
   procurementOrders: 'po',
   purchaseInvoices: 'inv',

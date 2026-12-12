@@ -39,7 +39,9 @@ import {
   Search,
   X,
 } from 'lucide-react';
-import type { AppDatabase, Product, User } from '../types';
+import type { AppDatabase, EndOfDaySurplusRecord, Product, User } from '../types';
+import { nextSimpleId } from '../utils/simpleId';
+import { resolveProductDepartmentForSurplus } from '../utils/surplusWastePosting';
 import { roundRial } from '../shared/accounting';
 import {
   calculatePosInvoiceTotals,
@@ -80,6 +82,7 @@ import { useErpFeedback } from './ui/ToastContext';
 
 interface Props {
   db: AppDatabase;
+  onUpdateDb?: (updated: AppDatabase) => void;
   currentUser: User | null;
   activeBranchId: string;
   activePeriodId: string;
@@ -113,7 +116,7 @@ function normalizeJalaliCmp(dateStr: string): string {
   return `${parts[0].padStart(4, '0')}/${parts[1].padStart(2, '0')}/${parts[2].padStart(2, '0')}`;
 }
 
-export default function PosManagement({ db, currentUser, activeBranchId, activePeriodId }: Props) {
+export default function PosManagement({ db, onUpdateDb, currentUser, activeBranchId, activePeriodId }: Props) {
   const feedback = useErpFeedback();
   const [tab, setTab] = useState<PosTab>('checkout');
   const [loading, setLoading] = useState(false);
@@ -1015,12 +1018,76 @@ export default function PosManagement({ db, currentUser, activeBranchId, activeP
         },
         activeBranchId
       );
+      // Automatically enqueue returned items into Daily Waste & Surplus (customer_return_waste, pending disposition)
+      if (onUpdateDb && (reverseAction === 'return' || reverseAction === 'partial_return')) {
+        const refNo = res.childReturnInvoice?.invoiceNo || reverseTarget.invoiceNo;
+        const linesToQueue =
+          reverseAction === 'partial_return' && returnLines
+            ? returnLines
+                .map((rl) => {
+                  const orig = reverseTarget.lines.find((l) => l.lineId === rl.lineId);
+                  if (!orig) return null;
+                  const ratio = orig.qty > 0 ? orig.baseStockQty / orig.qty : 1;
+                  return { orig, qty: Number((rl.qty * ratio).toFixed(4)) };
+                })
+                .filter((x): x is { orig: PosInvoiceRecord['lines'][number]; qty: number } => Boolean(x))
+            : reverseTarget.lines.map((orig) => ({ orig, qty: orig.baseStockQty || orig.qty }));
+
+        const nowIso = new Date().toISOString();
+        const actorName = currentUser?.fullName || currentUser?.name || currentUser?.username || 'صندوقدار';
+        let nextSurplus = [...(db.endOfDaySurplusRecords || [])];
+        for (const item of linesToQueue) {
+          if (item.qty <= 0) continue;
+          const prod = (db.products || []).find((p) => p.id === item.orig.productId);
+          const dept = prod
+            ? resolveProductDepartmentForSurplus(prod, db.productCategories || [], db.departments || [], activePeriodId)
+            : { departmentId: 'dept-general', departmentName: 'فروش / برگشت از فروش' };
+          const unitCost = Number(item.orig.unitCogsRial || prod?.cogsPrice || prod?.approvedPrice || prod?.salePrice || 0);
+          const newRec: EndOfDaySurplusRecord = {
+            id: nextSimpleId(nextSurplus, 'endOfDaySurplusRecords'),
+            periodId: activePeriodId,
+            branchId: activeBranchId,
+            productionDate: reverseDate || getTodayJalali(),
+            recordedDate: getTodayJalali(),
+            recordedAt: nowIso,
+            recordedBy: actorName,
+            productId: item.orig.productId,
+            productName: item.orig.productName,
+            productCode: item.orig.productCode || prod?.code || undefined,
+            departmentId: dept.departmentId,
+            departmentName: dept.departmentName,
+            barcodeType: 'manual',
+            recordedQty: item.qty,
+            approvedQty: item.qty,
+            unit: item.orig.unit || prod?.unit || 'عدد',
+            notes: `برگشت از فروش فاکتور ${refNo}${reverseReason ? ` — ${reverseReason}` : ''}`,
+            status: 'approved',
+            approvedBy: actorName,
+            approvedAt: nowIso,
+            approvedDateShamsi: getTodayJalali(),
+            sourceType: 'pos_return',
+            sourceRefNo: refNo,
+            sourceInvoiceId: reverseTarget.id,
+            unitCostRial: Math.round(unitCost),
+            totalCostRial: Math.round(unitCost * item.qty),
+            costSource: item.orig.unitCogsRial > 0 ? 'kardex' : 'formula',
+            wasteSurplusCategory: 'customer_return_waste',
+            dispositionStatus: 'pending_disposition',
+          };
+          nextSurplus = [newRec, ...nextSurplus];
+        }
+        onUpdateDb({ ...db, endOfDaySurplusRecords: nextSurplus });
+      }
       if (res.childReturnInvoice) {
         feedback.success(
-          `مرجوعی جزئی با شماره ${res.childReturnInvoice.invoiceNo} و اسناد برگشتی متناسب ثبت شد.`
+          `مرجوعی جزئی با شماره ${res.childReturnInvoice.invoiceNo} ثبت و جهت تعیین تکلیف به بخش مازاد و ضایعات ارسال شد.`
         );
       } else {
-        feedback.success(`فاکتور ${reverseTarget.invoiceNo} با صدور اسناد برگشتی اصلاح شد.`);
+        feedback.success(
+          reverseAction === 'return'
+            ? `مرجوعی فاکتور ${reverseTarget.invoiceNo} ثبت و کالاها جهت تعیین تکلیف به بخش مازاد و ضایعات اضافه شدند.`
+            : `فاکتور ${reverseTarget.invoiceNo} با صدور اسناد برگشتی ابطال شد.`
+        );
       }
       setReverseTarget(null);
       setReverseReason('');

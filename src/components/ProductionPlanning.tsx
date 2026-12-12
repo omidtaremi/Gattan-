@@ -5,7 +5,7 @@ import {
   Layers, Info, AlertTriangle, CheckCircle, RefreshCcw, HelpCircle, 
   Play, Calendar, HelpCircle as HelpIcon, Flame, Thermometer, Wind,
   Sliders, Shuffle, Sparkles, Printer, FileSpreadsheet, ChevronDown, Check, X, Search,
-  ClipboardList, ScanBarcode, Factory
+  ClipboardList, Factory
 } from 'lucide-react';
 import { AppDatabase, Product, ProductionOven, ProductionTray, ProductTrayAssignment, ProductionPlanningSettings, ProductionPlanningOrder, ProductionRackDefinition, User } from '../types';
 import { toPersianDigits, formatWithCommas, getTodayJalali, printElement, getDefaultYearMonthFromPeriod } from '../utils/persianUtils';
@@ -23,9 +23,7 @@ import { downloadTemplateExcel } from '../utils/tableIoUtils';
 import CopyFromPeriodModal from './ui/CopyFromPeriodModal';
 import { CopySectionKey } from '../utils/periodCopyEngine';
 import DailyDepartmentOrdersTab from './DailyDepartmentOrdersTab';
-import EndOfDaySurplusWasteTab from './EndOfDaySurplusWasteTab';
 import { ProductionExecutionPanel } from './erp/ProductionExecutionPanel';
-import { WasteSurplusDispositionPanel } from './erp/WasteSurplusDispositionPanel';
 import { canApproveAccountingVouchers } from '../shared/rbac';
 
 interface ProductionPlanningProps {
@@ -47,23 +45,12 @@ export default function ProductionPlanning({
   activeBranchId = '',
   activeBranchName = '',
 }: ProductionPlanningProps) {
-  const [activeTab, setActiveTab] = useState<'daily_orders' | 'execution' | 'eod_surplus' | 'waste_disposition' | 'planning' | 'settings' | 'optimization'>('daily_orders');
+  const [activeTab, setActiveTab] = useState<'daily_orders' | 'execution' | 'planning' | 'settings' | 'optimization'>('daily_orders');
   const [copySection, setCopySection] = useState<CopySectionKey | null>(null);
   const activePeriodObj = useMemo(() => db.periods.find(p => p.id === activePeriodId), [db.periods, activePeriodId]);
   const activeDailyOrdersCount = useMemo(
     () => (db.dailyDepartmentOrders || []).filter(o => o && o.periodId === activePeriodId && o.status !== 'cancelled').length,
     [db.dailyDepartmentOrders, activePeriodId]
-  );
-  const pendingSurplusCount = useMemo(
-    () => (db.endOfDaySurplusRecords || []).filter(r => r && (!r.periodId || r.periodId === activePeriodId) && r.status === 'pending_approval').length,
-    [db.endOfDaySurplusRecords, activePeriodId]
-  );
-  const pendingDispositionCount = useMemo(
-    () =>
-      (db.endOfDaySurplusRecords || []).filter(
-        (r) => r && r.periodId === activePeriodId && r.status !== 'rejected' && r.dispositionStatus !== 'disposed'
-      ).length,
-    [db.endOfDaySurplusRecords, activePeriodId]
   );
   const [selectedDate, setSelectedDate] = useState<string>(() => {
     const { year, month } = getDefaultYearMonthFromPeriod(db.periods.find(p => p.id === activePeriodId), activePeriodId);
@@ -2344,39 +2331,29 @@ export default function ProductionPlanning({
           recordCount={
             activeTab === 'daily_orders'
               ? activeDailyOrdersCount
-              : activeTab === 'eod_surplus'
-              ? pendingSurplusCount
-              : activeTab === 'waste_disposition'
-              ? pendingDispositionCount
               : orders.length
           }
           recordLabel={
             activeTab === 'daily_orders'
               ? 'سفارش روزانه فعال'
-              : activeTab === 'eod_surplus'
-              ? 'مازاد در انتظار تأیید'
-              : activeTab === 'waste_disposition'
-              ? 'در انتظار تعیین تکلیف ۵گانه'
               : 'راک برنامه‌ریزی‌شده'
           }
           actions={
-            activeTab !== 'eod_surplus' && activeTab !== 'waste_disposition' ? (
-              <ErpButton
-                variant="secondary"
-                size="sm"
-                onClick={() =>
-                  setCopySection(
-                    activeTab === 'settings'
-                      ? 'productionPlanningSettings'
-                      : activeTab === 'daily_orders'
-                      ? 'dailyDepartmentOrders'
-                      : 'productionPlanningOrders'
-                  )
-                }
-              >
-                {ERP_BUTTON_LABELS.copyFromPeriod}
-              </ErpButton>
-            ) : undefined
+            <ErpButton
+              variant="secondary"
+              size="sm"
+              onClick={() =>
+                setCopySection(
+                  activeTab === 'settings'
+                    ? 'productionPlanningSettings'
+                    : activeTab === 'daily_orders'
+                    ? 'dailyDepartmentOrders'
+                    : 'productionPlanningOrders'
+                )
+              }
+            >
+              {ERP_BUTTON_LABELS.copyFromPeriod}
+            </ErpButton>
           }
         />
 
@@ -2386,8 +2363,6 @@ export default function ProductionPlanning({
           tabs={[
             { id: 'daily_orders', label: 'سفارش روزانه (برنامه‌ریزی)', icon: <ClipboardList className="h-4 w-4" />, count: activeDailyOrdersCount },
             { id: 'execution', label: 'ثبت تولید واقعی و سفارش تولید', icon: <Factory className="h-4 w-4" /> },
-            { id: 'eod_surplus', label: 'مازاد پایان روز و ضایعات برگشتی', icon: <ScanBarcode className="h-4 w-4" />, count: pendingSurplusCount },
-            { id: 'waste_disposition', label: 'تعیین تکلیف ۵گانه و ثبت ضایعات', icon: <Trash2 className="h-4 w-4" />, count: pendingDispositionCount },
             { id: 'planning', label: 'برنامه‌ریزی و تایم‌لاین', count: orders.length },
             { id: 'optimization', label: 'بهینه‌سازی تولید', icon: <Sparkles className="h-4 w-4" /> },
             { id: 'settings', label: 'تنظیمات ظرفیت فر، راک و سینی‌ها', icon: <Settings className="h-4 w-4" /> },
@@ -2410,27 +2385,6 @@ export default function ProductionPlanning({
           db={db}
           activeBranchId={activeBranchId || 'main'}
           activePeriodId={activePeriodId}
-          canApprove={currentUser ? canApproveAccountingVouchers(currentUser) : true}
-        />
-      ) : activeTab === 'eod_surplus' ? (
-        <EndOfDaySurplusWasteTab
-          db={db}
-          onUpdateDb={onUpdateDb}
-          activePeriodId={activePeriodId}
-          activePeriodName={activePeriodObj?.name}
-          currentUser={currentUser}
-          currentUserName={currentUserName}
-          activeBranchId={activeBranchId}
-          activeBranchName={activeBranchName}
-          onNavigateToDailyOrders={() => setActiveTab('daily_orders')}
-        />
-      ) : activeTab === 'waste_disposition' ? (
-        <WasteSurplusDispositionPanel
-          db={db}
-          onUpdateDb={onUpdateDb}
-          activeBranchId={activeBranchId || 'main'}
-          activePeriodId={activePeriodId}
-          currentUserName={currentUserName}
           canApprove={currentUser ? canApproveAccountingVouchers(currentUser) : true}
         />
       ) : (

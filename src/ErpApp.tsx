@@ -50,6 +50,10 @@ const ProcurementManagement = lazyWithRetry(() => import('./components/Procureme
 const PayrollManagement = lazyWithRetry(() => import('./components/PayrollManagement'), 'payroll_mgmt');
 const ExpenseManagement = lazyWithRetry(() => import('./components/ExpenseManagement'), 'expense_mgmt');
 const ProductionPlanning = lazyWithRetry(() => import('./components/ProductionPlanning'), 'production_mgmt');
+const DailyWasteSurplusManagement = lazyWithRetry(
+  () => import('./components/DailyWasteSurplusManagement'),
+  'daily_waste_surplus_mgmt'
+);
 const DibalScaleManagement = lazyWithRetry(() => import('./components/DibalScaleManagement'), 'dibal_mgmt');
 const CustomerManagement = lazyWithRetry(() => import('./components/CustomerManagement'), 'customer_mgmt');
 const TreasuryManagement = lazyWithRetry(() => import('./components/TreasuryManagement'), 'treasury_mgmt');
@@ -121,7 +125,7 @@ import {
   Database, RefreshCw, LogOut, ChevronDown, CheckCircle, AlertTriangle, 
   Settings, FolderKanban, ShieldAlert, Wifi, WifiOff, FileJson, Upload, LayoutDashboard,
   Boxes, Users2, LineChart, Banknote, FileCheck, Landmark, GraduationCap, Coins, Download, Cloud, Check,
-  Trash2, Calendar, Scale, Users, Server, HardDrive, Link, Copy, MoreVertical, X, Sun, Moon, Building2, ShoppingBag, BookOpen
+  Trash2, Calendar, Scale, Users, Server, HardDrive, Link, Copy, MoreVertical, X, Sun, Moon, Building2, ShoppingBag, BookOpen, Recycle
 } from 'lucide-react';
 import {
   toPersianDigits,
@@ -2702,6 +2706,7 @@ function ErpApplication({
     { id: 'sales', label: 'فروش', shortLabel: 'فروش', icon: <LineChart className="h-4.5 w-4.5 shrink-0" /> },
     { id: 'cogs', label: 'بهای قیمت تمام شده (COGS)', shortLabel: 'بهای تمام‌شده', icon: <Coins className="h-4.5 w-4.5 shrink-0" /> },
     { id: 'production_planning', label: 'برنامه‌ریزی تولید و سفارشات', shortLabel: 'برنامه‌ریزی تولید', icon: <Calendar className="h-4.5 w-4.5 text-emerald-400 shrink-0" /> },
+    { id: 'daily_waste_surplus', label: 'مازاد و ضایعات روزانه', shortLabel: 'مازاد و ضایعات', icon: <Recycle className="h-4.5 w-4.5 text-amber-400 shrink-0" /> },
     { id: 'procurement', label: 'سفارش کالا', shortLabel: 'سفارش کالا', icon: <FileCheck className="h-4.5 w-4.5 shrink-0" /> },
     { id: 'treasury', label: 'وجوه نقد و بانک (خزانه)', shortLabel: 'خزانه‌داری', icon: <Coins className="h-4.5 w-4.5 text-emerald-400 shrink-0" /> },
     { id: 'accounting', label: 'حسابداری دوبل و دفترکل', shortLabel: 'حسابداری و دفترکل', icon: <BookOpen className="h-4.5 w-4.5 text-sky-400 shrink-0" /> },
@@ -3432,6 +3437,20 @@ function ErpApplication({
             />
           )}
 
+          {/* Daily Waste, Surplus, Conversion Standards & Waste Sales View */}
+          {activeTab === 'daily_waste_surplus' && (
+            <DailyWasteSurplusManagement
+              db={db}
+              onUpdateDb={handleUpdateDatabase}
+              activePeriodId={activePeriodId}
+              currentUser={currentUser}
+              currentUserName={currentUser?.fullName || currentUser?.name || currentUser?.username || ''}
+              activeBranchId={activeBranch?.id || activeBranchId || 'main'}
+              activeBranchName={activeBranch?.name || ''}
+              onNavigateToProduction={() => handleSelectNavTab('production_planning')}
+            />
+          )}
+
           {/* Purchase Order Proposals View */}
           {activeTab === 'procurement' && (
             <ProcurementManagement 
@@ -3466,6 +3485,7 @@ function ErpApplication({
           {activeTab === 'pos' && db && (
             <PosManagement
               db={db}
+              onUpdateDb={handleUpdateDatabase}
               currentUser={currentUser}
               activeBranchId={activeBranchId}
               activePeriodId={activePeriodId}

@@ -821,6 +821,7 @@ export interface AppDatabase {
   productionPlanningOrders?: any[];
   dailyDepartmentOrders?: DailyDepartmentOrder[];
   endOfDaySurplusRecords?: EndOfDaySurplusRecord[];
+  wasteConversionStandards?: WasteConversionStandardRule[];
   customerProductionOrders?: CustomerProductionOrder[];
   customerOrderPurposes?: string[];
   dibalScales?: DibalScaleConfig[];
@@ -1302,17 +1303,73 @@ export interface EndOfDaySurplusRecord {
   linkedDailyOrderId?: string;
   linkedDailyOrderNumber?: string;
   linkedDailyOrderLineId?: string;
-  /** دسته مستقل ۵گانه (پیش‌فرض برای مازاد پایان روز: محصول اضافه پایان روز = eod_surplus) */
-  wasteSurplusCategory?: 'eod_surplus' | 'return_to_production' | 'workshop_waste' | 'customer_return_waste' | 'production_shortage';
-  /** نوع تعیین تکلیف ثبت‌شده در دفتر ۵گانه */
-  wasteSurplusDisposition?: 'restock_usable' | 'dispose_waste' | 'shortage_writeoff';
-  /** وضعیت تعیین تکلیف در بخش تفکیکی ۵گانه */
+  /** منبع ایجاد رکورد (مازاد پایان روز | برگشت از فروش | ضایعات اتفاقی حین تولید) */
+  sourceType?: 'eod_surplus' | 'pos_return' | 'accidental_production_waste';
+  sourceRefNo?: string;
+  sourceInvoiceId?: string;
+  /** بهای تمام‌شده محاسبه‌شده / بازمحاسبه‌شده در رکورد */
+  unitCostRial?: number;
+  totalCostRial?: number;
+  costSource?: 'formula' | 'sale_price' | 'kardex' | 'manual';
+  recalculatedAt?: string;
+  /** دسته مستقل ۵گانه + ضایعات اتفاقی حین تولید (پیش‌فرض برای مازاد پایان روز: eod_surplus) */
+  wasteSurplusCategory?:
+    | 'eod_surplus'
+    | 'return_to_production'
+    | 'workshop_waste'
+    | 'customer_return_waste'
+    | 'production_shortage'
+    | 'accidental_production_waste';
+  /** نوع تعیین تکلیف ثبت‌شده در دفتر مازاد و ضایعات */
+  wasteSurplusDisposition?:
+    | 'restock_usable'
+    | 'dispose_sellable_waste'
+    | 'dispose_waste'
+    | 'convert_to_product'
+    | 'shortage_writeoff';
+  /** وضعیت تعیین تکلیف */
   dispositionStatus?: 'pending_disposition' | 'disposed';
-  /** شناسه و شماره سند ثبت‌شده در دفتر مازاد و ضایعات ۵گانه */
+  /** شناسه و شماره سند ثبت‌شده در دفتر مازاد و ضایعات */
   dispositionEntryId?: string;
   dispositionDocNo?: string;
   disposedAt?: string;
   disposedBy?: string;
+  /** اطلاعات برگشت سند در صورت اصلاح یا ابطال */
+  dispositionReversedAt?: string;
+  dispositionReversedBy?: string;
+  dispositionReversalReason?: string;
+}
+
+export interface WasteConversionStandardRule {
+  id: string;
+  periodId?: string;
+  sourceProductId: string;
+  sourceProductCode?: string;
+  sourceProductName: string;
+  sourceUnit: string;
+  /** true اگر واحد محصول وزنی (کیلوگرم/گرم) باشد؛ false اگر تعدادی (عدد/بسته/...) باشد */
+  isWeightBased: boolean;
+  /** وزن محصول مبدا (برای کالاهای وزنی، مثلاً 10 کیلوگرم) */
+  sourceWeightKg?: number;
+  /** وزن/مقدار خروجی پس از تبدیل (برای وزنی: وزن پس از تبدیل؛ برای تعدادی: وزن تبدیل به ازای هر ۱ واحد) */
+  convertedWeightKg: number;
+  /** ضریب تبدیل محاسبه‌شده (convertedWeightKg / sourceWeightKg یا convertedWeightKg) */
+  conversionFactor: number;
+  /** کالای مقصد پیش‌فرض برای ضایعات با قابلیت فروش (مثل آرد سوخاری یا ضایعات آرد و نان) */
+  defaultTargetKind?: 'product' | 'item';
+  defaultTargetId?: string;
+  defaultTargetCode?: string;
+  defaultTargetName?: string;
+  defaultTargetUnit?: string;
+  defaultTargetWarehouseId?: string;
+  /** قوانین مجاز تعیین تکلیف جهت جلوگیری از خطای کاربر */
+  allowDisposeUnsellable: boolean;
+  allowDisposeSellable: boolean;
+  allowConvertToProduct: boolean;
+  allowRestockUsable?: boolean;
+  notes?: string;
+  updatedBy?: string;
+  updatedAt?: string;
 }
 
 export interface DibalScaleConfig {

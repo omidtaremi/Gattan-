@@ -24,6 +24,7 @@ import {
   approveWasteSurplusEntry,
   bulkUpdateVatItemRules,
   closePosShift,
+  createWasteSaleInvoice,
   createWasteSurplusEntry,
   finalizePosInvoice,
   getComprehensiveReconciliation,
@@ -42,6 +43,7 @@ import {
   listSamanCoaReference,
   listVatChangeAudit,
   listVatItemRules,
+  listWasteSaleInvoices,
   listWasteSurplusEntries,
   openPosShift,
   postDetailedPayrollGl,
@@ -53,6 +55,8 @@ import {
   recordPurchaseVatSnapshot,
   recordShiftCashPayout,
   reverseDetailedPayrollGl,
+  reverseWasteSaleInvoice,
+  reverseWasteSurplusEntry,
   saveInventorySettings,
   savePosQuickItems,
   saveReconciliationReview,
@@ -99,6 +103,18 @@ export function mountErpOperationsRoutes(app: Express, deps: MountErpOperationsR
   const requireAccounting = (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
     if (!canAccessAccountingModule(req.authUser)) {
       res.status(403).json({ ok: false, error: 'دسترسی به ماژول حسابداری مجاز نیست.' });
+      return;
+    }
+    next();
+  };
+
+  const requireWasteAccess = (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    if (
+      !canAccessAccountingModule(req.authUser) &&
+      !canAccessTab(req.authUser, 'daily_waste_surplus') &&
+      !canAccessTab(req.authUser, 'production_planning')
+    ) {
+      res.status(403).json({ ok: false, error: 'دسترسی به بخش مازاد و ضایعات روزانه مجاز نیست.' });
       return;
     }
     next();
@@ -394,7 +410,7 @@ export function mountErpOperationsRoutes(app: Express, deps: MountErpOperationsR
   });
 
   // ==================== 5. WASTE, SURPLUS & PRODUCTION RETURNS ====================
-  app.get('/api/erp-ops/waste-surplus', deps.requireAuth, deps.requireBranchAccess, requireAccounting, async (req: AuthenticatedRequest, res: Response) => {
+  app.get('/api/erp-ops/waste-surplus', deps.requireAuth, deps.requireBranchAccess, requireWasteAccess, async (req: AuthenticatedRequest, res: Response) => {
     try {
       const [entries, reconciliation] = await Promise.all([
         listWasteSurplusEntries(branchOf(req), periodOf(req), {
@@ -409,7 +425,7 @@ export function mountErpOperationsRoutes(app: Express, deps: MountErpOperationsR
     }
   });
 
-  app.post('/api/erp-ops/waste-surplus', deps.requireAuth, deps.requireBranchAccess, requireAccounting, async (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/erp-ops/waste-surplus', deps.requireAuth, deps.requireBranchAccess, requireWasteAccess, async (req: AuthenticatedRequest, res: Response) => {
     try {
       const result = await createWasteSurplusEntry(branchOf(req), periodOf(req), req.body || {}, actorOf(req));
       res.json({ ok: true, ...result });
@@ -418,12 +434,61 @@ export function mountErpOperationsRoutes(app: Express, deps: MountErpOperationsR
     }
   });
 
-  app.post('/api/erp-ops/waste-surplus/:id/approve', deps.requireAuth, deps.requireBranchAccess, requireApprover, async (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/erp-ops/waste-surplus/:id/approve', deps.requireAuth, deps.requireBranchAccess, requireWasteAccess, async (req: AuthenticatedRequest, res: Response) => {
     try {
       const entry = await approveWasteSurplusEntry(branchOf(req), periodOf(req), String(req.params.id), actorOf(req));
       res.json({ ok: true, entry });
     } catch (err: any) {
       res.status(400).json({ ok: false, error: err?.message || 'خطا در تأیید و ثبت مالی مازاد/ضایعات' });
+    }
+  });
+
+  app.post('/api/erp-ops/waste-surplus/:id/reverse', deps.requireAuth, deps.requireBranchAccess, requireWasteAccess, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const entry = await reverseWasteSurplusEntry(
+        branchOf(req),
+        periodOf(req),
+        String(req.params.id),
+        String(req.body?.reason || ''),
+        actorOf(req)
+      );
+      res.json({ ok: true, entry });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در برگشت سند ضایعات' });
+    }
+  });
+
+  // ==================== 5B. WASTE SALES INVOICES ====================
+  app.get('/api/erp-ops/waste-sales', deps.requireAuth, deps.requireBranchAccess, requireWasteAccess, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const invoices = await listWasteSaleInvoices(branchOf(req), periodOf(req));
+      res.json({ ok: true, invoices });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در دریافت فاکتورهای فروش ضایعات' });
+    }
+  });
+
+  app.post('/api/erp-ops/waste-sales', deps.requireAuth, deps.requireBranchAccess, requireWasteAccess, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const invoice = await createWasteSaleInvoice(branchOf(req), periodOf(req), req.body || {}, actorOf(req));
+      res.json({ ok: true, invoice });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در ثبت فاکتور فروش ضایعات' });
+    }
+  });
+
+  app.post('/api/erp-ops/waste-sales/:id/reverse', deps.requireAuth, deps.requireBranchAccess, requireWasteAccess, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const invoice = await reverseWasteSaleInvoice(
+        branchOf(req),
+        periodOf(req),
+        String(req.params.id),
+        String(req.body?.reason || ''),
+        actorOf(req)
+      );
+      res.json({ ok: true, invoice });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در برگشت فاکتور فروش ضایعات' });
     }
   });
 

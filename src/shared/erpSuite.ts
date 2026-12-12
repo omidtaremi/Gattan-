@@ -38,6 +38,7 @@ export type ErpDocumentType =
   | 'production_receipt'
   | 'stock_count'
   | 'waste_surplus'
+  | 'waste_sale_invoice'
   | 'expense_voucher'
   | 'item_catalog'
   | 'product_catalog'
@@ -60,6 +61,7 @@ export const ERP_DOCUMENT_TYPE_LABELS_FA: Record<ErpDocumentType, string> = {
   production_receipt: 'رسید تولید (محصول نهایی)',
   stock_count: 'سند تعدیل انبارگردانی',
   waste_surplus: 'ضایعات، مازاد و برگشتی',
+  waste_sale_invoice: 'فاکتور فروش ضایعات',
   expense_voucher: 'سند هزینه عملیاتی',
   item_catalog: 'کد کالا و مواد اولیه',
   product_catalog: 'کد محصولات فروش',
@@ -83,6 +85,7 @@ export const ERP_DOCUMENT_STORAGE_KIND: Record<ErpDocumentType, 'server' | 'clie
   production_receipt: 'server',
   stock_count: 'server',
   waste_surplus: 'server',
+  waste_sale_invoice: 'server',
   expense_voucher: 'server',
   item_catalog: 'client',
   product_catalog: 'client',
@@ -109,6 +112,7 @@ export const DEFAULT_DOC_SEQUENCE_CONFIGS: Record<
   production_receipt: { prefix: 'PRC', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_period' },
   stock_count: { prefix: 'STK', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_period' },
   waste_surplus: { prefix: 'WSP', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_period' },
+  waste_sale_invoice: { prefix: 'WSL', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_period' },
   expense_voucher: { prefix: 'EXP', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_period' },
   item_catalog: { prefix: 'ITM', separator: '-', padLength: 4, startNumber: 1, scopeMode: 'branch_global' },
   product_catalog: { prefix: 'PRO', separator: '-', padLength: 4, startNumber: 1, scopeMode: 'branch_global' },
@@ -1115,7 +1119,7 @@ export function computeDailyWasteSurplusTree(
     } else if (entry.category === 'return_to_production') {
       addToBucket(row.returnToProduction, qty, val);
       addToBucket(grandTotals.returnToProduction, qty, val);
-    } else if (entry.category === 'workshop_waste') {
+    } else if (entry.category === 'workshop_waste' || entry.category === 'accidental_production_waste') {
       addToBucket(row.workshopWaste, qty, val);
       addToBucket(grandTotals.workshopWaste, qty, val);
     } else if (entry.category === 'customer_return_waste') {

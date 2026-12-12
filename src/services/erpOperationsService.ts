@@ -31,6 +31,7 @@ import type {
   SamanCoaReferenceEntry,
   VatItemStatus,
   VatRuleTargetType,
+  WasteSaleInvoice,
   WasteSurplusCategory,
 } from '../shared/erpOperations';
 
@@ -583,6 +584,92 @@ export const approveWasteSurplusApi = (periodId: string, entryId: string, branch
   opsFetch<{ ok: true; entry: AccWasteSurplusEntry }>(
     `/api/erp-ops/waste-surplus/${encodeURIComponent(entryId)}/approve`,
     { method: 'POST', body: JSON.stringify({ periodId }) },
+    branchId
+  );
+
+export const reverseWasteSurplusApi = (
+  periodId: string,
+  entryId: string,
+  reason: string,
+  branchId?: string
+) =>
+  opsFetch<{ ok: true; entry: AccWasteSurplusEntry }>(
+    `/api/erp-ops/waste-surplus/${encodeURIComponent(entryId)}/reverse`,
+    { method: 'POST', body: JSON.stringify({ periodId, reason }) },
+    branchId
+  );
+
+export const fetchWasteSaleInvoices = (periodId: string, branchId?: string) =>
+  opsFetch<{ ok: true; invoices: WasteSaleInvoice[] }>(
+    `/api/erp-ops/waste-sales${qs({ periodId })}`,
+    undefined,
+    branchId
+  );
+
+export const createWasteSaleInvoiceApi = async (
+  periodId: string,
+  payload: Record<string, unknown>,
+  branchId?: string
+) => {
+  const body = { periodId, ...payload };
+  try {
+    return await opsFetch<{ ok: true; invoice: WasteSaleInvoice; queuedOffline?: boolean }>(
+      `/api/erp-ops/waste-sales`,
+      { method: 'POST', body: JSON.stringify(body) },
+      branchId
+    );
+  } catch (err) {
+    if (!isServerUnreachableError(err)) throw err;
+    const op = await enqueueOfflineErpOp({
+      endpoint: '/api/erp-ops/waste-sales',
+      method: 'POST',
+      body,
+      branchId,
+      periodId,
+      docTypeLabel: `فاکتور فروش ضایعات (${String(payload.customerName || 'خریدار')})`,
+      tempPrefix: 'WSL',
+    });
+    return {
+      ok: true as const,
+      invoice: {
+        id: op.id,
+        invoiceNo: op.tempDocNo,
+        branchId: op.branchId,
+        periodId,
+        saleDate: String(payload.saleDate || ''),
+        customerId: (payload.customerId as string) || null,
+        customerName: String(payload.customerName || ''),
+        customerPhone: (payload.customerPhone as string) || null,
+        warehouseId: String(payload.warehouseId || '0'),
+        warehouseName: String(payload.warehouseName || 'انبار عمومی'),
+        paymentMethod: (payload.paymentMethod as any) || 'cash',
+        lines: [],
+        grossTotalRial: 0,
+        discountTotalRial: 0,
+        netBeforeVatRial: 0,
+        vatTotalRial: 0,
+        payableTotalRial: 0,
+        totalCogsRial: 0,
+        grossProfitRial: 0,
+        status: 'finalized',
+        notes: `${String(payload.notes || '')} [در صف آفلاین]`.trim(),
+        createdBy: 'offline',
+        createdAt: op.createdAt,
+      } as WasteSaleInvoice,
+      queuedOffline: true,
+    };
+  }
+};
+
+export const reverseWasteSaleInvoiceApi = (
+  periodId: string,
+  invoiceId: string,
+  reason: string,
+  branchId?: string
+) =>
+  opsFetch<{ ok: true; invoice: WasteSaleInvoice }>(
+    `/api/erp-ops/waste-sales/${encodeURIComponent(invoiceId)}/reverse`,
+    { method: 'POST', body: JSON.stringify({ periodId, reason }) },
     branchId
   );
 

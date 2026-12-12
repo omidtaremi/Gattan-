@@ -11,6 +11,7 @@ export type SystemTabId =
   | 'sales'
   | 'cogs'
   | 'production_planning'
+  | 'daily_waste_surplus'
   | 'procurement'
   | 'treasury'
   | 'payroll'
@@ -105,11 +106,20 @@ export const SYSTEM_TABS: SystemTabDefinition[] = [
     subTabs: [
       { id: 'daily_orders', label: 'سفارش روزانه' },
       { id: 'execution', label: 'ثبت تولید واقعی و سفارش تولید' },
-      { id: 'eod_surplus', label: 'مازاد پایان روز و ضایعات برگشتی' },
-      { id: 'eod_surplus_manage_approved', label: 'برگشت از تأیید، ویرایش و حذف شمارش مازاد تأییدشده' },
       { id: 'planning', label: 'برنامه‌ریزی و تایم‌لاین' },
       { id: 'optimization', label: 'بهینه‌سازی تولید' },
       { id: 'settings', label: 'تنظیمات ظرفیت فر، راک و سینی‌ها' },
+    ],
+  },
+  {
+    id: 'daily_waste_surplus',
+    label: 'مازاد و ضایعات روزانه',
+    subTabs: [
+      { id: 'eod_surplus', label: 'مازاد پایان روز، برگشتی و ضایعات تولید' },
+      { id: 'waste_disposition', label: 'تعیین تکلیف ۵گانه و ثبت ضایعات' },
+      { id: 'conversion_standards', label: 'استاندارد ضریب تبدیل به ضایعات' },
+      { id: 'waste_sales', label: 'فروش ضایعات' },
+      { id: 'eod_surplus_manage_approved', label: 'برگشت از تأیید، ویرایش و حذف شمارش مازاد تأییدشده' },
     ],
   },
   {
@@ -275,6 +285,7 @@ export const DEFAULT_USER_ROLES: UserRoleDefinition[] = [
       'customers',
       'sales',
       'cogs',
+      'daily_waste_surplus',
       'procurement',
       'treasury',
       'payroll',
@@ -319,7 +330,7 @@ export const DEFAULT_USER_ROLES: UserRoleDefinition[] = [
     id: 'role-warehouse',
     name: 'کاربر انبار',
     description: 'مدیریت کالا و انبارگردانی، سفارش کالا و ترازوی فروشگاهی',
-    permissions: ['items', 'procurement', 'dibal_scale'],
+    permissions: ['items', 'procurement', 'daily_waste_surplus', 'dibal_scale'],
     isSystem: false,
   },
 ];
@@ -400,6 +411,14 @@ export function canAccessTab(user: AuthUserLike | null | undefined, tabId: Syste
   const perms = normalizePermissions(user.permissions);
   if (perms.includes(tabId)) return true;
   if (tabId === 'pos' && (perms.includes('sales') || perms.some((p) => p.startsWith('sales:')))) {
+    return true;
+  }
+  if (
+    tabId === 'daily_waste_surplus' &&
+    (perms.includes('production_planning') ||
+      perms.includes('production_planning:eod_surplus') ||
+      perms.includes('production_planning:eod_surplus_manage_approved'))
+  ) {
     return true;
   }
   const prefix = `${tabId}:`;
@@ -635,8 +654,9 @@ export const COLLECTION_WRITE_PERMISSIONS: Record<string, string[]> = {
   productionPlanningSettings: ['production_planning'],
   productionPlanningSettingsByPeriod: ['production_planning'],
   productionPlanningOrders: ['production_planning'],
-  dailyDepartmentOrders: ['production_planning'],
-  endOfDaySurplusRecords: ['production_planning', 'sales'],
+  dailyDepartmentOrders: ['production_planning', 'daily_waste_surplus'],
+  endOfDaySurplusRecords: ['daily_waste_surplus', 'production_planning', 'sales', 'pos'],
+  wasteConversionStandards: ['daily_waste_surplus', 'production_planning', 'cogs'],
   customerProductionOrders: ['customers', 'production_planning', 'sales', 'online_store', 'pos'],
   customerOrderPurposes: ['customers', 'production_planning', 'sales', 'online_store', 'pos'],
 
@@ -665,8 +685,8 @@ export const COLLECTION_WRITE_PERMISSIONS: Record<string, string[]> = {
   accountingAccounts: ['accounting'],
   accountingVouchers: ['accounting', 'expenses', 'treasury'],
   expenseVouchers: ['expenses', 'accounting'],
-  stockMovements: ['items', 'accounting', 'production_planning'],
-  stockTransfers: ['items', 'accounting'],
+  stockMovements: ['items', 'accounting', 'production_planning', 'daily_waste_surplus'],
+  stockTransfers: ['items', 'accounting', 'daily_waste_surplus'],
 
   // Payroll, HR & Attendance
   personnel: ['payroll', 'expenses', 'cogs'],
@@ -767,6 +787,7 @@ export function canExportCrmData(user: AuthUserLike | null | undefined): boolean
 export function canManageApprovedSurplus(user: AuthUserLike | null | undefined): boolean {
   return (
     isAdminUser(user) ||
+    canAccessSubTabOrModule(user, 'daily_waste_surplus', 'eod_surplus_manage_approved') ||
     canAccessSubTabOrModule(user, 'production_planning', 'eod_surplus_manage_approved')
   );
 }
