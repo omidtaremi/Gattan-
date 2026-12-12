@@ -2,33 +2,454 @@
  * @license
  * SPDX-License-Identifier: Apache-2.0
  *
- * Configurable Atomic Document Numbering Panel (Phase 2).
- * Mounted inside AccountingManagement -> Settings -> Numbering.
+ * Configurable Atomic Document Numbering & Cross-Reference Re-sequencing Panel.
+ * Covers all 20 ERP sections (both Server-backed transactional documents and Client-backed catalogs/orders)
+ * with chronological re-sequencing and automatic cross-reference cascade.
  */
 
-import React, { useCallback, useEffect, useState } from 'react';
-import { Hash, RefreshCw, Save, ShieldCheck } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
+  ArrowUpDown,
+  CheckCircle2,
+  Hash,
+  RefreshCw,
+  Save,
+  ShieldCheck,
+} from 'lucide-react';
+import type { AppDatabase } from '../../types';
+import {
+  ERP_DOCUMENT_STORAGE_KIND,
   ERP_DOCUMENT_TYPE_LABELS_FA,
   formatDocumentNumber,
   type ErpDocSequenceConfig,
   type ErpDocumentType,
+  type ErpResequenceResult,
+  type ErpResequenceSample,
 } from '../../shared/erpSuite';
 import {
   fetchDocSequenceConfigs,
+  resequenceDocumentsApi,
   saveDocSequenceConfigApi,
+  syncClientDocSequenceLastValueApi,
 } from '../../services/erpSuiteService';
 import { toPersianDigits } from '../../utils/persianUtils';
-import { ErpButton } from '../ui/UnifiedErpUi';
+import { ErpButton, UnifiedModal } from '../ui/UnifiedErpUi';
 import { useErpFeedback } from '../ui/ToastContext';
 
 interface Props {
+  db?: AppDatabase;
+  onUpdateDb?: (updated: AppDatabase) => void;
   activeBranchId: string;
   activePeriodId: string;
   canApprove: boolean;
 }
 
+type FilterMode = 'all' | 'server' | 'client';
+
+function buildClientResequencePlan(
+  db: AppDatabase,
+  activePeriodId: string,
+  docType: ErpDocumentType,
+  cfg: { prefix: string; separator: string; padLength: number; startNumber: number }
+): {
+  result: ErpResequenceResult;
+  applyToDb: () => AppDatabase;
+} {
+  const { prefix, separator, padLength, startNumber } = cfg;
+
+  const makeNo = (idx: number) =>
+    formatDocumentNumber({ prefix, separator, padLength, sequenceNumber: startNumber + idx });
+
+  const oldToNew = new Map<string, string>();
+  const samples: ErpResequenceSample[] = [];
+  const cascadedTargets: string[] = [];
+  let affectedCount = 0;
+  let cascadedRefsCount = 0;
+  let totalCount = 0;
+
+  if (docType === 'item_catalog') {
+    const list = (db.items || [])
+      .filter((x) => x.periodId === activePeriodId)
+      .sort((a, b) => String(a.code || a.id).localeCompare(String(b.code || b.id)));
+    totalCount = list.length;
+    const idToNew = new Map<string, string>();
+    list.forEach((it, i) => {
+      const nextNo = makeNo(i);
+      const oldNo = String(it.code || '');
+      idToNew.set(it.id, nextNo);
+      if (oldNo !== nextNo) {
+        affectedCount++;
+        if (oldNo) oldToNew.set(oldNo, nextNo);
+      }
+      if (samples.length < 15) samples.push({ id: it.id, oldNo, newNo: nextNo });
+    });
+
+    const formulaHits = (db.productFormulas || []).filter(
+      (f) => f.periodId === activePeriodId && (f.ingredients || []).some((ing) => oldToNew.has(String(ing.rawMaterialId || '')))
+    ).length;
+    if (formulaHits > 0) {
+      cascadedRefsCount += formulaHits;
+      cascadedTargets.push(`مواد اولیه فرمول‌ها (${formulaHits})`);
+    }
+
+    return {
+      result: {
+        docType,
+        dryRun: true,
+        affectedCount,
+        cascadedRefsCount,
+        newLastValue: totalCount > 0 ? startNumber + totalCount - 1 : 0,
+        previewSamples: samples,
+        cascadedTargets,
+      },
+      applyToDb: () => ({
+        ...db,
+        items: (db.items || []).map((it) =>
+          idToNew.has(it.id) ? { ...it, code: idToNew.get(it.id)! } : it
+        ),
+        productFormulas: (db.productFormulas || []).map((f) => {
+          if (f.periodId !== activePeriodId) return f;
+          const changed = (f.ingredients || []).some((ing) => oldToNew.has(String(ing.rawMaterialId || '')));
+          if (!changed) return f;
+          return {
+            ...f,
+            ingredients: (f.ingredients || []).map((ing) =>
+              oldToNew.has(String(ing.rawMaterialId || ''))
+                ? { ...ing, rawMaterialId: oldToNew.get(String(ing.rawMaterialId))! }
+                : ing
+            ),
+          };
+        }),
+      }),
+    };
+  }
+
+  if (docType === 'product_catalog') {
+    const list = (db.products || [])
+      .filter((x) => x.periodId === activePeriodId)
+      .sort((a, b) => String(a.code || a.id).localeCompare(String(b.code || b.id)));
+    totalCount = list.length;
+    const idToNew = new Map<string, string>();
+    list.forEach((p, i) => {
+      const nextNo = makeNo(i);
+      const oldNo = String(p.code || '');
+      idToNew.set(p.id, nextNo);
+      if (oldNo !== nextNo) {
+        affectedCount++;
+        if (oldNo) oldToNew.set(oldNo, nextNo);
+      }
+      if (samples.length < 15) samples.push({ id: p.id, oldNo, newNo: nextNo });
+    });
+
+    const txHits = (db.salesTransactions || []).filter(
+      (t) => t.periodId === activePeriodId && t.productCode && oldToNew.has(t.productCode)
+    ).length;
+    if (txHits > 0) {
+      cascadedRefsCount += txHits;
+      cascadedTargets.push(`تراکنش‌های فروش (${txHits})`);
+    }
+    const formulaProdHits = (db.productFormulas || []).filter(
+      (f) => f.periodId === activePeriodId && oldToNew.has(String(f.productId || ''))
+    ).length;
+    if (formulaProdHits > 0) {
+      cascadedRefsCount += formulaProdHits;
+      cascadedTargets.push(`کد محصول در فرمول‌ها (${formulaProdHits})`);
+    }
+
+    return {
+      result: {
+        docType,
+        dryRun: true,
+        affectedCount,
+        cascadedRefsCount,
+        newLastValue: totalCount > 0 ? startNumber + totalCount - 1 : 0,
+        previewSamples: samples,
+        cascadedTargets,
+      },
+      applyToDb: () => ({
+        ...db,
+        products: (db.products || []).map((p) =>
+          idToNew.has(p.id) ? { ...p, code: idToNew.get(p.id)! } : p
+        ),
+        salesTransactions: (db.salesTransactions || []).map((t) =>
+          t.periodId === activePeriodId && t.productCode && oldToNew.has(t.productCode)
+            ? { ...t, productCode: oldToNew.get(t.productCode)! }
+            : t
+        ),
+        productFormulas: (db.productFormulas || []).map((f) =>
+          f.periodId === activePeriodId && oldToNew.has(String(f.productId || ''))
+            ? { ...f, productId: oldToNew.get(String(f.productId))! }
+            : f
+        ),
+      }),
+    };
+  }
+
+  if (docType === 'customer_profile') {
+    const list = (db.customers || [])
+      .filter((x) => x.periodId === activePeriodId)
+      .sort((a, b) => String(a.code || a.id).localeCompare(String(b.code || b.id)));
+    totalCount = list.length;
+    const idToNew = new Map<string, string>();
+    list.forEach((c, i) => {
+      const nextNo = makeNo(i);
+      const oldNo = String(c.code || '');
+      idToNew.set(c.id, nextNo);
+      if (oldNo !== nextNo) affectedCount++;
+      if (samples.length < 15) samples.push({ id: c.id, oldNo, newNo: nextNo });
+    });
+    return {
+      result: {
+        docType,
+        dryRun: true,
+        affectedCount,
+        cascadedRefsCount: 0,
+        newLastValue: totalCount > 0 ? startNumber + totalCount - 1 : 0,
+        previewSamples: samples,
+        cascadedTargets: [],
+      },
+      applyToDb: () => ({
+        ...db,
+        customers: (db.customers || []).map((c) =>
+          idToNew.has(c.id) ? { ...c, code: idToNew.get(c.id)! } : c
+        ),
+      }),
+    };
+  }
+
+  if (docType === 'supplier_profile') {
+    const list = (db.suppliers || [])
+      .filter((x) => x.periodId === activePeriodId)
+      .sort((a, b) => String(a.code || a.accountingCode || a.id).localeCompare(String(b.code || b.accountingCode || b.id)));
+    totalCount = list.length;
+    const idToNew = new Map<string, string>();
+    list.forEach((s, i) => {
+      const nextNo = makeNo(i);
+      const oldNo = String(s.code || s.accountingCode || '');
+      idToNew.set(s.id, nextNo);
+      if (oldNo !== nextNo) affectedCount++;
+      if (samples.length < 15) samples.push({ id: s.id, oldNo, newNo: nextNo });
+    });
+    return {
+      result: {
+        docType,
+        dryRun: true,
+        affectedCount,
+        cascadedRefsCount: 0,
+        newLastValue: totalCount > 0 ? startNumber + totalCount - 1 : 0,
+        previewSamples: samples,
+        cascadedTargets: [],
+      },
+      applyToDb: () => ({
+        ...db,
+        suppliers: (db.suppliers || []).map((s) =>
+          idToNew.has(s.id) ? { ...s, code: idToNew.get(s.id)! } : s
+        ),
+      }),
+    };
+  }
+
+  if (docType === 'customer_order') {
+    const list = (db.customerProductionOrders || [])
+      .filter((x) => x.periodId === activePeriodId)
+      .sort((a, b) => `${a.orderDate}|${a.id}`.localeCompare(`${b.orderDate}|${b.id}`));
+    totalCount = list.length;
+    const idToNew = new Map<string, string>();
+    list.forEach((o, i) => {
+      const nextNo = makeNo(i);
+      const oldNo = String(o.orderNumber || '');
+      idToNew.set(o.id, nextNo);
+      if (oldNo !== nextNo) {
+        affectedCount++;
+        if (oldNo) oldToNew.set(oldNo, nextNo);
+      }
+      if (samples.length < 15) samples.push({ id: o.id, oldNo, newNo: nextNo, date: o.orderDate });
+    });
+
+    const receiptHits = (db.treasuryReceipts || []).filter(
+      (r) => r.periodId === activePeriodId && r.description && [...oldToNew.keys()].some((k) => r.description?.includes(k))
+    ).length;
+    if (receiptHits > 0) {
+      cascadedRefsCount += receiptHits;
+      cascadedTargets.push(`توضیحات دریافت‌های خزانه‌داری (${receiptHits})`);
+    }
+
+    return {
+      result: {
+        docType,
+        dryRun: true,
+        affectedCount,
+        cascadedRefsCount,
+        newLastValue: totalCount > 0 ? startNumber + totalCount - 1 : 0,
+        previewSamples: samples,
+        cascadedTargets,
+      },
+      applyToDb: () => ({
+        ...db,
+        customerProductionOrders: (db.customerProductionOrders || []).map((o) =>
+          idToNew.has(o.id) ? { ...o, orderNumber: idToNew.get(o.id)! } : o
+        ),
+        treasuryReceipts: (db.treasuryReceipts || []).map((r) => {
+          if (r.periodId !== activePeriodId || !r.description) return r;
+          let desc = r.description;
+          oldToNew.forEach((nw, old) => {
+            if (desc.includes(old)) desc = desc.split(old).join(nw);
+          });
+          return desc !== r.description ? { ...r, description: desc } : r;
+        }),
+      }),
+    };
+  }
+
+  if (docType === 'procurement_order') {
+    const list = (db.procurementOrders || [])
+      .filter((x) => x.periodId === activePeriodId)
+      .sort((a, b) => `${a.orderDate}|${a.id}`.localeCompare(`${b.orderDate}|${b.id}`));
+    totalCount = list.length;
+    const idToNew = new Map<string, string>();
+    list.forEach((o, i) => {
+      const nextNo = makeNo(i);
+      const oldNo = String(o.orderNo || '');
+      idToNew.set(o.id, nextNo);
+      if (oldNo !== nextNo) affectedCount++;
+      if (samples.length < 15) samples.push({ id: o.id, oldNo, newNo: nextNo, date: o.orderDate });
+    });
+    return {
+      result: {
+        docType,
+        dryRun: true,
+        affectedCount,
+        cascadedRefsCount: 0,
+        newLastValue: totalCount > 0 ? startNumber + totalCount - 1 : 0,
+        previewSamples: samples,
+        cascadedTargets: [],
+      },
+      applyToDb: () => ({
+        ...db,
+        procurementOrders: (db.procurementOrders || []).map((o) =>
+          idToNew.has(o.id) ? { ...o, orderNo: idToNew.get(o.id)! } : o
+        ),
+      }),
+    };
+  }
+
+  if (docType === 'treasury_receipt') {
+    const list = (db.treasuryReceipts || [])
+      .filter((x) => x.periodId === activePeriodId)
+      .sort((a, b) => `${a.date}|${a.time || ''}|${a.id}`.localeCompare(`${b.date}|${b.time || ''}|${b.id}`));
+    totalCount = list.length;
+    const idToNew = new Map<string, string>();
+    list.forEach((r, i) => {
+      const nextNo = makeNo(i);
+      const oldNo = String(r.receiptNo || '');
+      idToNew.set(r.id, nextNo);
+      if (oldNo !== nextNo) {
+        affectedCount++;
+        if (oldNo) oldToNew.set(oldNo, nextNo);
+      }
+      if (samples.length < 15) samples.push({ id: r.id, oldNo, newNo: nextNo, date: r.date });
+    });
+    return {
+      result: {
+        docType,
+        dryRun: true,
+        affectedCount,
+        cascadedRefsCount: 0,
+        newLastValue: totalCount > 0 ? startNumber + totalCount - 1 : 0,
+        previewSamples: samples,
+        cascadedTargets: [],
+      },
+      applyToDb: () => ({
+        ...db,
+        treasuryReceipts: (db.treasuryReceipts || []).map((r) =>
+          idToNew.has(r.id) ? { ...r, receiptNo: idToNew.get(r.id)! } : r
+        ),
+      }),
+    };
+  }
+
+  if (docType === 'treasury_payment') {
+    const list = (db.treasuryPayments || [])
+      .filter((x) => x.periodId === activePeriodId)
+      .sort((a, b) => `${a.date}|${a.time || ''}|${a.id}`.localeCompare(`${b.date}|${b.time || ''}|${b.id}`));
+    totalCount = list.length;
+    const idToNew = new Map<string, string>();
+    list.forEach((p, i) => {
+      const nextNo = makeNo(i);
+      const oldNo = String(p.paymentNo || '');
+      idToNew.set(p.id, nextNo);
+      if (oldNo !== nextNo) affectedCount++;
+      if (samples.length < 15) samples.push({ id: p.id, oldNo, newNo: nextNo, date: p.date });
+    });
+    return {
+      result: {
+        docType,
+        dryRun: true,
+        affectedCount,
+        cascadedRefsCount: 0,
+        newLastValue: totalCount > 0 ? startNumber + totalCount - 1 : 0,
+        previewSamples: samples,
+        cascadedTargets: [],
+      },
+      applyToDb: () => ({
+        ...db,
+        treasuryPayments: (db.treasuryPayments || []).map((p) =>
+          idToNew.has(p.id) ? { ...p, paymentNo: idToNew.get(p.id)! } : p
+        ),
+      }),
+    };
+  }
+
+  if (docType === 'stock_count_audit') {
+    const list = (db.stockCountAudits || [])
+      .filter((x) => x.periodId === activePeriodId)
+      .sort((a, b) => `${a.date}|${a.id}`.localeCompare(`${b.date}|${b.id}`));
+    totalCount = list.length;
+    const idToNew = new Map<string, string>();
+    list.forEach((a, i) => {
+      const nextNo = makeNo(i);
+      const oldNo = String(a.auditNo || '');
+      idToNew.set(a.id, nextNo);
+      if (oldNo !== nextNo) affectedCount++;
+      if (samples.length < 15) samples.push({ id: a.id, oldNo, newNo: nextNo, date: a.date });
+    });
+    return {
+      result: {
+        docType,
+        dryRun: true,
+        affectedCount,
+        cascadedRefsCount: 0,
+        newLastValue: totalCount > 0 ? startNumber + totalCount - 1 : 0,
+        previewSamples: samples,
+        cascadedTargets: [],
+      },
+      applyToDb: () => ({
+        ...db,
+        stockCountAudits: (db.stockCountAudits || []).map((a) =>
+          idToNew.has(a.id) ? { ...a, auditNo: idToNew.get(a.id)! } : a
+        ),
+      }),
+    };
+  }
+
+  return {
+    result: {
+      docType,
+      dryRun: true,
+      affectedCount: 0,
+      cascadedRefsCount: 0,
+      newLastValue: 0,
+      previewSamples: [],
+      cascadedTargets: [],
+    },
+    applyToDb: () => db,
+  };
+}
+
 export const DocumentNumberingSettingsPanel: React.FC<Props> = ({
+  db,
+  onUpdateDb,
   activeBranchId,
   activePeriodId,
   canApprove,
@@ -38,6 +459,13 @@ export const DocumentNumberingSettingsPanel: React.FC<Props> = ({
   const [drafts, setDrafts] = useState<Record<string, ErpDocSequenceConfig>>({});
   const [loading, setLoading] = useState(false);
   const [savingKey, setSavingKey] = useState<string | null>(null);
+  const [filterMode, setFilterMode] = useState<FilterMode>('all');
+
+  // Re-sequencing modal state
+  const [quickReseqType, setQuickReseqType] = useState<ErpDocumentType>('purchase_invoice');
+  const [reseqPreview, setReseqPreview] = useState<ErpResequenceResult | null>(null);
+  const [reseqLoadingType, setReseqLoadingType] = useState<ErpDocumentType | null>(null);
+  const [reseqCommitting, setReseqCommitting] = useState(false);
 
   const loadConfigs = useCallback(async () => {
     setLoading(true);
@@ -59,6 +487,11 @@ export const DocumentNumberingSettingsPanel: React.FC<Props> = ({
   useEffect(() => {
     void loadConfigs();
   }, [loadConfigs]);
+
+  const filteredConfigs = useMemo(() => {
+    if (filterMode === 'all') return configs;
+    return configs.filter((c) => ERP_DOCUMENT_STORAGE_KIND[c.docType] === filterMode);
+  }, [configs, filterMode]);
 
   const updateDraft = (docType: ErpDocumentType, patch: Partial<ErpDocSequenceConfig>) => {
     setDrafts((prev) => {
@@ -104,6 +537,119 @@ export const DocumentNumberingSettingsPanel: React.FC<Props> = ({
     }
   };
 
+  const handlePreviewResequence = async (docType: ErpDocumentType) => {
+    const d = drafts[docType] || configs.find((c) => c.docType === docType);
+    if (!d) return;
+    setReseqLoadingType(docType);
+    try {
+      const kind = ERP_DOCUMENT_STORAGE_KIND[docType];
+      if (kind === 'server') {
+        const res = await resequenceDocumentsApi(
+          activePeriodId,
+          {
+            docType,
+            dryRun: true,
+            prefix: d.prefix,
+            separator: d.separator,
+            padLength: Number(d.padLength || 5),
+            startNumber: Number(d.startNumber || 1),
+          },
+          activeBranchId
+        );
+        setReseqPreview(res.result);
+      } else {
+        if (!db || !onUpdateDb) {
+          feedback.error('دسترسی به پایگاه داده محلی برای مرتب‌سازی این بخش فراهم نیست.');
+          return;
+        }
+        const plan = buildClientResequencePlan(db, activePeriodId, docType, {
+          prefix: d.prefix,
+          separator: d.separator,
+          padLength: Number(d.padLength || 4),
+          startNumber: Number(d.startNumber || 1),
+        });
+        setReseqPreview(plan.result);
+      }
+    } catch (err: any) {
+      feedback.error(err?.message || 'خطا در پیش‌نمایش مرتب‌سازی شماره‌ها');
+    } finally {
+      setReseqLoadingType(null);
+    }
+  };
+
+  const handleCommitResequence = async () => {
+    if (!reseqPreview) return;
+    const docType = reseqPreview.docType;
+    const d = drafts[docType] || configs.find((c) => c.docType === docType);
+    if (!d) return;
+
+    setReseqCommitting(true);
+    try {
+      const kind = ERP_DOCUMENT_STORAGE_KIND[docType];
+      if (kind === 'server') {
+        const res = await resequenceDocumentsApi(
+          activePeriodId,
+          {
+            docType,
+            dryRun: false,
+            prefix: d.prefix,
+            separator: d.separator,
+            padLength: Number(d.padLength || 5),
+            startNumber: Number(d.startNumber || 1),
+          },
+          activeBranchId
+        );
+        const r = res.result;
+        feedback.success(
+          `مرتب‌سازی «${ERP_DOCUMENT_TYPE_LABELS_FA[docType]}» با موفقیت انجام شد (${toPersianDigits(r.affectedCount)} سند و ${toPersianDigits(r.cascadedRefsCount)} ارجاع مرتبط اصلاح شدند).`
+        );
+        setReseqPreview(null);
+        await loadConfigs();
+      } else {
+        if (!db || !onUpdateDb) {
+          throw new Error('دسترسی به پایگاه داده برای ذخیره تغییرات فراهم نیست.');
+        }
+        const plan = buildClientResequencePlan(db, activePeriodId, docType, {
+          prefix: d.prefix,
+          separator: d.separator,
+          padLength: Number(d.padLength || 4),
+          startNumber: Number(d.startNumber || 1),
+        });
+        const updatedDb = plan.applyToDb();
+        onUpdateDb(updatedDb);
+
+        // Save config & sync counter on server
+        await saveDocSequenceConfigApi(
+          activePeriodId,
+          {
+            docType,
+            prefix: d.prefix,
+            separator: d.separator,
+            padLength: Number(d.padLength || 4),
+            startNumber: Number(d.startNumber || 1),
+            scopeMode: d.scopeMode,
+          },
+          activeBranchId
+        ).catch(() => undefined);
+        await syncClientDocSequenceLastValueApi(
+          activePeriodId,
+          { docType, lastValue: plan.result.newLastValue },
+          activeBranchId
+        ).catch(() => undefined);
+
+        feedback.success(
+          `مرتب‌سازی «${ERP_DOCUMENT_TYPE_LABELS_FA[docType]}» انجام شد (${toPersianDigits(plan.result.affectedCount)} رکورد و ${toPersianDigits(plan.result.cascadedRefsCount)} ارجاع مرتبط بروزرسانی شدند).`
+        );
+        setReseqPreview(null);
+        await loadConfigs();
+      }
+    } catch (err: any) {
+      feedback.error(err?.message || 'خطا در اجرای مرتب‌سازی شماره‌ها');
+    } finally {
+      setReseqCommitting(false);
+    }
+  };
+
   return (
     <div className="space-y-4">
       <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 flex flex-wrap items-center justify-between gap-3">
@@ -113,10 +659,10 @@ export const DocumentNumberingSettingsPanel: React.FC<Props> = ({
           </div>
           <div>
             <h3 className="text-sm font-black text-slate-900 dark:text-white">
-              شماره‌گذاری یکپارچه، اتمیک و قابل تنظیم اسناد ERP
+              شماره‌گذاری یکپارچه، اتمیک و مرتب‌سازی هوشمند اسناد تمامی بخش‌های ERP
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-              تخصیص شماره روی سرور و داخل تراکنش دیتابیس انجام می‌شود؛ شماره اسناد حذف‌شده یا ابطال‌شده هرگز بازیافت نمی‌شود و از تکراری شدن در ثبت هم‌زمان جلوگیری می‌گردد. می‌توانید از متغیر <code className="px-1 py-0.5 rounded bg-slate-100 dark:bg-slate-800 font-mono text-[11px]">{'{YEAR}'}</code> در پیشوند برای درج خودکار سال شمسی (مثلاً <span className="font-mono">PI-1405-00001</span>) استفاده کنید.
+              شماره‌گذاری برای تمامی ۲۰ بخش سیستم (اسناد عملیاتی سرور و شناسه‌های پایه) قابل تنظیم است. با ابزار «مرتب‌سازی شماره‌ها» می‌توانید شماره‌های هر بخش را به ترتیب تاریخ و ثبت مجدداً منظم کنید؛ تمامی ارجاعات آن شماره در سایر بخش‌ها (اسناد حسابداری، رسیدها، مالیات خرید، لایه‌های FIFO و...) به صورت خودکار و یکپارچه اصلاح می‌شوند. از <code className="px-1 py-0.5 rounded bg-slate-100 dark:bg-slate-800 font-mono text-[11px]">{'{YEAR}'}</code> برای درج سال شمسی استفاده کنید.
             </p>
           </div>
         </div>
@@ -126,10 +672,68 @@ export const DocumentNumberingSettingsPanel: React.FC<Props> = ({
         </ErpButton>
       </div>
 
+      {/* Filter & Quick Section Re-sequencer Bar */}
+      <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-3 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {(
+            [
+              { id: 'all', label: `همه بخش‌ها (${toPersianDigits(configs.length)})` },
+              {
+                id: 'server',
+                label: `اسناد عملیاتی سرور (${toPersianDigits(configs.filter((c) => ERP_DOCUMENT_STORAGE_KIND[c.docType] === 'server').length)})`,
+              },
+              {
+                id: 'client',
+                label: `شناسه‌ها و اسناد پایه (${toPersianDigits(configs.filter((c) => ERP_DOCUMENT_STORAGE_KIND[c.docType] === 'client').length)})`,
+              },
+            ] as const
+          ).map((f) => (
+            <button
+              key={f.id}
+              type="button"
+              onClick={() => setFilterMode(f.id)}
+              className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
+                filterMode === f.id
+                  ? 'bg-indigo-600 text-white'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+              }`}
+            >
+              {f.label}
+            </button>
+          ))}
+        </div>
+
+        {canApprove && (
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs font-bold text-slate-600 dark:text-slate-300">مرتب‌سازی سریع بخش:</span>
+            <select
+              value={quickReseqType}
+              onChange={(e) => setQuickReseqType(e.target.value as ErpDocumentType)}
+              className="px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-bold"
+            >
+              {configs.map((c) => (
+                <option key={c.docType} value={c.docType}>
+                  {ERP_DOCUMENT_TYPE_LABELS_FA[c.docType]}
+                </option>
+              ))}
+            </select>
+            <ErpButton
+              size="sm"
+              variant="secondary"
+              disabled={reseqLoadingType !== null}
+              onClick={() => void handlePreviewResequence(quickReseqType)}
+            >
+              <ArrowUpDown className="w-3.5 h-3.5" />
+              مرتب‌سازی و اصلاح ارجاعات
+            </ErpButton>
+          </div>
+        )}
+      </div>
+
       {!canApprove && (
         <div className="bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/30 rounded-xl p-3 text-xs text-amber-800 dark:text-amber-200 flex items-center gap-2">
           <ShieldCheck className="w-4 h-4 shrink-0" />
-          ویرایش سری‌های شماره‌گذاری فقط برای مدیر سیستم یا تاییدکننده حسابداری فعال است (نمایش فعلی فقط خواندنی است).
+          ویرایش سری‌های شماره‌گذاری و مرتب‌سازی شماره‌ها فقط برای مدیر سیستم یا تاییدکننده حسابداری فعال است (نمایش فعلی فقط خواندنی است).
         </div>
       )}
 
@@ -137,24 +741,36 @@ export const DocumentNumberingSettingsPanel: React.FC<Props> = ({
         <table className="w-full text-xs text-right">
           <thead className="bg-slate-50 dark:bg-slate-800/70 text-slate-600 dark:text-slate-300 border-b border-slate-200 dark:border-slate-800">
             <tr>
-              <th className="py-3 px-3 font-bold">نوع سند</th>
+              <th className="py-3 px-3 font-bold">بخش / نوع سند</th>
               <th className="py-3 px-2 font-bold">پیشوند</th>
               <th className="py-3 px-2 font-bold">جداکننده</th>
               <th className="py-3 px-2 font-bold">طول رقم</th>
               <th className="py-3 px-2 font-bold">شماره شروع</th>
               <th className="py-3 px-2 font-bold">دامنه شمارش</th>
               <th className="py-3 px-2 font-bold">آخرین شماره</th>
-              <th className="py-3 px-2 font-bold">پیش‌نمایش شماره بعدی</th>
-              <th className="py-3 px-3 font-bold text-center">ذخیره</th>
+              <th className="py-3 px-2 font-bold">پیش‌نمایش بعدی</th>
+              <th className="py-3 px-3 font-bold text-center">عملیات</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
-            {configs.map((cfg) => {
+            {filteredConfigs.map((cfg) => {
               const d = drafts[cfg.docType] || cfg;
+              const isServer = ERP_DOCUMENT_STORAGE_KIND[cfg.docType] === 'server';
               return (
                 <tr key={cfg.docType} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
                   <td className="py-2.5 px-3 font-bold text-slate-800 dark:text-slate-100 whitespace-nowrap">
-                    {ERP_DOCUMENT_TYPE_LABELS_FA[cfg.docType]}
+                    <div className="flex items-center gap-1.5">
+                      <span>{ERP_DOCUMENT_TYPE_LABELS_FA[cfg.docType]}</span>
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                          isServer
+                            ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300'
+                            : 'bg-sky-50 text-sky-700 dark:bg-sky-500/15 dark:text-sky-300'
+                        }`}
+                      >
+                        {isServer ? 'سرور' : 'پایه'}
+                      </span>
+                    </div>
                   </td>
                   <td className="py-2 px-2">
                     <div className="flex items-center gap-1">
@@ -164,7 +780,7 @@ export const DocumentNumberingSettingsPanel: React.FC<Props> = ({
                         disabled={!canApprove}
                         value={d.prefix}
                         onChange={(e) => updateDraft(cfg.docType, { prefix: e.target.value.toUpperCase() })}
-                        className="w-28 px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-center"
+                        className="w-24 px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-center"
                       />
                       {canApprove && (
                         <button
@@ -196,7 +812,7 @@ export const DocumentNumberingSettingsPanel: React.FC<Props> = ({
                       disabled={!canApprove}
                       value={d.separator}
                       onChange={(e) => updateDraft(cfg.docType, { separator: e.target.value })}
-                      className="w-12 px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-center"
+                      className="w-11 px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-center"
                     />
                   </td>
                   <td className="py-2 px-2">
@@ -207,18 +823,18 @@ export const DocumentNumberingSettingsPanel: React.FC<Props> = ({
                       disabled={!canApprove}
                       value={d.padLength}
                       onChange={(e) => updateDraft(cfg.docType, { padLength: Number(e.target.value) })}
-                      className="w-16 px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-center"
+                      className="w-14 px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-center"
                     />
                   </td>
                   <td className="py-2 px-2">
                     <input
                       type="number"
-                      min={cfg.lastValue > 0 ? cfg.lastValue + 1 : 1}
+                      min={1}
                       disabled={!canApprove}
                       value={d.startNumber}
                       onChange={(e) => updateDraft(cfg.docType, { startNumber: Number(e.target.value) })}
-                      title={cfg.lastValue > 0 ? `حداقل مجاز پس از صدور اسناد: ${cfg.lastValue + 1}` : 'شماره شروع'}
-                      className="w-20 px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-center"
+                      title="شماره شروع برای اسناد جدید یا مرتب‌سازی مجدد"
+                      className="w-18 px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-center"
                     />
                   </td>
                   <td className="py-2 px-2">
@@ -244,17 +860,29 @@ export const DocumentNumberingSettingsPanel: React.FC<Props> = ({
                       {d.nextPreview}
                     </span>
                   </td>
-                  <td className="py-2 px-3 text-center">
+                  <td className="py-2 px-3">
                     {canApprove && (
-                      <ErpButton
-                        size="sm"
-                        variant="primary"
-                        disabled={savingKey === cfg.docType}
-                        onClick={() => void handleSave(cfg.docType)}
-                      >
-                        <Save className="w-3.5 h-3.5" />
-                        ذخیره
-                      </ErpButton>
+                      <div className="flex items-center justify-center gap-1.5">
+                        <ErpButton
+                          size="sm"
+                          variant="primary"
+                          disabled={savingKey === cfg.docType}
+                          onClick={() => void handleSave(cfg.docType)}
+                        >
+                          <Save className="w-3.5 h-3.5" />
+                          ذخیره
+                        </ErpButton>
+                        <ErpButton
+                          size="sm"
+                          variant="secondary"
+                          disabled={reseqLoadingType === cfg.docType}
+                          onClick={() => void handlePreviewResequence(cfg.docType)}
+                          title="مرتب‌سازی شماره‌های این بخش و اصلاح خودکار ارجاعات در سایر بخش‌ها"
+                        >
+                          <ArrowUpDown className="w-3.5 h-3.5" />
+                          مرتب‌سازی
+                        </ErpButton>
+                      </div>
                     )}
                   </td>
                 </tr>
@@ -263,6 +891,91 @@ export const DocumentNumberingSettingsPanel: React.FC<Props> = ({
           </tbody>
         </table>
       </div>
+
+      {/* Confirmation & Preview Modal for Re-sequencing */}
+      {reseqPreview && (
+        <UnifiedModal
+          isOpen={true}
+          onClose={() => !reseqCommitting && setReseqPreview(null)}
+          title={`پیش‌نمایش مرتب‌سازی شماره‌ها — ${ERP_DOCUMENT_TYPE_LABELS_FA[reseqPreview.docType]}`}
+          size="lg"
+        >
+          <div className="space-y-4 text-xs">
+            <div className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/30 text-amber-900 dark:text-amber-200 flex items-start gap-2.5">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <p className="font-bold">
+                  تعداد {toPersianDigits(reseqPreview.affectedCount)} رکورد در این بخش مجدداً شماره‌گذاری می‌شوند و شمارنده نهایی روی {toPersianDigits(reseqPreview.newLastValue)} تنظیم می‌گردد.
+                </p>
+                {reseqPreview.cascadedRefsCount > 0 ? (
+                  <p>
+                    همچنین <strong>{toPersianDigits(reseqPreview.cascadedRefsCount)} ارجاع</strong> در بخش‌های زیر به صورت خودکار و هم‌زمان اصلاح خواهند شد:{' '}
+                    <span className="font-bold">{reseqPreview.cascadedTargets.join('، ')}</span>
+                  </p>
+                ) : (
+                  <p>هیچ ارجاع خارجیِ نیازمند تغییر در سایر بخش‌ها برای این سری یافت نشد.</p>
+                )}
+              </div>
+            </div>
+
+            {reseqPreview.previewSamples.length === 0 ? (
+              <div className="p-6 text-center text-slate-500 bg-slate-50 dark:bg-slate-800/40 rounded-xl">
+                هیچ سندی برای مرتب‌سازی در این دوره مالی یافت نشد.
+              </div>
+            ) : (
+              <div className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden max-h-72 overflow-y-auto">
+                <table className="w-full text-xs text-right">
+                  <thead className="bg-slate-50 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300 sticky top-0">
+                    <tr>
+                      <th className="py-2 px-3">تاریخ</th>
+                      <th className="py-2 px-3">شماره فعلی</th>
+                      <th className="py-2 px-3">شماره جدید پس از مرتب‌سازی</th>
+                      <th className="py-2 px-3">وضعیت</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {reseqPreview.previewSamples.map((s) => {
+                      const changed = s.oldNo !== s.newNo;
+                      return (
+                        <tr key={s.id}>
+                          <td className="py-2 px-3 font-mono text-slate-500">{s.date ? toPersianDigits(s.date) : '—'}</td>
+                          <td className="py-2 px-3 font-mono text-slate-700 dark:text-slate-300">{s.oldNo || '—'}</td>
+                          <td className="py-2 px-3 font-mono font-bold text-indigo-700 dark:text-indigo-300">{s.newNo}</td>
+                          <td className="py-2 px-3">
+                            {changed ? (
+                              <span className="text-amber-600 dark:text-amber-400 font-bold">اصلاح می‌شود</span>
+                            ) : (
+                              <span className="text-emerald-600 dark:text-emerald-400 font-bold">بدون تغییر</span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+              <ErpButton
+                variant="secondary"
+                disabled={reseqCommitting}
+                onClick={() => setReseqPreview(null)}
+              >
+                انصراف
+              </ErpButton>
+              <ErpButton
+                variant="primary"
+                disabled={reseqCommitting || reseqPreview.affectedCount === 0}
+                onClick={() => void handleCommitResequence()}
+              >
+                <CheckCircle2 className="w-4 h-4" />
+                {reseqCommitting ? 'در حال مرتب‌سازی...' : 'تأیید و اجرای مرتب‌سازی'}
+              </ErpButton>
+            </div>
+          </div>
+        </UnifiedModal>
+      )}
     </div>
   );
 };

@@ -37,6 +37,7 @@ import LoginScreen, {
 import { GattanBrandMark } from './components/GattanBrandMark';
 import { performDatabaseBackup } from './services/backupService';
 import { testSqlServerConnection, pushToSqlServer, pullFromSqlServer, downloadSqlServerDDLScript } from './services/sqlServerService';
+import { purgeServerPeriodDataApi } from './services/erpSuiteService';
 
 import { lazyWithRetry } from './utils/lazyWithRetry';
 
@@ -65,6 +66,7 @@ const SamanManagement = lazyWithRetry(
 );
 const AccountingManagement = lazyWithRetry(() => import('./components/AccountingManagement'), 'accounting_mgmt');
 const PosManagement = lazyWithRetry(() => import('./components/PosManagement'), 'pos_mgmt');
+import { OfflineErpQueueBanner } from './components/erp/OfflineErpQueueBanner';
 import {
   canAccessTab,
   getFirstAllowedTab,
@@ -2612,7 +2614,7 @@ function ErpApplication({
     setCleanupConfirmInput('');
   };
 
-  const handleExecuteSmartCleanup = () => {
+  const handleExecuteSmartCleanup = async () => {
     if (!db || !cleanupTargetPeriod) return;
     if (cleanupConfirmInput.trim() !== 'حذف دوره' && cleanupConfirmInput.trim() !== 'پاکسازی دوره') {
       feedback.warning('لطفاً جهت تایید نهایی عبارت «حذف دوره» را وارد نمایید.');
@@ -2621,6 +2623,15 @@ function ErpApplication({
 
     const targetPeriodId = cleanupTargetPeriod.id;
     const pName = cleanupTargetPeriod.name;
+    let serverRemoved = 0;
+
+    try {
+      const serverRes = await purgeServerPeriodDataApi(targetPeriodId, activeBranchIdRef.current);
+      serverRemoved = Number(serverRes?.removedServerRows || 0);
+    } catch (err: any) {
+      console.warn('[PeriodPurge] Server cascade purge warning:', err?.message || err);
+    }
+
     const { updatedDb, nextPeriodId, removedCount } = purgePeriodData(db, targetPeriodId);
 
     if (activePeriodId === targetPeriodId && nextPeriodId) {
@@ -2631,8 +2642,9 @@ function ErpApplication({
     setCleanupTargetPeriod(null);
     setCleanupConfirmInput('');
 
+    const totalRemoved = removedCount + serverRemoved;
     feedback.success(
-      `دوره مالی «${pName}» و ${toPersianDigits(removedCount)} رکورد اختصاصی آن بدون تاثیر بر سایر دوره‌ها حذف شد.`
+      `دوره مالی «${pName}» و تمامی ${toPersianDigits(totalRemoved)} رکورد اختصاصی آن (کلاینت و سرور حسابداری/انبار/فروش) بدون تاثیر بر سایر دوره‌ها حذف شد.`
     );
   };
 
@@ -3355,6 +3367,7 @@ function ErpApplication({
         {/* RIGHT FLEXIBLE VIEWPORT CONTAINER */}
         <RbacModuleProvider user={currentUser} activeModule={activeTab}>
         <section className={`${mobileHasSelectedForm ? 'block' : 'hidden lg:block'} lg:col-span-3 space-y-4 lg:space-y-6 min-w-0`}>
+          <OfflineErpQueueBanner />
           <Suspense fallback={<ErpTabFallback />}>
           
           {/* Item Management View */}
@@ -3463,6 +3476,7 @@ function ErpApplication({
           {activeTab === 'accounting' && db && (
             <AccountingManagement
               db={db}
+              onUpdateDb={handleUpdateDatabase}
               currentUser={currentUser}
               activeBranchId={activeBranchId}
               activePeriodId={activePeriodId}

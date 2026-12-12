@@ -37,7 +37,17 @@ export type ErpDocumentType =
   | 'production_order'
   | 'production_receipt'
   | 'stock_count'
-  | 'waste_surplus';
+  | 'waste_surplus'
+  | 'expense_voucher'
+  | 'item_catalog'
+  | 'product_catalog'
+  | 'customer_profile'
+  | 'supplier_profile'
+  | 'customer_order'
+  | 'procurement_order'
+  | 'treasury_receipt'
+  | 'treasury_payment'
+  | 'stock_count_audit';
 
 export const ERP_DOCUMENT_TYPE_LABELS_FA: Record<ErpDocumentType, string> = {
   sale_invoice: 'فاکتور فروش (POS / فروش)',
@@ -48,8 +58,41 @@ export const ERP_DOCUMENT_TYPE_LABELS_FA: Record<ErpDocumentType, string> = {
   journal_voucher: 'سند حسابداری',
   production_order: 'سفارش تولید واقعی',
   production_receipt: 'رسید تولید (محصول نهایی)',
-  stock_count: 'سند انبارگردانی',
+  stock_count: 'سند تعدیل انبارگردانی',
   waste_surplus: 'ضایعات، مازاد و برگشتی',
+  expense_voucher: 'سند هزینه عملیاتی',
+  item_catalog: 'کد کالا و مواد اولیه',
+  product_catalog: 'کد محصولات فروش',
+  customer_profile: 'کد مشتریان',
+  supplier_profile: 'کد تأمین‌کنندگان',
+  customer_order: 'سفارش تولید مشتری',
+  procurement_order: 'سفارش تدارکات و خرید',
+  treasury_receipt: 'سند دریافت خزانه‌داری',
+  treasury_payment: 'سند پرداخت خزانه‌داری',
+  stock_count_audit: 'برگه انبارگردانی دوره‌ای',
+};
+
+export const ERP_DOCUMENT_STORAGE_KIND: Record<ErpDocumentType, 'server' | 'client'> = {
+  sale_invoice: 'server',
+  purchase_invoice: 'server',
+  purchase_receipt: 'server',
+  inventory_issue: 'server',
+  warehouse_transfer: 'server',
+  journal_voucher: 'server',
+  production_order: 'server',
+  production_receipt: 'server',
+  stock_count: 'server',
+  waste_surplus: 'server',
+  expense_voucher: 'server',
+  item_catalog: 'client',
+  product_catalog: 'client',
+  customer_profile: 'client',
+  supplier_profile: 'client',
+  customer_order: 'client',
+  procurement_order: 'client',
+  treasury_receipt: 'client',
+  treasury_payment: 'client',
+  stock_count_audit: 'client',
 };
 
 export const DEFAULT_DOC_SEQUENCE_CONFIGS: Record<
@@ -66,6 +109,16 @@ export const DEFAULT_DOC_SEQUENCE_CONFIGS: Record<
   production_receipt: { prefix: 'PRC', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_period' },
   stock_count: { prefix: 'STK', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_period' },
   waste_surplus: { prefix: 'WSP', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_period' },
+  expense_voucher: { prefix: 'EXP', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_period' },
+  item_catalog: { prefix: 'ITM', separator: '-', padLength: 4, startNumber: 1, scopeMode: 'branch_global' },
+  product_catalog: { prefix: 'PRO', separator: '-', padLength: 4, startNumber: 1, scopeMode: 'branch_global' },
+  customer_profile: { prefix: 'CUS', separator: '-', padLength: 4, startNumber: 1, scopeMode: 'branch_global' },
+  supplier_profile: { prefix: 'SUP', separator: '-', padLength: 4, startNumber: 1, scopeMode: 'branch_global' },
+  customer_order: { prefix: 'ORD', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_period' },
+  procurement_order: { prefix: 'PO', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_period' },
+  treasury_receipt: { prefix: 'RCV', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_period' },
+  treasury_payment: { prefix: 'PAY', separator: '-', padLength: 5, startNumber: 1, scopeMode: 'branch_period' },
+  stock_count_audit: { prefix: 'AUD', separator: '-', padLength: 4, startNumber: 1, scopeMode: 'branch_period' },
 };
 
 export interface ErpDocSequenceConfig {
@@ -81,6 +134,23 @@ export interface ErpDocSequenceConfig {
   nextPreview: string;
   updatedBy: string;
   updatedAt: string;
+}
+
+export interface ErpResequenceSample {
+  id: string;
+  oldNo: string;
+  newNo: string;
+  date?: string;
+}
+
+export interface ErpResequenceResult {
+  docType: ErpDocumentType;
+  dryRun: boolean;
+  affectedCount: number;
+  cascadedRefsCount: number;
+  newLastValue: number;
+  previewSamples: ErpResequenceSample[];
+  cascadedTargets: string[];
 }
 
 function getCurrentJalaliYearEn(): string {
@@ -203,6 +273,7 @@ export interface PurchaseInvoiceLineInput {
   weightKg?: number;
   vatStatus: VatItemStatus;
   specialRatePercent?: number | null;
+  customVatAmountRial?: number | null;
   isCreditableInput?: boolean;
   description?: string;
 }
@@ -328,8 +399,23 @@ export function calculatePurchaseInvoiceLines(params: {
       blockers.push(`${label}: ${vat.blockReason}`);
     }
 
-    const creditableVatRial = vat.isCreditableInput ? vat.vatAmount : 0;
-    const nonCreditableVatRial = vat.isCreditableInput ? 0 : vat.vatAmount;
+    const hasCustomVat =
+      ln.vatStatus !== 'exempt' &&
+      ln.customVatAmountRial !== undefined &&
+      ln.customVatAmountRial !== null &&
+      Number.isFinite(Number(ln.customVatAmountRial)) &&
+      Number(ln.customVatAmountRial) >= 0;
+    const finalVatAmount = hasCustomVat ? roundRial(Number(ln.customVatAmountRial)) : vat.vatAmount;
+    const effectiveVat = hasCustomVat
+      ? {
+          ...vat,
+          vatAmount: finalVatAmount,
+          lineTotalWithTax: vat.netBeforeTax + finalVatAmount,
+        }
+      : vat;
+
+    const creditableVatRial = effectiveVat.isCreditableInput ? effectiveVat.vatAmount : 0;
+    const nonCreditableVatRial = effectiveVat.isCreditableInput ? 0 : effectiveVat.vatAmount;
     const weightKg = Math.max(0, roundQtyPrecision(Number(ln.weightKg || 0), 4));
 
     return {
@@ -340,7 +426,7 @@ export function calculatePurchaseInvoiceLines(params: {
       unitPrice: Math.max(0, unitPrice),
       lineGrossRial,
       cappedDiscount,
-      vat,
+      vat: effectiveVat,
       creditableVatRial,
       nonCreditableVatRial,
       weightKg,

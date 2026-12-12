@@ -77,6 +77,8 @@ export interface Item {
   standardWastePercent?: number; // ضریب پرت استاندارد به درصد (پیش‌فرض 0)
   recipeConsumptionUnit?: ItemRecipeConsumptionUnit; // واحد مصرف در دستور تولید (کیلو، گرم، لیتر، عدد)
   recipeConsumptionFactor?: number; // ضریب مصرف نسبت به واحد سنجش اصلی (پیش‌فرض 1)
+  vatStatus?: 'exempt' | 'taxable' | 'special_rate'; // وضعیت مالیات بر ارزش افزوده پیش‌فرض کالا
+  vatSpecialRatePercent?: number; // درصد مالیات خاص (در صورت انتخاب نرخ خاص)
 }
 
 export interface PurchaseInvoiceItem {
@@ -97,6 +99,7 @@ export interface PurchaseInvoice {
 
 export interface StockCountAudit {
   id: string;
+  auditNo?: string;
   periodId: string;
   title: string;
   date: string; // Jalali
@@ -136,6 +139,7 @@ export interface SupplierBankAccount {
 export interface Supplier {
   id: string;
   periodId: string;
+  code?: string;
   accountingCode?: string; // کد تفصیلی / حسابداری تأمین‌کننده (جهت تطبیق قطعی با حسابداری Saman)
   name: string;
   phone: string;
@@ -983,6 +987,7 @@ export interface ProcurementOrderItem {
 
 export interface ProcurementOrder {
   id: string;
+  orderNo?: string;
   periodId: string;
   title?: string; // عنوان درخواست هفتگی (مثلاً سفارش هفته دوم اردیبهشت)
   requestedBy?: string; // نام پرسنل یا سرپرست درخواست‌کننده
@@ -1297,6 +1302,17 @@ export interface EndOfDaySurplusRecord {
   linkedDailyOrderId?: string;
   linkedDailyOrderNumber?: string;
   linkedDailyOrderLineId?: string;
+  /** دسته مستقل ۵گانه (پیش‌فرض برای مازاد پایان روز: محصول اضافه پایان روز = eod_surplus) */
+  wasteSurplusCategory?: 'eod_surplus' | 'return_to_production' | 'workshop_waste' | 'customer_return_waste' | 'production_shortage';
+  /** نوع تعیین تکلیف ثبت‌شده در دفتر ۵گانه */
+  wasteSurplusDisposition?: 'restock_usable' | 'dispose_waste' | 'shortage_writeoff';
+  /** وضعیت تعیین تکلیف در بخش تفکیکی ۵گانه */
+  dispositionStatus?: 'pending_disposition' | 'disposed';
+  /** شناسه و شماره سند ثبت‌شده در دفتر مازاد و ضایعات ۵گانه */
+  dispositionEntryId?: string;
+  dispositionDocNo?: string;
+  disposedAt?: string;
+  disposedBy?: string;
 }
 
 export interface DibalScaleConfig {

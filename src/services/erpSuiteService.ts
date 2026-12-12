@@ -6,28 +6,35 @@
  */
 
 import { getAuthToken, getSyncBranchId } from './postgresSyncService';
+import {
+  ServerUnavailableError,
+  enqueueOfflineErpOp,
+  isServerUnreachableError,
+} from '../utils/offlineErpQueue';
 import type { InventoryMovementType, WasteSurplusCategory } from '../shared/erpOperations';
-import type {
-  AccInventoryFifoLayer,
-  BulkOperationReport,
-  CounterpartySubledgerAuditReport,
-  DailyWasteSurplusTreeReport,
-  ErpCounterpartyAccountPolicy,
-  ErpDocSequenceConfig,
-  ErpDocumentType,
-  ErpProductionGlBatchRecord,
-  ErpProductionOrderRecord,
-  ErpPurchaseInvoiceRecord,
-  ErpPurchaseReceiptRecord,
-  InventoryGlReconciliationSummary,
-  InventoryKardexRow,
-  ProductionBomLineSnapshot,
-  ProductionOrderStatus,
-  ProductionSuggestionLine,
-  PurchaseAncillaryAllocationBasis,
-  PurchaseAncillaryCostLine,
-  PurchaseInvoiceLineInput,
-  PurchaseWorkflowMode,
+import {
+  calculatePurchaseInvoiceLines,
+  type AccInventoryFifoLayer,
+  type BulkOperationReport,
+  type CounterpartySubledgerAuditReport,
+  type DailyWasteSurplusTreeReport,
+  type ErpCounterpartyAccountPolicy,
+  type ErpDocSequenceConfig,
+  type ErpDocumentType,
+  type ErpProductionGlBatchRecord,
+  type ErpProductionOrderRecord,
+  type ErpPurchaseInvoiceRecord,
+  type ErpPurchaseReceiptRecord,
+  type ErpResequenceResult,
+  type InventoryGlReconciliationSummary,
+  type InventoryKardexRow,
+  type ProductionBomLineSnapshot,
+  type ProductionOrderStatus,
+  type ProductionSuggestionLine,
+  type PurchaseAncillaryAllocationBasis,
+  type PurchaseAncillaryCostLine,
+  type PurchaseInvoiceLineInput,
+  type PurchaseWorkflowMode,
 } from '../shared/erpSuite';
 
 async function suiteFetch<T>(url: string, options?: RequestInit, branchOverride?: string): Promise<T> {
@@ -38,10 +45,18 @@ async function suiteFetch<T>(url: string, options?: RequestInit, branchOverride?
     'x-branch-id': branchId,
   };
   if (token) headers.Authorization = `Bearer ${token}`;
-  const res = await fetch(url, {
-    ...options,
-    headers: { ...headers, ...(options?.headers as Record<string, string> | undefined) },
-  });
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      ...options,
+      headers: { ...headers, ...(options?.headers as Record<string, string> | undefined) },
+    });
+  } catch (err: any) {
+    throw new ServerUnavailableError(err?.message || 'عدم دسترسی به سرور', 0);
+  }
+  if ([502, 503, 504].includes(res.status)) {
+    throw new ServerUnavailableError(`سرور موقتاً در دسترس نیست (${res.status})`, res.status);
+  }
   const data = await res.json().catch(() => ({ ok: false, error: 'پاسخ نامعتبر از سرور' }));
   if (!res.ok || data?.ok === false) {
     throw new Error(data?.error || `خطای سرور (${res.status})`);
@@ -86,6 +101,40 @@ export async function saveDocSequenceConfigApi(
   );
 }
 
+export async function resequenceDocumentsApi(
+  periodId: string,
+  payload: {
+    docType: ErpDocumentType;
+    dryRun?: boolean;
+    prefix?: string;
+    separator?: string;
+    padLength?: number;
+    startNumber?: number;
+  },
+  branchId?: string
+) {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    throw new Error('در حالت آفلاین امکان مرتب‌سازی شماره‌های سرور وجود ندارد. پس از برقراری ارتباط مجدداً تلاش کنید.');
+  }
+  return suiteFetch<{ ok: boolean; result: ErpResequenceResult }>(
+    '/api/erp-suite/doc-sequences/resequence',
+    { method: 'POST', body: JSON.stringify({ ...payload, periodId }) },
+    branchId
+  );
+}
+
+export async function syncClientDocSequenceLastValueApi(
+  periodId: string,
+  payload: { docType: ErpDocumentType; lastValue: number },
+  branchId?: string
+) {
+  return suiteFetch<{ ok: boolean; config: ErpDocSequenceConfig }>(
+    '/api/erp-suite/doc-sequences/sync-last-value',
+    { method: 'POST', body: JSON.stringify({ ...payload, periodId }) },
+    branchId
+  );
+}
+
 // 2. Purchase Invoices & Physical Receipts
 export async function fetchErpPurchaseInvoices(
   periodId: string,
@@ -123,16 +172,85 @@ export async function createErpPurchaseInvoiceApi(
   },
   branchId?: string
 ) {
-  return suiteFetch<{
-    ok: boolean;
-    invoice: ErpPurchaseInvoiceRecord;
-    receipt?: ErpPurchaseReceiptRecord | null;
-    alreadyExisted: boolean;
-  }>(
-    '/api/erp-suite/purchases',
-    { method: 'POST', body: JSON.stringify({ ...payload, periodId }) },
-    branchId
-  );
+  const body = { ...payload, periodId };
+  try {
+    return await suiteFetch<{
+      ok: boolean;
+      invoice: ErpPurchaseInvoiceRecord;
+      receipt?: ErpPurchaseReceiptRecord | null;
+      alreadyExisted: boolean;
+      queuedOffline?: boolean;
+    }>(
+      '/api/erp-suite/purchases',
+      { method: 'POST', body: JSON.stringify(body) },
+      branchId
+    );
+  } catch (err) {
+    if (!isServerUnreachableError(err)) throw err;
+    const op = await enqueueOfflineErpOp({
+      endpoint: '/api/erp-suite/purchases',
+      method: 'POST',
+      body,
+      branchId,
+      periodId,
+      docTypeLabel: `فاکتور خرید (${payload.supplierName || 'تأمین‌کننده'})`,
+      tempPrefix: 'PI',
+      idempotencyKey: payload.sourceKey,
+    });
+    const calc = calculatePurchaseInvoiceLines({
+      lines: payload.lines || [],
+      ancillaryCosts: payload.ancillaryCosts || [],
+      ancillaryAllocationBasis: payload.ancillaryAllocationBasis || 'amount',
+      periodVatApproved: true,
+      periodVatRatePercent: 10,
+      hasPurchaseVatAccount: true,
+    });
+    const nowIso = new Date().toISOString();
+    const synthetic: ErpPurchaseInvoiceRecord = {
+      id: op.id,
+      docNo: op.tempDocNo,
+      vendorInvoiceNo: payload.vendorInvoiceNo || null,
+      branchId: op.branchId,
+      periodId,
+      effectiveDate: payload.effectiveDate,
+      supplierId: payload.supplierId || null,
+      supplierName: payload.supplierName,
+      supplierSubledgerId: null,
+      warehouseId: payload.warehouseId || '0',
+      warehouseName: payload.warehouseName || 'انبار عمومی',
+      workflowMode: payload.workflowMode || 'combined',
+      status: 'draft',
+      receiptStatus: 'pending',
+      description: `${payload.description || ''} [در صف همگام‌سازی آفلاین]`.trim(),
+      autoSummary: payload.autoSummary || calc.autoSummary,
+      lines: calc.lines,
+      ancillaryCosts: payload.ancillaryCosts || [],
+      ancillaryAllocationBasis: payload.ancillaryAllocationBasis || 'amount',
+      grossTotalRial: calc.grossTotalRial,
+      discountTotalRial: calc.discountTotalRial,
+      taxableTotalRial: calc.taxableTotalRial,
+      exemptTotalRial: calc.exemptTotalRial,
+      creditableVatRial: calc.creditableVatRial,
+      nonCreditableVatRial: calc.nonCreditableVatRial,
+      ancillaryTotalRial: calc.ancillaryTotalRial,
+      netPayableRial: calc.netPayableRial,
+      inventoryCostTotalRial: calc.inventoryCostTotalRial,
+      updateCatalogPrice: Boolean(payload.updateCatalogPrice),
+      journalVoucherId: null,
+      journalVoucherNo: null,
+      reversalVoucherId: null,
+      reversalVoucherNo: null,
+      reversalReason: null,
+      reversedBy: null,
+      reversedAt: null,
+      sourceKey: op.idempotencyKey,
+      legacyPurchaseId: payload.legacyPurchaseId || null,
+      createdBy: 'offline',
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    return { ok: true, invoice: synthetic, receipt: null, alreadyExisted: false, queuedOffline: true };
+  }
 }
 
 export async function deleteDraftPurchaseInvoiceApi(periodId: string, id: string, branchId?: string) {
@@ -150,6 +268,9 @@ export async function reversePurchaseInvoiceApi(
   reversalDate?: string,
   branchId?: string
 ) {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    throw new Error('در حالت آفلاین امکان برگشت یا ابطال سند قطعی وجود ندارد. پس از برقراری ارتباط اقدام کنید.');
+  }
   return suiteFetch<{ ok: boolean; invoice: ErpPurchaseInvoiceRecord }>(
     `/api/erp-suite/purchases/${encodeURIComponent(id)}/reverse`,
     { method: 'POST', body: JSON.stringify({ periodId, reason, reversalDate }) },
@@ -191,11 +312,73 @@ export async function recordErpPurchaseReceiptApi(
   },
   branchId?: string
 ) {
-  return suiteFetch<{ ok: boolean; receipt: ErpPurchaseReceiptRecord; alreadyExisted: boolean }>(
-    '/api/erp-suite/purchase-receipts',
-    { method: 'POST', body: JSON.stringify({ ...payload, periodId }) },
-    branchId
-  );
+  const body = { ...payload, periodId };
+  try {
+    return await suiteFetch<{ ok: boolean; receipt: ErpPurchaseReceiptRecord; alreadyExisted: boolean; queuedOffline?: boolean }>(
+      '/api/erp-suite/purchase-receipts',
+      { method: 'POST', body: JSON.stringify(body) },
+      branchId
+    );
+  } catch (err) {
+    if (!isServerUnreachableError(err)) throw err;
+    const op = await enqueueOfflineErpOp({
+      endpoint: '/api/erp-suite/purchase-receipts',
+      method: 'POST',
+      body,
+      branchId,
+      periodId,
+      docTypeLabel: `رسید خرید انبار (${payload.supplierName || 'تأمین‌کننده'})`,
+      tempPrefix: 'GRN',
+    });
+    const nowIso = new Date().toISOString();
+    const mappedLines = (payload.lines || []).map((l, idx) => {
+      const cf = Math.max(0.0001, Number(l.conversionFactor || 1));
+      const baseQty = Number(l.enteredQty || 0) * cf;
+      return {
+        lineId: `${op.id}-l${idx}`,
+        invoiceLineId: l.invoiceLineId || null,
+        itemKind: l.itemKind || 'item',
+        itemId: l.itemId,
+        itemCode: l.itemCode || '',
+        itemName: l.itemName,
+        enteredUnit: l.enteredUnit,
+        enteredQty: l.enteredQty,
+        conversionFactor: cf,
+        baseUnit: l.baseUnit,
+        baseQty,
+        unitCostRial: l.unitCostRial,
+        totalCostRial: Math.round(baseQty * Number(l.unitCostRial || 0)),
+        movementId: null,
+        note: l.note || '',
+      };
+    });
+    const synthetic: ErpPurchaseReceiptRecord = {
+      id: op.id,
+      receiptNo: op.tempDocNo,
+      branchId: op.branchId,
+      periodId,
+      purchaseInvoiceId: payload.purchaseInvoiceId || null,
+      purchaseInvoiceNo: null,
+      effectiveDate: payload.effectiveDate,
+      supplierId: payload.supplierId || null,
+      supplierName: payload.supplierName,
+      warehouseId: payload.warehouseId || '0',
+      warehouseName: payload.warehouseName || 'انبار عمومی',
+      status: 'posted',
+      description: `${payload.description || ''} [در صف همگام‌سازی آفلاین]`.trim(),
+      lines: mappedLines,
+      totalInventoryCostRial: mappedLines.reduce((s, l) => s + l.totalCostRial, 0),
+      movementIds: [],
+      journalVoucherId: null,
+      journalVoucherNo: null,
+      reversalVoucherId: null,
+      reversalVoucherNo: null,
+      sourceKey: op.idempotencyKey,
+      createdBy: 'offline',
+      createdAt: nowIso,
+    };
+    return { ok: true, receipt: synthetic, alreadyExisted: false, queuedOffline: true };
+  }
 }
 
 // 3. Kardex, FIFO Layers, Stock Count & Bulk Ops
@@ -275,17 +458,41 @@ export async function postUnitStockCountApi(
   },
   branchId?: string
 ) {
-  return suiteFetch<{
-    ok: boolean;
-    systemQty: number;
-    countedBaseQty: number;
-    varianceQty: number;
-    movement: any;
-  }>(
-    '/api/erp-suite/inventory/stock-count-unit',
-    { method: 'POST', body: JSON.stringify({ ...payload, periodId }) },
-    branchId
-  );
+  const body = { ...payload, periodId };
+  try {
+    return await suiteFetch<{
+      ok: boolean;
+      systemQty: number;
+      countedBaseQty: number;
+      varianceQty: number;
+      movement: any;
+      queuedOffline?: boolean;
+    }>(
+      '/api/erp-suite/inventory/stock-count-unit',
+      { method: 'POST', body: JSON.stringify(body) },
+      branchId
+    );
+  } catch (err) {
+    if (!isServerUnreachableError(err)) throw err;
+    const op = await enqueueOfflineErpOp({
+      endpoint: '/api/erp-suite/inventory/stock-count-unit',
+      method: 'POST',
+      body,
+      branchId,
+      periodId,
+      docTypeLabel: `تعدیل انبارگردانی (${payload.itemName})`,
+      tempPrefix: 'STK',
+    });
+    const countedBaseQty = Number(payload.enteredQty || 0) * Number(payload.conversionFactor || 1);
+    return {
+      ok: true,
+      systemQty: 0,
+      countedBaseQty,
+      varianceQty: countedBaseQty,
+      movement: { id: op.id, movementNo: op.tempDocNo, queuedOffline: true },
+      queuedOffline: true,
+    };
+  }
 }
 
 export async function bulkInventoryMovementsApi(
@@ -647,6 +854,15 @@ export async function fetchDailyWasteSurplusTree(
   return suiteFetch<{ ok: boolean; report: DailyWasteSurplusTreeReport }>(
     `/api/erp-suite/waste-surplus/daily-tree${qs({ periodId, ...filters })}`,
     undefined,
+    branchId
+  );
+}
+
+// 7. Full Fiscal Period Cascade Purge (Server PostgreSQL + Local Stores)
+export async function purgeServerPeriodDataApi(periodId: string, branchId?: string) {
+  return suiteFetch<{ ok: boolean; removedServerRows: number; affectedTables: string[] }>(
+    `/api/erp-suite/periods/${encodeURIComponent(periodId)}/purge`,
+    { method: 'DELETE' },
     branchId
   );
 }

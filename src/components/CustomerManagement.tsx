@@ -27,6 +27,7 @@ import { useErpFeedback } from './ui/ToastContext';
 import { ensureCounterpartySubledgerApi } from '../services/erpSuiteService';
 import { fetchSubledgers } from '../services/accountingService';
 import type { AccSubledger } from '../shared/accounting';
+import { checkCustomerCategoryUsage, checkCustomerUsage } from '../utils/entityUsageGuard';
 
 interface CustomerManagementProps {
   db: AppDatabase;
@@ -814,6 +815,11 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
 
   // Delete Customer
   const handleDeleteCustomer = (cust: Customer) => {
+    const usage = checkCustomerUsage(db, cust.id, activePeriodId);
+    if (usage.inUse) {
+      toast(usage.message, 'error');
+      return;
+    }
     askConfirm(
       'حذف پرونده مشتری',
       `آیا از حذف اطلاعات مشتری "${cust.name}" با کد شناسایی "${cust.code}" اطمینان کامل دارید؟`,
@@ -823,7 +829,7 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
           ...db,
           customers: updated
         });
-        alert(`پرونده مشتری "${cust.name}" با موفقیت حذف گردید.`);
+        toast(`پرونده مشتری «${cust.name}» با موفقیت حذف گردید.`, 'info');
         if (viewingCustomer?.id === cust.id) setViewingCustomer(null);
       }
     );
@@ -902,9 +908,9 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
   };
 
   const handleDeleteCategory = (cat: CustomerCategory) => {
-    const linkedCount = customers.filter(c => c.categoryId === cat.id).length;
-    if (linkedCount > 0) {
-      toast(`امکان حذف این گروه وجود ندارد زیرا ${toPersianDigits(linkedCount)} مشتری در این گروه عضو هستند.`, 'error');
+    const usage = checkCustomerCategoryUsage(db, cat.id, activePeriodId);
+    if (usage.inUse) {
+      toast(usage.message, 'error');
       return;
     }
 

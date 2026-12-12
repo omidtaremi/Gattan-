@@ -6,6 +6,11 @@
  */
 
 import { getAuthToken, getSyncBranchId } from './postgresSyncService';
+import {
+  ServerUnavailableError,
+  enqueueOfflineErpOp,
+  isServerUnreachableError,
+} from '../utils/offlineErpQueue';
 import type {
   AccInventoryMovement,
   AccInventorySettings,
@@ -37,10 +42,18 @@ async function opsFetch<T>(url: string, options?: RequestInit, branchOverride?: 
     'x-branch-id': branchId,
   };
   if (token) headers.Authorization = `Bearer ${token}`;
-  const res = await fetch(url, {
-    ...options,
-    headers: { ...headers, ...(options?.headers as Record<string, string> | undefined) },
-  });
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      ...options,
+      headers: { ...headers, ...(options?.headers as Record<string, string> | undefined) },
+    });
+  } catch (err: any) {
+    throw new ServerUnavailableError(err?.message || 'عدم دسترسی به سرور', 0);
+  }
+  if ([502, 503, 504].includes(res.status)) {
+    throw new ServerUnavailableError(`سرور موقتاً در دسترس نیست (${res.status})`, res.status);
+  }
   const data = await res.json().catch(() => ({ ok: false, error: 'پاسخ نامعتبر از سرور' }));
   if (!res.ok || data?.ok === false) {
     throw new Error(data?.error || `خطای سرور (${res.status})`);
@@ -372,19 +385,122 @@ export const fetchInventoryBalances = (
     branchId
   );
 
-export const postInventoryMovementApi = (periodId: string, payload: Record<string, unknown>, branchId?: string) =>
-  opsFetch<{ ok: true; movement: AccInventoryMovement; alreadyExisted: boolean }>(
-    `/api/erp-ops/inventory/movements`,
-    { method: 'POST', body: JSON.stringify({ periodId, ...payload }) },
-    branchId
-  );
+export const postInventoryMovementApi = async (periodId: string, payload: Record<string, unknown>, branchId?: string) => {
+  const body = { periodId, ...payload };
+  try {
+    return await opsFetch<{ ok: true; movement: AccInventoryMovement; alreadyExisted: boolean; queuedOffline?: boolean }>(
+      `/api/erp-ops/inventory/movements`,
+      { method: 'POST', body: JSON.stringify(body) },
+      branchId
+    );
+  } catch (err) {
+    if (!isServerUnreachableError(err)) throw err;
+    const op = await enqueueOfflineErpOp({
+      endpoint: '/api/erp-ops/inventory/movements',
+      method: 'POST',
+      body,
+      branchId,
+      periodId,
+      docTypeLabel: `گردش انبار (${String(payload.itemName || 'کالا')})`,
+      tempPrefix: 'MOV',
+    });
+    return {
+      ok: true as const,
+      movement: {
+        id: op.id,
+        movementNo: op.tempDocNo,
+        branchId: op.branchId,
+        periodId,
+        movementType: (payload.movementType as InventoryMovementType) || 'manual_receipt',
+        itemKind: (payload.itemKind as 'item' | 'product') || 'item',
+        itemId: String(payload.itemId || ''),
+        itemCode: String(payload.itemCode || ''),
+        itemName: String(payload.itemName || ''),
+        warehouseId: String(payload.warehouseId || '0'),
+        warehouseName: String(payload.warehouseName || 'انبار عمومی'),
+        effectiveDate: String(payload.effectiveDate || ''),
+        qtyDelta: Number(payload.qtyDelta || 0),
+        unit: String(payload.unit || ''),
+        conversionFactor: 1,
+        status: 'posted',
+        unitCostRial: Number(payload.unitCostRial || 0),
+        totalCostRial: Math.round(Math.abs(Number(payload.qtyDelta || 0)) * Number(payload.unitCostRial || 0)),
+        valuationMethod: 'weighted_avg',
+        runningQtyAfter: 0,
+        runningAvgCostAfter: Number(payload.unitCostRial || 0),
+        isNegativeOverride: false,
+        sourceType: 'offline_queue',
+        sourceId: op.id,
+        sourceKey: op.idempotencyKey,
+        journalVoucherId: null,
+        journalVoucherNo: null,
+        reason: `${String(payload.reason || '')} [در صف آفلاین]`.trim(),
+        createdBy: 'offline',
+        approvedBy: null,
+        createdAt: op.createdAt,
+      } as unknown as AccInventoryMovement,
+      alreadyExisted: false,
+      queuedOffline: true,
+    };
+  }
+};
 
-export const postWarehouseTransferApi = (periodId: string, payload: Record<string, unknown>, branchId?: string) =>
-  opsFetch<{ ok: true; outMovement: AccInventoryMovement; inMovement: AccInventoryMovement }>(
-    `/api/erp-ops/inventory/transfer`,
-    { method: 'POST', body: JSON.stringify({ periodId, ...payload }) },
-    branchId
-  );
+export const postWarehouseTransferApi = async (periodId: string, payload: Record<string, unknown>, branchId?: string) => {
+  const body = { periodId, ...payload };
+  try {
+    return await opsFetch<{ ok: true; outMovement: AccInventoryMovement; inMovement: AccInventoryMovement; queuedOffline?: boolean }>(
+      `/api/erp-ops/inventory/transfer`,
+      { method: 'POST', body: JSON.stringify(body) },
+      branchId
+    );
+  } catch (err) {
+    if (!isServerUnreachableError(err)) throw err;
+    const op = await enqueueOfflineErpOp({
+      endpoint: '/api/erp-ops/inventory/transfer',
+      method: 'POST',
+      body,
+      branchId,
+      periodId,
+      docTypeLabel: `انتقال بین انبار (${String(payload.itemName || 'کالا')})`,
+      tempPrefix: 'TRF',
+    });
+    const baseMov = {
+      id: op.id,
+      movementNo: op.tempDocNo,
+      branchId: op.branchId,
+      periodId,
+      itemKind: (payload.itemKind as 'item' | 'product') || 'item',
+      itemId: String(payload.itemId || ''),
+      itemCode: String(payload.itemCode || ''),
+      itemName: String(payload.itemName || ''),
+      effectiveDate: String(payload.effectiveDate || ''),
+      unit: String(payload.unit || ''),
+      conversionFactor: 1,
+      status: 'posted',
+      unitCostRial: Number(payload.unitCostRial || 0),
+      totalCostRial: 0,
+      valuationMethod: 'weighted_avg' as const,
+      runningQtyAfter: 0,
+      runningAvgCostAfter: 0,
+      isNegativeOverride: false,
+      sourceType: 'offline_queue',
+      sourceId: op.id,
+      sourceKey: op.idempotencyKey,
+      journalVoucherId: null,
+      journalVoucherNo: null,
+      reason: `${String(payload.reason || '')} [در صف آفلاین]`.trim(),
+      createdBy: 'offline',
+      approvedBy: null,
+      createdAt: op.createdAt,
+    };
+    return {
+      ok: true as const,
+      outMovement: { ...baseMov, movementType: 'transfer_out', warehouseId: String(payload.fromWarehouseId || '0'), warehouseName: String(payload.fromWarehouseName || ''), qtyDelta: -Math.abs(Number(payload.qty || 0)) } as unknown as AccInventoryMovement,
+      inMovement: { ...baseMov, id: `${op.id}-in`, movementType: 'transfer_in', warehouseId: String(payload.toWarehouseId || '0'), warehouseName: String(payload.toWarehouseName || ''), qtyDelta: Math.abs(Number(payload.qty || 0)) } as unknown as AccInventoryMovement,
+      queuedOffline: true,
+    };
+  }
+};
 
 export const postStockCountAdjustApi = (periodId: string, payload: Record<string, unknown>, branchId?: string) =>
   opsFetch<{ ok: true; movement: AccInventoryMovement | null; deltaQty: number; alreadyExisted: boolean }>(
@@ -405,12 +521,63 @@ export const fetchWasteSurplusData = (
     branchId
   );
 
-export const createWasteSurplusApi = (periodId: string, payload: Record<string, unknown>, branchId?: string) =>
-  opsFetch<{ ok: true; entry: AccWasteSurplusEntry; alreadyExisted: boolean }>(
-    `/api/erp-ops/waste-surplus`,
-    { method: 'POST', body: JSON.stringify({ periodId, ...payload }) },
-    branchId
-  );
+export const createWasteSurplusApi = async (periodId: string, payload: Record<string, unknown>, branchId?: string) => {
+  const body = { periodId, ...payload };
+  try {
+    return await opsFetch<{ ok: true; entry: AccWasteSurplusEntry; alreadyExisted: boolean; queuedOffline?: boolean }>(
+      `/api/erp-ops/waste-surplus`,
+      { method: 'POST', body: JSON.stringify(body) },
+      branchId
+    );
+  } catch (err) {
+    if (!isServerUnreachableError(err)) throw err;
+    const op = await enqueueOfflineErpOp({
+      endpoint: '/api/erp-ops/waste-surplus',
+      method: 'POST',
+      body,
+      branchId,
+      periodId,
+      docTypeLabel: `ضایعات/مازاد (${String(payload.itemName || 'کالا')})`,
+      tempPrefix: 'WSP',
+    });
+    return {
+      ok: true as const,
+      entry: {
+        id: op.id,
+        docNo: op.tempDocNo,
+        branchId: op.branchId,
+        periodId,
+        category: (payload.category as WasteSurplusCategory) || 'normal_waste',
+        disposition: (payload.disposition as any) || 'discarded',
+        itemKind: (payload.itemKind as 'item' | 'product') || 'product',
+        itemId: String(payload.itemId || ''),
+        itemCode: String(payload.itemCode || ''),
+        itemName: String(payload.itemName || ''),
+        warehouseId: String(payload.warehouseId || '0'),
+        effectiveDate: String(payload.effectiveDate || ''),
+        qty: Number(payload.qty || 0),
+        unit: String(payload.unit || ''),
+        unitCostRial: Number(payload.unitCostRial || 0),
+        totalValueRial: Math.round(Number(payload.qty || 0) * Number(payload.unitCostRial || 0)),
+        valuationMethod: 'weighted_avg',
+        expectedRecoveryRial: Number(payload.expectedRecoveryRial || 0),
+        netLossRial: Math.round(Number(payload.qty || 0) * Number(payload.unitCostRial || 0)),
+        reason: `${String(payload.reasonText || payload.reason || '')} [در صف آفلاین]`.trim(),
+        sourceKey: op.idempotencyKey,
+        status: 'draft',
+        inventoryMovementId: null,
+        journalVoucherId: null,
+        journalVoucherNo: null,
+        recordedBy: 'offline',
+        approvedBy: null,
+        approvedAt: null,
+        createdAt: op.createdAt,
+      } as unknown as AccWasteSurplusEntry,
+      alreadyExisted: false,
+      queuedOffline: true,
+    };
+  }
+};
 
 export const approveWasteSurplusApi = (periodId: string, entryId: string, branchId?: string) =>
   opsFetch<{ ok: true; entry: AccWasteSurplusEntry }>(
@@ -489,12 +656,52 @@ export const suspendPosInvoiceApi = (periodId: string, payload: Record<string, u
     branchId
   );
 
-export const finalizePosInvoiceApi = (periodId: string, payload: Record<string, unknown>, branchId?: string) =>
-  opsFetch<{ ok: true; invoice: PosInvoiceRecord; alreadyExisted: boolean }>(
-    `/api/erp-ops/pos/invoices/finalize`,
-    { method: 'POST', body: JSON.stringify({ periodId, ...payload }) },
-    branchId
-  );
+export const finalizePosInvoiceApi = async (periodId: string, payload: Record<string, unknown>, branchId?: string) => {
+  const body = { periodId, ...payload };
+  try {
+    return await opsFetch<{ ok: true; invoice: PosInvoiceRecord; alreadyExisted: boolean; queuedOffline?: boolean }>(
+      `/api/erp-ops/pos/invoices/finalize`,
+      { method: 'POST', body: JSON.stringify(body) },
+      branchId
+    );
+  } catch (err) {
+    if (!isServerUnreachableError(err)) throw err;
+    const op = await enqueueOfflineErpOp({
+      endpoint: '/api/erp-ops/pos/invoices/finalize',
+      method: 'POST',
+      body,
+      branchId,
+      periodId,
+      docTypeLabel: `فاکتور فروش سریع POS (${String(payload.customerName || 'مشتری حضوری')})`,
+      tempPrefix: 'POS',
+    });
+    const rawLines = Array.isArray(payload.lines) ? (payload.lines as any[]) : [];
+    const gross = rawLines.reduce((s, l) => s + Number(l.qty || 0) * Number(l.unitPriceRial || 0), 0);
+    const synthetic = {
+      id: op.id,
+      invoiceNo: op.tempDocNo,
+      branchId: op.branchId,
+      periodId,
+      shiftId: String(payload.shiftId || ''),
+      invoiceDate: String(payload.invoiceDate || ''),
+      status: 'finalized',
+      customerId: (payload.customerId as string | null) || null,
+      customerName: String(payload.customerName || 'مشتری حضوری'),
+      lines: rawLines,
+      payments: Array.isArray(payload.payments) ? payload.payments : [],
+      grossTotalRial: Math.round(gross),
+      discountTotalRial: Number(payload.invoiceDiscountRial || 0),
+      vatTotalRial: 0,
+      netTotalRial: Math.max(0, Math.round(gross - Number(payload.invoiceDiscountRial || 0))),
+      paidTotalRial: Math.max(0, Math.round(gross - Number(payload.invoiceDiscountRial || 0))),
+      changeDueRial: 0,
+      notes: `${String(payload.notes || '')} [ثبت آفلاین — در انتظار دریافت شماره رسمی]`.trim(),
+      createdBy: 'offline',
+      createdAt: op.createdAt,
+    } as unknown as PosInvoiceRecord;
+    return { ok: true as const, invoice: synthetic, alreadyExisted: false, queuedOffline: true };
+  }
+};
 
 export const reversePosInvoiceApi = (
   periodId: string,

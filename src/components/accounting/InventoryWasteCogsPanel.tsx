@@ -85,7 +85,15 @@ interface Props {
   onChanged?: () => void;
 }
 
-type SubTab = 'balances' | 'inbound' | 'outbound' | 'movements' | 'fifo_layers' | 'waste' | 'settings';
+type SubTab =
+  | 'balances'
+  | 'inbound'
+  | 'outbound'
+  | 'transfer'
+  | 'discrepancy'
+  | 'movements'
+  | 'fifo_layers'
+  | 'settings';
 
 export const InventoryWasteCogsPanel: React.FC<Props> = ({
   db,
@@ -126,15 +134,8 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
   const [fifoRecalcItemId, setFifoRecalcItemId] = useState('');
   const [fifoRecalcReason, setFifoRecalcReason] = useState('');
 
-  // Waste / Surplus + Daily Expandable Tree (Phase 7)
-  const [wasteEntries, setWasteEntries] = useState<AccWasteSurplusEntry[]>([]);
+  // Waste / Surplus financial KPI summary (full 5-category module moved to Production Planning)
   const [wasteRecon, setWasteRecon] = useState<any>(null);
-  const [dailyTree, setDailyTree] = useState<DailyWasteSurplusDayRow[]>([]);
-  const [expandedDays, setExpandedDays] = useState<Set<string>>(new Set());
-  const [treeDateFrom, setTreeDateFrom] = useState('');
-  const [treeDateTo, setTreeDateTo] = useState('');
-  const [treeCategoryFilter, setTreeCategoryFilter] = useState('');
-  const [treeOnlyApproved, setTreeOnlyApproved] = useState(false);
 
   // New movement form + table-first toggle for inbound/outbound tabs
   const [showInOutForm, setShowInOutForm] = useState(false);
@@ -149,6 +150,10 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
   const [movReason, setMovReason] = useState('');
   const [movPostGl, setMovPostGl] = useState(true);
 
+  // Selected stock count audit for discrepancy reconciliation tab
+  const [selectedAuditId, setSelectedAuditId] = useState('');
+  const [auditAdjustDate, setAuditAdjustDate] = useState(getTodayJalali());
+
   // Unit-aware Stock Count adjustment form (Phase 3)
   const [scItemId, setScItemId] = useState('');
   const [scSystemQty, setScSystemQty] = useState('0');
@@ -159,15 +164,6 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
   const [scReason, setScReason] = useState('');
 
   // Waste / Surplus form
-  const [wsCategory, setWsCategory] = useState<WasteSurplusCategory>('workshop_waste');
-  const [wsDisposition, setWsDisposition] = useState<'restock_usable' | 'dispose_waste' | 'shortage_writeoff'>('dispose_waste');
-  const [wsItemId, setWsItemId] = useState('');
-  const [wsQty, setWsQty] = useState('1');
-  const [wsUnitCost, setWsUnitCost] = useState('0');
-  const [wsDate, setWsDate] = useState(getTodayJalali());
-  const [wsDept, setWsDept] = useState('');
-  const [wsReason, setWsReason] = useState('');
-
   const postableAccounts = accounts.filter((a) => a.isActive && a.isPostable);
   const warehouses = useMemo(() => {
     const periodWh = (db.warehouses || []).filter((w) => !w.periodId || w.periodId === activePeriodId);
@@ -177,7 +173,7 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
-      const [setRes, balRes, kardexRes, wsRes, treeRes, fifoRes] = await Promise.all([
+      const [setRes, balRes, kardexRes, wsRes, fifoRes] = await Promise.all([
         fetchInventorySettings(activePeriodId, activeBranchId),
         fetchInventoryBalances(activePeriodId, activeBranchId),
         fetchInventoryKardex(
@@ -192,16 +188,6 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
           activeBranchId
         ),
         fetchWasteSurplusData(activePeriodId, activeBranchId),
-        fetchDailyWasteSurplusTree(
-          activePeriodId,
-          {
-            dateFrom: treeDateFrom || undefined,
-            dateTo: treeDateTo || undefined,
-            category: (treeCategoryFilter || undefined) as WasteSurplusCategory | undefined,
-            status: treeOnlyApproved ? 'approved' : undefined,
-          },
-          activeBranchId
-        ),
         fetchFifoLayers(activePeriodId, { onlyOpen: !fifoShowExhausted }, activeBranchId),
       ]);
       setInvSettings(setRes.settings);
@@ -209,12 +195,10 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
       setTotalInvValue(balRes.totalInventoryValueRial);
       setNegativeCount(balRes.negativeCount);
       setKardexRows(kardexRes.rows || []);
-      setWasteEntries(wsRes.entries);
       setWasteRecon(wsRes.reconciliation);
-      setDailyTree(treeRes.report?.days || []);
       setFifoLayers(fifoRes.layers || []);
     } catch (err: any) {
-      feedback.error(err?.message || 'خطا در بارگذاری دفترکل یکپارچه انبار و ضایعات');
+      feedback.error(err?.message || 'خطا در بارگذاری دفترکل یکپارچه انبار');
     } finally {
       setLoading(false);
     }
@@ -228,10 +212,6 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
     kardexDocSearch,
     kardexTypeFilter,
     kardexWhFilter,
-    treeCategoryFilter,
-    treeDateFrom,
-    treeDateTo,
-    treeOnlyApproved,
   ]);
 
   useEffect(() => {
@@ -380,6 +360,181 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
     }
   };
 
+  const periodAudits = useMemo(
+    () =>
+      (db.stockCountAudits || [])
+        .filter((a) => !a.periodId || a.periodId === activePeriodId)
+        .slice()
+        .reverse(),
+    [db.stockCountAudits, activePeriodId]
+  );
+
+  const activeAudit = useMemo(
+    () => periodAudits.find((a) => a.id === selectedAuditId) || periodAudits[0] || null,
+    [periodAudits, selectedAuditId]
+  );
+
+  const auditDiscrepancyRows = useMemo(() => {
+    if (!activeAudit) return [];
+    const counts = (db.stockCounts || []).filter(
+      (c) => c.auditId === activeAudit.id && (!c.periodId || c.periodId === activePeriodId)
+    );
+    const itemsById = new Map((db.items || []).map((i) => [i.id, i]));
+    const grouped = new Map<
+      string,
+      {
+        itemId: string;
+        itemCode: string;
+        itemName: string;
+        unit: string;
+        warehouseId: string;
+        warehouseName: string;
+        countedQty: number;
+        systemQty: number;
+        diffQty: number;
+        unitCostRial: number;
+        diffValueRial: number;
+      }
+    >();
+
+    for (const c of counts) {
+      const it: any = itemsById.get(c.itemId);
+      if (!it) continue;
+      const whNameRaw = String(c.warehouse || it.warehouse || '').trim();
+      const matchedWh = warehouses.find(
+        (w) => w.id === whNameRaw || w.code === whNameRaw || w.name === whNameRaw
+      );
+      const warehouseId = matchedWh?.id || GENERAL_WAREHOUSE_ID;
+      const warehouseName = matchedWh?.name || 'انبار عمومی';
+      const key = `${it.id}::${warehouseId}`;
+      const prev = grouped.get(key);
+      const addedCount = Number(c.totalCalculatedQty || 0);
+      if (prev) {
+        prev.countedQty = Number((prev.countedQty + addedCount).toFixed(4));
+      } else {
+        const bal = balances.find(
+          (b) => b.itemId === it.id && (b.warehouseId === warehouseId || (!matchedWh && b.warehouseId === GENERAL_WAREHOUSE_ID))
+        );
+        const sysQty = Number(bal?.endingQty || 0);
+        const unitCost = Number(bal?.weightedAvgUnitCostRial || it.price || 0);
+        grouped.set(key, {
+          itemId: it.id,
+          itemCode: it.code || it.id,
+          itemName: it.name,
+          unit: it.unit || 'کیلوگرم',
+          warehouseId,
+          warehouseName,
+          countedQty: Number(addedCount.toFixed(4)),
+          systemQty: Number(sysQty.toFixed(4)),
+          diffQty: 0,
+          unitCostRial: Math.round(unitCost),
+          diffValueRial: 0,
+        });
+      }
+    }
+
+    return Array.from(grouped.values()).map((row) => {
+      const diff = Number((row.countedQty - row.systemQty).toFixed(4));
+      return {
+        ...row,
+        diffQty: diff,
+        diffValueRial: Math.round(diff * row.unitCostRial),
+      };
+    });
+  }, [activeAudit, db.stockCounts, db.items, activePeriodId, warehouses, balances]);
+
+  const handlePostAuditDiscrepancyRow = async (row: (typeof auditDiscrepancyRows)[number]) => {
+    if (!activeAudit) return;
+    if (Math.abs(row.diffQty) < 0.0001) {
+      feedback.info(`برای کالای «${row.itemName}» مغایرتی وجود ندارد.`);
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await postUnitStockCountApi(
+        activePeriodId,
+        {
+          itemKind: 'item',
+          itemId: row.itemId,
+          itemCode: row.itemCode,
+          itemName: row.itemName,
+          warehouseId: row.warehouseId,
+          warehouseName: row.warehouseName,
+          enteredQty: row.countedQty,
+          enteredUnit: row.unit,
+          conversionFactor: 1,
+          baseUnit: row.unit,
+          unitCostRial: row.unitCostRial,
+          effectiveDate: auditAdjustDate || activeAudit.date || getTodayJalali(),
+          reason: `تعدیل مغایرت انبارگردانی «${activeAudit.title}»`,
+          postToGl: canApprove,
+        },
+        activeBranchId
+      );
+      if (res.movement) {
+        feedback.success(
+          `سند مغایرت «${row.itemName}» ثبت شد (${res.movement.journalVoucherNo || res.movement.movementNo}).`
+        );
+      } else {
+        feedback.info('اختلافی برای ثبت وجود نداشت.');
+      }
+      await loadData();
+      onChanged?.();
+    } catch (err: any) {
+      feedback.error(err?.message || 'خطا در صدور سند مغایرت انبارگردانی');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handlePostAllAuditDiscrepancies = async () => {
+    if (!activeAudit) return;
+    const targets = auditDiscrepancyRows.filter((r) => Math.abs(r.diffQty) >= 0.0001);
+    if (targets.length === 0) {
+      feedback.info('تمامی اقلام این انبارگردانی با موجودی سیستم منطبق هستند.');
+      return;
+    }
+    setBusy(true);
+    let okCount = 0;
+    let failCount = 0;
+    try {
+      for (const row of targets) {
+        try {
+          const res = await postUnitStockCountApi(
+            activePeriodId,
+            {
+              itemKind: 'item',
+              itemId: row.itemId,
+              itemCode: row.itemCode,
+              itemName: row.itemName,
+              warehouseId: row.warehouseId,
+              warehouseName: row.warehouseName,
+              enteredQty: row.countedQty,
+              enteredUnit: row.unit,
+              conversionFactor: 1,
+              baseUnit: row.unit,
+              unitCostRial: row.unitCostRial,
+              effectiveDate: auditAdjustDate || activeAudit.date || getTodayJalali(),
+              reason: `تعدیل مغایرت انبارگردانی «${activeAudit.title}»`,
+              postToGl: canApprove,
+            },
+            activeBranchId
+          );
+          if (res.movement) okCount += 1;
+        } catch {
+          failCount += 1;
+        }
+      }
+      feedback.success(
+        `ثبت گروهی مغایرت‌های «${activeAudit.title}» انجام شد: ${toPersianDigits(okCount)} سند ثبت شد${failCount > 0 ? ` · ${toPersianDigits(failCount)} خطا` : ''}.`
+      );
+      await loadData();
+      onChanged?.();
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleBulkMovementsAction = async (action: 'post_gl' | 'reverse_gl' | 'reverse') => {
     const ids = Array.from(selectedMovIds) as string[];
     if (ids.length === 0) return;
@@ -452,61 +607,6 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
     }
   };
 
-  const handleCreateWaste = async () => {
-    const prod = (db.products || []).find((p) => p.id === wsItemId);
-    if (!prod) {
-      feedback.error('لطفاً محصول را انتخاب کنید.');
-      return;
-    }
-    setBusy(true);
-    try {
-      await createWasteSurplusApi(
-        activePeriodId,
-        {
-          category: wsCategory,
-          disposition: wsDisposition,
-          itemKind: 'product',
-          itemId: prod.id,
-          itemCode: prod.code || prod.id,
-          itemName: prod.name,
-          warehouseId: movWarehouseId,
-          qty: Number(wsQty),
-          unit: prod.unit || 'عدد',
-          effectiveDate: wsDate,
-          departmentName: wsDept || undefined,
-          reason: wsReason,
-          unitCostRial: Number(wsUnitCost) || prod.cogsPrice || prod.purchaseCost || 0,
-        },
-        activeBranchId
-      );
-      feedback.success('رکورد مازاد/برگشتی/ضایعات ثبت شد و آماده تأیید مالی است.');
-      setWsReason('');
-      await loadData();
-    } catch (err: any) {
-      feedback.error(err?.message || 'خطا در ثبت مازاد/ضایعات');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleApproveWaste = async (id: string) => {
-    setBusy(true);
-    try {
-      const res = await approveWasteSurplusApi(activePeriodId, id, activeBranchId);
-      feedback.success(
-        res.entry.journalVoucherNo
-          ? `تأیید و سند حسابداری ${res.entry.journalVoucherNo} صادر شد.`
-          : 'تأیید و در گردش انبار ثبت شد.'
-      );
-      await loadData();
-      onChanged?.();
-    } catch (err: any) {
-      feedback.error(err?.message || 'خطا در تأیید مازاد/ضایعات');
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const handleSaveSettings = async () => {
     if (!invSettings) return;
     setBusy(true);
@@ -519,47 +619,6 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
     } finally {
       setBusy(false);
     }
-  };
-
-  const handleExportDailyTreeCsv = () => {
-    const header = [
-      'تاریخ',
-      'مازاد پایان روز (مقدار)',
-      'مازاد پایان روز (ریال)',
-      'برگشت به تولید (مقدار)',
-      'برگشت به تولید (ریال)',
-      'ضایعات کارگاهی (مقدار)',
-      'ضایعات کارگاهی (ریال)',
-      'ضایعات فروشگاهی (مقدار)',
-      'ضایعات فروشگاهی (ریال)',
-      'کسری تولید (مقدار)',
-      'کسری تولید (ریال)',
-      'جمع کل ریالی',
-    ];
-    const rows = dailyTree.map((d) => [
-      d.date,
-      d.eodSurplus.qty,
-      d.eodSurplus.valueRial,
-      d.returnToProduction.qty,
-      d.returnToProduction.valueRial,
-      d.workshopWaste.qty,
-      d.workshopWaste.valueRial,
-      d.customerReturnWaste.qty,
-      d.customerReturnWaste.valueRial,
-      d.productionShortage.qty,
-      d.productionShortage.valueRial,
-      d.totalValueRial,
-    ]);
-    downloadCSV(`daily_waste_surplus_tree_${activePeriodId}.csv`, header, rows);
-  };
-
-  const toggleDayExpand = (date: string) => {
-    setExpandedDays((prev) => {
-      const next = new Set(prev);
-      if (next.has(date)) next.delete(date);
-      else next.add(date);
-      return next;
-    });
   };
 
   const valuationLabel =
@@ -579,13 +638,14 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
                   { id: 'balances', label: 'موجودی و ارزش لحظه‌ای', icon: <Boxes className="w-3.5 h-3.5" /> },
                   { id: 'inbound', label: 'مدیریت ورود کالا', icon: <Plus className="w-3.5 h-3.5 text-emerald-400" /> },
                   { id: 'outbound', label: 'مدیریت خروج کالا', icon: <ArrowLeftRight className="w-3.5 h-3.5 text-rose-400" /> },
-                  { id: 'movements', label: 'کاردکس کامل، انتقال و تعدیل', icon: <ArrowLeftRight className="w-3.5 h-3.5" /> },
+                  { id: 'transfer', label: 'گردش و انتقال بین انبارها', icon: <ArrowLeftRight className="w-3.5 h-3.5 text-sky-400" /> },
+                  { id: 'discrepancy', label: 'مغایرت انبار', icon: <ClipboardCheck className="w-3.5 h-3.5 text-amber-400" /> },
+                  { id: 'movements', label: 'کاردکس کامل انبار', icon: <Layers className="w-3.5 h-3.5" /> },
                 ]
               : []),
             ...(mode !== 'operations'
               ? [
                   { id: 'fifo_layers', label: 'لایه‌های FIFO و بازمحاسبه', icon: <Layers className="w-3.5 h-3.5" /> },
-                  { id: 'waste', label: 'گزارش درختی روزانه و مازاد/ضایعات (۵گانه)', icon: <Trash2 className="w-3.5 h-3.5" /> },
                   { id: 'settings', label: 'تنظیمات FIFO، تطبیق دفترکل و COGS', icon: <ClipboardCheck className="w-3.5 h-3.5" /> },
                 ]
               : []),
@@ -599,6 +659,7 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
                 setShowInOutForm(false);
                 if (t.id === 'inbound') setMovType('purchase_receipt');
                 if (t.id === 'outbound') setMovType('internal_consumption');
+                if (t.id === 'transfer') setMovType('warehouse_transfer_out');
               }}
               className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition-colors cursor-pointer ${
                 subTab === t.id
@@ -1009,17 +1070,21 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
         );
       })()}
 
-      {/* TAB 2: COMPLETE KARDEX + MOVEMENT ENTRY + UNIT-AWARE STOCK COUNT */}
-      {subTab === 'movements' && (
-        <div className="space-y-5">
-          {canApprove && (
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-              <div className="bg-slate-950/70 border border-slate-800 rounded-2xl p-4 space-y-3 text-xs">
-                <div className="font-black text-sky-300 flex items-center gap-1.5">
-                  <Plus className="w-4 h-4" />
-                  ثبت گردش انبار یا انتقال بین انبارها (غیرقابل حذف)
-                </div>
-                <div className="grid grid-cols-2 gap-2.5">
+      {/* DEDICATED TAB: WAREHOUSE TRANSFERS & NON-DELETABLE MOVEMENTS */}
+      {subTab === 'transfer' && (
+        <div className="space-y-4 text-xs">
+          <div className="bg-slate-950/70 border border-slate-800 rounded-2xl p-4 space-y-3">
+            <div className="font-black text-sky-300 flex items-center gap-1.5">
+              <ArrowLeftRight className="w-4 h-4" />
+              ثبت گردش انبار یا انتقال بین انبارها (غیرقابل حذف)
+            </div>
+            {!canApprove ? (
+              <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-300">
+                دسترسی ثبت گردش یا انتقال مستقیم انبار فقط برای کاربران مجاز فعال است.
+              </div>
+            ) : (
+              <>
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                   <div>
                     <label className="block text-[11px] text-slate-400 mb-1">نوع گردش</label>
                     <select
@@ -1047,11 +1112,11 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
                       }}
                       className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white"
                     >
-                      <option value="product">محصول نهایی</option>
                       <option value="item">ماده اولیه / کالا</option>
+                      <option value="product">محصول نهایی</option>
                     </select>
                   </div>
-                  <div className="col-span-2">
+                  <div className="sm:col-span-2">
                     <label className="block text-[11px] text-slate-400 mb-1">انتخاب کالا / محصول</label>
                     <select
                       value={movItemId}
@@ -1071,7 +1136,9 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
                     </select>
                   </div>
                   <div>
-                    <label className="block text-[11px] text-slate-400 mb-1">انبار</label>
+                    <label className="block text-[11px] text-slate-400 mb-1">
+                      {movType === 'warehouse_transfer_out' ? 'انبار مبدأ' : 'انبار'}
+                    </label>
                     <select
                       value={movWarehouseId}
                       onChange={(e) => setMovWarehouseId(e.target.value)}
@@ -1124,18 +1191,24 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
                       className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white font-mono"
                     />
                   </div>
-                  <div className="col-span-2">
+                  {movType === 'warehouse_transfer_out' && (
+                    <div>
+                      <label className="block text-[11px] text-slate-400 mb-1">تاریخ انتقال</label>
+                      <ShamsiDatePicker value={movDate} onChange={setMovDate} />
+                    </div>
+                  )}
+                  <div className={movType === 'warehouse_transfer_out' ? 'sm:col-span-3' : 'sm:col-span-4'}>
                     <label className="block text-[11px] text-slate-400 mb-1">شرح / علت</label>
                     <input
                       type="text"
                       value={movReason}
                       onChange={(e) => setMovReason(e.target.value)}
-                      placeholder="شرح مستند گردش انبار..."
+                      placeholder="شرح مستند گردش یا انتقال بین انبارها..."
                       className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white"
                     />
                   </div>
                 </div>
-                <div className="flex items-center justify-between pt-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800">
                   <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
                     <input
                       type="checkbox"
@@ -1146,113 +1219,348 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
                     <span>صدور خودکار سند دفترکل (در صورت اثر مالی)</span>
                   </label>
                   <ErpButton variant="primary" size="sm" disabled={busy} onClick={handlePostMovement}>
-                    ثبت گردش
+                    {movType === 'warehouse_transfer_out' ? 'ثبت انتقال بین انبارها' : 'ثبت گردش انبار'}
                   </ErpButton>
                 </div>
-              </div>
+              </>
+            )}
+          </div>
 
-              {/* Unit-Aware Stock Count Adjustment (Main OR Purchase Unit) */}
-              <div className="bg-slate-950/70 border border-slate-800 rounded-2xl p-4 space-y-3 text-xs">
-                <div className="font-black text-amber-300 flex items-center gap-1.5">
-                  <ClipboardCheck className="w-4 h-4" />
-                  تعدیل رسمی انبارگردانی (شمارش با واحد اصلی یا واحد خرید + ضریب تبدیل دقیق)
-                </div>
-                <div className="grid grid-cols-2 gap-2.5">
-                  <div className="col-span-2">
-                    <label className="block text-[11px] text-slate-400 mb-1">کالا / محصول</label>
+          {/* Recent Warehouse Transfers Table */}
+          <div className="bg-slate-950/60 border border-slate-800 rounded-2xl overflow-hidden">
+            <div className="px-4 py-2.5 bg-slate-900/80 border-b border-slate-800 font-bold text-slate-200">
+              سوابق انتقال بین انبارها در این دوره
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs text-right border-collapse">
+                <thead className="bg-slate-900/50 text-slate-400 border-b border-slate-800">
+                  <tr>
+                    <th className="p-2.5">شماره / تاریخ</th>
+                    <th className="p-2.5">نوع</th>
+                    <th className="p-2.5">کالا</th>
+                    <th className="p-2.5">انبار</th>
+                    <th className="p-2.5">مقدار</th>
+                    <th className="p-2.5">شرح</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70 tabular-nums">
+                  {(() => {
+                    const transfers = [...kardexRows]
+                      .reverse()
+                      .filter(
+                        (m) =>
+                          m.movementType === 'warehouse_transfer_out' ||
+                          m.movementType === 'warehouse_transfer_in'
+                      );
+                    if (transfers.length === 0) {
+                      return (
+                        <tr>
+                          <td colSpan={6} className="p-6 text-center text-slate-500">
+                            هنوز انتقالی بین انبارها در این دوره ثبت نشده است.
+                          </td>
+                        </tr>
+                      );
+                    }
+                    return transfers.map((m) => (
+                      <tr key={m.id} className="hover:bg-slate-900/50">
+                        <td className="p-2.5">
+                          <div className="font-mono text-sky-300 font-bold">{m.movementNo}</div>
+                          <div className="text-[10px] text-slate-400">{toPersianDigits(m.effectiveDate)}</div>
+                        </td>
+                        <td className="p-2.5 font-bold text-slate-200">
+                          {INVENTORY_MOVEMENT_LABELS_FA[m.movementType]}
+                        </td>
+                        <td className="p-2.5 font-bold text-white">{m.itemName}</td>
+                        <td className="p-2.5 text-slate-300">{m.warehouseName}</td>
+                        <td
+                          className={`p-2.5 font-mono font-bold ${
+                            m.inQty > 0 ? 'text-emerald-400' : 'text-amber-300'
+                          }`}
+                        >
+                          {m.inQty > 0 ? `+${toPersianDigits(m.inQty)}` : `-${toPersianDigits(m.outQty)}`} {m.unit}
+                        </td>
+                        <td className="p-2.5 text-slate-400">{m.reason || '—'}</td>
+                      </tr>
+                    ));
+                  })()}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* DEDICATED TAB: INVENTORY DISCREPANCY (مغایرت انبار) — Audit-Based + Manual Unit-Aware Adjustment */}
+      {subTab === 'discrepancy' && (
+        <div className="space-y-5 text-xs">
+          {/* Section A: Audit-Based Stock Count Discrepancy Reconciliation */}
+          <div className="bg-slate-950/70 border border-amber-500/30 rounded-2xl p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-800">
+              <div className="font-black text-amber-300 flex items-center gap-2">
+                <ClipboardCheck className="w-4 h-4" />
+                <span>ثبت سند مغایرت بر اساس انبارگردانی شمارش‌شده</span>
+              </div>
+              {activeAudit && canApprove && auditDiscrepancyRows.some((r) => Math.abs(r.diffQty) >= 0.0001) && (
+                <ErpButton
+                  variant="primary"
+                  size="sm"
+                  disabled={busy}
+                  onClick={() => void handlePostAllAuditDiscrepancies()}
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  صدور سند تعدیل برای تمام اقلام دارای مغایرت
+                </ErpButton>
+              )}
+            </div>
+
+            {periodAudits.length === 0 ? (
+              <div className="p-4 rounded-xl bg-slate-900/60 border border-slate-800 text-slate-400">
+                هنوز هیچ برگ انبارگردانی در این دوره ثبت نشده است. پس از ثبت شمارش در بخش انبارگردانی، می‌توانید از اینجا مغایرت‌ها را مشاهده و سند تعدیل رسمی صادر کنید.
+              </div>
+            ) : (
+              <>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+                  <div className="sm:col-span-2">
+                    <label className="block text-[11px] text-slate-400 mb-1">
+                      انتخاب دوره / برگه انبارگردانی شمارش‌شده
+                    </label>
                     <select
-                      value={scItemId}
-                      onChange={(e) => {
-                        setScItemId(e.target.value);
-                        const b = balances.find((x) => x.itemId === e.target.value && x.warehouseId === movWarehouseId);
-                        setScSystemQty(String(b?.endingQty || 0));
-                        const found = catalogOptions.find((x) => x.id === e.target.value);
-                        if (found) {
-                          setScPurchaseUnitName(found.purchaseUnit);
-                          setScConversionFactor(String(found.packFactor || 1));
-                        }
-                      }}
-                      className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white"
+                      value={activeAudit?.id || ''}
+                      onChange={(e) => setSelectedAuditId(e.target.value)}
+                      className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-white"
                     >
-                      <option value="">-- انتخاب کالا --</option>
-                      {catalogOptions.map((c) => (
-                        <option key={c.id} value={c.id}>
-                          {c.name} ({c.unit})
+                      {periodAudits.map((a) => (
+                        <option key={a.id} value={a.id}>
+                          {a.title} — تاریخ {toPersianDigits(a.date)}
                         </option>
                       ))}
                     </select>
                   </div>
                   <div>
-                    <label className="block text-[11px] text-slate-400 mb-1">واحد شمارش فیزیکی</label>
-                    <select
-                      value={scUnitMode}
-                      onChange={(e) => setScUnitMode(e.target.value as 'main' | 'purchase')}
-                      className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white"
-                    >
-                      <option value="main">واحد اصلی ({selectedScItem?.unit || 'اصلی'})</option>
-                      <option value="purchase">واحد خرید / بسته ({scPurchaseUnitName})</option>
-                    </select>
+                    <label className="block text-[11px] text-slate-400 mb-1">تاریخ سند تعدیل مغایرت</label>
+                    <ShamsiDatePicker value={auditAdjustDate} onChange={setAuditAdjustDate} />
                   </div>
-                  {scUnitMode === 'purchase' ? (
-                    <div>
-                      <label className="block text-[11px] text-slate-400 mb-1">ضریب تبدیل به واحد اصلی</label>
-                      <input
-                        type="number"
-                        step="any"
-                        value={scConversionFactor}
-                        onChange={(e) => setScConversionFactor(e.target.value)}
-                        className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white font-mono"
-                      />
-                    </div>
-                  ) : (
-                    <div>
-                      <label className="block text-[11px] text-slate-400 mb-1">موجودی سیستم (واحد اصلی)</label>
-                      <input
-                        type="number"
-                        step="any"
-                        value={scSystemQty}
-                        onChange={(e) => setScSystemQty(e.target.value)}
-                        className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white font-mono"
-                      />
-                    </div>
-                  )}
+                </div>
+
+                <div className="overflow-x-auto border border-slate-800 rounded-xl">
+                  <table className="w-full text-xs text-right border-collapse">
+                    <thead className="bg-slate-900 text-slate-400 border-b border-slate-800">
+                      <tr>
+                        <th className="p-2.5">کالا</th>
+                        <th className="p-2.5">انبار</th>
+                        <th className="p-2.5">موجودی سیستم</th>
+                        <th className="p-2.5">شمارش فیزیکی</th>
+                        <th className="p-2.5">مغایرت (کسری / اضافی)</th>
+                        <th className="p-2.5">ارزش مغایرت (ریال)</th>
+                        <th className="p-2.5 text-center">ثبت سند</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/70 tabular-nums">
+                      {auditDiscrepancyRows.length === 0 ? (
+                        <tr>
+                          <td colSpan={7} className="p-6 text-center text-slate-500">
+                            هیچ ردیف شمارش‌شده‌ای برای این برگه انبارگردانی ثبت نشده است.
+                          </td>
+                        </tr>
+                      ) : (
+                        auditDiscrepancyRows.map((r) => {
+                          const hasDiff = Math.abs(r.diffQty) >= 0.0001;
+                          return (
+                            <tr key={`${r.itemId}-${r.warehouseId}`} className="hover:bg-slate-900/50">
+                              <td className="p-2.5">
+                                <div className="font-bold text-white">{r.itemName}</div>
+                                <div className="text-[10px] text-slate-400">{toPersianDigits(r.itemCode)}</div>
+                              </td>
+                              <td className="p-2.5 text-slate-300">{r.warehouseName}</td>
+                              <td className="p-2.5 font-mono">
+                                {toPersianDigits(r.systemQty)} {r.unit}
+                              </td>
+                              <td className="p-2.5 font-mono font-bold text-sky-300">
+                                {toPersianDigits(r.countedQty)} {r.unit}
+                              </td>
+                              <td
+                                className={`p-2.5 font-mono font-black ${
+                                  !hasDiff
+                                    ? 'text-slate-400'
+                                    : r.diffQty > 0
+                                      ? 'text-emerald-400'
+                                      : 'text-rose-400'
+                                }`}
+                              >
+                                {!hasDiff
+                                  ? 'منطبق (۰)'
+                                  : `${r.diffQty > 0 ? '+' : ''}${toPersianDigits(r.diffQty)} ${r.unit} (${r.diffQty > 0 ? 'اضافی' : 'کسری'})`}
+                              </td>
+                              <td className="p-2.5 font-mono">
+                                {hasDiff ? formatWithCommas(Math.abs(r.diffValueRial)) : '۰'}
+                              </td>
+                              <td className="p-2.5 text-center">
+                                {hasDiff && canApprove ? (
+                                  <ErpButton
+                                    variant="secondary"
+                                    size="sm"
+                                    disabled={busy}
+                                    onClick={() => void handlePostAuditDiscrepancyRow(r)}
+                                  >
+                                    ثبت سند تعدیل
+                                  </ErpButton>
+                                ) : (
+                                  <span className="text-[11px] text-slate-500">
+                                    {hasDiff ? 'نیاز به دسترسی تأیید' : '—'}
+                                  </span>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </>
+            )}
+          </div>
+
+          {/* Section B: Manual Unit-Aware Stock Count Adjustment (Main OR Purchase Unit) */}
+          {canApprove && (
+            <div className="bg-slate-950/70 border border-slate-800 rounded-2xl p-4 space-y-3">
+              <div className="font-black text-amber-300 flex items-center gap-1.5">
+                <ClipboardCheck className="w-4 h-4" />
+                تعدیل رسمی انبارگردانی تک‌قلم (شمارش با واحد اصلی یا واحد خرید + ضریب تبدیل دقیق)
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">گروه قلم</label>
+                  <select
+                    value={movItemKind}
+                    onChange={(e) => {
+                      setMovItemKind(e.target.value as 'product' | 'item');
+                      setScItemId('');
+                    }}
+                    className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white"
+                  >
+                    <option value="item">ماده اولیه / کالا</option>
+                    <option value="product">محصول نهایی</option>
+                  </select>
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="block text-[11px] text-slate-400 mb-1">کالا / محصول</label>
+                  <select
+                    value={scItemId}
+                    onChange={(e) => {
+                      setScItemId(e.target.value);
+                      const b = balances.find((x) => x.itemId === e.target.value && x.warehouseId === movWarehouseId);
+                      setScSystemQty(String(b?.endingQty || 0));
+                      const found = catalogOptions.find((x) => x.id === e.target.value);
+                      if (found) {
+                        setScPurchaseUnitName(found.purchaseUnit);
+                        setScConversionFactor(String(found.packFactor || 1));
+                      }
+                    }}
+                    className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white"
+                  >
+                    <option value="">-- انتخاب کالا --</option>
+                    {catalogOptions.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name} ({c.unit})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">انبار</label>
+                  <select
+                    value={movWarehouseId}
+                    onChange={(e) => setMovWarehouseId(e.target.value)}
+                    className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white"
+                  >
+                    {warehouses.map((w) => (
+                      <option key={w.id} value={w.id}>
+                        {w.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">واحد شمارش فیزیکی</label>
+                  <select
+                    value={scUnitMode}
+                    onChange={(e) => setScUnitMode(e.target.value as 'main' | 'purchase')}
+                    className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white"
+                  >
+                    <option value="main">واحد اصلی ({selectedScItem?.unit || 'اصلی'})</option>
+                    <option value="purchase">واحد خرید / بسته ({scPurchaseUnitName})</option>
+                  </select>
+                </div>
+                {scUnitMode === 'purchase' ? (
                   <div>
-                    <label className="block text-[11px] text-slate-400 mb-1">
-                      مقدار شمارش‌شده ({scUnitMode === 'purchase' ? scPurchaseUnitName : selectedScItem?.unit || 'اصلی'})
-                    </label>
+                    <label className="block text-[11px] text-slate-400 mb-1">ضریب تبدیل به واحد اصلی</label>
                     <input
                       type="number"
                       step="any"
-                      value={scCountedQty}
-                      onChange={(e) => setScCountedQty(e.target.value)}
+                      value={scConversionFactor}
+                      onChange={(e) => setScConversionFactor(e.target.value)}
                       className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white font-mono"
                     />
                   </div>
-                  <div className="flex flex-col justify-center bg-slate-900/70 border border-slate-800 rounded-xl px-2.5 py-1.5">
-                    <span className="text-[10px] text-slate-400">معادل دقیق به واحد اصلی:</span>
-                    <span className="font-mono font-black text-emerald-300">
-                      {toPersianDigits(scConvertedMainQty)} {selectedScItem?.unit || ''}
-                    </span>
-                  </div>
-                  <div className="col-span-2">
-                    <label className="block text-[11px] text-slate-400 mb-1">علت تعدیل انبارگردانی</label>
+                ) : (
+                  <div>
+                    <label className="block text-[11px] text-slate-400 mb-1">موجودی سیستم (واحد اصلی)</label>
                     <input
-                      type="text"
-                      value={scReason}
-                      onChange={(e) => setScReason(e.target.value)}
-                      placeholder="گزارش شمارش پایان ماه..."
-                      className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white"
+                      type="number"
+                      step="any"
+                      value={scSystemQty}
+                      onChange={(e) => setScSystemQty(e.target.value)}
+                      className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white font-mono"
                     />
                   </div>
+                )}
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">
+                    مقدار شمارش‌شده ({scUnitMode === 'purchase' ? scPurchaseUnitName : selectedScItem?.unit || 'اصلی'})
+                  </label>
+                  <input
+                    type="number"
+                    step="any"
+                    value={scCountedQty}
+                    onChange={(e) => setScCountedQty(e.target.value)}
+                    className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white font-mono"
+                  />
                 </div>
-                <div className="flex justify-end pt-2">
-                  <ErpButton variant="primary" size="sm" disabled={busy} onClick={handleUnitStockCountAdjust}>
-                    تأیید و صدور سند تعدیل انبارگردانی
-                  </ErpButton>
+                <div className="flex flex-col justify-center bg-slate-900/70 border border-slate-800 rounded-xl px-3 py-1.5">
+                  <span className="text-[10px] text-slate-400">معادل دقیق به واحد اصلی:</span>
+                  <span className="font-mono font-black text-emerald-300">
+                    {toPersianDigits(scConvertedMainQty)} {selectedScItem?.unit || ''}
+                  </span>
                 </div>
+                <div>
+                  <label className="block text-[11px] text-slate-400 mb-1">تاریخ تعدیل</label>
+                  <ShamsiDatePicker value={movDate} onChange={setMovDate} />
+                </div>
+                <div className="sm:col-span-3">
+                  <label className="block text-[11px] text-slate-400 mb-1">علت تعدیل انبارگردانی</label>
+                  <input
+                    type="text"
+                    value={scReason}
+                    onChange={(e) => setScReason(e.target.value)}
+                    placeholder="گزارش شمارش پایان ماه..."
+                    className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white"
+                  />
+                </div>
+              </div>
+              <div className="flex justify-end pt-2 border-t border-slate-800">
+                <ErpButton variant="primary" size="sm" disabled={busy} onClick={handleUnitStockCountAdjust}>
+                  تأیید و صدور سند تعدیل انبارگردانی
+                </ErpButton>
               </div>
             </div>
           )}
+        </div>
+      )}
+
+      {/* TAB: COMPLETE KARDEX */}
+      {subTab === 'movements' && (
+        <div className="space-y-5">
 
           {/* Kardex Filter Bar & Bulk Reverse */}
           <div className="bg-slate-950/70 border border-slate-800 rounded-2xl p-3.5 space-y-3 text-xs">
@@ -1505,309 +1813,6 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
                         <td className="p-2.5 font-mono">{formatWithCommas(l.unitCostRial)}</td>
                         <td className="p-2.5 font-mono font-bold text-amber-300">
                           {formatWithCommas(Math.round(l.remainingQty * l.unitCostRial))}
-                        </td>
-                      </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* TAB 4: 5-WAY DAILY EXPANDABLE TREE + WASTE/SURPLUS ENTRY (PHASE 7) */}
-      {subTab === 'waste' && (
-        <div className="space-y-5">
-          {/* Phase 7: Daily Expandable Tree Report */}
-          <div id="daily-waste-surplus-tree-report" className="bg-slate-950/70 border border-slate-800 rounded-2xl p-4 space-y-3 text-xs">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <div className="font-black text-emerald-300 text-sm">
-                  گزارش درختی روزانه مازاد پایان روز، برگشتی و ضایعات (تفکیک ۵گانه مقداری و ریالی بدون دوباره‌شماری)
-                </div>
-                <div className="text-[11px] text-slate-400">
-                  هر روز شمسی در یک ردیف خلاصه؛ برای مشاهده ریز محصولات، انبار و سند دفترکل هر روز کلیک کنید.
-                </div>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <ErpButton variant="secondary" size="sm" icon={<Download className="w-3.5 h-3.5" />} onClick={handleExportDailyTreeCsv}>
-                  خروجی CSV
-                </ErpButton>
-                <ErpButton
-                  variant="secondary"
-                  size="sm"
-                  icon={<Printer className="w-3.5 h-3.5" />}
-                  onClick={() => printElement('daily-waste-surplus-tree-report', 'گزارش درختی روزانه مازاد، برگشتی و ضایعات')}
-                >
-                  چاپ
-                </ErpButton>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5">
-              <ShamsiDatePicker value={treeDateFrom} onChange={setTreeDateFrom} placeholder="از تاریخ" />
-              <ShamsiDatePicker value={treeDateTo} onChange={setTreeDateTo} placeholder="تا تاریخ" />
-              <select
-                value={treeCategoryFilter}
-                onChange={(e) => setTreeCategoryFilter(e.target.value)}
-                className="bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white"
-              >
-                <option value="">همه دسته‌های ۵گانه</option>
-                {Object.entries(WASTE_SURPLUS_CATEGORY_LABELS_FA).map(([k, lbl]) => (
-                  <option key={k} value={k}>
-                    {lbl}
-                  </option>
-                ))}
-              </select>
-              <label className="flex items-center gap-2 text-slate-300 px-2.5 py-2 rounded-xl bg-slate-900 border border-slate-800 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={treeOnlyApproved}
-                  onChange={(e) => setTreeOnlyApproved(e.target.checked)}
-                />
-                <span>فقط ردیف‌های تأییدشده مالی</span>
-              </label>
-            </div>
-
-            <div className="overflow-x-auto border border-slate-800 rounded-xl">
-              <table className="w-full text-xs text-right border-collapse">
-                <thead className="bg-slate-900 text-slate-400 border-b border-slate-800">
-                  <tr>
-                    <th className="p-2.5">تاریخ شمسی</th>
-                    <th className="p-2.5">مازاد پایان روز</th>
-                    <th className="p-2.5">برگشت به تولید</th>
-                    <th className="p-2.5">ضایعات کارگاهی</th>
-                    <th className="p-2.5">ضایعات فروشگاهی</th>
-                    <th className="p-2.5">کسری تولید</th>
-                    <th className="p-2.5">جمع ریالی روز</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-800/70 tabular-nums">
-                  {dailyTree.length === 0 ? (
-                    <tr>
-                      <td colSpan={7} className="p-6 text-center text-slate-500">
-                        رکوردی در این بازه برای گزارش درختی روزانه یافت نشد.
-                      </td>
-                    </tr>
-                  ) : (
-                    dailyTree.map((day) => {
-                      const isOpen = expandedDays.has(day.date);
-                      return (
-                        <React.Fragment key={day.date}>
-                          <tr
-                            onClick={() => toggleDayExpand(day.date)}
-                            className="hover:bg-slate-900/70 cursor-pointer font-bold"
-                          >
-                            <td className="p-2.5 text-sky-300 flex items-center gap-1.5">
-                              {isOpen ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronLeft className="w-3.5 h-3.5" />}
-                              <span>{toPersianDigits(day.date)}</span>
-                              <span className="text-[10px] text-slate-400 font-normal">
-                                ({toPersianDigits(day.entries.length)} ردیف)
-                              </span>
-                            </td>
-                            <td className="p-2.5 text-emerald-300">
-                              {toPersianDigits(day.eodSurplus.qty)} / {formatWithCommas(day.eodSurplus.valueRial)}
-                            </td>
-                            <td className="p-2.5 text-sky-300">
-                              {toPersianDigits(day.returnToProduction.qty)} / {formatWithCommas(day.returnToProduction.valueRial)}
-                            </td>
-                            <td className="p-2.5 text-amber-300">
-                              {toPersianDigits(day.workshopWaste.qty)} / {formatWithCommas(day.workshopWaste.valueRial)}
-                            </td>
-                            <td className="p-2.5 text-rose-300">
-                              {toPersianDigits(day.customerReturnWaste.qty)} / {formatWithCommas(day.customerReturnWaste.valueRial)}
-                            </td>
-                            <td className="p-2.5 text-rose-400">
-                              {toPersianDigits(day.productionShortage.qty)} / {formatWithCommas(day.productionShortage.valueRial)}
-                            </td>
-                            <td className="p-2.5 font-mono text-white">{formatWithCommas(day.totalValueRial)} ریال</td>
-                          </tr>
-                          {isOpen && (
-                            <tr className="bg-slate-900/40">
-                              <td colSpan={7} className="p-3">
-                                <div className="space-y-1.5 pr-4 border-r-2 border-sky-500/40">
-                                  {day.entries.map((it) => (
-                                    <div
-                                      key={it.id}
-                                      className="flex flex-wrap items-center justify-between gap-2 p-2 rounded-lg bg-slate-950/70 border border-slate-800/80 text-[11px]"
-                                    >
-                                      <div>
-                                        <span className="font-bold text-white">{it.itemName}</span>{' '}
-                                        <span className="text-sky-300">[{WASTE_SURPLUS_CATEGORY_LABELS_FA[it.category]}]</span>
-                                        <span className="text-slate-400 mr-2">{it.departmentName || 'عمومی'} · {it.reason}</span>
-                                      </div>
-                                      <div className="flex items-center gap-3 font-mono">
-                                        <span>{toPersianDigits(it.qty)} {it.unit}</span>
-                                        <span className="text-amber-300">{formatWithCommas(it.totalValueRial)} ریال</span>
-                                        <span className="text-emerald-300">{it.journalVoucherNo || 'بدون سند'}</span>
-                                      </div>
-                                    </div>
-                                  ))}
-                                </div>
-                              </td>
-                            </tr>
-                          )}
-                        </React.Fragment>
-                      );
-                    })
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </div>
-
-          {/* Entry Form */}
-          <div className="bg-slate-950/70 border border-slate-800 rounded-2xl p-4 space-y-3 text-xs">
-            <div className="font-black text-white">ثبت تفکیکی مازاد، برگشتی، ضایعات و کسری تولید (۵ دسته مستقل)</div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-              <div>
-                <label className="block text-[11px] text-slate-400 mb-1">دسته‌بندی ۵گانه</label>
-                <select
-                  value={wsCategory}
-                  onChange={(e) => {
-                    const cat = e.target.value as WasteSurplusCategory;
-                    setWsCategory(cat);
-                    if (cat === 'eod_surplus' || cat === 'return_to_production') setWsDisposition('restock_usable');
-                    else if (cat === 'production_shortage') setWsDisposition('shortage_writeoff');
-                    else setWsDisposition('dispose_waste');
-                  }}
-                  className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white"
-                >
-                  {Object.entries(WASTE_SURPLUS_CATEGORY_LABELS_FA).map(([k, lbl]) => (
-                    <option key={k} value={k}>
-                      {lbl}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="block text-[11px] text-slate-400 mb-1">تعیین تکلیف</label>
-                <select
-                  value={wsDisposition}
-                  onChange={(e) => setWsDisposition(e.target.value as any)}
-                  className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white"
-                >
-                  <option value="restock_usable">بازگشت قابل‌استفاده به انبار (بدون زیان)</option>
-                  <option value="dispose_waste">حذف ضایعات (ثبت هزینه ضایعات)</option>
-                  <option value="shortage_writeoff">ثبت کسری تولید (سند کسری)</option>
-                </select>
-              </div>
-              <div>
-                <label className="block text-[11px] text-slate-400 mb-1">محصول</label>
-                <select
-                  value={wsItemId}
-                  onChange={(e) => {
-                    setWsItemId(e.target.value);
-                    const p = (db.products || []).find((x) => x.id === e.target.value);
-                    if (p) setWsUnitCost(String(p.cogsPrice || p.purchaseCost || 0));
-                  }}
-                  className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white"
-                >
-                  <option value="">-- انتخاب محصول --</option>
-                  {(db.products || []).map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="block text-[11px] text-slate-400 mb-1">تاریخ</label>
-                <ShamsiDatePicker value={wsDate} onChange={setWsDate} />
-              </div>
-              <div>
-                <label className="block text-[11px] text-slate-400 mb-1">مقدار</label>
-                <input
-                  type="number"
-                  step="any"
-                  value={wsQty}
-                  onChange={(e) => setWsQty(e.target.value)}
-                  className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white font-mono"
-                />
-              </div>
-              <div>
-                <label className="block text-[11px] text-slate-400 mb-1">بهای تمام‌شده واحد (ریال)</label>
-                <input
-                  type="number"
-                  value={wsUnitCost}
-                  onChange={(e) => setWsUnitCost(e.target.value)}
-                  className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white font-mono"
-                />
-              </div>
-              <div>
-                <label className="block text-[11px] text-slate-400 mb-1">دپارتمان / بخش</label>
-                <input
-                  type="text"
-                  value={wsDept}
-                  onChange={(e) => setWsDept(e.target.value)}
-                  placeholder="شیرینی‌تر، نانوایی..."
-                  className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white"
-                />
-              </div>
-              <div>
-                <label className="block text-[11px] text-slate-400 mb-1">علت (الزامی)</label>
-                <input
-                  type="text"
-                  value={wsReason}
-                  onChange={(e) => setWsReason(e.target.value)}
-                  placeholder="توضیح مستند..."
-                  className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white"
-                />
-              </div>
-            </div>
-            <div className="flex justify-end">
-              <ErpButton variant="primary" size="sm" disabled={busy} onClick={handleCreateWaste}>
-                ثبت در دفتر مازاد و ضایعات
-              </ErpButton>
-            </div>
-          </div>
-
-          <div className="bg-slate-950/60 border border-slate-800 rounded-2xl overflow-hidden">
-            <div className="overflow-x-auto">
-              <table className="w-full text-xs text-right border-collapse">
-                <thead className="bg-slate-900 text-slate-400 border-b border-slate-800">
-                  <tr>
-                    <th className="p-2.5">شماره</th>
-                    <th className="p-2.5">دسته ۵گانه</th>
-                    <th className="p-2.5">محصول و دپارتمان</th>
-                    <th className="p-2.5">مقدار</th>
-                    <th className="p-2.5">ارزش بهای تمام‌شده</th>
-                    <th className="p-2.5">سند دفترکل</th>
-                    <th className="p-2.5">وضعیت / اقدام</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-800/70 tabular-nums">
-                  {wasteEntries.length === 0 ? (
-                    <tr>
-                      <td colSpan={7} className="p-6 text-center text-slate-500">
-                        رکوردی ثبت نشده است.
-                      </td>
-                    </tr>
-                  ) : (
-                    wasteEntries.map((w) => (
-                      <tr key={w.id} className="hover:bg-slate-900/50">
-                        <td className="p-2.5 font-mono text-sky-300">{w.docNo}</td>
-                        <td className="p-2.5 font-bold text-slate-200">{WASTE_SURPLUS_CATEGORY_LABELS_FA[w.category]}</td>
-                        <td className="p-2.5">
-                          <div className="font-bold text-white">{w.itemName}</div>
-                          <div className="text-[10px] text-slate-400">{w.departmentName || 'عمومی'} — {w.reason}</div>
-                        </td>
-                        <td className="p-2.5 font-mono">{toPersianDigits(w.qty)} {w.unit}</td>
-                        <td className="p-2.5 font-mono font-bold text-amber-300">{formatWithCommas(w.totalValueRial)} ریال</td>
-                        <td className="p-2.5 font-mono text-emerald-300">{w.journalVoucherNo || '—'}</td>
-                        <td className="p-2.5">
-                          {w.status === 'approved' ? (
-                            <span className="inline-flex items-center gap-1 text-emerald-400 font-bold">
-                              <CheckCircle2 className="w-3.5 h-3.5" /> تایید و ثبت‌شده
-                            </span>
-                          ) : canApprove ? (
-                            <ErpButton variant="primary" size="sm" disabled={busy} onClick={() => void handleApproveWaste(w.id)}>
-                              تأیید و ثبت مالی
-                            </ErpButton>
-                          ) : (
-                            <span className="text-amber-300">در انتظار تأیید</span>
-                          )}
                         </td>
                       </tr>
                     ))

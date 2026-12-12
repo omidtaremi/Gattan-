@@ -33,6 +33,7 @@ import {
 import { CopyFromPeriodModal } from './ui/CopyFromPeriodModal';
 import { useErpFeedback } from './ui/ToastContext';
 import { ensureCounterpartySubledgerApi } from '../services/erpSuiteService';
+import { checkSupplierUsage } from '../utils/entityUsageGuard';
 import { fetchSubledgers } from '../services/accountingService';
 import type { AccSubledger } from '../shared/accounting';
 
@@ -310,9 +311,14 @@ export default function SupplierManagement({ db, onUpdateDb, activePeriodId }: S
   };
 
   const deleteSupplier = (id: string) => {
+    const usage = checkSupplierUsage(db, id, activePeriodId);
+    if (usage.inUse) {
+      feedback.error(usage.message);
+      return;
+    }
     askConfirm(
       'حذف تامین‌کننده کالا',
-      'آیا مایل به حذف این تامین‌کننده هستید؟ تمامی رکوردهای خریدهای قبلی به قوت خود باقی می‌مانند.',
+      'آیا مایل به حذف این تامین‌کننده هستید؟',
       () => {
         onUpdateDb({
           ...db,

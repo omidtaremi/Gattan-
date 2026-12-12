@@ -24,6 +24,7 @@ import {
   FileText,
   PackageCheck,
   Plus,
+  Printer,
   RefreshCw,
   RotateCcw,
   Search,
@@ -58,11 +59,18 @@ import {
 import { fetchAccounts, fetchTaxSummary } from '../../services/accountingService';
 import {
   calculateItemPackageTotalWeight,
+  isCountableUnit,
   isPrimaryUnitDef,
   isPurchaseUnitDef,
   resolveItemPackWeight,
 } from '../../shared/itemSpecs';
-import { formatWithCommas, getTodayJalali, toPersianDigits } from '../../utils/persianUtils';
+import {
+  formatWithCommas,
+  getTodayJalali,
+  printStandardDocument,
+  printThermalReceipt,
+  toPersianDigits,
+} from '../../utils/persianUtils';
 import { nextSimpleId } from '../../utils/simpleId';
 import ShamsiDatePicker from '../ShamsiDatePicker';
 import SearchableSelect, { normalizePersianQuery } from '../SearchableSelect';
@@ -82,13 +90,15 @@ interface DraftPurchaseLine {
   lineId: string;
   itemId: string;
   unitMode: 'main' | 'purchase';
-  enteredQty: string;
+  mainQty: string;
+  purchaseQty: string;
   conversionFactor: string;
   unitPriceRial: string;
   lineDiscountRial: string;
   weightKg: string;
   vatStatus: 'exempt' | 'taxable' | 'special_rate';
   specialRatePercent: string;
+  customVatAmountRial: string; // empty => auto-calculated; non-empty => user override
   isCreditableInput: boolean;
   description: string;
 }
@@ -97,16 +107,30 @@ const makeEmptyLine = (): DraftPurchaseLine => ({
   lineId: `pl-${Math.random().toString(36).slice(2, 9)}`,
   itemId: '',
   unitMode: 'main',
-  enteredQty: '1',
+  mainQty: '1',
+  purchaseQty: '1',
   conversionFactor: '1',
   unitPriceRial: '0',
   lineDiscountRial: '0',
   weightKg: '0',
   vatStatus: 'exempt',
   specialRatePercent: '',
+  customVatAmountRial: '',
   isCreditableInput: true,
   description: '',
 });
+
+const resolveItemPurchaseUnitName = (item?: Item | null): string => {
+  if (!item) return 'واحد خرید';
+  const pu = String(item.purchaseUnit || item.packageType || '').trim();
+  return pu || item.unit || 'کیلوگرم';
+};
+
+const formatCleanDecimal = (val: number): string => {
+  if (!Number.isFinite(val)) return '0';
+  const rounded = roundQtyPrecision(val, 4);
+  return String(rounded);
+};
 
 export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
   db,
@@ -168,7 +192,12 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
     price: string;
     warehouse: string;
     barcode: string;
+    vatStatus: 'exempt' | 'taxable' | 'special_rate';
+    vatSpecialRatePercent: string;
   } | null>(null);
+
+  // Print format modal
+  const [printModalInv, setPrintModalInv] = useState<ErpPurchaseInvoiceRecord | null>(null);
 
   // Partial receipt modal
   const [receiptModalInv, setReceiptModalInv] = useState<ErpPurchaseInvoiceRecord | null>(null);
@@ -325,11 +354,17 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
         .map((l) => {
           const item = itemsMap.get(l.itemId);
           const baseUnit = item?.unit || 'کیلوگرم';
-          const purchaseUnit = item?.purchaseUnit || baseUnit;
+          const purchaseUnit = resolveItemPurchaseUnitName(item);
           const enteredUnit = l.unitMode === 'purchase' ? purchaseUnit : baseUnit;
           const itemPackFactor = resolveItemPurchaseFactor(item);
           const factor = l.unitMode === 'main' ? 1 : itemPackFactor;
+          const enteredQty = l.unitMode === 'purchase' ? Number(l.purchaseQty || 0) : Number(l.mainQty || 0);
           const whRef = resolveItemWarehouseRef(item?.warehouse, warehouses);
+          const trimmedCustomVat = l.customVatAmountRial.trim();
+          const parsedCustomVat =
+            l.vatStatus !== 'exempt' && trimmedCustomVat !== '' && Number.isFinite(Number(trimmedCustomVat))
+              ? Math.max(0, Math.round(Number(trimmedCustomVat)))
+              : null;
           return {
             lineId: l.lineId,
             itemKind: 'item',
@@ -340,7 +375,7 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
             warehouseName: whRef.warehouseName,
             unitMode: l.unitMode,
             enteredUnit,
-            enteredQty: Number(l.enteredQty || 0),
+            enteredQty,
             conversionFactor: factor,
             baseUnit,
             unitPriceRial: Number(l.unitPriceRial || 0),
@@ -348,6 +383,7 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
             weightKg: Number(l.weightKg || 0),
             vatStatus: l.vatStatus,
             specialRatePercent: l.vatStatus === 'special_rate' ? Number(l.specialRatePercent || 0) : null,
+            customVatAmountRial: parsedCustomVat,
             isCreditableInput: l.isCreditableInput,
             description: l.description,
           };
@@ -376,23 +412,58 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
         if (patch.itemId !== undefined) {
           const it = itemsMap.get(patch.itemId);
           if (it) {
-            const conv = resolveItemPurchaseFactor(it);
+            const conv = resolveItemPurchaseFactor(it) || 1;
             const itemBasePrice = Number(it.price || (it as any).unitPrice || 0);
+            const curMain = Number(next.mainQty || 0);
             next.unitMode = 'main';
-            next.conversionFactor = String(conv > 0 ? conv : 1);
+            next.conversionFactor = String(conv);
+            next.purchaseQty = conv > 0 ? formatCleanDecimal(curMain / conv) : next.mainQty;
             next.unitPriceRial = String(Math.round(itemBasePrice));
+            next.vatStatus = it.vatStatus || 'exempt';
+            next.specialRatePercent =
+              it.vatStatus === 'special_rate' && it.vatSpecialRatePercent != null
+                ? String(it.vatSpecialRatePercent)
+                : '';
+            next.customVatAmountRial = '';
           }
         }
-        if (patch.unitMode !== undefined) {
+        if (patch.mainQty !== undefined) {
           const it = itemsMap.get(next.itemId);
-          const itemBasePrice = Number(it?.price || (it as any)?.unitPrice || 0);
+          const conv = resolveItemPurchaseFactor(it) || 1;
+          const m = Number(patch.mainQty);
+          next.purchaseQty =
+            patch.mainQty.trim() === '' || !Number.isFinite(m) ? '' : formatCleanDecimal(m / conv);
+          next.customVatAmountRial = '';
+        }
+        if (patch.purchaseQty !== undefined) {
+          const it = itemsMap.get(next.itemId);
+          const conv = resolveItemPurchaseFactor(it) || 1;
+          const p = Number(patch.purchaseQty);
+          next.mainQty =
+            patch.purchaseQty.trim() === '' || !Number.isFinite(p) ? '' : formatCleanDecimal(p * conv);
+          next.customVatAmountRial = '';
+        }
+        if (patch.unitMode !== undefined && patch.unitMode !== ln.unitMode) {
+          const it = itemsMap.get(next.itemId);
+          const conv = resolveItemPurchaseFactor(it) || 1;
+          const curPrice = Number(ln.unitPriceRial || 0);
           if (patch.unitMode === 'main') {
             next.conversionFactor = '1';
-            if (itemBasePrice > 0) next.unitPriceRial = String(Math.round(itemBasePrice));
+            if (curPrice > 0 && conv > 0) next.unitPriceRial = String(Math.round(curPrice / conv));
           } else {
-            const conv = resolveItemPurchaseFactor(it);
-            next.conversionFactor = String(conv > 0 ? conv : 1);
-            if (itemBasePrice > 0) next.unitPriceRial = String(Math.round(itemBasePrice * (conv > 0 ? conv : 1)));
+            next.conversionFactor = String(conv);
+            if (curPrice > 0 && conv > 0) next.unitPriceRial = String(Math.round(curPrice * conv));
+          }
+          next.customVatAmountRial = '';
+        }
+        if (
+          patch.unitPriceRial !== undefined ||
+          patch.lineDiscountRial !== undefined ||
+          patch.vatStatus !== undefined ||
+          patch.specialRatePercent !== undefined
+        ) {
+          if (patch.customVatAmountRial === undefined) {
+            next.customVatAmountRial = '';
           }
         }
         return next;
@@ -457,13 +528,16 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
       code: item.code || '',
       categoryId: item.categoryId || '',
       unit: item.unit || 'کیلویی',
-      purchaseUnit: item.purchaseUnit || '',
+      purchaseUnit: item.purchaseUnit || item.packageType || '',
       purchaseConversionFactor: String(resolveItemPurchaseFactor(item)),
       qtyPerPackage: String(item.qtyPerPackage || 1),
       packWeight: String(item.packWeight ?? 1),
       price: String(Math.round(Number(item.price || (item as any).unitPrice || 0))),
       warehouse: item.warehouse || GENERAL_WAREHOUSE_NAME,
       barcode: item.barcode || '',
+      vatStatus: item.vatStatus || 'exempt',
+      vatSpecialRatePercent:
+        item.vatSpecialRatePercent != null ? String(item.vatSpecialRatePercent) : '',
     });
   };
 
@@ -482,6 +556,7 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
         ? explicitFactor
         : calculateItemPackageTotalWeight(qtyPerPkg, packWt, editItemForm.unit);
     const numericPrice = Math.max(0, Number(editItemForm.price || 0));
+    const cleanPurchaseUnit = editItemForm.purchaseUnit.trim();
 
     if (onUpdateDb) {
       const updatedItems = (db.items || []).map((it) => {
@@ -492,7 +567,8 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
           code: editItemForm.code.trim() || it.code,
           categoryId: editItemForm.categoryId || it.categoryId,
           unit: editItemForm.unit.trim() || it.unit,
-          purchaseUnit: editItemForm.purchaseUnit.trim() || undefined,
+          purchaseUnit: cleanPurchaseUnit || undefined,
+          packageType: cleanPurchaseUnit || it.packageType,
           purchaseConversionFactor: computedWeightPerPkg,
           qtyPerPackage: qtyPerPkg,
           packWeight: packWt,
@@ -500,24 +576,35 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
           price: numericPrice,
           warehouse: editItemForm.warehouse.trim() || GENERAL_WAREHOUSE_NAME,
           barcode: editItemForm.barcode.trim(),
+          vatStatus: editItemForm.vatStatus,
+          vatSpecialRatePercent:
+            editItemForm.vatStatus === 'special_rate' && editItemForm.vatSpecialRatePercent.trim() !== ''
+              ? Number(editItemForm.vatSpecialRatePercent)
+              : undefined,
         };
       });
       onUpdateDb({ ...db, items: updatedItems });
     }
 
-    // Sync active line's conversion factor and unit price if opened from a line
+    // Sync active line's conversion factor, dual quantities, VAT, and unit price
     if (editItemLineIndex !== null) {
       setLines((prev) =>
         prev.map((ln, i) => {
           if (i !== editItemLineIndex && ln.itemId !== editingItemModalId) return ln;
           const nextFactor = ln.unitMode === 'purchase' ? computedWeightPerPkg : 1;
+          const curMain = Number(ln.mainQty || 0);
           return {
             ...ln,
             conversionFactor: String(nextFactor),
+            purchaseQty: computedWeightPerPkg > 0 ? formatCleanDecimal(curMain / computedWeightPerPkg) : ln.purchaseQty,
             unitPriceRial:
               numericPrice > 0
                 ? String(Math.round(ln.unitMode === 'purchase' ? numericPrice * computedWeightPerPkg : numericPrice))
                 : ln.unitPriceRial,
+            vatStatus: editItemForm.vatStatus,
+            specialRatePercent:
+              editItemForm.vatStatus === 'special_rate' ? editItemForm.vatSpecialRatePercent : '',
+            customVatAmountRial: '',
           };
         })
       );
@@ -527,6 +614,115 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
     setEditingItemModalId(null);
     setEditItemLineIndex(null);
     setEditItemForm(null);
+  };
+
+  const handlePrintPurchaseInvoice = (inv: ErpPurchaseInvoiceRecord, format: 'thermal80' | 'A5' | 'A4') => {
+    const storeTitle = db.settings?.storeName || 'فروشگاه';
+    const vatTotal = (inv.creditableVatRial || 0) + (inv.nonCreditableVatRial || 0);
+    if (format === 'thermal80') {
+      const rowsHtml = inv.lines
+        .map(
+          (ln, i) => `
+          <div style="border-bottom:1px dashed #999;padding:4px 0;font-size:11px;">
+            <div style="font-weight:800;">${toPersianDigits(i + 1)}. ${ln.itemName}</div>
+            <div style="display:flex;justify-content:space-between;margin-top:2px;">
+              <span>${toPersianDigits(ln.enteredQty)} ${ln.enteredUnit}${ln.enteredUnit !== ln.baseUnit ? ` (${toPersianDigits(ln.baseQty)} ${ln.baseUnit})` : ''}</span>
+              <span style="font-weight:700;">${formatWithCommas(ln.linePayableTotalRial)} ریال</span>
+            </div>
+            ${ln.vatAmountRial > 0 ? `<div style="font-size:10px;color:#444;">مالیات: ${formatWithCommas(ln.vatAmountRial)} ریال</div>` : ''}
+          </div>`
+        )
+        .join('');
+      const bodyHtml = `
+        <div style="text-align:center;border-bottom:2px solid #000;padding-bottom:6px;margin-bottom:6px;">
+          <div style="font-size:14px;font-weight:900;">${storeTitle}</div>
+          <div style="font-size:12px;font-weight:800;margin-top:2px;">فاکتور خرید رسمی</div>
+        </div>
+        <div style="font-size:11px;line-height:1.7;border-bottom:1px solid #000;padding-bottom:5px;margin-bottom:6px;">
+          <div><strong>شماره فاکتور:</strong> ${toPersianDigits(inv.docNo)}</div>
+          ${inv.vendorInvoiceNo ? `<div><strong>شماره فروشنده:</strong> ${toPersianDigits(inv.vendorInvoiceNo)}</div>` : ''}
+          <div><strong>تاریخ مؤثر:</strong> ${toPersianDigits(inv.effectiveDate)}</div>
+          <div><strong>تأمین‌کننده:</strong> ${inv.supplierName}</div>
+          ${inv.description ? `<div><strong>شرح:</strong> ${inv.description}</div>` : ''}
+        </div>
+        <div>${rowsHtml}</div>
+        <div style="margin-top:8px;border-top:2px solid #000;padding-top:6px;font-size:11px;line-height:1.8;">
+          <div style="display:flex;justify-content:space-between;"><span>جمع ناخالص:</span><span>${formatWithCommas(inv.grossTotalRial)} ریال</span></div>
+          ${inv.discountTotalRial > 0 ? `<div style="display:flex;justify-content:space-between;"><span>تخفیف:</span><span>${formatWithCommas(inv.discountTotalRial)} ریال</span></div>` : ''}
+          ${vatTotal > 0 ? `<div style="display:flex;justify-content:space-between;"><span>مالیات ارزش افزوده:</span><span>${formatWithCommas(vatTotal)} ریال</span></div>` : ''}
+          ${inv.ancillaryTotalRial > 0 ? `<div style="display:flex;justify-content:space-between;"><span>هزینه‌های جانبی:</span><span>${formatWithCommas(inv.ancillaryTotalRial)} ریال</span></div>` : ''}
+          <div style="display:flex;justify-content:space-between;font-size:13px;font-weight:900;border-top:1px dashed #000;margin-top:4px;padding-top:4px;">
+            <span>قابل پرداخت:</span><span>${formatWithCommas(inv.netPayableRial)} ریال</span>
+          </div>
+        </div>
+      `;
+      printThermalReceipt(`فاکتور خرید ${inv.docNo}`, bodyHtml, 80);
+    } else {
+      const rowsHtml = inv.lines
+        .map(
+          (ln, i) => `
+          <tr>
+            <td style="text-align:center;">${toPersianDigits(i + 1)}</td>
+            <td><strong>${ln.itemName}</strong>${ln.itemCode ? `<div style="font-size:9px;color:#64748b;">کد: ${toPersianDigits(ln.itemCode)}</div>` : ''}${ln.description ? `<div style="font-size:9px;color:#475569;">${ln.description}</div>` : ''}</td>
+            <td class="num">${toPersianDigits(ln.enteredQty)} ${ln.enteredUnit}</td>
+            <td class="num">${toPersianDigits(ln.baseQty)} ${ln.baseUnit}</td>
+            <td class="num">${formatWithCommas(ln.unitPriceRial)}</td>
+            <td class="num">${formatWithCommas(ln.lineDiscountRial)}</td>
+            <td class="num">${formatWithCommas(ln.vatAmountRial)}</td>
+            <td class="num"><strong>${formatWithCommas(ln.linePayableTotalRial)}</strong></td>
+          </tr>`
+        )
+        .join('');
+      const bodyHtml = `
+        <div class="header-box">
+          <div>
+            <div style="font-size:16px;font-weight:900;">${storeTitle}</div>
+            <div style="font-size:12px;color:#334155;font-weight:700;">فاکتور خرید کالا</div>
+          </div>
+          <div style="text-align:left;font-size:11px;">
+            <div><strong>شماره ERP:</strong> ${toPersianDigits(inv.docNo)}</div>
+            ${inv.vendorInvoiceNo ? `<div><strong>شماره فروشنده:</strong> ${toPersianDigits(inv.vendorInvoiceNo)}</div>` : ''}
+            <div><strong>تاریخ مؤثر:</strong> ${toPersianDigits(inv.effectiveDate)}</div>
+          </div>
+        </div>
+        <div class="meta-grid">
+          <div><strong>تأمین‌کننده:</strong> ${inv.supplierName}</div>
+          <div><strong>وضعیت سند:</strong> ${inv.status === 'finalized' ? 'قطعی‌شده' : inv.status === 'reversed' ? 'برگشت‌خورده' : 'پیش‌نویس'}${inv.journalVoucherNo ? ` (سند #${toPersianDigits(inv.journalVoucherNo)})` : ''}</div>
+          <div><strong>شرح فاکتور:</strong> ${inv.description || inv.autoSummary || '—'}</div>
+          <div><strong>وضعیت رسید انبار:</strong> ${inv.receiptStatus === 'received' ? 'تحویل کامل' : inv.receiptStatus === 'partial' ? 'تحویل جزئی' : 'در انتظار رسید'}</div>
+        </div>
+        <table>
+          <thead>
+            <tr>
+              <th style="width:32px;text-align:center;">#</th>
+              <th>شرح کالا</th>
+              <th>مقدار ورود</th>
+              <th>معادل پایه</th>
+              <th>فی واحد (ریال)</th>
+              <th>تخفیف</th>
+              <th>مالیات VAT</th>
+              <th>جمع کل (ریال)</th>
+            </tr>
+          </thead>
+          <tbody>${rowsHtml}</tbody>
+        </table>
+        <div class="totals-box">
+          <div class="totals-row"><span>جمع ناخالص:</span><span class="num">${formatWithCommas(inv.grossTotalRial)} ریال</span></div>
+          <div class="totals-row"><span>تخفیف کل:</span><span class="num">${formatWithCommas(inv.discountTotalRial)} ریال</span></div>
+          <div class="totals-row"><span>مالیات ارزش افزوده:</span><span class="num">${formatWithCommas(vatTotal)} ریال</span></div>
+          ${inv.ancillaryTotalRial > 0 ? `<div class="totals-row"><span>هزینه‌های جانبی:</span><span class="num">${formatWithCommas(inv.ancillaryTotalRial)} ریال</span></div>` : ''}
+          <div class="totals-row"><span>بهای تمام‌شده انبار:</span><span class="num">${formatWithCommas(inv.inventoryCostTotalRial)} ریال</span></div>
+          <div class="totals-row totals-final"><span>مبلغ قابل پرداخت:</span><span class="num">${formatWithCommas(inv.netPayableRial)} ریال</span></div>
+        </div>
+        <div class="sig-row">
+          <div class="sig-box">تنظیم‌کننده / تدارکات</div>
+          <div class="sig-box">انباردار / تحویل‌گیرنده</div>
+          <div class="sig-box">تأیید مدیریت / حسابداری</div>
+        </div>
+      `;
+      printStandardDocument(`فاکتور خرید ${inv.docNo}`, bodyHtml, format);
+    }
+    setPrintModalInv(null);
   };
 
   const handleSubmitInvoice = async (finalizeImmediately: boolean) => {
@@ -786,8 +982,8 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
       {/* Purchase Composer */}
       {showComposer && (
         <div className="bg-white dark:bg-slate-900 rounded-2xl border border-emerald-200/80 dark:border-emerald-900/50 p-4 space-y-4">
-          {/* Header Fields (without Destination Warehouse) */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+          {/* Header Fields Row 1: Effective Date, Vendor Invoice No, Workflow Mode */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
             <div>
               <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
                 تاریخ مؤثر فاکتور (شمسی)
@@ -804,34 +1000,8 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
                 placeholder="مثلاً 1405-884"
                 value={vendorInvoiceNo}
                 onChange={(e) => setVendorInvoiceNo(e.target.value)}
-                className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-mono"
+                className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-mono"
               />
-            </div>
-            <div>
-              <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
-                تأمین‌کننده
-              </label>
-              <SearchableSelect
-                options={supplierOptions}
-                value={supplierId}
-                onChange={(v) => setSupplierId(String(v || ''))}
-                placeholder="انتخاب تأمین‌کننده..."
-                usePortal
-              />
-              <button
-                type="button"
-                onClick={() => {
-                  setQuickSupName('');
-                  setQuickSupPhone('');
-                  setQuickSupAddress('');
-                  setQuickSupAccountingCode('');
-                  setShowQuickSupplierModal(true);
-                }}
-                className="mt-1.5 inline-flex items-center gap-1.5 text-[11px] font-bold text-emerald-600 dark:text-emerald-400 hover:text-emerald-700 dark:hover:text-emerald-300 transition-colors cursor-pointer"
-              >
-                <UserPlus className="w-3.5 h-3.5" />
-                <span>تعریف تأمین‌کننده جدید</span>
-              </button>
             </div>
             <div>
               <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
@@ -840,7 +1010,7 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
               <select
                 value={workflowMode}
                 onChange={(e) => setWorkflowMode(e.target.value as PurchaseWorkflowMode)}
-                className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs"
+                className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs"
               >
                 <option value="combined">هم‌زمان (فاکتور + ورود فوری به انبار)</option>
                 <option value="invoice_only">فقط فاکتور (رسید فیزیکی جدا / چندمرحله‌ای)</option>
@@ -848,8 +1018,42 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
             </div>
           </div>
 
-          {/* General Description & Auto Summary — moved right under Effective Date & above Item Lines */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
+          {/* Header Fields Row 2: Wide Supplier Selector right under Effective Date */}
+          <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+            <div className="md:col-span-9">
+              <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                تأمین‌کننده
+              </label>
+              <SearchableSelect
+                options={supplierOptions}
+                value={supplierId}
+                onChange={(v) => setSupplierId(String(v || ''))}
+                placeholder="جستجو و انتخاب تأمین‌کننده..."
+                usePortal
+              />
+            </div>
+            <div className="md:col-span-3">
+              <ErpButton
+                type="button"
+                variant="secondary"
+                size="sm"
+                className="w-full h-10 justify-center"
+                onClick={() => {
+                  setQuickSupName('');
+                  setQuickSupPhone('');
+                  setQuickSupAddress('');
+                  setQuickSupAccountingCode('');
+                  setShowQuickSupplierModal(true);
+                }}
+              >
+                <UserPlus className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                <span>تعریف تأمین‌کننده جدید</span>
+              </ErpButton>
+            </div>
+          </div>
+
+          {/* General Description & Auto Summary — above Item Lines */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             <div>
               <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
                 شرح کلی فاکتور خرید
@@ -859,7 +1063,7 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
                 value={description}
                 onChange={(e) => setDescription(e.target.value)}
                 placeholder="شرح سند خرید..."
-                className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs"
+                className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs"
               />
             </div>
             <div>
@@ -871,53 +1075,60 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
                 value={customSummary || preview.autoSummary}
                 onChange={(e) => setCustomSummary(e.target.value)}
                 placeholder="پس از انتخاب کالاها به‌صورت خودکار تکمیل می‌شود..."
-                className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs"
+                className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs"
               />
             </div>
           </div>
 
-          {/* Lines Section — NO vertical scroll clipping, Portal comboboxes, clear readable layout */}
+          {/* Lines Section — NO vertical scroll clipping, Portal comboboxes, aligned inputs */}
           <div className="overflow-visible border border-slate-200 dark:border-slate-800 rounded-xl divide-y divide-slate-200 dark:divide-slate-800">
             <div className="bg-slate-50 dark:bg-slate-800/70 px-3 py-2 flex items-center justify-between text-xs font-bold text-slate-600 dark:text-slate-300 rounded-t-xl">
               <span>ردیف‌های کالای فاکتور خرید ({toPersianDigits(lines.length)} ردیف)</span>
               <span className="text-[11px] font-normal text-slate-500 dark:text-slate-400">
-                ضریب معادل پایه به‌صورت خودکار از مشخصات کالا خوانده می‌شود
+                تبدیل دوطرفه واحد اصلی و واحد خرید به‌صورت خودکار انجام می‌شود
               </span>
             </div>
 
             {lines.map((ln, idx) => {
               const item = itemsMap.get(ln.itemId);
               const baseUnit = item?.unit || 'کیلوگرم';
-              const purUnit = item?.purchaseUnit || baseUnit;
-              const catalogFactor = resolveItemPurchaseFactor(item);
-              const factor = ln.unitMode === 'main' ? 1 : catalogFactor;
-              const eqBase = roundQtyPrecision(Number(ln.enteredQty || 0) * factor, 4);
+              const purUnit = resolveItemPurchaseUnitName(item);
+              const catalogFactor = resolveItemPurchaseFactor(item) || 1;
+              const countable = isCountableUnit(baseUnit);
+              const qtyLabel = countable ? 'تعداد' : 'مقدار';
               const snap = preview.lines.find((p) => p.lineId === ln.lineId);
 
               return (
                 <div
                   key={ln.lineId}
-                  className="p-3 bg-white dark:bg-slate-900/60 hover:bg-slate-50/70 dark:hover:bg-slate-800/30 transition-colors space-y-2.5 overflow-visible"
+                  className="p-3.5 bg-white dark:bg-slate-900/60 hover:bg-slate-50/70 dark:hover:bg-slate-800/30 transition-colors space-y-3 overflow-visible"
                 >
-                  <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-start">
+                  {/* Row Top Bar: Row index on right, Delete Row button on top-left corner */}
+                  <div className="flex items-center justify-between gap-2 pb-1 border-b border-slate-100 dark:border-slate-800/70">
+                    <span className="text-[11px] font-extrabold text-slate-700 dark:text-slate-200">
+                      ردیف {toPersianDigits(idx + 1)}
+                      {item ? ` — ${item.name}` : ''}
+                    </span>
+                    {lines.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => setLines((prev) => prev.filter((_, i) => i !== idx))}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-rose-50 dark:bg-rose-500/10 text-[11px] text-rose-600 dark:text-rose-400 hover:bg-rose-100 dark:hover:bg-rose-500/20 font-bold cursor-pointer transition-colors"
+                        title="حذف این ردیف"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>حذف ردیف</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Primary Row Fields: Item + Dual Main/Purchase Qty + Unit Price (all uniformly aligned) */}
+                  <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-start">
                     {/* Item Selector + Edit Item Info Button */}
                     <div className="md:col-span-4 space-y-1.5">
-                      <div className="flex items-center justify-between">
-                        <label className="text-[11px] font-bold text-slate-500 dark:text-slate-400">
-                          ردیف {toPersianDigits(idx + 1)} — کالا
-                        </label>
-                        {lines.length > 1 && (
-                          <button
-                            type="button"
-                            onClick={() => setLines((prev) => prev.filter((_, i) => i !== idx))}
-                            className="inline-flex items-center gap-1 text-[11px] text-rose-500 hover:text-rose-600 font-bold cursor-pointer"
-                            title="حذف ردیف"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                            <span>حذف</span>
-                          </button>
-                        )}
-                      </div>
+                      <label className="block text-[11px] font-bold text-slate-500 dark:text-slate-400">
+                        انتخاب کالا
+                      </label>
                       <SearchableSelect
                         options={itemOptions}
                         value={ln.itemId}
@@ -936,75 +1147,98 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
                             <span>ویرایش اطلاعات کالا</span>
                           </button>
                           <span className="text-[10px] text-slate-400">
-                            انبار کاردکس: {resolveItemWarehouseRef(item.warehouse, warehouses).warehouseName}
+                            انبار: {resolveItemWarehouseRef(item.warehouse, warehouses).warehouseName}
                           </span>
                         </div>
                       )}
                     </div>
 
-                    {/* Entry Unit */}
-                    <div className="md:col-span-2">
-                      <label className="block text-[11px] font-bold text-slate-500 dark:text-slate-400 mb-1">
-                        واحد ورود
-                      </label>
-                      <select
-                        value={ln.unitMode}
-                        onChange={(e) =>
-                          updateLine(idx, { unitMode: e.target.value === 'purchase' ? 'purchase' : 'main' })
-                        }
-                        className="w-full px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs"
-                      >
-                        <option value="main">اصلی ({baseUnit})</option>
-                        <option value="purchase">خرید ({purUnit})</option>
-                      </select>
-                    </div>
-
-                    {/* Quantity */}
-                    <div className="md:col-span-2">
-                      <label className="block text-[11px] font-bold text-slate-500 dark:text-slate-400 mb-1">
-                        مقدار ({ln.unitMode === 'purchase' ? purUnit : baseUnit})
-                      </label>
-                      <input
-                        type="number"
-                        step="any"
-                        min="0"
-                        value={ln.enteredQty}
-                        onChange={(e) => updateLine(idx, { enteredQty: e.target.value })}
-                        className="w-full px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-center text-xs font-mono"
-                      />
-                    </div>
-
-                    {/* Read-only Conversion Factor & Base Equivalent */}
-                    <div className="md:col-span-2">
-                      <label className="block text-[11px] font-bold text-slate-500 dark:text-slate-400 mb-1">
-                        ضریب / معادل پایه
-                      </label>
-                      <div className="px-2.5 py-2 rounded-xl border border-slate-200/80 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-950/70 text-xs">
-                        <div className="font-mono font-bold text-indigo-600 dark:text-indigo-400">
-                          = {toPersianDigits(eqBase)} {baseUnit}
+                    {/* Dual Side-by-Side Qty Inputs: Primary Unit & Purchase Unit with read-only unit suffixes */}
+                    <div className="md:col-span-5">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        {/* Box 1: Primary Unit */}
+                        <div>
+                          <label className="block text-[11px] font-bold text-slate-500 dark:text-slate-400 mb-1.5">
+                            {qtyLabel} (واحد اصلی)
+                          </label>
+                          <div className="flex items-stretch h-10 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 overflow-hidden focus-within:ring-2 focus-within:ring-emerald-500/30 focus-within:border-emerald-500">
+                            <input
+                              type="number"
+                              step="any"
+                              min="0"
+                              value={ln.mainQty}
+                              onChange={(e) => updateLine(idx, { mainQty: e.target.value })}
+                              className="w-full min-w-0 px-2.5 bg-transparent text-center text-xs font-mono focus:outline-none"
+                            />
+                            <span className="px-2.5 bg-slate-100 dark:bg-slate-800 border-r border-slate-200 dark:border-slate-700 text-[11px] font-bold text-slate-600 dark:text-slate-300 flex items-center shrink-0 select-none">
+                              {baseUnit}
+                            </span>
+                          </div>
                         </div>
-                        <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">
-                          ضریب کالا: {toPersianDigits(factor)}
+
+                        {/* Box 2: Purchase Unit */}
+                        <div>
+                          <label className="block text-[11px] font-bold text-slate-500 dark:text-slate-400 mb-1.5">
+                            {qtyLabel} (واحد خرید)
+                          </label>
+                          <div className="flex items-stretch h-10 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 overflow-hidden focus-within:ring-2 focus-within:ring-indigo-500/30 focus-within:border-indigo-500">
+                            <input
+                              type="number"
+                              step="any"
+                              min="0"
+                              value={ln.purchaseQty}
+                              onChange={(e) => updateLine(idx, { purchaseQty: e.target.value })}
+                              className="w-full min-w-0 px-2.5 bg-transparent text-center text-xs font-mono focus:outline-none"
+                            />
+                            <span className="px-2.5 bg-indigo-50 dark:bg-indigo-950/60 border-r border-slate-200 dark:border-slate-700 text-[11px] font-bold text-indigo-700 dark:text-indigo-300 flex items-center shrink-0 select-none">
+                              {purUnit}
+                            </span>
+                          </div>
                         </div>
                       </div>
+
+                      {/* Friendly Conversion Equivalent Note right below the Purchase Unit box */}
+                      {item && (
+                        <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400 font-medium">
+                          {toPersianDigits(1)} {purUnit} {item.name} ={' '}
+                          <strong className="font-mono text-slate-700 dark:text-slate-200">
+                            {toPersianDigits(catalogFactor)}
+                          </strong>{' '}
+                          {baseUnit}
+                        </div>
+                      )}
                     </div>
 
-                    {/* Unit Price */}
-                    <div className="md:col-span-2">
-                      <label className="block text-[11px] font-bold text-slate-500 dark:text-slate-400 mb-1">
-                        قیمت هر {ln.unitMode === 'purchase' ? purUnit : baseUnit} (ریال)
-                      </label>
+                    {/* Unit Price with Price-Unit Basis Switcher */}
+                    <div className="md:col-span-3">
+                      <div className="flex items-center justify-between gap-1 mb-1.5">
+                        <label className="text-[11px] font-bold text-slate-500 dark:text-slate-400">
+                          قیمت هر {ln.unitMode === 'purchase' ? purUnit : baseUnit} (ریال)
+                        </label>
+                        {item && purUnit !== baseUnit && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateLine(idx, { unitMode: ln.unitMode === 'main' ? 'purchase' : 'main' })
+                            }
+                            className="text-[10px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                            title="تغییر مبنای قیمت بین واحد اصلی و واحد خرید"
+                          >
+                            بر مبنای {ln.unitMode === 'main' ? purUnit : baseUnit}
+                          </button>
+                        )}
+                      </div>
                       <input
                         type="number"
                         min="0"
                         value={ln.unitPriceRial}
                         onChange={(e) => updateLine(idx, { unitPriceRial: e.target.value })}
-                        className="w-full px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-left text-xs font-mono"
+                        className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-left text-xs font-mono"
                       />
                     </div>
                   </div>
 
-                  {/* Second clean sub-row: Discount, VAT, Line Description, Line Total */}
+                  {/* Second clean aligned sub-row: Discount, VAT (+ editable VAT amount), Line Description, Line Total */}
                   <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-12 gap-2.5 items-end pt-1">
                     <div className="md:col-span-2">
                       <label className="block text-[10px] font-bold text-slate-500 dark:text-slate-400 mb-1">
@@ -1015,21 +1249,21 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
                         min="0"
                         value={ln.lineDiscountRial}
                         onChange={(e) => updateLine(idx, { lineDiscountRial: e.target.value })}
-                        className="w-full px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-left text-xs font-mono"
+                        className="w-full h-9 px-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-left text-xs font-mono"
                       />
                     </div>
 
-                    <div className="md:col-span-3 flex flex-wrap items-center gap-2">
-                      <div className="flex-1 min-w-[120px]">
+                    <div className="md:col-span-5 flex flex-wrap items-end gap-2">
+                      <div className="flex-1 min-w-[115px]">
                         <label className="block text-[10px] font-bold text-slate-500 dark:text-slate-400 mb-1">
-                          مالیات (VAT)
+                          نوع مالیات (VAT)
                         </label>
                         <select
                           value={ln.vatStatus}
                           onChange={(e) =>
                             updateLine(idx, { vatStatus: e.target.value as 'exempt' | 'taxable' | 'special_rate' })
                           }
-                          className="w-full px-2 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs"
+                          className="w-full h-9 px-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs"
                         >
                           <option value="exempt">معاف (۰٪)</option>
                           <option value="taxable">مشمول ({periodVatRate ?? 'نرخ دوره'}٪)</option>
@@ -1037,30 +1271,55 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
                         </select>
                       </div>
                       {ln.vatStatus === 'special_rate' && (
-                        <input
-                          type="number"
-                          min="0"
-                          max="100"
-                          step="any"
-                          placeholder="٪"
-                          value={ln.specialRatePercent}
-                          onChange={(e) => updateLine(idx, { specialRatePercent: e.target.value })}
-                          className="w-16 px-2 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-center text-xs font-mono"
-                        />
+                        <div className="w-16">
+                          <label className="block text-[10px] font-bold text-slate-500 dark:text-slate-400 mb-1">
+                            درصد ٪
+                          </label>
+                          <input
+                            type="number"
+                            min="0"
+                            max="100"
+                            step="any"
+                            placeholder="٪"
+                            value={ln.specialRatePercent}
+                            onChange={(e) => updateLine(idx, { specialRatePercent: e.target.value })}
+                            className="w-full h-9 px-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-center text-xs font-mono"
+                          />
+                        </div>
                       )}
                       {ln.vatStatus !== 'exempt' && (
-                        <label className="flex items-center gap-1 text-[11px] text-slate-600 dark:text-slate-300 pt-4">
-                          <input
-                            type="checkbox"
-                            checked={ln.isCreditableInput}
-                            onChange={(e) => updateLine(idx, { isCreditableInput: e.target.checked })}
-                          />
-                          قابل اعتبار
-                        </label>
+                        <>
+                          <div className="flex-1 min-w-[120px]">
+                            <label className="block text-[10px] font-bold text-indigo-600 dark:text-indigo-400 mb-1">
+                              مبلغ ارزش افزوده (ریال)
+                            </label>
+                            <input
+                              type="number"
+                              min="0"
+                              value={
+                                ln.customVatAmountRial !== ''
+                                  ? ln.customVatAmountRial
+                                  : String(snap?.vatAmountRial ?? 0)
+                              }
+                              onChange={(e) =>
+                                updateLine(idx, { customVatAmountRial: e.target.value })
+                              }
+                              className="w-full h-9 px-2.5 rounded-xl border border-indigo-300 dark:border-indigo-700 bg-white dark:bg-slate-950 text-left text-xs font-mono"
+                            />
+                          </div>
+                          <label className="flex items-center gap-1 text-[11px] text-slate-600 dark:text-slate-300 h-9">
+                            <input
+                              type="checkbox"
+                              checked={ln.isCreditableInput}
+                              onChange={(e) => updateLine(idx, { isCreditableInput: e.target.checked })}
+                            />
+                            قابل اعتبار
+                          </label>
+                        </>
                       )}
                     </div>
 
-                    <div className="md:col-span-4">
+                    <div className="md:col-span-3">
                       <label className="block text-[10px] font-bold text-slate-500 dark:text-slate-400 mb-1">
                         شرح ردیف (اختیاری)
                       </label>
@@ -1069,14 +1328,14 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
                         placeholder="توضیح ردیف..."
                         value={ln.description}
                         onChange={(e) => updateLine(idx, { description: e.target.value })}
-                        className="w-full px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs"
+                        className="w-full h-9 px-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs"
                       />
                     </div>
 
-                    <div className="md:col-span-3 flex items-center justify-between md:justify-end gap-2 bg-slate-50 dark:bg-slate-950/60 px-3 py-1.5 rounded-xl border border-slate-200/70 dark:border-slate-800">
-                      <span className="text-[11px] text-slate-500">جمع ردیف:</span>
+                    <div className="md:col-span-2 h-9 flex items-center justify-between md:justify-end gap-2 bg-slate-50 dark:bg-slate-950/60 px-3 rounded-xl border border-slate-200/70 dark:border-slate-800">
+                      <span className="text-[10px] text-slate-500">جمع:</span>
                       <span className="font-mono font-black text-slate-900 dark:text-white text-xs whitespace-nowrap">
-                        {formatWithCommas(snap?.linePayableTotalRial || 0)} ریال
+                        {formatWithCommas(snap?.linePayableTotalRial || 0)}
                       </span>
                     </div>
                   </div>
@@ -1089,7 +1348,7 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
             <div className="flex items-center gap-2">
               <ErpButton
                 size="sm"
-                variant="secondary"
+                variant="primary"
                 onClick={() => setLines((prev) => [...prev, makeEmptyLine()])}
               >
                 <Plus className="w-3.5 h-3.5" />
@@ -1407,6 +1666,15 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
                     </td>
                     <td className="py-2.5 px-2">
                       <div className="flex items-center justify-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setPrintModalInv(inv)}
+                          className="px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                          title="چاپ فاکتور خرید (فیش‌پرینتر / A5 / A4)"
+                        >
+                          <Printer className="w-3.5 h-3.5" />
+                          چاپ
+                        </button>
                         {inv.status === 'finalized' && inv.receiptStatus !== 'received' && (
                           <button
                             type="button"
@@ -1738,6 +2006,41 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
                   className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-center"
                 />
               </div>
+              <div className="sm:col-span-2">
+                <label className="block font-bold text-slate-700 dark:text-slate-200 mb-1">
+                  نوع مالیات ارزش افزوده پیش‌فرض کالا (VAT)
+                </label>
+                <div className="flex items-center gap-2">
+                  <select
+                    value={editItemForm.vatStatus}
+                    onChange={(e) =>
+                      setEditItemForm({
+                        ...editItemForm,
+                        vatStatus: e.target.value as 'exempt' | 'taxable' | 'special_rate',
+                      })
+                    }
+                    className="flex-1 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+                  >
+                    <option value="exempt">معاف (۰٪)</option>
+                    <option value="taxable">مشمول نرخ استاندارد دوره</option>
+                    <option value="special_rate">نرخ خاص</option>
+                  </select>
+                  {editItemForm.vatStatus === 'special_rate' && (
+                    <input
+                      type="number"
+                      min="0"
+                      max="100"
+                      step="any"
+                      placeholder="درصد ٪"
+                      value={editItemForm.vatSpecialRatePercent}
+                      onChange={(e) =>
+                        setEditItemForm({ ...editItemForm, vatSpecialRatePercent: e.target.value })
+                      }
+                      className="w-24 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-center"
+                    />
+                  )}
+                </div>
+              </div>
             </div>
 
             <div className="flex justify-end gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
@@ -1754,6 +2057,56 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
               <ErpButton variant="primary" onClick={handleSaveEditedItem}>
                 <CheckCircle2 className="w-4 h-4" />
                 ذخیره اطلاعات کالا و اعمال در فاکتور
+              </ErpButton>
+            </div>
+          </div>
+        </UnifiedModal>
+      )}
+
+      {/* Print Format Selection Modal */}
+      {printModalInv && (
+        <UnifiedModal
+          isOpen={Boolean(printModalInv)}
+          onClose={() => setPrintModalInv(null)}
+          title={`چاپ فاکتور خرید ${printModalInv.docNo}`}
+        >
+          <div className="space-y-4 text-xs">
+            <p className="text-slate-600 dark:text-slate-300">
+              تأمین‌کننده: <strong>{printModalInv.supplierName}</strong> — جمع قابل پرداخت:{' '}
+              <strong className="font-mono">{formatWithCommas(printModalInv.netPayableRial)} ریال</strong>
+            </p>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              <button
+                type="button"
+                onClick={() => handlePrintPurchaseInvoice(printModalInv, 'thermal80')}
+                className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 hover:border-emerald-500 hover:bg-emerald-50/50 dark:hover:bg-emerald-950/30 transition-all text-center space-y-1 cursor-pointer"
+              >
+                <Printer className="w-5 h-5 mx-auto text-emerald-600" />
+                <div className="font-black text-slate-900 dark:text-white">فیش‌پرینتر حرارتی</div>
+                <div className="text-[10px] text-slate-500">رول ۸۰ میلی‌متر</div>
+              </button>
+              <button
+                type="button"
+                onClick={() => handlePrintPurchaseInvoice(printModalInv, 'A5')}
+                className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 hover:border-indigo-500 hover:bg-indigo-50/50 dark:hover:bg-indigo-950/30 transition-all text-center space-y-1 cursor-pointer"
+              >
+                <FileText className="w-5 h-5 mx-auto text-indigo-600" />
+                <div className="font-black text-slate-900 dark:text-white">کاغذ A5</div>
+                <div className="text-[10px] text-slate-500">فاکتور نیم‌برگ رسمی</div>
+              </button>
+              <button
+                type="button"
+                onClick={() => handlePrintPurchaseInvoice(printModalInv, 'A4')}
+                className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 hover:border-sky-500 hover:bg-sky-50/50 dark:hover:bg-sky-950/30 transition-all text-center space-y-1 cursor-pointer"
+              >
+                <FileText className="w-5 h-5 mx-auto text-sky-600" />
+                <div className="font-black text-slate-900 dark:text-white">کاغذ A4</div>
+                <div className="text-[10px] text-slate-500">فاکتور کامل با جدول و امضا</div>
+              </button>
+            </div>
+            <div className="flex justify-end">
+              <ErpButton variant="secondary" onClick={() => setPrintModalInv(null)}>
+                بستن
               </ErpButton>
             </div>
           </div>

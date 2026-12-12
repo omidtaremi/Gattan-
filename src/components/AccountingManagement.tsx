@@ -113,6 +113,7 @@ const PERSIAN_MONTHS = [
 
 interface Props {
   db: AppDatabase;
+  onUpdateDb?: (updated: AppDatabase) => void;
   currentUser: User | null;
   activeBranchId: string;
   activePeriodId: string;
@@ -120,6 +121,7 @@ interface Props {
 
 export default function AccountingManagement({
   db,
+  onUpdateDb,
   currentUser,
   activeBranchId,
   activePeriodId,
@@ -561,6 +563,8 @@ export default function AccountingManagement({
 
             {settingsSubTab === 'numbering' && (
               <DocumentNumberingSettingsPanel
+                db={db}
+                onUpdateDb={onUpdateDb}
                 activeBranchId={activeBranchId}
                 activePeriodId={activePeriodId}
                 canApprove={canApprove}

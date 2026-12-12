@@ -870,6 +870,8 @@ function EndOfDaySurplusWasteTabInner({
           rawBarcode: item.rawBarcode || prevRec.rawBarcode,
           packBreakdown: mergedBreakdown.length > 0 ? mergedBreakdown : undefined,
           notes: mergedNotes || undefined,
+          wasteSurplusCategory: prevRec.wasteSurplusCategory || 'eod_surplus',
+          dispositionStatus: prevRec.dispositionStatus || 'pending_disposition',
         };
         mergedCount += 1;
       } else {
@@ -901,6 +903,8 @@ function EndOfDaySurplusWasteTabInner({
           packBreakdown: cleanBreakdown.length > 0 ? cleanBreakdown : undefined,
           notes: item.note.trim() || undefined,
           status: 'pending_approval',
+          wasteSurplusCategory: 'eod_surplus',
+          dispositionStatus: 'pending_disposition',
         };
         nextRecords = [newRecord, ...nextRecords];
         createdCount += 1;
@@ -1157,12 +1161,30 @@ function EndOfDaySurplusWasteTabInner({
         ? surplusProductLookup.byCode.get(toEnglishDigits(r.productCode).trim().toLowerCase())
         : undefined);
     const qty = Number(r.approvedQty ?? r.recordedQty) || 0;
-    const unitCogs = Number(prod?.cogsPrice || 0);
+    const rawCogs = Number(prod?.cogsPrice || 0);
+    const hasFormula = Boolean(
+      prod &&
+        (db.productFormulas || []).some(
+          (f) =>
+            (!f.periodId || f.periodId === activePeriodId) &&
+            (f.productId === prod.id || (prod.code && f.productId === prod.code)) &&
+            Array.isArray(f.ingredients) &&
+            f.ingredients.length > 0
+        )
+    );
+    const fallbackSalePrice = Number(prod?.approvedPrice || prod?.salePrice || 0);
+    const unitCogs =
+      Number.isFinite(rawCogs) && rawCogs > 0 && hasFormula
+        ? rawCogs
+        : Number.isFinite(rawCogs) && rawCogs > 0
+          ? rawCogs
+          : fallbackSalePrice;
+    const usedSaleFallback = !(Number.isFinite(rawCogs) && rawCogs > 0) && fallbackSalePrice > 0;
     if (qty <= 0) {
-      return { amountRial: 0, unitCogs, missingCogs: false };
+      return { amountRial: 0, unitCogs, missingCogs: false, usedSaleFallback };
     }
     if (!Number.isFinite(unitCogs) || unitCogs <= 0) {
-      return { amountRial: 0, unitCogs: 0, missingCogs: true };
+      return { amountRial: 0, unitCogs: 0, missingCogs: true, usedSaleFallback: false };
     }
     const recUnit = r.unit || prod?.unit || 'عدد';
     const prodUnit = prod?.unit || recUnit;
@@ -1176,6 +1198,7 @@ function EndOfDaySurplusWasteTabInner({
       amountRial: Math.round(effectiveQty * unitCogs),
       unitCogs,
       missingCogs: false,
+      usedSaleFallback,
     };
   };
 

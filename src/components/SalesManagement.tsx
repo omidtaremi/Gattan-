@@ -33,6 +33,8 @@ import {
   getLatestConsumerPrice,
 } from '../shared/itemSpecs';
 import { generateCode128Svg } from '../utils/barcodeSvg';
+import { useErpFeedback } from './ui/ToastContext';
+import { checkProductCategoryUsage, checkProductUsage } from '../utils/entityUsageGuard';
 import { nextSimpleId, createSimpleIdGenerator, getPrefixForCollection } from '../utils/simpleId';
 import { getPeriodBarcodeSettings } from '../utils/periodIsolation';
 import { CopySectionKey } from '../utils/periodCopyEngine';
@@ -67,6 +69,7 @@ interface SalesManagementProps {
 }
 
 export default function SalesManagement({ db, onUpdateDb, activePeriodId, activeBranchId }: SalesManagementProps) {
+  const feedback = useErpFeedback();
   const [activeTab, setActiveTab] = useState<'products' | 'categories' | 'packaging' | 'barcodes' | 'records' | 'analysis' | 'shelf_tags'>('products');
 
   const [showCopyModal, setShowCopyModal] = useState(false);
@@ -2431,14 +2434,20 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId, active
   };
 
   const deleteProduct = (id: string) => {
+    const usage = checkProductUsage(db, id, activePeriodId);
+    if (usage.inUse) {
+      feedback.error(usage.message);
+      return;
+    }
     askConfirm(
       'حذف محصول نهایی',
-      'آیا از حذف این محصول نهایی اطمینان دارید؟ تمامی رکوردهای محاسباتی و فرآیندهای خرید و فروش پابرجا مانده، ولی نام این محصول نهایی از فروش‌های جدید کسر می‌شود.',
+      'آیا از حذف این محصول نهایی اطمینان دارید؟',
       () => {
         onUpdateDb({
           ...db,
           products: db.products.filter(p => p.id !== id)
         });
+        feedback.success('محصول حذف شد.');
       }
     );
   };
@@ -3447,23 +3456,21 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId, active
   };
 
   const deletePCat = (id: string) => {
+    const usage = checkProductCategoryUsage(db, id, activePeriodId);
+    if (usage.inUse) {
+      feedback.error(usage.message);
+      return;
+    }
     askConfirm(
       'حذف دسته‌بندی محصول',
-      'پس از حذف این دسته‌بندی محصول، محصولات تابعه نیاز به انتخاب مجدد دسته‌بندی خواهند داشت، ادامه می‌دهید؟',
+      'آیا از حذف این دسته‌بندی محصول اطمینان دارید؟',
       () => {
         const remainingCats = db.productCategories.filter(c => c.id !== id);
-        const remainingPeriodCats = remainingCats.filter(c => c.periodId === activePeriodId);
-        const fallbackProdCatId = remainingPeriodCats[0]?.id || '';
-
         onUpdateDb({
           ...db,
           productCategories: remainingCats,
-          products: db.products.map(p =>
-            p.periodId === activePeriodId && p.categoryId === id
-              ? { ...p, categoryId: fallbackProdCatId }
-              : p
-          )
         });
+        feedback.success('دسته‌بندی محصول حذف شد.');
       }
     );
   };

@@ -46,13 +46,16 @@ import {
   postProductionGlBatch,
   postStockCountWithUnitConversion,
   previewProductionGlBatch,
+  purgeFiscalPeriodData,
   recalculateFifoForItem,
   recordProductionConsumption,
   recordProductionReturn,
   recordPurchaseReceipt,
+  resequenceServerDocuments,
   reversePurchaseInvoice,
   saveCounterpartyPolicy,
   saveDocSequenceConfig,
+  syncClientDocSequenceLastValue,
   updateProductionOrderStatus,
 } from './erpSuiteRepo.ts';
 
@@ -175,6 +178,36 @@ export function mountErpSuiteRoutes(app: Express, deps: ErpSuiteRouteDeps): void
         res.json({ ok: true, config });
       } catch (err: any) {
         res.status(400).json({ ok: false, error: err?.message || 'خطا در ذخیره تنظیمات شماره‌گذاری' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/erp-suite/doc-sequences/resequence',
+    deps.requireAuth,
+    deps.requireBranchAccess,
+    requireApproverOrAdmin,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const result = await resequenceServerDocuments(branchOf(req), getPeriodId(req), req.body || {}, req.authUser!);
+        res.json({ ok: true, result });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در مرتب‌سازی شماره اسناد' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/erp-suite/doc-sequences/sync-last-value',
+    deps.requireAuth,
+    deps.requireBranchAccess,
+    requireApproverOrAdmin,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const config = await syncClientDocSequenceLastValue(branchOf(req), getPeriodId(req), req.body || {}, req.authUser!);
+        res.json({ ok: true, config });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در همگام‌سازی شمارنده اسناد' });
       }
     }
   );
@@ -733,6 +766,22 @@ export function mountErpSuiteRoutes(app: Express, deps: ErpSuiteRouteDeps): void
         res.json({ ok: true, report });
       } catch (err: any) {
         res.status(400).json({ ok: false, error: err?.message || 'خطا در دریافت گزارش روزانه مازاد، برگشتی و ضایعات' });
+      }
+    }
+  );
+
+  // ==================== 7. FULL FISCAL PERIOD CASCADE PURGE ====================
+  app.delete(
+    '/api/erp-suite/periods/:periodId/purge',
+    deps.requireAuth,
+    deps.requireBranchAccess,
+    requireApproverOrAdmin,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const result = await purgeFiscalPeriodData(branchOf(req), req.params.periodId, req.authUser!);
+        res.json({ ok: true, ...result });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در پاکسازی کامل اطلاعات دوره مالی در سرور' });
       }
     }
   );

@@ -43,6 +43,8 @@ import {
   type ErpPurchaseInvoiceRecord,
   type ErpPurchaseReceiptLine,
   type ErpPurchaseReceiptRecord,
+  type ErpResequenceResult,
+  type ErpResequenceSample,
   type InventoryGlReconciliationSummary,
   type InventoryKardexRow,
   type ProductionBomLineSnapshot,
@@ -93,6 +95,16 @@ const ALL_DOC_TYPES: ErpDocumentType[] = [
   'production_receipt',
   'stock_count',
   'waste_surplus',
+  'expense_voucher',
+  'item_catalog',
+  'product_catalog',
+  'customer_profile',
+  'supplier_profile',
+  'customer_order',
+  'procurement_order',
+  'treasury_receipt',
+  'treasury_payment',
+  'stock_count_audit',
 ];
 
 interface LocalSuiteStore {
@@ -3993,4 +4005,644 @@ export async function getDailyWasteSurplusTreeReport(
 ): Promise<DailyWasteSurplusTreeReport> {
   const entries: AccWasteSurplusEntry[] = await listWasteSurplusEntries(branchId, periodId);
   return computeDailyWasteSurplusTree(entries, filters);
+}
+
+// ============================================================================
+// 7. FULL FISCAL PERIOD CASCADE PURGE (ALL ERP / ACCOUNTING / POS / INVENTORY TABLES)
+// ============================================================================
+
+export async function purgeFiscalPeriodData(
+  branchId: string,
+  periodId: string,
+  actor: AuthUserLike
+): Promise<{ removedServerRows: number; affectedTables: string[] }> {
+  if (!isAdminUser(actor) && !canApproveAccountingVouchers(actor)) {
+    throw new Error('حذف کامل اطلاعات دوره مالی فقط برای مدیر یا تاییدکننده سیستم مجاز است.');
+  }
+  const cleanPeriodId = String(periodId || '').trim();
+  if (!cleanPeriodId) {
+    throw new Error('شناسه دوره مالی نامعتبر است.');
+  }
+
+  let removedServerRows = 0;
+  const affectedTables: string[] = [];
+
+  // 1. Clean in-memory local fallbacks if active
+  const pruneLocal = <T extends { branchId?: string; periodId?: string }>(arr: T[], label: string): T[] => {
+    const before = arr.length;
+    const next = arr.filter((r) => !(r.branchId === branchId && r.periodId === cleanPeriodId));
+    const diff = before - next.length;
+    if (diff > 0) {
+      removedServerRows += diff;
+      affectedTables.push(label);
+    }
+    return next;
+  };
+  localSuite.purchaseInvoices = pruneLocal(localSuite.purchaseInvoices, 'local_purchase_invoices');
+  localSuite.purchaseReceipts = pruneLocal(localSuite.purchaseReceipts, 'local_purchase_receipts');
+  localSuite.productionOrders = pruneLocal(localSuite.productionOrders, 'local_production_orders');
+  localSuite.productionGlBatches = pruneLocal(localSuite.productionGlBatches, 'local_production_gl_batches');
+  localSuite.productionSuggestions = pruneLocal(localSuite.productionSuggestions, 'local_production_suggestions');
+  localOps.fifoLayers = pruneLocal(localOps.fifoLayers, 'local_fifo_layers');
+  localOps.inventoryMovements = pruneLocal(localOps.inventoryMovements, 'local_inventory_movements');
+  localOps.wasteSurplus = pruneLocal(localOps.wasteSurplus, 'local_waste_surplus');
+  localOps.posInvoices = pruneLocal(localOps.posInvoices, 'local_pos_invoices');
+  localOps.posShifts = pruneLocal(localOps.posShifts, 'local_pos_shifts');
+
+  // 2. Clean PostgreSQL tables in strict FK child-before-parent order
+  const { pg, pool } = await getOpsPool(branchId);
+  if (!pg || !pool) {
+    return { removedServerRows, affectedTables };
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    const safeExec = async (label: string, sql: string, params: any[]) => {
+      const sp = `sp_${label.replace(/[^a-zA-Z0-9_]/g, '_')}`;
+      await client.query(`SAVEPOINT ${sp}`);
+      try {
+        const r = await client.query(sql, params);
+        const cnt = Number(r.rowCount || 0);
+        if (cnt > 0) {
+          removedServerRows += cnt;
+          affectedTables.push(label);
+        }
+        await client.query(`RELEASE SAVEPOINT ${sp}`);
+      } catch (err: any) {
+        await client.query(`ROLLBACK TO SAVEPOINT ${sp}`);
+        await client.query(`RELEASE SAVEPOINT ${sp}`);
+        // Ignore undefined_table (42P01) or undefined_column (42703)
+        if (err?.code !== '42P01' && err?.code !== '42703') {
+          throw err;
+        }
+      }
+    };
+
+    // Child tables referencing parent vouchers without period_id column
+    await safeExec(
+      'acc_expense_lines',
+      `DELETE FROM acc_expense_lines WHERE expense_id IN (SELECT id FROM acc_expense_vouchers WHERE branch_id = $1 AND period_id = $2)`,
+      [branchId, cleanPeriodId]
+    );
+    await safeExec(
+      'acc_journal_lines',
+      `DELETE FROM acc_journal_lines WHERE voucher_id IN (SELECT id FROM acc_journal_vouchers WHERE branch_id = $1 AND period_id = $2)`,
+      [branchId, cleanPeriodId]
+    );
+
+    const orderedTables = [
+      'acc_inventory_fifo_allocations',
+      'acc_inventory_fifo_layers',
+      'erp_purchase_receipts',
+      'erp_purchase_invoices',
+      'acc_purchase_vat_ledger',
+      'erp_production_gl_batches',
+      'erp_production_orders',
+      'erp_production_suggestions',
+      'acc_waste_surplus_ledger',
+      'acc_inventory_movements',
+      'pos_invoices',
+      'pos_shifts',
+      'acc_payroll_gl_vouchers',
+      'acc_payroll_settlement_links',
+      'acc_expense_vouchers',
+      'acc_depreciation_runs',
+      'acc_external_post_links',
+      'acc_reconciliation_review_audit',
+      'acc_reconciliation_reviews',
+      'acc_journal_vouchers',
+      'acc_voucher_sequences',
+      'erp_doc_sequences',
+      'acc_tax_settings',
+      'acc_vat_change_audit',
+      'acc_period_controls',
+    ];
+
+    for (const tbl of orderedTables) {
+      await safeExec(
+        tbl,
+        `DELETE FROM ${tbl} WHERE branch_id = $1 AND period_id = $2`,
+        [branchId, cleanPeriodId]
+      );
+    }
+
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw err;
+  } finally {
+    client.release();
+  }
+
+  return { removedServerRows, affectedTables };
+}
+
+// ============================================================================
+// 8. DOCUMENT RE-SEQUENCING WITH CROSS-REFERENCE CASCADE & CLIENT SYNC
+// ============================================================================
+
+export async function syncClientDocSequenceLastValue(
+  branchId: string,
+  periodId: string,
+  payload: { docType: ErpDocumentType; lastValue: number },
+  actor: AuthUserLike
+): Promise<ErpDocSequenceConfig> {
+  if (!isAdminUser(actor) && !canApproveAccountingVouchers(actor)) {
+    throw new Error('بروزرسانی شمارنده اسناد فقط برای مدیر سیستم یا تاییدکننده حسابداری مجاز است.');
+  }
+  if (!ALL_DOC_TYPES.includes(payload.docType)) {
+    throw new Error('نوع سند معتبر نیست.');
+  }
+  const safeLast = Math.max(0, Math.floor(Number(payload.lastValue || 0)));
+  const configs = await listDocSequenceConfigs(branchId, periodId);
+  const cfg = configs.find((c) => c.docType === payload.docType)!;
+  const effectivePeriodKey = cfg.scopeMode === 'branch_global' ? '__global__' : periodId;
+  const seqKey = `doc_${payload.docType}`;
+  const { pg, pool } = await getOpsPool(branchId);
+
+  if (!pg || !pool) {
+    localOps.seq.set(`${seqKey}:${branchId}:${effectivePeriodKey}`, safeLast);
+  } else {
+    await pool.query(
+      `INSERT INTO erp_doc_sequences (branch_id, period_id, seq_type, last_value, updated_at)
+       VALUES ($1, $2, $3, $4, NOW())
+       ON CONFLICT (branch_id, period_id, seq_type) DO UPDATE SET
+         last_value = EXCLUDED.last_value,
+         updated_at = NOW()`,
+      [branchId, effectivePeriodKey, seqKey, safeLast]
+    );
+  }
+
+  const refreshed = await listDocSequenceConfigs(branchId, periodId);
+  return refreshed.find((c) => c.docType === payload.docType)!;
+}
+
+export async function resequenceServerDocuments(
+  branchId: string,
+  periodId: string,
+  payload: {
+    docType: ErpDocumentType;
+    dryRun?: boolean;
+    prefix?: string;
+    separator?: string;
+    padLength?: number;
+    startNumber?: number;
+  },
+  actor: AuthUserLike
+): Promise<ErpResequenceResult> {
+  if (!isAdminUser(actor) && !canApproveAccountingVouchers(actor)) {
+    throw new Error('مرتب‌سازی شماره اسناد فقط برای مدیر سیستم یا تاییدکننده حسابداری مجاز است.');
+  }
+  if (!ALL_DOC_TYPES.includes(payload.docType)) {
+    throw new Error('نوع سند انتخاب‌شده معتبر نیست.');
+  }
+
+  const configs = await listDocSequenceConfigs(branchId, periodId);
+  const currentCfg = configs.find((c) => c.docType === payload.docType)!;
+  const prefix = clampStr(payload.prefix ?? currentCfg.prefix, 24).replace(/[^A-Za-z0-9\u0600-\u06FF_{}-]/g, '') || currentCfg.prefix;
+  const separator = clampStr(payload.separator ?? currentCfg.separator, 3);
+  const padLength = Math.min(12, Math.max(1, Math.round(Number(payload.padLength ?? currentCfg.padLength ?? 5))));
+  const startNumber = Math.max(1, Math.floor(Number(payload.startNumber ?? currentCfg.startNumber ?? 1)));
+  const dryRun = Boolean(payload.dryRun);
+  const docType = payload.docType;
+
+  interface PrimarySpec {
+    table: string;
+    noCol: string;
+    dateCol: string;
+    extraWhere?: string;
+    cascades: Array<{ label: string; table: string; col: string }>;
+  }
+
+  const SPEC_MAP: Partial<Record<ErpDocumentType, PrimarySpec>> = {
+    sale_invoice: {
+      table: 'pos_invoices',
+      noCol: 'invoice_no',
+      dateCol: 'sale_date',
+      cascades: [
+        { label: 'ارجاع اسناد حسابداری', table: 'acc_journal_vouchers', col: 'reference_no' },
+        { label: 'لایه‌های FIFO', table: 'acc_inventory_fifo_layers', col: 'source_doc_no' },
+      ],
+    },
+    purchase_invoice: {
+      table: 'erp_purchase_invoices',
+      noCol: 'doc_no',
+      dateCol: 'effective_date',
+      cascades: [
+        { label: 'رسیدهای خرید انبار', table: 'erp_purchase_receipts', col: 'purchase_invoice_no' },
+        { label: 'دفتر مالیات خرید (VAT)', table: 'acc_purchase_vat_ledger', col: 'purchase_doc_no' },
+        { label: 'ارجاع اسناد حسابداری', table: 'acc_journal_vouchers', col: 'reference_no' },
+        { label: 'لایه‌های FIFO', table: 'acc_inventory_fifo_layers', col: 'source_doc_no' },
+      ],
+    },
+    purchase_receipt: {
+      table: 'erp_purchase_receipts',
+      noCol: 'receipt_no',
+      dateCol: 'effective_date',
+      cascades: [
+        { label: 'ارجاع اسناد حسابداری', table: 'acc_journal_vouchers', col: 'reference_no' },
+        { label: 'لایه‌های FIFO', table: 'acc_inventory_fifo_layers', col: 'source_doc_no' },
+      ],
+    },
+    inventory_issue: {
+      table: 'acc_inventory_movements',
+      noCol: 'movement_no',
+      dateCol: 'effective_date',
+      extraWhere: `AND movement_type IN ('sale_issue','production_issue','waste_issue','manual_issue','purchase_return')`,
+      cascades: [
+        { label: 'ارجاع اسناد حسابداری', table: 'acc_journal_vouchers', col: 'reference_no' },
+      ],
+    },
+    warehouse_transfer: {
+      table: 'acc_inventory_movements',
+      noCol: 'movement_no',
+      dateCol: 'effective_date',
+      extraWhere: `AND movement_type IN ('transfer_in','transfer_out')`,
+      cascades: [
+        { label: 'ارجاع اسناد حسابداری', table: 'acc_journal_vouchers', col: 'reference_no' },
+        { label: 'لایه‌های FIFO', table: 'acc_inventory_fifo_layers', col: 'source_doc_no' },
+      ],
+    },
+    production_receipt: {
+      table: 'acc_inventory_movements',
+      noCol: 'movement_no',
+      dateCol: 'effective_date',
+      extraWhere: `AND movement_type = 'production_receipt'`,
+      cascades: [
+        { label: 'ارجاع اسناد حسابداری', table: 'acc_journal_vouchers', col: 'reference_no' },
+        { label: 'لایه‌های FIFO', table: 'acc_inventory_fifo_layers', col: 'source_doc_no' },
+      ],
+    },
+    stock_count: {
+      table: 'acc_inventory_movements',
+      noCol: 'movement_no',
+      dateCol: 'effective_date',
+      extraWhere: `AND movement_type = 'stock_count_adjustment'`,
+      cascades: [
+        { label: 'ارجاع اسناد حسابداری', table: 'acc_journal_vouchers', col: 'reference_no' },
+        { label: 'لایه‌های FIFO', table: 'acc_inventory_fifo_layers', col: 'source_doc_no' },
+      ],
+    },
+    journal_voucher: {
+      table: 'acc_journal_vouchers',
+      noCol: 'voucher_no',
+      dateCol: 'effective_date',
+      cascades: [
+        { label: 'فاکتورهای خرید (سند اصلی)', table: 'erp_purchase_invoices', col: 'journal_voucher_no' },
+        { label: 'فاکتورهای خرید (سند برگشتی)', table: 'erp_purchase_invoices', col: 'reversal_voucher_no' },
+        { label: 'رسیدهای خرید (سند اصلی)', table: 'erp_purchase_receipts', col: 'journal_voucher_no' },
+        { label: 'رسیدهای خرید (سند برگشتی)', table: 'erp_purchase_receipts', col: 'reversal_voucher_no' },
+        { label: 'فاکتورهای فروش POS (فروش)', table: 'pos_invoices', col: 'sale_voucher_no' },
+        { label: 'فاکتورهای فروش POS (بهای تمام‌شده)', table: 'pos_invoices', col: 'cogs_voucher_no' },
+        { label: 'فاکتورهای فروش POS (دریافت)', table: 'pos_invoices', col: 'receipt_voucher_no' },
+        { label: 'گردش‌های انبار', table: 'acc_inventory_movements', col: 'journal_voucher_no' },
+        { label: 'دفتر ضایعات و مازاد', table: 'acc_waste_surplus_ledger', col: 'journal_voucher_no' },
+        { label: 'سفارش‌های تولید (مصرف)', table: 'erp_production_orders', col: 'consumption_voucher_no' },
+        { label: 'سفارش‌های تولید (تکمیل)', table: 'erp_production_orders', col: 'completion_voucher_no' },
+        { label: 'اسناد تجمیعی تولید', table: 'erp_production_gl_batches', col: 'journal_voucher_no' },
+        { label: 'اسناد برگشتی تولید', table: 'erp_production_gl_batches', col: 'reversal_voucher_no' },
+        { label: 'دفتر مالیات خرید (VAT)', table: 'acc_purchase_vat_ledger', col: 'journal_voucher_no' },
+        { label: 'اسناد حقوق و دستمزد', table: 'acc_payroll_gl_vouchers', col: 'journal_voucher_no' },
+        { label: 'تسویه‌های حقوق', table: 'acc_payroll_settlement_links', col: 'journal_voucher_no' },
+        { label: 'اسناد هزینه', table: 'acc_expense_vouchers', col: 'journal_voucher_no' },
+      ],
+    },
+    production_order: {
+      table: 'erp_production_orders',
+      noCol: 'order_no',
+      dateCol: 'planned_date',
+      cascades: [
+        { label: 'ارجاع اسناد حسابداری', table: 'acc_journal_vouchers', col: 'reference_no' },
+        { label: 'لایه‌های FIFO', table: 'acc_inventory_fifo_layers', col: 'source_doc_no' },
+      ],
+    },
+    waste_surplus: {
+      table: 'acc_waste_surplus_ledger',
+      noCol: 'doc_no',
+      dateCol: 'effective_date',
+      cascades: [
+        { label: 'ارجاع اسناد حسابداری', table: 'acc_journal_vouchers', col: 'reference_no' },
+      ],
+    },
+    expense_voucher: {
+      table: 'acc_expense_vouchers',
+      noCol: 'expense_no',
+      dateCol: 'effective_date',
+      cascades: [
+        { label: 'ارجاع اسناد حسابداری', table: 'acc_journal_vouchers', col: 'reference_no' },
+      ],
+    },
+  };
+
+  const spec = SPEC_MAP[docType];
+  if (!spec) {
+    throw new Error('این نوع سند در سمت کلاینت نگهداری می‌شود و باید از طریق مرتب‌سازی بخش‌های پایه اجرا شود.');
+  }
+
+  const { pg, pool } = await getOpsPool(branchId);
+
+  // Fallback in-memory local store mode
+  if (!pg || !pool) {
+    const pickLocalList = (): Array<{ id: string; getNo: () => string; setNo: (v: string) => void; date: string; createdAt: string }> => {
+      if (docType === 'purchase_invoice') {
+        return localSuite.purchaseInvoices
+          .filter((r) => r.branchId === branchId && r.periodId === periodId)
+          .map((r) => ({ id: r.id, getNo: () => r.docNo, setNo: (v) => { r.docNo = v; }, date: r.effectiveDate, createdAt: r.createdAt }));
+      }
+      if (docType === 'purchase_receipt') {
+        return localSuite.purchaseReceipts
+          .filter((r) => r.branchId === branchId && r.periodId === periodId)
+          .map((r) => ({ id: r.id, getNo: () => r.receiptNo, setNo: (v) => { r.receiptNo = v; }, date: r.effectiveDate, createdAt: r.createdAt }));
+      }
+      if (docType === 'production_order') {
+        return localSuite.productionOrders
+          .filter((r) => r.branchId === branchId && r.periodId === periodId)
+          .map((r) => ({ id: r.id, getNo: () => r.orderNo, setNo: (v) => { r.orderNo = v; }, date: r.plannedDate, createdAt: r.createdAt }));
+      }
+      if (docType === 'sale_invoice') {
+        return localOps.posInvoices
+          .filter((r) => r.branchId === branchId && r.periodId === periodId)
+          .map((r) => ({ id: r.id, getNo: () => r.invoiceNo, setNo: (v) => { r.invoiceNo = v; }, date: r.saleDate, createdAt: r.createdAt }));
+      }
+      if (docType === 'waste_surplus') {
+        return localOps.wasteSurplus
+          .filter((r) => r.branchId === branchId && r.periodId === periodId)
+          .map((r) => ({ id: r.id, getNo: () => r.docNo, setNo: (v) => { r.docNo = v; }, date: r.effectiveDate, createdAt: r.createdAt }));
+      }
+      if (['inventory_issue', 'warehouse_transfer', 'production_receipt', 'stock_count'].includes(docType)) {
+        const matchTypes: Record<string, string[]> = {
+          inventory_issue: ['sale_issue', 'production_issue', 'waste_issue', 'manual_issue', 'purchase_return'],
+          warehouse_transfer: ['transfer_in', 'transfer_out'],
+          production_receipt: ['production_receipt'],
+          stock_count: ['stock_count_adjustment'],
+        };
+        const allowed = matchTypes[docType] || [];
+        return localOps.inventoryMovements
+          .filter((r) => r.branchId === branchId && r.periodId === periodId && allowed.includes(r.movementType))
+          .map((r) => ({ id: r.id, getNo: () => r.movementNo, setNo: (v) => { r.movementNo = v; }, date: r.effectiveDate, createdAt: r.createdAt }));
+      }
+      return [];
+    };
+
+    const items = pickLocalList().sort((a, b) =>
+      `${a.date}|${a.createdAt}|${a.id}`.localeCompare(`${b.date}|${b.createdAt}|${b.id}`)
+    );
+    const changes: Array<{ id: string; oldNo: string; newNo: string; date: string; setNo: (v: string) => void }> = [];
+    items.forEach((it, idx) => {
+      const seqNum = startNumber + idx;
+      const newNo = formatDocumentNumber({ prefix, separator, padLength, sequenceNumber: seqNum });
+      changes.push({ id: it.id, oldNo: it.getNo(), newNo, date: it.date, setNo: it.setNo });
+    });
+
+    let cascadedRefsCount = 0;
+    const cascadedTargets: string[] = [];
+
+    if (!dryRun && changes.length > 0) {
+      const oldToNew = new Map<string, string>();
+      for (const ch of changes) {
+        if (ch.oldNo && ch.oldNo !== ch.newNo) oldToNew.set(ch.oldNo, ch.newNo);
+        ch.setNo(ch.newNo);
+      }
+      if (oldToNew.size > 0) {
+        if (docType === 'purchase_invoice') {
+          let c = 0;
+          for (const rc of localSuite.purchaseReceipts) {
+            if (rc.branchId === branchId && rc.periodId === periodId && rc.purchaseInvoiceNo && oldToNew.has(rc.purchaseInvoiceNo)) {
+              rc.purchaseInvoiceNo = oldToNew.get(rc.purchaseInvoiceNo)!;
+              c++;
+            }
+          }
+          if (c > 0) {
+            cascadedRefsCount += c;
+            cascadedTargets.push('رسیدهای خرید انبار');
+          }
+        }
+        let fifoC = 0;
+        for (const fl of localOps.fifoLayers) {
+          if (fl.branchId === branchId && fl.periodId === periodId && fl.sourceDocNo && oldToNew.has(fl.sourceDocNo)) {
+            fl.sourceDocNo = oldToNew.get(fl.sourceDocNo)!;
+            fifoC++;
+          }
+        }
+        if (fifoC > 0) {
+          cascadedRefsCount += fifoC;
+          cascadedTargets.push('لایه‌های FIFO');
+        }
+      }
+      const newLastValue = startNumber + changes.length - 1;
+      const effectivePeriodKey = currentCfg.scopeMode === 'branch_global' ? '__global__' : periodId;
+      localOps.seq.set(`doc_${docType}:${branchId}:${effectivePeriodKey}`, newLastValue);
+    }
+
+    return {
+      docType,
+      dryRun,
+      affectedCount: changes.filter((c) => c.oldNo !== c.newNo).length,
+      cascadedRefsCount,
+      newLastValue: changes.length > 0 ? startNumber + changes.length - 1 : currentCfg.lastValue,
+      previewSamples: changes.slice(0, 15).map((c) => ({ id: c.id, oldNo: c.oldNo, newNo: c.newNo, date: c.date })),
+      cascadedTargets,
+    };
+  }
+
+  // PostgreSQL atomic re-sequencing with two-phase collision-safe rename + cascade
+  const client = await pool.connect();
+  try {
+    const querySql = `
+      SELECT id, ${spec.noCol} AS doc_no, COALESCE(${spec.dateCol}::text, '') AS eff_date
+      FROM ${spec.table}
+      WHERE branch_id = $1 AND period_id = $2 ${spec.extraWhere || ''}
+      ORDER BY ${spec.dateCol} ASC NULLS LAST, created_at ASC NULLS LAST, id ASC
+    `;
+
+    let rows: Array<{ id: string; doc_no: string; eff_date: string }> = [];
+    try {
+      const res = await client.query(querySql, [branchId, periodId]);
+      rows = res.rows;
+    } catch (err: any) {
+      if (err?.code === '42P01' || err?.code === '42703') {
+        return {
+          docType,
+          dryRun,
+          affectedCount: 0,
+          cascadedRefsCount: 0,
+          newLastValue: currentCfg.lastValue,
+          previewSamples: [],
+          cascadedTargets: [],
+        };
+      }
+      throw err;
+    }
+
+    const plan = rows.map((r, idx) => {
+      const seqNum = startNumber + idx;
+      const newNo = formatDocumentNumber({ prefix, separator, padLength, sequenceNumber: seqNum });
+      return {
+        id: String(r.id),
+        oldNo: String(r.doc_no || ''),
+        newNo,
+        date: String(r.eff_date || ''),
+      };
+    });
+
+    const changedRows = plan.filter((p) => p.oldNo !== p.newNo);
+    const newLastValue = plan.length > 0 ? startNumber + plan.length - 1 : 0;
+
+    if (dryRun || changedRows.length === 0) {
+      let estimatedCascade = 0;
+      const previewTargets: string[] = [];
+      const oldNos = changedRows.map((c) => c.oldNo).filter(Boolean);
+      if (oldNos.length > 0) {
+        for (const cas of spec.cascades) {
+          try {
+            const cntRes = await client.query(
+              `SELECT COUNT(*)::int AS cnt FROM ${cas.table} WHERE branch_id = $1 AND ${cas.col} = ANY($2::text[])`,
+              [branchId, oldNos]
+            );
+            const cnt = Number(cntRes.rows[0]?.cnt || 0);
+            if (cnt > 0) {
+              estimatedCascade += cnt;
+              previewTargets.push(`${cas.label} (${cnt})`);
+            }
+          } catch {
+            // table or column absent on this deployment
+          }
+        }
+      }
+      return {
+        docType,
+        dryRun,
+        affectedCount: changedRows.length,
+        cascadedRefsCount: estimatedCascade,
+        newLastValue: plan.length > 0 ? newLastValue : currentCfg.lastValue,
+        previewSamples: plan.slice(0, 15).map((p) => ({ id: p.id, oldNo: p.oldNo, newNo: p.newNo, date: p.date })),
+        cascadedTargets: previewTargets,
+      };
+    }
+
+    await client.query('BEGIN');
+    const stageToken = crypto.randomUUID().slice(0, 8);
+    let cascadedRefsCount = 0;
+    const cascadedTargets: string[] = [];
+
+    // Phase 1: Stage primary document numbers to temporary unique values to prevent unique-constraint collisions
+    for (let i = 0; i < changedRows.length; i++) {
+      const ch = changedRows[i];
+      await client.query(
+        `UPDATE ${spec.table} SET ${spec.noCol} = $1 WHERE id = $2 AND branch_id = $3`,
+        [`__RSQ_${stageToken}_${i}`, ch.id, branchId]
+      );
+    }
+
+    // Phase 2: Assign final formatted numbers on primary table
+    for (const ch of changedRows) {
+      await client.query(
+        `UPDATE ${spec.table} SET ${spec.noCol} = $1 WHERE id = $2 AND branch_id = $3`,
+        [ch.newNo, ch.id, branchId]
+      );
+    }
+
+    // Phase 3: Cascade updated numbers across every referencing table (two-phase staging per table with SAVEPOINT safety)
+    for (let cIdx = 0; cIdx < spec.cascades.length; cIdx++) {
+      const cas = spec.cascades[cIdx];
+      const sp = `sp_cas_${cIdx}`;
+      await client.query(`SAVEPOINT ${sp}`);
+      try {
+        let tblCount = 0;
+        for (let i = 0; i < changedRows.length; i++) {
+          const ch = changedRows[i];
+          if (!ch.oldNo) continue;
+          const r1 = await client.query(
+            `UPDATE ${cas.table} SET ${cas.col} = $1 WHERE branch_id = $2 AND ${cas.col} = $3`,
+            [`__RSQC_${stageToken}_${i}`, branchId, ch.oldNo]
+          );
+          tblCount += Number(r1.rowCount || 0);
+        }
+        if (tblCount > 0) {
+          for (let i = 0; i < changedRows.length; i++) {
+            const ch = changedRows[i];
+            if (!ch.oldNo) continue;
+            await client.query(
+              `UPDATE ${cas.table} SET ${cas.col} = $1 WHERE branch_id = $2 AND ${cas.col} = $3`,
+              [ch.newNo, branchId, `__RSQC_${stageToken}_${i}`]
+            );
+          }
+          cascadedRefsCount += tblCount;
+          cascadedTargets.push(`${cas.label} (${tblCount})`);
+        }
+        await client.query(`RELEASE SAVEPOINT ${sp}`);
+      } catch (err: any) {
+        await client.query(`ROLLBACK TO SAVEPOINT ${sp}`);
+        await client.query(`RELEASE SAVEPOINT ${sp}`);
+        if (err?.code !== '42P01' && err?.code !== '42703') {
+          throw err;
+        }
+      }
+    }
+
+    // Phase 4: Sync sequence counter & config
+    const effectivePeriodKey = currentCfg.scopeMode === 'branch_global' ? '__global__' : periodId;
+    await client.query(
+      `INSERT INTO erp_doc_sequences (branch_id, period_id, seq_type, last_value, updated_at)
+       VALUES ($1, $2, $3, $4, NOW())
+       ON CONFLICT (branch_id, period_id, seq_type) DO UPDATE SET
+         last_value = EXCLUDED.last_value,
+         updated_at = NOW()`,
+      [branchId, effectivePeriodKey, `doc_${docType}`, newLastValue]
+    );
+
+    const actorStr = actorName(actor);
+    await client.query(
+      `INSERT INTO erp_doc_sequence_configs (
+         branch_id, period_id, doc_type, prefix, separator, pad_length, start_number, scope_mode, updated_by, updated_at
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,NOW())
+       ON CONFLICT (branch_id, period_id, doc_type) DO UPDATE SET
+         prefix = EXCLUDED.prefix,
+         separator = EXCLUDED.separator,
+         pad_length = EXCLUDED.pad_length,
+         start_number = EXCLUDED.start_number,
+         updated_by = EXCLUDED.updated_by,
+         updated_at = NOW()`,
+      [branchId, periodId, docType, prefix, separator, padLength, startNumber, currentCfg.scopeMode, actorStr]
+    );
+
+    await client.query('COMMIT');
+
+    await logAccountingAudit({
+      branchId,
+      periodId,
+      entityType: 'doc_sequence_resequence',
+      entityId: `${branchId}:${periodId}:${docType}`,
+      action: 'resequence_documents',
+      actor,
+      details: {
+        docType,
+        prefix,
+        separator,
+        padLength,
+        startNumber,
+        affectedCount: changedRows.length,
+        cascadedRefsCount,
+        cascadedTargets,
+        newLastValue,
+      },
+    });
+
+    return {
+      docType,
+      dryRun: false,
+      affectedCount: changedRows.length,
+      cascadedRefsCount,
+      newLastValue,
+      previewSamples: plan.slice(0, 15).map((p) => ({ id: p.id, oldNo: p.oldNo, newNo: p.newNo, date: p.date })),
+      cascadedTargets,
+    };
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw err;
+  } finally {
+    client.release();
+  }
 }

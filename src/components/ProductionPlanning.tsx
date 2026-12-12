@@ -25,6 +25,7 @@ import { CopySectionKey } from '../utils/periodCopyEngine';
 import DailyDepartmentOrdersTab from './DailyDepartmentOrdersTab';
 import EndOfDaySurplusWasteTab from './EndOfDaySurplusWasteTab';
 import { ProductionExecutionPanel } from './erp/ProductionExecutionPanel';
+import { WasteSurplusDispositionPanel } from './erp/WasteSurplusDispositionPanel';
 import { canApproveAccountingVouchers } from '../shared/rbac';
 
 interface ProductionPlanningProps {
@@ -46,7 +47,7 @@ export default function ProductionPlanning({
   activeBranchId = '',
   activeBranchName = '',
 }: ProductionPlanningProps) {
-  const [activeTab, setActiveTab] = useState<'daily_orders' | 'execution' | 'eod_surplus' | 'planning' | 'settings' | 'optimization'>('daily_orders');
+  const [activeTab, setActiveTab] = useState<'daily_orders' | 'execution' | 'eod_surplus' | 'waste_disposition' | 'planning' | 'settings' | 'optimization'>('daily_orders');
   const [copySection, setCopySection] = useState<CopySectionKey | null>(null);
   const activePeriodObj = useMemo(() => db.periods.find(p => p.id === activePeriodId), [db.periods, activePeriodId]);
   const activeDailyOrdersCount = useMemo(
@@ -55,6 +56,13 @@ export default function ProductionPlanning({
   );
   const pendingSurplusCount = useMemo(
     () => (db.endOfDaySurplusRecords || []).filter(r => r && (!r.periodId || r.periodId === activePeriodId) && r.status === 'pending_approval').length,
+    [db.endOfDaySurplusRecords, activePeriodId]
+  );
+  const pendingDispositionCount = useMemo(
+    () =>
+      (db.endOfDaySurplusRecords || []).filter(
+        (r) => r && r.periodId === activePeriodId && r.status !== 'rejected' && r.dispositionStatus !== 'disposed'
+      ).length,
     [db.endOfDaySurplusRecords, activePeriodId]
   );
   const [selectedDate, setSelectedDate] = useState<string>(() => {
@@ -2338,6 +2346,8 @@ export default function ProductionPlanning({
               ? activeDailyOrdersCount
               : activeTab === 'eod_surplus'
               ? pendingSurplusCount
+              : activeTab === 'waste_disposition'
+              ? pendingDispositionCount
               : orders.length
           }
           recordLabel={
@@ -2345,10 +2355,12 @@ export default function ProductionPlanning({
               ? 'سفارش روزانه فعال'
               : activeTab === 'eod_surplus'
               ? 'مازاد در انتظار تأیید'
+              : activeTab === 'waste_disposition'
+              ? 'در انتظار تعیین تکلیف ۵گانه'
               : 'راک برنامه‌ریزی‌شده'
           }
           actions={
-            activeTab !== 'eod_surplus' ? (
+            activeTab !== 'eod_surplus' && activeTab !== 'waste_disposition' ? (
               <ErpButton
                 variant="secondary"
                 size="sm"
@@ -2375,6 +2387,7 @@ export default function ProductionPlanning({
             { id: 'daily_orders', label: 'سفارش روزانه (برنامه‌ریزی)', icon: <ClipboardList className="h-4 w-4" />, count: activeDailyOrdersCount },
             { id: 'execution', label: 'ثبت تولید واقعی و سفارش تولید', icon: <Factory className="h-4 w-4" /> },
             { id: 'eod_surplus', label: 'مازاد پایان روز و ضایعات برگشتی', icon: <ScanBarcode className="h-4 w-4" />, count: pendingSurplusCount },
+            { id: 'waste_disposition', label: 'تعیین تکلیف ۵گانه و ثبت ضایعات', icon: <Trash2 className="h-4 w-4" />, count: pendingDispositionCount },
             { id: 'planning', label: 'برنامه‌ریزی و تایم‌لاین', count: orders.length },
             { id: 'optimization', label: 'بهینه‌سازی تولید', icon: <Sparkles className="h-4 w-4" /> },
             { id: 'settings', label: 'تنظیمات ظرفیت فر، راک و سینی‌ها', icon: <Settings className="h-4 w-4" /> },
@@ -2410,6 +2423,15 @@ export default function ProductionPlanning({
           activeBranchId={activeBranchId}
           activeBranchName={activeBranchName}
           onNavigateToDailyOrders={() => setActiveTab('daily_orders')}
+        />
+      ) : activeTab === 'waste_disposition' ? (
+        <WasteSurplusDispositionPanel
+          db={db}
+          onUpdateDb={onUpdateDb}
+          activeBranchId={activeBranchId || 'main'}
+          activePeriodId={activePeriodId}
+          currentUserName={currentUserName}
+          canApprove={currentUser ? canApproveAccountingVouchers(currentUser) : true}
         />
       ) : (
       /* Main Content Card */

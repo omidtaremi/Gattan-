@@ -25,6 +25,12 @@ import ShamsiDatePicker from './ShamsiDatePicker';
 import { generateCode128SvgString, generateNextSystemBarcode } from '../utils/barcodeSvg';
 import { nextSimpleId, createSimpleIdGenerator } from '../utils/simpleId';
 import {
+  checkItemCategoryUsage,
+  checkItemUsage,
+  checkUnitUsage,
+  checkWarehouseUsage,
+} from '../utils/entityUsageGuard';
+import {
   ModuleHeader,
   ModulePrimaryTabs,
   ErpButton,
@@ -557,7 +563,9 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
     usableInRecipe: true,
     standardWastePercent: 0,
     recipeConsumptionUnit: undefined,
-    recipeConsumptionFactor: 1
+    recipeConsumptionFactor: 1,
+    vatStatus: 'exempt',
+    vatSpecialRatePercent: undefined
   });
 
   const focusItemBarcodeScannerInput = React.useCallback(() => {
@@ -848,6 +856,11 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
   const handleDeleteUnit = (unitId: string) => {
     const targetUnit = unitsOfMeasurementList.find(u => u.id === unitId);
     if (!targetUnit) return;
+    const usage = checkUnitUsage(db, targetUnit.name, activePeriodId);
+    if (usage.inUse) {
+      toast(usage.message, 'error');
+      return;
+    }
     const label = getUnitTypeLabel(targetUnit.unitType);
     askConfirm(
       `حذف ${label}`,
@@ -1095,6 +1108,11 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
       standardWastePercent: cleanWaste,
       recipeConsumptionUnit: rawTarget.recipeConsumptionUnit || undefined,
       recipeConsumptionFactor: cleanRecipeFactor,
+      vatStatus: rawTarget.vatStatus || 'exempt',
+      vatSpecialRatePercent:
+        rawTarget.vatStatus === 'special_rate' && Number(rawTarget.vatSpecialRatePercent || 0) >= 0
+          ? Number(rawTarget.vatSpecialRatePercent)
+          : undefined,
     };
 
     const targetItem = isEdit
@@ -1212,7 +1230,9 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
         usableInRecipe: true,
         standardWastePercent: 0,
         recipeConsumptionUnit: undefined,
-        recipeConsumptionFactor: 1
+        recipeConsumptionFactor: 1,
+        vatStatus: 'exempt',
+        vatSpecialRatePercent: undefined
       });
     }
 
@@ -1286,14 +1306,20 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
   };
 
   const deleteItem = (id: string) => {
+    const usage = checkItemUsage(db, id, activePeriodId);
+    if (usage.inUse) {
+      toast(usage.message, 'error');
+      return;
+    }
     askConfirm(
       'حذف کالا',
-      'آیا از حذف این کالا اطمینان دارید؟ تمامی سوابق خرید و فروش پیشین پابرجا می‌مانند اما نام این کالا از فرآیندهای آتی کسر می‌گردد.',
+      'آیا از حذف این کالا اطمینان دارید؟',
       () => {
         onUpdateDb({
           ...db,
           items: db.items.filter(i => i.id !== id)
         });
+        toast('کالا با موفقیت حذف شد.', 'info');
       }
     );
   };
@@ -1887,22 +1913,21 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
   };
 
   const deleteCategory = (id: string) => {
+    const usage = checkItemCategoryUsage(db, id, activePeriodId);
+    if (usage.inUse) {
+      toast(usage.message, 'error');
+      return;
+    }
     askConfirm(
       'حذف دسته‌بندی کالا',
-      'در صورت حذف دسته‌بندی، کالاهای زیرمجموعه آن به دسته‌بندی اول ارجاع داده خواهند شد. آیا ادامه میدهید؟',
+      'آیا از حذف این دسته‌بندی کالا اطمینان دارید؟',
       () => {
         const remainingCategories = db.itemCategories.filter(c => c.id !== id);
-        const fallbackCatId = remainingCategories.find(c => c.periodId === activePeriodId)?.id || '';
-        const reassignedItems = db.items.map(item =>
-          item.periodId === activePeriodId && item.categoryId === id
-            ? { ...item, categoryId: fallbackCatId }
-            : item
-        );
         onUpdateDb({
           ...db,
           itemCategories: remainingCategories,
-          items: reassignedItems
         });
+        toast('دسته‌بندی کالا حذف شد.', 'info');
       }
     );
   };
@@ -2454,9 +2479,14 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
       toast('انبار عمومی (کد ۰) انبار پیش‌فرض سیستمی است و قابل حذف نیست.', 'error');
       return;
     }
+    const usage = checkWarehouseUsage(db, { id, name, code: target?.code }, activePeriodId);
+    if (usage.inUse) {
+      toast(usage.message, 'error');
+      return;
+    }
     askConfirm(
       'حذف انبار',
-      `آیا از حذف انبار "${name}" اطمینان دارید؟ کالاهای این انبار به انبار عمومی (کد ۰) ارجاع داده می‌شوند.`,
+      `آیا از حذف انبار "${name}" اطمینان دارید؟`,
       () => {
         const currentWhs = db.warehouses || [];
         const updatedWhs = currentWhs.filter(w => w.id !== id);
@@ -2464,6 +2494,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
           ...db,
           warehouses: updatedWhs
         });
+        toast(`انبار «${name}» حذف شد.`, 'info');
       }
     );
   };
@@ -4740,6 +4771,45 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                     </div>
                   );
                 })()}
+
+                {/* 13. Default VAT Status (for Purchase Invoices) */}
+                <div>
+                  <label htmlFor="item-vat-status-select" className="block text-[11px] font-bold text-zinc-400 mb-1.5">
+                    نوع مالیات ارزش افزوده (VAT)
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <select
+                      id="item-vat-status-select"
+                      className="flex-1 px-3 py-2 text-xs bg-zinc-950 border border-zinc-800 rounded-xl text-zinc-100 focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 hover:border-zinc-700 transition-all cursor-pointer"
+                      value={(editingItem ? editingItem.vatStatus : newItem.vatStatus) || 'exempt'}
+                      onChange={(e) => {
+                        const v = e.target.value as 'exempt' | 'taxable' | 'special_rate';
+                        if (editingItem) setEditingItem({ ...editingItem, vatStatus: v });
+                        else setNewItem({ ...newItem, vatStatus: v });
+                      }}
+                    >
+                      <option value="exempt" className="bg-zinc-950 text-zinc-100">معاف از مالیات (۰٪)</option>
+                      <option value="taxable" className="bg-zinc-950 text-zinc-100">مشمول نرخ استاندارد دوره</option>
+                      <option value="special_rate" className="bg-zinc-950 text-zinc-100">نرخ خاص (درصد دلخواه)</option>
+                    </select>
+                    {((editingItem ? editingItem.vatStatus : newItem.vatStatus) === 'special_rate') && (
+                      <input
+                        type="number"
+                        min={0}
+                        max={100}
+                        step="any"
+                        placeholder="٪"
+                        value={(editingItem ? editingItem.vatSpecialRatePercent : newItem.vatSpecialRatePercent) ?? ''}
+                        onChange={(e) => {
+                          const num = parseNumber(e.target.value);
+                          if (editingItem) setEditingItem({ ...editingItem, vatSpecialRatePercent: num });
+                          else setNewItem({ ...newItem, vatSpecialRatePercent: num });
+                        }}
+                        className="w-20 px-2.5 py-2 text-xs bg-zinc-950 border border-zinc-800 rounded-xl text-zinc-100 font-mono text-center"
+                      />
+                    )}
+                  </div>
+                </div>
               </div>
 
               {/* Dedicated Separated Barcodes Section */}

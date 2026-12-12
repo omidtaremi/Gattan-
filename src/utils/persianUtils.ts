@@ -653,6 +653,98 @@ export function printThermalReceipt(title: string, bodyHtml: string, paperWidthM
   }
 }
 
+export function printStandardDocument(
+  title: string,
+  bodyHtml: string,
+  paperSize: 'A4' | 'A5' = 'A4'
+) {
+  const existing = document.getElementById('gatan-standard-print-frame');
+  if (existing && existing.parentNode) {
+    existing.parentNode.removeChild(existing);
+  }
+
+  const pageWidth = paperSize === 'A5' ? '148mm' : '210mm';
+  const fullHtml = `<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <title>${title}</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Vazirmatn:wght@400;600;700;800;900&display=swap" rel="stylesheet">
+  <style>
+    @page { size: ${paperSize} portrait; margin: 10mm; }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      font-family: 'Vazirmatn', Tahoma, sans-serif;
+      color: #0f172a;
+      background: #fff;
+      font-size: ${paperSize === 'A5' ? '10px' : '11.5px'};
+      line-height: 1.55;
+      -webkit-print-color-adjust: exact;
+      print-color-adjust: exact;
+    }
+    .doc-sheet { width: 100%; max-width: ${pageWidth}; margin: 0 auto; }
+    table { width: 100%; border-collapse: collapse; margin-top: 8px; }
+    th, td { border: 1px solid #cbd5e1; padding: ${paperSize === 'A5' ? '4px 5px' : '6px 8px'}; text-align: right; }
+    th { background: #f1f5f9; font-weight: 800; }
+    .num { font-family: 'Vazirmatn', monospace; text-align: left; direction: ltr; white-space: nowrap; }
+    .header-box { display: flex; justify-content: space-between; align-items: flex-start; border-bottom: 2px solid #0f172a; padding-bottom: 8px; margin-bottom: 10px; }
+    .meta-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 4px 12px; margin-bottom: 10px; padding: 8px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; }
+    .totals-box { margin-top: 10px; margin-right: auto; width: ${paperSize === 'A5' ? '65%' : '45%'}; border: 1px solid #cbd5e1; border-radius: 6px; padding: 8px; background: #f8fafc; }
+    .totals-row { display: flex; justify-content: space-between; padding: 2px 0; }
+    .totals-final { border-top: 1.5px solid #0f172a; margin-top: 4px; padding-top: 5px; font-weight: 900; font-size: ${paperSize === 'A5' ? '11.5px' : '13px'}; }
+    .sig-row { display: flex; justify-content: space-between; margin-top: 28px; padding-top: 8px; }
+    .sig-box { width: 30%; text-align: center; border-top: 1px dashed #94a3b8; padding-top: 6px; font-size: 10px; color: #475569; }
+  </style>
+</head>
+<body>
+  <div class="doc-sheet">${bodyHtml}</div>
+</body>
+</html>`;
+
+  const iframe = document.createElement('iframe');
+  iframe.id = 'gatan-standard-print-frame';
+  iframe.style.position = 'fixed';
+  iframe.style.left = '-9999px';
+  iframe.style.top = '0';
+  iframe.style.width = pageWidth;
+  iframe.style.height = '1px';
+  iframe.style.border = '0';
+  iframe.style.visibility = 'hidden';
+  iframe.style.pointerEvents = 'none';
+  document.body.appendChild(iframe);
+
+  const doc = iframe.contentWindow?.document;
+  if (!doc || !iframe.contentWindow) return;
+  doc.open();
+  doc.write(fullHtml);
+  doc.close();
+
+  const triggerPrint = () => {
+    try {
+      iframe.contentWindow?.focus();
+      iframe.contentWindow?.print();
+    } catch (err) {
+      console.error('Standard print failed:', err);
+    } finally {
+      setTimeout(() => {
+        if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
+      }, 2500);
+    }
+  };
+
+  const ready = () => {
+    const fontPromise = doc.fonts && doc.fonts.ready ? doc.fonts.ready.catch(() => undefined) : Promise.resolve();
+    fontPromise.then(() => setTimeout(triggerPrint, 250));
+  };
+
+  if (doc.readyState === 'complete') ready();
+  else iframe.onload = ready;
+}
+
 /**
  * Normalizes Persian and Arabic text for reliable, case-insensitive, character-agnostic searching.
  * Standardizes Arabic 'ك', 'ي/ى/ئ', 'آ/أ/إ/ٱ', 'ة/ۀ', 'ؤ', strips diacritics/tatweel,
