@@ -365,6 +365,13 @@ export default function PosManagement({ db, currentUser, activeBranchId, activeP
     return Math.max(0, counted - handed);
   }, [lastClosedShiftOnDrawer]);
 
+  // Restrict POS catalog & best sellers strictly to the active fiscal period
+  const periodProducts = useMemo(() => {
+    const all = db.products || [];
+    if (!activePeriodId) return all;
+    return all.filter((p) => p.periodId === activePeriodId);
+  }, [db.products, activePeriodId]);
+
   // Rank products: manager pinned first, then auto-sorted by POS sales volume, then name
   const rankedProducts = useMemo(() => {
     const pinnedMap = new Map(quickItems.filter((q) => q.isPinned).map((q) => [q.productId, q.sortOrder]));
@@ -375,7 +382,7 @@ export default function PosManagement({ db, currentUser, activeBranchId, activeP
         freqMap.set(ln.productId, (freqMap.get(ln.productId) || 0) + ln.qty);
       }
     }
-    return [...(db.products || [])].sort((a, b) => {
+    return [...periodProducts].sort((a, b) => {
       const pa: number = pinnedMap.has(a.id) ? Number(pinnedMap.get(a.id)) : 999999;
       const pb: number = pinnedMap.has(b.id) ? Number(pinnedMap.get(b.id)) : 999999;
       if (pa !== pb) return pa - pb;
@@ -384,13 +391,13 @@ export default function PosManagement({ db, currentUser, activeBranchId, activeP
       if (fa !== fb) return fb - fa;
       return a.name.localeCompare(b.name, 'fa');
     });
-  }, [db.products, quickItems, invoices]);
+  }, [periodProducts, quickItems, invoices]);
 
   const productById = useMemo(() => {
     const m = new Map<string, Product>();
-    for (const p of db.products || []) m.set(p.id, p);
+    for (const p of periodProducts) m.set(p.id, p);
     return m;
-  }, [db.products]);
+  }, [periodProducts]);
 
   // Best-seller slots ordered by saved sortOrder (1..gridCols*gridRows)
   const configuredBestSellers = useMemo(() => {
@@ -519,7 +526,7 @@ export default function PosManagement({ db, currentUser, activeBranchId, activeP
     if (e.key !== 'Enter') return;
     const q = searchQuery.trim().toLowerCase();
     if (!q) return;
-    const exact = (db.products || []).find(
+    const exact = periodProducts.find(
       (p) =>
         String(p.barcode || '').toLowerCase() === q ||
         String(p.code || '').toLowerCase() === q
@@ -680,16 +687,23 @@ export default function PosManagement({ db, currentUser, activeBranchId, activeP
   const handleSaveBestSellerLayout = async () => {
     setSavingBestSellers(true);
     try {
-      const itemsToSave = modalSlots
+      const currentPeriodProductIds = new Set(periodProducts.map((p) => p.id));
+      const otherPeriodQuickItems = quickItems
+        .filter((q) => q.isPinned && !currentPeriodProductIds.has(q.productId))
+        .map((q) => ({ productId: q.productId, sortOrder: q.sortOrder, isPinned: true }));
+      const currentPeriodItemsToSave = modalSlots
         .map((productId, idx) => (productId ? { productId, sortOrder: idx + 1, isPinned: true } : null))
         .filter((x): x is { productId: string; sortOrder: number; isPinned: boolean } => Boolean(x));
-      const res = await savePosQuickItemsApi(itemsToSave, activeBranchId);
+      const res = await savePosQuickItemsApi(
+        [...currentPeriodItemsToSave, ...otherPeriodQuickItems],
+        activeBranchId
+      );
       setQuickItems(res.items);
       setGridCols(modalCols);
       setGridRows(modalRows);
       setShowBestSellerModal(false);
       feedback.success(
-        `چینش پرفروش‌ها ذخیره شد (${toPersianDigits(modalCols)}×${toPersianDigits(modalRows)} — ${toPersianDigits(itemsToSave.length)} کالا).`
+        `چینش پرفروش‌ها ذخیره شد (${toPersianDigits(modalCols)}×${toPersianDigits(modalRows)} — ${toPersianDigits(currentPeriodItemsToSave.length)} کالا).`
       );
     } catch (err: any) {
       feedback.error(err?.message || 'خطا در ذخیره چینش پرفروش‌ها');

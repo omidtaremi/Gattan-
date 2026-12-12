@@ -9,6 +9,7 @@
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  ArrowRight,
   Boxes,
   RefreshCw,
   Plus,
@@ -36,7 +37,9 @@ import {
   type WasteSurplusCategory,
 } from '../../shared/erpOperations';
 import {
+  GENERAL_WAREHOUSE_ID,
   PRODUCTION_GL_MODE_LABELS_FA,
+  ensureGeneralWarehouseInList,
   type AccInventoryFifoLayer,
   type DailyWasteSurplusDayRow,
   type InventoryKardexRow,
@@ -133,12 +136,13 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
   const [treeCategoryFilter, setTreeCategoryFilter] = useState('');
   const [treeOnlyApproved, setTreeOnlyApproved] = useState(false);
 
-  // New movement form
+  // New movement form + table-first toggle for inbound/outbound tabs
+  const [showInOutForm, setShowInOutForm] = useState(false);
   const [movType, setMovType] = useState<InventoryMovementType>('opening_balance');
   const [movItemKind, setMovItemKind] = useState<'product' | 'item'>('product');
   const [movItemId, setMovItemId] = useState('');
-  const [movWarehouseId, setMovWarehouseId] = useState(db.warehouses?.[0]?.id || 'main');
-  const [movToWarehouseId, setMovToWarehouseId] = useState(db.warehouses?.[1]?.id || 'workshop');
+  const [movWarehouseId, setMovWarehouseId] = useState(GENERAL_WAREHOUSE_ID);
+  const [movToWarehouseId, setMovToWarehouseId] = useState(db.warehouses?.[0]?.id || GENERAL_WAREHOUSE_ID);
   const [movQty, setMovQty] = useState('1');
   const [movUnitCost, setMovUnitCost] = useState('0');
   const [movDate, setMovDate] = useState(getTodayJalali());
@@ -165,9 +169,10 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
   const [wsReason, setWsReason] = useState('');
 
   const postableAccounts = accounts.filter((a) => a.isActive && a.isPostable);
-  const warehouses = db.warehouses && db.warehouses.length > 0
-    ? db.warehouses
-    : [{ id: 'main', name: 'انبار مرکزی' }, { id: 'workshop', name: 'انبار کارگاه' }];
+  const warehouses = useMemo(() => {
+    const periodWh = (db.warehouses || []).filter((w) => !w.periodId || w.periodId === activePeriodId);
+    return ensureGeneralWarehouseInList(periodWh, activePeriodId);
+  }, [db.warehouses, activePeriodId]);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -320,6 +325,7 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
         feedback.success('گردش انبار با موفقیت در دفترکل یکپارچه ثبت شد.');
       }
       setMovReason('');
+      setShowInOutForm(false);
       await loadData();
       onChanged?.();
     } catch (err: any) {
@@ -590,6 +596,7 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
               onClick={() => {
                 setSubTab(t.id as SubTab);
                 setSelectedMovIds(new Set());
+                setShowInOutForm(false);
                 if (t.id === 'inbound') setMovType('purchase_receipt');
                 if (t.id === 'outbound') setMovType('internal_consumption');
               }}
@@ -705,8 +712,10 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
 
         return (
           <div className="space-y-4 text-xs">
+            {/* Table-first vs Form view toggle (consistent with Customers module) */}
+            {showInOutForm ? (
             <div className="bg-slate-950/70 border border-slate-800 rounded-2xl p-4 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-800">
                 <h4 className="font-black text-white flex items-center gap-2">
                   {isInTab ? (
                     <Plus className="w-4 h-4 text-emerald-400" />
@@ -715,10 +724,18 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
                   )}
                   <span>
                     {isInTab
-                      ? 'ثبت سریع ورود کالا به انبار (رسید خرید، تولید، اول دوره، اضافی)'
-                      : 'ثبت سریع خروج کالا از انبار (مصرف داخلی، فروش، تولید، ضایعات)'}
+                      ? 'ثبت ورود کالا به انبار (رسید خرید، تولید، اول دوره، اضافی)'
+                      : 'ثبت خروج کالا از انبار (مصرف داخلی، فروش، تولید، ضایعات)'}
                   </span>
                 </h4>
+                <ErpButton
+                  variant="secondary"
+                  size="sm"
+                  icon={<ArrowRight className="w-3.5 h-3.5" />}
+                  onClick={() => setShowInOutForm(false)}
+                >
+                  بازگشت و انصراف
+                </ErpButton>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5">
                 <select
@@ -815,11 +832,41 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
                     <span>صدور همزمان سند حسابداری</span>
                   </label>
                 </div>
-                <ErpButton variant="primary" size="sm" disabled={busy} onClick={() => void handlePostMovement()}>
-                  {isInTab ? 'ثبت ورود کالا' : 'ثبت خروج کالا'}
-                </ErpButton>
+                <div className="flex items-center gap-2">
+                  <ErpButton variant="secondary" size="sm" onClick={() => setShowInOutForm(false)}>
+                    بازگشت و انصراف
+                  </ErpButton>
+                  <ErpButton variant="primary" size="sm" disabled={busy} onClick={() => void handlePostMovement()}>
+                    {isInTab ? 'ثبت ورود کالا' : 'ثبت خروج کالا'}
+                  </ErpButton>
+                </div>
               </div>
             </div>
+            ) : (
+            <div className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-950/60 border border-slate-800 rounded-2xl px-4 py-3">
+                <div className="font-black text-white flex items-center gap-2">
+                  {isInTab ? (
+                    <Plus className="w-4 h-4 text-emerald-400" />
+                  ) : (
+                    <ArrowLeftRight className="w-4 h-4 text-rose-400" />
+                  )}
+                  <span>
+                    {isInTab ? 'لیست اسناد ورود کالا' : 'لیست اسناد خروج کالا'} ({toPersianDigits(filteredRows.length)} رکورد)
+                  </span>
+                </div>
+                <ErpButton
+                  variant="primary"
+                  size="sm"
+                  icon={<Plus className="w-3.5 h-3.5" />}
+                  onClick={() => {
+                    setMovType(isInTab ? 'purchase_receipt' : 'internal_consumption');
+                    setShowInOutForm(true);
+                  }}
+                >
+                  {isInTab ? 'افزودن ورود کالا' : 'افزودن خروج کالا'}
+                </ErpButton>
+              </div>
 
             {selectedMovIds.size > 0 && canApprove && (
               <div className="flex flex-wrap items-center justify-between gap-2 p-3 rounded-xl bg-indigo-500/10 border border-indigo-500/35">
@@ -956,6 +1003,8 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
                 </table>
               </div>
             </div>
+            </div>
+            )}
           </div>
         );
       })()}

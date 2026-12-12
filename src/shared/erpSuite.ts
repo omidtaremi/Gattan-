@@ -127,12 +127,72 @@ export interface PurchaseAncillaryCostLine {
   note?: string | null;
 }
 
+export const GENERAL_WAREHOUSE_ID = '0';
+export const GENERAL_WAREHOUSE_CODE = '0';
+export const GENERAL_WAREHOUSE_NAME = 'انبار عمومی';
+
+export function isGeneralWarehouse(wh?: { id?: string; code?: string; name?: string } | null): boolean {
+  if (!wh) return false;
+  return (
+    String(wh.code ?? '').trim() === GENERAL_WAREHOUSE_CODE ||
+    String(wh.id ?? '').trim() === GENERAL_WAREHOUSE_ID ||
+    String(wh.name ?? '').trim() === GENERAL_WAREHOUSE_NAME
+  );
+}
+
+export function resolveItemWarehouseRef(
+  itemWarehouseValue: string | undefined | null,
+  warehouses?: Array<{ id: string; name: string; code?: string }>
+): { warehouseId: string; warehouseName: string } {
+  const raw = String(itemWarehouseValue || '').trim();
+  if (raw) {
+    if (Array.isArray(warehouses) && warehouses.length > 0) {
+      const matched = warehouses.find(
+        (w) =>
+          w.id === raw ||
+          String(w.code || '').trim() === raw ||
+          String(w.name || '').trim() === raw
+      );
+      if (matched) {
+        return {
+          warehouseId: String(matched.id || matched.code || GENERAL_WAREHOUSE_ID),
+          warehouseName: matched.name || GENERAL_WAREHOUSE_NAME,
+        };
+      }
+    }
+    return { warehouseId: raw, warehouseName: raw };
+  }
+  return {
+    warehouseId: GENERAL_WAREHOUSE_ID,
+    warehouseName: GENERAL_WAREHOUSE_NAME,
+  };
+}
+
+export function ensureGeneralWarehouseInList<
+  T extends { id: string; periodId?: string; name: string; code?: string; location?: string; isActive?: boolean }
+>(warehouses: T[] | undefined, periodId: string): T[] {
+  const list = Array.isArray(warehouses) ? warehouses : [];
+  const hasGeneral = list.some((w) => isGeneralWarehouse(w));
+  if (hasGeneral) return list;
+  const general = {
+    id: GENERAL_WAREHOUSE_ID,
+    periodId,
+    name: GENERAL_WAREHOUSE_NAME,
+    code: GENERAL_WAREHOUSE_CODE,
+    location: 'پیش‌فرض سیستمی (کالاهای بدون انبار مشخص)',
+    isActive: true,
+  } as T;
+  return [general, ...list];
+}
+
 export interface PurchaseInvoiceLineInput {
   lineId: string;
   itemKind?: 'item' | 'product';
   itemId: string;
   itemCode: string;
   itemName: string;
+  warehouseId?: string;
+  warehouseName?: string;
   unitMode: PurchaseUnitMode;
   enteredUnit: string;
   enteredQty: number;
@@ -178,6 +238,8 @@ export interface PurchaseInvoiceLineSnapshot {
   inventoryLineCostRial: number;
   linePayableTotalRial: number;
   weightKg: number;
+  warehouseId?: string;
+  warehouseName?: string;
   description: string;
 }
 
@@ -351,6 +413,8 @@ export function calculatePurchaseInvoiceLines(params: {
       inventoryLineCostRial,
       linePayableTotalRial,
       weightKg: p.weightKg,
+      warehouseId: p.ln.warehouseId ? String(p.ln.warehouseId).trim() : undefined,
+      warehouseName: p.ln.warehouseName ? String(p.ln.warehouseName).trim() : undefined,
       description: String(p.ln.description || '').trim(),
     };
   });

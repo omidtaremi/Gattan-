@@ -44,6 +44,7 @@ import {
 } from '../services/printQueueService';
 import PrintQueueModal from './PrintQueueModal';
 import ShamsiDatePicker from './ShamsiDatePicker';
+import { normalizePersianQuery } from './SearchableSelect';
 import { nextSimpleId } from '../utils/simpleId';
 import {
   Plus,
@@ -835,6 +836,23 @@ export default function CustomerProductionOrders({
       )
       .slice(0, 15);
   }, [periodCustomers, customerSearch]);
+
+  const similarQuickCustomers = useMemo(() => {
+    const qName = normalizePersianQuery(quickCustName);
+    const qPhone = toEnglishDigits(quickCustPhone).replace(/[^0-9]/g, '').trim();
+    if (qName.length < 2 && qPhone.length < 4) return [];
+    const tokens = qName.split(' ').filter(t => t.length >= 2);
+    return periodCustomers
+      .filter(c => {
+        const cName = normalizePersianQuery(c.name || '');
+        const cPhone = toEnglishDigits(c.phone || '').replace(/[^0-9]/g, '');
+        if (qName.length >= 2 && (cName.includes(qName) || qName.includes(cName))) return true;
+        if (tokens.length > 0 && tokens.some(tok => cName.includes(tok))) return true;
+        if (qPhone.length >= 4 && cPhone && cPhone.includes(qPhone)) return true;
+        return false;
+      })
+      .slice(0, 6);
+  }, [periodCustomers, quickCustName, quickCustPhone]);
 
   const handleSelectExistingCustomer = (cust: Customer) => {
     const catName = customerCategories.find(cc => cc.id === cust.categoryId)?.name || '';
@@ -2455,6 +2473,37 @@ export default function CustomerProductionOrders({
                     />
                   </div>
                 </div>
+                {similarQuickCustomers.length > 0 && (
+                  <div className="rounded-xl border border-amber-300 dark:border-amber-500/40 bg-amber-50 dark:bg-amber-500/10 p-3 space-y-2">
+                    <div className="flex items-center gap-1.5 text-amber-800 dark:text-amber-300 font-bold text-[11px]">
+                      <AlertTriangle className="h-4 w-4 shrink-0" />
+                      <span>مشتریان مشابه قبلاً ثبت شده‌اند (جهت جلوگیری از ثبت تکراری بررسی یا انتخاب کنید):</span>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-1.5 max-h-40 overflow-y-auto">
+                      {similarQuickCustomers.map(c => (
+                        <div
+                          key={c.id}
+                          className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-white/90 dark:bg-slate-900/80 border border-amber-200 dark:border-amber-500/25"
+                        >
+                          <div className="min-w-0">
+                            <div className="text-xs font-bold text-slate-900 dark:text-white truncate">{c.name}</div>
+                            <div className="text-[10px] font-mono text-slate-500">
+                              {toPersianDigits(c.phone || '-')}
+                              {c.code ? ` · کد ${toPersianDigits(c.code)}` : ''}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => handleSelectExistingCustomer(c)}
+                            className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-[11px] font-bold shrink-0 cursor-pointer"
+                          >
+                            انتخاب
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
                 <div className="flex justify-end gap-2">
                   <button
                     type="button"

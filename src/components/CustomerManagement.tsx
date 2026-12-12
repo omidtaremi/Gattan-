@@ -6,7 +6,7 @@
 import React, { useState, useMemo } from 'react';
 import { AppDatabase, Customer, CustomerAddress, CustomerCategory, CustomerBankAccount, CustomerChannelSource, Product } from '../types';
 import { 
-  Users, Plus, Search, Edit2, Trash2, CheckCircle, XCircle, FileSpreadsheet, 
+  ArrowRight, Users, Plus, Search, Edit2, Trash2, CheckCircle, XCircle, FileSpreadsheet, 
   Printer, Save, Phone, MapPin, CreditCard, Banknote, ListPlus, X, AlertTriangle, 
   Download, Building2, UserCheck, ShieldAlert, Tag, Percent, Calendar, FileText,
   Clock, Hash, Mail, ArrowUpDown, ChevronDown, Check, Eye, Layers, Store, Briefcase, RefreshCw, Upload, ChefHat,
@@ -836,6 +836,17 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
   const [newCatPayment, setNewCatPayment] = useState('نقدی');
   const [newCatDesc, setNewCatDesc] = useState('');
   const [editingCategory, setEditingCategory] = useState<CustomerCategory | null>(null);
+  const [isCategoryFormOpen, setIsCategoryFormOpen] = useState(false);
+
+  const resetAndCloseCategoryForm = () => {
+    setEditingCategory(null);
+    setNewCatName('');
+    setNewCatCode('');
+    setNewCatDiscount(0);
+    setNewCatPayment('نقدی');
+    setNewCatDesc('');
+    setIsCategoryFormOpen(false);
+  };
 
   const handleSaveCategory = (e: React.FormEvent) => {
     e.preventDefault();
@@ -886,6 +897,7 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
     setNewCatDiscount(0);
     setNewCatPayment('نقدی');
     setNewCatDesc('');
+    setIsCategoryFormOpen(false);
     toast('گروه مشتریان با موفقیت ذخیره شد.', 'success');
   };
 
@@ -2510,14 +2522,25 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
       {/* 3. CUSTOMER CATEGORIES VIEW */}
       {/* ========================================================================= */}
       {activeSubTab === 'categories' && (
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-          {/* CATEGORY FORM */}
-          <div className="md:col-span-1 bg-slate-900/95 p-5 rounded-3xl border border-slate-800 shadow-xl space-y-4 h-fit">
-            <div className="flex items-center gap-2 pb-3 border-b border-slate-800">
-              <Layers className="h-5 w-5 text-rose-400" />
-              <h2 className="text-sm font-black text-slate-100">
-                {editingCategory ? 'ویرایش گروه مشتری' : 'تعریف گروه جدید مشتریان'}
-              </h2>
+        <div className="space-y-4">
+          {isCategoryFormOpen ? (
+          /* CATEGORY FORM (Table hidden while adding/editing) */
+          <div className="max-w-2xl mx-auto bg-slate-900/95 p-5 sm:p-6 rounded-3xl border border-slate-800 shadow-xl space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-800">
+              <div className="flex items-center gap-2">
+                <Layers className="h-5 w-5 text-rose-400" />
+                <h2 className="text-sm font-black text-slate-100">
+                  {editingCategory ? 'ویرایش گروه مشتری' : 'تعریف گروه جدید مشتریان'}
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={resetAndCloseCategoryForm}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl text-xs font-bold transition-all cursor-pointer"
+              >
+                <ArrowRight className="h-3.5 w-3.5" />
+                <span>بازگشت و انصراف</span>
+              </button>
             </div>
 
             <form onSubmit={handleSaveCategory} className="space-y-3.5">
@@ -2535,28 +2558,30 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
                 />
               </div>
 
-              <div>
-                <label className="block text-[11px] font-bold text-slate-300 mb-1.5">کد گروه</label>
-                <input
-                  type="text"
-                  value={newCatCode}
-                  onChange={(e) => setNewCatCode(e.target.value)}
-                  placeholder="مثال: GRP-05"
-                  className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs font-mono text-slate-200 focus:outline-none focus:border-rose-500"
-                />
-              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-300 mb-1.5">کد گروه</label>
+                  <input
+                    type="text"
+                    value={newCatCode}
+                    onChange={(e) => setNewCatCode(e.target.value)}
+                    placeholder="مثال: GRP-05"
+                    className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs font-mono text-slate-200 focus:outline-none focus:border-rose-500"
+                  />
+                </div>
 
-              <div>
-                <label className="block text-[11px] font-bold text-slate-300 mb-1.5">درصد تخفیف پیش‌فرض این گروه</label>
-                <input
-                  type="number"
-                  min="0"
-                  max="100"
-                  step="0.5"
-                  value={newCatDiscount}
-                  onChange={(e) => setNewCatDiscount(parseFloat(e.target.value) || 0)}
-                  className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs font-mono text-emerald-400 font-bold focus:outline-none focus:border-rose-500"
-                />
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-300 mb-1.5">درصد تخفیف پیش‌فرض این گروه</label>
+                  <input
+                    type="number"
+                    min="0"
+                    max="100"
+                    step="0.5"
+                    value={newCatDiscount}
+                    onChange={(e) => setNewCatDiscount(parseFloat(e.target.value) || 0)}
+                    className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs font-mono text-emerald-400 font-bold focus:outline-none focus:border-rose-500"
+                  />
+                </div>
               </div>
 
               <div>
@@ -2586,25 +2611,16 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
               </div>
 
               <div className="flex gap-2 pt-2">
-                {editingCategory && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setEditingCategory(null);
-                      setNewCatName('');
-                      setNewCatCode('');
-                      setNewCatDiscount(0);
-                      setNewCatPayment('نقدی');
-                      setNewCatDesc('');
-                    }}
-                    className="w-1/2 py-2 bg-slate-800 hover:bg-slate-750 text-slate-300 rounded-xl text-xs font-bold transition-all cursor-pointer"
-                  >
-                    انصراف
-                  </button>
-                )}
+                <button
+                  type="button"
+                  onClick={resetAndCloseCategoryForm}
+                  className="w-1/2 py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl text-xs font-bold transition-all cursor-pointer"
+                >
+                  بازگشت و انصراف
+                </button>
                 <button
                   type="submit"
-                  className={`${editingCategory ? 'w-1/2' : 'w-full'} py-2 bg-rose-600 hover:bg-rose-500 text-white rounded-xl text-xs font-bold transition-all shadow-md shadow-rose-600/20 cursor-pointer flex items-center justify-center gap-1.5`}
+                  className="w-1/2 py-2.5 bg-rose-600 hover:bg-rose-500 text-white rounded-xl text-xs font-bold transition-all shadow-md shadow-rose-600/20 cursor-pointer flex items-center justify-center gap-1.5"
                 >
                   <Save className="h-4 w-4" />
                   {editingCategory ? 'ذخیره تغییرات' : 'ثبت گروه جدید'}
@@ -2612,16 +2628,32 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
               </div>
             </form>
           </div>
-
-          {/* CATEGORIES TABLE */}
-          <div className="md:col-span-2 bg-slate-900/95 p-5 rounded-3xl border border-slate-800 shadow-xl space-y-4">
-            <div className="flex items-center justify-between pb-3 border-b border-slate-800">
+          ) : (
+          /* CATEGORIES TABLE (Default full-width view) */
+          <div className="bg-slate-900/95 p-5 rounded-3xl border border-slate-800 shadow-xl space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-800">
               <h2 className="text-sm font-black text-slate-100 flex items-center gap-2">
                 <span>فهرست گروه‌های مشتریان</span>
                 <span className="text-xs font-mono font-normal text-slate-400 bg-slate-800 px-2 py-0.5 rounded-full">
                   {toPersianDigits(categories.length)} گروه
                 </span>
               </h2>
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingCategory(null);
+                  setNewCatName('');
+                  setNewCatCode('');
+                  setNewCatDiscount(0);
+                  setNewCatPayment('نقدی');
+                  setNewCatDesc('');
+                  setIsCategoryFormOpen(true);
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2 bg-rose-600 hover:bg-rose-500 text-white rounded-xl text-xs font-bold shadow-md shadow-rose-600/20 transition-all cursor-pointer"
+              >
+                <Plus className="h-4 w-4" />
+                <span>افزودن گروه مشتری جدید</span>
+              </button>
             </div>
 
             <div className="overflow-x-auto">
@@ -2666,6 +2698,7 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
                                 setNewCatDiscount(cat.defaultDiscountPercent || 0);
                                 setNewCatPayment(cat.defaultPaymentTerm || 'نقدی');
                                 setNewCatDesc(cat.description || '');
+                                setIsCategoryFormOpen(true);
                               }}
                               className="p-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg transition-all cursor-pointer"
                               title="ویرایش گروه"
@@ -2690,6 +2723,7 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
               </table>
             </div>
           </div>
+          )}
         </div>
       )}
 

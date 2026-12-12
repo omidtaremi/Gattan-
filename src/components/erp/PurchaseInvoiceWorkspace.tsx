@@ -17,9 +17,10 @@
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  AlertTriangle,
+  ArrowRight,
   CheckCircle2,
-  ChevronDown,
-  ChevronUp,
+  Edit2,
   FileText,
   PackageCheck,
   Plus,
@@ -28,10 +29,15 @@ import {
   Search,
   Trash2,
   Truck,
+  UserPlus,
 } from 'lucide-react';
-import type { AppDatabase } from '../../types';
+import type { AppDatabase, Item, Supplier } from '../../types';
 import {
+  GENERAL_WAREHOUSE_ID,
+  GENERAL_WAREHOUSE_NAME,
   calculatePurchaseInvoiceLines,
+  ensureGeneralWarehouseInList,
+  resolveItemWarehouseRef,
   roundQtyPrecision,
   type ErpPurchaseInvoiceRecord,
   type ErpPurchaseReceiptRecord,
@@ -50,10 +56,16 @@ import {
   reversePurchaseInvoiceApi,
 } from '../../services/erpSuiteService';
 import { fetchAccounts, fetchTaxSummary } from '../../services/accountingService';
-import { resolveItemPackWeight } from '../../shared/itemSpecs';
+import {
+  calculateItemPackageTotalWeight,
+  isPrimaryUnitDef,
+  isPurchaseUnitDef,
+  resolveItemPackWeight,
+} from '../../shared/itemSpecs';
 import { formatWithCommas, getTodayJalali, toPersianDigits } from '../../utils/persianUtils';
+import { nextSimpleId } from '../../utils/simpleId';
 import ShamsiDatePicker from '../ShamsiDatePicker';
-import SearchableSelect from '../SearchableSelect';
+import SearchableSelect, { normalizePersianQuery } from '../SearchableSelect';
 import { ErpButton, UnifiedModal } from '../ui/UnifiedErpUi';
 import { useErpFeedback } from '../ui/ToastContext';
 
@@ -116,18 +128,16 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
   const [periodVatRate, setPeriodVatRate] = useState<number | null>(null);
   const [hasPurchaseVatAccount, setHasPurchaseVatAccount] = useState(false);
 
-  // Filters & view mode
+  // Filters & view mode (Table-first: starts closed like Customers tab)
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('');
-  const [showComposer, setShowComposer] = useState(true);
+  const [showComposer, setShowComposer] = useState(false);
   const [showAdvanced, setShowAdvanced] = useState(false);
 
   // Composer form
   const [effectiveDate, setEffectiveDate] = useState(getTodayJalali());
   const [vendorInvoiceNo, setVendorInvoiceNo] = useState('');
   const [supplierId, setSupplierId] = useState('');
-  const [supplierManualName, setSupplierManualName] = useState('');
-  const [warehouseId, setWarehouseId] = useState(db.warehouses?.[0]?.id || 'main');
   const [workflowMode, setWorkflowMode] = useState<PurchaseWorkflowMode>('combined');
   const [description, setDescription] = useState('');
   const [customSummary, setCustomSummary] = useState('');
@@ -135,6 +145,30 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
   const [ancillaryBasis, setAncillaryBasis] = useState<PurchaseAncillaryAllocationBasis>('amount');
   const [ancillaryCosts, setAncillaryCosts] = useState<PurchaseAncillaryCostLine[]>([]);
   const [lines, setLines] = useState<DraftPurchaseLine[]>([makeEmptyLine()]);
+
+  // Quick Supplier Definition Modal
+  const [showQuickSupplierModal, setShowQuickSupplierModal] = useState(false);
+  const [quickSupName, setQuickSupName] = useState('');
+  const [quickSupPhone, setQuickSupPhone] = useState('');
+  const [quickSupAddress, setQuickSupAddress] = useState('');
+  const [quickSupAccountingCode, setQuickSupAccountingCode] = useState('');
+
+  // Quick Item Edit Modal (triggered from invoice line)
+  const [editingItemModalId, setEditingItemModalId] = useState<string | null>(null);
+  const [editItemLineIndex, setEditItemLineIndex] = useState<number | null>(null);
+  const [editItemForm, setEditItemForm] = useState<{
+    name: string;
+    code: string;
+    categoryId: string;
+    unit: string;
+    purchaseUnit: string;
+    purchaseConversionFactor: string;
+    qtyPerPackage: string;
+    packWeight: string;
+    price: string;
+    warehouse: string;
+    barcode: string;
+  } | null>(null);
 
   // Partial receipt modal
   const [receiptModalInv, setReceiptModalInv] = useState<ErpPurchaseInvoiceRecord | null>(null);
@@ -147,13 +181,10 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
   const [reverseReason, setReverseReason] = useState('');
   const [reverseDate, setReverseDate] = useState(getTodayJalali());
 
-  const warehouses = useMemo(
-    () =>
-      db.warehouses && db.warehouses.length > 0
-        ? db.warehouses
-        : [{ id: 'main', name: 'انبار مرکزی' }],
-    [db.warehouses]
-  );
+  const warehouses = useMemo(() => {
+    const periodWh = (db.warehouses || []).filter((w) => !w.periodId || w.periodId === activePeriodId);
+    return ensureGeneralWarehouseInList(periodWh, activePeriodId);
+  }, [db.warehouses, activePeriodId]);
 
   const periodItems = useMemo(
     () =>
@@ -163,10 +194,62 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
     [db.items, activePeriodId]
   );
 
+  const periodCategories = useMemo(
+    () => (db.itemCategories || []).filter((c) => !c.periodId || c.periodId === activePeriodId),
+    [db.itemCategories, activePeriodId]
+  );
+
+  const periodPrimaryUnits = useMemo(
+    () =>
+      (db.unitsOfMeasurement || []).filter(
+        (u) => (!u.periodId || u.periodId === activePeriodId) && isPrimaryUnitDef(u)
+      ),
+    [db.unitsOfMeasurement, activePeriodId]
+  );
+
+  const periodPurchaseUnits = useMemo(
+    () =>
+      (db.unitsOfMeasurement || []).filter(
+        (u) => (!u.periodId || u.periodId === activePeriodId) && isPurchaseUnitDef(u)
+      ),
+    [db.unitsOfMeasurement, activePeriodId]
+  );
+
   const periodSuppliers = useMemo(
     () => (db.suppliers || []).filter((s) => !s.periodId || s.periodId === activePeriodId),
     [db.suppliers, activePeriodId]
   );
+
+  const similarSuppliers = useMemo(() => {
+    const qName = normalizePersianQuery(quickSupName);
+    const qPhone = quickSupPhone.replace(/[^0-9۰-۹]/g, '').trim();
+    if (qName.length < 2 && qPhone.length < 4) return [];
+    const tokens = qName.split(' ').filter((t) => t.length >= 2);
+    return periodSuppliers
+      .filter((s) => {
+        const sName = normalizePersianQuery(s.name || '');
+        const sPhone = String(s.phone || '').replace(/[^0-9۰-۹]/g, '');
+        if (qName.length >= 2 && (sName.includes(qName) || qName.includes(sName))) return true;
+        if (tokens.length > 0 && tokens.some((tok) => sName.includes(tok))) return true;
+        if (qPhone.length >= 4 && sPhone && sPhone.includes(qPhone)) return true;
+        return false;
+      })
+      .slice(0, 6);
+  }, [periodSuppliers, quickSupName, quickSupPhone]);
+
+  const resolveItemPurchaseFactor = useCallback((item?: Item | null): number => {
+    if (!item) return 1;
+    const explicitConv = Number(item.purchaseConversionFactor);
+    if (Number.isFinite(explicitConv) && explicitConv > 0 && explicitConv !== 1) {
+      return explicitConv;
+    }
+    const totalPkg = Number(item.weightPerPackage);
+    if (Number.isFinite(totalPkg) && totalPkg > 0) {
+      return totalPkg;
+    }
+    const computed = calculateItemPackageTotalWeight(item.qtyPerPackage, item.packWeight, item.unit);
+    return computed > 0 ? computed : resolveItemPackWeight(item) || 1;
+  }, []);
 
   const itemsMap = useMemo(() => new Map(periodItems.map((i) => [i.id, i])), [periodItems]);
   const itemOptions = useMemo(
@@ -180,10 +263,10 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
 
   const supplierOptions = useMemo(
     () => [
-      { value: '', label: '— انتخاب تأمین‌کننده یا ورود دستی —' },
+      { value: '', label: '— انتخاب تأمین‌کننده —' },
       ...periodSuppliers.map((s) => ({
         value: s.id,
-        label: `${s.name}${s.companyName ? ` (${s.companyName})` : ''}`,
+        label: `${s.name}${s.phone ? ` (${toPersianDigits(s.phone)})` : ''}`,
       })),
     ],
     [periodSuppliers]
@@ -234,7 +317,7 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
     void loadData();
   }, [loadData]);
 
-  // Build calculation input for live preview
+  // Build calculation input for live preview (factor strictly derived from item specs; warehouse auto-tagged per item with code 0 fallback)
   const calcInputs: PurchaseInvoiceLineInput[] = useMemo(
     () =>
       lines
@@ -244,14 +327,17 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
           const baseUnit = item?.unit || 'کیلوگرم';
           const purchaseUnit = item?.purchaseUnit || baseUnit;
           const enteredUnit = l.unitMode === 'purchase' ? purchaseUnit : baseUnit;
-          const itemPackFactor = item ? resolveItemPackWeight(item) || 1 : 1;
-          const factor = l.unitMode === 'main' ? 1 : Number(l.conversionFactor || itemPackFactor || 1);
+          const itemPackFactor = resolveItemPurchaseFactor(item);
+          const factor = l.unitMode === 'main' ? 1 : itemPackFactor;
+          const whRef = resolveItemWarehouseRef(item?.warehouse, warehouses);
           return {
             lineId: l.lineId,
             itemKind: 'item',
             itemId: l.itemId,
             itemCode: item?.code || '',
             itemName: item?.name || '',
+            warehouseId: whRef.warehouseId,
+            warehouseName: whRef.warehouseName,
             unitMode: l.unitMode,
             enteredUnit,
             enteredQty: Number(l.enteredQty || 0),
@@ -266,7 +352,7 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
             description: l.description,
           };
         }),
-    [lines, itemsMap]
+    [lines, itemsMap, resolveItemPurchaseFactor, warehouses]
   );
 
   const preview = useMemo(
@@ -290,21 +376,23 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
         if (patch.itemId !== undefined) {
           const it = itemsMap.get(patch.itemId);
           if (it) {
-            const conv = Number(resolveItemPackWeight(it) || 1);
+            const conv = resolveItemPurchaseFactor(it);
+            const itemBasePrice = Number(it.price || (it as any).unitPrice || 0);
             next.unitMode = 'main';
             next.conversionFactor = String(conv > 0 ? conv : 1);
-            next.unitPriceRial = String(Math.round(it.unitPrice || 0));
+            next.unitPriceRial = String(Math.round(itemBasePrice));
           }
         }
         if (patch.unitMode !== undefined) {
           const it = itemsMap.get(next.itemId);
+          const itemBasePrice = Number(it?.price || (it as any)?.unitPrice || 0);
           if (patch.unitMode === 'main') {
             next.conversionFactor = '1';
-            if (it?.unitPrice) next.unitPriceRial = String(Math.round(it.unitPrice));
+            if (itemBasePrice > 0) next.unitPriceRial = String(Math.round(itemBasePrice));
           } else {
-            const conv = Number((it ? resolveItemPackWeight(it) : 1) || 1);
+            const conv = resolveItemPurchaseFactor(it);
             next.conversionFactor = String(conv > 0 ? conv : 1);
-            if (it?.unitPrice) next.unitPriceRial = String(Math.round(it.unitPrice * (conv > 0 ? conv : 1)));
+            if (itemBasePrice > 0) next.unitPriceRial = String(Math.round(itemBasePrice * (conv > 0 ? conv : 1)));
           }
         }
         return next;
@@ -312,11 +400,140 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
     );
   };
 
+  const resetComposerAndClose = () => {
+    setVendorInvoiceNo('');
+    setSupplierId('');
+    setDescription('');
+    setCustomSummary('');
+    setAncillaryCosts([]);
+    setLines([makeEmptyLine()]);
+    setShowAdvanced(false);
+    setShowComposer(false);
+  };
+
+  const handleCreateQuickSupplier = () => {
+    const cleanName = quickSupName.trim();
+    if (!cleanName) {
+      feedback.error('وارد کردن نام تأمین‌کننده الزامی است.');
+      return;
+    }
+    const exactDup = periodSuppliers.find(
+      (s) => normalizePersianQuery(s.name) === normalizePersianQuery(cleanName)
+    );
+    if (exactDup) {
+      feedback.warning(`تأمین‌کننده «${exactDup.name}» قبلاً ثبت شده است؛ همان انتخاب شد.`);
+      setSupplierId(exactDup.id);
+      setShowQuickSupplierModal(false);
+      return;
+    }
+    const newSup: Supplier = {
+      id: nextSimpleId(db.suppliers || [], 'sup'),
+      periodId: activePeriodId,
+      accountingCode: quickSupAccountingCode.trim() || undefined,
+      name: cleanName,
+      phone: quickSupPhone.trim(),
+      address: quickSupAddress.trim(),
+      bankAccounts: [],
+      isActive: true,
+      suppliedItemIds: [],
+    };
+    if (onUpdateDb) {
+      onUpdateDb({ ...db, suppliers: [...(db.suppliers || []), newSup] });
+    }
+    setSupplierId(newSup.id);
+    setQuickSupName('');
+    setQuickSupPhone('');
+    setQuickSupAddress('');
+    setQuickSupAccountingCode('');
+    setShowQuickSupplierModal(false);
+    feedback.success(`تأمین‌کننده «${newSup.name}» ثبت و انتخاب شد.`);
+  };
+
+  const openEditItemModal = (item: Item, lineIdx: number) => {
+    setEditingItemModalId(item.id);
+    setEditItemLineIndex(lineIdx);
+    setEditItemForm({
+      name: item.name || '',
+      code: item.code || '',
+      categoryId: item.categoryId || '',
+      unit: item.unit || 'کیلویی',
+      purchaseUnit: item.purchaseUnit || '',
+      purchaseConversionFactor: String(resolveItemPurchaseFactor(item)),
+      qtyPerPackage: String(item.qtyPerPackage || 1),
+      packWeight: String(item.packWeight ?? 1),
+      price: String(Math.round(Number(item.price || (item as any).unitPrice || 0))),
+      warehouse: item.warehouse || GENERAL_WAREHOUSE_NAME,
+      barcode: item.barcode || '',
+    });
+  };
+
+  const handleSaveEditedItem = () => {
+    if (!editingItemModalId || !editItemForm) return;
+    const cleanName = editItemForm.name.trim();
+    if (!cleanName) {
+      feedback.error('نام کالا الزامی است.');
+      return;
+    }
+    const qtyPerPkg = Math.max(0.0001, Number(editItemForm.qtyPerPackage || 1));
+    const packWt = Math.max(0.0001, Number(editItemForm.packWeight || 1));
+    const explicitFactor = Number(editItemForm.purchaseConversionFactor || 0);
+    const computedWeightPerPkg =
+      explicitFactor > 0
+        ? explicitFactor
+        : calculateItemPackageTotalWeight(qtyPerPkg, packWt, editItemForm.unit);
+    const numericPrice = Math.max(0, Number(editItemForm.price || 0));
+
+    if (onUpdateDb) {
+      const updatedItems = (db.items || []).map((it) => {
+        if (it.id !== editingItemModalId) return it;
+        return {
+          ...it,
+          name: cleanName,
+          code: editItemForm.code.trim() || it.code,
+          categoryId: editItemForm.categoryId || it.categoryId,
+          unit: editItemForm.unit.trim() || it.unit,
+          purchaseUnit: editItemForm.purchaseUnit.trim() || undefined,
+          purchaseConversionFactor: computedWeightPerPkg,
+          qtyPerPackage: qtyPerPkg,
+          packWeight: packWt,
+          weightPerPackage: computedWeightPerPkg,
+          price: numericPrice,
+          warehouse: editItemForm.warehouse.trim() || GENERAL_WAREHOUSE_NAME,
+          barcode: editItemForm.barcode.trim(),
+        };
+      });
+      onUpdateDb({ ...db, items: updatedItems });
+    }
+
+    // Sync active line's conversion factor and unit price if opened from a line
+    if (editItemLineIndex !== null) {
+      setLines((prev) =>
+        prev.map((ln, i) => {
+          if (i !== editItemLineIndex && ln.itemId !== editingItemModalId) return ln;
+          const nextFactor = ln.unitMode === 'purchase' ? computedWeightPerPkg : 1;
+          return {
+            ...ln,
+            conversionFactor: String(nextFactor),
+            unitPriceRial:
+              numericPrice > 0
+                ? String(Math.round(ln.unitMode === 'purchase' ? numericPrice * computedWeightPerPkg : numericPrice))
+                : ln.unitPriceRial,
+          };
+        })
+      );
+    }
+
+    feedback.success(`اطلاعات کالای «${cleanName}» بروزرسانی شد.`);
+    setEditingItemModalId(null);
+    setEditItemLineIndex(null);
+    setEditItemForm(null);
+  };
+
   const handleSubmitInvoice = async (finalizeImmediately: boolean) => {
     const sup = (db.suppliers || []).find((s) => s.id === supplierId);
-    const resolvedSupplierName = sup?.name || supplierManualName.trim();
+    const resolvedSupplierName = sup?.name?.trim() || '';
     if (!resolvedSupplierName) {
-      feedback.error('انتخاب یا وارد کردن نام تأمین‌کننده الزامی است.');
+      feedback.error('لطفاً تأمین‌کننده را انتخاب یا از طریق دکمه «تعریف تأمین‌کننده» ثبت کنید.');
       return;
     }
     if (calcInputs.length === 0) {
@@ -327,7 +544,6 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
       feedback.error(preview.blockers[0]);
       return;
     }
-    const wh = warehouses.find((w) => w.id === warehouseId);
     setSubmitting(true);
     try {
       const res = await createErpPurchaseInvoiceApi(
@@ -339,8 +555,8 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
           supplierName: resolvedSupplierName,
           supplierGroupKey: (sup as any)?.category || '__default__',
           supplierNationalId: (sup as any)?.nationalId || null,
-          warehouseId,
-          warehouseName: wh?.name || warehouseId,
+          warehouseId: GENERAL_WAREHOUSE_ID,
+          warehouseName: GENERAL_WAREHOUSE_NAME,
           workflowMode,
           finalizeImmediately,
           description: description.trim() || undefined,
@@ -360,9 +576,9 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
           if (!hit || !(hit.landedBaseUnitCostRial > 0)) return it;
           return {
             ...it,
-            unitPrice: hit.landedBaseUnitCostRial,
+            price: hit.landedBaseUnitCostRial,
             priceHistory: [
-              ...(it.priceHistory || []),
+              ...((it as any).priceHistory || []),
               {
                 date: effectiveDate,
                 price: hit.landedBaseUnitCostRial,
@@ -380,11 +596,7 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
           ? `فاکتور خرید ${res.invoice.docNo} قطعی شد${res.invoice.journalVoucherNo ? ` (سند حسابداری #${toPersianDigits(res.invoice.journalVoucherNo)})` : ''}.`
           : `پیش‌نویس فاکتور خرید ${res.invoice.docNo} ذخیره شد.`
       );
-      setVendorInvoiceNo('');
-      setDescription('');
-      setCustomSummary('');
-      setAncillaryCosts([]);
-      setLines([makeEmptyLine()]);
+      resetComposerAndClose();
       await loadData();
     } catch (err: any) {
       feedback.error(err?.message || 'خطا در ثبت فاکتور خرید');
@@ -554,10 +766,17 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
           </p>
         </div>
         <div className="flex items-center gap-2">
-          <ErpButton variant="secondary" size="sm" onClick={() => setShowComposer((v) => !v)}>
-            {showComposer ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
-            {showComposer ? 'بستن فرم ثبت' : 'ثبت فاکتور خرید جدید'}
-          </ErpButton>
+          {showComposer ? (
+            <ErpButton variant="secondary" size="sm" onClick={resetComposerAndClose}>
+              <ArrowRight className="w-4 h-4" />
+              بازگشت و انصراف
+            </ErpButton>
+          ) : (
+            <ErpButton variant="primary" size="sm" onClick={() => setShowComposer(true)}>
+              <Plus className="w-4 h-4" />
+              افزودن فاکتور خرید جدید
+            </ErpButton>
+          )}
           <ErpButton variant="secondary" size="sm" onClick={() => void loadData()} disabled={loading}>
             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
           </ErpButton>
@@ -567,7 +786,8 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
       {/* Purchase Composer */}
       {showComposer && (
         <div className="bg-white dark:bg-slate-900 rounded-2xl border border-emerald-200/80 dark:border-emerald-900/50 p-4 space-y-4">
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+          {/* Header Fields (without Destination Warehouse) */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
             <div>
               <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
                 تاریخ مؤثر فاکتور (شمسی)
@@ -596,32 +816,22 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
                 value={supplierId}
                 onChange={(v) => setSupplierId(String(v || ''))}
                 placeholder="انتخاب تأمین‌کننده..."
+                usePortal
               />
-              {!supplierId && (
-                <input
-                  type="text"
-                  placeholder="یا نام تأمین‌کننده را دستی وارد کنید..."
-                  value={supplierManualName}
-                  onChange={(e) => setSupplierManualName(e.target.value)}
-                  className="mt-1.5 w-full px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs"
-                />
-              )}
-            </div>
-            <div>
-              <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
-                انبار مقصد
-              </label>
-              <select
-                value={warehouseId}
-                onChange={(e) => setWarehouseId(e.target.value)}
-                className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs"
+              <button
+                type="button"
+                onClick={() => {
+                  setQuickSupName('');
+                  setQuickSupPhone('');
+                  setQuickSupAddress('');
+                  setQuickSupAccountingCode('');
+                  setShowQuickSupplierModal(true);
+                }}
+                className="mt-1.5 inline-flex items-center gap-1.5 text-[11px] font-bold text-emerald-600 dark:text-emerald-400 hover:text-emerald-700 dark:hover:text-emerald-300 transition-colors cursor-pointer"
               >
-                {warehouses.map((w) => (
-                  <option key={w.id} value={w.id}>
-                    {w.name}
-                  </option>
-                ))}
-              </select>
+                <UserPlus className="w-3.5 h-3.5" />
+                <span>تعریف تأمین‌کننده جدید</span>
+              </button>
             </div>
             <div>
               <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
@@ -638,157 +848,241 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
             </div>
           </div>
 
-          {/* Lines Table */}
-          <div className="overflow-x-auto border border-slate-200 dark:border-slate-800 rounded-xl">
-            <table className="w-full text-xs text-right">
-              <thead className="bg-slate-50 dark:bg-slate-800/70 text-slate-600 dark:text-slate-300">
-                <tr>
-                  <th className="py-2 px-2 min-w-[200px]">کالا</th>
-                  <th className="py-2 px-2">واحد ورود</th>
-                  <th className="py-2 px-2">مقدار</th>
-                  <th className="py-2 px-2">ضریب / معادل پایه</th>
-                  <th className="py-2 px-2">قیمت هر واحد ورودی (ریال)</th>
-                  <th className="py-2 px-2">تخفیف</th>
-                  <th className="py-2 px-2">مالیات (VAT)</th>
-                  <th className="py-2 px-2">شرح ردیف</th>
-                  <th className="py-2 px-2">جمع ردیف</th>
-                  <th className="py-2 px-2"></th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {lines.map((ln, idx) => {
-                  const item = itemsMap.get(ln.itemId);
-                  const baseUnit = item?.unit || 'کیلوگرم';
-                  const purUnit = item?.purchaseUnit || baseUnit;
-                  const factor = ln.unitMode === 'main' ? 1 : Number(ln.conversionFactor || 1);
-                  const eqBase = roundQtyPrecision(Number(ln.enteredQty || 0) * factor, 4);
-                  const snap = preview.lines.find((p) => p.lineId === ln.lineId);
+          {/* General Description & Auto Summary — moved right under Effective Date & above Item Lines */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
+            <div>
+              <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                شرح کلی فاکتور خرید
+              </label>
+              <input
+                type="text"
+                value={description}
+                onChange={(e) => setDescription(e.target.value)}
+                placeholder="شرح سند خرید..."
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs"
+              />
+            </div>
+            <div>
+              <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                خلاصه خودکار اقلام (قابل ویرایش)
+              </label>
+              <input
+                type="text"
+                value={customSummary || preview.autoSummary}
+                onChange={(e) => setCustomSummary(e.target.value)}
+                placeholder="پس از انتخاب کالاها به‌صورت خودکار تکمیل می‌شود..."
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs"
+              />
+            </div>
+          </div>
 
-                  return (
-                    <tr key={ln.lineId}>
-                      <td className="p-2">
-                        <SearchableSelect
-                          options={itemOptions}
-                          value={ln.itemId}
-                          onChange={(v) => updateLine(idx, { itemId: String(v || '') })}
-                          placeholder="انتخاب کالا..."
-                        />
-                      </td>
-                      <td className="p-2">
-                        <select
-                          value={ln.unitMode}
-                          onChange={(e) =>
-                            updateLine(idx, { unitMode: e.target.value === 'purchase' ? 'purchase' : 'main' })
-                          }
-                          className="px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs"
-                        >
-                          <option value="main">اصلی ({baseUnit})</option>
-                          <option value="purchase">خرید ({purUnit})</option>
-                        </select>
-                      </td>
-                      <td className="p-2">
-                        <input
-                          type="number"
-                          step="any"
-                          min="0"
-                          value={ln.enteredQty}
-                          onChange={(e) => updateLine(idx, { enteredQty: e.target.value })}
-                          className="w-20 px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-center"
-                        />
-                      </td>
-                      <td className="p-2">
-                        {ln.unitMode === 'purchase' ? (
-                          <div className="space-y-1">
-                            <input
-                              type="number"
-                              step="any"
-                              min="0.0001"
-                              value={ln.conversionFactor}
-                              onChange={(e) => updateLine(idx, { conversionFactor: e.target.value })}
-                              className="w-20 px-2 py-1 rounded-lg border border-indigo-300 dark:border-indigo-700 bg-white dark:bg-slate-950 text-center"
-                            />
-                            <div className="text-[10px] text-indigo-600 dark:text-indigo-400 font-bold">
-                              = {toPersianDigits(eqBase)} {baseUnit}
-                            </div>
-                          </div>
-                        ) : (
-                          <span className="text-slate-500">
-                            {toPersianDigits(eqBase)} {baseUnit}
-                          </span>
+          {/* Lines Section — NO vertical scroll clipping, Portal comboboxes, clear readable layout */}
+          <div className="overflow-visible border border-slate-200 dark:border-slate-800 rounded-xl divide-y divide-slate-200 dark:divide-slate-800">
+            <div className="bg-slate-50 dark:bg-slate-800/70 px-3 py-2 flex items-center justify-between text-xs font-bold text-slate-600 dark:text-slate-300 rounded-t-xl">
+              <span>ردیف‌های کالای فاکتور خرید ({toPersianDigits(lines.length)} ردیف)</span>
+              <span className="text-[11px] font-normal text-slate-500 dark:text-slate-400">
+                ضریب معادل پایه به‌صورت خودکار از مشخصات کالا خوانده می‌شود
+              </span>
+            </div>
+
+            {lines.map((ln, idx) => {
+              const item = itemsMap.get(ln.itemId);
+              const baseUnit = item?.unit || 'کیلوگرم';
+              const purUnit = item?.purchaseUnit || baseUnit;
+              const catalogFactor = resolveItemPurchaseFactor(item);
+              const factor = ln.unitMode === 'main' ? 1 : catalogFactor;
+              const eqBase = roundQtyPrecision(Number(ln.enteredQty || 0) * factor, 4);
+              const snap = preview.lines.find((p) => p.lineId === ln.lineId);
+
+              return (
+                <div
+                  key={ln.lineId}
+                  className="p-3 bg-white dark:bg-slate-900/60 hover:bg-slate-50/70 dark:hover:bg-slate-800/30 transition-colors space-y-2.5 overflow-visible"
+                >
+                  <div className="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-start">
+                    {/* Item Selector + Edit Item Info Button */}
+                    <div className="md:col-span-4 space-y-1.5">
+                      <div className="flex items-center justify-between">
+                        <label className="text-[11px] font-bold text-slate-500 dark:text-slate-400">
+                          ردیف {toPersianDigits(idx + 1)} — کالا
+                        </label>
+                        {lines.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => setLines((prev) => prev.filter((_, i) => i !== idx))}
+                            className="inline-flex items-center gap-1 text-[11px] text-rose-500 hover:text-rose-600 font-bold cursor-pointer"
+                            title="حذف ردیف"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            <span>حذف</span>
+                          </button>
                         )}
-                      </td>
-                      <td className="p-2">
-                        <input
-                          type="number"
-                          min="0"
-                          value={ln.unitPriceRial}
-                          onChange={(e) => updateLine(idx, { unitPriceRial: e.target.value })}
-                          className="w-28 px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-left font-mono"
-                        />
-                        <div className="text-[10px] text-slate-400 mt-0.5">
-                          قیمت هر {ln.unitMode === 'purchase' ? purUnit : baseUnit}
+                      </div>
+                      <SearchableSelect
+                        options={itemOptions}
+                        value={ln.itemId}
+                        onChange={(v) => updateLine(idx, { itemId: String(v || '') })}
+                        placeholder="انتخاب کالا..."
+                        usePortal
+                      />
+                      {item && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                          <button
+                            type="button"
+                            onClick={() => openEditItemModal(item, idx)}
+                            className="inline-flex items-center gap-1 text-[11px] font-bold text-sky-600 dark:text-sky-400 hover:text-sky-700 dark:hover:text-sky-300 cursor-pointer"
+                          >
+                            <Edit2 className="w-3 h-3" />
+                            <span>ویرایش اطلاعات کالا</span>
+                          </button>
+                          <span className="text-[10px] text-slate-400">
+                            انبار کاردکس: {resolveItemWarehouseRef(item.warehouse, warehouses).warehouseName}
+                          </span>
                         </div>
-                      </td>
-                      <td className="p-2">
-                        <input
-                          type="number"
-                          min="0"
-                          value={ln.lineDiscountRial}
-                          onChange={(e) => updateLine(idx, { lineDiscountRial: e.target.value })}
-                          className="w-24 px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-left font-mono"
-                        />
-                      </td>
-                      <td className="p-2 space-y-1">
+                      )}
+                    </div>
+
+                    {/* Entry Unit */}
+                    <div className="md:col-span-2">
+                      <label className="block text-[11px] font-bold text-slate-500 dark:text-slate-400 mb-1">
+                        واحد ورود
+                      </label>
+                      <select
+                        value={ln.unitMode}
+                        onChange={(e) =>
+                          updateLine(idx, { unitMode: e.target.value === 'purchase' ? 'purchase' : 'main' })
+                        }
+                        className="w-full px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs"
+                      >
+                        <option value="main">اصلی ({baseUnit})</option>
+                        <option value="purchase">خرید ({purUnit})</option>
+                      </select>
+                    </div>
+
+                    {/* Quantity */}
+                    <div className="md:col-span-2">
+                      <label className="block text-[11px] font-bold text-slate-500 dark:text-slate-400 mb-1">
+                        مقدار ({ln.unitMode === 'purchase' ? purUnit : baseUnit})
+                      </label>
+                      <input
+                        type="number"
+                        step="any"
+                        min="0"
+                        value={ln.enteredQty}
+                        onChange={(e) => updateLine(idx, { enteredQty: e.target.value })}
+                        className="w-full px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-center text-xs font-mono"
+                      />
+                    </div>
+
+                    {/* Read-only Conversion Factor & Base Equivalent */}
+                    <div className="md:col-span-2">
+                      <label className="block text-[11px] font-bold text-slate-500 dark:text-slate-400 mb-1">
+                        ضریب / معادل پایه
+                      </label>
+                      <div className="px-2.5 py-2 rounded-xl border border-slate-200/80 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-950/70 text-xs">
+                        <div className="font-mono font-bold text-indigo-600 dark:text-indigo-400">
+                          = {toPersianDigits(eqBase)} {baseUnit}
+                        </div>
+                        <div className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">
+                          ضریب کالا: {toPersianDigits(factor)}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Unit Price */}
+                    <div className="md:col-span-2">
+                      <label className="block text-[11px] font-bold text-slate-500 dark:text-slate-400 mb-1">
+                        قیمت هر {ln.unitMode === 'purchase' ? purUnit : baseUnit} (ریال)
+                      </label>
+                      <input
+                        type="number"
+                        min="0"
+                        value={ln.unitPriceRial}
+                        onChange={(e) => updateLine(idx, { unitPriceRial: e.target.value })}
+                        className="w-full px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-left text-xs font-mono"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Second clean sub-row: Discount, VAT, Line Description, Line Total */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-12 gap-2.5 items-end pt-1">
+                    <div className="md:col-span-2">
+                      <label className="block text-[10px] font-bold text-slate-500 dark:text-slate-400 mb-1">
+                        تخفیف ردیف (ریال)
+                      </label>
+                      <input
+                        type="number"
+                        min="0"
+                        value={ln.lineDiscountRial}
+                        onChange={(e) => updateLine(idx, { lineDiscountRial: e.target.value })}
+                        className="w-full px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-left text-xs font-mono"
+                      />
+                    </div>
+
+                    <div className="md:col-span-3 flex flex-wrap items-center gap-2">
+                      <div className="flex-1 min-w-[120px]">
+                        <label className="block text-[10px] font-bold text-slate-500 dark:text-slate-400 mb-1">
+                          مالیات (VAT)
+                        </label>
                         <select
                           value={ln.vatStatus}
                           onChange={(e) =>
                             updateLine(idx, { vatStatus: e.target.value as 'exempt' | 'taxable' | 'special_rate' })
                           }
-                          className="px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-[11px]"
+                          className="w-full px-2 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs"
                         >
                           <option value="exempt">معاف (۰٪)</option>
                           <option value="taxable">مشمول ({periodVatRate ?? 'نرخ دوره'}٪)</option>
                           <option value="special_rate">نرخ خاص</option>
                         </select>
-                        {ln.vatStatus !== 'exempt' && (
-                          <label className="flex items-center gap-1 text-[10px] text-slate-600 dark:text-slate-300">
-                            <input
-                              type="checkbox"
-                              checked={ln.isCreditableInput}
-                              onChange={(e) => updateLine(idx, { isCreditableInput: e.target.checked })}
-                            />
-                            قابل اعتبار
-                          </label>
-                        )}
-                      </td>
-                      <td className="p-2">
+                      </div>
+                      {ln.vatStatus === 'special_rate' && (
                         <input
-                          type="text"
-                          placeholder="توضیح ردیف..."
-                          value={ln.description}
-                          onChange={(e) => updateLine(idx, { description: e.target.value })}
-                          className="w-28 px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs"
+                          type="number"
+                          min="0"
+                          max="100"
+                          step="any"
+                          placeholder="٪"
+                          value={ln.specialRatePercent}
+                          onChange={(e) => updateLine(idx, { specialRatePercent: e.target.value })}
+                          className="w-16 px-2 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-center text-xs font-mono"
                         />
-                      </td>
-                      <td className="p-2 font-mono font-bold text-slate-800 dark:text-slate-100 whitespace-nowrap">
-                        {formatWithCommas(snap?.linePayableTotalRial || 0)}
-                      </td>
-                      <td className="p-2">
-                        {lines.length > 1 && (
-                          <button
-                            type="button"
-                            onClick={() => setLines((prev) => prev.filter((_, i) => i !== idx))}
-                            className="p-1 text-rose-500 hover:bg-rose-50 rounded-lg"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+                      )}
+                      {ln.vatStatus !== 'exempt' && (
+                        <label className="flex items-center gap-1 text-[11px] text-slate-600 dark:text-slate-300 pt-4">
+                          <input
+                            type="checkbox"
+                            checked={ln.isCreditableInput}
+                            onChange={(e) => updateLine(idx, { isCreditableInput: e.target.checked })}
+                          />
+                          قابل اعتبار
+                        </label>
+                      )}
+                    </div>
+
+                    <div className="md:col-span-4">
+                      <label className="block text-[10px] font-bold text-slate-500 dark:text-slate-400 mb-1">
+                        شرح ردیف (اختیاری)
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="توضیح ردیف..."
+                        value={ln.description}
+                        onChange={(e) => updateLine(idx, { description: e.target.value })}
+                        className="w-full px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs"
+                      />
+                    </div>
+
+                    <div className="md:col-span-3 flex items-center justify-between md:justify-end gap-2 bg-slate-50 dark:bg-slate-950/60 px-3 py-1.5 rounded-xl border border-slate-200/70 dark:border-slate-800">
+                      <span className="text-[11px] text-slate-500">جمع ردیف:</span>
+                      <span className="font-mono font-black text-slate-900 dark:text-white text-xs whitespace-nowrap">
+                        {formatWithCommas(snap?.linePayableTotalRial || 0)} ریال
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -807,7 +1101,7 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
                 onClick={() => setShowAdvanced((v) => !v)}
               >
                 <Truck className="w-3.5 h-3.5" />
-                {showAdvanced ? 'بستن هزینه‌های جانبی و شرح' : 'کرایه حمل، شرح و تنظیمات پیشرفته'}
+                {showAdvanced ? 'بستن هزینه‌های جانبی' : 'کرایه حمل و هزینه‌های جانبی'}
               </ErpButton>
             </div>
             <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300">
@@ -822,32 +1116,6 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
 
           {showAdvanced && (
             <div className="bg-slate-50 dark:bg-slate-800/40 rounded-xl p-3 space-y-3 border border-slate-200/80 dark:border-slate-700/60">
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
-                    شرح کلی فاکتور خرید
-                  </label>
-                  <input
-                    type="text"
-                    value={description}
-                    onChange={(e) => setDescription(e.target.value)}
-                    placeholder="شرح سند خرید..."
-                    className="w-full px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
-                    خلاصه خودکار اقلام (قابل ویرایش)
-                  </label>
-                  <input
-                    type="text"
-                    value={customSummary || preview.autoSummary}
-                    onChange={(e) => setCustomSummary(e.target.value)}
-                    className="w-full px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs"
-                  />
-                </div>
-              </div>
-
               <div className="space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs font-bold text-slate-700 dark:text-slate-200">
@@ -952,7 +1220,14 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
                 قابل پرداخت به تأمین‌کننده: <span className="font-mono">{formatWithCommas(preview.netPayableRial)} ریال</span>
               </span>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <ErpButton
+                variant="ghost"
+                disabled={submitting}
+                onClick={resetComposerAndClose}
+              >
+                بازگشت و انصراف
+              </ErpButton>
               <ErpButton
                 variant="secondary"
                 disabled={submitting}
@@ -973,7 +1248,8 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
         </div>
       )}
 
-      {/* Official Purchase Invoices List */}
+      {/* Official Purchase Invoices List (hidden while composer is open) */}
+      {!showComposer && (
       <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 flex-1 min-w-[220px]">
@@ -1181,6 +1457,308 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
           </div>
         )}
       </div>
+      )}
+
+      {/* Quick Supplier Creation Modal with Live Duplicate Suggestions */}
+      {showQuickSupplierModal && (
+        <UnifiedModal
+          isOpen={showQuickSupplierModal}
+          onClose={() => setShowQuickSupplierModal(false)}
+          title="تعریف سریع تأمین‌کننده جدید"
+        >
+          <div className="space-y-3 text-xs">
+            <div>
+              <label className="block font-bold text-slate-700 dark:text-slate-200 mb-1">
+                نام تأمین‌کننده / شرکت *
+              </label>
+              <input
+                type="text"
+                autoFocus
+                placeholder="نام تأمین‌کننده را وارد کنید..."
+                value={quickSupName}
+                onChange={(e) => setQuickSupName(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+              />
+            </div>
+
+            {similarSuppliers.length > 0 && (
+              <div className="rounded-xl border border-amber-300 dark:border-amber-500/40 bg-amber-50 dark:bg-amber-500/10 p-3 space-y-2">
+                <div className="flex items-center gap-1.5 text-amber-800 dark:text-amber-300 font-bold text-[11px]">
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <span>تأمین‌کنندگان مشابه قبلاً ثبت شده‌اند (برای جلوگیری از ثبت تکراری بررسی کنید):</span>
+                </div>
+                <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                  {similarSuppliers.map((sup) => (
+                    <div
+                      key={sup.id}
+                      className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-white/80 dark:bg-slate-900/80 border border-amber-200/80 dark:border-amber-500/20"
+                    >
+                      <div className="min-w-0">
+                        <div className="font-bold text-slate-900 dark:text-white truncate">{sup.name}</div>
+                        {sup.phone && (
+                          <div className="text-[10px] text-slate-500 font-mono">
+                            {toPersianDigits(sup.phone)}
+                          </div>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSupplierId(sup.id);
+                          setShowQuickSupplierModal(false);
+                          feedback.success(`تأمین‌کننده «${sup.name}» انتخاب شد.`);
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-[11px] font-bold shrink-0 cursor-pointer"
+                      >
+                        انتخاب
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block font-bold text-slate-700 dark:text-slate-200 mb-1">
+                  شماره تماس (اختیاری)
+                </label>
+                <input
+                  type="text"
+                  dir="ltr"
+                  placeholder="0912..."
+                  value={quickSupPhone}
+                  onChange={(e) => setQuickSupPhone(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-left"
+                />
+              </div>
+              <div>
+                <label className="block font-bold text-slate-700 dark:text-slate-200 mb-1">
+                  کد تفصیلی / حسابداری (اختیاری)
+                </label>
+                <input
+                  type="text"
+                  dir="ltr"
+                  placeholder="اختیاری"
+                  value={quickSupAccountingCode}
+                  onChange={(e) => setQuickSupAccountingCode(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-left"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block font-bold text-slate-700 dark:text-slate-200 mb-1">
+                آدرس (اختیاری)
+              </label>
+              <input
+                type="text"
+                placeholder="نشانی تأمین‌کننده..."
+                value={quickSupAddress}
+                onChange={(e) => setQuickSupAddress(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+              />
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+              <ErpButton variant="secondary" onClick={() => setShowQuickSupplierModal(false)}>
+                انصراف
+              </ErpButton>
+              <ErpButton variant="primary" onClick={handleCreateQuickSupplier}>
+                <UserPlus className="w-4 h-4" />
+                ثبت و انتخاب تأمین‌کننده
+              </ErpButton>
+            </div>
+          </div>
+        </UnifiedModal>
+      )}
+
+      {/* Edit Item Info Modal (opened directly from Purchase Invoice line) */}
+      {editingItemModalId && editItemForm && (
+        <UnifiedModal
+          isOpen={Boolean(editingItemModalId)}
+          onClose={() => {
+            setEditingItemModalId(null);
+            setEditItemLineIndex(null);
+            setEditItemForm(null);
+          }}
+          title="ویرایش اطلاعات کالا"
+        >
+          <div className="space-y-3 text-xs">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block font-bold text-slate-700 dark:text-slate-200 mb-1">نام کالا *</label>
+                <input
+                  type="text"
+                  value={editItemForm.name}
+                  onChange={(e) => setEditItemForm({ ...editItemForm, name: e.target.value })}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+                />
+              </div>
+              <div>
+                <label className="block font-bold text-slate-700 dark:text-slate-200 mb-1">کد کالا</label>
+                <input
+                  type="text"
+                  dir="ltr"
+                  value={editItemForm.code}
+                  onChange={(e) => setEditItemForm({ ...editItemForm, code: e.target.value })}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-left"
+                />
+              </div>
+              <div>
+                <label className="block font-bold text-slate-700 dark:text-slate-200 mb-1">دسته‌بندی</label>
+                <select
+                  value={editItemForm.categoryId}
+                  onChange={(e) => setEditItemForm({ ...editItemForm, categoryId: e.target.value })}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+                >
+                  <option value="">بدون دسته‌بندی</option>
+                  {periodCategories.map((cat) => (
+                    <option key={cat.id} value={cat.id}>
+                      {cat.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block font-bold text-slate-700 dark:text-slate-200 mb-1">انبار کاردکس کالا</label>
+                <select
+                  value={editItemForm.warehouse}
+                  onChange={(e) => setEditItemForm({ ...editItemForm, warehouse: e.target.value })}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+                >
+                  {warehouses.map((w) => (
+                    <option key={w.id} value={w.name}>
+                      {w.code ? `[${toPersianDigits(w.code)}] ` : ''}{w.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block font-bold text-slate-700 dark:text-slate-200 mb-1">واحد سنجش اصلی</label>
+                {periodPrimaryUnits.length > 0 ? (
+                  <select
+                    value={editItemForm.unit}
+                    onChange={(e) => setEditItemForm({ ...editItemForm, unit: e.target.value })}
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+                  >
+                    {!periodPrimaryUnits.some((u) => u.name === editItemForm.unit) && editItemForm.unit && (
+                      <option value={editItemForm.unit}>{editItemForm.unit}</option>
+                    )}
+                    {periodPrimaryUnits.map((u) => (
+                      <option key={u.id} value={u.name}>
+                        {u.name}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <input
+                    type="text"
+                    value={editItemForm.unit}
+                    onChange={(e) => setEditItemForm({ ...editItemForm, unit: e.target.value })}
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+                  />
+                )}
+              </div>
+              <div>
+                <label className="block font-bold text-slate-700 dark:text-slate-200 mb-1">واحد خرید کالا</label>
+                {periodPurchaseUnits.length > 0 ? (
+                  <select
+                    value={editItemForm.purchaseUnit}
+                    onChange={(e) => setEditItemForm({ ...editItemForm, purchaseUnit: e.target.value })}
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+                  >
+                    <option value="">هم‌سان با واحد اصلی</option>
+                    {editItemForm.purchaseUnit &&
+                      !periodPurchaseUnits.some((u) => u.name === editItemForm.purchaseUnit) && (
+                        <option value={editItemForm.purchaseUnit}>{editItemForm.purchaseUnit}</option>
+                      )}
+                    {periodPurchaseUnits.map((u) => (
+                      <option key={u.id} value={u.name}>
+                        {u.name}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <input
+                    type="text"
+                    placeholder="مثلاً کارتن، گونی..."
+                    value={editItemForm.purchaseUnit}
+                    onChange={(e) => setEditItemForm({ ...editItemForm, purchaseUnit: e.target.value })}
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+                  />
+                )}
+              </div>
+              <div>
+                <label className="block font-bold text-indigo-600 dark:text-indigo-400 mb-1">
+                  ضریب تبدیل واحد خرید به واحد اصلی
+                </label>
+                <input
+                  type="number"
+                  step="any"
+                  min="0.0001"
+                  value={editItemForm.purchaseConversionFactor}
+                  onChange={(e) =>
+                    setEditItemForm({ ...editItemForm, purchaseConversionFactor: e.target.value })
+                  }
+                  className="w-full px-3 py-2 rounded-xl border border-indigo-300 dark:border-indigo-700 bg-white dark:bg-slate-950 font-mono text-center"
+                />
+              </div>
+              <div>
+                <label className="block font-bold text-slate-700 dark:text-slate-200 mb-1">
+                  قیمت مرجع هر {editItemForm.unit || 'واحد اصلی'} (ریال)
+                </label>
+                <input
+                  type="number"
+                  min="0"
+                  value={editItemForm.price}
+                  onChange={(e) => setEditItemForm({ ...editItemForm, price: e.target.value })}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-left"
+                />
+              </div>
+              <div>
+                <label className="block font-bold text-slate-700 dark:text-slate-200 mb-1">تعداد در بسته</label>
+                <input
+                  type="number"
+                  step="any"
+                  min="0.0001"
+                  value={editItemForm.qtyPerPackage}
+                  onChange={(e) => setEditItemForm({ ...editItemForm, qtyPerPackage: e.target.value })}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-center"
+                />
+              </div>
+              <div>
+                <label className="block font-bold text-slate-700 dark:text-slate-200 mb-1">وزن هر بسته</label>
+                <input
+                  type="number"
+                  step="any"
+                  min="0.0001"
+                  value={editItemForm.packWeight}
+                  onChange={(e) => setEditItemForm({ ...editItemForm, packWeight: e.target.value })}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-center"
+                />
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+              <ErpButton
+                variant="secondary"
+                onClick={() => {
+                  setEditingItemModalId(null);
+                  setEditItemLineIndex(null);
+                  setEditItemForm(null);
+                }}
+              >
+                انصراف
+              </ErpButton>
+              <ErpButton variant="primary" onClick={handleSaveEditedItem}>
+                <CheckCircle2 className="w-4 h-4" />
+                ذخیره اطلاعات کالا و اعمال در فاکتور
+              </ErpButton>
+            </div>
+          </div>
+        </UnifiedModal>
+      )}
 
       {/* Partial / Physical Receipt Modal */}
       {receiptModalInv && (

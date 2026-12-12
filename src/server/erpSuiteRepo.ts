@@ -485,7 +485,7 @@ export async function createPurchaseInvoice(
     supplierName: string;
     supplierGroupKey?: string | null;
     supplierNationalId?: string | null;
-    warehouseId: string;
+    warehouseId?: string;
     warehouseName?: string;
     workflowMode?: PurchaseWorkflowMode;
     finalizeImmediately?: boolean;
@@ -512,8 +512,9 @@ export async function createPurchaseInvoice(
   );
   const supplierName = clampStr(payload.supplierName, 200);
   if (!supplierName) throw new Error('انتخاب یا ثبت نام تأمین‌کننده الزامی است.');
-  const warehouseId = clampStr(payload.warehouseId, 120);
-  if (!warehouseId) throw new Error('انتخاب انبار مقصد الزامی است.');
+  const warehouseId = clampStr(payload.warehouseId || '0', 120) || '0';
+  const resolvedHeaderWarehouseName =
+    clampStr(payload.warehouseName || (warehouseId === '0' ? 'انبار عمومی' : warehouseId), 160) || 'انبار عمومی';
 
   const sourceKey = clampStr(payload.sourceKey || `pi:${branchId}:${periodId}:${crypto.randomUUID()}`, 200);
   const existingList = await listPurchaseInvoices(branchId, periodId);
@@ -701,7 +702,7 @@ export async function createPurchaseInvoice(
     supplierName,
     supplierSubledgerId,
     warehouseId,
-    warehouseName: clampStr(payload.warehouseName || warehouseId, 160),
+    warehouseName: resolvedHeaderWarehouseName,
     workflowMode,
     status: finalizeNow ? 'finalized' : 'draft',
     receiptStatus,
@@ -762,6 +763,8 @@ export async function createPurchaseInvoice(
           itemId: ln.itemId,
           itemCode: ln.itemCode,
           itemName: ln.itemName,
+          warehouseId: ln.warehouseId || warehouseId,
+          warehouseName: ln.warehouseName || record.warehouseName,
           enteredUnit: ln.enteredUnit,
           enteredQty: ln.enteredQty,
           conversionFactor: ln.conversionFactor,
@@ -892,7 +895,7 @@ export async function recordPurchaseReceipt(
     effectiveDate: string;
     supplierId?: string | null;
     supplierName: string;
-    warehouseId: string;
+    warehouseId?: string;
     warehouseName?: string;
     description?: string;
     postTransitClearanceGl?: boolean;
@@ -903,6 +906,8 @@ export async function recordPurchaseReceipt(
       itemId: string;
       itemCode?: string;
       itemName: string;
+      warehouseId?: string;
+      warehouseName?: string;
       enteredUnit: string;
       enteredQty: number;
       conversionFactor?: number;
@@ -966,6 +971,14 @@ export async function recordPurchaseReceipt(
       }
     }
 
+    const lineWarehouseId = clampStr(ln.warehouseId || payload.warehouseId || '0', 120) || '0';
+    const lineWarehouseName =
+      clampStr(
+        ln.warehouseName ||
+          (ln.warehouseId ? ln.warehouseId : payload.warehouseName) ||
+          (lineWarehouseId === '0' ? 'انبار عمومی' : lineWarehouseId),
+        160
+      ) || 'انبار عمومی';
     const totalCostRial = roundRial(baseQty * unitCost);
     const movRes = await postInventoryMovement(
       branchId,
@@ -976,8 +989,8 @@ export async function recordPurchaseReceipt(
         itemId: ln.itemId,
         itemCode: ln.itemCode || '',
         itemName: ln.itemName,
-        warehouseId: payload.warehouseId,
-        warehouseName: payload.warehouseName || payload.warehouseId,
+        warehouseId: lineWarehouseId,
+        warehouseName: lineWarehouseName,
         qty: baseQty,
         unit: ln.baseUnit || ln.enteredUnit,
         enteredUnit: ln.enteredUnit,
@@ -1026,6 +1039,13 @@ export async function recordPurchaseReceipt(
     linkedInvoice.workflowMode === 'invoice_only' &&
     totalInventoryCostRial > 0;
 
+  const receiptWarehouseId = clampStr(payload.warehouseId || '0', 120) || '0';
+  const receiptWarehouseName =
+    clampStr(
+      payload.warehouseName || (receiptWarehouseId === '0' ? 'انبار عمومی' : receiptWarehouseId),
+      160
+    ) || 'انبار عمومی';
+
   if (shouldPostClearance) {
     const accounts = await ensureAccountsForBranch(branchId, actor);
     const invSettings = await getInventorySettings(branchId, periodId);
@@ -1049,14 +1069,14 @@ export async function recordPurchaseReceipt(
           lines: [
             {
               accountId: rawInvAcc.id,
-              warehouseId: payload.warehouseId,
+              warehouseId: receiptWarehouseId,
               debit: totalInventoryCostRial,
               credit: 0,
               description: desc,
             },
             {
               accountId: gitAcc.id,
-              warehouseId: payload.warehouseId,
+              warehouseId: receiptWarehouseId,
               debit: 0,
               credit: totalInventoryCostRial,
               description: desc,
@@ -1083,8 +1103,8 @@ export async function recordPurchaseReceipt(
     effectiveDate: effDate,
     supplierId: payload.supplierId || linkedInvoice?.supplierId || null,
     supplierName: clampStr(payload.supplierName || linkedInvoice?.supplierName || 'تأمین‌کننده', 200),
-    warehouseId: payload.warehouseId,
-    warehouseName: clampStr(payload.warehouseName || payload.warehouseId, 160),
+    warehouseId: receiptWarehouseId,
+    warehouseName: receiptWarehouseName,
     status: 'posted',
     description: clampStr(payload.description || `رسید انبار ${receiptNo}`, 400),
     lines: receiptLines,

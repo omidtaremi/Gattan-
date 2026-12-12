@@ -50,6 +50,11 @@ import { PurchaseInvoiceWorkspace } from './erp/PurchaseInvoiceWorkspace';
 import { InventoryWasteCogsPanel } from './accounting/InventoryWasteCogsPanel';
 import { postUnitStockCountApi } from '../services/erpSuiteService';
 import {
+  GENERAL_WAREHOUSE_CODE,
+  ensureGeneralWarehouseInList,
+  isGeneralWarehouse,
+} from '../shared/erpSuite';
+import {
   DEFAULT_PACKAGE_TYPES,
   DEFAULT_PURCHASE_UNITS,
   calculateAutoRecipeConsumptionFactor,
@@ -836,6 +841,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
     }
 
     onUpdateDb({ ...db, unitsOfMeasurement: updatedUnits });
+    setIsUnitFormOpen(false);
     toast(`اطلاعات ${activeLabel} با موفقیت ذخیره شد.`, 'success');
   };
 
@@ -1859,6 +1865,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
       itemCategories: [...db.itemCategories, newCatObj]
     });
     setNewCatName('');
+    setIsCategoryFormOpen(false);
   };
 
   const saveCategoryEdit = (id: string) => {
@@ -2349,10 +2356,22 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
   };
 
 
+  // Table-first form visibility toggles (unified with Customers module)
+  const [isCategoryFormOpen, setIsCategoryFormOpen] = useState(false);
+  const [isUnitFormOpen, setIsUnitFormOpen] = useState(false);
+  const [isWarehouseFormOpen, setIsWarehouseFormOpen] = useState(false);
+
   // ==========================================
   // TAB 5: WAREHOUSE DEFINITIONS (تعریف انبارها)
   // ==========================================
-  const warehouses = useMemo(() => (db.warehouses || []).filter(w => w.periodId === activePeriodId), [db.warehouses, activePeriodId]);
+  const warehouses = useMemo(
+    () =>
+      ensureGeneralWarehouseInList(
+        (db.warehouses || []).filter(w => w.periodId === activePeriodId),
+        activePeriodId
+      ),
+    [db.warehouses, activePeriodId]
+  );
   const [newWhName, setNewWhName] = useState('');
   const [newWhCode, setNewWhCode] = useState('');
   const [newWhLocation, setNewWhLocation] = useState('');
@@ -2378,17 +2397,32 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
     let updatedWhs = [...currentWhs];
 
     if (editingWhId) {
-      updatedWhs = updatedWhs.map(w => w.id === editingWhId ? {
-        ...w,
-        name: newWhName.trim(),
-        code: newWhCode.trim(),
-        location: newWhLocation.trim()
-      } : w);
+      const existsInDb = updatedWhs.some(w => w.id === editingWhId);
+      if (existsInDb) {
+        updatedWhs = updatedWhs.map(w => w.id === editingWhId ? {
+          ...w,
+          name: newWhName.trim(),
+          code: isGeneralWarehouse(w) ? GENERAL_WAREHOUSE_CODE : newWhCode.trim(),
+          location: newWhLocation.trim()
+        } : w);
+      } else {
+        updatedWhs.push({
+          id: editingWhId,
+          periodId: activePeriodId,
+          name: newWhName.trim(),
+          code: editingWhId === GENERAL_WAREHOUSE_CODE ? GENERAL_WAREHOUSE_CODE : newWhCode.trim(),
+          location: newWhLocation.trim(),
+          isActive: true,
+        });
+      }
       setEditingWhId(null);
     } else {
       const codeToUse = newWhCode.trim() || `WH-${warehouses.length + 1}`;
-      if (currentWhs.some(w => w.periodId === activePeriodId && w.code?.trim().toLowerCase() === codeToUse.toLowerCase())) {
-        toast('کد انبار وارد شده تکراری است.', 'error');
+      if (
+        codeToUse === GENERAL_WAREHOUSE_CODE ||
+        currentWhs.some(w => w.periodId === activePeriodId && w.code?.trim().toLowerCase() === codeToUse.toLowerCase())
+      ) {
+        toast('کد انبار وارد شده تکراری یا رزرو شده برای انبار عمومی (کد ۰) است.', 'error');
         return;
       }
 
@@ -2411,12 +2445,18 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
     setNewWhName('');
     setNewWhCode('');
     setNewWhLocation('');
+    setIsWarehouseFormOpen(false);
   };
 
   const handleDeleteWarehouse = (id: string, name: string) => {
+    const target = warehouses.find(w => w.id === id);
+    if (isGeneralWarehouse(target)) {
+      toast('انبار عمومی (کد ۰) انبار پیش‌فرض سیستمی است و قابل حذف نیست.', 'error');
+      return;
+    }
     askConfirm(
       'حذف انبار',
-      `آیا از حذف انبار "${name}" اطمینان دارید؟ کالاها در این انبار ممکن است فاقد انبار تعریف شده گردند.`,
+      `آیا از حذف انبار "${name}" اطمینان دارید؟ کالاهای این انبار به انبار عمومی (کد ۰) ارجاع داده می‌شوند.`,
       () => {
         const currentWhs = db.warehouses || [];
         const updatedWhs = currentWhs.filter(w => w.id !== id);
@@ -2433,6 +2473,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
     setNewWhName(w.name);
     setNewWhCode(w.code || '');
     setNewWhLocation(w.location || '');
+    setIsWarehouseFormOpen(true);
   };
 
   const handleCancelWhEdit = () => {
@@ -2440,6 +2481,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
     setNewWhName('');
     setNewWhCode('');
     setNewWhLocation('');
+    setIsWarehouseFormOpen(false);
   };
 
 
@@ -5740,20 +5782,33 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
       {/* ==================== TAB 2: PACKAGING CATEGORIES ==================== */}
       {activeTab === 'categories' && (
         <div className="space-y-6 animate-fade-in">
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-            
-            {/* Create form */}
-            <div className="bg-zinc-900/40 border border-zinc-800 backdrop-blur-md p-6 rounded-2xl h-fit space-y-4 shadow-xl">
-              <h3 className="text-xs font-black text-zinc-100 flex items-center gap-2 border-b border-zinc-800 pb-3">
-                <Plus className="h-4.5 w-4.5 text-rose-500" />
-                تعریف دسته‌بندی جدید انبار
-              </h3>
-              <form onSubmit={handleAddCategory} className="space-y-4.5">
+          {isCategoryFormOpen ? (
+            /* Create Category Form (Table hidden while adding) */
+            <div className="max-w-xl mx-auto bg-zinc-900/40 border border-zinc-800 backdrop-blur-md p-6 rounded-2xl space-y-4 shadow-xl">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 pb-3">
+                <h3 className="text-xs font-black text-zinc-100 flex items-center gap-2">
+                  <Plus className="h-4.5 w-4.5 text-rose-500" />
+                  تعریف دسته‌بندی جدید مواد اولیه
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setNewCatName('');
+                    setIsCategoryFormOpen(false);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 rounded-xl text-xs font-bold transition-all cursor-pointer"
+                >
+                  <ArrowRight className="h-3.5 w-3.5" />
+                  <span>بازگشت و انصراف</span>
+                </button>
+              </div>
+              <form onSubmit={handleAddCategory} className="space-y-4">
                 <div>
                   <label htmlFor="cat-name-input" className="block text-[11px] font-bold text-zinc-400 mb-1.5">عنوان گروه مواد اولیه</label>
                   <input
                     id="cat-name-input"
                     type="text"
+                    autoFocus
                     className="w-full px-3.5 py-2.5 text-xs bg-zinc-950 border border-zinc-800 rounded-xl text-zinc-100 placeholder-zinc-500 focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 transition-all"
                     placeholder="مثال: آردها، ادویه‌جات، محصولات مایع"
                     value={newCatName}
@@ -5761,21 +5816,38 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                     required
                   />
                 </div>
-                <button
-                  type="submit"
-                  className="w-full bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold py-2.5 rounded-xl shadow-lg transition-all cursor-pointer"
-                >
-                  ثبت گروه محصول
-                </button>
+                <div className="flex items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNewCatName('');
+                      setIsCategoryFormOpen(false);
+                    }}
+                    className="w-1/2 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-xs font-bold py-2.5 rounded-xl transition-all cursor-pointer"
+                  >
+                    بازگشت و انصراف
+                  </button>
+                  <button
+                    type="submit"
+                    className="w-1/2 bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold py-2.5 rounded-xl shadow-lg transition-all cursor-pointer"
+                  >
+                    ثبت دسته‌بندی
+                  </button>
+                </div>
               </form>
             </div>
-
-            {/* List */}
-            <div className="md:col-span-2 space-y-4">
+          ) : (
+            /* Categories Table (Default view) */
+            <div className="space-y-4">
               <UnifiedToolbar
                 searchValue={catSearch}
                 onSearchChange={setCatSearch}
                 searchPlaceholder="جستجو در دسته‌بندی مواد اولیه..."
+                onAdd={() => {
+                  setNewCatName('');
+                  setIsCategoryFormOpen(true);
+                }}
+                addLabel="افزودن دسته‌بندی جدید"
                 onDownloadTemplate={downloadSampleCategoriesCSV}
                 onImportExcel={importCategoryCSV}
                 importAccept=".xlsx,.xls,.csv"
@@ -5856,15 +5928,14 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                 </table>
               </div>
             </div>
-
-          </div>
+          )}
         </div>
       )}
 
       {/* ==================== TAB: UNITS OF MEASUREMENT ==================== */}
       {activeTab === 'units' && (
         <div className="space-y-5 animate-fade-in">
-          {/* Segmented Sub-Tabs: Primary Units vs Purchase Units vs Packaging Types */}
+          {/* Segmented Sub-Tabs: Primary Units vs Purchase Units */}
           <div className="flex flex-wrap items-center justify-between gap-3 bg-zinc-900/50 border border-zinc-800 rounded-2xl p-2">
             <div className="flex flex-wrap items-center gap-2">
               <button
@@ -5872,6 +5943,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                 onClick={() => {
                   setUnitSubTab('primary');
                   setEditingUnit(null);
+                  setIsUnitFormOpen(false);
                   setUnitSearch('');
                 }}
                 className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer ${
@@ -5891,6 +5963,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                 onClick={() => {
                   setUnitSubTab('purchase');
                   setEditingUnit(null);
+                  setIsUnitFormOpen(false);
                   setUnitSearch('');
                 }}
                 className={`inline-flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer ${
@@ -5913,25 +5986,38 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
             </div>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-            
-            {/* Create/Edit Unit Form */}
-            <div className="bg-zinc-900/40 border border-zinc-800 backdrop-blur-md p-6 rounded-2xl h-fit space-y-4 shadow-xl">
-              <h3 className="text-xs font-black text-zinc-100 flex items-center gap-2 border-b border-zinc-800 pb-3">
-                {unitSubTab === 'purchase' ? (
-                  <Package className="h-4.5 w-4.5 text-amber-500" />
-                ) : (
-                  <Ruler className="h-4.5 w-4.5 text-rose-500" />
-                )}
-                {editingUnit
-                  ? unitSubTab === 'purchase'
-                    ? 'ویرایش واحد خرید کالا'
-                    : 'ویرایش واحد سنجش اصلی'
-                  : unitSubTab === 'purchase'
-                  ? 'تعریف واحد خرید کالای جدید'
-                  : 'تعریف واحد سنجش اصلی جدید'}
-              </h3>
-              <form onSubmit={handleAddOrUpdateUnit} className="space-y-4.5">
+          {isUnitFormOpen ? (
+            /* Create/Edit Unit Form (Table hidden while adding/editing) */
+            <div className="max-w-xl mx-auto bg-zinc-900/40 border border-zinc-800 backdrop-blur-md p-6 rounded-2xl space-y-4 shadow-xl">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 pb-3">
+                <h3 className="text-xs font-black text-zinc-100 flex items-center gap-2">
+                  {unitSubTab === 'purchase' ? (
+                    <Package className="h-4.5 w-4.5 text-amber-500" />
+                  ) : (
+                    <Ruler className="h-4.5 w-4.5 text-rose-500" />
+                  )}
+                  {editingUnit
+                    ? unitSubTab === 'purchase'
+                      ? 'ویرایش واحد خرید کالا'
+                      : 'ویرایش واحد سنجش اصلی'
+                    : unitSubTab === 'purchase'
+                    ? 'تعریف واحد خرید کالای جدید'
+                    : 'تعریف واحد سنجش اصلی جدید'}
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingUnit(null);
+                    setNewUnit({ name: '', symbol: '', description: '' });
+                    setIsUnitFormOpen(false);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 rounded-xl text-xs font-bold transition-all cursor-pointer"
+                >
+                  <ArrowRight className="h-3.5 w-3.5" />
+                  <span>بازگشت و انصراف</span>
+                </button>
+              </div>
+              <form onSubmit={handleAddOrUpdateUnit} className="space-y-4">
                 <div>
                   <label htmlFor="unit-name-input" className="block text-[11px] font-bold text-zinc-400 mb-1.5">
                     {unitSubTab === 'purchase'
@@ -5941,6 +6027,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                   <input
                     id="unit-name-input"
                     type="text"
+                    autoFocus
                     className="w-full px-3.5 py-2.5 text-xs bg-zinc-950 border border-zinc-800 rounded-xl text-zinc-100 placeholder-zinc-500 focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 transition-all font-bold"
                     placeholder={
                       unitSubTab === 'purchase'
@@ -5987,8 +6074,19 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
 
                 <div className="flex items-center gap-2 pt-2">
                   <button
+                    type="button"
+                    onClick={() => {
+                      setEditingUnit(null);
+                      setNewUnit({ name: '', symbol: '', description: '' });
+                      setIsUnitFormOpen(false);
+                    }}
+                    className="w-1/2 px-4 py-2.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 rounded-xl text-xs font-bold transition-all cursor-pointer"
+                  >
+                    بازگشت و انصراف
+                  </button>
+                  <button
                     type="submit"
-                    className={`flex-1 text-white text-xs font-bold py-2.5 rounded-xl shadow-lg transition-all cursor-pointer flex items-center justify-center gap-2 ${
+                    className={`w-1/2 text-white text-xs font-bold py-2.5 rounded-xl shadow-lg transition-all cursor-pointer flex items-center justify-center gap-2 ${
                       unitSubTab === 'purchase'
                         ? 'bg-amber-600 hover:bg-amber-500'
                         : 'bg-rose-600 hover:bg-rose-500'
@@ -6001,34 +6099,12 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                       ? 'ثبت واحد خرید جدید'
                       : 'ثبت واحد سنجش جدید'}
                   </button>
-                  {editingUnit && (
-                    <button
-                      type="button"
-                      onClick={() => setEditingUnit(null)}
-                      className="px-4 py-2.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-300 rounded-xl text-xs font-bold transition-all cursor-pointer"
-                    >
-                      انصراف
-                    </button>
-                  )}
                 </div>
               </form>
-
-              <div className="pt-3 border-t border-zinc-800/80">
-                <button
-                  type="button"
-                  onClick={handleResetDefaultUnits}
-                  className="w-full flex items-center justify-center gap-2 px-3 py-2 bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-400 hover:text-zinc-200 text-xs font-bold rounded-xl transition-all cursor-pointer"
-                >
-                  <RefreshCw className="h-3.5 w-3.5" />
-                  {unitSubTab === 'purchase'
-                    ? 'ایجاد واحدهای خرید پیش‌فرض'
-                    : 'بازنشانی واحدهای سنجش اصلی پیش‌فرض'}
-                </button>
-              </div>
             </div>
-
-            {/* Units List Side */}
-            <div className="md:col-span-2 space-y-4">
+          ) : (
+            /* Units Table (Default view) */
+            <div className="space-y-4">
               <UnifiedToolbar
                 searchValue={unitSearch}
                 onSearchChange={setUnitSearch}
@@ -6037,6 +6113,12 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                     ? 'جستجو در واحدهای خرید کالا...'
                     : 'جستجو در واحدهای سنجش اصلی انبار...'
                 }
+                onAdd={() => {
+                  setEditingUnit(null);
+                  setNewUnit({ name: '', symbol: '', description: '' });
+                  setIsUnitFormOpen(true);
+                }}
+                addLabel={unitSubTab === 'purchase' ? 'افزودن واحد خرید جدید' : 'افزودن واحد سنجش جدید'}
                 onDownloadTemplate={downloadSampleUnitsExcel}
                 onImportExcel={importUnitsFile}
                 importAccept=".xlsx,.xls,.csv"
@@ -6048,6 +6130,16 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                       ? 'فهرست واحدهای خرید کالا'
                       : 'فهرست واحدهای سنجش اصلی انبار'
                   )
+                }
+                extraSecondaryActions={
+                  <ErpButton
+                    variant="secondary"
+                    size="sm"
+                    onClick={handleResetDefaultUnits}
+                    icon={<RefreshCw className="h-3.5 w-3.5" />}
+                  >
+                    {unitSubTab === 'purchase' ? 'واحدهای خرید پیش‌فرض' : 'بازنشانی پیش‌فرض'}
+                  </ErpButton>
                 }
               />
 
@@ -6071,7 +6163,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                       <tr>
                         <td colSpan={5} className="px-4 py-10 text-center text-zinc-500">
                           {unitSubTab === 'purchase'
-                            ? 'هنوز واحد خریدی تعریف نشده است (در حالت پیش‌فرض کارتن، گونی، سطل و حلب فعال هستند). می‌توانید مورد جدید ثبت کنید یا از دکمه «ایجاد واحدهای خرید پیش‌فرض» استفاده کنید.'
+                            ? 'هنوز واحد خریدی تعریف نشده است. می‌توانید مورد جدید ثبت کنید یا از دکمه «واحدهای خرید پیش‌فرض» استفاده کنید.'
                             : 'هیچ واحد سنجش اصلی تعریف یا یافت نشده است.'}
                         </td>
                       </tr>
@@ -6112,7 +6204,10 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                               <div className="flex justify-center gap-2">
                                 <button
                                   type="button"
-                                  onClick={() => setEditingUnit(unit)}
+                                  onClick={() => {
+                                    setEditingUnit(unit);
+                                    setIsUnitFormOpen(true);
+                                  }}
                                   className="text-zinc-400 hover:text-white text-xs border border-zinc-800 bg-zinc-900 hover:bg-zinc-800 p-1 px-3 rounded-lg transition-all cursor-pointer"
                                   title="ویرایش"
                                 >
@@ -6136,8 +6231,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                 </table>
               </div>
             </div>
-
-          </div>
+          )}
         </div>
       )}
 
@@ -7732,14 +7826,23 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
       {/* ==================== TAB 5: WAREHOUSE MANAGEMENT ==================== */}
       {activeTab === 'warehouses' && (
         <div className="space-y-6 animate-fade-in text-right" dir="rtl">
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-            
-            {/* Form side */}
-            <div className="bg-zinc-900/40 border border-zinc-800 backdrop-blur-md p-6 rounded-2xl h-fit space-y-4 shadow-xl">
-              <h3 className="text-sm font-extrabold text-[#fafafa] flex items-center gap-2 mb-1.5 border-b border-zinc-800 pb-3">
-                <Plus className="h-4.5 w-4.5 text-rose-500" />
-                {editingWhId ? 'اصلاح مشخصات انبار' : 'تعریف انبار جدید'}
-              </h3>
+          {isWarehouseFormOpen ? (
+            /* Form view (Table hidden while adding/editing) */
+            <div className="max-w-xl mx-auto bg-zinc-900/40 border border-zinc-800 backdrop-blur-md p-6 rounded-2xl space-y-4 shadow-xl">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 pb-3">
+                <h3 className="text-sm font-extrabold text-[#fafafa] flex items-center gap-2">
+                  <Plus className="h-4.5 w-4.5 text-rose-500" />
+                  {editingWhId ? 'اصلاح مشخصات انبار' : 'تعریف انبار جدید'}
+                </h3>
+                <button
+                  type="button"
+                  onClick={handleCancelWhEdit}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 rounded-xl text-xs font-bold transition-all cursor-pointer"
+                >
+                  <ArrowRight className="h-3.5 w-3.5" />
+                  <span>بازگشت و انصراف</span>
+                </button>
+              </div>
               
               <form onSubmit={handleAddOrUpdateWarehouse} className="space-y-4">
                 <div>
@@ -7747,6 +7850,7 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                   <input
                     id="wh-name-input"
                     type="text"
+                    autoFocus
                     required
                     className="w-full px-3.5 py-2 text-xs bg-zinc-950 border border-zinc-800 rounded-xl text-zinc-100 placeholder-zinc-500 focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 hover:border-zinc-700 transition-all"
                     placeholder="مثال: انبار مرکزی / سردخانه گوشت"
@@ -7760,7 +7864,8 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                   <input
                     id="wh-code-input"
                     type="text"
-                    className="w-full px-3.5 py-2 text-xs bg-zinc-950 border border-zinc-800 rounded-xl text-zinc-100 placeholder-zinc-500 focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 hover:border-zinc-700 transition-all font-mono"
+                    disabled={editingWhId === GENERAL_WAREHOUSE_CODE || newWhCode.trim() === GENERAL_WAREHOUSE_CODE && Boolean(editingWhId)}
+                    className="w-full px-3.5 py-2 text-xs bg-zinc-950 border border-zinc-800 rounded-xl text-zinc-100 placeholder-zinc-500 focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 hover:border-zinc-700 transition-all font-mono disabled:opacity-60"
                     placeholder="مثال: WH01 / 101"
                     value={newWhCode}
                     onChange={(e) => setNewWhCode(e.target.value)}
@@ -7781,30 +7886,36 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
 
                 <div className="flex gap-2 pt-2">
                   <button
-                    type="submit"
-                    className="flex-grow bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold py-2.5 rounded-xl shadow-lg transition-all cursor-pointer"
+                    type="button"
+                    onClick={handleCancelWhEdit}
+                    className="w-1/2 px-4 py-2.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-700 rounded-xl text-xs font-bold transition-colors cursor-pointer"
                   >
-                    {editingWhId ? 'اعمال تغییرات انبار' : 'ثبت غرفه‌ای انبار جدید'}
+                    بازگشت و انصراف
                   </button>
-                  {editingWhId && (
-                    <button
-                      type="button"
-                      onClick={handleCancelWhEdit}
-                      className="px-4 py-2.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-300 border border-zinc-700 rounded-xl text-xs transition-colors cursor-pointer"
-                    >
-                      انصراف
-                    </button>
-                  )}
+                  <button
+                    type="submit"
+                    className="w-1/2 bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold py-2.5 rounded-xl shadow-lg transition-all cursor-pointer"
+                  >
+                    {editingWhId ? 'اعمال تغییرات انبار' : 'ثبت انبار جدید'}
+                  </button>
                 </div>
               </form>
             </div>
-
-            {/* List side */}
-            <div className="md:col-span-2 space-y-4">
+          ) : (
+            /* Warehouses Table (Default full-width view) */
+            <div className="space-y-4">
               <UnifiedToolbar
                 searchValue={whSearch}
                 onSearchChange={setWhSearch}
                 searchPlaceholder="جستجو در انبارها..."
+                onAdd={() => {
+                  setEditingWhId(null);
+                  setNewWhName('');
+                  setNewWhCode('');
+                  setNewWhLocation('');
+                  setIsWarehouseFormOpen(true);
+                }}
+                addLabel="افزودن انبار جدید"
                 onDownloadTemplate={downloadSampleWarehousesExcel}
                 onImportExcel={importWarehousesFile}
                 importAccept=".xlsx,.xls,.csv"
@@ -7827,40 +7938,53 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                       <tr>
                         <td colSpan={4} className="px-4 py-12 text-center text-zinc-500">
                           <AlertTriangle className="h-8 w-8 mx-auto text-zinc-650 mb-2.5 opacity-40" />
-                          هیچ انباری یافت نشد یا ثبت نشده است. از فرم سمت راست انبار جدید اضافه نمائید.
+                          هیچ انباری یافت نشد.
                         </td>
                       </tr>
                     ) : (
-                      searchedWarehouses.map(wh => (
-                        <tr key={wh.id} className="hover:bg-zinc-900/10 transition-colors">
-                          <td className="px-4 py-4 font-black font-mono text-rose-500">{toPersianDigits(wh.code || '-')}</td>
-                          <td className="px-4 py-4 font-bold text-zinc-200" style={{ color: '#fafafa' }}>{wh.name}</td>
-                          <td className="px-4 py-4 text-xs text-zinc-400">{wh.location || '-'}</td>
-                          <td className="px-4 py-4 text-center no-print">
-                            <div className="flex justify-center gap-1.5">
-                              <button
-                                onClick={() => handleEditWarehouse(wh)}
-                                className="text-2xs text-zinc-200 border border-zinc-800 bg-zinc-900 hover:bg-zinc-800 p-1 px-2.5 rounded-lg transition-all cursor-pointer"
-                              >
-                                ویرایش
-                              </button>
-                              <button
-                                onClick={() => handleDeleteWarehouse(wh.id, wh.name)}
-                                className="text-2xs text-rose-450 hover:text-rose-450 border border-rose-955/25 bg-rose-955/15 p-1 px-2.5 rounded-lg transition-all cursor-pointer"
-                              >
-                                حذف
-                              </button>
-                            </div>
-                          </td>
-                        </tr>
-                      ))
+                      searchedWarehouses.map(wh => {
+                        const isSystemGeneral = isGeneralWarehouse(wh);
+                        return (
+                          <tr key={wh.id} className="hover:bg-zinc-900/10 transition-colors">
+                            <td className="px-4 py-4 font-black font-mono text-rose-500">{toPersianDigits(wh.code || '-')}</td>
+                            <td className="px-4 py-4 font-bold text-zinc-200" style={{ color: '#fafafa' }}>
+                              <div className="flex items-center gap-2">
+                                <span>{wh.name}</span>
+                                {isSystemGeneral && (
+                                  <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-sky-500/15 text-sky-300 border border-sky-500/30">
+                                    پیش‌فرض سیستمی
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+                            <td className="px-4 py-4 text-xs text-zinc-400">{wh.location || '-'}</td>
+                            <td className="px-4 py-4 text-center no-print">
+                              <div className="flex justify-center gap-1.5">
+                                <button
+                                  onClick={() => handleEditWarehouse(wh)}
+                                  className="text-2xs text-zinc-200 border border-zinc-800 bg-zinc-900 hover:bg-zinc-800 p-1 px-2.5 rounded-lg transition-all cursor-pointer"
+                                >
+                                  ویرایش
+                                </button>
+                                {!isSystemGeneral && (
+                                  <button
+                                    onClick={() => handleDeleteWarehouse(wh.id, wh.name)}
+                                    className="text-2xs text-rose-450 hover:text-rose-450 border border-rose-955/25 bg-rose-955/15 p-1 px-2.5 rounded-lg transition-all cursor-pointer"
+                                  >
+                                    حذف
+                                  </button>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })
                     )}
                   </tbody>
                 </table>
               </div>
             </div>
-
-          </div>
+          )}
         </div>
       )}
 

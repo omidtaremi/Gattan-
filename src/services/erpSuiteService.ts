@@ -108,7 +108,7 @@ export async function createErpPurchaseInvoiceApi(
     supplierName: string;
     supplierGroupKey?: string | null;
     supplierNationalId?: string | null;
-    warehouseId: string;
+    warehouseId?: string;
     warehouseName?: string;
     workflowMode?: PurchaseWorkflowMode;
     finalizeImmediately?: boolean;

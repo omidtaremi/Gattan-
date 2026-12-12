@@ -590,6 +590,16 @@ export function getInitialDatabase(): AppDatabase {
     googleSheetsUrl: '',
     syncStatus: 'offline',
     lastSyncTime: '',
+    warehouses: [
+      {
+        id: '0',
+        periodId: 'p-1',
+        name: 'انبار عمومی',
+        code: '0',
+        location: 'پیش‌فرض سیستمی (کالاهای بدون انبار مشخص)',
+        isActive: true,
+      },
+    ],
     unitsOfMeasurement: defaultUnitsOfMeasurement,
     packagingTypes: defaultPackagingTypes,
     barcodeSettings: defaultBarcode,
