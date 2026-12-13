@@ -2042,8 +2042,8 @@ export default function AttendanceForm(props: AttendanceFormProps) {
         finalHolidayMinutes = 0;
       }
 
-      // در نهایت ساعت کارکرد نهایی تقسیم بر 8 و رندینگ اعشاری
-      const rawDays = (currentWorkedMinutes / 60) / 8;
+      // در نهایت ساعت کارکرد نهایی تقسیم بر ۷ ساعت و ۲۰ دقیقه (۴۴۰ دقیقه = ۷.۳۳ ساعت استاندارد قانون کار) و رندینگ اعشاری
+      const rawDays = currentWorkedMinutes / 440;
       const intDays = Math.floor(rawDays);
       const decDays = Number((rawDays - intDays).toFixed(4));
       finalDaysWorked = decDays < 0.5 ? intDays : intDays + 1;
@@ -7189,7 +7189,7 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
                 <span className="text-sm sm:text-[15px] font-black text-white font-mono tabular-nums tracking-tight block">
                   {toPersianDigits(inspectionDetails.finalDaysWorked)} <span className="text-[10px] font-normal text-slate-400">روز</span>
                 </span>
-                <span className="text-[9px] text-slate-500 block truncate" title="تقسیم بر ۸ ساعت با رندینگ اعشاری">رندینگ کارکرد نهایی / ۸</span>
+                <span className="text-[9px] text-slate-500 block truncate" title="تقسیم بر ۷٫۳۳ ساعت (۷ ساعت و ۲۰ دقیقه) با رندینگ اعشاری">رندینگ کارکرد نهایی / ۷٫۳۳</span>
               </div>
 
               {/* 2. ساعت کارکرد نهایی */}

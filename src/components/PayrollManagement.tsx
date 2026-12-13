@@ -17,6 +17,7 @@ import SearchableSelect from './SearchableSelect';
 import type { PayslipItemData } from './payroll/PersonnelPayslipModal';
 import {
   DEFAULT_MONTHLY_LEAVE_HM,
+  computeProportionalSystemWorkDays,
   didEmployeeDepartInMonth,
   didSettleLeaveThroughMonth,
   findFirstAttendanceDateForCode,
@@ -4289,15 +4290,19 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
             finalHolidayMinutes = 0;
           }
 
-          const rawDays = (currentWorkedMinutes / 60) / 8;
+          const rawDays = currentWorkedMinutes / 440;
           const intDays = Math.floor(rawDays);
           const decDays = Number((rawDays - intDays).toFixed(4));
-          daysWorkedCount = decDays < 0.5 ? intDays : intDays + 1;
+          const attendanceDaysWorkedPrev = decDays < 0.5 ? intDays : intDays + 1;
 
           const isNormalWorkFullOrMore = (currentWorkedMinutes >= reqMinutes || netWorkMinutes >= reqMinutes) && reqMinutes > 0;
-          if (isNormalWorkFullOrMore) {
-            daysWorkedCount = pTotalDays;
-          }
+          daysWorkedCount = computeProportionalSystemWorkDays(
+            currentWorkedMinutes,
+            reqMinutes,
+            pTotalDays,
+            attendanceDaysWorkedPrev,
+            isNormalWorkFullOrMore
+          );
         }
 
         return {
@@ -5048,12 +5053,18 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
           finalHolidayMinutes = 0;
         }
 
-        const rawDays = (currentWorkedMinutes / 60) / 8;
+        const rawDays = currentWorkedMinutes / 440;
         const intDays = Math.floor(rawDays);
         const decDays = Number((rawDays - intDays).toFixed(4));
         attendanceDaysWorked = decDays < 0.5 ? intDays : intDays + 1;
         isNormalWorkFullOrMore = (currentWorkedMinutes >= b.requiredMinutes || netWorkMinutes >= b.requiredMinutes) && b.requiredMinutes > 0;
-        daysWorkedCount = isNormalWorkFullOrMore ? b.totalDaysInMonth : attendanceDaysWorked;
+        daysWorkedCount = computeProportionalSystemWorkDays(
+          currentWorkedMinutes,
+          b.requiredMinutes,
+          b.totalDaysInMonth,
+          attendanceDaysWorked,
+          isNormalWorkFullOrMore
+        );
       }
 
       const finalWorkedMinutes = currentWorkedMinutes;
@@ -5112,7 +5123,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
       const netCalculatedSalary = Math.max(0, grossCalculatedSalary - b.calWorkerPremium - calculatedTax);
 
       // User overrides on worked & insurance days (enforcing personnel insuranceDate eligibility)
-      const defaultPayrollDays = isNormalWorkFullOrMore ? b.totalDaysInMonth : attendanceDaysWorked;
+      const defaultPayrollDays = daysWorkedCount;
       const userWorkDaysCount = userWorkDays[emp.employeeCode] !== undefined ? userWorkDays[emp.employeeCode] : defaultPayrollDays;
       const insEligibility = resolveMonthlyInsuranceEligibility(
         emp,
@@ -18582,7 +18593,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                           <th className="px-2 py-1.5 font-bold text-center border-l bg-slate-100 text-slate-800">تعطیل کاری</th>
                           
                           {/* Group 2 Subheaders */}
-                          <th className="px-2 py-1.5 font-bold text-center border-l bg-slate-100 text-slate-800">سیستم</th>
+                          <th className="px-2 py-1.5 font-bold text-center border-l bg-slate-100 text-slate-800" title="روز کارکرد سیستمی (با احتساب سهم متناسب جمعه‌ها و تعطیلات) = رندِ (کارکرد نهایی ÷ موظفی ماه) × روزهای تقویمی ماه">سیستم</th>
                           <th className="px-3 py-1.5 font-bold text-center border-l bg-slate-100 text-slate-800 min-w-[145px]">کارکرد (کاربر)</th>
                           <th className="px-3 py-1.5 font-bold text-center border-l bg-slate-100 text-slate-800 min-w-[145px]">بیمه (کاربر)</th>
                           

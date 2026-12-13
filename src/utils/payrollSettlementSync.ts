@@ -907,17 +907,38 @@ export interface DepartedMonthPerfOutput {
 
 /**
  * Calculates departure-month worked hours, overtime/holiday offsets, and leave usage:
- * 1. Target ceiling is `min(requiredMinutes, presenceDaysCount * 480)`.
+ * 1. Target ceiling is `min(requiredMinutes, presenceDaysCount * 440)`.
  * 2. If normal net work has a deficit relative to that presence ceiling:
  *    - First deduct from overtime (`mandatoryOtMinutes`), then holiday work (`netHolidayMinutes`).
  *    - Compute monthly allocated leave (`allocatedLeaveMinutes`) based on worked hours after OT/holiday offset.
  *    - If still short, consume monthly allocated leave (`allocatedLeaveMinutes`), then prior leave (`prevLeaveMinutes`).
- *    - If fully recovered to `presenceDaysCount * 480` (and below monthly `requiredMinutes`), set final worked days = `presenceDaysCount`.
+ *    - If fully recovered to `presenceDaysCount * 440` (and below monthly `requiredMinutes`), set final worked days = `presenceDaysCount`.
  *    - If a deficit still remains, record final worked hours after subtracting the remaining deficit.
  */
+export function computeProportionalSystemWorkDays(
+  finalWorkedMinutes: number,
+  requiredMinutes: number,
+  totalDaysInMonth: number,
+  fallbackAttendanceDays: number,
+  isFullOrMore?: boolean
+): number {
+  const monthDays = Math.max(1, Number(totalDaysInMonth) || 30);
+  if (isFullOrMore) return monthDays;
+  if (requiredMinutes > 0) {
+    if (finalWorkedMinutes >= requiredMinutes) return monthDays;
+    const proportional = (Math.max(0, finalWorkedMinutes) / requiredMinutes) * monthDays;
+    const intPart = Math.floor(proportional);
+    const decPart = Number((proportional - intPart).toFixed(4));
+    const rounded = decPart < 0.5 ? intPart : intPart + 1;
+    return Math.min(monthDays, Math.max(0, rounded));
+  }
+  return Math.min(monthDays, Math.max(0, fallbackAttendanceDays));
+}
+
 export function resolveDepartedMonthAttendancePerf(
   input: DepartedMonthPerfInput
 ): DepartedMonthPerfOutput {
+  const STANDARD_WORKDAY_MINUTES = 440; // 7h 20m (7.33h) standard Iranian Labor Law net workday after 40m break
   const netNormalOnlyMinutes = Math.max(0, Number(input.netNormalOnlyMinutes) || 0);
   const mandatoryOtMinutes = Math.max(0, Number(input.mandatoryOtMinutes) || 0);
   const netHolidayMinutes = Math.max(0, Number(input.netHolidayMinutes) || 0);
@@ -937,7 +958,7 @@ export function resolveDepartedMonthAttendancePerf(
     const finalOtMinutes = mandatoryOtMinutes + Math.max(0, netNormalOnlyMinutes - requiredMinutes);
     const finalHolidayMinutes = netHolidayMinutes;
 
-    const rawDays = (finalWorkedMinutes / 60) / 8;
+    const rawDays = finalWorkedMinutes / STANDARD_WORKDAY_MINUTES;
     const intDays = Math.floor(rawDays);
     const decDays = Number((rawDays - intDays).toFixed(4));
     const attendanceDaysWorked = decDays < 0.5 ? intDays : intDays + 1;
@@ -956,7 +977,7 @@ export function resolveDepartedMonthAttendancePerf(
     };
   }
 
-  const presenceCapMinutes = presenceDaysCount * 480;
+  const presenceCapMinutes = presenceDaysCount * STANDARD_WORKDAY_MINUTES;
   const departureTargetMinutes =
     requiredMinutes > 0 ? Math.min(requiredMinutes, presenceCapMinutes) : presenceCapMinutes;
 
@@ -1016,7 +1037,7 @@ export function resolveDepartedMonthAttendancePerf(
   const finalWorkedMinutes = currentWorkedMinutes;
   const isNormalWorkFullOrMore = requiredMinutes > 0 && finalWorkedMinutes >= requiredMinutes;
 
-  const rawDays = (finalWorkedMinutes / 60) / 8;
+  const rawDays = finalWorkedMinutes / STANDARD_WORKDAY_MINUTES;
   const intDays = Math.floor(rawDays);
   const decDays = Number((rawDays - intDays).toFixed(4));
   let attendanceDaysWorked = decDays < 0.5 ? intDays : intDays + 1;
@@ -1025,7 +1046,13 @@ export function resolveDepartedMonthAttendancePerf(
     attendanceDaysWorked = presenceDaysCount;
   }
 
-  const daysWorkedCount = isNormalWorkFullOrMore ? totalDaysInMonth : attendanceDaysWorked;
+  const daysWorkedCount = computeProportionalSystemWorkDays(
+    finalWorkedMinutes,
+    requiredMinutes,
+    totalDaysInMonth,
+    attendanceDaysWorked,
+    isNormalWorkFullOrMore
+  );
 
   return {
     allocatedLeaveMinutes,
@@ -1893,12 +1920,18 @@ function computeAttendancePerfForMonth(
       finalHolidayMinutes = 0;
     }
 
-    const rawDays = currentWorkedMinutes / 60 / 8;
+    const rawDays = currentWorkedMinutes / 440;
     const intDays = Math.floor(rawDays);
     const decDays = Number((rawDays - intDays).toFixed(4));
     attendanceDaysWorked = decDays < 0.5 ? intDays : intDays + 1;
     const isNormalFull = (currentWorkedMinutes >= reqMinutes || netWorkMinutes >= reqMinutes) && reqMinutes > 0;
-    daysWorkedCount = isNormalFull ? totalDaysInMonth : attendanceDaysWorked;
+    daysWorkedCount = computeProportionalSystemWorkDays(
+      currentWorkedMinutes,
+      reqMinutes,
+      totalDaysInMonth,
+      attendanceDaysWorked,
+      isNormalFull
+    );
   }
 
   const res = {
