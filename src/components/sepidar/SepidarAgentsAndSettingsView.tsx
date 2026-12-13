@@ -27,6 +27,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Trash2,
+  Users,
 } from 'lucide-react';
 import type { BranchDefinition } from '../../types';
 import {
@@ -264,6 +265,25 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
       await onChanged();
     } catch (err: any) {
       onNotify(err?.message || 'خطا در ثبت دریافت دستی', 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleResyncAllParties = async (agent: SepidarAgentSummary) => {
+    setBusyId(agent.agentId);
+    try {
+      await updateSepidarAgentApi(
+        agent.agentId,
+        { resetPartyCheckpoint: true, requestManualSync: true },
+        branchId
+      );
+      onNotify(
+        'چک‌پوینت مشتریان ریست شد؛ سرویس ویندوزی در ضربان بعدی تمام جدول مشتریان (POS.Party) را از ابتدا بدون محدودیت دوره منتقل می‌کند.'
+      );
+      await onChanged();
+    } catch (err: any) {
+      onNotify(err?.message || 'خطا در ثبت بازخوانی کامل مشتریان', 'error');
     } finally {
       setBusyId(null);
     }
@@ -588,6 +608,15 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
                     }}
                   >
                     دریافت تاریخی (Backfill)
+                  </ErpButton>
+                  <ErpButton
+                    size="sm"
+                    variant="secondary"
+                    disabled={busyId === agent.agentId || !agent.branchConfirmed}
+                    icon={<Users className="w-3.5 h-3.5" />}
+                    onClick={() => handleResyncAllParties(agent)}
+                  >
+                    بازخوانی کامل مشتریان از ابتدا
                   </ErpButton>
                   {isAdmin && (
                     <>

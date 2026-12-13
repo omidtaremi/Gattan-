@@ -192,10 +192,14 @@ export const SEPIDAR_ALLOWED_FIELDS: Record<SepidarEntityType, readonly string[]
   ],
   party: [
     'PartyId',
+    'PartyID',
     'Type',
     'Code',
+    'Title',
     'Name',
+    'FirstName',
     'LastName',
+    'NationalCode',
     'EconomicCode',
     'IdentificationCode',
     'Email',
@@ -204,6 +208,8 @@ export const SEPIDAR_ALLOWED_FIELDS: Record<SepidarEntityType, readonly string[]
     'IsCustomer',
     'DLRef',
     'CustomerCredit',
+    'Address',
+    'CreationDate',
     'LastModificationDate',
     'Phones', // sanitized array of POS.PartyPhone allowlisted fields
   ],

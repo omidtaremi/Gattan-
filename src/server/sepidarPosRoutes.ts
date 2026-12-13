@@ -699,6 +699,7 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
                 : String(body.syncEndDate)
               : undefined,
           resetDocumentCheckpoints: Boolean(body.resetDocumentCheckpoints),
+          resetPartyCheckpoint: Boolean(body.resetPartyCheckpoint),
           mappedStocks: Array.isArray(body.mappedStocks) ? body.mappedStocks : undefined,
           mappedCashes: Array.isArray(body.mappedCashes) ? body.mappedCashes : undefined,
           requestManualSync: Boolean(body.requestManualSync),

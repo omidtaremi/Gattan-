@@ -601,6 +601,26 @@ async function queryEntityRecords(pool, entityType, checkpoint, options = {}) {
       whereClauses.push(`[${meta.pkCol}] > @afterPk`);
     }
     orderBy = `[${meta.pkCol}] ASC`;
+  } else if (entityType === 'party') {
+    // Full POS.Party synchronization from the very beginning of the table regardless of fiscal period or date filters.
+    // During an initial/full sweep (options.fullPartySweep or no checkpoint), iterate strictly by PK ASC so rows with
+    // NULL LastModificationDate are never skipped. After full sweep completes, incremental runs pick up BOTH newly
+    // added parties (PK > lastSourceId, even if LastModificationDate is NULL) AND modified parties (LastModificationDate > lastModDate).
+    if (options.afterPk !== undefined && options.afterPk !== null && Number.isFinite(Number(options.afterPk))) {
+      req.input('afterPk', sql.BigInt, Number(options.afterPk));
+      whereClauses.push(`[${meta.pkCol}] > @afterPk`);
+    } else if (checkpoint?.lastSourceId && Number.isFinite(Number(checkpoint.lastSourceId))) {
+      req.input('lastPk', sql.BigInt, Number(checkpoint.lastSourceId));
+      if (meta.modCol && checkpoint?.lastModDate) {
+        req.input('lastMod', sql.DateTime2, new Date(checkpoint.lastModDate));
+        whereClauses.push(
+          `([${meta.pkCol}] > @lastPk OR ([${meta.modCol}] IS NOT NULL AND [${meta.modCol}] > @lastMod))`
+        );
+      } else {
+        whereClauses.push(`[${meta.pkCol}] > @lastPk`);
+      }
+    }
+    orderBy = `[${meta.pkCol}] ASC`;
   } else if (meta.modCol && checkpoint?.lastModDate) {
     req.input('lastMod', sql.DateTime2, new Date(checkpoint.lastModDate));
     if (checkpoint.lastSourceId && Number.isFinite(Number(checkpoint.lastSourceId))) {
@@ -621,12 +641,12 @@ async function queryEntityRecords(pool, entityType, checkpoint, options = {}) {
   }
 
   // Enforce user-configured document start/end date (YYYY-MM-DD) for incremental/manual sync.
-  // Master data tables do not have dateCol and remain unfiltered so referenced items/parties always resolve.
-  if (!options.backfillFrom && options.syncStartDate && meta.dateCol) {
+  // Master data tables (especially POS.Party) do not have dateCol and remain completely unfiltered by period/date.
+  if (!options.backfillFrom && entityType !== 'party' && options.syncStartDate && meta.dateCol) {
     req.input('syncStartDate', sql.NVarChar(30), options.syncStartDate);
     whereClauses.push(`[${meta.dateCol}] >= @syncStartDate`);
   }
-  if (!options.backfillFrom && options.syncEndDate && meta.dateCol) {
+  if (!options.backfillFrom && entityType !== 'party' && options.syncEndDate && meta.dateCol) {
     req.input('syncEndDate', sql.NVarChar(30), `${options.syncEndDate} 23:59:59`);
     whereClauses.push(`[${meta.dateCol}] <= @syncEndDate`);
   }
@@ -864,11 +884,20 @@ async function runSyncCycle(cfg, secrets, options = {}) {
     // 1) Incremental sync across all allowlisted entities
     for (const entityType of ALL_ENTITIES) {
       let currentCp = checkpointByEntity.get(entityType) || null;
+      const isPartyFullSweep = entityType === 'party' && !currentCp?.lastSourceId;
+      let partyCursorPk = isPartyFullSweep ? 0 : null;
+      let partyMaxModMs = currentCp?.lastModDate ? new Date(currentCp.lastModDate).getTime() : 0;
+      if (!Number.isFinite(partyMaxModMs)) partyMaxModMs = 0;
+      let partyMaxPk = currentCp?.lastSourceId && Number.isFinite(Number(currentCp.lastSourceId))
+        ? Number(currentCp.lastSourceId)
+        : 0;
+      const maxLoops = entityType === 'party' ? 500 : 25;
       let loops = 0;
-      while (loops < 25) {
+      while (loops < maxLoops) {
         loops++;
         const fetched = await queryEntityRecords(pool, entityType, currentCp, {
           limit: batchSize,
+          afterPk: isPartyFullSweep && partyCursorPk > 0 ? partyCursorPk : undefined,
           mappedStockIds,
           mappedCashIds,
           syncStartDate: DOCUMENT_ENTITIES.includes(entityType) ? effectiveSyncStartDate : null,
@@ -878,11 +907,32 @@ async function runSyncCycle(cfg, secrets, options = {}) {
 
         const { rows, meta } = fetched;
         const lastRow = rows[rows.length - 1];
-        const nextCheckpoint = {
-          lastModDate: meta.modCol && lastRow[meta.modCol] ? String(lastRow[meta.modCol]) : currentCp?.lastModDate || null,
-          lastSourceId: lastRow[meta.pkCol] !== undefined ? String(lastRow[meta.pkCol]) : currentCp?.lastSourceId || null,
-          lastDocDate: meta.dateCol && lastRow[meta.dateCol] ? String(lastRow[meta.dateCol]) : currentCp?.lastDocDate || null,
-        };
+        let nextCheckpoint;
+        if (entityType === 'party') {
+          for (const r of rows) {
+            const pkNum = Number(r[meta.pkCol]);
+            if (Number.isFinite(pkNum) && pkNum > partyMaxPk) partyMaxPk = pkNum;
+            if (meta.modCol && r[meta.modCol]) {
+              const ms = new Date(r[meta.modCol]).getTime();
+              if (Number.isFinite(ms) && ms > partyMaxModMs) partyMaxModMs = ms;
+            }
+          }
+          const lastPkNum = Number(lastRow[meta.pkCol]);
+          if (isPartyFullSweep && Number.isFinite(lastPkNum)) {
+            partyCursorPk = lastPkNum;
+          }
+          nextCheckpoint = {
+            lastModDate: partyMaxModMs > 0 ? new Date(partyMaxModMs).toISOString() : currentCp?.lastModDate || null,
+            lastSourceId: partyMaxPk > 0 ? String(partyMaxPk) : currentCp?.lastSourceId || null,
+            lastDocDate: null,
+          };
+        } else {
+          nextCheckpoint = {
+            lastModDate: meta.modCol && lastRow[meta.modCol] ? String(lastRow[meta.modCol]) : currentCp?.lastModDate || null,
+            lastSourceId: lastRow[meta.pkCol] !== undefined ? String(lastRow[meta.pkCol]) : currentCp?.lastSourceId || null,
+            lastDocDate: meta.dateCol && lastRow[meta.dateCol] ? String(lastRow[meta.dateCol]) : currentCp?.lastDocDate || null,
+          };
+        }
         const batchId = `${cfg.erp.agentId}_${entityType}_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
 
         const res = await fetchJsonWithRetry(cfg, secrets.erpApiKey, 'POST', '/api/sepidar-agent/ingest', {
@@ -900,6 +950,13 @@ async function runSyncCycle(cfg, secrets, options = {}) {
         );
         currentCp = nextCheckpoint;
         if (rows.length < batchSize) break;
+        // On incremental party mode (when not in full sweep), break if query returned only edited older rows so we don't loop infinitely
+        if (entityType === 'party' && !isPartyFullSweep) {
+          const prevModIso = checkpointByEntity.get(entityType)?.lastModDate || null;
+          if (nextCheckpoint.lastModDate === prevModIso && rows.every((r) => Number(r[meta.pkCol]) <= partyMaxPk)) {
+            break;
+          }
+        }
       }
     }
 

@@ -203,6 +203,7 @@ export async function updateSepidarAgentApi(
     syncStartDate?: string | null;
     syncEndDate?: string | null;
     resetDocumentCheckpoints?: boolean;
+    resetPartyCheckpoint?: boolean;
     mappedStocks?: SepidarAgentStockMapping[];
     mappedCashes?: SepidarAgentCashMapping[];
     requestManualSync?: boolean;

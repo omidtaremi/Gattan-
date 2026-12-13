@@ -1037,6 +1037,7 @@ export async function updateSepidarAgentAdmin(params: {
   syncStartDate?: string | null;
   syncEndDate?: string | null;
   resetDocumentCheckpoints?: boolean;
+  resetPartyCheckpoint?: boolean;
   mappedStocks?: SepidarAgentStockMapping[];
   mappedCashes?: SepidarAgentCashMapping[];
   requestManualSync?: boolean;
@@ -1150,7 +1151,7 @@ export async function updateSepidarAgentAdmin(params: {
       nextSyncStartDate,
       params.mappedStocks ? JSON.stringify(params.mappedStocks) : null,
       params.mappedCashes ? JSON.stringify(params.mappedCashes) : null,
-      Boolean(params.requestManualSync || params.resetDocumentCheckpoints),
+      Boolean(params.requestManualSync || params.resetDocumentCheckpoints || params.resetPartyCheckpoint),
       nextBackfill !== undefined,
       nextBackfill === null ? null : JSON.stringify(nextBackfill),
       nextAutoUpdateEnabled,
@@ -1166,6 +1167,15 @@ export async function updateSepidarAgentAdmin(params: {
       `DELETE FROM sepidar_sync_checkpoints
        WHERE agent_id = $1 AND branch_id = $2 AND entity_type = ANY($3::text[])`,
       [params.agentId, nextBranchId, SEPIDAR_DOCUMENT_ENTITY_TYPES]
+    );
+  }
+  // If user requested full customer (POS.Party) resync from the very beginning
+  if (params.resetPartyCheckpoint) {
+    const branchPool = await getBranchSepidarPool(nextBranchId);
+    await branchPool.query(
+      `DELETE FROM sepidar_sync_checkpoints
+       WHERE agent_id = $1 AND branch_id = $2 AND entity_type = 'party'`,
+      [params.agentId, nextBranchId]
     );
   }
 
@@ -7336,7 +7346,107 @@ export async function getSepidarCustomerStatement(params: {
     statusMap.set(`${r.code_group}:${r.raw_code}`, (r.mapped_meaning || 'unmapped') as SepidarMappedStatusMeaning);
   }
 
-  const records = docsRes.rows.map(mapStagingRow);
+  const recordMap = new Map<string, SepidarStagingRecord>();
+  for (const row of docsRes.rows) {
+    const mapped = mapStagingRow(row);
+    recordMap.set(mapped.id, mapped);
+  }
+
+  // Also include receipts/payments that do NOT have PartyRef populated in Sepidar,
+  // but are linked to this customer's SaleInvoices via Settlements (or matching OtherPartyName).
+  const invoiceSourceIdSet = new Set<string>();
+  for (const rec of recordMap.values()) {
+    if (rec.entityType === 'sale_invoice' && rec.sourceId) {
+      invoiceSourceIdSet.add(String(rec.sourceId).trim());
+    }
+  }
+  // If a date filter is active, also check all sale_invoice source_ids for this customer in the branch
+  // so receipts settling an earlier-period invoice within the selected date window are still included.
+  if (partySourceId && (bounds.fromIso || bounds.toIso)) {
+    const allCustInvRes = await pool.query(
+      `SELECT source_id
+       FROM sepidar_staging_records
+       WHERE branch_id = $1
+         AND entity_type = 'sale_invoice'
+         AND TRIM(COALESCE(payload_json->>'PartyRef', '')) = $2`,
+      [params.branchId, partySourceId]
+    );
+    for (const r of allCustInvRes.rows) {
+      if (r.source_id) invoiceSourceIdSet.add(String(r.source_id).trim());
+    }
+  }
+
+  const invoiceSourceIds = Array.from(invoiceSourceIdSet);
+  if (invoiceSourceIds.length > 0 || (partySourceId && partyName && !partyName.startsWith('طرف‌حساب #'))) {
+    const extraConds: string[] = [
+      `branch_id = $1`,
+      `entity_type IN ('receipt', 'payment')`,
+    ];
+    const extraVals: any[] = [params.branchId];
+    let eIdx = 2;
+
+    const matchParts: string[] = [];
+    if (invoiceSourceIds.length > 0) {
+      matchParts.push(
+        `EXISTS (
+          SELECT 1
+          FROM jsonb_array_elements(
+            CASE WHEN jsonb_typeof(payload_json->'Settlements') = 'array' THEN payload_json->'Settlements' ELSE '[]'::jsonb END
+          ) s
+          WHERE TRIM(COALESCE(s->>'SaleInvoiceRef', '')) = ANY($${eIdx}::text[])
+             OR TRIM(COALESCE(s->>'VoucherRef', '')) = ANY($${eIdx}::text[])
+             OR EXISTS (
+               SELECT 1
+               FROM jsonb_array_elements(
+                 CASE WHEN jsonb_typeof(s->'Items') = 'array' THEN s->'Items' ELSE '[]'::jsonb END
+               ) si
+               WHERE TRIM(COALESCE(si->>'SaleInvoiceRef', '')) = ANY($${eIdx}::text[])
+                  OR TRIM(COALESCE(si->>'VoucherRef', '')) = ANY($${eIdx}::text[])
+             )
+        )`
+      );
+      extraVals.push(invoiceSourceIds);
+      eIdx++;
+    }
+    if (partySourceId && partyName && !partyName.startsWith('طرف‌حساب #')) {
+      matchParts.push(
+        `(TRIM(COALESCE(payload_json->>'PartyRef', '')) = '' AND (LOWER(TRIM(COALESCE(payload_json->>'PartyRealName', ''))) = LOWER($${eIdx}) OR LOWER(TRIM(COALESCE(payload_json->>'OtherPartyName', ''))) = LOWER($${eIdx})))`
+      );
+      extraVals.push(partyName);
+      eIdx++;
+    }
+
+    if (matchParts.length > 0) {
+      extraConds.push(`(${matchParts.join(' OR ')})`);
+      if (bounds.fromIso && bounds.toIso) {
+        extraConds.push(`LEFT(COALESCE(doc_date, ''), 10) >= $${eIdx} AND LEFT(COALESCE(doc_date, ''), 10) <= $${eIdx + 1}`);
+        extraVals.push(bounds.fromIso, bounds.toIso);
+        eIdx += 2;
+      } else if (bounds.fromIso) {
+        extraConds.push(`LEFT(COALESCE(doc_date, ''), 10) >= $${eIdx++}`);
+        extraVals.push(bounds.fromIso);
+      } else if (bounds.toIso) {
+        extraConds.push(`LEFT(COALESCE(doc_date, ''), 10) <= $${eIdx++}`);
+        extraVals.push(bounds.toIso);
+      }
+
+      const extraDocsRes = await pool.query(
+        `SELECT *
+         FROM sepidar_staging_records
+         WHERE ${extraConds.join(' AND ')}
+         ORDER BY COALESCE(doc_date, '') ASC, source_id ASC`,
+        extraVals
+      );
+      for (const row of extraDocsRes.rows) {
+        const mapped = mapStagingRow(row);
+        if (!recordMap.has(mapped.id)) {
+          recordMap.set(mapped.id, mapped);
+        }
+      }
+    }
+  }
+
+  const records = Array.from(recordMap.values());
   await hydrateSepidarDocumentRecords(pool, params.branchId, records);
 
   // Pick up phone/name from first document if master didn't have one
@@ -7389,10 +7499,39 @@ export async function getSepidarCustomerStatement(params: {
       if (!includeCancelled) continue;
     }
 
-    const amount =
-      rec.entityType === 'sale_invoice'
-        ? Math.abs(toRialInteger(p.TotalNetPrice ?? rec.netAmountRial ?? rec.totalAmountRial ?? 0))
-        : Math.abs(toRialInteger(p.Total ?? p.Amount ?? rec.netAmountRial ?? rec.totalAmountRial ?? 0));
+    let amount = 0;
+    let treasuryBreakdown: ReturnType<typeof extractReceiptChannelBreakdown> | null = null;
+    if (rec.entityType === 'sale_invoice') {
+      const invCandidates = [p.TotalNetPrice, rec.netAmountRial, p.TotalPrice, rec.totalAmountRial]
+        .map((v) => Math.abs(toRialInteger(v)))
+        .filter((v) => v > 0);
+      amount = invCandidates[0] || 0;
+    } else {
+      treasuryBreakdown = extractReceiptChannelBreakdown(p);
+      const chequeItems: any[] = Array.isArray(p.ChequeItems) ? p.ChequeItems : [];
+      const draftItems: any[] = Array.isArray(p.DraftItems) ? p.DraftItems : [];
+      const chequeSum =
+        chequeItems.length > 0
+          ? chequeItems.reduce((acc, it) => acc + Math.abs(toRialInteger(it?.Amount)), 0)
+          : Math.abs(toRialInteger(p.ChequeAmount));
+      const draftItemsSum =
+        draftItems.length > 0 && toRialInteger(p.DraftAmount) === 0
+          ? draftItems.reduce((acc, it) => acc + Math.abs(toRialInteger(it?.Amount)), 0)
+          : 0;
+      const partsSum =
+        treasuryBreakdown.cashRial +
+        treasuryBreakdown.posCardRial +
+        treasuryBreakdown.bankTransferRial +
+        treasuryBreakdown.otherIdentifiedRial +
+        chequeSum +
+        draftItemsSum;
+      const headerCandidates = [p.Total, p.Amount, rec.netAmountRial, rec.totalAmountRial]
+        .map((v) => Math.abs(toRialInteger(v)))
+        .filter((v) => v > 0);
+      const headerAmt = headerCandidates[0] || 0;
+      // In Sepidar POS, some receipts have Total=0 (or only Cash) in header while POS/Bank items carry the real amount.
+      amount = Math.max(headerAmt, partsSum);
+    }
 
     let debitRial = 0;
     let creditRial = 0;
@@ -7436,7 +7575,7 @@ export async function getSepidarCustomerStatement(params: {
         creditRial = amount;
         receiptCount++;
       }
-      const bd = extractReceiptChannelBreakdown(p);
+      const bd = treasuryBreakdown || extractReceiptChannelBreakdown(p);
       paymentBreakdown = {
         cashRial: bd.cashRial,
         posCardRial: bd.posCardRial,
@@ -7456,7 +7595,7 @@ export async function getSepidarCustomerStatement(params: {
         debitRial = amount;
         paymentCount++;
       }
-      const bd = extractReceiptChannelBreakdown(p);
+      const bd = treasuryBreakdown || extractReceiptChannelBreakdown(p);
       paymentBreakdown = {
         cashRial: bd.cashRial,
         posCardRial: bd.posCardRial,
