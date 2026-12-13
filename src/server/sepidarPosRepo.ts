@@ -4711,6 +4711,8 @@ export async function getSepidarDailyDashboard(params: {
   }
 
   const cashLookup = new Map<string, string>();
+  const activeMasterCashSet = new Set<string>();
+  const inactiveCashIds = new Set<string>();
   const posLookup = new Map<string, { title: string; terminalNumber: string | null }>();
   const partyLookup = new Map<string, { name: string; phone: string | null }>();
   const bankAccLookup = new Map<string, string>();
@@ -4720,6 +4722,13 @@ export async function getSepidarDailyDashboard(params: {
     const p = r.payload_json && typeof r.payload_json === 'object' ? r.payload_json : {};
     if (r.entity_type === 'cash') {
       cashLookup.set(sid, String(p.Title || `صندوق #${sid}`).trim());
+      const isInactive =
+        p.IsActive === false || p.IsActive === 0 || String(p.IsActive ?? '').toLowerCase() === 'false';
+      if (isInactive) {
+        inactiveCashIds.add(sid);
+      } else {
+        activeMasterCashSet.add(sid);
+      }
     } else if (r.entity_type === 'pos') {
       const term = p.TerminalNumber || p.TerminalNo ? String(p.TerminalNumber || p.TerminalNo) : null;
       const title = String(p.Title || (term ? `کارت‌خوان ${term}` : `کارت‌خوان #${sid}`)).trim();
@@ -4746,34 +4755,82 @@ export async function getSepidarDailyDashboard(params: {
   // Also include agent mapped cashes
   for (const ag of agents) {
     for (const c of ag.mappedCashes || []) {
-      if (c.cashId && !cashLookup.has(String(c.cashId))) {
-        cashLookup.set(String(c.cashId), c.title || `صندوق #${c.cashId}`);
+      if (c.cashId) {
+        const cidStr = String(c.cashId);
+        if (!cashLookup.has(cidStr)) {
+          cashLookup.set(cidStr, c.title || `صندوق #${cidStr}`);
+        }
+        if (!inactiveCashIds.has(cidStr)) {
+          activeMasterCashSet.add(cidStr);
+        }
       }
     }
   }
 
+  // When a branch has only ONE active real cash box in Sepidar, route documents whose CashRef is NULL
+  // into that single cash box instead of spawning a phantom «صندوق نامشخص (بدون CashRef)» second box.
+  const activeMasterCashIds = Array.from(activeMasterCashSet);
+  const realCashIds = Array.from(cashLookup.keys()).filter((k) => k !== 'unassigned');
+  const defaultSingleCashId: string | null =
+    activeMasterCashIds.length === 1
+      ? activeMasterCashIds[0]
+      : activeMasterCashIds.length === 0 && realCashIds.length === 1
+      ? realCashIds[0]
+      : null;
+
+  const resolveEffectiveCashId = (payload: Record<string, any>): string | null => {
+    return resolveDocCashId(payload) || defaultSingleCashId;
+  };
+
   // Cash box settings map
   const settingsMap = new Map<string, SepidarCashBoxSettingRecord>();
   let earliestOpeningDate: string | null = null;
+  // Pass 1: explicit non-unassigned settings
   for (const row of cashSettingsRes.rows) {
-    const cid = String(row.cash_source_id);
+    const rawCid = String(row.cash_source_id);
+    if (rawCid === 'unassigned' && defaultSingleCashId) continue;
     const openDate = String(row.opening_balance_date || '').slice(0, 10);
     const setting: SepidarCashBoxSettingRecord = {
       branchId: branch.id,
-      cashSourceId: cid,
-      cashTitle: String(row.cash_title || cashLookup.get(cid) || `صندوق #${cid}`),
+      cashSourceId: rawCid,
+      cashTitle: String(row.cash_title || cashLookup.get(rawCid) || `صندوق #${rawCid}`),
       openingBalanceRial: Number(row.opening_balance_rial || 0),
       openingBalanceDate: openDate,
       notes: String(row.notes || ''),
       updatedBy: row.updated_by ? String(row.updated_by) : null,
       updatedAt: row.updated_at instanceof Date ? row.updated_at.toISOString() : row.updated_at ? String(row.updated_at) : null,
     };
-    settingsMap.set(cid, setting);
-    if (!cashLookup.has(cid)) {
-      cashLookup.set(cid, setting.cashTitle);
+    settingsMap.set(rawCid, setting);
+    if (!cashLookup.has(rawCid) && rawCid !== 'unassigned') {
+      cashLookup.set(rawCid, setting.cashTitle);
     }
     if (openDate && openDate < targetDate && (!earliestOpeningDate || openDate < earliestOpeningDate)) {
       earliestOpeningDate = openDate;
+    }
+  }
+  // Pass 2: if single-cash branch had legacy opening setting saved under 'unassigned' and none on defaultSingleCashId, inherit it
+  if (defaultSingleCashId && !settingsMap.has(defaultSingleCashId)) {
+    const legacyUnassigned = cashSettingsRes.rows.find((row) => String(row.cash_source_id) === 'unassigned');
+    if (legacyUnassigned) {
+      const openDate = String(legacyUnassigned.opening_balance_date || '').slice(0, 10);
+      settingsMap.set(defaultSingleCashId, {
+        branchId: branch.id,
+        cashSourceId: defaultSingleCashId,
+        cashTitle: cashLookup.get(defaultSingleCashId) || `صندوق #${defaultSingleCashId}`,
+        openingBalanceRial: Number(legacyUnassigned.opening_balance_rial || 0),
+        openingBalanceDate: openDate,
+        notes: String(legacyUnassigned.notes || ''),
+        updatedBy: legacyUnassigned.updated_by ? String(legacyUnassigned.updated_by) : null,
+        updatedAt:
+          legacyUnassigned.updated_at instanceof Date
+            ? legacyUnassigned.updated_at.toISOString()
+            : legacyUnassigned.updated_at
+            ? String(legacyUnassigned.updated_at)
+            : null,
+      });
+      if (openDate && openDate < targetDate && (!earliestOpeningDate || openDate < earliestOpeningDate)) {
+        earliestOpeningDate = openDate;
+      }
     }
   }
 
@@ -4790,7 +4847,7 @@ export async function getSepidarDailyDashboard(params: {
   const invoiceToCashIds = new Map<string, Set<string>>();
   for (const rec of allDayRecords) {
     if (rec.entityType !== 'receipt') continue;
-    const cid = resolveDocCashId(rec.payload || {});
+    const cid = resolveEffectiveCashId(rec.payload || {});
     if (!cid) continue;
     for (const invRef of getReceiptLinkedInvoiceRefs(rec.payload || {})) {
       const set = invoiceToCashIds.get(invRef) || new Set<string>();
@@ -4801,7 +4858,7 @@ export async function getSepidarDailyDashboard(params: {
 
   const matchesCashFilter = (rec: SepidarStagingRecord): boolean => {
     if (selectedCashId === 'all') return true;
-    const cid = resolveDocCashId(rec.payload || {});
+    const cid = resolveEffectiveCashId(rec.payload || {});
     if (cid) return cid === selectedCashId;
     if (rec.entityType === 'sale_invoice') {
       const linkedCashes = invoiceToCashIds.get(rec.sourceId);
@@ -5068,7 +5125,7 @@ export async function getSepidarDailyDashboard(params: {
     }
 
     const partyInfo = resolvePartyDisplay(p, partyLookup);
-    const cid = resolveDocCashId(p);
+    const cid = resolveEffectiveCashId(p);
     const cashKey = cid || 'unassigned';
     const cashTitle = cid ? cashLookup.get(cid) || `صندوق #${cid}` : 'صندوق نامشخص';
     const preBreakdown = extractReceiptChannelBreakdown(p);
@@ -5273,7 +5330,7 @@ export async function getSepidarDailyDashboard(params: {
     const cashOut = toRialInteger(p.Cash ?? p.CashAmount);
     if (cashOut <= 0) continue;
 
-    const cid = resolveDocCashId(p);
+    const cid = resolveEffectiveCashId(p);
     const cashKey = cid || 'unassigned';
     const cashTitle = cid ? cashLookup.get(cid) || `صندوق #${cid}` : 'صندوق نامشخص';
     const partyInfo = resolvePartyDisplay(p, partyLookup);
@@ -5333,7 +5390,7 @@ export async function getSepidarDailyDashboard(params: {
     for (const row of priorDocsRes.rows) {
       const p = row.payload_json && typeof row.payload_json === 'object' ? row.payload_json : {};
       const d = String(row.doc_date || '').slice(0, 10);
-      const cid = resolveDocCashId(p) || 'unassigned';
+      const cid = resolveEffectiveCashId(p) || 'unassigned';
       const setting = settingsMap.get(cid);
       if (!setting || !setting.openingBalanceDate || d < setting.openingBalanceDate) continue;
 
@@ -5367,9 +5424,14 @@ export async function getSepidarDailyDashboard(params: {
   >();
 
   for (const row of allEntriesRes.rows) {
-    const cid = String(row.cash_source_id);
+    const rawCid = String(row.cash_source_id);
+    const cid = rawCid === 'unassigned' && defaultSingleCashId ? defaultSingleCashId : rawCid;
     const eDate = String(row.entry_date).slice(0, 10);
     if (eDate === targetDate) {
+      // Do not overwrite an explicit real-box entry with a legacy 'unassigned' row
+      if (rawCid === 'unassigned' && defaultSingleCashId && todayEntryByBox.has(defaultSingleCashId)) {
+        continue;
+      }
       todayEntryByBox.set(cid, {
         handedOverRial: Number(row.handed_over_rial || 0),
         actualCountRial: row.actual_count_rial !== null && row.actual_count_rial !== undefined ? Number(row.actual_count_rial) : null,
@@ -5395,13 +5457,25 @@ export async function getSepidarDailyDashboard(params: {
     ...todayCashPaymentsByBox.keys(),
     ...todayEntryByBox.keys(),
   ]);
-  // Only include 'unassigned' if it actually has movements or settings
+  // Hide inactive cash boxes that have no activity or settings
+  for (const inactiveId of inactiveCashIds) {
+    if (
+      !todayCashReceiptsByBox.has(inactiveId) &&
+      !todayCashPaymentsByBox.has(inactiveId) &&
+      !settingsMap.has(inactiveId) &&
+      !todayEntryByBox.has(inactiveId)
+    ) {
+      allCashIds.delete(inactiveId);
+    }
+  }
+  // Never show phantom 'unassigned' when branch has a single active cash box, or when 'unassigned' is idle
   if (
-    allCashIds.has('unassigned') &&
-    !todayCashReceiptsByBox.has('unassigned') &&
-    !todayCashPaymentsByBox.has('unassigned') &&
-    !settingsMap.has('unassigned') &&
-    !todayEntryByBox.has('unassigned')
+    defaultSingleCashId ||
+    (allCashIds.has('unassigned') &&
+      !todayCashReceiptsByBox.has('unassigned') &&
+      !todayCashPaymentsByBox.has('unassigned') &&
+      !settingsMap.has('unassigned') &&
+      !todayEntryByBox.has('unassigned'))
   ) {
     allCashIds.delete('unassigned');
   }
