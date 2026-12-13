@@ -4393,9 +4393,9 @@ export default function PersonnelSettlementTab({
                 const formatSignedRial = (val: number) =>
                   toPersianDigits(val < 0 ? `-${formatWithCommas(Math.abs(val))}` : formatWithCommas(val));
                 return (
-                  <div className="bg-slate-900/80 p-4 rounded-xl border border-slate-800 space-y-3">
+                  <div className="bg-slate-900/70 p-4 rounded-xl border border-slate-850 space-y-4">
                     <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 pb-2.5">
-                      <h4 className="font-extrabold text-slate-100 text-xs sm:text-sm flex items-center gap-2">
+                      <h4 className="font-extrabold text-white text-sm flex items-center gap-2">
                         <Calculator className="h-4 w-4 text-sky-400 shrink-0" />
                         <span>جمع‌بندی تفکیکی حقوق، اضافه‌کار و مزایای پایان خدمت (صرفاً نمایشی)</span>
                       </h4>
@@ -4404,34 +4404,34 @@ export default function PersonnelSettlementTab({
                       </span>
                     </div>
 
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
                       {/* 1. جمع حقوق و دستمزد - اضافه‌کاری - جمعه‌کاری - تعطیل‌کاری */}
-                      <div className="bg-slate-950/75 border border-slate-800 rounded-xl p-3 space-y-1.5">
+                      <div className="bg-slate-900 border border-slate-800 rounded-xl p-3.5 space-y-2">
                         <label className="block text-[11px] font-bold text-slate-200">
                           ۱. خالص حقوق و دستمزد (بدون اضافه‌کاری، جمعه‌کاری و تعطیل‌کاری)
                         </label>
-                        <div className="flex items-center gap-1.5 bg-slate-900/90 border border-slate-800 rounded-lg px-2.5 py-1.5">
+                        <div className="flex items-center gap-1.5 bg-slate-950 border border-slate-750 rounded-lg px-2.5 py-2">
                           <input
                             type="text"
                             dir="ltr"
                             readOnly
                             tabIndex={-1}
                             value={formatSignedRial(settlementSummary.netSalariesExcludingExtraWork)}
-                            className="w-full bg-transparent text-xs text-slate-100 font-mono font-black text-left focus:outline-none cursor-default select-all"
+                            className="w-full bg-transparent text-xs text-white font-mono font-black text-left focus:outline-none cursor-default select-all"
                           />
                           <span className="text-[10px] text-slate-400 shrink-0">ریال</span>
                         </div>
-                        <span className="text-[9.5px] text-slate-400 block">
+                        <span className="text-[10px] text-slate-400 block">
                           جمع حقوق و دستمزد − اضافه‌کاری − جمعه‌کاری − تعطیل‌کاری
                         </span>
                       </div>
 
                       {/* 2. (جمع حقوق و دستمزد - اضافه‌کاری - جمعه‌کاری - تعطیل‌کاری) + سنوات + عیدی */}
-                      <div className="bg-slate-950/75 border border-sky-500/25 rounded-xl p-3 space-y-1.5">
-                        <label className="block text-[11px] font-bold text-sky-300">
+                      <div className="bg-slate-900 border border-sky-500/30 rounded-xl p-3.5 space-y-2">
+                        <label className="block text-[11px] font-bold text-sky-400">
                           ۲. خالص حقوق (بدون اضافه‌کار، جمعه‌کاری و تعطیل‌کاری) + سنوات و عیدی پایان کار
                         </label>
-                        <div className="flex items-center gap-1.5 bg-slate-900/90 border border-sky-500/30 rounded-lg px-2.5 py-1.5">
+                        <div className="flex items-center gap-1.5 bg-slate-950 border border-slate-750 rounded-lg px-2.5 py-2">
                           <input
                             type="text"
                             dir="ltr"
@@ -4442,17 +4442,17 @@ export default function PersonnelSettlementTab({
                           />
                           <span className="text-[10px] text-slate-400 shrink-0">ریال</span>
                         </div>
-                        <span className="text-[9.5px] text-slate-400 block">
+                        <span className="text-[10px] text-slate-400 block">
                           خالص حقوق بدون اضافه‌کار/جمعه/تعطیل + سنوات پایان کار + عیدی و پاداش پایان کار
                         </span>
                       </div>
 
                       {/* 3. جمع اضافه‌کاری + جمعه‌کاری + تعطیل‌کاری */}
-                      <div className="bg-slate-950/75 border border-amber-500/25 rounded-xl p-3 space-y-1.5">
-                        <label className="block text-[11px] font-bold text-amber-300">
+                      <div className="bg-slate-900 border border-amber-500/30 rounded-xl p-3.5 space-y-2">
+                        <label className="block text-[11px] font-bold text-amber-400">
                           ۳. جمع اضافه‌کاری، جمعه‌کاری و تعطیل‌کاری
                         </label>
-                        <div className="flex items-center gap-1.5 bg-slate-900/90 border border-amber-500/30 rounded-lg px-2.5 py-1.5">
+                        <div className="flex items-center gap-1.5 bg-slate-950 border border-slate-750 rounded-lg px-2.5 py-2">
                           <input
                             type="text"
                             dir="ltr"
@@ -4463,17 +4463,17 @@ export default function PersonnelSettlementTab({
                           />
                           <span className="text-[10px] text-slate-400 shrink-0">ریال</span>
                         </div>
-                        <span className="text-[9.5px] text-slate-400 block">
+                        <span className="text-[10px] text-slate-400 block">
                           اضافه‌کاری + جمعه‌کاری + تعطیل‌کاری
                         </span>
                       </div>
 
                       {/* 4. جمع حقوق و دستمزد + اضافه‌کاری + تعطیل‌کاری + جمعه‌کاری + عیدی و پاداش + سنوات */}
-                      <div className="bg-slate-950/75 border border-emerald-500/25 rounded-xl p-3 space-y-1.5">
-                        <label className="block text-[11px] font-bold text-emerald-300">
+                      <div className="bg-slate-900 border border-emerald-500/30 rounded-xl p-3.5 space-y-2">
+                        <label className="block text-[11px] font-bold text-emerald-400">
                           ۴. جمع کل حقوق، اضافه‌کاری، جمعه‌کاری، تعطیل‌کاری، عیدی و سنوات
                         </label>
-                        <div className="flex items-center gap-1.5 bg-slate-900/90 border border-emerald-500/30 rounded-lg px-2.5 py-1.5">
+                        <div className="flex items-center gap-1.5 bg-slate-950 border border-slate-750 rounded-lg px-2.5 py-2">
                           <input
                             type="text"
                             dir="ltr"
@@ -4484,14 +4484,14 @@ export default function PersonnelSettlementTab({
                           />
                           <span className="text-[10px] text-slate-400 shrink-0">ریال</span>
                         </div>
-                        <span className="text-[9.5px] text-slate-400 block">
+                        <span className="text-[10px] text-slate-400 block">
                           حقوق و دستمزد + اضافه‌کاری + تعطیل‌کاری + جمعه‌کاری + عیدی و پاداش + سنوات پایان کار
                         </span>
                       </div>
 
                       {/* 5. جمع ردیف قبلی + بازخرید مرخصی */}
-                      <div className="md:col-span-2 bg-indigo-950/25 border border-indigo-500/35 rounded-xl p-3 space-y-1.5">
-                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div className="md:col-span-2 bg-indigo-950/20 border border-indigo-500/30 rounded-xl p-3.5">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                           <div>
                             <label className="block text-xs font-extrabold text-indigo-300">
                               ۵. جمع کل مطالبات دوره (حقوق، اضافه‌کار، جمعه‌کاری، تعطیل‌کاری، عیدی، سنوات و بازخرید مرخصی)
@@ -4507,9 +4507,9 @@ export default function PersonnelSettlementTab({
                               readOnly
                               tabIndex={-1}
                               value={formatSignedRial(settlementSummary.totalEntitlementsBeforeStep3)}
-                              className="w-full bg-transparent text-sm text-indigo-200 font-mono font-black text-left focus:outline-none cursor-default select-all"
+                              className="w-full bg-transparent text-sm text-indigo-300 font-mono font-black text-left focus:outline-none cursor-default select-all"
                             />
-                            <span className="text-[11px] text-indigo-300/80 font-bold shrink-0">ریال</span>
+                            <span className="text-[11px] text-slate-400 font-bold shrink-0">ریال</span>
                           </div>
                         </div>
                       </div>

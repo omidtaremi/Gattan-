@@ -778,6 +778,8 @@ export default function AttendanceForm(props: AttendanceFormProps) {
   const [showExcelImportModeModal, setShowExcelImportModeModal] = useState<boolean>(false);
   const [excelImportMode, setExcelImportMode] = useState<'group' | 'individual'>('group');
   const [individualExcelEmployeeId, setIndividualExcelEmployeeId] = useState<string>('');
+  const latestDbRef = useRef(db);
+  latestDbRef.current = db;
   const excelFileInputRef = useRef<HTMLInputElement | null>(null);
   const activeExcelImportConfigRef = useRef<{ mode: 'group' | 'individual'; employeeId: string }>({
     mode: 'group',
@@ -789,6 +791,7 @@ export default function AttendanceForm(props: AttendanceFormProps) {
     targetEmployeeLabel?: string;
     targetMonthsLabel: string;
     clearedCount: number;
+    preservedOtherCount?: number;
     importedCount: number;
     totalPunchesCount?: number;
     multiPunchDaysCount?: number;
@@ -3044,27 +3047,44 @@ export default function AttendanceForm(props: AttendanceFormProps) {
 
   // Upload Group or Individual Attendance Excel File (supports multiple daily check-ins/check-outs without dropping any punch)
   const handleUploadGroupAttendanceExcel = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const importCfg = activeExcelImportConfigRef.current || { mode: 'group' as const, employeeId: '' };
+    const importCfg = { ...(activeExcelImportConfigRef.current || { mode: 'group' as const, employeeId: '' }) };
     const isIndividualMode = importCfg.mode === 'individual';
+    const currentDbSnapshot = latestDbRef.current;
     const targetEmployee = isIndividualMode
-      ? (db.personnel || []).find(p => p.id === importCfg.employeeId && (!activePeriodId || p.periodId === activePeriodId))
+      ? (currentDbSnapshot.personnel || []).find(p => p.id === importCfg.employeeId && (!activePeriodId || p.periodId === activePeriodId))
       : undefined;
     const targetEmployeeFullName = targetEmployee
       ? (targetEmployee.fullName || `${targetEmployee.firstName || ''} ${targetEmployee.lastName || ''}`.trim() || 'پرسنل انتخاب‌شده')
       : '';
-    const targetEmployeeAttTokens = targetEmployee
-      ? [
-          ...String(targetEmployee.attendanceCode || '').split(/[,،;\/|]+/),
-          String(targetEmployee.employeeCode || '')
-        ]
+
+    const stripLeadingZerosLocal = (code: string) => {
+      const cleaned = toEnglishDigits(String(code || '')).trim().replace(/\.0+$/, '');
+      if (!cleaned) return '';
+      return cleaned.replace(/^0+/, '') || '0';
+    };
+    const normalizePersonText = (txt: string) =>
+      toEnglishDigits(String(txt || ''))
+        .replace(/ي/g, 'ی')
+        .replace(/ك/g, 'ک')
+        .replace(/[أإآ]/g, 'ا')
+        .replace(/ة/g, 'ه')
+        .replace(/\u200c/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .toLowerCase();
+
+    // Strictly use ONLY attendanceCode tokens for record ownership & clearing (NEVER mix employeeCode,
+    // because Employee A's employeeCode can equal Employee B's attendanceCode and delete Employee B's records!)
+    const targetEmployeeAttOnlyTokens = targetEmployee
+      ? splitAttCodes(getEmpAttCode(targetEmployee))
           .map(t => toEnglishDigits(t).trim().replace(/\.0+$/, ''))
           .filter(Boolean)
       : [];
     const targetEmployeePrimaryCode = targetEmployee
-      ? (targetEmployeeAttTokens[0] || targetEmployee.id)
+      ? (targetEmployeeAttOnlyTokens[0] || '')
       : '';
     const targetEmployeeLabel = targetEmployee
-      ? `${targetEmployeeFullName}${targetEmployeePrimaryCode ? ` (کد تردد: ${toPersianDigits(targetEmployeePrimaryCode)})` : ''}`
+      ? `${targetEmployeeFullName}${targetEmployeePrimaryCode ? ` (کد تردد: ${toPersianDigits(targetEmployeePrimaryCode)})` : ' (بدون کد تردد)'}`
       : undefined;
 
     if (isMonthLocked) {
@@ -3107,21 +3127,27 @@ export default function AttendanceForm(props: AttendanceFormProps) {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    const stripLeadingZerosLocal = (code: string) => {
-      const cleaned = toEnglishDigits(String(code || '')).trim().replace(/\.0+$/, '');
-      return cleaned.replace(/^0+/, '') || cleaned;
-    };
-    const normalizePersonText = (txt: string) =>
-      toEnglishDigits(String(txt || ''))
-        .replace(/ي/g, 'ی')
-        .replace(/ك/g, 'ک')
-        .replace(/\u200c/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim()
-        .toLowerCase();
+    const targetAttOnlyNormSet = new Set(targetEmployeeAttOnlyTokens.map(stripLeadingZerosLocal).filter(Boolean));
+    // Allow recognizing targetEmployee's employeeCode inside the Excel file ONLY if it does not collide with another employee's attendanceCode
+    const rawTargetEmpCode = targetEmployee ? getEmpCode(targetEmployee) : '';
+    const rawTargetEmpCodeNorm = stripLeadingZerosLocal(rawTargetEmpCode);
+    const empCodeOwner = rawTargetEmpCodeNorm ? findPersonnel(rawTargetEmpCodeNorm) : undefined;
+    const targetEmpCodeNormSafe =
+      targetEmployee && rawTargetEmpCodeNorm && (!empCodeOwner || empCodeOwner.id === targetEmployee.id)
+        ? rawTargetEmpCodeNorm
+        : '';
 
-    const targetCodeNormSet = new Set(targetEmployeeAttTokens.map(stripLeadingZerosLocal).filter(Boolean));
-    const targetNameNorm = normalizePersonText(targetEmployeeFullName);
+    const targetNameVariants = new Set<string>();
+    if (targetEmployee) {
+      const fn = normalizePersonText(targetEmployee.firstName || '');
+      const ln = normalizePersonText(targetEmployee.lastName || '');
+      const full = normalizePersonText(targetEmployeeFullName);
+      if (full) targetNameVariants.add(full);
+      if (fn && ln) {
+        targetNameVariants.add(normalizePersonText(`${fn} ${ln}`));
+        targetNameVariants.add(normalizePersonText(`${ln} ${fn}`));
+      }
+    }
 
     const reader = new FileReader();
     reader.onload = async (event) => {
@@ -3546,11 +3572,15 @@ export default function AttendanceForm(props: AttendanceFormProps) {
           time: string,
           status: number | null
         ) => {
-          const key = `${activePeriodId}_${stripLeadingZerosLocal(attCode)}_${dateStr}`;
+          const bucketOwnerKey =
+            isIndividualMode && targetEmployee
+              ? `emp:${targetEmployee.id}`
+              : stripLeadingZerosLocal(attCode);
+          const key = `${activePeriodId}_${bucketOwnerKey}_${dateStr}`;
           let bucket = mergedPunchBuckets.get(key);
           if (!bucket) {
             bucket = {
-              recordId: `att-group-${activePeriodId}-${rowYear}-${rowMonth}-${attCode}-${day}`,
+              recordId: `att-group-${activePeriodId}-${rowYear}-${rowMonth}-${bucketOwnerKey}-${day}`,
               year: rowYear,
               month: rowMonth,
               attCode,
@@ -3612,44 +3642,50 @@ export default function AttendanceForm(props: AttendanceFormProps) {
             attCode = toEnglishDigits(String(rowArr[codeColIdx] ?? '')).trim().replace(/\.0+$/, '');
           }
 
-          // Safe positional fallbacks only for horizontal sheets where metadata columns don't overlap day columns
+          // Safe positional fallbacks only for horizontal sheets where metadata columns don't overlap day/name/code columns
           if (!isVerticalDateSheet) {
-            if (yearColIdx === -1 && !dayColIndicesSet.has(0) && rowArr.length >= 1) {
+            if (yearColIdx === -1 && nameColIdx !== 0 && codeColIdx !== 0 && !dayColIndicesSet.has(0) && rowArr.length >= 1) {
               const val = parseInt(toEnglishDigits(String(rowArr[0] ?? '')).trim(), 10);
               if (!isNaN(val) && val > 1300 && val < 1500) rowYear = val;
             }
-            if (monthColIdx === -1 && !dayColIndicesSet.has(1) && rowArr.length >= 2) {
+            if (monthColIdx === -1 && nameColIdx !== 1 && codeColIdx !== 1 && !dayColIndicesSet.has(1) && rowArr.length >= 2) {
               const val = parseInt(toEnglishDigits(String(rowArr[1] ?? '')).trim(), 10);
               if (!isNaN(val) && val >= 1 && val <= 12) rowMonth = val;
             }
             if (!personnelName && nameColIdx === -1) {
               const candidateIdx = yearColIdx !== -1 || monthColIdx !== -1 ? 2 : 0;
-              if (!dayColIndicesSet.has(candidateIdx) && rowArr.length > candidateIdx) {
+              if (candidateIdx !== codeColIdx && !dayColIndicesSet.has(candidateIdx) && rowArr.length > candidateIdx) {
                 personnelName = String(rowArr[candidateIdx] ?? '').trim();
               }
             }
             if (!attCode && codeColIdx === -1) {
               const candidateIdx = yearColIdx !== -1 || monthColIdx !== -1 ? 3 : 1;
-              if (!dayColIndicesSet.has(candidateIdx) && rowArr.length > candidateIdx) {
+              if (candidateIdx !== nameColIdx && !dayColIndicesSet.has(candidateIdx) && rowArr.length > candidateIdx) {
                 attCode = toEnglishDigits(String(rowArr[candidateIdx] ?? '')).trim().replace(/\.0+$/, '');
               }
             }
           }
 
-          // Individual mode filtering: only accept rows belonging to the selected target employee
+          // Individual mode filtering: strictly accept ONLY rows belonging to the selected target employee
           if (isIndividualMode && targetEmployee) {
             const rowCodeNorm = stripLeadingZerosLocal(attCode);
             const rowNameNorm = normalizePersonText(personnelName);
-            const matchesByCode = Boolean(rowCodeNorm && targetCodeNormSet.has(rowCodeNorm));
-            const matchesByName = Boolean(
-              rowNameNorm &&
-              targetNameNorm &&
-              (rowNameNorm === targetNameNorm || rowNameNorm.includes(targetNameNorm) || targetNameNorm.includes(rowNameNorm))
-            );
-            const isImplicitSingleEmployeeRow =
-              !rowCodeNorm && (!rowNameNorm || isVerticalDateSheet || nonEmptyDataRowCount === 1);
 
-            if (!matchesByCode && !matchesByName && !isImplicitSingleEmployeeRow) {
+            let isRowForTargetEmployee = false;
+            if (rowCodeNorm) {
+              // When the row specifies an explicit code, match STRICTLY by code (never override a different employee's code with name matching)
+              isRowForTargetEmployee =
+                targetAttOnlyNormSet.has(rowCodeNorm) ||
+                Boolean(targetEmpCodeNormSafe && rowCodeNorm === targetEmpCodeNormSafe);
+            } else if (rowNameNorm) {
+              // When no code is present on the row, require an EXACT normalized name match
+              isRowForTargetEmployee = targetNameVariants.has(rowNameNorm);
+            } else {
+              // Pure single-employee sheet with neither code nor name on the row
+              isRowForTargetEmployee = isVerticalDateSheet || nonEmptyDataRowCount === 1;
+            }
+
+            if (!isRowForTargetEmployee) {
               continue;
             }
             matchedTargetRowsCount++;
@@ -3657,7 +3693,7 @@ export default function AttendanceForm(props: AttendanceFormProps) {
             if (!personnelName) personnelName = targetEmployeeFullName;
           }
 
-          if (!attCode) {
+          if (!attCode && !(isIndividualMode && targetEmployee)) {
             missingCodeErrors.push({
               excelRow: excelRowNum,
               personnelName: personnelName || `ردیف ${toPersianDigits(excelRowNum)}`
@@ -3724,7 +3760,7 @@ export default function AttendanceForm(props: AttendanceFormProps) {
               parsed.values.forEach(tVal => {
                 appendPunchToBucket(vYear, vMonth, vDay, attCode, targetEmployee?.id, dateStr, tVal, colStatus);
               });
-              validPersonnelCodesSet.add(attCode);
+              validPersonnelCodesSet.add(isIndividualMode && targetEmployee ? targetEmployee.id : attCode);
             }
             continue;
           }
@@ -3778,7 +3814,7 @@ export default function AttendanceForm(props: AttendanceFormProps) {
               parsed.values.forEach(tVal => {
                 appendPunchToBucket(rowYear, rowMonth, day, attCode, targetEmployee?.id, dateStr, tVal, colStatus);
               });
-              validPersonnelCodesSet.add(attCode);
+              validPersonnelCodesSet.add(isIndividualMode && targetEmployee ? targetEmployee.id : attCode);
             }
           }
         }
@@ -3797,10 +3833,33 @@ export default function AttendanceForm(props: AttendanceFormProps) {
             validPersonnelCount: 0,
             invalidTimeErrors,
             missingCodeErrors: [],
-            fatalError: `در فایل اکسل انتخاب‌شده هیچ ردیفی مطابق با «${targetEmployeeFullName}»${targetEmployeePrimaryCode ? ` (کد تردد: ${toPersianDigits(targetEmployeePrimaryCode)})` : ''} یافت نشد. ترددهای قبلی این پرسنل بدون تغییر حفظ شدند.`
+            fatalError: `در فایل اکسل انتخاب‌شده هیچ ردیفی مطابق با «${targetEmployeeFullName}»${targetEmployeePrimaryCode ? ` (کد تردد: ${toPersianDigits(targetEmployeePrimaryCode)})` : ''} یافت نشد. ترددهای قبلی این پرسنل و سایر پرسنل بدون تغییر حفظ شدند.`
           });
           return;
         }
+
+        // In individual mode, also protect existing records if the matched row(s) had zero valid punches
+        if (isIndividualMode && targetEmployee && mergedPunchBuckets.size === 0) {
+          setGroupExcelImportReport({
+            fileName: file.name,
+            importMode: 'individual',
+            targetEmployeeLabel,
+            targetMonthsLabel: `${monthsList.find(m => m.value === selectedMonth)?.label || ''} ${toPersianDigits(selectedYear)}`,
+            clearedCount: 0,
+            importedCount: 0,
+            totalPunchesCount: 0,
+            multiPunchDaysCount: 0,
+            validPersonnelCount: 0,
+            invalidTimeErrors,
+            missingCodeErrors: [],
+            fatalError: `برای «${targetEmployeeFullName}» هیچ ساعت تردد معتبری در فایل اکسل استخراج نشد؛ بنابراین ترددهای قبلی این پرسنل و سایر پرسنل بدون تغییر حفظ شدند.`
+          });
+          return;
+        }
+
+        const currentDb = latestDbRef.current;
+        const existingRecords = currentDb.attendanceRecords || [];
+        const genAttId = createSimpleIdGenerator(existingRecords, getPrefixForCollection('attendanceRecords'));
 
         // Build finalized AttendanceRecord array preserving ALL punches in chronological order
         const freshMonthRecords: AttendanceRecord[] = [];
@@ -3838,7 +3897,7 @@ export default function AttendanceForm(props: AttendanceFormProps) {
           }
 
           freshMonthRecords.push({
-            id: bucket.recordId,
+            id: genAttId(),
             periodId: activePeriodId,
             year: bucket.year,
             month: bucket.month,
@@ -3875,17 +3934,42 @@ export default function AttendanceForm(props: AttendanceFormProps) {
           return false;
         };
 
-        // Helper (individual mode): check whether an existing record belongs to the selected employee
+        // Helper (individual mode): strictly verify whether an existing record belongs ONLY to targetEmployee
+        // Never deletes any record belonging to another employee (by explicit employeeId or attendanceCode ownership)
         const doesRecordBelongToTargetEmployee = (r: AttendanceRecord): boolean => {
           if (!targetEmployee) return false;
-          if (r.employeeId && r.employeeId === targetEmployee.id) return true;
+
           const recCodeNorm = stripLeadingZerosLocal(r.attendanceCode);
-          if (recCodeNorm && targetCodeNormSet.has(recCodeNorm)) return true;
-          return false;
+
+          // 1. If the record is explicitly tagged with another valid employee in this period whose code matches (or no code), NEVER delete it
+          if (r.employeeId && r.employeeId !== targetEmployee.id) {
+            const explicitOwner = personnelLookup.byIdInPeriod.get(r.employeeId);
+            if (explicitOwner) {
+              const explicitOwnerTokens = splitAttCodes(getEmpAttCode(explicitOwner)).map(stripLeadingZerosLocal);
+              if (!recCodeNorm || explicitOwnerTokens.includes(recCodeNorm)) {
+                return false;
+              }
+            }
+          }
+
+          // 2. If the record has an attendanceCode, resolve ownership strictly by attendanceCode ONLY (never employeeCode)
+          if (recCodeNorm) {
+            const ownerByCode = findPersonnel(r.attendanceCode);
+            if (ownerByCode) {
+              return ownerByCode.id === targetEmployee.id;
+            }
+            if (targetAttOnlyNormSet.has(recCodeNorm)) {
+              return !r.employeeId || r.employeeId === targetEmployee.id;
+            }
+            return false;
+          }
+
+          // 3. Record has no attendanceCode: match strictly by employeeId
+          return Boolean(r.employeeId && r.employeeId === targetEmployee.id);
         };
 
-        const existingRecords = db.attendanceRecords || [];
         let clearedCount = 0;
+        let preservedOtherInMonthCount = 0;
         const preservedOtherRecords = existingRecords.filter(r => {
           const inTargetMonth = doesRecordBelongToTargetMonths(r);
           if (!inTargetMonth) return true;
@@ -3894,16 +3978,20 @@ export default function AttendanceForm(props: AttendanceFormProps) {
               clearedCount++;
               return false;
             }
+            preservedOtherInMonthCount++;
             return true;
           }
-          clearedCount++;
-          return false;
+          if (importCfg.mode === 'group') {
+            clearedCount++;
+            return false;
+          }
+          return true;
         });
 
         const updatedAttendanceRecords = [...preservedOtherRecords, ...freshMonthRecords];
 
         onUpdateDb({
-          ...db,
+          ...currentDb,
           attendanceRecords: updatedAttendanceRecords
         });
 
@@ -3921,6 +4009,7 @@ export default function AttendanceForm(props: AttendanceFormProps) {
           targetEmployeeLabel,
           targetMonthsLabel,
           clearedCount,
+          preservedOtherCount: isIndividualMode ? preservedOtherInMonthCount : undefined,
           importedCount: freshMonthRecords.length,
           totalPunchesCount,
           multiPunchDaysCount,
@@ -8170,6 +8259,8 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
                     onChange={(val) => setIndividualExcelEmployeeId(val)}
                     options={personnelOptions}
                     placeholder="نام یا کد تردد پرسنل را جستجو و انتخاب کنید..."
+                    variant="dark"
+                    usePortal={true}
                     className="w-full"
                   />
                   {individualExcelEmployeeId && (
@@ -8339,6 +8430,15 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
                       </strong>
                     </div>
                   </div>
+
+                  {groupExcelImportReport.importMode === 'individual' && (
+                    <div className="p-3 rounded-xl bg-sky-950/25 border border-sky-500/30 text-sky-200 text-[11px] font-bold flex items-center gap-2">
+                      <Check className="h-4 w-4 text-sky-400 shrink-0" />
+                      <span>
+                        ترددهای سایر پرسنل در این ماه ({toPersianDigits(groupExcelImportReport.preservedOtherCount ?? 0)} رکورد) بدون هیچ‌گونه حذف یا تغییری دست‌نخورده حفظ شدند.
+                      </span>
+                    </div>
+                  )}
 
                   {/* Invalid Time Cells Table */}
                   {groupExcelImportReport.invalidTimeErrors.length > 0 && (
