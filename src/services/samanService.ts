@@ -1007,4 +1007,27 @@ export async function approveSamanLedgerPricesApi(
   );
 }
 
-
+export async function rematchSamanLedgerMappingsApi(
+  payload: {
+    periodId?: string;
+    includeAllPeriods?: boolean;
+    installationId?: string;
+  } = {},
+  branchId?: string
+): Promise<{
+  ok: boolean;
+  totalCandidates: number;
+  matchedCandidates: number;
+  unmatchedCandidates: number;
+  newlyPersistedCount: number;
+  stagingRematchedCount: number;
+}> {
+  return samanFetch(
+    '/api/saman/admin/ledger/rematch',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+    branchId
+  );
+}

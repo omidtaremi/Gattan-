@@ -227,6 +227,7 @@ export const SYSTEM_TABS: SystemTabDefinition[] = [
       { id: 'operations_logs', label: 'گزارش عملیات، خطاها و مغایرت‌ها' },
       { id: 'monthly_report', label: 'گزارش ماهانه تطبیق فروش' },
       { id: 'transfer_history', label: 'سابقه تأییدها و انتقال به ERP' },
+      { id: 'operation_history', label: 'تاریخچه عملیات' },
     ],
   },
   {

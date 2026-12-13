@@ -17,6 +17,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  ClipboardList,
   Code2,
   Database,
   Edit3,
@@ -74,6 +75,7 @@ import {
   approveSepidarDocumentTransferApi,
   fetchSepidarErpCandidates,
   fetchSepidarErrors,
+  fetchSepidarOperationHistory,
   fetchSepidarOverview,
   fetchSepidarStagingRecords,
   fetchSepidarStatusMappings,
@@ -84,6 +86,7 @@ import {
   rejectSepidarStagingRecordApi,
   resolveSepidarErrorApi,
   saveSepidarStatusMappingApi,
+  updateSepidarAgentApi,
   type SepidarDateFilterParams,
   type SepidarErpCandidates,
   type SepidarOverviewResponse,
@@ -119,9 +122,10 @@ type SepidarSubTab =
   | 'document_transfer'
   | 'operations_logs'
   | 'monthly_report'
-  | 'transfer_history';
+  | 'transfer_history'
+  | 'operation_history';
 
-type SepidarPrimaryGroup = 'dashboard' | 'documents' | 'reconcile' | 'settings';
+type SepidarPrimaryGroup = 'dashboard' | 'documents' | 'reconcile' | 'settings' | 'operation_history';
 
 const SUBTAB_TO_GROUP: Record<SepidarSubTab, SepidarPrimaryGroup> = {
   daily_dashboard: 'dashboard',
@@ -136,6 +140,7 @@ const SUBTAB_TO_GROUP: Record<SepidarSubTab, SepidarPrimaryGroup> = {
   connection: 'settings',
   operations_logs: 'settings',
   transfer_history: 'settings',
+  operation_history: 'operation_history',
 };
 
 const GROUP_DEFAULT_SUBTAB: Record<SepidarPrimaryGroup, SepidarSubTab> = {
@@ -143,7 +148,77 @@ const GROUP_DEFAULT_SUBTAB: Record<SepidarPrimaryGroup, SepidarSubTab> = {
   documents: 'sales_docs',
   reconcile: 'master_reconcile',
   settings: 'connection',
+  operation_history: 'operation_history',
 };
+
+const SEPIDAR_AUDIT_ACTION_LABELS_FA: Record<string, string> = {
+  agent_created: 'ایجاد عامل ویندوزی',
+  agent_updated: 'به‌روزرسانی تنظیمات عامل',
+  agent_branch_changed: 'تغییر شعبه عامل',
+  agent_key_rotated: 'چرخش کلید امنیتی عامل',
+  agent_deleted: 'حذف عامل ویندوزی',
+  agent_manual_sync_requested: 'درخواست دریافت دستی',
+  agent_resync_range_requested: 'بازخوانی مجدد اطلاعات (طبق بازه)',
+  agent_sync_start_date_updated: 'تغییر بازه تاریخ دریافت',
+  agent_backfill_requested: 'درخواست دریافت تاریخی (Backfill)',
+  agent_auto_update_toggled: 'تغییر وضعیت آپدیت خودکار',
+  agent_self_update_requested: 'درخواست به‌روزرسانی از راه دور',
+  agent_branch_confirmed: 'تأیید اتصال شعبه عامل',
+  master_decision_applied: 'تصمیم تطبیق اطلاعات پایه',
+  document_transfer_committed: 'تأیید و انتقال اسناد به ERP',
+  staging_record_rejected: 'رد رکورد استیجینگ',
+  status_mapping_saved: 'ذخیره نگاشت کد وضعیت',
+  error_resolved: 'بستن هشدار / خطا',
+  matches_recomputed: 'تطبیق مجدد رکوردها',
+  daily_reconciliation_saved: 'ثبت مغایرت روزانه صندوق',
+  daily_reconciliation_locked: 'قفل/بازگشایی مغایرت روزانه',
+  cash_box_setting_saved: 'ذخیره تنظیمات صندوق',
+  daily_cash_entry_saved: 'ثبت گردش روزانه صندوق',
+};
+
+function formatSepidarOperationSummary(log: SepidarAuditLogItem): string {
+  const d = (log.details || {}) as Record<string, any>;
+  if (log.action === 'agent_resync_range_requested') {
+    const start = formatSyncStartDateDualFa(d.nextSyncStartDate)?.jalali;
+    const end = formatSyncStartDateDualFa(d.nextSyncEndDate)?.jalali;
+    const range = !start && !end ? 'کل بازه بدون محدودیت' : `از ${start || 'ابتدا'} تا ${end || 'اکنون'}`;
+    return `بازخوانی مجدد کل اطلاعات سرویس صندوق طبق بازه تنظیم‌شده (${range}) در صف اجرا قرار گرفت.`;
+  }
+  if (log.action === 'agent_sync_start_date_updated') {
+    const start = formatSyncStartDateDualFa(d.nextSyncStartDate)?.jalali;
+    const end = formatSyncStartDateDualFa(d.nextSyncEndDate)?.jalali;
+    return `بازه تاریخ دریافت به «از ${start || 'ابتدا'} تا ${end || 'اکنون'}» تغییر یافت${d.resetDocumentCheckpoints ? ' (با ریست چک‌پوینت اسناد)' : ''}.`;
+  }
+  if (log.action === 'agent_manual_sync_requested') {
+    return 'درخواست همگام‌سازی دستی فوری برای سرویس ویندوزی ثبت شد.';
+  }
+  if (log.action === 'document_transfer_committed') {
+    const cnt = Number(d.recordCount || d.count || 0);
+    const batch = d.transferBatchId ? ` · دسته ${d.transferBatchId}` : '';
+    return `انتقال ${cnt > 0 ? cnt.toLocaleString('fa-IR') : ''} سند به ERP تأیید شد${batch}.`;
+  }
+  if (typeof d.message === 'string' && d.message.trim()) return d.message.trim();
+  if (typeof d.reason === 'string' && d.reason.trim()) return `علت: ${d.reason.trim()}`;
+  if (typeof d.notes === 'string' && d.notes.trim()) return d.notes.trim();
+  const label = SEPIDAR_AUDIT_ACTION_LABELS_FA[log.action] || log.action;
+  const parts: string[] = [label];
+  if (log.entityType) parts.push(`موجودیت: ${log.entityType}`);
+  if (d.status) parts.push(`وضعیت: ${d.status}`);
+  if (d.backfillRange) parts.push(`بازه: ${d.backfillRange}`);
+  return parts.join(' · ');
+}
+
+function getSepidarOperationStatus(log: SepidarAuditLogItem): 'error' | 'warning' | 'success' {
+  const act = (log.action || '').toLowerCase();
+  const d = (log.details || {}) as Record<string, any>;
+  if (act.includes('error') || act.includes('fail') || d.status === 'error' || d.status === 'failed') {
+    return 'error';
+  }
+  if (act.includes('reject') || act.includes('delete') || act.includes('revoked') || d.status === 'warning') {
+    return 'warning';
+  }
+  return 'success';
+}
 
 export interface SepidarPosManagementProps {
   currentUser: User | null;
@@ -967,6 +1042,15 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
   const [allowDupWarnings, setAllowDupWarnings] = useState(false);
   const [transferNotes, setTransferNotes] = useState('');
   const [busyAction, setBusyAction] = useState(false);
+  const [resyncingRange, setResyncingRange] = useState(false);
+
+  // Operations history (Saman-style dedicated audit & operations log)
+  const [opHistoryLogs, setOpHistoryLogs] = useState<SepidarAuditLogItem[]>([]);
+  const [opHistoryTotal, setOpHistoryTotal] = useState(0);
+  const [opHistoryPage, setOpHistoryPage] = useState(1);
+  const [opHistoryPageSize, setOpHistoryPageSize] = useState(50);
+  const [opHistorySearch, setOpHistorySearch] = useState('');
+  const [loadingOpHistory, setLoadingOpHistory] = useState(false);
 
   useEffect(() => {
     setInspectSearch('');
@@ -1172,6 +1256,16 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
           auditLogs: res.auditLogs,
           auditLogsTotal: res.auditLogsTotal ?? res.auditLogs.length,
         });
+      } else if (activeTab === 'operation_history') {
+        setLoadingOpHistory(true);
+        const res = await fetchSepidarOperationHistory(activeBranchId, df, {
+          limit: opHistoryPageSize,
+          offset: (Math.max(1, opHistoryPage) - 1) * opHistoryPageSize,
+          search: opHistorySearch || undefined,
+        });
+        if (seq !== tabLoadSeqRef.current) return;
+        setOpHistoryLogs(res.logs);
+        setOpHistoryTotal(res.total);
       }
     } catch (err: any) {
       if (seq !== tabLoadSeqRef.current) return;
@@ -1185,6 +1279,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
         setLoadingStaging(false);
         setLoadingOpsLogs(false);
         setLoadingHistory(false);
+        setLoadingOpHistory(false);
       }
     }
   }, [
@@ -1202,6 +1297,9 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
     importedDocsPage,
     importedDocsPageSize,
     notify,
+    opHistoryPage,
+    opHistoryPageSize,
+    opHistorySearch,
     opsSearchText,
     postgresRequired,
     searchText,
@@ -1271,6 +1369,10 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
   useEffect(() => {
     setAuditLogsPage(1);
   }, [auditLogsPageSize]);
+
+  useEffect(() => {
+    setOpHistoryPage(1);
+  }, [activeBranchId, activeDateFilter, opHistorySearch, opHistoryPageSize]);
 
   useEffect(() => {
     if (
@@ -1489,6 +1591,11 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
         icon: Server,
         count: overview?.unresolvedErrorsCount || undefined,
       },
+      {
+        id: 'operation_history',
+        label: 'تاریخچه عملیات',
+        icon: ClipboardList,
+      },
     ];
   }, [overview]);
 
@@ -1540,14 +1647,20 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
         },
         { id: 'transfer_history', label: 'سابقه تأییدها و انتقال', icon: History },
       ],
+      operation_history: [{ id: 'operation_history', label: 'تاریخچه عملیات سپیدار', icon: ClipboardList }],
     };
 
     if (!currentUser) return groups;
+    const canViewOpHistory =
+      canAccessSubTab(currentUser, 'sepidar_pos', 'operation_history') ||
+      canAccessSubTab(currentUser, 'sepidar_pos', 'operations_logs') ||
+      canAccessSubTab(currentUser, 'sepidar_pos', 'transfer_history');
     const filtered: Record<SepidarPrimaryGroup, TabOption<SepidarSubTab>[]> = {
       dashboard: groups.dashboard.filter((t) => canAccessSubTab(currentUser, 'sepidar_pos', t.id)),
       documents: groups.documents.filter((t) => canAccessSubTab(currentUser, 'sepidar_pos', t.id)),
       reconcile: groups.reconcile.filter((t) => canAccessSubTab(currentUser, 'sepidar_pos', t.id)),
       settings: groups.settings.filter((t) => canAccessSubTab(currentUser, 'sepidar_pos', t.id)),
+      operation_history: canViewOpHistory ? groups.operation_history : [],
     };
     return filtered;
   }, [overview, currentUser]);
@@ -1558,16 +1671,60 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
 
   useEffect(() => {
     if (!currentUser) return;
+    if (
+      activeTab === 'operation_history' &&
+      (canAccessSubTab(currentUser, 'sepidar_pos', 'operation_history') ||
+        canAccessSubTab(currentUser, 'sepidar_pos', 'operations_logs') ||
+        canAccessSubTab(currentUser, 'sepidar_pos', 'transfer_history'))
+    ) {
+      return;
+    }
     if (canAccessSubTab(currentUser, 'sepidar_pos', activeTab)) return;
     const firstAllowed =
       allSubTabsByGroup.dashboard[0]?.id ||
       allSubTabsByGroup.documents[0]?.id ||
       allSubTabsByGroup.reconcile[0]?.id ||
-      allSubTabsByGroup.settings[0]?.id;
+      allSubTabsByGroup.settings[0]?.id ||
+      allSubTabsByGroup.operation_history[0]?.id;
     if (firstAllowed && firstAllowed !== activeTab) {
       setActiveTab(firstAllowed);
     }
   }, [currentUser, activeTab, allSubTabsByGroup]);
+
+  const handleResyncBranchAgentsRange = useCallback(async () => {
+    const eligible = (overview?.agents || []).filter(
+      (a) => a.branchConfirmed && a.status !== 'revoked'
+    );
+    if (eligible.length === 0) {
+      notify('هیچ عامل ویندوزی فعال و تأییدشده‌ای برای این شعبه یافت نشد.', 'error');
+      return;
+    }
+    setResyncingRange(true);
+    try {
+      await Promise.all(
+        eligible.map((ag) =>
+          updateSepidarAgentApi(
+            ag.agentId,
+            { resetAllCheckpoints: true, requestManualSync: true },
+            activeBranchId
+          )
+        )
+      );
+      const first = eligible[0];
+      const dStart = formatSyncStartDateDualFa(first.syncStartDate)?.jalali;
+      const dEnd = formatSyncStartDateDualFa(first.syncEndDate)?.jalali;
+      const rangeText =
+        !dStart && !dEnd ? 'کل بازه تنظیم‌شده' : `بازه ${dStart || 'ابتدا'} تا ${dEnd || 'اکنون'}`;
+      notify(
+        `درخواست بازخوانی مجدد اطلاعات برای ${eligible.length.toLocaleString('fa-IR')} سرویس فعال ثبت شد (طبق ${rangeText}).`
+      );
+      await Promise.all([loadOverview(), loadTabData()]);
+    } catch (err: any) {
+      notify(err?.message || 'خطا در ثبت درخواست بازخوانی مجدد اطلاعات', 'error');
+    } finally {
+      setResyncingRange(false);
+    }
+  }, [overview, activeBranchId, notify, loadOverview, loadTabData]);
 
   const activeBranchName =
     overview?.branchName || branches.find((b) => b.id === activeBranchId)?.name || activeBranchId;
@@ -2549,6 +2706,43 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
           {/* SUBSECTION 8: OPERATIONS, ERRORS & DISCREPANCIES */}
           {activeTab === 'operations_logs' && (
             <div className="space-y-4">
+              {/* Quick Re-fetch Data According to Configured Range */}
+              <div className="rounded-2xl border border-cyan-200 dark:border-cyan-800/60 bg-cyan-50/70 dark:bg-cyan-950/25 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="space-y-1 text-xs">
+                  <div className="font-black text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                    <RefreshCw className="w-4 h-4 text-cyan-600 dark:text-cyan-400" />
+                    <span>بازخوانی مجدد اطلاعات سرویس سپیدار مطابق بازه تاریخ تنظیم‌شده</span>
+                  </div>
+                  <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                    {(() => {
+                      const activeAg = (overview?.agents || []).find(
+                        (a) => a.branchConfirmed && a.status !== 'revoked'
+                      );
+                      if (!activeAg) return 'ابتدا یک عامل ویندوزی تأییدشده برای این شعبه تنظیم کنید.';
+                      const dStart = formatSyncStartDateDualFa(activeAg.syncStartDate)?.jalali;
+                      const dEnd = formatSyncStartDateDualFa(activeAg.syncEndDate)?.jalali;
+                      return `بازه فعال سرویس «${activeAg.agentName}»: ${
+                        !dStart && !dEnd
+                          ? 'بدون محدودیت تاریخ'
+                          : `از ${dStart || 'ابتدا'} تا ${dEnd || 'اکنون'}`
+                      } — با کلیک روی بازخوانی مجدد، چک‌پوینت‌ها ریست و تمام اطلاعات این بازه مجدداً دریافت می‌شود.`;
+                    })()}
+                  </p>
+                </div>
+                <ErpButton
+                  size="sm"
+                  variant="primary"
+                  disabled={
+                    resyncingRange ||
+                    !(overview?.agents || []).some((a) => a.branchConfirmed && a.status !== 'revoked')
+                  }
+                  icon={<RefreshCw className={`w-3.5 h-3.5 ${resyncingRange ? 'animate-spin' : ''}`} />}
+                  onClick={() => void handleResyncBranchAgentsRange()}
+                >
+                  {resyncingRange ? 'در حال ثبت درخواست...' : 'بازخوانی مجدد اطلاعات'}
+                </ErpButton>
+              </div>
+
               {/* Sync Runs */}
               <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
                 <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
@@ -2860,6 +3054,103 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                   onPageSizeChange={setAuditLogsPageSize}
                 />
               </div>
+            </div>
+          )}
+
+          {/* SUBSECTION 11: DEDICATED OPERATIONS HISTORY (MATCHING SAMAN LOGS TAB) */}
+          {activeTab === 'operation_history' && (
+            <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 sm:p-5 space-y-3">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                <h3 className="text-sm font-black text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                  <ClipboardList className="w-4 h-4 text-cyan-600 dark:text-cyan-400" />
+                  <span>
+                    تاریخچه عملیات سرویس صندوق سپیدار ({opHistoryTotal.toLocaleString('fa-IR')})
+                  </span>
+                </h3>
+                <div className="w-full sm:w-80">
+                  <UnifiedSearchInput
+                    value={opHistorySearch}
+                    onChange={setOpHistorySearch}
+                    placeholder="جستجو در نوع عملیات، کاربر، شناسه مرجع یا شرح..."
+                  />
+                </div>
+              </div>
+
+              <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-slate-800">
+                <table className="w-full text-[11px] text-right border-collapse">
+                  <thead className="bg-slate-100 dark:bg-slate-950 text-slate-600 dark:text-slate-300 font-bold">
+                    <tr>
+                      <th className="px-3 py-2 border-b border-slate-200 dark:border-slate-800">زمان</th>
+                      <th className="px-3 py-2 border-b border-slate-200 dark:border-slate-800">عملیات / مبدأ</th>
+                      <th className="px-3 py-2 border-b border-slate-200 dark:border-slate-800">کاربر / عامل</th>
+                      <th className="px-3 py-2 border-b border-slate-200 dark:border-slate-800">شناسه مرجع</th>
+                      <th className="px-3 py-2 border-b border-slate-200 dark:border-slate-800">وضعیت</th>
+                      <th className="px-3 py-2 border-b border-slate-200 dark:border-slate-800">شرح رویداد</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                    {loadingOpHistory && opHistoryLogs.length === 0 ? (
+                      <tr>
+                        <td colSpan={6} className="text-center py-8 text-slate-500">
+                          در حال بارگذاری تاریخچه عملیات...
+                        </td>
+                      </tr>
+                    ) : opHistoryLogs.length === 0 ? (
+                      <tr>
+                        <td colSpan={6} className="text-center py-8 text-slate-500">
+                          هنوز رویدادی در تاریخچه عملیات سپیدار ثبت نشده است.
+                        </td>
+                      </tr>
+                    ) : (
+                      opHistoryLogs.map((lg) => {
+                        const st = getSepidarOperationStatus(lg);
+                        return (
+                          <tr key={lg.id} className="hover:bg-slate-50 dark:hover:bg-slate-950/40">
+                            <td className="px-3 py-2 whitespace-nowrap font-mono">{fmtDateFa(lg.createdAt)}</td>
+                            <td className="px-3 py-2">
+                              <div className="font-bold text-slate-800 dark:text-slate-100">
+                                {SEPIDAR_AUDIT_ACTION_LABELS_FA[lg.action] || lg.action}
+                              </div>
+                              <div className="text-[10px] font-mono text-slate-400">{lg.action}</div>
+                            </td>
+                            <td className="px-3 py-2">
+                              <div>{lg.actorUsername || 'سیستم'}</div>
+                              {lg.agentId && (
+                                <div className="text-[10px] font-mono text-slate-400">{lg.agentId}</div>
+                              )}
+                            </td>
+                            <td className="px-3 py-2 font-mono">{lg.targetId || lg.entityType || '—'}</td>
+                            <td className="px-3 py-2 whitespace-nowrap">
+                              <span
+                                className={`inline-flex px-2 py-0.5 rounded-md text-[10px] font-bold border ${
+                                  st === 'error'
+                                    ? 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30'
+                                    : st === 'warning'
+                                    ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border-amber-500/30'
+                                    : 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30'
+                                }`}
+                              >
+                                {st === 'error' ? 'خطا' : st === 'warning' ? 'هشدار' : 'موفق'}
+                              </span>
+                            </td>
+                            <td className="px-3 py-2">{formatSepidarOperationSummary(lg)}</td>
+                          </tr>
+                        );
+                      })
+                    )}
+                  </tbody>
+                </table>
+              </div>
+
+              <SepidarPaginationBar
+                page={opHistoryPage}
+                pageSize={opHistoryPageSize}
+                total={opHistoryTotal}
+                loading={loadingOpHistory}
+                itemLabel="رویداد"
+                onPageChange={setOpHistoryPage}
+                onPageSizeChange={setOpHistoryPageSize}
+              />
             </div>
           )}
         </>

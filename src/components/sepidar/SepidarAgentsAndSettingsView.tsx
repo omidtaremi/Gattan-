@@ -289,6 +289,31 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
     }
   };
 
+  const handleResyncConfiguredRange = async (agent: SepidarAgentSummary) => {
+    setBusyId(agent.agentId);
+    try {
+      await updateSepidarAgentApi(
+        agent.agentId,
+        { resetAllCheckpoints: true, requestManualSync: true },
+        branchId
+      );
+      const dStart = formatSyncStartDateDualFa(agent.syncStartDate);
+      const dEnd = formatSyncStartDateDualFa(agent.syncEndDate);
+      const rangeText =
+        !dStart && !dEnd
+          ? 'کل بازه (بدون محدودیت تاریخ)'
+          : `بازه ${dStart ? dStart.jalali : 'ابتدا'} تا ${dEnd ? dEnd.jalali : 'اکنون'}`;
+      onNotify(
+        `درخواست بازخوانی مجدد اطلاعات برای «${agent.agentName}» ثبت شد؛ سرویس ویندوزی در ضربان بعدی اطلاعات را طبق ${rangeText} مجدداً بازخوانی می‌کند.`
+      );
+      await onChanged();
+    } catch (err: any) {
+      onNotify(err?.message || 'خطا در ثبت بازخوانی مجدد اطلاعات', 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const handleSaveSyncInterval = async (agent: SepidarAgentSummary) => {
     const rawVal = Math.round(Number(intervalDrafts[agent.agentId] ?? agent.syncIntervalSec ?? 120));
     if (!Number.isFinite(rawVal) || rawVal < 30 || rawVal > 86400) {
@@ -560,6 +585,15 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
+                  <ErpButton
+                    size="sm"
+                    variant="primary"
+                    disabled={busyId === agent.agentId || !agent.branchConfirmed || agent.status === 'revoked'}
+                    icon={<RefreshCw className={`w-3.5 h-3.5 ${busyId === agent.agentId ? 'animate-spin' : ''}`} />}
+                    onClick={() => handleResyncConfiguredRange(agent)}
+                  >
+                    بازخوانی مجدد اطلاعات
+                  </ErpButton>
                   <ErpButton
                     size="sm"
                     variant="secondary"

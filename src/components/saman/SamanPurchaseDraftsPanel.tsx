@@ -32,6 +32,7 @@ import { getParentItemOf, getPurchasableItems, isSubItem } from '../../shared/it
 import {
   approveSamanPurchaseDraftsApi,
   fetchSamanPurchaseDraftsApi,
+  rematchSamanLedgerMappingsApi,
 } from '../../services/samanService';
 import { formatWithCommas, toPersianDigits } from '../../utils/persianUtils';
 import { ErpButton, KpiStrip, UnifiedModal } from '../ui/UnifiedErpUi';
@@ -61,6 +62,7 @@ export const SamanPurchaseDraftsPanel: React.FC<SamanPurchaseDraftsPanelProps> =
 
   const [drafts, setDrafts] = useState<SamanPurchaseDraftRow[]>([]);
   const [loading, setLoading] = useState(false);
+  const [rematching, setRematching] = useState(false);
   const [importing, setImporting] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -128,6 +130,30 @@ export const SamanPurchaseDraftsPanel: React.FC<SamanPurchaseDraftsPanelProps> =
   useEffect(() => {
     void loadDrafts();
   }, [loadDrafts]);
+
+  const handleRematchDrafts = async () => {
+    setRematching(true);
+    try {
+      const res = await rematchSamanLedgerMappingsApi(
+        {
+          periodId: activePeriodId,
+          installationId: selectedInstallationId || undefined,
+        },
+        activeBranchId
+      );
+      feedback.toast(
+        `تطبیق مجدد انجام شد: ${toPersianDigits(res.matchedCandidates)} از ${toPersianDigits(
+          res.totalCandidates
+        )} کالا تطبیق یافت.`,
+        'success'
+      );
+      await loadDrafts();
+    } catch (err: any) {
+      feedback.toast(err?.message || 'خطا در اجرای تطبیق مجدد.', 'error');
+    } finally {
+      setRematching(false);
+    }
+  };
 
   const getEffectiveMapping = useCallback(
     (row: SamanPurchaseDraftRow) => {
@@ -332,11 +358,20 @@ export const SamanPurchaseDraftsPanel: React.FC<SamanPurchaseDraftsPanelProps> =
         </div>
         <div className="flex items-center gap-2 shrink-0">
           <ErpButton
+            variant="primary"
+            size="sm"
+            icon={<ArrowLeftRight className={`w-3.5 h-3.5 ${rematching ? 'animate-spin' : ''}`} />}
+            onClick={() => void handleRematchDrafts()}
+            disabled={rematching || loading}
+          >
+            {rematching ? 'در حال تطبیق مجدد...' : 'تطبیق مجدد'}
+          </ErpButton>
+          <ErpButton
             variant="secondary"
             size="sm"
             icon={<RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />}
             onClick={() => void loadDrafts()}
-            disabled={loading}
+            disabled={loading || rematching}
           >
             بارگذاری پیش‌نویس‌ها
           </ErpButton>

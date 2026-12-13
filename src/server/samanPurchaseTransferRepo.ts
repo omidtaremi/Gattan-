@@ -22,6 +22,7 @@ import crypto from 'node:crypto';
 import { getPgPoolAsync, isPostgresModeActive } from './pgDb.ts';
 import { runTrackedBranchMigrations } from './migrationRunner.ts';
 import { createPurchaseInvoice } from './erpSuiteRepo.ts';
+import { getSamanLedgerPriceWorkspace } from './samanRepo.ts';
 import type { SamanPurchaseDraftRow } from '../shared/erpOperations.ts';
 import type { Item } from '../types.ts';
 
@@ -71,6 +72,18 @@ const localImportLedger: Array<{
   importedAt: string;
 }> = [];
 
+function normalizeJalaliSortKey(raw?: string | null): string {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  const en = s
+    .replace(/[۰-۹]/g, (ch) => String(ch.charCodeAt(0) - 0x06f0))
+    .replace(/[٠-٩]/g, (ch) => String(ch.charCodeAt(0) - 0x0660))
+    .replace(/-/g, '/');
+  const m = en.match(/^(\d{4})\/(\d{1,2})\/(\d{1,2})/);
+  if (!m) return en;
+  return `${m[1]}/${m[2].padStart(2, '0')}/${m[3].padStart(2, '0')}`;
+}
+
 export async function listSamanPurchaseDrafts(params: {
   branchId: string;
   periodId: string;
@@ -95,32 +108,45 @@ export async function listSamanPurchaseDrafts(params: {
     conds.push(`COALESCE(installation_id, 'default') = $${qParams.length}`);
   }
 
-  const stagingRes = await pool.query(
-    `SELECT id, COALESCE(installation_id, 'default') AS installation_id,
-            branch_id, period_id, sanad_code, radif_serial,
-            jalali_date, tafsili_id, tafsili_code, tafsili_name,
-            unit_name, qty, unit_price_rial, total_amount_rial,
-            supplier_tafsili_code, supplier_tafsili_name,
-            matched_erp_entity_id, matched_erp_entity_name
-     FROM saman_staging_records
-     WHERE ${conds.join(' AND ')}
-     ORDER BY jalali_date DESC, id DESC
-     LIMIT 500`,
-    qParams
-  );
+  let stagingRows: any[] = [];
+  try {
+    const stagingRes = await pool.query(
+      `SELECT id, COALESCE(installation_id, 'default') AS installation_id,
+              branch_id, period_id, sanad_code, radif_serial,
+              jalali_date, tafsili_id, tafsili_code, tafsili_name,
+              unit_label, quantity, unit_price_rial, amount_rial,
+              supplier_code, supplier_name,
+              matched_erp_entity_id, matched_erp_entity_name
+       FROM saman_staging_records
+       WHERE ${conds.join(' AND ')}
+       ORDER BY COALESCE(jalali_date, '') DESC, id DESC
+       LIMIT 500`,
+      qParams
+    );
+    stagingRows = stagingRes.rows;
+  } catch {
+    // Legacy staging table may not exist on fresh 6-table Saman installations; permanent ledger fallback below covers it.
+    stagingRows = [];
+  }
 
   // Scoped entity mappings (strictly branch + installation + period, fallback to branch-wide legacy period='')
-  const mapRes = await pool.query(
-    `SELECT COALESCE(installation_id, 'default') AS installation_id,
-            COALESCE(period_id, '') AS period_id,
-            saman_kind, saman_tafsili_id, saman_code,
-            erp_target_id, erp_target_name,
-            COALESCE(conversion_factor, 1) AS conversion_factor,
-            saman_unit
-     FROM saman_entity_mappings
-     WHERE branch_id = $1 AND saman_kind IN ('raw_material', 'purchased_product')`,
-    [branchId]
-  );
+  let mapRows: any[] = [];
+  try {
+    const mapRes = await pool.query(
+      `SELECT COALESCE(installation_id, 'default') AS installation_id,
+              COALESCE(period_id, '') AS period_id,
+              saman_kind, saman_tafsili_id, saman_code,
+              erp_target_id, erp_target_name,
+              COALESCE(conversion_factor, 1) AS conversion_factor,
+              saman_unit
+       FROM saman_entity_mappings
+       WHERE branch_id = $1 AND saman_kind IN ('raw_material', 'purchased_product', 'finished_product')`,
+      [branchId]
+    );
+    mapRows = mapRes.rows;
+  } catch {
+    mapRows = [];
+  }
 
   const importRes = await pool.query(
     `SELECT source_key, erp_purchase_invoice_id, erp_purchase_doc_no
@@ -137,37 +163,57 @@ export async function listSamanPurchaseDrafts(params: {
   }
 
   const erpItemById = new Map(erpItems.map((i) => [i.id, i]));
-  // Explicit Saman accounting code lookup on ERP sub-items (strict code match, NEVER name match!)
+  // Explicit Saman accounting code / accountId lookup on ERP sub-items
   const erpItemBySamanCode = new Map<string, Item>();
   for (const it of erpItems) {
     const sc = String(it.samanAccountingCode || '').trim();
     if (sc && !erpItemBySamanCode.has(sc)) {
       erpItemBySamanCode.set(sc, it);
     }
+    const acc = String(it.accountId || '').trim();
+    if (acc && !erpItemBySamanCode.has(acc)) {
+      erpItemBySamanCode.set(acc, it);
+    }
   }
 
-  const findScopedMapping = (instId: string, tafsiliId: string) => {
-    const exact = mapRes.rows.find(
+  const findScopedMapping = (instId: string, tafsiliId: string, samanCode?: string) => {
+    const exact = mapRows.find(
       (m: any) =>
         String(m.installation_id) === instId &&
         String(m.period_id) === periodId &&
         String(m.saman_tafsili_id) === tafsiliId
     );
     if (exact) return exact;
-    return mapRes.rows.find(
+    const byId = mapRows.find(
       (m: any) =>
         (String(m.installation_id) === instId || String(m.installation_id) === 'default') &&
         (String(m.period_id) === '' || String(m.period_id) === periodId) &&
         String(m.saman_tafsili_id) === tafsiliId
     );
+    if (byId) return byId;
+    if (samanCode) {
+      return mapRows.find(
+        (m: any) =>
+          (String(m.installation_id) === instId || String(m.installation_id) === 'default') &&
+          (String(m.period_id) === '' || String(m.period_id) === periodId) &&
+          String(m.saman_code || '').trim() === samanCode.trim()
+      );
+    }
+    return undefined;
   };
 
-  return stagingRes.rows.map((r: any): SamanPurchaseDraftRow => {
+  const seenDocRadif = new Set<string>();
+  const draftRows: SamanPurchaseDraftRow[] = [];
+
+  for (const r of stagingRows) {
     const instId = String(r.installation_id || 'default');
     const sanadCode = String(r.sanad_code || '');
     const radifSerial = String(r.radif_serial || '');
     const tafsiliId = String(r.tafsili_id || '');
     const samanCode = String(r.tafsili_code || '');
+    const docRadifKey = `${sanadCode}::${radifSerial}`;
+    seenDocRadif.add(docRadifKey);
+
     const sourceKey = buildSamanPurchaseSourceKey({
       installationId: instId,
       branchId,
@@ -176,19 +222,21 @@ export async function listSamanPurchaseDrafts(params: {
       radifSerial,
     });
 
-    const scopedMap = findScopedMapping(instId, tafsiliId);
+    const scopedMap = findScopedMapping(instId, tafsiliId, samanCode);
     const codeItem = !scopedMap && samanCode ? erpItemBySamanCode.get(samanCode) : undefined;
     const mappedItemId = scopedMap
       ? String(scopedMap.erp_target_id)
       : codeItem
         ? codeItem.id
-        : null;
+        : r.matched_erp_entity_id
+          ? String(r.matched_erp_entity_id)
+          : null;
     const erpItem = mappedItemId ? erpItemById.get(mappedItemId) : undefined;
     const parentItem =
       erpItem && erpItem.parentItemId ? erpItemById.get(String(erpItem.parentItemId)) : undefined;
 
-    const samanQty = Math.max(0, Number(r.qty || 0));
-    const samanTotalAmountRial = roundRial(r.total_amount_rial || 0);
+    const samanQty = Math.max(0, Number(r.quantity || 0));
+    const samanTotalAmountRial = roundRial(r.amount_rial || 0);
     const samanUnitPriceRial =
       roundRial(r.unit_price_rial || 0) ||
       (samanQty > 0 ? Math.round(samanTotalAmountRial / samanQty) : 0);
@@ -203,7 +251,7 @@ export async function listSamanPurchaseDrafts(params: {
 
     const imp = importedByKey.get(sourceKey);
 
-    return {
+    draftRows.push({
       stagingId: Number(r.id),
       sourceKey,
       installationId: instId,
@@ -215,14 +263,17 @@ export async function listSamanPurchaseDrafts(params: {
       samanTafsiliId: tafsiliId,
       samanCode,
       samanName: String(r.tafsili_name || ''),
-      samanUnit: String(r.unit_name || scopedMap?.saman_unit || 'واحد سامان'),
+      samanUnit: String(r.unit_label || scopedMap?.saman_unit || 'واحد سامان'),
       samanQty,
       samanUnitPriceRial,
       samanTotalAmountRial,
-      supplierSamanCode: r.supplier_tafsili_code ? String(r.supplier_tafsili_code) : null,
-      supplierName: r.supplier_tafsili_name ? String(r.supplier_tafsili_name) : null,
+      supplierSamanCode: r.supplier_code ? String(r.supplier_code) : null,
+      supplierName: r.supplier_name ? String(r.supplier_name) : null,
       mappedErpItemId: mappedItemId,
-      mappedErpItemName: erpItem?.name || (scopedMap?.erp_target_name ? String(scopedMap.erp_target_name) : null),
+      mappedErpItemName:
+        erpItem?.name ||
+        (scopedMap?.erp_target_name ? String(scopedMap.erp_target_name) : null) ||
+        (r.matched_erp_entity_name ? String(r.matched_erp_entity_name) : null),
       mappedErpItemUnit: erpItem?.unit || null,
       mappedParentItemId: erpItem?.parentItemId || null,
       mappedParentItemName: parentItem?.name || null,
@@ -232,7 +283,103 @@ export async function listSamanPurchaseDrafts(params: {
       alreadyImported: Boolean(imp),
       importedPurchaseDocNo: imp?.docNo || null,
       importedPurchaseId: imp?.id || null,
-    };
+    });
+  }
+
+  // Also include purchase lines from the permanent Saman ledger (6-table agent) that aren't in staging
+  try {
+    const ledgerWs = await getSamanLedgerPriceWorkspace({
+      branchId,
+      periodId,
+      includeAllPeriods: false,
+    });
+    const instId = installationId && installationId !== 'all' ? installationId : 'default';
+    const candByTargetId = new Map(
+      ledgerWs.candidates.map((c) => [`${c.mappedErpType}:${c.mappedErpId}`, c])
+    );
+
+    for (const p of ledgerWs.proposals || []) {
+      const docRadifKey = `${p.sanadCode}::${p.radifSerial}`;
+      if (seenDocRadif.has(docRadifKey)) continue;
+      seenDocRadif.add(docRadifKey);
+
+      const sourceKey = buildSamanPurchaseSourceKey({
+        installationId: instId,
+        branchId,
+        periodId,
+        sanadCode: p.sanadCode,
+        radifSerial: p.radifSerial,
+      });
+
+      const cand = candByTargetId.get(`${p.erpTargetType}:${p.erpTargetId}`);
+      const tafsiliId = cand?.samanTafsiliId || p.erpAccountId || p.erpTargetId;
+      const samanCode = cand?.samanTafsiliCode || p.erpAccountId || '';
+      const scopedMap = findScopedMapping(instId, tafsiliId, samanCode);
+
+      const mappedItemId =
+        p.erpTargetType === 'item'
+          ? p.erpTargetId
+          : p.linkedItemId || (scopedMap ? String(scopedMap.erp_target_id) : null);
+      const erpItem = mappedItemId ? erpItemById.get(mappedItemId) : undefined;
+      const parentItem =
+        erpItem && erpItem.parentItemId ? erpItemById.get(String(erpItem.parentItemId)) : undefined;
+
+      const samanQty = Math.max(0, Number(p.quantity || 0));
+      const samanTotalAmountRial = roundRial(p.amountRial || 0);
+      const samanUnitPriceRial =
+        roundRial(p.proposedPriceRial || 0) ||
+        (samanQty > 0 ? Math.round(samanTotalAmountRial / samanQty) : 0);
+
+      const conversionFactor = Math.max(0.0001, Number(scopedMap?.conversion_factor || 1));
+      const convertedErpQty = Number((samanQty * conversionFactor).toFixed(4));
+      const convertedErpUnitCostRial =
+        convertedErpQty > 0.0001 ? Math.round(samanTotalAmountRial / convertedErpQty) : 0;
+
+      const imp = importedByKey.get(sourceKey);
+
+      draftRows.push({
+        stagingId: null,
+        sourceKey,
+        installationId: instId,
+        branchId,
+        periodId,
+        sanadCode: p.sanadCode,
+        radifSerial: p.radifSerial,
+        purchaseDateJalali: String(p.jalaliDate || ''),
+        samanTafsiliId: tafsiliId,
+        samanCode,
+        samanName: cand?.samanTafsiliName || p.erpTargetName || '',
+        samanUnit: String(p.unitRaw || scopedMap?.saman_unit || 'واحد سامان'),
+        samanQty,
+        samanUnitPriceRial,
+        samanTotalAmountRial,
+        supplierSamanCode: p.counterpartyCode || null,
+        supplierName: p.counterpartyTitle || null,
+        mappedErpItemId: mappedItemId,
+        mappedErpItemName: erpItem?.name || p.erpTargetName || null,
+        mappedErpItemUnit: erpItem?.unit || null,
+        mappedParentItemId: erpItem?.parentItemId || null,
+        mappedParentItemName: parentItem?.name || null,
+        conversionFactor,
+        convertedErpQty,
+        convertedErpUnitCostRial,
+        alreadyImported: Boolean(imp),
+        importedPurchaseDocNo: imp?.docNo || null,
+        importedPurchaseId: imp?.id || null,
+      });
+    }
+  } catch {
+    // Non-fatal fallback
+  }
+
+  return draftRows.sort((a, b) => {
+    const da = normalizeJalaliSortKey(a.purchaseDateJalali);
+    const db = normalizeJalaliSortKey(b.purchaseDateJalali);
+    if (da !== db) return db.localeCompare(da);
+    const sa = Number(a.sanadCode);
+    const sb = Number(b.sanadCode);
+    if (Number.isFinite(sa) && Number.isFinite(sb) && sa !== sb) return sb - sa;
+    return b.sanadCode.localeCompare(a.sanadCode);
   });
 }
 

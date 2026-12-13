@@ -1038,6 +1038,7 @@ export async function updateSepidarAgentAdmin(params: {
   syncEndDate?: string | null;
   resetDocumentCheckpoints?: boolean;
   resetPartyCheckpoint?: boolean;
+  resetAllCheckpoints?: boolean;
   mappedStocks?: SepidarAgentStockMapping[];
   mappedCashes?: SepidarAgentCashMapping[];
   requestManualSync?: boolean;
@@ -1151,7 +1152,12 @@ export async function updateSepidarAgentAdmin(params: {
       nextSyncStartDate,
       params.mappedStocks ? JSON.stringify(params.mappedStocks) : null,
       params.mappedCashes ? JSON.stringify(params.mappedCashes) : null,
-      Boolean(params.requestManualSync || params.resetDocumentCheckpoints || params.resetPartyCheckpoint),
+      Boolean(
+        params.requestManualSync ||
+          params.resetDocumentCheckpoints ||
+          params.resetPartyCheckpoint ||
+          params.resetAllCheckpoints
+      ),
       nextBackfill !== undefined,
       nextBackfill === null ? null : JSON.stringify(nextBackfill),
       nextAutoUpdateEnabled,
@@ -1160,23 +1166,33 @@ export async function updateSepidarAgentAdmin(params: {
     ]
   );
 
-  // If user requested resetting document checkpoints to re-sync from the chosen start date
-  if (params.resetDocumentCheckpoints) {
+  // If user requested full re-read of data according to configured date range (resets all checkpoints)
+  if (params.resetAllCheckpoints) {
     const branchPool = await getBranchSepidarPool(nextBranchId);
     await branchPool.query(
       `DELETE FROM sepidar_sync_checkpoints
-       WHERE agent_id = $1 AND branch_id = $2 AND entity_type = ANY($3::text[])`,
-      [params.agentId, nextBranchId, SEPIDAR_DOCUMENT_ENTITY_TYPES]
-    );
-  }
-  // If user requested full customer (POS.Party) resync from the very beginning
-  if (params.resetPartyCheckpoint) {
-    const branchPool = await getBranchSepidarPool(nextBranchId);
-    await branchPool.query(
-      `DELETE FROM sepidar_sync_checkpoints
-       WHERE agent_id = $1 AND branch_id = $2 AND entity_type = 'party'`,
+       WHERE agent_id = $1 AND branch_id = $2`,
       [params.agentId, nextBranchId]
     );
+  } else {
+    // If user requested resetting document checkpoints to re-sync from the chosen start date
+    if (params.resetDocumentCheckpoints) {
+      const branchPool = await getBranchSepidarPool(nextBranchId);
+      await branchPool.query(
+        `DELETE FROM sepidar_sync_checkpoints
+         WHERE agent_id = $1 AND branch_id = $2 AND entity_type = ANY($3::text[])`,
+        [params.agentId, nextBranchId, SEPIDAR_DOCUMENT_ENTITY_TYPES]
+      );
+    }
+    // If user requested full customer (POS.Party) resync from the very beginning
+    if (params.resetPartyCheckpoint) {
+      const branchPool = await getBranchSepidarPool(nextBranchId);
+      await branchPool.query(
+        `DELETE FROM sepidar_sync_checkpoints
+         WHERE agent_id = $1 AND branch_id = $2 AND entity_type = 'party'`,
+        [params.agentId, nextBranchId]
+      );
+    }
   }
 
   const branch = await resolveBranchRecord(nextBranchId);
@@ -1188,6 +1204,8 @@ export async function updateSepidarAgentAdmin(params: {
     action:
       params.branchId && params.branchId !== existing.branch_id
         ? 'agent_branch_changed'
+        : params.resetAllCheckpoints
+        ? 'agent_resync_range_requested'
         : params.requestSelfUpdate
         ? 'agent_self_update_requested'
         : params.autoUpdateEnabled !== undefined
@@ -1208,7 +1226,9 @@ export async function updateSepidarAgentAdmin(params: {
       nextSyncStartDate,
       previousSyncEndDate: existing.sync_end_date || null,
       nextSyncEndDate,
+      resetAllCheckpoints: Boolean(params.resetAllCheckpoints),
       resetDocumentCheckpoints: Boolean(params.resetDocumentCheckpoints),
+      resetPartyCheckpoint: Boolean(params.resetPartyCheckpoint),
       status: nextStatus,
       syncIntervalSec: nextInterval,
       autoUpdateEnabled: nextAutoUpdateEnabled,
@@ -4004,6 +4024,17 @@ export async function listSepidarStagingRecords(params: {
   const limit = Math.max(1, Math.min(500, Number(params.limit || 100)));
   const offset = Math.max(0, Number(params.offset || 0));
 
+  const isDocumentQuery =
+    params.entityGroup === 'document' ||
+    Boolean(params.entityType && (SEPIDAR_DOCUMENT_ENTITY_TYPES as string[]).includes(params.entityType)) ||
+    Boolean(
+      params.entityTypes &&
+        params.entityTypes.some((t) => (SEPIDAR_DOCUMENT_ENTITY_TYPES as string[]).includes(t))
+    );
+  const orderByClause = isDocumentQuery
+    ? `COALESCE(NULLIF(LEFT(COALESCE(doc_date, ''), 10), ''), TO_CHAR(updated_at AT TIME ZONE 'Asia/Tehran', 'YYYY-MM-DD')) DESC, COALESCE(doc_date, '') DESC, CASE WHEN source_id ~ '^\\d+$' THEN source_id::bigint ELSE 0 END DESC, source_id DESC, id DESC`
+    : `updated_at DESC, source_id DESC, id DESC`;
+
   const [countRes, mismatchCountRes, rowsRes] = await Promise.all([
     pool.query(`SELECT COUNT(*)::int AS total FROM sepidar_staging_records WHERE ${whereSql}`, values),
     pool.query(
@@ -4011,7 +4042,7 @@ export async function listSepidarStagingRecords(params: {
       values
     ),
     pool.query(
-      `SELECT * FROM sepidar_staging_records WHERE ${whereSql} ORDER BY updated_at DESC, source_id DESC, id DESC LIMIT $${idx} OFFSET $${idx + 1}`,
+      `SELECT * FROM sepidar_staging_records WHERE ${whereSql} ORDER BY ${orderByClause} LIMIT $${idx} OFFSET $${idx + 1}`,
       [...values, limit, offset]
     ),
   ]);
@@ -4540,7 +4571,7 @@ export async function listSepidarTransferHistory(
     runPaginatedQuery({
       table: 'sepidar_imported_documents',
       dateExpr: `COALESCE(NULLIF(LEFT(COALESCE(doc_date, ''), 10), ''), TO_CHAR(approved_at AT TIME ZONE 'Asia/Tehran', 'YYYY-MM-DD'))`,
-      orderCol: 'approved_at',
+      orderCol: `COALESCE(NULLIF(LEFT(COALESCE(doc_date, ''), 10), ''), TO_CHAR(approved_at AT TIME ZONE 'Asia/Tehran', 'YYYY-MM-DD')) DESC, COALESCE(doc_date, '') DESC, approved_at`,
       limit: pagination?.docsLimit,
       offset: pagination?.docsOffset,
       searchCols: ['doc_number', 'source_id', 'jalali_date', 'doc_date', 'doc_type', 'approved_by', 'transfer_batch_id'],
@@ -4600,6 +4631,70 @@ export async function listSepidarTransferHistory(
     })),
     auditLogsTotal: auditRes.total,
     auditLogs: auditRes.rows.map((r) => ({
+      id: Number(r.id),
+      branchId: String(r.branch_id),
+      agentId: r.agent_id ? String(r.agent_id) : null,
+      actorUserId: r.actor_user_id ? String(r.actor_user_id) : null,
+      actorUsername: String(r.actor_username || ''),
+      action: String(r.action || ''),
+      entityType: r.entity_type ? String(r.entity_type) : null,
+      targetId: r.target_id ? String(r.target_id) : null,
+      details: r.details_json && typeof r.details_json === 'object' ? r.details_json : {},
+      ipAddress: r.ip_address ? String(r.ip_address) : null,
+      createdAt: r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at || ''),
+    })),
+  };
+}
+
+export async function listSepidarOperationHistory(
+  branchId: string,
+  options?: {
+    dateFilter?: { jalaliDate?: string; dateFrom?: string; dateTo?: string };
+    search?: string;
+    limit?: number;
+    offset?: number;
+  }
+): Promise<{ logs: SepidarAuditLogItem[]; total: number }> {
+  const pool = await getBranchSepidarPool(branchId);
+  const bounds = resolveDateFilterBounds(options?.dateFilter);
+  const conds = ['branch_id = $1'];
+  const vals: unknown[] = [branchId];
+  let idx = 2;
+
+  const dateExpr = `TO_CHAR(created_at AT TIME ZONE 'Asia/Tehran', 'YYYY-MM-DD')`;
+  if (bounds.fromIso) {
+    conds.push(`${dateExpr} >= $${idx++}`);
+    vals.push(bounds.fromIso);
+  }
+  if (bounds.toIso) {
+    conds.push(`${dateExpr} <= $${idx++}`);
+    vals.push(bounds.toIso);
+  }
+  const rawSearch = options?.search?.trim() || '';
+  if (rawSearch) {
+    const q = `%${normalizeSepidarSearchText(rawSearch) || rawSearch}%`;
+    conds.push(
+      `(COALESCE(action, '') ILIKE $${idx} OR COALESCE(actor_username, '') ILIKE $${idx} OR COALESCE(target_id, '') ILIKE $${idx} OR COALESCE(entity_type, '') ILIKE $${idx} OR COALESCE(agent_id, '') ILIKE $${idx} OR COALESCE(details_json::text, '') ILIKE $${idx})`
+    );
+    vals.push(q);
+    idx++;
+  }
+
+  const whereSql = conds.join(' AND ');
+  const limit = Math.max(1, Math.min(500, Number(options?.limit || 50)));
+  const offset = Math.max(0, Number(options?.offset || 0));
+
+  const [countRes, rowsRes] = await Promise.all([
+    pool.query(`SELECT COUNT(*)::int AS total FROM sepidar_audit_logs WHERE ${whereSql}`, vals),
+    pool.query(
+      `SELECT * FROM sepidar_audit_logs WHERE ${whereSql} ORDER BY created_at DESC, id DESC LIMIT $${idx} OFFSET $${idx + 1}`,
+      [...vals, limit, offset]
+    ),
+  ]);
+
+  return {
+    total: Number(countRes.rows[0]?.total || 0),
+    logs: rowsRes.rows.map((r) => ({
       id: Number(r.id),
       branchId: String(r.branch_id),
       agentId: r.agent_id ? String(r.agent_id) : null,

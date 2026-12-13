@@ -1367,12 +1367,16 @@ select.mobile-compact-select {
 }
 
 @media print {
-  /* 1. When settlement sheet is being printed, completely hide the entire application (#root) and all sibling elements */
+  /* 1. When settlement or personnel contract sheet is being printed, completely hide the entire application (#root) and all sibling elements */
   body.settlement-print-active > #root,
   body:has(#settlement-print-portal) > #root,
   body:has(#printable-settlement-form) > #root,
   body.settlement-print-active > *:not(#settlement-print-portal),
-  body:has(#settlement-print-portal) > *:not(#settlement-print-portal) {
+  body:has(#settlement-print-portal) > *:not(#settlement-print-portal),
+  body.contract-print-active > #root,
+  body:has(#contract-print-portal) > #root,
+  body.contract-print-active > *:not(#contract-print-portal),
+  body:has(#contract-print-portal) > *:not(#contract-print-portal) {
     display: none !important;
     visibility: hidden !important;
   }
@@ -1426,6 +1430,162 @@ select.mobile-compact-select {
   #settlement-print-portal button,
   #settlement-print-portal .print\:hidden {
     display: none !important;
+  }
+
+  /* 3B. The isolated personnel contract portal container (multi-page A4) */
+  #contract-print-portal {
+    page: contract-a4;
+    display: block !important;
+    position: static !important;
+    inset: auto !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    height: auto !important;
+    max-height: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+    background-color: #ffffff !important;
+    color: #000000 !important;
+    overflow: visible !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+
+  #contract-print-portal > div {
+    display: block !important;
+    position: static !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    height: auto !important;
+    max-height: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+    border: none !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+    overflow: visible !important;
+  }
+
+  #contract-print-portal,
+  #contract-print-portal * {
+    transform: none !important;
+    animation: none !important;
+    transition: none !important;
+  }
+
+  #contract-print-portal .print-hidden-element,
+  #contract-print-portal .print\:hidden,
+  #contract-print-portal button {
+    display: none !important;
+    visibility: hidden !important;
+  }
+
+  #contract-print-portal #contract-document {
+    display: block !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    height: auto !important;
+    max-height: none !important;
+    overflow: visible !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: none !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
+    outline: none !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+    font-size: 9.5pt !important;
+    line-height: 1.75 !important;
+    direction: rtl !important;
+    text-align: right !important;
+  }
+
+  #contract-print-portal #contract-document p,
+  #contract-print-portal #contract-document span,
+  #contract-print-portal #contract-document div,
+  #contract-print-portal #contract-document td,
+  #contract-print-portal #contract-document th,
+  #contract-print-portal #contract-document strong,
+  #contract-print-portal #contract-document h1,
+  #contract-print-portal #contract-document h2,
+  #contract-print-portal #contract-document h3,
+  #contract-print-portal #contract-document h4 {
+    color: #000000 !important;
+    box-shadow: none !important;
+    text-shadow: none !important;
+  }
+
+  #contract-print-portal #contract-document .contract-letterhead {
+    display: grid !important;
+    grid-template-columns: 1fr 1.25fr 1fr !important;
+    align-items: center !important;
+    gap: 10px !important;
+    border: 1.5px solid #1e293b !important;
+    background-color: #f8fafc !important;
+    padding: 10px 12px !important;
+    border-radius: 6px !important;
+    margin-bottom: 14px !important;
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+
+  #contract-print-portal #contract-document .contract-section-title {
+    color: #000000 !important;
+    border-right: 3px solid #0f172a !important;
+    padding-right: 7px !important;
+    font-size: 10pt !important;
+    font-weight: 800 !important;
+    break-after: avoid !important;
+    page-break-after: avoid !important;
+  }
+
+  #contract-print-portal #contract-document .contract-box {
+    background-color: #ffffff !important;
+    border: 1px solid #475569 !important;
+    border-radius: 6px !important;
+    padding: 10px 12px !important;
+  }
+
+  #contract-print-portal #contract-document table {
+    width: 100% !important;
+    border-collapse: collapse !important;
+    border: 1px solid #334155 !important;
+    font-size: 9pt !important;
+  }
+
+  #contract-print-portal #contract-document tr {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+    border-color: #64748b !important;
+  }
+
+  #contract-print-portal #contract-document td,
+  #contract-print-portal #contract-document th {
+    border-bottom: 1px solid #cbd5e1 !important;
+    padding: 5px 8px !important;
+  }
+
+  #contract-print-portal #contract-document tr.contract-summary-row {
+    background-color: #f1f5f9 !important;
+    border-top: 1.5px solid #0f172a !important;
+  }
+
+  #contract-print-portal #contract-document .contract-clause {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+
+  #contract-print-portal #contract-document .contract-signature-block {
+    display: grid !important;
+    grid-template-columns: 1fr 1fr !important;
+    gap: 28px !important;
+    margin-top: 28px !important;
+    padding-top: 16px !important;
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
   }
 
   /* 4. High-fidelity A4 printable sheet */
@@ -1539,5 +1699,9 @@ select.mobile-compact-select {
     size: A4 portrait;
     margin: 6mm 4mm 8mm 4mm;
   }
-}
 
+  @page contract-a4 {
+    size: A4 portrait;
+    margin: 12mm 14mm;
+  }
+}

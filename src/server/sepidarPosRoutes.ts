@@ -45,6 +45,7 @@ import {
   listErpLinkCandidates,
   listSepidarCustomers,
   listSepidarErrors,
+  listSepidarOperationHistory,
   listSepidarStagingRecords,
   listSepidarStatusMappings,
   listSepidarSyncRuns,
@@ -701,6 +702,7 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
               : undefined,
           resetDocumentCheckpoints: Boolean(body.resetDocumentCheckpoints),
           resetPartyCheckpoint: Boolean(body.resetPartyCheckpoint),
+          resetAllCheckpoints: Boolean(body.resetAllCheckpoints),
           mappedStocks: Array.isArray(body.mappedStocks) ? body.mappedStocks : undefined,
           mappedCashes: Array.isArray(body.mappedCashes) ? body.mappedCashes : undefined,
           requestManualSync: Boolean(body.requestManualSync),
@@ -1235,6 +1237,35 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
         res.json({ ok: true, ...data });
       } catch (err: any) {
         res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت سابقه انتقال‌ها و ممیزی' });
+      }
+    }
+  );
+
+  // 15b) Operations history (Sepidar audit & sync events, matching Saman logs tab)
+  app.get(
+    '/api/sepidar/operation-history',
+    requirePostgresForSepidar,
+    requireAuth,
+    requireBranchAccess,
+    requireSepidarUiPermission(),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = req.branchId || extractBranchId(req) || DEFAULT_BRANCH_ID;
+        const jalaliDate = typeof req.query.jalaliDate === 'string' ? req.query.jalaliDate.trim() : undefined;
+        const dateFrom = typeof req.query.dateFrom === 'string' ? req.query.dateFrom.trim() : undefined;
+        const dateTo = typeof req.query.dateTo === 'string' ? req.query.dateTo.trim() : undefined;
+        const search = typeof req.query.search === 'string' ? req.query.search.trim() : undefined;
+        const limit = req.query.limit ? Number(req.query.limit) : 50;
+        const offset = req.query.offset ? Number(req.query.offset) : 0;
+        const data = await listSepidarOperationHistory(branchId, {
+          dateFilter: { jalaliDate, dateFrom, dateTo },
+          search,
+          limit,
+          offset,
+        });
+        res.json({ ok: true, ...data });
+      } catch (err: any) {
+        res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت تاریخچه عملیات سپیدار' });
       }
     }
   );

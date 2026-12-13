@@ -29,6 +29,7 @@ import {
   approveSamanLedgerPricesApi,
   fetchSamanLedgerPriceWorkspace,
   fetchSamanPriceHistory,
+  rematchSamanLedgerMappingsApi,
   saveSamanEntityMappingApi,
 } from '../../services/samanService';
 import type {
@@ -72,6 +73,7 @@ export const SamanPricingPanel: React.FC<SamanPricingPanelProps> = ({
   const [matchSearch, setMatchSearch] = useState('');
   const [draftSelection, setDraftSelection] = useState<Record<string, string>>({});
   const [savingCandidateKey, setSavingCandidateKey] = useState<string | null>(null);
+  const [rematching, setRematching] = useState(false);
 
   // Proposals state
   const [showAlreadyApproved, setShowAlreadyApproved] = useState(false);
@@ -163,6 +165,30 @@ export const SamanPricingPanel: React.FC<SamanPricingPanelProps> = ({
   useEffect(() => {
     void loadData();
   }, [loadData]);
+
+  const handleRematch = async () => {
+    setRematching(true);
+    try {
+      const res = await rematchSamanLedgerMappingsApi(
+        { periodId: activePeriodId, includeAllPeriods },
+        activeBranchId
+      );
+      feedback.success(
+        `تطبیق مجدد انجام شد: ${toPersianDigits(String(res.matchedCandidates))} از ${toPersianDigits(
+          String(res.totalCandidates)
+        )} کالا تطبیق یافت${
+          res.newlyPersistedCount > 0
+            ? ` (${toPersianDigits(String(res.newlyPersistedCount))} تطبیق جدید ثبت شد)`
+            : ''
+        }.`
+      );
+      await loadData();
+    } catch (err: any) {
+      feedback.error(err?.message || 'خطا در اجرای تطبیق مجدد کالاها.');
+    } finally {
+      setRematching(false);
+    }
+  };
 
   const handleSaveCandidateMapping = async (cand: SamanLedgerMatchCandidate) => {
     const key = `${cand.samanKind}:${cand.samanTafsiliId}`;
@@ -425,7 +451,16 @@ export const SamanPricingPanel: React.FC<SamanPricingPanelProps> = ({
               همه دوره‌ها
             </button>
           </div>
-          <ErpButton variant="secondary" size="sm" onClick={() => void loadData()} disabled={loading}>
+          <ErpButton
+            variant="primary"
+            size="sm"
+            onClick={() => void handleRematch()}
+            disabled={rematching || loading}
+          >
+            <Link2 className={`w-3.5 h-3.5 ${rematching ? 'animate-spin' : ''}`} />
+            {rematching ? 'در حال تطبیق مجدد...' : 'تطبیق مجدد'}
+          </ErpButton>
+          <ErpButton variant="secondary" size="sm" onClick={() => void loadData()} disabled={loading || rematching}>
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
             بروزرسانی
           </ErpButton>
@@ -477,15 +512,26 @@ export const SamanPricingPanel: React.FC<SamanPricingPanelProps> = ({
                 </button>
               ))}
             </div>
-            <div className="relative w-full sm:w-72">
-              <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <input
-                type="text"
-                value={matchSearch}
-                onChange={(e) => setMatchSearch(e.target.value)}
-                placeholder="جستجو در نام یا کد کالا..."
-                className="w-full pr-9 pl-3 py-1.5 text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
-              />
+            <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+              <div className="relative flex-1 sm:w-72">
+                <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={matchSearch}
+                  onChange={(e) => setMatchSearch(e.target.value)}
+                  placeholder="جستجو در نام یا کد کالا..."
+                  className="w-full pr-9 pl-3 py-1.5 text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
+                />
+              </div>
+              <ErpButton
+                variant="primary"
+                size="sm"
+                onClick={() => void handleRematch()}
+                disabled={rematching || loading}
+              >
+                <Link2 className={`w-3.5 h-3.5 ${rematching ? 'animate-spin' : ''}`} />
+                تطبیق مجدد با ERP
+              </ErpButton>
             </div>
           </div>
 

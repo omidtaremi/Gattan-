@@ -204,6 +204,7 @@ export async function updateSepidarAgentApi(
     syncEndDate?: string | null;
     resetDocumentCheckpoints?: boolean;
     resetPartyCheckpoint?: boolean;
+    resetAllCheckpoints?: boolean;
     mappedStocks?: SepidarAgentStockMapping[];
     mappedCashes?: SepidarAgentCashMapping[];
     requestManualSync?: boolean;
@@ -509,6 +510,22 @@ export async function fetchSepidarTransferHistory(
   if (pagination?.search?.trim()) q.set('search', pagination.search.trim());
   const qs = q.toString();
   return sepidarFetch(`/api/sepidar/transfer-history${qs ? `?${qs}` : ''}`, { branchId });
+}
+
+export async function fetchSepidarOperationHistory(
+  branchId?: string,
+  dateFilter?: SepidarDateFilterParams,
+  options?: { limit?: number; offset?: number; search?: string }
+): Promise<{ ok: true; logs: SepidarAuditLogItem[]; total: number }> {
+  const q = new URLSearchParams();
+  if (dateFilter?.jalaliDate) q.set('jalaliDate', dateFilter.jalaliDate);
+  if (dateFilter?.dateFrom) q.set('dateFrom', dateFilter.dateFrom);
+  if (dateFilter?.dateTo) q.set('dateTo', dateFilter.dateTo);
+  if (typeof options?.limit === 'number') q.set('limit', String(options.limit));
+  if (typeof options?.offset === 'number') q.set('offset', String(options.offset));
+  if (options?.search?.trim()) q.set('search', options.search.trim());
+  const qs = q.toString();
+  return sepidarFetch(`/api/sepidar/operation-history${qs ? `?${qs}` : ''}`, { branchId });
 }
 
 export async function fetchSepidarDailyDashboard(params: {

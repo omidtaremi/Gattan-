@@ -9748,6 +9748,25 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
   const [contractModalEmployee, setContractModalEmployee] = useState<Personnel | null>(null);
   const [contractModalContractData, setContractModalContractData] = useState<any | null>(null);
   const [isContractEditable, setIsContractEditable] = useState<boolean>(false);
+  const [contractPrintError, setContractPrintError] = useState<string>('');
+
+  const closeContractModal = () => {
+    setContractModalEmployee(null);
+    setContractModalContractData(null);
+    setIsContractEditable(false);
+    setContractPrintError('');
+  };
+
+  useEffect(() => {
+    if (contractModalEmployee) {
+      document.body.classList.add('contract-print-active');
+    } else {
+      document.body.classList.remove('contract-print-active');
+    }
+    return () => {
+      document.body.classList.remove('contract-print-active');
+    };
+  }, [contractModalEmployee]);
 
   // States for personnel evaluation, time corrections, and batch contracts
   const [selectedEvalEmpCode, setSelectedEvalEmpCode] = useState<string>('');
@@ -12605,6 +12624,8 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
       contractDurationMonths: Number(contractDurationMonths) || undefined,
       contractBaseSalary: contractBaseSalary ? parseNumber(contractBaseSalary) : undefined
     };
+    setContractModalContractData(null);
+    setContractPrintError('');
     setContractModalEmployee(draftEmp);
   };
 
@@ -15296,7 +15317,20 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                                     </button>
                                     <button
                                       type="button"
-                                      onClick={() => setContractModalEmployee(emp)}
+                                      onClick={() => {
+                                        const empContracts = (db.personnelContracts || []).filter(
+                                          (c) =>
+                                            c.employeeCode === emp.employeeCode &&
+                                            (!c.periodId || c.periodId === activePeriodId)
+                                        );
+                                        const preferredContract =
+                                          empContracts.find((c) => c.isActive !== false) ||
+                                          empContracts[empContracts.length - 1] ||
+                                          null;
+                                        setContractModalContractData(preferredContract);
+                                        setContractPrintError('');
+                                        setContractModalEmployee(emp);
+                                      }}
                                       className="p-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg transition-all cursor-pointer"
                                       title="چاپ قرارداد پرسنلی"
                                     >
@@ -24408,7 +24442,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
         </div>
       )}
 
-      {contractModalEmployee && (() => {
+      {contractModalEmployee && typeof document !== 'undefined' && createPortal((() => {
         const displayRole = contractModalEmployee.role || contractModalContractData?.role || 'کارگر خط تولید';
         const displayStartDate = contractModalContractData?.contractStartDate || contractModalEmployee.contractStartDate || contractModalEmployee.entryDate || '....................';
         const displayEndDate = contractModalContractData?.contractEndDate || contractModalEmployee.contractEndDate || '....................';
@@ -24669,22 +24703,26 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
           : Math.max(0, totalPayableWithAccruals - calWorkerPremium - calSupplementaryPremium - calTax30);
 
         return (
-          <div className="fixed inset-0 z-[200] flex items-start justify-center bg-slate-950/80 backdrop-blur-md p-3 sm:p-4 font-sans text-right printable-contract-modal-overlay overflow-y-auto" dir="rtl">
+          <div
+            id="contract-print-portal"
+            className="fixed inset-0 z-[200] flex items-start justify-center bg-slate-950/85 backdrop-blur-md p-3 sm:p-4 font-sans text-right printable-contract-modal-overlay overflow-y-auto print:static print:inset-auto print:block print:bg-white print:p-0 print:overflow-visible"
+            dir="rtl"
+          >
             <style>{`
               /* Screen-specific high contrast styling to force all texts inside the white contract sheet to be dark */
               #contract-document {
                 background-color: #ffffff !important;
                 color: #0f172a !important;
               }
-              #contract-document p, 
-              #contract-document span, 
-              #contract-document div, 
-              #contract-document table, 
-              #contract-document td, 
-              #contract-document th, 
-              #contract-document strong, 
+              #contract-document p,
+              #contract-document span,
+              #contract-document div,
+              #contract-document table,
+              #contract-document td,
+              #contract-document th,
+              #contract-document strong,
               #contract-document h1,
-              #contract-document h2, 
+              #contract-document h2,
               #contract-document h3,
               #contract-document h4 {
                 color: #0f172a !important;
@@ -24696,7 +24734,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
               #contract-document h2 {
                 color: #000000 !important;
               }
-              #contract-document .text-[#e11d48] {
+              #contract-document .contract-section-title {
                 color: #be123c !important;
               }
               #contract-document .text-rose-700 {
@@ -24716,97 +24754,12 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
               #contract-document table tr {
                 border-color: #cbd5e1 !important;
               }
-
-              @media print {
-                html, body {
-                  background-color: white !important;
-                  color: black !important;
-                  height: auto !important;
-                  overflow: visible !important;
-                }
-                header, nav, aside, footer, .no-print {
-                  display: none !important;
-                }
-                #root, #root > div, main, section {
-                  background: transparent !important;
-                  background-color: transparent !important;
-                  border: none !important;
-                  box-shadow: none !important;
-                  padding: 0 !important;
-                  margin: 0 !important;
-                  width: 100% !important;
-                  height: auto !important;
-                  overflow: visible !important;
-                  display: block !important;
-                }
-                .payroll-management-root-wrapper > *:not(.printable-contract-modal-overlay) {
-                  display: none !important;
-                }
-                .printable-contract-modal-overlay {
-                  position: absolute !important;
-                  left: 0 !important;
-                  top: 0 !important;
-                  width: 100% !important;
-                  height: auto !important;
-                  background: white !important;
-                  color: black !important;
-                  padding: 0 !important;
-                  margin: 0 !important;
-                  box-shadow: none !important;
-                  border: none !important;
-                  overflow: visible !important;
-                  display: block !important;
-                  visibility: visible !important;
-                  z-index: 1000000 !important;
-                }
-                .printable-contract-modal-overlay > div {
-                  background: transparent !important;
-                  border: none !important;
-                  padding: 0 !important;
-                  margin: 0 !important;
-                  max-width: 100% !important;
-                  box-shadow: none !important;
-                }
-                .printable-contract-page {
-                  width: 100% !important;
-                  max-width: 100% !important;
-                  border: none !important;
-                  padding: 1.2cm !important;
-                  margin: 0 !important;
-                  color: black !important;
-                  background: white !important;
-                  box-shadow: none !important;
-                  font-size: 11pt !important;
-                  line-height: 1.8 !important;
-                }
-                /* Print specific overrides to completely remove grey backgrounds and force clean high-contrast black printing */
-                .printable-contract-page * {
-                  background-color: transparent !important;
-                  background: transparent !important;
-                  color: black !important;
-                  box-shadow: none !important;
-                  text-shadow: none !important;
-                }
-                .printable-contract-page table, 
-                .printable-contract-page tr, 
-                .printable-contract-page td,
-                .printable-contract-page th {
-                  border-color: #475569 !important; /* Solid dark text borders */
-                }
-                .no-split {
-                  page-break-inside: avoid;
-                }
-                .print-hidden-element {
-                  display: none !important;
-                  visibility: hidden !important;
-                }
-              }
             `}</style>
 
-          <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 sm:p-8 max-w-4xl w-full shadow-2xl animate-scaleIn my-8 max-h-[90vh] flex flex-col">
+          <div className="bg-slate-900 border border-slate-800 rounded-3xl p-5 sm:p-7 max-w-4xl w-full shadow-2xl my-4 sm:my-6 max-h-[92vh] flex flex-col print:block print:max-h-none print:max-w-full print:p-0 print:m-0 print:border-0 print:rounded-none print:shadow-none print:bg-white">
             
             {/* Modal Header */}
-            <div className="flex items-center justify-between border-b border-slate-800 pb-4 mb-4 print-hidden-element">
+            <div className="flex items-center justify-between border-b border-slate-800 pb-4 mb-4 print-hidden-element print:hidden">
               <div className="flex items-center gap-2">
                 <FileText className="h-5 w-5 text-rose-500" />
                 <div>
@@ -24816,7 +24769,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
               </div>
               <button
                 type="button"
-                onClick={() => setContractModalEmployee(null)}
+                onClick={closeContractModal}
                 className="text-slate-400 hover:text-white p-1 rounded-xl bg-slate-850 hover:bg-slate-800 border border-slate-800 cursor-pointer transition-all"
               >
                 <X className="h-4 w-4" />
@@ -24824,20 +24777,30 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
             </div>
 
             {/* Print & Action Buttons Bar */}
-            <div className="flex flex-wrap items-center justify-between gap-3 mb-4 bg-slate-950/65 p-3.5 rounded-2xl border border-slate-850 print-hidden-element">
+            <div className="flex flex-wrap items-center justify-between gap-3 mb-4 bg-slate-950/65 p-3.5 rounded-2xl border border-slate-850 print-hidden-element print:hidden">
               <div className="flex flex-wrap gap-2.5 items-center">
                 <button
                   type="button"
                   onClick={() => {
-                    try {
-                      window.print();
-                    } catch (err: any) {
-                      console.error("Print blocked in iframe context", err);
-                      alert(
-                        "توجه: سیستم امنیتی مرورگر شما از فراخوانی ابزار چاپگر در نمای داخل فریم (iFrame) جلوگیری به عمل آورد.\n\n" +
-                        "راه حل حل ساده:\n" +
-                        "کافیست در نوار بالای همین صفحه، بر روی دکمه «نمایش در تب جدید» (Open in new tab) کلیک کنید تا برنامه به صورت کامل و مستقیم باز شود و بدون محدودیت بتوانید قرارداد را با دکمه چاپ چاپ کنید."
-                      );
+                    setContractPrintError('');
+                    if (document.activeElement instanceof HTMLElement) {
+                      document.activeElement.blur();
+                    }
+                    const triggerPrint = () => {
+                      try {
+                        window.print();
+                      } catch (err: any) {
+                        console.error('Print blocked in iframe context', err);
+                        setContractPrintError(
+                          'مرورگر در نمای فریم (iFrame) اجازه چاپ مستقیم نداد. لطفاً برنامه را در تب جدید باز کرده و مجدداً روی دکمه چاپ کلیک کنید.'
+                        );
+                      }
+                    };
+                    if (isContractEditable) {
+                      setIsContractEditable(false);
+                      requestAnimationFrame(() => requestAnimationFrame(triggerPrint));
+                    } else {
+                      requestAnimationFrame(triggerPrint);
                     }
                   }}
                   className="bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black px-5 py-2.5 rounded-xl transition-all shadow-md shadow-emerald-600/10 flex items-center gap-1.5 cursor-pointer"
@@ -24870,7 +24833,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
 
                 <button
                   type="button"
-                  onClick={() => setContractModalEmployee(null)}
+                  onClick={closeContractModal}
                   className="bg-slate-800 hover:bg-slate-755 text-slate-350 text-xs font-bold px-4 py-2.5 rounded-xl transition-all border border-slate-700 cursor-pointer"
                 >
                   انصراف و خروج
@@ -24879,21 +24842,26 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
 
               {isContractEditable && (
                 <div className="text-[10px] text-amber-500 font-extrabold flex items-center gap-1.5 animate-pulse">
-                  <span>⚠️ ویرایشگر مستقیم فعال است؛ کلیک کنید و بنویسید!</span>
+                  <span>ویرایشگر مستقیم فعال است؛ کلیک کنید و بنویسید!</span>
+                </div>
+              )}
+              {contractPrintError && (
+                <div className="w-full text-[11px] text-rose-300 bg-rose-950/60 border border-rose-500/40 rounded-xl px-3 py-2 font-bold">
+                  {contractPrintError}
                 </div>
               )}
             </div>
 
             {/* Scrollable Printable Document Container */}
             <div 
-              className={`flex-grow overflow-y-auto bg-white text-slate-950 rounded-2xl border ${isContractEditable ? 'border-dashed border-rose-500 ring-4 ring-rose-500/10' : 'border-slate-200'} p-8 font-sans leading-relaxed text-xs shadow-inner printable-contract-page animate-fadeIn`} 
+              className={`flex-grow overflow-y-auto bg-white text-slate-950 rounded-2xl border ${isContractEditable ? 'border-dashed border-rose-500 ring-4 ring-rose-500/10' : 'border-slate-200'} p-8 font-sans leading-relaxed text-xs shadow-inner printable-contract-page print:overflow-visible print:border-0 print:rounded-none print:shadow-none print:p-0`} 
               id="contract-document"
               contentEditable={isContractEditable}
               suppressContentEditableWarning={true}
             >
               
               {/* official Letterhead Header Table (Top-right and Top-left meta details) */}
-              <div className="border border-slate-400 p-4 rounded-xl mb-6 bg-slate-50/50 flex flex-col sm:flex-row justify-between items-center gap-4 text-[10px] font-bold text-slate-700">
+              <div className="contract-letterhead border border-slate-400 p-4 rounded-xl mb-6 bg-slate-50/50 grid grid-cols-1 sm:grid-cols-3 items-center gap-4 text-[10px] font-bold text-slate-700">
                 <div className="space-y-1 text-right">
                   <p className="flex items-center gap-1.5">
                     <strong>نام کارفرما:</strong> <span className="text-slate-900">فروشگاه نان و شیرینی گاتان</span>
@@ -24907,10 +24875,10 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                 </div>
                 <div className="text-center space-y-1">
                   <h4 className="text-[12.5px] font-black tracking-wide text-slate-900">باسمه تعالی</h4>
-                  <h2 className="text-[14px] font-black border-y border-slate-400 py-1 inline-block px-6 text-slate-900 bg-white">قرارداد کار موقت (ماده ۱۰ قانون کار)</h2>
+                  <h2 className="text-[14px] font-black border-y border-slate-400 py-1 inline-block px-5 text-slate-900 bg-white">قرارداد کار موقت (ماده ۱۰ قانون کار)</h2>
                   <p className="text-[8.5px] text-slate-500 font-bold">مشمول قوانین وزارت تعاون، کار و رفاه اجتماعی جمهوری اسلامی ایران</p>
                 </div>
-                <div className="space-y-1 text-left w-full sm:w-auto flex flex-col items-end">
+                <div className="space-y-1 text-left w-full flex flex-col items-end">
                   <p className="font-mono"><strong>تاریخ تنظیم:</strong> {toPersianDigits(displayStartDate)}</p>
                   <p className="font-mono"><strong>شماره قرارداد:</strong> {toPersianDigits(contractModalEmployee.employeeCode ? `GAT-${contractModalEmployee.employeeCode}` : '....................')}</p>
                   <p><strong>پیوست:</strong> {contractModalEmployee.promissoryNoteNumber ? 'سفته ضمانت دارد' : 'ندارد'}</p>
@@ -24925,12 +24893,11 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                 </p>
 
                 {/* ۱. مشخصات طرفین */}
-                <div className="space-y-2 no-split">
-                  <h4 className="font-extrabold text-[#e11d48] border-r-4 border-[#e11d48] pr-2 text-xs flex items-center gap-1.5">
-                    <span className="inline-block w-2 h-2 rounded bg-[#e11d48]"></span>
+                <div className="space-y-2 contract-clause">
+                  <h4 className="contract-section-title font-extrabold text-[#e11d48] border-r-4 border-[#e11d48] pr-2 text-xs flex items-center gap-1.5">
                     ۱. مشخصات دقیق طرفین قرارداد کار:
                   </h4>
-                  <div className="bg-slate-50/70 p-4 rounded-xl border border-slate-200/95 space-y-3 text-[10.5px] leading-6 text-slate-800">
+                  <div className="contract-box bg-slate-50/70 p-4 rounded-xl border border-slate-200/95 space-y-3 text-[10.5px] leading-6 text-slate-800">
                     <p className="border-b border-dashed border-slate-200 pb-2">
                       <strong className="text-slate-900">الف) مشخصات کارفرما:</strong> {db.contractEmployerText || conEmployerText}
                     </p>
@@ -25000,8 +24967,8 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                 </div>
 
                 {/* ۲. موضوع و محل قرارداد */}
-                <div className="space-y-1.5 no-split">
-                  <h4 className="font-extrabold text-[#e11d48] border-r-4 border-[#e11d48] pr-2 text-xs">۲. موضوع و محل قرارداد:</h4>
+                <div className="space-y-1.5 contract-clause">
+                  <h4 className="contract-section-title font-extrabold text-[#e11d48] border-r-4 border-[#e11d48] pr-2 text-xs">۲. موضوع و محل قرارداد:</h4>
                   <p>
                     <strong>موضوع قرارداد:</strong> انجام خدمات و مأموریت‌های شغلی متناسب با مهارت پرسنل در سمت <strong>{displayRole}</strong> بر اساس شرح وظایف ابلاغ شده توسط مدیریت کارگاه.
                   </p>
@@ -25012,7 +24979,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
 
                 {/* ۳. مدت قرارداد، ساعات کار و ایام تعطیل */}
                 <div className="space-y-1.5">
-                  <h4 className="font-extrabold text-[#e11d48] border-r-4 border-[#e11d48] pr-2 text-xs">۳. مدت قرارداد، ساعات کار، زمان استراحت و ایام تعطیل:</h4>
+                  <h4 className="contract-section-title font-extrabold text-[#e11d48] border-r-4 border-[#e11d48] pr-2 text-xs">۳. مدت قرارداد، ساعات کار، زمان استراحت و ایام تعطیل:</h4>
                   <p>
                     <strong>۳-۱) مدت قرارداد:</strong> این قرارداد از نوع موقت بوده و مدت اعتبار قانونی آن از تاریخ آغاز کار یعنی <strong>{displayStartDate}</strong> لغایت <strong>{displayEndDate}</strong> به مدت <strong>{displayDuration}</strong> ماه می‌باشد و هیچ‌گونه تمدید شفاهی یا حق مکتسبه‌ای برای ادامه همکاری دائمی ایجاد نخواهد کرد.
                   </p>
@@ -25028,9 +24995,9 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                 </div>
 
                 {/* ۴. حقوق، مزایا و نحوه محاسبه عیدی و سنوات */}
-                <div className="space-y-1.5 no-split">
-                  <h4 className="font-extrabold text-[#e11d48] border-r-4 border-[#e11d48] pr-2 text-xs">۴. حقوق، مزایا، ملحقات مزد و کسر بیمه ماهیانه:</h4>
-                  <div className="bg-slate-50 p-3 rounded-xl border border-slate-200">
+                <div className="space-y-1.5">
+                  <h4 className="contract-section-title font-extrabold text-[#e11d48] border-r-4 border-[#e11d48] pr-2 text-xs">۴. حقوق، مزایا، ملحقات مزد و کسر بیمه ماهیانه:</h4>
+                  <div className="contract-box bg-slate-50 p-3 rounded-xl border border-slate-200">
                     <table className="w-full text-[10.5px] border-collapse">
                       <tbody>
                         <tr className="border-b border-slate-200">
@@ -25118,19 +25085,19 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                             {calSupplementaryPremium > 0 ? `${toPersianDigits(formatWithCommas(calSupplementaryPremium))} ریال (کسر سهم بیمه درمان تکمیلی)` : '۰ ریال (غیرمشمول)'}
                           </td>
                         </tr>
-                        <tr className="border-t-2 border-slate-400 bg-slate-50/70">
+                        <tr className="contract-summary-row border-t-2 border-slate-400 bg-slate-50/70">
                           <td className="py-2.5 font-extrabold text-[#0f172a]">۱۳. جمع ناخالص قابل پرداخت (بدون محاسبه عیدی و سنوات پایان خدمت):</td>
                           <td className="py-2.5 text-left font-black text-slate-900 font-mono text-[11px]">
                             {toPersianDigits(formatWithCommas(totalPayableWithoutAccruals))} ریال
                           </td>
                         </tr>
-                        <tr className="border-t border-slate-300 bg-slate-50/70">
+                        <tr className="contract-summary-row border-t border-slate-300 bg-slate-50/70">
                           <td className="py-2.5 font-extrabold text-[#0f172a]">۱۴. جمع ناخالص قابل پرداخت (با احتساب عیدی و سنوات پایان خدمت):</td>
                           <td className="py-2.5 text-left font-black text-slate-900 font-mono text-[11px]">
                             {toPersianDigits(formatWithCommas(totalPayableWithAccruals))} ریال
                           </td>
                         </tr>
-                        <tr className="border-t-2 border-emerald-600 bg-emerald-50/60">
+                        <tr className="contract-summary-row border-t-2 border-emerald-600 bg-emerald-50/60">
                           <td className="py-2.5 font-black text-slate-900">۱۵. خالص پرداختی به کارگر پس از کسر بیمه تأمین اجتماعی سهم کارگر ۷٪، مالیات حقوق و بیمه تکمیلی (کل ملحقات با عیدی و سنوات):</td>
                           <td className="py-2.5 text-left font-black text-emerald-700 font-mono text-[11.5px]">
                             {toPersianDigits(formatWithCommas(netPayableWithAccruals))} ریال
@@ -25163,8 +25130,8 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                       const title = match[1];
                       const body = match[2];
                       return (
-                        <div key={index} className="space-y-1.5 no-split text-justify">
-                          <h4 className="font-extrabold text-[#e11d48] border-r-4 border-[#e11d48] pr-2 text-xs">
+                        <div key={index} className="space-y-1.5 contract-clause text-justify">
+                          <h4 className="contract-section-title font-extrabold text-[#e11d48] border-r-4 border-[#e11d48] pr-2 text-xs">
                             {title}
                           </h4>
                           {body && <p className="leading-6 text-slate-800 text-justify">{body}</p>}
@@ -25180,14 +25147,16 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                 })()}
 
                 {/* Signatures Row */}
-                <div className="grid grid-cols-2 gap-16 pt-16 pb-8 no-split text-xs font-black">
+                <div className="contract-signature-block grid grid-cols-2 gap-16 pt-14 pb-6 text-xs font-black">
                   <div className="text-center space-y-12">
                     <p>محل امضاء و اثر انگشت پرسنل</p>
-                    <p className="text-slate-400 text-[10px] font-normal">آقای / خانم .......................................................</p>
+                    <p className="text-slate-700 text-[10.5px] font-bold">
+                      آقای / خانم {contractModalEmployee.fullName || `${contractModalEmployee.firstName || ''} ${contractModalEmployee.lastName || ''}`.trim() || '.......................................................'}
+                    </p>
                   </div>
                   <div className="text-center space-y-12">
                     <p>محل امضاء و مهر کارفرما (مدیریت فروشگاه گاتان)</p>
-                    <p className="text-slate-400 text-[10px] font-normal font-sans">حسین طارمی</p>
+                    <p className="text-slate-700 text-[10.5px] font-bold font-sans">حسین طارمی</p>
                   </div>
                 </div>
 
@@ -25195,11 +25164,11 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
             </div>
 
             {/* Modal Footer (print hide) */}
-            <div className="flex border-t border-slate-800 pt-4 mt-4 justify-between items-center text-[10px] text-slate-400 print-hidden-element">
+            <div className="flex border-t border-slate-800 pt-4 mt-4 justify-between items-center text-[10px] text-slate-400 print-hidden-element print:hidden">
               <span>جهت بهترین نتیجه خروجی، سایز کاغذ پرینتر را روی A4 قرار دهید.</span>
               <button
                 type="button"
-                onClick={() => setContractModalEmployee(null)}
+                onClick={closeContractModal}
                 className="px-4 py-1.5 bg-slate-800 hover:bg-slate-755 text-white rounded-lg font-bold cursor-pointer border border-slate-750 transition-colors"
               >
                 بستن پنجره
@@ -25208,7 +25177,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
 
           </div>
         </div>
-      )})()}
+      )})(), document.body)}
 
       {activeTab === 'attendanceSettings' && (
         <Suspense fallback={<PayrollSubViewFallback label="در حال بارگذاری تنظیمات حضور و غیاب و مالیات..." />}>

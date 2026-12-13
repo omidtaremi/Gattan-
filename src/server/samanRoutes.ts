@@ -61,6 +61,7 @@ import {
   queueSamanAgentCommand,
   recordSamanAgentHeartbeat,
   recordSamanAgentSyncError,
+  rematchSamanLedgerMappings,
   rematchSamanStagingRecords,
   rotateSamanAgentApiKey,
   saveSamanEntityMapping,
@@ -1453,6 +1454,35 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
         res.json({ ok: true, source: SAMAN_SOURCE_ID, ...result });
       } catch (err: any) {
         res.status(400).json({ ok: false, error: err?.message || 'خطا در تأیید و بروزرسانی قیمت کالاها از سامان.' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/saman/admin/ledger/rematch',
+    requireAuth,
+    requireBranchAccess,
+    requireSamanModuleAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = extractBranchId(req);
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const periodId = String(body.periodId || req.query.periodId || '').trim();
+        const includeAllPeriods =
+          Boolean(body.includeAllPeriods) ||
+          String(req.query.includeAllPeriods || '').trim().toLowerCase() === 'true' ||
+          periodId.toLowerCase() === 'all';
+        const installationId = body.installationId ? String(body.installationId).trim() : undefined;
+        const result = await rematchSamanLedgerMappings({
+          branchId,
+          periodId,
+          includeAllPeriods,
+          installationId,
+          actor: req.authUser!,
+        });
+        res.json({ ok: true, source: SAMAN_SOURCE_ID, ...result });
+      } catch (err: any) {
+        res.status(500).json({ ok: false, error: err?.message || 'خطا در اجرای تطبیق مجدد کالاهای سامان با ERP.' });
       }
     }
   );
