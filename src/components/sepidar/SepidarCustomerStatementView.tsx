@@ -38,6 +38,7 @@ import {
 } from '../../services/sepidarPosService';
 import { SearchableSelect, type SearchableSelectOption } from '../SearchableSelect';
 import { ErpButton, UnifiedSearchInput } from '../ui/UnifiedErpUi';
+import { SepidarPaginationBar } from './SepidarPaginationBar';
 
 export interface SepidarCustomerStatementTarget {
   partySourceId?: string | null;
@@ -286,6 +287,21 @@ export const SepidarCustomerStatementView: React.FC<SepidarCustomerStatementView
       return true;
     });
   }, [report, docTypeFilter, rowSearch]);
+
+  const [statementPage, setStatementPage] = useState(1);
+  const [statementPageSize, setStatementPageSize] = useState(100);
+
+  useEffect(() => {
+    setStatementPage(1);
+  }, [selectedKey, customTarget, docTypeFilter, rowSearch, includeCancelled, dateFilter.jalaliDate, dateFilter.dateFrom, dateFilter.dateTo, statementPageSize]);
+
+  const statementTotalPages = Math.max(1, Math.ceil(filteredRows.length / statementPageSize));
+  const currentStatementPage = Math.min(statementPage, statementTotalPages);
+  const statementStartIdx = (currentStatementPage - 1) * statementPageSize;
+  const paginatedRows = useMemo(
+    () => filteredRows.slice(statementStartIdx, statementStartIdx + statementPageSize),
+    [filteredRows, statementStartIdx, statementPageSize]
+  );
 
   const buildSummarySheet = useCallback(
     (rep: SepidarCustomerStatementReport, rowsToExport: SepidarCustomerStatementRow[]) => {
@@ -913,7 +929,7 @@ export const SepidarCustomerStatementView: React.FC<SepidarCustomerStatementView
                           </td>
                         </tr>
                       ) : (
-                        filteredRows.map((row, idx) => (
+                        paginatedRows.map((row, idx) => (
                           <tr
                             key={row.id}
                             className={`hover:bg-slate-50/70 dark:hover:bg-slate-800/30 align-top ${
@@ -921,7 +937,7 @@ export const SepidarCustomerStatementView: React.FC<SepidarCustomerStatementView
                             }`}
                           >
                             <td className="py-2.5 px-3 text-slate-400 tabular-nums">
-                              {(idx + 1).toLocaleString('fa-IR')}
+                              {(statementStartIdx + idx + 1).toLocaleString('fa-IR')}
                             </td>
                             <td className="py-2.5 px-3 font-mono whitespace-nowrap text-slate-700 dark:text-slate-300">
                               {row.jalaliDate || row.docDate?.slice(0, 10) || '—'}
@@ -1028,6 +1044,15 @@ export const SepidarCustomerStatementView: React.FC<SepidarCustomerStatementView
                     )}
                   </table>
                 </div>
+                <SepidarPaginationBar
+                  page={currentStatementPage}
+                  pageSize={statementPageSize}
+                  total={filteredRows.length}
+                  loading={loadingReport}
+                  itemLabel="ردیف"
+                  onPageChange={setStatementPage}
+                  onPageSizeChange={setStatementPageSize}
+                />
               </div>
             </>
           )}

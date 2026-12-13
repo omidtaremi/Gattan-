@@ -47,6 +47,7 @@ import {
   listSepidarErrors,
   listSepidarStagingRecords,
   listSepidarStatusMappings,
+  listSepidarSyncRuns,
   listSepidarTransferHistory,
   previewSepidarDocumentTransfer,
   recomputeMatchesForBranch,
@@ -753,6 +754,13 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
         const entityType: SepidarEntityType | undefined = isSepidarEntityType(entityTypeRaw)
           ? entityTypeRaw
           : undefined;
+        const entityTypesRaw = String(req.query.entityTypes || '').trim();
+        const entityTypes: SepidarEntityType[] | undefined = entityTypesRaw
+          ? entityTypesRaw
+              .split(',')
+              .map((s) => s.trim())
+              .filter((s): s is SepidarEntityType => isSepidarEntityType(s))
+          : undefined;
         const matchStatus = String(req.query.matchStatus || '').trim() || undefined;
         const titleMismatchRaw = String(req.query.titleMismatch || '').trim();
         const titleMismatch: 'mismatch' | 'matched' | undefined =
@@ -771,6 +779,7 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
           branchId,
           entityGroup,
           entityType,
+          entityTypes: entityTypes && entityTypes.length > 0 ? entityTypes : undefined,
           matchStatus,
           titleMismatch,
           search,
@@ -1112,7 +1121,33 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
     }
   );
 
-  // 14) Operations, errors & discrepancies log
+  // 14) Operations, sync runs, errors & discrepancies log
+  app.get(
+    '/api/sepidar/sync-runs',
+    requirePostgresForSepidar,
+    requireAuth,
+    requireBranchAccess,
+    requireSepidarUiPermission('operations_logs'),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = req.branchId || extractBranchId(req) || DEFAULT_BRANCH_ID;
+        const limit = req.query.limit ? Number(req.query.limit) : 100;
+        const offset = req.query.offset ? Number(req.query.offset) : 0;
+        const jalaliDate = typeof req.query.jalaliDate === 'string' ? req.query.jalaliDate.trim() : undefined;
+        const dateFrom = typeof req.query.dateFrom === 'string' ? req.query.dateFrom.trim() : undefined;
+        const dateTo = typeof req.query.dateTo === 'string' ? req.query.dateTo.trim() : undefined;
+        const data = await listSepidarSyncRuns(branchId, {
+          limit,
+          offset,
+          dateFilter: { jalaliDate, dateFrom, dateTo },
+        });
+        res.json({ ok: true, ...data });
+      } catch (err: any) {
+        res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت لیست بسته‌های همگام‌سازی' });
+      }
+    }
+  );
+
   app.get(
     '/api/sepidar/errors',
     requirePostgresForSepidar,
@@ -1122,12 +1157,19 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
     async (req: AuthenticatedRequest, res: Response) => {
       try {
         const branchId = req.branchId || extractBranchId(req) || DEFAULT_BRANCH_ID;
-        const limit = req.query.limit ? Number(req.query.limit) : 150;
+        const limit = req.query.limit ? Number(req.query.limit) : 100;
+        const offset = req.query.offset ? Number(req.query.offset) : 0;
+        const search = typeof req.query.search === 'string' ? req.query.search.trim() : undefined;
         const jalaliDate = typeof req.query.jalaliDate === 'string' ? req.query.jalaliDate.trim() : undefined;
         const dateFrom = typeof req.query.dateFrom === 'string' ? req.query.dateFrom.trim() : undefined;
         const dateTo = typeof req.query.dateTo === 'string' ? req.query.dateTo.trim() : undefined;
-        const errors = await listSepidarErrors(branchId, limit, { jalaliDate, dateFrom, dateTo });
-        res.json({ ok: true, errors });
+        const data = await listSepidarErrors(branchId, {
+          limit,
+          offset,
+          search,
+          dateFilter: { jalaliDate, dateFrom, dateTo },
+        });
+        res.json({ ok: true, ...data });
       } catch (err: any) {
         res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت گزارش خطاها' });
       }
@@ -1169,7 +1211,27 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
         const jalaliDate = typeof req.query.jalaliDate === 'string' ? req.query.jalaliDate.trim() : undefined;
         const dateFrom = typeof req.query.dateFrom === 'string' ? req.query.dateFrom.trim() : undefined;
         const dateTo = typeof req.query.dateTo === 'string' ? req.query.dateTo.trim() : undefined;
-        const data = await listSepidarTransferHistory(branchId, { jalaliDate, dateFrom, dateTo });
+        const search = typeof req.query.search === 'string' ? req.query.search.trim() : undefined;
+        const historyLimit = req.query.historyLimit ? Number(req.query.historyLimit) : 100;
+        const historyOffset = req.query.historyOffset ? Number(req.query.historyOffset) : 0;
+        const docsLimit = req.query.docsLimit ? Number(req.query.docsLimit) : 100;
+        const docsOffset = req.query.docsOffset ? Number(req.query.docsOffset) : 0;
+        const auditLimit = req.query.auditLimit ? Number(req.query.auditLimit) : 100;
+        const auditOffset = req.query.auditOffset ? Number(req.query.auditOffset) : 0;
+
+        const data = await listSepidarTransferHistory(
+          branchId,
+          { jalaliDate, dateFrom, dateTo },
+          {
+            historyLimit,
+            historyOffset,
+            docsLimit,
+            docsOffset,
+            auditLimit,
+            auditOffset,
+            search,
+          }
+        );
         res.json({ ok: true, ...data });
       } catch (err: any) {
         res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت سابقه انتقال‌ها و ممیزی' });

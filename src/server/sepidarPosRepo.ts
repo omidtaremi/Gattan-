@@ -3867,6 +3867,7 @@ export async function listSepidarStagingRecords(params: {
   branchId: string;
   entityGroup?: SepidarEntityGroup;
   entityType?: SepidarEntityType;
+  entityTypes?: SepidarEntityType[];
   matchStatus?: string;
   titleMismatch?: 'mismatch' | 'matched';
   search?: string;
@@ -3889,6 +3890,9 @@ export async function listSepidarStagingRecords(params: {
   if (params.entityType) {
     conditions.push(`entity_type = $${idx++}`);
     values.push(params.entityType);
+  } else if (Array.isArray(params.entityTypes) && params.entityTypes.length > 0) {
+    conditions.push(`entity_type = ANY($${idx++}::text[])`);
+    values.push(params.entityTypes);
   }
   if (params.matchStatus && params.matchStatus !== 'all') {
     conditions.push(`match_status = $${idx++}`);
@@ -3997,7 +4001,7 @@ export async function listSepidarStagingRecords(params: {
     filteredConditions.push(titleMatchedClause);
   }
   const whereSql = filteredConditions.join(' AND ');
-  const limit = Math.max(1, Math.min(200, Number(params.limit || 100)));
+  const limit = Math.max(1, Math.min(500, Number(params.limit || 100)));
   const offset = Math.max(0, Number(params.offset || 0));
 
   const [countRes, mismatchCountRes, rowsRes] = await Promise.all([
@@ -4007,7 +4011,7 @@ export async function listSepidarStagingRecords(params: {
       values
     ),
     pool.query(
-      `SELECT * FROM sepidar_staging_records WHERE ${whereSql} ORDER BY updated_at DESC, source_id DESC LIMIT $${idx} OFFSET $${idx + 1}`,
+      `SELECT * FROM sepidar_staging_records WHERE ${whereSql} ORDER BY updated_at DESC, source_id DESC, id DESC LIMIT $${idx} OFFSET $${idx + 1}`,
       [...values, limit, offset]
     ),
   ]);
@@ -4293,13 +4297,74 @@ export async function saveSepidarMonthlyControlFigures(params: {
   return getSepidarMonthlyReconciliation(params.branchId, params.jalaliYearMonth);
 }
 
+export async function listSepidarSyncRuns(
+  branchId: string,
+  options?: {
+    limit?: number;
+    offset?: number;
+    dateFilter?: { jalaliDate?: string; dateFrom?: string; dateTo?: string };
+  }
+): Promise<{ runs: SepidarSyncRunSummary[]; total: number }> {
+  const pool = await getBranchSepidarPool(branchId);
+  const bounds = resolveDateFilterBounds(options?.dateFilter);
+  const conds = ['branch_id = $1'];
+  const vals: unknown[] = [branchId];
+  let idx = 2;
+  if (bounds.fromIso) {
+    conds.push(`TO_CHAR(started_at AT TIME ZONE 'Asia/Tehran', 'YYYY-MM-DD') >= $${idx++}`);
+    vals.push(bounds.fromIso);
+  }
+  if (bounds.toIso) {
+    conds.push(`TO_CHAR(started_at AT TIME ZONE 'Asia/Tehran', 'YYYY-MM-DD') <= $${idx++}`);
+    vals.push(bounds.toIso);
+  }
+  const whereSql = conds.join(' AND ');
+  const limit = Math.max(1, Math.min(500, Number(options?.limit || 100)));
+  const offset = Math.max(0, Number(options?.offset || 0));
+
+  const [countRes, rowsRes] = await Promise.all([
+    pool.query(`SELECT COUNT(*)::int AS total FROM sepidar_sync_runs WHERE ${whereSql}`, vals),
+    pool.query(
+      `SELECT * FROM sepidar_sync_runs WHERE ${whereSql} ORDER BY started_at DESC, run_id DESC LIMIT $${idx} OFFSET $${idx + 1}`,
+      [...vals, limit, offset]
+    ),
+  ]);
+
+  return {
+    total: Number(countRes.rows[0]?.total || 0),
+    runs: rowsRes.rows.map((r) => ({
+      runId: String(r.run_id),
+      batchId: String(r.batch_id),
+      agentId: String(r.agent_id),
+      branchId: String(r.branch_id),
+      sourceDbName: String(r.source_db_name || SEPIDAR_DEFAULT_DB_NAME),
+      entityType: r.entity_type as SepidarEntityType,
+      mode: r.mode as SepidarSyncRunSummary['mode'],
+      status: r.status as SepidarSyncRunSummary['status'],
+      receivedCount: Number(r.received_count || 0),
+      insertedCount: Number(r.inserted_count || 0),
+      updatedCount: Number(r.updated_count || 0),
+      duplicateCount: Number(r.duplicate_count || 0),
+      conflictCount: Number(r.conflict_count || 0),
+      errorCount: Number(r.error_count || 0),
+      errorSummary: r.error_summary ? String(r.error_summary) : null,
+      startedAt: r.started_at instanceof Date ? r.started_at.toISOString() : String(r.started_at || ''),
+      finishedAt: r.finished_at instanceof Date ? r.finished_at.toISOString() : r.finished_at ? String(r.finished_at) : null,
+    })),
+  };
+}
+
 export async function listSepidarErrors(
   branchId: string,
-  limit = 150,
-  dateFilter?: { jalaliDate?: string; dateFrom?: string; dateTo?: string }
-): Promise<SepidarErrorLogItem[]> {
+  options?: {
+    limit?: number;
+    offset?: number;
+    search?: string;
+    dateFilter?: { jalaliDate?: string; dateFrom?: string; dateTo?: string };
+  }
+): Promise<{ errors: SepidarErrorLogItem[]; total: number }> {
   const pool = await getBranchSepidarPool(branchId);
-  const bounds = resolveDateFilterBounds(dateFilter);
+  const bounds = resolveDateFilterBounds(options?.dateFilter);
   const conds = ['branch_id = $1'];
   const vals: unknown[] = [branchId];
   let idx = 2;
@@ -4311,25 +4376,56 @@ export async function listSepidarErrors(
     conds.push(`TO_CHAR(created_at AT TIME ZONE 'Asia/Tehran', 'YYYY-MM-DD') <= $${idx++}`);
     vals.push(bounds.toIso);
   }
-  vals.push(Math.max(1, Math.min(500, limit)));
-  const { rows } = await pool.query(
-    `SELECT * FROM sepidar_error_logs WHERE ${conds.join(' AND ')} ORDER BY created_at DESC LIMIT $${idx}`,
-    vals
-  );
-  return rows.map((r) => ({
-    id: Number(r.id),
-    branchId: String(r.branch_id),
-    agentId: r.agent_id ? String(r.agent_id) : null,
-    runId: r.run_id ? String(r.run_id) : null,
-    entityType: r.entity_type ? String(r.entity_type) : null,
-    sourceId: r.source_id ? String(r.source_id) : null,
-    severity: (r.severity || 'error') as SepidarErrorLogItem['severity'],
-    errorCode: String(r.error_code || 'SYNC_ERROR'),
-    errorMessage: String(r.error_message || ''),
-    details: r.details_json && typeof r.details_json === 'object' ? r.details_json : {},
-    resolved: Boolean(r.resolved),
-    createdAt: r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at || ''),
-  }));
+  if (options?.search && options.search.trim()) {
+    const rawSearch = options.search.trim();
+    const normSearch = normalizeSepidarSearchText(rawSearch);
+    const q = `%${normSearch || rawSearch}%`;
+    const searchParts = [
+      `COALESCE(error_code, '') ILIKE $${idx}`,
+      `COALESCE(error_message, '') ILIKE $${idx}`,
+      `COALESCE(entity_type, '') ILIKE $${idx}`,
+      `COALESCE(source_id, '') ILIKE $${idx}`,
+      `COALESCE(severity, '') ILIKE $${idx}`,
+    ];
+    vals.push(q);
+    idx++;
+    const amountDigits = extractSearchAmountDigits(rawSearch);
+    if (amountDigits) {
+      searchParts.push(`COALESCE(error_message, '') LIKE $${idx}`);
+      vals.push(`%${amountDigits}%`);
+      idx++;
+    }
+    conds.push(`(${searchParts.join(' OR ')})`);
+  }
+  const whereSql = conds.join(' AND ');
+  const limit = Math.max(1, Math.min(500, Number(options?.limit || 100)));
+  const offset = Math.max(0, Number(options?.offset || 0));
+
+  const [countRes, rowsRes] = await Promise.all([
+    pool.query(`SELECT COUNT(*)::int AS total FROM sepidar_error_logs WHERE ${whereSql}`, vals),
+    pool.query(
+      `SELECT * FROM sepidar_error_logs WHERE ${whereSql} ORDER BY created_at DESC, id DESC LIMIT $${idx} OFFSET $${idx + 1}`,
+      [...vals, limit, offset]
+    ),
+  ]);
+
+  return {
+    total: Number(countRes.rows[0]?.total || 0),
+    errors: rowsRes.rows.map((r) => ({
+      id: Number(r.id),
+      branchId: String(r.branch_id),
+      agentId: r.agent_id ? String(r.agent_id) : null,
+      runId: r.run_id ? String(r.run_id) : null,
+      entityType: r.entity_type ? String(r.entity_type) : null,
+      sourceId: r.source_id ? String(r.source_id) : null,
+      severity: (r.severity || 'error') as SepidarErrorLogItem['severity'],
+      errorCode: String(r.error_code || 'SYNC_ERROR'),
+      errorMessage: String(r.error_message || ''),
+      details: r.details_json && typeof r.details_json === 'object' ? r.details_json : {},
+      resolved: Boolean(r.resolved),
+      createdAt: r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at || ''),
+    })),
+  };
 }
 
 export async function resolveSepidarError(
@@ -4356,52 +4452,112 @@ export async function resolveSepidarError(
 
 export async function listSepidarTransferHistory(
   branchId: string,
-  dateFilter?: { jalaliDate?: string; dateFrom?: string; dateTo?: string }
+  dateFilter?: { jalaliDate?: string; dateFrom?: string; dateTo?: string },
+  pagination?: {
+    historyLimit?: number;
+    historyOffset?: number;
+    docsLimit?: number;
+    docsOffset?: number;
+    auditLimit?: number;
+    auditOffset?: number;
+    search?: string;
+  }
 ): Promise<{
   history: SepidarTransferHistoryItem[];
+  historyTotal: number;
   importedDocuments: SepidarImportedDocumentRecord[];
+  importedDocumentsTotal: number;
   auditLogs: SepidarAuditLogItem[];
+  auditLogsTotal: number;
 }> {
   const pool = await getBranchSepidarPool(branchId);
   const bounds = resolveDateFilterBounds(dateFilter);
+  const rawSearch = pagination?.search?.trim() || '';
+  const normSearch = rawSearch ? normalizeSepidarSearchText(rawSearch) || rawSearch : '';
+  const amountDigits = rawSearch ? extractSearchAmountDigits(rawSearch) : '';
 
-  const buildTimeQuery = (table: string, dateExpr: string, orderCol: string) => {
+  const runPaginatedQuery = async (opts: {
+    table: 'sepidar_transfer_history' | 'sepidar_imported_documents' | 'sepidar_audit_logs';
+    dateExpr: string;
+    orderCol: string;
+    limit?: number;
+    offset?: number;
+    searchCols: string[];
+    amountCols?: string[];
+  }) => {
     const conds = ['branch_id = $1'];
     const vals: unknown[] = [branchId];
     let idx = 2;
     if (bounds.fromIso) {
-      conds.push(`${dateExpr} >= $${idx++}`);
+      conds.push(`${opts.dateExpr} >= $${idx++}`);
       vals.push(bounds.fromIso);
     }
     if (bounds.toIso) {
-      conds.push(`${dateExpr} <= $${idx++}`);
+      conds.push(`${opts.dateExpr} <= $${idx++}`);
       vals.push(bounds.toIso);
     }
-    return pool.query(
-      `SELECT * FROM ${table} WHERE ${conds.join(' AND ')} ORDER BY ${orderCol} DESC LIMIT 150`,
-      vals
-    );
+    if (normSearch) {
+      const q = `%${normSearch}%`;
+      const parts = opts.searchCols.map((col) => `COALESCE(${col}, '') ILIKE $${idx}`);
+      vals.push(q);
+      idx++;
+      if (amountDigits && opts.amountCols && opts.amountCols.length > 0) {
+        const dPattern = `%${amountDigits}%`;
+        for (const acol of opts.amountCols) {
+          parts.push(`CAST(ABS(COALESCE(${acol}, 0)) AS TEXT) LIKE $${idx}`);
+        }
+        vals.push(dPattern);
+        idx++;
+      }
+      conds.push(`(${parts.join(' OR ')})`);
+    }
+    const whereSql = conds.join(' AND ');
+    const lim = Math.max(1, Math.min(500, Number(opts.limit || 100)));
+    const off = Math.max(0, Number(opts.offset || 0));
+    const [countRes, rowsRes] = await Promise.all([
+      pool.query(`SELECT COUNT(*)::int AS total FROM ${opts.table} WHERE ${whereSql}`, vals),
+      pool.query(
+        `SELECT * FROM ${opts.table} WHERE ${whereSql} ORDER BY ${opts.orderCol} DESC, id DESC LIMIT $${idx} OFFSET $${idx + 1}`,
+        [...vals, lim, off]
+      ),
+    ]);
+    return {
+      total: Number(countRes.rows[0]?.total || 0),
+      rows: rowsRes.rows,
+    };
   };
 
   const [histRes, docsRes, auditRes] = await Promise.all([
-    buildTimeQuery(
-      'sepidar_transfer_history',
-      `TO_CHAR(approved_at AT TIME ZONE 'Asia/Tehran', 'YYYY-MM-DD')`,
-      'approved_at'
-    ),
-    buildTimeQuery(
-      'sepidar_imported_documents',
-      `COALESCE(NULLIF(LEFT(COALESCE(doc_date, ''), 10), ''), TO_CHAR(approved_at AT TIME ZONE 'Asia/Tehran', 'YYYY-MM-DD'))`,
-      'approved_at'
-    ),
-    buildTimeQuery(
-      'sepidar_audit_logs',
-      `TO_CHAR(created_at AT TIME ZONE 'Asia/Tehran', 'YYYY-MM-DD')`,
-      'created_at'
-    ),
+    runPaginatedQuery({
+      table: 'sepidar_transfer_history',
+      dateExpr: `TO_CHAR(approved_at AT TIME ZONE 'Asia/Tehran', 'YYYY-MM-DD')`,
+      orderCol: 'approved_at',
+      limit: pagination?.historyLimit,
+      offset: pagination?.historyOffset,
+      searchCols: ['transfer_batch_id', 'entity_type', 'transfer_scope', 'approved_by', 'notes'],
+      amountCols: ['total_amount_rial'],
+    }),
+    runPaginatedQuery({
+      table: 'sepidar_imported_documents',
+      dateExpr: `COALESCE(NULLIF(LEFT(COALESCE(doc_date, ''), 10), ''), TO_CHAR(approved_at AT TIME ZONE 'Asia/Tehran', 'YYYY-MM-DD'))`,
+      orderCol: 'approved_at',
+      limit: pagination?.docsLimit,
+      offset: pagination?.docsOffset,
+      searchCols: ['doc_number', 'source_id', 'jalali_date', 'doc_date', 'doc_type', 'approved_by', 'transfer_batch_id'],
+      amountCols: ['net_amount_rial', 'total_amount_rial'],
+    }),
+    runPaginatedQuery({
+      table: 'sepidar_audit_logs',
+      dateExpr: `TO_CHAR(created_at AT TIME ZONE 'Asia/Tehran', 'YYYY-MM-DD')`,
+      orderCol: 'created_at',
+      limit: pagination?.auditLimit,
+      offset: pagination?.auditOffset,
+      searchCols: ['action', 'actor_username', 'target_id', 'entity_type'],
+    }),
   ]);
 
   return {
+    historyTotal: histRes.total,
     history: histRes.rows.map((r) => ({
       id: String(r.id),
       branchId: String(r.branch_id),
@@ -4415,6 +4571,7 @@ export async function listSepidarTransferHistory(
       approvedAt: r.approved_at instanceof Date ? r.approved_at.toISOString() : String(r.approved_at || ''),
       notes: String(r.notes || ''),
     })),
+    importedDocumentsTotal: docsRes.total,
     importedDocuments: docsRes.rows.map((r) => ({
       id: String(r.id),
       stagingRecordId: String(r.staging_record_id),
@@ -4441,6 +4598,7 @@ export async function listSepidarTransferHistory(
       approvedAt: r.approved_at instanceof Date ? r.approved_at.toISOString() : String(r.approved_at || ''),
       transferBatchId: String(r.transfer_batch_id),
     })),
+    auditLogsTotal: auditRes.total,
     auditLogs: auditRes.rows.map((r) => ({
       id: Number(r.id),
       branchId: String(r.branch_id),

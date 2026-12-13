@@ -7,7 +7,7 @@
  * monthly Rial reconciliation, operations logs & full audit trail.
  */
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -65,6 +65,7 @@ import {
   type SepidarStagingRecord,
   type SepidarStatusCodeGroup,
   type SepidarStatusMappingRecord,
+  type SepidarSyncRunSummary,
   type SepidarTransferHistoryItem,
 } from '../shared/sepidarPos';
 import {
@@ -76,6 +77,7 @@ import {
   fetchSepidarOverview,
   fetchSepidarStagingRecords,
   fetchSepidarStatusMappings,
+  fetchSepidarSyncRuns,
   fetchSepidarTransferHistory,
   previewSepidarDocumentTransferApi,
   recomputeSepidarMatchesApi,
@@ -102,6 +104,7 @@ import { SepidarCustomerStatementView, type SepidarCustomerStatementTarget } fro
 import { SepidarDailyDashboardView } from './sepidar/SepidarDailyDashboardView';
 import { SepidarMonthlyReconciliationView } from './sepidar/SepidarMonthlyReconciliationView';
 import { SepidarGlReadinessPanel } from './sepidar/SepidarGlReadinessPanel';
+import { SepidarPaginationBar } from './sepidar/SepidarPaginationBar';
 import { canAccessSubTab } from '../shared/rbac';
 
 type SepidarSubTab =
@@ -829,9 +832,11 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
   const [overview, setOverview] = useState<SepidarOverviewResponse | null>(null);
   const [loadingOverview, setLoadingOverview] = useState(false);
 
-  // Staging list state
+  // Staging list state + Saman-style pagination
   const [stagingRecords, setStagingRecords] = useState<SepidarStagingRecord[]>([]);
   const [stagingTotal, setStagingTotal] = useState(0);
+  const [stagingPage, setStagingPage] = useState(1);
+  const [stagingPageSize, setStagingPageSize] = useState(100);
   const [stagingTitleMismatchCount, setStagingTitleMismatchCount] = useState(0);
   const [loadingStaging, setLoadingStaging] = useState(false);
   const [searchText, setSearchText] = useState('');
@@ -843,13 +848,43 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
   const [statusMappings, setStatusMappings] = useState<SepidarStatusMappingRecord[]>([]);
   const [erpCandidates, setErpCandidates] = useState<SepidarErpCandidates | null>(null);
 
-  // Errors & transfer history
+  // Operations logs (Sync Runs + Errors) with server-side pagination
+  const [syncRunsList, setSyncRunsList] = useState<SepidarSyncRunSummary[]>([]);
+  const [syncRunsTotal, setSyncRunsTotal] = useState(0);
+  const [syncRunsPage, setSyncRunsPage] = useState(1);
+  const [syncRunsPageSize, setSyncRunsPageSize] = useState(100);
+  const [loadingOpsLogs, setLoadingOpsLogs] = useState(false);
+
   const [errorsList, setErrorsList] = useState<SepidarErrorLogItem[]>([]);
+  const [errorsTotal, setErrorsTotal] = useState(0);
+  const [errorsPage, setErrorsPage] = useState(1);
+  const [errorsPageSize, setErrorsPageSize] = useState(100);
+
+  // Transfer history, imported docs & audit logs with server-side pagination
+  const [loadingHistory, setLoadingHistory] = useState(false);
+  const [historyPage, setHistoryPage] = useState(1);
+  const [historyPageSize, setHistoryPageSize] = useState(100);
+  const [importedDocsPage, setImportedDocsPage] = useState(1);
+  const [importedDocsPageSize, setImportedDocsPageSize] = useState(100);
+  const [auditLogsPage, setAuditLogsPage] = useState(1);
+  const [auditLogsPageSize, setAuditLogsPageSize] = useState(100);
   const [transferData, setTransferData] = useState<{
     history: SepidarTransferHistoryItem[];
+    historyTotal: number;
     importedDocuments: SepidarImportedDocumentRecord[];
+    importedDocumentsTotal: number;
     auditLogs: SepidarAuditLogItem[];
-  }>({ history: [], importedDocuments: [], auditLogs: [] });
+    auditLogsTotal: number;
+  }>({
+    history: [],
+    historyTotal: 0,
+    importedDocuments: [],
+    importedDocumentsTotal: 0,
+    auditLogs: [],
+    auditLogsTotal: 0,
+  });
+
+  const tabLoadSeqRef = useRef(0);
 
   // Global Date / Financial Period Filter (applied across staging, logs, monthly report & history)
   const [dateFilterMode, setDateFilterMode] = useState<SepidarDateFilterMode>('all');
@@ -938,47 +973,11 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
     setShowRawJson(false);
   }, [inspectRecord]);
 
-  const filteredErrorsList = useMemo(() => {
-    if (!opsSearchText.trim()) return errorsList;
-    return errorsList.filter((err) =>
-      matchesSepidarSearchQuery(opsSearchText, [
-        err.errorCode,
-        err.errorMessage,
-        err.entityType,
-        err.sourceId,
-        err.severity,
-      ])
-    );
-  }, [errorsList, opsSearchText]);
-
-  const filteredTransferHistory = useMemo(() => {
-    if (!historySearchText.trim()) return transferData.history;
-    return transferData.history.filter((h) =>
-      matchesSepidarSearchQuery(
-        historySearchText,
-        [h.transferBatchId, h.entityType, h.transferScope, h.approvedBy, h.recordCount],
-        [h.totalAmountRial]
-      )
-    );
-  }, [transferData.history, historySearchText]);
-
-  const filteredImportedDocs = useMemo(() => {
-    if (!historySearchText.trim()) return transferData.importedDocuments;
-    return transferData.importedDocuments.filter((d) =>
-      matchesSepidarSearchQuery(
-        historySearchText,
-        [d.docNumber, d.sourceId, d.jalaliDate, d.docDate, d.approvedBy, SEPIDAR_ENTITY_LABELS_FA[d.docType]],
-        [d.netAmountRial]
-      )
-    );
-  }, [transferData.importedDocuments, historySearchText]);
-
-  const filteredAuditLogs = useMemo(() => {
-    if (!historySearchText.trim()) return transferData.auditLogs;
-    return transferData.auditLogs.filter((a) =>
-      matchesSepidarSearchQuery(historySearchText, [a.action, a.actorUsername, a.targetId])
-    );
-  }, [transferData.auditLogs, historySearchText]);
+  // Server-side search & pagination already filter errorsList and transferData across all DB records
+  const filteredErrorsList = errorsList;
+  const filteredTransferHistory = transferData.history;
+  const filteredImportedDocs = transferData.importedDocuments;
+  const filteredAuditLogs = transferData.auditLogs;
 
   const filteredInspectPayloadLines = useMemo(() => {
     if (!inspectRecord) return '';
@@ -1015,7 +1014,9 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
 
   const loadTabData = useCallback(async () => {
     if (postgresRequired) return;
+    const seq = ++tabLoadSeqRef.current;
     const df = activeDateFilter;
+    const stagingOffset = (Math.max(1, stagingPage) - 1) * stagingPageSize;
     try {
       if (activeTab === 'master_queue' || activeTab === 'master_reconcile') {
         setLoadingStaging(true);
@@ -1030,18 +1031,23 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
             jalaliDate: df.jalaliDate,
             dateFrom: df.dateFrom,
             dateTo: df.dateTo,
-            limit: 200,
+            limit: stagingPageSize,
+            offset: stagingOffset,
           }),
           fetchSepidarStatusMappings(activeBranchId),
           activeTab === 'master_reconcile'
             ? fetchSepidarErpCandidates(activeBranchId).catch(() => null)
             : Promise.resolve(null),
         ]);
+        if (seq !== tabLoadSeqRef.current) return;
         setStagingRecords(stgRes.records);
         setStagingTotal(stgRes.total);
         setStagingTitleMismatchCount(stgRes.titleMismatchCount || 0);
         setStatusMappings(mapRes.mappings);
         if (candRes) setErpCandidates(candRes.candidates);
+        if (stagingOffset >= stgRes.total && stagingPage > 1 && stgRes.total > 0) {
+          setStagingPage(Math.max(1, Math.ceil(stgRes.total / stagingPageSize)));
+        }
       } else if (activeTab === 'sales_docs') {
         setLoadingStaging(true);
         const stgRes = await fetchSepidarStagingRecords({
@@ -1052,10 +1058,15 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
           jalaliDate: df.jalaliDate,
           dateFrom: df.dateFrom,
           dateTo: df.dateTo,
-          limit: 200,
+          limit: stagingPageSize,
+          offset: stagingOffset,
         });
+        if (seq !== tabLoadSeqRef.current) return;
         setStagingRecords(stgRes.records);
         setStagingTotal(stgRes.total);
+        if (stagingOffset >= stgRes.total && stagingPage > 1 && stgRes.total > 0) {
+          setStagingPage(Math.max(1, Math.ceil(stgRes.total / stagingPageSize)));
+        }
       } else if (activeTab === 'purchase_docs') {
         setLoadingStaging(true);
         const stgRes = await fetchSepidarStagingRecords({
@@ -1066,55 +1077,39 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
           jalaliDate: df.jalaliDate,
           dateFrom: df.dateFrom,
           dateTo: df.dateTo,
-          limit: 200,
+          limit: stagingPageSize,
+          offset: stagingOffset,
         });
+        if (seq !== tabLoadSeqRef.current) return;
         setStagingRecords(stgRes.records);
         setStagingTotal(stgRes.total);
+        if (stagingOffset >= stgRes.total && stagingPage > 1 && stgRes.total > 0) {
+          setStagingPage(Math.max(1, Math.ceil(stgRes.total / stagingPageSize)));
+        }
       } else if (activeTab === 'treasury_docs') {
         setLoadingStaging(true);
         const targetType =
           entityFilter === 'receipt' || entityFilter === 'payment'
             ? (entityFilter as SepidarEntityType)
             : undefined;
-        const [r1, r2] = targetType
-          ? [
-              await fetchSepidarStagingRecords({
-                branchId: activeBranchId,
-                entityType: targetType,
-                matchStatus: statusFilter || undefined,
-                search: searchText || undefined,
-                jalaliDate: df.jalaliDate,
-                dateFrom: df.dateFrom,
-                dateTo: df.dateTo,
-                limit: 150,
-              }),
-              null,
-            ]
-          : await Promise.all([
-              fetchSepidarStagingRecords({
-                branchId: activeBranchId,
-                entityType: 'receipt',
-                matchStatus: statusFilter || undefined,
-                search: searchText || undefined,
-                jalaliDate: df.jalaliDate,
-                dateFrom: df.dateFrom,
-                dateTo: df.dateTo,
-                limit: 100,
-              }),
-              fetchSepidarStagingRecords({
-                branchId: activeBranchId,
-                entityType: 'payment',
-                matchStatus: statusFilter || undefined,
-                search: searchText || undefined,
-                jalaliDate: df.jalaliDate,
-                dateFrom: df.dateFrom,
-                dateTo: df.dateTo,
-                limit: 100,
-              }),
-            ]);
-        const merged = [...r1.records, ...(r2?.records || [])];
-        setStagingRecords(merged);
-        setStagingTotal(r1.total + (r2?.total || 0));
+        const stgRes = await fetchSepidarStagingRecords({
+          branchId: activeBranchId,
+          entityType: targetType,
+          entityTypes: targetType ? undefined : ['receipt', 'payment'],
+          matchStatus: statusFilter || undefined,
+          search: searchText || undefined,
+          jalaliDate: df.jalaliDate,
+          dateFrom: df.dateFrom,
+          dateTo: df.dateTo,
+          limit: stagingPageSize,
+          offset: stagingOffset,
+        });
+        if (seq !== tabLoadSeqRef.current) return;
+        setStagingRecords(stgRes.records);
+        setStagingTotal(stgRes.total);
+        if (stagingOffset >= stgRes.total && stagingPage > 1 && stgRes.total > 0) {
+          setStagingPage(Math.max(1, Math.ceil(stgRes.total / stagingPageSize)));
+        }
       } else if (activeTab === 'document_transfer') {
         setLoadingStaging(true);
         const [stgRes, smRes] = await Promise.all([
@@ -1127,34 +1122,96 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
             jalaliDate: df.jalaliDate,
             dateFrom: df.dateFrom,
             dateTo: df.dateTo,
-            limit: 200,
+            limit: stagingPageSize,
+            offset: stagingOffset,
           }),
           fetchSepidarStatusMappings(activeBranchId).catch(() => ({ ok: true, mappings: [] })),
         ]);
+        if (seq !== tabLoadSeqRef.current) return;
         setStagingRecords(stgRes.records);
         setStagingTotal(stgRes.total);
         if (Array.isArray(smRes.mappings)) setStatusMappings(smRes.mappings);
+        if (stagingOffset >= stgRes.total && stagingPage > 1 && stgRes.total > 0) {
+          setStagingPage(Math.max(1, Math.ceil(stgRes.total / stagingPageSize)));
+        }
       } else if (activeTab === 'operations_logs') {
-        const res = await fetchSepidarErrors(activeBranchId, df);
-        setErrorsList(res.errors);
+        setLoadingOpsLogs(true);
+        const [runsRes, errRes] = await Promise.all([
+          fetchSepidarSyncRuns(activeBranchId, df, {
+            limit: syncRunsPageSize,
+            offset: (Math.max(1, syncRunsPage) - 1) * syncRunsPageSize,
+          }),
+          fetchSepidarErrors(activeBranchId, df, {
+            limit: errorsPageSize,
+            offset: (Math.max(1, errorsPage) - 1) * errorsPageSize,
+            search: opsSearchText || undefined,
+          }),
+        ]);
+        if (seq !== tabLoadSeqRef.current) return;
+        setSyncRunsList(runsRes.runs);
+        setSyncRunsTotal(runsRes.total);
+        setErrorsList(errRes.errors);
+        setErrorsTotal(errRes.total);
       } else if (activeTab === 'transfer_history') {
-        const res = await fetchSepidarTransferHistory(activeBranchId, df);
+        setLoadingHistory(true);
+        const res = await fetchSepidarTransferHistory(activeBranchId, df, {
+          historyLimit: historyPageSize,
+          historyOffset: (Math.max(1, historyPage) - 1) * historyPageSize,
+          docsLimit: importedDocsPageSize,
+          docsOffset: (Math.max(1, importedDocsPage) - 1) * importedDocsPageSize,
+          auditLimit: auditLogsPageSize,
+          auditOffset: (Math.max(1, auditLogsPage) - 1) * auditLogsPageSize,
+          search: historySearchText || undefined,
+        });
+        if (seq !== tabLoadSeqRef.current) return;
         setTransferData({
           history: res.history,
+          historyTotal: res.historyTotal ?? res.history.length,
           importedDocuments: res.importedDocuments,
+          importedDocumentsTotal: res.importedDocumentsTotal ?? res.importedDocuments.length,
           auditLogs: res.auditLogs,
+          auditLogsTotal: res.auditLogsTotal ?? res.auditLogs.length,
         });
       }
     } catch (err: any) {
+      if (seq !== tabLoadSeqRef.current) return;
       if (err instanceof SepidarApiError && err.postgresRequired) {
         setPostgresRequired(true);
       } else {
         notify(err?.message || 'خطا در بارگذاری داده‌های این بخش', 'error');
       }
     } finally {
-      setLoadingStaging(false);
+      if (seq === tabLoadSeqRef.current) {
+        setLoadingStaging(false);
+        setLoadingOpsLogs(false);
+        setLoadingHistory(false);
+      }
     }
-  }, [activeBranchId, activeDateFilter, activeTab, entityFilter, notify, postgresRequired, searchText, statusFilter, titleMismatchFilter]);
+  }, [
+    activeBranchId,
+    activeDateFilter,
+    activeTab,
+    auditLogsPage,
+    auditLogsPageSize,
+    entityFilter,
+    errorsPage,
+    errorsPageSize,
+    historyPage,
+    historyPageSize,
+    historySearchText,
+    importedDocsPage,
+    importedDocsPageSize,
+    notify,
+    opsSearchText,
+    postgresRequired,
+    searchText,
+    stagingPage,
+    stagingPageSize,
+    statusFilter,
+    syncRunsPage,
+    syncRunsPageSize,
+    titleMismatchFilter,
+  ]);
 
   useEffect(() => {
     setPostgresRequired(serverMode !== 'postgres');
@@ -1168,18 +1225,64 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
     setStagingTitleMismatchCount(0);
     setSearchText('');
     setSelectedDocIds([]);
+    setStagingPage(1);
+    setSyncRunsPage(1);
+    setErrorsPage(1);
+    setHistoryPage(1);
+    setImportedDocsPage(1);
+    setAuditLogsPage(1);
   }, [activeTab]);
+
+  // Reset staging page to 1 when branch, filters, search, date filter, or pageSize changes
+  useEffect(() => {
+    setStagingPage(1);
+    setSelectedDocIds([]);
+  }, [activeBranchId, entityFilter, statusFilter, titleMismatchFilter, searchText, activeDateFilter, stagingPageSize]);
+
+  // Reset operations_logs pages when filters or search change
+  useEffect(() => {
+    setSyncRunsPage(1);
+    setErrorsPage(1);
+  }, [activeBranchId, activeDateFilter]);
+
+  useEffect(() => {
+    setErrorsPage(1);
+  }, [opsSearchText, errorsPageSize]);
+
+  useEffect(() => {
+    setSyncRunsPage(1);
+  }, [syncRunsPageSize]);
+
+  // Reset transfer_history pages when filters or search change
+  useEffect(() => {
+    setHistoryPage(1);
+    setImportedDocsPage(1);
+    setAuditLogsPage(1);
+  }, [activeBranchId, activeDateFilter, historySearchText]);
+
+  useEffect(() => {
+    setHistoryPage(1);
+  }, [historyPageSize]);
+
+  useEffect(() => {
+    setImportedDocsPage(1);
+  }, [importedDocsPageSize]);
+
+  useEffect(() => {
+    setAuditLogsPage(1);
+  }, [auditLogsPageSize]);
 
   useEffect(() => {
     if (
       !postgresRequired &&
       activeTab !== 'daily_dashboard' &&
       activeTab !== 'connection' &&
-      activeTab !== 'monthly_report'
+      activeTab !== 'monthly_report' &&
+      activeTab !== 'customer_statement'
     ) {
       loadTabData();
     }
-  }, [activeTab, entityFilter, statusFilter, titleMismatchFilter, searchText, activeDateFilter, postgresRequired, loadTabData]);
+  }, [activeTab, postgresRequired, loadTabData]);
 
   const handleRecomputeMatches = async () => {
     setBusyAction(true);
@@ -2351,6 +2454,19 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                     </tbody>
                   </table>
                 </div>
+                <SepidarPaginationBar
+                  page={stagingPage}
+                  pageSize={stagingPageSize}
+                  total={stagingTotal}
+                  loading={loadingStaging}
+                  itemLabel={
+                    activeTab === 'master_queue' || activeTab === 'master_reconcile'
+                      ? 'رکورد'
+                      : 'سند'
+                  }
+                  onPageChange={setStagingPage}
+                  onPageSizeChange={setStagingPageSize}
+                />
               </div>
 
               {/* Manual Raw Status/Type Code Mapping Table (inside Master Reconcile) */}
@@ -2433,12 +2549,13 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
           {/* SUBSECTION 8: OPERATIONS, ERRORS & DISCREPANCIES */}
           {activeTab === 'operations_logs' && (
             <div className="space-y-4">
-              {/* Recent Sync Runs */}
+              {/* Sync Runs */}
               <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
-                <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800">
+                <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
                   <h4 className="text-xs sm:text-sm font-black text-slate-900 dark:text-slate-100">
-                    آخرین بسته‌های دریافت‌شده از سرویس ویندوزی (Sync Runs)
+                    بسته‌های دریافت‌شده از سرویس ویندوزی (Sync Runs — {syncRunsTotal.toLocaleString('fa-IR')})
                   </h4>
+                  {loadingOpsLogs && <span className="text-[11px] text-slate-400">در حال بارگذاری...</span>}
                 </div>
                 <div className="overflow-x-auto">
                   <table className="w-full text-xs text-right">
@@ -2452,14 +2569,14 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                      {(overview?.recentRuns || []).length === 0 ? (
+                      {syncRunsList.length === 0 ? (
                         <tr>
                           <td colSpan={5} className="py-6 text-center text-slate-400">
                             هنوز اجرای همگام‌سازی ثبت نشده است.
                           </td>
                         </tr>
                       ) : (
-                        overview!.recentRuns.map((run) => (
+                        syncRunsList.map((run) => (
                           <tr key={run.runId}>
                             <td className="py-2.5 px-3 font-bold">{SEPIDAR_ENTITY_LABELS_FA[run.entityType]}</td>
                             <td className="py-2.5 px-3 font-mono">{run.mode}</td>
@@ -2486,13 +2603,22 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                     </tbody>
                   </table>
                 </div>
+                <SepidarPaginationBar
+                  page={syncRunsPage}
+                  pageSize={syncRunsPageSize}
+                  total={syncRunsTotal}
+                  loading={loadingOpsLogs}
+                  itemLabel="بسته"
+                  onPageChange={setSyncRunsPage}
+                  onPageSizeChange={setSyncRunsPageSize}
+                />
               </div>
 
               {/* Error Logs */}
               <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
                 <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
                   <h4 className="text-xs sm:text-sm font-black text-slate-900 dark:text-slate-100">
-                    گزارش خطاها، رکوردهای معیوب و مغایرت‌ها ({filteredErrorsList.length.toLocaleString('fa-IR')})
+                    گزارش خطاها، رکوردهای معیوب و مغایرت‌ها ({errorsTotal.toLocaleString('fa-IR')})
                   </h4>
                   <div className="w-full sm:w-80">
                     <UnifiedSearchInput
@@ -2540,6 +2666,15 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                     ))
                   )}
                 </div>
+                <SepidarPaginationBar
+                  page={errorsPage}
+                  pageSize={errorsPageSize}
+                  total={errorsTotal}
+                  loading={loadingOpsLogs}
+                  itemLabel="خطا"
+                  onPageChange={setErrorsPage}
+                  onPageSizeChange={setErrorsPageSize}
+                />
               </div>
             </div>
           )}
@@ -2566,16 +2701,17 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                 </div>
                 {historySearchText.trim() && (
                   <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 shrink-0">
-                    {filteredTransferHistory.length.toLocaleString('fa-IR')} دسته · {filteredImportedDocs.length.toLocaleString('fa-IR')} سند تاییدشده · {filteredAuditLogs.length.toLocaleString('fa-IR')} ممیزی
+                    {transferData.historyTotal.toLocaleString('fa-IR')} دسته · {transferData.importedDocumentsTotal.toLocaleString('fa-IR')} سند تاییدشده · {transferData.auditLogsTotal.toLocaleString('fa-IR')} ممیزی
                   </div>
                 )}
               </div>
 
               <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
-                <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800">
+                <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
                   <h4 className="text-xs sm:text-sm font-black text-slate-900 dark:text-slate-100">
-                    سابقه تأییدها و انتقال به ERP ({filteredTransferHistory.length.toLocaleString('fa-IR')} دسته)
+                    سابقه تأییدها و انتقال به ERP ({transferData.historyTotal.toLocaleString('fa-IR')} دسته)
                   </h4>
+                  {loadingHistory && <span className="text-[11px] text-slate-400">در حال بارگذاری...</span>}
                 </div>
                 <div className="overflow-x-auto">
                   <table className="w-full text-xs text-right">
@@ -2615,6 +2751,15 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                     </tbody>
                   </table>
                 </div>
+                <SepidarPaginationBar
+                  page={historyPage}
+                  pageSize={historyPageSize}
+                  total={transferData.historyTotal}
+                  loading={loadingHistory}
+                  itemLabel="دسته"
+                  onPageChange={setHistoryPage}
+                  onPageSizeChange={setHistoryPageSize}
+                />
               </div>
 
               {/* Imported Documents Isolated Repository */}
@@ -2624,7 +2769,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                     مخزن اسناد تاییدشده صندوق (v1 — بدون اثر خودکار روی انبار/خزانه)
                   </h4>
                   <span className="text-[11px] text-slate-500">
-                    {filteredImportedDocs.length.toLocaleString('fa-IR')} سند
+                    {transferData.importedDocumentsTotal.toLocaleString('fa-IR')} سند
                   </span>
                 </div>
                 <div className="overflow-x-auto">
@@ -2669,16 +2814,25 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                     </tbody>
                   </table>
                 </div>
+                <SepidarPaginationBar
+                  page={importedDocsPage}
+                  pageSize={importedDocsPageSize}
+                  total={transferData.importedDocumentsTotal}
+                  loading={loadingHistory}
+                  itemLabel="سند"
+                  onPageChange={setImportedDocsPage}
+                  onPageSizeChange={setImportedDocsPageSize}
+                />
               </div>
 
               {/* Audit Logs */}
               <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
-                <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800">
+                <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2">
                   <h4 className="text-xs sm:text-sm font-black text-slate-900 dark:text-slate-100">
-                    گزارش ممیزی عملیات کاربران و عامل‌ها (Audit Trail)
+                    گزارش ممیزی عملیات کاربران و عامل‌ها (Audit Trail — {transferData.auditLogsTotal.toLocaleString('fa-IR')})
                   </h4>
                 </div>
-                <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-80 overflow-y-auto">
+                <div className="divide-y divide-slate-100 dark:divide-slate-800">
                   {filteredAuditLogs.length === 0 ? (
                     <div className="py-6 text-center text-xs text-slate-400">
                       {historySearchText.trim() ? 'موردی مطابق جستجو در ممیزی یافت نشد.' : 'سابقه‌ای ثبت نشده است.'}
@@ -2696,6 +2850,15 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                     ))
                   )}
                 </div>
+                <SepidarPaginationBar
+                  page={auditLogsPage}
+                  pageSize={auditLogsPageSize}
+                  total={transferData.auditLogsTotal}
+                  loading={loadingHistory}
+                  itemLabel="رویداد"
+                  onPageChange={setAuditLogsPage}
+                  onPageSizeChange={setAuditLogsPageSize}
+                />
               </div>
             </div>
           )}

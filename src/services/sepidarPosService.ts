@@ -234,6 +234,7 @@ export async function fetchSepidarStagingRecords(params: {
   branchId?: string;
   entityGroup?: SepidarEntityGroup;
   entityType?: SepidarEntityType;
+  entityTypes?: SepidarEntityType[];
   matchStatus?: string;
   titleMismatch?: 'mismatch' | 'matched';
   search?: string;
@@ -247,6 +248,9 @@ export async function fetchSepidarStagingRecords(params: {
   const q = new URLSearchParams();
   if (params.entityGroup) q.set('entityGroup', params.entityGroup);
   if (params.entityType) q.set('entityType', params.entityType);
+  if (params.entityTypes && params.entityTypes.length > 0) {
+    q.set('entityTypes', params.entityTypes.join(','));
+  }
   if (params.matchStatus) q.set('matchStatus', params.matchStatus);
   if (params.titleMismatch) q.set('titleMismatch', params.titleMismatch);
   if (params.search) q.set('search', params.search);
@@ -254,8 +258,8 @@ export async function fetchSepidarStagingRecords(params: {
   if (params.jalaliDate) q.set('jalaliDate', params.jalaliDate);
   if (params.dateFrom) q.set('dateFrom', params.dateFrom);
   if (params.dateTo) q.set('dateTo', params.dateTo);
-  if (params.limit) q.set('limit', String(params.limit));
-  if (params.offset) q.set('offset', String(params.offset));
+  if (typeof params.limit === 'number') q.set('limit', String(params.limit));
+  if (typeof params.offset === 'number') q.set('offset', String(params.offset));
   return sepidarFetch(`/api/sepidar/staging?${q.toString()}`, { branchId: params.branchId });
 }
 
@@ -430,14 +434,33 @@ export async function saveSepidarMonthlyControlFiguresApi(params: {
   });
 }
 
-export async function fetchSepidarErrors(
+export async function fetchSepidarSyncRuns(
   branchId?: string,
-  dateFilter?: SepidarDateFilterParams
-): Promise<{ ok: true; errors: SepidarErrorLogItem[] }> {
+  dateFilter?: SepidarDateFilterParams,
+  pagination?: { limit?: number; offset?: number }
+): Promise<{ ok: true; runs: SepidarSyncRunSummary[]; total: number }> {
   const q = new URLSearchParams();
   if (dateFilter?.jalaliDate) q.set('jalaliDate', dateFilter.jalaliDate);
   if (dateFilter?.dateFrom) q.set('dateFrom', dateFilter.dateFrom);
   if (dateFilter?.dateTo) q.set('dateTo', dateFilter.dateTo);
+  if (typeof pagination?.limit === 'number') q.set('limit', String(pagination.limit));
+  if (typeof pagination?.offset === 'number') q.set('offset', String(pagination.offset));
+  const qs = q.toString();
+  return sepidarFetch(`/api/sepidar/sync-runs${qs ? `?${qs}` : ''}`, { branchId });
+}
+
+export async function fetchSepidarErrors(
+  branchId?: string,
+  dateFilter?: SepidarDateFilterParams,
+  options?: { limit?: number; offset?: number; search?: string }
+): Promise<{ ok: true; errors: SepidarErrorLogItem[]; total: number }> {
+  const q = new URLSearchParams();
+  if (dateFilter?.jalaliDate) q.set('jalaliDate', dateFilter.jalaliDate);
+  if (dateFilter?.dateFrom) q.set('dateFrom', dateFilter.dateFrom);
+  if (dateFilter?.dateTo) q.set('dateTo', dateFilter.dateTo);
+  if (typeof options?.limit === 'number') q.set('limit', String(options.limit));
+  if (typeof options?.offset === 'number') q.set('offset', String(options.offset));
+  if (options?.search?.trim()) q.set('search', options.search.trim());
   const qs = q.toString();
   return sepidarFetch(`/api/sepidar/errors${qs ? `?${qs}` : ''}`, { branchId });
 }
@@ -454,17 +477,36 @@ export async function resolveSepidarErrorApi(
 
 export async function fetchSepidarTransferHistory(
   branchId?: string,
-  dateFilter?: SepidarDateFilterParams
+  dateFilter?: SepidarDateFilterParams,
+  pagination?: {
+    historyLimit?: number;
+    historyOffset?: number;
+    docsLimit?: number;
+    docsOffset?: number;
+    auditLimit?: number;
+    auditOffset?: number;
+    search?: string;
+  }
 ): Promise<{
   ok: true;
   history: SepidarTransferHistoryItem[];
+  historyTotal: number;
   importedDocuments: SepidarImportedDocumentRecord[];
+  importedDocumentsTotal: number;
   auditLogs: SepidarAuditLogItem[];
+  auditLogsTotal: number;
 }> {
   const q = new URLSearchParams();
   if (dateFilter?.jalaliDate) q.set('jalaliDate', dateFilter.jalaliDate);
   if (dateFilter?.dateFrom) q.set('dateFrom', dateFilter.dateFrom);
   if (dateFilter?.dateTo) q.set('dateTo', dateFilter.dateTo);
+  if (typeof pagination?.historyLimit === 'number') q.set('historyLimit', String(pagination.historyLimit));
+  if (typeof pagination?.historyOffset === 'number') q.set('historyOffset', String(pagination.historyOffset));
+  if (typeof pagination?.docsLimit === 'number') q.set('docsLimit', String(pagination.docsLimit));
+  if (typeof pagination?.docsOffset === 'number') q.set('docsOffset', String(pagination.docsOffset));
+  if (typeof pagination?.auditLimit === 'number') q.set('auditLimit', String(pagination.auditLimit));
+  if (typeof pagination?.auditOffset === 'number') q.set('auditOffset', String(pagination.auditOffset));
+  if (pagination?.search?.trim()) q.set('search', pagination.search.trim());
   const qs = q.toString();
   return sepidarFetch(`/api/sepidar/transfer-history${qs ? `?${qs}` : ''}`, { branchId });
 }
