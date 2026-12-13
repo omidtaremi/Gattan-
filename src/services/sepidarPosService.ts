@@ -15,6 +15,8 @@ import type {
   SepidarBackfillRequest,
   SepidarCashBoxSettingRecord,
   SepidarCheckpointSummary,
+  SepidarCustomerOption,
+  SepidarCustomerStatementReport,
   SepidarDailyDashboardReport,
   SepidarDocumentTransferPreview,
   SepidarEntityGroup,
@@ -570,4 +572,38 @@ export async function setSepidarDailyReconciliationLockApi(params: {
     branchId: params.branchId,
   });
 }
+
+export async function fetchSepidarCustomersApi(params: {
+  branchId?: string;
+  search?: string;
+} = {}): Promise<{ ok: true; customers: SepidarCustomerOption[] }> {
+  const q = new URLSearchParams();
+  if (params.search && params.search.trim()) q.set('search', params.search.trim());
+  const qs = q.toString();
+  return sepidarFetch(`/api/sepidar/customers${qs ? `?${qs}` : ''}`, {
+    branchId: params.branchId,
+  });
+}
+
+export async function fetchSepidarCustomerStatementApi(params: {
+  branchId?: string;
+  partySourceId?: string | null;
+  partyName?: string | null;
+  dateFrom?: string;
+  dateTo?: string;
+  jalaliDate?: string;
+  includeCancelled?: boolean;
+}): Promise<{ ok: true; report: SepidarCustomerStatementReport }> {
+  const q = new URLSearchParams();
+  if (params.partySourceId) q.set('partySourceId', params.partySourceId);
+  if (params.partyName) q.set('partyName', params.partyName);
+  if (params.dateFrom) q.set('dateFrom', params.dateFrom);
+  if (params.dateTo) q.set('dateTo', params.dateTo);
+  if (params.jalaliDate) q.set('jalaliDate', params.jalaliDate);
+  if (params.includeCancelled) q.set('includeCancelled', '1');
+  return sepidarFetch(`/api/sepidar/customer-statement?${q.toString()}`, {
+    branchId: params.branchId,
+  });
+}
+
 

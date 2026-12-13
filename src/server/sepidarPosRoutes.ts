@@ -37,11 +37,13 @@ import {
   confirmAgentBranchFromSetup,
   createSepidarAgent,
   deleteSepidarAgent,
+  getSepidarCustomerStatement,
   getSepidarDailyDashboard,
   getSepidarMonthlyReconciliation,
   getSepidarOverview,
   ingestSepidarStagingBatch,
   listErpLinkCandidates,
+  listSepidarCustomers,
   listSepidarErrors,
   listSepidarStagingRecords,
   listSepidarStatusMappings,
@@ -1357,5 +1359,68 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
       }
     }
   );
+
+  // Customer directory & debit/credit customer statement (صورت‌حساب مشتری سپیدار)
+  app.get(
+    '/api/sepidar/customers',
+    requirePostgresForSepidar,
+    requireAuth,
+    requireBranchAccess,
+    requireSepidarUiPermission('customer_statement'),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = req.branchId || extractBranchId(req) || DEFAULT_BRANCH_ID;
+        const search = typeof req.query.search === 'string' ? req.query.search.trim().slice(0, 120) : undefined;
+        const customers = await listSepidarCustomers(branchId, search);
+        res.json({ ok: true, customers });
+      } catch (err: any) {
+        res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت فهرست مشتریان صندوق سپیدار' });
+      }
+    }
+  );
+
+  app.get(
+    '/api/sepidar/customer-statement',
+    requirePostgresForSepidar,
+    requireAuth,
+    requireBranchAccess,
+    requireSepidarUiPermission('customer_statement'),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = req.branchId || extractBranchId(req) || DEFAULT_BRANCH_ID;
+        const partySourceId =
+          typeof req.query.partySourceId === 'string' ? req.query.partySourceId.trim().slice(0, 80) : undefined;
+        const partyName =
+          typeof req.query.partyName === 'string' ? req.query.partyName.trim().slice(0, 200) : undefined;
+        const dateFrom =
+          typeof req.query.dateFrom === 'string' ? req.query.dateFrom.trim().slice(0, 20) : undefined;
+        const dateTo =
+          typeof req.query.dateTo === 'string' ? req.query.dateTo.trim().slice(0, 20) : undefined;
+        const jalaliDate =
+          typeof req.query.jalaliDate === 'string' ? req.query.jalaliDate.trim().slice(0, 20) : undefined;
+        const includeCancelled =
+          req.query.includeCancelled === '1' || req.query.includeCancelled === 'true';
+
+        if (!partySourceId && !partyName) {
+          res.status(400).json({ ok: false, error: 'انتخاب مشتری الزامی است.' });
+          return;
+        }
+
+        const report = await getSepidarCustomerStatement({
+          branchId,
+          partySourceId,
+          partyName,
+          dateFrom,
+          dateTo,
+          jalaliDate,
+          includeCancelled,
+        });
+        res.json({ ok: true, report });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در تهیه صورت‌حساب مشتری سپیدار' });
+      }
+    }
+  );
 }
+
 

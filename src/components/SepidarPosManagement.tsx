@@ -34,6 +34,7 @@ import {
   ShieldAlert,
   ShoppingBag,
   ShoppingCart,
+  Users,
   Wallet,
   X,
   XCircle,
@@ -97,6 +98,7 @@ import {
   type TabOption,
 } from './ui/UnifiedErpUi';
 import { SepidarAgentsAndSettingsView } from './sepidar/SepidarAgentsAndSettingsView';
+import { SepidarCustomerStatementView, type SepidarCustomerStatementTarget } from './sepidar/SepidarCustomerStatementView';
 import { SepidarDailyDashboardView } from './sepidar/SepidarDailyDashboardView';
 import { SepidarMonthlyReconciliationView } from './sepidar/SepidarMonthlyReconciliationView';
 import { SepidarGlReadinessPanel } from './sepidar/SepidarGlReadinessPanel';
@@ -109,6 +111,7 @@ type SepidarSubTab =
   | 'sales_docs'
   | 'purchase_docs'
   | 'treasury_docs'
+  | 'customer_statement'
   | 'master_reconcile'
   | 'document_transfer'
   | 'operations_logs'
@@ -123,6 +126,7 @@ const SUBTAB_TO_GROUP: Record<SepidarSubTab, SepidarPrimaryGroup> = {
   sales_docs: 'documents',
   purchase_docs: 'documents',
   treasury_docs: 'documents',
+  customer_statement: 'documents',
   master_queue: 'reconcile',
   master_reconcile: 'reconcile',
   document_transfer: 'reconcile',
@@ -449,7 +453,13 @@ const SepidarReadablePayloadView: React.FC<{
   const isInvoice = record.entityType === 'sale_invoice' || record.entityType === 'purchase_invoice';
   const isTreasury = record.entityType === 'receipt' || record.entityType === 'payment';
 
-  const itemsList: any[] = Array.isArray(payload.Items) ? payload.Items : [];
+  const itemsList: any[] = Array.isArray(payload.Items)
+    ? payload.Items
+    : Array.isArray(payload.SaleInvoiceItems)
+    ? payload.SaleInvoiceItems
+    : Array.isArray(payload.PurchaseInvoiceItems)
+    ? payload.PurchaseInvoiceItems
+    : [];
   const posItems: any[] = Array.isArray(payload.PosItems) ? payload.PosItems : [];
   const bankItems: any[] = Array.isArray(payload.BankReceiptItems)
     ? payload.BankReceiptItems
@@ -466,9 +476,11 @@ const SepidarReadablePayloadView: React.FC<{
     '—';
   const docNumber = payload.Number ?? payload.InvoiceNumber ?? record.sourceCode ?? record.sourceId;
   const partyLabel =
+    record.resolvedPartyName ||
     payload.PartyRealName ||
     payload.OtherPartyName ||
     (payload.PartyRef ? `کد طرف‌حساب ${payload.PartyRef}` : 'مشتری عمومی / متفرقه');
+  const partyPhone = record.resolvedPartyPhone || payload.PartyPhone || null;
 
   const filteredItems = useMemo(() => {
     if (!searchQuery.trim()) return itemsList;
@@ -538,8 +550,8 @@ const SepidarReadablePayloadView: React.FC<{
             </div>
             <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-600 dark:text-slate-300 font-bold">
               <span>تاریخ: {docDateJalali}</span>
-              <span>طرف‌حساب: {partyLabel}</span>
-              {payload.PartyPhone && <span dir="ltr">{payload.PartyPhone}</span>}
+              <span>مشتری / طرف‌حساب: {partyLabel}</span>
+              {partyPhone && <span dir="ltr">{partyPhone}</span>}
             </div>
           </div>
 
@@ -661,8 +673,11 @@ const SepidarReadablePayloadView: React.FC<{
                         <td className="py-2 px-2.5 text-slate-400 tabular-nums">{it.RowNumber ?? idx + 1}</td>
                         <td className="py-2 px-2.5 font-bold text-slate-800 dark:text-slate-100">
                           <div>{itemLabel}</div>
-                          {it.ItemRef && (it.ItemTitle || it.Title) && (
-                            <div className="text-[10px] text-slate-400 font-normal">مرجع سپیدار: {it.ItemRef}</div>
+                          {(it.ItemCode || (it.ItemRef && (it.ItemTitle || it.Title))) && (
+                            <div className="text-[10px] text-slate-400 font-normal flex flex-wrap items-center gap-2">
+                              {it.ItemCode && <span>کد کالا: {it.ItemCode}</span>}
+                              {it.ItemRef && <span>مرجع سپیدار: {it.ItemRef}</span>}
+                            </div>
                           )}
                           {it.IsReturn ? (
                             <span className="inline-block mt-0.5 px-1.5 py-0.5 rounded bg-rose-100 dark:bg-rose-500/20 text-rose-700 dark:text-rose-300 text-[10px]">
@@ -899,6 +914,17 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
   const [overrideBarcode, setOverrideBarcode] = useState('');
   const [rejectTarget, setRejectTarget] = useState<SepidarStagingRecord | null>(null);
   const [rejectReason, setRejectReason] = useState('');
+  const [statementTargetCustomer, setStatementTargetCustomer] =
+    useState<SepidarCustomerStatementTarget | null>(null);
+
+  const openCustomerStatement = useCallback(
+    (partySourceId?: string | null, partyName?: string | null) => {
+      if (!partySourceId && !partyName) return;
+      setStatementTargetCustomer({ partySourceId: partySourceId || null, partyName: partyName || null });
+      setActiveTab('customer_statement');
+    },
+    []
+  );
 
   // Document batch transfer selection + preview modal
   const [selectedDocIds, setSelectedDocIds] = useState<string[]>([]);
@@ -1389,6 +1415,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
           icon: Wallet,
           count: (c.receipt?.total || 0) + (c.payment?.total || 0),
         },
+        { id: 'customer_statement', label: 'صورت‌حساب مشتری', icon: Users },
       ],
       reconcile: [
         {
@@ -1471,7 +1498,8 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                   if (
                     activeTab !== 'daily_dashboard' &&
                     activeTab !== 'connection' &&
-                    activeTab !== 'monthly_report'
+                    activeTab !== 'monthly_report' &&
+                    activeTab !== 'customer_statement'
                   ) {
                     loadTabData();
                   }
@@ -1742,6 +1770,17 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
             />
           )}
 
+          {/* CUSTOMER DEBIT / CREDIT STATEMENT */}
+          {activeTab === 'customer_statement' && (
+            <SepidarCustomerStatementView
+              branchId={activeBranchId}
+              dateFilter={activeDateFilter}
+              initialCustomer={statementTargetCustomer}
+              onInspectRecord={(rec) => setInspectRecord(rec)}
+              onNotify={notify}
+            />
+          )}
+
           {/* SUBSECTION 2, 3, 4, 5, 6, 7: STAGING QUEUES & APPROVAL WORKFLOWS */}
           {(activeTab === 'master_queue' ||
             activeTab === 'sales_docs' ||
@@ -1756,7 +1795,11 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                   <UnifiedSearchInput
                     value={searchText}
                     onChange={setSearchText}
-                    placeholder="جستجو بر اساس مبلغ (ریال)، عنوان، کد، بارکد، شماره سند یا SourceID..."
+                    placeholder={
+                      activeTab === 'master_queue' || activeTab === 'master_reconcile'
+                        ? 'جستجو بر اساس مبلغ (ریال)، عنوان، کد، بارکد، شماره سند یا SourceID...'
+                        : 'جستجو بر اساس نام مشتری، مبلغ (ریال)، شماره سند، شرح یا SourceID...'
+                    }
                   />
                   {(activeTab === 'master_queue' || activeTab === 'master_reconcile') && (
                     <select
@@ -1933,6 +1976,9 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                         )}
                         <th className="py-2.5 px-3 font-bold">نوع / شناسه مبدأ</th>
                         <th className="py-2.5 px-3 font-bold">عنوان / شماره سند</th>
+                        {activeTab !== 'master_queue' && activeTab !== 'master_reconcile' && (
+                          <th className="py-2.5 px-3 font-bold">نام مشتری / طرف‌حساب</th>
+                        )}
                         <th className="py-2.5 px-3 font-bold">
                           {activeTab === 'master_queue' || activeTab === 'master_reconcile'
                             ? 'کد / بارکد'
@@ -1952,7 +1998,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                     <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                       {stagingRecords.length === 0 ? (
                         <tr>
-                          <td colSpan={7} className="py-8 text-center text-slate-400">
+                          <td colSpan={9} className="py-8 text-center text-slate-400">
                             رکوردی در این صف وجود ندارد.
                           </td>
                         </tr>
@@ -2014,6 +2060,51 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                                   </p>
                                 )}
                               </td>
+                              {activeTab !== 'master_queue' && activeTab !== 'master_reconcile' && (
+                                <td className="py-2.5 px-3">
+                                  {(() => {
+                                    const p = rec.payload && typeof rec.payload === 'object' ? rec.payload : {};
+                                    const partyName =
+                                      rec.resolvedPartyName ||
+                                      p.PartyRealName ||
+                                      p.OtherPartyName ||
+                                      (p.PartyRef ? `طرف‌حساب #${p.PartyRef}` : 'مشتری حضوری / بدون طرف‌حساب');
+                                    const partyRef =
+                                      rec.resolvedPartySourceId ||
+                                      (p.PartyRef !== undefined && p.PartyRef !== null && String(p.PartyRef).trim() !== ''
+                                        ? String(p.PartyRef).trim()
+                                        : null);
+                                    const partyPhone = rec.resolvedPartyPhone || p.PartyPhone || null;
+                                    const canOpenStatement =
+                                      Boolean(partyRef || p.PartyRealName || p.OtherPartyName) &&
+                                      (rec.entityType === 'sale_invoice' ||
+                                        rec.entityType === 'receipt' ||
+                                        rec.entityType === 'payment') &&
+                                      (!currentUser || canAccessSubTab(currentUser, 'sepidar_pos', 'customer_statement'));
+                                    return (
+                                      <div className="space-y-0.5 max-w-[200px]">
+                                        {canOpenStatement ? (
+                                          <button
+                                            type="button"
+                                            onClick={() => openCustomerStatement(partyRef, partyName)}
+                                            title="مشاهده صورت‌حساب بدهکار / بستانکار این مشتری"
+                                            className="text-right font-bold text-cyan-700 dark:text-cyan-400 hover:underline cursor-pointer"
+                                          >
+                                            {partyName}
+                                          </button>
+                                        ) : (
+                                          <div className="font-bold text-slate-700 dark:text-slate-200">{partyName}</div>
+                                        )}
+                                        {partyPhone && (
+                                          <div className="text-[10px] text-slate-400 font-mono" dir="ltr">
+                                            {partyPhone}
+                                          </div>
+                                        )}
+                                      </div>
+                                    );
+                                  })()}
+                                </td>
+                              )}
                               <td className="py-2.5 px-3 font-mono text-[11px] text-slate-600 dark:text-slate-300">
                                 {!isDoc ? (
                                   <div>

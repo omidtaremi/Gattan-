@@ -57,6 +57,9 @@ import {
   type SepidarCashBoxSettingRecord,
   type SepidarCheckStatus,
   type SepidarCheckpointSummary,
+  type SepidarCustomerOption,
+  type SepidarCustomerStatementReport,
+  type SepidarCustomerStatementRow,
   type SepidarDailyCashBoxLedger,
   type SepidarDailyCashEntryHistoryItem,
   type SepidarDailyControlCheck,
@@ -3924,7 +3927,25 @@ export async function listSepidarStagingRecords(params: {
       `COALESCE(payload_json->>'PartyRealName', '') ILIKE $${idx}`,
       `COALESCE(payload_json->>'OtherPartyName', '') ILIKE $${idx}`,
       `COALESCE(payload_json->>'PartyPhone', '') ILIKE $${idx}`,
+      `COALESCE(payload_json->>'PartyRef', '') ILIKE $${idx}`,
       `COALESCE(payload_json->>'Description', '') ILIKE $${idx}`,
+      `EXISTS (
+        SELECT 1
+        FROM sepidar_staging_records pm
+        WHERE pm.branch_id = sepidar_staging_records.branch_id
+          AND pm.entity_type = 'party'
+          AND pm.source_id = TRIM(COALESCE(sepidar_staging_records.payload_json->>'PartyRef', ''))
+          AND (
+            COALESCE(pm.payload_json->>'Title', '') ILIKE $${idx}
+            OR COALESCE(pm.payload_json->>'Name', '') ILIKE $${idx}
+            OR COALESCE(pm.payload_json->>'FirstName', '') ILIKE $${idx}
+            OR COALESCE(pm.payload_json->>'LastName', '') ILIKE $${idx}
+            OR (
+              COALESCE(pm.payload_json->>'Name', pm.payload_json->>'FirstName', '') || ' ' || COALESCE(pm.payload_json->>'LastName', '')
+            ) ILIKE $${idx}
+            OR COALESCE(pm.payload_json->>'Code', '') ILIKE $${idx}
+          )
+      )`,
     ];
     values.push(q);
     idx++;
@@ -3981,8 +4002,11 @@ export async function listSepidarStagingRecords(params: {
     ),
   ]);
 
+  const records = rowsRes.rows.map(mapStagingRow);
+  await hydrateSepidarDocumentRecords(pool, params.branchId, records);
+
   return {
-    records: rowsRes.rows.map(mapStagingRow),
+    records,
     total: Number(countRes.rows[0]?.total || 0),
     titleMismatchCount: Number(mismatchCountRes.rows[0]?.cnt || 0),
   };
@@ -6849,4 +6873,593 @@ export async function setSepidarDailyReconciliationLock(params: {
     cashId: params.filterCashId,
   });
 }
+
+// ---------------------------------------------------------------------------
+// Document Hydration (Customer Name + Invoice Line Item Names) & Customer Statement
+// ---------------------------------------------------------------------------
+
+function extractPartyMasterInfo(
+  sourceId: string,
+  payload: Record<string, any> | null | undefined
+): { name: string; code: string | null; phone: string | null } {
+  const p = payload && typeof payload === 'object' ? payload : {};
+  const fullName = [p.Title, p.Name || p.FirstName, p.LastName]
+    .filter((x) => x !== undefined && x !== null && String(x).trim() !== '')
+    .map((x) => String(x).trim())
+    .join(' ')
+    .trim();
+  const code = p.Code !== undefined && p.Code !== null && String(p.Code).trim() !== '' ? String(p.Code).trim() : null;
+  const firstPhone =
+    Array.isArray(p.Phones) && p.Phones.length > 0
+      ? String(p.Phones[0]?.Phone || p.Phones[0]?.PhoneNumber || '').trim() || null
+      : null;
+  return {
+    name: fullName || `طرف‌حساب #${sourceId}`,
+    code,
+    phone: firstPhone,
+  };
+}
+
+function extractItemMasterInfo(
+  sourceId: string,
+  payload: Record<string, any> | null | undefined
+): { title: string; code: string | null } {
+  const p = payload && typeof payload === 'object' ? payload : {};
+  const analyzed = analyzeSepidarItemPayload(p);
+  const title = String(analyzed.cleanTitle || p.Title || p.ShortTitle || p.ReceiptTitle || '').trim();
+  const code =
+    p.Code !== undefined && p.Code !== null && String(p.Code).trim() !== ''
+      ? String(p.Code).trim()
+      : analyzed.code || null;
+  return {
+    title: title || (code ? `کالا کد ${code}` : `کالا #${sourceId}`),
+    code,
+  };
+}
+
+async function hydrateSepidarDocumentRecords(
+  pool: Pool,
+  branchId: string,
+  records: SepidarStagingRecord[]
+): Promise<void> {
+  const docRecords = records.filter((r) => r.entityGroup === 'document');
+  if (docRecords.length === 0) return;
+
+  const partyRefs = new Set<string>();
+  const itemRefs = new Set<string>();
+
+  for (const rec of docRecords) {
+    const p = rec.payload && typeof rec.payload === 'object' ? rec.payload : {};
+    if (p.PartyRef !== undefined && p.PartyRef !== null && String(p.PartyRef).trim() !== '') {
+      partyRefs.add(String(p.PartyRef).trim());
+    }
+    const itemArrays = [p.Items, p.SaleInvoiceItems, p.PurchaseInvoiceItems];
+    for (const arr of itemArrays) {
+      if (!Array.isArray(arr)) continue;
+      for (const it of arr) {
+        if (!it || typeof it !== 'object') continue;
+        if (it.ItemRef !== undefined && it.ItemRef !== null && String(it.ItemRef).trim() !== '') {
+          itemRefs.add(String(it.ItemRef).trim());
+        }
+      }
+    }
+  }
+
+  const partyIds = Array.from(partyRefs);
+  const itemIds = Array.from(itemRefs);
+
+  const [partyRes, itemRes] = await Promise.all([
+    partyIds.length > 0
+      ? pool.query(
+          `SELECT source_id, payload_json
+           FROM sepidar_staging_records
+           WHERE branch_id = $1 AND entity_type = 'party' AND source_id = ANY($2::text[])`,
+          [branchId, partyIds]
+        )
+      : Promise.resolve({ rows: [] as any[] }),
+    itemIds.length > 0
+      ? pool.query(
+          `SELECT source_id, payload_json
+           FROM sepidar_staging_records
+           WHERE branch_id = $1 AND entity_type = 'item' AND source_id = ANY($2::text[])`,
+          [branchId, itemIds]
+        )
+      : Promise.resolve({ rows: [] as any[] }),
+  ]);
+
+  const partyLookup = new Map<string, { name: string; phone: string | null }>();
+  for (const row of partyRes.rows) {
+    const sid = String(row.source_id);
+    const info = extractPartyMasterInfo(sid, row.payload_json);
+    partyLookup.set(sid, { name: info.name, phone: info.phone });
+  }
+
+  const itemLookup = new Map<string, { title: string; code: string | null }>();
+  for (const row of itemRes.rows) {
+    const sid = String(row.source_id);
+    itemLookup.set(sid, extractItemMasterInfo(sid, row.payload_json));
+  }
+
+  const hydrateLineArray = (arr: unknown): any[] | undefined => {
+    if (!Array.isArray(arr)) return undefined;
+    return arr.map((it) => {
+      if (!it || typeof it !== 'object') return it;
+      const ref = it.ItemRef !== undefined && it.ItemRef !== null ? String(it.ItemRef).trim() : '';
+      const master = ref ? itemLookup.get(ref) : undefined;
+      if (!master) return it;
+      return {
+        ...it,
+        ItemTitle: it.ItemTitle || it.Title || master.title,
+        ItemCode: it.ItemCode || it.Code || master.code || undefined,
+      };
+    });
+  };
+
+  for (const rec of docRecords) {
+    const p = rec.payload && typeof rec.payload === 'object' ? rec.payload : {};
+    const resolvedParty = resolvePartyDisplay(p, partyLookup);
+    rec.resolvedPartySourceId = resolvedParty.partySourceId;
+    rec.resolvedPartyName = resolvedParty.partyName;
+    rec.resolvedPartyPhone = resolvedParty.partyPhone;
+
+    const nextPayload: Record<string, any> = { ...p };
+    let payloadChanged = false;
+    if (Array.isArray(p.Items)) {
+      nextPayload.Items = hydrateLineArray(p.Items);
+      payloadChanged = true;
+    }
+    if (Array.isArray(p.SaleInvoiceItems)) {
+      nextPayload.SaleInvoiceItems = hydrateLineArray(p.SaleInvoiceItems);
+      payloadChanged = true;
+    }
+    if (Array.isArray(p.PurchaseInvoiceItems)) {
+      nextPayload.PurchaseInvoiceItems = hydrateLineArray(p.PurchaseInvoiceItems);
+      payloadChanged = true;
+    }
+    if (payloadChanged) {
+      rec.payload = nextPayload;
+    }
+  }
+}
+
+export async function listSepidarCustomers(
+  branchId: string,
+  search?: string
+): Promise<SepidarCustomerOption[]> {
+  const pool = await getBranchSepidarPool(branchId);
+
+  const [partyRes, docAggRes] = await Promise.all([
+    pool.query(
+      `SELECT source_id, payload_json
+       FROM sepidar_staging_records
+       WHERE branch_id = $1 AND entity_type = 'party'`,
+      [branchId]
+    ),
+    pool.query(
+      `SELECT
+         TRIM(COALESCE(payload_json->>'PartyRef', '')) AS party_ref,
+         TRIM(COALESCE(NULLIF(TRIM(payload_json->>'PartyRealName'), ''), NULLIF(TRIM(payload_json->>'OtherPartyName'), ''), '')) AS party_real_name,
+         MAX(NULLIF(TRIM(COALESCE(payload_json->>'PartyPhone', '')), '')) AS party_phone,
+         COUNT(*)::int AS doc_count,
+         COUNT(*) FILTER (WHERE entity_type = 'sale_invoice')::int AS sales_count,
+         COUNT(*) FILTER (WHERE entity_type = 'receipt')::int AS receipt_count,
+         COUNT(*) FILTER (WHERE entity_type = 'payment')::int AS payment_count,
+         MAX(LEFT(COALESCE(doc_date, ''), 10)) AS last_doc_date,
+         MAX(COALESCE(jalali_date, '')) AS last_jalali_date
+       FROM sepidar_staging_records
+       WHERE branch_id = $1
+         AND entity_type IN ('sale_invoice', 'receipt', 'payment')
+       GROUP BY 1, 2`,
+      [branchId]
+    ),
+  ]);
+
+  const map = new Map<string, SepidarCustomerOption>();
+
+  for (const row of partyRes.rows) {
+    const sid = String(row.source_id).trim();
+    const info = extractPartyMasterInfo(sid, row.payload_json);
+    const key = `id:${sid}`;
+    map.set(key, {
+      key,
+      partySourceId: sid,
+      partyCode: info.code,
+      name: info.name,
+      phone: info.phone,
+      docCount: 0,
+      salesCount: 0,
+      receiptCount: 0,
+      paymentCount: 0,
+      lastDocDate: null,
+      lastJalaliDate: null,
+    });
+  }
+
+  for (const row of docAggRes.rows) {
+    const ref = String(row.party_ref || '').trim();
+    const realName = String(row.party_real_name || '').trim();
+    const docPhone = row.party_phone ? String(row.party_phone).trim() : null;
+    const docCount = Number(row.doc_count || 0);
+    const salesCount = Number(row.sales_count || 0);
+    const receiptCount = Number(row.receipt_count || 0);
+    const paymentCount = Number(row.payment_count || 0);
+    const lastDocDate = row.last_doc_date ? String(row.last_doc_date).trim() || null : null;
+    const lastJalaliDate = row.last_jalali_date ? String(row.last_jalali_date).trim() || null : null;
+
+    if (!ref && !realName) continue;
+
+    const key = ref ? `id:${ref}` : `name:${normalizeSepidarSearchText(realName) || realName.toLowerCase()}`;
+    const existing = map.get(key);
+    if (existing) {
+      existing.docCount += docCount;
+      existing.salesCount += salesCount;
+      existing.receiptCount += receiptCount;
+      existing.paymentCount += paymentCount;
+      if (!existing.phone && docPhone) existing.phone = docPhone;
+      if (lastDocDate && (!existing.lastDocDate || lastDocDate > existing.lastDocDate)) {
+        existing.lastDocDate = lastDocDate;
+        existing.lastJalaliDate = lastJalaliDate || extractJalaliDateInfo(lastDocDate).jalaliDate || existing.lastJalaliDate;
+      }
+    } else {
+      map.set(key, {
+        key,
+        partySourceId: ref || null,
+        partyCode: null,
+        name: realName || (ref ? `طرف‌حساب #${ref}` : 'مشتری متفرقه'),
+        phone: docPhone,
+        docCount,
+        salesCount,
+        receiptCount,
+        paymentCount,
+        lastDocDate,
+        lastJalaliDate: lastJalaliDate || (lastDocDate ? extractJalaliDateInfo(lastDocDate).jalaliDate : null),
+      });
+    }
+  }
+
+  let items = Array.from(map.values());
+
+  if (search && search.trim()) {
+    const norm = normalizeSepidarSearchText(search.trim());
+    items = items.filter((c) => {
+      const hay = normalizeSepidarSearchText(
+        [c.name, c.partyCode || '', c.partySourceId || '', c.phone || ''].join(' ')
+      );
+      return hay.includes(norm);
+    });
+  }
+
+  items.sort((a, b) => {
+    if ((b.docCount > 0 ? 1 : 0) !== (a.docCount > 0 ? 1 : 0)) {
+      return (b.docCount > 0 ? 1 : 0) - (a.docCount > 0 ? 1 : 0);
+    }
+    if (b.docCount !== a.docCount) return b.docCount - a.docCount;
+    if ((b.lastDocDate || '') !== (a.lastDocDate || '')) {
+      return (b.lastDocDate || '').localeCompare(a.lastDocDate || '');
+    }
+    return a.name.localeCompare(b.name, 'fa');
+  });
+
+  return items;
+}
+
+export async function getSepidarCustomerStatement(params: {
+  branchId: string;
+  partySourceId?: string;
+  partyName?: string;
+  dateFrom?: string;
+  dateTo?: string;
+  jalaliDate?: string;
+  includeCancelled?: boolean;
+}): Promise<SepidarCustomerStatementReport> {
+  const pool = await getBranchSepidarPool(params.branchId);
+  const branch = await resolveBranchRecord(params.branchId);
+
+  let partySourceId = String(params.partySourceId || '').trim() || null;
+  let partyName = String(params.partyName || '').trim();
+  const includeCancelled = Boolean(params.includeCancelled);
+
+  if (!partySourceId && !partyName) {
+    throw new Error('انتخاب مشتری (شناسه طرف‌حساب یا نام مشتری) الزامی است.');
+  }
+
+  // Load party master if available (or match by name if only partyName was provided)
+  let partyCode: string | null = null;
+  let partyPhone: string | null = null;
+
+  if (partySourceId) {
+    const pRes = await pool.query(
+      `SELECT source_id, payload_json
+       FROM sepidar_staging_records
+       WHERE branch_id = $1 AND entity_type = 'party' AND source_id = $2
+       LIMIT 1`,
+      [params.branchId, partySourceId]
+    );
+    if (pRes.rows.length > 0) {
+      const info = extractPartyMasterInfo(String(pRes.rows[0].source_id), pRes.rows[0].payload_json);
+      partyName = info.name;
+      partyCode = info.code;
+      partyPhone = info.phone;
+    } else if (!partyName) {
+      partyName = `طرف‌حساب #${partySourceId}`;
+    }
+  } else {
+    const allPartiesRes = await pool.query(
+      `SELECT source_id, payload_json
+       FROM sepidar_staging_records
+       WHERE branch_id = $1 AND entity_type = 'party'`,
+      [params.branchId]
+    );
+    const normTarget = normalizeSepidarSearchText(partyName);
+    for (const row of allPartiesRes.rows) {
+      const sid = String(row.source_id);
+      const info = extractPartyMasterInfo(sid, row.payload_json);
+      if (normalizeSepidarSearchText(info.name) === normTarget) {
+        partySourceId = sid;
+        partyName = info.name;
+        partyCode = info.code;
+        partyPhone = info.phone;
+        break;
+      }
+    }
+  }
+
+  // Build document filter query
+  const conditions: string[] = [
+    `branch_id = $1`,
+    `entity_type IN ('sale_invoice', 'receipt', 'payment')`,
+  ];
+  const values: any[] = [params.branchId];
+  let idx = 2;
+
+  if (partySourceId) {
+    conditions.push(`TRIM(COALESCE(payload_json->>'PartyRef', '')) = $${idx++}`);
+    values.push(partySourceId);
+  } else {
+    conditions.push(
+      `TRIM(COALESCE(payload_json->>'PartyRef', '')) = ''`,
+      `(LOWER(TRIM(COALESCE(payload_json->>'PartyRealName', ''))) = LOWER($${idx}) OR LOWER(TRIM(COALESCE(payload_json->>'OtherPartyName', ''))) = LOWER($${idx}))`
+    );
+    values.push(partyName);
+    idx++;
+  }
+
+  const bounds = resolveDateFilterBounds({
+    jalaliDate: params.jalaliDate,
+    dateFrom: params.dateFrom,
+    dateTo: params.dateTo,
+  });
+  if (bounds.fromIso && bounds.toIso) {
+    conditions.push(`LEFT(COALESCE(doc_date, ''), 10) >= $${idx} AND LEFT(COALESCE(doc_date, ''), 10) <= $${idx + 1}`);
+    values.push(bounds.fromIso, bounds.toIso);
+    idx += 2;
+  } else if (bounds.fromIso) {
+    conditions.push(`LEFT(COALESCE(doc_date, ''), 10) >= $${idx++}`);
+    values.push(bounds.fromIso);
+  } else if (bounds.toIso) {
+    conditions.push(`LEFT(COALESCE(doc_date, ''), 10) <= $${idx++}`);
+    values.push(bounds.toIso);
+  }
+
+  const [statusRes, docsRes] = await Promise.all([
+    pool.query(
+      `SELECT code_group, raw_code, mapped_meaning, is_confirmed
+       FROM sepidar_status_mappings
+       WHERE branch_id = $1`,
+      [params.branchId]
+    ),
+    pool.query(
+      `SELECT *
+       FROM sepidar_staging_records
+       WHERE ${conditions.join(' AND ')}
+       ORDER BY COALESCE(doc_date, '') ASC, source_id ASC`,
+      values
+    ),
+  ]);
+
+  const statusMap = new Map<string, SepidarMappedStatusMeaning>();
+  for (const r of statusRes.rows) {
+    statusMap.set(`${r.code_group}:${r.raw_code}`, (r.mapped_meaning || 'unmapped') as SepidarMappedStatusMeaning);
+  }
+
+  const records = docsRes.rows.map(mapStagingRow);
+  await hydrateSepidarDocumentRecords(pool, params.branchId, records);
+
+  // Pick up phone/name from first document if master didn't have one
+  if (!partyPhone) {
+    const withPhone = records.find((r) => r.resolvedPartyPhone);
+    if (withPhone?.resolvedPartyPhone) partyPhone = withPhone.resolvedPartyPhone;
+  }
+
+  // Chronological sort (date ASC, then numeric docNumber ASC, then sourceId ASC)
+  records.sort((a, b) => {
+    const da = String(a.docDate || '').slice(0, 19);
+    const db = String(b.docDate || '').slice(0, 19);
+    if (da !== db) return da.localeCompare(db);
+    const na = Number(a.docNumber || a.sourceId || 0);
+    const nb = Number(b.docNumber || b.sourceId || 0);
+    if (Number.isFinite(na) && Number.isFinite(nb) && na !== nb) return na - nb;
+    return String(a.sourceId).localeCompare(String(b.sourceId));
+  });
+
+  const rows: SepidarCustomerStatementRow[] = [];
+  let runningBalance = 0;
+  let totalDebitRial = 0;
+  let totalCreditRial = 0;
+  let invoiceCount = 0;
+  let returnCount = 0;
+  let receiptCount = 0;
+  let paymentCount = 0;
+  let cancelledCount = 0;
+
+  for (const rec of records) {
+    if (rec.entityType !== 'sale_invoice' && rec.entityType !== 'receipt' && rec.entityType !== 'payment') {
+      continue;
+    }
+    const p = rec.payload && typeof rec.payload === 'object' ? rec.payload : {};
+    const stateGroup: SepidarStatusCodeGroup =
+      rec.entityType === 'sale_invoice'
+        ? 'sale_state'
+        : rec.entityType === 'receipt'
+        ? 'receipt_state'
+        : 'payment_state';
+    const rawState = rec.rawStateCode !== undefined && rec.rawStateCode !== null ? String(rec.rawStateCode) : null;
+    const mappedMeaning: SepidarMappedStatusMeaning =
+      (rawState !== null ? statusMap.get(`${stateGroup}:${rawState}`) : undefined) || 'confirmed';
+
+    const isCancelled = mappedMeaning === 'cancelled' || mappedMeaning === 'ignored';
+    const isReturn = Boolean(rec.isReturn || p.IsReturn || mappedMeaning === 'returned');
+
+    if (isCancelled) {
+      cancelledCount++;
+      if (!includeCancelled) continue;
+    }
+
+    const amount =
+      rec.entityType === 'sale_invoice'
+        ? Math.abs(toRialInteger(p.TotalNetPrice ?? rec.netAmountRial ?? rec.totalAmountRial ?? 0))
+        : Math.abs(toRialInteger(p.Total ?? p.Amount ?? rec.netAmountRial ?? rec.totalAmountRial ?? 0));
+
+    let debitRial = 0;
+    let creditRial = 0;
+    let entityLabelFa = '';
+    let description = '';
+    let paymentBreakdown: SepidarCustomerStatementRow['paymentBreakdown'] = null;
+
+    if (rec.entityType === 'sale_invoice') {
+      entityLabelFa = isReturn ? 'برگشت از فروش' : 'فاکتور فروش';
+      if (!isCancelled) {
+        if (isReturn) {
+          creditRial = amount;
+          returnCount++;
+        } else {
+          debitRial = amount;
+          invoiceCount++;
+        }
+      }
+      const items: any[] = Array.isArray(p.Items)
+        ? p.Items
+        : Array.isArray(p.SaleInvoiceItems)
+        ? p.SaleInvoiceItems
+        : [];
+      const previewNames = items
+        .slice(0, 2)
+        .map((it) => String(it?.ItemTitle || it?.Title || '').trim())
+        .filter(Boolean);
+      const parts: string[] = [];
+      if (items.length > 0) {
+        parts.push(
+          previewNames.length > 0
+            ? `${items.length.toLocaleString('fa-IR')} قلم (${previewNames.join('، ')}${items.length > 2 ? ' ...' : ''})`
+            : `${items.length.toLocaleString('fa-IR')} قلم کالا`
+        );
+      }
+      if (p.Description) parts.push(String(p.Description).trim());
+      description = parts.join(' — ') || (isReturn ? 'سند برگشت از فروش سپیدار' : 'فاکتور فروش صندوق سپیدار');
+    } else if (rec.entityType === 'receipt') {
+      entityLabelFa = 'سند دریافت از مشتری';
+      if (!isCancelled) {
+        creditRial = amount;
+        receiptCount++;
+      }
+      const bd = extractReceiptChannelBreakdown(p);
+      paymentBreakdown = {
+        cashRial: bd.cashRial,
+        posCardRial: bd.posCardRial,
+        bankTransferRial: bd.bankTransferRial,
+        otherRial: bd.otherIdentifiedRial,
+      };
+      const chParts: string[] = [];
+      if (bd.cashRial > 0) chParts.push(`نقد: ${bd.cashRial.toLocaleString('fa-IR')}`);
+      if (bd.posCardRial > 0) chParts.push(`کارت‌خوان: ${bd.posCardRial.toLocaleString('fa-IR')}`);
+      if (bd.bankTransferRial > 0) chParts.push(`بانک/حواله: ${bd.bankTransferRial.toLocaleString('fa-IR')}`);
+      if (bd.otherIdentifiedRial > 0) chParts.push(`سایر: ${bd.otherIdentifiedRial.toLocaleString('fa-IR')}`);
+      if (p.Description) chParts.push(String(p.Description).trim());
+      description = chParts.join(' | ') || 'دریافت وجه از مشتری';
+    } else {
+      entityLabelFa = 'سند پرداخت به مشتری';
+      if (!isCancelled) {
+        debitRial = amount;
+        paymentCount++;
+      }
+      const bd = extractReceiptChannelBreakdown(p);
+      paymentBreakdown = {
+        cashRial: bd.cashRial,
+        posCardRial: bd.posCardRial,
+        bankTransferRial: bd.bankTransferRial,
+        otherRial: bd.otherIdentifiedRial,
+      };
+      const chParts: string[] = [];
+      if (bd.cashRial > 0) chParts.push(`نقد: ${bd.cashRial.toLocaleString('fa-IR')}`);
+      if (bd.posCardRial > 0) chParts.push(`کارت‌خوان: ${bd.posCardRial.toLocaleString('fa-IR')}`);
+      if (bd.bankTransferRial > 0) chParts.push(`بانک/حواله: ${bd.bankTransferRial.toLocaleString('fa-IR')}`);
+      if (bd.otherIdentifiedRial > 0) chParts.push(`سایر: ${bd.otherIdentifiedRial.toLocaleString('fa-IR')}`);
+      if (p.Description) chParts.push(String(p.Description).trim());
+      description = chParts.join(' | ') || 'پرداخت / استرداد وجه به مشتری';
+    }
+
+    totalDebitRial += debitRial;
+    totalCreditRial += creditRial;
+    runningBalance += debitRial - creditRial;
+
+    const balanceSide: 'debit' | 'credit' | 'settled' =
+      runningBalance > 0 ? 'debit' : runningBalance < 0 ? 'credit' : 'settled';
+
+    rows.push({
+      id: rec.id,
+      entityType: rec.entityType,
+      entityLabelFa,
+      sourceId: rec.sourceId,
+      docNumber: String(rec.docNumber || p.Number || p.InvoiceNumber || rec.sourceId),
+      docDate: rec.docDate || null,
+      jalaliDate:
+        rec.jalaliDate || (rec.docDate ? extractJalaliDateInfo(rec.docDate).jalaliDate : null),
+      isReturn,
+      isCancelled,
+      mappedStatusMeaning: mappedMeaning,
+      rawStateCode: rawState,
+      description,
+      debitRial,
+      creditRial,
+      runningBalanceRial: runningBalance,
+      balanceSide,
+      paymentBreakdown,
+      record: rec,
+    });
+  }
+
+  const finalBalanceSide: 'debit' | 'credit' | 'settled' =
+    runningBalance > 0 ? 'debit' : runningBalance < 0 ? 'credit' : 'settled';
+
+  return {
+    branchId: branch.id,
+    branchName: branch.name,
+    customer: {
+      partySourceId,
+      partyCode,
+      name: partyName,
+      phone: partyPhone,
+    },
+    filters: {
+      dateFrom: params.dateFrom?.trim() || null,
+      dateTo: params.dateTo?.trim() || null,
+      jalaliDate: params.jalaliDate?.trim() || null,
+      includeCancelled,
+    },
+    summary: {
+      totalDebitRial,
+      totalCreditRial,
+      closingBalanceRial: runningBalance,
+      balanceSide: finalBalanceSide,
+      totalRowsCount: rows.length,
+      invoiceCount,
+      returnCount,
+      receiptCount,
+      paymentCount,
+      cancelledCount,
+    },
+    rows,
+  };
+}
+
 

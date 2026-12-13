@@ -616,6 +616,9 @@ export interface SepidarStagingRecord {
   sourceBarcode?: string | null;
   titleIsBarcode?: boolean;
   titleBarcodeWarning?: string | null;
+  resolvedPartySourceId?: string | null;
+  resolvedPartyName?: string | null;
+  resolvedPartyPhone?: string | null;
 }
 
 export interface SepidarStatusMappingRecord {
@@ -1804,4 +1807,75 @@ export interface SepidarDailyDashboardReport {
   reconciliation: SepidarDailyReconciliationSummary;
   controlChecks: SepidarDailyControlCheck[];
 }
+
+export interface SepidarCustomerOption {
+  key: string; // "id:<partySourceId>" or "name:<normalizedName>"
+  partySourceId: string | null;
+  partyCode: string | null;
+  name: string;
+  phone: string | null;
+  docCount: number;
+  salesCount: number;
+  receiptCount: number;
+  paymentCount: number;
+  lastDocDate: string | null;
+  lastJalaliDate: string | null;
+}
+
+export interface SepidarCustomerStatementRow {
+  id: string;
+  entityType: 'sale_invoice' | 'receipt' | 'payment';
+  entityLabelFa: string;
+  sourceId: string;
+  docNumber: string;
+  docDate: string | null;
+  jalaliDate: string | null;
+  isReturn: boolean;
+  isCancelled: boolean;
+  mappedStatusMeaning: SepidarMappedStatusMeaning;
+  rawStateCode: string | null;
+  description: string;
+  debitRial: number;
+  creditRial: number;
+  runningBalanceRial: number; // positive => بدهکار (customer owes us), negative => بستانکار (we owe customer)
+  balanceSide: 'debit' | 'credit' | 'settled';
+  paymentBreakdown?: {
+    cashRial: number;
+    posCardRial: number;
+    bankTransferRial: number;
+    otherRial: number;
+  } | null;
+  record: SepidarStagingRecord;
+}
+
+export interface SepidarCustomerStatementReport {
+  branchId: string;
+  branchName: string;
+  customer: {
+    partySourceId: string | null;
+    partyCode: string | null;
+    name: string;
+    phone: string | null;
+  };
+  filters: {
+    dateFrom: string | null;
+    dateTo: string | null;
+    jalaliDate: string | null;
+    includeCancelled: boolean;
+  };
+  summary: {
+    totalDebitRial: number;
+    totalCreditRial: number;
+    closingBalanceRial: number;
+    balanceSide: 'debit' | 'credit' | 'settled';
+    totalRowsCount: number;
+    invoiceCount: number;
+    returnCount: number;
+    receiptCount: number;
+    paymentCount: number;
+    cancelledCount: number;
+  };
+  rows: SepidarCustomerStatementRow[];
+}
+
 
