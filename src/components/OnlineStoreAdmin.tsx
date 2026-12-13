@@ -11,6 +11,7 @@
  */
 
 import React, { useEffect, useMemo, useState, useCallback } from 'react';
+import { RialInput } from './ui/RialInput';
 import {
   ShoppingBag,
   Truck,
@@ -1298,11 +1299,10 @@ export default function OnlineStoreAdmin({
                 </div>
                 <div>
                   <label className="block mb-1 text-zinc-500">حداقل سبد خرید (ریال)</label>
-                  <input
-                    type="number"
+                  <RialInput
                     value={settings.minOrderRial}
-                    onChange={(e) => setSettings({ ...settings, minOrderRial: Number(e.target.value || 0) })}
-                    className="w-full px-3 py-2 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800"
+                    onValueChange={(num) => setSettings({ ...settings, minOrderRial: num })}
+                    className="w-full px-3 py-2 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 font-mono"
                   />
                   <div className="text-[10px] text-zinc-400 mt-0.5">
                     معادل: {formatMoneyFa(settings.minOrderRial, 'toman')}
@@ -1310,11 +1310,10 @@ export default function OnlineStoreAdmin({
                 </div>
                 <div>
                   <label className="block mb-1 text-zinc-500">هزینه بسته‌بندی (ریال)</label>
-                  <input
-                    type="number"
+                  <RialInput
                     value={settings.packagingFeeRial}
-                    onChange={(e) => setSettings({ ...settings, packagingFeeRial: Number(e.target.value || 0) })}
-                    className="w-full px-3 py-2 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800"
+                    onValueChange={(num) => setSettings({ ...settings, packagingFeeRial: num })}
+                    className="w-full px-3 py-2 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 font-mono"
                   />
                 </div>
                 <div>
@@ -1421,18 +1420,15 @@ export default function OnlineStoreAdmin({
                 </div>
                 <div>
                   <label className="block mb-1 text-zinc-500">ارسال رایگان بالای (ریال)</label>
-                  <input
-                    type="number"
-                    min={0}
-                    step={100000}
+                  <RialInput
                     value={settings.deliveryFreeAboveRial ?? 0}
-                    onChange={(e) =>
+                    onValueChange={(num) =>
                       setSettings({
                         ...settings,
-                        deliveryFreeAboveRial: Number(e.target.value || 0),
+                        deliveryFreeAboveRial: num,
                       })
                     }
-                    className="w-full"
+                    className="w-full font-mono"
                   />
                 </div>
               </div>
@@ -1441,15 +1437,12 @@ export default function OnlineStoreAdmin({
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 p-3 rounded-xl bg-zinc-50 dark:bg-zinc-950/60 border border-zinc-200 dark:border-zinc-800">
                   <div>
                     <label className="block mb-1 text-zinc-500">کرایه پایه (ریال)</label>
-                    <input
-                      type="number"
-                      min={0}
-                      step={50000}
+                    <RialInput
                       value={settings.deliveryBaseFeeRial ?? 350000}
-                      onChange={(e) =>
-                        setSettings({ ...settings, deliveryBaseFeeRial: Number(e.target.value || 0) })
+                      onValueChange={(num) =>
+                        setSettings({ ...settings, deliveryBaseFeeRial: num })
                       }
-                      className="w-full"
+                      className="w-full font-mono"
                     />
                     <div className="text-[10px] text-zinc-400 mt-0.5">
                       {formatMoneyFa(settings.deliveryBaseFeeRial ?? 350000, 'toman')}
@@ -1471,15 +1464,12 @@ export default function OnlineStoreAdmin({
                   </div>
                   <div>
                     <label className="block mb-1 text-zinc-500">نرخ هر کیلومتر مازاد (ریال)</label>
-                    <input
-                      type="number"
-                      min={0}
-                      step={10000}
+                    <RialInput
                       value={settings.deliveryPerKmFeeRial ?? 120000}
-                      onChange={(e) =>
-                        setSettings({ ...settings, deliveryPerKmFeeRial: Number(e.target.value || 0) })
+                      onValueChange={(num) =>
+                        setSettings({ ...settings, deliveryPerKmFeeRial: num })
                       }
-                      className="w-full"
+                      className="w-full font-mono"
                     />
                     <div className="text-[10px] text-zinc-400 mt-0.5">
                       {formatMoneyFa(settings.deliveryPerKmFeeRial ?? 120000, 'toman')} / km
@@ -1501,18 +1491,15 @@ export default function OnlineStoreAdmin({
                   </div>
                   <div>
                     <label className="block mb-1 text-zinc-500">رُندسازی مبلغ (ریال)</label>
-                    <input
-                      type="number"
-                      min={0}
-                      step={10000}
+                    <RialInput
                       value={settings.deliveryRoundingStepRial ?? 50000}
-                      onChange={(e) =>
+                      onValueChange={(num) =>
                         setSettings({
                           ...settings,
-                          deliveryRoundingStepRial: Number(e.target.value || 0),
+                          deliveryRoundingStepRial: num,
                         })
                       }
-                      className="w-full"
+                      className="w-full font-mono"
                     />
                   </div>
                   <div>
@@ -1581,16 +1568,14 @@ export default function OnlineStoreAdmin({
                       </div>
                       <div>
                         <label className="text-[10px] text-zinc-500">کرایه (ریال)</label>
-                        <input
-                          type="number"
-                          step={50000}
+                        <RialInput
                           value={t.feeRial}
-                          onChange={(e) => {
+                          onValueChange={(num) => {
                             const next = [...(settings.deliveryTiers || [])];
-                            next[idx] = { ...t, feeRial: Number(e.target.value || 0) };
+                            next[idx] = { ...t, feeRial: num };
                             setSettings({ ...settings, deliveryTiers: next });
                           }}
-                          className="w-full"
+                          className="w-full font-mono"
                         />
                       </div>
                       <div>
@@ -2176,21 +2161,17 @@ export default function OnlineStoreAdmin({
                         placeholder="موبایل پیک"
                         className="px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800"
                       />
-                      <input
-                        type="number"
-                        min={0}
+                      <RialInput
                         value={courierWageRial}
-                        onChange={(e) => setCourierWageRial(e.target.value)}
+                        onRawChange={setCourierWageRial}
                         placeholder="دستمزد پیک (ریال)"
-                        className="px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800"
+                        className="px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 font-mono"
                       />
-                      <input
-                        type="number"
-                        min={0}
+                      <RialInput
                         value={courierTipRial}
-                        onChange={(e) => setCourierTipRial(e.target.value)}
+                        onRawChange={setCourierTipRial}
                         placeholder="انعام / پاداش (ریال)"
-                        className="px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800"
+                        className="px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-800 font-mono"
                       />
                     </div>
 

@@ -7,6 +7,7 @@
  */
 
 import React, { useEffect, useState } from 'react';
+import { RialInput } from './ui/RialInput';
 import {
   CheckCircle2,
   MessageSquare,
@@ -202,40 +203,45 @@ export const OnlinePromoCodesAdminPanel: React.FC<{
             <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-400 mb-1">
               {discountType === 'percent' ? 'درصد تخفیف (۱ تا ۱۰۰) *' : 'مبلغ تخفیف (تومان) *'}
             </label>
-            <input
-              type="number"
-              min={1}
-              max={discountType === 'percent' ? 100 : undefined}
-              required
-              value={discountValue}
-              onChange={(e) => setDiscountValue(e.target.value)}
-              className="w-full px-3 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-sm tabular-nums"
-            />
+            {discountType === 'percent' ? (
+              <input
+                type="number"
+                min={1}
+                max={100}
+                required
+                value={discountValue}
+                onChange={(e) => setDiscountValue(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-sm tabular-nums"
+              />
+            ) : (
+              <RialInput
+                required
+                value={discountValue}
+                onRawChange={setDiscountValue}
+                className="w-full px-3 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-sm font-mono"
+              />
+            )}
           </div>
           <div>
             <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-400 mb-1">
               حداقل سبد خرید (تومان)
             </label>
-            <input
-              type="number"
-              min={0}
+            <RialInput
               value={minOrderToman}
-              onChange={(e) => setMinOrderToman(e.target.value)}
+              onRawChange={setMinOrderToman}
               placeholder="۰ = بدون محدودیت"
-              className="w-full px-3 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-sm tabular-nums"
+              className="w-full px-3 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-sm font-mono"
             />
           </div>
           <div>
             <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-400 mb-1">
               سقف تخفیف درصدی (تومان)
             </label>
-            <input
-              type="number"
-              min={0}
+            <RialInput
               value={maxDiscountToman}
-              onChange={(e) => setMaxDiscountToman(e.target.value)}
+              onRawChange={setMaxDiscountToman}
               placeholder="۰ = بدون سقف"
-              className="w-full px-3 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-sm tabular-nums"
+              className="w-full px-3 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-sm font-mono"
             />
           </div>
           <div>

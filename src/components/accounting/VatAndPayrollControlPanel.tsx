@@ -7,6 +7,7 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { RialInput } from '../ui/RialInput';
 import {
   Percent,
   Users,
@@ -696,12 +697,10 @@ export const VatAndPayrollControlPanel: React.FC<Props> = ({
                 </div>
                 <div>
                   <label className="block text-[11px] text-slate-400 mb-1">مبنای مشمول (ریال)</label>
-                  <input
-                    type="number"
+                  <RialInput
                     value={pvTaxableBase}
-                    onChange={(e) => {
-                      setPvTaxableBase(e.target.value);
-                      const b = Number(e.target.value || 0);
+                    onValueChange={(b, raw) => {
+                      setPvTaxableBase(raw);
                       const r = Number(pvVatRate || 0);
                       if (b > 0 && r > 0) setPvVatAmount(String(Math.round((b * r) / 100)));
                     }}
@@ -718,10 +717,9 @@ export const VatAndPayrollControlPanel: React.FC<Props> = ({
                       className="w-16 bg-slate-900 border border-slate-700 rounded-xl px-2 py-2 text-white font-mono"
                       title="نرخ درصد"
                     />
-                    <input
-                      type="number"
+                    <RialInput
                       value={pvVatAmount}
-                      onChange={(e) => setPvVatAmount(e.target.value)}
+                      onRawChange={setPvVatAmount}
                       placeholder="مبلغ ریال"
                       className="flex-1 bg-slate-900 border border-slate-700 rounded-xl px-2 py-2 text-white font-mono"
                     />
@@ -1136,10 +1134,9 @@ export const VatAndPayrollControlPanel: React.FC<Props> = ({
                 </div>
                 <div>
                   <label className="block text-[11px] text-slate-400 mb-1">مبلغ (ریال)</label>
-                  <input
-                    type="number"
+                  <RialInput
                     value={settleAmount}
-                    onChange={(e) => setSettleAmount(e.target.value)}
+                    onRawChange={setSettleAmount}
                     className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white font-mono"
                   />
                 </div>

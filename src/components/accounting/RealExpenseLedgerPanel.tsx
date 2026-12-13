@@ -13,6 +13,7 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { RialInput } from '../ui/RialInput';
 import {
   Plus,
   CheckCircle2,
@@ -1136,12 +1137,9 @@ export const RealExpenseLedgerPanel: React.FC<Props> = ({
               {paymentMode === 'partial' && (
                 <div>
                   <label className="block text-[11px] font-bold text-emerald-300 mb-1">مبلغ پرداخت اولیه (ریال)</label>
-                  <input
-                    type="number"
-                    min={0}
-                    max={computedTotals.net}
+                  <RialInput
                     value={initialPaidAmount}
-                    onChange={(e) => setInitialPaidAmount(parseNumber(e.target.value))}
+                    onValueChange={(num) => setInitialPaidAmount(Math.min(computedTotals.net, Math.max(0, num)))}
                     className="w-full bg-slate-900 border border-emerald-500/40 rounded-xl px-3 py-2 text-xs text-white font-mono"
                   />
                 </div>
@@ -1281,27 +1279,23 @@ export const RealExpenseLedgerPanel: React.FC<Props> = ({
                             />
                           </td>
                           <td className="p-1.5">
-                            <input
-                              type="number"
-                              min={0}
+                            <RialInput
                               value={line.grossAmount}
-                              onChange={(e) =>
+                              onValueChange={(num) =>
                                 setLines((prev) =>
-                                  prev.map((x, i) => (i === idx ? { ...x, grossAmount: parseNumber(e.target.value) } : x))
+                                  prev.map((x, i) => (i === idx ? { ...x, grossAmount: num } : x))
                                 )
                               }
                               className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-xs text-white font-mono"
                             />
                           </td>
                           <td className="p-1.5">
-                            <input
-                              type="number"
-                              min={0}
+                            <RialInput
                               value={line.discountAmount}
-                              onChange={(e) =>
+                              onValueChange={(num) =>
                                 setLines((prev) =>
                                   prev.map((x, i) =>
-                                    i === idx ? { ...x, discountAmount: parseNumber(e.target.value) } : x
+                                    i === idx ? { ...x, discountAmount: num } : x
                                   )
                                 )
                               }
@@ -1309,27 +1303,23 @@ export const RealExpenseLedgerPanel: React.FC<Props> = ({
                             />
                           </td>
                           <td className="p-1.5">
-                            <input
-                              type="number"
-                              min={0}
+                            <RialInput
                               value={line.taxAmount}
-                              onChange={(e) =>
+                              onValueChange={(num) =>
                                 setLines((prev) =>
-                                  prev.map((x, i) => (i === idx ? { ...x, taxAmount: parseNumber(e.target.value) } : x))
+                                  prev.map((x, i) => (i === idx ? { ...x, taxAmount: num } : x))
                                 )
                               }
                               className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2 py-1.5 text-xs text-white font-mono"
                             />
                           </td>
                           <td className="p-1.5">
-                            <input
-                              type="number"
-                              min={0}
+                            <RialInput
                               value={line.ancillaryAmount}
-                              onChange={(e) =>
+                              onValueChange={(num) =>
                                 setLines((prev) =>
                                   prev.map((x, i) =>
-                                    i === idx ? { ...x, ancillaryAmount: parseNumber(e.target.value) } : x
+                                    i === idx ? { ...x, ancillaryAmount: num } : x
                                   )
                                 )
                               }
@@ -1537,12 +1527,9 @@ export const RealExpenseLedgerPanel: React.FC<Props> = ({
                 <label className="block text-[11px] font-bold text-slate-300 mb-1">
                   مبلغ پرداخت (مانده: {formatWithCommas(settleTarget.remainingAmount)} ریال)
                 </label>
-                <input
-                  type="number"
-                  min={1}
-                  max={settleTarget.remainingAmount}
+                <RialInput
                   value={settleAmount}
-                  onChange={(e) => setSettleAmount(parseNumber(e.target.value))}
+                  onValueChange={(num) => setSettleAmount(Math.min(settleTarget.remainingAmount, Math.max(0, num)))}
                   className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white font-mono"
                 />
               </div>

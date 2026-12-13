@@ -4,6 +4,7 @@
  */
 
 import React, { useState, useMemo } from 'react';
+import { RialInput } from './ui/RialInput';
 import { AppDatabase, Product, ProductSale } from '../types';
 import { 
   toPersianDigits, formatWithCommas, parseNumber, printElement, getTodayJalali, normalizePersianString, getFiscalYearFromPeriod, getDefaultYearMonthFromPeriod 
@@ -3399,10 +3400,9 @@ export default function SalesAnalysisDashboard({
 
                       <div>
                         <label className="block text-[10px] text-slate-450 mb-1 font-bold">مجموع مبلغ فروش (ريال)</label>
-                        <input
-                          type="number"
+                        <RialInput
                           value={newAmount}
-                          onChange={(e) => setNewAmount(parseInt(e.target.value, 10) || 0)}
+                          onValueChange={setNewAmount}
                           className="w-full bg-slate-950 border border-slate-805 text-slate-100 text-[11px] px-2.5 py-1.5 rounded-lg font-mono focus:outline-none focus:border-rose-500 bg-slate-900 font-bold"
                         />
                       </div>
@@ -3586,11 +3586,10 @@ export default function SalesAnalysisDashboard({
                               {/* Amount */}
                               <td className="p-3 text-left font-mono font-black text-emerald-400">
                                 {isEditing ? (
-                                  <input
-                                    type="number"
+                                  <RialInput
                                     value={editAmount}
-                                    onChange={(e) => setEditAmount(parseInt(e.target.value, 10) || 0)}
-                                    className="bg-slate-950 border border-slate-800 text-slate-100 text-[11px] px-2 py-1 rounded w-28 font-mono text-left font-bold"
+                                    onValueChange={setEditAmount}
+                                    className="bg-slate-950 border border-slate-800 text-slate-100 text-[11px] px-2 py-1 rounded w-32 font-mono text-left font-bold"
                                   />
                                 ) : (
                                   <span>{formatMax2(tx.salesAmount)} ریال</span>

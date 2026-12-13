@@ -2078,6 +2078,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                                     const canOpenStatement =
                                       Boolean(partyRef || p.PartyRealName || p.OtherPartyName) &&
                                       (rec.entityType === 'sale_invoice' ||
+                                        rec.entityType === 'purchase_invoice' ||
                                         rec.entityType === 'receipt' ||
                                         rec.entityType === 'payment') &&
                                       (!currentUser || canAccessSubTab(currentUser, 'sepidar_pos', 'customer_statement'));

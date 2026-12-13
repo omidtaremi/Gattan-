@@ -7,6 +7,7 @@
  */
 
 import React, { useEffect, useMemo, useState } from 'react';
+import { RialInput } from './ui/RialInput';
 import {
   AlertTriangle,
   ArrowLeftRight,
@@ -78,6 +79,7 @@ interface FieldDescriptor {
   key: keyof Product;
   label: string;
   inputType: 'text' | 'number' | 'select' | 'boolean';
+  isRial?: boolean;
   hint?: string;
   mono?: boolean;
 }
@@ -99,11 +101,11 @@ const AUDIT_FIELDS: FieldDescriptor[] = [
   { key: 'itemIdentifierCode', label: 'شناسه کالا (مالیاتی)', inputType: 'text', mono: true },
   { key: 'dibalPluCode', label: 'کد PLU دیبال', inputType: 'number', mono: true },
   { key: 'sku', label: 'کد SKU', inputType: 'text', mono: true },
-  { key: 'salePrice', label: 'قیمت فروش (ریال)', inputType: 'number', mono: true },
-  { key: 'cogsPrice', label: 'بهای تمام‌شده (ریال)', inputType: 'number', mono: true },
-  { key: 'purchaseCost', label: 'قیمت خرید (ریال)', inputType: 'number', mono: true },
-  { key: 'approvedPrice', label: 'قیمت مصوب (ریال)', inputType: 'number', mono: true },
-  { key: 'consumerPrice', label: 'قیمت مصرف‌کننده (ریال)', inputType: 'number', mono: true },
+  { key: 'salePrice', label: 'قیمت فروش (ریال)', inputType: 'number', isRial: true, mono: true },
+  { key: 'cogsPrice', label: 'بهای تمام‌شده (ریال)', inputType: 'number', isRial: true, mono: true },
+  { key: 'purchaseCost', label: 'قیمت خرید (ریال)', inputType: 'number', isRial: true, mono: true },
+  { key: 'approvedPrice', label: 'قیمت مصوب (ریال)', inputType: 'number', isRial: true, mono: true },
+  { key: 'consumerPrice', label: 'قیمت مصرف‌کننده (ریال)', inputType: 'number', isRial: true, mono: true },
   { key: 'packageType', label: 'نوع بسته‌بندی', inputType: 'select' },
   { key: 'qtyPerPackage', label: 'تعداد در بسته', inputType: 'number', mono: true },
   { key: 'weightPerPackage', label: 'وزن هر بسته', inputType: 'number', mono: true },
@@ -1215,6 +1217,22 @@ export const ProductDuplicateAuditModal: React.FC<ProductDuplicateAuditModalProp
                                       </>
                                     )}
                                   </select>
+                                ) : field.inputType === 'number' && field.isRial ? (
+                                  <RialInput
+                                    value={
+                                      draftVal === undefined || draftVal === null
+                                        ? ''
+                                        : Number(draftVal)
+                                    }
+                                    onNumericChange={(numOrNull) => {
+                                      updateDraftField(
+                                        field.key,
+                                        numOrNull === null ? undefined : numOrNull
+                                      );
+                                    }}
+                                    dir="ltr"
+                                    className="w-full px-2 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-xs font-mono text-left text-slate-900 dark:text-slate-100 focus:outline-none focus:border-emerald-500"
+                                  />
                                 ) : field.inputType === 'number' ? (
                                   <input
                                     type="number"

@@ -9,6 +9,7 @@
  */
 
 import React, { useEffect, useMemo, useState } from 'react';
+import { RialInput } from './ui/RialInput';
 import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
@@ -1004,14 +1005,11 @@ export const OnlineSalePackagingManagerModal: React.FC<OnlineSalePackagingManage
                               <label className="block text-[10px] text-slate-400 mb-0.5">
                                 هزینه بسته‌بندی (ریال)
                               </label>
-                              <input
-                                type="number"
-                                min={0}
-                                step={10000}
+                              <RialInput
                                 value={pkg.feeRial}
-                                onChange={(e) =>
+                                onValueChange={(num) =>
                                   handlePatchPackaging(st.id, pkg.id, {
-                                    feeRial: Math.max(0, Math.round(Number(e.target.value) || 0)),
+                                    feeRial: Math.max(0, Math.round(num)),
                                   })
                                 }
                                 className="w-full px-2 py-1 rounded-lg border border-amber-300 dark:border-amber-700/60 bg-white dark:bg-zinc-900 text-xs font-mono font-bold text-center"
@@ -1300,15 +1298,12 @@ export const OnlineSalePackagingManagerModal: React.FC<OnlineSalePackagingManage
                         <label className="block text-[11px] font-bold text-slate-500 mb-1">
                           هزینه بسته‌بندی (ریال)
                         </label>
-                        <input
-                          type="number"
-                          min={0}
-                          step={10000}
+                        <RialInput
                           value={bulkPkgDraft.feeRial}
-                          onChange={(e) =>
+                          onValueChange={(num) =>
                             setBulkPkgDraft((p) => ({
                               ...p,
-                              feeRial: Math.max(0, Math.round(Number(e.target.value) || 0)),
+                              feeRial: Math.max(0, Math.round(num)),
                             }))
                           }
                           className="w-full px-3 py-2 rounded-xl border border-slate-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-xs font-mono font-bold text-center"

@@ -7,6 +7,7 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { RialInput } from './ui/RialInput';
 import {
   AlertTriangle,
   Bike,
@@ -1169,15 +1170,12 @@ export const CourierManagementPanel: React.FC<CourierManagementPanelProps> = ({
                 courierForm.payModel === 'base_plus_trip') && (
                 <div>
                   <label className="block text-slate-400 mb-1">دستمزد ثابت هر سفر (ریال)</label>
-                  <input
-                    type="number"
-                    min={0}
-                    step={10000}
+                  <RialInput
                     value={courierForm.fixedTripWageRial ?? 350000}
-                    onChange={(e) =>
-                      setCourierForm((p) => ({ ...p, fixedTripWageRial: Number(e.target.value) }))
+                    onValueChange={(num) =>
+                      setCourierForm((p) => ({ ...p, fixedTripWageRial: num }))
                     }
-                    className="w-full"
+                    className="w-full font-mono"
                   />
                 </div>
               )}
@@ -1185,30 +1183,24 @@ export const CourierManagementPanel: React.FC<CourierManagementPanelProps> = ({
               {courierForm.payModel === 'per_km' && (
                 <div>
                   <label className="block text-slate-400 mb-1">نرخ دستمزد هر کیلومتر (ریال)</label>
-                  <input
-                    type="number"
-                    min={0}
-                    step={10000}
+                  <RialInput
                     value={courierForm.perKmWageRial ?? 80000}
-                    onChange={(e) =>
-                      setCourierForm((p) => ({ ...p, perKmWageRial: Number(e.target.value) }))
+                    onValueChange={(num) =>
+                      setCourierForm((p) => ({ ...p, perKmWageRial: num }))
                     }
-                    className="w-full"
+                    className="w-full font-mono"
                   />
                 </div>
               )}
 
               <div>
                 <label className="block text-slate-400 mb-1">حقوق ثابت ماهانه (ریال - اختیاری)</label>
-                <input
-                  type="number"
-                  min={0}
-                  step={100000}
+                <RialInput
                   value={courierForm.baseMonthlySalaryRial ?? 0}
-                  onChange={(e) =>
-                    setCourierForm((p) => ({ ...p, baseMonthlySalaryRial: Number(e.target.value) }))
+                  onValueChange={(num) =>
+                    setCourierForm((p) => ({ ...p, baseMonthlySalaryRial: num }))
                   }
-                  className="w-full"
+                  className="w-full font-mono"
                 />
               </div>
               <div>
@@ -1358,15 +1350,13 @@ export const CourierManagementPanel: React.FC<CourierManagementPanelProps> = ({
 
                 <div>
                   <label className="block text-slate-400 mb-1">مبلغ (ریال) *</label>
-                  <input
-                    type="number"
+                  <RialInput
                     required
-                    min={1}
                     value={settlementForm.amountRial}
-                    onChange={(e) =>
-                      setSettlementForm((p) => ({ ...p, amountRial: Number(e.target.value) }))
+                    onValueChange={(num) =>
+                      setSettlementForm((p) => ({ ...p, amountRial: num }))
                     }
-                    className="w-full"
+                    className="w-full font-mono"
                   />
                   <div className="text-[10px] text-emerald-400 mt-0.5">
                     معادل {formatMoney(settlementForm.amountRial, currencyMode)}
@@ -1489,38 +1479,32 @@ export const CourierManagementPanel: React.FC<CourierManagementPanelProps> = ({
             <div className="space-y-3">
               <div>
                 <label className="block text-slate-400 mb-1">دستمزد پیک (ریال)</label>
-                <input
-                  type="number"
-                  min={0}
+                <RialInput
                   value={deliveryFinForm.courierWageRial}
-                  onChange={(e) =>
-                    setDeliveryFinForm((p) => ({ ...p, courierWageRial: Number(e.target.value) }))
+                  onValueChange={(num) =>
+                    setDeliveryFinForm((p) => ({ ...p, courierWageRial: num }))
                   }
-                  className="w-full"
+                  className="w-full font-mono"
                 />
               </div>
               <div>
                 <label className="block text-slate-400 mb-1">انعام / پاداش سفر (ریال)</label>
-                <input
-                  type="number"
-                  min={0}
+                <RialInput
                   value={deliveryFinForm.courierTipRial}
-                  onChange={(e) =>
-                    setDeliveryFinForm((p) => ({ ...p, courierTipRial: Number(e.target.value) }))
+                  onValueChange={(num) =>
+                    setDeliveryFinForm((p) => ({ ...p, courierTipRial: num }))
                   }
-                  className="w-full"
+                  className="w-full font-mono"
                 />
               </div>
               <div>
                 <label className="block text-slate-400 mb-1">وجه COD دریافتی توسط پیک (ریال)</label>
-                <input
-                  type="number"
-                  min={0}
+                <RialInput
                   value={deliveryFinForm.codCollectedRial}
-                  onChange={(e) =>
-                    setDeliveryFinForm((p) => ({ ...p, codCollectedRial: Number(e.target.value) }))
+                  onValueChange={(num) =>
+                    setDeliveryFinForm((p) => ({ ...p, codCollectedRial: num }))
                   }
-                  className="w-full"
+                  className="w-full font-mono"
                 />
               </div>
               <div className="flex flex-wrap gap-4 pt-1">

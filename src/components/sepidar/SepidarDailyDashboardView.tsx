@@ -10,6 +10,7 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { RialInput } from '../ui/RialInput';
 import {
   AlertTriangle,
   ArrowDownLeft,
@@ -2304,15 +2305,12 @@ export const SepidarDailyDashboardView: React.FC<SepidarDailyDashboardViewProps>
                         </td>
                         <td className="py-2.5 px-3 text-slate-400">—</td>
                         <td className="py-2.5 px-3">
-                          <input
-                            type="number"
-                            min={0}
-                            step={1000}
+                          <RialInput
                             dir="ltr"
                             disabled={reconReadOnly}
                             value={posDraft[row.posSourceId] ?? ''}
-                            onChange={(e) =>
-                              setPosDraft((prev) => ({ ...prev, [row.posSourceId]: e.target.value }))
+                            onRawChange={(raw) =>
+                              setPosDraft((prev) => ({ ...prev, [row.posSourceId]: raw }))
                             }
                             placeholder="مبلغ تسویه دستگاه پوز..."
                             className="w-44 h-9 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-xs font-bold text-slate-900 dark:text-slate-100 disabled:opacity-60"
@@ -2343,14 +2341,11 @@ export const SepidarDailyDashboardView: React.FC<SepidarDailyDashboardViewProps>
                       </td>
                       <td className="py-2.5 px-3 text-slate-400">—</td>
                       <td className="py-2.5 px-3">
-                        <input
-                          type="number"
-                          min={0}
-                          step={1000}
+                        <RialInput
                           dir="ltr"
                           disabled={reconReadOnly}
                           value={bankDraft}
-                          onChange={(e) => setBankDraft(e.target.value)}
+                          onRawChange={setBankDraft}
                           placeholder="مبلغ واقعی واریز بانکی..."
                           className="w-44 h-9 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-xs font-bold text-slate-900 dark:text-slate-100 disabled:opacity-60"
                         />
@@ -2381,18 +2376,15 @@ export const SepidarDailyDashboardView: React.FC<SepidarDailyDashboardViewProps>
                           {fmtRial(cb.draftComputedClosing)}
                         </td>
                         <td className="py-2.5 px-3">
-                          <input
-                            type="number"
-                            min={0}
-                            step={1000}
+                          <RialInput
                             dir="ltr"
                             disabled={reconReadOnly}
                             value={cashDraft[cb.cashSourceId]?.handedOver ?? '0'}
-                            onChange={(e) =>
+                            onRawChange={(raw) =>
                               setCashDraft((prev) => ({
                                 ...prev,
                                 [cb.cashSourceId]: {
-                                  handedOver: e.target.value,
+                                  handedOver: raw,
                                   actualCount: prev[cb.cashSourceId]?.actualCount ?? '',
                                 },
                               }))
@@ -2402,19 +2394,16 @@ export const SepidarDailyDashboardView: React.FC<SepidarDailyDashboardViewProps>
                           />
                         </td>
                         <td className="py-2.5 px-3">
-                          <input
-                            type="number"
-                            min={0}
-                            step={1000}
+                          <RialInput
                             dir="ltr"
                             disabled={reconReadOnly}
                             value={cashDraft[cb.cashSourceId]?.actualCount ?? ''}
-                            onChange={(e) =>
+                            onRawChange={(raw) =>
                               setCashDraft((prev) => ({
                                 ...prev,
                                 [cb.cashSourceId]: {
                                   handedOver: prev[cb.cashSourceId]?.handedOver ?? '0',
-                                  actualCount: e.target.value,
+                                  actualCount: raw,
                                 },
                               }))
                             }
@@ -2885,13 +2874,10 @@ export const SepidarDailyDashboardView: React.FC<SepidarDailyDashboardViewProps>
               <label className="block text-xs font-bold text-slate-700 dark:text-slate-200">
                 مبلغ تحویل‌شده به صندوق‌دار یا مدیر (ریال)
               </label>
-              <input
-                type="number"
-                min={0}
-                step={1000}
+              <RialInput
                 dir="ltr"
                 value={entryHandedOver}
-                onChange={(e) => setEntryHandedOver(e.target.value)}
+                onRawChange={setEntryHandedOver}
                 className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm font-mono font-bold text-slate-900 dark:text-slate-100"
               />
             </div>
@@ -2900,14 +2886,11 @@ export const SepidarDailyDashboardView: React.FC<SepidarDailyDashboardViewProps>
               <label className="block text-xs font-bold text-slate-700 dark:text-slate-200">
                 شمارش واقعی پایان روز (ریال — خالی بگذارید اگر هنوز شمارش نشده)
               </label>
-              <input
-                type="number"
-                min={0}
-                step={1000}
+              <RialInput
                 dir="ltr"
                 value={entryActualCount}
-                onChange={(e) => setEntryActualCount(e.target.value)}
-                placeholder="مثال: 15000000"
+                onRawChange={setEntryActualCount}
+                placeholder="مثال: 15,000,000"
                 className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm font-mono font-bold text-slate-900 dark:text-slate-100"
               />
             </div>
@@ -3042,12 +3025,11 @@ export const SepidarDailyDashboardView: React.FC<SepidarDailyDashboardViewProps>
             <label className="block text-xs font-bold text-slate-700 dark:text-slate-200">
               موجودی اول دوره (ریال)
             </label>
-            <input
-              type="number"
-              step={1000}
+            <RialInput
+              allowNegative
               dir="ltr"
               value={openingBalanceInput}
-              onChange={(e) => setOpeningBalanceInput(e.target.value)}
+              onRawChange={setOpeningBalanceInput}
               className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm font-mono font-bold text-slate-900 dark:text-slate-100"
             />
           </div>

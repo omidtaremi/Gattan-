@@ -19,6 +19,7 @@ import {
   type SepidarDateFilterParams,
 } from '../../services/sepidarPosService';
 import { ErpButton, KpiStrip } from '../ui/UnifiedErpUi';
+import { RialInput } from '../ui/RialInput';
 
 interface Props {
   branchId: string;
@@ -400,13 +401,23 @@ export const SepidarMonthlyReconciliationView: React.FC<Props> = ({
                         {row.isCurrency ? fmtRial(row.computedVal) : row.computedVal.toLocaleString('fa-IR')}
                       </td>
                       <td className="py-2 px-3.5">
-                        <input
-                          type="number"
-                          value={form[row.key] ?? ''}
-                          onChange={(e) => setForm((prev) => ({ ...prev, [row.key]: e.target.value }))}
-                          placeholder={row.isCurrency ? 'مبلغ به ریال...' : 'تعداد...'}
-                          className="w-full h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-xs"
-                        />
+                        {row.isCurrency ? (
+                          <RialInput
+                            allowNegative
+                            value={form[row.key] ?? ''}
+                            onRawChange={(raw) => setForm((prev) => ({ ...prev, [row.key]: raw }))}
+                            placeholder="مبلغ به ریال..."
+                            className="w-full h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-xs"
+                          />
+                        ) : (
+                          <input
+                            type="number"
+                            value={form[row.key] ?? ''}
+                            onChange={(e) => setForm((prev) => ({ ...prev, [row.key]: e.target.value }))}
+                            placeholder="تعداد..."
+                            className="w-full h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-xs"
+                          />
+                        )}
                       </td>
                       <td className="py-2.5 px-3.5">{fmtDiff(row.diffVal, row.isCurrency)}</td>
                     </tr>

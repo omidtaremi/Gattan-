@@ -8,6 +8,7 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { RialInput } from '../ui/RialInput';
 import {
   ArrowRight,
   Boxes,
@@ -865,11 +866,9 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
                   placeholder="مقدار"
                   className="bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white font-mono"
                 />
-                <input
-                  type="number"
-                  step="any"
+                <RialInput
                   value={movUnitCost}
-                  onChange={(e) => setMovUnitCost(e.target.value)}
+                  onRawChange={setMovUnitCost}
                   placeholder="بهای واحد (ریال)"
                   className="bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white font-mono"
                 />
@@ -1184,10 +1183,9 @@ export const InventoryWasteCogsPanel: React.FC<Props> = ({
                   </div>
                   <div>
                     <label className="block text-[11px] text-slate-400 mb-1">بهای واحد (ریال)</label>
-                    <input
-                      type="number"
+                    <RialInput
                       value={movUnitCost}
-                      onChange={(e) => setMovUnitCost(e.target.value)}
+                      onRawChange={setMovUnitCost}
                       className="w-full bg-slate-900 border border-slate-700 rounded-xl px-2.5 py-2 text-white font-mono"
                     />
                   </div>

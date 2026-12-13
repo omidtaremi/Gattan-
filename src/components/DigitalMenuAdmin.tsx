@@ -4,6 +4,7 @@
  */
 
 import React, { useMemo, useState, useEffect, useCallback } from 'react';
+import { RialInput } from './ui/RialInput';
 import QRCode from 'qrcode';
 import {
   QrCode,
@@ -3150,20 +3151,14 @@ export default function DigitalMenuAdmin({
                                     <label className="inline-flex items-center gap-1.5 bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/50 rounded-lg px-2 py-0.5 text-[10.5px] text-amber-800 dark:text-amber-300 font-bold">
                                       <Package className="h-3 w-3 shrink-0" />
                                       <span>بسته‌بندی عادی (ریال):</span>
-                                      <input
-                                        type="number"
-                                        min={0}
-                                        step={10000}
+                                      <RialInput
                                         value={setting.onlinePackagingFeeRial || 0}
-                                        onChange={(e) =>
+                                        onValueChange={(num) =>
                                           patchProductSetting(product.id, {
-                                            onlinePackagingFeeRial: Math.max(
-                                              0,
-                                              Math.round(Number(e.target.value) || 0)
-                                            ),
+                                            onlinePackagingFeeRial: Math.max(0, Math.round(num)),
                                           })
                                         }
-                                        className="w-20 text-center font-mono bg-white dark:bg-zinc-950 border border-amber-300 dark:border-amber-700/60 rounded px-1 py-0.5 text-[11px] text-slate-900 dark:text-white outline-none"
+                                        className="w-24 text-center font-mono bg-white dark:bg-zinc-950 border border-amber-300 dark:border-amber-700/60 rounded px-1 py-0.5 text-[11px] text-slate-900 dark:text-white outline-none"
                                       />
                                     </label>
                                     <button

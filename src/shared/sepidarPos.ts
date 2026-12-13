@@ -1822,6 +1822,7 @@ export interface SepidarCustomerOption {
   phone: string | null;
   docCount: number;
   salesCount: number;
+  purchaseCount: number;
   receiptCount: number;
   paymentCount: number;
   lastDocDate: string | null;
@@ -1830,7 +1831,7 @@ export interface SepidarCustomerOption {
 
 export interface SepidarCustomerStatementRow {
   id: string;
-  entityType: 'sale_invoice' | 'receipt' | 'payment';
+  entityType: 'sale_invoice' | 'purchase_invoice' | 'receipt' | 'payment';
   entityLabelFa: string;
   sourceId: string;
   docNumber: string;
@@ -1877,6 +1878,8 @@ export interface SepidarCustomerStatementReport {
     totalRowsCount: number;
     invoiceCount: number;
     returnCount: number;
+    purchaseCount: number;
+    purchaseReturnCount: number;
     receiptCount: number;
     paymentCount: number;
     cancelledCount: number;

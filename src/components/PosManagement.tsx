@@ -14,6 +14,7 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { RialInput } from './ui/RialInput';
 import {
   ShoppingCart,
   Barcode,
@@ -1637,39 +1638,37 @@ export default function PosManagement({ db, onUpdateDb, currentUser, activeBranc
                           </td>
                           <td className="py-2 px-2 hidden sm:table-cell">
                             <div className="flex items-center justify-center gap-1">
-                              <input
-                                type="number"
-                                min={0}
+                              <RialInput
+                                hideZero
                                 placeholder="تخفیف"
                                 title="تخفیف ردیف (ریال)"
-                                value={draft.lineDiscount || ''}
-                                onChange={(e) =>
+                                value={draft.lineDiscount}
+                                onValueChange={(num) =>
                                   setCart((prev) =>
                                     prev.map((x) =>
                                       x.lineId === draft.lineId
-                                        ? { ...x, lineDiscount: Math.max(0, roundRial(Number(e.target.value || 0))) }
+                                        ? { ...x, lineDiscount: Math.max(0, roundRial(num)) }
                                         : x
                                     )
                                   )
                                 }
-                                className="w-20 bg-slate-900 border border-slate-800 rounded px-1.5 py-0.5 font-mono text-[11px] text-white text-left"
+                                className="w-24 bg-slate-900 border border-slate-800 rounded px-1.5 py-0.5 font-mono text-[11px] text-white text-left"
                               />
-                              <input
-                                type="number"
-                                min={0}
+                              <RialInput
+                                hideZero
                                 placeholder="بسته‌بندی"
                                 title="هزینه بسته‌بندی (ریال)"
-                                value={draft.packagingCost || ''}
-                                onChange={(e) =>
+                                value={draft.packagingCost}
+                                onValueChange={(num) =>
                                   setCart((prev) =>
                                     prev.map((x) =>
                                       x.lineId === draft.lineId
-                                        ? { ...x, packagingCost: Math.max(0, roundRial(Number(e.target.value || 0))) }
+                                        ? { ...x, packagingCost: Math.max(0, roundRial(num)) }
                                         : x
                                     )
                                   )
                                 }
-                                className="w-20 bg-slate-900 border border-slate-800 rounded px-1.5 py-0.5 font-mono text-[11px] text-white text-left"
+                                className="w-24 bg-slate-900 border border-slate-800 rounded px-1.5 py-0.5 font-mono text-[11px] text-white text-left"
                               />
                             </div>
                           </td>
@@ -1703,13 +1702,12 @@ export default function PosManagement({ db, onUpdateDb, currentUser, activeBranc
                 </div>
                 <div className="flex items-center justify-between sm:justify-center gap-2">
                   <span>تخفیف کل:</span>
-                  <input
-                    type="number"
-                    min={0}
-                    value={invoiceDiscount || ''}
+                  <RialInput
+                    hideZero
+                    value={invoiceDiscount}
                     placeholder="0"
-                    onChange={(e) => setInvoiceDiscount(Math.max(0, roundRial(Number(e.target.value || 0))))}
-                    className="w-24 text-left bg-slate-900 border border-slate-700 rounded-lg px-2 py-0.5 font-mono text-white"
+                    onValueChange={(num) => setInvoiceDiscount(Math.max(0, roundRial(num)))}
+                    className="w-28 text-left bg-slate-900 border border-slate-700 rounded-lg px-2 py-0.5 font-mono text-white"
                   />
                 </div>
                 <div className="flex items-center justify-between sm:justify-end gap-2">
@@ -2284,12 +2282,11 @@ export default function PosManagement({ db, onUpdateDb, currentUser, activeBranc
                   </div>
                   <div className="col-span-4">
                     <label className="block text-[10px] text-slate-400 mb-1">سهم این روش (ریال)</label>
-                    <input
-                      type="number"
+                    <RialInput
                       value={p.amountRial}
-                      onChange={(e) =>
+                      onValueChange={(num) =>
                         setPayEntries((prev) =>
-                          prev.map((x, i) => (i === idx ? { ...x, amountRial: roundRial(Number(e.target.value || 0)) } : x))
+                          prev.map((x, i) => (i === idx ? { ...x, amountRial: roundRial(num) } : x))
                         )
                       }
                       className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-white font-mono"
@@ -2386,10 +2383,9 @@ export default function PosManagement({ db, onUpdateDb, currentUser, activeBranc
                 </div>
                 <div>
                   <label className="block text-[10px] text-slate-400 mb-1">وجه نقد دریافتی از مشتری (ریال)</label>
-                  <input
-                    type="number"
+                  <RialInput
                     value={cashTendered}
-                    onChange={(e) => setCashTendered(e.target.value)}
+                    onRawChange={setCashTendered}
                     className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1 font-mono text-white"
                   />
                 </div>
@@ -2452,10 +2448,9 @@ export default function PosManagement({ db, onUpdateDb, currentUser, activeBranc
             </div>
             <div>
               <label className="block text-[11px] text-slate-400 mb-1">تنخواه / موجودی نقدی ابتدای شیفت (ریال)</label>
-              <input
-                type="number"
+              <RialInput
                 value={openingCash}
-                onChange={(e) => setOpeningCash(e.target.value)}
+                onRawChange={setOpeningCash}
                 className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-white font-mono"
               />
               {lastClosedShiftOnDrawer && (
@@ -2482,11 +2477,9 @@ export default function PosManagement({ db, onUpdateDb, currentUser, activeBranc
           <div className="space-y-3 text-right text-xs" dir="rtl">
             <div>
               <label className="block text-[11px] text-slate-400 mb-1">مبلغ پرداختی/برداشتی از صندوق (ریال)</label>
-              <input
-                type="number"
-                min={1}
+              <RialInput
                 value={payoutAmount}
-                onChange={(e) => setPayoutAmount(e.target.value)}
+                onRawChange={setPayoutAmount}
                 className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-white font-mono"
               />
             </div>
@@ -2540,19 +2533,17 @@ export default function PosManagement({ db, onUpdateDb, currentUser, activeBranc
             </div>
             <div>
               <label className="block text-[11px] text-slate-400 mb-1">موجودی نقدی شمارش‌شده (ریال)</label>
-              <input
-                type="number"
+              <RialInput
                 value={countedCash}
-                onChange={(e) => setCountedCash(e.target.value)}
+                onRawChange={setCountedCash}
                 className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-white font-mono"
               />
             </div>
             <div>
               <label className="block text-[11px] text-slate-400 mb-1">وجه تحویل‌شده به خزانه (ریال)</label>
-              <input
-                type="number"
+              <RialInput
                 value={handedOverCash}
-                onChange={(e) => setHandedOverCash(e.target.value)}
+                onRawChange={setHandedOverCash}
                 className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-white font-mono"
               />
             </div>

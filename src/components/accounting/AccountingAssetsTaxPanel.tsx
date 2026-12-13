@@ -6,6 +6,7 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { RialInput } from '../ui/RialInput';
 import {
   Building2,
   Percent,
@@ -580,11 +581,9 @@ export const AccountingAssetsTaxPanel: React.FC<Props> = ({
               </div>
               <div>
                 <label className="block text-[11px] font-bold text-slate-300 mb-1">بهای تمام‌شده (ریال) *</label>
-                <input
-                  type="number"
-                  min={0}
+                <RialInput
                   value={costAmount}
-                  onChange={(e) => setCostAmount(parseNumber(e.target.value))}
+                  onValueChange={setCostAmount}
                   className="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-white font-mono"
                 />
               </div>

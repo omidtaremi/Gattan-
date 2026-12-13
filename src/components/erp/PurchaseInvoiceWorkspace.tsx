@@ -16,6 +16,7 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { RialInput } from '../ui/RialInput';
 import {
   AlertTriangle,
   ArrowRight,
@@ -1231,11 +1232,9 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
                           </button>
                         )}
                       </div>
-                      <input
-                        type="number"
-                        min="0"
+                      <RialInput
                         value={ln.unitPriceRial}
-                        onChange={(e) => updateLine(idx, { unitPriceRial: e.target.value })}
+                        onRawChange={(raw) => updateLine(idx, { unitPriceRial: raw })}
                         className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-left text-xs font-mono"
                       />
                     </div>
@@ -1247,11 +1246,9 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
                       <label className="block text-[10px] font-bold text-slate-500 dark:text-slate-400 mb-1">
                         تخفیف ردیف (ریال)
                       </label>
-                      <input
-                        type="number"
-                        min="0"
+                      <RialInput
                         value={ln.lineDiscountRial}
-                        onChange={(e) => updateLine(idx, { lineDiscountRial: e.target.value })}
+                        onRawChange={(raw) => updateLine(idx, { lineDiscountRial: raw })}
                         className="w-full h-9 px-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-left text-xs font-mono"
                       />
                     </div>
@@ -1296,16 +1293,14 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
                             <label className="block text-[10px] font-bold text-indigo-600 dark:text-indigo-400 mb-1">
                               مبلغ ارزش افزوده (ریال)
                             </label>
-                            <input
-                              type="number"
-                              min="0"
+                            <RialInput
                               value={
                                 ln.customVatAmountRial !== ''
                                   ? ln.customVatAmountRial
                                   : String(snap?.vatAmountRial ?? 0)
                               }
-                              onChange={(e) =>
-                                updateLine(idx, { customVatAmountRial: e.target.value })
+                              onRawChange={(raw) =>
+                                updateLine(idx, { customVatAmountRial: raw })
                               }
                               className="w-full h-9 px-2.5 rounded-xl border border-indigo-300 dark:border-indigo-700 bg-white dark:bg-slate-950 text-left text-xs font-mono"
                             />
@@ -1425,13 +1420,11 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
                       }
                       className="flex-1 min-w-[160px] px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs"
                     />
-                    <input
-                      type="number"
-                      min="0"
+                    <RialInput
                       value={ac.amountRial}
-                      onChange={(e) =>
+                      onValueChange={(num) =>
                         setAncillaryCosts((prev) =>
-                          prev.map((x, idx) => (idx === i ? { ...x, amountRial: Number(e.target.value) } : x))
+                          prev.map((x, idx) => (idx === i ? { ...x, amountRial: num } : x))
                         )
                       }
                       className="w-32 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-mono"
@@ -1979,11 +1972,9 @@ export const PurchaseInvoiceWorkspace: React.FC<Props> = ({
                 <label className="block font-bold text-slate-700 dark:text-slate-200 mb-1">
                   قیمت مرجع هر {editItemForm.unit || 'واحد اصلی'} (ریال)
                 </label>
-                <input
-                  type="number"
-                  min="0"
+                <RialInput
                   value={editItemForm.price}
-                  onChange={(e) => setEditItemForm({ ...editItemForm, price: e.target.value })}
+                  onRawChange={(raw) => setEditItemForm({ ...editItemForm, price: raw })}
                   className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-left"
                 />
               </div>

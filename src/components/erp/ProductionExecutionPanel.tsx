@@ -11,6 +11,7 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { RialInput } from '../ui/RialInput';
 import {
   CheckCircle2,
   Factory,
@@ -1115,21 +1116,17 @@ export const ProductionExecutionPanel: React.FC<Props> = ({
               </div>
               <div>
                 <label className="block font-bold mb-1">دستمزد مستقیم قابل‌تخصیص تولید (ریال)</label>
-                <input
-                  type="number"
-                  min="0"
+                <RialInput
                   value={directLaborRial}
-                  onChange={(e) => setDirectLaborRial(e.target.value)}
+                  onRawChange={setDirectLaborRial}
                   className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono"
                 />
               </div>
               <div>
                 <label className="block font-bold mb-1">سربار تولید قابل‌تخصیص (ریال، بدون فروش/اداری)</label>
-                <input
-                  type="number"
-                  min="0"
+                <RialInput
                   value={overheadRial}
-                  onChange={(e) => setOverheadRial(e.target.value)}
+                  onRawChange={setOverheadRial}
                   className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono"
                 />
               </div>
@@ -1144,11 +1141,9 @@ export const ProductionExecutionPanel: React.FC<Props> = ({
                     placeholder="مقدار"
                     className="w-1/2 px-2 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
                   />
-                  <input
-                    type="number"
-                    min="0"
+                  <RialInput
                     value={byproductVal}
-                    onChange={(e) => setByproductVal(e.target.value)}
+                    onRawChange={setByproductVal}
                     placeholder="ارزش ریالی"
                     className="w-1/2 px-2 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono"
                   />

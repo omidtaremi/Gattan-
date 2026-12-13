@@ -11,6 +11,7 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { RialInput } from '../ui/RialInput';
 import {
   ArrowRight,
   FileText,
@@ -746,14 +747,12 @@ export const WasteSalesPanel: React.FC<Props> = ({
                         <label className="block text-[11px] font-bold text-slate-500 mb-1">
                           قیمت فروش واحد (ریال)
                         </label>
-                        <input
-                          type="number"
-                          min="0"
+                        <RialInput
                           value={ln.unitPriceRial}
-                          onChange={(e) =>
-                            handleLineChange(ln.uid, { unitPriceRial: e.target.value })
+                          onRawChange={(raw) =>
+                            handleLineChange(ln.uid, { unitPriceRial: raw })
                           }
-                          className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 tabular-nums"
+                          className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono"
                         />
                       </div>
 
@@ -761,14 +760,12 @@ export const WasteSalesPanel: React.FC<Props> = ({
                         <label className="block text-[11px] font-bold text-slate-500 mb-1">
                           تخفیف ردیف (ریال)
                         </label>
-                        <input
-                          type="number"
-                          min="0"
+                        <RialInput
                           value={ln.lineDiscountRial}
-                          onChange={(e) =>
-                            handleLineChange(ln.uid, { lineDiscountRial: e.target.value })
+                          onRawChange={(raw) =>
+                            handleLineChange(ln.uid, { lineDiscountRial: raw })
                           }
-                          className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 tabular-nums"
+                          className="w-full px-2.5 py-2 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono"
                         />
                       </div>
 

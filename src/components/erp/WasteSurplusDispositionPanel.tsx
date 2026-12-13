@@ -19,6 +19,7 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { RialInput } from '../ui/RialInput';
 import {
   ArrowLeftRight,
   CheckCircle2,
@@ -1111,13 +1112,12 @@ export const WasteSurplusDispositionPanel: React.FC<Props> = ({
 
                         <div className="md:col-span-2 space-y-1">
                           <label className="text-[10.5px] font-bold text-slate-500">بهای واحد مبدا (ریال)</label>
-                          <input
-                            type="number"
+                          <RialInput
                             value={draft.unitCostRial}
-                            onChange={(e) =>
-                              updateRowDraft(rec, { unitCostRial: Math.max(0, Number(e.target.value || 0)) })
+                            onValueChange={(num) =>
+                              updateRowDraft(rec, { unitCostRial: Math.max(0, num) })
                             }
-                            className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-mono tabular-nums"
+                            className="w-full px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-mono"
                           />
                         </div>
                       </div>
@@ -1375,11 +1375,10 @@ export const WasteSurplusDispositionPanel: React.FC<Props> = ({
               </div>
               <div className="space-y-1">
                 <label className="font-bold text-slate-600 dark:text-slate-300">بهای واحد (ریال)</label>
-                <input
-                  type="number"
+                <RialInput
                   value={wsUnitCost}
-                  onChange={(e) => setWsUnitCost(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono tabular-nums"
+                  onRawChange={setWsUnitCost}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono"
                 />
               </div>
               <div className="space-y-1">

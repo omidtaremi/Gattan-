@@ -2,18 +2,21 @@
  * @license
  * SPDX-License-Identifier: Apache-2.0
  *
- * Customer Debit / Credit Statement (صورت‌حساب مشتری — بدهکار / بستانکار)
+ * Customer / Counterparty Debit & Credit Statement (صورت‌حساب مشتری / طرف‌حساب — بدهکار / بستانکار)
  * inside Sepidar POS Management («اسناد و گردش‌ها»).
- * Strictly Rial amounts, chronological running balance, and drill-down into document details.
+ * Strictly Rial amounts, strict customer isolation (race-condition guarded),
+ * includes Sales, Sales Returns, Purchases from Customer, Purchase Returns, Receipts & Payments,
+ * plus Summary Excel & Detailed Line-Item Excel exports.
  */
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as XLSX from 'xlsx';
 import {
   ArrowDownLeft,
   ArrowUpRight,
   Download,
   Eye,
+  FileSpreadsheet,
   FileText,
   Phone,
   Printer,
@@ -49,6 +52,15 @@ export interface SepidarCustomerStatementViewProps {
   onNotify: (text: string, tone?: 'success' | 'error') => void;
 }
 
+type DocTypeFilter =
+  | 'all'
+  | 'sale'
+  | 'sale_return'
+  | 'purchase'
+  | 'purchase_return'
+  | 'receipt'
+  | 'payment';
+
 function fmtRial(amount: number): string {
   const n = Number(amount || 0);
   return `${Math.round(n).toLocaleString('fa-IR')} ریال`;
@@ -59,9 +71,19 @@ function fmtRialNum(amount: number): string {
   return Math.round(n).toLocaleString('fa-IR');
 }
 
+function toSafeNum(val: unknown): number {
+  const n = Number(val ?? 0);
+  return Number.isFinite(n) ? Math.round(n) : 0;
+}
+
+function toSafeQty(val: unknown): number {
+  const n = Number(val ?? 0);
+  return Number.isFinite(n) ? Number(n.toFixed(4)) : 0;
+}
+
 function balanceSideLabelFa(side: 'debit' | 'credit' | 'settled'): string {
-  if (side === 'debit') return 'بدهکار (طلب ما از مشتری)';
-  if (side === 'credit') return 'بستانکار (بدهی ما به مشتری)';
+  if (side === 'debit') return 'بدهکار (طلب ما از طرف‌حساب)';
+  if (side === 'credit') return 'بستانکار (بدهی ما به طرف‌حساب)';
   return 'تسویه';
 }
 
@@ -69,6 +91,32 @@ function balanceSideShortFa(side: 'debit' | 'credit' | 'settled'): string {
   if (side === 'debit') return 'بد';
   if (side === 'credit') return 'بس';
   return 'تسویه';
+}
+
+function extractInvoiceLineItems(record: SepidarStagingRecord): any[] {
+  const p = record?.payload && typeof record.payload === 'object' ? (record.payload as any) : {};
+  if (Array.isArray(p.Items)) return p.Items;
+  if (Array.isArray(p.SaleInvoiceItems)) return p.SaleInvoiceItems;
+  if (Array.isArray(p.PurchaseInvoiceItems)) return p.PurchaseInvoiceItems;
+  return [];
+}
+
+function downloadWorkbook(wb: XLSX.WorkBook, filename: string) {
+  const out = XLSX.write(wb, { bookType: 'xlsx', type: 'array' });
+  const blob = new Blob([out], {
+    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  });
+  const url = URL.createObjectURL(blob);
+  try {
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  } finally {
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+  }
 }
 
 export const SepidarCustomerStatementView: React.FC<SepidarCustomerStatementViewProps> = ({
@@ -84,11 +132,14 @@ export const SepidarCustomerStatementView: React.FC<SepidarCustomerStatementView
   const [customTarget, setCustomTarget] = useState<SepidarCustomerStatementTarget | null>(null);
 
   const [includeCancelled, setIncludeCancelled] = useState(false);
-  const [docTypeFilter, setDocTypeFilter] = useState<'all' | 'sale' | 'return' | 'receipt' | 'payment'>('all');
+  const [docTypeFilter, setDocTypeFilter] = useState<DocTypeFilter>('all');
   const [rowSearch, setRowSearch] = useState('');
 
   const [report, setReport] = useState<SepidarCustomerStatementReport | null>(null);
   const [loadingReport, setLoadingReport] = useState(false);
+
+  // Monotonic sequence guard to prevent out-of-order responses mixing customers on rapid selection
+  const requestSeqRef = useRef(0);
 
   const loadCustomers = useCallback(async () => {
     setLoadingCustomers(true);
@@ -103,12 +154,14 @@ export const SepidarCustomerStatementView: React.FC<SepidarCustomerStatementView
   }, [branchId, onNotify]);
 
   useEffect(() => {
+    requestSeqRef.current += 1;
     setSelectedKey('');
+    setCustomTarget(null);
     setReport(null);
     loadCustomers();
   }, [loadCustomers]);
 
-  // Sync incoming customer selection (e.g., clicked from Sales or Receipts table)
+  // Sync incoming customer selection (e.g., clicked from Sales, Purchases, Receipts or Payments table)
   useEffect(() => {
     if (!initialCustomer) return;
     if (!initialCustomer.partySourceId && !initialCustomer.partyName) return;
@@ -150,11 +203,14 @@ export const SepidarCustomerStatementView: React.FC<SepidarCustomerStatementView
   }, [selectedCustomerObj, customTarget]);
 
   const loadStatement = useCallback(async () => {
+    const seq = ++requestSeqRef.current;
     if (!activeTarget || (!activeTarget.partySourceId && !activeTarget.partyName)) {
       setReport(null);
+      setLoadingReport(false);
       return;
     }
     setLoadingReport(true);
+    setReport(null);
     try {
       const res = await fetchSepidarCustomerStatementApi({
         branchId,
@@ -165,11 +221,15 @@ export const SepidarCustomerStatementView: React.FC<SepidarCustomerStatementView
         jalaliDate: dateFilter.jalaliDate,
         includeCancelled,
       });
+      if (seq !== requestSeqRef.current) return;
       setReport(res.report);
     } catch (err: any) {
+      if (seq !== requestSeqRef.current) return;
       onNotify(err?.message || 'خطا در تهیه صورت‌حساب مشتری', 'error');
     } finally {
-      setLoadingReport(false);
+      if (seq === requestSeqRef.current) {
+        setLoadingReport(false);
+      }
     }
   }, [
     branchId,
@@ -191,7 +251,13 @@ export const SepidarCustomerStatementView: React.FC<SepidarCustomerStatementView
       if (c.partyCode) metaParts.push(`کد ${c.partyCode}`);
       else if (c.partySourceId) metaParts.push(`شناسه ${c.partySourceId}`);
       if (c.phone) metaParts.push(c.phone);
-      metaParts.push(`${c.docCount.toLocaleString('fa-IR')} سند`);
+      const docMeta: string[] = [];
+      if (c.invoiceCount > 0) docMeta.push(`${c.invoiceCount.toLocaleString('fa-IR')} فروش`);
+      if ((c.purchaseCount || 0) > 0) docMeta.push(`${(c.purchaseCount || 0).toLocaleString('fa-IR')} خرید`);
+      if (c.receiptCount > 0) docMeta.push(`${c.receiptCount.toLocaleString('fa-IR')} دریافت`);
+      if (c.paymentCount > 0) docMeta.push(`${c.paymentCount.toLocaleString('fa-IR')} پرداخت`);
+      if (docMeta.length > 0) metaParts.push(docMeta.join('، '));
+      else metaParts.push(`${c.docCount.toLocaleString('fa-IR')} سند`);
       return {
         value: c.key,
         label: c.name,
@@ -205,7 +271,9 @@ export const SepidarCustomerStatementView: React.FC<SepidarCustomerStatementView
     if (!report) return [];
     return report.rows.filter((r) => {
       if (docTypeFilter === 'sale' && !(r.entityType === 'sale_invoice' && !r.isReturn)) return false;
-      if (docTypeFilter === 'return' && !(r.entityType === 'sale_invoice' && r.isReturn)) return false;
+      if (docTypeFilter === 'sale_return' && !(r.entityType === 'sale_invoice' && r.isReturn)) return false;
+      if (docTypeFilter === 'purchase' && !(r.entityType === 'purchase_invoice' && !r.isReturn)) return false;
+      if (docTypeFilter === 'purchase_return' && !(r.entityType === 'purchase_invoice' && r.isReturn)) return false;
       if (docTypeFilter === 'receipt' && r.entityType !== 'receipt') return false;
       if (docTypeFilter === 'payment' && r.entityType !== 'payment') return false;
       if (rowSearch.trim()) {
@@ -219,55 +287,311 @@ export const SepidarCustomerStatementView: React.FC<SepidarCustomerStatementView
     });
   }, [report, docTypeFilter, rowSearch]);
 
-  const handleExportExcel = useCallback(() => {
-    if (!report) return;
-    const sheetRows = filteredRows.map((r, idx) => ({
-      ردیف: idx + 1,
-      تاریخ: r.jalaliDate || r.docDate?.slice(0, 10) || '—',
-      'نوع سند': r.entityLabelFa,
-      'شماره سند': r.docNumber,
-      وضعیت: r.isCancelled ? 'باطل‌شده (بدون اثر)' : 'معتبر',
-      شرح: r.description,
-      'بدهکار (ریال)': r.debitRial,
-      'بستانکار (ریال)': r.creditRial,
-      'مانده تجمعی (ریال)': Math.abs(r.runningBalanceRial),
-      تشخیص: balanceSideShortFa(r.balanceSide),
-    }));
-    sheetRows.push({
-      ردیف: filteredRows.length + 1,
-      تاریخ: 'جمع کل',
-      'نوع سند': '',
-      'شماره سند': '',
-      وضعیت: '',
-      شرح: `مانده نهایی: ${balanceSideLabelFa(report.summary.balanceSide)}`,
-      'بدهکار (ریال)': report.summary.totalDebitRial,
-      'بستانکار (ریال)': report.summary.totalCreditRial,
-      'مانده تجمعی (ریال)': Math.abs(report.summary.closingBalanceRial),
-      تشخیص: balanceSideShortFa(report.summary.balanceSide),
-    });
+  const buildSummarySheet = useCallback(
+    (rep: SepidarCustomerStatementReport, rowsToExport: SepidarCustomerStatementRow[]) => {
+      const filteredDebit = rowsToExport.reduce((s, r) => s + r.debitRial, 0);
+      const filteredCredit = rowsToExport.reduce((s, r) => s + r.creditRial, 0);
+      const isSubset = rowsToExport.length !== rep.rows.length;
 
-    const ws = XLSX.utils.json_to_sheet(sheetRows);
-    ws['!views'] = [{ RTL: true }];
+      const aoa: any[][] = [
+        ['صورت‌حساب مشتری / طرف‌حساب (صندوق سپیدار)'],
+        [
+          'نام طرف‌حساب',
+          rep.customer.name,
+          'شعبه',
+          rep.branchName,
+          'کد طرف‌حساب',
+          rep.customer.partyCode || '—',
+          'مرجع سپیدار',
+          rep.customer.partySourceId ? `#${rep.customer.partySourceId}` : '—',
+          'تلفن',
+          rep.customer.phone || '—',
+        ],
+        [
+          'بازه گزارش',
+          dateFilter.label ||
+            (rep.filters.jalaliDate
+              ? rep.filters.jalaliDate
+              : rep.filters.dateFrom || rep.filters.dateTo
+              ? `${rep.filters.dateFrom || 'ابتدا'} تا ${rep.filters.dateTo || 'انتها'}`
+              : 'کل اسناد'),
+          'جمع بدهکار کل (ریال)',
+          rep.summary.totalDebitRial,
+          'جمع بستانکار کل (ریال)',
+          rep.summary.totalCreditRial,
+          'مانده نهایی (ریال)',
+          Math.abs(rep.summary.closingBalanceRial),
+          'وضعیت نهایی',
+          balanceSideLabelFa(rep.summary.balanceSide),
+        ],
+        [],
+        [
+          'ردیف',
+          'تاریخ',
+          'نوع سند',
+          'شماره سند',
+          'وضعیت',
+          'شرح گردش / اقلام و پرداخت',
+          'بدهکار (ریال)',
+          'بستانکار (ریال)',
+          'مانده تجمعی (ریال)',
+          'تشخیص',
+        ],
+      ];
+
+      rowsToExport.forEach((r, idx) => {
+        aoa.push([
+          idx + 1,
+          r.jalaliDate || r.docDate?.slice(0, 10) || '—',
+          r.entityLabelFa,
+          r.docNumber,
+          r.isCancelled ? 'باطل‌شده (بدون اثر)' : 'معتبر',
+          r.description,
+          r.debitRial,
+          r.creditRial,
+          Math.abs(r.runningBalanceRial),
+          balanceSideShortFa(r.balanceSide),
+        ]);
+      });
+
+      aoa.push([
+        '',
+        isSubset ? 'جمع ردیف‌های فیلترشده' : 'جمع کل صورت‌حساب',
+        '',
+        '',
+        '',
+        `مانده نهایی حساب: ${balanceSideLabelFa(rep.summary.balanceSide)}`,
+        isSubset ? filteredDebit : rep.summary.totalDebitRial,
+        isSubset ? filteredCredit : rep.summary.totalCreditRial,
+        Math.abs(rep.summary.closingBalanceRial),
+        balanceSideShortFa(rep.summary.balanceSide),
+      ]);
+
+      const ws = XLSX.utils.aoa_to_sheet(aoa);
+      ws['!views'] = [{ RTL: true }];
+      ws['!cols'] = [
+        { wch: 7 },
+        { wch: 13 },
+        { wch: 22 },
+        { wch: 14 },
+        { wch: 18 },
+        { wch: 46 },
+        { wch: 18 },
+        { wch: 18 },
+        { wch: 18 },
+        { wch: 10 },
+      ];
+      return ws;
+    },
+    [dateFilter.label]
+  );
+
+  // Report 1: Document-level Summary Statement Excel
+  const handleExportSummaryExcel = useCallback(() => {
+    if (!report) return;
+    const ws = buildSummarySheet(report, filteredRows);
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, 'صورت‌حساب مشتری');
     const safeName = (report.customer.name || 'customer').replace(/[\\/:*?"<>|]/g, '_').slice(0, 40);
-    const out = XLSX.write(wb, { bookType: 'xlsx', type: 'array' });
-    const blob = new Blob([out], {
-      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-    });
-    const url = URL.createObjectURL(blob);
-    try {
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `صورت_حساب_مشتری_${safeName}.xlsx`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      onNotify('فایل اکسل صورت‌حساب مشتری دانلود شد.');
-    } finally {
-      setTimeout(() => URL.revokeObjectURL(url), 1500);
+    downloadWorkbook(wb, `صورت_حساب_${safeName}.xlsx`);
+    onNotify('فایل اکسل صورت‌حساب مشتری دانلود شد.');
+  }, [report, filteredRows, buildSummarySheet, onNotify]);
+
+  // Report 2: Detailed Statement Excel expanded by Invoice Line Items
+  const handleExportDetailedExcel = useCallback(() => {
+    if (!report) return;
+
+    const aoa: any[][] = [
+      ['صورت‌حساب تفصیلی مشتری / طرف‌حساب به تفکیک ردیف‌های فاکتور (صندوق سپیدار)'],
+      [
+        'نام طرف‌حساب',
+        report.customer.name,
+        'شعبه',
+        report.branchName,
+        'کد طرف‌حساب',
+        report.customer.partyCode || '—',
+        'مرجع سپیدار',
+        report.customer.partySourceId ? `#${report.customer.partySourceId}` : '—',
+        'تلفن',
+        report.customer.phone || '—',
+      ],
+      [
+        'بازه گزارش',
+        dateFilter.label ||
+          (report.filters.jalaliDate
+            ? report.filters.jalaliDate
+            : report.filters.dateFrom || report.filters.dateTo
+            ? `${report.filters.dateFrom || 'ابتدا'} تا ${report.filters.dateTo || 'انتها'}`
+            : 'کل اسناد'),
+        'جمع بدهکار کل (ریال)',
+        report.summary.totalDebitRial,
+        'جمع بستانکار کل (ریال)',
+        report.summary.totalCreditRial,
+        'مانده نهایی (ریال)',
+        Math.abs(report.summary.closingBalanceRial),
+        'وضعیت نهایی',
+        balanceSideLabelFa(report.summary.balanceSide),
+      ],
+      [
+        'توضیح حسابداری:',
+        'در فاکتورهای چندقلمی، مبالغ بدهکار/بستانکار/مانده کل سند فقط در اولین ردیف همان سند درج شده تا جمع ستون‌ها در اکسل بدون تکرار و دقیقاً منطبق با صورت‌حساب باشد.',
+      ],
+      [],
+      [
+        'ردیف',
+        'تاریخ',
+        'نوع سند',
+        'شماره سند',
+        'وضعیت',
+        'ردیف قلم',
+        'کد کالا',
+        'نام کالا / شرح گردش',
+        'مقدار',
+        'فی (ریال)',
+        'مبلغ ناخالص قلم (ریال)',
+        'تخفیف قلم (ریال)',
+        'مالیات و عوارض (ریال)',
+        'جمع خالص قلم (ریال)',
+        'بدهکار سند (ریال)',
+        'بستانکار سند (ریال)',
+        'مانده تجمعی سند (ریال)',
+        'تشخیص',
+      ],
+    ];
+
+    let rowIndex = 0;
+    let totalItemsNetRial = 0;
+    let totalDocDebit = 0;
+    let totalDocCredit = 0;
+
+    for (const r of filteredRows) {
+      const dateStr = r.jalaliDate || r.docDate?.slice(0, 10) || '—';
+      const statusStr = r.isCancelled ? 'باطل‌شده (بدون اثر)' : 'معتبر';
+      const isInvoice = r.entityType === 'sale_invoice' || r.entityType === 'purchase_invoice';
+      const items = isInvoice ? extractInvoiceLineItems(r.record) : [];
+
+      totalDocDebit += r.debitRial;
+      totalDocCredit += r.creditRial;
+
+      if (isInvoice && items.length > 0) {
+        items.forEach((it: any, itemIdx: number) => {
+          rowIndex += 1;
+          const itemCode = String(it?.ItemCode ?? it?.Code ?? it?.ItemRef ?? '').trim() || '—';
+          const itemName =
+            String(it?.ItemTitle || it?.Title || '').trim() ||
+            (it?.ItemCode ? `کالا کد ${it.ItemCode}` : `مرجع کالا #${it?.ItemRef ?? '—'}`);
+          const qty = toSafeQty(it?.Quantity);
+          const fee = toSafeNum(it?.Fee ?? it?.UnitPrice);
+          const gross = toSafeNum(it?.Price ?? (qty && fee ? qty * fee : 0));
+          const discount =
+            toSafeNum(it?.Discount) + toSafeNum(it?.LoyaltyDiscount) + toSafeNum(it?.CustomerDiscount);
+          const taxDuty = toSafeNum(it?.Tax) + toSafeNum(it?.Duty);
+          const net = toSafeNum(it?.NetPrice ?? it?.TotalPrice ?? Math.max(0, gross - discount + taxDuty));
+          if (!r.isCancelled) {
+            totalItemsNetRial += net;
+          }
+
+          const isFirstLine = itemIdx === 0;
+          aoa.push([
+            rowIndex,
+            dateStr,
+            r.entityLabelFa,
+            r.docNumber,
+            statusStr,
+            itemIdx + 1,
+            itemCode,
+            itemName,
+            qty,
+            fee,
+            gross,
+            discount,
+            taxDuty,
+            net,
+            isFirstLine ? r.debitRial : '',
+            isFirstLine ? r.creditRial : '',
+            isFirstLine ? Math.abs(r.runningBalanceRial) : '',
+            isFirstLine ? balanceSideShortFa(r.balanceSide) : '',
+          ]);
+        });
+      } else {
+        rowIndex += 1;
+        aoa.push([
+          rowIndex,
+          dateStr,
+          r.entityLabelFa,
+          r.docNumber,
+          statusStr,
+          '—',
+          '—',
+          r.description,
+          '',
+          '',
+          '',
+          '',
+          '',
+          '',
+          r.debitRial,
+          r.creditRial,
+          Math.abs(r.runningBalanceRial),
+          balanceSideShortFa(r.balanceSide),
+        ]);
+      }
     }
-  }, [report, filteredRows, onNotify]);
+
+    const isSubset = filteredRows.length !== report.rows.length;
+    aoa.push([
+      '',
+      isSubset ? 'جمع ردیف‌های فیلترشده' : 'جمع کل',
+      '',
+      '',
+      '',
+      '',
+      '',
+      `مانده نهایی حساب: ${balanceSideLabelFa(report.summary.balanceSide)}`,
+      '',
+      '',
+      '',
+      '',
+      '',
+      totalItemsNetRial,
+      isSubset ? totalDocDebit : report.summary.totalDebitRial,
+      isSubset ? totalDocCredit : report.summary.totalCreditRial,
+      Math.abs(report.summary.closingBalanceRial),
+      balanceSideShortFa(report.summary.balanceSide),
+    ]);
+
+    const wsDetail = XLSX.utils.aoa_to_sheet(aoa);
+    wsDetail['!views'] = [{ RTL: true }];
+    wsDetail['!cols'] = [
+      { wch: 7 },
+      { wch: 13 },
+      { wch: 22 },
+      { wch: 14 },
+      { wch: 18 },
+      { wch: 9 },
+      { wch: 14 },
+      { wch: 38 },
+      { wch: 10 },
+      { wch: 15 },
+      { wch: 17 },
+      { wch: 15 },
+      { wch: 16 },
+      { wch: 17 },
+      { wch: 18 },
+      { wch: 18 },
+      { wch: 18 },
+      { wch: 10 },
+    ];
+
+    const wsSummary = buildSummarySheet(report, filteredRows);
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, wsDetail, 'تفکیک اقلام فاکتور');
+    XLSX.utils.book_append_sheet(wb, wsSummary, 'خلاصه صورت‌حساب');
+
+    const safeName = (report.customer.name || 'customer').replace(/[\\/:*?"<>|]/g, '_').slice(0, 40);
+    downloadWorkbook(wb, `صورت_حساب_تفکیک_اقلام_${safeName}.xlsx`);
+    onNotify('فایل اکسل صورت‌حساب به تفکیک اقلام فاکتور دانلود شد.');
+  }, [report, filteredRows, dateFilter.label, buildSummarySheet, onNotify]);
 
   const handlePrint = useCallback(() => {
     window.print();
@@ -280,7 +604,7 @@ export const SepidarCustomerStatementView: React.FC<SepidarCustomerStatementView
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           <div className="flex-1 min-w-[260px] max-w-xl space-y-1">
             <label className="block text-[11px] font-black text-slate-600 dark:text-slate-300">
-              انتخاب مشتری (بر اساس نام، کد یا شماره تماس در صندوق سپیدار)
+              انتخاب مشتری / طرف‌حساب (بر اساس نام، کد یا شماره تماس در صندوق سپیدار)
             </label>
             <SearchableSelect
               options={customerOptions}
@@ -292,10 +616,10 @@ export const SepidarCustomerStatementView: React.FC<SepidarCustomerStatementView
               placeholder={
                 loadingCustomers
                   ? 'در حال بارگذاری فهرست مشتریان...'
-                  : 'نام مشتری را جستجو و انتخاب کنید...'
+                  : 'نام مشتری یا طرف‌حساب را جستجو و انتخاب کنید...'
               }
-              searchPlaceholder="جستجوی نام مشتری، کد یا موبایل..."
-              emptyText="مشتری با این مشخصات یافت نشد"
+              searchPlaceholder="جستجوی نام، کد یا موبایل..."
+              emptyText="طرف‌حسابی با این مشخصات یافت نشد"
               disabled={loadingCustomers}
               usePortal
             />
@@ -331,9 +655,17 @@ export const SepidarCustomerStatementView: React.FC<SepidarCustomerStatementView
                   size="sm"
                   variant="secondary"
                   icon={<Download className="w-3.5 h-3.5" />}
-                  onClick={handleExportExcel}
+                  onClick={handleExportSummaryExcel}
                 >
-                  خروجی اکسل
+                  اکسل صورت‌حساب
+                </ErpButton>
+                <ErpButton
+                  size="sm"
+                  variant="primary"
+                  icon={<FileSpreadsheet className="w-3.5 h-3.5" />}
+                  onClick={handleExportDetailedExcel}
+                >
+                  اکسل به تفکیک اقلام فاکتور
                 </ErpButton>
                 <ErpButton
                   size="sm"
@@ -351,10 +683,10 @@ export const SepidarCustomerStatementView: React.FC<SepidarCustomerStatementView
         {/* Accounting rule note */}
         <div className="text-[11px] text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-slate-100 dark:border-slate-800 pt-2.5">
           <span>
-            <strong className="text-rose-600 dark:text-rose-400">بدهکار:</strong> فاکتور فروش و پرداخت/استرداد وجه به مشتری
+            <strong className="text-rose-600 dark:text-rose-400">بدهکار:</strong> فاکتور فروش، برگشت از خرید و پرداخت وجه به طرف‌حساب
           </span>
           <span>
-            <strong className="text-emerald-600 dark:text-emerald-400">بستانکار:</strong> دریافت وجه از مشتری (نقد/کارت‌خوان/بانک) و برگشت از فروش
+            <strong className="text-emerald-600 dark:text-emerald-400">بستانکار:</strong> دریافت وجه از طرف‌حساب (نقد/کارت‌خوان/بانک)، فاکتور خرید از طرف‌حساب و برگشت از فروش
           </span>
           {dateFilter.label && (
             <span className="font-bold text-cyan-700 dark:text-cyan-400">
@@ -369,10 +701,10 @@ export const SepidarCustomerStatementView: React.FC<SepidarCustomerStatementView
         <div className="rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 p-10 text-center space-y-3">
           <Users className="w-10 h-10 text-slate-300 dark:text-slate-600 mx-auto" />
           <div className="text-sm font-black text-slate-800 dark:text-slate-100">
-            برای مشاهده صورت‌حساب بدهکار / بستانکار، یک مشتری را انتخاب کنید
+            برای مشاهده صورت‌حساب بدهکار / بستانکار، یک مشتری یا طرف‌حساب را انتخاب کنید
           </div>
-          <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto leading-6">
-            تمامی فاکتورهای فروش، برگشت از فروش، اسناد دریافت و اسناد پرداخت مربوط به مشتری انتخابی به ترتیب تاریخ و همراه با مانده تجمعی نمایش داده می‌شود.
+          <p className="text-xs text-slate-500 dark:text-slate-400 max-w-lg mx-auto leading-6">
+            تمامی فاکتورهای فروش، برگشت از فروش، فاکتورهای خرید از مشتری، برگشت از خرید، اسناد دریافت و اسناد پرداخت مربوط به طرف‌حساب انتخابی به‌صورت کاملاً مجزا و به ترتیب تاریخ همراه با مانده تجمعی و خروجی اکسل (خلاصه و به تفکیک ردیف کالا) نمایش داده می‌شود.
           </p>
           {customers.length > 0 && (
             <div className="pt-2 flex flex-wrap items-center justify-center gap-2">
@@ -403,7 +735,6 @@ export const SepidarCustomerStatementView: React.FC<SepidarCustomerStatementView
       {/* Statement Report View */}
       {activeTarget && (
         <div className="space-y-4">
-          {/* Customer Identity Header + KPI Cards */}
           {report && (
             <>
               <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-4">
@@ -414,11 +745,11 @@ export const SepidarCustomerStatementView: React.FC<SepidarCustomerStatementView
                     </div>
                     <div>
                       <h3 className="text-sm sm:text-base font-black text-slate-900 dark:text-white">
-                        صورت‌حساب مشتری: {report.customer.name}
+                        صورت‌حساب طرف‌حساب: {report.customer.name}
                       </h3>
                       <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
                         <span>شعبه: {report.branchName}</span>
-                        {report.customer.partyCode && <span>کد مشتری: {report.customer.partyCode}</span>}
+                        {report.customer.partyCode && <span>کد طرف‌حساب: {report.customer.partyCode}</span>}
                         {report.customer.partySourceId && (
                           <span className="font-mono">مرجع سپیدار: #{report.customer.partySourceId}</span>
                         )}
@@ -448,32 +779,38 @@ export const SepidarCustomerStatementView: React.FC<SepidarCustomerStatementView
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                   <div className="rounded-xl border border-rose-200/80 dark:border-rose-500/25 bg-rose-50/60 dark:bg-rose-950/20 p-3.5">
                     <div className="flex items-center justify-between text-[11px] font-bold text-rose-700 dark:text-rose-300">
-                      <span>جمع بدهکار (فروش و پرداخت)</span>
+                      <span>جمع بدهکار (فروش، پرداخت، برگشت خرید)</span>
                       <ArrowUpRight className="w-4 h-4" />
                     </div>
                     <div className="text-base sm:text-lg font-black text-rose-800 dark:text-rose-200 tabular-nums mt-1.5">
                       {fmtRial(report.summary.totalDebitRial)}
                     </div>
                     <div className="text-[11px] text-rose-600/80 dark:text-rose-400 mt-1">
-                      {report.summary.invoiceCount.toLocaleString('fa-IR')} فاکتور فروش
+                      {report.summary.invoiceCount.toLocaleString('fa-IR')} فروش
                       {report.summary.paymentCount > 0
                         ? ` · ${report.summary.paymentCount.toLocaleString('fa-IR')} پرداخت`
+                        : ''}
+                      {(report.summary.purchaseReturnCount || 0) > 0
+                        ? ` · ${(report.summary.purchaseReturnCount || 0).toLocaleString('fa-IR')} برگشت خرید`
                         : ''}
                     </div>
                   </div>
 
                   <div className="rounded-xl border border-emerald-200/80 dark:border-emerald-500/25 bg-emerald-50/60 dark:bg-emerald-950/20 p-3.5">
                     <div className="flex items-center justify-between text-[11px] font-bold text-emerald-700 dark:text-emerald-300">
-                      <span>جمع بستانکار (دریافت و مرجوعی)</span>
+                      <span>جمع بستانکار (دریافت، خرید، برگشت فروش)</span>
                       <ArrowDownLeft className="w-4 h-4" />
                     </div>
                     <div className="text-base sm:text-lg font-black text-emerald-800 dark:text-emerald-200 tabular-nums mt-1.5">
                       {fmtRial(report.summary.totalCreditRial)}
                     </div>
                     <div className="text-[11px] text-emerald-600/80 dark:text-emerald-400 mt-1">
-                      {report.summary.receiptCount.toLocaleString('fa-IR')} سند دریافت
+                      {report.summary.receiptCount.toLocaleString('fa-IR')} دریافت
+                      {(report.summary.purchaseCount || 0) > 0
+                        ? ` · ${(report.summary.purchaseCount || 0).toLocaleString('fa-IR')} خرید`
+                        : ''}
                       {report.summary.returnCount > 0
-                        ? ` · ${report.summary.returnCount.toLocaleString('fa-IR')} مرجوعی`
+                        ? ` · ${report.summary.returnCount.toLocaleString('fa-IR')} برگشت فروش`
                         : ''}
                     </div>
                   </div>
@@ -530,12 +867,14 @@ export const SepidarCustomerStatementView: React.FC<SepidarCustomerStatementView
                     </div>
                     <select
                       value={docTypeFilter}
-                      onChange={(e) => setDocTypeFilter(e.target.value as any)}
+                      onChange={(e) => setDocTypeFilter(e.target.value as DocTypeFilter)}
                       className="h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-xs font-bold"
                     >
                       <option value="all">همه گردش‌ها ({report.rows.length.toLocaleString('fa-IR')})</option>
                       <option value="sale">فقط فاکتور فروش</option>
-                      <option value="return">فقط برگشت از فروش</option>
+                      <option value="sale_return">فقط برگشت از فروش</option>
+                      <option value="purchase">فقط فاکتور خرید از طرف‌حساب</option>
+                      <option value="purchase_return">فقط برگشت از خرید</option>
                       <option value="receipt">فقط دریافت‌ها</option>
                       <option value="payment">فقط پرداخت‌ها</option>
                     </select>
@@ -564,13 +903,13 @@ export const SepidarCustomerStatementView: React.FC<SepidarCustomerStatementView
                       {loadingReport ? (
                         <tr>
                           <td colSpan={8} className="py-10 text-center text-slate-400">
-                            در حال بارگذاری گردش حساب مشتری...
+                            در حال بارگذاری گردش حساب طرف‌حساب...
                           </td>
                         </tr>
                       ) : filteredRows.length === 0 ? (
                         <tr>
                           <td colSpan={8} className="py-10 text-center text-slate-400">
-                            هیچ سند یا گردشی مطابق فیلتر برای این مشتری یافت نشد.
+                            هیچ سند یا گردشی مطابق فیلتر برای این طرف‌حساب یافت نشد.
                           </td>
                         </tr>
                       ) : (
@@ -595,6 +934,10 @@ export const SepidarCustomerStatementView: React.FC<SepidarCustomerStatementView
                                       ? 'bg-rose-100 dark:bg-rose-500/20 text-rose-700 dark:text-rose-300'
                                       : row.entityType === 'sale_invoice' && row.isReturn
                                       ? 'bg-amber-100 dark:bg-amber-500/20 text-amber-800 dark:text-amber-300'
+                                      : row.entityType === 'purchase_invoice' && !row.isReturn
+                                      ? 'bg-teal-100 dark:bg-teal-500/20 text-teal-800 dark:text-teal-300'
+                                      : row.entityType === 'purchase_invoice' && row.isReturn
+                                      ? 'bg-orange-100 dark:bg-orange-500/20 text-orange-800 dark:text-orange-300'
                                       : row.entityType === 'receipt'
                                       ? 'bg-emerald-100 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300'
                                       : 'bg-indigo-100 dark:bg-indigo-500/20 text-indigo-700 dark:text-indigo-300'
@@ -691,7 +1034,7 @@ export const SepidarCustomerStatementView: React.FC<SepidarCustomerStatementView
 
           {!report && loadingReport && (
             <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-10 text-center text-xs text-slate-400">
-              در حال دریافت صورت‌حساب مشتری...
+              در حال دریافت صورت‌حساب طرف‌حساب...
             </div>
           )}
         </div>

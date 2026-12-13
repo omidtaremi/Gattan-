@@ -12,6 +12,7 @@
  */
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { RialInput } from '../ui/RialInput';
 import {
   AlertTriangle,
   ArrowLeftRight,
@@ -2648,12 +2649,10 @@ export const ItemHierarchyAndConversionPanel: React.FC<Props> = ({
                 <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 mb-1">
                   قیمت خرید راهنما (ریال)
                 </label>
-                <input
-                  type="number"
-                  min="0"
+                <RialInput
                   value={subPrice}
-                  onChange={(e) => setSubPrice(e.target.value)}
-                  className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 tabular-nums"
+                  onRawChange={setSubPrice}
+                  className="w-full px-3 py-2 text-xs rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono"
                 />
               </div>
             </div>
