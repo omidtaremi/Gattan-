@@ -1536,24 +1536,29 @@ select.mobile-compact-select {
     color: #000000 !important;
     border-right: 3px solid #0f172a !important;
     padding-right: 7px !important;
-    font-size: 10pt !important;
+    font-size: 9.8pt !important;
     font-weight: 800 !important;
+    margin-bottom: 5px !important;
     break-after: avoid !important;
     page-break-after: avoid !important;
+  }
+
+  #contract-print-portal #contract-document .contract-body-sections > * + * {
+    margin-top: 10px !important;
   }
 
   #contract-print-portal #contract-document .contract-box {
     background-color: #ffffff !important;
     border: 1px solid #475569 !important;
     border-radius: 6px !important;
-    padding: 10px 12px !important;
+    padding: 8px 10px !important;
   }
 
   #contract-print-portal #contract-document table {
     width: 100% !important;
     border-collapse: collapse !important;
     border: 1px solid #334155 !important;
-    font-size: 9pt !important;
+    font-size: 8.5pt !important;
   }
 
   #contract-print-portal #contract-document tr {
@@ -1565,7 +1570,7 @@ select.mobile-compact-select {
   #contract-print-portal #contract-document td,
   #contract-print-portal #contract-document th {
     border-bottom: 1px solid #cbd5e1 !important;
-    padding: 5px 8px !important;
+    padding: 4px 7px !important;
   }
 
   #contract-print-portal #contract-document tr.contract-summary-row {
@@ -1573,9 +1578,78 @@ select.mobile-compact-select {
     border-top: 1.5px solid #0f172a !important;
   }
 
+  /* Section 4: Salary & Benefits table — compact and kept together on a single A4 page */
+  #contract-print-portal #contract-document .contract-salary-section {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+    margin-top: 8px !important;
+    margin-bottom: 10px !important;
+  }
+
+  #contract-print-portal #contract-document .contract-salary-section .contract-section-title {
+    font-size: 9pt !important;
+    margin-bottom: 4px !important;
+  }
+
+  #contract-print-portal #contract-document .contract-salary-section .contract-box {
+    padding: 4px 7px !important;
+    border-radius: 5px !important;
+  }
+
+  #contract-print-portal #contract-document table.contract-salary-table {
+    width: 100% !important;
+    border-collapse: collapse !important;
+    border: 1px solid #475569 !important;
+    font-size: 7.6pt !important;
+    line-height: 1.3 !important;
+  }
+
+  #contract-print-portal #contract-document table.contract-salary-table td,
+  #contract-print-portal #contract-document table.contract-salary-table th {
+    padding: 2.2px 6px !important;
+    border-bottom: 1px solid #cbd5e1 !important;
+    vertical-align: middle !important;
+  }
+
+  #contract-print-portal #contract-document table.contract-salary-table tr.contract-summary-row td {
+    padding: 3px 6px !important;
+    font-size: 7.8pt !important;
+    line-height: 1.32 !important;
+  }
+
+  #contract-print-portal #contract-document .contract-salary-note {
+    font-size: 7.4pt !important;
+    line-height: 1.4 !important;
+    margin-top: 3px !important;
+    margin-bottom: 0 !important;
+  }
+
   #contract-print-portal #contract-document .contract-clause {
     break-inside: avoid !important;
     page-break-inside: avoid !important;
+  }
+
+  #contract-print-portal #contract-document .contract-clause-group {
+    break-inside: auto !important;
+    page-break-inside: auto !important;
+  }
+
+  #contract-print-portal #contract-document .contract-clause-items {
+    display: block !important;
+    margin-top: 3px !important;
+  }
+
+  #contract-print-portal #contract-document .contract-clause-item {
+    display: block !important;
+    margin: 0 0 5px 0 !important;
+    padding-right: 6px !important;
+    line-height: 1.72 !important;
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+
+  #contract-print-portal #contract-document .contract-clause-item:last-child {
+    margin-bottom: 0 !important;
   }
 
   #contract-print-portal #contract-document .contract-signature-block {

@@ -9869,7 +9869,8 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
   const [contractBaseSalary, setContractBaseSalary] = useState<number | string>('');
 
   const DEFAULT_CONTRACT_TEMPLATE = `۵. تعهدات اختصاصی، کنترل ضایعات و نحوه اخذ خسارت کارگاهی:
-پرسنل متعهد می‌گردد با رعایت کمال دقت، امانت و استفاده صحیح از ماشین‌آلات صنعتی، قالب‌ها، مواد گران‌قیمت اولیه (آرد، شکلات، مغزیجات و روغن) به انجام کار بپردازد. چنانچه بر اثر بی‌احتیاطی، تندروی غیرحرفه‌ای، قصور ببی‌مورد، عدم بکارگیری دستورالعمل‌های مصوب پخت یا سهل‌انگاری تعمدی پرسنل خسارتی به تجهیزات، دستگاه‌ها یا مواد اولیه وارد گردد و منجر به تولید ضایعات گردد، پرسنل طبق ارزیابی مدیر کارگاه موظف به جبران کامل خسارت وارده به نرخ روز بازار خواهد بود و حق کسر خسارت مذکور از اسناد تضامنی یا مانده حساب حقوق توسط کارفرما محفوظ می‌باشد.
+۵-۱) پرسنل متعهد می‌گردد با رعایت کمال دقت، امانت و استفاده صحیح از ماشین‌آلات صنعتی، قالب‌ها و مواد گران‌قیمت اولیه (آرد، شکلات، مغزیجات و روغن) به انجام کار بپردازد.
+۵-۲) چنانچه بر اثر بی‌احتیاطی، تندروی غیرحرفه‌ای، قصور بی‌مورد، عدم بکارگیری دستورالعمل‌های مصوب پخت یا سهل‌انگاری تعمدی پرسنل خسارتی به تجهیزات، دستگاه‌ها یا مواد اولیه وارد گردد و منجر به تولید ضایعات گردد، پرسنل طبق ارزیابی مدیر کارگاه موظف به جبران کامل خسارت وارده به نرخ روز بازار خواهد بود و حق کسر خسارت مذکور از اسناد تضامنی یا مانده حساب حقوق توسط کارفرما محفوظ می‌باشد.
 
 ۶. ضوابط استفاده از تلفن همراه و ارتباطات شخصی:
 جهت حفظ تمرکز پرسنل، رعایت دستورالعمل‌های بهداشتی و پیشگیری از خطرات جانی کاربری تجهیزات پخت، استفاده شخصی، وب‌گردی و پاسخگویی به تماس‌های غیرضروری در فضای کارگاهی و در حین کار مطلقا ممنوع می‌باشد. در صورت موارد فوری، ارتباط از طریق شماره تماس عمومی کارگاه مقدور خواهد بود. نقض این بند تذکر شفاهی، اخطار کتبی و اقدام انضباطی را در پی خواهد داشت.
@@ -24886,7 +24887,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
               </div>
 
               {/* Main Document Body */}
-              <div className="space-y-5 text-justify text-[11px] leading-6 text-slate-900">
+              <div className="contract-body-sections space-y-5 text-justify text-[11px] leading-6 text-slate-900">
                 
                 <p className="indent-4 leading-7 text-slate-800">
                   {db.contractIntroText || conIntroText}
@@ -24995,43 +24996,43 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                 </div>
 
                 {/* ۴. حقوق، مزایا و نحوه محاسبه عیدی و سنوات */}
-                <div className="space-y-1.5">
+                <div className="contract-salary-section space-y-1.5">
                   <h4 className="contract-section-title font-extrabold text-[#e11d48] border-r-4 border-[#e11d48] pr-2 text-xs">۴. حقوق، مزایا، ملحقات مزد و کسر بیمه ماهیانه:</h4>
-                  <div className="contract-box bg-slate-50 p-3 rounded-xl border border-slate-200">
-                    <table className="w-full text-[10.5px] border-collapse">
+                  <div className="contract-box bg-slate-50 p-2.5 rounded-xl border border-slate-200">
+                    <table className="contract-salary-table w-full text-[10px] border-collapse">
                       <tbody>
                         <tr className="border-b border-slate-200">
-                          <td className="py-1.5 font-bold text-slate-700 w-1/2">۱. مزد پایه ماهیانه (بر مبنای ۳۰ روز کارکرد):</td>
-                          <td className="py-1.5 text-left font-black text-rose-700 font-mono">
+                          <td className="py-1 font-bold text-slate-700 w-1/2">۱. مزد پایه ماهیانه (بر مبنای ۳۰ روز کارکرد):</td>
+                          <td className="py-1 text-left font-black text-rose-700 font-mono">
                             {toPersianDigits(formatWithCommas(calBaseSalary))} ریال
                           </td>
                         </tr>
                         <tr className="border-b border-slate-200">
-                          <td className="py-1.5 font-bold text-slate-700">۲. کمک هزینه مسکن (ماهیانه):</td>
-                          <td className="py-1.5 text-left font-bold text-slate-800 font-mono">
+                          <td className="py-1 font-bold text-slate-700">۲. کمک هزینه مسکن (ماهیانه):</td>
+                          <td className="py-1 text-left font-bold text-slate-800 font-mono">
                             {toPersianDigits(formatWithCommas(calHousingAllowance))} ریال
                           </td>
                         </tr>
                         <tr className="border-b border-slate-200">
-                          <td className="py-1.5 font-bold text-slate-700">۳. حق بن و اقلام خانوار (خواربار ماهیانه):</td>
-                          <td className="py-1.5 text-left font-bold text-slate-800 font-mono">
+                          <td className="py-1 font-bold text-slate-700">۳. حق بن و اقلام خانوار (خواربار ماهیانه):</td>
+                          <td className="py-1 text-left font-bold text-slate-800 font-mono">
                             {toPersianDigits(formatWithCommas(calFoodAllowance))} ریال
                           </td>
                         </tr>
                         <tr className="border-b border-slate-200">
-                          <td className="py-1.5 font-bold text-slate-700">۴. کمک هزینه عائله‌مندی (حق اولاد):</td>
-                          <td className="py-1.5 text-left font-bold text-slate-800 font-mono">
+                          <td className="py-1 font-bold text-slate-700">۴. کمک هزینه عائله‌مندی (حق اولاد):</td>
+                          <td className="py-1 text-left font-bold text-slate-800 font-mono">
                             {childIsEligible ? `${toPersianDigits(formatWithCommas(calChildAllowance))} ریال (دارای ${toPersianDigits(hasChildrenCount)} فرزند مشمول)` : '۰ ریال (غیرمشمول)'}
                           </td>
                         </tr>
                         <tr className="border-b border-slate-200">
-                          <td className="py-1.5 font-bold text-slate-700">۵. کمک هزینه تأهل (حق تاهل ماهانه):</td>
-                          <td className="py-1.5 text-left font-bold text-slate-800 font-mono">
+                          <td className="py-1 font-bold text-slate-700">۵. کمک هزینه تأهل (حق تاهل ماهانه):</td>
+                          <td className="py-1 text-left font-bold text-slate-800 font-mono">
                             {isMarried ? `${toPersianDigits(formatWithCommas(calMarriageAllowance))} ریال (مشمول پرداخت متاهلی همسر)` : '۰ ریال (غیرمشمول)'}
                           </td>
                         </tr>
                         <tr className="border-b border-slate-200">
-                          <td className="py-1.5 font-bold text-slate-700">
+                          <td className="py-1 font-bold text-slate-700">
                             ۶. پایه سنوات ماهانه:
                             {diff && (
                               <span className="text-[9px] text-slate-500 mr-2 block sm:inline">
@@ -25039,77 +25040,77 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                               </span>
                             )}
                           </td>
-                          <td className="py-1.5 text-left font-bold text-slate-800 font-mono">
+                          <td className="py-1 text-left font-bold text-slate-800 font-mono">
                             {toPersianDigits(formatWithCommas(calSeniorityBase))} ریال
                           </td>
                         </tr>
                         <tr className="border-b border-slate-200">
-                          <td className="py-1.5 font-bold text-slate-700">۷. فوق‌العاده شغلی:</td>
-                          <td className="py-1.5 text-left font-bold text-slate-800 font-mono">
+                          <td className="py-1 font-bold text-slate-700">۷. فوق‌العاده شغلی:</td>
+                          <td className="py-1 text-left font-bold text-slate-800 font-mono">
                             {toPersianDigits(formatWithCommas(calJobAllowance))} ریال
                           </td>
                         </tr>
                         <tr className="border-b border-slate-200">
-                          <td className="py-1.5 font-bold text-slate-700">۸. حق سنوات (پایان خدمت) ماهانه علی‌الحساب:</td>
-                          <td className="py-1.5 text-left font-bold text-emerald-700 font-mono">
+                          <td className="py-1 font-bold text-slate-700">۸. حق سنوات (پایان خدمت) ماهانه علی‌الحساب:</td>
+                          <td className="py-1 text-left font-bold text-emerald-700 font-mono">
                             {toPersianDigits(formatWithCommas(calMonthlyYears))} ریال (معادل یک‌دوازدهم پایه حقوق ماهیانه)
                           </td>
                         </tr>
                         <tr className="border-b border-slate-200">
-                          <td className="py-1.5 font-bold text-slate-700">۹. عیدی و پاداش سالانه ماهانه علی‌الحساب:</td>
-                          <td className="py-1.5 text-left font-bold text-emerald-700 font-mono">
+                          <td className="py-1 font-bold text-slate-700">۹. عیدی و پاداش سالانه ماهانه علی‌الحساب:</td>
+                          <td className="py-1 text-left font-bold text-emerald-700 font-mono">
                             {toPersianDigits(formatWithCommas(calMonthlyEidi))} ریال (معادل دوبرابر دستمزد پایه تقسیم بر ۱۲)
                           </td>
                         </tr>
                         <tr className="border-b border-slate-200">
-                          <td className="py-1.5 font-bold text-slate-700">۱۰. حق بیمه تامین اجتماعی سهم کارگر (۷ درصد):</td>
-                          <td className="py-1.5 text-left font-bold text-rose-700 font-mono">
+                          <td className="py-1 font-bold text-slate-700">۱۰. حق بیمه تامین اجتماعی سهم کارگر (۷ درصد):</td>
+                          <td className="py-1 text-left font-bold text-rose-700 font-mono">
                             {calWorkerPremium > 0 ? `${toPersianDigits(formatWithCommas(calWorkerPremium))} ریال (کسر سهم قانونی کارگر ۷٪)` : '۰ ریال (غیرمشمول یا فاقد پوشش بیمه‌ای)'}
                           </td>
                         </tr>
                         <tr className="border-b border-slate-200 bg-indigo-50/40">
-                          <td className="py-1.5 font-bold text-indigo-900">حق بیمه تامین اجتماعی سهم کارفرما (۲۰٪) + بیمه بیکاری (۳٪):</td>
-                          <td className="py-1.5 text-left font-bold text-indigo-800 font-mono text-[10px]">
+                          <td className="py-1 font-bold text-indigo-900">حق بیمه تامین اجتماعی سهم کارفرما (۲۰٪) + بیمه بیکاری (۳٪):</td>
+                          <td className="py-1 text-left font-bold text-indigo-800 font-mono text-[9.5px]">
                             {isInsured ? `${toPersianDigits(formatWithCommas(calTotalEmployerPremium23))} ریال (کارفرما ۲۰٪: ${toPersianDigits(formatWithCommas(calEmployerPremium20))} | بیکاری ۳٪: ${toPersianDigits(formatWithCommas(calUnemploymentPremium3))})` : '۰ ریال'}
                           </td>
                         </tr>
                         <tr className="border-b border-slate-200">
-                          <td className="py-1.5 font-bold text-slate-700">۱۱. مالیات حقوق ماهانه (۳۰ روزه):</td>
-                          <td className="py-1.5 text-left font-bold text-rose-700 font-mono">
+                          <td className="py-1 font-bold text-slate-700">۱۱. مالیات حقوق ماهانه (۳۰ روزه):</td>
+                          <td className="py-1 text-left font-bold text-rose-700 font-mono">
                             {calTax30 > 0 ? `${toPersianDigits(formatWithCommas(calTax30))} ریال (کسر مالیات مشمول)` : '۰ ریال (غیرمشمول)'}
                           </td>
                         </tr>
                         <tr className="border-b border-slate-200">
-                          <td className="py-1.5 font-bold text-slate-700">۱۲. کسر هزینه بیمه تکمیلی درمان ماهانه (در صورت شمول):</td>
-                          <td className="py-1.5 text-left font-bold text-rose-700 font-mono">
+                          <td className="py-1 font-bold text-slate-700">۱۲. کسر هزینه بیمه تکمیلی درمان ماهانه (در صورت شمول):</td>
+                          <td className="py-1 text-left font-bold text-rose-700 font-mono">
                             {calSupplementaryPremium > 0 ? `${toPersianDigits(formatWithCommas(calSupplementaryPremium))} ریال (کسر سهم بیمه درمان تکمیلی)` : '۰ ریال (غیرمشمول)'}
                           </td>
                         </tr>
                         <tr className="contract-summary-row border-t-2 border-slate-400 bg-slate-50/70">
-                          <td className="py-2.5 font-extrabold text-[#0f172a]">۱۳. جمع ناخالص قابل پرداخت (بدون محاسبه عیدی و سنوات پایان خدمت):</td>
-                          <td className="py-2.5 text-left font-black text-slate-900 font-mono text-[11px]">
+                          <td className="py-1.5 font-extrabold text-[#0f172a]">۱۳. جمع ناخالص قابل پرداخت (بدون محاسبه عیدی و سنوات پایان خدمت):</td>
+                          <td className="py-1.5 text-left font-black text-slate-900 font-mono text-[10.5px]">
                             {toPersianDigits(formatWithCommas(totalPayableWithoutAccruals))} ریال
                           </td>
                         </tr>
                         <tr className="contract-summary-row border-t border-slate-300 bg-slate-50/70">
-                          <td className="py-2.5 font-extrabold text-[#0f172a]">۱۴. جمع ناخالص قابل پرداخت (با احتساب عیدی و سنوات پایان خدمت):</td>
-                          <td className="py-2.5 text-left font-black text-slate-900 font-mono text-[11px]">
+                          <td className="py-1.5 font-extrabold text-[#0f172a]">۱۴. جمع ناخالص قابل پرداخت (با احتساب عیدی و سنوات پایان خدمت):</td>
+                          <td className="py-1.5 text-left font-black text-slate-900 font-mono text-[10.5px]">
                             {toPersianDigits(formatWithCommas(totalPayableWithAccruals))} ریال
                           </td>
                         </tr>
                         <tr className="contract-summary-row border-t-2 border-emerald-600 bg-emerald-50/60">
-                          <td className="py-2.5 font-black text-slate-900">۱۵. خالص پرداختی به کارگر پس از کسر بیمه تأمین اجتماعی سهم کارگر ۷٪، مالیات حقوق و بیمه تکمیلی (کل ملحقات با عیدی و سنوات):</td>
-                          <td className="py-2.5 text-left font-black text-emerald-700 font-mono text-[11.5px]">
+                          <td className="py-1.5 font-black text-slate-900">۱۵. خالص پرداختی به کارگر پس از کسر بیمه تأمین اجتماعی سهم کارگر ۷٪، مالیات حقوق و بیمه تکمیلی (کل ملحقات با عیدی و سنوات):</td>
+                          <td className="py-1.5 text-left font-black text-emerald-700 font-mono text-[11px]">
                             {toPersianDigits(formatWithCommas(netPayableWithAccruals))} ریال
                           </td>
                         </tr>
                       </tbody>
                     </table>
                   </div>
-                  <p className="text-[10px] leading-5 text-slate-500">
+                  <p className="contract-salary-note text-[9.5px] leading-5 text-slate-500">
                     <strong>تبصره ۱:</strong> کلیه مبالغ پرداختی بابت عیدی و سنوات ماهیانه جنبه علی‌الحساب تام داشته و در پایان موعد قرارداد در صورتی که مابه‌التفاوتی بر اساس آخرین پایه دستمزد مصوب سال شورای عالی کار ایجاد گردد، به طور کامل در تسویه حساب تفضیلی نهایی پرداخت و پرونده به صورت قطعی مختومه می‌گردد.
                   </p>
-                  <p className="text-[10px] leading-5 text-slate-500">
+                  <p className="contract-salary-note text-[9.5px] leading-5 text-slate-500">
                     <strong>تبصره ۲:</strong> حقوق درج شده بر مبنای ماه ۳۰ روزه توافق گردیده و در نیمه اول سال (ماه های ۳۱ روزه) و اسفند ماه (۲۹ روزه) بر اساس قوانین وزارت کار کارکرد دقیق روز شمار تخصیص می‌یابد.
                   </p>
                 </div>
@@ -25119,31 +25120,155 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                   const template = db.contractTemplateText || DEFAULT_CONTRACT_TEMPLATE;
                   const noteNumber = contractModalEmployee.promissoryNoteNumber ? toPersianDigits(contractModalEmployee.promissoryNoteNumber) : ' (ثبت نشده)';
                   const noteAmount = contractModalEmployee.promissoryNoteAmount ? toPersianDigits(formatWithCommas(contractModalEmployee.promissoryNoteAmount)) : ' (ثبت نشده)';
-                  
-                  const processedText = template
-                    .replace(/\[شماره_سفته\]/g, noteNumber)
-                    .replace(/\[مبلغ_سفته\]/g, noteAmount);
 
-                  return processedText.split('\n\n').map((paragraph, index) => {
-                    const match = paragraph.match(/^([\d۰-۹]+\s*\.\s*[^\n:]+):?\n?([\s\S]*)$/);
-                    if (match) {
-                      const title = match[1];
-                      const body = match[2];
-                      return (
-                        <div key={index} className="space-y-1.5 contract-clause text-justify">
-                          <h4 className="contract-section-title font-extrabold text-[#e11d48] border-r-4 border-[#e11d48] pr-2 text-xs">
-                            {title}
-                          </h4>
-                          {body && <p className="leading-6 text-slate-800 text-justify">{body}</p>}
-                        </div>
-                      );
+                  const toEnNum = (val: string) =>
+                    val
+                      .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+                      .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)));
+
+                  let normalizedText = template
+                    .replace(/\[شماره_سفته\]/g, noteNumber)
+                    .replace(/\[مبلغ_سفته\]/g, noteAmount)
+                    .replace(/\r\n?/g, '\n');
+
+                  // Break inline bullets onto separate lines
+                  normalizedText = normalizedText.replace(/([^\n])\s*([•●▪◆])/g, '$1\n$2');
+                  // Break inline sub-clauses like "۵-۱)" / "۵-۲)" onto separate lines
+                  normalizedText = normalizedText.replace(
+                    /([^\n\d۰-۹\-–(])\s+([0-9۰-۹]{1,2}\s*[-–]\s*[0-9۰-۹]{1,2}\s*[).:-])/g,
+                    '$1\n$2'
+                  );
+                  // Break inline numbered or lettered items after sentence endings or colons (e.g. ". ۲- ..." / ": ۱- ..." / ". الف) ...")
+                  normalizedText = normalizedText.replace(
+                    /([.؛:!؟])\s*(?=(?:[0-9۰-۹]{1,2}\s*[).\-–]\s*[\u0600-\u06FF]|(?:الف|ب|پ|ت|ث|ج|چ|ح|خ|د|ذ|ر|ز|س|ش|ص|ض|ط|ظ|ع|غ|ف|ق|ک|گ|ل|م|ن|و|ه|هـ|ی)\s*[)\-–]\s*[\u0600-\u06FF]|تبصره(?:\s*[0-9۰-۹]+)?\s*:))/g,
+                    '$1\n'
+                  );
+                  // Break consecutive inline numbered sub-items (e.g. "۱- ... ۲- ... ۳- ...") when not preceded by "ماده"/"بند"/"شماره"
+                  normalizedText = normalizedText.replace(
+                    /(^|[^\n])(\s+)([0-9۰-۹]{1,2}\s*[)\-–]\s*[\u0600-\u06FF])/g,
+                    (full, prevChar, _ws, marker, offset, str) => {
+                      const before = str.slice(Math.max(0, offset - 12), offset + prevChar.length);
+                      if (/(?:ماده|بند|شماره|مبلغ|ساعت|روز|ماه|سال|نفر|درصد|\()\s*$/.test(before) || /[0-9۰-۹\-–]/.test(prevChar)) {
+                        return full;
+                      }
+                      return `${prevChar}\n${marker}`;
                     }
-                    return (
-                      <p key={index} className="leading-6 text-slate-800 text-justify">
-                        {paragraph}
-                      </p>
-                    );
-                  });
+                  );
+
+                  const lines = normalizedText.split('\n');
+                  const sections: Array<{ title: string | null; items: string[] }> = [];
+                  let lastMajorNum = 4;
+                  let sawBlankLine = true;
+
+                  for (const rawLine of lines) {
+                    const trimmed = rawLine.trim();
+                    if (!trimmed) {
+                      sawBlankLine = true;
+                      continue;
+                    }
+
+                    // Check for major article headings (e.g. "۵. تعهدات اختصاصی...:" or "ماده ۵: ...")
+                    const madehMatch = trimmed.match(/^(ماده\s+[0-9۰-۹]+[^:\n]{0,110}):\s*(.*)$/);
+                    if (madehMatch) {
+                      const headingTitle = madehMatch[1].trim();
+                      const restBody = madehMatch[2].trim();
+                      sections.push({ title: headingTitle, items: restBody ? [restBody] : [] });
+                      sawBlankLine = false;
+                      continue;
+                    }
+
+                    const numberedMatch = trimmed.match(/^([0-9۰-۹]{1,2})\s*\.\s*(.+)$/);
+                    if (numberedMatch) {
+                      const numVal = parseInt(toEnNum(numberedMatch[1]), 10);
+                      const rest = numberedMatch[2].trim();
+                      const colonIdx = rest.indexOf(':');
+                      const hasHeadingColon = colonIdx > 0 && colonIdx <= 115;
+                      const isStandaloneShortHeading =
+                        !hasHeadingColon &&
+                        rest.length <= 105 &&
+                        !/[.؟!]$/.test(rest) &&
+                        (sawBlankLine || sections.length === 0);
+
+                      const isMajorHeading =
+                        numVal >= 5 &&
+                        ((hasHeadingColon && numVal >= lastMajorNum) ||
+                          (isStandaloneShortHeading && numVal > lastMajorNum));
+
+                      if (isMajorHeading) {
+                        const headingTitle = hasHeadingColon
+                          ? `${numberedMatch[1]}. ${rest.slice(0, colonIdx).trim()}`
+                          : `${numberedMatch[1]}. ${rest}`;
+                        const afterColon = hasHeadingColon ? rest.slice(colonIdx + 1).trim() : '';
+                        sections.push({ title: headingTitle, items: afterColon ? [afterColon] : [] });
+                        lastMajorNum = Math.max(lastMajorNum, numVal);
+                        sawBlankLine = false;
+                        continue;
+                      }
+                    }
+
+                    if (sections.length === 0) {
+                      sections.push({ title: null, items: [trimmed] });
+                    } else {
+                      sections[sections.length - 1].items.push(trimmed);
+                    }
+                    sawBlankLine = false;
+                  }
+
+                  return sections.map((section, sIdx) => (
+                    <div
+                      key={sIdx}
+                      className={`space-y-1.5 text-justify ${
+                        section.items.length <= 2 ? 'contract-clause' : 'contract-clause-group'
+                      }`}
+                    >
+                      {section.title && (
+                        <h4 className="contract-section-title font-extrabold text-[#e11d48] border-r-4 border-[#e11d48] pr-2 text-xs">
+                          {section.title.endsWith(':') ? section.title : `${section.title}:`}
+                        </h4>
+                      )}
+                      {section.items.length > 0 && (
+                        <div className="contract-clause-items space-y-1.5">
+                          {section.items.map((item, iIdx) => {
+                            const subMatch = item.match(
+                              /^((?:[0-9۰-۹]{1,2}\s*[-–]\s*[0-9۰-۹]{1,2}\s*[).:-]?|[0-9۰-۹]{1,2}\s*[).\-–:]|(?:الف|ب|پ|ت|ث|ج|چ|ح|خ|د|ذ|ر|ز|س|ش|ص|ض|ط|ظ|ع|غ|ف|ق|ک|گ|ل|م|ن|و|ه|هـ|ی)\s*[)\-–:]|تبصره(?:\s*[0-9۰-۹]+)?\s*:|[•●▪◆\-–*])\s*)(.+)$/
+                            );
+                            if (subMatch) {
+                              const rawPrefix = subMatch[1].trim();
+                              const isBullet = /^[•●▪◆\-–*]$/.test(rawPrefix);
+                              const restText = subMatch[2].trim();
+                              const subColonIdx = restText.indexOf(':');
+                              const hasSubLead = subColonIdx > 1 && subColonIdx <= 55;
+                              return (
+                                <p
+                                  key={iIdx}
+                                  className="contract-clause-item leading-6 text-slate-800 text-justify pr-2"
+                                >
+                                  <strong className="text-slate-900 font-extrabold ml-1">
+                                    {isBullet ? '•' : rawPrefix}
+                                  </strong>
+                                  {hasSubLead ? (
+                                    <>
+                                      <strong className="text-slate-900 font-extrabold">
+                                        {restText.slice(0, subColonIdx + 1)}
+                                      </strong>
+                                      {restText.slice(subColonIdx + 1)}
+                                    </>
+                                  ) : (
+                                    restText
+                                  )}
+                                </p>
+                              );
+                            }
+                            return (
+                              <p key={iIdx} className="contract-clause-item leading-6 text-slate-800 text-justify">
+                                {item}
+                              </p>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  ));
                 })()}
 
                 {/* Signatures Row */}

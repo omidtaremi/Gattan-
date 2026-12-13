@@ -3,13 +3,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { AppDatabase, Personnel, AttendanceRecord, PayrollCalculationRules, ShiftAssignment } from '../types';
 import { toPersianDigits, toEnglishDigits, formatWithCommas, parseNumber, getTodayJalali, isEmployeeEligibleForMonth, isEmployeeDepartedInMonth, getDefaultYearMonthFromPeriod, isShiftAssignmentInMonth } from '../utils/persianUtils';
 import { getPeriodPayrollRules, getPeriodPersonnelCapabilities } from '../utils/periodIsolation';
 import { nextSimpleId, createSimpleIdGenerator, getPrefixForCollection } from '../utils/simpleId';
 import { 
-  Calendar, Upload, AlertTriangle, CheckCircle, Plus, Trash2, Edit3, Save, Download, RefreshCw, Users, Clock, AlertCircle, Info, Check, X, FileSpreadsheet, Search, ArrowLeftRight, RotateCcw, Sparkles, Briefcase,
+  Calendar, Upload, AlertTriangle, CheckCircle, Plus, Trash2, Edit3, Save, Download, RefreshCw, Users, UserCheck, Clock, AlertCircle, Info, Check, X, FileSpreadsheet, Search, ArrowLeftRight, RotateCcw, Sparkles, Briefcase,
   Radio, Wifi, Smartphone, Cpu, Printer, ArrowRight
 } from 'lucide-react';
 import SearchableSelect from './SearchableSelect';
@@ -775,11 +775,23 @@ export default function AttendanceForm(props: AttendanceFormProps) {
   const setUnregisteredCodes = (_codes: string[]) => {};
   const [selectedPersonnelMap, setSelectedPersonnelMap] = useState<Record<string, string>>({});
   const [showClearConfirm, setShowClearConfirm] = useState<boolean>(false);
+  const [showExcelImportModeModal, setShowExcelImportModeModal] = useState<boolean>(false);
+  const [excelImportMode, setExcelImportMode] = useState<'group' | 'individual'>('group');
+  const [individualExcelEmployeeId, setIndividualExcelEmployeeId] = useState<string>('');
+  const excelFileInputRef = useRef<HTMLInputElement | null>(null);
+  const activeExcelImportConfigRef = useRef<{ mode: 'group' | 'individual'; employeeId: string }>({
+    mode: 'group',
+    employeeId: ''
+  });
   const [groupExcelImportReport, setGroupExcelImportReport] = useState<{
     fileName: string;
+    importMode?: 'group' | 'individual';
+    targetEmployeeLabel?: string;
     targetMonthsLabel: string;
     clearedCount: number;
     importedCount: number;
+    totalPunchesCount?: number;
+    multiPunchDaysCount?: number;
     validPersonnelCount: number;
     invalidTimeErrors: {
       excelRow: number;
@@ -2901,7 +2913,7 @@ export default function AttendanceForm(props: AttendanceFormProps) {
     return res;
   };
 
-  // Analyze errors for a record
+  // Analyze errors for a record (supports multiple balanced entry/exit pairs in a single day)
   const evaluateErrors = (times: string[], statuses?: number[]): string[] => {
     const errors: string[] = [];
     if (times.length === 0) {
@@ -2916,21 +2928,46 @@ export default function AttendanceForm(props: AttendanceFormProps) {
       errors.push('خروج بدون ورود (فقط تراکنش خروج ثبت شده)');
     } else if (entriesCount > 0 && exitsCount === 0) {
       errors.push('ورود بدون خروج (فقط تراکنش ورود ثبت شده)');
-    } else {
-      if (entriesCount > 1) {
-        errors.push(`چندین ورود در یک روز (${toPersianDigits(entriesCount)} ورود)`);
-      }
-      if (exitsCount > 1) {
-        errors.push(`چندین خروج در یک روز (${toPersianDigits(exitsCount)} خروج)`);
-      }
+    } else if (entriesCount !== exitsCount) {
+      errors.push(`تردد ناقص (${toPersianDigits(entriesCount)} ورود و ${toPersianDigits(exitsCount)} خروج)`);
     }
 
-    // Chronological order error check:
+    // Chronological alternating order check (allows single overnight shift as well as multiple valid daytime entry/exit pairs)
     if (times.length >= 2 && entriesCount > 0 && exitsCount > 0) {
-      const firstEntryIdx = rStatuses.indexOf(0);
-      const firstExitIdx = rStatuses.indexOf(1);
-      if (firstExitIdx < firstEntryIdx) {
-        errors.push('تردد نامرتب (خروج قبل از ورود ثبت شده)');
+      const isSingleOvernight =
+        times.length === 2 &&
+        entriesCount === 1 &&
+        exitsCount === 1 &&
+        rStatuses[0] === 0 &&
+        rStatuses[1] === 1 &&
+        timeToMinutes(times[0]) > timeToMinutes(times[1]);
+
+      if (!isSingleOvernight) {
+        const sortedPairs = times
+          .map((t, idx) => ({ mins: timeToMinutes(t), status: rStatuses[idx], idx }))
+          .sort((a, b) => a.mins - b.mins || a.idx - b.idx);
+
+        let isOrderInvalid = false;
+        let openEntry = false;
+        for (const pair of sortedPairs) {
+          if (pair.status === 0) {
+            if (openEntry) {
+              isOrderInvalid = true;
+              break;
+            }
+            openEntry = true;
+          } else if (pair.status === 1) {
+            if (!openEntry) {
+              isOrderInvalid = true;
+              break;
+            }
+            openEntry = false;
+          }
+        }
+
+        if (isOrderInvalid) {
+          errors.push('تردد نامرتب (ترتیب ورود و خروج نامعتبر است)');
+        }
       }
     }
 
@@ -3005,14 +3042,41 @@ export default function AttendanceForm(props: AttendanceFormProps) {
     XLSX.writeFile(wb, `Gatan_Group_Attendance_${selectedYear}_${monthName}.xlsx`);
   };
 
-  // Upload Group Attendance Excel File (clears target month, exact day-boundary matching, strict time validation)
+  // Upload Group or Individual Attendance Excel File (supports multiple daily check-ins/check-outs without dropping any punch)
   const handleUploadGroupAttendanceExcel = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const importCfg = activeExcelImportConfigRef.current || { mode: 'group' as const, employeeId: '' };
+    const isIndividualMode = importCfg.mode === 'individual';
+    const targetEmployee = isIndividualMode
+      ? (db.personnel || []).find(p => p.id === importCfg.employeeId && (!activePeriodId || p.periodId === activePeriodId))
+      : undefined;
+    const targetEmployeeFullName = targetEmployee
+      ? (targetEmployee.fullName || `${targetEmployee.firstName || ''} ${targetEmployee.lastName || ''}`.trim() || 'پرسنل انتخاب‌شده')
+      : '';
+    const targetEmployeeAttTokens = targetEmployee
+      ? [
+          ...String(targetEmployee.attendanceCode || '').split(/[,،;\/|]+/),
+          String(targetEmployee.employeeCode || '')
+        ]
+          .map(t => toEnglishDigits(t).trim().replace(/\.0+$/, ''))
+          .filter(Boolean)
+      : [];
+    const targetEmployeePrimaryCode = targetEmployee
+      ? (targetEmployeeAttTokens[0] || targetEmployee.id)
+      : '';
+    const targetEmployeeLabel = targetEmployee
+      ? `${targetEmployeeFullName}${targetEmployeePrimaryCode ? ` (کد تردد: ${toPersianDigits(targetEmployeePrimaryCode)})` : ''}`
+      : undefined;
+
     if (isMonthLocked) {
       setGroupExcelImportReport({
         fileName: e.target.files?.[0]?.name || '',
+        importMode: importCfg.mode,
+        targetEmployeeLabel,
         targetMonthsLabel: `${monthsList.find(m => m.value === selectedMonth)?.label || ''} ${toPersianDigits(selectedYear)}`,
         clearedCount: 0,
         importedCount: 0,
+        totalPunchesCount: 0,
+        multiPunchDaysCount: 0,
         validPersonnelCount: 0,
         invalidTimeErrors: [],
         missingCodeErrors: [],
@@ -3021,8 +3085,43 @@ export default function AttendanceForm(props: AttendanceFormProps) {
       e.target.value = '';
       return;
     }
+
+    if (isIndividualMode && !targetEmployee) {
+      setGroupExcelImportReport({
+        fileName: e.target.files?.[0]?.name || '',
+        importMode: 'individual',
+        targetMonthsLabel: `${monthsList.find(m => m.value === selectedMonth)?.label || ''} ${toPersianDigits(selectedYear)}`,
+        clearedCount: 0,
+        importedCount: 0,
+        totalPunchesCount: 0,
+        multiPunchDaysCount: 0,
+        validPersonnelCount: 0,
+        invalidTimeErrors: [],
+        missingCodeErrors: [],
+        fatalError: 'برای بارگذاری تردد فردی، ابتدا باید پرسنل مورد نظر را انتخاب نمایید.'
+      });
+      e.target.value = '';
+      return;
+    }
+
     const file = e.target.files?.[0];
     if (!file) return;
+
+    const stripLeadingZerosLocal = (code: string) => {
+      const cleaned = toEnglishDigits(String(code || '')).trim().replace(/\.0+$/, '');
+      return cleaned.replace(/^0+/, '') || cleaned;
+    };
+    const normalizePersonText = (txt: string) =>
+      toEnglishDigits(String(txt || ''))
+        .replace(/ي/g, 'ی')
+        .replace(/ك/g, 'ک')
+        .replace(/\u200c/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .toLowerCase();
+
+    const targetCodeNormSet = new Set(targetEmployeeAttTokens.map(stripLeadingZerosLocal).filter(Boolean));
+    const targetNameNorm = normalizePersonText(targetEmployeeFullName);
 
     const reader = new FileReader();
     reader.onload = async (event) => {
@@ -3034,9 +3133,13 @@ export default function AttendanceForm(props: AttendanceFormProps) {
         if (!sheetName) {
           setGroupExcelImportReport({
             fileName: file.name,
+            importMode: importCfg.mode,
+            targetEmployeeLabel,
             targetMonthsLabel: `${monthsList.find(m => m.value === selectedMonth)?.label || ''} ${toPersianDigits(selectedYear)}`,
             clearedCount: 0,
             importedCount: 0,
+            totalPunchesCount: 0,
+            multiPunchDaysCount: 0,
             validPersonnelCount: 0,
             invalidTimeErrors: [],
             missingCodeErrors: [],
@@ -3049,9 +3152,13 @@ export default function AttendanceForm(props: AttendanceFormProps) {
         if (!matrix || matrix.length < 2) {
           setGroupExcelImportReport({
             fileName: file.name,
+            importMode: importCfg.mode,
+            targetEmployeeLabel,
             targetMonthsLabel: `${monthsList.find(m => m.value === selectedMonth)?.label || ''} ${toPersianDigits(selectedYear)}`,
             clearedCount: 0,
             importedCount: 0,
+            totalPunchesCount: 0,
+            multiPunchDaysCount: 0,
             validPersonnelCount: 0,
             invalidTimeErrors: [],
             missingCodeErrors: [],
@@ -3074,9 +3181,13 @@ export default function AttendanceForm(props: AttendanceFormProps) {
         if (headerRowIdx === -1) {
           setGroupExcelImportReport({
             fileName: file.name,
+            importMode: importCfg.mode,
+            targetEmployeeLabel,
             targetMonthsLabel: `${monthsList.find(m => m.value === selectedMonth)?.label || ''} ${toPersianDigits(selectedYear)}`,
             clearedCount: 0,
             importedCount: 0,
+            totalPunchesCount: 0,
+            multiPunchDaysCount: 0,
             validPersonnelCount: 0,
             invalidTimeErrors: [],
             missingCodeErrors: [],
@@ -3091,12 +3202,22 @@ export default function AttendanceForm(props: AttendanceFormProps) {
         let monthColIdx = -1;
         let nameColIdx = -1;
         let codeColIdx = -1;
+        let dateColIdx = -1;
+        let statusTypeColIdx = -1;
 
-        // Map each day (1..31) to exact entry/exit column indices using strict digit-boundary parsing
-        const dayColumnsMap = new Map<number, {
-          entry?: { idx: number; header: string };
-          exit?: { idx: number; header: string };
-        }>();
+        // Horizontal format: Map each day (1..31) to ALL entry/exit/any columns (supports 2+ entry/exit column pairs per day)
+        const dayColumnsMap = new Map<number, Array<{
+          idx: number;
+          header: string;
+          type: 'entry' | 'exit' | 'any';
+        }>>();
+
+        // Vertical format fallback: entry/exit/time columns when rows are per-date or per-punch
+        const verticalTimeCols: Array<{
+          idx: number;
+          header: string;
+          type: 'entry' | 'exit' | 'any';
+        }> = [];
 
         const normalizeHeaderText = (raw: any): string => {
           return toEnglishDigits(String(raw ?? ''))
@@ -3113,38 +3234,54 @@ export default function AttendanceForm(props: AttendanceFormProps) {
 
           const isEntryCol =
             hCompact.includes('ورود') ||
-            /(?:^|[\s\-_.:/()[\]])(entry|in)(?:$|[\s\-_.:/()[\]])/i.test(hNorm);
+            /(?:^|[\s\-_.:/()[\]])(entry|in|checkin)(?:$|[\s\-_.:/()[\]\d])/i.test(hNorm);
           const isExitCol =
             hCompact.includes('خروج') ||
-            /(?:^|[\s\-_.:/()[\]])(exit|out)(?:$|[\s\-_.:/()[\]])/i.test(hNorm);
+            /(?:^|[\s\-_.:/()[\]])(exit|out|checkout)(?:$|[\s\-_.:/()[\]\d])/i.test(hNorm);
+          const isGenericPunchCol =
+            hCompact.includes('ساعت') ||
+            hCompact.includes('تردد') ||
+            /(?:^|[\s\-_.:/()[\]])(time|clock|punch)(?:$|[\s\-_.:/()[\]\d])/i.test(hNorm);
 
-          if ((isEntryCol || isExitCol) && !(isEntryCol && isExitCol)) {
-            // Strictly extract the exact day number with digit boundaries (never substring-matching 1 inside 10..31)
-            let dayNum = NaN;
-            const prefixedMatch = hNorm.match(/(?:روز|day|د)\s*[-_:]?\s*0*(\d{1,2})(?!\d)/i);
-            if (prefixedMatch) {
-              dayNum = parseInt(prefixedMatch[1], 10);
-            } else if (!hCompact.includes('سال') && !hCompact.includes('ماه') && !hCompact.includes('کد') && !hCompact.includes('year') && !hCompact.includes('month') && !hCompact.includes('code')) {
-              const standaloneMatch = hNorm.match(/(?:^|[^\d])0*(\d{1,2})(?!\d)/);
-              if (standaloneMatch) {
-                dayNum = parseInt(standaloneMatch[1], 10);
-              }
-            }
-
+          // Check explicit day-prefixed columns (e.g. "روز 1 - ورود", "روز 1 - ورود 2", "روز 1 - خروج 2", "روز 1 - ترددها")
+          const prefixedDayMatch = hNorm.match(/(?:روز|day|د)\s*[-_:]?\s*0*(\d{1,2})(?!\d)/i);
+          if (prefixedDayMatch) {
+            const dayNum = parseInt(prefixedDayMatch[1], 10);
             if (!isNaN(dayNum) && dayNum >= 1 && dayNum <= 31) {
-              const existing = dayColumnsMap.get(dayNum) || {};
-              if (isEntryCol && !existing.entry) {
-                existing.entry = { idx: colIdx, header: hNorm };
-              } else if (isExitCol && !existing.exit) {
-                existing.exit = { idx: colIdx, header: hNorm };
-              }
-              dayColumnsMap.set(dayNum, existing);
+              const colType: 'entry' | 'exit' | 'any' =
+                isEntryCol && !isExitCol ? 'entry' : isExitCol && !isEntryCol ? 'exit' : 'any';
+              const list = dayColumnsMap.get(dayNum) || [];
+              list.push({ idx: colIdx, header: hNorm, type: colType });
+              dayColumnsMap.set(dayNum, list);
               return;
             }
           }
 
+          if ((isEntryCol || isExitCol) && !(isEntryCol && isExitCol)) {
+            // Standalone day number only if not metadata and not vertical "ورود 1"/"ورود 2" alongside a date column
+            if (!hCompact.includes('سال') && !hCompact.includes('ماه') && !hCompact.includes('کد') && !hCompact.includes('year') && !hCompact.includes('month') && !hCompact.includes('code')) {
+              const leadingDayMatch = hNorm.match(/^\s*0*(\d{1,2})\s*[-_:./]?\s*(?:ورود|خروج|entry|exit|in|out)/i);
+              if (leadingDayMatch) {
+                const dayNum = parseInt(leadingDayMatch[1], 10);
+                if (!isNaN(dayNum) && dayNum >= 1 && dayNum <= 31) {
+                  const list = dayColumnsMap.get(dayNum) || [];
+                  list.push({ idx: colIdx, header: hNorm, type: isEntryCol ? 'entry' : 'exit' });
+                  dayColumnsMap.set(dayNum, list);
+                  return;
+                }
+              }
+            }
+            // Otherwise collect as potential vertical entry/exit column (e.g. "ورود", "ورود 1", "خروج 2")
+            verticalTimeCols.push({ idx: colIdx, header: hNorm, type: isEntryCol ? 'entry' : 'exit' });
+            return;
+          }
+
           // Metadata columns
-          if (yearColIdx === -1 && (hCompact === 'سال' || hCompact === 'year' || hCompact === 'jy' || (hCompact.includes('سال') && !hCompact.includes('روز')))) {
+          if (dateColIdx === -1 && (hCompact === 'تاریخ' || hCompact === 'date' || (hCompact.includes('تاریخ') && !hCompact.includes('تولد')))) {
+            dateColIdx = colIdx;
+          } else if (statusTypeColIdx === -1 && (hCompact.includes('نوعتردد') || hCompact === 'نوع' || hCompact === 'وضعیت' || hCompact === 'status' || hCompact === 'type')) {
+            statusTypeColIdx = colIdx;
+          } else if (yearColIdx === -1 && (hCompact === 'سال' || hCompact === 'year' || hCompact === 'jy' || (hCompact.includes('سال') && !hCompact.includes('روز')))) {
             yearColIdx = colIdx;
           } else if (monthColIdx === -1 && (hCompact === 'ماه' || hCompact === 'month' || hCompact === 'jm' || (hCompact.includes('ماه') && !hCompact.includes('روز')))) {
             monthColIdx = colIdx;
@@ -3152,90 +3289,119 @@ export default function AttendanceForm(props: AttendanceFormProps) {
             nameColIdx = colIdx;
           } else if (codeColIdx === -1 && (hCompact.includes('کدتردد') || hCompact.includes('کدحضور') || hCompact.includes('attcode') || hCompact === 'کد' || hCompact === 'code' || hCompact.includes('کدپرسنلی'))) {
             codeColIdx = colIdx;
+          } else if (isGenericPunchCol && !hCompact.includes('کد') && !hCompact.includes('نوع')) {
+            verticalTimeCols.push({ idx: colIdx, header: hNorm, type: 'any' });
           }
         });
 
-        if (dayColumnsMap.size === 0) {
+        // If no day-prefixed horizontal columns were found AND no date column exists, fall back to trailing standalone numbers on entry/exit columns
+        if (dayColumnsMap.size === 0 && dateColIdx === -1 && verticalTimeCols.length > 0) {
+          verticalTimeCols.forEach(col => {
+            if (col.type === 'any') return;
+            const standaloneMatch = col.header.match(/(?:^|[^\d])0*(\d{1,2})(?!\d)/);
+            if (standaloneMatch) {
+              const dayNum = parseInt(standaloneMatch[1], 10);
+              if (!isNaN(dayNum) && dayNum >= 1 && dayNum <= 31) {
+                const list = dayColumnsMap.get(dayNum) || [];
+                list.push(col);
+                dayColumnsMap.set(dayNum, list);
+              }
+            }
+          });
+        }
+
+        const isVerticalDateSheet = dayColumnsMap.size === 0 && dateColIdx !== -1 && verticalTimeCols.length > 0;
+
+        if (dayColumnsMap.size === 0 && !isVerticalDateSheet) {
           setGroupExcelImportReport({
             fileName: file.name,
+            importMode: importCfg.mode,
+            targetEmployeeLabel,
             targetMonthsLabel: `${monthsList.find(m => m.value === selectedMonth)?.label || ''} ${toPersianDigits(selectedYear)}`,
             clearedCount: 0,
             importedCount: 0,
+            totalPunchesCount: 0,
+            multiPunchDaysCount: 0,
             validPersonnelCount: 0,
             invalidTimeErrors: [],
             missingCodeErrors: [],
-            fatalError: 'هیچ ستون تردد روزانه معتبری (مانند «روز 1 - ورود» و «روز 1 - خروج») در سربرگ فایل اکسل شناسایی نشد. لطفاً از فایل نمونه اکسل تردد گروهی استفاده فرمایید.'
+            fatalError: 'هیچ ستون تردد روزانه معتبری (مانند «روز 1 - ورود» و «روز 1 - خروج» یا ستون‌های «تاریخ» و «ورود / خروج») در سربرگ فایل اکسل شناسایی نشد.'
           });
           return;
         }
 
         const dayColIndicesSet = new Set<number>();
-        dayColumnsMap.forEach(entry => {
-          if (entry.entry) dayColIndicesSet.add(entry.entry.idx);
-          if (entry.exit) dayColIndicesSet.add(entry.exit.idx);
+        dayColumnsMap.forEach(cols => {
+          cols.forEach(col => dayColIndicesSet.add(col.idx));
         });
+        verticalTimeCols.forEach(col => dayColIndicesSet.add(col.idx));
+        if (dateColIdx !== -1) dayColIndicesSet.add(dateColIdx);
+        if (statusTypeColIdx !== -1) dayColIndicesSet.add(statusTypeColIdx);
 
-        const parseStrictExcelTime = (
+        // Strict time parser supporting BOTH single time AND multiple times in one cell (e.g. "08:00, 14:00" or "08:00\n14:00" or "08:00 / 14:00")
+        const parseSingleTimeToken = (
+          strRaw: string
+        ): { status: 'empty' } | { status: 'valid'; value: string } | { status: 'invalid'; rawDisplay: string; reason: string } => {
+          const trimmedOrig = strRaw.trim();
+          const cleaned = toEnglishDigits(trimmedOrig)
+            .replace(/[\u200B-\u200F\u202A-\u202E\u00A0\uFEFF]/g, '')
+            .replace(/：/g, ':')
+            .trim();
+          if (!cleaned) return { status: 'empty' };
+
+          const match = cleaned.match(/^(\d{1,2})\s*:\s*(\d{1,2})(?:\s*:\s*(\d{1,2}))?(?:\s*(am|pm))?$/i);
+          if (!match) {
+            return {
+              status: 'invalid',
+              rawDisplay: trimmedOrig,
+              reason: 'فرمت ساعت نامعتبر است (قالب صحیح مانند 08:30 یا 17:00 می‌باشد؛ برای روز بدون تردد سلول را خالی بگذارید)'
+            };
+          }
+
+          let h = parseInt(match[1], 10);
+          const m = parseInt(match[2], 10);
+          const s = match[3] ? parseInt(match[3], 10) : 0;
+          const ampm = match[4]?.toLowerCase();
+
+          if (m < 0 || m > 59 || s < 0 || s > 59) {
+            return {
+              status: 'invalid',
+              rawDisplay: trimmedOrig,
+              reason: 'مقدار دقیقه یا ثانیه خارج از بازه مجاز (۰۰ تا ۵۹) است'
+            };
+          }
+
+          if (ampm) {
+            if (h < 1 || h > 12) {
+              return {
+                status: 'invalid',
+                rawDisplay: trimmedOrig,
+                reason: 'ساعت در فرمت AM/PM باید بین ۱ تا ۱۲ باشد'
+              };
+            }
+            if (ampm === 'pm' && h < 12) h += 12;
+            if (ampm === 'am' && h === 12) h = 0;
+          } else {
+            if (h < 0 || h > 23) {
+              return {
+                status: 'invalid',
+                rawDisplay: trimmedOrig,
+                reason: 'مقدار ساعت باید بین ۰۰ تا ۲۳ باشد'
+              };
+            }
+          }
+
+          return {
+            status: 'valid',
+            value: `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`
+          };
+        };
+
+        const parseStrictExcelTimes = (
           rawVal: any,
           cellObj?: XlsxCellObject
-        ): { status: 'empty' } | { status: 'valid'; value: string } | { status: 'invalid'; rawDisplay: string; reason: string } => {
+        ): { status: 'empty' } | { status: 'valid'; values: string[] } | { status: 'invalid'; rawDisplay: string; reason: string } => {
           if (rawVal === undefined || rawVal === null) return { status: 'empty' };
-
-          const parseTimeString = (strRaw: string): { status: 'empty' } | { status: 'valid'; value: string } | { status: 'invalid'; rawDisplay: string; reason: string } => {
-            const trimmedOrig = strRaw.trim();
-            const cleaned = toEnglishDigits(trimmedOrig)
-              .replace(/[\u200B-\u200F\u202A-\u202E\u00A0\uFEFF]/g, '')
-              .replace(/：/g, ':')
-              .trim();
-            if (!cleaned) return { status: 'empty' };
-
-            const match = cleaned.match(/^(\d{1,2})\s*:\s*(\d{1,2})(?:\s*:\s*(\d{1,2}))?(?:\s*(am|pm))?$/i);
-            if (!match) {
-              return {
-                status: 'invalid',
-                rawDisplay: trimmedOrig,
-                reason: 'فرمت ساعت نامعتبر است (قالب صحیح مانند 08:30 یا 17:00 می‌باشد؛ برای روز بدون تردد سلول را خالی بگذارید)'
-              };
-            }
-
-            let h = parseInt(match[1], 10);
-            const m = parseInt(match[2], 10);
-            const s = match[3] ? parseInt(match[3], 10) : 0;
-            const ampm = match[4]?.toLowerCase();
-
-            if (m < 0 || m > 59 || s < 0 || s > 59) {
-              return {
-                status: 'invalid',
-                rawDisplay: trimmedOrig,
-                reason: 'مقدار دقیقه یا ثانیه خارج از بازه مجاز (۰۰ تا ۵۹) است'
-              };
-            }
-
-            if (ampm) {
-              if (h < 1 || h > 12) {
-                return {
-                  status: 'invalid',
-                  rawDisplay: trimmedOrig,
-                  reason: 'ساعت در فرمت AM/PM باید بین ۱ تا ۱۲ باشد'
-                };
-              }
-              if (ampm === 'pm' && h < 12) h += 12;
-              if (ampm === 'am' && h === 12) h = 0;
-            } else {
-              if (h < 0 || h > 23) {
-                return {
-                  status: 'invalid',
-                  rawDisplay: trimmedOrig,
-                  reason: 'مقدار ساعت باید بین ۰۰ تا ۲۳ باشد'
-                };
-              }
-            }
-
-            return {
-              status: 'valid',
-              value: `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`
-            };
-          };
 
           if (typeof rawVal === 'number') {
             if (!isFinite(rawVal)) {
@@ -3243,7 +3409,7 @@ export default function AttendanceForm(props: AttendanceFormProps) {
             }
             if (rawVal === 0) {
               if (cellObj?.w && /:/.test(cellObj.w)) {
-                return { status: 'valid', value: '00:00' };
+                return { status: 'valid', values: ['00:00'] };
               }
               return {
                 status: 'invalid',
@@ -3256,12 +3422,11 @@ export default function AttendanceForm(props: AttendanceFormProps) {
               const normalizedMins = totalMins >= 1440 ? 0 : totalMins;
               const h = Math.floor(normalizedMins / 60);
               const m = normalizedMins % 60;
-              return { status: 'valid', value: `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}` };
+              return { status: 'valid', values: [`${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`] };
             }
-            // Number >= 1 or < 0: only accept if Excel formatted string is explicitly a valid time
             if (rawVal >= 1 && cellObj?.w) {
-              const formattedAttempt = parseTimeString(String(cellObj.w));
-              if (formattedAttempt.status === 'valid') return formattedAttempt;
+              const formattedAttempt = parseSingleTimeToken(String(cellObj.w));
+              if (formattedAttempt.status === 'valid') return { status: 'valid', values: [formattedAttempt.value] };
             }
             return {
               status: 'invalid',
@@ -3273,13 +3438,131 @@ export default function AttendanceForm(props: AttendanceFormProps) {
           if (rawVal instanceof Date && !isNaN(rawVal.getTime())) {
             const h = rawVal.getHours();
             const m = rawVal.getMinutes();
-            return { status: 'valid', value: `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}` };
+            return { status: 'valid', values: [`${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`] };
           }
 
-          return parseTimeString(String(rawVal));
+          const strRaw = String(rawVal).trim();
+          const cleanedStr = toEnglishDigits(strRaw)
+            .replace(/[\u200B-\u200F\u202A-\u202E\u00A0\uFEFF]/g, '')
+            .replace(/：/g, ':')
+            .trim();
+          if (!cleanedStr) return { status: 'empty' };
+
+          // Try single token first
+          const singleAttempt = parseSingleTimeToken(cleanedStr);
+          if (singleAttempt.status === 'valid') {
+            return { status: 'valid', values: [singleAttempt.value] };
+          }
+
+          // Split multiple times inside one cell (newline, comma, Arabic comma, semicolon, slash, pipe, dash, or whitespace between times)
+          const rawTokens = cleanedStr
+            .split(/[\r\n,،;؛\/|\-–—]+/)
+            .flatMap(part => {
+              const p = part.trim();
+              if (!p) return [];
+              // Split space-separated time tokens while keeping optional AM/PM attached
+              const multiSpaceTokens = p.match(/\d{1,2}\s*:\s*\d{1,2}(?:\s*:\s*\d{1,2})?(?:\s*(?:am|pm))?/gi);
+              if (multiSpaceTokens && multiSpaceTokens.length >= 2) {
+                const remainder = p.replace(/\d{1,2}\s*:\s*\d{1,2}(?:\s*:\s*\d{1,2})?(?:\s*(?:am|pm))?/gi, '').trim();
+                if (!remainder) return multiSpaceTokens;
+              }
+              return [p];
+            })
+            .map(t => t.trim())
+            .filter(Boolean);
+
+          if (rawTokens.length === 0) return { status: 'empty' };
+
+          const validValues: string[] = [];
+          for (const tok of rawTokens) {
+            const parsedTok = parseSingleTimeToken(tok);
+            if (parsedTok.status === 'valid') {
+              validValues.push(parsedTok.value);
+            } else if (parsedTok.status === 'invalid') {
+              return {
+                status: 'invalid',
+                rawDisplay: strRaw,
+                reason: parsedTok.reason
+              };
+            }
+          }
+
+          return validValues.length > 0
+            ? { status: 'valid', values: validValues }
+            : { status: 'empty' };
         };
 
-        const parsedNewRecordsMap = new Map<string, AttendanceRecord>();
+        // Helper to parse Jalali/Gregorian date cell for vertical sheets
+        const parseExcelDateToJalali = (rawVal: any, cellObj?: XlsxCellObject): { y: number; m: number; d: number } | null => {
+          if (rawVal === undefined || rawVal === null || rawVal === '') return null;
+          if (typeof rawVal === 'number' && rawVal > 20000 && rawVal < 100000) {
+            const utcDays = Math.floor(rawVal - 25569);
+            const dt = new Date(utcDays * 86400 * 1000);
+            if (!isNaN(dt.getTime())) {
+              const j = gregorianToJalali(dt.getUTCFullYear(), dt.getUTCMonth() + 1, dt.getUTCDate());
+              return { y: j.jy, m: j.jm, d: j.jd };
+            }
+          }
+          if (rawVal instanceof Date && !isNaN(rawVal.getTime())) {
+            const j = gregorianToJalali(rawVal.getFullYear(), rawVal.getMonth() + 1, rawVal.getDate());
+            return { y: j.jy, m: j.jm, d: j.jd };
+          }
+          const txt = toEnglishDigits(String(cellObj?.w ?? rawVal ?? '')).trim();
+          const m = txt.match(/(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})/);
+          if (m) {
+            const y = parseInt(m[1], 10);
+            const mo = parseInt(m[2], 10);
+            const d = parseInt(m[3], 10);
+            if (y >= 1300 && y <= 1500 && mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
+              return { y, m: mo, d };
+            }
+            if (y >= 1900 && y <= 2100 && mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
+              const j = gregorianToJalali(y, mo, d);
+              return { y: j.jy, m: j.jm, d: j.jd };
+            }
+          }
+          return null;
+        };
+
+        // Accumulate ALL punches per (periodId, attCode, dateStr) without ever overwriting earlier punches
+        const mergedPunchBuckets = new Map<string, {
+          recordId: string;
+          year: number;
+          month: number;
+          attCode: string;
+          employeeId?: string;
+          dateStr: string;
+          punches: Array<{ time: string; status: number | null; order: number }>;
+        }>();
+        let punchOrderSeq = 0;
+
+        const appendPunchToBucket = (
+          rowYear: number,
+          rowMonth: number,
+          day: number,
+          attCode: string,
+          employeeId: string | undefined,
+          dateStr: string,
+          time: string,
+          status: number | null
+        ) => {
+          const key = `${activePeriodId}_${stripLeadingZerosLocal(attCode)}_${dateStr}`;
+          let bucket = mergedPunchBuckets.get(key);
+          if (!bucket) {
+            bucket = {
+              recordId: `att-group-${activePeriodId}-${rowYear}-${rowMonth}-${attCode}-${day}`,
+              year: rowYear,
+              month: rowMonth,
+              attCode,
+              employeeId,
+              dateStr,
+              punches: []
+            };
+            mergedPunchBuckets.set(key, bucket);
+          }
+          bucket.punches.push({ time, status, order: punchOrderSeq++ });
+        };
+
         const targetYearMonthSet = new Set<string>();
         const validPersonnelCodesSet = new Set<string>();
         const missingCodeErrors: { excelRow: number; personnelName: string }[] = [];
@@ -3293,6 +3576,11 @@ export default function AttendanceForm(props: AttendanceFormProps) {
           rawValue: string;
           reason: string;
         }[] = [];
+
+        const nonEmptyDataRowCount = matrix
+          .slice(headerRowIdx + 1)
+          .filter(rowArr => Array.isArray(rowArr) && rowArr.some(cell => String(cell ?? '').trim() !== '')).length;
+        let matchedTargetRowsCount = 0;
 
         const sortedDayNums = Array.from(dayColumnsMap.keys()).sort((a, b) => a - b);
 
@@ -3324,29 +3612,50 @@ export default function AttendanceForm(props: AttendanceFormProps) {
             attCode = toEnglishDigits(String(rowArr[codeColIdx] ?? '')).trim().replace(/\.0+$/, '');
           }
 
-          // Safe positional fallbacks only for metadata columns not overlapping day columns
-          if (yearColIdx === -1 && !dayColIndicesSet.has(0) && rowArr.length >= 1) {
-            const val = parseInt(toEnglishDigits(String(rowArr[0] ?? '')).trim(), 10);
-            if (!isNaN(val) && val > 1300 && val < 1500) rowYear = val;
-          }
-          if (monthColIdx === -1 && !dayColIndicesSet.has(1) && rowArr.length >= 2) {
-            const val = parseInt(toEnglishDigits(String(rowArr[1] ?? '')).trim(), 10);
-            if (!isNaN(val) && val >= 1 && val <= 12) rowMonth = val;
-          }
-          if (!personnelName && nameColIdx === -1) {
-            const candidateIdx = yearColIdx !== -1 || monthColIdx !== -1 ? 2 : 0;
-            if (!dayColIndicesSet.has(candidateIdx) && rowArr.length > candidateIdx) {
-              personnelName = String(rowArr[candidateIdx] ?? '').trim();
+          // Safe positional fallbacks only for horizontal sheets where metadata columns don't overlap day columns
+          if (!isVerticalDateSheet) {
+            if (yearColIdx === -1 && !dayColIndicesSet.has(0) && rowArr.length >= 1) {
+              const val = parseInt(toEnglishDigits(String(rowArr[0] ?? '')).trim(), 10);
+              if (!isNaN(val) && val > 1300 && val < 1500) rowYear = val;
             }
-          }
-          if (!attCode && codeColIdx === -1) {
-            const candidateIdx = yearColIdx !== -1 || monthColIdx !== -1 ? 3 : 1;
-            if (!dayColIndicesSet.has(candidateIdx) && rowArr.length > candidateIdx) {
-              attCode = toEnglishDigits(String(rowArr[candidateIdx] ?? '')).trim().replace(/\.0+$/, '');
+            if (monthColIdx === -1 && !dayColIndicesSet.has(1) && rowArr.length >= 2) {
+              const val = parseInt(toEnglishDigits(String(rowArr[1] ?? '')).trim(), 10);
+              if (!isNaN(val) && val >= 1 && val <= 12) rowMonth = val;
+            }
+            if (!personnelName && nameColIdx === -1) {
+              const candidateIdx = yearColIdx !== -1 || monthColIdx !== -1 ? 2 : 0;
+              if (!dayColIndicesSet.has(candidateIdx) && rowArr.length > candidateIdx) {
+                personnelName = String(rowArr[candidateIdx] ?? '').trim();
+              }
+            }
+            if (!attCode && codeColIdx === -1) {
+              const candidateIdx = yearColIdx !== -1 || monthColIdx !== -1 ? 3 : 1;
+              if (!dayColIndicesSet.has(candidateIdx) && rowArr.length > candidateIdx) {
+                attCode = toEnglishDigits(String(rowArr[candidateIdx] ?? '')).trim().replace(/\.0+$/, '');
+              }
             }
           }
 
-          targetYearMonthSet.add(`${rowYear}-${rowMonth}`);
+          // Individual mode filtering: only accept rows belonging to the selected target employee
+          if (isIndividualMode && targetEmployee) {
+            const rowCodeNorm = stripLeadingZerosLocal(attCode);
+            const rowNameNorm = normalizePersonText(personnelName);
+            const matchesByCode = Boolean(rowCodeNorm && targetCodeNormSet.has(rowCodeNorm));
+            const matchesByName = Boolean(
+              rowNameNorm &&
+              targetNameNorm &&
+              (rowNameNorm === targetNameNorm || rowNameNorm.includes(targetNameNorm) || targetNameNorm.includes(rowNameNorm))
+            );
+            const isImplicitSingleEmployeeRow =
+              !rowCodeNorm && (!rowNameNorm || isVerticalDateSheet || nonEmptyDataRowCount === 1);
+
+            if (!matchesByCode && !matchesByName && !isImplicitSingleEmployeeRow) {
+              continue;
+            }
+            matchedTargetRowsCount++;
+            attCode = targetEmployeePrimaryCode;
+            if (!personnelName) personnelName = targetEmployeeFullName;
+          }
 
           if (!attCode) {
             missingCodeErrors.push({
@@ -3356,123 +3665,198 @@ export default function AttendanceForm(props: AttendanceFormProps) {
             continue;
           }
 
+          if (isVerticalDateSheet) {
+            const dateAddr = XLSX.utils.encode_cell({ r: sheetRange.s.r + r, c: sheetRange.s.c + dateColIdx });
+            const parsedDate = parseExcelDateToJalali(rowArr[dateColIdx], dateAddr ? sheet[dateAddr] : undefined);
+            if (!parsedDate) continue;
+
+            const { y: vYear, m: vMonth, d: vDay } = parsedDate;
+            const daysInRowMonth = (vMonth <= 6) ? 31 : (vMonth <= 11 ? 30 : (vYear % 4 === 3 ? 30 : 29));
+            const dateStr = `${vYear}/${String(vMonth).padStart(2, '0')}/${String(vDay).padStart(2, '0')}`;
+            targetYearMonthSet.add(`${vYear}-${vMonth}`);
+
+            let rowForcedStatus: number | null = null;
+            if (statusTypeColIdx !== -1) {
+              const rawSt = normalizeHeaderText(rowArr[statusTypeColIdx]).toLowerCase();
+              if (rawSt.includes('ورود') || rawSt === '0' || rawSt === 'in' || rawSt === 'entry') {
+                rowForcedStatus = 0;
+              } else if (rawSt.includes('خروج') || rawSt === '1' || rawSt === 'out' || rawSt === 'exit') {
+                rowForcedStatus = 1;
+              }
+            }
+
+            for (const col of verticalTimeCols) {
+              const cellRaw = rowArr[col.idx];
+              const cellAddr = XLSX.utils.encode_cell({ r: sheetRange.s.r + r, c: sheetRange.s.c + col.idx });
+              const parsed = parseStrictExcelTimes(cellRaw, cellAddr ? sheet[cellAddr] : undefined);
+              if (parsed.status === 'empty') continue;
+
+              if (vDay > daysInRowMonth) {
+                invalidTimeErrors.push({
+                  excelRow: excelRowNum,
+                  cellRef: cellAddr,
+                  personnelName: personnelName || `کد ${attCode}`,
+                  attCode,
+                  dateStr,
+                  columnHeader: col.header,
+                  rawValue: parsed.status === 'valid' ? parsed.values.join('، ') : parsed.rawDisplay,
+                  reason: `این ماه دارای ${toPersianDigits(daysInRowMonth)} روز است و روز ${toPersianDigits(vDay)} معتبر نیست`
+                });
+                continue;
+              }
+
+              if (parsed.status === 'invalid') {
+                invalidTimeErrors.push({
+                  excelRow: excelRowNum,
+                  cellRef: cellAddr,
+                  personnelName: personnelName || `کد ${attCode}`,
+                  attCode,
+                  dateStr,
+                  columnHeader: col.header,
+                  rawValue: parsed.rawDisplay,
+                  reason: parsed.reason
+                });
+                continue;
+              }
+
+              const colStatus: number | null =
+                col.type === 'entry' ? 0 : col.type === 'exit' ? 1 : rowForcedStatus;
+              parsed.values.forEach(tVal => {
+                appendPunchToBucket(vYear, vMonth, vDay, attCode, targetEmployee?.id, dateStr, tVal, colStatus);
+              });
+              validPersonnelCodesSet.add(attCode);
+            }
+            continue;
+          }
+
+          // Horizontal day-column format (1..31)
+          targetYearMonthSet.add(`${rowYear}-${rowMonth}`);
           const daysInRowMonth = (rowMonth <= 6) ? 31 : (rowMonth <= 11 ? 30 : (rowYear % 4 === 3 ? 30 : 29));
 
           for (const day of sortedDayNums) {
-            const colPair = dayColumnsMap.get(day);
-            if (!colPair) continue;
+            const colsForDay = dayColumnsMap.get(day);
+            if (!colsForDay || colsForDay.length === 0) continue;
 
             const dateStr = `${rowYear}/${String(rowMonth).padStart(2, '0')}/${String(day).padStart(2, '0')}`;
-            const entryRaw = colPair.entry !== undefined ? rowArr[colPair.entry.idx] : '';
-            const exitRaw = colPair.exit !== undefined ? rowArr[colPair.exit.idx] : '';
 
-            const entryAddr = colPair.entry !== undefined
-              ? XLSX.utils.encode_cell({ r: sheetRange.s.r + r, c: sheetRange.s.c + colPair.entry.idx })
-              : '';
-            const exitAddr = colPair.exit !== undefined
-              ? XLSX.utils.encode_cell({ r: sheetRange.s.r + r, c: sheetRange.s.c + colPair.exit.idx })
-              : '';
+            for (const col of colsForDay) {
+              const cellRaw = rowArr[col.idx];
+              const cellAddr = XLSX.utils.encode_cell({ r: sheetRange.s.r + r, c: sheetRange.s.c + col.idx });
+              const parsed = parseStrictExcelTimes(cellRaw, cellAddr ? sheet[cellAddr] : undefined);
+              if (parsed.status === 'empty') continue;
 
-            const entryParsed = colPair.entry !== undefined
-              ? parseStrictExcelTime(entryRaw, entryAddr ? sheet[entryAddr] : undefined)
-              : ({ status: 'empty' } as const);
-            const exitParsed = colPair.exit !== undefined
-              ? parseStrictExcelTime(exitRaw, exitAddr ? sheet[exitAddr] : undefined)
-              : ({ status: 'empty' } as const);
-
-            // Check impossible day for this month (e.g. day 31 in a 30-day month)
-            if (day > daysInRowMonth) {
-              if (entryParsed.status !== 'empty' && colPair.entry) {
+              // Check impossible day for this month (e.g. day 31 in a 30-day month)
+              if (day > daysInRowMonth) {
                 invalidTimeErrors.push({
                   excelRow: excelRowNum,
-                  cellRef: entryAddr,
+                  cellRef: cellAddr,
                   personnelName: personnelName || `کد ${attCode}`,
                   attCode,
                   dateStr,
-                  columnHeader: colPair.entry.header,
-                  rawValue: entryParsed.status === 'valid' ? entryParsed.value : entryParsed.rawDisplay,
+                  columnHeader: col.header,
+                  rawValue: parsed.status === 'valid' ? parsed.values.join('، ') : parsed.rawDisplay,
                   reason: `این ماه دارای ${toPersianDigits(daysInRowMonth)} روز است و روز ${toPersianDigits(day)} معتبر نیست`
                 });
+                continue;
               }
-              if (exitParsed.status !== 'empty' && colPair.exit) {
+
+              if (parsed.status === 'invalid') {
                 invalidTimeErrors.push({
                   excelRow: excelRowNum,
-                  cellRef: exitAddr,
+                  cellRef: cellAddr,
                   personnelName: personnelName || `کد ${attCode}`,
                   attCode,
                   dateStr,
-                  columnHeader: colPair.exit.header,
-                  rawValue: exitParsed.status === 'valid' ? exitParsed.value : exitParsed.rawDisplay,
-                  reason: `این ماه دارای ${toPersianDigits(daysInRowMonth)} روز است و روز ${toPersianDigits(day)} معتبر نیست`
+                  columnHeader: col.header,
+                  rawValue: parsed.rawDisplay,
+                  reason: parsed.reason
                 });
+                continue;
               }
-              continue;
-            }
 
-            if (entryParsed.status === 'invalid' && colPair.entry) {
-              invalidTimeErrors.push({
-                excelRow: excelRowNum,
-                cellRef: entryAddr,
-                personnelName: personnelName || `کد ${attCode}`,
-                attCode,
-                dateStr,
-                columnHeader: colPair.entry.header,
-                rawValue: entryParsed.rawDisplay,
-                reason: entryParsed.reason
+              const colStatus: number | null = col.type === 'entry' ? 0 : col.type === 'exit' ? 1 : null;
+              parsed.values.forEach(tVal => {
+                appendPunchToBucket(rowYear, rowMonth, day, attCode, targetEmployee?.id, dateStr, tVal, colStatus);
               });
-            }
-
-            if (exitParsed.status === 'invalid' && colPair.exit) {
-              invalidTimeErrors.push({
-                excelRow: excelRowNum,
-                cellRef: exitAddr,
-                personnelName: personnelName || `کد ${attCode}`,
-                attCode,
-                dateStr,
-                columnHeader: colPair.exit.header,
-                rawValue: exitParsed.rawDisplay,
-                reason: exitParsed.reason
-              });
-            }
-
-            const times: string[] = [];
-            const statuses: number[] = [];
-
-            if (entryParsed.status === 'valid') {
-              times.push(entryParsed.value);
-              statuses.push(0);
-            }
-            if (exitParsed.status === 'valid') {
-              times.push(exitParsed.value);
-              statuses.push(1);
-            }
-
-            // Strictly create record ONLY if at least one valid time exists
-            if (times.length > 0) {
-              const recordId = `att-group-${activePeriodId}-${rowYear}-${rowMonth}-${attCode}-${day}`;
-              const rec: AttendanceRecord = {
-                id: recordId,
-                periodId: activePeriodId,
-                year: rowYear,
-                month: rowMonth,
-                attendanceCode: attCode,
-                date: dateStr,
-                times,
-                statuses,
-                isSystemCorrected: true
-              };
-
-              parsedNewRecordsMap.set(`${activePeriodId}_${attCode}_${dateStr}`, rec);
               validPersonnelCodesSet.add(attCode);
             }
           }
         }
 
+        // In individual mode, protect existing records if the selected employee was not found in the file at all
+        if (isIndividualMode && targetEmployee && matchedTargetRowsCount === 0) {
+          setGroupExcelImportReport({
+            fileName: file.name,
+            importMode: 'individual',
+            targetEmployeeLabel,
+            targetMonthsLabel: `${monthsList.find(m => m.value === selectedMonth)?.label || ''} ${toPersianDigits(selectedYear)}`,
+            clearedCount: 0,
+            importedCount: 0,
+            totalPunchesCount: 0,
+            multiPunchDaysCount: 0,
+            validPersonnelCount: 0,
+            invalidTimeErrors,
+            missingCodeErrors: [],
+            fatalError: `در فایل اکسل انتخاب‌شده هیچ ردیفی مطابق با «${targetEmployeeFullName}»${targetEmployeePrimaryCode ? ` (کد تردد: ${toPersianDigits(targetEmployeePrimaryCode)})` : ''} یافت نشد. ترددهای قبلی این پرسنل بدون تغییر حفظ شدند.`
+          });
+          return;
+        }
+
+        // Build finalized AttendanceRecord array preserving ALL punches in chronological order
+        const freshMonthRecords: AttendanceRecord[] = [];
+        let totalPunchesCount = 0;
+        let multiPunchDaysCount = 0;
+
+        mergedPunchBuckets.forEach(bucket => {
+          if (bucket.punches.length === 0) return;
+
+          const punches = [...bucket.punches];
+          const isSingleOvernight =
+            punches.length === 2 &&
+            punches[0].status === 0 &&
+            punches[1].status === 1 &&
+            timeToMinutes(punches[0].time) > timeToMinutes(punches[1].time);
+
+          if (!isSingleOvernight) {
+            punches.sort((a, b) => timeToMinutes(a.time) - timeToMinutes(b.time) || a.order - b.order);
+          }
+
+          const finalTimes: string[] = [];
+          const finalStatuses: number[] = [];
+          punches.forEach((p, idx) => {
+            finalTimes.push(p.time);
+            if (p.status === 0 || p.status === 1) {
+              finalStatuses.push(p.status);
+            } else {
+              finalStatuses.push(idx % 2 === 0 ? 0 : 1);
+            }
+          });
+
+          totalPunchesCount += finalTimes.length;
+          if (finalTimes.length > 2) {
+            multiPunchDaysCount++;
+          }
+
+          freshMonthRecords.push({
+            id: bucket.recordId,
+            periodId: activePeriodId,
+            year: bucket.year,
+            month: bucket.month,
+            attendanceCode: bucket.attCode,
+            ...(bucket.employeeId ? { employeeId: bucket.employeeId } : {}),
+            date: bucket.dateStr,
+            times: finalTimes,
+            statuses: finalStatuses,
+            errors: evaluateErrors(finalTimes, finalStatuses),
+            isSystemCorrected: false
+          });
+        });
+
         if (targetYearMonthSet.size === 0) {
           targetYearMonthSet.add(`${selectedYear}-${selectedMonth}`);
         }
 
-        // Clear ALL existing attendance records of the target month(s) in the active fiscal period
+        // Helper: check whether an existing record belongs to the target month(s) in active fiscal period
         const doesRecordBelongToTargetMonths = (r: AttendanceRecord): boolean => {
           if (r.periodId !== activePeriodId) return false;
           const rY = Number(r.year);
@@ -3491,17 +3875,31 @@ export default function AttendanceForm(props: AttendanceFormProps) {
           return false;
         };
 
+        // Helper (individual mode): check whether an existing record belongs to the selected employee
+        const doesRecordBelongToTargetEmployee = (r: AttendanceRecord): boolean => {
+          if (!targetEmployee) return false;
+          if (r.employeeId && r.employeeId === targetEmployee.id) return true;
+          const recCodeNorm = stripLeadingZerosLocal(r.attendanceCode);
+          if (recCodeNorm && targetCodeNormSet.has(recCodeNorm)) return true;
+          return false;
+        };
+
         const existingRecords = db.attendanceRecords || [];
         let clearedCount = 0;
         const preservedOtherRecords = existingRecords.filter(r => {
-          if (doesRecordBelongToTargetMonths(r)) {
-            clearedCount++;
-            return false;
+          const inTargetMonth = doesRecordBelongToTargetMonths(r);
+          if (!inTargetMonth) return true;
+          if (isIndividualMode) {
+            if (doesRecordBelongToTargetEmployee(r)) {
+              clearedCount++;
+              return false;
+            }
+            return true;
           }
-          return true;
+          clearedCount++;
+          return false;
         });
 
-        const freshMonthRecords = Array.from(parsedNewRecordsMap.values());
         const updatedAttendanceRecords = [...preservedOtherRecords, ...freshMonthRecords];
 
         onUpdateDb({
@@ -3519,9 +3917,13 @@ export default function AttendanceForm(props: AttendanceFormProps) {
 
         setGroupExcelImportReport({
           fileName: file.name,
+          importMode: importCfg.mode,
+          targetEmployeeLabel,
           targetMonthsLabel,
           clearedCount,
           importedCount: freshMonthRecords.length,
+          totalPunchesCount,
+          multiPunchDaysCount,
           validPersonnelCount: validPersonnelCodesSet.size,
           invalidTimeErrors,
           missingCodeErrors
@@ -3530,13 +3932,17 @@ export default function AttendanceForm(props: AttendanceFormProps) {
         console.error(err);
         setGroupExcelImportReport({
           fileName: file.name,
+          importMode: importCfg.mode,
+          targetEmployeeLabel,
           targetMonthsLabel: `${monthsList.find(m => m.value === selectedMonth)?.label || ''} ${toPersianDigits(selectedYear)}`,
           clearedCount: 0,
           importedCount: 0,
+          totalPunchesCount: 0,
+          multiPunchDaysCount: 0,
           validPersonnelCount: 0,
           invalidTimeErrors: [],
           missingCodeErrors: [],
-          fatalError: 'خطا در خواندن یا پردازش فایل اکسل تردد گروهی. لطفاً از سالم بودن فایل و استاندارد بودن ساختار ستون‌ها اطمینان حاصل فرمایید.'
+          fatalError: 'خطا در خواندن یا پردازش فایل اکسل تردد. لطفاً از سالم بودن فایل و استاندارد بودن ساختار ستون‌ها اطمینان حاصل فرمایید.'
         });
       }
     };
@@ -5526,30 +5932,36 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
             </label>
           </div>
 
-          {/* Group Attendance Excel Upload Card */}
+          {/* Group / Individual Attendance Excel Upload Card */}
           <div className="pt-1">
-            <label 
-              htmlFor={isMonthLocked ? undefined : "group-attendance-excel-upload"}
-              className={`flex flex-col items-center justify-center p-5 border-2 border-dashed rounded-2xl transition-all group text-center ${
+            <button
+              type="button"
+              disabled={isMonthLocked}
+              onClick={() => {
+                if (isMonthLocked) return;
+                setShowExcelImportModeModal(true);
+              }}
+              className={`w-full flex flex-col items-center justify-center p-5 border-2 border-dashed rounded-2xl transition-all group text-center ${
                 isMonthLocked
                   ? 'border-slate-800 bg-slate-900/30 opacity-50 cursor-not-allowed'
                   : 'border-emerald-500/40 hover:border-emerald-500 bg-emerald-950/10 hover:bg-emerald-950/20 cursor-pointer'
               }`}
             >
               <FileSpreadsheet className="h-7 w-7 text-emerald-500 group-hover:text-emerald-400 transition-all mb-2 animate-bounce" />
-              <span className="text-xs font-black text-slate-200">بارگذاری فایل تردد گروهی از اکسل (XLSX)</span>
+              <span className="text-xs font-black text-slate-200">بارگذاری فایل تردد گروهی / فردی از اکسل (XLSX)</span>
               <span className="text-[10px] text-slate-400 mt-1 leading-normal text-justify">
-                سال، ماه، نام پرسنل، کد تردد و ورود/خروج روزهای ۱ تا ۳۱ ماه — هنگام بارگذاری، کل تردد قبلی ماه پاک و صرفاً روزهای دارای ساعت معتبر جایگزین می‌شوند
+                امکان انتخاب بارگذاری گروهی (کل پرسنل) یا فردی (پاک‌سازی و جایگزینی صرفاً همان پرسنل) با پشتیبانی کامل از چند نوبت ورود و خروج در یک روز
               </span>
-              <input 
-                id="group-attendance-excel-upload"
-                type="file"
-                accept=".xlsx,.xls,.csv"
-                disabled={isMonthLocked}
-                onChange={handleUploadGroupAttendanceExcel}
-                className="hidden"
-              />
-            </label>
+            </button>
+            <input
+              ref={excelFileInputRef}
+              id="group-attendance-excel-upload"
+              type="file"
+              accept=".xlsx,.xls,.csv"
+              disabled={isMonthLocked}
+              onChange={handleUploadGroupAttendanceExcel}
+              className="hidden"
+            />
           </div>
 
           {/* Load indicators or summary */}
@@ -7652,7 +8064,179 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
         </div>
       )}
 
-      {/* Group Excel Attendance Import Result & Detailed Error Report Modal */}
+      {/* Excel Attendance Import Mode Selection Modal (Group vs Individual) */}
+      {showExcelImportModeModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm animate-fadeIn" dir="rtl">
+          <div className="bg-slate-900 border border-slate-700/80 rounded-2xl sm:rounded-3xl max-w-xl w-full shadow-2xl text-right overflow-hidden">
+            {/* Header */}
+            <div className="p-4 sm:p-5 border-b border-slate-800 flex items-center justify-between gap-3 bg-slate-950/60">
+              <div className="flex items-center gap-2.5">
+                <div className="p-2 rounded-xl border bg-emerald-500/10 border-emerald-500/30 text-emerald-400">
+                  <FileSpreadsheet className="h-5 w-5" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-black text-white">انتخاب نوع بارگذاری تردد از اکسل (XLSX)</h3>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    دوره فعال: <strong className="text-slate-200">{monthsList.find(m => m.value === selectedMonth)?.label || ''} {toPersianDigits(selectedYear)}</strong>
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowExcelImportModeModal(false)}
+                className="p-1.5 text-slate-400 hover:text-white hover:bg-slate-800 rounded-xl transition-colors cursor-pointer"
+                title="بستن"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {/* Body */}
+            <div className="p-4 sm:p-5 space-y-4 text-xs">
+              <p className="text-[11.5px] text-slate-300 leading-relaxed">
+                لطفاً مشخص کنید که قصد بارگذاری <strong className="text-white">تردد گروهی (کل پرسنل)</strong> را دارید یا <strong className="text-white">تردد فردی (صرفاً یک پرسنل)</strong>:
+              </p>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {/* Group Option */}
+                <button
+                  type="button"
+                  onClick={() => setExcelImportMode('group')}
+                  className={`p-4 rounded-2xl border text-right transition-all cursor-pointer flex flex-col gap-2 ${
+                    excelImportMode === 'group'
+                      ? 'bg-emerald-950/35 border-emerald-500 ring-1 ring-emerald-500/40 shadow-lg shadow-emerald-950/40'
+                      : 'bg-slate-950/60 border-slate-800 hover:border-slate-700'
+                  }`}
+                >
+                  <div className="flex items-center justify-between w-full">
+                    <div className={`p-2 rounded-xl border ${
+                      excelImportMode === 'group'
+                        ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-400'
+                        : 'bg-slate-900 border-slate-800 text-slate-400'
+                    }`}>
+                      <Users className="h-4 w-4" />
+                    </div>
+                    <span className={`w-4 h-4 rounded-full border-2 flex items-center justify-center ${
+                      excelImportMode === 'group' ? 'border-emerald-400 bg-emerald-500' : 'border-slate-600'
+                    }`}>
+                      {excelImportMode === 'group' && <Check className="h-2.5 w-2.5 text-slate-950 stroke-[3]" />}
+                    </span>
+                  </div>
+                  <span className="text-xs font-black text-white">بارگذاری تردد گروهی</span>
+                  <span className="text-[10.5px] text-slate-400 leading-relaxed">
+                    مطابق حالت قبل؛ کل ترددهای قبلی ماه هدف پاک شده و تردد تمامی پرسنل موجود در فایل اکسل جایگزین می‌شوند.
+                  </span>
+                </button>
+
+                {/* Individual Option */}
+                <button
+                  type="button"
+                  onClick={() => setExcelImportMode('individual')}
+                  className={`p-4 rounded-2xl border text-right transition-all cursor-pointer flex flex-col gap-2 ${
+                    excelImportMode === 'individual'
+                      ? 'bg-sky-950/35 border-sky-500 ring-1 ring-sky-500/40 shadow-lg shadow-sky-950/40'
+                      : 'bg-slate-950/60 border-slate-800 hover:border-slate-700'
+                  }`}
+                >
+                  <div className="flex items-center justify-between w-full">
+                    <div className={`p-2 rounded-xl border ${
+                      excelImportMode === 'individual'
+                        ? 'bg-sky-500/15 border-sky-500/30 text-sky-400'
+                        : 'bg-slate-900 border-slate-800 text-slate-400'
+                    }`}>
+                      <UserCheck className="h-4 w-4" />
+                    </div>
+                    <span className={`w-4 h-4 rounded-full border-2 flex items-center justify-center ${
+                      excelImportMode === 'individual' ? 'border-sky-400 bg-sky-500' : 'border-slate-600'
+                    }`}>
+                      {excelImportMode === 'individual' && <Check className="h-2.5 w-2.5 text-slate-950 stroke-[3]" />}
+                    </span>
+                  </div>
+                  <span className="text-xs font-black text-white">بارگذاری تردد فردی</span>
+                  <span className="text-[10.5px] text-slate-400 leading-relaxed">
+                    فقط ترددهای قبلی پرسنل انتخاب‌شده در ماه هدف پاک شده و تردد جدید وی ثبت می‌شود؛ تردد سایر پرسنل دست‌نخورده می‌ماند.
+                  </span>
+                </button>
+              </div>
+
+              {/* Employee Selector when Individual Mode is chosen */}
+              {excelImportMode === 'individual' && (
+                <div className="p-4 rounded-2xl bg-sky-950/20 border border-sky-500/30 space-y-2.5">
+                  <label className="block text-[11px] font-extrabold text-sky-300">
+                    انتخاب پرسنل هدف برای پاک‌سازی و بارگذاری تردد فردی:
+                  </label>
+                  <SearchableSelect
+                    value={individualExcelEmployeeId}
+                    onChange={(val) => setIndividualExcelEmployeeId(val)}
+                    options={personnelOptions}
+                    placeholder="نام یا کد تردد پرسنل را جستجو و انتخاب کنید..."
+                    className="w-full"
+                  />
+                  {individualExcelEmployeeId && (
+                    <p className="text-[10.5px] text-sky-200/90 leading-relaxed flex items-start gap-1.5">
+                      <Info className="h-3.5 w-3.5 text-sky-400 shrink-0 mt-0.5" />
+                      <span>
+                        هنگام بارگذاری فایل، صرفاً ترددهای قبلی همین پرسنل در ماه مربوطه حذف و ترددهای جدید وی جایگزین می‌شوند. فایل می‌تواند هم در قالب اکسل گروهی و هم با ستون‌های «تاریخ، ورود، خروج» باشد.
+                      </span>
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {/* Multi-punch info note */}
+              <div className="p-3 rounded-xl bg-slate-950/70 border border-slate-800 text-[10.5px] text-slate-300 flex items-start gap-2 leading-relaxed">
+                <Sparkles className="h-4 w-4 text-amber-400 shrink-0 mt-0.5" />
+                <span>
+                  <strong className="text-slate-100">پشتیبانی از چند نوبت ورود و خروج در روز:</strong> در هر دو حالت گروهی و فردی، اگر پرسنل در یک روز ۲ یا چند نوبت ورود و خروج داشته باشد (در چند ردیف، چند ستون ورود/خروج یا داخل یک سلول)، تمامی ترددها به‌صورت کامل ثبت شده و هیچ ترددی نادیده گرفته نمی‌شود.
+                </span>
+              </div>
+            </div>
+
+            {/* Footer */}
+            <div className="p-4 border-t border-slate-800 bg-slate-950/50 flex items-center justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={() => setShowExcelImportModeModal(false)}
+                className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl text-xs font-bold transition-all cursor-pointer"
+              >
+                انصراف
+              </button>
+              <button
+                type="button"
+                disabled={excelImportMode === 'individual' && !individualExcelEmployeeId}
+                onClick={() => {
+                  if (excelImportMode === 'individual' && !individualExcelEmployeeId) return;
+                  activeExcelImportConfigRef.current = {
+                    mode: excelImportMode,
+                    employeeId: excelImportMode === 'individual' ? individualExcelEmployeeId : ''
+                  };
+                  setShowExcelImportModeModal(false);
+                  if (excelFileInputRef.current) {
+                    excelFileInputRef.current.value = '';
+                    excelFileInputRef.current.click();
+                  }
+                }}
+                className={`px-5 py-2 rounded-xl text-xs font-black transition-all flex items-center gap-1.5 ${
+                  excelImportMode === 'individual' && !individualExcelEmployeeId
+                    ? 'bg-slate-800 text-slate-500 cursor-not-allowed'
+                    : excelImportMode === 'individual'
+                    ? 'bg-sky-600 hover:bg-sky-500 text-white cursor-pointer shadow-lg shadow-sky-900/30'
+                    : 'bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer shadow-lg shadow-emerald-900/30'
+                }`}
+              >
+                <Upload className="h-3.5 w-3.5" />
+                <span>
+                  {excelImportMode === 'individual'
+                    ? 'انتخاب فایل اکسل تردد فردی'
+                    : 'انتخاب فایل اکسل تردد گروهی'}
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Group / Individual Excel Attendance Import Result & Detailed Error Report Modal */}
       {groupExcelImportReport && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm animate-fadeIn" dir="rtl">
           <div className="bg-slate-900 border border-slate-700/80 rounded-2xl sm:rounded-3xl max-w-3xl w-full max-h-[85vh] flex flex-col shadow-2xl text-right overflow-hidden">
@@ -7674,13 +8258,16 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
                 <div>
                   <h3 className="text-sm font-black text-white">
                     {groupExcelImportReport.fatalError
-                      ? 'خطا در بارگذاری فایل اکسل تردد گروهی'
+                      ? `خطا در بارگذاری فایل اکسل تردد ${groupExcelImportReport.importMode === 'individual' ? 'فردی' : 'گروهی'}`
                       : groupExcelImportReport.invalidTimeErrors.length > 0 || groupExcelImportReport.missingCodeErrors.length > 0
-                      ? 'گزارش بارگذاری تردد گروهی (همراه با خطاهای اعتبارسنجی ساعت)'
-                      : 'بارگذاری تردد گروهی از اکسل با موفقیت انجام شد'}
+                      ? `گزارش بارگذاری تردد ${groupExcelImportReport.importMode === 'individual' ? 'فردی' : 'گروهی'} (همراه با خطاهای اعتبارسنجی ساعت)`
+                      : `بارگذاری تردد ${groupExcelImportReport.importMode === 'individual' ? 'فردی' : 'گروهی'} از اکسل با موفقیت انجام شد`}
                   </h3>
                   <p className="text-[11px] text-slate-400 mt-0.5">
                     دوره: <strong className="text-slate-200">{groupExcelImportReport.targetMonthsLabel}</strong>
+                    {groupExcelImportReport.importMode === 'individual' && groupExcelImportReport.targetEmployeeLabel
+                      ? <> • پرسنل: <strong className="text-sky-300">{groupExcelImportReport.targetEmployeeLabel}</strong></>
+                      : null}
                     {groupExcelImportReport.fileName ? ` • فایل: ${groupExcelImportReport.fileName}` : ''}
                   </p>
                 </div>
@@ -7706,21 +8293,35 @@ ${skippedNoShift > 0 ? `- تعداد ${toPersianDigits(skippedNoShift)} تردد
                   {/* Summary Cards */}
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
                     <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-3 min-w-0">
-                      <span className="text-[10px] text-slate-400 block">ترددهای قبلی ماه پاک‌شده</span>
+                      <span className="text-[10px] text-slate-400 block">
+                        {groupExcelImportReport.importMode === 'individual'
+                          ? 'ترددهای قبلی پاک‌شده این پرسنل'
+                          : 'ترددهای قبلی ماه پاک‌شده'}
+                      </span>
                       <strong className="text-sm sm:text-[15px] font-black text-slate-200 font-mono tabular-nums tracking-tight mt-1 block">
                         {toPersianDigits(groupExcelImportReport.clearedCount)}
                       </strong>
                     </div>
                     <div className="bg-emerald-950/25 border border-emerald-500/30 rounded-xl p-3 min-w-0">
-                      <span className="text-[10px] text-emerald-300 block">روز-تردد معتبر ثبت‌شده</span>
+                      <span className="text-[10px] text-emerald-300 block">روز-تردد ثبت‌شده (کل ساعات)</span>
                       <strong className="text-sm sm:text-[15px] font-black text-emerald-400 font-mono tabular-nums tracking-tight mt-1 block">
                         {toPersianDigits(groupExcelImportReport.importedCount)}
+                        {groupExcelImportReport.totalPunchesCount ? (
+                          <span className="text-[10px] font-bold text-emerald-300/80 mr-1">
+                            ({toPersianDigits(groupExcelImportReport.totalPunchesCount)} تردد)
+                          </span>
+                        ) : null}
                       </strong>
                     </div>
                     <div className="bg-sky-950/25 border border-sky-500/30 rounded-xl p-3 min-w-0">
                       <span className="text-[10px] text-sky-300 block">پرسنل دارای تردد معتبر</span>
                       <strong className="text-sm sm:text-[15px] font-black text-sky-400 font-mono tabular-nums tracking-tight mt-1 block">
                         {toPersianDigits(groupExcelImportReport.validPersonnelCount)} نفر
+                        {(groupExcelImportReport.multiPunchDaysCount || 0) > 0 && (
+                          <span className="text-[10px] font-bold text-sky-300/85 block mt-0.5">
+                            {toPersianDigits(groupExcelImportReport.multiPunchDaysCount || 0)} روز چندنوبته
+                          </span>
+                        )}
                       </strong>
                     </div>
                     <div className={`rounded-xl p-3 border min-w-0 ${
@@ -8442,6 +9043,11 @@ function RecordRow({ rec, matchedEmployee, isUnknownName, weekday, isMonthLocked
             </span>
           ) : rec.times.length === 0 ? (
             <span className="text-slate-500 text-[10px] font-medium bg-slate-900/50 px-2 py-0.5 rounded border border-slate-850">بدون کارکرد</span>
+          ) : rec.times.length > 2 && rec.times.length % 2 === 0 ? (
+            <span className="px-2.5 py-0.5 bg-sky-500/10 text-sky-300 border border-sky-500/25 rounded-full text-[10px] font-extrabold flex items-center gap-1 shadow-sm w-fit select-none">
+              <CheckCircle className="h-3 w-3 text-sky-400" />
+              تردد چندنوبته مرتب ({toPersianDigits(rec.times.length / 2)} نوبت)
+            </span>
           ) : (
             <span className="px-2.5 py-0.5 bg-slate-900 text-slate-300 border border-slate-800 rounded-full text-[10px] font-extrabold flex items-center gap-1 shadow-sm w-fit select-none">
               <Sparkles className="h-3 w-3 text-rose-400" />
