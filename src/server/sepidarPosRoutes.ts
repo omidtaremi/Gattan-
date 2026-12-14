@@ -52,6 +52,7 @@ import {
   listSepidarSyncRuns,
   listSepidarTransferHistory,
   previewSepidarDocumentTransfer,
+  purgeAndResyncSepidarAgentData,
   recomputeMatchesForBranch,
   recordSepidarAgentHeartbeat,
   rejectSepidarStagingRecord,
@@ -736,6 +737,38 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
         res.json({ ok: true, ...result });
       } catch (err: any) {
         res.status(400).json({ ok: false, error: err?.message || 'خطا در حذف عامل ویندوزی سپیدار' });
+      }
+    }
+  );
+
+  // 4c) Purge Sepidar staging data for current branch & trigger fresh re-sync from configured period start (Admin only)
+  app.post(
+    '/api/sepidar/agents/:agentId/purge-and-resync',
+    requirePostgresForSepidar,
+    requireAuth,
+    requireAdmin,
+    requireBranchAccess,
+    requireSepidarUiPermission('connection'),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const body = req.body || {};
+        const branchId = req.branchId || extractBranchId(req) || DEFAULT_BRANCH_ID;
+        const result = await purgeAndResyncSepidarAgentData({
+          agentId: String(req.params.agentId || '').trim(),
+          expectedBranchId: branchId,
+          includeMasterData: Boolean(body.includeMasterData),
+          includeImportedDocuments: Boolean(body.includeImportedDocuments),
+          confirmPurge: body.confirmPurge === true,
+          confirmImportedDocuments: body.confirmImportedDocuments === true,
+          actor: req.authUser!,
+          ipAddress: getClientIp(req),
+        });
+        res.json({ ok: true, ...result });
+      } catch (err: any) {
+        res.status(400).json({
+          ok: false,
+          error: err?.message || 'خطا در پاکسازی و ثبت درخواست دریافت مجدد اطلاعات صندوق سپیدار',
+        });
       }
     }
   );

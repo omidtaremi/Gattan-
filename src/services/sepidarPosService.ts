@@ -232,6 +232,33 @@ export async function deleteSepidarAgentApi(
   });
 }
 
+export async function purgeAndResyncSepidarAgentApi(
+  agentId: string,
+  payload: {
+    includeMasterData: boolean;
+    includeImportedDocuments: boolean;
+    confirmPurge: boolean;
+    confirmImportedDocuments?: boolean;
+  },
+  branchId?: string
+): Promise<{
+  ok: true;
+  agent: SepidarAgentSummary;
+  deletedCounts: {
+    stagingDocuments: number;
+    stagingMasters: number;
+    checkpoints: number;
+    importedDocuments: number;
+    transferHistory: number;
+  };
+}> {
+  return sepidarFetch(`/api/sepidar/agents/${encodeURIComponent(agentId)}/purge-and-resync`, {
+    method: 'POST',
+    body: payload,
+    branchId,
+  });
+}
+
 export async function fetchSepidarStagingRecords(params: {
   branchId?: string;
   entityGroup?: SepidarEntityGroup;

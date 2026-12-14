@@ -36,7 +36,6 @@ import {
 import { downloadTemplateExcel } from '../utils/tableIoUtils';
 import {
   resolveItemCogsProfile,
-  computeIngredientWeightGrams,
   resolveProductSupplyType,
   isPurchasedSupplyType,
   PRODUCT_SUPPLY_TYPE_LABELS,
@@ -956,6 +955,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
   const [editingBomMatId, setEditingBomMatId] = useState<string | null>(null);
   const [editingBomSelectedMatId, setEditingBomSelectedMatId] = useState<string>('');
   const [editingBomQty, setEditingBomQty] = useState<number | ''>('');
+  const [editingBomExcludeWeight, setEditingBomExcludeWeight] = useState(false);
   // On-demand print container mounting (avoids keeping thousands of hidden print DOM nodes mounted on every render)
   const [pendingPrintTarget, setPendingPrintTarget] = useState<'pricing' | 'formulation' | null>(null);
   // Debounce ref for batch numeric inputs so typing does not trigger full COGS recompute on every keystroke
@@ -1500,6 +1500,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
   // Formula Items constructor draft states
   const [draftMaterialId, setDraftMaterialId] = useState('');
   const [draftMaterialQty, setDraftMaterialQty] = useState(0);
+  const [draftMaterialExcludeWeight, setDraftMaterialExcludeWeight] = useState(false);
   const [copySourceProductId, setCopySourceProductId] = useState('');
   const [copyBatchSourceProductId, setCopyBatchSourceProductId] = useState('');
 
@@ -1518,9 +1519,11 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
     setShowCopyBatchDrawer(false);
     setIsEditingWeight(false);
     setTempWeight('');
+    setDraftMaterialExcludeWeight(false);
     setEditingBomMatId(null);
     setEditingBomSelectedMatId('');
     setEditingBomQty('');
+    setEditingBomExcludeWeight(false);
   }, [selectedProductId]);
 
   React.useEffect(() => {
@@ -1565,13 +1568,15 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
   const [batchOutputWeight, setBatchOutputWeight] = useState<number | ''>('');
   const [batchWastagePercent, setBatchWastagePercent] = useState<number | ''>('');
   const [batchTargetWeight, setBatchTargetWeight] = useState<number | ''>('');
-  const [batchIngredients, setBatchIngredients] = useState<{ rawMaterialId: string; quantity: number }[]>([]);
+  const [batchIngredients, setBatchIngredients] = useState<ProductFormulaItem[]>([]);
   const [batchDraftMaterialId, setBatchDraftMaterialId] = useState('');
   const [batchDraftQty, setBatchDraftQty] = useState<number | ''>('');
+  const [batchDraftExcludeWeight, setBatchDraftExcludeWeight] = useState(false);
   const [batchSearchQuery, setBatchSearchQuery] = useState('');
   const [editingBatchMatId, setEditingBatchMatId] = useState<string | null>(null);
   const [editingBatchMatSelectedId, setEditingBatchMatSelectedId] = useState<string>('');
   const [editingBatchMatQty, setEditingBatchMatQty] = useState<number | ''>('');
+  const [editingBatchMatExcludeWeight, setEditingBatchMatExcludeWeight] = useState(false);
   const [batchFeedback, setBatchFeedback] = useState<{ type: 'saved' | 'applied' | 'info'; text: string } | null>(null);
 
   // WIP (Semi-finished) Products definition states
@@ -1861,8 +1866,82 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
     e.target.value = '';
   };
 
+  const getConsumptionUnitWeightMultiplierGrams = React.useCallback((unit?: string): number | null => {
+    const normalized = String(unit || '')
+      .trim()
+      .replace(/ي/g, 'ی')
+      .replace(/ك/g, 'ک')
+      .replace(/[\u200c\s]+/g, ' ')
+      .toLowerCase();
+    if (!normalized || normalized === 'گرم/واحد') return 1;
+    if (normalized.includes('میلی گرم') || normalized === 'mg') return 0.001;
+    if (normalized.includes('کیلو') || normalized === 'kg' || normalized === 'kilogram') return 1000;
+    if (normalized.includes('میلی لیتر') || normalized.includes('سی سی') || normalized === 'ml' || normalized === 'cc') return 1;
+    if (normalized.includes('لیتر') || normalized === 'l' || normalized === 'liter') return 1000;
+    if (normalized.includes('گرم') || normalized === 'g' || normalized === 'gr' || normalized === 'gram') return 1;
+    return null;
+  }, []);
+
+  const isNonWeightConsumptionUnit = React.useCallback((unit?: string): boolean => {
+    return getConsumptionUnitWeightMultiplierGrams(unit) === null;
+  }, [getConsumptionUnitWeightMultiplierGrams]);
+
+  const resolveBatchMaterialProfile = React.useCallback((rawMaterialId: string) => {
+    if (!rawMaterialId) {
+      return { consumptionUnit: 'گرم', factor: 1, standardWastePercent: 0, wasteMultiplier: 1, source: 'legacy_default' as const };
+    }
+    const resolved = resolveMaterialByKey(rawMaterialId);
+    if (resolved.item) {
+      return resolveItemCogsProfile(resolved.item, findMaterialConversion(rawMaterialId, resolved.item));
+    }
+    if (resolved.wip) {
+      const isKg = resolved.wip.unit === 'کیلو';
+      return {
+        consumptionUnit: isKg ? 'گرم' : 'عدد',
+        factor: isKg ? 1000 : 1,
+        standardWastePercent: 0,
+        wasteMultiplier: 1,
+        source: 'legacy_default' as const,
+      };
+    }
+    const matched = findMaterialConversion(rawMaterialId, undefined);
+    return {
+      consumptionUnit: matched?.consumptionUnit || 'گرم',
+      factor: matched ? matched.factor : 1,
+      standardWastePercent: 0,
+      wasteMultiplier: 1,
+      source: matched ? ('manual_conversion' as const) : ('legacy_default' as const),
+    };
+  }, [resolveMaterialByKey, findMaterialConversion]);
+
+  const getBatchWeightContributionGrams = React.useCallback((item: ProductFormulaItem): number => {
+    if (item.excludeFromBatchWeight) return 0;
+    const qty = Number(item.quantity) || 0;
+    if (qty <= 0) return 0;
+    const profile = resolveBatchMaterialProfile(item.rawMaterialId);
+    const unitMult = getConsumptionUnitWeightMultiplierGrams(profile.consumptionUnit);
+    if (unitMult !== null) {
+      return qty * unitMult;
+    }
+    const resolved = resolveMaterialByKey(item.rawMaterialId);
+    if (resolved.wip && typeof resolved.wip.weight === 'number' && resolved.wip.weight > 0) {
+      return qty * resolved.wip.weight;
+    }
+    if (resolved.item && resolved.item.unit === 'کیلویی' && profile.factor > 0) {
+      return qty * (1000 / profile.factor);
+    }
+    return 0;
+  }, [resolveBatchMaterialProfile, getConsumptionUnitWeightMultiplierGrams, resolveMaterialByKey]);
+
+  const formatBatchQtyValue = (val: number): string => {
+    if (!Number.isFinite(val)) return toPersianDigits(0);
+    const abs = Math.abs(val);
+    const rounded = abs > 0 && abs < 1 ? Number(val.toFixed(4)) : Number(val.toFixed(2));
+    return toPersianDigits(rounded);
+  };
+
   const buildNormalizedBatchSpec = (
-    nextIngredients: { rawMaterialId: string; quantity: number }[],
+    nextIngredients: ProductFormulaItem[],
     nextOutputWeight: number | '',
     nextWastagePercent: number | '',
     nextTargetWeight: number | ''
@@ -1872,7 +1951,8 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
       const ent = resolved.item || resolved.wip;
       return {
         rawMaterialId: ent ? getMaterialFormulaKey(ent) : (normalizeAccountingCode(item.rawMaterialId) || item.rawMaterialId),
-        quantity: item.quantity
+        quantity: item.quantity,
+        ...(item.excludeFromBatchWeight ? { excludeFromBatchWeight: true } : {})
       };
     }),
     outputWeight: typeof nextOutputWeight === 'number' && Number.isFinite(nextOutputWeight) && nextOutputWeight > 0 ? nextOutputWeight : undefined,
@@ -1883,7 +1963,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
 
   // Persist batchSpec strictly to the currently selected formula WITHOUT touching active BOM ingredients
   const persistBatchSpecToFormula = (
-    nextIngredients: { rawMaterialId: string; quantity: number }[],
+    nextIngredients: ProductFormulaItem[],
     nextOutputWeight: number | '',
     nextWastagePercent: number | '',
     nextTargetWeight: number | '',
@@ -1941,7 +2021,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
 
   // Debounced auto-save for typing inside numeric batch parameters (keeps input silky-fast)
   const schedulePersistBatchSpec = (
-    nextIngredients: { rawMaterialId: string; quantity: number }[],
+    nextIngredients: ProductFormulaItem[],
     nextOutputWeight: number | '',
     nextWastagePercent: number | '',
     nextTargetWeight: number | ''
@@ -2004,12 +2084,19 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
       setBatchFeedback({ type: 'info', text: 'فرمولاسیون فعال فعلی فاقد ماده اولیه ثبت‌شده است.' });
       return;
     }
-    const mapped = activeFormulaData.ingredients.map(item => {
+    const mapped: ProductFormulaItem[] = activeFormulaData.ingredients.map(item => {
       const resolved = resolveMaterialByKey(item.rawMaterialId);
       const ent = resolved.item || resolved.wip;
+      const resolvedKey = ent ? getMaterialFormulaKey(ent) : item.rawMaterialId;
+      const prof = resolveBatchMaterialProfile(resolvedKey);
+      const excludeWeight =
+        item.excludeFromBatchWeight !== undefined
+          ? Boolean(item.excludeFromBatchWeight)
+          : isNonWeightConsumptionUnit(prof.consumptionUnit);
       return {
-        rawMaterialId: ent ? getMaterialFormulaKey(ent) : item.rawMaterialId,
-        quantity: item.quantity
+        rawMaterialId: resolvedKey,
+        quantity: item.quantity,
+        ...(excludeWeight ? { excludeFromBatchWeight: true } : {})
       };
     });
     setBatchIngredients(mapped);
@@ -2034,10 +2121,15 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
     }
 
     const existingIdx = batchIngredients.findIndex(item => item.rawMaterialId === batchDraftMaterialId);
-    const nextList =
+    const nextItem: ProductFormulaItem = {
+      rawMaterialId: batchDraftMaterialId,
+      quantity: parsedQty,
+      ...(batchDraftExcludeWeight ? { excludeFromBatchWeight: true } : {})
+    };
+    const nextList: ProductFormulaItem[] =
       existingIdx >= 0
-        ? batchIngredients.map((item, idx) => (idx === existingIdx ? { ...item, quantity: parsedQty } : item))
-        : [...batchIngredients, { rawMaterialId: batchDraftMaterialId, quantity: parsedQty }];
+        ? batchIngredients.map((item, idx) => (idx === existingIdx ? nextItem : item))
+        : [...batchIngredients, nextItem];
 
     setBatchIngredients(nextList);
     persistBatchSpecToFormula(
@@ -2050,6 +2142,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
 
     setBatchDraftMaterialId('');
     setBatchDraftQty('');
+    setBatchDraftExcludeWeight(false);
   };
 
   const handleRemoveBatchIngredient = (rawMatId: string) => {
@@ -2059,13 +2152,16 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
     if (editingBatchMatId === rawMatId) {
       setEditingBatchMatId(null);
       setEditingBatchMatQty('');
+      setEditingBatchMatSelectedId('');
+      setEditingBatchMatExcludeWeight(false);
     }
   };
 
-  const handleStartInlineEditBatch = (rawMatId: string, currentQty: number) => {
+  const handleStartInlineEditBatch = (rawMatId: string, currentQty: number, excludeFromBatchWeight?: boolean) => {
     setEditingBatchMatId(rawMatId);
     setEditingBatchMatSelectedId(rawMatId);
     setEditingBatchMatQty(currentQty);
+    setEditingBatchMatExcludeWeight(Boolean(excludeFromBatchWeight));
   };
 
   const handleSaveInlineEditBatch = (originalRawMatId: string) => {
@@ -2087,9 +2183,13 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
       }
     }
 
-    const nextList = batchIngredients.map(item =>
+    const nextList: ProductFormulaItem[] = batchIngredients.map(item =>
       item.rawMaterialId === originalRawMatId
-        ? { rawMaterialId: editingBatchMatSelectedId, quantity: parsedQty }
+        ? {
+            rawMaterialId: editingBatchMatSelectedId,
+            quantity: parsedQty,
+            ...(editingBatchMatExcludeWeight ? { excludeFromBatchWeight: true } : {})
+          }
         : item
     );
     setBatchIngredients(nextList);
@@ -2103,12 +2203,14 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
     setEditingBatchMatId(null);
     setEditingBatchMatQty('');
     setEditingBatchMatSelectedId('');
+    setEditingBatchMatExcludeWeight(false);
   };
 
   const handleCancelInlineEditBatch = () => {
     setEditingBatchMatId(null);
     setEditingBatchMatQty('');
     setEditingBatchMatSelectedId('');
+    setEditingBatchMatExcludeWeight(false);
   };
 
   const handleSaveBatchSpecExplicit = () => {
@@ -2127,6 +2229,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
     setBatchOutputWeight('');
     setBatchWastagePercent('');
     setBatchTargetWeight(selectedProductData?.weight || '');
+    setBatchDraftExcludeWeight(false);
     persistBatchSpecToFormula([], '', '', selectedProductData?.weight || '', 'لیست بچ تولید این فرمول پاکسازی و ذخیره شد.');
   };
 
@@ -2137,7 +2240,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
       return;
     }
 
-    const totalBatchWeight = batchIngredients.reduce((sum, item) => sum + item.quantity, 0);
+    const totalBatchWeight = batchIngredients.reduce((sum, item) => sum + getBatchWeightContributionGrams(item), 0);
     const targetW =
       typeof batchTargetWeight === 'number' && batchTargetWeight > 0
         ? batchTargetWeight
@@ -2150,17 +2253,19 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
         : targetW;
     const wastageP =
       typeof batchWastagePercent === 'number' && batchWastagePercent > 0 ? batchWastagePercent : 0;
+    const scaleFactor = batchOutW > 0 ? targetW / batchOutW : 0;
 
     // Transfer strictly from the converted column — batchSpec remains 100% untouched!
-    const finalIngredients = batchIngredients.map(item => {
-      const ratio = batchOutW > 0 ? item.quantity / batchOutW : 0;
-      const baseQty = ratio * targetW;
-      const quantityWithWastage = baseQty * (1 + wastageP / 100);
+    // Non-weight (cost-only) items scale with targetW / batchOutW and do NOT receive baking/process wastage.
+    const finalIngredients: ProductFormulaItem[] = batchIngredients.map(item => {
+      const baseQty = item.quantity * scaleFactor;
+      const quantityWithWastage = item.excludeFromBatchWeight ? baseQty : baseQty * (1 + wastageP / 100);
       const resolved = resolveMaterialByKey(item.rawMaterialId);
       const ent = resolved.item || resolved.wip;
       return {
         rawMaterialId: ent ? getMaterialFormulaKey(ent) : (normalizeAccountingCode(item.rawMaterialId) || item.rawMaterialId),
-        quantity: Number(quantityWithWastage.toFixed(4))
+        quantity: Number(quantityWithWastage.toFixed(4)),
+        ...(item.excludeFromBatchWeight ? { excludeFromBatchWeight: true } : {})
       };
     });
 
@@ -2203,7 +2308,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
 
     setBatchFeedback({
       type: 'applied',
-      text: `ستون تبدیل‌شده (${toPersianDigits(targetW)} گرم هدف با افت ${toPersianDigits(wastageP)}٪) با موفقیت به فرمولاسیون فعال منتقل شد و فرمول بچ تولید بدون تغییر حفظ گردید.`
+      text: `ستون تبدیل‌شده (${toPersianDigits(targetW)} گرم هدف با افت ${toPersianDigits(wastageP)}٪ روی اقلام وزنی) با موفقیت به فرمولاسیون فعال منتقل شد و فرمول بچ تولید بدون تغییر حفظ گردید.`
     });
   };
 
@@ -2362,12 +2467,13 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
   React.useEffect(() => {
     const savedBatch = activeFormulaData?.batchSpec;
     if (savedBatch) {
-      const mapped = (savedBatch.ingredients || []).map(item => {
+      const mapped: ProductFormulaItem[] = (savedBatch.ingredients || []).map(item => {
         const resolved = resolveMaterialByKey(item.rawMaterialId);
         const ent = resolved.item || resolved.wip;
         return {
           rawMaterialId: ent ? getMaterialFormulaKey(ent) : item.rawMaterialId,
-          quantity: item.quantity
+          quantity: item.quantity,
+          ...(item.excludeFromBatchWeight ? { excludeFromBatchWeight: true } : {})
         };
       });
       setBatchIngredients(mapped);
@@ -2388,12 +2494,16 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
     }
     setBatchDraftQty('');
     setBatchDraftMaterialId('');
+    setBatchDraftExcludeWeight(false);
     setBatchSearchQuery('');
     setEditingBatchMatId(null);
     setEditingBatchMatSelectedId('');
+    setEditingBatchMatExcludeWeight(false);
     setEditingBomMatId(null);
     setEditingBomSelectedMatId('');
     setEditingBomQty('');
+    setEditingBomExcludeWeight(false);
+    setDraftMaterialExcludeWeight(false);
     setBatchFeedback(null);
   }, [activeFormulaData?.id, selectedProductId]);
 
@@ -2478,32 +2588,8 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
   const activeConversionFactor = activeDraftProfile.factor;
 
   const activeBatchDraftProfile = useMemo(() => {
-    if (!batchDraftMaterialId) {
-      return { consumptionUnit: 'گرم', factor: 1, standardWastePercent: 0, wasteMultiplier: 1, source: 'legacy_default' as const };
-    }
-    const resolved = resolveMaterialByKey(batchDraftMaterialId);
-    if (resolved.item) {
-      return resolveItemCogsProfile(resolved.item, findMaterialConversion(batchDraftMaterialId, resolved.item));
-    }
-    if (resolved.wip) {
-      const isKg = resolved.wip.unit === 'کیلو';
-      return {
-        consumptionUnit: isKg ? 'گرم' : 'عدد',
-        factor: isKg ? 1000 : 1,
-        standardWastePercent: 0,
-        wasteMultiplier: 1,
-        source: 'legacy_default' as const,
-      };
-    }
-    const matched = findMaterialConversion(batchDraftMaterialId, undefined);
-    return {
-      consumptionUnit: matched?.consumptionUnit || 'گرم',
-      factor: matched ? matched.factor : 1,
-      standardWastePercent: 0,
-      wasteMultiplier: 1,
-      source: matched ? ('manual_conversion' as const) : ('legacy_default' as const),
-    };
-  }, [batchDraftMaterialId, resolveMaterialByKey, findMaterialConversion]);
+    return resolveBatchMaterialProfile(batchDraftMaterialId);
+  }, [batchDraftMaterialId, resolveBatchMaterialProfile]);
 
   const categoryFilteredProducts = useMemo(() => {
     if (formulaCategoryFilter === 'all') return products;
@@ -3996,7 +4082,8 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
 
     const newIngredientItem: ProductFormulaItem = {
       rawMaterialId: matKey,
-      quantity: draftMaterialQty
+      quantity: draftMaterialQty,
+      ...(draftMaterialExcludeWeight ? { excludeFromBatchWeight: true } : {})
     };
 
     if (matchedRecipeObj) {
@@ -4029,19 +4116,27 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
     // Reset rows
     setDraftMaterialId('');
     setDraftMaterialQty(0);
+    setDraftMaterialExcludeWeight(false);
     setEditingMaterialId(null);
   };
 
-  const handleStartInlineEditBom = (rawMatId: string, canonicalMatKey: string, currentQty: number) => {
+  const handleStartInlineEditBom = (
+    rawMatId: string,
+    canonicalMatKey: string,
+    currentQty: number,
+    excludeFromBatchWeight?: boolean
+  ) => {
     setEditingBomMatId(rawMatId);
     setEditingBomSelectedMatId(canonicalMatKey || rawMatId);
     setEditingBomQty(currentQty);
+    setEditingBomExcludeWeight(Boolean(excludeFromBatchWeight));
   };
 
   const handleCancelInlineEditBom = () => {
     setEditingBomMatId(null);
     setEditingBomSelectedMatId('');
     setEditingBomQty('');
+    setEditingBomExcludeWeight(false);
   };
 
   const handleSaveInlineEditBom = (originalRawMatId: string) => {
@@ -4080,9 +4175,13 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
       }
     }
 
-    const updatedIngredients = activeFormulaData.ingredients.map(x =>
+    const updatedIngredients: ProductFormulaItem[] = activeFormulaData.ingredients.map(x =>
       x.rawMaterialId === originalRawMatId
-        ? { rawMaterialId: nextMatKey, quantity: parsedQty }
+        ? {
+            rawMaterialId: nextMatKey,
+            quantity: parsedQty,
+            ...(editingBomExcludeWeight ? { excludeFromBatchWeight: true } : {})
+          }
         : x
     );
 
@@ -4234,13 +4333,14 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
       batchIngredients.length > 0 ||
       Boolean(activeFormulaData?.batchSpec?.ingredients && activeFormulaData.batchSpec.ingredients.length > 0);
 
-    const duplicatedBatchIngredients = sourceBatchSpec.ingredients
+    const duplicatedBatchIngredients: ProductFormulaItem[] = sourceBatchSpec.ingredients
       .map(ing => {
         const resolved = resolveMaterialByKey(ing.rawMaterialId);
         const ent = resolved.item || resolved.wip;
         return {
           rawMaterialId: ent ? getMaterialFormulaKey(ent) : ing.rawMaterialId,
           quantity: Number(ing.quantity) || 0,
+          ...(ing.excludeFromBatchWeight ? { excludeFromBatchWeight: true } : {}),
         };
       })
       .filter(ing => ing.rawMaterialId && ing.quantity > 0);
@@ -6109,19 +6209,10 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                         statusText = `حاشیه پایین (${toPersianDigits(marginPct.toFixed(0))}٪)`;
                       }
 
-                      const bomTotalWeight = (activeFormulaData?.ingredients || []).reduce((sum, ing) => {
-                        const resolved = resolveMaterialByKey(ing.rawMaterialId);
-                        const item = resolved.item || resolved.wip;
-                        if (!item) return sum;
-                        if (resolved.wip) {
-                          return sum + (resolved.wip.unit === 'کیلو' ? ing.quantity : 0);
-                        }
-                        if (resolved.item) {
-                          const profile = resolveItemCogsProfile(resolved.item, findMaterialConversion(ing.rawMaterialId, resolved.item));
-                          return sum + computeIngredientWeightGrams(ing.quantity, profile.consumptionUnit);
-                        }
-                        return sum;
-                      }, 0);
+                      const bomTotalWeight = (activeFormulaData?.ingredients || []).reduce(
+                        (sum, ing) => sum + getBatchWeightContributionGrams(ing),
+                        0
+                      );
 
                       return (
                         <div className="space-y-3">
@@ -6367,7 +6458,11 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                       }
 
                       // Batch math helpers (strictly aligned with handleApplyBatchToFormula)
-                      const totalBatchWeight = batchIngredients.reduce((sum, item) => sum + item.quantity, 0);
+                      const totalBatchWeight = batchIngredients.reduce(
+                        (sum, item) => sum + getBatchWeightContributionGrams(item),
+                        0
+                      );
+                      const nonWeightBatchItemsCount = batchIngredients.filter(item => item.excludeFromBatchWeight).length;
                       const effectiveTargetW =
                         typeof batchTargetWeight === 'number' && batchTargetWeight > 0
                           ? batchTargetWeight
@@ -6381,6 +6476,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                           : effectiveTargetW;
                       const effectiveWastageP =
                         typeof batchWastagePercent === 'number' && batchWastagePercent > 0 ? batchWastagePercent : 0;
+                      const batchScaleFactor = effectiveBatchBaseW > 0 ? effectiveTargetW / effectiveBatchBaseW : 0;
 
                       const filteredBatchIngredients = batchIngredients.filter(item => {
                         if (!batchSearchQuery) return true;
@@ -6763,7 +6859,23 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                                         id="recipe-raw-select-premium"
                                         variant="dark"
                                         value={draftMaterialId}
-                                        onChange={(val) => setDraftMaterialId(val)}
+                                        onChange={(val) => {
+                                          setDraftMaterialId(val);
+                                          if (!val) {
+                                            setDraftMaterialExcludeWeight(false);
+                                            return;
+                                          }
+                                          const normVal = normalizeAccountingCode(val);
+                                          const existing = activeFormulaData?.ingredients.find(
+                                            x => x.rawMaterialId === val || (normVal && normalizeAccountingCode(x.rawMaterialId) === normVal)
+                                          );
+                                          if (existing && existing.excludeFromBatchWeight !== undefined) {
+                                            setDraftMaterialExcludeWeight(Boolean(existing.excludeFromBatchWeight));
+                                          } else {
+                                            const prof = resolveBatchMaterialProfile(val);
+                                            setDraftMaterialExcludeWeight(isNonWeightConsumptionUnit(prof.consumptionUnit));
+                                          }
+                                        }}
                                         options={selectableMaterials}
                                         placeholder="-- کالا یا ماده مصرفی را انتخاب کنید --"
                                         searchPlaceholder="جستجو بر اساس نام، کد کالا یا کد حسابداری..."
@@ -6777,6 +6889,8 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                                           <span>کد: <strong className="text-slate-200">{toPersianDigits(selectedDraftMaterial.code || '-')}</strong></span>
                                           <span className="text-slate-700">|</span>
                                           <span>واحد اصلی: <strong className="text-slate-200 font-sans">{selectedDraftMaterial.unit}</strong></span>
+                                          <span className="text-slate-700">|</span>
+                                          <span>واحد مصرف: <strong className="text-cyan-300 font-sans">{activeDraftProfile.consumptionUnit}</strong></span>
                                           <span className="text-slate-700">|</span>
                                           <span>نرخ خرید: <strong className="text-emerald-400">{formatWithCommas(Math.round(selectedDraftMaterial.price))} ریال</strong></span>
                                           <span className="text-slate-700">|</span>
@@ -6827,23 +6941,65 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                                     )}
                                   </div>
 
+                                  {/* Cost-only / Non-weight BOM Toggle */}
+                                  <label
+                                    htmlFor="bom-exclude-weight-checkbox"
+                                    className={`flex items-start gap-2.5 px-3 py-2.5 rounded-xl border transition-colors cursor-pointer select-none ${
+                                      draftMaterialExcludeWeight
+                                        ? 'bg-amber-950/25 border-amber-500/40 text-amber-200'
+                                        : 'bg-slate-900/70 border-slate-800 text-slate-300 hover:border-slate-700'
+                                    }`}
+                                  >
+                                    <input
+                                      id="bom-exclude-weight-checkbox"
+                                      type="checkbox"
+                                      checked={draftMaterialExcludeWeight}
+                                      onChange={(e) => setDraftMaterialExcludeWeight(e.target.checked)}
+                                      className="mt-0.5 h-4 w-4 rounded border-slate-600 bg-slate-950 text-amber-500 focus:ring-amber-500/30 cursor-pointer shrink-0"
+                                    />
+                                    <div className="flex-1 text-right">
+                                      <div className="flex flex-wrap items-center gap-2 text-[11px] font-bold">
+                                        <span>عدم تأثیر وزنی در وزن فرمول (صرفاً ریالی)</span>
+                                        {selectedDraftMaterial &&
+                                          draftMaterialExcludeWeight &&
+                                          isNonWeightConsumptionUnit(activeDraftProfile.consumptionUnit) && (
+                                            <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-amber-300 text-[9.5px] font-bold">
+                                              تشخیص خودکار برای واحد «{activeDraftProfile.consumptionUnit}»
+                                            </span>
+                                          )}
+                                      </div>
+                                      <p className="text-[10px] text-slate-400 mt-0.5 leading-relaxed">
+                                        اقلامی مانند لیبل، برچسب یا بسته‌بندی در سرجمع وزن فرمول محصول لحاظ نمی‌شوند و صرفاً بهای ریالی آن‌ها به قیمت تمام‌شده اضافه می‌گردد.
+                                      </p>
+                                    </div>
+                                  </label>
+
                                   <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
                                     <div className="sm:col-span-7 lg:col-span-8">
                                       <label htmlFor="recipe-consumption-qty-premium" className="text-[11px] font-bold text-slate-300 block mb-1.5">
-                                        مقدار مصرف ({selectedDraftMaterial ? activeDraftProfile.consumptionUnit : 'گرم / واحد'})
+                                        مقدار مصرف ({selectedDraftMaterial ? activeDraftProfile.consumptionUnit : 'واحد مصرف کالا'})
                                       </label>
-                                      <input
-                                        id="recipe-consumption-qty-premium"
-                                        type="number"
-                                        step="any"
-                                        onFocus={handleFocus}
-                                        className="w-full px-3 py-2.5 border border-slate-800 rounded-xl text-xs font-mono bg-slate-900 text-white outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 h-10"
-                                        placeholder="مقدار مصرف به واحد کالیبره"
-                                        value={draftMaterialQty || ''}
-                                        onChange={(e) => setDraftMaterialQty(parseNumber(e.target.value))}
-                                        min={0.0001}
-                                        required
-                                      />
+                                      <div className="relative">
+                                        <input
+                                          id="recipe-consumption-qty-premium"
+                                          type="number"
+                                          step="any"
+                                          onFocus={handleFocus}
+                                          className="w-full px-3 pl-16 py-2.5 border border-slate-800 rounded-xl text-xs font-mono bg-slate-900 text-white outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 h-10"
+                                          placeholder={
+                                            selectedDraftMaterial
+                                              ? `مقدار مصرف بر حسب ${activeDraftProfile.consumptionUnit}`
+                                              : 'مقدار مصرف به واحد کالیبره کالا'
+                                          }
+                                          value={draftMaterialQty || ''}
+                                          onChange={(e) => setDraftMaterialQty(parseNumber(e.target.value))}
+                                          min={0.0001}
+                                          required
+                                        />
+                                        <span className="absolute left-3 top-1/2 -translate-y-1/2 text-[10px] font-bold text-cyan-400 pointer-events-none">
+                                          {selectedDraftMaterial ? activeDraftProfile.consumptionUnit : 'واحد'}
+                                        </span>
+                                      </div>
                                     </div>
 
                                     <div className="sm:col-span-5 lg:col-span-4">
@@ -6862,6 +7018,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                                               setEditingMaterialId(null);
                                               setDraftMaterialId('');
                                               setDraftMaterialQty(0);
+                                              setDraftMaterialExcludeWeight(false);
                                             }}
                                             className="px-3 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl text-xs font-bold transition-all cursor-pointer h-10"
                                           >
@@ -6930,7 +7087,14 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                                                     <div className="flex items-center justify-center gap-1">
                                                       <button
                                                         type="button"
-                                                        onClick={() => handleStartInlineEditBom(ing.rawMaterialId, '', ing.quantity)}
+                                                        onClick={() =>
+                                                          handleStartInlineEditBom(
+                                                            ing.rawMaterialId,
+                                                            '',
+                                                            ing.quantity,
+                                                            ing.excludeFromBatchWeight
+                                                          )
+                                                        }
                                                         className="p-1.5 bg-slate-800 hover:bg-slate-700 text-amber-400 rounded-lg transition-colors cursor-pointer"
                                                         title="جایگزینی و ویرایش ردیف"
                                                       >
@@ -6978,21 +7142,43 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                                             const cost = displayQty * unitPrice;
                                             const canonicalMatKey = item ? getMaterialFormulaKey(item) : ing.rawMaterialId;
 
+                                            const isExcludedFromWeight = Boolean(ing.excludeFromBatchWeight);
+
                                             return (
-                                              <tr key={`${ing.rawMaterialId}-${index}`} className="hover:bg-slate-800/50 transition-colors">
+                                              <tr
+                                                key={`${ing.rawMaterialId}-${index}`}
+                                                className={`hover:bg-slate-800/50 transition-colors ${isExcludedFromWeight ? 'bg-amber-950/10' : ''}`}
+                                              >
                                                 <td className="px-3.5 py-2.5">
                                                   {isRowEditing ? (
-                                                    <div className="min-w-[220px] text-right" style={{ direction: 'rtl' }}>
+                                                    <div className="min-w-[220px] text-right space-y-2" dir="rtl">
                                                       <SearchableSelect
                                                         id={`bom-edit-mat-select-${ing.rawMaterialId}`}
                                                         variant="dark"
                                                         usePortal
                                                         value={editingBomSelectedMatId}
-                                                        onChange={(val) => setEditingBomSelectedMatId(val)}
+                                                        onChange={(val) => {
+                                                          setEditingBomSelectedMatId(val);
+                                                          if (val) {
+                                                            const prof = resolveBatchMaterialProfile(val);
+                                                            setEditingBomExcludeWeight(
+                                                              isNonWeightConsumptionUnit(prof.consumptionUnit)
+                                                            );
+                                                          }
+                                                        }}
                                                         options={selectableMaterials}
                                                         placeholder="-- انتخاب ماده مصرفی --"
                                                         searchPlaceholder="جستجو بر اساس نام یا کد..."
                                                       />
+                                                      <label className="flex items-center gap-1.5 text-[10px] font-bold text-amber-300 cursor-pointer select-none">
+                                                        <input
+                                                          type="checkbox"
+                                                          checked={editingBomExcludeWeight}
+                                                          onChange={(e) => setEditingBomExcludeWeight(e.target.checked)}
+                                                          className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-950 text-amber-500 cursor-pointer"
+                                                        />
+                                                        <span>عدم تأثیر وزنی در وزن فرمول (صرفاً ریالی)</span>
+                                                      </label>
                                                     </div>
                                                   ) : item ? (
                                                     <>
@@ -7001,6 +7187,11 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                                                         {isWipItem && (
                                                           <span className="bg-indigo-500/15 text-indigo-300 border border-indigo-500/30 text-[8.5px] px-1.5 py-0.5 rounded font-bold">
                                                             نیمه‌ساخته
+                                                          </span>
+                                                        )}
+                                                        {isExcludedFromWeight && (
+                                                          <span className="bg-amber-500/15 text-amber-300 border border-amber-500/35 text-[8.5px] px-1.5 py-0.5 rounded font-bold">
+                                                            صرفاً ریالی (بدون اثر وزنی)
                                                           </span>
                                                         )}
                                                         {standardWastePercent > 0 && (
@@ -7023,7 +7214,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                                                 <td className="px-3 py-2.5 text-center font-mono font-black text-rose-400 whitespace-nowrap">
                                                   {isRowEditing ? (
                                                     <div className="flex items-center justify-center gap-1.5" dir="ltr">
-                                                      <span className="text-[10px] text-slate-400 font-sans">{consumptionUnit}</span>
+                                                      <span className="text-[10px] text-cyan-400 font-sans font-bold">{consumptionUnit}</span>
                                                       <input
                                                         type="number"
                                                         step="any"
@@ -7045,7 +7236,8 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                                                     </div>
                                                   ) : (
                                                     <>
-                                                      {toPersianDigits(ing.quantity)} {consumptionUnit}
+                                                      {formatBatchQtyValue(ing.quantity)}{' '}
+                                                      <span className="font-sans text-[10.5px] font-bold">{consumptionUnit}</span>
                                                     </>
                                                   )}
                                                 </td>
@@ -7081,7 +7273,14 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                                                     <div className="flex items-center justify-center gap-1">
                                                       <button
                                                         type="button"
-                                                        onClick={() => handleStartInlineEditBom(ing.rawMaterialId, canonicalMatKey, ing.quantity)}
+                                                        onClick={() =>
+                                                          handleStartInlineEditBom(
+                                                            ing.rawMaterialId,
+                                                            canonicalMatKey,
+                                                            ing.quantity,
+                                                            ing.excludeFromBatchWeight
+                                                          )
+                                                        }
                                                         className="p-1.5 bg-slate-800 hover:bg-slate-700 text-amber-400 rounded-lg transition-colors cursor-pointer"
                                                         title="ویرایش کالا و مقدار مصرف در همین ردیف"
                                                       >
@@ -7104,19 +7303,13 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
 
                                           {/* BOM Summary Total Row */}
                                           {(() => {
-                                            const totalWeight = activeFormulaData.ingredients.reduce((sum, ing) => {
-                                              const resolved = resolveMaterialByKey(ing.rawMaterialId);
-                                              const item = resolved.item || resolved.wip;
-                                              if (!item) return sum;
-                                              if (resolved.isWip && resolved.wip) {
-                                                return sum + (resolved.wip.unit === 'کیلو' ? ing.quantity : 0);
-                                              }
-                                              if (resolved.item) {
-                                                const profile = resolveItemCogsProfile(resolved.item, findMaterialConversion(ing.rawMaterialId, resolved.item));
-                                                return sum + computeIngredientWeightGrams(ing.quantity, profile.consumptionUnit);
-                                              }
-                                              return sum;
-                                            }, 0);
+                                            const totalWeight = activeFormulaData.ingredients.reduce(
+                                              (sum, ing) => sum + getBatchWeightContributionGrams(ing),
+                                              0
+                                            );
+                                            const nonWeightBomCount = activeFormulaData.ingredients.filter(
+                                              ing => ing.excludeFromBatchWeight
+                                            ).length;
 
                                             const totalCost = activeFormulaData.ingredients.reduce((sum, ing) => {
                                               const resolved = resolveMaterialByKey(ing.rawMaterialId);
@@ -7140,7 +7333,16 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
 
                                             return (
                                               <tr className="bg-slate-950/90 font-black border-t border-slate-800">
-                                                <td className="px-3.5 py-3 text-slate-200 text-xs">سرجمع فرمول فعال (BOM)</td>
+                                                <td className="px-3.5 py-3 text-slate-200 text-xs">
+                                                  <div className="flex flex-wrap items-center gap-2">
+                                                    <span>سرجمع فرمول فعال (BOM)</span>
+                                                    {nonWeightBomCount > 0 && (
+                                                      <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-amber-300 text-[9.5px] font-bold">
+                                                        + {toPersianDigits(nonWeightBomCount)} قلم صرفاً ریالی
+                                                      </span>
+                                                    )}
+                                                  </div>
+                                                </td>
                                                 <td className="px-3 py-3 text-center">
                                                   {totalWeight > 0 ? (
                                                     <span className="bg-rose-500/15 text-rose-300 border border-rose-500/30 px-2.5 py-1 rounded-lg font-mono text-xs inline-block">
@@ -7346,8 +7548,8 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                                     </div>
                                     <p className="text-[9.5px] text-slate-500 mt-1.5 leading-relaxed">
                                       {isAutoOutputWeight
-                                        ? `مبنای خودکار: مجموع وزن مواد بچ (${toPersianDigits(totalBatchWeight)} گرم)`
-                                        : 'مبنای خروجی دستی برای محاسبه سهم هر ماده'}
+                                        ? `مبنای خودکار: مجموع وزن مؤثر بچ (${toPersianDigits(Number(totalBatchWeight.toFixed(2)))} گرم)`
+                                        : 'مبنای خروجی دستی برای محاسبه سهم وزنی و تبدیل'}
                                     </p>
                                   </div>
 
@@ -7373,7 +7575,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                                       <span className="absolute left-3 top-1/2 -translate-y-1/2 text-[10px] font-bold text-slate-500">درصد</span>
                                     </div>
                                     <p className="text-[9.5px] text-slate-500 mt-1.5 leading-relaxed">
-                                      فقط روی ستون نهایی تبدیل‌شده اعمال می‌شود
+                                      فقط روی اقلام وزنی در ستون نهایی تبدیل‌شده اعمال می‌شود
                                     </p>
                                   </div>
 
@@ -7427,7 +7629,20 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                                         id="batch-material-select"
                                         variant="dark"
                                         value={batchDraftMaterialId}
-                                        onChange={(val) => setBatchDraftMaterialId(val)}
+                                        onChange={(val) => {
+                                          setBatchDraftMaterialId(val);
+                                          if (!val) {
+                                            setBatchDraftExcludeWeight(false);
+                                            return;
+                                          }
+                                          const existing = batchIngredients.find(item => item.rawMaterialId === val);
+                                          if (existing) {
+                                            setBatchDraftExcludeWeight(Boolean(existing.excludeFromBatchWeight));
+                                          } else {
+                                            const prof = resolveBatchMaterialProfile(val);
+                                            setBatchDraftExcludeWeight(isNonWeightConsumptionUnit(prof.consumptionUnit));
+                                          }
+                                        }}
                                         options={selectableMaterials}
                                         placeholder="-- کالا یا ماده مصرفی را انتخاب کنید --"
                                         searchPlaceholder="جستجو بر اساس نام، کد کالا یا کد حسابداری..."
@@ -7442,6 +7657,8 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                                           <span>کد: <strong className="text-slate-200">{toPersianDigits(selectedBatchDraftMaterial.code || '-')}</strong></span>
                                           <span className="text-slate-700">|</span>
                                           <span>واحد اصلی: <strong className="text-slate-200 font-sans">{selectedBatchDraftMaterial.unit}</strong></span>
+                                          <span className="text-slate-700">|</span>
+                                          <span>واحد مصرف: <strong className="text-cyan-300 font-sans">{activeBatchDraftProfile.consumptionUnit}</strong></span>
                                           <span className="text-slate-700">|</span>
                                           <span>نرخ خرید: <strong className="text-emerald-400">{formatWithCommas(Math.round(selectedBatchDraftMaterial.price))} ریال</strong></span>
                                           <span className="text-slate-700">|</span>
@@ -7492,26 +7709,68 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                                     )}
                                   </div>
 
+                                  {/* Cost-only / Non-weight Batch Toggle */}
+                                  <label
+                                    htmlFor="batch-exclude-weight-checkbox"
+                                    className={`flex items-start gap-2.5 px-3 py-2.5 rounded-xl border transition-colors cursor-pointer select-none ${
+                                      batchDraftExcludeWeight
+                                        ? 'bg-amber-950/25 border-amber-500/40 text-amber-200'
+                                        : 'bg-slate-900/70 border-slate-800 text-slate-300 hover:border-slate-700'
+                                    }`}
+                                  >
+                                    <input
+                                      id="batch-exclude-weight-checkbox"
+                                      type="checkbox"
+                                      checked={batchDraftExcludeWeight}
+                                      onChange={(e) => setBatchDraftExcludeWeight(e.target.checked)}
+                                      className="mt-0.5 h-4 w-4 rounded border-slate-600 bg-slate-950 text-amber-500 focus:ring-amber-500/30 cursor-pointer shrink-0"
+                                    />
+                                    <div className="flex-1 text-right">
+                                      <div className="flex flex-wrap items-center gap-2 text-[11px] font-bold">
+                                        <span>عدم تأثیر وزنی در وزن بچ تولید (صرفاً ریالی)</span>
+                                        {selectedBatchDraftMaterial &&
+                                          batchDraftExcludeWeight &&
+                                          isNonWeightConsumptionUnit(activeBatchDraftProfile.consumptionUnit) && (
+                                            <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-amber-300 text-[9.5px] font-bold">
+                                              تشخیص خودکار برای واحد «{activeBatchDraftProfile.consumptionUnit}»
+                                            </span>
+                                          )}
+                                      </div>
+                                      <p className="text-[10px] text-slate-400 mt-0.5 leading-relaxed">
+                                        اقلامی مانند لیبل، برچسب یا بسته‌بندی در جمع وزن بچ و درصد افت پخت لحاظ نمی‌شوند، اما متناسب با نسبت وزن هدف به وزن بچ در بهای تمام‌شده ریالی محاسبه می‌گردند.
+                                      </p>
+                                    </div>
+                                  </label>
+
                                   <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
                                     <div className="sm:col-span-8 lg:col-span-9 text-right">
                                       <label htmlFor="batch-material-qty-input" className="text-[11px] font-bold text-slate-300 block mb-1.5">
-                                        مقدار مصرف واقعی در این بچ ({selectedBatchDraftMaterial ? activeBatchDraftProfile.consumptionUnit : 'گرم'})
+                                        مقدار مصرف واقعی در این بچ ({selectedBatchDraftMaterial ? activeBatchDraftProfile.consumptionUnit : 'واحد مصرف کالا'})
                                       </label>
-                                      <input
-                                        id="batch-material-qty-input"
-                                        type="number"
-                                        step="any"
-                                        className="w-full px-3 border border-slate-800 rounded-xl text-xs font-mono bg-slate-900 text-white outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 h-10"
-                                        placeholder="وزن گرم مصرفی واقعی در بچ"
-                                        value={batchDraftQty}
-                                        onChange={(e) => setBatchDraftQty(e.target.value === '' ? '' : Math.abs(parseFloat(e.target.value)))}
-                                        onKeyDown={(e) => {
-                                          if (e.key === 'Enter') {
-                                            e.preventDefault();
-                                            handleAddBatchIngredient();
+                                      <div className="relative">
+                                        <input
+                                          id="batch-material-qty-input"
+                                          type="number"
+                                          step="any"
+                                          className="w-full px-3 pl-16 border border-slate-800 rounded-xl text-xs font-mono bg-slate-900 text-white outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 h-10"
+                                          placeholder={
+                                            selectedBatchDraftMaterial
+                                              ? `مقدار مصرف واقعی در بچ بر حسب ${activeBatchDraftProfile.consumptionUnit}`
+                                              : 'مقدار مصرف واقعی در بچ بر حسب واحد مصرف کالا'
                                           }
-                                        }}
-                                      />
+                                          value={batchDraftQty}
+                                          onChange={(e) => setBatchDraftQty(e.target.value === '' ? '' : Math.abs(parseFloat(e.target.value)))}
+                                          onKeyDown={(e) => {
+                                            if (e.key === 'Enter') {
+                                              e.preventDefault();
+                                              handleAddBatchIngredient();
+                                            }
+                                          }}
+                                        />
+                                        <span className="absolute left-3 top-1/2 -translate-y-1/2 text-[10px] font-bold text-cyan-400 pointer-events-none">
+                                          {selectedBatchDraftMaterial ? activeBatchDraftProfile.consumptionUnit : 'واحد'}
+                                        </span>
+                                      </div>
                                     </div>
 
                                     <div className="sm:col-span-4 lg:col-span-3">
@@ -7590,8 +7849,8 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                                             </tr>
                                             <tr className="bg-slate-950/70 text-slate-400 border-b border-slate-800 text-[10.5px]">
                                               <th className="px-3.5 py-2.5 font-bold">نام ماده اولیه / نیمه‌ساخته</th>
-                                              <th className="px-3 py-2.5 text-center font-bold">مصرف بچ تولید (گرم)</th>
-                                              <th className="px-3 py-2.5 text-center font-bold border-l border-slate-800">سهم (%)</th>
+                                              <th className="px-3 py-2.5 text-center font-bold">مصرف بچ تولید (واحد مصرف)</th>
+                                              <th className="px-3 py-2.5 text-center font-bold border-l border-slate-800">سهم وزنی (%)</th>
                                               <th className="px-3 py-2.5 text-center font-bold text-slate-300 bg-emerald-950/10">تبدیل بدون افت</th>
                                               <th className="px-3 py-2.5 text-center font-black text-emerald-300 bg-emerald-950/25 border-l border-slate-800">
                                                 نهایی با افت ({toPersianDigits(effectiveWastageP)}٪) • مبنای انتقال
@@ -7603,25 +7862,57 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                                             {filteredBatchIngredients.map((item, idx) => {
                                               const res = resolveMaterialByKey(item.rawMaterialId);
                                               const rawMat = res.item || res.wip;
-                                              const ratioFraction = effectiveBatchBaseW > 0 ? item.quantity / effectiveBatchBaseW : 0;
-                                              const ratioPercent = ratioFraction * 100;
-                                              const convertedBase = ratioFraction * effectiveTargetW;
-                                              const convertedFinal = convertedBase * (1 + effectiveWastageP / 100);
+                                              const rowProfile = resolveBatchMaterialProfile(item.rawMaterialId);
+                                              const rowUnit = rowProfile.consumptionUnit || 'گرم';
+                                              const isExcludedFromWeight = Boolean(item.excludeFromBatchWeight);
+                                              const itemWeightGrams = getBatchWeightContributionGrams(item);
+                                              const ratioPercent =
+                                                !isExcludedFromWeight && effectiveBatchBaseW > 0
+                                                  ? (itemWeightGrams / effectiveBatchBaseW) * 100
+                                                  : 0;
+                                              const convertedBase = item.quantity * batchScaleFactor;
+                                              const convertedFinal = isExcludedFromWeight
+                                                ? convertedBase
+                                                : convertedBase * (1 + effectiveWastageP / 100);
+                                              const inlineEditUnit =
+                                                editingBatchMatId === item.rawMaterialId
+                                                  ? resolveBatchMaterialProfile(editingBatchMatSelectedId || item.rawMaterialId).consumptionUnit || 'گرم'
+                                                  : rowUnit;
 
                                               return (
-                                                <tr key={`${item.rawMaterialId}-${idx}`} className="hover:bg-slate-800/50 transition-colors">
+                                                <tr
+                                                  key={`${item.rawMaterialId}-${idx}`}
+                                                  className={`hover:bg-slate-800/50 transition-colors ${isExcludedFromWeight ? 'bg-amber-950/10' : ''}`}
+                                                >
                                                   <td className="px-3.5 py-2.5 font-bold text-slate-100">
                                                     {editingBatchMatId === item.rawMaterialId ? (
-                                                      <div className="min-w-[200px] text-right" style={{ direction: 'rtl' }}>
+                                                      <div className="min-w-[210px] text-right space-y-2" dir="rtl">
                                                         <SearchableSelect
                                                           id={`batch-edit-mat-select-${item.rawMaterialId}`}
                                                           variant="dark"
                                                           usePortal
                                                           value={editingBatchMatSelectedId}
-                                                          onChange={(val) => setEditingBatchMatSelectedId(val)}
+                                                          onChange={(val) => {
+                                                            setEditingBatchMatSelectedId(val);
+                                                            if (val) {
+                                                              const prof = resolveBatchMaterialProfile(val);
+                                                              setEditingBatchMatExcludeWeight(
+                                                                isNonWeightConsumptionUnit(prof.consumptionUnit)
+                                                              );
+                                                            }
+                                                          }}
                                                           options={selectableMaterials}
                                                           placeholder="-- انتخاب ماده مصرفی --"
                                                         />
+                                                        <label className="flex items-center gap-1.5 text-[10px] font-bold text-amber-300 cursor-pointer select-none">
+                                                          <input
+                                                            type="checkbox"
+                                                            checked={editingBatchMatExcludeWeight}
+                                                            onChange={(e) => setEditingBatchMatExcludeWeight(e.target.checked)}
+                                                            className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-950 text-amber-500 cursor-pointer"
+                                                          />
+                                                          <span>عدم تأثیر وزنی در وزن بچ (صرفاً ریالی)</span>
+                                                        </label>
                                                       </div>
                                                     ) : (
                                                       <>
@@ -7632,9 +7923,15 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                                                               نیمه‌ساخته
                                                             </span>
                                                           )}
+                                                          {isExcludedFromWeight && (
+                                                            <span className="bg-amber-500/15 text-amber-300 border border-amber-500/35 text-[8.5px] px-1.5 py-0.5 rounded font-bold">
+                                                              صرفاً ریالی (بدون اثر وزنی)
+                                                            </span>
+                                                          )}
                                                         </div>
                                                         <div className="text-[9.5px] text-slate-500 font-mono">
-                                                          کد: {toPersianDigits(rawMat?.code || '-')} | معین: {toPersianDigits(rawMat?.accountId || item.rawMaterialId)}
+                                                          کد: {toPersianDigits(rawMat?.code || '-')} | معین: {toPersianDigits(rawMat?.accountId || item.rawMaterialId)} | واحد مصرف:{' '}
+                                                          <span className="font-sans text-cyan-400/90">{rowUnit}</span>
                                                         </div>
                                                       </>
                                                     )}
@@ -7642,8 +7939,8 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
 
                                                   <td className="px-3 py-2.5 text-center font-mono text-slate-100 whitespace-nowrap">
                                                     {editingBatchMatId === item.rawMaterialId ? (
-                                                      <div className="flex items-center justify-center gap-1" dir="ltr">
-                                                        <span className="text-[10px] text-slate-400 font-sans">گرم</span>
+                                                      <div className="flex items-center justify-center gap-1.5" dir="ltr">
+                                                        <span className="text-[10px] text-cyan-400 font-sans font-bold">{inlineEditUnit}</span>
                                                         <input
                                                           type="number"
                                                           step="any"
@@ -7662,20 +7959,47 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                                                         />
                                                       </div>
                                                     ) : (
-                                                      <span className="font-bold">{toPersianDigits(item.quantity)} گرم</span>
+                                                      <div className="flex flex-col items-center">
+                                                        <span className="font-bold">
+                                                          {formatBatchQtyValue(item.quantity)}{' '}
+                                                          <span className="font-sans text-[10.5px] text-slate-300 font-semibold">{rowUnit}</span>
+                                                        </span>
+                                                        {!isExcludedFromWeight && rowUnit !== 'گرم' && itemWeightGrams > 0 && (
+                                                          <span className="text-[9px] text-slate-500 font-normal">
+                                                            معادل {formatBatchQtyValue(itemWeightGrams)} گرم
+                                                          </span>
+                                                        )}
+                                                      </div>
                                                     )}
                                                   </td>
 
                                                   <td className="px-3 py-2.5 text-center font-mono text-cyan-400 border-l border-slate-800/80 whitespace-nowrap">
-                                                    {toPersianDigits(ratioPercent.toFixed(1))}٪
+                                                    {isExcludedFromWeight ? (
+                                                      <span className="text-[10px] font-sans font-bold text-amber-400/90" title="در وزن بچ محاسبه نمی‌شود">
+                                                        بدون وزن
+                                                      </span>
+                                                    ) : (
+                                                      `${toPersianDigits(ratioPercent.toFixed(1))}٪`
+                                                    )}
                                                   </td>
 
                                                   <td className="px-3 py-2.5 text-center font-mono text-slate-300 bg-emerald-950/10 whitespace-nowrap">
-                                                    {toPersianDigits(Number(convertedBase.toFixed(2)))} گرم
+                                                    {formatBatchQtyValue(convertedBase)}{' '}
+                                                    <span className="font-sans text-[10.5px] text-slate-400">{rowUnit}</span>
                                                   </td>
 
                                                   <td className="px-3 py-2.5 text-center font-mono font-black text-emerald-300 bg-emerald-950/20 border-l border-slate-800/80 whitespace-nowrap">
-                                                    {toPersianDigits(Number(convertedFinal.toFixed(2)))} گرم
+                                                    <div className="flex flex-col items-center">
+                                                      <span>
+                                                        {formatBatchQtyValue(convertedFinal)}{' '}
+                                                        <span className="font-sans text-[10.5px] font-bold text-emerald-400/90">{rowUnit}</span>
+                                                      </span>
+                                                      {isExcludedFromWeight && effectiveWastageP > 0 && (
+                                                        <span className="text-[9px] font-sans font-semibold text-amber-400/80">
+                                                          بدون افت پخت
+                                                        </span>
+                                                      )}
+                                                    </div>
                                                   </td>
 
                                                   <td className="px-3 py-2.5 text-center whitespace-nowrap">
@@ -7702,7 +8026,13 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                                                       <div className="flex items-center justify-center gap-1">
                                                         <button
                                                           type="button"
-                                                          onClick={() => handleStartInlineEditBatch(item.rawMaterialId, item.quantity)}
+                                                          onClick={() =>
+                                                            handleStartInlineEditBatch(
+                                                              item.rawMaterialId,
+                                                              item.quantity,
+                                                              item.excludeFromBatchWeight
+                                                            )
+                                                          }
                                                           className="p-1.5 bg-slate-800 hover:bg-slate-700 rounded-lg text-amber-400 cursor-pointer"
                                                           title="ویرایش ردیف بچ"
                                                         >
@@ -7726,7 +8056,16 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
 
                                           <tfoot className="bg-slate-950/90 border-t border-slate-800 font-black text-xs text-white">
                                             <tr>
-                                              <td className="px-3.5 py-3 text-slate-200">مجموع کل بچ تولید</td>
+                                              <td className="px-3.5 py-3 text-slate-200">
+                                                <div className="flex flex-wrap items-center gap-2">
+                                                  <span>مجموع وزن مؤثر بچ تولید</span>
+                                                  {nonWeightBatchItemsCount > 0 && (
+                                                    <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-amber-300 text-[9.5px] font-bold">
+                                                      + {toPersianDigits(nonWeightBatchItemsCount)} قلم صرفاً ریالی
+                                                    </span>
+                                                  )}
+                                                </div>
+                                              </td>
                                               <td className="px-3 py-3 text-center font-mono text-white whitespace-nowrap">
                                                 {toPersianDigits(Number(totalBatchWeight.toFixed(2)))}{' '}
                                                 <span className="text-[10px] text-slate-400 font-normal">گرم</span>
@@ -7753,8 +8092,13 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                                     <div className="bg-slate-950/70 p-4 rounded-2xl border border-emerald-500/30 flex flex-col lg:flex-row justify-between items-stretch lg:items-center gap-3.5">
                                       <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-[11px] text-slate-300 font-bold">
                                         <div>
-                                          جمع مواد بچ:{' '}
+                                          جمع وزن مؤثر بچ:{' '}
                                           <span className="text-white font-mono">{toPersianDigits(Number(totalBatchWeight.toFixed(2)))} گرم</span>
+                                          {nonWeightBatchItemsCount > 0 && (
+                                            <span className="text-amber-300 text-[10px] mr-1.5">
+                                              (+ {toPersianDigits(nonWeightBatchItemsCount)} قلم صرفاً ریالی)
+                                            </span>
+                                          )}
                                         </div>
                                         <div>
                                           مبنای خروجی:{' '}
@@ -7764,7 +8108,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                                           </span>
                                         </div>
                                         <div className="text-emerald-300 bg-emerald-500/10 border border-emerald-500/25 px-2.5 py-1 rounded-lg">
-                                          ستون آماده انتقال ({toPersianDigits(effectiveTargetW)} گرم + افت {toPersianDigits(effectiveWastageP)}٪):{' '}
+                                          وزن مؤثر آماده انتقال ({toPersianDigits(effectiveTargetW)} گرم + افت {toPersianDigits(effectiveWastageP)}٪):{' '}
                                           <span className="font-mono font-black mr-1">
                                             {toPersianDigits(Number(totalConvertedFinalAll.toFixed(2)))} گرم
                                           </span>
@@ -10232,6 +10576,11 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                         <td style={{ textAlign: 'center', fontFamily: 'monospace', fontSize: '10px' }}>{toPersianDigits(item.code)}</td>
                         <td style={{ textAlign: 'right', fontWeight: 'bold' }}>
                           {item.name}
+                          {ing.excludeFromBatchWeight ? (
+                            <span style={{ fontSize: '9px', color: '#b45309', marginRight: '6px' }}>
+                              (صرفاً ریالی • بدون اثر وزنی)
+                            </span>
+                          ) : null}
                           {standardWastePercent > 0 ? (
                             <span style={{ fontSize: '9px', color: '#b45309', marginRight: '6px' }}>
                               (پرت {toPersianDigits(standardWastePercent)}٪)
@@ -10240,7 +10589,7 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
                           {item.accountId ? <span style={{ fontSize: '9px', color: '#64748b', marginRight: '6px' }}>(حساب: {toPersianDigits(item.accountId)})</span> : null}
                         </td>
                         <td style={{ textAlign: 'center', fontWeight: '900', color: '#b91c1c' }}>
-                          {toPersianDigits(ing.quantity)} {consumptionUnit}
+                          {formatBatchQtyValue(ing.quantity)} {consumptionUnit}
                         </td>
                         <td style={{ textAlign: 'left', fontWeight: 'bold' }}>
                           {toPersianDigits(formatWithCommas(Math.round(itemPrice)))} <span style={{ fontSize: '9px', color: '#64748b' }}>({purchaseUnitLabel})</span>
@@ -10254,22 +10603,13 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
 
                   {/* Summary row within ingredients table */}
                   {(() => {
-                    const totalWeight = activeFormulaData.ingredients.reduce((sum, ing) => {
-                      const resolved = resolveMaterialByKey(ing.rawMaterialId);
-                      const item = resolved.item || resolved.wip;
-                      if (!item) return sum;
-
-                      let weightInGrams = 0;
-                      if (resolved.isWip && resolved.wip) {
-                        if (resolved.wip.unit === 'کیلو') {
-                          weightInGrams = ing.quantity;
-                        }
-                      } else if (resolved.item) {
-                        const profile = resolveItemCogsProfile(resolved.item, findMaterialConversion(ing.rawMaterialId, resolved.item));
-                        weightInGrams = computeIngredientWeightGrams(ing.quantity, profile.consumptionUnit);
-                      }
-                      return sum + weightInGrams;
-                    }, 0);
+                    const totalWeight = activeFormulaData.ingredients.reduce(
+                      (sum, ing) => sum + getBatchWeightContributionGrams(ing),
+                      0
+                    );
+                    const nonWeightPrintCount = activeFormulaData.ingredients.filter(
+                      ing => ing.excludeFromBatchWeight
+                    ).length;
 
                     const totalCost = activeFormulaData.ingredients.reduce((sum, ing) => {
                       const resolved = resolveMaterialByKey(ing.rawMaterialId);
@@ -10293,7 +10633,10 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
 
                     return (
                       <tr style={{ backgroundColor: '#f8fafc', fontWeight: '900' }}>
-                        <td colSpan={3} style={{ textAlign: 'right', fontWeight: 'bold', fontSize: '11px' }}>سرجمع مقادیر دستور پخت (BOM Total Sum):</td>
+                        <td colSpan={3} style={{ textAlign: 'right', fontWeight: 'bold', fontSize: '11px' }}>
+                          سرجمع مقادیر دستور پخت (BOM Total Sum)
+                          {nonWeightPrintCount > 0 ? ` — به‌علاوه ${toPersianDigits(nonWeightPrintCount)} قلم صرفاً ریالی` : ''}:
+                        </td>
                         <td style={{ textAlign: 'center', color: '#b91c1c' }}>
                           {totalWeight > 0 ? `${toPersianDigits(totalWeight.toFixed(totalWeight % 1 === 0 ? 0 : 2))} گرم ` : '-'}
                         </td>

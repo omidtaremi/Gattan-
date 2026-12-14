@@ -1244,6 +1244,162 @@ export async function updateSepidarAgentAdmin(params: {
   return mapAgentRow(rows[0], branch.name);
 }
 
+export async function purgeAndResyncSepidarAgentData(params: {
+  agentId: string;
+  expectedBranchId: string;
+  includeMasterData: boolean;
+  includeImportedDocuments: boolean;
+  confirmPurge: boolean;
+  confirmImportedDocuments?: boolean;
+  actor: PgUserPublic;
+  ipAddress?: string;
+}): Promise<{
+  agent: SepidarAgentSummary;
+  deletedCounts: {
+    stagingDocuments: number;
+    stagingMasters: number;
+    checkpoints: number;
+    importedDocuments: number;
+    transferHistory: number;
+  };
+}> {
+  if (!params.confirmPurge) {
+    throw new Error('تأیید صریح پاکسازی داده‌ها الزامی است.');
+  }
+  if (params.includeImportedDocuments && !params.confirmImportedDocuments) {
+    throw new Error('برای پاکسازی آرشیو اسناد منتقل‌شده، تأیید جداگانه الزامی است.');
+  }
+
+  const primaryPool = await getPrimarySepidarPool();
+  const existingRes = await primaryPool.query(
+    `SELECT * FROM sepidar_agents WHERE agent_id = $1`,
+    [params.agentId]
+  );
+  if (existingRes.rowCount === 0) {
+    throw new Error('عامل ویندوزی صندوق سپیدار یافت نشد.');
+  }
+  const existing = existingRes.rows[0];
+  const agentBranchId = String(existing.branch_id || '');
+  if (!agentBranchId || agentBranchId !== params.expectedBranchId) {
+    throw new Error('این عامل متعلق به شعبه فعال جاری نیست و مجاز به پاکسازی داده‌های آن نیستید.');
+  }
+  if (existing.status === 'revoked') {
+    throw new Error('عامل لغوشده قابل بازخوانی مجدد نیست.');
+  }
+
+  const branchPool = await getBranchSepidarPool(agentBranchId);
+  const client = await branchPool.connect();
+  let stagingDocuments = 0;
+  let stagingMasters = 0;
+  let checkpoints = 0;
+  let importedDocuments = 0;
+  let transferHistory = 0;
+
+  try {
+    await client.query('BEGIN');
+
+    // 1) Always purge staging documents for this branch so stale/out-of-range/deleted source rows are cleared
+    const delDocsRes = await client.query(
+      `DELETE FROM sepidar_staging_records
+       WHERE branch_id = $1 AND entity_group = 'document'`,
+      [agentBranchId]
+    );
+    stagingDocuments = delDocsRes.rowCount || 0;
+
+    // 2) Optionally purge master-data staging records & reset corresponding checkpoints
+    if (params.includeMasterData) {
+      const delMasterRes = await client.query(
+        `DELETE FROM sepidar_staging_records
+         WHERE branch_id = $1 AND entity_group = 'master'`,
+        [agentBranchId]
+      );
+      stagingMasters = delMasterRes.rowCount || 0;
+
+      const delAllCpRes = await client.query(
+        `DELETE FROM sepidar_sync_checkpoints
+         WHERE agent_id = $1 AND branch_id = $2`,
+        [params.agentId, agentBranchId]
+      );
+      checkpoints = delAllCpRes.rowCount || 0;
+    } else {
+      const delDocCpRes = await client.query(
+        `DELETE FROM sepidar_sync_checkpoints
+         WHERE agent_id = $1 AND branch_id = $2 AND entity_type = ANY($3::text[])`,
+        [params.agentId, agentBranchId, SEPIDAR_DOCUMENT_ENTITY_TYPES]
+      );
+      checkpoints = delDocCpRes.rowCount || 0;
+    }
+
+    // 3) Optionally purge transferred document archive & document transfer history (never touches ERP operational collections)
+    if (params.includeImportedDocuments) {
+      const delImpRes = await client.query(
+        `DELETE FROM sepidar_imported_documents
+         WHERE branch_id = $1`,
+        [agentBranchId]
+      );
+      importedDocuments = delImpRes.rowCount || 0;
+
+      const delHistRes = await client.query(
+        `DELETE FROM sepidar_transfer_history
+         WHERE branch_id = $1 AND transfer_scope = 'document'`,
+        [agentBranchId]
+      );
+      transferHistory = delHistRes.rowCount || 0;
+    }
+
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK');
+    throw err;
+  } finally {
+    client.release();
+  }
+
+  // Request immediate fresh sync from the configured period window on the next agent heartbeat
+  const updatedRes = await primaryPool.query(
+    `UPDATE sepidar_agents
+     SET force_sync_requested_at = NOW(),
+         last_error = NULL,
+         updated_at = NOW()
+     WHERE agent_id = $1
+     RETURNING *`,
+    [params.agentId]
+  );
+
+  const branch = await resolveBranchRecord(agentBranchId);
+  const deletedCounts = {
+    stagingDocuments,
+    stagingMasters,
+    checkpoints,
+    importedDocuments,
+    transferHistory,
+  };
+
+  await writeSepidarAuditLog({
+    branchId: agentBranchId,
+    agentId: params.agentId,
+    actorUserId: params.actor.id,
+    actorUsername: params.actor.username,
+    action: 'agent_purge_and_resync_requested',
+    entityType: 'agent',
+    targetId: params.agentId,
+    details: {
+      branchId: agentBranchId,
+      includeMasterData: Boolean(params.includeMasterData),
+      includeImportedDocuments: Boolean(params.includeImportedDocuments),
+      syncStartDate: existing.sync_start_date || null,
+      syncEndDate: existing.sync_end_date || null,
+      deletedCounts,
+    },
+    ipAddress: params.ipAddress,
+  });
+
+  return {
+    agent: mapAgentRow(updatedRes.rows[0], branch.name),
+    deletedCounts,
+  };
+}
+
 export async function recordSepidarAgentHeartbeat(params: {
   agent: SepidarAgentSummary;
   sqlServerStatus: 'connected' | 'error' | 'unknown';

@@ -35,6 +35,7 @@ import {
 import type { AppDatabase, PayrollItem, PayrollPeriod, Personnel } from '../../types';
 import { formatWithCommas, toEnglishDigits, toPersianDigits } from '../../utils/persianUtils';
 import SearchableSelect, { type SearchableSelectOption } from '../SearchableSelect';
+import { ErpButton } from '../ui/UnifiedErpUi';
 
 export interface AnnualEmployeePayrollReportTabProps {
   db: AppDatabase;
@@ -815,17 +816,18 @@ export const AnnualEmployeePayrollReportTab: React.FC<AnnualEmployeePayrollRepor
 
   return (
     <div className="space-y-5 animate-fade-in text-right font-sans" dir="rtl">
+      <div className="bg-slate-900/60 border border-slate-800 rounded-3xl p-4 sm:p-6 shadow-xl space-y-5">
       {/* Top Filter & Actions Panel */}
-      <div className="bg-slate-950/75 border border-slate-800 rounded-2xl p-4 sm:p-5 space-y-4">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 border-b border-slate-800/80 pb-3.5">
+      <div className="bg-slate-950 border border-slate-800 rounded-2xl p-4 sm:p-5 space-y-4 shadow-sm">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 border-b border-slate-800 pb-3.5">
           <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-rose-600/20 border border-rose-500/35 text-rose-400 flex items-center justify-center shrink-0">
+            <div className="w-10 h-10 rounded-xl bg-rose-500/10 border border-rose-500/25 text-rose-500 flex items-center justify-center shrink-0">
               <FileSpreadsheet className="w-5 h-5" />
             </div>
             <div>
-              <h3 className="text-sm sm:text-base font-black text-white flex items-center gap-2 flex-wrap">
+              <h3 className="text-sm sm:text-base font-black text-slate-100 flex items-center gap-2 flex-wrap">
                 <span>گزارش سالانه عملکرد حقوق و دستمزد پرسنل</span>
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[10px] font-bold bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
                   <Lock className="w-3 h-3" />
                   منحصراً از اسناد حقوق قفل‌شده
                 </span>
@@ -837,24 +839,24 @@ export const AnnualEmployeePayrollReportTab: React.FC<AnnualEmployeePayrollRepor
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
+            <ErpButton
+              variant="secondary"
+              size="sm"
               disabled={!selectedEmployee || lockedRows.length === 0}
               onClick={handleExportExcel}
-              className="px-3.5 py-2 rounded-xl text-xs font-extrabold border border-slate-700 bg-slate-900 hover:bg-slate-800 text-slate-200 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer inline-flex items-center gap-1.5"
+              icon={<Download className="w-3.5 h-3.5 text-emerald-500" />}
             >
-              <Download className="w-3.5 h-3.5 text-emerald-400" />
-              <span>خروجی اکسل</span>
-            </button>
-            <button
-              type="button"
+              خروجی اکسل
+            </ErpButton>
+            <ErpButton
+              variant="primary"
+              size="sm"
               disabled={!selectedEmployee || lockedRows.length === 0}
               onClick={() => setPrintPreviewOpen(true)}
-              className="px-4 py-2 rounded-xl text-xs font-extrabold bg-rose-600 hover:bg-rose-500 text-white shadow-md shadow-rose-600/20 disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer inline-flex items-center gap-1.5"
+              icon={<Printer className="w-3.5 h-3.5" />}
             >
-              <Printer className="w-3.5 h-3.5" />
-              <span>پیش‌نمایش و چاپ گزارش</span>
-            </button>
+              پیش‌نمایش و چاپ گزارش
+            </ErpButton>
           </div>
         </div>
 
@@ -880,7 +882,7 @@ export const AnnualEmployeePayrollReportTab: React.FC<AnnualEmployeePayrollRepor
             <select
               value={selectedYear}
               onChange={(e) => setSelectedYear(Number(e.target.value))}
-              className="w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-bold text-white outline-none focus:border-rose-500"
+              className="w-full rounded-xl border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-bold text-slate-100 outline-none focus:border-rose-500"
             >
               {availableYears.map((y) => (
                 <option key={y} value={y}>
@@ -891,7 +893,7 @@ export const AnnualEmployeePayrollReportTab: React.FC<AnnualEmployeePayrollRepor
           </div>
 
           <div className="md:col-span-4 flex items-center justify-end">
-            <div className="inline-flex rounded-xl border border-slate-700 bg-slate-900 p-1 w-full sm:w-auto">
+            <div className="inline-flex rounded-xl border border-slate-800 bg-slate-900 p-1 w-full sm:w-auto">
               <button
                 type="button"
                 onClick={() => setShowAll12Months(false)}
@@ -921,14 +923,14 @@ export const AnnualEmployeePayrollReportTab: React.FC<AnnualEmployeePayrollRepor
 
       {/* Employee Profile Identity Strip */}
       {selectedEmployee && empNameParts && (
-        <div className="bg-slate-950/60 border border-slate-800 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-4">
+        <div className="bg-slate-950 border border-slate-800 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-4 shadow-sm">
           <div className="flex flex-wrap items-center gap-3">
-            <div className="w-11 h-11 rounded-2xl bg-slate-900 border border-slate-700 flex items-center justify-center text-rose-400 shrink-0">
+            <div className="w-11 h-11 rounded-2xl bg-slate-900 border border-slate-800 flex items-center justify-center text-rose-500 shrink-0">
               <UserCheck className="w-5 h-5" />
             </div>
             <div>
               <div className="flex flex-wrap items-center gap-2">
-                <span className="text-sm font-black text-white">
+                <span className="text-sm font-black text-slate-100">
                   {empNameParts.firstName} {empNameParts.lastName !== '—' ? empNameParts.lastName : ''}
                 </span>
                 {selectedEmployee.role && (
@@ -939,8 +941,8 @@ export const AnnualEmployeePayrollReportTab: React.FC<AnnualEmployeePayrollRepor
                 <span
                   className={`px-2 py-0.5 rounded-lg text-[10px] font-bold border ${
                     selectedEmployee.isActive
-                      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
-                      : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                      ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30'
+                      : 'bg-amber-500/15 text-amber-400 border-amber-500/30'
                   }`}
                 >
                   {selectedEmployee.isActive ? 'شاغل / فعال' : 'غیرفعال / ترک کار'}
@@ -949,13 +951,13 @@ export const AnnualEmployeePayrollReportTab: React.FC<AnnualEmployeePayrollRepor
               <div className="flex flex-wrap items-center gap-x-4 gap-y-1 mt-1 text-[11px] text-slate-400">
                 <span>
                   کد تردد:{' '}
-                  <strong className="text-sky-300 font-mono">
+                  <strong className="text-sky-400 font-mono">
                     {selectedEmployee.attendanceCode ? toPersianDigits(selectedEmployee.attendanceCode) : '—'}
                   </strong>
                 </span>
                 <span>
                   کد پرسنلی:{' '}
-                  <strong className="text-white font-mono">
+                  <strong className="text-slate-100 font-mono">
                     {toPersianDigits(selectedEmployee.employeeCode)}
                   </strong>
                 </span>
@@ -993,7 +995,7 @@ export const AnnualEmployeePayrollReportTab: React.FC<AnnualEmployeePayrollRepor
             </div>
             <div className="px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-800 text-slate-300">
               ماه‌های قفل‌شده سال {toPersianDigits(selectedYear)}:{' '}
-              <strong className="text-white font-mono">
+              <strong className="text-slate-100 font-mono">
                 {toPersianDigits(totals.lockedMonthsCount)} از ۱۲
               </strong>
             </div>
@@ -1005,29 +1007,29 @@ export const AnnualEmployeePayrollReportTab: React.FC<AnnualEmployeePayrollRepor
       {selectedEmployee && (
         <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
           {/* Gross Including Eidi & Severance */}
-          <div className="bg-slate-950/75 border border-amber-500/30 rounded-2xl p-4 space-y-1.5">
-            <div className="flex items-center justify-between text-xs font-bold text-amber-300">
+          <div className="bg-slate-950 border border-amber-500/30 rounded-2xl p-4 space-y-1.5 shadow-sm">
+            <div className="flex items-center justify-between text-xs font-bold text-amber-400">
               <span>جمع ناخالص سالانه (با عیدی و سنوات)</span>
               <TrendingUp className="w-4 h-4" />
             </div>
-            <div className="text-lg font-black font-mono tabular-nums text-white">
+            <div className="text-lg font-black font-mono tabular-nums text-slate-100">
               {formatWithCommas(totals.grossSalary)}
               <span className="text-[10px] font-sans font-bold text-slate-400 mr-1">ریال</span>
             </div>
             <div className="text-[10.5px] text-slate-400">
               شامل عیدی:{' '}
-              <span className="font-mono text-amber-200">{formatWithCommas(totals.monthlyEidi)}</span> · سنوات:{' '}
-              <span className="font-mono text-amber-200">{formatWithCommas(totals.monthlyYearsBenefit)}</span>
+              <span className="font-mono text-amber-300">{formatWithCommas(totals.monthlyEidi)}</span> · سنوات:{' '}
+              <span className="font-mono text-amber-300">{formatWithCommas(totals.monthlyYearsBenefit)}</span>
             </div>
           </div>
 
           {/* Net Payable */}
-          <div className="bg-slate-950/75 border border-emerald-500/30 rounded-2xl p-4 space-y-1.5">
+          <div className="bg-slate-950 border border-emerald-500/30 rounded-2xl p-4 space-y-1.5 shadow-sm">
             <div className="flex items-center justify-between text-xs font-bold text-emerald-400">
               <span>جمع خالص پرداختی سالانه</span>
               <Wallet className="w-4 h-4" />
             </div>
-            <div className="text-lg font-black font-mono tabular-nums text-emerald-300">
+            <div className="text-lg font-black font-mono tabular-nums text-emerald-400">
               {formatWithCommas(totals.netPayable)}
               <span className="text-[10px] font-sans font-bold text-slate-400 mr-1">ریال</span>
             </div>
@@ -1043,36 +1045,36 @@ export const AnnualEmployeePayrollReportTab: React.FC<AnnualEmployeePayrollRepor
           </div>
 
           {/* Work Hours, Days & Insurance Days */}
-          <div className="bg-slate-950/75 border border-sky-500/30 rounded-2xl p-4 space-y-1.5">
+          <div className="bg-slate-950 border border-sky-500/30 rounded-2xl p-4 space-y-1.5 shadow-sm">
             <div className="flex items-center justify-between text-xs font-bold text-sky-400">
               <span>جمع کارکرد و بیمه سالانه</span>
               <Clock className="w-4 h-4" />
             </div>
-            <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 text-sm font-black font-mono text-white">
+            <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 text-sm font-black font-mono text-slate-100">
               <span>{formatMinutesHM(totals.regularWorkedMinutes)} <span className="text-[10px] font-sans text-slate-400">ساعت عادی</span></span>
-              <span className="text-slate-600">|</span>
+              <span className="text-slate-500">|</span>
               <span>{toPersianDigits(totals.workedDays)} <span className="text-[10px] font-sans text-slate-400">روز</span></span>
             </div>
             <div className="text-[10.5px] text-slate-400">
               کارکرد بیمه:{' '}
-              <strong className="font-mono text-sky-300">{toPersianDigits(totals.insuranceDays)} روز</strong> · اضافه‌کار:{' '}
-              <strong className="font-mono text-amber-300">{formatMinutesHM(totals.overtimeMinutes)}</strong>
+              <strong className="font-mono text-sky-400">{toPersianDigits(totals.insuranceDays)} روز</strong> · اضافه‌کار:{' '}
+              <strong className="font-mono text-amber-400">{formatMinutesHM(totals.overtimeMinutes)}</strong>
             </div>
           </div>
 
           {/* Total Deductions & Insurable Base */}
-          <div className="bg-slate-950/75 border border-rose-500/30 rounded-2xl p-4 space-y-1.5">
+          <div className="bg-slate-950 border border-rose-500/30 rounded-2xl p-4 space-y-1.5 shadow-sm">
             <div className="flex items-center justify-between text-xs font-bold text-rose-400">
               <span>جمع کسورات (بیمه ۷٪، مالیات و تکمیلی)</span>
               <ShieldCheck className="w-4 h-4" />
             </div>
-            <div className="text-lg font-black font-mono tabular-nums text-rose-300">
+            <div className="text-lg font-black font-mono tabular-nums text-rose-400">
               {formatWithCommas(totals.workerInsurance7 + totals.taxAndSupplementary)}
               <span className="text-[10px] font-sans font-bold text-slate-400 mr-1">ریال</span>
             </div>
             <div className="text-[10.5px] text-slate-400">
               مشمول بیمه:{' '}
-              <span className="font-mono text-sky-300">{formatWithCommas(totals.insurableGross)}</span> · بیمه کارفرما ۲۳٪:{' '}
+              <span className="font-mono text-sky-400">{formatWithCommas(totals.insurableGross)}</span> · بیمه کارفرما ۲۳٪:{' '}
               <span className="font-mono text-slate-300">{formatWithCommas(totals.employerInsurance23)}</span>
             </div>
           </div>
@@ -1080,10 +1082,10 @@ export const AnnualEmployeePayrollReportTab: React.FC<AnnualEmployeePayrollRepor
       )}
 
       {/* Main Monthly Detailed Payroll Report Table */}
-      <div className="bg-slate-950/70 border border-slate-800 rounded-2xl overflow-hidden">
-        <div className="px-4 py-3 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-slate-950/90">
-          <h4 className="text-xs sm:text-sm font-black text-white flex items-center gap-2">
-            <Calendar className="w-4 h-4 text-rose-400" />
+      <div className="bg-slate-950 border border-slate-800 rounded-2xl overflow-hidden shadow-md">
+        <div className="px-4 py-3 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-slate-900/80">
+          <h4 className="text-xs sm:text-sm font-black text-slate-100 flex items-center gap-2">
+            <Calendar className="w-4 h-4 text-rose-500" />
             <span>
               ریز اقلام حقوق و دستمزد ماه به ماه — سال {toPersianDigits(selectedYear)} (منحصراً اسناد قفل‌شده)
             </span>
@@ -1095,12 +1097,12 @@ export const AnnualEmployeePayrollReportTab: React.FC<AnnualEmployeePayrollRepor
 
         {!selectedEmployee ? (
           <div className="p-12 text-center space-y-2">
-            <Users className="w-10 h-10 text-slate-700 mx-auto" />
+            <Users className="w-10 h-10 text-slate-500 mx-auto" />
             <div className="text-sm font-bold text-slate-300">پرسنلی برای نمایش گزارش یافت نشد</div>
           </div>
         ) : visibleRows.length === 0 ? (
           <div className="p-12 text-center space-y-2.5">
-            <Lock className="w-10 h-10 text-slate-600 mx-auto" />
+            <Lock className="w-10 h-10 text-slate-500 mx-auto" />
             <div className="text-sm font-black text-slate-200">
               برای «{empNameParts?.fullName}» در سال {toPersianDigits(selectedYear)} سند حقوق قفل‌شده‌ای ثبت نشده است
             </div>
@@ -1111,16 +1113,16 @@ export const AnnualEmployeePayrollReportTab: React.FC<AnnualEmployeePayrollRepor
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-right text-[11px] border-collapse">
-              <thead className="bg-slate-950 text-slate-300 border-b border-slate-800 font-bold whitespace-nowrap">
+              <thead className="bg-slate-900 text-slate-300 border-b border-slate-800 font-bold whitespace-nowrap">
                 <tr>
-                  <th className="p-2.5 sticky right-0 bg-slate-950 z-10 border-l border-slate-800/80">ماه</th>
+                  <th className="p-2.5 sticky right-0 bg-slate-900 z-10 border-l border-slate-800">ماه</th>
                   <th className="p-2 text-center">کد تردد</th>
                   <th className="p-2 text-center">کد پرسنلی</th>
                   <th className="p-2">نام</th>
                   <th className="p-2">نام خانوادگی</th>
-                  <th className="p-2 text-center text-sky-300">ساعت کارکرد عادی</th>
+                  <th className="p-2 text-center text-sky-400">ساعت کارکرد عادی</th>
                   <th className="p-2 text-center">روز کارکرد</th>
-                  <th className="p-2 text-center text-sky-300">کارکرد بیمه</th>
+                  <th className="p-2 text-center text-sky-400">کارکرد بیمه</th>
                   <th className="p-2 text-center">مرخصی استفاده شده</th>
                   <th className="p-2 text-left">حقوق پایه</th>
                   <th className="p-2 text-left">بن خواربار</th>
@@ -1128,29 +1130,29 @@ export const AnnualEmployeePayrollReportTab: React.FC<AnnualEmployeePayrollRepor
                   <th className="p-2 text-left">حق اولاد</th>
                   <th className="p-2 text-left">حق تاهل</th>
                   <th className="p-2 text-left">سایر مزایا</th>
-                  <th className="p-2 text-left text-amber-200">عیدی و پاداش ماهانه</th>
-                  <th className="p-2 text-left text-amber-200">سنوات پایان کار ماهانه</th>
+                  <th className="p-2 text-left text-amber-400">عیدی و پاداش ماهانه</th>
+                  <th className="p-2 text-left text-amber-400">سنوات پایان کار ماهانه</th>
                   <th className="p-2 text-center">اضافه‌کار (ساعت / مبلغ)</th>
                   <th className="p-2 text-center">جمعه‌کاری (ساعت / مبلغ)</th>
                   <th className="p-2 text-center">تعطیل‌کاری (ساعت / مبلغ)</th>
-                  <th className="p-2 text-left text-amber-300">ناخالص ماه</th>
+                  <th className="p-2 text-left text-amber-400">ناخالص ماه</th>
                   <th className="p-2 text-left text-sky-400">مشمول بیمه</th>
                   <th className="p-2 text-left text-rose-400">بیمه ۷٪</th>
-                  <th className="p-2 text-left text-rose-300">مالیات و تکمیلی</th>
+                  <th className="p-2 text-left text-rose-400">مالیات و تکمیلی</th>
                   <th className="p-2 text-left text-emerald-400">خالص ماه</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-800/70 bg-slate-900/40">
+              <tbody className="divide-y divide-slate-800 bg-slate-900/40">
                 {visibleRows.map((row) => (
                   <tr
                     key={row.month}
                     className={
                       row.isLocked
                         ? 'hover:bg-slate-800/40 transition-colors'
-                        : 'bg-slate-950/60 opacity-50'
+                        : 'bg-slate-950/60 opacity-55'
                     }
                   >
-                    <td className="p-2.5 font-bold text-white whitespace-nowrap sticky right-0 bg-slate-900/95 border-l border-slate-800/80">
+                    <td className="p-2.5 font-bold text-slate-100 whitespace-nowrap sticky right-0 bg-slate-900/95 border-l border-slate-800">
                       <div>{row.monthName}</div>
                       <div className="flex items-center gap-1 mt-0.5">
                         <span className="text-[9px] text-slate-400 font-normal">
@@ -1266,18 +1268,18 @@ export const AnnualEmployeePayrollReportTab: React.FC<AnnualEmployeePayrollRepor
               </tbody>
 
               {/* Totals Row */}
-              <tfoot className="bg-slate-950 font-black border-t-2 border-slate-700 text-slate-200 whitespace-nowrap">
+              <tfoot className="bg-slate-900 font-black border-t-2 border-slate-700 text-slate-200 whitespace-nowrap">
                 <tr>
                   <td
                     colSpan={5}
-                    className="p-2.5 text-white sticky right-0 bg-slate-950 z-10 border-l border-slate-800/80"
+                    className="p-2.5 text-slate-100 sticky right-0 bg-slate-900 z-10 border-l border-slate-800"
                   >
                     سرجمع سالانه ({toPersianDigits(totals.lockedMonthsCount)} ماه قفل‌شده)
                   </td>
-                  <td className="p-2 text-center font-mono text-sky-300">
+                  <td className="p-2 text-center font-mono text-sky-400">
                     {formatMinutesHM(totals.regularWorkedMinutes)}
                   </td>
-                  <td className="p-2 text-center font-mono text-white">
+                  <td className="p-2 text-center font-mono text-slate-100">
                     {toPersianDigits(totals.workedDays)}
                   </td>
                   <td className="p-2 text-center font-mono text-sky-300">
@@ -1349,8 +1351,8 @@ export const AnnualEmployeePayrollReportTab: React.FC<AnnualEmployeePayrollRepor
       {/* Annual Analytic Summary Breakdown */}
       {selectedEmployee && lockedRows.length > 0 && (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-3.5 text-xs">
-          <div className="bg-slate-950/70 border border-slate-800 rounded-2xl p-4 space-y-2">
-            <div className="font-black text-amber-300 flex items-center gap-1.5 border-b border-slate-800 pb-2">
+          <div className="bg-slate-950 border border-slate-800 rounded-2xl p-4 space-y-2 shadow-sm">
+            <div className="font-black text-amber-400 flex items-center gap-1.5 border-b border-slate-800 pb-2">
               <Award className="w-4 h-4" />
               <span>تفکیک حقوق مستمر و مزایای پایان کار ماهانه</span>
             </div>
@@ -1373,24 +1375,24 @@ export const AnnualEmployeePayrollReportTab: React.FC<AnnualEmployeePayrollRepor
             </div>
             <div className="flex justify-between">
               <span className="text-slate-400">عیدی و پاداش ماهانه:</span>
-              <span className="font-mono font-bold text-amber-200">{formatWithCommas(totals.monthlyEidi)} ریال</span>
+              <span className="font-mono font-bold text-amber-300">{formatWithCommas(totals.monthlyEidi)} ریال</span>
             </div>
             <div className="flex justify-between">
               <span className="text-slate-400">سنوات پایان کار ماهانه:</span>
-              <span className="font-mono font-bold text-amber-200">
+              <span className="font-mono font-bold text-amber-300">
                 {formatWithCommas(totals.monthlyYearsBenefit)} ریال
               </span>
             </div>
           </div>
 
-          <div className="bg-slate-950/70 border border-slate-800 rounded-2xl p-4 space-y-2">
-            <div className="font-black text-sky-300 flex items-center gap-1.5 border-b border-slate-800 pb-2">
+          <div className="bg-slate-950 border border-slate-800 rounded-2xl p-4 space-y-2 shadow-sm">
+            <div className="font-black text-sky-400 flex items-center gap-1.5 border-b border-slate-800 pb-2">
               <Clock className="w-4 h-4" />
               <span>خلاصه ساعات کارکرد و اضافه‌کاری سالانه</span>
             </div>
             <div className="flex justify-between">
               <span className="text-slate-400">ساعت کارکرد عادی:</span>
-              <span className="font-mono font-bold text-sky-300">{formatMinutesHM(totals.regularWorkedMinutes)} ساعت</span>
+              <span className="font-mono font-bold text-sky-400">{formatMinutesHM(totals.regularWorkedMinutes)} ساعت</span>
             </div>
             <div className="flex justify-between">
               <span className="text-slate-400">اضافه‌کار ({formatMinutesHM(totals.overtimeMinutes)}):</span>
@@ -1406,18 +1408,18 @@ export const AnnualEmployeePayrollReportTab: React.FC<AnnualEmployeePayrollRepor
             </div>
             <div className="flex justify-between">
               <span className="text-slate-400">مرخصی استفاده‌شده سالانه:</span>
-              <span className="font-mono font-bold text-sky-200">{formatMinutesHM(totals.usedLeaveMinutes)} ساعت</span>
+              <span className="font-mono font-bold text-sky-300">{formatMinutesHM(totals.usedLeaveMinutes)} ساعت</span>
             </div>
           </div>
 
-          <div className="bg-slate-950/70 border border-slate-800 rounded-2xl p-4 space-y-2">
+          <div className="bg-slate-950 border border-slate-800 rounded-2xl p-4 space-y-2 shadow-sm">
             <div className="font-black text-emerald-400 flex items-center gap-1.5 border-b border-slate-800 pb-2">
               <ShieldCheck className="w-4 h-4" />
               <span>خلاصه بیمه، مالیات و جمع پرداختی</span>
             </div>
             <div className="flex justify-between">
               <span className="text-slate-400">جمع ناخالص (با عیدی و سنوات):</span>
-              <span className="font-mono font-bold text-amber-300">{formatWithCommas(totals.grossSalary)} ریال</span>
+              <span className="font-mono font-bold text-amber-400">{formatWithCommas(totals.grossSalary)} ریال</span>
             </div>
             <div className="flex justify-between">
               <span className="text-slate-400">جمع بیمه سهم کارگر (۷٪):</span>
@@ -1425,7 +1427,7 @@ export const AnnualEmployeePayrollReportTab: React.FC<AnnualEmployeePayrollRepor
             </div>
             <div className="flex justify-between">
               <span className="text-slate-400">جمع مالیات حقوق و تکمیلی:</span>
-              <span className="font-mono font-bold text-rose-300">
+              <span className="font-mono font-bold text-rose-400">
                 {formatWithCommas(totals.taxAndSupplementary)} ریال
               </span>
             </div>
@@ -1436,7 +1438,7 @@ export const AnnualEmployeePayrollReportTab: React.FC<AnnualEmployeePayrollRepor
               </span>
             </div>
             <div className="flex justify-between border-t border-slate-800 pt-1.5">
-              <span className="font-black text-emerald-300">جمع خالص پرداختی سال:</span>
+              <span className="font-black text-emerald-400">جمع خالص پرداختی سال:</span>
               <span className="font-mono font-black text-emerald-400">
                 {formatWithCommas(totals.netPayable)} ریال
               </span>
@@ -1444,6 +1446,7 @@ export const AnnualEmployeePayrollReportTab: React.FC<AnnualEmployeePayrollRepor
           </div>
         </div>
       )}
+      </div>
 
       {/* Official A4 Landscape Print Preview Portal (Zero window.open; clean isolated print canvas) */}
       {printPreviewOpen &&

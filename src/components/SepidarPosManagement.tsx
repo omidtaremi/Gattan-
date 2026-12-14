@@ -163,6 +163,7 @@ const SEPIDAR_AUDIT_ACTION_LABELS_FA: Record<string, string> = {
   agent_deleted: 'حذف عامل ویندوزی',
   agent_manual_sync_requested: 'درخواست دریافت دستی',
   agent_resync_range_requested: 'بازخوانی مجدد اطلاعات (طبق بازه)',
+  agent_purge_and_resync_requested: 'پاکسازی و دریافت مجدد دوره',
   agent_sync_start_date_updated: 'تغییر بازه تاریخ دریافت',
   agent_backfill_requested: 'درخواست دریافت تاریخی (Backfill)',
   agent_auto_update_toggled: 'تغییر وضعیت آپدیت خودکار',
@@ -187,6 +188,17 @@ function formatSepidarOperationSummary(log: SepidarAuditLogItem): string {
     const end = formatSyncStartDateDualFa(d.nextSyncEndDate)?.jalali;
     const range = !start && !end ? 'کل بازه بدون محدودیت' : `از ${start || 'ابتدا'} تا ${end || 'اکنون'}`;
     return `بازخوانی مجدد کل اطلاعات سرویس صندوق طبق بازه تنظیم‌شده (${range}) در صف اجرا قرار گرفت.`;
+  }
+  if (log.action === 'agent_purge_and_resync_requested') {
+    const start = formatSyncStartDateDualFa(d.syncStartDate)?.jalali;
+    const end = formatSyncStartDateDualFa(d.syncEndDate)?.jalali;
+    const range = !start && !end ? 'کل بازه بدون محدودیت' : `از ${start || 'ابتدا'} تا ${end || 'اکنون'}`;
+    const c = (d.deletedCounts || {}) as Record<string, number>;
+    const docsCnt = Number(c.stagingDocuments || 0).toLocaleString('fa-IR');
+    const extras: string[] = [];
+    if (d.includeMasterData) extras.push(`پایه: ${Number(c.stagingMasters || 0).toLocaleString('fa-IR')}`);
+    if (d.includeImportedDocuments) extras.push(`آرشیو: ${Number(c.importedDocuments || 0).toLocaleString('fa-IR')}`);
+    return `پاکسازی داده‌ها (${docsCnt} سند${extras.length ? ` · ${extras.join(' · ')}` : ''}) و دریافت مجدد از ابتدای دوره (${range}) ثبت شد.`;
   }
   if (log.action === 'agent_sync_start_date_updated') {
     const start = formatSyncStartDateDualFa(d.nextSyncStartDate)?.jalali;

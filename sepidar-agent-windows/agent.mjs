@@ -601,43 +601,36 @@ async function queryEntityRecords(pool, entityType, checkpoint, options = {}) {
       whereClauses.push(`[${meta.pkCol}] > @afterPk`);
     }
     orderBy = `[${meta.pkCol}] ASC`;
-  } else if (entityType === 'party') {
-    // Full POS.Party synchronization from the very beginning of the table regardless of fiscal period or date filters.
-    // During an initial/full sweep (options.fullPartySweep or no checkpoint), iterate strictly by PK ASC so rows with
-    // NULL LastModificationDate are never skipped. After full sweep completes, incremental runs pick up BOTH newly
-    // added parties (PK > lastSourceId, even if LastModificationDate is NULL) AND modified parties (LastModificationDate > lastModDate).
-    if (options.afterPk !== undefined && options.afterPk !== null && Number.isFinite(Number(options.afterPk))) {
+  } else if (
+    options.fullSweep ||
+    (options.afterPk !== undefined && options.afterPk !== null && Number.isFinite(Number(options.afterPk)))
+  ) {
+    // Full sweep (initial sync, reset checkpoints, or purge & resync): iterate strictly by PK ASC
+    // so rows with NULL or out-of-order LastModificationDate are NEVER skipped.
+    if (options.afterPk !== undefined && options.afterPk !== null && Number.isFinite(Number(options.afterPk)) && Number(options.afterPk) > 0) {
       req.input('afterPk', sql.BigInt, Number(options.afterPk));
       whereClauses.push(`[${meta.pkCol}] > @afterPk`);
-    } else if (checkpoint?.lastSourceId && Number.isFinite(Number(checkpoint.lastSourceId))) {
-      req.input('lastPk', sql.BigInt, Number(checkpoint.lastSourceId));
-      if (meta.modCol && checkpoint?.lastModDate) {
-        req.input('lastMod', sql.DateTime2, new Date(checkpoint.lastModDate));
-        whereClauses.push(
-          `([${meta.pkCol}] > @lastPk OR ([${meta.modCol}] IS NOT NULL AND [${meta.modCol}] > @lastMod))`
-        );
-      } else {
-        whereClauses.push(`[${meta.pkCol}] > @lastPk`);
-      }
+    }
+    orderBy = `[${meta.pkCol}] ASC`;
+  } else if (checkpoint?.lastSourceId && Number.isFinite(Number(checkpoint.lastSourceId))) {
+    // Incremental mode: pick up BOTH newly inserted rows (PK > lastPk, even if LastModificationDate IS NULL)
+    // AND modified historical rows (LastModificationDate > lastMod).
+    req.input('lastPk', sql.BigInt, Number(checkpoint.lastSourceId));
+    if (meta.modCol && checkpoint?.lastModDate) {
+      req.input('lastMod', sql.DateTime2, new Date(checkpoint.lastModDate));
+      whereClauses.push(
+        `([${meta.pkCol}] > @lastPk OR ([${meta.modCol}] IS NOT NULL AND [${meta.modCol}] > @lastMod))`
+      );
+    } else {
+      whereClauses.push(`[${meta.pkCol}] > @lastPk`);
     }
     orderBy = `[${meta.pkCol}] ASC`;
   } else if (meta.modCol && checkpoint?.lastModDate) {
     req.input('lastMod', sql.DateTime2, new Date(checkpoint.lastModDate));
-    if (checkpoint.lastSourceId && Number.isFinite(Number(checkpoint.lastSourceId))) {
-      req.input('lastPk', sql.BigInt, Number(checkpoint.lastSourceId));
-      whereClauses.push(
-        `([${meta.modCol}] > @lastMod OR ([${meta.modCol}] = @lastMod AND [${meta.pkCol}] > @lastPk))`
-      );
-    } else {
-      whereClauses.push(`[${meta.modCol}] >= @lastMod`);
-    }
-    orderBy = `[${meta.modCol}] ASC, [${meta.pkCol}] ASC`;
-  } else if (checkpoint?.lastSourceId && Number.isFinite(Number(checkpoint.lastSourceId))) {
-    req.input('lastPk', sql.BigInt, Number(checkpoint.lastSourceId));
-    whereClauses.push(`[${meta.pkCol}] > @lastPk`);
+    whereClauses.push(`([${meta.modCol}] IS NULL OR [${meta.modCol}] >= @lastMod)`);
     orderBy = `[${meta.pkCol}] ASC`;
-  } else if (meta.modCol) {
-    orderBy = `[${meta.modCol}] ASC, [${meta.pkCol}] ASC`;
+  } else {
+    orderBy = `[${meta.pkCol}] ASC`;
   }
 
   // Enforce user-configured document start/end date (YYYY-MM-DD) for incremental/manual sync.
@@ -686,10 +679,12 @@ async function queryEntityRecords(pool, entityType, checkpoint, options = {}) {
   }
 
   const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
-  const queryText = `SELECT TOP (${batchLimit}) ${selectCols} FROM [${meta.schema}].[${meta.table}] ${whereSql} ORDER BY ${orderBy}`;
+  const queryText = `SELECT TOP (${batchLimit + 1}) ${selectCols} FROM [${meta.schema}].[${meta.table}] ${whereSql} ORDER BY ${orderBy}`;
   const res = await req.query(queryText);
-  const rows = (res.recordset || []).map((r) => sanitizeRowForTransport(entityType, r));
-  if (rows.length === 0) return [];
+  const rawRows = res.recordset || [];
+  const hasMore = rawRows.length > batchLimit;
+  const rows = (hasMore ? rawRows.slice(0, batchLimit) : rawRows).map((r) => sanitizeRowForTransport(entityType, r));
+  if (rows.length === 0) return { rows: [], meta, hasMore: false };
 
   const ids = rows.map((r) => r[meta.pkCol]).filter((x) => x !== undefined && x !== null);
 
@@ -739,7 +734,7 @@ async function queryEntityRecords(pool, entityType, checkpoint, options = {}) {
     }
   }
 
-  return { rows, meta };
+  return { rows, meta, hasMore };
 }
 
 async function runSyncCycle(cfg, secrets, options = {}) {
@@ -881,23 +876,30 @@ async function runSyncCycle(cfg, secrets, options = {}) {
     const effectiveSyncStartDate = serverConfig.syncStartDate || cfg.sync?.startDate || null;
     const effectiveSyncEndDate = serverConfig.syncEndDate || cfg.sync?.endDate || null;
 
-    // 1) Incremental sync across all allowlisted entities
+    // 1) Full-sweep & incremental sync across all allowlisted entities
     for (const entityType of ALL_ENTITIES) {
       let currentCp = checkpointByEntity.get(entityType) || null;
-      const isPartyFullSweep = entityType === 'party' && !currentCp?.lastSourceId;
-      let partyCursorPk = isPartyFullSweep ? 0 : null;
-      let partyMaxModMs = currentCp?.lastModDate ? new Date(currentCp.lastModDate).getTime() : 0;
-      if (!Number.isFinite(partyMaxModMs)) partyMaxModMs = 0;
-      let partyMaxPk = currentCp?.lastSourceId && Number.isFinite(Number(currentCp.lastSourceId))
-        ? Number(currentCp.lastSourceId)
-        : 0;
-      const maxLoops = entityType === 'party' ? 500 : 25;
+      // Treat entity as a PK-ordered full sweep whenever there is no checkpoint yet, or an interrupted full sweep
+      // where lastModDate has not been finalized yet.
+      const isFullSweep = !currentCp?.lastSourceId || !currentCp?.lastModDate;
+      let cursorPk =
+        isFullSweep && currentCp?.lastSourceId && Number.isFinite(Number(currentCp.lastSourceId))
+          ? Number(currentCp.lastSourceId)
+          : 0;
+      let maxModMs = currentCp?.lastModDate ? new Date(currentCp.lastModDate).getTime() : 0;
+      if (!Number.isFinite(maxModMs)) maxModMs = 0;
+      let maxPk =
+        currentCp?.lastSourceId && Number.isFinite(Number(currentCp.lastSourceId))
+          ? Number(currentCp.lastSourceId)
+          : 0;
+      const maxLoops = isFullSweep ? 500 : 50;
       let loops = 0;
       while (loops < maxLoops) {
         loops++;
         const fetched = await queryEntityRecords(pool, entityType, currentCp, {
           limit: batchSize,
-          afterPk: isPartyFullSweep && partyCursorPk > 0 ? partyCursorPk : undefined,
+          fullSweep: isFullSweep,
+          afterPk: isFullSweep && cursorPk > 0 ? cursorPk : undefined,
           mappedStockIds,
           mappedCashIds,
           syncStartDate: DOCUMENT_ENTITIES.includes(entityType) ? effectiveSyncStartDate : null,
@@ -905,34 +907,37 @@ async function runSyncCycle(cfg, secrets, options = {}) {
         });
         if (!fetched || !fetched.rows || fetched.rows.length === 0) break;
 
-        const { rows, meta } = fetched;
+        const { rows, meta, hasMore } = fetched;
         const lastRow = rows[rows.length - 1];
-        let nextCheckpoint;
-        if (entityType === 'party') {
-          for (const r of rows) {
-            const pkNum = Number(r[meta.pkCol]);
-            if (Number.isFinite(pkNum) && pkNum > partyMaxPk) partyMaxPk = pkNum;
-            if (meta.modCol && r[meta.modCol]) {
-              const ms = new Date(r[meta.modCol]).getTime();
-              if (Number.isFinite(ms) && ms > partyMaxModMs) partyMaxModMs = ms;
-            }
+        const isFinalBatch = !hasMore;
+
+        for (const r of rows) {
+          const pkNum = Number(r[meta.pkCol]);
+          if (Number.isFinite(pkNum) && pkNum > maxPk) maxPk = pkNum;
+          if (meta.modCol && r[meta.modCol]) {
+            const ms = new Date(r[meta.modCol]).getTime();
+            if (Number.isFinite(ms) && ms > maxModMs) maxModMs = ms;
           }
-          const lastPkNum = Number(lastRow[meta.pkCol]);
-          if (isPartyFullSweep && Number.isFinite(lastPkNum)) {
-            partyCursorPk = lastPkNum;
-          }
-          nextCheckpoint = {
-            lastModDate: partyMaxModMs > 0 ? new Date(partyMaxModMs).toISOString() : currentCp?.lastModDate || null,
-            lastSourceId: partyMaxPk > 0 ? String(partyMaxPk) : currentCp?.lastSourceId || null,
-            lastDocDate: null,
-          };
-        } else {
-          nextCheckpoint = {
-            lastModDate: meta.modCol && lastRow[meta.modCol] ? String(lastRow[meta.modCol]) : currentCp?.lastModDate || null,
-            lastSourceId: lastRow[meta.pkCol] !== undefined ? String(lastRow[meta.pkCol]) : currentCp?.lastSourceId || null,
-            lastDocDate: meta.dateCol && lastRow[meta.dateCol] ? String(lastRow[meta.dateCol]) : currentCp?.lastDocDate || null,
-          };
         }
+        const lastPkNum = Number(lastRow[meta.pkCol]);
+        if (isFullSweep && Number.isFinite(lastPkNum)) {
+          cursorPk = lastPkNum;
+        }
+
+        // During a multi-batch full sweep, keep lastModDate null until the final batch completes
+        // so that if a run is interrupted mid-sweep, the next cycle resumes strict PK ASC pagination without gaps.
+        const finalizedModDate =
+          isFullSweep && !isFinalBatch
+            ? null
+            : maxModMs > 0
+            ? new Date(maxModMs).toISOString()
+            : currentCp?.lastModDate || null;
+
+        const nextCheckpoint = {
+          lastModDate: finalizedModDate,
+          lastSourceId: maxPk > 0 ? String(maxPk) : currentCp?.lastSourceId || null,
+          lastDocDate: meta.dateCol && lastRow[meta.dateCol] ? String(lastRow[meta.dateCol]) : currentCp?.lastDocDate || null,
+        };
         const batchId = `${cfg.erp.agentId}_${entityType}_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
 
         const res = await fetchJsonWithRetry(cfg, secrets.erpApiKey, 'POST', '/api/sepidar-agent/ingest', {
@@ -948,14 +953,13 @@ async function runSyncCycle(cfg, secrets, options = {}) {
           'INFO',
           `[${entityType}] ارسال ${rows.length} رکورد => درج: ${res.insertedCount}, بروزرسانی: ${res.updatedCount}, خطا: ${res.errorCount}`
         );
+        const prevModIso = currentCp?.lastModDate || null;
+        const prevSourceId = currentCp?.lastSourceId || null;
         currentCp = nextCheckpoint;
-        if (rows.length < batchSize) break;
-        // On incremental party mode (when not in full sweep), break if query returned only edited older rows so we don't loop infinitely
-        if (entityType === 'party' && !isPartyFullSweep) {
-          const prevModIso = checkpointByEntity.get(entityType)?.lastModDate || null;
-          if (nextCheckpoint.lastModDate === prevModIso && rows.every((r) => Number(r[meta.pkCol]) <= partyMaxPk)) {
-            break;
-          }
+        if (isFinalBatch) break;
+        // Guard against infinite loops on incremental mode when edited older rows do not advance checkpoint
+        if (!isFullSweep && nextCheckpoint.lastModDate === prevModIso && nextCheckpoint.lastSourceId === prevSourceId) {
+          break;
         }
       }
     }

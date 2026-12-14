@@ -547,6 +547,7 @@ html.light .bg-slate-950\/98:not(.fixed),
 html.light .bg-slate-950\/95:not(.fixed),
 html.light .bg-slate-950\/90:not(.fixed),
 html.light .bg-slate-950\/80:not(.fixed),
+html.light .bg-slate-950\/75:not(.fixed),
 html.light .bg-slate-950\/70:not(.fixed),
 html.light .bg-slate-950\/60:not(.fixed),
 html.light .bg-slate-950\/50:not(.fixed),
@@ -572,6 +573,7 @@ html.light .bg-gray-50 {
 
 /* Modal Backdrops stay cleanly dimmed in Light Mode */
 html.light .fixed.inset-0.bg-slate-950\/80,
+html.light .fixed.inset-0.bg-slate-950\/85,
 html.light .fixed.inset-0.bg-slate-950\/70,
 html.light .fixed.inset-0.bg-slate-950\/90,
 html.light .fixed.inset-0.bg-zinc-950\/80,
@@ -783,7 +785,11 @@ html.light .bg-cyan-950\/20,
 html.light .bg-cyan-950\/30,
 html.light .bg-cyan-950\/40,
 html.light .bg-cyan-500\/10,
-html.light .bg-cyan-500\/20 {
+html.light .bg-cyan-500\/15,
+html.light .bg-cyan-500\/20,
+html.light .bg-cyan-500\/25,
+html.light .bg-cyan-600\/20,
+html.light .bg-cyan-600\/30 {
   background-color: #e8f9fc !important;
 }
 html.light .bg-teal-950,
@@ -858,6 +864,8 @@ html.light .border-blue-700\/40 {
 html.light .divide-slate-900 > :not(:last-child),
 html.light .divide-slate-850 > :not(:last-child),
 html.light .divide-slate-800 > :not(:last-child),
+html.light .divide-slate-800\/80 > :not(:last-child),
+html.light .divide-slate-800\/70 > :not(:last-child),
 html.light .divide-slate-800\/60 > :not(:last-child),
 html.light .divide-zinc-800 > :not(:last-child),
 html.light .divide-zinc-850 > :not(:last-child) {
@@ -1044,6 +1052,10 @@ html.light thead th:not([class*="bg-emerald-600"]):not([class*="bg-rose-600"]):n
   background-color: transparent !important;
   color: #1e293b !important;
   font-weight: 800 !important;
+}
+
+html.light thead th.sticky {
+  background-color: #e8eef6 !important;
 }
 
 html.light th {

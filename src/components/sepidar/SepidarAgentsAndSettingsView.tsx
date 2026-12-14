@@ -23,6 +23,7 @@ import {
   Play,
   Plus,
   RefreshCw,
+  RotateCcw,
   Server,
   ShieldAlert,
   ShieldCheck,
@@ -47,6 +48,7 @@ import {
   createSepidarAgentApi,
   deleteSepidarAgentApi,
   downloadSepidarAgentPackageZipApi,
+  purgeAndResyncSepidarAgentApi,
   rotateSepidarAgentKeyApi,
   updateSepidarAgentApi,
 } from '../../services/sepidarPosService';
@@ -131,6 +133,11 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
     'payment',
   ]);
   const [deleteAgentTarget, setDeleteAgentTarget] = useState<SepidarAgentSummary | null>(null);
+  const [purgeAgentTarget, setPurgeAgentTarget] = useState<SepidarAgentSummary | null>(null);
+  const [purgeIncludeMasterData, setPurgeIncludeMasterData] = useState(false);
+  const [purgeIncludeImportedDocs, setPurgeIncludeImportedDocs] = useState(false);
+  const [purgeConfirmChecked, setPurgeConfirmChecked] = useState(false);
+  const [purgeConfirmImportedChecked, setPurgeConfirmImportedChecked] = useState(false);
   const [intervalDrafts, setIntervalDrafts] = useState<Record<string, number>>({});
 
   const tryParseDatePreview = (raw: string): { iso: string | null; dual: { jalali: string; gregorian: string } | null; error?: string } => {
@@ -309,6 +316,57 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
       await onChanged();
     } catch (err: any) {
       onNotify(err?.message || 'خطا در ثبت بازخوانی مجدد اطلاعات', 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleConfirmPurgeAndResync = async () => {
+    if (!purgeAgentTarget || !purgeConfirmChecked) return;
+    if (purgeIncludeImportedDocs && !purgeConfirmImportedChecked) return;
+    setBusyId(purgeAgentTarget.agentId);
+    try {
+      const res = await purgeAndResyncSepidarAgentApi(
+        purgeAgentTarget.agentId,
+        {
+          includeMasterData: purgeIncludeMasterData,
+          includeImportedDocuments: purgeIncludeImportedDocs,
+          confirmPurge: true,
+          confirmImportedDocuments: purgeIncludeImportedDocs ? purgeConfirmImportedChecked : false,
+        },
+        branchId
+      );
+      const dStart = formatSyncStartDateDualFa(purgeAgentTarget.syncStartDate);
+      const dEnd = formatSyncStartDateDualFa(purgeAgentTarget.syncEndDate);
+      const rangeText =
+        !dStart && !dEnd
+          ? 'کل بازه بدون محدودیت تاریخ'
+          : `از ${dStart ? dStart.jalali : 'ابتدا'} تا ${dEnd ? dEnd.jalali : 'اکنون'}`;
+      const c = res.deletedCounts;
+      const parts: string[] = [
+        `${c.stagingDocuments.toLocaleString('fa-IR')} سند استیجینگ`,
+      ];
+      if (purgeIncludeMasterData) {
+        parts.push(`${c.stagingMasters.toLocaleString('fa-IR')} رکورد اطلاعات پایه`);
+      }
+      if (purgeIncludeImportedDocs) {
+        parts.push(`${c.importedDocuments.toLocaleString('fa-IR')} سند آرشیو منتقل‌شده`);
+      }
+      const pausedNote =
+        purgeAgentTarget.status === 'paused'
+          ? ' (توجه: عامل در وضعیت «توقف موقت» است؛ برای شروع دریافت دکمه «ادامه دریافت» را بزنید.)'
+          : '';
+      onNotify(
+        `پاکسازی انجام شد (${parts.join('، ')}) و دریافت مجدد از ابتدای دوره (${rangeText}) در صف اجرای سرویس ویندوزی قرار گرفت.${pausedNote}`
+      );
+      setPurgeAgentTarget(null);
+      setPurgeIncludeMasterData(false);
+      setPurgeIncludeImportedDocs(false);
+      setPurgeConfirmChecked(false);
+      setPurgeConfirmImportedChecked(false);
+      await onChanged();
+    } catch (err: any) {
+      onNotify(err?.message || 'خطا در پاکسازی و ثبت درخواست دریافت مجدد اطلاعات', 'error');
     } finally {
       setBusyId(null);
     }
@@ -666,6 +724,21 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
                         }}
                       >
                         تغییر شعبه
+                      </ErpButton>
+                      <ErpButton
+                        size="sm"
+                        variant="danger-subtle"
+                        disabled={busyId === agent.agentId || !agent.branchConfirmed || agent.status === 'revoked'}
+                        icon={<RotateCcw className="w-3.5 h-3.5" />}
+                        onClick={() => {
+                          setPurgeAgentTarget(agent);
+                          setPurgeIncludeMasterData(false);
+                          setPurgeIncludeImportedDocs(false);
+                          setPurgeConfirmChecked(false);
+                          setPurgeConfirmImportedChecked(false);
+                        }}
+                      >
+                        پاکسازی و دریافت مجدد دوره
                       </ErpButton>
                       <ErpButton
                         size="sm"
@@ -1458,6 +1531,136 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
             <li>در صورت نیاز روی سیستم ویندوز صندوق، فایل <span className="font-mono">uninstall-service.bat</span> را نیز اجرا کنید.</li>
           </ul>
         </div>
+      </UnifiedModal>
+
+      {/* Purge & Re-sync from Configured Period Start Modal (Admin Only) */}
+      <UnifiedModal
+        open={Boolean(purgeAgentTarget)}
+        onClose={() => setPurgeAgentTarget(null)}
+        title="پاکسازی داده‌های دریافت‌شده و دریافت مجدد از ابتدای دوره"
+        subtitle={
+          purgeAgentTarget
+            ? `${purgeAgentTarget.agentName} — شعبه ${purgeAgentTarget.branchName || purgeAgentTarget.branchId}`
+            : ''
+        }
+        icon={<RotateCcw className="w-5 h-5" />}
+        onSave={handleConfirmPurgeAndResync}
+        saveLabel={busyId === purgeAgentTarget?.agentId ? 'در حال پاکسازی...' : 'تأیید، پاکسازی و دریافت مجدد'}
+        saveDisabled={
+          !purgeConfirmChecked ||
+          (purgeIncludeImportedDocs && !purgeConfirmImportedChecked) ||
+          busyId === purgeAgentTarget?.agentId
+        }
+      >
+        {purgeAgentTarget && (
+          <div className="space-y-4 text-xs leading-6">
+            {/* Active Configured Date Window */}
+            <div className="p-3 rounded-xl bg-cyan-50/70 dark:bg-cyan-950/30 border border-cyan-200 dark:border-cyan-500/30 text-cyan-900 dark:text-cyan-200">
+              <div className="font-black mb-0.5">بازه دوره تنظیم‌شده برای دریافت مجدد:</div>
+              <div>
+                {(() => {
+                  const dStart = formatSyncStartDateDualFa(purgeAgentTarget.syncStartDate);
+                  const dEnd = formatSyncStartDateDualFa(purgeAgentTarget.syncEndDate);
+                  if (!dStart && !dEnd) {
+                    return 'بدون محدودیت تاریخ (کل اسناد موجود در پایگاه داده صندوق از ابتدا خوانده می‌شود)';
+                  }
+                  return `از ${dStart ? `${dStart.jalali} (${dStart.gregorian})` : 'ابتدا'} تا ${
+                    dEnd ? `${dEnd.jalali} (${dEnd.gregorian})` : 'اکنون'
+                  }`;
+                })()}
+              </div>
+            </div>
+
+            {/* Default Action & Protected Data Guarantee */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="p-3 rounded-xl bg-rose-50/70 dark:bg-rose-950/25 border border-rose-200 dark:border-rose-500/30 space-y-1">
+                <div className="font-black text-rose-800 dark:text-rose-300">مواردی که پاک و مجدداً دریافت می‌شوند:</div>
+                <ul className="list-disc pr-4 text-[11px] text-rose-900/90 dark:text-rose-200/90 space-y-0.5">
+                  <li>تمام اسناد و گردش‌های موقت (فاکتور فروش، خرید، رسید دریافت و برگه پرداخت) در جدول Staging این شعبه</li>
+                  <li>بازنشانی Checkpoint اسناد و ثبت فرمان دریافت فوری از ابتدای دوره</li>
+                </ul>
+              </div>
+              <div className="p-3 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/25 border border-emerald-200 dark:border-emerald-500/30 space-y-1">
+                <div className="font-black text-emerald-800 dark:text-emerald-300">مواردی که کاملاً حفظ می‌شوند:</div>
+                <ul className="list-disc pr-4 text-[11px] text-emerald-900/90 dark:text-emerald-200/90 space-y-0.5">
+                  <li>تنظیمات عامل، کلید امنیتی، نگاشت کدهای وضعیت و گزارش ممیزی</li>
+                  <li>مانده اول دوره صندوق، تطبیق‌های روزانه قفل‌شده و ارقام کنترلی ماهانه</li>
+                  <li>اطلاعات عملیاتی ERP و لینک کالاها/مشتریان (در حالت پیش‌فرض)</li>
+                </ul>
+              </div>
+            </div>
+
+            {/* Optional Scopes */}
+            <div className="space-y-2.5">
+              <label className="flex items-start gap-2.5 p-3 rounded-xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={purgeIncludeMasterData}
+                  onChange={(e) => setPurgeIncludeMasterData(e.target.checked)}
+                  className="mt-1 shrink-0"
+                />
+                <div className="space-y-0.5">
+                  <div className="font-bold text-slate-800 dark:text-slate-200">
+                    پاکسازی و بازخوانی مجدد اطلاعات پایه (کالاها، مشتریان، انبارها، صندوق‌ها، بانک‌ها و کارتخوان‌ها)
+                  </div>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    اختیاری — در صورت انتخاب، رکوردهای پایه استیجینگ پاک و از نو دریافت می‌شوند و تطبیق خودکار بر اساس کد و عنوان مجدداً اجرا می‌شود (اطلاعات ثبت‌شده در ERP حذف نمی‌شوند).
+                  </p>
+                </div>
+              </label>
+
+              <div className="rounded-xl border border-amber-200 dark:border-amber-500/30 bg-amber-50/60 dark:bg-amber-950/20 p-3 space-y-2.5">
+                <label className="flex items-start gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={purgeIncludeImportedDocs}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setPurgeIncludeImportedDocs(next);
+                      if (!next) setPurgeConfirmImportedChecked(false);
+                    }}
+                    className="mt-1 shrink-0"
+                  />
+                  <div className="space-y-0.5">
+                    <div className="font-bold text-amber-900 dark:text-amber-200">
+                      پاکسازی آرشیو اسناد قبلاً تأیید و منتقل‌شده این شعبه (برای بازسازی کامل از صفر)
+                    </div>
+                    <p className="text-[11px] text-amber-800/90 dark:text-amber-300/80">
+                      پیش‌فرض غیرفعال است. فقط زمانی انتخاب کنید که بخواهید سابقه اسناد منتقل‌شده در آرشیو سپیدار هم پاک شود تا تمام اسناد پس از دریافت مجدد دوباره قابل تأیید باشند.
+                    </p>
+                  </div>
+                </label>
+
+                {purgeIncludeImportedDocs && (
+                  <label className="flex items-start gap-2.5 p-2.5 rounded-lg bg-rose-100/80 dark:bg-rose-950/50 border border-rose-300 dark:border-rose-500/40 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={purgeConfirmImportedChecked}
+                      onChange={(e) => setPurgeConfirmImportedChecked(e.target.checked)}
+                      className="mt-1 shrink-0"
+                    />
+                    <span className="text-[11px] font-bold text-rose-800 dark:text-rose-200">
+                      تأیید دوم: مطلع هستم که آرشیو اسناد منتقل‌شده سپیدار و تاریخچه انتقال اسناد این شعبه پاک خواهد شد.
+                    </span>
+                  </label>
+                )}
+              </div>
+            </div>
+
+            {/* Mandatory Final Confirmation */}
+            <label className="flex items-start gap-2.5 p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-500/40 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={purgeConfirmChecked}
+                onChange={(e) => setPurgeConfirmChecked(e.target.checked)}
+                className="mt-1 shrink-0"
+              />
+              <span className="font-bold text-rose-900 dark:text-rose-200">
+                تأیید می‌کنم داده‌های انتخاب‌شده در همین شعبه پاکسازی شوند و سرویس ویندوزی بلافاصله دریافت را از ابتدای بازه دوره تنظیم‌شده آغاز کند.
+              </span>
+            </label>
+          </div>
+        )}
       </UnifiedModal>
     </div>
   );

@@ -63,7 +63,7 @@ import { CopyFromPeriodModal } from './ui/CopyFromPeriodModal';
 import { 
   Users, Search, Plus, Trash, Trash2, Printer, CheckCircle, FileSpreadsheet, Sparkles, Layers,
   DollarSign, Briefcase, Calendar, ShieldCheck, Download, Award, ChevronLeft, CreditCard, ChevronDown, CheckSquare, Square, RefreshCcw, AlertTriangle, Tag, Copy,
-  FileCheck, FileText, X, Check, Edit3, Clock, Settings, Receipt, Filter, CheckCircle2, UserMinus, RotateCcw, Unlock, ArrowRight, ArrowUpDown, BookOpen
+  FileCheck, FileText, X, Check, Edit3, Clock, Settings, Receipt, Filter, CheckCircle2, UserMinus, RotateCcw, Unlock, ArrowRight, ArrowUpDown, BookOpen, GitCompareArrows
 } from 'lucide-react';
 import { PayrollDetailedGlModal } from './payroll/PayrollDetailedGlModal';
 
@@ -75,6 +75,9 @@ const PersonnelPayslipModal = lazy(() =>
 );
 const AnnualEmployeePayrollReportTab = lazy(() =>
   import('./payroll/AnnualEmployeePayrollReportTab').then((m) => ({ default: m.AnnualEmployeePayrollReportTab }))
+);
+const PersonnelCrossPeriodSyncModal = lazy(() =>
+  import('./payroll/PersonnelCrossPeriodSyncModal').then((m) => ({ default: m.PersonnelCrossPeriodSyncModal }))
 );
 
 const PayrollSubViewFallback: React.FC<{ label?: string }> = ({ label = 'در حال بارگذاری بخش...' }) => (
@@ -1825,6 +1828,7 @@ const renderPersonnelTemplate = (template: string, data: any) => {
 
 export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, activePeriodId }: PayrollManagementProps) {
   const [showCopyModal, setShowCopyModal] = useState(false);
+  const [showPersonnelCrossPeriodSyncModal, setShowPersonnelCrossPeriodSyncModal] = useState(false);
   const periodPayrollRules = useMemo(() => getPeriodPayrollRules(db, activePeriodId), [db, activePeriodId]);
   const periodPersonnelCapabilities = useMemo(() => getPeriodPersonnelCapabilities(db, activePeriodId), [db, activePeriodId]);
 
@@ -15027,6 +15031,16 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                     importAccept=".xlsx,.xls,.csv"
                     onExportExcel={exportPersonnelToExcel}
                     onPrint={handlePrintPersonnelList}
+                    extraSecondaryActions={
+                      <ErpButton
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => setShowPersonnelCrossPeriodSyncModal(true)}
+                        icon={<GitCompareArrows className="h-3.5 w-3.5 text-indigo-400" />}
+                      >
+                        مغایرت‌گیری و یکسان‌سازی بین دوره‌ها
+                      </ErpButton>
+                    }
                     onAdd={() => {
                       setEditingEmp(null);
                       resetForm();
@@ -21440,6 +21454,14 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                       >
                         صدور دسته‌جمعی
                       </ErpButton>
+                      <ErpButton
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => setShowPersonnelCrossPeriodSyncModal(true)}
+                        icon={<GitCompareArrows className="h-3.5 w-3.5 text-indigo-400" />}
+                      >
+                        یکسان‌سازی پرونده بین دوره‌ها
+                      </ErpButton>
                     </>
                   }
                   onAdd={() => {
@@ -25729,6 +25751,23 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
         sections={payrollCopySections}
         onUpdateDb={onUpdateDbOriginal}
       />
+
+      {showPersonnelCrossPeriodSyncModal && (
+        <Suspense fallback={null}>
+          <PersonnelCrossPeriodSyncModal
+            isOpen={showPersonnelCrossPeriodSyncModal}
+            onClose={() => setShowPersonnelCrossPeriodSyncModal(false)}
+            allPersonnel={db.personnel || []}
+            periods={db.periods || []}
+            onApplyUpdates={(updatedPersonnel) => {
+              onUpdateDbOriginal({
+                ...db,
+                personnel: updatedPersonnel
+              });
+            }}
+          />
+        </Suspense>
+      )}
 
     </div>
   );

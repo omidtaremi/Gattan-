@@ -385,6 +385,7 @@ export interface UnitConversion {
 export interface ProductFormulaItem {
   rawMaterialId: string; // کد معین حسابداری ماده اولیه یا کد حسابداری نیمه‌ساخته (یا شناسه در صورت نبود کد)
   quantity: number; // مصرف بر اساس واحد مصرف
+  excludeFromBatchWeight?: boolean; // عدم تأثیر وزنی در وزن بچ تولید (صرفاً ریالی، مانند لیبل یا بسته‌بندی)
 }
 
 export interface DailyProductionSegment {
