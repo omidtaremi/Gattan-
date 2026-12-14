@@ -2043,6 +2043,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
               isAdmin={isAdmin}
               agents={overview?.agents || []}
               checkpoints={overview?.checkpoints || []}
+              countsByEntity={overview?.countsByEntity || {}}
               serverAgentRelease={overview?.serverAgentRelease || null}
               onChanged={loadOverview}
               onNotify={notify}

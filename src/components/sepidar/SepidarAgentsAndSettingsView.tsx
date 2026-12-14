@@ -17,32 +17,32 @@ import {
   Database,
   Download,
   DownloadCloud,
-  History,
   KeyRound,
   Pause,
   Play,
   Plus,
   RefreshCw,
-  RotateCcw,
   Server,
   ShieldAlert,
   ShieldCheck,
   Trash2,
-  Users,
 } from 'lucide-react';
 import type { BranchDefinition } from '../../types';
 import {
+  SEPIDAR_ALL_ENTITY_TYPES,
   SEPIDAR_DEFAULT_DB_NAME,
   SEPIDAR_DEFAULT_SQL_HOST,
   SEPIDAR_DEFAULT_SQL_INSTANCE,
   SEPIDAR_DOCUMENT_ENTITY_TYPES,
   SEPIDAR_ENTITY_LABELS_FA,
+  SEPIDAR_MASTER_ENTITY_TYPES,
   formatSyncStartDateDualFa,
   normalizeSyncStartDate,
   type SepidarAgentReleaseInfo,
   type SepidarAgentSummary,
   type SepidarCheckpointSummary,
   type SepidarDocumentEntityType,
+  type SepidarEntityType,
 } from '../../shared/sepidarPos';
 import {
   createSepidarAgentApi,
@@ -51,8 +51,11 @@ import {
   purgeAndResyncSepidarAgentApi,
   rotateSepidarAgentKeyApi,
   updateSepidarAgentApi,
+  type SepidarEntityCountStats,
 } from '../../services/sepidarPosService';
 import { ErpButton, StatusText, UnifiedModal } from '../ui/UnifiedErpUi';
+
+type UnifiedSyncMode = 'incremental' | 'resync_range' | 'backfill' | 'purge_resync';
 
 interface Props {
   branchId: string;
@@ -60,6 +63,7 @@ interface Props {
   isAdmin: boolean;
   agents: SepidarAgentSummary[];
   checkpoints: SepidarCheckpointSummary[];
+  countsByEntity?: Record<string, SepidarEntityCountStats>;
   serverAgentRelease?: SepidarAgentReleaseInfo | null;
   onChanged: () => Promise<void>;
   onNotify: (msg: string, tone?: 'success' | 'error') => void;
@@ -86,6 +90,7 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
   isAdmin,
   agents,
   checkpoints,
+  countsByEntity = {},
   serverAgentRelease,
   onChanged,
   onNotify,
@@ -122,8 +127,10 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
   const [targetBranchId, setTargetBranchId] = useState('');
   const [confirmBranchChecked, setConfirmBranchChecked] = useState(false);
 
-  // Historical Backfill modal
-  const [backfillAgent, setBackfillAgent] = useState<SepidarAgentSummary | null>(null);
+  // Unified Sync / Resync / Backfill / Purge modal (replaces 5 overlapping sync buttons)
+  const [syncModalAgent, setSyncModalAgent] = useState<SepidarAgentSummary | null>(null);
+  const [syncMode, setSyncMode] = useState<UnifiedSyncMode>('incremental');
+  const [resyncEntities, setResyncEntities] = useState<SepidarEntityType[]>([...SEPIDAR_ALL_ENTITY_TYPES]);
   const [bfFromDate, setBfFromDate] = useState('');
   const [bfToDate, setBfToDate] = useState('');
   const [bfEntities, setBfEntities] = useState<SepidarDocumentEntityType[]>([
@@ -132,12 +139,12 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
     'receipt',
     'payment',
   ]);
-  const [deleteAgentTarget, setDeleteAgentTarget] = useState<SepidarAgentSummary | null>(null);
-  const [purgeAgentTarget, setPurgeAgentTarget] = useState<SepidarAgentSummary | null>(null);
   const [purgeIncludeMasterData, setPurgeIncludeMasterData] = useState(false);
   const [purgeIncludeImportedDocs, setPurgeIncludeImportedDocs] = useState(false);
   const [purgeConfirmChecked, setPurgeConfirmChecked] = useState(false);
   const [purgeConfirmImportedChecked, setPurgeConfirmImportedChecked] = useState(false);
+
+  const [deleteAgentTarget, setDeleteAgentTarget] = useState<SepidarAgentSummary | null>(null);
   const [intervalDrafts, setIntervalDrafts] = useState<Record<string, number>>({});
 
   const tryParseDatePreview = (raw: string): { iso: string | null; dual: { jalali: string; gregorian: string } | null; error?: string } => {
@@ -154,6 +161,8 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
   const newEndPreview = tryParseDatePreview(newEndDateInput);
   const editStartPreview = tryParseDatePreview(editStartDateInput);
   const editEndPreview = tryParseDatePreview(editEndDateInput);
+  const bfFromPreview = tryParseDatePreview(bfFromDate);
+  const bfToPreview = tryParseDatePreview(bfToDate);
 
   const newRangeError =
     newStartPreview.iso && newEndPreview.iso && newStartPreview.iso > newEndPreview.iso
@@ -163,6 +172,32 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
     editStartPreview.iso && editEndPreview.iso && editStartPreview.iso > editEndPreview.iso
       ? 'تاریخ شروع انتقال نمی‌تواند بعد از تاریخ پایان باشد.'
       : undefined;
+  const bfRangeError =
+    bfFromPreview.iso && bfToPreview.iso && bfFromPreview.iso > bfToPreview.iso
+      ? 'تاریخ شروع دریافت تاریخی نمی‌تواند بعد از تاریخ پایان باشد.'
+      : undefined;
+
+  const openUnifiedSyncModal = (
+    agent: SepidarAgentSummary,
+    initialMode: UnifiedSyncMode = 'incremental',
+    initialEntities?: SepidarEntityType[]
+  ) => {
+    setSyncModalAgent(agent);
+    setSyncMode(initialMode);
+    setResyncEntities(initialEntities && initialEntities.length > 0 ? [...initialEntities] : [...SEPIDAR_ALL_ENTITY_TYPES]);
+    const dualStart = formatSyncStartDateDualFa(agent.syncStartDate);
+    const dualToday = formatSyncStartDateDualFa(new Date().toISOString().slice(0, 10));
+    const dualLastMonth = formatSyncStartDateDualFa(
+      new Date(Date.now() - 30 * 86400 * 1000).toISOString().slice(0, 10)
+    );
+    setBfFromDate(dualStart ? dualStart.jalali : dualLastMonth ? dualLastMonth.jalali : '');
+    setBfToDate(dualToday ? dualToday.jalali : '');
+    setBfEntities(['sale_invoice', 'purchase_invoice', 'receipt', 'payment']);
+    setPurgeIncludeMasterData(false);
+    setPurgeIncludeImportedDocs(false);
+    setPurgeConfirmChecked(false);
+    setPurgeConfirmImportedChecked(false);
+  };
 
   const handleCopy = async (text: string, field: string) => {
     try {
@@ -264,111 +299,146 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
     }
   };
 
-  const handleManualSync = async (agent: SepidarAgentSummary) => {
-    setBusyId(agent.agentId);
-    try {
-      await updateSepidarAgentApi(agent.agentId, { requestManualSync: true }, branchId);
-      onNotify('درخواست دریافت دستی ثبت شد؛ عامل در ضربان بعدی اجرا می‌کند.');
-      await onChanged();
-    } catch (err: any) {
-      onNotify(err?.message || 'خطا در ثبت دریافت دستی', 'error');
-    } finally {
-      setBusyId(null);
-    }
-  };
+  const handleExecuteUnifiedSync = async () => {
+    if (!syncModalAgent) return;
+    const agent = syncModalAgent;
 
-  const handleResyncAllParties = async (agent: SepidarAgentSummary) => {
-    setBusyId(agent.agentId);
-    try {
-      await updateSepidarAgentApi(
-        agent.agentId,
-        { resetPartyCheckpoint: true, requestManualSync: true },
-        branchId
-      );
-      onNotify(
-        'چک‌پوینت مشتریان ریست شد؛ سرویس ویندوزی در ضربان بعدی تمام جدول مشتریان (POS.Party) را از ابتدا بدون محدودیت دوره منتقل می‌کند.'
-      );
-      await onChanged();
-    } catch (err: any) {
-      onNotify(err?.message || 'خطا در ثبت بازخوانی کامل مشتریان', 'error');
-    } finally {
-      setBusyId(null);
-    }
-  };
-
-  const handleResyncConfiguredRange = async (agent: SepidarAgentSummary) => {
-    setBusyId(agent.agentId);
-    try {
-      await updateSepidarAgentApi(
-        agent.agentId,
-        { resetAllCheckpoints: true, requestManualSync: true },
-        branchId
-      );
-      const dStart = formatSyncStartDateDualFa(agent.syncStartDate);
-      const dEnd = formatSyncStartDateDualFa(agent.syncEndDate);
-      const rangeText =
-        !dStart && !dEnd
-          ? 'کل بازه (بدون محدودیت تاریخ)'
-          : `بازه ${dStart ? dStart.jalali : 'ابتدا'} تا ${dEnd ? dEnd.jalali : 'اکنون'}`;
-      onNotify(
-        `درخواست بازخوانی مجدد اطلاعات برای «${agent.agentName}» ثبت شد؛ سرویس ویندوزی در ضربان بعدی اطلاعات را طبق ${rangeText} مجدداً بازخوانی می‌کند.`
-      );
-      await onChanged();
-    } catch (err: any) {
-      onNotify(err?.message || 'خطا در ثبت بازخوانی مجدد اطلاعات', 'error');
-    } finally {
-      setBusyId(null);
-    }
-  };
-
-  const handleConfirmPurgeAndResync = async () => {
-    if (!purgeAgentTarget || !purgeConfirmChecked) return;
-    if (purgeIncludeImportedDocs && !purgeConfirmImportedChecked) return;
-    setBusyId(purgeAgentTarget.agentId);
-    try {
-      const res = await purgeAndResyncSepidarAgentApi(
-        purgeAgentTarget.agentId,
-        {
-          includeMasterData: purgeIncludeMasterData,
-          includeImportedDocuments: purgeIncludeImportedDocs,
-          confirmPurge: true,
-          confirmImportedDocuments: purgeIncludeImportedDocs ? purgeConfirmImportedChecked : false,
-        },
-        branchId
-      );
-      const dStart = formatSyncStartDateDualFa(purgeAgentTarget.syncStartDate);
-      const dEnd = formatSyncStartDateDualFa(purgeAgentTarget.syncEndDate);
-      const rangeText =
-        !dStart && !dEnd
-          ? 'کل بازه بدون محدودیت تاریخ'
-          : `از ${dStart ? dStart.jalali : 'ابتدا'} تا ${dEnd ? dEnd.jalali : 'اکنون'}`;
-      const c = res.deletedCounts;
-      const parts: string[] = [
-        `${c.stagingDocuments.toLocaleString('fa-IR')} سند استیجینگ`,
-      ];
-      if (purgeIncludeMasterData) {
-        parts.push(`${c.stagingMasters.toLocaleString('fa-IR')} رکورد اطلاعات پایه`);
+    if (syncMode === 'incremental') {
+      setBusyId(agent.agentId);
+      try {
+        await updateSepidarAgentApi(agent.agentId, { requestManualSync: true }, branchId);
+        onNotify('درخواست همگام‌سازی فوری ثبت شد؛ سرویس ویندوزی در ضربان بعدی اسناد جدید و ویرایش‌شده را دریافت می‌کند.');
+        setSyncModalAgent(null);
+        await onChanged();
+      } catch (err: any) {
+        onNotify(err?.message || 'خطا در ثبت همگام‌سازی فوری', 'error');
+      } finally {
+        setBusyId(null);
       }
-      if (purgeIncludeImportedDocs) {
-        parts.push(`${c.importedDocuments.toLocaleString('fa-IR')} سند آرشیو منتقل‌شده`);
+      return;
+    }
+
+    if (syncMode === 'resync_range') {
+      if (resyncEntities.length === 0) {
+        onNotify('حداقل یک جدول باید برای بازخوانی مجدد انتخاب شود.', 'error');
+        return;
       }
-      const pausedNote =
-        purgeAgentTarget.status === 'paused'
-          ? ' (توجه: عامل در وضعیت «توقف موقت» است؛ برای شروع دریافت دکمه «ادامه دریافت» را بزنید.)'
-          : '';
-      onNotify(
-        `پاکسازی انجام شد (${parts.join('، ')}) و دریافت مجدد از ابتدای دوره (${rangeText}) در صف اجرای سرویس ویندوزی قرار گرفت.${pausedNote}`
-      );
-      setPurgeAgentTarget(null);
-      setPurgeIncludeMasterData(false);
-      setPurgeIncludeImportedDocs(false);
-      setPurgeConfirmChecked(false);
-      setPurgeConfirmImportedChecked(false);
-      await onChanged();
-    } catch (err: any) {
-      onNotify(err?.message || 'خطا در پاکسازی و ثبت درخواست دریافت مجدد اطلاعات', 'error');
-    } finally {
-      setBusyId(null);
+      setBusyId(agent.agentId);
+      try {
+        const isAllSelected = resyncEntities.length >= SEPIDAR_ALL_ENTITY_TYPES.length;
+        await updateSepidarAgentApi(
+          agent.agentId,
+          isAllSelected
+            ? { resetAllCheckpoints: true, requestManualSync: true }
+            : { resetEntityTypes: resyncEntities, requestManualSync: true },
+          branchId
+        );
+        const dStart = formatSyncStartDateDualFa(agent.syncStartDate);
+        const dEnd = formatSyncStartDateDualFa(agent.syncEndDate);
+        const rangeText =
+          !dStart && !dEnd
+            ? 'کل بازه (بدون محدودیت تاریخ)'
+            : `بازه ${dStart ? dStart.jalali : 'ابتدا'} تا ${dEnd ? dEnd.jalali : 'اکنون'}`;
+        const scopeText = isAllSelected
+          ? 'همه جدول‌ها'
+          : resyncEntities.map((et) => SEPIDAR_ENTITY_LABELS_FA[et] || et).join('، ');
+        onNotify(
+          `درخواست بازخوانی مجدد (${scopeText}) برای «${agent.agentName}» ثبت شد؛ سرویس ویندوزی در ضربان بعدی اطلاعات را طبق ${rangeText} مجدداً بازخوانی می‌کند.`
+        );
+        setSyncModalAgent(null);
+        await onChanged();
+      } catch (err: any) {
+        onNotify(err?.message || 'خطا در ثبت بازخوانی مجدد اطلاعات', 'error');
+      } finally {
+        setBusyId(null);
+      }
+      return;
+    }
+
+    if (syncMode === 'backfill') {
+      if (bfFromPreview.error || bfToPreview.error || bfRangeError) {
+        onNotify(bfFromPreview.error || bfToPreview.error || bfRangeError || 'بازه تاریخ نامعتبر است.', 'error');
+        return;
+      }
+      if (!bfFromPreview.iso || !bfToPreview.iso || bfEntities.length === 0) {
+        onNotify('تاریخ شروع، تاریخ پایان و حداقل یک نوع سند باید مشخص شود.', 'error');
+        return;
+      }
+      setBusyId(agent.agentId);
+      try {
+        await updateSepidarAgentApi(
+          agent.agentId,
+          {
+            backfillRequest: {
+              fromDate: bfFromPreview.iso,
+              toDate: bfToPreview.iso,
+              entityTypes: bfEntities,
+            },
+          },
+          branchId
+        );
+        onNotify(
+          `درخواست دریافت تاریخی (Backfill) از ${bfFromPreview.dual?.jalali || bfFromPreview.iso} تا ${bfToPreview.dual?.jalali || bfToPreview.iso} به صف سرویس ویندوزی ثبت شد.`
+        );
+        setSyncModalAgent(null);
+        await onChanged();
+      } catch (err: any) {
+        onNotify(err?.message || 'خطا در ثبت درخواست دریافت تاریخی', 'error');
+      } finally {
+        setBusyId(null);
+      }
+      return;
+    }
+
+    if (syncMode === 'purge_resync') {
+      if (!isAdmin || !purgeConfirmChecked) return;
+      if (purgeIncludeImportedDocs && !purgeConfirmImportedChecked) return;
+      setBusyId(agent.agentId);
+      try {
+        const res = await purgeAndResyncSepidarAgentApi(
+          agent.agentId,
+          {
+            includeMasterData: purgeIncludeMasterData,
+            includeImportedDocuments: purgeIncludeImportedDocs,
+            confirmPurge: true,
+            confirmImportedDocuments: purgeIncludeImportedDocs ? purgeConfirmImportedChecked : false,
+          },
+          branchId
+        );
+        const dStart = formatSyncStartDateDualFa(agent.syncStartDate);
+        const dEnd = formatSyncStartDateDualFa(agent.syncEndDate);
+        const rangeText =
+          !dStart && !dEnd
+            ? 'کل بازه بدون محدودیت تاریخ'
+            : `از ${dStart ? dStart.jalali : 'ابتدا'} تا ${dEnd ? dEnd.jalali : 'اکنون'}`;
+        const c = res.deletedCounts;
+        const parts: string[] = [
+          `${c.stagingDocuments.toLocaleString('fa-IR')} سند استیجینگ`,
+        ];
+        if (purgeIncludeMasterData) {
+          parts.push(`${c.stagingMasters.toLocaleString('fa-IR')} رکورد اطلاعات پایه`);
+        }
+        if (purgeIncludeImportedDocs) {
+          parts.push(`${c.importedDocuments.toLocaleString('fa-IR')} سند آرشیو منتقل‌شده`);
+        }
+        const pausedNote =
+          agent.status === 'paused'
+            ? ' (توجه: عامل در وضعیت «توقف موقت» است؛ برای شروع دریافت دکمه «ادامه دریافت» را بزنید.)'
+            : '';
+        onNotify(
+          `پاکسازی انجام شد (${parts.join('، ')}) و دریافت مجدد از ابتدای دوره (${rangeText}) در صف اجرای سرویس ویندوزی قرار گرفت.${pausedNote}`
+        );
+        setSyncModalAgent(null);
+        setPurgeIncludeMasterData(false);
+        setPurgeIncludeImportedDocs(false);
+        setPurgeConfirmChecked(false);
+        setPurgeConfirmImportedChecked(false);
+        await onChanged();
+      } catch (err: any) {
+        onNotify(err?.message || 'خطا در پاکسازی و ثبت درخواست دریافت مجدد اطلاعات', 'error');
+      } finally {
+        setBusyId(null);
+      }
     }
   };
 
@@ -457,31 +527,6 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
       await onChanged();
     } catch (err: any) {
       onNotify(err?.message || 'خطا در تغییر شعبه عامل', 'error');
-    } finally {
-      setBusyId(null);
-    }
-  };
-
-  const handleRequestBackfill = async () => {
-    if (!backfillAgent || !bfFromDate || !bfToDate || bfEntities.length === 0) return;
-    setBusyId(backfillAgent.agentId);
-    try {
-      await updateSepidarAgentApi(
-        backfillAgent.agentId,
-        {
-          backfillRequest: {
-            fromDate: bfFromDate,
-            toDate: bfToDate,
-            entityTypes: bfEntities,
-          },
-        },
-        branchId
-      );
-      setBackfillAgent(null);
-      onNotify('درخواست دریافت تاریخی (Backfill) به صف staging ثبت شد.');
-      await onChanged();
-    } catch (err: any) {
-      onNotify(err?.message || 'خطا در ثبت درخواست دریافت تاریخی', 'error');
     } finally {
       setBusyId(null);
     }
@@ -648,18 +693,9 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
                     variant="primary"
                     disabled={busyId === agent.agentId || !agent.branchConfirmed || agent.status === 'revoked'}
                     icon={<RefreshCw className={`w-3.5 h-3.5 ${busyId === agent.agentId ? 'animate-spin' : ''}`} />}
-                    onClick={() => handleResyncConfiguredRange(agent)}
+                    onClick={() => openUnifiedSyncModal(agent, 'incremental')}
                   >
-                    بازخوانی مجدد اطلاعات
-                  </ErpButton>
-                  <ErpButton
-                    size="sm"
-                    variant="secondary"
-                    disabled={busyId === agent.agentId || !agent.branchConfirmed || agent.status === 'revoked'}
-                    icon={<RefreshCw className="w-3.5 h-3.5" />}
-                    onClick={() => handleManualSync(agent)}
-                  >
-                    دریافت دستی فوری
+                    همگام‌سازی / بازخوانی اطلاعات
                   </ErpButton>
                   <ErpButton
                     size="sm"
@@ -686,30 +722,6 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
                   >
                     {agent.status === 'paused' ? 'ادامه دریافت' : 'توقف موقت'}
                   </ErpButton>
-                  <ErpButton
-                    size="sm"
-                    variant="secondary"
-                    disabled={busyId === agent.agentId || !agent.branchConfirmed}
-                    icon={<History className="w-3.5 h-3.5" />}
-                    onClick={() => {
-                      setBackfillAgent(agent);
-                      const today = new Date().toISOString().slice(0, 10);
-                      const lastMonth = new Date(Date.now() - 30 * 86400 * 1000).toISOString().slice(0, 10);
-                      setBfFromDate(lastMonth);
-                      setBfToDate(today);
-                    }}
-                  >
-                    دریافت تاریخی (Backfill)
-                  </ErpButton>
-                  <ErpButton
-                    size="sm"
-                    variant="secondary"
-                    disabled={busyId === agent.agentId || !agent.branchConfirmed}
-                    icon={<Users className="w-3.5 h-3.5" />}
-                    onClick={() => handleResyncAllParties(agent)}
-                  >
-                    بازخوانی کامل مشتریان از ابتدا
-                  </ErpButton>
                   {isAdmin && (
                     <>
                       <ErpButton
@@ -724,21 +736,6 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
                         }}
                       >
                         تغییر شعبه
-                      </ErpButton>
-                      <ErpButton
-                        size="sm"
-                        variant="danger-subtle"
-                        disabled={busyId === agent.agentId || !agent.branchConfirmed || agent.status === 'revoked'}
-                        icon={<RotateCcw className="w-3.5 h-3.5" />}
-                        onClick={() => {
-                          setPurgeAgentTarget(agent);
-                          setPurgeIncludeMasterData(false);
-                          setPurgeIncludeImportedDocs(false);
-                          setPurgeConfirmChecked(false);
-                          setPurgeConfirmImportedChecked(false);
-                        }}
-                      >
-                        پاکسازی و دریافت مجدد دوره
                       </ErpButton>
                       <ErpButton
                         size="sm"
@@ -1037,6 +1034,76 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
         </div>
       )}
 
+      {/* Document Staging Date Coverage Summary */}
+      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h4 className="text-xs sm:text-sm font-black text-slate-900 dark:text-slate-100">
+            پوشش بازه تاریخی اسناد دریافت‌شده در Staging این شعبه
+          </h4>
+          <span className="text-[11px] text-slate-500">
+            مقایسه سریع اولین و آخرین تاریخ سند دریافت‌شده برای تشخیص خلأ تاریخی
+          </span>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+          {SEPIDAR_DOCUMENT_ENTITY_TYPES.map((et) => {
+            const st = countsByEntity[et];
+            const total = st?.total ?? 0;
+            const minJ = st?.minJalaliDate || null;
+            const maxJ = st?.maxJalaliDate || null;
+            const primaryAgent = agents.find((a) => a.branchConfirmed && a.status !== 'revoked') || null;
+            const configuredStartDual = primaryAgent?.syncStartDate
+              ? formatSyncStartDateDualFa(primaryAgent.syncStartDate)
+              : null;
+            const hasGapAtStart = Boolean(
+              configuredStartDual?.jalali && minJ && minJ > configuredStartDual.jalali
+            );
+            return (
+              <div
+                key={et}
+                className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 flex flex-col justify-between gap-2"
+              >
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-slate-800 dark:text-slate-200">
+                      {SEPIDAR_ENTITY_LABELS_FA[et]}
+                    </span>
+                    <span className="font-mono font-black text-slate-900 dark:text-slate-100 tabular-nums">
+                      {total.toLocaleString('fa-IR')}
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-slate-600 dark:text-slate-400">
+                    {minJ || maxJ ? (
+                      <span>
+                        بازه:{' '}
+                        <strong className="font-mono text-slate-800 dark:text-slate-200">{minJ || '—'}</strong> تا{' '}
+                        <strong className="font-mono text-slate-800 dark:text-slate-200">{maxJ || '—'}</strong>
+                      </span>
+                    ) : (
+                      <span className="text-slate-400">هنوز سندی دریافت نشده است</span>
+                    )}
+                  </div>
+                  {hasGapAtStart && (
+                    <p className="text-[11px] font-bold text-amber-700 dark:text-amber-400">
+                      شروع فعلی ({minJ}) دیرتر از شروع دوره ({configuredStartDual?.jalali}) است
+                    </p>
+                  )}
+                </div>
+                {primaryAgent && (
+                  <button
+                    type="button"
+                    disabled={busyId === primaryAgent.agentId}
+                    onClick={() => openUnifiedSyncModal(primaryAgent, 'resync_range', [et])}
+                    className="self-start text-[11px] font-bold text-cyan-700 dark:text-cyan-400 hover:underline cursor-pointer disabled:opacity-50"
+                  >
+                    بازخوانی مجدد این جدول
+                  </button>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+
       {/* Checkpoints Table */}
       <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
         <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
@@ -1051,6 +1118,8 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
               <tr>
                 <th className="py-2.5 px-3 font-bold">موجودیت صندوق</th>
                 <th className="py-2.5 px-3 font-bold">شناسه عامل</th>
+                <th className="py-2.5 px-3 font-bold">تعداد در Staging</th>
+                <th className="py-2.5 px-3 font-bold">بازه تاریخ دریافت‌شده (شمسی)</th>
                 <th className="py-2.5 px-3 font-bold">آخرین تاریخ تغییر مبدأ</th>
                 <th className="py-2.5 px-3 font-bold">آخرین شناسه (ID)</th>
                 <th className="py-2.5 px-3 font-bold">تعداد دریافت‌شده</th>
@@ -1060,29 +1129,42 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
               {checkpoints.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="py-6 text-center text-slate-400">
+                  <td colSpan={8} className="py-6 text-center text-slate-400">
                     هنوز هیچ بسته داده‌ای از سرویس ویندوزی دریافت نشده است.
                   </td>
                 </tr>
               ) : (
-                checkpoints.map((cp) => (
-                  <tr key={`${cp.agentId}-${cp.entityType}`} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
-                    <td className="py-2.5 px-3 font-bold text-slate-800 dark:text-slate-200">
-                      {SEPIDAR_ENTITY_LABELS_FA[cp.entityType] || cp.entityType}
-                    </td>
-                    <td className="py-2.5 px-3 font-mono text-slate-500">{cp.agentId}</td>
-                    <td className="py-2.5 px-3 font-mono text-slate-600 dark:text-slate-300">
-                      {cp.lastModDate ? cp.lastModDate.slice(0, 19).replace('T', ' ') : '—'}
-                    </td>
-                    <td className="py-2.5 px-3 font-mono text-slate-600 dark:text-slate-300">
-                      {cp.lastSourceId || '—'}
-                    </td>
-                    <td className="py-2.5 px-3 font-mono font-bold tabular-nums">
-                      {cp.totalReceived.toLocaleString('fa-IR')}
-                    </td>
-                    <td className="py-2.5 px-3 text-slate-500">{formatDateTimeFa(cp.lastSyncedAt)}</td>
-                  </tr>
-                ))
+                checkpoints.map((cp) => {
+                  const st = countsByEntity[cp.entityType];
+                  const dateRangeLabel =
+                    st?.minJalaliDate || st?.maxJalaliDate
+                      ? `${st.minJalaliDate || '—'} تا ${st.maxJalaliDate || '—'}`
+                      : '—';
+                  return (
+                    <tr key={`${cp.agentId}-${cp.entityType}`} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                      <td className="py-2.5 px-3 font-bold text-slate-800 dark:text-slate-200">
+                        {SEPIDAR_ENTITY_LABELS_FA[cp.entityType] || cp.entityType}
+                      </td>
+                      <td className="py-2.5 px-3 font-mono text-slate-500">{cp.agentId}</td>
+                      <td className="py-2.5 px-3 font-mono font-bold tabular-nums text-slate-800 dark:text-slate-200">
+                        {(st?.total ?? 0).toLocaleString('fa-IR')}
+                      </td>
+                      <td className="py-2.5 px-3 font-mono text-slate-600 dark:text-slate-300">
+                        {dateRangeLabel}
+                      </td>
+                      <td className="py-2.5 px-3 font-mono text-slate-600 dark:text-slate-300">
+                        {cp.lastModDate ? cp.lastModDate.slice(0, 19).replace('T', ' ') : '—'}
+                      </td>
+                      <td className="py-2.5 px-3 font-mono text-slate-600 dark:text-slate-300">
+                        {cp.lastSourceId || '—'}
+                      </td>
+                      <td className="py-2.5 px-3 font-mono font-bold tabular-nums">
+                        {cp.totalReceived.toLocaleString('fa-IR')}
+                      </td>
+                      <td className="py-2.5 px-3 text-slate-500">{formatDateTimeFa(cp.lastSyncedAt)}</td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>
@@ -1450,64 +1532,409 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
         )}
       </UnifiedModal>
 
-      {/* Historical Backfill Modal */}
+      {/* Unified Sync / Resync / Backfill / Purge Modal */}
       <UnifiedModal
-        open={Boolean(backfillAgent)}
-        onClose={() => setBackfillAgent(null)}
-        title="دریافت تاریخی اسناد بر اساس بازه تاریخ (Backfill)"
-        subtitle="اسناد تاریخی فقط وارد staging می‌شوند و با داده‌های فروش اکسل قبلی مقایسه تکراری خواهند شد."
-        icon={<History className="w-5 h-5" />}
-        onSave={handleRequestBackfill}
-        saveLabel="ثبت درخواست دریافت تاریخی"
-        saveDisabled={!bfFromDate || !bfToDate || bfEntities.length === 0}
+        open={Boolean(syncModalAgent)}
+        onClose={() => setSyncModalAgent(null)}
+        title="همگام‌سازی و بازخوانی اطلاعات صندوق سپیدار"
+        subtitle={
+          syncModalAgent
+            ? `${syncModalAgent.agentName} — شعبه ${syncModalAgent.branchName || syncModalAgent.branchId}`
+            : ''
+        }
+        icon={<RefreshCw className="w-5 h-5" />}
+        onSave={handleExecuteUnifiedSync}
+        saveLabel={
+          busyId === syncModalAgent?.agentId
+            ? 'در حال ثبت درخواست...'
+            : syncMode === 'incremental'
+            ? 'شروع همگام‌سازی فوری'
+            : syncMode === 'resync_range'
+            ? 'بازنشانی و بازخوانی مجدد'
+            : syncMode === 'backfill'
+            ? 'ثبت دریافت تاریخی (Backfill)'
+            : 'تأیید، پاکسازی و دریافت مجدد'
+        }
+        saveDisabled={
+          busyId === syncModalAgent?.agentId ||
+          (syncMode === 'resync_range' && resyncEntities.length === 0) ||
+          (syncMode === 'backfill' &&
+            (!bfFromPreview.iso ||
+              !bfToPreview.iso ||
+              Boolean(bfFromPreview.error) ||
+              Boolean(bfToPreview.error) ||
+              Boolean(bfRangeError) ||
+              bfEntities.length === 0)) ||
+          (syncMode === 'purge_resync' &&
+            (!isAdmin || !purgeConfirmChecked || (purgeIncludeImportedDocs && !purgeConfirmImportedChecked)))
+        }
       >
-        <div className="space-y-4 text-xs">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div>
-              <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1.5">از تاریخ (میلادی SQL)</label>
-              <input
-                type="date"
-                value={bfFromDate}
-                onChange={(e) => setBfFromDate(e.target.value)}
-                className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono"
-              />
+        {syncModalAgent && (
+          <div className="space-y-4 text-xs leading-6">
+            {/* Active Configured Date Window Summary */}
+            <div className="p-3 rounded-xl bg-cyan-50/70 dark:bg-cyan-950/30 border border-cyan-200 dark:border-cyan-500/30 text-cyan-900 dark:text-cyan-200">
+              <span className="font-black">بازه دوره فعال عامل: </span>
+              <span>
+                {(() => {
+                  const dStart = formatSyncStartDateDualFa(syncModalAgent.syncStartDate);
+                  const dEnd = formatSyncStartDateDualFa(syncModalAgent.syncEndDate);
+                  if (!dStart && !dEnd) return 'بدون محدودیت تاریخ (همه اسناد صندوق)';
+                  return `از ${dStart ? `${dStart.jalali} (${dStart.gregorian})` : 'ابتدا'} تا ${
+                    dEnd ? `${dEnd.jalali} (${dEnd.gregorian})` : 'اکنون'
+                  }`;
+                })()}
+              </span>
             </div>
-            <div>
-              <label className="block font-bold text-slate-700 dark:text-slate-300 mb-1.5">تا تاریخ (میلادی SQL)</label>
-              <input
-                type="date"
-                value={bfToDate}
-                onChange={(e) => setBfToDate(e.target.value)}
-                className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono"
-              />
-            </div>
-          </div>
-          <div>
-            <label className="block font-bold text-slate-700 dark:text-slate-300 mb-2">انواع اسناد جهت دریافت</label>
-            <div className="grid grid-cols-2 gap-2">
-              {SEPIDAR_DOCUMENT_ENTITY_TYPES.map((et) => {
-                const checked = bfEntities.includes(et);
-                return (
+
+            {/* Mode Selector */}
+            <div className="space-y-2">
+              <label className="block font-black text-slate-800 dark:text-slate-200">
+                نوع عملیات همگام‌سازی را انتخاب کنید:
+              </label>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <label
+                  className={`flex items-start gap-2.5 p-3 rounded-xl border cursor-pointer transition-colors ${
+                    syncMode === 'incremental'
+                      ? 'border-cyan-500 bg-cyan-50/70 dark:bg-cyan-950/30'
+                      : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950/50'
+                  }`}
+                >
+                  <input
+                    type="radio"
+                    name="sepidar-sync-mode"
+                    checked={syncMode === 'incremental'}
+                    onChange={() => setSyncMode('incremental')}
+                    className="mt-1 shrink-0"
+                  />
+                  <div>
+                    <div className="font-bold text-slate-900 dark:text-slate-100">همگام‌سازی فوری (افزایشی)</div>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      فقط اسناد جدید و ویرایش‌شده بعد از آخرین Checkpoint را سریع دریافت می‌کند.
+                    </p>
+                  </div>
+                </label>
+
+                <label
+                  className={`flex items-start gap-2.5 p-3 rounded-xl border cursor-pointer transition-colors ${
+                    syncMode === 'resync_range'
+                      ? 'border-cyan-500 bg-cyan-50/70 dark:bg-cyan-950/30'
+                      : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950/50'
+                  }`}
+                >
+                  <input
+                    type="radio"
+                    name="sepidar-sync-mode"
+                    checked={syncMode === 'resync_range'}
+                    onChange={() => setSyncMode('resync_range')}
+                    className="mt-1 shrink-0"
+                  />
+                  <div>
+                    <div className="font-bold text-slate-900 dark:text-slate-100">بازخوانی کامل بازه دوره</div>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      بدون حذف داده‌ها، جدول‌های انتخابی را از ابتدای دوره مجدداً از صندوق می‌خواند.
+                    </p>
+                  </div>
+                </label>
+
+                <label
+                  className={`flex items-start gap-2.5 p-3 rounded-xl border cursor-pointer transition-colors ${
+                    syncMode === 'backfill'
+                      ? 'border-cyan-500 bg-cyan-50/70 dark:bg-cyan-950/30'
+                      : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950/50'
+                  }`}
+                >
+                  <input
+                    type="radio"
+                    name="sepidar-sync-mode"
+                    checked={syncMode === 'backfill'}
+                    onChange={() => setSyncMode('backfill')}
+                    className="mt-1 shrink-0"
+                  />
+                  <div>
+                    <div className="font-bold text-slate-900 dark:text-slate-100">دریافت بازه تاریخی دلخواه</div>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      فقط اسناد یک بازه تاریخ مشخص (مثلاً قبل از ۵/۳۱) را یک‌بار وارد Staging می‌کند.
+                    </p>
+                  </div>
+                </label>
+
+                {isAdmin && (
                   <label
-                    key={et}
-                    className="flex items-center gap-2 p-2.5 rounded-xl border border-slate-200 dark:border-slate-800 cursor-pointer"
+                    className={`flex items-start gap-2.5 p-3 rounded-xl border cursor-pointer transition-colors ${
+                      syncMode === 'purge_resync'
+                        ? 'border-rose-500 bg-rose-50/70 dark:bg-rose-950/30'
+                        : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950/50'
+                    }`}
                   >
                     <input
-                      type="checkbox"
-                      checked={checked}
-                      onChange={() =>
-                        setBfEntities((prev) =>
-                          prev.includes(et) ? prev.filter((x) => x !== et) : [...prev, et]
-                        )
-                      }
+                      type="radio"
+                      name="sepidar-sync-mode"
+                      checked={syncMode === 'purge_resync'}
+                      onChange={() => setSyncMode('purge_resync')}
+                      className="mt-1 shrink-0"
                     />
-                    <span>{SEPIDAR_ENTITY_LABELS_FA[et]}</span>
+                    <div>
+                      <div className="font-bold text-rose-700 dark:text-rose-300">پاکسازی و دریافت مجدد دوره</div>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        ویژه مدیر: پاکسازی Staging این شعبه و دریافت مجدد کامل از ابتدای دوره.
+                      </p>
+                    </div>
                   </label>
-                );
-              })}
+                )}
+              </div>
             </div>
+
+            {/* Mode 2: Resync Range entity selection */}
+            {syncMode === 'resync_range' && (
+              <div className="space-y-3 pt-2 border-t border-slate-200 dark:border-slate-800">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[11px] font-bold text-slate-600 dark:text-slate-400 ml-1">انتخاب سریع:</span>
+                  {[
+                    { label: 'همه جدول‌ها', list: [...SEPIDAR_ALL_ENTITY_TYPES] as SepidarEntityType[] },
+                    { label: 'همه اسناد', list: [...SEPIDAR_DOCUMENT_ENTITY_TYPES] as SepidarEntityType[] },
+                    { label: 'فقط رسیدهای دریافت', list: ['receipt'] as SepidarEntityType[] },
+                    { label: 'دریافت و پرداخت', list: ['receipt', 'payment'] as SepidarEntityType[] },
+                    { label: 'فقط مشتریان (POS.Party)', list: ['party'] as SepidarEntityType[] },
+                  ].map((preset) => {
+                    const isActive =
+                      resyncEntities.length === preset.list.length &&
+                      preset.list.every((et) => resyncEntities.includes(et));
+                    return (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        onClick={() => setResyncEntities(preset.list)}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer transition-colors ${
+                          isActive
+                            ? 'bg-cyan-600 text-white border-cyan-600'
+                            : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="space-y-2">
+                  <div className="text-[11px] font-bold text-slate-500">اسناد و گردش‌ها (در بازه دوره تنظیم‌شده):</div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                    {SEPIDAR_DOCUMENT_ENTITY_TYPES.map((et) => {
+                      const checked = resyncEntities.includes(et);
+                      return (
+                        <label
+                          key={et}
+                          className="flex items-center gap-2 px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-800 cursor-pointer"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() =>
+                              setResyncEntities((prev) =>
+                                prev.includes(et) ? prev.filter((x) => x !== et) : [...prev, et]
+                              )
+                            }
+                          />
+                          <span>{SEPIDAR_ENTITY_LABELS_FA[et]}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="space-y-2">
+                  <div className="text-[11px] font-bold text-slate-500">اطلاعات پایه (همواره کامل و بدون محدودیت تاریخ):</div>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
+                    {SEPIDAR_MASTER_ENTITY_TYPES.map((et) => {
+                      const checked = resyncEntities.includes(et);
+                      return (
+                        <label
+                          key={et}
+                          className="flex items-center gap-2 px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-800 cursor-pointer text-[11px]"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() =>
+                              setResyncEntities((prev) =>
+                                prev.includes(et) ? prev.filter((x) => x !== et) : [...prev, et]
+                              )
+                            }
+                          />
+                          <span className="truncate">{SEPIDAR_ENTITY_LABELS_FA[et]}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Mode 3: Custom Historical Backfill (Jalali or Gregorian) */}
+            {syncMode === 'backfill' && (
+              <div className="space-y-3 pt-2 border-t border-slate-200 dark:border-slate-800">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <label className="block font-bold text-slate-700 dark:text-slate-300">
+                      از تاریخ (شمسی یا میلادی)
+                    </label>
+                    <input
+                      type="text"
+                      dir="ltr"
+                      value={bfFromDate}
+                      onChange={(e) => setBfFromDate(e.target.value)}
+                      placeholder="1405/01/01"
+                      className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono"
+                    />
+                    {bfFromPreview.dual && (
+                      <p className="text-[11px] text-emerald-700 dark:text-emerald-400">
+                        {bfFromPreview.dual.jalali} ({bfFromPreview.dual.gregorian})
+                      </p>
+                    )}
+                  </div>
+                  <div className="space-y-1">
+                    <label className="block font-bold text-slate-700 dark:text-slate-300">
+                      تا تاریخ (شمسی یا میلادی)
+                    </label>
+                    <input
+                      type="text"
+                      dir="ltr"
+                      value={bfToDate}
+                      onChange={(e) => setBfToDate(e.target.value)}
+                      placeholder="1405/05/31"
+                      className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono"
+                    />
+                    {bfToPreview.dual && (
+                      <p className="text-[11px] text-emerald-700 dark:text-emerald-400">
+                        {bfToPreview.dual.jalali} ({bfToPreview.dual.gregorian})
+                      </p>
+                    )}
+                  </div>
+                </div>
+                {(bfFromPreview.error || bfToPreview.error || bfRangeError) && (
+                  <p className="text-[11px] font-bold text-rose-600">
+                    {bfFromPreview.error || bfToPreview.error || bfRangeError}
+                  </p>
+                )}
+                <div>
+                  <label className="block font-bold text-slate-700 dark:text-slate-300 mb-2">
+                    انواع اسناد جهت دریافت تاریخی
+                  </label>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    {SEPIDAR_DOCUMENT_ENTITY_TYPES.map((et) => {
+                      const checked = bfEntities.includes(et);
+                      return (
+                        <label
+                          key={et}
+                          className="flex items-center gap-2 p-2.5 rounded-xl border border-slate-200 dark:border-slate-800 cursor-pointer"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() =>
+                              setBfEntities((prev) =>
+                                prev.includes(et) ? prev.filter((x) => x !== et) : [...prev, et]
+                              )
+                            }
+                          />
+                          <span>{SEPIDAR_ENTITY_LABELS_FA[et]}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Mode 4: Admin Purge & Resync */}
+            {syncMode === 'purge_resync' && isAdmin && (
+              <div className="space-y-3 pt-2 border-t border-slate-200 dark:border-slate-800">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="p-3 rounded-xl bg-rose-50/70 dark:bg-rose-950/25 border border-rose-200 dark:border-rose-500/30 space-y-1">
+                    <div className="font-black text-rose-800 dark:text-rose-300">مواردی که پاک و مجدداً دریافت می‌شوند:</div>
+                    <ul className="list-disc pr-4 text-[11px] text-rose-900/90 dark:text-rose-200/90 space-y-0.5">
+                      <li>تمام اسناد و گردش‌های موقت (فروش، خرید، دریافت و پرداخت) در Staging این شعبه</li>
+                      <li>بازنشانی Checkpoint اسناد و ثبت فرمان دریافت فوری از ابتدای دوره</li>
+                    </ul>
+                  </div>
+                  <div className="p-3 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/25 border border-emerald-200 dark:border-emerald-500/30 space-y-1">
+                    <div className="font-black text-emerald-800 dark:text-emerald-300">مواردی که کاملاً حفظ می‌شوند:</div>
+                    <ul className="list-disc pr-4 text-[11px] text-emerald-900/90 dark:text-emerald-200/90 space-y-0.5">
+                      <li>تنظیمات عامل، کلید امنیتی، نگاشت وضعیت‌ها و گزارش ممیزی</li>
+                      <li>مانده اول دوره صندوق، تطبیق‌های قفل‌شده و اطلاعات عملیاتی ERP</li>
+                    </ul>
+                  </div>
+                </div>
+
+                <label className="flex items-start gap-2.5 p-3 rounded-xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={purgeIncludeMasterData}
+                    onChange={(e) => setPurgeIncludeMasterData(e.target.checked)}
+                    className="mt-1 shrink-0"
+                  />
+                  <div className="space-y-0.5">
+                    <div className="font-bold text-slate-800 dark:text-slate-200">
+                      پاکسازی و بازخوانی مجدد اطلاعات پایه (کالاها، مشتریان، انبارها، صندوق‌ها، بانک‌ها و کارتخوان‌ها)
+                    </div>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      اختیاری — اطلاعات ثبت‌شده در ERP حذف نمی‌شوند و صرفاً جدول Staging پایه از نو دریافت و تطبیق می‌شود.
+                    </p>
+                  </div>
+                </label>
+
+                <div className="rounded-xl border border-amber-200 dark:border-amber-500/30 bg-amber-50/60 dark:bg-amber-950/20 p-3 space-y-2.5">
+                  <label className="flex items-start gap-2.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={purgeIncludeImportedDocs}
+                      onChange={(e) => {
+                        const next = e.target.checked;
+                        setPurgeIncludeImportedDocs(next);
+                        if (!next) setPurgeConfirmImportedChecked(false);
+                      }}
+                      className="mt-1 shrink-0"
+                    />
+                    <div className="space-y-0.5">
+                      <div className="font-bold text-amber-900 dark:text-amber-200">
+                        پاکسازی آرشیو اسناد قبلاً تأیید و منتقل‌شده این شعبه (برای بازسازی کامل از صفر)
+                      </div>
+                      <p className="text-[11px] text-amber-800/90 dark:text-amber-300/80">
+                        پیش‌فرض غیرفعال است؛ فقط برای بازسازی کامل آرشیو منتقل‌شده سپیدار انتخاب شود.
+                      </p>
+                    </div>
+                  </label>
+
+                  {purgeIncludeImportedDocs && (
+                    <label className="flex items-start gap-2.5 p-2.5 rounded-lg bg-rose-100/80 dark:bg-rose-950/50 border border-rose-300 dark:border-rose-500/40 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={purgeConfirmImportedChecked}
+                        onChange={(e) => setPurgeConfirmImportedChecked(e.target.checked)}
+                        className="mt-1 shrink-0"
+                      />
+                      <span className="text-[11px] font-bold text-rose-800 dark:text-rose-200">
+                        تأیید دوم: مطلع هستم که آرشیو اسناد منتقل‌شده سپیدار و تاریخچه انتقال اسناد این شعبه پاک خواهد شد.
+                      </span>
+                    </label>
+                  )}
+                </div>
+
+                <label className="flex items-start gap-2.5 p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-500/40 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={purgeConfirmChecked}
+                    onChange={(e) => setPurgeConfirmChecked(e.target.checked)}
+                    className="mt-1 shrink-0"
+                  />
+                  <span className="font-bold text-rose-900 dark:text-rose-200">
+                    تأیید می‌کنم داده‌های انتخاب‌شده در همین شعبه پاکسازی شوند و سرویس ویندوزی بلافاصله دریافت را از ابتدای بازه دوره تنظیم‌شده آغاز کند.
+                  </span>
+                </label>
+              </div>
+            )}
           </div>
-        </div>
+        )}
       </UnifiedModal>
 
       {/* Delete Sepidar Windows Agent Confirmation Modal */}
@@ -1531,136 +1958,6 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
             <li>در صورت نیاز روی سیستم ویندوز صندوق، فایل <span className="font-mono">uninstall-service.bat</span> را نیز اجرا کنید.</li>
           </ul>
         </div>
-      </UnifiedModal>
-
-      {/* Purge & Re-sync from Configured Period Start Modal (Admin Only) */}
-      <UnifiedModal
-        open={Boolean(purgeAgentTarget)}
-        onClose={() => setPurgeAgentTarget(null)}
-        title="پاکسازی داده‌های دریافت‌شده و دریافت مجدد از ابتدای دوره"
-        subtitle={
-          purgeAgentTarget
-            ? `${purgeAgentTarget.agentName} — شعبه ${purgeAgentTarget.branchName || purgeAgentTarget.branchId}`
-            : ''
-        }
-        icon={<RotateCcw className="w-5 h-5" />}
-        onSave={handleConfirmPurgeAndResync}
-        saveLabel={busyId === purgeAgentTarget?.agentId ? 'در حال پاکسازی...' : 'تأیید، پاکسازی و دریافت مجدد'}
-        saveDisabled={
-          !purgeConfirmChecked ||
-          (purgeIncludeImportedDocs && !purgeConfirmImportedChecked) ||
-          busyId === purgeAgentTarget?.agentId
-        }
-      >
-        {purgeAgentTarget && (
-          <div className="space-y-4 text-xs leading-6">
-            {/* Active Configured Date Window */}
-            <div className="p-3 rounded-xl bg-cyan-50/70 dark:bg-cyan-950/30 border border-cyan-200 dark:border-cyan-500/30 text-cyan-900 dark:text-cyan-200">
-              <div className="font-black mb-0.5">بازه دوره تنظیم‌شده برای دریافت مجدد:</div>
-              <div>
-                {(() => {
-                  const dStart = formatSyncStartDateDualFa(purgeAgentTarget.syncStartDate);
-                  const dEnd = formatSyncStartDateDualFa(purgeAgentTarget.syncEndDate);
-                  if (!dStart && !dEnd) {
-                    return 'بدون محدودیت تاریخ (کل اسناد موجود در پایگاه داده صندوق از ابتدا خوانده می‌شود)';
-                  }
-                  return `از ${dStart ? `${dStart.jalali} (${dStart.gregorian})` : 'ابتدا'} تا ${
-                    dEnd ? `${dEnd.jalali} (${dEnd.gregorian})` : 'اکنون'
-                  }`;
-                })()}
-              </div>
-            </div>
-
-            {/* Default Action & Protected Data Guarantee */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div className="p-3 rounded-xl bg-rose-50/70 dark:bg-rose-950/25 border border-rose-200 dark:border-rose-500/30 space-y-1">
-                <div className="font-black text-rose-800 dark:text-rose-300">مواردی که پاک و مجدداً دریافت می‌شوند:</div>
-                <ul className="list-disc pr-4 text-[11px] text-rose-900/90 dark:text-rose-200/90 space-y-0.5">
-                  <li>تمام اسناد و گردش‌های موقت (فاکتور فروش، خرید، رسید دریافت و برگه پرداخت) در جدول Staging این شعبه</li>
-                  <li>بازنشانی Checkpoint اسناد و ثبت فرمان دریافت فوری از ابتدای دوره</li>
-                </ul>
-              </div>
-              <div className="p-3 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/25 border border-emerald-200 dark:border-emerald-500/30 space-y-1">
-                <div className="font-black text-emerald-800 dark:text-emerald-300">مواردی که کاملاً حفظ می‌شوند:</div>
-                <ul className="list-disc pr-4 text-[11px] text-emerald-900/90 dark:text-emerald-200/90 space-y-0.5">
-                  <li>تنظیمات عامل، کلید امنیتی، نگاشت کدهای وضعیت و گزارش ممیزی</li>
-                  <li>مانده اول دوره صندوق، تطبیق‌های روزانه قفل‌شده و ارقام کنترلی ماهانه</li>
-                  <li>اطلاعات عملیاتی ERP و لینک کالاها/مشتریان (در حالت پیش‌فرض)</li>
-                </ul>
-              </div>
-            </div>
-
-            {/* Optional Scopes */}
-            <div className="space-y-2.5">
-              <label className="flex items-start gap-2.5 p-3 rounded-xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={purgeIncludeMasterData}
-                  onChange={(e) => setPurgeIncludeMasterData(e.target.checked)}
-                  className="mt-1 shrink-0"
-                />
-                <div className="space-y-0.5">
-                  <div className="font-bold text-slate-800 dark:text-slate-200">
-                    پاکسازی و بازخوانی مجدد اطلاعات پایه (کالاها، مشتریان، انبارها، صندوق‌ها، بانک‌ها و کارتخوان‌ها)
-                  </div>
-                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                    اختیاری — در صورت انتخاب، رکوردهای پایه استیجینگ پاک و از نو دریافت می‌شوند و تطبیق خودکار بر اساس کد و عنوان مجدداً اجرا می‌شود (اطلاعات ثبت‌شده در ERP حذف نمی‌شوند).
-                  </p>
-                </div>
-              </label>
-
-              <div className="rounded-xl border border-amber-200 dark:border-amber-500/30 bg-amber-50/60 dark:bg-amber-950/20 p-3 space-y-2.5">
-                <label className="flex items-start gap-2.5 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={purgeIncludeImportedDocs}
-                    onChange={(e) => {
-                      const next = e.target.checked;
-                      setPurgeIncludeImportedDocs(next);
-                      if (!next) setPurgeConfirmImportedChecked(false);
-                    }}
-                    className="mt-1 shrink-0"
-                  />
-                  <div className="space-y-0.5">
-                    <div className="font-bold text-amber-900 dark:text-amber-200">
-                      پاکسازی آرشیو اسناد قبلاً تأیید و منتقل‌شده این شعبه (برای بازسازی کامل از صفر)
-                    </div>
-                    <p className="text-[11px] text-amber-800/90 dark:text-amber-300/80">
-                      پیش‌فرض غیرفعال است. فقط زمانی انتخاب کنید که بخواهید سابقه اسناد منتقل‌شده در آرشیو سپیدار هم پاک شود تا تمام اسناد پس از دریافت مجدد دوباره قابل تأیید باشند.
-                    </p>
-                  </div>
-                </label>
-
-                {purgeIncludeImportedDocs && (
-                  <label className="flex items-start gap-2.5 p-2.5 rounded-lg bg-rose-100/80 dark:bg-rose-950/50 border border-rose-300 dark:border-rose-500/40 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={purgeConfirmImportedChecked}
-                      onChange={(e) => setPurgeConfirmImportedChecked(e.target.checked)}
-                      className="mt-1 shrink-0"
-                    />
-                    <span className="text-[11px] font-bold text-rose-800 dark:text-rose-200">
-                      تأیید دوم: مطلع هستم که آرشیو اسناد منتقل‌شده سپیدار و تاریخچه انتقال اسناد این شعبه پاک خواهد شد.
-                    </span>
-                  </label>
-                )}
-              </div>
-            </div>
-
-            {/* Mandatory Final Confirmation */}
-            <label className="flex items-start gap-2.5 p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-500/40 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={purgeConfirmChecked}
-                onChange={(e) => setPurgeConfirmChecked(e.target.checked)}
-                className="mt-1 shrink-0"
-              />
-              <span className="font-bold text-rose-900 dark:text-rose-200">
-                تأیید می‌کنم داده‌های انتخاب‌شده در همین شعبه پاکسازی شوند و سرویس ویندوزی بلافاصله دریافت را از ابتدای بازه دوره تنظیم‌شده آغاز کند.
-              </span>
-            </label>
-          </div>
-        )}
       </UnifiedModal>
     </div>
   );

@@ -34,7 +34,7 @@ const UPDATE_BACKUP_ROOT = path.join(__dirname, '.update-backup');
 const UPDATE_STATE_PATH = path.join(__dirname, '.update-state.json');
 const UPDATE_ROLLBACK_NOTICE_PATH = path.join(__dirname, '.update-rollback-notice.json');
 const UPDATE_RESTART_EXIT_CODE = 42;
-const AGENT_VERSION = '1.2.1';
+const AGENT_VERSION = '1.2.2';
 const DEFAULT_SQL_HOST = 'PC-5';
 const DEFAULT_DB_NAME = 'Sepidar01';
 
@@ -434,7 +434,7 @@ function resolveSourceDbName(cfg) {
   return String(cfg.sqlServer?.database || DEFAULT_DB_NAME).trim() || DEFAULT_DB_NAME;
 }
 
-async function fetchJsonWithRetry(cfg, apiKey, method, apiPath, body, maxRetries = 4) {
+async function fetchJsonWithRetry(cfg, apiKey, method, apiPath, body, maxRetries = 6) {
   let attempt = 0;
   let lastError;
   while (attempt <= maxRetries) {
@@ -462,9 +462,17 @@ async function fetchJsonWithRetry(cfg, apiKey, method, apiPath, body, maxRetries
       }
       if (!res.ok || !json?.ok) {
         const errMsg = json?.error || `HTTP ${res.status}`;
-        // Do not retry deterministic 400/401/403 errors
+        // Do not retry deterministic 400/401/403/426 errors
         if (res.status === 400 || res.status === 401 || res.status === 403 || res.status === 426) {
           throw Object.assign(new Error(errMsg), { noRetry: true });
+        }
+        if (res.status === 429) {
+          const retryAfterHeader = Number(res.headers.get('retry-after') || '');
+          const retryAfterMs =
+            Number.isFinite(retryAfterHeader) && retryAfterHeader > 0
+              ? Math.min(60000, Math.max(5000, retryAfterHeader * 1000))
+              : Math.min(45000, 15000 + attempt * 5000);
+          throw Object.assign(new Error(`HTTP 429 (Rate Limit): ${errMsg}`), { retryAfterMs });
         }
         throw new Error(errMsg);
       }
@@ -472,13 +480,22 @@ async function fetchJsonWithRetry(cfg, apiKey, method, apiPath, body, maxRetries
     } catch (err) {
       lastError = err;
       if (err?.noRetry || attempt >= maxRetries) throw err;
-      const delayMs = Math.min(30000, 1500 * Math.pow(2, attempt));
+      const delayMs =
+        typeof err?.retryAfterMs === 'number' && err.retryAfterMs > 0
+          ? err.retryAfterMs
+          : Math.min(30000, 1500 * Math.pow(2, attempt));
       logLine('WARN', `تلاش مجدد (${attempt + 1}/${maxRetries}) پس از ${delayMs}ms: ${err.message}`);
       await sleep(delayMs);
       attempt++;
     }
   }
   throw lastError;
+}
+
+function formatSqlIsoDateBound(rawDate, isEndOfDay) {
+  const m = String(rawDate || '').trim().match(/^(\d{4}-\d{2}-\d{2})/);
+  if (!m) return null;
+  return isEndOfDay ? `${m[1]}T23:59:59.997` : `${m[1]}T00:00:00`;
 }
 
 async function connectReadOnlySql(cfg, sqlPassword) {
@@ -502,7 +519,7 @@ async function connectReadOnlySql(cfg, sqlPassword) {
       enableArithAbort: true,
     },
     connectionTimeout: 15000,
-    requestTimeout: 45000,
+    requestTimeout: 90000,
   };
 
   // tedious/mssql forbids setting both `port` and `options.instanceName` simultaneously.
@@ -743,9 +760,15 @@ async function queryEntityRecords(pool, entityType, checkpoint, options = {}) {
   let orderBy = `[${meta.pkCol}] ASC`;
 
   if (options.backfillFrom && options.backfillTo && meta.dateCol) {
-    req.input('fromDate', sql.NVarChar(30), options.backfillFrom);
-    req.input('toDate', sql.NVarChar(30), `${options.backfillTo} 23:59:59`);
-    whereClauses.push(`[${meta.dateCol}] >= @fromDate AND [${meta.dateCol}] <= @toDate`);
+    const fromIso = formatSqlIsoDateBound(options.backfillFrom, false);
+    const toIso = formatSqlIsoDateBound(options.backfillTo, true);
+    if (fromIso && toIso) {
+      req.input('fromDate', sql.NVarChar(30), fromIso);
+      req.input('toDate', sql.NVarChar(30), toIso);
+      whereClauses.push(
+        `[${meta.dateCol}] >= CONVERT(datetime2, @fromDate, 126) AND [${meta.dateCol}] <= CONVERT(datetime2, @toDate, 126)`
+      );
+    }
     if (options.afterPk) {
       req.input('afterPk', sql.BigInt, Number(options.afterPk));
       whereClauses.push(`[${meta.pkCol}] > @afterPk`);
@@ -783,15 +806,21 @@ async function queryEntityRecords(pool, entityType, checkpoint, options = {}) {
     orderBy = `[${meta.pkCol}] ASC`;
   }
 
-  // Enforce user-configured document start/end date (YYYY-MM-DD) for incremental/manual sync.
+  // Enforce user-configured document start/end date (YYYY-MM-DD) using unambiguous ISO-8601 (style 126).
   // Master data tables (especially POS.Party) do not have dateCol and remain completely unfiltered by period/date.
   if (!options.backfillFrom && entityType !== 'party' && options.syncStartDate && meta.dateCol) {
-    req.input('syncStartDate', sql.NVarChar(30), options.syncStartDate);
-    whereClauses.push(`[${meta.dateCol}] >= @syncStartDate`);
+    const startIso = formatSqlIsoDateBound(options.syncStartDate, false);
+    if (startIso) {
+      req.input('syncStartDate', sql.NVarChar(30), startIso);
+      whereClauses.push(`[${meta.dateCol}] >= CONVERT(datetime2, @syncStartDate, 126)`);
+    }
   }
   if (!options.backfillFrom && entityType !== 'party' && options.syncEndDate && meta.dateCol) {
-    req.input('syncEndDate', sql.NVarChar(30), `${options.syncEndDate} 23:59:59`);
-    whereClauses.push(`[${meta.dateCol}] <= @syncEndDate`);
+    const endIso = formatSqlIsoDateBound(options.syncEndDate, true);
+    if (endIso) {
+      req.input('syncEndDate', sql.NVarChar(30), endIso);
+      whereClauses.push(`[${meta.dateCol}] <= CONVERT(datetime2, @syncEndDate, 126)`);
+    }
   }
 
   // Optional Stock/Cash scoping when explicitly configured for this installation
@@ -858,7 +887,10 @@ async function queryEntityRecords(pool, entityType, checkpoint, options = {}) {
     const [posMap, bankMap, settleMap] = await Promise.all([
       fetchChildRowsByParentIds(pool, 'receipt_pos_item', ids, 'receipt_pos_item'),
       fetchChildRowsByParentIds(pool, 'receipt_bank_item', ids, 'receipt_bank_item'),
-      fetchSettlementLinksForTreasury(pool, 'receipt', ids),
+      fetchSettlementLinksForTreasury(pool, 'receipt', ids).catch((err) => {
+        logLine('WARN', `[receipt] خواندن ارتباط تسویه (PartySettlement) ناموفق بود؛ ارسال رسیدها بدون تسویه ادامه می‌یابد: ${err?.message || err}`);
+        return new Map();
+      }),
     ]);
     for (const r of rows) {
       const k = String(r[meta.pkCol]);
@@ -871,7 +903,10 @@ async function queryEntityRecords(pool, entityType, checkpoint, options = {}) {
     const [chequeMap, draftMap, settleMap] = await Promise.all([
       fetchPaymentAuxChildrenRuntime(pool, 'PaymentChequeItem', ids),
       fetchPaymentAuxChildrenRuntime(pool, 'PaymentDraftItem', ids),
-      fetchSettlementLinksForTreasury(pool, 'payment', ids),
+      fetchSettlementLinksForTreasury(pool, 'payment', ids).catch((err) => {
+        logLine('WARN', `[payment] خواندن ارتباط تسویه (PartySettlement) ناموفق بود؛ ارسال پرداخت‌ها بدون تسویه ادامه می‌یابد: ${err?.message || err}`);
+        return new Map();
+      }),
     ]);
     for (const r of rows) {
       const k = String(r[meta.pkCol]);
@@ -1028,91 +1063,98 @@ async function runSyncCycle(cfg, secrets, options = {}) {
     const effectiveSyncStartDate = serverConfig.syncStartDate || cfg.sync?.startDate || null;
     const effectiveSyncEndDate = serverConfig.syncEndDate || cfg.sync?.endDate || null;
 
-    // 1) Full-sweep & incremental sync across all allowlisted entities
+    // 1) Full-sweep & incremental sync across all allowlisted entities (isolated per entity so one failure never blocks others)
     for (const entityType of ALL_ENTITIES) {
-      let currentCp = checkpointByEntity.get(entityType) || null;
-      // Treat entity as a PK-ordered full sweep whenever there is no checkpoint yet, or an interrupted full sweep
-      // where lastModDate has not been finalized yet.
-      const isFullSweep = !currentCp?.lastSourceId || !currentCp?.lastModDate;
-      let cursorPk =
-        isFullSweep && currentCp?.lastSourceId && Number.isFinite(Number(currentCp.lastSourceId))
-          ? Number(currentCp.lastSourceId)
-          : 0;
-      let maxModMs = currentCp?.lastModDate ? new Date(currentCp.lastModDate).getTime() : 0;
-      if (!Number.isFinite(maxModMs)) maxModMs = 0;
-      let maxPk =
-        currentCp?.lastSourceId && Number.isFinite(Number(currentCp.lastSourceId))
-          ? Number(currentCp.lastSourceId)
-          : 0;
-      const maxLoops = isFullSweep ? 500 : 50;
-      let loops = 0;
-      while (loops < maxLoops) {
-        loops++;
-        const fetched = await queryEntityRecords(pool, entityType, currentCp, {
-          limit: batchSize,
-          fullSweep: isFullSweep,
-          afterPk: isFullSweep && cursorPk > 0 ? cursorPk : undefined,
-          mappedStockIds,
-          mappedCashIds,
-          syncStartDate: DOCUMENT_ENTITIES.includes(entityType) ? effectiveSyncStartDate : null,
-          syncEndDate: DOCUMENT_ENTITIES.includes(entityType) ? effectiveSyncEndDate : null,
-        });
-        if (!fetched || !fetched.rows || fetched.rows.length === 0) break;
+      try {
+        let currentCp = checkpointByEntity.get(entityType) || null;
+        // Treat entity as a PK-ordered full sweep whenever there is no checkpoint yet, or an interrupted full sweep
+        // where lastModDate has not been finalized yet.
+        const isFullSweep = !currentCp?.lastSourceId || !currentCp?.lastModDate;
+        let cursorPk =
+          isFullSweep && currentCp?.lastSourceId && Number.isFinite(Number(currentCp.lastSourceId))
+            ? Number(currentCp.lastSourceId)
+            : 0;
+        let maxModMs = currentCp?.lastModDate ? new Date(currentCp.lastModDate).getTime() : 0;
+        if (!Number.isFinite(maxModMs)) maxModMs = 0;
+        let maxPk =
+          currentCp?.lastSourceId && Number.isFinite(Number(currentCp.lastSourceId))
+            ? Number(currentCp.lastSourceId)
+            : 0;
+        const maxLoops = isFullSweep ? 2000 : 200;
+        let loops = 0;
+        while (loops < maxLoops) {
+          loops++;
+          const fetched = await queryEntityRecords(pool, entityType, currentCp, {
+            limit: batchSize,
+            fullSweep: isFullSweep,
+            afterPk: isFullSweep && cursorPk > 0 ? cursorPk : undefined,
+            mappedStockIds,
+            mappedCashIds,
+            syncStartDate: DOCUMENT_ENTITIES.includes(entityType) ? effectiveSyncStartDate : null,
+            syncEndDate: DOCUMENT_ENTITIES.includes(entityType) ? effectiveSyncEndDate : null,
+          });
+          if (!fetched || !fetched.rows || fetched.rows.length === 0) break;
 
-        const { rows, meta, hasMore } = fetched;
-        const lastRow = rows[rows.length - 1];
-        const isFinalBatch = !hasMore;
+          const { rows, meta, hasMore } = fetched;
+          const lastRow = rows[rows.length - 1];
+          const isFinalBatch = !hasMore;
 
-        for (const r of rows) {
-          const pkNum = Number(r[meta.pkCol]);
-          if (Number.isFinite(pkNum) && pkNum > maxPk) maxPk = pkNum;
-          if (meta.modCol && r[meta.modCol]) {
-            const ms = new Date(r[meta.modCol]).getTime();
-            if (Number.isFinite(ms) && ms > maxModMs) maxModMs = ms;
+          for (const r of rows) {
+            const pkNum = Number(r[meta.pkCol]);
+            if (Number.isFinite(pkNum) && pkNum > maxPk) maxPk = pkNum;
+            if (meta.modCol && r[meta.modCol]) {
+              const ms = new Date(r[meta.modCol]).getTime();
+              if (Number.isFinite(ms) && ms > maxModMs) maxModMs = ms;
+            }
+          }
+          const lastPkNum = Number(lastRow[meta.pkCol]);
+          if (isFullSweep && Number.isFinite(lastPkNum)) {
+            cursorPk = lastPkNum;
+          }
+
+          // During a multi-batch full sweep, keep lastModDate null until the final batch completes
+          // so that if a run is interrupted mid-sweep, the next cycle resumes strict PK ASC pagination without gaps.
+          const finalizedModDate =
+            isFullSweep && !isFinalBatch
+              ? null
+              : maxModMs > 0
+              ? new Date(maxModMs).toISOString()
+              : currentCp?.lastModDate || null;
+
+          const nextCheckpoint = {
+            lastModDate: finalizedModDate,
+            lastSourceId: maxPk > 0 ? String(maxPk) : currentCp?.lastSourceId || null,
+            lastDocDate: meta.dateCol && lastRow[meta.dateCol] ? String(lastRow[meta.dateCol]) : currentCp?.lastDocDate || null,
+          };
+          const batchId = `${cfg.erp.agentId}_${entityType}_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+
+          const res = await fetchJsonWithRetry(cfg, secrets.erpApiKey, 'POST', '/api/sepidar-agent/ingest', {
+            branchId: serverConfig.branchId,
+            batchId,
+            entityType,
+            mode,
+            sourceDbName,
+            records: rows,
+            checkpoint: nextCheckpoint,
+          });
+          logLine(
+            'INFO',
+            `[${entityType}] ارسال ${rows.length} رکورد => درج: ${res.insertedCount}, بروزرسانی: ${res.updatedCount}, خطا: ${res.errorCount}`
+          );
+          const prevModIso = currentCp?.lastModDate || null;
+          const prevSourceId = currentCp?.lastSourceId || null;
+          currentCp = nextCheckpoint;
+          if (isFinalBatch) break;
+          // Guard against infinite loops on incremental mode when edited older rows do not advance checkpoint
+          if (!isFullSweep && nextCheckpoint.lastModDate === prevModIso && nextCheckpoint.lastSourceId === prevSourceId) {
+            break;
           }
         }
-        const lastPkNum = Number(lastRow[meta.pkCol]);
-        if (isFullSweep && Number.isFinite(lastPkNum)) {
-          cursorPk = lastPkNum;
-        }
-
-        // During a multi-batch full sweep, keep lastModDate null until the final batch completes
-        // so that if a run is interrupted mid-sweep, the next cycle resumes strict PK ASC pagination without gaps.
-        const finalizedModDate =
-          isFullSweep && !isFinalBatch
-            ? null
-            : maxModMs > 0
-            ? new Date(maxModMs).toISOString()
-            : currentCp?.lastModDate || null;
-
-        const nextCheckpoint = {
-          lastModDate: finalizedModDate,
-          lastSourceId: maxPk > 0 ? String(maxPk) : currentCp?.lastSourceId || null,
-          lastDocDate: meta.dateCol && lastRow[meta.dateCol] ? String(lastRow[meta.dateCol]) : currentCp?.lastDocDate || null,
-        };
-        const batchId = `${cfg.erp.agentId}_${entityType}_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
-
-        const res = await fetchJsonWithRetry(cfg, secrets.erpApiKey, 'POST', '/api/sepidar-agent/ingest', {
-          branchId: serverConfig.branchId,
-          batchId,
-          entityType,
-          mode,
-          sourceDbName,
-          records: rows,
-          checkpoint: nextCheckpoint,
-        });
+      } catch (entityErr) {
         logLine(
-          'INFO',
-          `[${entityType}] ارسال ${rows.length} رکورد => درج: ${res.insertedCount}, بروزرسانی: ${res.updatedCount}, خطا: ${res.errorCount}`
+          'ERROR',
+          `[${entityType}] خطا در همگام‌سازی این موجودیت (ادامه با سایر جدول‌ها): ${entityErr?.message || entityErr}`
         );
-        const prevModIso = currentCp?.lastModDate || null;
-        const prevSourceId = currentCp?.lastSourceId || null;
-        currentCp = nextCheckpoint;
-        if (isFinalBatch) break;
-        // Guard against infinite loops on incremental mode when edited older rows do not advance checkpoint
-        if (!isFullSweep && nextCheckpoint.lastModDate === prevModIso && nextCheckpoint.lastSourceId === prevSourceId) {
-          break;
-        }
       }
     }
 
@@ -1136,45 +1178,70 @@ async function runSyncCycle(cfg, secrets, options = {}) {
       });
       try {
         let totalSent = 0;
+        const failedEntities = [];
+        const cappedEntities = [];
+        const maxBackfillLoops = 2000;
         const targetTypes = (bf.entityTypes || DOCUMENT_ENTITIES).filter((t) => DOCUMENT_ENTITIES.includes(t));
         for (const entityType of targetTypes) {
-          let afterPk = null;
-          let loops = 0;
-          while (loops < 100) {
-            loops++;
-            const fetched = await queryEntityRecords(pool, entityType, null, {
-              limit: batchSize,
-              backfillFrom: bf.fromDate,
-              backfillTo: bf.toDate,
-              afterPk,
-              mappedStockIds,
-              mappedCashIds,
-            });
-            if (!fetched || !fetched.rows || fetched.rows.length === 0) break;
-            const { rows, meta } = fetched;
-            const batchId = `${cfg.erp.agentId}_bf_${entityType}_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
-            await fetchJsonWithRetry(cfg, secrets.erpApiKey, 'POST', '/api/sepidar-agent/ingest', {
-              branchId: serverConfig.branchId,
-              batchId,
-              entityType,
-              mode: 'backfill',
-              sourceDbName,
-              records: rows,
-            });
-            totalSent += rows.length;
-            afterPk = rows[rows.length - 1][meta.pkCol];
-            if (rows.length < batchSize) break;
+          try {
+            let afterPk = null;
+            let loops = 0;
+            let reachedEnd = false;
+            while (loops < maxBackfillLoops) {
+              loops++;
+              const fetched = await queryEntityRecords(pool, entityType, null, {
+                limit: batchSize,
+                backfillFrom: bf.fromDate,
+                backfillTo: bf.toDate,
+                afterPk,
+                mappedStockIds,
+                mappedCashIds,
+              });
+              if (!fetched || !fetched.rows || fetched.rows.length === 0) {
+                reachedEnd = true;
+                break;
+              }
+              const { rows, meta, hasMore } = fetched;
+              const batchId = `${cfg.erp.agentId}_bf_${entityType}_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+              await fetchJsonWithRetry(cfg, secrets.erpApiKey, 'POST', '/api/sepidar-agent/ingest', {
+                branchId: serverConfig.branchId,
+                batchId,
+                entityType,
+                mode: 'backfill',
+                sourceDbName,
+                records: rows,
+              });
+              totalSent += rows.length;
+              afterPk = rows[rows.length - 1][meta.pkCol];
+              if (!hasMore) {
+                reachedEnd = true;
+                break;
+              }
+            }
+            if (!reachedEnd) {
+              cappedEntities.push(entityType);
+              logLine('WARN', `[backfill:${entityType}] سقف ${maxBackfillLoops} دسته پر شد و ممکن است اسناد بیشتری باقی مانده باشد.`);
+            }
+          } catch (bfEntityErr) {
+            failedEntities.push(`${entityType}: ${bfEntityErr?.message || bfEntityErr}`);
+            logLine('ERROR', `[backfill:${entityType}] خطا در دریافت تاریخی این نوع سند: ${bfEntityErr?.message || bfEntityErr}`);
           }
         }
+        const notes = [];
+        if (cappedEntities.length > 0) notes.push(`سقف دسته برای ${cappedEntities.join(', ')} پر شد`);
+        if (failedEntities.length > 0) notes.push(`خطا در ${failedEntities.join(' | ')}`);
+        const allFailed = targetTypes.length > 0 && failedEntities.length >= targetTypes.length;
         await fetchJsonWithRetry(cfg, secrets.erpApiKey, 'POST', '/api/sepidar-agent/heartbeat', {
           sqlServerStatus: 'connected',
           sqlServerMessage: sqlMessage,
           backfillStatusUpdate: {
-            status: 'completed',
-            message: `دریافت تاریخی با موفقیت انجام شد (${totalSent} سند به staging ارسال گردید).`,
+            status: allFailed ? 'failed' : 'completed',
+            message: allFailed
+              ? `خطا در دریافت تاریخی: ${failedEntities.join(' | ')}`
+              : `دریافت تاریخی انجام شد (${totalSent} سند به staging ارسال گردید)${notes.length > 0 ? ` — ${notes.join('؛ ')}` : ''}.`,
           },
         });
-        logLine('INFO', `دریافت تاریخی تکمیل شد (${totalSent} سند).`);
+        logLine('INFO', `دریافت تاریخی پایان یافت (${totalSent} سند)${notes.length > 0 ? ` | ${notes.join('; ')}` : ''}.`);
       } catch (bfErr) {
         await fetchJsonWithRetry(cfg, secrets.erpApiKey, 'POST', '/api/sepidar-agent/heartbeat', {
           sqlServerStatus: 'connected',

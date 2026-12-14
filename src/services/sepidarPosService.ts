@@ -34,6 +34,17 @@ import type {
   SepidarTransferHistoryItem,
 } from '../shared/sepidarPos';
 
+export interface SepidarEntityCountStats {
+  total: number;
+  pending: number;
+  transferred: number;
+  needsReview: number;
+  minJalaliDate?: string | null;
+  maxJalaliDate?: string | null;
+  minDocDate?: string | null;
+  maxDocDate?: string | null;
+}
+
 export interface SepidarOverviewResponse {
   ok: true;
   branchId: string;
@@ -41,7 +52,7 @@ export interface SepidarOverviewResponse {
   agents: SepidarAgentSummary[];
   checkpoints: SepidarCheckpointSummary[];
   countsByStatus: Record<string, number>;
-  countsByEntity: Record<string, { total: number; pending: number; transferred: number; needsReview: number }>;
+  countsByEntity: Record<string, SepidarEntityCountStats>;
   recentRuns: SepidarSyncRunSummary[];
   unresolvedErrorsCount: number;
   unmappedCodesCount: number;
@@ -206,6 +217,7 @@ export async function updateSepidarAgentApi(
     resetDocumentCheckpoints?: boolean;
     resetPartyCheckpoint?: boolean;
     resetAllCheckpoints?: boolean;
+    resetEntityTypes?: SepidarEntityType[];
     mappedStocks?: SepidarAgentStockMapping[];
     mappedCashes?: SepidarAgentCashMapping[];
     requestManualSync?: boolean;

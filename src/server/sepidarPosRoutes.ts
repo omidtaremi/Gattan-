@@ -179,8 +179,8 @@ const agentRateBuckets = new Map<string, number[]>();
 
 function sepidarAgentRateLimit(req: Request, res: Response, next: NextFunction): void {
   const maxPerMin = Math.max(
-    20,
-    Math.min(1000, Number(process.env.SEPIDAR_AGENT_RATE_LIMIT_PER_MIN || 120))
+    60,
+    Math.min(2000, Number(process.env.SEPIDAR_AGENT_RATE_LIMIT_PER_MIN || 600))
   );
   const agentIdHeader = String(req.headers['x-sepidar-agent-id'] || '').trim();
   const key = agentIdHeader ? `agt:${agentIdHeader}` : `ip:${getClientIp(req)}`;
@@ -188,6 +188,7 @@ function sepidarAgentRateLimit(req: Request, res: Response, next: NextFunction):
   const windowStart = now - 60_000;
   const timestamps = (agentRateBuckets.get(key) || []).filter((t) => t > windowStart);
   if (timestamps.length >= maxPerMin) {
+    res.setHeader('Retry-After', '15');
     res.status(429).json({
       ok: false,
       error: 'تعداد درخواست‌های عامل بیش از حد مجاز در دقیقه است. لطفاً با وقفه مجدداً تلاش کنید.',
@@ -705,6 +706,11 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
           resetDocumentCheckpoints: Boolean(body.resetDocumentCheckpoints),
           resetPartyCheckpoint: Boolean(body.resetPartyCheckpoint),
           resetAllCheckpoints: Boolean(body.resetAllCheckpoints),
+          resetEntityTypes: Array.isArray(body.resetEntityTypes)
+            ? body.resetEntityTypes.filter((t: unknown): t is SepidarEntityType =>
+                typeof t === 'string' && isSepidarEntityType(t)
+              )
+            : undefined,
           mappedStocks: Array.isArray(body.mappedStocks) ? body.mappedStocks : undefined,
           mappedCashes: Array.isArray(body.mappedCashes) ? body.mappedCashes : undefined,
           requestManualSync: Boolean(body.requestManualSync),

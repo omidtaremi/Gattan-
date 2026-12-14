@@ -1041,6 +1041,7 @@ export async function updateSepidarAgentAdmin(params: {
   resetDocumentCheckpoints?: boolean;
   resetPartyCheckpoint?: boolean;
   resetAllCheckpoints?: boolean;
+  resetEntityTypes?: SepidarEntityType[];
   mappedStocks?: SepidarAgentStockMapping[];
   mappedCashes?: SepidarAgentCashMapping[];
   requestManualSync?: boolean;
@@ -1092,39 +1093,83 @@ export async function updateSepidarAgentAdmin(params: {
       ? Math.max(30, Math.min(86400, Math.floor(Number(params.syncIntervalSec))))
       : Number(existing.sync_interval_sec || 120);
 
+  const prevSyncStartDate = existing.sync_start_date ? String(existing.sync_start_date) : null;
   const hasSyncStartUpdate = params.syncStartDate !== undefined;
   const nextSyncStartDate = hasSyncStartUpdate
     ? normalizeSyncStartDate(params.syncStartDate)
-    : existing.sync_start_date
-    ? String(existing.sync_start_date)
-    : null;
+    : prevSyncStartDate;
 
+  const prevSyncEndDate = existing.sync_end_date ? String(existing.sync_end_date) : null;
   const hasSyncEndUpdate = params.syncEndDate !== undefined;
   const nextSyncEndDate = hasSyncEndUpdate
     ? normalizeSyncStartDate(params.syncEndDate)
-    : existing.sync_end_date
-    ? String(existing.sync_end_date)
-    : null;
+    : prevSyncEndDate;
 
   if (nextSyncStartDate && nextSyncEndDate && nextSyncStartDate > nextSyncEndDate) {
     throw new Error('تاریخ شروع انتقال نمی‌تواند از تاریخ پایان انتقال بزرگ‌تر باشد.');
   }
 
+  // If the configured sync date window widened (start moved earlier/cleared or end moved later/cleared),
+  // automatically reset document checkpoints so historical rows inside the expanded range are never skipped.
+  const startExpanded =
+    hasSyncStartUpdate &&
+    prevSyncStartDate !== nextSyncStartDate &&
+    ((prevSyncStartDate !== null && nextSyncStartDate === null) ||
+      (prevSyncStartDate !== null && nextSyncStartDate !== null && nextSyncStartDate < prevSyncStartDate));
+  const endExpanded =
+    hasSyncEndUpdate &&
+    prevSyncEndDate !== nextSyncEndDate &&
+    ((prevSyncEndDate !== null && nextSyncEndDate === null) ||
+      (prevSyncEndDate !== null && nextSyncEndDate !== null && nextSyncEndDate > prevSyncEndDate));
+  const effectiveResetDocumentCheckpoints = Boolean(
+    params.resetDocumentCheckpoints || startExpanded || endExpanded
+  );
+
+  const sanitizedResetEntityTypes: SepidarEntityType[] = Array.isArray(params.resetEntityTypes)
+    ? Array.from(
+        new Set(
+          params.resetEntityTypes.filter((t): t is SepidarEntityType =>
+            typeof t === 'string' && isSepidarEntityType(t)
+          )
+        )
+      )
+    : [];
+
   let nextBackfill: SepidarBackfillRequest | null | undefined = undefined;
   if (params.backfillRequest === null) {
     nextBackfill = null;
   } else if (params.backfillRequest) {
+    const normalizedFrom = normalizeSyncStartDate(params.backfillRequest.fromDate);
+    const normalizedTo = normalizeSyncStartDate(params.backfillRequest.toDate);
+    if (!normalizedFrom || !normalizedTo) {
+      throw new Error('برای دریافت تاریخی (Backfill)، وارد کردن هر دو تاریخ شروع و پایان الزامی است.');
+    }
+    if (normalizedFrom > normalizedTo) {
+      throw new Error('تاریخ شروع دریافت تاریخی نمی‌تواند از تاریخ پایان بزرگ‌تر باشد.');
+    }
+    const entityTypes = (params.backfillRequest.entityTypes || SEPIDAR_DOCUMENT_ENTITY_TYPES).filter(
+      (t): t is SepidarDocumentEntityType => (SEPIDAR_DOCUMENT_ENTITY_TYPES as string[]).includes(t)
+    );
+    if (entityTypes.length === 0) {
+      throw new Error('حداقل یک نوع سند باید برای دریافت تاریخی انتخاب شود.');
+    }
     nextBackfill = {
-      fromDate: String(params.backfillRequest.fromDate).slice(0, 20),
-      toDate: String(params.backfillRequest.toDate).slice(0, 20),
-      entityTypes: (params.backfillRequest.entityTypes || SEPIDAR_DOCUMENT_ENTITY_TYPES).filter(
-        (t): t is SepidarDocumentEntityType => (SEPIDAR_DOCUMENT_ENTITY_TYPES as string[]).includes(t)
-      ),
+      fromDate: normalizedFrom,
+      toDate: normalizedTo,
+      entityTypes,
       requestedBy: params.actor.username,
       requestedAt: new Date().toISOString(),
       status: 'pending',
     };
   }
+
+  const shouldTriggerManualSync = Boolean(
+    params.requestManualSync ||
+      effectiveResetDocumentCheckpoints ||
+      params.resetPartyCheckpoint ||
+      params.resetAllCheckpoints ||
+      sanitizedResetEntityTypes.length > 0
+  );
 
   const { rows } = await primaryPool.query(
     `UPDATE sepidar_agents
@@ -1154,12 +1199,7 @@ export async function updateSepidarAgentAdmin(params: {
       nextSyncStartDate,
       params.mappedStocks ? JSON.stringify(params.mappedStocks) : null,
       params.mappedCashes ? JSON.stringify(params.mappedCashes) : null,
-      Boolean(
-        params.requestManualSync ||
-          params.resetDocumentCheckpoints ||
-          params.resetPartyCheckpoint ||
-          params.resetAllCheckpoints
-      ),
+      shouldTriggerManualSync,
       nextBackfill !== undefined,
       nextBackfill === null ? null : JSON.stringify(nextBackfill),
       nextAutoUpdateEnabled,
@@ -1177,22 +1217,19 @@ export async function updateSepidarAgentAdmin(params: {
       [params.agentId, nextBranchId]
     );
   } else {
-    // If user requested resetting document checkpoints to re-sync from the chosen start date
-    if (params.resetDocumentCheckpoints) {
+    const targetsToReset = new Set<SepidarEntityType>(sanitizedResetEntityTypes);
+    if (effectiveResetDocumentCheckpoints) {
+      for (const dt of SEPIDAR_DOCUMENT_ENTITY_TYPES) targetsToReset.add(dt);
+    }
+    if (params.resetPartyCheckpoint) {
+      targetsToReset.add('party');
+    }
+    if (targetsToReset.size > 0) {
       const branchPool = await getBranchSepidarPool(nextBranchId);
       await branchPool.query(
         `DELETE FROM sepidar_sync_checkpoints
          WHERE agent_id = $1 AND branch_id = $2 AND entity_type = ANY($3::text[])`,
-        [params.agentId, nextBranchId, SEPIDAR_DOCUMENT_ENTITY_TYPES]
-      );
-    }
-    // If user requested full customer (POS.Party) resync from the very beginning
-    if (params.resetPartyCheckpoint) {
-      const branchPool = await getBranchSepidarPool(nextBranchId);
-      await branchPool.query(
-        `DELETE FROM sepidar_sync_checkpoints
-         WHERE agent_id = $1 AND branch_id = $2 AND entity_type = 'party'`,
-        [params.agentId, nextBranchId]
+        [params.agentId, nextBranchId, Array.from(targetsToReset)]
       );
     }
   }
@@ -1206,7 +1243,7 @@ export async function updateSepidarAgentAdmin(params: {
     action:
       params.branchId && params.branchId !== existing.branch_id
         ? 'agent_branch_changed'
-        : params.resetAllCheckpoints
+        : params.resetAllCheckpoints || sanitizedResetEntityTypes.length > 0
         ? 'agent_resync_range_requested'
         : params.requestSelfUpdate
         ? 'agent_self_update_requested'
@@ -1224,18 +1261,20 @@ export async function updateSepidarAgentAdmin(params: {
     details: {
       previousBranchId: existing.branch_id,
       nextBranchId,
-      previousSyncStartDate: existing.sync_start_date || null,
+      previousSyncStartDate: prevSyncStartDate,
       nextSyncStartDate,
-      previousSyncEndDate: existing.sync_end_date || null,
+      previousSyncEndDate: prevSyncEndDate,
       nextSyncEndDate,
       resetAllCheckpoints: Boolean(params.resetAllCheckpoints),
-      resetDocumentCheckpoints: Boolean(params.resetDocumentCheckpoints),
+      resetDocumentCheckpoints: effectiveResetDocumentCheckpoints,
       resetPartyCheckpoint: Boolean(params.resetPartyCheckpoint),
+      resetEntityTypes: sanitizedResetEntityTypes.length > 0 ? sanitizedResetEntityTypes : undefined,
+      autoResetForExpandedDateWindow: Boolean(startExpanded || endExpanded),
       status: nextStatus,
       syncIntervalSec: nextInterval,
       autoUpdateEnabled: nextAutoUpdateEnabled,
       requestSelfUpdate: Boolean(params.requestSelfUpdate),
-      requestManualSync: Boolean(params.requestManualSync),
+      requestManualSync: shouldTriggerManualSync,
       backfillRange: nextBackfill ? `${nextBackfill.fromDate}..${nextBackfill.toDate}` : undefined,
     },
     ipAddress: params.ipAddress,
@@ -3952,7 +3991,11 @@ export async function getSepidarOverview(branchId: string): Promise<{
               COUNT(*)::int AS total,
               COUNT(*) FILTER (WHERE match_status IN ('new', 'matched', 'approved'))::int AS pending,
               COUNT(*) FILTER (WHERE match_status = 'transferred')::int AS transferred,
-              COUNT(*) FILTER (WHERE match_status IN ('conflict', 'needs_review', 'updated_after_transfer'))::int AS needs_review
+              COUNT(*) FILTER (WHERE match_status IN ('conflict', 'needs_review', 'updated_after_transfer'))::int AS needs_review,
+              MIN(NULLIF(jalali_date, '')) AS min_jalali_date,
+              MAX(NULLIF(jalali_date, '')) AS max_jalali_date,
+              MIN(NULLIF(LEFT(COALESCE(doc_date, ''), 10), '')) AS min_doc_date,
+              MAX(NULLIF(LEFT(COALESCE(doc_date, ''), 10), '')) AS max_doc_date
        FROM sepidar_staging_records
        WHERE branch_id = $1
        GROUP BY entity_type`,
@@ -3986,9 +4029,30 @@ export async function getSepidarOverview(branchId: string): Promise<{
     countsByStatus[String(r.match_status)] = Number(r.cnt || 0);
   }
 
-  const countsByEntity: Record<string, { total: number; pending: number; transferred: number; needsReview: number }> = {};
+  const countsByEntity: Record<
+    string,
+    {
+      total: number;
+      pending: number;
+      transferred: number;
+      needsReview: number;
+      minJalaliDate: string | null;
+      maxJalaliDate: string | null;
+      minDocDate: string | null;
+      maxDocDate: string | null;
+    }
+  > = {};
   for (const et of SEPIDAR_ALL_ENTITY_TYPES) {
-    countsByEntity[et] = { total: 0, pending: 0, transferred: 0, needsReview: 0 };
+    countsByEntity[et] = {
+      total: 0,
+      pending: 0,
+      transferred: 0,
+      needsReview: 0,
+      minJalaliDate: null,
+      maxJalaliDate: null,
+      minDocDate: null,
+      maxDocDate: null,
+    };
   }
   for (const r of entityRes.rows) {
     countsByEntity[String(r.entity_type)] = {
@@ -3996,6 +4060,10 @@ export async function getSepidarOverview(branchId: string): Promise<{
       pending: Number(r.pending || 0),
       transferred: Number(r.transferred || 0),
       needsReview: Number(r.needs_review || 0),
+      minJalaliDate: r.min_jalali_date ? String(r.min_jalali_date) : null,
+      maxJalaliDate: r.max_jalali_date ? String(r.max_jalali_date) : null,
+      minDocDate: r.min_doc_date ? String(r.min_doc_date) : null,
+      maxDocDate: r.max_doc_date ? String(r.max_doc_date) : null,
     };
   }
 
