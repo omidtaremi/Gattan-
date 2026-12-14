@@ -37,6 +37,7 @@ import {
   DEFAULT_IRANIAN_COA_SEED,
   SUBLEDGER_TYPE_LABELS_FA,
   type AccAccount,
+  type AccExternalAccountMapping,
   type AccSubledger,
   type AccSubledgerType,
   type AccountCategory,
@@ -73,6 +74,7 @@ interface Props {
   activePeriodId: string;
   accounts: AccAccount[];
   subledgers: AccSubledger[];
+  externalMappings?: AccExternalAccountMapping[];
   onRefresh: () => Promise<void>;
 }
 
@@ -82,6 +84,7 @@ export const AccountingCoaSubledgerPanel: React.FC<Props> = ({
   activePeriodId,
   accounts,
   subledgers,
+  externalMappings = [],
   onRefresh,
 }) => {
   const feedback = useErpFeedback();
@@ -194,7 +197,7 @@ export const AccountingCoaSubledgerPanel: React.FC<Props> = ({
     setAccModalOpen(true);
   };
 
-  // Resolve subledger types linked to a Moin (level 3) account via explicit allowedSubledgerTypes, counterparty policies, or standard Iranian CoA keywords
+  // Resolve subledger types AND explicit external/Saman Moin <-> Tafsili links
   const subledgersByType = useMemo(() => {
     const map = new Map<AccSubledgerType, AccSubledger[]>();
     for (const s of subledgers) {
@@ -216,8 +219,129 @@ export const AccountingCoaSubledgerPanel: React.FC<Props> = ({
     return map;
   }, [policies]);
 
+  // Extract Saman (kolCode, moinCode) keys for Saman-transferred Moin accounts & link Saman tafsilis
+  const { explicitSubledgersByAccountId, samanMoinAccountIds } = useMemo(() => {
+    const byAccountId = new Map<string, AccSubledger[]>();
+    const seenPair = new Set<string>();
+    const addLink = (accountId: string, sub: AccSubledger) => {
+      const key = `${accountId}::${sub.id}`;
+      if (seenPair.has(key)) return;
+      seenPair.add(key);
+      const list = byAccountId.get(accountId) || [];
+      list.push(sub);
+      byAccountId.set(accountId, list);
+    };
+
+    const normalizeCodePart = (raw: string): string =>
+      raw
+        .trim()
+        .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+        .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)));
+
+    const subById = new Map<string, AccSubledger>(subledgers.map((s) => [s.id, s]));
+    const accById = new Map<string, AccAccount>(accounts.map((a) => [a.id, a]));
+
+    // 1) Explicit links stored in acc_external_account_mappings (erpAccountId -> erpSubledgerId)
+    for (const m of externalMappings) {
+      if (m.mappingStatus === 'disabled' || !m.erpAccountId || !m.erpSubledgerId) continue;
+      const sub = subById.get(m.erpSubledgerId);
+      if (sub) {
+        addLink(m.erpAccountId, sub);
+      }
+    }
+
+    // 2) Backward-compatible & exact Saman (kolCode / moinCode) metadata links for transferred accounts
+    const moinAccIdsBySamanKey = new Map<string, string[]>();
+    const samanMoinIds = new Set<string>();
+    const registerSamanMoin = (kolRaw: string, moinRaw: string, accountId: string) => {
+      const kol = normalizeCodePart(kolRaw);
+      const moin = normalizeCodePart(moinRaw);
+      if (!kol || !moin) return;
+      samanMoinIds.add(accountId);
+      const key = `${kol}/${moin}`;
+      const list = moinAccIdsBySamanKey.get(key) || [];
+      if (!list.includes(accountId)) list.push(accountId);
+      moinAccIdsBySamanKey.set(key, list);
+    };
+
+    for (const acc of accounts) {
+      if (acc.level !== 3) continue;
+      const desc = acc.description || '';
+      const descMatch = desc.match(/منتقل‌شده از معین سامان\s+([^\s/]+)\s*\/\s*([^\s)،)]+)/);
+      if (descMatch) {
+        registerSamanMoin(descMatch[1], descMatch[2], acc.id);
+        continue;
+      }
+      // Fallback: parent Kol transferred from Saman and Moin code follows `<group>-<kol>-<moin>`
+      const parent = acc.parentId ? accById.get(acc.parentId) : undefined;
+      if (parent && parent.description?.includes('منتقل‌شده از کل سامان')) {
+        const kolMatch = parent.description.match(/منتقل‌شده از کل سامان\s+([^\s)،)]+)/);
+        const parts = acc.code.split('-');
+        if (kolMatch && parts.length >= 3) {
+          registerSamanMoin(kolMatch[1], parts[parts.length - 1], acc.id);
+        }
+      }
+    }
+
+    // Also match any Saman external mapping that references (externalKolCode, externalMoinCode) -> erpSubledgerId
+    for (const m of externalMappings) {
+      if (m.mappingStatus === 'disabled' || m.sourceSystem !== 'saman' || !m.erpSubledgerId) continue;
+      if (!m.externalKolCode || !m.externalMoinCode) continue;
+      const sub = subById.get(m.erpSubledgerId);
+      if (!sub) continue;
+      const key = `${normalizeCodePart(m.externalKolCode)}/${normalizeCodePart(m.externalMoinCode)}`;
+      for (const moinAccId of moinAccIdsBySamanKey.get(key) || []) {
+        addLink(moinAccId, sub);
+      }
+    }
+
+    // Match Saman-transferred subledgers via their structured notes: "(کل <kol> / معین <moin1>، <moin2> / شناسه ...)"
+    for (const sub of subledgers) {
+      if (sub.externalSource !== 'saman' && !sub.code.startsWith('SMN-')) continue;
+      const notes = sub.notes || '';
+      const regex = /کل\s+([^\s/،)]+)\s*\/\s*معین\s+([^/)]+?)(?=\s*\/|\s*\)|$)/g;
+      let match: RegExpExecArray | null;
+      while ((match = regex.exec(notes)) !== null) {
+        const kol = normalizeCodePart(match[1]);
+        const moinTokens = match[2]
+          .split(/[،,]+/)
+          .map((t) => normalizeCodePart(t))
+          .filter(Boolean);
+        for (const moin of moinTokens) {
+          const accIds = moinAccIdsBySamanKey.get(`${kol}/${moin}`) || [];
+          for (const accId of accIds) {
+            addLink(accId, sub);
+          }
+        }
+      }
+    }
+
+    // Sort linked subledgers numerically by code
+    byAccountId.forEach((list) => {
+      list.sort((a, b) => a.code.localeCompare(b.code, 'en', { numeric: true }));
+    });
+
+    return {
+      explicitSubledgersByAccountId: byAccountId,
+      samanMoinAccountIds: samanMoinIds,
+    };
+  }, [accounts, subledgers, externalMappings]);
+
   const getLinkedSubledgersForAccount = useCallback(
     (acc: AccAccount): AccSubledger[] => {
+      const seen = new Set<string>();
+      const out: AccSubledger[] = [];
+
+      // 1) Explicit account-to-subledger links (Saman / Sepidar transfers & approved external mappings)
+      const explicitSubs = explicitSubledgersByAccountId.get(acc.id) || [];
+      for (const s of explicitSubs) {
+        if (!seen.has(s.id)) {
+          seen.add(s.id);
+          out.push(s);
+        }
+      }
+
+      // 2) Explicitly allowed subledger types & counterparty control-account policies
       const types = new Set<AccSubledgerType>();
       if (Array.isArray(acc.allowedSubledgerTypes)) {
         acc.allowedSubledgerTypes.forEach((t) => types.add(t));
@@ -225,7 +349,13 @@ export const AccountingCoaSubledgerPanel: React.FC<Props> = ({
       const polTypes = policyTypesByAccountId.get(acc.id);
       if (polTypes) polTypes.forEach((t) => types.add(t));
 
-      if (types.size === 0 && (acc.requiresSubledger || acc.level === 3)) {
+      // 3) Standard Iranian CoA keyword fallback (skip for Saman-transferred Moins so unrelated ERP subledgers don't pollute them)
+      if (
+        types.size === 0 &&
+        out.length === 0 &&
+        !samanMoinAccountIds.has(acc.id) &&
+        (acc.requiresSubledger || acc.level === 3)
+      ) {
         const title = acc.title || '';
         if (/دریافتنی|مشتری|بدهکار/.test(title)) types.add('customer');
         if (/پرداختنی|تأمین|تامین|بستانکار/.test(title)) types.add('supplier');
@@ -237,9 +367,6 @@ export const AccountingCoaSubledgerPanel: React.FC<Props> = ({
         if (acc.requiresCostCenter) types.add('cost_center');
       }
 
-      if (types.size === 0) return [];
-      const seen = new Set<string>();
-      const out: AccSubledger[] = [];
       types.forEach((t) => {
         for (const s of subledgersByType.get(t) || []) {
           if (!seen.has(s.id)) {
@@ -250,7 +377,7 @@ export const AccountingCoaSubledgerPanel: React.FC<Props> = ({
       });
       return out;
     },
-    [policyTypesByAccountId, subledgersByType]
+    [explicitSubledgersByAccountId, policyTypesByAccountId, samanMoinAccountIds, subledgersByType]
   );
 
   // Build hierarchical tree matching SamanAccountTreePanel (Group -> Kol -> Moin -> Tafsili/Subledgers)
@@ -1563,6 +1690,11 @@ export const AccountingCoaSubledgerPanel: React.FC<Props> = ({
                                   </span>
                                 </div>
                                 <div className="flex items-center gap-1.5 shrink-0">
+                                  {sub.externalSource === 'saman' && (
+                                    <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/20">
+                                      سامان
+                                    </span>
+                                  )}
                                   {sub.erpEntityId && (
                                     <span className="text-[10px] font-mono text-emerald-600 dark:text-emerald-400 flex items-center gap-0.5">
                                       <Link2 className="w-3 h-3" />

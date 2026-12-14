@@ -97,9 +97,11 @@ import type { Item, Product, ProductCategory, Supplier } from '../types.ts';
 import { resolveProductSupplyType } from '../shared/itemSpecs.ts';
 import {
   listAccounts,
+  listExternalAccountMappings,
   listSubledgers,
   logAccountingAudit,
   upsertAccount,
+  upsertExternalAccountMapping,
   upsertSubledger,
 } from './accountingRepo.ts';
 
@@ -7923,22 +7925,52 @@ export async function previewOrTransferSamanKolToErpCoa(
     };
   });
 
-  const tafsiliItems: Array<{ code: string; title: string; tafsiliId: string; moinCode: string; exists: boolean }> = [];
-  const seenSubCodes = new Set<string>();
+  const tafsiliItems: Array<{ code: string; title: string; tafsiliId: string; moinCode: string; moinCodes: string[]; exists: boolean }> = [];
+  const tafsiliItemBySubCode = new Map<string, { code: string; title: string; tafsiliId: string; moinCode: string; moinCodes: string[]; exists: boolean }>();
+  const tafsiliMoinLinks: Array<{
+    erpMoinCode: string;
+    moinCode: string;
+    erpSubCode: string;
+    cleanTafsiliCode: string;
+    tafsiliId: string;
+    title: string;
+  }> = [];
+  const seenMoinTafsiliPairs = new Set<string>();
+
   for (const m of moinItems) {
     for (const t of m.tafsilis) {
       const cleanCode = (t.tafsiliCode || t.tafsiliId || '').trim();
       if (!cleanCode) continue;
       const erpSubCode = `SMN-${cleanCode}`;
-      if (seenSubCodes.has(erpSubCode)) continue;
-      seenSubCodes.add(erpSubCode);
-      tafsiliItems.push({
+      const pairKey = `${m.code}::${erpSubCode}`;
+      if (!seenMoinTafsiliPairs.has(pairKey)) {
+        seenMoinTafsiliPairs.add(pairKey);
+        tafsiliMoinLinks.push({
+          erpMoinCode: m.code,
+          moinCode: m.moinCode,
+          erpSubCode,
+          cleanTafsiliCode: cleanCode,
+          tafsiliId: t.tafsiliId,
+          title: t.title,
+        });
+      }
+      const existingItem = tafsiliItemBySubCode.get(erpSubCode);
+      if (existingItem) {
+        if (!existingItem.moinCodes.includes(m.moinCode)) {
+          existingItem.moinCodes.push(m.moinCode);
+        }
+        continue;
+      }
+      const item = {
         code: erpSubCode,
         title: t.title,
         tafsiliId: t.tafsiliId,
         moinCode: m.moinCode,
+        moinCodes: [m.moinCode],
         exists: subByCode.has(erpSubCode),
-      });
+      };
+      tafsiliItemBySubCode.set(erpSubCode, item);
+      tafsiliItems.push(item);
     }
   }
 
@@ -8024,6 +8056,7 @@ export async function previewOrTransferSamanKolToErpCoa(
 
   for (const t of tafsiliItems) {
     if (!subByCode.has(t.code)) {
+      const moinListText = t.moinCodes.join('، ');
       const createdSub = await upsertSubledger(
         ctx.resolvedBranchId,
         {
@@ -8033,13 +8066,47 @@ export async function previewOrTransferSamanKolToErpCoa(
           externalSource: 'saman',
           externalRefId: t.tafsiliId,
           isActive: true,
-          notes: `منتقل‌شده از تفصیلی سامان (کل ${kolNode.kolCode} / معین ${t.moinCode} / شناسه ${t.tafsiliId})`,
+          notes: `منتقل‌شده از تفصیلی سامان (کل ${kolNode.kolCode} / معین ${moinListText} / شناسه ${t.tafsiliId})`,
         },
         actor,
         true
       );
       subByCode.set(createdSub.code, createdSub);
     }
+  }
+
+  // Persist explicit Moin <-> Tafsili links in acc_external_account_mappings so the ERP CoA tree connects every Saman tafsili to its exact Moein(s)
+  const existingExtMappings = await listExternalAccountMappings(ctx.resolvedBranchId, 'saman');
+  const existingLinkKeys = new Set<string>();
+  for (const em of existingExtMappings) {
+    if (em.erpAccountId && em.erpSubledgerId && em.mappingStatus !== 'disabled') {
+      existingLinkKeys.add(`${em.erpAccountId}::${em.erpSubledgerId}`);
+    }
+  }
+  for (const link of tafsiliMoinLinks) {
+    const moinAcc = accByCode.get(link.erpMoinCode);
+    const subAcc = subByCode.get(link.erpSubCode);
+    if (!moinAcc || !subAcc) continue;
+    const linkKey = `${moinAcc.id}::${subAcc.id}`;
+    if (existingLinkKeys.has(linkKey)) continue;
+    existingLinkKeys.add(linkKey);
+    await upsertExternalAccountMapping(
+      ctx.resolvedBranchId,
+      {
+        sourceSystem: 'saman',
+        externalGroupCode: kolNode.goroohCode || null,
+        externalKolCode: kolNode.kolCode,
+        externalMoinCode: link.moinCode,
+        externalTafsiliCode: link.cleanTafsiliCode,
+        externalTitle: link.title,
+        erpAccountId: moinAcc.id,
+        erpSubledgerId: subAcc.id,
+        mappingStatus: 'approved',
+        notes: `اتصال خودکار تفصیلی سامان (${link.cleanTafsiliCode}) به معین ${moinAcc.code}`,
+        reason: 'انتقال تأییدشده سرفصل‌های سامان به کدینگ ERP',
+      },
+      actor
+    );
   }
 
   const actorLabel = actor.fullName || actor.username || 'admin';

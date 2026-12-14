@@ -73,6 +73,9 @@ const PersonnelSettlementTab = lazy(() => import('./payroll/PersonnelSettlementT
 const PersonnelPayslipModal = lazy(() =>
   import('./payroll/PersonnelPayslipModal').then((m) => ({ default: m.PersonnelPayslipModal }))
 );
+const AnnualEmployeePayrollReportTab = lazy(() =>
+  import('./payroll/AnnualEmployeePayrollReportTab').then((m) => ({ default: m.AnnualEmployeePayrollReportTab }))
+);
 
 const PayrollSubViewFallback: React.FC<{ label?: string }> = ({ label = 'در حال بارگذاری بخش...' }) => (
   <div className="flex items-center justify-center gap-3 py-16 rounded-2xl bg-slate-900/60 border border-slate-800 text-slate-300 text-sm font-medium" dir="rtl">
@@ -1965,7 +1968,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
   }, [activeTab, pendingSettlementPreview]);
 
   // --- States for Attendance-based Payroll ---
-  const [payrollSubTab, setPayrollSubTab] = useState<'shifts' | 'attendance_records' | 'calc_attendance' | 'excel'>('shifts');
+  const [payrollSubTab, setPayrollSubTab] = useState<'shifts' | 'attendance_records' | 'calc_attendance' | 'excel' | 'annual_personnel_report'>('shifts');
   // Fiscal year is determined automatically based on Time and Fiscal Periods Management
   const activePeriod = db.periods.find(p => p.id === activePeriodId);
   const activeFiscalYearStr = String(getFiscalYearFromPeriod(activePeriod, activePeriodId));
@@ -2162,7 +2165,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
   const currentMonthLockKey = `${calcYear}-${calcMonth}`;
   const isMonthLocked = !!activeRegisteredPayrollPeriod && !recalculatedMonths[currentMonthLockKey];
   const hasLockedSnapshots = isMonthLocked && Boolean(activeRegisteredPayrollPeriod?.attendancePerformanceSnapshot?.length) && monthlyRegisteredPayrollItems.length > 0;
-  const isSmartCalcRequired = activeTab === 'payroll' && (
+  const isSmartCalcRequired = activeTab === 'payroll' && payrollSubTab !== 'annual_personnel_report' && (
     (payrollSubTab === 'excel' && monthlyRegisteredPayrollItems.length === 0) ||
     (!hasLockedSnapshots && (
       payrollSubTab === 'calc_attendance' ||
@@ -16680,8 +16683,8 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
             </div>
           </div>
 
-          {/* 12-Month Payroll Selector & Registration Header (Accessible on top of all subtabs) */}
-          {renderMonthlyPayrollSelectorHeader()}
+          {/* 12-Month Payroll Selector & Registration Header (Accessible on top of monthly subtabs) */}
+          {payrollSubTab !== 'annual_personnel_report' && renderMonthlyPayrollSelectorHeader()}
 
           {/* Sub Tab Navigation for Payroll Tab */}
           <div className="flex border-b border-slate-200 overflow-x-auto">
@@ -16724,6 +16727,16 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
               }`}
             >
               📁 ۴. تسهیم هزینه حقوق کارگاه (مراکز هزینه و COGS)
+            </button>
+            <button
+              onClick={() => setPayrollSubTab('annual_personnel_report')}
+              className={`py-3 px-6 text-xs font-bold border-b-2 transition-all cursor-pointer whitespace-nowrap ${
+                payrollSubTab === 'annual_personnel_report'
+                  ? 'border-rose-600 text-rose-600 font-extrabold'
+                  : 'border-transparent text-slate-500 hover:text-slate-800'
+              }`}
+            >
+              📊 ۵. گزارش سالانه حقوق و دستمزد پرسنل
             </button>
           </div>
 
@@ -18052,6 +18065,25 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
 
               </div>
             </div>
+          )}
+
+          {payrollSubTab === 'annual_personnel_report' && (
+            <Suspense
+              fallback={
+                <div className="bg-slate-950 border border-slate-800 rounded-2xl p-10 text-center text-xs text-slate-400">
+                  در حال بارگذاری گزارش سالانه حقوق و دستمزد پرسنل...
+                </div>
+              }
+            >
+              <AnnualEmployeePayrollReportTab
+                db={db}
+                activePeriodId={activePeriodId}
+                activePeriodLabel={activePeriodLabel}
+                personnel={personnel}
+                defaultYear={calcYear}
+                recalculatedMonths={recalculatedMonths}
+              />
+            </Suspense>
           )}
 
           {payrollSubTab === 'calc_attendance' && (

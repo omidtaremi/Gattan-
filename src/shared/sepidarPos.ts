@@ -1887,4 +1887,52 @@ export interface SepidarCustomerStatementReport {
   rows: SepidarCustomerStatementRow[];
 }
 
+export interface SepidarAccountReviewRow {
+  key: string; // "id:<partySourceId>" or "name:<normalizedName>"
+  partySourceId: string | null;
+  partyCode: string | null;
+  name: string;
+  phone: string | null;
+  totalDebitRial: number;
+  totalCreditRial: number;
+  closingBalanceRial: number; // positive => بدهکار (customer owes us), negative => بستانکار (we owe customer)
+  balanceSide: 'debit' | 'credit' | 'settled';
+  docCount: number;
+  invoiceCount: number;
+  returnCount: number;
+  purchaseCount: number;
+  purchaseReturnCount: number;
+  receiptCount: number;
+  paymentCount: number;
+  cancelledCount: number;
+  lastDocDate: string | null;
+  lastJalaliDate: string | null;
+}
+
+export interface SepidarAccountReviewReport {
+  branchId: string;
+  branchName: string;
+  filters: {
+    dateFrom: string | null;
+    dateTo: string | null;
+    jalaliDate: string | null;
+  };
+  summary: {
+    totalAccountsCount: number;
+    activeAccountsCount: number;
+    debitAccountsCount: number;
+    creditAccountsCount: number;
+    settledAccountsCount: number;
+    totalDebitRial: number;
+    totalCreditRial: number;
+    netBalanceRial: number;
+    netBalanceSide: 'debit' | 'credit' | 'settled';
+    totalDebitBalancesSumRial: number;
+    totalCreditBalancesSumRial: number;
+    totalDocsCount: number;
+  };
+  rows: SepidarAccountReviewRow[];
+}
+
+
 

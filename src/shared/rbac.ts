@@ -221,6 +221,7 @@ export const SYSTEM_TABS: SystemTabDefinition[] = [
       { id: 'sales_docs', label: 'اسناد فروش دریافت‌شده' },
       { id: 'purchase_docs', label: 'اسناد خرید دریافت‌شده' },
       { id: 'treasury_docs', label: 'دریافت‌ها و پرداخت‌ها' },
+      { id: 'account_review', label: 'مرور حساب مشتریان و طرف‌حساب‌ها' },
       { id: 'customer_statement', label: 'صورت‌حساب مشتری (بدهکار / بستانکار)' },
       { id: 'master_reconcile', label: 'تطبیق و تأیید اطلاعات پایه' },
       { id: 'document_transfer', label: 'تأیید و انتقال اسناد به ERP' },
@@ -433,7 +434,7 @@ export function canAccessTab(user: AuthUserLike | null | undefined, tabId: Syste
  */
 const SEPIDAR_GROUP_SUBTABS: Record<string, string[]> = {
   dashboard: ['daily_dashboard', 'daily_reconcile', 'monthly_report'],
-  documents: ['sales_docs', 'purchase_docs', 'treasury_docs', 'customer_statement'],
+  documents: ['sales_docs', 'purchase_docs', 'treasury_docs', 'account_review', 'customer_statement'],
   reconcile: ['master_reconcile', 'master_queue', 'document_transfer'],
   settings: ['connection', 'operations_logs', 'transfer_history'],
 };
@@ -456,8 +457,11 @@ export function canAccessSubTab(
   }
   if (
     tabId === 'sepidar_pos' &&
-    subTabId === 'customer_statement' &&
-    (perms.includes('sepidar_pos:sales_docs') || perms.includes('sepidar_pos:treasury_docs'))
+    (subTabId === 'customer_statement' || subTabId === 'account_review') &&
+    (perms.includes('sepidar_pos:sales_docs') ||
+      perms.includes('sepidar_pos:treasury_docs') ||
+      perms.includes('sepidar_pos:customer_statement') ||
+      perms.includes('sepidar_pos:account_review'))
   ) {
     return true;
   }

@@ -37,6 +37,7 @@ import {
   confirmAgentBranchFromSetup,
   createSepidarAgent,
   deleteSepidarAgent,
+  getSepidarAccountReview,
   getSepidarCustomerStatement,
   getSepidarDailyDashboard,
   getSepidarMonthlyReconciliation,
@@ -1515,6 +1516,36 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
       }
     }
   );
+
+  app.get(
+    '/api/sepidar/account-review',
+    requirePostgresForSepidar,
+    requireAuth,
+    requireBranchAccess,
+    requireSepidarUiPermission('account_review'),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = req.branchId || extractBranchId(req) || DEFAULT_BRANCH_ID;
+        const dateFrom =
+          typeof req.query.dateFrom === 'string' ? req.query.dateFrom.trim().slice(0, 20) : undefined;
+        const dateTo =
+          typeof req.query.dateTo === 'string' ? req.query.dateTo.trim().slice(0, 20) : undefined;
+        const jalaliDate =
+          typeof req.query.jalaliDate === 'string' ? req.query.jalaliDate.trim().slice(0, 20) : undefined;
+
+        const report = await getSepidarAccountReview({
+          branchId,
+          dateFrom,
+          dateTo,
+          jalaliDate,
+        });
+        res.json({ ok: true, report });
+      } catch (err: any) {
+        res.status(500).json({ ok: false, error: err?.message || 'خطا در تهیه گزارش مرور حساب سپیدار' });
+      }
+    }
+  );
 }
+
 
 

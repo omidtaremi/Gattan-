@@ -47,6 +47,8 @@ import {
   normalizeSyncStartDate,
   sanitizeSepidarPayload,
   toRialInteger,
+  type SepidarAccountReviewReport,
+  type SepidarAccountReviewRow,
   type SepidarAgentCashMapping,
   type SepidarAgentReleaseInfo,
   type SepidarAgentStockMapping,
@@ -8035,5 +8037,393 @@ export async function getSepidarCustomerStatement(params: {
     rows,
   };
 }
+
+export async function getSepidarAccountReview(params: {
+  branchId: string;
+  dateFrom?: string;
+  dateTo?: string;
+  jalaliDate?: string;
+}): Promise<SepidarAccountReviewReport> {
+  const pool = await getBranchSepidarPool(params.branchId);
+  const branch = await resolveBranchRecord(params.branchId);
+
+  const bounds = resolveDateFilterBounds({
+    jalaliDate: params.jalaliDate,
+    dateFrom: params.dateFrom,
+    dateTo: params.dateTo,
+  });
+
+  const docConditions: string[] = [
+    `branch_id = $1`,
+    `entity_type IN ('sale_invoice', 'purchase_invoice', 'receipt', 'payment')`,
+  ];
+  const docValues: any[] = [params.branchId];
+  let idx = 2;
+
+  if (bounds.fromIso && bounds.toIso) {
+    docConditions.push(`LEFT(COALESCE(doc_date, ''), 10) >= $${idx} AND LEFT(COALESCE(doc_date, ''), 10) <= $${idx + 1}`);
+    docValues.push(bounds.fromIso, bounds.toIso);
+    idx += 2;
+  } else if (bounds.fromIso) {
+    docConditions.push(`LEFT(COALESCE(doc_date, ''), 10) >= $${idx++}`);
+    docValues.push(bounds.fromIso);
+  } else if (bounds.toIso) {
+    docConditions.push(`LEFT(COALESCE(doc_date, ''), 10) <= $${idx++}`);
+    docValues.push(bounds.toIso);
+  }
+
+  const [partyRes, statusRes, docsRes, invPartyMapRes] = await Promise.all([
+    pool.query(
+      `SELECT source_id, payload_json
+       FROM sepidar_staging_records
+       WHERE branch_id = $1 AND entity_type = 'party'`,
+      [params.branchId]
+    ),
+    pool.query(
+      `SELECT code_group, raw_code, mapped_meaning
+       FROM sepidar_status_mappings
+       WHERE branch_id = $1`,
+      [params.branchId]
+    ),
+    pool.query(
+      `SELECT id, entity_type, source_id, doc_date, jalali_date, raw_state_code, is_return,
+              net_amount_rial, total_amount_rial, payload_json
+       FROM sepidar_staging_records
+       WHERE ${docConditions.join(' AND ')}`,
+      docValues
+    ),
+    // Lightweight index for linking PartyRef-less receipts/payments via Settlements to the exact same party as getSepidarCustomerStatement
+    pool.query(
+      `SELECT entity_type, source_id, TRIM(COALESCE(payload_json->>'PartyRef', '')) AS party_ref
+       FROM sepidar_staging_records
+       WHERE branch_id = $1
+         AND entity_type IN ('sale_invoice', 'purchase_invoice')
+         AND TRIM(COALESCE(payload_json->>'PartyRef', '')) <> ''`,
+      [params.branchId]
+    ),
+  ]);
+
+  const statusMap = new Map<string, SepidarMappedStatusMeaning>();
+  for (const r of statusRes.rows) {
+    statusMap.set(`${r.code_group}:${r.raw_code}`, (r.mapped_meaning || 'unmapped') as SepidarMappedStatusMeaning);
+  }
+
+  const GENERIC_WALKIN_NAMES = new Set([
+    'مشتری',
+    'نقدی',
+    'متفرقه',
+    'عمومی',
+    'مشتری حضوری',
+    'مشتری عمومی',
+    'مشتری متفرقه',
+    'مشتری نقدی',
+    'مشتری حضوری / بدون طرف حساب',
+  ]);
+  const isSpecificPartyName = (name: string): boolean => {
+    const n = normalizeSepidarSearchText(name);
+    if (!n || n.length < 2) return false;
+    if (name.startsWith('طرف‌حساب #') || name.startsWith('طرف حساب #')) return false;
+    return !GENERIC_WALKIN_NAMES.has(n);
+  };
+
+  const accountsMap = new Map<string, SepidarAccountReviewRow>();
+  const specificNameToPartyId = new Map<string, string>();
+  const ambiguousPartyNames = new Set<string>();
+
+  for (const row of partyRes.rows) {
+    const sid = String(row.source_id || '').trim();
+    if (!sid) continue;
+    const info = extractPartyMasterInfo(sid, row.payload_json);
+    const key = `id:${sid}`;
+    accountsMap.set(key, {
+      key,
+      partySourceId: sid,
+      partyCode: info.code,
+      name: info.name,
+      phone: info.phone,
+      totalDebitRial: 0,
+      totalCreditRial: 0,
+      closingBalanceRial: 0,
+      balanceSide: 'settled',
+      docCount: 0,
+      invoiceCount: 0,
+      returnCount: 0,
+      purchaseCount: 0,
+      purchaseReturnCount: 0,
+      receiptCount: 0,
+      paymentCount: 0,
+      cancelledCount: 0,
+      lastDocDate: null,
+      lastJalaliDate: null,
+    });
+
+    if (isSpecificPartyName(info.name)) {
+      const normName = normalizeSepidarSearchText(info.name);
+      if (specificNameToPartyId.has(normName) && specificNameToPartyId.get(normName) !== sid) {
+        ambiguousPartyNames.add(normName);
+      } else {
+        specificNameToPartyId.set(normName, sid);
+      }
+    }
+  }
+  for (const amb of ambiguousPartyNames) {
+    specificNameToPartyId.delete(amb);
+  }
+
+  const saleInvToParty = new Map<string, string>();
+  const purchaseInvToParty = new Map<string, string>();
+  for (const r of invPartyMapRes.rows) {
+    const sid = String(r.source_id || '').trim();
+    const pref = String(r.party_ref || '').trim();
+    if (!sid || !pref) continue;
+    if (r.entity_type === 'sale_invoice') saleInvToParty.set(sid, pref);
+    else if (r.entity_type === 'purchase_invoice') purchaseInvToParty.set(sid, pref);
+  }
+
+  const resolveSettlementPartyRef = (entityType: 'receipt' | 'payment', payload: any): string | null => {
+    const settlements = Array.isArray(payload?.Settlements) ? payload.Settlements : [];
+    const lookup = entityType === 'receipt' ? saleInvToParty : purchaseInvToParty;
+    const primaryKey = entityType === 'receipt' ? 'SaleInvoiceRef' : 'PurchaseInvoiceRef';
+    for (const s of settlements) {
+      if (!s || typeof s !== 'object') continue;
+      const directRef = String(s[primaryKey] ?? '').trim();
+      if (directRef && lookup.has(directRef)) return lookup.get(directRef)!;
+      const voucherRef = String(s.VoucherRef ?? '').trim();
+      if (voucherRef && lookup.has(voucherRef)) return lookup.get(voucherRef)!;
+      const items = Array.isArray(s.Items) ? s.Items : [];
+      for (const si of items) {
+        if (!si || typeof si !== 'object') continue;
+        const iDirect = String(si[primaryKey] ?? '').trim();
+        if (iDirect && lookup.has(iDirect)) return lookup.get(iDirect)!;
+        const iVoucher = String(si.VoucherRef ?? '').trim();
+        if (iVoucher && lookup.has(iVoucher)) return lookup.get(iVoucher)!;
+      }
+    }
+    return null;
+  };
+
+  for (const row of docsRes.rows) {
+    const entityType = String(row.entity_type || '');
+    if (
+      entityType !== 'sale_invoice' &&
+      entityType !== 'purchase_invoice' &&
+      entityType !== 'receipt' &&
+      entityType !== 'payment'
+    ) {
+      continue;
+    }
+
+    const p = row.payload_json && typeof row.payload_json === 'object' ? row.payload_json : {};
+    const rawPartyRef = p.PartyRef !== undefined && p.PartyRef !== null ? String(p.PartyRef).trim() : '';
+    const rawRealName = String(p.PartyRealName || p.OtherPartyName || '').trim();
+    const rawPhone = String(p.PartyPhone || '').trim() || null;
+
+    let resolvedPartyRef = rawPartyRef;
+    if (!resolvedPartyRef && (entityType === 'receipt' || entityType === 'payment')) {
+      const fromSettlement = resolveSettlementPartyRef(entityType, p);
+      if (fromSettlement) {
+        resolvedPartyRef = fromSettlement;
+      } else if (rawRealName && isSpecificPartyName(rawRealName)) {
+        const matchedMasterId = specificNameToPartyId.get(normalizeSepidarSearchText(rawRealName));
+        if (matchedMasterId) resolvedPartyRef = matchedMasterId;
+      }
+    }
+
+    if (!resolvedPartyRef && !rawRealName) continue;
+
+    const key = resolvedPartyRef
+      ? `id:${resolvedPartyRef}`
+      : `name:${normalizeSepidarSearchText(rawRealName) || rawRealName.toLowerCase()}`;
+
+    let acc = accountsMap.get(key);
+    if (!acc) {
+      acc = {
+        key,
+        partySourceId: resolvedPartyRef || null,
+        partyCode: null,
+        name: rawRealName || (resolvedPartyRef ? `طرف‌حساب #${resolvedPartyRef}` : 'مشتری متفرقه'),
+        phone: rawPhone,
+        totalDebitRial: 0,
+        totalCreditRial: 0,
+        closingBalanceRial: 0,
+        balanceSide: 'settled',
+        docCount: 0,
+        invoiceCount: 0,
+        returnCount: 0,
+        purchaseCount: 0,
+        purchaseReturnCount: 0,
+        receiptCount: 0,
+        paymentCount: 0,
+        cancelledCount: 0,
+        lastDocDate: null,
+        lastJalaliDate: null,
+      };
+      accountsMap.set(key, acc);
+    } else if (!acc.phone && rawPhone) {
+      acc.phone = rawPhone;
+    }
+
+    const stateGroup: SepidarStatusCodeGroup =
+      entityType === 'sale_invoice'
+        ? 'sale_state'
+        : entityType === 'purchase_invoice'
+        ? 'purchase_state'
+        : entityType === 'receipt'
+        ? 'receipt_state'
+        : 'payment_state';
+    const rawState =
+      row.raw_state_code !== undefined && row.raw_state_code !== null ? String(row.raw_state_code) : null;
+    const mappedMeaning: SepidarMappedStatusMeaning =
+      (rawState !== null ? statusMap.get(`${stateGroup}:${rawState}`) : undefined) || 'confirmed';
+
+    const isCancelled = mappedMeaning === 'cancelled' || mappedMeaning === 'ignored';
+    const isReturn = Boolean(row.is_return || p.IsReturn || mappedMeaning === 'returned');
+
+    if (isCancelled) {
+      acc.cancelledCount++;
+      continue;
+    }
+
+    let amount = 0;
+    if (entityType === 'sale_invoice' || entityType === 'purchase_invoice') {
+      const invCandidates = [p.TotalNetPrice, row.net_amount_rial, p.TotalPrice, row.total_amount_rial]
+        .map((v) => Math.abs(toRialInteger(v)))
+        .filter((v) => v > 0);
+      amount = invCandidates[0] || 0;
+    } else {
+      const treasuryBreakdown = extractReceiptChannelBreakdown(p);
+      const chequeItems: any[] = Array.isArray(p.ChequeItems) ? p.ChequeItems : [];
+      const draftItems: any[] = Array.isArray(p.DraftItems) ? p.DraftItems : [];
+      const chequeSum =
+        chequeItems.length > 0
+          ? chequeItems.reduce((sum, it) => sum + Math.abs(toRialInteger(it?.Amount)), 0)
+          : Math.abs(toRialInteger(p.ChequeAmount));
+      const draftItemsSum =
+        draftItems.length > 0 && toRialInteger(p.DraftAmount) === 0
+          ? draftItems.reduce((sum, it) => sum + Math.abs(toRialInteger(it?.Amount)), 0)
+          : 0;
+      const partsSum =
+        treasuryBreakdown.cashRial +
+        treasuryBreakdown.posCardRial +
+        treasuryBreakdown.bankTransferRial +
+        treasuryBreakdown.otherIdentifiedRial +
+        chequeSum +
+        draftItemsSum;
+      const headerCandidates = [p.Total, p.Amount, row.net_amount_rial, row.total_amount_rial]
+        .map((v) => Math.abs(toRialInteger(v)))
+        .filter((v) => v > 0);
+      const headerAmt = headerCandidates[0] || 0;
+      amount = Math.max(headerAmt, partsSum);
+    }
+
+    if (entityType === 'sale_invoice') {
+      if (isReturn) {
+        acc.totalCreditRial += amount;
+        acc.returnCount++;
+      } else {
+        acc.totalDebitRial += amount;
+        acc.invoiceCount++;
+      }
+    } else if (entityType === 'purchase_invoice') {
+      if (isReturn) {
+        acc.totalDebitRial += amount;
+        acc.purchaseReturnCount++;
+      } else {
+        acc.totalCreditRial += amount;
+        acc.purchaseCount++;
+      }
+    } else if (entityType === 'receipt') {
+      acc.totalCreditRial += amount;
+      acc.receiptCount++;
+    } else {
+      acc.totalDebitRial += amount;
+      acc.paymentCount++;
+    }
+
+    acc.docCount++;
+
+    const docDateStr = row.doc_date ? String(row.doc_date).slice(0, 10) : null;
+    const jalaliDateStr = row.jalali_date ? String(row.jalali_date).trim() || null : null;
+    if (docDateStr && (!acc.lastDocDate || docDateStr > acc.lastDocDate)) {
+      acc.lastDocDate = docDateStr;
+      acc.lastJalaliDate = jalaliDateStr || extractJalaliDateInfo(docDateStr).jalaliDate || acc.lastJalaliDate;
+    }
+  }
+
+  let activeAccountsCount = 0;
+  let debitAccountsCount = 0;
+  let creditAccountsCount = 0;
+  let settledAccountsCount = 0;
+  let totalDebitRial = 0;
+  let totalCreditRial = 0;
+  let totalDebitBalancesSumRial = 0;
+  let totalCreditBalancesSumRial = 0;
+  let totalDocsCount = 0;
+
+  const rows: SepidarAccountReviewRow[] = [];
+  for (const acc of accountsMap.values()) {
+    acc.closingBalanceRial = acc.totalDebitRial - acc.totalCreditRial;
+    acc.balanceSide =
+      acc.closingBalanceRial > 0 ? 'debit' : acc.closingBalanceRial < 0 ? 'credit' : 'settled';
+
+    if (acc.docCount > 0 || acc.totalDebitRial > 0 || acc.totalCreditRial > 0) {
+      activeAccountsCount++;
+    }
+    if (acc.balanceSide === 'debit') {
+      debitAccountsCount++;
+      totalDebitBalancesSumRial += acc.closingBalanceRial;
+    } else if (acc.balanceSide === 'credit') {
+      creditAccountsCount++;
+      totalCreditBalancesSumRial += Math.abs(acc.closingBalanceRial);
+    } else if (acc.docCount > 0) {
+      settledAccountsCount++;
+    }
+
+    totalDebitRial += acc.totalDebitRial;
+    totalCreditRial += acc.totalCreditRial;
+    totalDocsCount += acc.docCount;
+    rows.push(acc);
+  }
+
+  // Default order: largest absolute closing balance first, then highest turnover, then alphabetical
+  rows.sort((a, b) => {
+    const absDiff = Math.abs(b.closingBalanceRial) - Math.abs(a.closingBalanceRial);
+    if (absDiff !== 0) return absDiff;
+    const turnDiff = (b.totalDebitRial + b.totalCreditRial) - (a.totalDebitRial + a.totalCreditRial);
+    if (turnDiff !== 0) return turnDiff;
+    if (b.docCount !== a.docCount) return b.docCount - a.docCount;
+    return a.name.localeCompare(b.name, 'fa');
+  });
+
+  const netBalanceRial = totalDebitRial - totalCreditRial;
+  const netBalanceSide: 'debit' | 'credit' | 'settled' =
+    netBalanceRial > 0 ? 'debit' : netBalanceRial < 0 ? 'credit' : 'settled';
+
+  return {
+    branchId: branch.id,
+    branchName: branch.name,
+    filters: {
+      dateFrom: params.dateFrom?.trim() || null,
+      dateTo: params.dateTo?.trim() || null,
+      jalaliDate: params.jalaliDate?.trim() || null,
+    },
+    summary: {
+      totalAccountsCount: rows.length,
+      activeAccountsCount,
+      debitAccountsCount,
+      creditAccountsCount,
+      settledAccountsCount,
+      totalDebitRial,
+      totalCreditRial,
+      netBalanceRial,
+      netBalanceSide,
+      totalDebitBalancesSumRial,
+      totalCreditBalancesSumRial,
+      totalDocsCount,
+    },
+    rows,
+  };
+}
+
 
 

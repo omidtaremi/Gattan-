@@ -31,6 +31,7 @@ import {
   Receipt,
   RefreshCw,
   RotateCcw,
+  Scale,
   Server,
   ShieldAlert,
   ShoppingBag,
@@ -102,6 +103,7 @@ import {
   type StatusTone,
   type TabOption,
 } from './ui/UnifiedErpUi';
+import { SepidarAccountReviewView } from './sepidar/SepidarAccountReviewView';
 import { SepidarAgentsAndSettingsView } from './sepidar/SepidarAgentsAndSettingsView';
 import { SepidarCustomerStatementView, type SepidarCustomerStatementTarget } from './sepidar/SepidarCustomerStatementView';
 import { SepidarDailyDashboardView } from './sepidar/SepidarDailyDashboardView';
@@ -117,6 +119,7 @@ type SepidarSubTab =
   | 'sales_docs'
   | 'purchase_docs'
   | 'treasury_docs'
+  | 'account_review'
   | 'customer_statement'
   | 'master_reconcile'
   | 'document_transfer'
@@ -133,6 +136,7 @@ const SUBTAB_TO_GROUP: Record<SepidarSubTab, SepidarPrimaryGroup> = {
   sales_docs: 'documents',
   purchase_docs: 'documents',
   treasury_docs: 'documents',
+  account_review: 'documents',
   customer_statement: 'documents',
   master_queue: 'reconcile',
   master_reconcile: 'reconcile',
@@ -1380,6 +1384,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
       activeTab !== 'daily_dashboard' &&
       activeTab !== 'connection' &&
       activeTab !== 'monthly_report' &&
+      activeTab !== 'account_review' &&
       activeTab !== 'customer_statement'
     ) {
       loadTabData();
@@ -1625,6 +1630,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
           icon: Wallet,
           count: (c.receipt?.total || 0) + (c.payment?.total || 0),
         },
+        { id: 'account_review', label: 'مرور حساب', icon: Scale },
         { id: 'customer_statement', label: 'صورت‌حساب مشتری', icon: Users },
       ],
       reconcile: [
@@ -1759,6 +1765,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                     activeTab !== 'daily_dashboard' &&
                     activeTab !== 'connection' &&
                     activeTab !== 'monthly_report' &&
+                    activeTab !== 'account_review' &&
                     activeTab !== 'customer_statement'
                   ) {
                     loadTabData();
@@ -2026,6 +2033,16 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
               checkpoints={overview?.checkpoints || []}
               serverAgentRelease={overview?.serverAgentRelease || null}
               onChanged={loadOverview}
+              onNotify={notify}
+            />
+          )}
+
+          {/* ACCOUNT REVIEW / COUNTERPARTY TRIAL BALANCE */}
+          {activeTab === 'account_review' && (
+            <SepidarAccountReviewView
+              branchId={activeBranchId}
+              dateFilter={activeDateFilter}
+              onOpenCustomerStatement={openCustomerStatement}
               onNotify={notify}
             />
           )}

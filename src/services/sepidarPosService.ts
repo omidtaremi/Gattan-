@@ -7,6 +7,7 @@
 
 import { getAuthToken, getSyncBranchId } from './postgresSyncService';
 import type {
+  SepidarAccountReviewReport,
   SepidarAgentCashMapping,
   SepidarAgentReleaseInfo,
   SepidarAgentStockMapping,
@@ -665,5 +666,22 @@ export async function fetchSepidarCustomerStatementApi(params: {
     branchId: params.branchId,
   });
 }
+
+export async function fetchSepidarAccountReviewApi(params: {
+  branchId?: string;
+  dateFrom?: string;
+  dateTo?: string;
+  jalaliDate?: string;
+} = {}): Promise<{ ok: true; report: SepidarAccountReviewReport }> {
+  const q = new URLSearchParams();
+  if (params.dateFrom) q.set('dateFrom', params.dateFrom);
+  if (params.dateTo) q.set('dateTo', params.dateTo);
+  if (params.jalaliDate) q.set('jalaliDate', params.jalaliDate);
+  const qs = q.toString();
+  return sepidarFetch(`/api/sepidar/account-review${qs ? `?${qs}` : ''}`, {
+    branchId: params.branchId,
+  });
+}
+
 
 

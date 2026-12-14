@@ -484,6 +484,7 @@ export default function AccountingManagement({
             activePeriodId={activePeriodId}
             accounts={accounts}
             subledgers={subledgers}
+            externalMappings={externalMappings}
             onRefresh={loadAll}
           />
         )}

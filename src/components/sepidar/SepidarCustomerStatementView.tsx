@@ -182,6 +182,8 @@ export const SepidarCustomerStatementView: React.FC<SepidarCustomerStatementView
     });
     if (matched) {
       setSelectedKey(matched.key);
+    } else {
+      setSelectedKey('');
     }
   }, [initialCustomer, customers]);
 
