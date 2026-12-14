@@ -4596,14 +4596,14 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
 
                 {/* 3. Accounting ID */}
                 <div>
-                  <label htmlFor="item-acct-input" className="block text-[11px] font-bold text-zinc-400 mb-1.5">کد معین حسابداری</label>
+                  <label htmlFor="item-acct-input" className="block text-[11px] font-bold text-zinc-400 mb-1.5">کد معین حسابداری (کد حسابداری سامان)</label>
                   <input
                     id="item-acct-input"
                     type="text"
                     className="w-full px-3.5 py-2 text-xs bg-zinc-950 border border-zinc-800 rounded-xl text-zinc-100 placeholder-zinc-500 focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500 hover:border-zinc-700 transition-all font-mono"
                     value={editingItem ? editingItem.accountId : newItem.accountId}
                     onChange={(e) => editingItem ? setEditingItem({...editingItem, accountId: e.target.value}) : setNewItem({...newItem, accountId: e.target.value})}
-                    placeholder="کد مالی کالا"
+                    placeholder="کد حسابداری سامان / معین کالا"
                   />
                 </div>
 

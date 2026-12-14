@@ -1846,6 +1846,14 @@ export interface SamanUnifiedReportResponse {
   };
 }
 
+export type SamanLedgerMatchSource =
+  | 'manual_mapping'
+  | 'external_account_mapping'
+  | 'auto_saman_code'
+  | 'auto_erp_account'
+  | 'auto_saved'
+  | 'unmatched';
+
 export interface SamanLedgerMatchCandidate {
   samanKind: 'raw_material' | 'finished_product';
   samanTafsiliId: string;
@@ -1862,7 +1870,16 @@ export interface SamanLedgerMatchCandidate {
   mappedErpId: string | null;
   mappedErpName: string | null;
   mappedErpCode: string | null;
+  mappedErpAccountId?: string | null;
+  mappedErpSamanCode?: string | null;
   mappingId: number | null;
+  matchSource?: SamanLedgerMatchSource;
+  codeMismatch?: boolean;
+  suggestedErpType?: 'item' | 'product' | null;
+  suggestedErpId?: string | null;
+  suggestedErpName?: string | null;
+  suggestedErpCode?: string | null;
+  suggestedReason?: string | null;
 }
 
 export interface SamanLedgerPriceProposal {
@@ -1908,6 +1925,8 @@ export interface SamanLedgerPriceWorkspaceResponse {
     totalCandidates: number;
     matchedCandidates: number;
     unmatchedCandidates: number;
+    mismatchedCandidates?: number;
+    suggestedCandidates?: number;
     pendingProposals: number;
     alreadyApprovedCount: number;
   };

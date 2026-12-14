@@ -12,6 +12,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as XLSX from 'xlsx';
 import {
+  AlertTriangle,
   ArrowDownLeft,
   ArrowUpDown,
   ArrowUpRight,
@@ -573,6 +574,43 @@ export const SepidarAccountReviewView: React.FC<SepidarAccountReviewViewProps> =
           </div>
         </div>
       </div>
+
+      {/* Unassigned Receipts / Payments Notice */}
+      {report &&
+        ((report.summary.unassignedReceiptsCount || 0) > 0 ||
+          (report.summary.unassignedPaymentsCount || 0) > 0) && (
+          <div className="rounded-2xl border border-amber-300/80 dark:border-amber-700/60 bg-amber-50/90 dark:bg-amber-950/30 px-4 py-3 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2.5 print:hidden">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+            <div className="space-y-1 leading-6">
+              <div className="font-black">
+                اسناد دریافت/پرداخت بدون طرف‌حساب مشخص در این بازه شناسایی شد:
+              </div>
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px]">
+                {(report.summary.unassignedReceiptsCount || 0) > 0 && (
+                  <span>
+                    دریافت‌های بدون طرف‌حساب:{' '}
+                    <strong className="font-mono">
+                      {(report.summary.unassignedReceiptsCount || 0).toLocaleString('fa-IR')} سند
+                    </strong>{' '}
+                    (جمع <strong className="font-mono">{fmtRial(report.summary.unassignedReceiptsRial || 0)}</strong>)
+                  </span>
+                )}
+                {(report.summary.unassignedPaymentsCount || 0) > 0 && (
+                  <span>
+                    پرداخت‌های بدون طرف‌حساب:{' '}
+                    <strong className="font-mono">
+                      {(report.summary.unassignedPaymentsCount || 0).toLocaleString('fa-IR')} سند
+                    </strong>{' '}
+                    (جمع <strong className="font-mono">{fmtRial(report.summary.unassignedPaymentsRial || 0)}</strong>)
+                  </span>
+                )}
+              </div>
+              <div className="text-[11px] text-amber-800/90 dark:text-amber-300/90">
+                اگر بخشی از این دریافت‌ها یا پرداخت‌ها در سپیدار از طریق «تسویه طرف‌حساب» به مشتری متصل هستند، سرویس ویندوز سپیدار را بروزرسانی و یک‌بار «بازخوانی کامل (همگام‌سازی مجدد)» اجرا کنید تا ارتباط تسویه آن‌ها وارد سیستم شود.
+              </div>
+            </div>
+          </div>
+        )}
 
       {/* KPI Summary Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">

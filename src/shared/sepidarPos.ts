@@ -302,6 +302,9 @@ export const SEPIDAR_ALLOWED_FIELDS: Record<SepidarEntityType, readonly string[]
     'State',
     'VoucherType',
     'PartyRef',
+    'DLRef',
+    'SaleInvoiceRef',
+    'PurchaseInvoiceRef',
     'FiscalPeriodRef',
     'Date',
     'Amount',
@@ -313,6 +316,7 @@ export const SEPIDAR_ALLOWED_FIELDS: Record<SepidarEntityType, readonly string[]
     'CashDiscount',
     'Total',
     'CashRef',
+    'PartyRealName',
     'OtherPartyName',
     'IsSettled',
     'BankAccountRef',
@@ -330,6 +334,9 @@ export const SEPIDAR_ALLOWED_FIELDS: Record<SepidarEntityType, readonly string[]
     'VoucherType',
     'FiscalPeriodRef',
     'PartyRef',
+    'DLRef',
+    'SaleInvoiceRef',
+    'PurchaseInvoiceRef',
     'Date',
     'Amount',
     'Cash',
@@ -339,6 +346,7 @@ export const SEPIDAR_ALLOWED_FIELDS: Record<SepidarEntityType, readonly string[]
     'CashDiscount',
     'Total',
     'CashRef',
+    'PartyRealName',
     'OtherPartyName',
     'BankAccountRef',
     'IsSettled',
@@ -348,6 +356,7 @@ export const SEPIDAR_ALLOWED_FIELDS: Record<SepidarEntityType, readonly string[]
     'LastModificationDate',
     'ChequeItems',
     'DraftItems',
+    'Settlements',
     'HasUnverifiedAuxItems',
   ],
 };
@@ -417,21 +426,36 @@ export const SEPIDAR_CHILD_ALLOWED_FIELDS = {
   ] as const,
   party_settlement: [
     'PartySettlementID',
+    'PartySettlementItemID',
+    'PartySettlementRef',
+    'PartyRef',
     'ReceiptRef',
+    'PaymentRef',
     'SaleInvoiceRef',
+    'PurchaseInvoiceRef',
+    'VoucherRef',
+    'VoucherType',
+    'Amount',
+    'RemainingAmount',
     'TotalAmount',
     'RemainingSettlementAmount',
     'State',
     'FiscalPeriodRef',
+    'Date',
     'Items',
   ] as const,
   party_settlement_item: [
     'PartySettlementItemID',
     'PartySettlementRef',
+    'PartyRef',
+    'ReceiptRef',
+    'PaymentRef',
     'SaleInvoiceRef',
+    'PurchaseInvoiceRef',
+    'VoucherRef',
+    'VoucherType',
     'Amount',
     'RemainingAmount',
-    'VoucherType',
   ] as const,
 };
 
@@ -1283,33 +1307,42 @@ export function sanitizeSepidarPayload(
       const effectiveTotal = hasTotalCol ? toRialInteger(clean.Total ?? clean.Amount) : derivedPartsSum;
       totalAmountRial = effectiveTotal;
       netAmountRial = effectiveTotal;
-      clean.Settlements = Array.isArray(raw.Settlements)
-        ? raw.Settlements.filter((s) => s && typeof s === 'object')
-            .slice(0, 100)
-            .map((s) => {
-              const sObj = s as Record<string, unknown>;
-              const sc = pickAllowed(sObj, SEPIDAR_CHILD_ALLOWED_FIELDS.party_settlement) as Record<string, any>;
-              sc.TotalAmount = toRialInteger(sc.TotalAmount);
-              sc.RemainingSettlementAmount = toRialInteger(sc.RemainingSettlementAmount);
-              sc.Items = Array.isArray(sObj.Items)
-                ? sObj.Items.filter((si) => si && typeof si === 'object')
-                    .slice(0, 100)
-                    .map((si) => {
-                      const sic = pickAllowed(
-                        si as Record<string, unknown>,
-                        SEPIDAR_CHILD_ALLOWED_FIELDS.party_settlement_item
-                      ) as Record<string, any>;
-                      sic.Amount = toRialInteger(sic.Amount);
-                      sic.RemainingAmount = toRialInteger(sic.RemainingAmount);
-                      if (!rawVoucherTypeCode && sic.VoucherType !== undefined && sic.VoucherType !== null) {
-                        rawVoucherTypeCode = cleanOptionalString(sic.VoucherType, 32);
-                      }
-                      return sic;
-                    })
-                : [];
-              return sc;
-            })
-        : [];
+      const sanitizeSettlementsForDoc = (rawSettlements: unknown): Record<string, any>[] =>
+        Array.isArray(rawSettlements)
+          ? rawSettlements
+              .filter((s) => s && typeof s === 'object')
+              .slice(0, 100)
+              .map((s) => {
+                const sObj = s as Record<string, unknown>;
+                const sc = pickAllowed(sObj, SEPIDAR_CHILD_ALLOWED_FIELDS.party_settlement) as Record<string, any>;
+                if (sc.Amount !== undefined) sc.Amount = toRialInteger(sc.Amount);
+                if (sc.RemainingAmount !== undefined) sc.RemainingAmount = toRialInteger(sc.RemainingAmount);
+                sc.TotalAmount = toRialInteger(sc.TotalAmount);
+                sc.RemainingSettlementAmount = toRialInteger(sc.RemainingSettlementAmount);
+                if (!rawVoucherTypeCode && sc.VoucherType !== undefined && sc.VoucherType !== null) {
+                  rawVoucherTypeCode = cleanOptionalString(sc.VoucherType, 32);
+                }
+                sc.Items = Array.isArray(sObj.Items)
+                  ? sObj.Items.filter((si) => si && typeof si === 'object')
+                      .slice(0, 100)
+                      .map((si) => {
+                        const sic = pickAllowed(
+                          si as Record<string, unknown>,
+                          SEPIDAR_CHILD_ALLOWED_FIELDS.party_settlement_item
+                        ) as Record<string, any>;
+                        sic.Amount = toRialInteger(sic.Amount);
+                        sic.RemainingAmount = toRialInteger(sic.RemainingAmount);
+                        if (!rawVoucherTypeCode && sic.VoucherType !== undefined && sic.VoucherType !== null) {
+                          rawVoucherTypeCode = cleanOptionalString(sic.VoucherType, 32);
+                        }
+                        return sic;
+                      })
+                  : [];
+                return sc;
+              })
+          : [];
+
+      clean.Settlements = sanitizeSettlementsForDoc(raw.Settlements);
       break;
     }
     case 'payment': {
@@ -1364,6 +1397,39 @@ export function sanitizeSepidarPayload(
       };
       clean.ChequeItems = sanitizeAux(raw.ChequeItems);
       clean.DraftItems = sanitizeAux(raw.DraftItems);
+      clean.Settlements = Array.isArray(raw.Settlements)
+        ? raw.Settlements
+            .filter((s) => s && typeof s === 'object')
+            .slice(0, 100)
+            .map((s) => {
+              const sObj = s as Record<string, unknown>;
+              const sc = pickAllowed(sObj, SEPIDAR_CHILD_ALLOWED_FIELDS.party_settlement) as Record<string, any>;
+              if (sc.Amount !== undefined) sc.Amount = toRialInteger(sc.Amount);
+              if (sc.RemainingAmount !== undefined) sc.RemainingAmount = toRialInteger(sc.RemainingAmount);
+              sc.TotalAmount = toRialInteger(sc.TotalAmount);
+              sc.RemainingSettlementAmount = toRialInteger(sc.RemainingSettlementAmount);
+              if (!rawVoucherTypeCode && sc.VoucherType !== undefined && sc.VoucherType !== null) {
+                rawVoucherTypeCode = cleanOptionalString(sc.VoucherType, 32);
+              }
+              sc.Items = Array.isArray(sObj.Items)
+                ? sObj.Items.filter((si) => si && typeof si === 'object')
+                    .slice(0, 100)
+                    .map((si) => {
+                      const sic = pickAllowed(
+                        si as Record<string, unknown>,
+                        SEPIDAR_CHILD_ALLOWED_FIELDS.party_settlement_item
+                      ) as Record<string, any>;
+                      sic.Amount = toRialInteger(sic.Amount);
+                      sic.RemainingAmount = toRialInteger(sic.RemainingAmount);
+                      if (!rawVoucherTypeCode && sic.VoucherType !== undefined && sic.VoucherType !== null) {
+                        rawVoucherTypeCode = cleanOptionalString(sic.VoucherType, 32);
+                      }
+                      return sic;
+                    })
+                : [];
+              return sc;
+            })
+        : [];
       clean.HasUnverifiedAuxItems = Boolean(
         clean.HasUnverifiedAuxItems ||
           clean.ChequeItems.length > 0 ||
@@ -1930,6 +1996,10 @@ export interface SepidarAccountReviewReport {
     totalDebitBalancesSumRial: number;
     totalCreditBalancesSumRial: number;
     totalDocsCount: number;
+    unassignedReceiptsCount?: number;
+    unassignedReceiptsRial?: number;
+    unassignedPaymentsCount?: number;
+    unassignedPaymentsRial?: number;
   };
   rows: SepidarAccountReviewRow[];
 }

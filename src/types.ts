@@ -327,6 +327,7 @@ export interface Product {
   periodId: string;
   code: string;
   accountId: string;
+  samanAccountingCode?: string; // کد حسابداری/تفصیلی سامان جهت تطبیق با حسابداری سامان
   name: string;
   categoryId: string; // From ProductCategory
   unit: 'عدد' | 'کیلو'; // default 'عدد'

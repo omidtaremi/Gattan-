@@ -33,6 +33,7 @@ import {
   confirmSamanAgentBindingFromWizard,
   createSamanAgent,
   deleteSamanAgent,
+  deleteSamanEntityMapping,
   getSamanAccountTreeReport,
   getSamanAccountingDocumentDetail,
   getSamanDashboardSummary,
@@ -842,6 +843,46 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
     }
   );
 
+  app.delete(
+    '/api/saman/admin/mappings',
+    requireAuth,
+    requireBranchAccess,
+    requireSamanModuleAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = extractBranchId(req);
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const rawMappingId = body.mappingId ?? req.query.mappingId;
+        const mappingId =
+          rawMappingId !== undefined && rawMappingId !== null && String(rawMappingId).trim() !== ''
+            ? Number(rawMappingId)
+            : null;
+        const samanKind = String(body.samanKind || req.query.samanKind || '').trim();
+        const samanTafsiliId = String(body.samanTafsiliId || req.query.samanTafsiliId || '').trim();
+        if (
+          (!mappingId || !Number.isFinite(mappingId)) &&
+          (!samanTafsiliId ||
+            !['raw_material', 'purchased_product', 'finished_product', 'supplier'].includes(samanKind))
+        ) {
+          res.status(400).json({ ok: false, error: 'شناسه نگاشت یا مشخصات تفصیلی برای حذف الزامی است.' });
+          return;
+        }
+        const result = await deleteSamanEntityMapping({
+          branchId,
+          mappingId,
+          samanKind: samanKind
+            ? (samanKind as 'raw_material' | 'purchased_product' | 'finished_product' | 'supplier')
+            : undefined,
+          samanTafsiliId: samanTafsiliId || undefined,
+          actor: req.authUser!,
+        });
+        res.json({ ok: true, ...result });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در حذف تطبیق کالا.' });
+      }
+    }
+  );
+
   // Scoped Saman Purchase Drafts Preview (strictly requires user review before creating ERP receipts)
   app.post(
     '/api/saman/admin/purchase-drafts',
@@ -1473,11 +1514,13 @@ export function mountSamanRoutes(app: Express, deps: MountSamanRoutesDeps): void
           String(req.query.includeAllPeriods || '').trim().toLowerCase() === 'true' ||
           periodId.toLowerCase() === 'all';
         const installationId = body.installationId ? String(body.installationId).trim() : undefined;
+        const purgeMismatched = body.purgeMismatched !== false;
         const result = await rematchSamanLedgerMappings({
           branchId,
           periodId,
           includeAllPeriods,
           installationId,
+          purgeMismatched,
           actor: req.authUser!,
         });
         res.json({ ok: true, source: SAMAN_SOURCE_ID, ...result });

@@ -127,7 +127,7 @@ interface LocalSamanStore {
     erpTargetId: string;
     erpTargetName: string;
     erpAccountCode: string;
-    matchMethod: 'accounting_code' | 'manual';
+    matchMethod: 'accounting_code' | 'auto' | 'manual' | 'manual_confirmed';
     confirmedBy: string;
     confirmedAt: string;
   }>;
@@ -3873,6 +3873,7 @@ export async function saveSamanEntityMapping(params: {
   erpTargetId: string;
   erpTargetName: string;
   erpAccountCode?: string;
+  matchMethod?: 'manual_confirmed' | 'manual' | 'auto';
   actor: AuthUserLike;
 }): Promise<{ updatedStagingCount: number }> {
   const ctx = await getPrimaryAndBranchPools(params.branchId);
@@ -3880,20 +3881,24 @@ export async function saveSamanEntityMapping(params: {
   const installationId = String(params.installationId || 'default').trim() || 'default';
   const periodId = String(params.periodId || '').trim();
   const conversionFactor = Math.max(0.0001, Number(params.conversionFactor || 1) || 1);
+  const matchMethod = params.matchMethod || 'manual_confirmed';
 
   if (ctx.pg && ctx.branchPool) {
     await ctx.branchPool.query(
       `INSERT INTO saman_entity_mappings
         (source, branch_id, installation_id, period_id, saman_kind, saman_tafsili_id, saman_code, saman_name,
          erp_target_type, erp_target_id, erp_target_name, erp_account_code, conversion_factor, saman_unit, match_method, confirmed_by, confirmed_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'manual',$15,NOW())
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,NOW())
        ON CONFLICT (branch_id, installation_id, period_id, saman_kind, saman_tafsili_id)
-       DO UPDATE SET erp_target_type = EXCLUDED.erp_target_type,
+       DO UPDATE SET saman_code = COALESCE(EXCLUDED.saman_code, saman_entity_mappings.saman_code),
+                     saman_name = COALESCE(EXCLUDED.saman_name, saman_entity_mappings.saman_name),
+                     erp_target_type = EXCLUDED.erp_target_type,
                      erp_target_id = EXCLUDED.erp_target_id,
                      erp_target_name = EXCLUDED.erp_target_name,
                      erp_account_code = EXCLUDED.erp_account_code,
                      conversion_factor = EXCLUDED.conversion_factor,
                      saman_unit = COALESCE(EXCLUDED.saman_unit, saman_entity_mappings.saman_unit),
+                     match_method = EXCLUDED.match_method,
                      confirmed_by = EXCLUDED.confirmed_by,
                      confirmed_at = NOW()`,
       [
@@ -3911,6 +3916,7 @@ export async function saveSamanEntityMapping(params: {
         params.erpAccountCode || null,
         conversionFactor,
         params.samanUnit || null,
+        matchMethod,
         actorName,
       ]
     );
@@ -3977,7 +3983,7 @@ export async function saveSamanEntityMapping(params: {
     erpTargetId: params.erpTargetId,
     erpTargetName: params.erpTargetName,
     erpAccountCode: params.erpAccountCode || '',
-    matchMethod: 'manual' as const,
+    matchMethod,
     confirmedBy: actorName,
     confirmedAt: new Date().toISOString(),
   };
@@ -4022,6 +4028,72 @@ export async function saveSamanEntityMapping(params: {
     message: `تطبیق تفصیلی Saman (${params.samanCode || params.samanTafsiliId}) با «${params.erpTargetName}» ذخیره شد.`,
   });
   return { updatedStagingCount: updated };
+}
+
+/**
+ * Removes a saved Saman <-> ERP entity mapping so the item can be unlinked or re-matched cleanly.
+ */
+export async function deleteSamanEntityMapping(params: {
+  branchId: string;
+  mappingId?: number | null;
+  samanKind?: 'raw_material' | 'purchased_product' | 'finished_product' | 'supplier';
+  samanTafsiliId?: string;
+  actor: AuthUserLike;
+}): Promise<{ deletedCount: number }> {
+  const ctx = await getPrimaryAndBranchPools(params.branchId);
+  const actorName = params.actor.fullName || params.actor.name || params.actor.username || 'admin';
+  const normalizedKinds =
+    params.samanKind === 'finished_product' || params.samanKind === 'purchased_product'
+      ? ['purchased_product', 'finished_product']
+      : params.samanKind
+        ? [params.samanKind]
+        : [];
+
+  let deletedCount = 0;
+  if (ctx.pg && ctx.branchPool) {
+    if (params.mappingId && Number.isFinite(Number(params.mappingId))) {
+      const res = await ctx.branchPool.query(
+        `DELETE FROM saman_entity_mappings WHERE branch_id = $1 AND id = $2`,
+        [ctx.resolvedBranchId, Number(params.mappingId)]
+      );
+      deletedCount += res.rowCount || 0;
+    }
+    if (params.samanTafsiliId && normalizedKinds.length > 0) {
+      const res = await ctx.branchPool.query(
+        `DELETE FROM saman_entity_mappings
+         WHERE branch_id = $1 AND saman_kind = ANY($2::text[]) AND saman_tafsili_id = $3`,
+        [ctx.resolvedBranchId, normalizedKinds, String(params.samanTafsiliId)]
+      );
+      deletedCount += res.rowCount || 0;
+    }
+  } else {
+    const before = localStore.mappings.length;
+    localStore.mappings = localStore.mappings.filter((m) => {
+      if (m.branchId !== ctx.resolvedBranchId) return true;
+      if (params.mappingId && m.id === Number(params.mappingId)) return false;
+      if (
+        params.samanTafsiliId &&
+        normalizedKinds.includes(m.samanKind) &&
+        m.samanTafsiliId === String(params.samanTafsiliId)
+      ) {
+        return false;
+      }
+      return true;
+    });
+    deletedCount = before - localStore.mappings.length;
+  }
+
+  await logSamanAudit({
+    branchId: ctx.resolvedBranchId,
+    action: 'entity_unmapped',
+    actorUsername: params.actor.username || 'admin',
+    actorFullName: actorName,
+    entityType: params.samanKind || 'mapping',
+    status: 'success',
+    message: `نگاشت کالای سامان (${params.samanTafsiliId || params.mappingId || '—'}) حذف شد.`,
+  }).catch(() => {});
+
+  return { deletedCount };
 }
 
 /**
@@ -9223,7 +9295,7 @@ export async function getSamanLedgerPriceWorkspace(params: {
   const finProdKols = ledger.kolRoles.purchase_finished_product;
   const needsMappingSetup = rawMatKols.length === 0 && finProdKols.length === 0;
 
-  // Load existing saman_entity_mappings, ERP items/products, and saman_price_history
+  // Load existing saman_entity_mappings, ERP items/products, external Saman->ERP accounting mappings, and saman_price_history
   type EntityMapRec = {
     id: number;
     samanKind: 'raw_material' | 'finished_product' | 'supplier';
@@ -9232,15 +9304,23 @@ export async function getSamanLedgerPriceWorkspace(params: {
     erpTargetType: 'item' | 'product' | 'supplier';
     erpTargetId: string;
     erpTargetName: string | null;
+    erpAccountCode: string | null;
+    matchMethod: string;
   };
   const mappingsList: EntityMapRec[] = [];
   const approvedKeys = new Set<string>();
   const latestHistoryDateByTarget = new Map<string, string>();
 
+  const [extMappings, erpSubledgers] = await Promise.all([
+    listExternalAccountMappings(ctx.resolvedBranchId, 'saman').catch(() => []),
+    listSubledgers(ctx.resolvedBranchId).catch(() => []),
+  ]);
+
   if (ctx.pg && ctx.branchPool) {
     const [mRes, hRes] = await Promise.all([
       ctx.branchPool.query(
-        `SELECT id, saman_kind, saman_tafsili_id, saman_code, erp_target_type, erp_target_id, erp_target_name
+        `SELECT id, saman_kind, saman_tafsili_id, saman_code, erp_target_type, erp_target_id, erp_target_name,
+                erp_account_code, COALESCE(match_method, 'manual') AS match_method
          FROM saman_entity_mappings
          WHERE branch_id = $1 AND saman_kind IN ('raw_material', 'purchased_product', 'finished_product')`,
         [ctx.resolvedBranchId]
@@ -9263,6 +9343,8 @@ export async function getSamanLedgerPriceWorkspace(params: {
         erpTargetType: r.erp_target_type,
         erpTargetId: String(r.erp_target_id),
         erpTargetName: r.erp_target_name ? String(r.erp_target_name) : null,
+        erpAccountCode: r.erp_account_code ? String(r.erp_account_code) : null,
+        matchMethod: String(r.match_method || 'manual'),
       });
     }
     for (const h of hRes.rows) {
@@ -9295,6 +9377,8 @@ export async function getSamanLedgerPriceWorkspace(params: {
           erpTargetType: m.erpTargetType,
           erpTargetId: m.erpTargetId,
           erpTargetName: m.erpTargetName || null,
+          erpAccountCode: (m as any).erpAccountCode || null,
+          matchMethod: String((m as any).matchMethod || 'manual'),
         });
       }
     }
@@ -9313,46 +9397,70 @@ export async function getSamanLedgerPriceWorkspace(params: {
     }
   }
 
-  const mappingByKindAndKey = new Map<string, EntityMapRec>();
-  const mappingByAnyKey = new Map<string, EntityMapRec>();
+  // Strict saved mapping lookup: strictly scoped by samanKind and exact tafsiliId or exact normalized samanTafsiliCode
+  // (NEVER mixes tafsiliId with numeric codes and NEVER crosses raw_material <-> finished_product!)
+  const mappingByKindAndId = new Map<string, EntityMapRec>();
+  const mappingByKindAndCode = new Map<string, EntityMapRec>();
+  const preferSavedMapping = (existing: EntityMapRec | undefined, incoming: EntityMapRec): EntityMapRec => {
+    if (!existing) return incoming;
+    const rank = (mm: string) => (mm === 'manual_confirmed' ? 3 : mm === 'manual' ? 2 : 1);
+    return rank(incoming.matchMethod) >= rank(existing.matchMethod) ? incoming : existing;
+  };
   for (const m of mappingsList) {
-    mappingByKindAndKey.set(`${m.samanKind}::id::${m.samanTafsiliId}`, m);
-    mappingByAnyKey.set(`id::${m.samanTafsiliId}`, m);
-    const normTid = normalizeSamanAccountingCode(m.samanTafsiliId);
-    if (normTid) {
-      mappingByKindAndKey.set(`${m.samanKind}::code::${normTid}`, m);
-      mappingByAnyKey.set(`code::${normTid}`, m);
-      const numTid = stripLeadingZerosNumeric(normTid);
-      if (numTid) {
-        mappingByKindAndKey.set(`${m.samanKind}::num::${numTid}`, m);
-        mappingByAnyKey.set(`num::${numTid}`, m);
-      }
-    }
+    const idKey = `${m.samanKind}::id::${m.samanTafsiliId}`;
+    mappingByKindAndId.set(idKey, preferSavedMapping(mappingByKindAndId.get(idKey), m));
     if (m.samanTafsiliCode) {
       const nc = normalizeSamanAccountingCode(m.samanTafsiliCode);
       if (nc) {
-        mappingByKindAndKey.set(`${m.samanKind}::code::${nc}`, m);
-        mappingByAnyKey.set(`code::${nc}`, m);
-        const numC = stripLeadingZerosNumeric(nc);
-        if (numC) {
-          mappingByKindAndKey.set(`${m.samanKind}::num::${numC}`, m);
-          mappingByAnyKey.set(`num::${numC}`, m);
-        }
+        const codeKey = `${m.samanKind}::code::${nc}`;
+        mappingByKindAndCode.set(codeKey, preferSavedMapping(mappingByKindAndCode.get(codeKey), m));
       }
     }
   }
 
-  // Load ERP Items & Products (period-scoped with active-record preference + multi-key indexes)
+  // Build approved external Saman -> ERP subledger accounting code map (e.g. Saman 100100100 -> ERP 100100101)
+  const subledgerCodeById = new Map<string, string>();
+  for (const sub of erpSubledgers) {
+    if (sub && sub.id && sub.code) {
+      subledgerCodeById.set(sub.id, String(sub.code).trim());
+    }
+  }
+  const externalSamanToErpCodes = new Map<string, Set<string>>();
+  const pushExtCode = (samanKey: string, erpCode: string) => {
+    if (!samanKey || !erpCode) return;
+    let set = externalSamanToErpCodes.get(samanKey);
+    if (!set) {
+      set = new Set<string>();
+      externalSamanToErpCodes.set(samanKey, set);
+    }
+    set.add(erpCode);
+  };
+  for (const em of extMappings) {
+    if (em.mappingStatus !== 'approved') continue;
+    const extTaf = normalizeSamanAccountingCode(em.externalTafsiliCode || '');
+    if (!extTaf) continue;
+    const targetSubCode = em.erpSubledgerId ? subledgerCodeById.get(em.erpSubledgerId) : undefined;
+    if (!targetSubCode) continue;
+    const normErpCode = normalizeSamanAccountingCode(targetSubCode);
+    if (!normErpCode) continue;
+    pushExtCode(extTaf, normErpCode);
+    const numExtTaf = stripLeadingZerosNumeric(extTaf);
+    if (numExtTaf) pushExtCode(numExtTaf, normErpCode);
+  }
+
+  // Load ERP Items & Products (period-scoped with active-record preference)
+  // CRITICAL DOMAIN RULE:
+  // - Inventory Items (`Item`): `samanAccountingCode` (if set) or `accountId` IS the Saman accounting code.
+  //   NEVER mix `Item.code` (internal warehouse code), NEVER mix Saman internal `radifId`, NEVER strip arbitrary tails (`*:<tail>`).
+  // - Sales Products (`Product`): `Product.accountId` is the Sepidar POS code, NOT Saman!
+  //   NEVER auto-match Saman codes against `Product.accountId` or `Product.code`.
   const erpItemsMap = new Map<string, Item>();
   const erpProductsMap = new Map<string, Product>();
-  const itemsByCode = new Map<string, Item[]>();
-  const itemsByNumCode = new Map<string, Item[]>();
-  const itemsByTail = new Map<string, Item[]>();
+  const itemsBySamanCodeExact = new Map<string, Item[]>();
+  const itemsBySamanCodeNum = new Map<string, Item[]>();
+  const itemsByAccountIdExact = new Map<string, Item[]>();
+  const itemsByAccountIdNum = new Map<string, Item[]>();
   const itemsByName = new Map<string, Item[]>();
-  const productsByCode = new Map<string, Product[]>();
-  const productsByNumCode = new Map<string, Product[]>();
-  const productsByTail = new Map<string, Product[]>();
-  const productsByName = new Map<string, Product[]>();
 
   const pushUniqueRec = <T extends { id: string }>(map: Map<string, T[]>, key: string, rec: T) => {
     if (!key) return;
@@ -9378,57 +9486,14 @@ export async function getSamanLedgerPriceWorkspace(params: {
     return undefined;
   };
 
-  const configuredKolsNum = Array.from(
-    new Set(
-      [...rawMatKols, ...finProdKols, '112', '114']
-        .map((k) => Number(String(k).replace(/[^\d]/g, '')))
-        .filter((n) => Number.isFinite(n) && n > 0)
-    )
-  );
-
-  const indexCodesForRecord = <T extends { id: string }>(
-    rec: T,
-    rawCodes: Array<string | null | undefined>,
-    exactMap: Map<string, T[]>,
-    numMap: Map<string, T[]>,
-    tailMap: Map<string, T[]>
-  ) => {
-    for (const raw of rawCodes) {
-      const nc = normalizeSamanAccountingCode(raw || '');
-      if (!nc) continue;
-      pushUniqueRec(exactMap, nc, rec);
-      const numC = stripLeadingZerosNumeric(nc);
-      if (numC) pushUniqueRec(numMap, numC, rec);
-      for (const kol of configuredKolsNum) {
-        for (const tail of buildAccountingTailKeys(nc, kol, 2)) {
-          pushUniqueRec(tailMap, `${kol}:${tail}`, rec);
-          pushUniqueRec(tailMap, `*:${tail}`, rec);
-        }
-        if (numC && numC !== nc) {
-          for (const tail of buildAccountingTailKeys(numC, kol, 2)) {
-            pushUniqueRec(tailMap, `${kol}:${tail}`, rec);
-            pushUniqueRec(tailMap, `*:${tail}`, rec);
-          }
-        }
-      }
-      // Also support separator-delimited codes like "112-001-0025" or "2/112/1025" by indexing the last segment
-      const parts = String(raw || '')
-        .replace(/[۰-۹]/g, (ch) => String(ch.charCodeAt(0) - 0x06f0))
-        .replace(/[٠-٩]/g, (ch) => String(ch.charCodeAt(0) - 0x0660))
-        .split(/[-/_.\s]+/)
-        .map((p) => normalizeSamanAccountingCode(p))
-        .filter(Boolean);
-      if (parts.length >= 2) {
-        const lastPart = parts[parts.length - 1];
-        if (lastPart && lastPart.length >= 2) {
-          pushUniqueRec(tailMap, `*:${lastPart}`, rec);
-          const numLast = stripLeadingZerosNumeric(lastPart);
-          if (numLast && numLast.length >= 2) {
-            pushUniqueRec(tailMap, `*:${numLast}`, rec);
-          }
-        }
-      }
-    }
+  const codesEquivalent = (rawA?: string | null, rawB?: string | null): boolean => {
+    const a = normalizeSamanAccountingCode(rawA || '');
+    const b = normalizeSamanAccountingCode(rawB || '');
+    if (!a || !b) return false;
+    if (a === b) return true;
+    const na = stripLeadingZerosNumeric(a);
+    const nb = stripLeadingZerosNumeric(b);
+    return Boolean(na && nb && na === nb);
   };
 
   if (ctx.pg) {
@@ -9449,104 +9514,115 @@ export async function getSamanLedgerPriceWorkspace(params: {
 
     for (const it of itemsArr) {
       erpItemsMap.set(it.id, it);
-      indexCodesForRecord(
-        it,
-        [it.samanAccountingCode, it.accountId, it.code],
-        itemsByCode,
-        itemsByNumCode,
-        itemsByTail
-      );
+      const normSaman = normalizeSamanAccountingCode(it.samanAccountingCode || '');
+      if (normSaman) {
+        pushUniqueRec(itemsBySamanCodeExact, normSaman, it);
+        const numSaman = stripLeadingZerosNumeric(normSaman);
+        if (numSaman) pushUniqueRec(itemsBySamanCodeNum, numSaman, it);
+      }
+      const normAcc = normalizeSamanAccountingCode(it.accountId || '');
+      // Only index `accountId` when the item does NOT carry a conflicting explicit `samanAccountingCode`
+      if (normAcc && (!normSaman || codesEquivalent(normSaman, normAcc))) {
+        pushUniqueRec(itemsByAccountIdExact, normAcc, it);
+        const numAcc = stripLeadingZerosNumeric(normAcc);
+        if (numAcc) pushUniqueRec(itemsByAccountIdNum, numAcc, it);
+      }
       const normName = normalizePersianEntityName(it.name);
       if (normName) pushUniqueRec(itemsByName, normName, it);
     }
     for (const pr of productsArr) {
       erpProductsMap.set(pr.id, pr);
-      indexCodesForRecord(
-        pr,
-        [(pr as any).samanAccountingCode, pr.accountId, pr.code],
-        productsByCode,
-        productsByNumCode,
-        productsByTail
-      );
-      const normName = normalizePersianEntityName(pr.name);
-      if (normName) pushUniqueRec(productsByName, normName, pr);
     }
   }
 
-  const lookupInPool = <T extends { id: string; isActive?: boolean; periodId?: string }>(
-    exactMap: Map<string, T[]>,
-    numMap: Map<string, T[]>,
-    tailMap: Map<string, T[]>,
-    nameMap: Map<string, T[]>,
-    codeCandidates: string[],
-    kolStr: string,
-    title: string
-  ): T | undefined => {
-    const kolClean = String(kolStr || '').replace(/[^\d]/g, '');
-    const kolNum = kolClean ? Number(kolClean) : 0;
+  const lookupItemByExactCode = (
+    rawCode: string
+  ): { item: Item; source: 'auto_saman_code' | 'auto_erp_account' } | null => {
+    const nc = normalizeSamanAccountingCode(rawCode);
+    if (!nc) return null;
+    const numC = stripLeadingZerosNumeric(nc);
 
-    // 1. Exact & numeric normalized code match
-    for (const raw of codeCandidates) {
-      const nc = normalizeSamanAccountingCode(raw);
-      if (!nc) continue;
-      const hitExact = resolvePreferredRecord(exactMap.get(nc) || []);
-      if (hitExact) return hitExact;
-      const numC = stripLeadingZerosNumeric(nc);
-      if (numC) {
-        const hitNum = resolvePreferredRecord(numMap.get(numC) || []);
-        if (hitNum) return hitNum;
-      }
+    // Priority 1: Explicit Item.samanAccountingCode
+    const hitSamanExact = resolvePreferredRecord(itemsBySamanCodeExact.get(nc) || []);
+    if (hitSamanExact) return { item: hitSamanExact, source: 'auto_saman_code' };
+    if (numC && numC !== nc) {
+      const hitSamanNum = resolvePreferredRecord(itemsBySamanCodeNum.get(numC) || []);
+      if (hitSamanNum) return { item: hitSamanNum, source: 'auto_saman_code' };
     }
 
-    // 2. Kol/Gorooh composite prefix & tail matching (both directions)
-    for (const raw of codeCandidates) {
-      const nc = normalizeSamanAccountingCode(raw);
-      if (!nc) continue;
-      const numC = stripLeadingZerosNumeric(nc);
-      if (kolClean) {
-        const compositeChecks = [
-          `${kolClean}${nc}`,
-          `2${kolClean}${nc}`,
-          numC ? `${kolClean}${numC}` : '',
-          numC ? `2${kolClean}${numC}` : '',
-        ].filter(Boolean);
-        for (const comp of compositeChecks) {
-          const hitComp =
-            resolvePreferredRecord(exactMap.get(comp) || []) ||
-            resolvePreferredRecord(numMap.get(stripLeadingZerosNumeric(comp)) || []);
-          if (hitComp) return hitComp;
+    // Priority 2: Item.accountId (which is the Saman accounting code on Inventory Items)
+    const hitAccExact = resolvePreferredRecord(itemsByAccountIdExact.get(nc) || []);
+    if (hitAccExact) return { item: hitAccExact, source: 'auto_erp_account' };
+    if (numC && numC !== nc) {
+      const hitAccNum = resolvePreferredRecord(itemsByAccountIdNum.get(numC) || []);
+      if (hitAccNum) return { item: hitAccNum, source: 'auto_erp_account' };
+    }
+
+    return null;
+  };
+
+  const lookupItemViaExternalMapping = (rawSamanCode: string): Item | null => {
+    const nc = normalizeSamanAccountingCode(rawSamanCode);
+    if (!nc) return null;
+    const numC = stripLeadingZerosNumeric(nc);
+    const mappedCodes = new Set<string>();
+    const s1 = externalSamanToErpCodes.get(nc);
+    if (s1) s1.forEach((c) => mappedCodes.add(c));
+    if (numC) {
+      const s2 = externalSamanToErpCodes.get(numC);
+      if (s2) s2.forEach((c) => mappedCodes.add(c));
+    }
+    if (mappedCodes.size === 0) return null;
+    const found: Item[] = [];
+    for (const erpCode of mappedCodes) {
+      const hit = lookupItemByExactCode(erpCode);
+      if (hit && !found.some((x) => x.id === hit.item.id)) {
+        found.push(hit.item);
+      }
+    }
+    return resolvePreferredRecord(found) || null;
+  };
+
+  const isCodeMismatchForTarget = (
+    samanAccountingCodeRaw: string,
+    targetItem?: Item,
+    targetProduct?: Product
+  ): boolean => {
+    const normSaman = normalizeSamanAccountingCode(samanAccountingCodeRaw);
+    if (!normSaman) return false;
+    const numSaman = stripLeadingZerosNumeric(normSaman);
+
+    const allowedExternalErpCodes = new Set<string>();
+    const s1 = externalSamanToErpCodes.get(normSaman);
+    if (s1) s1.forEach((c) => allowedExternalErpCodes.add(c));
+    if (numSaman) {
+      const s2 = externalSamanToErpCodes.get(numSaman);
+      if (s2) s2.forEach((c) => allowedExternalErpCodes.add(c));
+    }
+
+    const checkItem = (it: Item): boolean => {
+      if (codesEquivalent(normSaman, it.samanAccountingCode)) return false;
+      if (!it.samanAccountingCode && codesEquivalent(normSaman, it.accountId)) return false;
+      if (it.samanAccountingCode && codesEquivalent(normSaman, it.accountId)) return false;
+      for (const extCode of allowedExternalErpCodes) {
+        if (codesEquivalent(extCode, it.samanAccountingCode) || codesEquivalent(extCode, it.accountId)) {
+          return false;
         }
-        const hitKolTail =
-          resolvePreferredRecord(tailMap.get(`${kolClean}:${nc}`) || []) ||
-          (numC ? resolvePreferredRecord(tailMap.get(`${kolClean}:${numC}`) || []) : undefined);
-        if (hitKolTail) return hitKolTail;
       }
+      return true;
+    };
 
-      if (kolNum > 0) {
-        for (const tail of buildAccountingTailKeys(nc, kolNum, 2)) {
-          const hitTail =
-            resolvePreferredRecord(exactMap.get(tail) || []) ||
-            resolvePreferredRecord(numMap.get(stripLeadingZerosNumeric(tail)) || []) ||
-            resolvePreferredRecord(tailMap.get(`${kolClean}:${tail}`) || []) ||
-            resolvePreferredRecord(tailMap.get(`*:${tail}`) || []);
-          if (hitTail) return hitTail;
-        }
+    if (targetItem) {
+      return checkItem(targetItem);
+    }
+    if (targetProduct) {
+      if (targetProduct.linkedItemId && erpItemsMap.has(targetProduct.linkedItemId)) {
+        return checkItem(erpItemsMap.get(targetProduct.linkedItemId)!);
       }
-
-      const hitStarTail =
-        resolvePreferredRecord(tailMap.get(`*:${nc}`) || []) ||
-        (numC ? resolvePreferredRecord(tailMap.get(`*:${numC}`) || []) : undefined);
-      if (hitStarTail) return hitStarTail;
+      // Product.accountId is Sepidar code (not Saman), so an unlinked product matched by old bug is a mismatch
+      return true;
     }
-
-    // 3. Unambiguous exact normalized Persian name match
-    const normTitle = normalizePersianEntityName(title);
-    if (normTitle && normTitle.length >= 2) {
-      const hitName = resolvePreferredRecord(nameMap.get(normTitle) || []);
-      if (hitName) return hitName;
-    }
-
-    return undefined;
+    return true;
   };
 
   const candidateMap = new Map<string, SamanLedgerMatchCandidate>();
@@ -9565,31 +9641,39 @@ export async function getSamanLedgerPriceWorkspace(params: {
         if (!samanKind) continue;
 
         const tafsiliId = line.radifId || line.accountCode;
-        const tafsiliCode = line.tafsiliCode || line.accountCode;
-        const normCode = normalizeSamanAccountingCode(tafsiliCode);
-        const normAccCode = normalizeSamanAccountingCode(line.accountCode);
-        const normIdCode = normalizeSamanAccountingCode(tafsiliId);
-        const numCode = stripLeadingZerosNumeric(normCode);
-        const numAccCode = stripLeadingZerosNumeric(normAccCode);
+        // True Saman accounting code (prefer explicit tafsiliCode; NEVER mix internal radifId unless tafsiliCode is genuinely absent)
+        const realSamanCode = line.tafsiliCode ? String(line.tafsiliCode).trim() : '';
+        const tafsiliCode = realSamanCode || line.accountCode;
+        const normCode = normalizeSamanAccountingCode(realSamanCode || line.accountCode);
 
+        const rawExplicitMap =
+          mappingByKindAndId.get(`${samanKind}::id::${tafsiliId}`) ||
+          (normCode ? mappingByKindAndCode.get(`${samanKind}::code::${normCode}`) : undefined);
+
+        // Verify saved target still exists in ERP so stale/deleted targets don't ghost-match
         const explicitMap =
-          mappingByKindAndKey.get(`${samanKind}::id::${tafsiliId}`) ||
-          (normCode ? mappingByKindAndKey.get(`${samanKind}::code::${normCode}`) : undefined) ||
-          (normAccCode ? mappingByKindAndKey.get(`${samanKind}::code::${normAccCode}`) : undefined) ||
-          (numCode ? mappingByKindAndKey.get(`${samanKind}::num::${numCode}`) : undefined) ||
-          (numAccCode ? mappingByKindAndKey.get(`${samanKind}::num::${numAccCode}`) : undefined) ||
-          mappingByAnyKey.get(`id::${tafsiliId}`) ||
-          (normCode ? mappingByAnyKey.get(`code::${normCode}`) : undefined) ||
-          (normAccCode ? mappingByAnyKey.get(`code::${normAccCode}`) : undefined) ||
-          (numCode ? mappingByAnyKey.get(`num::${numCode}`) : undefined);
+          rawExplicitMap &&
+          ((rawExplicitMap.erpTargetType === 'item' && erpItemsMap.has(rawExplicitMap.erpTargetId)) ||
+            (rawExplicitMap.erpTargetType === 'product' && erpProductsMap.has(rawExplicitMap.erpTargetId)))
+            ? rawExplicitMap
+            : undefined;
 
         let matchedType: 'item' | 'product' | null = null;
         let matchedItem: Item | undefined;
         let matchedProduct: Product | undefined;
         let mappingId: number | null = null;
+        let matchSource: SamanLedgerMatchCandidate['matchSource'] = 'unmatched';
+        let codeMismatch = false;
+
+        let suggestedErpType: 'item' | 'product' | null = null;
+        let suggestedErpId: string | null = null;
+        let suggestedErpName: string | null = null;
+        let suggestedErpCode: string | null = null;
+        let suggestedReason: string | null = null;
 
         if (explicitMap) {
           mappingId = explicitMap.id;
+          matchSource = explicitMap.matchMethod === 'auto' ? 'auto_saved' : 'manual_mapping';
           if (explicitMap.erpTargetType === 'item') {
             matchedType = 'item';
             matchedItem = erpItemsMap.get(explicitMap.erpTargetId);
@@ -9597,48 +9681,52 @@ export async function getSamanLedgerPriceWorkspace(params: {
             matchedType = 'product';
             matchedProduct = erpProductsMap.get(explicitMap.erpTargetId);
           }
+          codeMismatch = isCodeMismatchForTarget(tafsiliCode, matchedItem, matchedProduct);
         } else {
-          const codeCandidates = Array.from(
-            new Set([tafsiliCode, line.accountCode, tafsiliId, normCode, normAccCode, normIdCode].filter(Boolean))
-          );
-          if (samanKind === 'raw_material') {
-            matchedItem = lookupInPool(
-              itemsByCode,
-              itemsByNumCode,
-              itemsByTail,
-              itemsByName,
-              codeCandidates,
-              line.kolCode,
-              line.accountTitle
-            );
-            if (matchedItem) {
+          // Strict deterministic code matching against ERP Inventory Items (`Item`) ONLY
+          // (Both `raw_material` and `finished_product` purchases match against `Item.samanAccountingCode` / `Item.accountId`)
+          const lookupCode = realSamanCode || (line.accountCode && line.accountCode !== '—' ? line.accountCode : '');
+          const exactHit = lookupCode ? lookupItemByExactCode(lookupCode) : null;
+          if (exactHit) {
+            matchedItem = exactHit.item;
+            matchedType = 'item';
+            matchSource = exactHit.source;
+            codeMismatch = false;
+          } else if (lookupCode) {
+            const extHit = lookupItemViaExternalMapping(lookupCode);
+            if (extHit) {
+              matchedItem = extHit;
               matchedType = 'item';
+              matchSource = 'external_account_mapping';
+              codeMismatch = false;
             }
-          } else {
-            matchedProduct = lookupInPool(
-              productsByCode,
-              productsByNumCode,
-              productsByTail,
-              productsByName,
-              codeCandidates,
-              line.kolCode,
-              line.accountTitle
-            );
-            if (matchedProduct) {
-              matchedType = 'product';
-            } else {
-              // Purchased finished goods in ERP are often registered under Inventory Items as well
-              matchedItem = lookupInPool(
-                itemsByCode,
-                itemsByNumCode,
-                itemsByTail,
-                itemsByName,
-                codeCandidates,
-                line.kolCode,
-                line.accountTitle
-              );
-              if (matchedItem) {
-                matchedType = 'item';
+          }
+
+          // Option A: NEVER auto-match by name! Only surface as a confirmable suggestion when unmatched.
+          if (!matchedItem) {
+            const normTitle = normalizePersianEntityName(line.accountTitle);
+            if (normTitle && normTitle.length >= 2) {
+              const nameMatches = itemsByName.get(normTitle) || [];
+              if (nameMatches.length > 0) {
+                const withoutConflictingCode = nameMatches.filter(
+                  (it) => !normalizeSamanAccountingCode(it.samanAccountingCode || it.accountId || '')
+                );
+                const preferredSuggestion =
+                  resolvePreferredRecord(withoutConflictingCode) || resolvePreferredRecord(nameMatches);
+                if (preferredSuggestion) {
+                  const sugCode =
+                    preferredSuggestion.samanAccountingCode || preferredSuggestion.accountId || null;
+                  const hasConflictingCode = Boolean(
+                    sugCode && normCode && !codesEquivalent(normCode, sugCode)
+                  );
+                  suggestedErpType = 'item';
+                  suggestedErpId = preferredSuggestion.id;
+                  suggestedErpName = preferredSuggestion.name;
+                  suggestedErpCode = sugCode;
+                  suggestedReason = hasConflictingCode
+                    ? 'تشابه نام دقیق (کد حسابداری متفاوت — نیازمند تأیید دستی)'
+                    : 'تشابه نام دقیق (کالای ERP بدون کد حسابداری)';
+                }
               }
             }
           }
@@ -9680,11 +9768,18 @@ export async function getSamanLedgerPriceWorkspace(params: {
             mappedErpCode:
               matchedItem?.samanAccountingCode ||
               matchedItem?.accountId ||
-              matchedItem?.code ||
               matchedProduct?.accountId ||
-              matchedProduct?.code ||
               null,
+            mappedErpAccountId: matchedItem?.accountId || matchedProduct?.accountId || null,
+            mappedErpSamanCode: matchedItem?.samanAccountingCode || null,
             mappingId,
+            matchSource,
+            codeMismatch,
+            suggestedErpType,
+            suggestedErpId,
+            suggestedErpName,
+            suggestedErpCode,
+            suggestedReason,
           });
         }
 
@@ -9713,7 +9808,7 @@ export async function getSamanLedgerPriceWorkspace(params: {
             ? matchedProduct.name
             : explicitMap!.erpTargetName || line.accountTitle;
           const erpAccountId = matchedItem
-            ? matchedItem.accountId || ''
+            ? matchedItem.samanAccountingCode || matchedItem.accountId || ''
             : matchedProduct
             ? matchedProduct.accountId || ''
             : '';
@@ -9746,6 +9841,9 @@ export async function getSamanLedgerPriceWorkspace(params: {
           }
           if (isOlderThanCurrent) {
             warnings.push(`تاریخ این سند (${line.dateJalali}) قدیمی‌تر از آخرین قیمت تأییدشده (${currentErpPriceDate}) است.`);
+          }
+          if (codeMismatch) {
+            warnings.push('کد حسابداری سامان با کد حسابداری کالای ERP متفاوت است — پیش از تأیید قیمت، تطبیق کالا را بررسی کنید.');
           }
 
           proposals.push({
@@ -9798,6 +9896,8 @@ export async function getSamanLedgerPriceWorkspace(params: {
   });
 
   const matchedCandidates = candidates.filter((c) => Boolean(c.mappedErpId)).length;
+  const mismatchedCandidates = candidates.filter((c) => Boolean(c.mappedErpId && c.codeMismatch)).length;
+  const suggestedCandidates = candidates.filter((c) => Boolean(!c.mappedErpId && c.suggestedErpId)).length;
   const alreadyApprovedCount = proposals.filter((p) => p.alreadyApproved).length;
 
   return {
@@ -9814,6 +9914,8 @@ export async function getSamanLedgerPriceWorkspace(params: {
       totalCandidates: candidates.length,
       matchedCandidates,
       unmatchedCandidates: candidates.length - matchedCandidates,
+      mismatchedCandidates,
+      suggestedCandidates,
       pendingProposals: proposals.length - alreadyApprovedCount,
       alreadyApprovedCount,
     },
@@ -9825,26 +9927,85 @@ export async function rematchSamanLedgerMappings(params: {
   periodId?: string;
   includeAllPeriods?: boolean;
   installationId?: string;
+  purgeMismatched?: boolean;
   actor: AuthUserLike;
 }): Promise<{
   totalCandidates: number;
   matchedCandidates: number;
   unmatchedCandidates: number;
+  mismatchedCandidates: number;
+  suggestedCandidates: number;
   newlyPersistedCount: number;
+  purgedCount: number;
   stagingRematchedCount: number;
 }> {
+  const ctx = await getPrimaryAndBranchPools(params.branchId);
+  const purgeMismatched = params.purgeMismatched !== false;
+  let purgedCount = 0;
+
+  // Step 1: Identify and purge stale auto mappings and (if requested) legacy mismatched mappings
+  // NOTE: Deliberate user-confirmed exceptions saved with match_method = 'manual_confirmed' are always preserved!
+  const beforeWorkspace = await getSamanLedgerPriceWorkspace({
+    branchId: params.branchId,
+    periodId: params.periodId,
+    includeAllPeriods: params.includeAllPeriods,
+  });
+
+  const idsToPurge = new Set<number>();
+  for (const cand of beforeWorkspace.candidates) {
+    if (!cand.mappingId) continue;
+    if (cand.matchSource === 'auto_saved') {
+      idsToPurge.add(cand.mappingId);
+    } else if (purgeMismatched && cand.codeMismatch) {
+      idsToPurge.add(cand.mappingId);
+    }
+  }
+
+  if (ctx.pg && ctx.branchPool) {
+    if (idsToPurge.size > 0) {
+      const idArr = Array.from(idsToPurge);
+      // Preserve explicitly confirmed manual exceptions (`match_method = 'manual_confirmed'`)
+      const delRes = await ctx.branchPool.query(
+        `DELETE FROM saman_entity_mappings
+         WHERE branch_id = $1
+           AND id = ANY($2::int[])
+           AND COALESCE(match_method, 'manual') <> 'manual_confirmed'`,
+        [ctx.resolvedBranchId, idArr]
+      );
+      purgedCount += delRes.rowCount || 0;
+    }
+  } else if (idsToPurge.size > 0) {
+    const beforeLen = localStore.mappings.length;
+    localStore.mappings = localStore.mappings.filter((m) => {
+      if (m.branchId !== ctx.resolvedBranchId) return true;
+      if (!idsToPurge.has(m.id)) return true;
+      if (String((m as any).matchMethod || 'manual') === 'manual_confirmed') return true;
+      return false;
+    });
+    purgedCount += beforeLen - localStore.mappings.length;
+  }
+
+  // Step 2: Re-evaluate cleanly with the deterministic Saman accounting-code rules
   const workspace = await getSamanLedgerPriceWorkspace({
     branchId: params.branchId,
     periodId: params.periodId,
     includeAllPeriods: params.includeAllPeriods,
   });
 
+  // Step 3: Persist newly auto-matched items with matchMethod = 'auto' (NEVER 'manual_confirmed')
   let newlyPersistedCount = 0;
   const effectivePeriod = params.includeAllPeriods ? '' : String(params.periodId || '').trim();
   const installationId = String(params.installationId || 'default').trim() || 'default';
 
   for (const cand of workspace.candidates) {
-    if (cand.mappedErpId && cand.mappedErpType && !cand.mappingId) {
+    if (
+      cand.mappedErpId &&
+      cand.mappedErpType &&
+      !cand.mappingId &&
+      cand.matchSource &&
+      cand.matchSource !== 'unmatched' &&
+      !cand.codeMismatch
+    ) {
       try {
         await saveSamanEntityMapping({
           branchId: params.branchId,
@@ -9860,6 +10021,7 @@ export async function rematchSamanLedgerMappings(params: {
           erpTargetId: cand.mappedErpId,
           erpTargetName: cand.mappedErpName || cand.samanTafsiliName,
           erpAccountCode: cand.mappedErpCode || undefined,
+          matchMethod: 'auto',
           actor: params.actor,
         });
         newlyPersistedCount++;
@@ -9887,14 +10049,17 @@ export async function rematchSamanLedgerMappings(params: {
     actorUsername: params.actor.username,
     actorFullName: params.actor.fullName || null,
     status: 'success',
-    message: `تطبیق مجدد کالاهای سامان با ERP اجرا شد: ${workspace.summary.matchedCandidates} از ${workspace.summary.totalCandidates} کالا تطبیق یافت (${newlyPersistedCount} نگاشت جدید ذخیره شد).`,
+    message: `تطبیق مجدد کالاهای سامان با ERP اجرا شد: ${workspace.summary.matchedCandidates} از ${workspace.summary.totalCandidates} کالا تطبیق یافت (${purgedCount} نگاشت مغایر/قدیمی پاکسازی و ${newlyPersistedCount} تطبیق جدید ثبت شد).`,
   }).catch(() => {});
 
   return {
     totalCandidates: workspace.summary.totalCandidates,
     matchedCandidates: workspace.summary.matchedCandidates,
     unmatchedCandidates: workspace.summary.unmatchedCandidates,
+    mismatchedCandidates: workspace.summary.mismatchedCandidates || 0,
+    suggestedCandidates: workspace.summary.suggestedCandidates || 0,
     newlyPersistedCount,
+    purgedCount,
     stagingRematchedCount,
   };
 }

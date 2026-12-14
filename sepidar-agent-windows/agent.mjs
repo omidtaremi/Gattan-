@@ -34,7 +34,7 @@ const UPDATE_BACKUP_ROOT = path.join(__dirname, '.update-backup');
 const UPDATE_STATE_PATH = path.join(__dirname, '.update-state.json');
 const UPDATE_ROLLBACK_NOTICE_PATH = path.join(__dirname, '.update-rollback-notice.json');
 const UPDATE_RESTART_EXIT_CODE = 42;
-const AGENT_VERSION = '1.2.0';
+const AGENT_VERSION = '1.2.1';
 const DEFAULT_SQL_HOST = 'PC-5';
 const DEFAULT_DB_NAME = 'Sepidar01';
 
@@ -549,34 +549,184 @@ async function fetchChildRowsByParentIds(pool, childSpecKey, parentIds, entityLa
   return map;
 }
 
-async function fetchSettlementLinksForReceipts(pool, receiptIds) {
+async function fetchSettlementLinksForTreasury(pool, docType, docIds) {
   const map = new Map();
-  if (!receiptIds || receiptIds.length === 0) return map;
-  const itemMeta = await resolveAllowedSelectColumns(pool, 'party_settlement_item');
-  if (!itemMeta.exists || itemMeta.columns.length === 0) return map;
-  const receiptFk = itemMeta.columns.find((c) => c.toLowerCase() === 'receiptref');
-  if (!receiptFk) return map;
+  if (!docIds || docIds.length === 0) return map;
 
-  const selectCols = itemMeta.columns.map((c) => `[${c}]`).join(', ');
-  const numIds = receiptIds.map((x) => Number(x)).filter((n) => Number.isFinite(n));
-  for (let i = 0; i < numIds.length; i += 100) {
-    const slice = numIds.slice(i, i + 100);
-    const req = pool.request();
-    const placeholders = slice.map((id, idx) => {
-      const p = `rid_${idx}`;
-      req.input(p, sql.BigInt, id);
-      return `@${p}`;
-    });
-    const res = await req.query(
-      `SELECT ${selectCols} FROM [POS].[PartySettlementItem] WHERE [${receiptFk}] IN (${placeholders.join(', ')})`
-    );
-    for (const row of res.recordset || []) {
-      const key = String(row[receiptFk]);
-      const list = map.get(key) || [];
-      list.push(sanitizeRowForTransport('party_settlement_item', row));
-      map.set(key, list);
+  const numIds = docIds.map((x) => Number(x)).filter((n) => Number.isFinite(n));
+  if (numIds.length === 0) return map;
+
+  const [itemMeta, headerMeta] = await Promise.all([
+    resolveAllowedSelectColumns(pool, 'party_settlement_item'),
+    resolveAllowedSelectColumns(pool, 'party_settlement'),
+  ]);
+
+  const targetFkLower = docType === 'payment' ? 'paymentref' : 'receiptref';
+  const itemDocFk = itemMeta.exists
+    ? itemMeta.columns.find((c) => c.toLowerCase() === targetFkLower) || null
+    : null;
+  const itemSettlementFk = itemMeta.exists
+    ? itemMeta.columns.find((c) => c.toLowerCase() === 'partysettlementref') || null
+    : null;
+  const headerPk = headerMeta.exists ? headerMeta.pkCol : null;
+  const headerDocFk = headerMeta.exists
+    ? headerMeta.columns.find((c) => c.toLowerCase() === targetFkLower) || null
+    : null;
+
+  // Map docId -> Set<settlementId> plus any standalone items without a PartySettlementRef
+  const docToSettlementIds = new Map();
+  const docStandaloneItems = new Map();
+  const allSettlementIds = new Set();
+  const headerById = new Map();
+
+  const registerDocSettlement = (docIdStr, settlementIdStr) => {
+    if (!docIdStr || !settlementIdStr) return;
+    let set = docToSettlementIds.get(docIdStr);
+    if (!set) {
+      set = new Set();
+      docToSettlementIds.set(docIdStr, set);
+    }
+    set.add(settlementIdStr);
+    allSettlementIds.add(settlementIdStr);
+  };
+
+  // 1) Query POS.PartySettlementItem by ReceiptRef / PaymentRef
+  if (itemMeta.exists && itemDocFk && itemMeta.columns.length > 0) {
+    const itemSelectCols = itemMeta.columns.map((c) => `[${c}]`).join(', ');
+    for (let i = 0; i < numIds.length; i += 100) {
+      const slice = numIds.slice(i, i + 100);
+      const req = pool.request();
+      const placeholders = slice.map((id, idx) => {
+        const p = `tid_${idx}`;
+        req.input(p, sql.BigInt, id);
+        return `@${p}`;
+      });
+      const res = await req.query(
+        `SELECT ${itemSelectCols} FROM [POS].[PartySettlementItem] WHERE [${itemDocFk}] IN (${placeholders.join(', ')})`
+      );
+      for (const row of res.recordset || []) {
+        const docKey = String(row[itemDocFk]);
+        const cleanItem = sanitizeRowForTransport('party_settlement_item', row);
+        const sRef =
+          itemSettlementFk && row[itemSettlementFk] !== undefined && row[itemSettlementFk] !== null
+            ? String(row[itemSettlementFk]).trim()
+            : '';
+        if (sRef && sRef !== '0') {
+          registerDocSettlement(docKey, sRef);
+        } else {
+          const list = docStandaloneItems.get(docKey) || [];
+          list.push(cleanItem);
+          docStandaloneItems.set(docKey, list);
+        }
+      }
     }
   }
+
+  // 2) Query POS.PartySettlement header directly if ReceiptRef / PaymentRef column exists on header
+  if (headerMeta.exists && headerPk && headerDocFk && headerMeta.columns.length > 0) {
+    const headerSelectCols = headerMeta.columns.map((c) => `[${c}]`).join(', ');
+    for (let i = 0; i < numIds.length; i += 100) {
+      const slice = numIds.slice(i, i + 100);
+      const req = pool.request();
+      const placeholders = slice.map((id, idx) => {
+        const p = `hd_${idx}`;
+        req.input(p, sql.BigInt, id);
+        return `@${p}`;
+      });
+      const res = await req.query(
+        `SELECT ${headerSelectCols} FROM [POS].[PartySettlement] WHERE [${headerDocFk}] IN (${placeholders.join(', ')})`
+      );
+      for (const row of res.recordset || []) {
+        const docKey = String(row[headerDocFk]);
+        const sId = String(row[headerPk]).trim();
+        if (!sId || sId === '0') continue;
+        registerDocSettlement(docKey, sId);
+        headerById.set(sId, sanitizeRowForTransport('party_settlement', row));
+      }
+    }
+  }
+
+  // 3) Fetch any missing POS.PartySettlement headers (gives PartyRef, SaleInvoiceRef, PurchaseInvoiceRef, etc.)
+  const missingHeaderIds = Array.from(allSettlementIds)
+    .filter((id) => !headerById.has(id))
+    .map((id) => Number(id))
+    .filter((n) => Number.isFinite(n));
+
+  if (headerMeta.exists && headerPk && headerMeta.columns.length > 0 && missingHeaderIds.length > 0) {
+    const headerSelectCols = headerMeta.columns.map((c) => `[${c}]`).join(', ');
+    for (let i = 0; i < missingHeaderIds.length; i += 100) {
+      const slice = missingHeaderIds.slice(i, i + 100);
+      const req = pool.request();
+      const placeholders = slice.map((id, idx) => {
+        const p = `sid_${idx}`;
+        req.input(p, sql.BigInt, id);
+        return `@${p}`;
+      });
+      const res = await req.query(
+        `SELECT ${headerSelectCols} FROM [POS].[PartySettlement] WHERE [${headerPk}] IN (${placeholders.join(', ')})`
+      );
+      for (const row of res.recordset || []) {
+        const sId = String(row[headerPk]).trim();
+        if (sId) headerById.set(sId, sanitizeRowForTransport('party_settlement', row));
+      }
+    }
+  }
+
+  // 4) Fetch ALL sibling POS.PartySettlementItem rows for all referenced PartySettlementIDs
+  //    so invoice links (SaleInvoiceRef / PurchaseInvoiceRef / VoucherRef) on sibling rows are included too!
+  const itemsBySettlementId = new Map();
+  const allSettlementNumIds = Array.from(allSettlementIds)
+    .map((id) => Number(id))
+    .filter((n) => Number.isFinite(n));
+
+  if (itemMeta.exists && itemSettlementFk && itemMeta.columns.length > 0 && allSettlementNumIds.length > 0) {
+    const itemSelectCols = itemMeta.columns.map((c) => `[${c}]`).join(', ');
+    for (let i = 0; i < allSettlementNumIds.length; i += 100) {
+      const slice = allSettlementNumIds.slice(i, i + 100);
+      const req = pool.request();
+      const placeholders = slice.map((id, idx) => {
+        const p = `psid_${idx}`;
+        req.input(p, sql.BigInt, id);
+        return `@${p}`;
+      });
+      const res = await req.query(
+        `SELECT ${itemSelectCols} FROM [POS].[PartySettlementItem] WHERE [${itemSettlementFk}] IN (${placeholders.join(', ')})`
+      );
+      for (const row of res.recordset || []) {
+        const sId = String(row[itemSettlementFk]).trim();
+        if (!sId) continue;
+        const list = itemsBySettlementId.get(sId) || [];
+        list.push(sanitizeRowForTransport('party_settlement_item', row));
+        itemsBySettlementId.set(sId, list);
+      }
+    }
+  }
+
+  // 5) Assemble Settlements array per receipt/payment
+  for (const id of numIds) {
+    const docKey = String(id);
+    const entries = [];
+    const sIds = docToSettlementIds.get(docKey);
+    if (sIds) {
+      for (const sId of sIds) {
+        const hdr = headerById.get(sId);
+        const siblingItems = itemsBySettlementId.get(sId) || [];
+        if (hdr) {
+          entries.push({ ...hdr, Items: siblingItems });
+        } else {
+          entries.push({ PartySettlementID: Number(sId) || sId, Items: siblingItems });
+        }
+      }
+    }
+    const standalone = docStandaloneItems.get(docKey);
+    if (standalone && standalone.length > 0) {
+      entries.push(...standalone);
+    }
+    if (entries.length > 0) {
+      map.set(docKey, entries);
+    }
+  }
+
   return map;
 }
 
@@ -708,7 +858,7 @@ async function queryEntityRecords(pool, entityType, checkpoint, options = {}) {
     const [posMap, bankMap, settleMap] = await Promise.all([
       fetchChildRowsByParentIds(pool, 'receipt_pos_item', ids, 'receipt_pos_item'),
       fetchChildRowsByParentIds(pool, 'receipt_bank_item', ids, 'receipt_bank_item'),
-      fetchSettlementLinksForReceipts(pool, ids),
+      fetchSettlementLinksForTreasury(pool, 'receipt', ids),
     ]);
     for (const r of rows) {
       const k = String(r[meta.pkCol]);
@@ -717,10 +867,11 @@ async function queryEntityRecords(pool, entityType, checkpoint, options = {}) {
       r.Settlements = settleMap.get(k) || [];
     }
   } else if (entityType === 'payment') {
-    // Runtime-inspected child tables (no guessed column names!)
-    const [chequeMap, draftMap] = await Promise.all([
+    // Runtime-inspected child tables (no guessed column names!) + PartySettlement links
+    const [chequeMap, draftMap, settleMap] = await Promise.all([
       fetchPaymentAuxChildrenRuntime(pool, 'PaymentChequeItem', ids),
       fetchPaymentAuxChildrenRuntime(pool, 'PaymentDraftItem', ids),
+      fetchSettlementLinksForTreasury(pool, 'payment', ids),
     ]);
     for (const r of rows) {
       const k = String(r[meta.pkCol]);
@@ -728,6 +879,7 @@ async function queryEntityRecords(pool, entityType, checkpoint, options = {}) {
       const drafts = draftMap.get(k) || [];
       r.ChequeItems = cheques;
       r.DraftItems = drafts;
+      r.Settlements = settleMap.get(k) || [];
       if (cheques.length > 0 || drafts.length > 0) {
         r.HasUnverifiedAuxItems = true;
       }

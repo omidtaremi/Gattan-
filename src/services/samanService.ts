@@ -438,6 +438,21 @@ export async function saveSamanEntityMappingApi(
   );
 }
 
+export async function deleteSamanEntityMappingApi(
+  payload: {
+    mappingId?: number | null;
+    samanKind?: 'raw_material' | 'purchased_product' | 'finished_product' | 'supplier';
+    samanTafsiliId?: string;
+  },
+  branchId?: string
+): Promise<{ ok: boolean; deletedCount: number }> {
+  return samanFetch(
+    '/api/saman/admin/mappings',
+    { method: 'DELETE', body: JSON.stringify(payload) },
+    branchId
+  );
+}
+
 export async function fetchSamanPriceProposals(
   periodId: string,
   fallbackErp?: {
@@ -1012,6 +1027,7 @@ export async function rematchSamanLedgerMappingsApi(
     periodId?: string;
     includeAllPeriods?: boolean;
     installationId?: string;
+    purgeMismatched?: boolean;
   } = {},
   branchId?: string
 ): Promise<{
@@ -1019,7 +1035,10 @@ export async function rematchSamanLedgerMappingsApi(
   totalCandidates: number;
   matchedCandidates: number;
   unmatchedCandidates: number;
+  mismatchedCandidates?: number;
+  suggestedCandidates?: number;
   newlyPersistedCount: number;
+  purgedCount?: number;
   stagingRematchedCount: number;
 }> {
   return samanFetch(

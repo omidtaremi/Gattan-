@@ -7643,6 +7643,237 @@ export async function listSepidarCustomers(
   return items;
 }
 
+const SEPIDAR_GENERIC_WALKIN_NAMES = new Set([
+  'مشتری',
+  'نقدی',
+  'متفرقه',
+  'عمومی',
+  'مشتری حضوری',
+  'مشتری عمومی',
+  'مشتری متفرقه',
+  'مشتری نقدی',
+  'مشتری حضوری / بدون طرف حساب',
+]);
+
+function normalizeSepidarRefId(val: unknown): string {
+  if (val === undefined || val === null) return '';
+  const s = String(val).trim();
+  if (!s || s === '0' || s.toLowerCase() === 'null' || s.toLowerCase() === 'undefined') {
+    return '';
+  }
+  return s;
+}
+
+function isSpecificSepidarPartyName(name: string): boolean {
+  const n = normalizeSepidarSearchText(name);
+  if (!n || n.length < 2) return false;
+  if (name.startsWith('طرف‌حساب #') || name.startsWith('طرف حساب #')) return false;
+  return !SEPIDAR_GENERIC_WALKIN_NAMES.has(n);
+}
+
+interface SepidarPartyResolutionContext {
+  partyInfoById: Map<string, { name: string; code: string | null; phone: string | null }>;
+  specificNameToPartyId: Map<string, string>;
+  dlRefToPartyId: Map<string, string>;
+  saleInvToParty: Map<string, string>;
+  purchaseInvToParty: Map<string, string>;
+  receiptToParty: Map<string, string>;
+}
+
+function buildSepidarPartyResolutionContext(
+  partyRows: Array<{ source_id: any; payload_json: any }>,
+  docPartyLinkRows: Array<{ entity_type: any; source_id: any; party_ref: any }>
+): SepidarPartyResolutionContext {
+  const partyInfoById = new Map<string, { name: string; code: string | null; phone: string | null }>();
+  const specificNameToPartyId = new Map<string, string>();
+  const ambiguousPartyNames = new Set<string>();
+  const dlRefToPartyId = new Map<string, string>();
+  const ambiguousDlRefs = new Set<string>();
+
+  for (const row of partyRows) {
+    const sid = normalizeSepidarRefId(row.source_id);
+    if (!sid) continue;
+    const p = row.payload_json && typeof row.payload_json === 'object' ? row.payload_json : {};
+    const info = extractPartyMasterInfo(sid, p);
+    partyInfoById.set(sid, info);
+
+    if (isSpecificSepidarPartyName(info.name)) {
+      const normName = normalizeSepidarSearchText(info.name);
+      if (specificNameToPartyId.has(normName) && specificNameToPartyId.get(normName) !== sid) {
+        ambiguousPartyNames.add(normName);
+      } else {
+        specificNameToPartyId.set(normName, sid);
+      }
+    }
+
+    const dlRef = normalizeSepidarRefId(p.DLRef);
+    if (dlRef) {
+      if (dlRefToPartyId.has(dlRef) && dlRefToPartyId.get(dlRef) !== sid) {
+        ambiguousDlRefs.add(dlRef);
+      } else {
+        dlRefToPartyId.set(dlRef, sid);
+      }
+    }
+  }
+  for (const amb of ambiguousPartyNames) specificNameToPartyId.delete(amb);
+  for (const amb of ambiguousDlRefs) dlRefToPartyId.delete(amb);
+
+  const saleInvToParty = new Map<string, string>();
+  const purchaseInvToParty = new Map<string, string>();
+  const receiptToParty = new Map<string, string>();
+  for (const r of docPartyLinkRows) {
+    const sid = normalizeSepidarRefId(r.source_id);
+    const pref = normalizeSepidarRefId(r.party_ref);
+    if (!sid || !pref) continue;
+    if (r.entity_type === 'sale_invoice') saleInvToParty.set(sid, pref);
+    else if (r.entity_type === 'purchase_invoice') purchaseInvToParty.set(sid, pref);
+    else if (r.entity_type === 'receipt') receiptToParty.set(sid, pref);
+  }
+
+  return {
+    partyInfoById,
+    specificNameToPartyId,
+    dlRefToPartyId,
+    saleInvToParty,
+    purchaseInvToParty,
+    receiptToParty,
+  };
+}
+
+/**
+ * Deterministic 5-tier party attribution for Sepidar receipts & payments when PartyRef is blank/0.
+ * Shared verbatim by getSepidarCustomerStatement and getSepidarAccountReview for 100% Rial parity.
+ */
+function resolveSepidarDocumentPartyRef(
+  entityType: 'sale_invoice' | 'purchase_invoice' | 'receipt' | 'payment',
+  payload: Record<string, any>,
+  ctx: SepidarPartyResolutionContext
+): string {
+  // Tier 0: Explicit valid PartyRef is always authoritative (never override with another customer)
+  const explicitPartyRef = normalizeSepidarRefId(payload?.PartyRef);
+  if (explicitPartyRef) return explicitPartyRef;
+
+  // Tier 1: Unique DLRef match against POS.Party.DLRef
+  const dlRef = normalizeSepidarRefId(payload?.DLRef);
+  if (dlRef && ctx.dlRefToPartyId.has(dlRef)) {
+    return ctx.dlRefToPartyId.get(dlRef)!;
+  }
+
+  if (entityType !== 'receipt' && entityType !== 'payment') {
+    return '';
+  }
+
+  const settlements: any[] = Array.isArray(payload?.Settlements) ? payload.Settlements : [];
+
+  // Tier 2: Explicit PartyRef carried on POS.PartySettlement header or settlement items
+  for (const s of settlements) {
+    if (!s || typeof s !== 'object') continue;
+    const sParty = normalizeSepidarRefId(s.PartyRef);
+    if (sParty) return sParty;
+    const items = Array.isArray(s.Items) ? s.Items : [];
+    for (const si of items) {
+      if (!si || typeof si !== 'object') continue;
+      const siParty = normalizeSepidarRefId(si.PartyRef);
+      if (siParty) return siParty;
+    }
+  }
+
+  // Tier 3: Direct header invoice / transmit-receipt references
+  const headerSaleRef = normalizeSepidarRefId(payload?.SaleInvoiceRef);
+  if (headerSaleRef && ctx.saleInvToParty.has(headerSaleRef)) {
+    return ctx.saleInvToParty.get(headerSaleRef)!;
+  }
+  const headerPurchaseRef = normalizeSepidarRefId(payload?.PurchaseInvoiceRef);
+  if (headerPurchaseRef && ctx.purchaseInvToParty.has(headerPurchaseRef)) {
+    return ctx.purchaseInvToParty.get(headerPurchaseRef)!;
+  }
+  if (entityType === 'payment') {
+    const transmitRef = normalizeSepidarRefId(payload?.TransmitReceiptRef);
+    if (transmitRef && ctx.receiptToParty.has(transmitRef)) {
+      return ctx.receiptToParty.get(transmitRef)!;
+    }
+  }
+
+  // Tier 4: Bidirectional Settlements & SettlementItems invoice/voucher references
+  const primaryLookup = entityType === 'receipt' ? ctx.saleInvToParty : ctx.purchaseInvToParty;
+  const secondaryLookup = entityType === 'receipt' ? ctx.purchaseInvToParty : ctx.saleInvToParty;
+
+  const resolveFromSettlementObj = (obj: Record<string, any>): string => {
+    const sRef = normalizeSepidarRefId(obj.SaleInvoiceRef);
+    if (sRef && ctx.saleInvToParty.has(sRef)) return ctx.saleInvToParty.get(sRef)!;
+
+    const pRef = normalizeSepidarRefId(obj.PurchaseInvoiceRef);
+    if (pRef && ctx.purchaseInvToParty.has(pRef)) return ctx.purchaseInvToParty.get(pRef)!;
+
+    const vRef = normalizeSepidarRefId(obj.VoucherRef);
+    if (vRef) {
+      if (primaryLookup.has(vRef)) return primaryLookup.get(vRef)!;
+      // Cross-direction voucher match (e.g., refund payment on sale return or receipt on purchase return)
+      // only when unambiguous in secondary lookup
+      if (secondaryLookup.has(vRef)) return secondaryLookup.get(vRef)!;
+    }
+    return '';
+  };
+
+  for (const s of settlements) {
+    if (!s || typeof s !== 'object') continue;
+    const directHit = resolveFromSettlementObj(s);
+    if (directHit) return directHit;
+    const items = Array.isArray(s.Items) ? s.Items : [];
+    for (const si of items) {
+      if (!si || typeof si !== 'object') continue;
+      const itemHit = resolveFromSettlementObj(si);
+      if (itemHit) return itemHit;
+    }
+  }
+
+  // Tier 5: Normalized Persian name fallback (only for specific non-generic customer names)
+  const rawRealName = String(payload?.PartyRealName || payload?.OtherPartyName || '').trim();
+  if (rawRealName && isSpecificSepidarPartyName(rawRealName)) {
+    const matched = ctx.specificNameToPartyId.get(normalizeSepidarSearchText(rawRealName));
+    if (matched) return matched;
+  }
+
+  return '';
+}
+
+function computeSepidarStatementDocAmount(
+  entityType: 'sale_invoice' | 'purchase_invoice' | 'receipt' | 'payment',
+  payload: Record<string, any>,
+  netAmountRial: unknown,
+  totalAmountRial: unknown
+): { amount: number; treasuryBreakdown: ReturnType<typeof extractReceiptChannelBreakdown> | null } {
+  if (entityType === 'sale_invoice' || entityType === 'purchase_invoice') {
+    const invCandidates = [payload.TotalNetPrice, netAmountRial, payload.TotalPrice, totalAmountRial]
+      .map((v) => Math.abs(toRialInteger(v)))
+      .filter((v) => v > 0);
+    return { amount: invCandidates[0] || 0, treasuryBreakdown: null };
+  }
+  const treasuryBreakdown = extractReceiptChannelBreakdown(payload);
+  const chequeItems: any[] = Array.isArray(payload.ChequeItems) ? payload.ChequeItems : [];
+  const draftItems: any[] = Array.isArray(payload.DraftItems) ? payload.DraftItems : [];
+  const chequeSum =
+    chequeItems.length > 0
+      ? chequeItems.reduce((acc, it) => acc + Math.abs(toRialInteger(it?.Amount)), 0)
+      : Math.abs(toRialInteger(payload.ChequeAmount));
+  const draftItemsSum =
+    draftItems.length > 0 && toRialInteger(payload.DraftAmount) === 0
+      ? draftItems.reduce((acc, it) => acc + Math.abs(toRialInteger(it?.Amount)), 0)
+      : 0;
+  const partsSum =
+    treasuryBreakdown.cashRial +
+    treasuryBreakdown.posCardRial +
+    treasuryBreakdown.bankTransferRial +
+    treasuryBreakdown.otherIdentifiedRial +
+    chequeSum +
+    draftItemsSum;
+  const headerCandidates = [payload.Total, payload.Amount, netAmountRial, totalAmountRial]
+    .map((v) => Math.abs(toRialInteger(v)))
+    .filter((v) => v > 0);
+  const headerAmt = headerCandidates[0] || 0;
+  return { amount: Math.max(headerAmt, partsSum), treasuryBreakdown };
+}
+
 export async function getSepidarCustomerStatement(params: {
   branchId: string;
   partySourceId?: string;
@@ -7655,7 +7886,7 @@ export async function getSepidarCustomerStatement(params: {
   const pool = await getBranchSepidarPool(params.branchId);
   const branch = await resolveBranchRecord(params.branchId);
 
-  let partySourceId = String(params.partySourceId || '').trim() || null;
+  let partySourceId = normalizeSepidarRefId(params.partySourceId) || null;
   let partyName = String(params.partyName || '').trim();
   const includeCancelled = Boolean(params.includeCancelled);
 
@@ -7663,85 +7894,21 @@ export async function getSepidarCustomerStatement(params: {
     throw new Error('انتخاب مشتری (شناسه طرف‌حساب یا نام مشتری) الزامی است.');
   }
 
-  // Load party master if available (or match by name if only partyName was provided)
-  let partyCode: string | null = null;
-  let partyPhone: string | null = null;
-
-  if (partySourceId) {
-    const pRes = await pool.query(
-      `SELECT source_id, payload_json
-       FROM sepidar_staging_records
-       WHERE branch_id = $1 AND entity_type = 'party' AND source_id = $2
-       LIMIT 1`,
-      [params.branchId, partySourceId]
-    );
-    if (pRes.rows.length > 0) {
-      const info = extractPartyMasterInfo(String(pRes.rows[0].source_id), pRes.rows[0].payload_json);
-      partyName = info.name;
-      partyCode = info.code;
-      partyPhone = info.phone;
-    } else if (!partyName) {
-      partyName = `طرف‌حساب #${partySourceId}`;
-    }
-  } else {
-    const allPartiesRes = await pool.query(
-      `SELECT source_id, payload_json
-       FROM sepidar_staging_records
-       WHERE branch_id = $1 AND entity_type = 'party'`,
-      [params.branchId]
-    );
-    const normTarget = normalizeSepidarSearchText(partyName);
-    for (const row of allPartiesRes.rows) {
-      const sid = String(row.source_id);
-      const info = extractPartyMasterInfo(sid, row.payload_json);
-      if (normalizeSepidarSearchText(info.name) === normTarget) {
-        partySourceId = sid;
-        partyName = info.name;
-        partyCode = info.code;
-        partyPhone = info.phone;
-        break;
-      }
-    }
-  }
-
-  // Build document filter query (strictly scoped to this single customer/party)
-  const conditions: string[] = [
-    `branch_id = $1`,
-    `entity_type IN ('sale_invoice', 'purchase_invoice', 'receipt', 'payment')`,
-  ];
-  const values: any[] = [params.branchId];
-  let idx = 2;
-
-  if (partySourceId) {
-    conditions.push(`TRIM(COALESCE(payload_json->>'PartyRef', '')) = $${idx++}`);
-    values.push(partySourceId);
-  } else {
-    conditions.push(
-      `TRIM(COALESCE(payload_json->>'PartyRef', '')) = ''`,
-      `(LOWER(TRIM(COALESCE(payload_json->>'PartyRealName', ''))) = LOWER($${idx}) OR LOWER(TRIM(COALESCE(payload_json->>'OtherPartyName', ''))) = LOWER($${idx}))`
-    );
-    values.push(partyName);
-    idx++;
-  }
-
   const bounds = resolveDateFilterBounds({
     jalaliDate: params.jalaliDate,
     dateFrom: params.dateFrom,
     dateTo: params.dateTo,
   });
-  if (bounds.fromIso && bounds.toIso) {
-    conditions.push(`LEFT(COALESCE(doc_date, ''), 10) >= $${idx} AND LEFT(COALESCE(doc_date, ''), 10) <= $${idx + 1}`);
-    values.push(bounds.fromIso, bounds.toIso);
-    idx += 2;
-  } else if (bounds.fromIso) {
-    conditions.push(`LEFT(COALESCE(doc_date, ''), 10) >= $${idx++}`);
-    values.push(bounds.fromIso);
-  } else if (bounds.toIso) {
-    conditions.push(`LEFT(COALESCE(doc_date, ''), 10) <= $${idx++}`);
-    values.push(bounds.toIso);
-  }
 
-  const [statusRes, docsRes] = await Promise.all([
+  // Load party master, status mappings, and branch-wide invoice/receipt party links
+  // so 5-tier receipt/payment resolution matches getSepidarAccountReview 100%.
+  const [partyRes, statusRes, docLinkRes] = await Promise.all([
+    pool.query(
+      `SELECT source_id, payload_json
+       FROM sepidar_staging_records
+       WHERE branch_id = $1 AND entity_type = 'party'`,
+      [params.branchId]
+    ),
     pool.query(
       `SELECT code_group, raw_code, mapped_meaning, is_confirmed
        FROM sepidar_status_mappings
@@ -7749,176 +7916,169 @@ export async function getSepidarCustomerStatement(params: {
       [params.branchId]
     ),
     pool.query(
-      `SELECT *
+      `SELECT entity_type, source_id, TRIM(COALESCE(payload_json->>'PartyRef', '')) AS party_ref
        FROM sepidar_staging_records
-       WHERE ${conditions.join(' AND ')}
-       ORDER BY COALESCE(doc_date, '') ASC, source_id ASC`,
-      values
+       WHERE branch_id = $1
+         AND entity_type IN ('sale_invoice', 'purchase_invoice', 'receipt')
+         AND TRIM(COALESCE(payload_json->>'PartyRef', '')) NOT IN ('', '0')`,
+      [params.branchId]
     ),
   ]);
+
+  const resolutionCtx = buildSepidarPartyResolutionContext(partyRes.rows, docLinkRes.rows);
+
+  let partyCode: string | null = null;
+  let partyPhone: string | null = null;
+
+  if (partySourceId) {
+    const info = resolutionCtx.partyInfoById.get(partySourceId);
+    if (info) {
+      partyName = info.name;
+      partyCode = info.code;
+      partyPhone = info.phone;
+    } else if (!partyName) {
+      partyName = `طرف‌حساب #${partySourceId}`;
+    }
+  } else {
+    const normTarget = normalizeSepidarSearchText(partyName);
+    const matchedMasterId = resolutionCtx.specificNameToPartyId.get(normTarget);
+    if (matchedMasterId) {
+      const info = resolutionCtx.partyInfoById.get(matchedMasterId);
+      partySourceId = matchedMasterId;
+      if (info) {
+        partyName = info.name;
+        partyCode = info.code;
+        partyPhone = info.phone;
+      }
+    }
+  }
 
   const statusMap = new Map<string, SepidarMappedStatusMeaning>();
   for (const r of statusRes.rows) {
     statusMap.set(`${r.code_group}:${r.raw_code}`, (r.mapped_meaning || 'unmapped') as SepidarMappedStatusMeaning);
   }
 
-  const recordMap = new Map<string, SepidarStagingRecord>();
-  for (const row of docsRes.rows) {
-    const mapped = mapStagingRow(row);
-    recordMap.set(mapped.id, mapped);
+  // Build date filter SQL fragment
+  const dateConds: string[] = [];
+  const dateVals: any[] = [];
+  if (bounds.fromIso && bounds.toIso) {
+    dateConds.push(`LEFT(COALESCE(doc_date, ''), 10) >= $DATE1 AND LEFT(COALESCE(doc_date, ''), 10) <= $DATE2`);
+    dateVals.push(bounds.fromIso, bounds.toIso);
+  } else if (bounds.fromIso) {
+    dateConds.push(`LEFT(COALESCE(doc_date, ''), 10) >= $DATE1`);
+    dateVals.push(bounds.fromIso);
+  } else if (bounds.toIso) {
+    dateConds.push(`LEFT(COALESCE(doc_date, ''), 10) <= $DATE1`);
+    dateVals.push(bounds.toIso);
   }
 
-  // Also include receipts/payments that do NOT have PartyRef populated in Sepidar
-  // (strictly PartyRef = '' so we NEVER pull another customer's document on VoucherRef collision!),
-  // but are explicitly linked to this customer's SaleInvoices/PurchaseInvoices via Settlements
-  // or carry this customer's exact non-generic name.
-  const GENERIC_WALKIN_NAMES = new Set([
-    'مشتری',
-    'نقدی',
-    'متفرقه',
-    'عمومی',
-    'مشتری حضوری',
-    'مشتری عمومی',
-    'مشتری متفرقه',
-    'مشتری نقدی',
-    'مشتری حضوری / بدون طرف حساب',
-  ]);
-  const isSpecificPartyName = (name: string): boolean => {
-    const n = normalizeSepidarSearchText(name);
-    if (!n || n.length < 2) return false;
-    if (name.startsWith('طرف‌حساب #') || name.startsWith('طرف حساب #')) return false;
-    return !GENERIC_WALKIN_NAMES.has(n);
+  const buildDateFilter = (startIdx: number): { sql: string; vals: any[] } => {
+    if (dateConds.length === 0) return { sql: '', vals: [] };
+    let sql = dateConds[0].replace('$DATE1', `$${startIdx}`);
+    if (dateVals.length === 2) {
+      sql = sql.replace('$DATE2', `$${startIdx + 1}`);
+    }
+    return { sql: ` AND ${sql}`, vals: [...dateVals] };
   };
 
-  const saleInvoiceIdsSet = new Set<string>();
-  const purchaseInvoiceIdsSet = new Set<string>();
-  for (const rec of recordMap.values()) {
-    if (rec.entityType === 'sale_invoice' && rec.sourceId) {
-      saleInvoiceIdsSet.add(String(rec.sourceId).trim());
-    } else if (rec.entityType === 'purchase_invoice' && rec.sourceId) {
-      purchaseInvoiceIdsSet.add(String(rec.sourceId).trim());
-    }
-  }
-  // If a date filter is active, also collect all sale/purchase invoice IDs for this customer in the branch
-  // so receipts/payments settling an earlier-period invoice within the selected date window are still included.
-  if (partySourceId && (bounds.fromIso || bounds.toIso)) {
-    const allCustInvRes = await pool.query(
-      `SELECT entity_type, source_id
-       FROM sepidar_staging_records
-       WHERE branch_id = $1
-         AND entity_type IN ('sale_invoice', 'purchase_invoice')
-         AND TRIM(COALESCE(payload_json->>'PartyRef', '')) = $2`,
-      [params.branchId, partySourceId]
-    );
-    for (const r of allCustInvRes.rows) {
-      if (!r.source_id) continue;
-      if (r.entity_type === 'sale_invoice') saleInvoiceIdsSet.add(String(r.source_id).trim());
-      else if (r.entity_type === 'purchase_invoice') purchaseInvoiceIdsSet.add(String(r.source_id).trim());
-    }
-  }
+  const recordMap = new Map<string, SepidarStagingRecord>();
 
-  const saleInvoiceIds = Array.from(saleInvoiceIdsSet);
-  const purchaseInvoiceIds = Array.from(purchaseInvoiceIdsSet);
-  const allowNameFallback = Boolean(partySourceId && isSpecificPartyName(partyName));
+  if (partySourceId) {
+    // Query 1: All direct documents with explicit PartyRef = partySourceId
+    const df1 = buildDateFilter(3);
+    // Query 2: All branch documents in the date window whose PartyRef is blank/0
+    // (evaluated in memory via the exact 5-tier resolver so DLRef, Settlement PartyRef,
+    // bidirectional invoices, TransmitReceiptRef, and Persian name normalization all work identically!)
+    const df2 = buildDateFilter(2);
 
-  if (saleInvoiceIds.length > 0 || purchaseInvoiceIds.length > 0 || allowNameFallback) {
-    const extraConds: string[] = [
-      `branch_id = $1`,
-      `entity_type IN ('receipt', 'payment')`,
-      // CRITICAL ISOLATION GUARD: never pull a receipt/payment whose PartyRef belongs to ANOTHER customer!
-      `TRIM(COALESCE(payload_json->>'PartyRef', '')) = ''`,
-    ];
-    const extraVals: any[] = [params.branchId];
-    let eIdx = 2;
-
-    const matchParts: string[] = [];
-    if (saleInvoiceIds.length > 0) {
-      matchParts.push(
-        `(entity_type = 'receipt' AND EXISTS (
-          SELECT 1
-          FROM jsonb_array_elements(
-            CASE WHEN jsonb_typeof(payload_json->'Settlements') = 'array' THEN payload_json->'Settlements' ELSE '[]'::jsonb END
-          ) s
-          WHERE TRIM(COALESCE(s->>'SaleInvoiceRef', '')) = ANY($${eIdx}::text[])
-             OR TRIM(COALESCE(s->>'VoucherRef', '')) = ANY($${eIdx}::text[])
-             OR EXISTS (
-               SELECT 1
-               FROM jsonb_array_elements(
-                 CASE WHEN jsonb_typeof(s->'Items') = 'array' THEN s->'Items' ELSE '[]'::jsonb END
-               ) si
-               WHERE TRIM(COALESCE(si->>'SaleInvoiceRef', '')) = ANY($${eIdx}::text[])
-                  OR TRIM(COALESCE(si->>'VoucherRef', '')) = ANY($${eIdx}::text[])
-             )
-        ))`
-      );
-      extraVals.push(saleInvoiceIds);
-      eIdx++;
-    }
-    if (purchaseInvoiceIds.length > 0) {
-      matchParts.push(
-        `(entity_type = 'payment' AND EXISTS (
-          SELECT 1
-          FROM jsonb_array_elements(
-            CASE WHEN jsonb_typeof(payload_json->'Settlements') = 'array' THEN payload_json->'Settlements' ELSE '[]'::jsonb END
-          ) s
-          WHERE TRIM(COALESCE(s->>'PurchaseInvoiceRef', '')) = ANY($${eIdx}::text[])
-             OR TRIM(COALESCE(s->>'VoucherRef', '')) = ANY($${eIdx}::text[])
-             OR EXISTS (
-               SELECT 1
-               FROM jsonb_array_elements(
-                 CASE WHEN jsonb_typeof(s->'Items') = 'array' THEN s->'Items' ELSE '[]'::jsonb END
-               ) si
-               WHERE TRIM(COALESCE(si->>'PurchaseInvoiceRef', '')) = ANY($${eIdx}::text[])
-                  OR TRIM(COALESCE(si->>'VoucherRef', '')) = ANY($${eIdx}::text[])
-             )
-        ))`
-      );
-      extraVals.push(purchaseInvoiceIds);
-      eIdx++;
-    }
-    if (allowNameFallback) {
-      matchParts.push(
-        `(LOWER(TRIM(COALESCE(payload_json->>'PartyRealName', ''))) = LOWER($${eIdx}) OR LOWER(TRIM(COALESCE(payload_json->>'OtherPartyName', ''))) = LOWER($${eIdx}))`
-      );
-      extraVals.push(partyName);
-      eIdx++;
-    }
-
-    if (matchParts.length > 0) {
-      extraConds.push(`(${matchParts.join(' OR ')})`);
-      if (bounds.fromIso && bounds.toIso) {
-        extraConds.push(`LEFT(COALESCE(doc_date, ''), 10) >= $${eIdx} AND LEFT(COALESCE(doc_date, ''), 10) <= $${eIdx + 1}`);
-        extraVals.push(bounds.fromIso, bounds.toIso);
-        eIdx += 2;
-      } else if (bounds.fromIso) {
-        extraConds.push(`LEFT(COALESCE(doc_date, ''), 10) >= $${eIdx++}`);
-        extraVals.push(bounds.fromIso);
-      } else if (bounds.toIso) {
-        extraConds.push(`LEFT(COALESCE(doc_date, ''), 10) <= $${eIdx++}`);
-        extraVals.push(bounds.toIso);
-      }
-
-      const extraDocsRes = await pool.query(
+    const [directRes, unrefRes] = await Promise.all([
+      pool.query(
         `SELECT *
          FROM sepidar_staging_records
-         WHERE ${extraConds.join(' AND ')}
+         WHERE branch_id = $1
+           AND entity_type IN ('sale_invoice', 'purchase_invoice', 'receipt', 'payment')
+           AND TRIM(COALESCE(payload_json->>'PartyRef', '')) = $2${df1.sql}
          ORDER BY COALESCE(doc_date, '') ASC, source_id ASC`,
-        extraVals
-      );
-      for (const row of extraDocsRes.rows) {
-        const mapped = mapStagingRow(row);
-        if (!recordMap.has(mapped.id)) {
-          recordMap.set(mapped.id, mapped);
-        }
+        [params.branchId, partySourceId, ...df1.vals]
+      ),
+      pool.query(
+        `SELECT *
+         FROM sepidar_staging_records
+         WHERE branch_id = $1
+           AND entity_type IN ('sale_invoice', 'purchase_invoice', 'receipt', 'payment')
+           AND TRIM(COALESCE(payload_json->>'PartyRef', '')) IN ('', '0')${df2.sql}
+         ORDER BY COALESCE(doc_date, '') ASC, source_id ASC`,
+        [params.branchId, ...df2.vals]
+      ),
+    ]);
+
+    for (const row of directRes.rows) {
+      const mapped = mapStagingRow(row);
+      recordMap.set(mapped.id, mapped);
+    }
+
+    // Two-pass over blank/0 PartyRef docs: first resolve receipts so TransmitReceiptRef on payments can see them too
+    const unrefMapped = unrefRes.rows.map((r) => mapStagingRow(r));
+    for (const rec of unrefMapped) {
+      if (rec.entityType !== 'receipt') continue;
+      const p = rec.payload && typeof rec.payload === 'object' ? rec.payload : {};
+      const resolved = resolveSepidarDocumentPartyRef('receipt', p, resolutionCtx);
+      if (resolved && rec.sourceId && !resolutionCtx.receiptToParty.has(String(rec.sourceId).trim())) {
+        resolutionCtx.receiptToParty.set(String(rec.sourceId).trim(), resolved);
+      }
+      if (resolved === partySourceId && !recordMap.has(rec.id)) {
+        recordMap.set(rec.id, rec);
+      }
+    }
+    for (const rec of unrefMapped) {
+      if (rec.entityType === 'receipt') continue;
+      if (
+        rec.entityType !== 'sale_invoice' &&
+        rec.entityType !== 'purchase_invoice' &&
+        rec.entityType !== 'payment'
+      ) {
+        continue;
+      }
+      const p = rec.payload && typeof rec.payload === 'object' ? rec.payload : {};
+      const resolved = resolveSepidarDocumentPartyRef(rec.entityType, p, resolutionCtx);
+      if (resolved === partySourceId && !recordMap.has(rec.id)) {
+        recordMap.set(rec.id, rec);
+      }
+    }
+  } else {
+    // Name-only customer (no Party master ID): match blank/0 PartyRef documents by normalized Persian name
+    const df = buildDateFilter(2);
+    const unrefRes = await pool.query(
+      `SELECT *
+       FROM sepidar_staging_records
+       WHERE branch_id = $1
+         AND entity_type IN ('sale_invoice', 'purchase_invoice', 'receipt', 'payment')
+         AND TRIM(COALESCE(payload_json->>'PartyRef', '')) IN ('', '0')${df.sql}
+       ORDER BY COALESCE(doc_date, '') ASC, source_id ASC`,
+      [params.branchId, ...df.vals]
+    );
+    const targetNorm = normalizeSepidarSearchText(partyName) || partyName.toLowerCase();
+    for (const row of unrefRes.rows) {
+      const mapped = mapStagingRow(row);
+      const et = mapped.entityType;
+      if (et !== 'sale_invoice' && et !== 'purchase_invoice' && et !== 'receipt' && et !== 'payment') continue;
+      const p = mapped.payload && typeof mapped.payload === 'object' ? mapped.payload : {};
+      // Skip if this document resolves to an actual master PartyRef via DLRef / Settlements
+      const resolvedId = resolveSepidarDocumentPartyRef(et, p, resolutionCtx);
+      if (resolvedId) continue;
+      const rawRealName = String(p.PartyRealName || p.OtherPartyName || '').trim();
+      if (!rawRealName) continue;
+      const docNorm = normalizeSepidarSearchText(rawRealName) || rawRealName.toLowerCase();
+      if (docNorm === targetNorm) {
+        recordMap.set(mapped.id, mapped);
       }
     }
   }
 
-  // Final defensive isolation filter: reject any record whose explicit PartyRef does not match partySourceId
+  // Final defensive isolation filter: reject any record whose explicit valid PartyRef belongs to another party
   const records = Array.from(recordMap.values()).filter((rec) => {
     const p = rec.payload && typeof rec.payload === 'object' ? rec.payload : {};
-    const recPartyRef =
-      p.PartyRef !== undefined && p.PartyRef !== null ? String(p.PartyRef).trim() : '';
+    const recPartyRef = normalizeSepidarRefId(p.PartyRef);
     if (partySourceId) {
       return recPartyRef === '' || recPartyRef === partySourceId;
     }
@@ -7986,39 +8146,12 @@ export async function getSepidarCustomerStatement(params: {
       if (!includeCancelled) continue;
     }
 
-    let amount = 0;
-    let treasuryBreakdown: ReturnType<typeof extractReceiptChannelBreakdown> | null = null;
-    if (rec.entityType === 'sale_invoice' || rec.entityType === 'purchase_invoice') {
-      const invCandidates = [p.TotalNetPrice, rec.netAmountRial, p.TotalPrice, rec.totalAmountRial]
-        .map((v) => Math.abs(toRialInteger(v)))
-        .filter((v) => v > 0);
-      amount = invCandidates[0] || 0;
-    } else {
-      treasuryBreakdown = extractReceiptChannelBreakdown(p);
-      const chequeItems: any[] = Array.isArray(p.ChequeItems) ? p.ChequeItems : [];
-      const draftItems: any[] = Array.isArray(p.DraftItems) ? p.DraftItems : [];
-      const chequeSum =
-        chequeItems.length > 0
-          ? chequeItems.reduce((acc, it) => acc + Math.abs(toRialInteger(it?.Amount)), 0)
-          : Math.abs(toRialInteger(p.ChequeAmount));
-      const draftItemsSum =
-        draftItems.length > 0 && toRialInteger(p.DraftAmount) === 0
-          ? draftItems.reduce((acc, it) => acc + Math.abs(toRialInteger(it?.Amount)), 0)
-          : 0;
-      const partsSum =
-        treasuryBreakdown.cashRial +
-        treasuryBreakdown.posCardRial +
-        treasuryBreakdown.bankTransferRial +
-        treasuryBreakdown.otherIdentifiedRial +
-        chequeSum +
-        draftItemsSum;
-      const headerCandidates = [p.Total, p.Amount, rec.netAmountRial, rec.totalAmountRial]
-        .map((v) => Math.abs(toRialInteger(v)))
-        .filter((v) => v > 0);
-      const headerAmt = headerCandidates[0] || 0;
-      // In Sepidar POS, some receipts have Total=0 (or only Cash) in header while POS/Bank items carry the real amount.
-      amount = Math.max(headerAmt, partsSum);
-    }
+    const { amount, treasuryBreakdown } = computeSepidarStatementDocAmount(
+      rec.entityType,
+      p,
+      rec.netAmountRial,
+      rec.totalAmountRial
+    );
 
     let debitRial = 0;
     let creditRial = 0;
@@ -8228,7 +8361,7 @@ export async function getSepidarAccountReview(params: {
     docValues.push(bounds.toIso);
   }
 
-  const [partyRes, statusRes, docsRes, invPartyMapRes] = await Promise.all([
+  const [partyRes, statusRes, docsRes, docLinkRes] = await Promise.all([
     pool.query(
       `SELECT source_id, payload_json
        FROM sepidar_staging_records
@@ -8248,13 +8381,13 @@ export async function getSepidarAccountReview(params: {
        WHERE ${docConditions.join(' AND ')}`,
       docValues
     ),
-    // Lightweight index for linking PartyRef-less receipts/payments via Settlements to the exact same party as getSepidarCustomerStatement
+    // Branch-wide index for linking PartyRef-less receipts/payments via Invoices/Receipts identically to getSepidarCustomerStatement
     pool.query(
       `SELECT entity_type, source_id, TRIM(COALESCE(payload_json->>'PartyRef', '')) AS party_ref
        FROM sepidar_staging_records
        WHERE branch_id = $1
-         AND entity_type IN ('sale_invoice', 'purchase_invoice')
-         AND TRIM(COALESCE(payload_json->>'PartyRef', '')) <> ''`,
+         AND entity_type IN ('sale_invoice', 'purchase_invoice', 'receipt')
+         AND TRIM(COALESCE(payload_json->>'PartyRef', '')) NOT IN ('', '0')`,
       [params.branchId]
     ),
   ]);
@@ -8264,32 +8397,10 @@ export async function getSepidarAccountReview(params: {
     statusMap.set(`${r.code_group}:${r.raw_code}`, (r.mapped_meaning || 'unmapped') as SepidarMappedStatusMeaning);
   }
 
-  const GENERIC_WALKIN_NAMES = new Set([
-    'مشتری',
-    'نقدی',
-    'متفرقه',
-    'عمومی',
-    'مشتری حضوری',
-    'مشتری عمومی',
-    'مشتری متفرقه',
-    'مشتری نقدی',
-    'مشتری حضوری / بدون طرف حساب',
-  ]);
-  const isSpecificPartyName = (name: string): boolean => {
-    const n = normalizeSepidarSearchText(name);
-    if (!n || n.length < 2) return false;
-    if (name.startsWith('طرف‌حساب #') || name.startsWith('طرف حساب #')) return false;
-    return !GENERIC_WALKIN_NAMES.has(n);
-  };
+  const resolutionCtx = buildSepidarPartyResolutionContext(partyRes.rows, docLinkRes.rows);
 
   const accountsMap = new Map<string, SepidarAccountReviewRow>();
-  const specificNameToPartyId = new Map<string, string>();
-  const ambiguousPartyNames = new Set<string>();
-
-  for (const row of partyRes.rows) {
-    const sid = String(row.source_id || '').trim();
-    if (!sid) continue;
-    const info = extractPartyMasterInfo(sid, row.payload_json);
+  for (const [sid, info] of resolutionCtx.partyInfoById.entries()) {
     const key = `id:${sid}`;
     accountsMap.set(key, {
       key,
@@ -8312,51 +8423,24 @@ export async function getSepidarAccountReview(params: {
       lastDocDate: null,
       lastJalaliDate: null,
     });
+  }
 
-    if (isSpecificPartyName(info.name)) {
-      const normName = normalizeSepidarSearchText(info.name);
-      if (specificNameToPartyId.has(normName) && specificNameToPartyId.get(normName) !== sid) {
-        ambiguousPartyNames.add(normName);
-      } else {
-        specificNameToPartyId.set(normName, sid);
-      }
+  // Pass 1: enrich receiptToParty for receipts resolved via Settlements / DLRef / Name so payments referencing TransmitReceiptRef resolve cleanly
+  for (const row of docsRes.rows) {
+    if (String(row.entity_type || '') !== 'receipt') continue;
+    const sid = normalizeSepidarRefId(row.source_id);
+    if (!sid || resolutionCtx.receiptToParty.has(sid)) continue;
+    const p = row.payload_json && typeof row.payload_json === 'object' ? row.payload_json : {};
+    const resolved = resolveSepidarDocumentPartyRef('receipt', p, resolutionCtx);
+    if (resolved) {
+      resolutionCtx.receiptToParty.set(sid, resolved);
     }
   }
-  for (const amb of ambiguousPartyNames) {
-    specificNameToPartyId.delete(amb);
-  }
 
-  const saleInvToParty = new Map<string, string>();
-  const purchaseInvToParty = new Map<string, string>();
-  for (const r of invPartyMapRes.rows) {
-    const sid = String(r.source_id || '').trim();
-    const pref = String(r.party_ref || '').trim();
-    if (!sid || !pref) continue;
-    if (r.entity_type === 'sale_invoice') saleInvToParty.set(sid, pref);
-    else if (r.entity_type === 'purchase_invoice') purchaseInvToParty.set(sid, pref);
-  }
-
-  const resolveSettlementPartyRef = (entityType: 'receipt' | 'payment', payload: any): string | null => {
-    const settlements = Array.isArray(payload?.Settlements) ? payload.Settlements : [];
-    const lookup = entityType === 'receipt' ? saleInvToParty : purchaseInvToParty;
-    const primaryKey = entityType === 'receipt' ? 'SaleInvoiceRef' : 'PurchaseInvoiceRef';
-    for (const s of settlements) {
-      if (!s || typeof s !== 'object') continue;
-      const directRef = String(s[primaryKey] ?? '').trim();
-      if (directRef && lookup.has(directRef)) return lookup.get(directRef)!;
-      const voucherRef = String(s.VoucherRef ?? '').trim();
-      if (voucherRef && lookup.has(voucherRef)) return lookup.get(voucherRef)!;
-      const items = Array.isArray(s.Items) ? s.Items : [];
-      for (const si of items) {
-        if (!si || typeof si !== 'object') continue;
-        const iDirect = String(si[primaryKey] ?? '').trim();
-        if (iDirect && lookup.has(iDirect)) return lookup.get(iDirect)!;
-        const iVoucher = String(si.VoucherRef ?? '').trim();
-        if (iVoucher && lookup.has(iVoucher)) return lookup.get(iVoucher)!;
-      }
-    }
-    return null;
-  };
+  let unassignedReceiptsCount = 0;
+  let unassignedReceiptsRial = 0;
+  let unassignedPaymentsCount = 0;
+  let unassignedPaymentsRial = 0;
 
   for (const row of docsRes.rows) {
     const entityType = String(row.entity_type || '');
@@ -8370,22 +8454,46 @@ export async function getSepidarAccountReview(params: {
     }
 
     const p = row.payload_json && typeof row.payload_json === 'object' ? row.payload_json : {};
-    const rawPartyRef = p.PartyRef !== undefined && p.PartyRef !== null ? String(p.PartyRef).trim() : '';
     const rawRealName = String(p.PartyRealName || p.OtherPartyName || '').trim();
     const rawPhone = String(p.PartyPhone || '').trim() || null;
 
-    let resolvedPartyRef = rawPartyRef;
-    if (!resolvedPartyRef && (entityType === 'receipt' || entityType === 'payment')) {
-      const fromSettlement = resolveSettlementPartyRef(entityType, p);
-      if (fromSettlement) {
-        resolvedPartyRef = fromSettlement;
-      } else if (rawRealName && isSpecificPartyName(rawRealName)) {
-        const matchedMasterId = specificNameToPartyId.get(normalizeSepidarSearchText(rawRealName));
-        if (matchedMasterId) resolvedPartyRef = matchedMasterId;
-      }
-    }
+    const resolvedPartyRef = resolveSepidarDocumentPartyRef(entityType, p, resolutionCtx);
 
-    if (!resolvedPartyRef && !rawRealName) continue;
+    const stateGroup: SepidarStatusCodeGroup =
+      entityType === 'sale_invoice'
+        ? 'sale_state'
+        : entityType === 'purchase_invoice'
+        ? 'purchase_state'
+        : entityType === 'receipt'
+        ? 'receipt_state'
+        : 'payment_state';
+    const rawState =
+      row.raw_state_code !== undefined && row.raw_state_code !== null ? String(row.raw_state_code) : null;
+    const mappedMeaning: SepidarMappedStatusMeaning =
+      (rawState !== null ? statusMap.get(`${stateGroup}:${rawState}`) : undefined) || 'confirmed';
+
+    const isCancelled = mappedMeaning === 'cancelled' || mappedMeaning === 'ignored';
+    const isReturn = Boolean(row.is_return || p.IsReturn || mappedMeaning === 'returned');
+
+    const { amount } = computeSepidarStatementDocAmount(
+      entityType,
+      p,
+      row.net_amount_rial,
+      row.total_amount_rial
+    );
+
+    if (!resolvedPartyRef && !rawRealName) {
+      if (!isCancelled) {
+        if (entityType === 'receipt') {
+          unassignedReceiptsCount++;
+          unassignedReceiptsRial += amount;
+        } else if (entityType === 'payment') {
+          unassignedPaymentsCount++;
+          unassignedPaymentsRial += amount;
+        }
+      }
+      continue;
+    }
 
     const key = resolvedPartyRef
       ? `id:${resolvedPartyRef}`
@@ -8419,57 +8527,9 @@ export async function getSepidarAccountReview(params: {
       acc.phone = rawPhone;
     }
 
-    const stateGroup: SepidarStatusCodeGroup =
-      entityType === 'sale_invoice'
-        ? 'sale_state'
-        : entityType === 'purchase_invoice'
-        ? 'purchase_state'
-        : entityType === 'receipt'
-        ? 'receipt_state'
-        : 'payment_state';
-    const rawState =
-      row.raw_state_code !== undefined && row.raw_state_code !== null ? String(row.raw_state_code) : null;
-    const mappedMeaning: SepidarMappedStatusMeaning =
-      (rawState !== null ? statusMap.get(`${stateGroup}:${rawState}`) : undefined) || 'confirmed';
-
-    const isCancelled = mappedMeaning === 'cancelled' || mappedMeaning === 'ignored';
-    const isReturn = Boolean(row.is_return || p.IsReturn || mappedMeaning === 'returned');
-
     if (isCancelled) {
       acc.cancelledCount++;
       continue;
-    }
-
-    let amount = 0;
-    if (entityType === 'sale_invoice' || entityType === 'purchase_invoice') {
-      const invCandidates = [p.TotalNetPrice, row.net_amount_rial, p.TotalPrice, row.total_amount_rial]
-        .map((v) => Math.abs(toRialInteger(v)))
-        .filter((v) => v > 0);
-      amount = invCandidates[0] || 0;
-    } else {
-      const treasuryBreakdown = extractReceiptChannelBreakdown(p);
-      const chequeItems: any[] = Array.isArray(p.ChequeItems) ? p.ChequeItems : [];
-      const draftItems: any[] = Array.isArray(p.DraftItems) ? p.DraftItems : [];
-      const chequeSum =
-        chequeItems.length > 0
-          ? chequeItems.reduce((sum, it) => sum + Math.abs(toRialInteger(it?.Amount)), 0)
-          : Math.abs(toRialInteger(p.ChequeAmount));
-      const draftItemsSum =
-        draftItems.length > 0 && toRialInteger(p.DraftAmount) === 0
-          ? draftItems.reduce((sum, it) => sum + Math.abs(toRialInteger(it?.Amount)), 0)
-          : 0;
-      const partsSum =
-        treasuryBreakdown.cashRial +
-        treasuryBreakdown.posCardRial +
-        treasuryBreakdown.bankTransferRial +
-        treasuryBreakdown.otherIdentifiedRial +
-        chequeSum +
-        draftItemsSum;
-      const headerCandidates = [p.Total, p.Amount, row.net_amount_rial, row.total_amount_rial]
-        .map((v) => Math.abs(toRialInteger(v)))
-        .filter((v) => v > 0);
-      const headerAmt = headerCandidates[0] || 0;
-      amount = Math.max(headerAmt, partsSum);
     }
 
     if (entityType === 'sale_invoice') {
@@ -8576,6 +8636,10 @@ export async function getSepidarAccountReview(params: {
       totalDebitBalancesSumRial,
       totalCreditBalancesSumRial,
       totalDocsCount,
+      unassignedReceiptsCount,
+      unassignedReceiptsRial,
+      unassignedPaymentsCount,
+      unassignedPaymentsRial,
     },
     rows,
   };

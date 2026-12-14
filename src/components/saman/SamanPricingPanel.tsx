@@ -17,7 +17,9 @@ import {
   Save,
   Search,
   SlidersHorizontal,
+  Sparkles,
   TrendingUp,
+  Unlink,
 } from 'lucide-react';
 import type { AppDatabase } from '../../types';
 import { ErpButton, KpiStrip, UnifiedModal } from '../ui/UnifiedErpUi';
@@ -27,6 +29,7 @@ import { SamanPriceTrendPanel } from '../SamanPriceTrendPanel';
 import { toPersianDigits } from '../../utils/persianUtils';
 import {
   approveSamanLedgerPricesApi,
+  deleteSamanEntityMappingApi,
   fetchSamanLedgerPriceWorkspace,
   fetchSamanPriceHistory,
   rematchSamanLedgerMappingsApi,
@@ -69,11 +72,14 @@ export const SamanPricingPanel: React.FC<SamanPricingPanelProps> = ({
   const [history, setHistory] = useState<SamanPriceHistoryRecord[]>([]);
 
   // Matching state
-  const [matchFilter, setMatchFilter] = useState<'all' | 'unmatched' | 'matched'>('unmatched');
+  const [matchFilter, setMatchFilter] = useState<'all' | 'unmatched' | 'matched' | 'mismatched' | 'suggested'>('unmatched');
   const [matchSearch, setMatchSearch] = useState('');
   const [draftSelection, setDraftSelection] = useState<Record<string, string>>({});
   const [savingCandidateKey, setSavingCandidateKey] = useState<string | null>(null);
+  const [unlinkingCandidateKey, setUnlinkingCandidateKey] = useState<string | null>(null);
   const [rematching, setRematching] = useState(false);
+  const [rematchModalOpen, setRematchModalOpen] = useState(false);
+  const [purgeMismatchedOnRematch, setPurgeMismatchedOnRematch] = useState(true);
 
   // Proposals state
   const [showAlreadyApproved, setShowAlreadyApproved] = useState(false);
@@ -97,27 +103,33 @@ export const SamanPricingPanel: React.FC<SamanPricingPanelProps> = ({
 
   const erpItemOptions = useMemo<SearchableSelectOption[]>(
     () =>
-      periodItems.map((it) => ({
-        value: `item:${it.id}`,
-        label: it.name,
-        subLabel: `ماده اولیه · کد حسابداری: ${toPersianDigits(it.accountId || '—')} · کد: ${toPersianDigits(it.code || '—')}`,
-        searchText: `${it.name} ${it.accountId || ''} ${it.code || ''}`,
-      })),
+      periodItems.map((it) => {
+        const samanCode = it.samanAccountingCode || it.accountId || '—';
+        return {
+          value: `item:${it.id}`,
+          label: it.name,
+          subLabel: `کالا · کد حسابداری سامان/معین: ${toPersianDigits(samanCode)} · کد داخلی: ${toPersianDigits(it.code || '—')}`,
+          searchText: `${it.name} ${it.samanAccountingCode || ''} ${it.accountId || ''} ${it.code || ''}`,
+        };
+      }),
     [periodItems]
   );
 
   const erpProductAndItemOptions = useMemo<SearchableSelectOption[]>(
     () => [
-      ...periodItems.map((it) => ({
-        value: `item:${it.id}`,
-        label: `${it.name} (کالا/ماده ERP)`,
-        subLabel: `کد حسابداری: ${toPersianDigits(it.accountId || '—')} · کد: ${toPersianDigits(it.code || '—')}`,
-        searchText: `${it.name} ${it.accountId || ''} ${it.code || ''}`,
-      })),
+      ...periodItems.map((it) => {
+        const samanCode = it.samanAccountingCode || it.accountId || '—';
+        return {
+          value: `item:${it.id}`,
+          label: `${it.name} (شناسنامه کالا)`,
+          subLabel: `کد حسابداری سامان/معین: ${toPersianDigits(samanCode)} · کد داخلی: ${toPersianDigits(it.code || '—')}`,
+          searchText: `${it.name} ${it.samanAccountingCode || ''} ${it.accountId || ''} ${it.code || ''}`,
+        };
+      }),
       ...periodProducts.map((pr) => ({
         value: `product:${pr.id}`,
         label: `${pr.name} (محصول فروش)`,
-        subLabel: `کد حسابداری: ${toPersianDigits(pr.accountId || '—')}`,
+        subLabel: `کد صندوق سپیدار: ${toPersianDigits(pr.accountId || '—')}`,
         searchText: `${pr.name} ${pr.accountId || ''} ${pr.code || ''}`,
       })),
     ],
@@ -166,22 +178,31 @@ export const SamanPricingPanel: React.FC<SamanPricingPanelProps> = ({
     void loadData();
   }, [loadData]);
 
-  const handleRematch = async () => {
+  const handleExecuteRematch = async () => {
     setRematching(true);
     try {
       const res = await rematchSamanLedgerMappingsApi(
-        { periodId: activePeriodId, includeAllPeriods },
+        {
+          periodId: activePeriodId,
+          includeAllPeriods,
+          purgeMismatched: purgeMismatchedOnRematch,
+        },
         activeBranchId
       );
-      feedback.success(
-        `تطبیق مجدد انجام شد: ${toPersianDigits(String(res.matchedCandidates))} از ${toPersianDigits(
-          String(res.totalCandidates)
-        )} کالا تطبیق یافت${
-          res.newlyPersistedCount > 0
-            ? ` (${toPersianDigits(String(res.newlyPersistedCount))} تطبیق جدید ثبت شد)`
-            : ''
-        }.`
-      );
+      setRematchModalOpen(false);
+      const parts: string[] = [
+        `${toPersianDigits(String(res.matchedCandidates))} از ${toPersianDigits(String(res.totalCandidates))} کالا تطبیق یافت`,
+      ];
+      if ((res.purgedCount || 0) > 0) {
+        parts.push(`${toPersianDigits(String(res.purgedCount))} نگاشت مغایر/قدیمی پاکسازی شد`);
+      }
+      if (res.newlyPersistedCount > 0) {
+        parts.push(`${toPersianDigits(String(res.newlyPersistedCount))} تطبیق جدید ثبت شد`);
+      }
+      if ((res.suggestedCandidates || 0) > 0) {
+        parts.push(`${toPersianDigits(String(res.suggestedCandidates))} پیشنهاد نام آماده تأیید دستی`);
+      }
+      feedback.success(`تطبیق مجدد انجام شد: ${parts.join(' · ')}.`);
       await loadData();
     } catch (err: any) {
       feedback.error(err?.message || 'خطا در اجرای تطبیق مجدد کالاها.');
@@ -190,9 +211,12 @@ export const SamanPricingPanel: React.FC<SamanPricingPanelProps> = ({
     }
   };
 
-  const handleSaveCandidateMapping = async (cand: SamanLedgerMatchCandidate) => {
+  const handleSaveCandidateMapping = async (
+    cand: SamanLedgerMatchCandidate,
+    overrideTarget?: { type: 'item' | 'product'; id: string }
+  ) => {
     const key = `${cand.samanKind}:${cand.samanTafsiliId}`;
-    const rawVal = draftSelection[key];
+    const rawVal = overrideTarget ? `${overrideTarget.type}:${overrideTarget.id}` : draftSelection[key];
     if (!rawVal) {
       feedback.warning('ابتدا کالای معادل در ERP را انتخاب کنید.');
       return;
@@ -209,6 +233,10 @@ export const SamanPricingPanel: React.FC<SamanPricingPanelProps> = ({
 
     setSavingCandidateKey(key);
     try {
+      const targetAccountCode =
+        targetType === 'item'
+          ? (targetObj as any).samanAccountingCode || targetObj.accountId || ''
+          : targetObj.accountId || '';
       await saveSamanEntityMappingApi(
         {
           samanKind: cand.samanKind === 'finished_product' ? 'purchased_product' : 'raw_material',
@@ -218,11 +246,11 @@ export const SamanPricingPanel: React.FC<SamanPricingPanelProps> = ({
           erpTargetType: targetType,
           erpTargetId: targetId,
           erpTargetName: targetObj.name,
-          erpAccountCode: targetObj.accountId || targetObj.code || '',
+          erpAccountCode: targetAccountCode,
         },
         activeBranchId
       );
-      feedback.success(`تطبیق «${cand.samanTafsiliName}» با «${targetObj.name}» با موفقیت ذخیره شد.`);
+      feedback.success(`تطبیق دستی «${cand.samanTafsiliName}» با «${targetObj.name}» با موفقیت ذخیره شد.`);
       await loadData();
     } catch (err: any) {
       feedback.error(err?.message || 'خطا در ذخیره تطبیق کالا.');
@@ -231,16 +259,46 @@ export const SamanPricingPanel: React.FC<SamanPricingPanelProps> = ({
     }
   };
 
+  const handleUnlinkCandidateMapping = async (cand: SamanLedgerMatchCandidate) => {
+    const key = `${cand.samanKind}:${cand.samanTafsiliId}`;
+    setUnlinkingCandidateKey(key);
+    try {
+      await deleteSamanEntityMappingApi(
+        {
+          mappingId: cand.mappingId,
+          samanKind: cand.samanKind === 'finished_product' ? 'purchased_product' : 'raw_material',
+          samanTafsiliId: cand.samanTafsiliId,
+        },
+        activeBranchId
+      );
+      setDraftSelection((prev) => {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+      feedback.success(`تطبیق ذخیره‌شده «${cand.samanTafsiliName}» حذف شد.`);
+      await loadData();
+    } catch (err: any) {
+      feedback.error(err?.message || 'خطا در حذف تطبیق کالا.');
+    } finally {
+      setUnlinkingCandidateKey(null);
+    }
+  };
+
   const filteredCandidates = useMemo(() => {
     const q = matchSearch.trim().toLowerCase();
     return (workspace?.candidates || []).filter((c) => {
       if (matchFilter === 'unmatched' && c.mappedErpId) return false;
       if (matchFilter === 'matched' && !c.mappedErpId) return false;
+      if (matchFilter === 'mismatched' && !(c.mappedErpId && c.codeMismatch)) return false;
+      if (matchFilter === 'suggested' && !(!c.mappedErpId && c.suggestedErpId)) return false;
       if (!q) return true;
       return (
         c.samanTafsiliName.toLowerCase().includes(q) ||
         c.samanTafsiliCode.toLowerCase().includes(q) ||
-        (c.mappedErpName || '').toLowerCase().includes(q)
+        (c.mappedErpName || '').toLowerCase().includes(q) ||
+        (c.mappedErpCode || '').toLowerCase().includes(q) ||
+        (c.suggestedErpName || '').toLowerCase().includes(q)
       );
     });
   }, [workspace, matchFilter, matchSearch]);
@@ -454,7 +512,7 @@ export const SamanPricingPanel: React.FC<SamanPricingPanelProps> = ({
           <ErpButton
             variant="primary"
             size="sm"
-            onClick={() => void handleRematch()}
+            onClick={() => setRematchModalOpen(true)}
             disabled={rematching || loading}
           >
             <Link2 className={`w-3.5 h-3.5 ${rematching ? 'animate-spin' : ''}`} />
@@ -489,13 +547,30 @@ export const SamanPricingPanel: React.FC<SamanPricingPanelProps> = ({
       {/* ==================== SUB-VIEW 1: MATCHING ==================== */}
       {subView === 'matching' && !workspace?.needsMappingSetup && (
         <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 space-y-3">
+          {(summary?.mismatchedCandidates || 0) > 0 && (
+            <div className="rounded-xl border border-amber-300/80 dark:border-amber-700/60 bg-amber-50/80 dark:bg-amber-950/30 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2 text-amber-800 dark:text-amber-200 font-bold">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                <span>
+                  {toPersianDigits(String(summary?.mismatchedCandidates || 0))} کالای تطبیق‌شده دارای{' '}
+                  <strong>مغایرت کد حسابداری</strong> (تفاوت کد سامان با کد حسابداری کالای ERP) است. با زدن «تطبیق مجدد» می‌توانید موارد مغایر قبلی را پاکسازی و بازتطبیق کنید.
+                </span>
+              </div>
+              <ErpButton variant="secondary" size="sm" onClick={() => setMatchFilter('mismatched')}>
+                نمایش مغایرت‌ها
+              </ErpButton>
+            </div>
+          )}
+
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
               {(
                 [
-                  { id: 'unmatched', label: 'تطبیق‌نشده' },
-                  { id: 'matched', label: 'تطبیق‌شده' },
-                  { id: 'all', label: 'همه' },
+                  { id: 'unmatched', label: `تطبیق‌نشده (${toPersianDigits(String(summary?.unmatchedCandidates ?? 0))})` },
+                  { id: 'suggested', label: `پیشنهاد نام (${toPersianDigits(String(summary?.suggestedCandidates ?? 0))})` },
+                  { id: 'mismatched', label: `مغایرت کد (${toPersianDigits(String(summary?.mismatchedCandidates ?? 0))})` },
+                  { id: 'matched', label: `تطبیق‌شده (${toPersianDigits(String(summary?.matchedCandidates ?? 0))})` },
+                  { id: 'all', label: `همه (${toPersianDigits(String(summary?.totalCandidates ?? 0))})` },
                 ] as const
               ).map((f) => (
                 <button
@@ -504,7 +579,9 @@ export const SamanPricingPanel: React.FC<SamanPricingPanelProps> = ({
                   onClick={() => setMatchFilter(f.id)}
                   className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold border cursor-pointer ${
                     matchFilter === f.id
-                      ? 'bg-slate-900 dark:bg-emerald-500/20 text-white dark:text-emerald-200 border-slate-900 dark:border-emerald-500/40'
+                      ? f.id === 'mismatched'
+                        ? 'bg-amber-600 text-white border-amber-600'
+                        : 'bg-slate-900 dark:bg-emerald-500/20 text-white dark:text-emerald-200 border-slate-900 dark:border-emerald-500/40'
                       : 'bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
                   }`}
                 >
@@ -519,14 +596,14 @@ export const SamanPricingPanel: React.FC<SamanPricingPanelProps> = ({
                   type="text"
                   value={matchSearch}
                   onChange={(e) => setMatchSearch(e.target.value)}
-                  placeholder="جستجو در نام یا کد کالا..."
+                  placeholder="جستجو در نام یا کد حسابداری..."
                   className="w-full pr-9 pl-3 py-1.5 text-xs rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
                 />
               </div>
               <ErpButton
                 variant="primary"
                 size="sm"
-                onClick={() => void handleRematch()}
+                onClick={() => setRematchModalOpen(true)}
                 disabled={rematching || loading}
               >
                 <Link2 className={`w-3.5 h-3.5 ${rematching ? 'animate-spin' : ''}`} />
@@ -539,11 +616,11 @@ export const SamanPricingPanel: React.FC<SamanPricingPanelProps> = ({
             <table className="w-full text-xs">
               <thead className="bg-slate-50 dark:bg-slate-800/70 text-slate-600 dark:text-slate-300 border-b border-slate-200 dark:border-slate-800">
                 <tr>
-                  <th className="py-2.5 px-3 text-right font-black">کالای سامان (تفصیلی)</th>
-                  <th className="py-2.5 px-3 text-right font-black">نوع</th>
+                  <th className="py-2.5 px-3 text-right font-black">کالای سامان (کد حسابداری سامان)</th>
+                  <th className="py-2.5 px-3 text-right font-black">وضعیت و کد ERP</th>
                   <th className="py-2.5 px-3 text-center font-black">گردش / آخرین فی</th>
-                  <th className="py-2.5 px-3 text-right font-black min-w-[280px]">معادل در شناسنامه کالای ERP</th>
-                  <th className="py-2.5 px-3 text-center font-black">ثبت</th>
+                  <th className="py-2.5 px-3 text-right font-black min-w-[290px]">معادل در شناسنامه کالای ERP</th>
+                  <th className="py-2.5 px-3 text-center font-black">عملیات</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -558,20 +635,94 @@ export const SamanPricingPanel: React.FC<SamanPricingPanelProps> = ({
                     const key = `${cand.samanKind}:${cand.samanTafsiliId}`;
                     const options =
                       cand.samanKind === 'finished_product' ? erpProductAndItemOptions : erpItemOptions;
+                    const erpCodeDisplay =
+                      cand.mappedErpSamanCode || cand.mappedErpAccountId || cand.mappedErpCode || null;
+
+                    const sourceBadge = (() => {
+                      if (!cand.mappedErpId) {
+                        return cand.suggestedErpId ? (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border border-indigo-500/30">
+                            <Sparkles className="w-3 h-3" />
+                            پیشنهاد نام (تأییدنشده)
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-bold bg-slate-100 dark:bg-slate-800 text-slate-500 border border-slate-200 dark:border-slate-700">
+                            تطبیق‌نشده
+                          </span>
+                        );
+                      }
+                      if (cand.codeMismatch) {
+                        return (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/40">
+                            <AlertTriangle className="w-3 h-3" />
+                            {cand.matchSource === 'manual_mapping' ? 'مغایرت کد / استثنای دستی' : 'مغایرت کد حسابداری'}
+                          </span>
+                        );
+                      }
+                      if (cand.matchSource === 'external_account_mapping') {
+                        return (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border border-indigo-500/30">
+                            <CheckCircle2 className="w-3 h-3" />
+                            نگاشت کدینگ سامان به ERP
+                          </span>
+                        );
+                      }
+                      if (cand.matchSource === 'manual_mapping') {
+                        return (
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-sky-500/15 text-sky-700 dark:text-sky-300 border border-sky-500/30">
+                            <CheckCircle2 className="w-3 h-3" />
+                            تأیید دستی (هم‌کد)
+                          </span>
+                        );
+                      }
+                      return (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30">
+                          <CheckCircle2 className="w-3 h-3" />
+                          {cand.matchSource === 'auto_saman_code'
+                            ? 'تطبیق دقیق کد سامان'
+                            : 'هم‌کد با معین کالا'}
+                        </span>
+                      );
+                    })();
+
                     return (
-                      <tr key={key} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                      <tr
+                        key={key}
+                        className={`hover:bg-slate-50/70 dark:hover:bg-slate-800/40 ${
+                          cand.codeMismatch ? 'bg-amber-50/40 dark:bg-amber-950/15' : ''
+                        }`}
+                      >
                         <td className="py-2.5 px-3">
                           <div className="font-bold text-slate-900 dark:text-slate-100">
                             {cand.samanTafsiliName}
                           </div>
-                          <div className="text-[10px] font-mono text-slate-500">
-                            کد: {toPersianDigits(cand.samanTafsiliCode)} · کل {toPersianDigits(cand.kolCode || '—')}
+                          <div className="flex flex-wrap items-center gap-1.5 mt-0.5 text-[10px] font-mono text-slate-500">
+                            <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-bold">
+                              کد سامان: {toPersianDigits(cand.samanTafsiliCode)}
+                            </span>
+                            <span>کل {toPersianDigits(cand.kolCode || '—')}</span>
+                            <span className="text-slate-400">·</span>
+                            <span>{cand.samanKind === 'finished_product' ? 'محصول نهایی' : 'ماده اولیه'}</span>
                           </div>
                         </td>
                         <td className="py-2.5 px-3 whitespace-nowrap">
-                          <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
-                            {cand.samanKind === 'finished_product' ? 'محصول نهایی' : 'ماده اولیه'}
-                          </span>
+                          <div className="space-y-1">
+                            <div>{sourceBadge}</div>
+                            {cand.mappedErpId && (
+                              <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
+                                {cand.mappedErpType === 'product' ? 'کد سپیدار محصول: ' : 'کد معین/سامان کالا: '}
+                                <span
+                                  className={
+                                    cand.codeMismatch
+                                      ? 'font-black text-amber-700 dark:text-amber-300'
+                                      : 'font-bold text-slate-700 dark:text-slate-200'
+                                  }
+                                >
+                                  {toPersianDigits(erpCodeDisplay || 'ندارد')}
+                                </span>
+                              </div>
+                            )}
+                          </div>
                         </td>
                         <td className="py-2.5 px-3 text-center font-mono tabular-nums whitespace-nowrap">
                           <div className="font-bold text-slate-800 dark:text-slate-200">
@@ -581,24 +732,63 @@ export const SamanPricingPanel: React.FC<SamanPricingPanelProps> = ({
                             {toPersianDigits(String(cand.rowCount))} ردیف · {cand.lastDateJalali ? toPersianDigits(cand.lastDateJalali) : '—'}
                           </div>
                         </td>
-                        <td className="py-2.5 px-3">
+                        <td className="py-2.5 px-3 space-y-1.5">
                           <SearchableSelect
                             options={options}
                             value={draftSelection[key] || ''}
                             onChange={(val) => setDraftSelection((prev) => ({ ...prev, [key]: val }))}
                             placeholder="انتخاب کالای معادل در ERP..."
                           />
+                          {!cand.mappedErpId && cand.suggestedErpId && cand.suggestedErpType && (
+                            <div className="rounded-lg border border-indigo-200 dark:border-indigo-800/70 bg-indigo-50/70 dark:bg-indigo-950/30 px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                              <div className="text-indigo-800 dark:text-indigo-200">
+                                <span className="font-bold">پیشنهاد: {cand.suggestedErpName}</span>
+                                <span className="text-[10px] text-indigo-600 dark:text-indigo-300 block">
+                                  {cand.suggestedReason}
+                                  {cand.suggestedErpCode
+                                    ? ` · کد کالا: ${toPersianDigits(cand.suggestedErpCode)}`
+                                    : ''}
+                                </span>
+                              </div>
+                              <ErpButton
+                                variant="primary"
+                                size="sm"
+                                disabled={savingCandidateKey === key}
+                                onClick={() =>
+                                  void handleSaveCandidateMapping(cand, {
+                                    type: cand.suggestedErpType!,
+                                    id: cand.suggestedErpId!,
+                                  })
+                                }
+                              >
+                                تأیید پیشنهاد
+                              </ErpButton>
+                            </div>
+                          )}
                         </td>
-                        <td className="py-2.5 px-3 text-center">
-                          <ErpButton
-                            variant={cand.mappedErpId ? 'secondary' : 'primary'}
-                            size="sm"
-                            icon={<Save className="w-3 h-3" />}
-                            disabled={!draftSelection[key] || savingCandidateKey === key}
-                            onClick={() => void handleSaveCandidateMapping(cand)}
-                          >
-                            {cand.mappedErpId ? 'بروزرسانی' : 'ذخیره'}
-                          </ErpButton>
+                        <td className="py-2.5 px-3 text-center whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1">
+                            <ErpButton
+                              variant={cand.mappedErpId ? 'secondary' : 'primary'}
+                              size="sm"
+                              icon={<Save className="w-3 h-3" />}
+                              disabled={!draftSelection[key] || savingCandidateKey === key}
+                              onClick={() => void handleSaveCandidateMapping(cand)}
+                            >
+                              {cand.mappedErpId ? 'بروزرسانی' : 'ذخیره'}
+                            </ErpButton>
+                            {cand.mappingId && (
+                              <ErpButton
+                                variant="secondary"
+                                size="sm"
+                                title="حذف نگاشت ذخیره‌شده"
+                                disabled={unlinkingCandidateKey === key}
+                                onClick={() => void handleUnlinkCandidateMapping(cand)}
+                              >
+                                <Unlink className="w-3 h-3 text-rose-500" />
+                              </ErpButton>
+                            )}
+                          </div>
                         </td>
                       </tr>
                     );
@@ -875,6 +1065,44 @@ export const SamanPricingPanel: React.FC<SamanPricingPanelProps> = ({
               </div>
             ))}
           </div>
+        </div>
+      </UnifiedModal>
+
+      {/* Confirm Rematch Modal */}
+      <UnifiedModal
+        open={rematchModalOpen}
+        onClose={() => !rematching && setRematchModalOpen(false)}
+        title="تطبیق مجدد کالاهای سامان با شناسنامه کالای ERP"
+        subtitle="بر اساس کد حسابداری سامان و نگاشت کدینگ تأییدشده"
+        icon={<Link2 className="w-5 h-5" />}
+        onSave={() => void handleExecuteRematch()}
+        saveLabel={rematching ? 'در حال اجرا...' : 'اجرای تطبیق مجدد'}
+        saveDisabled={rematching}
+      >
+        <div className="space-y-3 text-xs text-slate-600 dark:text-slate-300 leading-6">
+          <p>
+            در تطبیق مجدد، کالاهای خریداری‌شده در سامان <strong>صرفاً با کد حسابداری سامان (کد معین کالا در ERP)</strong> و جدول{' '}
+            <strong>نگاشت کدینگ سامان به ERP</strong> تطبیق داده می‌شوند (کد داخلی کالا، کد صندوق سپیدار محصولات و تشابه نام خودکار دخالت داده نمی‌شوند).
+          </p>
+          <label className="flex items-start gap-2.5 p-3 rounded-xl border border-amber-300/70 dark:border-amber-700/60 bg-amber-50/70 dark:bg-amber-950/25 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={purgeMismatchedOnRematch}
+              onChange={(e) => setPurgeMismatchedOnRematch(e.target.checked)}
+              className="mt-1 h-4 w-4 rounded cursor-pointer"
+            />
+            <div>
+              <div className="font-black text-amber-900 dark:text-amber-200">
+                پاکسازی نگاشت‌های قبلیِ دارای مغایرت کد و بازتطبیق مجدد
+                {(summary?.mismatchedCandidates || 0) > 0
+                  ? ` (${toPersianDigits(String(summary?.mismatchedCandidates || 0))} مورد مغایر)`
+                  : ''}
+              </div>
+              <div className="text-[11px] text-amber-700 dark:text-amber-300 mt-0.5">
+                نگاشت‌های اشتباه قدیمی که کد حسابداری متفاوتی داشته‌اند حذف و مجدداً بررسی می‌شوند؛ اما استثناهای دستی که از این پس به‌صورت صریح ذخیره کنید حفظ خواهند شد.
+              </div>
+            </div>
+          </label>
         </div>
       </UnifiedModal>
     </div>

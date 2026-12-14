@@ -4412,11 +4412,11 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId, active
                 </div>
 
                 <div className="lg:col-span-2">
-                  <label htmlFor="p-ledger" className="block text-[11px] font-bold text-slate-300 mb-1.5">کد حسابداری معین</label>
+                  <label htmlFor="p-ledger" className="block text-[11px] font-bold text-slate-300 mb-1.5">کد حسابداری معین (کد صندوق سپیدار)</label>
                   <input
                     id="p-ledger"
                     type="text"
-                    placeholder="مثال: 140101"
+                    placeholder="کد صندوق سپیدار (مثال: 140101)"
                     className="w-full px-3.5 py-2.5 bg-slate-950 border border-slate-800 rounded-xl text-slate-100 text-xs font-mono focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:border-rose-500"
                     value={editingProduct ? editingProduct.accountId : newProduct.accountId}
                     onChange={(e) => editingProduct ? setEditingProduct({...editingProduct, accountId: e.target.value}) : setNewProduct({...newProduct, accountId: e.target.value})}
