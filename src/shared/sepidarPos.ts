@@ -60,6 +60,7 @@ export type SepidarStatusCodeGroup =
   | 'receipt_type'
   | 'payment_state'
   | 'payment_type'
+  | 'offsetting_state'
   | 'voucher_type';
 
 export type SepidarMappedStatusMeaning =
@@ -133,6 +134,7 @@ export const SEPIDAR_STATUS_GROUP_LABELS_FA: Record<SepidarStatusCodeGroup, stri
   receipt_type: 'نوع سند دریافت (Receipt.Type)',
   payment_state: 'وضعیت سند پرداخت (Payment.State)',
   payment_type: 'نوع سند پرداخت (Payment.Type)',
+  offsetting_state: 'وضعیت سند تهاتر (OffSetting.State)',
   voucher_type: 'نوع سند تسویه (PartySettlementItem.VoucherType)',
 };
 

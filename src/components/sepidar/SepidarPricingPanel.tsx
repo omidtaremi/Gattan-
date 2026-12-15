@@ -260,33 +260,34 @@ export const SepidarPricingPanel: React.FC<SepidarPricingPanelProps> = ({
     <div className="space-y-4">
       {/* KPI Strip */}
       <KpiStrip
+        className="lg:grid-cols-5"
         items={[
           {
             label: 'کل کالاهای سپیدار',
             value: (summary?.totalItems ?? 0).toLocaleString('fa-IR'),
-            sub: workspace?.activePeriodName ? `دوره فعال: ${workspace.activePeriodName}` : undefined,
+            sublabel: workspace?.activePeriodName ? `دوره فعال: ${workspace.activePeriodName}` : undefined,
           },
           {
             label: 'آماده به‌روزرسانی قیمت',
             value: (summary?.pendingPriceUpdateCount ?? 0).toLocaleString('fa-IR'),
-            tone: (summary?.pendingPriceUpdateCount ?? 0) > 0 ? 'amber' : 'emerald',
-            sub: 'دارای اختلاف قیمت با ERP',
+            tone: (summary?.pendingPriceUpdateCount ?? 0) > 0 ? 'warning' : 'success',
+            sublabel: 'دارای اختلاف قیمت با ERP',
           },
           {
             label: 'متصل به محصول ERP',
             value: ((summary?.confirmedLinkedCount ?? 0) + (summary?.suggestedLinkedCount ?? 0)).toLocaleString('fa-IR'),
-            tone: 'sky',
-            sub: `${(summary?.confirmedLinkedCount ?? 0).toLocaleString('fa-IR')} تأییدشده · ${(summary?.suggestedLinkedCount ?? 0).toLocaleString('fa-IR')} پیشنهادی`,
+            tone: 'info',
+            sublabel: `${(summary?.confirmedLinkedCount ?? 0).toLocaleString('fa-IR')} تأییدشده · ${(summary?.suggestedLinkedCount ?? 0).toLocaleString('fa-IR')} پیشنهادی`,
           },
           {
             label: 'هم‌قیمت با سپیدار',
             value: (summary?.samePriceCount ?? 0).toLocaleString('fa-IR'),
-            tone: 'emerald',
+            tone: 'success',
           },
           {
-            label: 'تطبیق‌نشده',
+            label: 'تطبیق‌نشده / نیازمند بررسی',
             value: (summary?.unmatchedCount ?? 0).toLocaleString('fa-IR'),
-            tone: (summary?.unmatchedCount ?? 0) > 0 ? 'rose' : 'default',
+            tone: (summary?.unmatchedCount ?? 0) > 0 ? 'danger' : 'default',
           },
         ]}
       />
@@ -371,18 +372,19 @@ export const SepidarPricingPanel: React.FC<SepidarPricingPanelProps> = ({
             <ErpButton
               variant="secondary"
               size="sm"
-              icon={RefreshCw}
-              loading={loading}
+              icon={<RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />}
+              disabled={loading}
               onClick={loadWorkspace}
             >
               بازخوانی
             </ErpButton>
             {subView === 'proposals' && (
               <ErpButton
-                variant="success"
+                variant="primary"
                 size="sm"
                 icon={CheckCircle2}
-                disabled={selectedProposals.length === 0}
+                disabled={selectedProposals.length === 0 || approving}
+                className="!bg-emerald-600 hover:!bg-emerald-500 active:!bg-emerald-700 !border-emerald-500/80 !shadow-emerald-600/20"
                 onClick={() => {
                   setApprovalNotes('');
                   setConfirmItems(selectedProposals);
@@ -594,8 +596,10 @@ export const SepidarPricingPanel: React.FC<SepidarPricingPanelProps> = ({
                         <td className="py-2.5 px-3 text-center whitespace-nowrap">
                           {item.canApprove ? (
                             <ErpButton
-                              variant="success"
+                              variant="primary"
                               size="sm"
+                              disabled={approving}
+                              className="!bg-emerald-600 hover:!bg-emerald-500 active:!bg-emerald-700 !border-emerald-500/80 !shadow-emerald-600/20"
                               onClick={() => {
                                 setApprovalNotes('');
                                 setConfirmItems([item]);
@@ -724,7 +728,7 @@ export const SepidarPricingPanel: React.FC<SepidarPricingPanelProps> = ({
           open={Boolean(confirmItems)}
           onClose={() => !approving && setConfirmItems(null)}
           title={`تأیید به‌روزرسانی قیمت فروش (${confirmItems.length.toLocaleString('fa-IR')} محصول)`}
-          size="lg"
+          maxWidth="3xl"
         >
           <div className="space-y-4">
             <div className="rounded-xl border border-amber-500/35 bg-amber-50/70 dark:bg-amber-950/30 p-3 text-xs text-amber-950 dark:text-amber-200 leading-relaxed">
@@ -786,12 +790,13 @@ export const SepidarPricingPanel: React.FC<SepidarPricingPanelProps> = ({
                 انصراف
               </ErpButton>
               <ErpButton
-                variant="success"
-                icon={CheckCircle2}
-                loading={approving}
+                variant="primary"
+                icon={approving ? <Loader2 className="w-4 h-4 animate-spin" /> : CheckCircle2}
+                disabled={approving}
+                className="!bg-emerald-600 hover:!bg-emerald-500 active:!bg-emerald-700 !border-emerald-500/80 !shadow-emerald-600/20"
                 onClick={handleConfirmApprove}
               >
-                تأیید و اعمال قیمت فروش
+                {approving ? 'در حال ثبت قیمت‌ها...' : 'تأیید و اعمال قیمت فروش'}
               </ErpButton>
             </div>
           </div>
@@ -804,9 +809,9 @@ export const SepidarPricingPanel: React.FC<SepidarPricingPanelProps> = ({
           open={Boolean(linkTarget)}
           onClose={() => !linking && setLinkTarget(null)}
           title={`اتصال کالای سپیدار به محصول نهایی ERP`}
-          size="md"
+          maxWidth="lg"
         >
-          <div className="space-y-4">
+          <div className="space-y-4 min-h-[240px]">
             <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-3 text-xs space-y-1">
               <div className="font-black text-slate-900 dark:text-white">{linkTarget.sourceItemTitle}</div>
               <div className="text-[11px] text-slate-500 font-mono">
@@ -823,6 +828,7 @@ export const SepidarPricingPanel: React.FC<SepidarPricingPanelProps> = ({
                 value={linkErpProductId}
                 onChange={setLinkErpProductId}
                 placeholder="جستجو و انتخاب محصول نهایی..."
+                usePortal
               />
             </div>
 
@@ -832,12 +838,11 @@ export const SepidarPricingPanel: React.FC<SepidarPricingPanelProps> = ({
               </ErpButton>
               <ErpButton
                 variant="primary"
-                icon={Link2}
-                loading={linking}
-                disabled={!linkErpProductId}
+                icon={linking ? <Loader2 className="w-4 h-4 animate-spin" /> : Link2}
+                disabled={!linkErpProductId || linking}
                 onClick={handleQuickLinkProduct}
               >
-                ثبت اتصال
+                {linking ? 'در حال ثبت اتصال...' : 'ثبت اتصال'}
               </ErpButton>
             </div>
           </div>

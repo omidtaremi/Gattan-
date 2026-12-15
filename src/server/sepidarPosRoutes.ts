@@ -107,6 +107,7 @@ const VALID_STATUS_GROUPS = new Set<SepidarStatusCodeGroup>([
   'receipt_type',
   'payment_state',
   'payment_type',
+  'offsetting_state',
   'voucher_type',
 ]);
 
@@ -972,6 +973,7 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
           mode,
           stagingIds,
           entityType,
+          dryRun: Boolean(body.dryRun),
           actor: req.authUser!,
           ipAddress: getClientIp(req),
         });

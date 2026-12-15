@@ -1823,6 +1823,8 @@ export async function ingestSepidarStagingBatch(params: {
         } else if (params.entityType === 'payment') {
           await registerObservedStatusCode(branchPool, branchId, 'payment_state', sanitized.rawStateCode);
           await registerObservedStatusCode(branchPool, branchId, 'payment_type', sanitized.rawTypeCode);
+        } else if (params.entityType === 'offsetting') {
+          await registerObservedStatusCode(branchPool, branchId, 'offsetting_state', sanitized.rawStateCode);
         }
 
         // Check existing staging row
@@ -2117,6 +2119,13 @@ async function loadErpMasterSnapshot(actor: PgUserPublic, branchId: string): Pro
   };
 }
 
+function filterRecordsByActivePeriod<T extends { periodId?: string }>(
+  records: T[],
+  activePeriodId: string
+): T[] {
+  return records.filter((x) => !x?.periodId || String(x.periodId) === activePeriodId);
+}
+
 function normalizeTitleForCompare(raw: unknown): string {
   return String(raw ?? '')
     .replace(/ي/g, 'ی')
@@ -2374,15 +2383,40 @@ function evaluateMasterStagingMatch(
 
   if (rec.entityType === 'party') {
     const codeNorm = normalizeCode(p.Code);
-    const fullName = [p.Name, p.LastName].filter(Boolean).join(' ').trim();
+    const rawPartyTitle = String(p.Title || '').trim();
+    const rawNameParts = [p.Name || p.FirstName, p.LastName]
+      .map((x) => String(x || '').trim())
+      .filter(Boolean)
+      .join(' ')
+      .trim();
+    const fullName = rawPartyTitle || rawNameParts;
     const isVendorOnly = Boolean(p.IsVendor) && !Boolean(p.IsCustomer);
     const targetKind = isVendorOnly ? 'supplier' : 'customer';
-    const targetList = isVendorOnly ? erp.suppliers : erp.customers;
+    const activeCustomers = filterRecordsByActivePeriod(erp.customers, erp.activePeriodId);
+    const activeSuppliers = filterRecordsByActivePeriod(erp.suppliers, erp.activePeriodId);
+    const targetList = isVendorOnly ? activeSuppliers : activeCustomers;
 
     if (rec.erpRecordId) {
-      const linked = targetList.find((x) => String(x.id) === rec.erpRecordId);
+      const preferredKind =
+        rec.erpEntityType === 'supplier' || rec.erpEntityType === 'customer'
+          ? rec.erpEntityType
+          : targetKind;
+      const primaryPool = preferredKind === 'supplier' ? activeSuppliers : activeCustomers;
+      const secondaryPool = preferredKind === 'supplier' ? activeCustomers : activeSuppliers;
+      const primaryHit = primaryPool.find((x) => String(x.id) === rec.erpRecordId);
+      const secondaryHit = !primaryHit
+        ? secondaryPool.find((x) => String(x.id) === rec.erpRecordId)
+        : undefined;
+      const linked = primaryHit || secondaryHit;
+      const resolvedKind = primaryHit
+        ? preferredKind
+        : secondaryHit
+        ? preferredKind === 'supplier'
+          ? 'customer'
+          : 'supplier'
+        : targetKind;
       if (linked) {
-        if (fullName && String(linked.name || '') !== fullName) {
+        if (fullName && normalizeText(linked.name) !== normalizeText(fullName)) {
           diffs.push({ field: 'Name', labelFa: 'نام طرف حساب', sourceValue: fullName, erpValue: String(linked.name || '') });
         }
         return {
@@ -2391,27 +2425,27 @@ function evaluateMasterStagingMatch(
           suggestedAction: diffs.length > 0 ? 'update_existing' : 'link_existing',
           suggestedErpId: String(linked.id),
           suggestedErpLabel: `${linked.name} (${linked.code || linked.id})`,
-          erpEntityType: targetKind,
+          erpEntityType: resolvedKind,
           diffSummary: diffs,
         };
       }
     }
 
-    // Match by counterparty code (customers/suppliers; exact first, then leading-zero-insensitive fallback)
+    // Match by counterparty code within active financial period (exact first, then leading-zero-insensitive fallback)
     const partyCodeNoZero = stripLeadingZerosCode(codeNorm);
     const exactByCode =
       codeNorm && !isVendorOnly
-        ? erp.customers.filter(
+        ? activeCustomers.filter(
             (c) => normalizeCode(c.code) === codeNorm || normalizeCode(c.accountingCode) === codeNorm
           )
         : codeNorm && isVendorOnly
-        ? erp.suppliers.filter(
+        ? activeSuppliers.filter(
             (s) => normalizeCode(s.code) === codeNorm || normalizeCode(s.accountingCode) === codeNorm
           )
         : [];
     const leadingZeroByCode =
       exactByCode.length === 0 && Boolean(partyCodeNoZero)
-        ? (!isVendorOnly ? erp.customers : erp.suppliers).filter((c) => {
+        ? targetList.filter((c) => {
             const c1 = normalizeCode(c.code);
             const c2 = normalizeCode(c.accountingCode);
             return (
@@ -2445,8 +2479,8 @@ function evaluateMasterStagingMatch(
       return {
         matchStatus: 'matched',
         matchReason: partyMatchedViaLeadingZero
-          ? 'تطبیق یکتا بر اساس کد طرف حساب (بدون حساسیت به صفر ابتدایی)'
-          : 'تطبیق یکتا بر اساس کد طرف حساب',
+          ? 'تطبیق یکتا بر اساس کد طرف حساب در دوره فعال (بدون حساسیت به صفر ابتدایی)'
+          : 'تطبیق یکتا بر اساس کد طرف حساب در دوره فعال',
         suggestedAction: 'link_existing',
         suggestedErpId: String(c.id),
         suggestedErpLabel: `${c.name} (${c.code || c.accountingCode || ''})`,
@@ -2457,7 +2491,7 @@ function evaluateMasterStagingMatch(
     if (byCode.length > 1) {
       return {
         matchStatus: 'needs_review',
-        matchReason: `چند طرف‌حساب ERP (${byCode.length} مورد) با کد یکسان${partyMatchedViaLeadingZero ? ' (پس از حذف صفر ابتدایی)' : ''} یافت شد.`,
+        matchReason: `چند طرف‌حساب ERP در دوره فعال (${byCode.length} مورد) با کد یکسان${partyMatchedViaLeadingZero ? ' (پس از حذف صفر ابتدایی)' : ''} یافت شد.`,
         suggestedAction: 'manual_review',
         suggestedErpId: null,
         suggestedErpLabel: null,
@@ -2468,7 +2502,7 @@ function evaluateMasterStagingMatch(
 
     // Auxiliary check by EconomicCode / IdentificationCode (hint only, never auto-merge!)
     const auxMatches = !isVendorOnly
-      ? erp.customers.filter(
+      ? activeCustomers.filter(
           (c) =>
             (p.EconomicCode && c.economicCode && normalizeCode(p.EconomicCode) === normalizeCode(c.economicCode)) ||
             (p.IdentificationCode && c.nationalId && normalizeCode(p.IdentificationCode) === normalizeCode(c.nationalId))
@@ -2477,7 +2511,7 @@ function evaluateMasterStagingMatch(
     if (auxMatches.length > 0) {
       return {
         matchStatus: 'needs_review',
-        matchReason: 'تطابق کمکی بر اساس کد اقتصادی/شناسه ملی یافت شد؛ نیاز به تایید دستی برای اتصال.',
+        matchReason: 'تطابق کمکی بر اساس کد اقتصادی/شناسه ملی در دوره فعال یافت شد؛ نیاز به تایید دستی برای اتصال.',
         suggestedAction: 'manual_review',
         suggestedErpId: String(auxMatches[0].id),
         suggestedErpLabel: `${auxMatches[0].name} (${auxMatches[0].code || ''})`,
@@ -2492,7 +2526,7 @@ function evaluateMasterStagingMatch(
     if (nameMatches.length > 0) {
       return {
         matchStatus: 'needs_review',
-        matchReason: 'طرف حساب هم‌نام در ERP وجود دارد؛ یکسان بودن نام مجوز ادغام خودکار نیست.',
+        matchReason: 'طرف حساب هم‌نام در دوره فعال ERP وجود دارد؛ یکسان بودن نام مجوز ادغام خودکار نیست.',
         suggestedAction: 'manual_review',
         suggestedErpId: String(nameMatches[0].id),
         suggestedErpLabel: String(nameMatches[0].name),
@@ -2537,15 +2571,16 @@ function evaluateMasterStagingMatch(
     };
   }
 
-  // Suggest candidate for POS by TerminalNumber or BankAccount by branch/owner ONLY as needs_review hint
+  // Suggest candidate for POS by TerminalNumber within active period ONLY as needs_review hint
   if (rec.entityType === 'pos' && p.TerminalNumber) {
-    const found = erp.posTerminals.filter(
+    const activePosTerminals = filterRecordsByActivePeriod(erp.posTerminals, erp.activePeriodId);
+    const found = activePosTerminals.filter(
       (t) => normalizeCode(t.terminalId) === normalizeCode(p.TerminalNumber)
     );
     if (found.length === 1) {
       return {
         matchStatus: 'needs_review',
-        matchReason: 'کارت‌خوان با شماره پایانه مشابه در ERP یافت شد (تایید دستی اتصال لازم است).',
+        matchReason: 'کارت‌خوان با شماره پایانه مشابه در دوره فعال ERP یافت شد (تایید دستی اتصال لازم است).',
         suggestedAction: 'link_existing',
         suggestedErpId: String(found[0].id),
         suggestedErpLabel: `${found[0].pspName || 'POS'} - ${found[0].terminalId}`,
@@ -3648,6 +3683,8 @@ async function evaluateDocumentsForTransfer(
         ? 'purchase_state'
         : rec.entityType === 'receipt'
         ? 'receipt_state'
+        : rec.entityType === 'offsetting'
+        ? 'offsetting_state'
         : 'payment_state';
 
     let mappedMeaning: SepidarMappedStatusMeaning = 'confirmed';
@@ -3736,15 +3773,6 @@ async function evaluateDocumentsForTransfer(
       }
     }
 
-    if (rec.duplicateCandidates.length > 0) {
-      duplicateWarnings.push({
-        id: rec.id,
-        sourceId: rec.sourceId,
-        docNumber: rec.docNumber,
-        candidates: rec.duplicateCandidates,
-      });
-    }
-
     if (reasons.length > 0) {
       blockedItems.push({
         id: rec.id,
@@ -3754,6 +3782,14 @@ async function evaluateDocumentsForTransfer(
         reasons,
       });
     } else {
+      if (rec.duplicateCandidates.length > 0) {
+        duplicateWarnings.push({
+          id: rec.id,
+          sourceId: rec.sourceId,
+          docNumber: rec.docNumber,
+          candidates: rec.duplicateCandidates,
+        });
+      }
       eligibleIds.push(rec.id);
       eligibleDocs.push({ record: rec, mappedStatus: mappedMeaning, resolvedRefs });
       if (rec.isReturn || mappedMeaning === 'returned') {
@@ -4239,7 +4275,12 @@ export async function listSepidarStagingRecords(params: {
   dateTo?: string;
   limit?: number;
   offset?: number;
-}): Promise<{ records: SepidarStagingRecord[]; total: number; titleMismatchCount: number }> {
+}): Promise<{
+  records: SepidarStagingRecord[];
+  total: number;
+  titleMismatchCount: number;
+  titleSyncEligibleCount: number;
+}> {
   const pool = await getBranchSepidarPool(params.branchId);
   const conditions: string[] = ['branch_id = $1'];
   const values: unknown[] = [params.branchId];
@@ -4360,8 +4401,9 @@ export async function listSepidarStagingRecords(params: {
     conditions.push(`(${searchClauses.join(' OR ')})`);
   }
 
-  const hasLinkedErpExpr = `(erp_record_id IS NOT NULL OR suggested_erp_id IS NOT NULL)`;
+  const hasLinkedErpExpr = `(match_status <> 'rejected' AND (erp_record_id IS NOT NULL OR suggested_erp_id IS NOT NULL))`;
   const hasTitleDiffExpr = `EXISTS (SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(diff_summary_json) = 'array' THEN diff_summary_json ELSE '[]'::jsonb END) d WHERE d->>'field' IN ('Title', 'TitleWarning'))`;
+  const hasSyncableProductTitleDiffExpr = `(entity_type = 'item' AND erp_entity_type = 'product' AND erp_record_id IS NOT NULL AND match_status <> 'rejected' AND EXISTS (SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(diff_summary_json) = 'array' THEN diff_summary_json ELSE '[]'::jsonb END) d WHERE d->>'field' = 'Title' AND COALESCE(d->>'sourceValue', '') NOT LIKE 'بارکد در Title:%'))`;
   const titleMismatchClause = `(${hasLinkedErpExpr} AND ${hasTitleDiffExpr})`;
   const titleMatchedClause = `(${hasLinkedErpExpr} AND NOT ${hasTitleDiffExpr})`;
 
@@ -4387,11 +4429,15 @@ export async function listSepidarStagingRecords(params: {
     ? `COALESCE(NULLIF(LEFT(COALESCE(doc_date, ''), 10), ''), TO_CHAR(updated_at AT TIME ZONE 'Asia/Tehran', 'YYYY-MM-DD')) DESC, COALESCE(doc_date, '') DESC, CASE WHEN source_id ~ '^\\d+$' THEN source_id::bigint ELSE 0 END DESC, source_id DESC, id DESC`
     : `updated_at DESC, source_id DESC, id DESC`;
 
-  const [countRes, mismatchCountRes, rowsRes] = await Promise.all([
+  const [countRes, mismatchCountRes, syncEligibleRes, rowsRes] = await Promise.all([
     pool.query(`SELECT COUNT(*)::int AS total FROM sepidar_staging_records WHERE ${whereSql}`, values),
     pool.query(
       `SELECT COUNT(*)::int AS cnt FROM sepidar_staging_records WHERE ${baseWhereSql} AND ${titleMismatchClause}`,
       values
+    ),
+    pool.query(
+      `SELECT COUNT(*)::int AS cnt FROM sepidar_staging_records WHERE branch_id = $1 AND entity_group = 'master' AND ${hasSyncableProductTitleDiffExpr}`,
+      [params.branchId]
     ),
     pool.query(
       `SELECT * FROM sepidar_staging_records WHERE ${whereSql} ORDER BY ${orderByClause} LIMIT $${idx} OFFSET $${idx + 1}`,
@@ -4406,6 +4452,7 @@ export async function listSepidarStagingRecords(params: {
     records,
     total: Number(countRes.rows[0]?.total || 0),
     titleMismatchCount: Number(mismatchCountRes.rows[0]?.cnt || 0),
+    titleSyncEligibleCount: Number(syncEligibleRes.rows[0]?.cnt || 0),
   };
 }
 
@@ -5089,6 +5136,13 @@ export async function listErpLinkCandidates(actor: PgUserPublic, branchId: strin
     .filter((x) => String(x?.periodId || '') === erp.activePeriodId)
     .sort((a, b) => String(a?.name || '').localeCompare(String(b?.name || ''), 'fa'));
 
+  const activeCustomers = filterRecordsByActivePeriod(erp.customers, erp.activePeriodId);
+  const activeSuppliers = filterRecordsByActivePeriod(erp.suppliers, erp.activePeriodId);
+  const activeBankAccounts = filterRecordsByActivePeriod(erp.bankAccounts, erp.activePeriodId);
+  const activePosTerminals = filterRecordsByActivePeriod(erp.posTerminals, erp.activePeriodId);
+  const activeCashDrawers = filterRecordsByActivePeriod(erp.cashDrawers, erp.activePeriodId);
+  const activeWarehouses = filterRecordsByActivePeriod(erp.warehouses, erp.activePeriodId);
+
   return {
     products: sortedProducts.map((x) => {
       const acc = x.accountId ? String(x.accountId).trim() : '';
@@ -5104,28 +5158,28 @@ export async function listErpLinkCandidates(actor: PgUserPublic, branchId: strin
       };
     }),
     items: [], // Intentionally empty — Sepidar POS items must NEVER link to inventory/warehouse items
-    customers: erp.customers.map((x) => ({
+    customers: activeCustomers.map((x) => ({
       id: String(x.id),
       label: `${x.name || ''} (${x.code || 'بدون کد'})`,
       code: x.code ? String(x.code) : undefined,
     })),
-    suppliers: erp.suppliers.map((x) => ({
+    suppliers: activeSuppliers.map((x) => ({
       id: String(x.id),
       label: String(x.name || x.id),
     })),
-    bankAccounts: erp.bankAccounts.map((x) => ({
+    bankAccounts: activeBankAccounts.map((x) => ({
       id: String(x.id),
       label: `${x.bankName || 'بانک'} - ${x.branchName || ''} (${maskSensitiveAccountNumber(x.accountNo)})`,
     })),
-    posTerminals: erp.posTerminals.map((x) => ({
+    posTerminals: activePosTerminals.map((x) => ({
       id: String(x.id),
       label: `${x.pspName || 'POS'} - پایانه ${x.terminalId || x.id}`,
     })),
-    cashDrawers: erp.cashDrawers.map((x) => ({
+    cashDrawers: activeCashDrawers.map((x) => ({
       id: String(x.id),
       label: `${x.name || x.id} (${x.code || ''})`,
     })),
-    warehouses: erp.warehouses.map((x) => ({
+    warehouses: activeWarehouses.map((x) => ({
       id: String(x.id),
       label: `${x.name || x.id} (${x.code || ''})`,
     })),
@@ -9180,14 +9234,22 @@ export async function getSepidarProductPricingWorkspace(
     if (rec.erpEntityType === 'product' && rec.erpRecordId && activeProductById.has(rec.erpRecordId)) {
       linkedProd = activeProductById.get(rec.erpRecordId);
       linkStatus = 'confirmed';
-    } else if (rec.suggestedErpId && activeProductById.has(rec.suggestedErpId)) {
-      // 2) Reuse suggested active-period product match
+    } else if (
+      rec.matchStatus === 'matched' &&
+      rec.suggestedErpId &&
+      activeProductById.has(rec.suggestedErpId)
+    ) {
+      // 2) Reuse ONLY unambiguous unique-code suggested match (never ambiguous needs_review / name-only rows!)
       linkedProd = activeProductById.get(rec.suggestedErpId);
       linkStatus = 'suggested';
     } else {
-      // 3) Live fallback against active-period products (e.g. product recently created with matching accountId = Code)
+      // 3) Live fallback against active-period products (only when uniquely matched by accounting code)
       const liveEval = evaluateMasterStagingMatch(rec, erp);
-      if (liveEval.suggestedErpId && activeProductById.has(liveEval.suggestedErpId)) {
+      if (
+        liveEval.matchStatus === 'matched' &&
+        liveEval.suggestedErpId &&
+        activeProductById.has(liveEval.suggestedErpId)
+      ) {
         linkedProd = activeProductById.get(liveEval.suggestedErpId);
         linkStatus = 'suggested';
         matchReason = liveEval.matchReason;
@@ -9358,7 +9420,12 @@ export async function approveSepidarProductPrices(params: {
     priceDiff: number;
     priceDiffPercent: number | null;
   }> = [];
-  const stagingLinksToConfirm: Array<{ stagingId: string; erpProductId: string; label: string }> = [];
+  const stagingLinksToConfirm: Array<{
+    stagingId: string;
+    erpProductId: string;
+    label: string;
+    diffSummaryJson: string;
+  }> = [];
   let skippedCount = 0;
 
   const activePeriod = erp.periods.find((pr) => String(pr?.id || '') === erp.activePeriodId);
@@ -9416,10 +9483,12 @@ export async function approveSepidarProductPrices(params: {
 
     if (rec.erpEntityType !== 'product' || rec.erpRecordId !== String(existingProd.id)) {
       const freshLabel = `${existingProd.name || 'بدون نام'} (کد حسابداری: ${String(existingProd.accountId || '').trim() || 'ندارد'}${activePeriodName ? ` · ${activePeriodName}` : ''})`;
+      const freshDiffs = buildItemDiffsAgainstProduct(info, currentProducts[prodIdx]);
       stagingLinksToConfirm.push({
         stagingId: rec.id,
         erpProductId: String(existingProd.id),
         label: freshLabel,
+        diffSummaryJson: JSON.stringify(freshDiffs),
       });
     }
   }
@@ -9491,6 +9560,7 @@ export async function approveSepidarProductPrices(params: {
              erp_record_id = $2,
              suggested_erp_id = $2,
              suggested_erp_label = $3,
+             diff_summary_json = $6::jsonb,
              approved_at = COALESCE(approved_at, NOW()),
              approved_by = COALESCE(approved_by, $4),
              transferred_at = COALESCE(transferred_at, NOW()),
@@ -9498,7 +9568,14 @@ export async function approveSepidarProductPrices(params: {
              transfer_result = COALESCE(transfer_result, 'اتصال تاییدشده همزمان با به‌روزرسانی قیمت فروش'),
              updated_at = NOW()
          WHERE id = $1 AND branch_id = $5`,
-        [lnk.stagingId, lnk.erpProductId, lnk.label, actor.username || 'system', branchId]
+        [
+          lnk.stagingId,
+          lnk.erpProductId,
+          lnk.label,
+          actor.username || 'system',
+          branchId,
+          lnk.diffSummaryJson,
+        ]
       );
     }
 
@@ -9559,14 +9636,16 @@ export async function applyBatchMasterLinkDecisions(params: {
   mode: 'selected' | 'all_matched';
   stagingIds?: string[];
   entityType?: SepidarEntityType;
+  dryRun?: boolean;
   actor: PgUserPublic;
   ipAddress?: string;
 }): Promise<{
   linkedCount: number;
   skippedCount: number;
   linkedIds: string[];
+  dryRun?: boolean;
 }> {
-  const { branchId, mode, actor, ipAddress } = params;
+  const { branchId, mode, actor, ipAddress, dryRun } = params;
   const allowedMasterTypes: string[] = params.entityType
     ? (SEPIDAR_MASTER_ENTITY_TYPES as readonly string[]).includes(params.entityType)
       ? [params.entityType]
@@ -9586,11 +9665,31 @@ export async function applyBatchMasterLinkDecisions(params: {
       activeProductById.set(String(prod.id), prod);
     }
   }
-  const customerById = new Map<string, any>(erp.customers.filter((x) => x?.id).map((x) => [String(x.id), x]));
-  const supplierById = new Map<string, any>(erp.suppliers.filter((x) => x?.id).map((x) => [String(x.id), x]));
-  const bankAccountById = new Map<string, any>(erp.bankAccounts.filter((x) => x?.id).map((x) => [String(x.id), x]));
-  const posTerminalById = new Map<string, any>(erp.posTerminals.filter((x) => x?.id).map((x) => [String(x.id), x]));
-  const cashDrawerById = new Map<string, any>(erp.cashDrawers.filter((x) => x?.id).map((x) => [String(x.id), x]));
+  const customerById = new Map<string, any>(
+    filterRecordsByActivePeriod(erp.customers, erp.activePeriodId)
+      .filter((x) => x?.id)
+      .map((x) => [String(x.id), x])
+  );
+  const supplierById = new Map<string, any>(
+    filterRecordsByActivePeriod(erp.suppliers, erp.activePeriodId)
+      .filter((x) => x?.id)
+      .map((x) => [String(x.id), x])
+  );
+  const bankAccountById = new Map<string, any>(
+    filterRecordsByActivePeriod(erp.bankAccounts, erp.activePeriodId)
+      .filter((x) => x?.id)
+      .map((x) => [String(x.id), x])
+  );
+  const posTerminalById = new Map<string, any>(
+    filterRecordsByActivePeriod(erp.posTerminals, erp.activePeriodId)
+      .filter((x) => x?.id)
+      .map((x) => [String(x.id), x])
+  );
+  const cashDrawerById = new Map<string, any>(
+    filterRecordsByActivePeriod(erp.cashDrawers, erp.activePeriodId)
+      .filter((x) => x?.id)
+      .map((x) => [String(x.id), x])
+  );
 
   const isTargetErpRecordValid = (entityType: SepidarEntityType, erpEntityType: string, erpId: string): boolean => {
     if (!erpId) return false;
@@ -9693,8 +9792,13 @@ export async function applyBatchMasterLinkDecisions(params: {
     });
   }
 
-  if (updates.length === 0) {
-    return { linkedCount: 0, skippedCount, linkedIds: [] };
+  if (updates.length === 0 || dryRun) {
+    return {
+      linkedCount: updates.length,
+      skippedCount,
+      linkedIds: dryRun ? [] : updates.map((u) => u.id),
+      ...(dryRun ? { dryRun: true } : {}),
+    };
   }
 
   const CHUNK_SIZE = 250;

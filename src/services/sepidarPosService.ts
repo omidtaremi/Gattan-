@@ -288,7 +288,13 @@ export async function fetchSepidarStagingRecords(params: {
   dateTo?: string;
   limit?: number;
   offset?: number;
-}): Promise<{ ok: true; records: SepidarStagingRecord[]; total: number; titleMismatchCount?: number }> {
+}): Promise<{
+  ok: true;
+  records: SepidarStagingRecord[];
+  total: number;
+  titleMismatchCount?: number;
+  titleSyncEligibleCount?: number;
+}> {
   const q = new URLSearchParams();
   if (params.entityGroup) q.set('entityGroup', params.entityGroup);
   if (params.entityType) q.set('entityType', params.entityType);
@@ -358,14 +364,16 @@ export async function applySepidarBatchMasterLinkApi(params: {
   mode: 'selected' | 'all_matched';
   stagingIds?: string[];
   entityType?: SepidarEntityType | '';
+  dryRun?: boolean;
   branchId?: string;
-}): Promise<{ ok: true; linkedCount: number; skippedCount: number; linkedIds: string[] }> {
+}): Promise<{ ok: true; linkedCount: number; skippedCount: number; linkedIds: string[]; dryRun?: boolean }> {
   return sepidarFetch('/api/sepidar/master/batch-link', {
     method: 'POST',
     body: {
       mode: params.mode,
       stagingIds: params.stagingIds,
       entityType: params.entityType || undefined,
+      dryRun: params.dryRun || undefined,
     },
     branchId: params.branchId,
   });
