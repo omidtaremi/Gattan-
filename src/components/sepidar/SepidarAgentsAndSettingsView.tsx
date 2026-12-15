@@ -1044,7 +1044,7 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
             مقایسه سریع اولین و آخرین تاریخ سند دریافت‌شده برای تشخیص خلأ تاریخی
           </span>
         </div>
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-3 text-xs">
           {SEPIDAR_DOCUMENT_ENTITY_TYPES.map((et) => {
             const st = countsByEntity[et];
             const total = st?.total ?? 0;
@@ -1694,6 +1694,7 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
                     { label: 'همه اسناد', list: [...SEPIDAR_DOCUMENT_ENTITY_TYPES] as SepidarEntityType[] },
                     { label: 'فقط رسیدهای دریافت', list: ['receipt'] as SepidarEntityType[] },
                     { label: 'دریافت و پرداخت', list: ['receipt', 'payment'] as SepidarEntityType[] },
+                    { label: 'فقط تهاتر حساب (POS.OffSetting)', list: ['offsetting'] as SepidarEntityType[] },
                     { label: 'فقط مشتریان (POS.Party)', list: ['party'] as SepidarEntityType[] },
                   ].map((preset) => {
                     const isActive =

@@ -382,6 +382,29 @@ export const TABLE_SPECS = {
       'LastModificationDate',
     ],
   },
+  offsetting: {
+    schema: 'POS',
+    table: 'OffSetting',
+    pk: 'OffSettingID',
+    dateCol: 'Date',
+    modCol: 'LastModificationDate',
+    columns: [
+      'OffSettingID',
+      'Number',
+      'Date',
+      'FiscalPeriodRef',
+      'DebitPartyRef',
+      'DebitRole',
+      'CreditPartyRef',
+      'CreditRole',
+      'Amount',
+      'Descriptoin',
+      'Description',
+      'VoucherRef',
+      'CreationDate',
+      'LastModificationDate',
+    ],
+  },
 };
 
 export function maskAccountNumber(raw) {

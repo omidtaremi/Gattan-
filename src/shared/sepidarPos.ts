@@ -27,7 +27,8 @@ export type SepidarDocumentEntityType =
   | 'sale_invoice'
   | 'purchase_invoice'
   | 'receipt'
-  | 'payment';
+  | 'payment'
+  | 'offsetting';
 
 export type SepidarEntityType = SepidarMasterEntityType | SepidarDocumentEntityType;
 
@@ -69,15 +70,18 @@ export type SepidarMappedStatusMeaning =
   | 'returned'
   | 'ignored';
 
+export const SEPIDAR_DEPRECATED_MASTER_ENTITY_TYPES: SepidarMasterEntityType[] = [
+  'bank',
+  'stock',
+  'payment_type',
+];
+
 export const SEPIDAR_MASTER_ENTITY_TYPES: SepidarMasterEntityType[] = [
   'item',
   'party',
-  'bank',
   'bank_account',
   'pos',
   'cash',
-  'stock',
-  'payment_type',
 ];
 
 export const SEPIDAR_DOCUMENT_ENTITY_TYPES: SepidarDocumentEntityType[] = [
@@ -85,6 +89,7 @@ export const SEPIDAR_DOCUMENT_ENTITY_TYPES: SepidarDocumentEntityType[] = [
   'purchase_invoice',
   'receipt',
   'payment',
+  'offsetting',
 ];
 
 export const SEPIDAR_ALL_ENTITY_TYPES: SepidarEntityType[] = [
@@ -105,6 +110,7 @@ export const SEPIDAR_ENTITY_LABELS_FA: Record<SepidarEntityType, string> = {
   purchase_invoice: 'اسناد خرید (POS.PurchaseInvoice)',
   receipt: 'اسناد دریافت و تسویه (POS.Receipt)',
   payment: 'اسناد پرداخت (POS.Payment)',
+  offsetting: 'اسناد تهاتر حساب (POS.OffSetting)',
 };
 
 export const SEPIDAR_MATCH_STATUS_LABELS_FA: Record<SepidarMatchStatus, string> = {
@@ -358,6 +364,22 @@ export const SEPIDAR_ALLOWED_FIELDS: Record<SepidarEntityType, readonly string[]
     'DraftItems',
     'Settlements',
     'HasUnverifiedAuxItems',
+  ],
+  offsetting: [
+    'OffSettingID',
+    'Number',
+    'Date',
+    'FiscalPeriodRef',
+    'DebitPartyRef',
+    'DebitRole',
+    'CreditPartyRef',
+    'CreditRole',
+    'Amount',
+    'Description',
+    'Descriptoin',
+    'VoucherRef',
+    'CreationDate',
+    'LastModificationDate',
   ],
 };
 
@@ -820,8 +842,15 @@ export function isSepidarEntityType(val: string): val is SepidarEntityType {
   return (SEPIDAR_ALL_ENTITY_TYPES as string[]).includes(val);
 }
 
+export function isSepidarDeprecatedMasterEntityType(val: string): val is SepidarMasterEntityType {
+  return (SEPIDAR_DEPRECATED_MASTER_ENTITY_TYPES as string[]).includes(val);
+}
+
 export function getSepidarEntityGroup(entityType: SepidarEntityType): SepidarEntityGroup {
-  return (SEPIDAR_MASTER_ENTITY_TYPES as string[]).includes(entityType) ? 'master' : 'document';
+  return (SEPIDAR_MASTER_ENTITY_TYPES as string[]).includes(entityType) ||
+    (SEPIDAR_DEPRECATED_MASTER_ENTITY_TYPES as string[]).includes(entityType)
+    ? 'master'
+    : 'document';
 }
 
 /**
@@ -1437,6 +1466,25 @@ export function sanitizeSepidarPayload(
       );
       break;
     }
+    case 'offsetting': {
+      sourceId = String(clean.OffSettingID ?? '').trim();
+      docDate = cleanOptionalString(clean.Date, 64);
+      docNumber = cleanOptionalString(clean.Number, 64);
+      const desc = cleanOptionalString(
+        raw.Description ?? raw.Descriptoin ?? clean.Description ?? clean.Descriptoin,
+        1000
+      );
+      if (desc) {
+        clean.Description = desc;
+      } else {
+        delete clean.Description;
+      }
+      delete clean.Descriptoin;
+      clean.Amount = toRialInteger(clean.Amount);
+      totalAmountRial = clean.Amount;
+      netAmountRial = clean.Amount;
+      break;
+    }
   }
 
   if (!sourceId) return null;
@@ -1891,13 +1939,14 @@ export interface SepidarCustomerOption {
   purchaseCount: number;
   receiptCount: number;
   paymentCount: number;
+  offsettingCount?: number;
   lastDocDate: string | null;
   lastJalaliDate: string | null;
 }
 
 export interface SepidarCustomerStatementRow {
   id: string;
-  entityType: 'sale_invoice' | 'purchase_invoice' | 'receipt' | 'payment';
+  entityType: 'sale_invoice' | 'purchase_invoice' | 'receipt' | 'payment' | 'offsetting';
   entityLabelFa: string;
   sourceId: string;
   docNumber: string;
@@ -1948,6 +1997,7 @@ export interface SepidarCustomerStatementReport {
     purchaseReturnCount: number;
     receiptCount: number;
     paymentCount: number;
+    offsettingCount?: number;
     cancelledCount: number;
   };
   rows: SepidarCustomerStatementRow[];
@@ -1970,6 +2020,7 @@ export interface SepidarAccountReviewRow {
   purchaseReturnCount: number;
   receiptCount: number;
   paymentCount: number;
+  offsettingCount?: number;
   cancelledCount: number;
   lastDocDate: string | null;
   lastJalaliDate: string | null;

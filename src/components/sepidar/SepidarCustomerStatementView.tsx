@@ -60,7 +60,8 @@ type DocTypeFilter =
   | 'purchase'
   | 'purchase_return'
   | 'receipt'
-  | 'payment';
+  | 'payment'
+  | 'offsetting';
 
 function fmtRial(amount: number): string {
   const n = Number(amount || 0);
@@ -259,6 +260,7 @@ export const SepidarCustomerStatementView: React.FC<SepidarCustomerStatementView
       if ((c.purchaseCount || 0) > 0) docMeta.push(`${(c.purchaseCount || 0).toLocaleString('fa-IR')} خرید`);
       if (c.receiptCount > 0) docMeta.push(`${c.receiptCount.toLocaleString('fa-IR')} دریافت`);
       if (c.paymentCount > 0) docMeta.push(`${c.paymentCount.toLocaleString('fa-IR')} پرداخت`);
+      if ((c.offsettingCount || 0) > 0) docMeta.push(`${(c.offsettingCount || 0).toLocaleString('fa-IR')} تهاتر`);
       if (docMeta.length > 0) metaParts.push(docMeta.join('، '));
       else metaParts.push(`${c.docCount.toLocaleString('fa-IR')} سند`);
       return {
@@ -279,6 +281,7 @@ export const SepidarCustomerStatementView: React.FC<SepidarCustomerStatementView
       if (docTypeFilter === 'purchase_return' && !(r.entityType === 'purchase_invoice' && r.isReturn)) return false;
       if (docTypeFilter === 'receipt' && r.entityType !== 'receipt') return false;
       if (docTypeFilter === 'payment' && r.entityType !== 'payment') return false;
+      if (docTypeFilter === 'offsetting' && r.entityType !== 'offsetting') return false;
       if (rowSearch.trim()) {
         return matchesSepidarSearchQuery(
           rowSearch,
@@ -861,7 +864,12 @@ export const SepidarCustomerStatementView: React.FC<SepidarCustomerStatementView
                     <div className="text-base sm:text-lg font-black text-slate-900 dark:text-white tabular-nums mt-1.5">
                       {report.summary.totalRowsCount.toLocaleString('fa-IR')} سند
                     </div>
-                    <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                      {(report.summary.offsettingCount || 0) > 0 && (
+                        <span className="font-bold text-violet-700 dark:text-violet-300">
+                          {(report.summary.offsettingCount || 0).toLocaleString('fa-IR')} تهاتر ·{' '}
+                        </span>
+                      )}
                       {report.summary.cancelledCount > 0
                         ? includeCancelled
                           ? `${report.summary.cancelledCount.toLocaleString('fa-IR')} سند باطل‌شده نمایش داده شده (بدون اثر)`
@@ -895,6 +903,7 @@ export const SepidarCustomerStatementView: React.FC<SepidarCustomerStatementView
                       <option value="purchase_return">فقط برگشت از خرید</option>
                       <option value="receipt">فقط دریافت‌ها</option>
                       <option value="payment">فقط پرداخت‌ها</option>
+                      <option value="offsetting">فقط تهاتر حساب</option>
                     </select>
                   </div>
                   <div className="text-xs font-bold text-slate-500">
@@ -958,6 +967,8 @@ export const SepidarCustomerStatementView: React.FC<SepidarCustomerStatementView
                                       ? 'bg-orange-100 dark:bg-orange-500/20 text-orange-800 dark:text-orange-300'
                                       : row.entityType === 'receipt'
                                       ? 'bg-emerald-100 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300'
+                                      : row.entityType === 'offsetting'
+                                      ? 'bg-violet-100 dark:bg-violet-500/20 text-violet-700 dark:text-violet-300'
                                       : 'bg-indigo-100 dark:bg-indigo-500/20 text-indigo-700 dark:text-indigo-300'
                                   }`}
                                 >

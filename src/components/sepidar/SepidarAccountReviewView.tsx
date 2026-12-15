@@ -95,6 +95,7 @@ function formatDocBreakdown(row: SepidarAccountReviewRow): string {
   if (row.purchaseReturnCount > 0) parts.push(`برگشت خرید: ${row.purchaseReturnCount.toLocaleString('fa-IR')}`);
   if (row.receiptCount > 0) parts.push(`دریافت: ${row.receiptCount.toLocaleString('fa-IR')}`);
   if (row.paymentCount > 0) parts.push(`پرداخت: ${row.paymentCount.toLocaleString('fa-IR')}`);
+  if ((row.offsettingCount || 0) > 0) parts.push(`تهاتر: ${(row.offsettingCount || 0).toLocaleString('fa-IR')}`);
   if (row.cancelledCount > 0) parts.push(`باطل: ${row.cancelledCount.toLocaleString('fa-IR')}`);
   return parts.join(' · ');
 }
@@ -327,6 +328,7 @@ export const SepidarAccountReviewView: React.FC<SepidarAccountReviewViewProps> =
       'برگشت خرید': row.purchaseReturnCount,
       'دریافت': row.receiptCount,
       'پرداخت': row.paymentCount,
+      'تهاتر': row.offsettingCount || 0,
       'آخرین تاریخ سند': row.lastJalaliDate || row.lastDocDate || '',
     }));
 
@@ -349,6 +351,7 @@ export const SepidarAccountReviewView: React.FC<SepidarAccountReviewViewProps> =
       'برگشت خرید': filteredRows.reduce((s, r) => s + r.purchaseReturnCount, 0),
       'دریافت': filteredRows.reduce((s, r) => s + r.receiptCount, 0),
       'پرداخت': filteredRows.reduce((s, r) => s + r.paymentCount, 0),
+      'تهاتر': filteredRows.reduce((s, r) => s + (r.offsettingCount || 0), 0),
       'آخرین تاریخ سند': '',
     });
 
@@ -371,6 +374,7 @@ export const SepidarAccountReviewView: React.FC<SepidarAccountReviewViewProps> =
       { wch: 11 },
       { wch: 9 },
       { wch: 11 },
+      { wch: 9 },
       { wch: 9 },
       { wch: 9 },
       { wch: 16 },

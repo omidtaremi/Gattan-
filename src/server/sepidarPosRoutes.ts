@@ -23,6 +23,7 @@ import {
 import {
   SEPIDAR_DEFAULT_DB_NAME,
   SEPIDAR_MAX_BATCH_SIZE,
+  isSepidarDeprecatedMasterEntityType,
   isSepidarEntityType,
   type SepidarAgentSummary,
   type SepidarEntityGroup,
@@ -497,6 +498,22 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
         }
 
         const entityType = String(body.entityType || '').trim();
+        if (isSepidarDeprecatedMasterEntityType(entityType)) {
+          const receivedCount = Array.isArray(body.records) ? body.records.length : 0;
+          res.json({
+            ok: true,
+            idempotentReplay: false,
+            runId: 'deprecated_skipped',
+            receivedCount,
+            insertedCount: 0,
+            updatedCount: 0,
+            duplicateCount: receivedCount,
+            conflictCount: 0,
+            errorCount: 0,
+            errors: [],
+          });
+          return;
+        }
         if (!isSepidarEntityType(entityType)) {
           res.status(400).json({ ok: false, error: `نوع موجودیت سپیدار نامعتبر است: ${entityType}` });
           return;

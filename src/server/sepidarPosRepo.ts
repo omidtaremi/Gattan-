@@ -3568,6 +3568,21 @@ async function evaluateDocumentsForTransfer(
       }
     }
 
+    if (rec.entityType === 'offsetting') {
+      const debitRef = normalizeSepidarRefId(p.DebitPartyRef);
+      const creditRef = normalizeSepidarRefId(p.CreditPartyRef);
+      if (debitRef) {
+        const dp = masterLookup.get(`party:${debitRef}`);
+        if (!dp) reasons.push(`طرف حساب بدهکار تهاتر (${debitRef}) هنوز به ERP منتقل نشده است.`);
+        else resolvedRefs.debitParty = dp;
+      }
+      if (creditRef) {
+        const cp = masterLookup.get(`party:${creditRef}`);
+        if (!cp) reasons.push(`طرف حساب بستانکار تهاتر (${creditRef}) هنوز به ERP منتقل نشده است.`);
+        else resolvedRefs.creditParty = cp;
+      }
+    }
+
     if (rec.entityType === 'sale_invoice' || rec.entityType === 'purchase_invoice') {
       const items = Array.isArray(p.Items) ? p.Items : [];
       if (items.length === 0) {
@@ -3979,12 +3994,12 @@ export async function getSepidarOverview(branchId: string): Promise<{
       [branchId]
     ),
     branchPool.query(
-      `SELECT * FROM sepidar_sync_checkpoints WHERE branch_id = $1 ORDER BY entity_type ASC`,
-      [branchId]
+      `SELECT * FROM sepidar_sync_checkpoints WHERE branch_id = $1 AND entity_type = ANY($2::text[]) ORDER BY entity_type ASC`,
+      [branchId, SEPIDAR_ALL_ENTITY_TYPES]
     ),
     branchPool.query(
-      `SELECT match_status, COUNT(*)::int AS cnt FROM sepidar_staging_records WHERE branch_id = $1 GROUP BY match_status`,
-      [branchId]
+      `SELECT match_status, COUNT(*)::int AS cnt FROM sepidar_staging_records WHERE branch_id = $1 AND entity_type = ANY($2::text[]) GROUP BY match_status`,
+      [branchId, SEPIDAR_ALL_ENTITY_TYPES]
     ),
     branchPool.query(
       `SELECT entity_type,
@@ -3997,9 +4012,9 @@ export async function getSepidarOverview(branchId: string): Promise<{
               MIN(NULLIF(LEFT(COALESCE(doc_date, ''), 10), '')) AS min_doc_date,
               MAX(NULLIF(LEFT(COALESCE(doc_date, ''), 10), '')) AS max_doc_date
        FROM sepidar_staging_records
-       WHERE branch_id = $1
+       WHERE branch_id = $1 AND entity_type = ANY($2::text[])
        GROUP BY entity_type`,
-      [branchId]
+      [branchId, SEPIDAR_ALL_ENTITY_TYPES]
     ),
     branchPool.query(
       `SELECT * FROM sepidar_sync_runs WHERE branch_id = $1 ORDER BY started_at DESC LIMIT 25`,
@@ -4139,6 +4154,9 @@ export async function listSepidarStagingRecords(params: {
   } else if (Array.isArray(params.entityTypes) && params.entityTypes.length > 0) {
     conditions.push(`entity_type = ANY($${idx++}::text[])`);
     values.push(params.entityTypes);
+  } else if (params.entityGroup === 'master') {
+    conditions.push(`entity_type = ANY($${idx++}::text[])`);
+    values.push(SEPIDAR_MASTER_ENTITY_TYPES);
   }
   if (params.matchStatus && params.matchStatus !== 'all') {
     conditions.push(`match_status = $${idx++}`);
@@ -4188,13 +4206,19 @@ export async function listSepidarStagingRecords(params: {
       `COALESCE(payload_json->>'OtherPartyName', '') ILIKE $${idx}`,
       `COALESCE(payload_json->>'PartyPhone', '') ILIKE $${idx}`,
       `COALESCE(payload_json->>'PartyRef', '') ILIKE $${idx}`,
+      `COALESCE(payload_json->>'DebitPartyRef', '') ILIKE $${idx}`,
+      `COALESCE(payload_json->>'CreditPartyRef', '') ILIKE $${idx}`,
       `COALESCE(payload_json->>'Description', '') ILIKE $${idx}`,
       `EXISTS (
         SELECT 1
         FROM sepidar_staging_records pm
         WHERE pm.branch_id = sepidar_staging_records.branch_id
           AND pm.entity_type = 'party'
-          AND pm.source_id = TRIM(COALESCE(sepidar_staging_records.payload_json->>'PartyRef', ''))
+          AND pm.source_id IN (
+            TRIM(COALESCE(sepidar_staging_records.payload_json->>'PartyRef', '')),
+            TRIM(COALESCE(sepidar_staging_records.payload_json->>'DebitPartyRef', '')),
+            TRIM(COALESCE(sepidar_staging_records.payload_json->>'CreditPartyRef', ''))
+          )
           AND (
             COALESCE(pm.payload_json->>'Title', '') ILIKE $${idx}
             OR COALESCE(pm.payload_json->>'Name', '') ILIKE $${idx}
@@ -4218,6 +4242,7 @@ export async function listSepidarStagingRecords(params: {
         `CAST(ABS(COALESCE(net_amount_rial, 0)) AS TEXT) LIKE $${idx}`,
         `CAST(ABS(COALESCE(total_amount_rial, 0)) AS TEXT) LIKE $${idx}`,
         `COALESCE(payload_json->>'Total', '') LIKE $${idx}`,
+        `COALESCE(payload_json->>'Amount', '') LIKE $${idx}`,
         `COALESCE(payload_json->>'Cash', '') LIKE $${idx}`,
         `COALESCE(payload_json->>'TotalNetPrice', '') LIKE $${idx}`,
         `COALESCE(payload_json->>'TotalPrice', '') LIKE $${idx}`,
@@ -7496,6 +7521,12 @@ async function hydrateSepidarDocumentRecords(
     if (p.PartyRef !== undefined && p.PartyRef !== null && String(p.PartyRef).trim() !== '') {
       partyRefs.add(String(p.PartyRef).trim());
     }
+    if (p.DebitPartyRef !== undefined && p.DebitPartyRef !== null && String(p.DebitPartyRef).trim() !== '') {
+      partyRefs.add(String(p.DebitPartyRef).trim());
+    }
+    if (p.CreditPartyRef !== undefined && p.CreditPartyRef !== null && String(p.CreditPartyRef).trim() !== '') {
+      partyRefs.add(String(p.CreditPartyRef).trim());
+    }
     const itemArrays = [p.Items, p.SaleInvoiceItems, p.PurchaseInvoiceItems];
     for (const arr of itemArrays) {
       if (!Array.isArray(arr)) continue;
@@ -7560,13 +7591,29 @@ async function hydrateSepidarDocumentRecords(
 
   for (const rec of docRecords) {
     const p = rec.payload && typeof rec.payload === 'object' ? rec.payload : {};
-    const resolvedParty = resolvePartyDisplay(p, partyLookup);
-    rec.resolvedPartySourceId = resolvedParty.partySourceId;
-    rec.resolvedPartyName = resolvedParty.partyName;
-    rec.resolvedPartyPhone = resolvedParty.partyPhone;
-
     const nextPayload: Record<string, any> = { ...p };
     let payloadChanged = false;
+
+    if (rec.entityType === 'offsetting') {
+      const debitId = normalizeSepidarRefId(p.DebitPartyRef);
+      const creditId = normalizeSepidarRefId(p.CreditPartyRef);
+      const debitName =
+        (debitId ? partyLookup.get(debitId)?.name : undefined) || (debitId ? `طرف‌حساب #${debitId}` : '—');
+      const creditName =
+        (creditId ? partyLookup.get(creditId)?.name : undefined) || (creditId ? `طرف‌حساب #${creditId}` : '—');
+      rec.resolvedPartySourceId = debitId || creditId || null;
+      rec.resolvedPartyName = `بد: ${debitName} ⇄ بس: ${creditName}`;
+      rec.resolvedPartyPhone = null;
+      nextPayload.DebitPartyName = debitName;
+      nextPayload.CreditPartyName = creditName;
+      payloadChanged = true;
+    } else {
+      const resolvedParty = resolvePartyDisplay(p, partyLookup);
+      rec.resolvedPartySourceId = resolvedParty.partySourceId;
+      rec.resolvedPartyName = resolvedParty.partyName;
+      rec.resolvedPartyPhone = resolvedParty.partyPhone;
+    }
+
     if (Array.isArray(p.Items)) {
       nextPayload.Items = hydrateLineArray(p.Items);
       payloadChanged = true;
@@ -7591,7 +7638,7 @@ export async function listSepidarCustomers(
 ): Promise<SepidarCustomerOption[]> {
   const pool = await getBranchSepidarPool(branchId);
 
-  const [partyRes, docAggRes] = await Promise.all([
+  const [partyRes, docAggRes, offsettingAggRes] = await Promise.all([
     pool.query(
       `SELECT source_id, payload_json
        FROM sepidar_staging_records
@@ -7616,6 +7663,32 @@ export async function listSepidarCustomers(
        GROUP BY 1, 2`,
       [branchId]
     ),
+    pool.query(
+      `SELECT
+         party_ref,
+         COUNT(*)::int AS offsetting_count,
+         MAX(doc_day) AS last_doc_date,
+         MAX(jdate) AS last_jalali_date
+       FROM (
+         SELECT TRIM(COALESCE(payload_json->>'DebitPartyRef', '')) AS party_ref,
+                LEFT(COALESCE(doc_date, ''), 10) AS doc_day,
+                COALESCE(jalali_date, '') AS jdate
+         FROM sepidar_staging_records
+         WHERE branch_id = $1
+           AND entity_type = 'offsetting'
+           AND TRIM(COALESCE(payload_json->>'DebitPartyRef', '')) NOT IN ('', '0')
+         UNION ALL
+         SELECT TRIM(COALESCE(payload_json->>'CreditPartyRef', '')) AS party_ref,
+                LEFT(COALESCE(doc_date, ''), 10) AS doc_day,
+                COALESCE(jalali_date, '') AS jdate
+         FROM sepidar_staging_records
+         WHERE branch_id = $1
+           AND entity_type = 'offsetting'
+           AND TRIM(COALESCE(payload_json->>'CreditPartyRef', '')) NOT IN ('', '0')
+       ) off_legs
+       GROUP BY party_ref`,
+      [branchId]
+    ),
   ]);
 
   const map = new Map<string, SepidarCustomerOption>();
@@ -7635,6 +7708,7 @@ export async function listSepidarCustomers(
       purchaseCount: 0,
       receiptCount: 0,
       paymentCount: 0,
+      offsettingCount: 0,
       lastDocDate: null,
       lastJalaliDate: null,
     });
@@ -7679,6 +7753,41 @@ export async function listSepidarCustomers(
         purchaseCount,
         receiptCount,
         paymentCount,
+        offsettingCount: 0,
+        lastDocDate,
+        lastJalaliDate: lastJalaliDate || (lastDocDate ? extractJalaliDateInfo(lastDocDate).jalaliDate : null),
+      });
+    }
+  }
+
+  for (const row of offsettingAggRes.rows) {
+    const ref = String(row.party_ref || '').trim();
+    if (!ref) continue;
+    const offsettingCount = Number(row.offsetting_count || 0);
+    const lastDocDate = row.last_doc_date ? String(row.last_doc_date).trim() || null : null;
+    const lastJalaliDate = row.last_jalali_date ? String(row.last_jalali_date).trim() || null : null;
+    const key = `id:${ref}`;
+    const existing = map.get(key);
+    if (existing) {
+      existing.docCount += offsettingCount;
+      existing.offsettingCount = (existing.offsettingCount || 0) + offsettingCount;
+      if (lastDocDate && (!existing.lastDocDate || lastDocDate > existing.lastDocDate)) {
+        existing.lastDocDate = lastDocDate;
+        existing.lastJalaliDate = lastJalaliDate || extractJalaliDateInfo(lastDocDate).jalaliDate || existing.lastJalaliDate;
+      }
+    } else {
+      map.set(key, {
+        key,
+        partySourceId: ref,
+        partyCode: null,
+        name: `طرف‌حساب #${ref}`,
+        phone: null,
+        docCount: offsettingCount,
+        salesCount: 0,
+        purchaseCount: 0,
+        receiptCount: 0,
+        paymentCount: 0,
+        offsettingCount,
         lastDocDate,
         lastJalaliDate: lastJalaliDate || (lastDocDate ? extractJalaliDateInfo(lastDocDate).jalaliDate : null),
       });
@@ -8059,7 +8168,7 @@ export async function getSepidarCustomerStatement(params: {
     // bidirectional invoices, TransmitReceiptRef, and Persian name normalization all work identically!)
     const df2 = buildDateFilter(2);
 
-    const [directRes, unrefRes] = await Promise.all([
+    const [directRes, unrefRes, offsettingRes] = await Promise.all([
       pool.query(
         `SELECT *
          FROM sepidar_staging_records
@@ -8078,9 +8187,26 @@ export async function getSepidarCustomerStatement(params: {
          ORDER BY COALESCE(doc_date, '') ASC, source_id ASC`,
         [params.branchId, ...df2.vals]
       ),
+      pool.query(
+        `SELECT *
+         FROM sepidar_staging_records
+         WHERE branch_id = $1
+           AND entity_type = 'offsetting'
+           AND (
+             TRIM(COALESCE(payload_json->>'DebitPartyRef', '')) = $2
+             OR TRIM(COALESCE(payload_json->>'CreditPartyRef', '')) = $2
+           )${df1.sql}
+         ORDER BY COALESCE(doc_date, '') ASC, source_id ASC`,
+        [params.branchId, partySourceId, ...df1.vals]
+      ),
     ]);
 
     for (const row of directRes.rows) {
+      const mapped = mapStagingRow(row);
+      recordMap.set(mapped.id, mapped);
+    }
+
+    for (const row of offsettingRes.rows) {
       const mapped = mapStagingRow(row);
       recordMap.set(mapped.id, mapped);
     }
@@ -8146,6 +8272,12 @@ export async function getSepidarCustomerStatement(params: {
   // Final defensive isolation filter: reject any record whose explicit valid PartyRef belongs to another party
   const records = Array.from(recordMap.values()).filter((rec) => {
     const p = rec.payload && typeof rec.payload === 'object' ? rec.payload : {};
+    if (rec.entityType === 'offsetting') {
+      if (!partySourceId) return false;
+      const debitRef = normalizeSepidarRefId(p.DebitPartyRef);
+      const creditRef = normalizeSepidarRefId(p.CreditPartyRef);
+      return debitRef === partySourceId || creditRef === partySourceId;
+    }
     const recPartyRef = normalizeSepidarRefId(p.PartyRef);
     if (partySourceId) {
       return recPartyRef === '' || recPartyRef === partySourceId;
@@ -8182,9 +8314,65 @@ export async function getSepidarCustomerStatement(params: {
   let purchaseReturnCount = 0;
   let receiptCount = 0;
   let paymentCount = 0;
+  let offsettingCount = 0;
   let cancelledCount = 0;
 
   for (const rec of records) {
+    const p = rec.payload && typeof rec.payload === 'object' ? rec.payload : {};
+
+    if (rec.entityType === 'offsetting') {
+      const amount = Math.abs(toRialInteger(p.Amount ?? rec.netAmountRial ?? rec.totalAmountRial));
+      const debitPartyId = normalizeSepidarRefId(p.DebitPartyRef);
+      const creditPartyId = normalizeSepidarRefId(p.CreditPartyRef);
+      const debitPartyName =
+        (debitPartyId ? resolutionCtx.partyInfoById.get(debitPartyId)?.name : undefined) ||
+        (debitPartyId ? `طرف‌حساب #${debitPartyId}` : '—');
+      const creditPartyName =
+        (creditPartyId ? resolutionCtx.partyInfoById.get(creditPartyId)?.name : undefined) ||
+        (creditPartyId ? `طرف‌حساب #${creditPartyId}` : '—');
+      const rawDesc = String(p.Description || p.Descriptoin || '').trim();
+      const matchesDebit = Boolean(partySourceId && debitPartyId === partySourceId);
+      const matchesCredit = Boolean(partySourceId && creditPartyId === partySourceId);
+      const emitLeg = (leg: 'debit' | 'credit', uniqueSuffix: string) => {
+        const debitRial = leg === 'debit' ? amount : 0;
+        const creditRial = leg === 'credit' ? amount : 0;
+        totalDebitRial += debitRial;
+        totalCreditRial += creditRial;
+        runningBalance += debitRial - creditRial;
+        offsettingCount++;
+        const balanceSide: 'debit' | 'credit' | 'settled' =
+          runningBalance > 0 ? 'debit' : runningBalance < 0 ? 'credit' : 'settled';
+        const baseDesc =
+          leg === 'debit'
+            ? `تهاتر و انتقال مانده از حساب ${creditPartyName}`
+            : `تهاتر و انتقال مانده به حساب ${debitPartyName}`;
+        rows.push({
+          id: uniqueSuffix ? `${rec.id}:${uniqueSuffix}` : rec.id,
+          entityType: 'offsetting',
+          entityLabelFa: leg === 'debit' ? 'تهاتر حساب (بدهکار)' : 'تهاتر حساب (بستانکار)',
+          sourceId: rec.sourceId,
+          docNumber: String(rec.docNumber || p.Number || rec.sourceId),
+          docDate: rec.docDate || null,
+          jalaliDate:
+            rec.jalaliDate || (rec.docDate ? extractJalaliDateInfo(rec.docDate).jalaliDate : null),
+          isReturn: false,
+          isCancelled: false,
+          mappedStatusMeaning: 'confirmed',
+          rawStateCode: null,
+          description: rawDesc ? `${baseDesc} — ${rawDesc}` : baseDesc,
+          debitRial,
+          creditRial,
+          runningBalanceRial: runningBalance,
+          balanceSide,
+          paymentBreakdown: null,
+          record: rec,
+        });
+      };
+      if (matchesDebit) emitLeg('debit', matchesCredit ? 'debit' : '');
+      if (matchesCredit) emitLeg('credit', matchesDebit ? 'credit' : '');
+      continue;
+    }
+
     if (
       rec.entityType !== 'sale_invoice' &&
       rec.entityType !== 'purchase_invoice' &&
@@ -8193,7 +8381,6 @@ export async function getSepidarCustomerStatement(params: {
     ) {
       continue;
     }
-    const p = rec.payload && typeof rec.payload === 'object' ? rec.payload : {};
     const stateGroup: SepidarStatusCodeGroup =
       rec.entityType === 'sale_invoice'
         ? 'sale_state'
@@ -8389,6 +8576,7 @@ export async function getSepidarCustomerStatement(params: {
       purchaseReturnCount,
       receiptCount,
       paymentCount,
+      offsettingCount,
       cancelledCount,
     },
     rows,
@@ -8412,7 +8600,7 @@ export async function getSepidarAccountReview(params: {
 
   const docConditions: string[] = [
     `branch_id = $1`,
-    `entity_type IN ('sale_invoice', 'purchase_invoice', 'receipt', 'payment')`,
+    `entity_type IN ('sale_invoice', 'purchase_invoice', 'receipt', 'payment', 'offsetting')`,
   ];
   const docValues: any[] = [params.branchId];
   let idx = 2;
@@ -8487,6 +8675,7 @@ export async function getSepidarAccountReview(params: {
       purchaseReturnCount: 0,
       receiptCount: 0,
       paymentCount: 0,
+      offsettingCount: 0,
       cancelledCount: 0,
       lastDocDate: null,
       lastJalaliDate: null,
@@ -8512,6 +8701,64 @@ export async function getSepidarAccountReview(params: {
 
   for (const row of docsRes.rows) {
     const entityType = String(row.entity_type || '');
+    const p = row.payload_json && typeof row.payload_json === 'object' ? row.payload_json : {};
+
+    if (entityType === 'offsetting') {
+      const amount = Math.abs(toRialInteger(p.Amount ?? row.net_amount_rial ?? row.total_amount_rial));
+      const debitPartyId = normalizeSepidarRefId(p.DebitPartyRef);
+      const creditPartyId = normalizeSepidarRefId(p.CreditPartyRef);
+      const docDateStr = row.doc_date ? String(row.doc_date).slice(0, 10) : null;
+      const jalaliDateStr = row.jalali_date ? String(row.jalali_date).trim() || null : null;
+
+      const applyOffsettingLeg = (pid: string, side: 'debit' | 'credit') => {
+        if (!pid) return;
+        const key = `id:${pid}`;
+        let acc = accountsMap.get(key);
+        if (!acc) {
+          const info = resolutionCtx.partyInfoById.get(pid);
+          acc = {
+            key,
+            partySourceId: pid,
+            partyCode: info?.code || null,
+            name: info?.name || `طرف‌حساب #${pid}`,
+            phone: info?.phone || null,
+            totalDebitRial: 0,
+            totalCreditRial: 0,
+            closingBalanceRial: 0,
+            balanceSide: 'settled',
+            docCount: 0,
+            invoiceCount: 0,
+            returnCount: 0,
+            purchaseCount: 0,
+            purchaseReturnCount: 0,
+            receiptCount: 0,
+            paymentCount: 0,
+            offsettingCount: 0,
+            cancelledCount: 0,
+            lastDocDate: null,
+            lastJalaliDate: null,
+          };
+          accountsMap.set(key, acc);
+        }
+        if (side === 'debit') {
+          acc.totalDebitRial += amount;
+        } else {
+          acc.totalCreditRial += amount;
+        }
+        acc.offsettingCount = (acc.offsettingCount || 0) + 1;
+        acc.docCount++;
+        if (docDateStr && (!acc.lastDocDate || docDateStr > acc.lastDocDate)) {
+          acc.lastDocDate = docDateStr;
+          acc.lastJalaliDate =
+            jalaliDateStr || extractJalaliDateInfo(docDateStr).jalaliDate || acc.lastJalaliDate;
+        }
+      };
+
+      applyOffsettingLeg(debitPartyId, 'debit');
+      applyOffsettingLeg(creditPartyId, 'credit');
+      continue;
+    }
+
     if (
       entityType !== 'sale_invoice' &&
       entityType !== 'purchase_invoice' &&
@@ -8521,7 +8768,6 @@ export async function getSepidarAccountReview(params: {
       continue;
     }
 
-    const p = row.payload_json && typeof row.payload_json === 'object' ? row.payload_json : {};
     const rawRealName = String(p.PartyRealName || p.OtherPartyName || '').trim();
     const rawPhone = String(p.PartyPhone || '').trim() || null;
 
@@ -8586,6 +8832,7 @@ export async function getSepidarAccountReview(params: {
         purchaseReturnCount: 0,
         receiptCount: 0,
         paymentCount: 0,
+        offsettingCount: 0,
         cancelledCount: 0,
         lastDocDate: null,
         lastJalaliDate: null,

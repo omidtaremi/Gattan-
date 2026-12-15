@@ -34,7 +34,7 @@ const UPDATE_BACKUP_ROOT = path.join(__dirname, '.update-backup');
 const UPDATE_STATE_PATH = path.join(__dirname, '.update-state.json');
 const UPDATE_ROLLBACK_NOTICE_PATH = path.join(__dirname, '.update-rollback-notice.json');
 const UPDATE_RESTART_EXIT_CODE = 42;
-const AGENT_VERSION = '1.2.2';
+const AGENT_VERSION = '1.2.3';
 const DEFAULT_SQL_HOST = 'PC-5';
 const DEFAULT_DB_NAME = 'Sepidar01';
 
@@ -43,8 +43,8 @@ const DEFAULT_DB_NAME = 'Sepidar01';
 const UPDATABLE_FILES = ['agent.mjs', 'allowlist.mjs', 'dpapi.mjs', 'setup.mjs'];
 const UPDATABLE_FILES_SET = new Set(UPDATABLE_FILES);
 
-const MASTER_ENTITIES = ['item', 'party', 'bank', 'bank_account', 'pos', 'cash', 'stock', 'payment_type'];
-const DOCUMENT_ENTITIES = ['sale_invoice', 'purchase_invoice', 'receipt', 'payment'];
+const MASTER_ENTITIES = ['item', 'party', 'bank_account', 'pos', 'cash'];
+const DOCUMENT_ENTITIES = ['sale_invoice', 'purchase_invoice', 'receipt', 'payment', 'offsetting'];
 const ALL_ENTITIES = [...MASTER_ENTITIES, ...DOCUMENT_ENTITIES];
 
 function ensureLogsDir() {

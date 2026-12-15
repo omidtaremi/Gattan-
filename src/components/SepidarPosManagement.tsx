@@ -470,6 +470,14 @@ const SEPIDAR_FIELD_LABELS_FA: Record<string, string> = {
   Description: 'شرح / توضیحات',
   LastModificationDate: 'آخرین ویرایش در سپیدار',
   HasUnverifiedAuxItems: 'دارای اقلام فرعی تأییدنشده',
+  OffSettingID: 'شناسه سند تهاتر',
+  DebitPartyRef: 'کد مرجع طرف‌حساب بدهکار',
+  DebitPartyName: 'طرف‌حساب بدهکار (تهاتر)',
+  DebitRole: 'نقش طرف‌حساب بدهکار',
+  CreditPartyRef: 'کد مرجع طرف‌حساب بستانکار',
+  CreditPartyName: 'طرف‌حساب بستانکار (تهاتر)',
+  CreditRole: 'نقش طرف‌حساب بستانکار',
+  VoucherRef: 'مرجع سند حسابداری',
 };
 
 const SEPIDAR_MONEY_KEYS = new Set([
@@ -545,7 +553,10 @@ const SepidarReadablePayloadView: React.FC<{
 }> = ({ record, searchQuery }) => {
   const payload = (record.payload && typeof record.payload === 'object' ? record.payload : {}) as Record<string, any>;
   const isInvoice = record.entityType === 'sale_invoice' || record.entityType === 'purchase_invoice';
-  const isTreasury = record.entityType === 'receipt' || record.entityType === 'payment';
+  const isTreasury =
+    record.entityType === 'receipt' ||
+    record.entityType === 'payment' ||
+    record.entityType === 'offsetting';
 
   const itemsList: any[] = Array.isArray(payload.Items)
     ? payload.Items
@@ -1189,13 +1200,13 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
       } else if (activeTab === 'treasury_docs') {
         setLoadingStaging(true);
         const targetType =
-          entityFilter === 'receipt' || entityFilter === 'payment'
+          entityFilter === 'receipt' || entityFilter === 'payment' || entityFilter === 'offsetting'
             ? (entityFilter as SepidarEntityType)
             : undefined;
         const stgRes = await fetchSepidarStagingRecords({
           branchId: activeBranchId,
           entityType: targetType,
-          entityTypes: targetType ? undefined : ['receipt', 'payment'],
+          entityTypes: targetType ? undefined : ['receipt', 'payment', 'offsetting'],
           matchStatus: statusFilter || undefined,
           search: searchText || undefined,
           jalaliDate: df.jalaliDate,
@@ -1585,12 +1596,14 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
       (c.sale_invoice?.pending || 0) +
       (c.purchase_invoice?.pending || 0) +
       (c.receipt?.pending || 0) +
-      (c.payment?.pending || 0);
+      (c.payment?.pending || 0) +
+      (c.offsetting?.pending || 0);
     const totalDocs =
       (c.sale_invoice?.total || 0) +
       (c.purchase_invoice?.total || 0) +
       (c.receipt?.total || 0) +
-      (c.payment?.total || 0);
+      (c.payment?.total || 0) +
+      (c.offsetting?.total || 0);
 
     return [
       { id: 'dashboard', label: 'داشبورد و گزارش فروش', icon: LayoutDashboard },
@@ -1626,7 +1639,8 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
       (c.sale_invoice?.pending || 0) +
       (c.purchase_invoice?.pending || 0) +
       (c.receipt?.pending || 0) +
-      (c.payment?.pending || 0);
+      (c.payment?.pending || 0) +
+      (c.offsetting?.pending || 0);
 
     const groups: Record<SepidarPrimaryGroup, TabOption<SepidarSubTab>[]> = {
       dashboard: [
@@ -1638,9 +1652,9 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
         { id: 'purchase_docs', label: 'اسناد خرید', icon: ShoppingBag, count: c.purchase_invoice?.total },
         {
           id: 'treasury_docs',
-          label: 'دریافت‌ها و پرداخت‌ها',
+          label: 'دریافت‌ها، پرداخت‌ها و تهاتر',
           icon: Wallet,
-          count: (c.receipt?.total || 0) + (c.payment?.total || 0),
+          count: (c.receipt?.total || 0) + (c.payment?.total || 0) + (c.offsetting?.total || 0),
         },
         { id: 'account_review', label: 'مرور حساب', icon: Scale },
         { id: 'customer_statement', label: 'صورت‌حساب مشتری', icon: Users },
@@ -2111,9 +2125,10 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                       onChange={(e) => setEntityFilter(e.target.value)}
                       className="h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-xs font-bold"
                     >
-                      <option value="">همه دریافت‌ها و پرداخت‌ها</option>
+                      <option value="">همه دریافت‌ها، پرداخت‌ها و تهاتر</option>
                       <option value="receipt">فقط دریافت‌ها (POS.Receipt)</option>
                       <option value="payment">فقط پرداخت‌ها (POS.Payment)</option>
+                      <option value="offsetting">فقط تهاتر حساب (POS.OffSetting)</option>
                     </select>
                   )}
                   {activeTab === 'document_transfer' && (
@@ -2127,6 +2142,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                       <option value="purchase_invoice">فاکتور خرید</option>
                       <option value="receipt">دریافت</option>
                       <option value="payment">پرداخت</option>
+                      <option value="offsetting">تهاتر حساب</option>
                     </select>
                   )}
                   <select
@@ -2354,6 +2370,56 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                                 <td className="py-2.5 px-3">
                                   {(() => {
                                     const p = rec.payload && typeof rec.payload === 'object' ? rec.payload : {};
+                                    const allowStatement =
+                                      !currentUser || canAccessSubTab(currentUser, 'sepidar_pos', 'customer_statement');
+                                    if (rec.entityType === 'offsetting') {
+                                      const debitRef =
+                                        p.DebitPartyRef !== undefined && p.DebitPartyRef !== null && String(p.DebitPartyRef).trim() !== ''
+                                          ? String(p.DebitPartyRef).trim()
+                                          : null;
+                                      const creditRef =
+                                        p.CreditPartyRef !== undefined && p.CreditPartyRef !== null && String(p.CreditPartyRef).trim() !== ''
+                                          ? String(p.CreditPartyRef).trim()
+                                          : null;
+                                      const debitName = p.DebitPartyName || (debitRef ? `طرف‌حساب #${debitRef}` : '—');
+                                      const creditName = p.CreditPartyName || (creditRef ? `طرف‌حساب #${creditRef}` : '—');
+                                      return (
+                                        <div className="space-y-1 max-w-[220px] text-[11px]">
+                                          <div className="flex items-center gap-1 flex-wrap">
+                                            <span className="px-1.5 py-0.5 rounded bg-rose-100 dark:bg-rose-500/20 text-rose-700 dark:text-rose-300 font-black text-[10px]">
+                                              بدهکار
+                                            </span>
+                                            {allowStatement && debitRef ? (
+                                              <button
+                                                type="button"
+                                                onClick={() => openCustomerStatement(debitRef, debitName)}
+                                                className="text-right font-bold text-cyan-700 dark:text-cyan-400 hover:underline cursor-pointer"
+                                              >
+                                                {debitName}
+                                              </button>
+                                            ) : (
+                                              <span className="font-bold text-slate-700 dark:text-slate-200">{debitName}</span>
+                                            )}
+                                          </div>
+                                          <div className="flex items-center gap-1 flex-wrap">
+                                            <span className="px-1.5 py-0.5 rounded bg-emerald-100 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 font-black text-[10px]">
+                                              بستانکار
+                                            </span>
+                                            {allowStatement && creditRef ? (
+                                              <button
+                                                type="button"
+                                                onClick={() => openCustomerStatement(creditRef, creditName)}
+                                                className="text-right font-bold text-cyan-700 dark:text-cyan-400 hover:underline cursor-pointer"
+                                              >
+                                                {creditName}
+                                              </button>
+                                            ) : (
+                                              <span className="font-bold text-slate-700 dark:text-slate-200">{creditName}</span>
+                                            )}
+                                          </div>
+                                        </div>
+                                      );
+                                    }
                                     const partyName =
                                       rec.resolvedPartyName ||
                                       p.PartyRealName ||
@@ -2371,7 +2437,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                                         rec.entityType === 'purchase_invoice' ||
                                         rec.entityType === 'receipt' ||
                                         rec.entityType === 'payment') &&
-                                      (!currentUser || canAccessSubTab(currentUser, 'sepidar_pos', 'customer_statement'));
+                                      allowStatement;
                                     return (
                                       <div className="space-y-0.5 max-w-[200px]">
                                         {canOpenStatement ? (
