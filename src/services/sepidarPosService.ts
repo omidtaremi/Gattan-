@@ -353,6 +353,23 @@ export async function applySepidarMasterDecisionApi(params: {
   });
 }
 
+export async function applySepidarBatchMasterLinkApi(params: {
+  mode: 'selected' | 'all_matched';
+  stagingIds?: string[];
+  entityType?: SepidarEntityType | '';
+  branchId?: string;
+}): Promise<{ ok: true; linkedCount: number; skippedCount: number; linkedIds: string[] }> {
+  return sepidarFetch('/api/sepidar/master/batch-link', {
+    method: 'POST',
+    body: {
+      mode: params.mode,
+      stagingIds: params.stagingIds,
+      entityType: params.entityType || undefined,
+    },
+    branchId: params.branchId,
+  });
+}
+
 export async function remapSepidarMergedProductsApi(params: {
   survivorProductId: string;
   survivorProductName: string;

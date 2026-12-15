@@ -27,7 +27,6 @@ import {
   History,
   LayoutDashboard,
   Link2,
-  Package,
   Receipt,
   RefreshCw,
   RotateCcw,
@@ -73,6 +72,7 @@ import {
 } from '../shared/sepidarPos';
 import {
   SepidarApiError,
+  applySepidarBatchMasterLinkApi,
   applySepidarMasterDecisionApi,
   approveSepidarDocumentTransferApi,
   fetchSepidarErpCandidates,
@@ -117,7 +117,6 @@ import { canAccessSubTab } from '../shared/rbac';
 type SepidarSubTab =
   | 'daily_dashboard'
   | 'connection'
-  | 'master_queue'
   | 'sales_docs'
   | 'purchase_docs'
   | 'treasury_docs'
@@ -141,7 +140,6 @@ const SUBTAB_TO_GROUP: Record<SepidarSubTab, SepidarPrimaryGroup> = {
   treasury_docs: 'documents',
   account_review: 'documents',
   customer_statement: 'documents',
-  master_queue: 'reconcile',
   master_reconcile: 'reconcile',
   product_pricing: 'reconcile',
   document_transfer: 'reconcile',
@@ -174,6 +172,7 @@ const SEPIDAR_AUDIT_ACTION_LABELS_FA: Record<string, string> = {
   agent_self_update_requested: 'درخواست به‌روزرسانی از راه دور',
   agent_branch_confirmed: 'تأیید اتصال شعبه عامل',
   master_decision_applied: 'تصمیم تطبیق اطلاعات پایه',
+  master_batch_linked: 'تطبیق و اتصال دسته‌ای اطلاعات پایه',
   product_prices_approved: 'تأیید و به‌روزرسانی قیمت فروش محصولات',
   document_transfer_committed: 'تأیید و انتقال اسناد به ERP',
   staging_record_rejected: 'رد رکورد استیجینگ',
@@ -217,6 +216,14 @@ function formatSepidarOperationSummary(log: SepidarAuditLogItem): string {
     const cnt = Number(d.recordCount || d.count || 0);
     const batch = d.transferBatchId ? ` · دسته ${d.transferBatchId}` : '';
     return `انتقال ${cnt > 0 ? cnt.toLocaleString('fa-IR') : ''} سند به ERP تأیید شد${batch}.`;
+  }
+  if (log.action === 'master_batch_linked') {
+    const cnt = Number(d.linkedCount || 0);
+    const skipped = Number(d.skippedCount || 0);
+    const modeLabel = d.mode === 'all_matched' ? 'همه منطبق‌های یکتا' : 'ردیف‌های انتخاب‌شده';
+    return `اتصال دسته‌ای اطلاعات پایه (${modeLabel}): ${cnt.toLocaleString('fa-IR')} رکورد متصل شد${
+      skipped > 0 ? ` (${skipped.toLocaleString('fa-IR')} مورد بدون تغییر)` : ''
+    }.`;
   }
   if (typeof d.message === 'string' && d.message.trim()) return d.message.trim();
   if (typeof d.reason === 'string' && d.reason.trim()) return `علت: ${d.reason.trim()}`;
@@ -1068,6 +1075,10 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
     []
   );
 
+  // Master batch reconciliation selection + confirmation modal
+  const [selectedMasterIds, setSelectedMasterIds] = useState<string[]>([]);
+  const [batchMasterConfirm, setBatchMasterConfirm] = useState<{ mode: 'selected' | 'all_matched' } | null>(null);
+
   // Document batch transfer selection + preview modal
   const [selectedDocIds, setSelectedDocIds] = useState<string[]>([]);
   const [docPreview, setDocPreview] = useState<SepidarDocumentTransferPreview | null>(null);
@@ -1134,7 +1145,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
     const df = activeDateFilter;
     const stagingOffset = (Math.max(1, stagingPage) - 1) * stagingPageSize;
     try {
-      if (activeTab === 'master_queue' || activeTab === 'master_reconcile') {
+      if (activeTab === 'master_reconcile') {
         setLoadingStaging(true);
         const [stgRes, mapRes, candRes] = await Promise.all([
           fetchSepidarStagingRecords({
@@ -1151,9 +1162,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
             offset: stagingOffset,
           }),
           fetchSepidarStatusMappings(activeBranchId),
-          activeTab === 'master_reconcile'
-            ? fetchSepidarErpCandidates(activeBranchId).catch(() => null)
-            : Promise.resolve(null),
+          fetchSepidarErpCandidates(activeBranchId).catch(() => null),
         ]);
         if (seq !== tabLoadSeqRef.current) return;
         setStagingRecords(stgRes.records);
@@ -1355,6 +1364,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
     setStagingTitleMismatchCount(0);
     setSearchText('');
     setSelectedDocIds([]);
+    setSelectedMasterIds([]);
     setStagingPage(1);
     setSyncRunsPage(1);
     setErrorsPage(1);
@@ -1367,6 +1377,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
   useEffect(() => {
     setStagingPage(1);
     setSelectedDocIds([]);
+    setSelectedMasterIds([]);
   }, [activeBranchId, entityFilter, statusFilter, titleMismatchFilter, searchText, activeDateFilter, stagingPageSize]);
 
   // Reset operations_logs pages when filters or search change
@@ -1501,6 +1512,43 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
       if (onRefreshFromServer) await onRefreshFromServer();
     } catch (err: any) {
       notify(err?.message || 'خطا در اعمال تصمیم اطلاعات پایه', 'error');
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleConfirmBatchMasterLink = async () => {
+    if (!batchMasterConfirm) return;
+    const mode = batchMasterConfirm.mode;
+    if (mode === 'selected' && selectedMasterIds.length === 0) {
+      setBatchMasterConfirm(null);
+      return;
+    }
+    setBusyAction(true);
+    try {
+      const res = await applySepidarBatchMasterLinkApi({
+        mode,
+        stagingIds: mode === 'selected' ? selectedMasterIds : undefined,
+        entityType: (entityFilter || '') as SepidarEntityType | '',
+        branchId: activeBranchId,
+      });
+      setBatchMasterConfirm(null);
+      setSelectedMasterIds([]);
+      if (res.linkedCount > 0) {
+        const skippedPart =
+          res.skippedCount > 0
+            ? ` (${res.skippedCount.toLocaleString('fa-IR')} مورد فاقد تطبیق یکتا یا نیازمند بررسی رد شد)`
+            : '';
+        notify(
+          `${res.linkedCount.toLocaleString('fa-IR')} رکورد اطلاعات پایه به‌صورت دسته‌ای به ERP متصل شد${skippedPart}.`
+        );
+      } else {
+        notify('هیچ رکورد واجد شرایطی برای اتصال دسته‌ای یافت نشد.', 'error');
+      }
+      await Promise.all([loadOverview(), loadTabData()]);
+      if (res.linkedCount > 0 && onRefreshFromServer) await onRefreshFromServer();
+    } catch (err: any) {
+      notify(err?.message || 'خطا در تطبیق دسته‌ای اطلاعات پایه', 'error');
     } finally {
       setBusyAction(false);
     }
@@ -1672,10 +1720,10 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
           id: 'master_reconcile',
           label: 'تطبیق و نگاشت اطلاعات پایه',
           icon: GitCompare,
+          count: masterPending,
           badge: overview?.unmappedCodesCount ? `${overview.unmappedCodesCount} کد خام` : undefined,
         },
         { id: 'product_pricing', label: 'به‌روزرسانی قیمت محصولات', icon: Tag },
-        { id: 'master_queue', label: 'صف بررسی اطلاعات پایه', icon: Package, count: masterPending },
         { id: 'document_transfer', label: 'تأیید و انتقال اسناد به ERP', icon: FileCheck2, count: docPending },
       ],
       settings: [
@@ -2105,8 +2153,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
           )}
 
           {/* SUBSECTION 2, 3, 4, 5, 6, 7: STAGING QUEUES & APPROVAL WORKFLOWS */}
-          {(activeTab === 'master_queue' ||
-            activeTab === 'sales_docs' ||
+          {(activeTab === 'sales_docs' ||
             activeTab === 'purchase_docs' ||
             activeTab === 'treasury_docs' ||
             activeTab === 'master_reconcile' ||
@@ -2119,12 +2166,12 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                     value={searchText}
                     onChange={setSearchText}
                     placeholder={
-                      activeTab === 'master_queue' || activeTab === 'master_reconcile'
+                      activeTab === 'master_reconcile'
                         ? 'جستجو بر اساس مبلغ (ریال)، عنوان، کد، بارکد، شماره سند یا SourceID...'
                         : 'جستجو بر اساس نام مشتری، مبلغ (ریال)، شماره سند، شرح یا SourceID...'
                     }
                   />
-                  {(activeTab === 'master_queue' || activeTab === 'master_reconcile') && (
+                  {activeTab === 'master_reconcile' && (
                     <select
                       value={entityFilter}
                       onChange={(e) => setEntityFilter(e.target.value)}
@@ -2176,7 +2223,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                       </option>
                     ))}
                   </select>
-                  {(activeTab === 'master_queue' || activeTab === 'master_reconcile') && (
+                  {activeTab === 'master_reconcile' && (
                     <select
                       value={titleMismatchFilter}
                       onChange={(e) =>
@@ -2200,6 +2247,29 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                   )}
                 </div>
 
+                {activeTab === 'master_reconcile' && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <ErpButton
+                      variant="primary"
+                      size="sm"
+                      disabled={selectedMasterIds.length === 0 || busyAction}
+                      icon={<Link2 className="w-4 h-4" />}
+                      onClick={() => setBatchMasterConfirm({ mode: 'selected' })}
+                    >
+                      اتصال دسته‌ای انتخاب‌شده ({selectedMasterIds.length.toLocaleString('fa-IR')})
+                    </ErpButton>
+                    <ErpButton
+                      variant="secondary"
+                      size="sm"
+                      disabled={busyAction}
+                      icon={<CheckCircle2 className="w-4 h-4" />}
+                      onClick={() => setBatchMasterConfirm({ mode: 'all_matched' })}
+                    >
+                      تطبیق دسته‌ای همه منطبق‌ها
+                    </ErpButton>
+                  </div>
+                )}
+
                 {activeTab === 'document_transfer' && (
                   <div className="flex items-center gap-2">
                     <span className="text-xs font-bold text-slate-500">
@@ -2219,10 +2289,10 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
               </div>
 
               {/* Final Product Matching Rule Notice for Master Reconcile */}
-              {(activeTab === 'master_reconcile' || activeTab === 'master_queue') && (
+              {activeTab === 'master_reconcile' && (
                 <div className="p-3.5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 text-xs text-slate-700 dark:text-slate-300 leading-5">
-                  <strong className="font-black text-slate-900 dark:text-slate-100">قاعده تطبیق کالاهای سپیدار:</strong>{' '}
-                  کالاهای دریافتی از سپیدار صرفاً با <strong className="font-black">محصولات نهایی بخش فروش (Products) در دوره مالی فعال</strong> و بر اساس <strong className="font-black">کد حسابداری محصول (accountId = Code)</strong> تطبیق داده می‌شوند و هیچ‌گاه به کالاهای انبار/مواد اولیه یا دوره‌های مالی غیرفعال متصل نمی‌شوند. با کلیک روی دکمه <strong className="font-black">«بروزرسانی تطبیق‌ها»</strong>، تمام اتصالات نامعتبر قبلی (حتی موارد منتقل‌شده قبلی به انبار) به‌طور خودکار بازنشانی و مجدداً با محصولات نهایی دوره فعال تطبیق داده می‌شوند.
+                  <strong className="font-black text-slate-900 dark:text-slate-100">قاعده تطبیق اطلاعات پایه سپیدار:</strong>{' '}
+                  کالاهای دریافتی از سپیدار صرفاً با <strong className="font-black">محصولات نهایی بخش فروش (Products) در دوره مالی فعال</strong> و بر اساس <strong className="font-black">کد حسابداری محصول (accountId = Code)</strong> تطبیق داده می‌شوند. در تطبیق کد کالاها و طرف‌حساب‌ها، ابتدا تطابق دقیق بررسی می‌شود و در صورت وجود صفرهای ابتدایی اضافه (مثلاً <span className="font-mono font-bold" dir="ltr">0102</span> با <span className="font-mono font-bold" dir="ltr">102</span>)، تطبیق یکتا بدون حساسیت به صفر ابتدایی انجام می‌گردد. می‌توانید موارد منطبق را به‌صورت تکی یا از طریق دکمه‌های <strong className="font-black">تطبیق دسته‌ای</strong> به ERP متصل کنید.
                 </div>
               )}
 
@@ -2248,7 +2318,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                     تعداد کل رکوردهای staging مطابق فیلتر: {stagingTotal.toLocaleString('fa-IR')}
                   </span>
                   <div className="flex items-center gap-2">
-                    {(activeTab === 'master_queue' || activeTab === 'master_reconcile') &&
+                    {activeTab === 'master_reconcile' &&
                       stagingTitleMismatchCount > 0 && (
                         <button
                           type="button"
@@ -2275,6 +2345,43 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                   <table className="w-full text-xs text-right">
                     <thead className="bg-slate-50 dark:bg-slate-950/80 border-b border-slate-200 dark:border-slate-800 text-slate-500">
                       <tr>
+                        {activeTab === 'master_reconcile' && (() => {
+                          const selectableIds = stagingRecords
+                            .filter(
+                              (r) =>
+                                r.matchStatus !== 'transferred' &&
+                                r.matchStatus !== 'rejected' &&
+                                Boolean(r.suggestedErpId)
+                            )
+                            .map((r) => r.id);
+                          const allSelectableChecked =
+                            selectableIds.length > 0 &&
+                            selectableIds.every((id) => selectedMasterIds.includes(id));
+                          return (
+                            <th className="py-2.5 px-3 w-10">
+                              <input
+                                type="checkbox"
+                                disabled={selectableIds.length === 0}
+                                title={
+                                  selectableIds.length === 0
+                                    ? 'هیچ رکورد دارای پیشنهاد تطبیق در این صفحه برای انتخاب دسته‌ای وجود ندارد'
+                                    : 'انتخاب همه رکوردهای دارای پیشنهاد تطبیق در این صفحه'
+                                }
+                                checked={allSelectableChecked}
+                                onChange={(e) => {
+                                  if (e.target.checked) {
+                                    setSelectedMasterIds((prev) =>
+                                      Array.from(new Set([...prev, ...selectableIds]))
+                                    );
+                                  } else {
+                                    const idSet = new Set(selectableIds);
+                                    setSelectedMasterIds((prev) => prev.filter((id) => !idSet.has(id)));
+                                  }
+                                }}
+                              />
+                            </th>
+                          );
+                        })()}
                         {activeTab === 'document_transfer' && (
                           <th className="py-2.5 px-3 w-10">
                             <input
@@ -2301,16 +2408,16 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                         )}
                         <th className="py-2.5 px-3 font-bold">نوع / شناسه مبدأ</th>
                         <th className="py-2.5 px-3 font-bold">عنوان / شماره سند</th>
-                        {activeTab !== 'master_queue' && activeTab !== 'master_reconcile' && (
+                        {activeTab !== 'master_reconcile' && (
                           <th className="py-2.5 px-3 font-bold">نام مشتری / طرف‌حساب</th>
                         )}
                         <th className="py-2.5 px-3 font-bold">
-                          {activeTab === 'master_queue' || activeTab === 'master_reconcile'
+                          {activeTab === 'master_reconcile'
                             ? 'کد / بارکد'
                             : 'تاریخ / کد وضعیت خام'}
                         </th>
                         <th className="py-2.5 px-3 font-bold">
-                          {activeTab === 'master_queue' || activeTab === 'master_reconcile'
+                          {activeTab === 'master_reconcile'
                             ? 'پیشنهاد تطبیق ERP'
                             : activeTab === 'treasury_docs'
                             ? 'تفکیک کانال‌های پرداخت (ریال)'
@@ -2334,9 +2441,38 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                             rec.entityType === 'receipt' ? extractReceiptChannelBreakdown(rec.payload) : null;
                           const canSelectForTransfer =
                             rec.matchStatus !== 'transferred' && rec.matchStatus !== 'rejected';
+                          const canSelectMasterForBatch =
+                            rec.matchStatus !== 'transferred' &&
+                            rec.matchStatus !== 'rejected' &&
+                            Boolean(rec.suggestedErpId);
 
                           return (
                             <tr key={rec.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30 align-top">
+                              {activeTab === 'master_reconcile' && (
+                                <td className="py-2.5 px-3">
+                                  <input
+                                    type="checkbox"
+                                    disabled={!canSelectMasterForBatch}
+                                    title={
+                                      canSelectMasterForBatch
+                                        ? 'انتخاب برای اتصال دسته‌ای به رکورد پیشنهادی ERP'
+                                        : rec.matchStatus === 'transferred'
+                                        ? 'قبلاً به ERP متصل شده است'
+                                        : rec.matchStatus === 'rejected'
+                                        ? 'رد شده است'
+                                        : 'فاقد رکورد پیشنهادی ERP برای اتصال خودکار'
+                                    }
+                                    checked={selectedMasterIds.includes(rec.id)}
+                                    onChange={(e) => {
+                                      setSelectedMasterIds((prev) =>
+                                        e.target.checked
+                                          ? Array.from(new Set([...prev, rec.id]))
+                                          : prev.filter((id) => id !== rec.id)
+                                      );
+                                    }}
+                                  />
+                                </td>
+                              )}
                               {activeTab === 'document_transfer' && (
                                 <td className="py-2.5 px-3">
                                   <input
@@ -2385,7 +2521,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                                   </p>
                                 )}
                               </td>
-                              {activeTab !== 'master_queue' && activeTab !== 'master_reconcile' && (
+                              {activeTab !== 'master_reconcile' && (
                                 <td className="py-2.5 px-3">
                                   {(() => {
                                     const p = rec.payload && typeof rec.payload === 'object' ? rec.payload : {};
@@ -2731,11 +2867,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                   pageSize={stagingPageSize}
                   total={stagingTotal}
                   loading={loadingStaging}
-                  itemLabel={
-                    activeTab === 'master_queue' || activeTab === 'master_reconcile'
-                      ? 'رکورد'
-                      : 'سند'
-                  }
+                  itemLabel={activeTab === 'master_reconcile' ? 'رکورد' : 'سند'}
                   onPageChange={setStagingPage}
                   onPageSizeChange={setStagingPageSize}
                 />
@@ -3618,6 +3750,65 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                 className="w-full h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
               />
             </div>
+          </div>
+        )}
+      </UnifiedModal>
+
+      {/* Batch Master Reconciliation Confirmation Modal */}
+      <UnifiedModal
+        open={Boolean(batchMasterConfirm)}
+        onClose={() => setBatchMasterConfirm(null)}
+        title={
+          batchMasterConfirm?.mode === 'all_matched'
+            ? 'تطبیق دسته‌ای همه رکوردهای منطبق با ERP'
+            : 'اتصال دسته‌ای رکوردهای انتخاب‌شده به ERP'
+        }
+        subtitle="اتصال رکوردهای اطلاعات پایه سپیدار به رکوردهای موجود و تأییدشده در ERP (بدون تغییر نام یا قیمت در ERP)"
+        icon={<Link2 className="w-5 h-5" />}
+        maxWidthClass="max-w-lg"
+        onSave={handleConfirmBatchMasterLink}
+        saveLabel={
+          busyAction
+            ? 'در حال اعمال اتصال دسته‌ای...'
+            : batchMasterConfirm?.mode === 'all_matched'
+            ? 'تأیید و اتصال همه منطبق‌ها'
+            : `تأیید و اتصال ${selectedMasterIds.length.toLocaleString('fa-IR')} رکورد`
+        }
+        saveDisabled={
+          busyAction ||
+          (batchMasterConfirm?.mode === 'selected' && selectedMasterIds.length === 0)
+        }
+      >
+        {batchMasterConfirm && (
+          <div className="space-y-3 text-xs leading-6 text-slate-700 dark:text-slate-300">
+            <div className="p-3 rounded-xl bg-cyan-50 dark:bg-cyan-950/30 border border-cyan-200 dark:border-cyan-500/30 text-cyan-900 dark:text-cyan-200">
+              {batchMasterConfirm.mode === 'all_matched' ? (
+                <p>
+                  تمام رکوردهای اطلاعات پایه در محدوده{' '}
+                  <strong className="font-black">
+                    {entityFilter
+                      ? SEPIDAR_ENTITY_LABELS_FA[entityFilter as SepidarEntityType]
+                      : 'همه انواع اطلاعات پایه'}
+                  </strong>{' '}
+                  که تطبیق یکتا با رکورد موجود در ERP دارند (شامل تطبیق دقیق کد و تطبیق بدون حساسیت به صفرهای ابتدایی کد مانند{' '}
+                  <span className="font-mono font-bold" dir="ltr">0102</span> و{' '}
+                  <span className="font-mono font-bold" dir="ltr">102</span>) به‌صورت یکجا متصل می‌شوند.
+                </p>
+              ) : (
+                <p>
+                  تعداد{' '}
+                  <strong className="font-black">
+                    {selectedMasterIds.length.toLocaleString('fa-IR')} رکورد انتخاب‌شده
+                  </strong>{' '}
+                  به رکورد پیشنهادی و معتبر ERP متصل خواهند شد.
+                </p>
+              )}
+            </div>
+            <ul className="list-disc pr-5 space-y-1 text-slate-600 dark:text-slate-400">
+              <li>رکوردهای مبهم، بدون تطبیق یا دارای چند کاندیدای هم‌کد به هیچ عنوان به‌صورت خودکار متصل نمی‌شوند و در صف بررسی باقی می‌مانند.</li>
+              <li>این عملیات صرفاً نگاشت اتصال را ثبت می‌کند و هیچ تغییری در نام یا قیمت محصولات ERP ایجاد نمی‌کند.</li>
+              <li>تمام موارد متصل‌شده در تاریخچه عملیات سپیدار ثبت و در صورت نیاز قابل بازگردانی به بررسی هستند.</li>
+            </ul>
           </div>
         )}
       </UnifiedModal>

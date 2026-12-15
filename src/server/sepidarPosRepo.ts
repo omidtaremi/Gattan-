@@ -150,6 +150,21 @@ function normalizeCode(val: unknown): string {
     .toLowerCase();
 }
 
+function stripLeadingZerosCode(normCode: string): string {
+  if (!normCode) return '';
+  return normCode.replace(/^0+(?=\d)/, '');
+}
+
+function codesEquivalentIgnoringLeadingZeros(a: unknown, b: unknown): boolean {
+  const na = normalizeCode(a);
+  const nb = normalizeCode(b);
+  if (!na || !nb) return false;
+  if (na === nb) return true;
+  const sa = stripLeadingZerosCode(na);
+  const sb = stripLeadingZerosCode(nb);
+  return Boolean(sa && sb && sa === sb);
+}
+
 function resolveDateFilterBounds(params?: {
   jalaliDate?: string;
   dateFrom?: string;
@@ -2121,7 +2136,7 @@ function buildItemDiffsAgainstProduct(
     });
   }
 
-  if (codeNorm && normalizeCode(prod?.accountId) !== codeNorm) {
+  if (codeNorm && !codesEquivalentIgnoringLeadingZeros(prod?.accountId, itemInfo.code)) {
     diffs.push({
       field: 'Code',
       labelFa: 'کد حسابداری (accountId / Code)',
@@ -2216,19 +2231,31 @@ function evaluateMasterStagingMatch(
     }
 
     // 2) Primary Match: Active-Period Final Product `accountId` === Sepidar `Code`
-    const byAccCode = codeNorm
+    //    First try exact normalized code; if not found, fall back to leading-zero-insensitive match (e.g. 0102 === 102)
+    const exactByAccCode = codeNorm
       ? activePeriodProducts.filter((x) => normalizeCode(x?.accountId) === codeNorm)
       : [];
+    const codeNoZero = stripLeadingZerosCode(codeNorm);
+    const leadingZeroMatched =
+      exactByAccCode.length === 0 && Boolean(codeNoZero)
+        ? activePeriodProducts.filter((x) => {
+            const prodAccNorm = normalizeCode(x?.accountId);
+            return Boolean(prodAccNorm) && stripLeadingZerosCode(prodAccNorm) === codeNoZero;
+          })
+        : [];
+    const byAccCode = exactByAccCode.length > 0 ? exactByAccCode : leadingZeroMatched;
+    const matchedViaLeadingZero = exactByAccCode.length === 0 && leadingZeroMatched.length > 0;
 
     if (byAccCode.length === 1) {
       const m = byAccCode[0];
       const matchedDiffs = buildItemDiffsAgainstProduct(itemInfo, m);
       const hasTitleMismatch = matchedDiffs.some((d) => d.field === 'Title' || d.field === 'TitleWarning');
+      const zeroNote = matchedViaLeadingZero ? ' (بدون حساسیت به صفر ابتدایی)' : '';
       return {
         matchStatus: 'matched',
         matchReason: hasTitleMismatch
-          ? `تطبیق یکتا بین کد حسابداری دوره فعال (${activePeriodName}) و Code سپیدار — مغایرت عنوان بین صندوق و ERP`
-          : `تطبیق یکتا بین کد حسابداری محصول نهایی در دوره فعال (${activePeriodName}) و Code سپیدار`,
+          ? `تطبیق یکتا بین کد حسابداری دوره فعال (${activePeriodName}) و Code سپیدار${zeroNote} — مغایرت عنوان بین صندوق و ERP`
+          : `تطبیق یکتا بین کد حسابداری محصول نهایی در دوره فعال (${activePeriodName}) و Code سپیدار${zeroNote}`,
         suggestedAction: 'link_existing',
         suggestedErpId: String(m.id),
         suggestedErpLabel: formatProductLabel(m),
@@ -2239,7 +2266,7 @@ function evaluateMasterStagingMatch(
     if (byAccCode.length > 1) {
       return {
         matchStatus: 'needs_review',
-        matchReason: `چند محصول نهایی در دوره فعال (${byAccCode.length} مورد) با کد حسابداری ${itemInfo.code} یافت شد؛ انتخاب دستی الزامی است.`,
+        matchReason: `چند محصول نهایی در دوره فعال (${byAccCode.length} مورد) با کد حسابداری ${itemInfo.code}${matchedViaLeadingZero ? ' (پس از حذف صفر ابتدایی)' : ''} یافت شد؛ انتخاب دستی الزامی است.`,
         suggestedAction: 'manual_review',
         suggestedErpId: String(byAccCode[0].id),
         suggestedErpLabel: formatProductLabel(byAccCode[0]),
@@ -2328,13 +2355,32 @@ function evaluateMasterStagingMatch(
       }
     }
 
-    // Match by counterparty code (customers have `code` & `accountingCode`)
-    const byCode =
+    // Match by counterparty code (customers/suppliers; exact first, then leading-zero-insensitive fallback)
+    const partyCodeNoZero = stripLeadingZerosCode(codeNorm);
+    const exactByCode =
       codeNorm && !isVendorOnly
         ? erp.customers.filter(
             (c) => normalizeCode(c.code) === codeNorm || normalizeCode(c.accountingCode) === codeNorm
           )
+        : codeNorm && isVendorOnly
+        ? erp.suppliers.filter(
+            (s) => normalizeCode(s.code) === codeNorm || normalizeCode(s.accountingCode) === codeNorm
+          )
         : [];
+    const leadingZeroByCode =
+      exactByCode.length === 0 && Boolean(partyCodeNoZero)
+        ? (!isVendorOnly ? erp.customers : erp.suppliers).filter((c) => {
+            const c1 = normalizeCode(c.code);
+            const c2 = normalizeCode(c.accountingCode);
+            return (
+              (Boolean(c1) && stripLeadingZerosCode(c1) === partyCodeNoZero) ||
+              (Boolean(c2) && stripLeadingZerosCode(c2) === partyCodeNoZero)
+            );
+          })
+        : [];
+    const byCode = exactByCode.length > 0 ? exactByCode : leadingZeroByCode;
+    const partyMatchedViaLeadingZero = exactByCode.length === 0 && leadingZeroByCode.length > 0;
+
     if (byCode.length === 1) {
       const c = byCode[0];
       const ecoConflict =
@@ -2349,29 +2395,31 @@ function evaluateMasterStagingMatch(
           matchReason: 'کد طرف حساب یکسان است اما کد اقتصادی یا شناسه ملی با ERP تعارض دارد.',
           suggestedAction: 'manual_review',
           suggestedErpId: String(c.id),
-          suggestedErpLabel: `${c.name} (${c.code})`,
-          erpEntityType: 'customer',
+          suggestedErpLabel: `${c.name} (${c.code || c.accountingCode || ''})`,
+          erpEntityType: targetKind,
           diffSummary: diffs,
         };
       }
       return {
         matchStatus: 'matched',
-        matchReason: 'تطبیق یکتا بر اساس کد طرف حساب',
+        matchReason: partyMatchedViaLeadingZero
+          ? 'تطبیق یکتا بر اساس کد طرف حساب (بدون حساسیت به صفر ابتدایی)'
+          : 'تطبیق یکتا بر اساس کد طرف حساب',
         suggestedAction: 'link_existing',
         suggestedErpId: String(c.id),
-        suggestedErpLabel: `${c.name} (${c.code})`,
-        erpEntityType: 'customer',
+        suggestedErpLabel: `${c.name} (${c.code || c.accountingCode || ''})`,
+        erpEntityType: targetKind,
         diffSummary: diffs,
       };
     }
     if (byCode.length > 1) {
       return {
         matchStatus: 'needs_review',
-        matchReason: `چند مشتری ERP (${byCode.length} مورد) با کد یکسان یافت شد.`,
+        matchReason: `چند طرف‌حساب ERP (${byCode.length} مورد) با کد یکسان${partyMatchedViaLeadingZero ? ' (پس از حذف صفر ابتدایی)' : ''} یافت شد.`,
         suggestedAction: 'manual_review',
         suggestedErpId: null,
         suggestedErpLabel: null,
-        erpEntityType: 'customer',
+        erpEntityType: targetKind,
         diffSummary: [],
       };
     }
@@ -9455,6 +9503,230 @@ export async function approveSepidarProductPrices(params: {
     updatedCount: historyRowsToInsert.length,
     skippedCount,
     updatedProductIds,
+  };
+}
+
+/* ============================================================================
+ * 14. BATCH MASTER DATA LINKING («تطبیق دسته‌ای اطلاعات پایه»)
+ * Confirms links for either selected staging records or all currently `matched`
+ * master records against verified active-period ERP entities without modifying ERP fields.
+ * ============================================================================ */
+
+export async function applyBatchMasterLinkDecisions(params: {
+  branchId: string;
+  mode: 'selected' | 'all_matched';
+  stagingIds?: string[];
+  entityType?: SepidarEntityType;
+  actor: PgUserPublic;
+  ipAddress?: string;
+}): Promise<{
+  linkedCount: number;
+  skippedCount: number;
+  linkedIds: string[];
+}> {
+  const { branchId, mode, actor, ipAddress } = params;
+  const allowedMasterTypes: string[] = params.entityType
+    ? (SEPIDAR_MASTER_ENTITY_TYPES as readonly string[]).includes(params.entityType)
+      ? [params.entityType]
+      : []
+    : [...SEPIDAR_MASTER_ENTITY_TYPES];
+
+  if (allowedMasterTypes.length === 0) {
+    throw new Error('نوع موجودیت انتخاب‌شده برای تطبیق دسته‌ای معتبر نیست.');
+  }
+
+  const pool = await getBranchSepidarPool(branchId);
+  const erp = await loadErpMasterSnapshot(actor, branchId);
+
+  const activeProductById = new Map<string, any>();
+  for (const prod of erp.products) {
+    if (String(prod?.periodId || '') === erp.activePeriodId && prod?.id) {
+      activeProductById.set(String(prod.id), prod);
+    }
+  }
+  const customerById = new Map<string, any>(erp.customers.filter((x) => x?.id).map((x) => [String(x.id), x]));
+  const supplierById = new Map<string, any>(erp.suppliers.filter((x) => x?.id).map((x) => [String(x.id), x]));
+  const bankAccountById = new Map<string, any>(erp.bankAccounts.filter((x) => x?.id).map((x) => [String(x.id), x]));
+  const posTerminalById = new Map<string, any>(erp.posTerminals.filter((x) => x?.id).map((x) => [String(x.id), x]));
+  const cashDrawerById = new Map<string, any>(erp.cashDrawers.filter((x) => x?.id).map((x) => [String(x.id), x]));
+
+  const isTargetErpRecordValid = (entityType: SepidarEntityType, erpEntityType: string, erpId: string): boolean => {
+    if (!erpId) return false;
+    if (entityType === 'item') {
+      return erpEntityType === 'product' && activeProductById.has(erpId);
+    }
+    if (entityType === 'party') {
+      if (erpEntityType === 'supplier') return supplierById.has(erpId);
+      return customerById.has(erpId) || supplierById.has(erpId);
+    }
+    if (entityType === 'bank_account') {
+      return bankAccountById.has(erpId);
+    }
+    if (entityType === 'pos') {
+      return posTerminalById.has(erpId);
+    }
+    if (entityType === 'cash') {
+      return cashDrawerById.has(erpId);
+    }
+    return false;
+  };
+
+  let candidateRows: any[] = [];
+  if (mode === 'all_matched') {
+    const res = await pool.query(
+      `SELECT *
+       FROM sepidar_staging_records
+       WHERE branch_id = $1
+         AND entity_group = 'master'
+         AND entity_type = ANY($2::text[])
+         AND match_status NOT IN ('transferred', 'rejected')`,
+      [branchId, allowedMasterTypes]
+    );
+    candidateRows = res.rows;
+  } else {
+    const cleanIds = Array.from(
+      new Set((params.stagingIds || []).map((x) => String(x || '').trim()).filter(Boolean))
+    );
+    if (cleanIds.length === 0) {
+      throw new Error('حداقل یک رکورد دارای پیشنهاد تطبیق برای اتصال دسته‌ای انتخاب کنید.');
+    }
+    if (cleanIds.length > 1000) {
+      throw new Error('حداکثر ۱۰۰۰ رکورد در هر نوبت قابل تطبیق دسته‌ای است.');
+    }
+    const res = await pool.query(
+      `SELECT *
+       FROM sepidar_staging_records
+       WHERE branch_id = $1
+         AND entity_group = 'master'
+         AND entity_type = ANY($2::text[])
+         AND id = ANY($3::text[])
+         AND match_status NOT IN ('transferred', 'rejected')`,
+      [branchId, allowedMasterTypes, cleanIds]
+    );
+    candidateRows = res.rows;
+  }
+
+  interface BatchLinkUpdate {
+    id: string;
+    erpRecordId: string;
+    erpEntityType: string;
+    suggestedErpLabel: string;
+    diffSummaryJson: string;
+    matchReason: string;
+    transferResult: string;
+  }
+
+  const updates: BatchLinkUpdate[] = [];
+  let skippedCount = 0;
+
+  for (const row of candidateRows) {
+    const rec = mapStagingRow(row);
+    // Re-evaluate live against current active-period ERP data (also picks up leading-zero matches immediately!)
+    const evalRes = evaluateMasterStagingMatch(rec, erp);
+
+    if (mode === 'all_matched' && evalRes.matchStatus !== 'matched') {
+      continue;
+    }
+
+    const resolvedErpId = evalRes.suggestedErpId || rec.suggestedErpId || '';
+    const resolvedErpType =
+      rec.entityType === 'item'
+        ? 'product'
+        : evalRes.erpEntityType || rec.erpEntityType || rec.entityType;
+
+    if (!resolvedErpId || !isTargetErpRecordValid(rec.entityType, resolvedErpType, resolvedErpId)) {
+      skippedCount++;
+      continue;
+    }
+
+    const resolvedLabel = evalRes.suggestedErpLabel || rec.suggestedErpLabel || resolvedErpId;
+    updates.push({
+      id: rec.id,
+      erpRecordId: resolvedErpId,
+      erpEntityType: resolvedErpType,
+      suggestedErpLabel: resolvedLabel,
+      diffSummaryJson: JSON.stringify(evalRes.diffSummary || []),
+      matchReason: evalRes.matchReason || rec.matchReason || 'اتصال دسته‌ای تاییدشده',
+      transferResult: `اتصال دسته‌ای تاییدشده به رکورد موجود ERP (${resolvedLabel})`,
+    });
+  }
+
+  if (updates.length === 0) {
+    return { linkedCount: 0, skippedCount, linkedIds: [] };
+  }
+
+  const CHUNK_SIZE = 250;
+  const actorName = actor.username || 'system';
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    for (let i = 0; i < updates.length; i += CHUNK_SIZE) {
+      const chunk = updates.slice(i, i + CHUNK_SIZE);
+      await client.query(
+        `UPDATE sepidar_staging_records AS s
+         SET match_status = 'transferred',
+             match_reason = v.match_reason,
+             erp_record_id = v.erp_record_id,
+             erp_entity_type = v.erp_entity_type,
+             suggested_erp_id = v.erp_record_id,
+             suggested_erp_label = v.suggested_erp_label,
+             diff_summary_json = v.diff_summary_json::jsonb,
+             approved_at = NOW(),
+             approved_by = $1,
+             transferred_at = NOW(),
+             transferred_by = $1,
+             transfer_result = v.transfer_result,
+             updated_at = NOW()
+         FROM UNNEST(
+           $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[]
+         ) AS v(id, erp_record_id, erp_entity_type, suggested_erp_label, diff_summary_json, match_reason, transfer_result)
+         WHERE s.id = v.id AND s.branch_id = $9`,
+        [
+          actorName,
+          chunk.map((x) => x.id),
+          chunk.map((x) => x.erpRecordId),
+          chunk.map((x) => x.erpEntityType),
+          chunk.map((x) => x.suggestedErpLabel),
+          chunk.map((x) => x.diffSummaryJson),
+          chunk.map((x) => x.matchReason),
+          chunk.map((x) => x.transferResult),
+          branchId,
+        ]
+      );
+    }
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+
+  await writeSepidarAuditLog({
+    branchId,
+    actorUserId: actor.id,
+    actorUsername: actorName,
+    action: 'master_batch_linked',
+    entityType: params.entityType || 'master',
+    ipAddress: ipAddress || null,
+    details: {
+      mode,
+      entityType: params.entityType || 'all',
+      linkedCount: updates.length,
+      skippedCount,
+      sampleLinked: updates.slice(0, 12).map((u) => ({
+        stagingId: u.id,
+        erpEntityType: u.erpEntityType,
+        erpRecordId: u.erpRecordId,
+        label: u.suggestedErpLabel,
+      })),
+    },
+  });
+
+  return {
+    linkedCount: updates.length,
+    skippedCount,
+    linkedIds: updates.map((u) => u.id),
   };
 }
 

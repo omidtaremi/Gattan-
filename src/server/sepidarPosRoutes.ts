@@ -32,6 +32,7 @@ import {
   type SepidarStatusCodeGroup,
 } from '../shared/sepidarPos.ts';
 import {
+  applyBatchMasterLinkDecisions,
   applyMasterDataDecision,
   approveSepidarProductPrices,
   authenticateSepidarAgent,
@@ -938,6 +939,43 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
         res.json(result);
       } catch (err: any) {
         res.status(400).json({ ok: false, error: err?.message || 'خطا در اعمال تصمیم اطلاعات پایه' });
+      }
+    }
+  );
+
+  // 8a) Batch master data linking (selected rows or all uniquely matched rows)
+  app.post(
+    '/api/sepidar/master/batch-link',
+    requirePostgresForSepidar,
+    requireAuth,
+    requireBranchAccess,
+    requireSepidarUiPermission('master_reconcile'),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = req.branchId || extractBranchId(req) || DEFAULT_BRANCH_ID;
+        const body = req.body || {};
+        const mode = body.mode === 'all_matched' ? 'all_matched' : body.mode === 'selected' ? 'selected' : null;
+        if (!mode) {
+          res.status(400).json({ ok: false, error: 'نوع عملیات تطبیق دسته‌ای نامعتبر است.' });
+          return;
+        }
+        const stagingIds = Array.isArray(body.stagingIds)
+          ? body.stagingIds.map((x: unknown) => String(x || '').trim()).filter(Boolean)
+          : undefined;
+        const rawEntityType = typeof body.entityType === 'string' ? body.entityType.trim() : '';
+        const entityType = rawEntityType && isSepidarEntityType(rawEntityType) ? rawEntityType : undefined;
+
+        const result = await applyBatchMasterLinkDecisions({
+          branchId,
+          mode,
+          stagingIds,
+          entityType,
+          actor: req.authUser!,
+          ipAddress: getClientIp(req),
+        });
+        res.json({ ok: true, ...result });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در تطبیق دسته‌ای اطلاعات پایه' });
       }
     }
   );

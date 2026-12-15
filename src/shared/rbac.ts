@@ -217,7 +217,6 @@ export const SYSTEM_TABS: SystemTabDefinition[] = [
       { id: 'daily_dashboard', label: 'داشبورد روزانه فروش و صندوق' },
       { id: 'daily_reconcile', label: 'ثبت و تأیید مغایرت روزانه صندوق' },
       { id: 'connection', label: 'تنظیم اتصال و وضعیت سرویس' },
-      { id: 'master_queue', label: 'اطلاعات پایه و صف بررسی' },
       { id: 'sales_docs', label: 'اسناد فروش دریافت‌شده' },
       { id: 'purchase_docs', label: 'اسناد خرید دریافت‌شده' },
       { id: 'treasury_docs', label: 'دریافت‌ها و پرداخت‌ها' },
@@ -436,7 +435,7 @@ export function canAccessTab(user: AuthUserLike | null | undefined, tabId: Syste
 const SEPIDAR_GROUP_SUBTABS: Record<string, string[]> = {
   dashboard: ['daily_dashboard', 'daily_reconcile', 'monthly_report'],
   documents: ['sales_docs', 'purchase_docs', 'treasury_docs', 'account_review', 'customer_statement'],
-  reconcile: ['master_reconcile', 'product_pricing', 'master_queue', 'document_transfer'],
+  reconcile: ['master_reconcile', 'product_pricing', 'document_transfer'],
   settings: ['connection', 'operations_logs', 'transfer_history'],
 };
 
@@ -451,12 +450,18 @@ export function canAccessSubTab(
   if (perms.includes(tabId)) return true;
   if (perms.includes(`${tabId}:${subTabId}`)) return true;
   if (tabId === 'sepidar_pos' && SEPIDAR_GROUP_SUBTABS[subTabId]) {
-    return SEPIDAR_GROUP_SUBTABS[subTabId].some((st) => perms.includes(`sepidar_pos:${st}`));
+    return (
+      SEPIDAR_GROUP_SUBTABS[subTabId].some((st) => perms.includes(`sepidar_pos:${st}`)) ||
+      (subTabId === 'reconcile' && perms.includes('sepidar_pos:master_queue'))
+    );
   }
   if (tabId === 'sepidar_pos' && subTabId === 'daily_dashboard' && perms.includes('sepidar_pos:daily_reconcile')) {
     return true;
   }
-  if (tabId === 'sepidar_pos' && subTabId === 'product_pricing' && perms.includes('sepidar_pos:master_reconcile')) {
+  if (tabId === 'sepidar_pos' && subTabId === 'master_reconcile' && perms.includes('sepidar_pos:master_queue')) {
+    return true;
+  }
+  if (tabId === 'sepidar_pos' && subTabId === 'product_pricing' && (perms.includes('sepidar_pos:master_reconcile') || perms.includes('sepidar_pos:master_queue'))) {
     return true;
   }
   if (
