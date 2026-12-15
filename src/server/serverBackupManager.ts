@@ -948,7 +948,7 @@ export async function createServerBackupOnDisk(options: {
   const filePath = path.join(BACKUPS_DIR, filename);
   const tmpPath = `${filePath}.tmp`;
 
-  const gzip = zlib.createGzip({ level: 4 });
+  const gzip = zlib.createGzip({ level: includeRawSyncTables ? 3 : 4 });
   const outStream = fs.createWriteStream(tmpPath);
   const shaHash = crypto.createHash('sha256');
 
@@ -993,27 +993,81 @@ export async function createServerBackupOnDisk(options: {
     }
     await writeJsonText('},"relationalTables":{');
 
-    // 2) Stream each relational table directly into gzip (one table at a time, zero full-DB RAM hold)
+    // 2) Stream each relational table directly into gzip using a PostgreSQL server-side cursor
+    //    (250 rows per FETCH) so massive JSONB tables like sepidar_staging_records / saman_* never OOM Node.js RAM.
+    const CURSOR_FETCH_BATCH = 250;
     for (let tIdx = 0; tIdx < targetRelationalTables.length; tIdx++) {
       const tableName = targetRelationalTables[tIdx];
+      const basePercent = 25 + Math.round((tIdx / Math.max(1, targetRelationalTables.length)) * 68);
+      const endPercent = 25 + Math.round(((tIdx + 1) / Math.max(1, targetRelationalTables.length)) * 68);
       options.onProgress?.({
         stage: 'فشرده‌سازی جریانی جداول SQL',
-        percent: 25 + Math.round(((tIdx + 1) / Math.max(1, targetRelationalTables.length)) * 68),
+        percent: basePercent,
         detail: `${tableName} (${tIdx + 1}/${targetRelationalTables.length})`,
       });
+
+      const cursorClient = await branchPool.connect();
+      let txStarted = false;
+      let cursorOpened = false;
+      let tableHeaderWritten = false;
+      let tableRowsWritten = 0;
       try {
-        const { rows } = await branchPool.query(`SELECT * FROM public.${quoteIdent(tableName)}`);
+        await cursorClient.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+        txStarted = true;
+        await cursorClient.query('SET LOCAL statement_timeout = 0');
+        await cursorClient.query(
+          `DECLARE gatan_bkp_cur NO SCROLL CURSOR FOR SELECT * FROM public.${quoteIdent(tableName)}`
+        );
+        cursorOpened = true;
+
         const tblPrefix = relationalTablesCount === 0 ? '' : ',';
         await writeJsonText(`${tblPrefix}${JSON.stringify(tableName)}:[`);
-        for (let rIdx = 0; rIdx < rows.length; rIdx++) {
-          const rPrefix = rIdx === 0 ? '' : ',';
-          await writeJsonText(`${rPrefix}${JSON.stringify(rows[rIdx])}`);
+        tableHeaderWritten = true;
+
+        while (true) {
+          const fetchRes = await cursorClient.query(`FETCH ${CURSOR_FETCH_BATCH} FROM gatan_bkp_cur`);
+          const batchRows = fetchRes.rows;
+          if (!batchRows || batchRows.length === 0) break;
+
+          const serializedParts: string[] = new Array(batchRows.length);
+          for (let i = 0; i < batchRows.length; i++) {
+            const rPrefix = tableRowsWritten === 0 ? '' : ',';
+            serializedParts[i] = `${rPrefix}${JSON.stringify(batchRows[i])}`;
+            tableRowsWritten++;
+          }
+          await writeJsonText(serializedParts.join(''));
+
+          if (tableRowsWritten % 2500 === 0) {
+            options.onProgress?.({
+              stage: 'فشرده‌سازی جریانی جداول SQL',
+              percent: Math.min(endPercent, basePercent + Math.max(1, Math.floor((endPercent - basePercent) / 2))),
+              detail: `${tableName} (${tableRowsWritten.toLocaleString('fa-IR')} ردیف · جدول ${tIdx + 1}/${targetRelationalTables.length})`,
+            });
+          }
         }
+
         await writeJsonText(']');
         relationalTablesCount++;
-        relationalRowsCount += rows.length;
+        relationalRowsCount += tableRowsWritten;
+
+        await cursorClient.query('CLOSE gatan_bkp_cur');
+        cursorOpened = false;
+        await cursorClient.query('COMMIT');
+        txStarted = false;
       } catch (err: any) {
+        if (cursorOpened) {
+          await cursorClient.query('CLOSE gatan_bkp_cur').catch(() => {});
+        }
+        if (txStarted) {
+          await cursorClient.query('ROLLBACK').catch(() => {});
+        }
+        if (tableHeaderWritten) {
+          // Stream already emitted partial JSON array for this table; abort cleanly so tmp file is discarded
+          throw err;
+        }
         console.warn(`[ServerBackup] Skipping relational table ${tableName}:`, err?.message || err);
+      } finally {
+        cursorClient.release();
       }
     }
 

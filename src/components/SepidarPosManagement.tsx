@@ -36,6 +36,7 @@ import {
   ShieldAlert,
   ShoppingBag,
   ShoppingCart,
+  Tag,
   Users,
   Wallet,
   X,
@@ -110,6 +111,7 @@ import { SepidarDailyDashboardView } from './sepidar/SepidarDailyDashboardView';
 import { SepidarMonthlyReconciliationView } from './sepidar/SepidarMonthlyReconciliationView';
 import { SepidarGlReadinessPanel } from './sepidar/SepidarGlReadinessPanel';
 import { SepidarPaginationBar } from './sepidar/SepidarPaginationBar';
+import { SepidarPricingPanel } from './sepidar/SepidarPricingPanel';
 import { canAccessSubTab } from '../shared/rbac';
 
 type SepidarSubTab =
@@ -122,6 +124,7 @@ type SepidarSubTab =
   | 'account_review'
   | 'customer_statement'
   | 'master_reconcile'
+  | 'product_pricing'
   | 'document_transfer'
   | 'operations_logs'
   | 'monthly_report'
@@ -140,6 +143,7 @@ const SUBTAB_TO_GROUP: Record<SepidarSubTab, SepidarPrimaryGroup> = {
   customer_statement: 'documents',
   master_queue: 'reconcile',
   master_reconcile: 'reconcile',
+  product_pricing: 'reconcile',
   document_transfer: 'reconcile',
   connection: 'settings',
   operations_logs: 'settings',
@@ -170,6 +174,7 @@ const SEPIDAR_AUDIT_ACTION_LABELS_FA: Record<string, string> = {
   agent_self_update_requested: 'درخواست به‌روزرسانی از راه دور',
   agent_branch_confirmed: 'تأیید اتصال شعبه عامل',
   master_decision_applied: 'تصمیم تطبیق اطلاعات پایه',
+  product_prices_approved: 'تأیید و به‌روزرسانی قیمت فروش محصولات',
   document_transfer_committed: 'تأیید و انتقال اسناد به ERP',
   staging_record_rejected: 'رد رکورد استیجینگ',
   status_mapping_saved: 'ذخیره نگاشت کد وضعیت',
@@ -1408,7 +1413,8 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
       activeTab !== 'connection' &&
       activeTab !== 'monthly_report' &&
       activeTab !== 'account_review' &&
-      activeTab !== 'customer_statement'
+      activeTab !== 'customer_statement' &&
+      activeTab !== 'product_pricing'
     ) {
       loadTabData();
     }
@@ -1422,8 +1428,10 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
         res.resetInvalidItemLinksCount && res.resetInvalidItemLinksCount > 0
           ? ` — ${res.resetInvalidItemLinksCount.toLocaleString('fa-IR')} اتصال نامعتبر قبلی کالا (انبار یا دوره غیرفعال) بازنشانی شد`
           : '';
+      const docPart =
+        res.updatedDocCount > 0 ? ` و ${res.updatedDocCount.toLocaleString('fa-IR')} سند` : '';
       notify(
-        `تطبیق مجدد انجام شد (${res.updatedMasterCount.toLocaleString('fa-IR')} رکورد پایه و ${res.updatedDocCount.toLocaleString('fa-IR')} سند بررسی گردید${resetPart}).`
+        `تطبیق مجدد اطلاعات پایه انجام شد (${res.updatedMasterCount.toLocaleString('fa-IR')} رکورد پایه${docPart} به‌روزرسانی گردید${resetPart}).`
       );
       await Promise.all([loadOverview(), loadTabData()]);
     } catch (err: any) {
@@ -1666,6 +1674,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
           icon: GitCompare,
           badge: overview?.unmappedCodesCount ? `${overview.unmappedCodesCount} کد خام` : undefined,
         },
+        { id: 'product_pricing', label: 'به‌روزرسانی قیمت محصولات', icon: Tag },
         { id: 'master_queue', label: 'صف بررسی اطلاعات پایه', icon: Package, count: masterPending },
         { id: 'document_transfer', label: 'تأیید و انتقال اسناد به ERP', icon: FileCheck2, count: docPending },
       ],
@@ -2082,6 +2091,16 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
               initialCustomer={statementTargetCustomer}
               onInspectRecord={(rec) => setInspectRecord(rec)}
               onNotify={notify}
+            />
+          )}
+
+          {/* PRODUCT SALE PRICE UPDATE & HISTORY */}
+          {activeTab === 'product_pricing' && (
+            <SepidarPricingPanel
+              branchId={activeBranchId}
+              onNotify={notify}
+              onGoToMasterReconcile={() => setActiveTab('master_reconcile')}
+              onPricesApplied={loadOverview}
             />
           )}
 

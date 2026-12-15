@@ -2055,5 +2055,67 @@ export interface SepidarAccountReviewReport {
   rows: SepidarAccountReviewRow[];
 }
 
+export type SepidarProductPriceLinkStatus = 'confirmed' | 'suggested' | 'unmatched';
+
+export interface SepidarProductPricingProposal {
+  stagingId: string;
+  sourceItemId: string;
+  sourceItemCode: string | null;
+  sourceItemTitle: string;
+  sourceBarcode: string | null;
+  sourceIsActive: boolean | null;
+  sepidarSalePriceRial: number;
+  linkStatus: SepidarProductPriceLinkStatus;
+  matchReason: string | null;
+  erpProductId: string | null;
+  erpProductName: string | null;
+  erpAccountId: string | null;
+  erpSalePriceRial: number | null;
+  diffRial: number | null;
+  diffPercent: number | null;
+  hasPriceChange: boolean;
+  canApprove: boolean;
+  lastUpdatedAt: string | null;
+  lastPriceApprovedAt: string | null;
+}
+
+export interface SepidarPriceHistoryRecord {
+  id: string;
+  branchId: string;
+  periodId: string;
+  stagingRecordId: string;
+  sourceItemId: string;
+  sourceItemCode: string | null;
+  sourceItemTitle: string;
+  erpProductId: string;
+  erpProductName: string;
+  erpAccountId: string | null;
+  previousSalePrice: number;
+  newSalePrice: number;
+  priceDiff: number;
+  priceDiffPercent: number | null;
+  approvedBy: string;
+  approvedAt: string;
+  batchId: string;
+  notes: string | null;
+}
+
+export interface SepidarProductPricingWorkspaceResponse {
+  branchId: string;
+  activePeriodId: string;
+  activePeriodName: string;
+  summary: {
+    totalItems: number;
+    confirmedLinkedCount: number;
+    suggestedLinkedCount: number;
+    unmatchedCount: number;
+    pendingPriceUpdateCount: number;
+    samePriceCount: number;
+    zeroSepidarPriceCount: number;
+  };
+  proposals: SepidarProductPricingProposal[];
+  history: SepidarPriceHistoryRecord[];
+}
+
 
 

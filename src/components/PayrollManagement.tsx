@@ -10785,9 +10785,10 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
       : activePeriodEndDate;
 
     // 1. Check prior contracts strictly within active fiscal period
+    const empNormCodeForPrior = toEnglishDigits(String(emp.employeeCode || '')).trim();
     const priorContracts = (db.personnelContracts || []).filter(c =>
       c.periodId === activePeriodId &&
-      c.employeeCode.trim() === emp.employeeCode.trim() &&
+      toEnglishDigits(String(c.employeeCode || '')).trim() === empNormCodeForPrior &&
       (!excludeContractId || c.id !== excludeContractId)
     );
     const priorEndDates = priorContracts
@@ -11623,9 +11624,9 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
 
       let empStartNorm =
         suggestion.startSource === 'prior_contract'
-          ? suggestion.suggestedStartDate
+          ? (batchStartNorm > suggestion.suggestedStartDate ? batchStartNorm : suggestion.suggestedStartDate)
           : suggestion.startSource === 'first_attendance'
-            ? suggestion.suggestedStartDate
+            ? (batchStartNorm > suggestion.suggestedStartDate ? batchStartNorm : suggestion.suggestedStartDate)
             : batchStartNorm;
 
       if (suggestion.entryDate && empStartNorm < suggestion.entryDate) {
@@ -13496,7 +13497,7 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
         });
 
         if (!alreadyHas && cleanDisplay) {
-          const firstAttDate = findFirstAttendanceDateForCode(allAttendanceRecs, cleanDisplay, activePeriodId);
+          const firstAttDate = findFirstAttendanceDateForCode(allAttendanceRecs, cleanDisplay);
           const newEmp: Personnel = {
             id: nextAutoEmpId(),
             periodId: activePeriodId,
@@ -21228,17 +21229,62 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
         
         const periodContractsAll = (db.personnelContracts || []).filter(c => c.periodId === activePeriodId);
 
-        const contractedEmpCodeSetInPeriod = new Set(
-          periodContractsAll.map(c => String(c.employeeCode || '').trim())
-        );
+        const contractsByNormCodeInPeriod = new Map<string, PersonnelContract[]>();
+        periodContractsAll.forEach(c => {
+          const normCode = toEnglishDigits(String(c.employeeCode || '')).trim();
+          if (!normCode) return;
+          const arr = contractsByNormCodeInPeriod.get(normCode);
+          if (arr) arr.push(c);
+          else contractsByNormCodeInPeriod.set(normCode, [c]);
+        });
+
+        const isEmployeeCoveredByContractsInRange = (
+          p: Personnel,
+          rangeStart: string,
+          rangeEnd: string
+        ): boolean => {
+          const normCode = toEnglishDigits(String(p.employeeCode || '')).trim();
+          const empContracts = contractsByNormCodeInPeriod.get(normCode);
+          if (!empContracts || empContracts.length === 0) return false;
+
+          const depYMD = normalizeRateDateYMD(p.departureDate || '');
+          const dayBeforeDep = depYMD ? shiftJalaliYMD(depYMD, -1) : '';
+          const effectiveEnd = dayBeforeDep && dayBeforeDep < rangeEnd ? dayBeforeDep : rangeEnd;
+          const entryYMD = normalizeRateDateYMD(p.entryDate || '');
+          const effectiveStart = entryYMD && entryYMD > rangeStart ? entryYMD : rangeStart;
+          if (!effectiveStart || !effectiveEnd || effectiveStart > effectiveEnd) return true;
+
+          const intervals = empContracts
+            .map(c => ({
+              s: normalizeRateDateYMD(c.contractStartDate || ''),
+              e: normalizeRateDateYMD(c.contractEndDate || '')
+            }))
+            .filter(iv => Boolean(iv.s && iv.e && iv.s <= effectiveEnd && iv.e >= effectiveStart))
+            .sort((a, b) => a.s.localeCompare(b.s));
+
+          if (intervals.length === 0) return false;
+
+          let coveredUntil = '';
+          for (const iv of intervals) {
+            if (!coveredUntil) {
+              if (iv.s > effectiveStart) return false;
+              coveredUntil = iv.e;
+            } else {
+              const nextDay = shiftJalaliYMD(coveredUntil, 1);
+              if (nextDay && iv.s > nextDay) return false;
+              if (iv.e > coveredUntil) coveredUntil = iv.e;
+            }
+            if (coveredUntil >= effectiveEnd) return true;
+          }
+          return coveredUntil >= effectiveEnd;
+        };
 
         const uncontractedEligibleEmployees = activeEmployees.filter(p => {
-          const codeTrim = String(p.employeeCode || '').trim();
-          if (contractedEmpCodeSetInPeriod.has(codeTrim)) return false;
           const depYMD = normalizeRateDateYMD(p.departureDate || '');
           if (depYMD && depYMD <= activePeriodStartDate) return false;
           const entryYMD = normalizeRateDateYMD(p.entryDate || '');
           if (entryYMD && entryYMD > activePeriodEndDate) return false;
+          if (isEmployeeCoveredByContractsInRange(p, activePeriodStartDate, activePeriodEndDate)) return false;
           return true;
         });
 
@@ -23905,12 +23951,11 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                   : null;
 
                 const modalBaseUncontracted = activeEmployees.filter(p => {
-                  const codeTrim = String(p.employeeCode || '').trim();
-                  if (contractedEmpCodeSetInPeriod.has(codeTrim)) return false;
                   const depYMD = normalizeRateDateYMD(p.departureDate || '');
                   if (depYMD && (depYMD <= effectiveModalStart || depYMD <= activePeriodStartDate)) return false;
                   const entryYMD = normalizeRateDateYMD(p.entryDate || '');
                   if (entryYMD && entryYMD > effectiveModalEnd) return false;
+                  if (isEmployeeCoveredByContractsInRange(p, effectiveModalStart, effectiveModalEnd)) return false;
                   return true;
                 });
 
@@ -24192,6 +24237,11 @@ export default function PayrollManagement({ db, onUpdateDb: onUpdateDbOriginal, 
                                       <td className="py-2.5 px-3">
                                         <div className="font-black text-slate-100">{fullName}</div>
                                         <div className="text-[10px] text-slate-400">{emp.role || 'سمت نامشخص'}</div>
+                                        {info.latestPriorContractEndDate && (
+                                          <div className="mt-1 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-amber-500/15 border border-amber-500/30 text-[9.5px] font-bold text-amber-300">
+                                            <span>پایان قرارداد قبلی: {toPersianDigits(info.latestPriorContractEndDate)}</span>
+                                          </div>
+                                        )}
                                       </td>
                                       <td className="py-2.5 px-2.5 text-center whitespace-nowrap">
                                         <div className="font-mono font-bold text-slate-200">{toPersianDigits(code)}</div>

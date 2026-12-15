@@ -1386,21 +1386,30 @@ export function findFirstAttendanceDateForCode(
   const targetNorm = cleanCodeNoZeros(code);
   if (!targetNorm || !attendanceRecords || attendanceRecords.length === 0) return '';
 
+  const matchesTargetCode = (rawVal: string | undefined): boolean => {
+    if (!rawVal) return false;
+    const direct = cleanCodeNoZeros(rawVal);
+    if (direct && direct === targetNorm) return true;
+    const tokens = toEnglishDigits(String(rawVal))
+      .split(/[,،;|/\\\s]+/)
+      .map(t => cleanCodeNoZeros(t))
+      .filter(Boolean);
+    return tokens.includes(targetNorm);
+  };
+
   const matching = attendanceRecords.filter(rec => {
     if (!rec || !Array.isArray(rec.times) || rec.times.length === 0 || !rec.date) return false;
     const hasRealPunch = rec.times.some(t => /\d/.test(toEnglishDigits(String(t ?? '')).trim()));
     if (!hasRealPunch) return false;
-    const recCode = cleanCodeNoZeros(rec.attendanceCode);
-    if (recCode) return recCode === targetNorm;
-    const recEmpId = cleanCodeNoZeros(rec.employeeId);
-    return Boolean(recEmpId) && recEmpId === targetNorm;
+    if (matchesTargetCode(rec.attendanceCode)) return true;
+    return !rec.attendanceCode && matchesTargetCode(rec.employeeId);
   });
   if (matching.length === 0) return '';
 
-  const pool = activePeriodId
+  const periodMatches = activePeriodId
     ? matching.filter(r => r.periodId === activePeriodId)
     : matching;
-  if (pool.length === 0) return '';
+  const pool = periodMatches.length > 0 ? periodMatches : matching;
 
   const dates = pool
     .map(r => normalizeDateStr(r.date))

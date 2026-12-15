@@ -4425,11 +4425,12 @@ export default function AttendanceForm(props: AttendanceFormProps) {
     }
     if (unregisteredCodes.length === 0) return;
 
-    let updatedPersonnel = [...(db.personnel || [])];
+    const currentDb = latestDbRef.current;
+    let updatedPersonnel = [...(currentDb.personnel || [])];
     const genEmpId = createSimpleIdGenerator(updatedPersonnel, getPrefixForCollection('personnel'));
     const registeredNow: Personnel[] = [];
 
-    const combinedAttendanceRecords = [...(db.attendanceRecords || []), ...records];
+    const combinedAttendanceRecords = [...(currentDb.attendanceRecords || []), ...records];
 
     unregisteredCodes.forEach(code => {
       const cleanCode = toEnglishDigits(String(code)).trim();
@@ -4447,7 +4448,8 @@ export default function AttendanceForm(props: AttendanceFormProps) {
       });
       if (alreadyHas) return;
 
-      const firstAttDate = findFirstAttendanceDateForCode(combinedAttendanceRecords, cleanCode, activePeriodId);
+      // Resolve earliest attendance date across all saved & newly imported attendance records
+      const firstAttDate = findFirstAttendanceDateForCode(combinedAttendanceRecords, cleanCode);
       const newEmpId = genEmpId();
       const newEmp: Personnel = {
         id: newEmpId,
@@ -4521,8 +4523,9 @@ export default function AttendanceForm(props: AttendanceFormProps) {
     const cleanWithoutZeros = stripLeadingZeros(cleanInput);
     const displayCode = toEnglishDigits(String(code)).trim();
 
-    const combinedAttendanceRecords = [...(db.attendanceRecords || []), ...records];
-    const firstAttDate = findFirstAttendanceDateForCode(combinedAttendanceRecords, code, activePeriodId);
+    const currentDbForAssign = latestDbRef.current;
+    const combinedAttendanceRecords = [...(currentDbForAssign.attendanceRecords || []), ...records];
+    const firstAttDate = findFirstAttendanceDateForCode(combinedAttendanceRecords, code);
 
     // 1. Update the target personnel's attendanceCode (and entryDate if empty) and delete any dummy placeholder personnel previously generated for this code
     const updatedPersonnel = (db.personnel || [])

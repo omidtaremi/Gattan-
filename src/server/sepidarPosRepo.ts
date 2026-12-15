@@ -86,6 +86,10 @@ import {
   type SepidarMatchStatus,
   type SepidarMonthlyControlFigures,
   type SepidarMonthlyReconciliationReport,
+  type SepidarPriceHistoryRecord,
+  type SepidarProductPriceLinkStatus,
+  type SepidarProductPricingProposal,
+  type SepidarProductPricingWorkspaceResponse,
   type SepidarStagingRecord,
   type SepidarStatusCodeGroup,
   type SepidarStatusMappingRecord,
@@ -370,6 +374,28 @@ CREATE TABLE IF NOT EXISTS sepidar_transfer_history (
   notes TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_sepidar_transfer_history_branch ON sepidar_transfer_history (branch_id, approved_at DESC);
+CREATE TABLE IF NOT EXISTS sepidar_price_history (
+  id TEXT PRIMARY KEY,
+  branch_id TEXT NOT NULL,
+  period_id TEXT NOT NULL,
+  staging_record_id TEXT NOT NULL,
+  source_item_id TEXT NOT NULL,
+  source_item_code TEXT,
+  source_item_title TEXT NOT NULL,
+  erp_product_id TEXT NOT NULL,
+  erp_product_name TEXT NOT NULL,
+  erp_account_id TEXT,
+  previous_sale_price BIGINT NOT NULL DEFAULT 0,
+  new_sale_price BIGINT NOT NULL DEFAULT 0,
+  price_diff BIGINT NOT NULL DEFAULT 0,
+  price_diff_percent DOUBLE PRECISION,
+  approved_by TEXT NOT NULL,
+  approved_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  batch_id TEXT NOT NULL,
+  notes TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_sepidar_price_history_branch_at ON sepidar_price_history (branch_id, approved_at DESC);
+CREATE INDEX IF NOT EXISTS idx_sepidar_price_history_staging ON sepidar_price_history (branch_id, staging_record_id);
 CREATE TABLE IF NOT EXISTS sepidar_monthly_control_figures (
   branch_id TEXT NOT NULL,
   jalali_year_month TEXT NOT NULL,
@@ -2514,22 +2540,59 @@ export async function recomputeMatchesForBranch(
 ): Promise<{ updatedMasterCount: number; updatedDocCount: number; resetInvalidItemLinksCount: number }> {
   const pool = await getBranchSepidarPool(branchId);
   const erp = await loadErpMasterSnapshot(actor, branchId);
-  const activePeriodProductIds = new Set(
-    erp.products
-      .filter((x) => String(x?.periodId || '') === erp.activePeriodId)
-      .map((x) => String(x?.id || ''))
-      .filter(Boolean)
+  const activePeriodProducts = erp.products.filter(
+    (x) => String(x?.periodId || '') === erp.activePeriodId
   );
+  const activePeriodProductById = new Map<string, any>();
+  for (const prod of activePeriodProducts) {
+    const pid = String(prod?.id || '').trim();
+    if (pid) activePeriodProductById.set(pid, prod);
+  }
+  const periodNameById = new Map<string, string>();
+  for (const pr of erp.periods) {
+    const prid = String(pr?.id || '').trim();
+    if (prid) periodNameById.set(prid, String(pr?.name || prid));
+  }
 
-  // 1) Recompute master records (and force-reset ALL Sepidar `item` records linked to inventory `items` or inactive periods)
+  // 1) Recompute ONLY active master entity records (never load 420K+ document rows into RAM!)
   const masterRes = await pool.query(
-    `SELECT * FROM sepidar_staging_records WHERE branch_id = $1 AND entity_group = 'master'`,
-    [branchId]
+    `SELECT *
+     FROM sepidar_staging_records
+     WHERE branch_id = $1
+       AND entity_group = 'master'
+       AND entity_type = ANY($2::text[])`,
+    [branchId, [...SEPIDAR_MASTER_ENTITY_TYPES]]
   );
-  const transferredMasterMap = new Map<string, string>(); // "entityType:sourceId" -> erpRecordId
 
-  let updatedMasterCount = 0;
-  let resetInvalidItemLinksCount = 0;
+  interface ResetUpdateRow {
+    id: string;
+    matchStatus: SepidarMatchStatus;
+    matchReason: string;
+    suggestedAction: SepidarSuggestedAction;
+    suggestedErpId: string | null;
+    suggestedErpLabel: string | null;
+    diffSummaryJson: string;
+  }
+  interface StandardUpdateRow {
+    id: string;
+    matchStatus: SepidarMatchStatus;
+    matchReason: string;
+    suggestedAction: SepidarSuggestedAction;
+    suggestedErpId: string | null;
+    suggestedErpLabel: string | null;
+    erpEntityType: string | null;
+    diffSummaryJson: string;
+  }
+  interface LabelRefreshRow {
+    id: string;
+    suggestedErpLabel: string;
+    diffSummaryJson: string;
+  }
+
+  const resetRows: ResetUpdateRow[] = [];
+  const standardRows: StandardUpdateRow[] = [];
+  const labelRefreshRows: LabelRefreshRow[] = [];
+
   for (const row of masterRes.rows) {
     const rec = mapStagingRow(row);
 
@@ -2539,8 +2602,8 @@ export async function recomputeMatchesForBranch(
       rec.entityType === 'item' &&
       (rec.erpEntityType === 'item' ||
         (Boolean(rec.erpRecordId) &&
-          (rec.erpEntityType !== 'product' || !activePeriodProductIds.has(rec.erpRecordId))) ||
-        (Boolean(rec.suggestedErpId) && !activePeriodProductIds.has(rec.suggestedErpId)));
+          (rec.erpEntityType !== 'product' || !activePeriodProductById.has(rec.erpRecordId))) ||
+        (Boolean(rec.suggestedErpId) && !activePeriodProductById.has(rec.suggestedErpId)));
 
     if (isInvalidLegacyItemLink) {
       const cleanedRec: SepidarStagingRecord = {
@@ -2563,66 +2626,43 @@ export async function recomputeMatchesForBranch(
           ? 'بازنشانی خودکار اتصال نامعتبر قبلی (انبار/دوره غیرفعال) — '
           : 'پاک‌سازی پیشنهاد نامعتبر قبلی (انبار/دوره غیرفعال) — ';
 
-      await pool.query(
-        `UPDATE sepidar_staging_records
-         SET match_status = $2,
-             match_reason = $3,
-             suggested_action = $4,
-             suggested_erp_id = $5,
-             suggested_erp_label = $6,
-             erp_record_id = NULL,
-             erp_entity_type = 'product',
-             transferred_at = NULL,
-             transferred_by = NULL,
-             diff_summary_json = $7::jsonb,
-             updated_at = NOW()
-         WHERE id = $1`,
-        [
-          rec.id,
-          nextStatus,
-          `${resetPrefix}${evalRes.matchReason}`,
-          evalRes.suggestedAction,
-          evalRes.suggestedErpId,
-          evalRes.suggestedErpLabel,
-          JSON.stringify(evalRes.diffSummary),
-        ]
-      );
-      resetInvalidItemLinksCount++;
-      updatedMasterCount++;
+      resetRows.push({
+        id: rec.id,
+        matchStatus: nextStatus,
+        matchReason: `${resetPrefix}${evalRes.matchReason}`,
+        suggestedAction: evalRes.suggestedAction,
+        suggestedErpId: evalRes.suggestedErpId,
+        suggestedErpLabel: evalRes.suggestedErpLabel,
+        diffSummaryJson: JSON.stringify(evalRes.diffSummary),
+      });
       continue;
     }
 
-    const evalRes = evaluateMasterStagingMatch(rec, erp);
-    if (rec.matchStatus === 'transferred' && rec.erpRecordId) {
-      transferredMasterMap.set(`${rec.entityType}:${rec.sourceId}`, rec.erpRecordId);
-    } else if (evalRes.matchStatus === 'transferred' && evalRes.suggestedErpId) {
-      transferredMasterMap.set(`${rec.entityType}:${rec.sourceId}`, evalRes.suggestedErpId);
-    }
-
     if (rec.matchStatus !== 'transferred' && rec.matchStatus !== 'rejected') {
-      await pool.query(
-        `UPDATE sepidar_staging_records
-         SET match_status = $2,
-             match_reason = $3,
-             suggested_action = $4,
-             suggested_erp_id = $5,
-             suggested_erp_label = $6,
-             erp_entity_type = $7,
-             diff_summary_json = $8::jsonb,
-             updated_at = NOW()
-         WHERE id = $1`,
-        [
-          rec.id,
-          evalRes.matchStatus,
-          evalRes.matchReason,
-          evalRes.suggestedAction,
-          evalRes.suggestedErpId,
-          evalRes.suggestedErpLabel,
-          evalRes.erpEntityType,
-          JSON.stringify(evalRes.diffSummary),
-        ]
-      );
-      updatedMasterCount++;
+      const evalRes = evaluateMasterStagingMatch(rec, erp);
+      const nextDiffJson = JSON.stringify(evalRes.diffSummary);
+      const prevDiffJson = JSON.stringify(rec.diffSummary || []);
+      const changed =
+        rec.matchStatus !== evalRes.matchStatus ||
+        (rec.matchReason || '') !== (evalRes.matchReason || '') ||
+        (rec.suggestedAction || '') !== (evalRes.suggestedAction || '') ||
+        (rec.suggestedErpId || null) !== (evalRes.suggestedErpId || null) ||
+        (rec.suggestedErpLabel || null) !== (evalRes.suggestedErpLabel || null) ||
+        (rec.erpEntityType || null) !== (evalRes.erpEntityType || null) ||
+        prevDiffJson !== nextDiffJson;
+
+      if (changed) {
+        standardRows.push({
+          id: rec.id,
+          matchStatus: evalRes.matchStatus,
+          matchReason: evalRes.matchReason,
+          suggestedAction: evalRes.suggestedAction,
+          suggestedErpId: evalRes.suggestedErpId,
+          suggestedErpLabel: evalRes.suggestedErpLabel,
+          erpEntityType: evalRes.erpEntityType,
+          diffSummaryJson: nextDiffJson,
+        });
+      }
     } else if (
       rec.matchStatus === 'transferred' &&
       rec.entityType === 'item' &&
@@ -2630,163 +2670,134 @@ export async function recomputeMatchesForBranch(
       rec.erpEntityType === 'product'
     ) {
       // Refresh title/code/barcode diff_summary_json for already-transferred items without altering their transferred status
-      const linkedProd = erp.products.find(
-        (x) => String(x?.id) === rec.erpRecordId && String(x?.periodId || '') === erp.activePeriodId
-      );
+      const linkedProd = activePeriodProductById.get(rec.erpRecordId);
       if (linkedProd) {
         const itemInfo = analyzeSepidarItemPayload(rec.payload);
         const refreshedDiffs = buildItemDiffsAgainstProduct(itemInfo, linkedProd);
-        const periodName =
-          erp.periods.find((pr) => String(pr?.id || '') === String(linkedProd.periodId || ''))?.name ||
-          erp.activePeriodId;
+        const periodName = periodNameById.get(String(linkedProd.periodId || '')) || erp.activePeriodId;
         const freshLabel = `${linkedProd.name || 'بدون نام'} (کد حسابداری: ${String(linkedProd.accountId || '').trim() || 'ندارد'}${periodName ? ` · ${periodName}` : ''})`;
-        await pool.query(
-          `UPDATE sepidar_staging_records
-           SET suggested_erp_label = $2,
-               diff_summary_json = $3::jsonb,
-               updated_at = NOW()
-           WHERE id = $1`,
-          [rec.id, freshLabel, JSON.stringify(refreshedDiffs)]
-        );
-        updatedMasterCount++;
+        const nextDiffJson = JSON.stringify(refreshedDiffs);
+        const prevDiffJson = JSON.stringify(rec.diffSummary || []);
+        if ((rec.suggestedErpLabel || '') !== freshLabel || prevDiffJson !== nextDiffJson) {
+          labelRefreshRows.push({
+            id: rec.id,
+            suggestedErpLabel: freshLabel,
+            diffSummaryJson: nextDiffJson,
+          });
+        }
       }
     }
   }
 
-  // Load status mappings
-  const mapRes = await pool.query(
-    `SELECT * FROM sepidar_status_mappings WHERE branch_id = $1`,
-    [branchId]
-  );
-  const statusMap = new Map<string, { meaning: SepidarMappedStatusMeaning; isConfirmed: boolean }>();
-  for (const r of mapRes.rows) {
-    statusMap.set(`${r.code_group}:${r.raw_code}`, {
-      meaning: r.mapped_meaning as SepidarMappedStatusMeaning,
-      isConfirmed: Boolean(r.is_confirmed),
-    });
+  // Persist all master updates in fast UNNEST chunks inside a single transaction (avoids 1000+ round-trips & HTTP 502)
+  const CHUNK_SIZE = 250;
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    for (let i = 0; i < resetRows.length; i += CHUNK_SIZE) {
+      const chunk = resetRows.slice(i, i + CHUNK_SIZE);
+      await client.query(
+        `UPDATE sepidar_staging_records AS s
+         SET match_status = v.match_status,
+             match_reason = v.match_reason,
+             suggested_action = v.suggested_action,
+             suggested_erp_id = v.suggested_erp_id,
+             suggested_erp_label = v.suggested_erp_label,
+             erp_record_id = NULL,
+             erp_entity_type = 'product',
+             transferred_at = NULL,
+             transferred_by = NULL,
+             diff_summary_json = v.diff_summary_json::jsonb,
+             updated_at = NOW()
+         FROM UNNEST(
+           $1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[]
+         ) AS v(id, match_status, match_reason, suggested_action, suggested_erp_id, suggested_erp_label, diff_summary_json)
+         WHERE s.id = v.id`,
+        [
+          chunk.map((x) => x.id),
+          chunk.map((x) => x.matchStatus),
+          chunk.map((x) => x.matchReason),
+          chunk.map((x) => x.suggestedAction),
+          chunk.map((x) => x.suggestedErpId),
+          chunk.map((x) => x.suggestedErpLabel),
+          chunk.map((x) => x.diffSummaryJson),
+        ]
+      );
+    }
+
+    for (let i = 0; i < standardRows.length; i += CHUNK_SIZE) {
+      const chunk = standardRows.slice(i, i + CHUNK_SIZE);
+      await client.query(
+        `UPDATE sepidar_staging_records AS s
+         SET match_status = v.match_status,
+             match_reason = v.match_reason,
+             suggested_action = v.suggested_action,
+             suggested_erp_id = v.suggested_erp_id,
+             suggested_erp_label = v.suggested_erp_label,
+             erp_entity_type = v.erp_entity_type,
+             diff_summary_json = v.diff_summary_json::jsonb,
+             updated_at = NOW()
+         FROM UNNEST(
+           $1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[]
+         ) AS v(id, match_status, match_reason, suggested_action, suggested_erp_id, suggested_erp_label, erp_entity_type, diff_summary_json)
+         WHERE s.id = v.id`,
+        [
+          chunk.map((x) => x.id),
+          chunk.map((x) => x.matchStatus),
+          chunk.map((x) => x.matchReason),
+          chunk.map((x) => x.suggestedAction),
+          chunk.map((x) => x.suggestedErpId),
+          chunk.map((x) => x.suggestedErpLabel),
+          chunk.map((x) => x.erpEntityType),
+          chunk.map((x) => x.diffSummaryJson),
+        ]
+      );
+    }
+
+    for (let i = 0; i < labelRefreshRows.length; i += CHUNK_SIZE) {
+      const chunk = labelRefreshRows.slice(i, i + CHUNK_SIZE);
+      await client.query(
+        `UPDATE sepidar_staging_records AS s
+         SET suggested_erp_label = v.suggested_erp_label,
+             diff_summary_json = v.diff_summary_json::jsonb,
+             updated_at = NOW()
+         FROM UNNEST($1::text[], $2::text[], $3::text[]) AS v(id, suggested_erp_label, diff_summary_json)
+         WHERE s.id = v.id`,
+        [
+          chunk.map((x) => x.id),
+          chunk.map((x) => x.suggestedErpLabel),
+          chunk.map((x) => x.diffSummaryJson),
+        ]
+      );
+    }
+
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
   }
 
-  // 2) Recompute document readiness & historical Excel duplicate hints
-  const docRes = await pool.query(
-    `SELECT * FROM sepidar_staging_records WHERE branch_id = $1 AND entity_group = 'document'`,
-    [branchId]
-  );
-  let updatedDocCount = 0;
-  for (const row of docRes.rows) {
-    const rec = mapStagingRow(row);
-    if (rec.matchStatus === 'transferred' || rec.matchStatus === 'rejected') continue;
+  const resetInvalidItemLinksCount = resetRows.length;
+  const updatedMasterCount = resetRows.length + standardRows.length + labelRefreshRows.length;
+  // Document readiness & historical Excel duplicates are evaluated live during preview/transfer
+  // (scanning 400K+ document JSONB rows synchronously here caused OOM / HTTP 502 gateway timeouts).
+  const updatedDocCount = 0;
 
-    const validationErrors: string[] = [];
-    const p = rec.payload || {};
-
-    // Check status mapping
-    const stateGroup: SepidarStatusCodeGroup =
-      rec.entityType === 'sale_invoice'
-        ? 'sale_state'
-        : rec.entityType === 'purchase_invoice'
-        ? 'purchase_state'
-        : rec.entityType === 'receipt'
-        ? 'receipt_state'
-        : 'payment_state';
-    if (rec.rawStateCode !== null && rec.rawStateCode !== '') {
-      const m = statusMap.get(`${stateGroup}:${rec.rawStateCode}`);
-      if (!m || !m.isConfirmed || m.meaning === 'unmapped') {
-        validationErrors.push(`کد وضعیت خام State=${rec.rawStateCode} هنوز نگاشت و تایید نشده است.`);
-      }
-    }
-
-    // Check party master transfer if PartyRef exists
-    if (p.PartyRef !== undefined && p.PartyRef !== null && String(p.PartyRef).trim() !== '') {
-      const partyLinked = transferredMasterMap.get(`party:${String(p.PartyRef)}`);
-      if (!partyLinked) {
-        validationErrors.push(`طرف حساب مبدأ (PartyRef=${p.PartyRef}) هنوز در مرحله اطلاعات پایه به ERP متصل نشده است.`);
-      }
-    }
-
-    if (rec.entityType === 'sale_invoice' || rec.entityType === 'purchase_invoice') {
-      const items = Array.isArray(p.Items) ? p.Items : [];
-      if (items.length === 0) {
-        validationErrors.push('سند فاقد ردیف اقلام معتبر است.');
-      } else {
-        const missingItems = new Set<string>();
-        for (const it of items) {
-          const itemRef = String(it?.ItemRef ?? '').trim();
-          if (!itemRef || !transferredMasterMap.get(`item:${itemRef}`)) {
-            missingItems.add(itemRef || 'نامشخص');
-          }
-        }
-        if (missingItems.size > 0) {
-          const sample = Array.from(missingItems).slice(0, 4).join(', ');
-          validationErrors.push(
-            `${missingItems.size} کالای فاکتور هنوز در اطلاعات پایه به ERP متصل نشده‌اند (ItemRef: ${sample}).`
-          );
-        }
-      }
-    }
-
-    if (rec.entityType === 'receipt') {
-      const settlements = Array.isArray(p.Settlements) ? p.Settlements : [];
-      if (settlements.length === 0 && !p.PartyRef) {
-        validationErrors.push('دریافت فاقد ارتباط قابل تشخیص با فاکتور یا طرف حساب است (نیازمند بررسی دستی).');
-      }
-      if (p.CashRef && !transferredMasterMap.get(`cash:${String(p.CashRef)}`)) {
-        validationErrors.push(`صندوق نقدی مبدأ (CashRef=${p.CashRef}) هنوز تایید و متصل نشده است.`);
-      }
-      if (p.BankAccountRef && !transferredMasterMap.get(`bank_account:${String(p.BankAccountRef)}`)) {
-        validationErrors.push(`حساب بانکی مبدأ (BankAccountRef=${p.BankAccountRef}) هنوز تایید و متصل نشده است.`);
-      }
-      for (const posIt of Array.isArray(p.PosItems) ? p.PosItems : []) {
-        if (posIt?.POSRef && !transferredMasterMap.get(`pos:${String(posIt.POSRef)}`)) {
-          validationErrors.push(`کارت‌خوان مبدأ (POSRef=${posIt.POSRef}) هنوز تایید و متصل نشده است.`);
-          break;
-        }
-      }
-    }
-
-    if (rec.entityType === 'payment') {
-      if (p.HasUnverifiedAuxItems) {
-        validationErrors.push('سند پرداخت دارای اقلام چک/حواله است و نیازمند بررسی دستی پیش از انتقال می‌باشد.');
-      }
-      if (p.CashRef && !transferredMasterMap.get(`cash:${String(p.CashRef)}`)) {
-        validationErrors.push(`صندوق نقدی مبدأ (CashRef=${p.CashRef}) هنوز تایید و متصل نشده است.`);
-      }
-      if (p.BankAccountRef && !transferredMasterMap.get(`bank_account:${String(p.BankAccountRef)}`)) {
-        validationErrors.push(`حساب بانکی مبدأ (BankAccountRef=${p.BankAccountRef}) هنوز تایید و متصل نشده است.`);
-      }
-    }
-
-    const dupCandidates = findHistoricalExcelDuplicateCandidates(rec, erp.salesTransactions);
-    if (dupCandidates.length > 0) {
-      validationErrors.push('احتمال تکراری بودن با سابقه فروش قبلی ERP (اکسل)؛ بررسی دستی الزامی است.');
-    }
-
-    const nextStatus: SepidarMatchStatus =
-      rec.matchStatus === 'updated_after_transfer'
-        ? 'updated_after_transfer'
-        : validationErrors.length > 0
-        ? 'needs_review'
-        : 'matched';
-
-    await pool.query(
-      `UPDATE sepidar_staging_records
-       SET match_status = $2,
-           match_reason = $3,
-           validation_errors_json = $4::jsonb,
-           duplicate_candidates_json = $5::jsonb,
-           updated_at = NOW()
-       WHERE id = $1`,
-      [
-        rec.id,
-        nextStatus,
-        validationErrors.length === 0
-          ? 'تمام پیش‌نیازهای اطلاعات پایه و نگاشت وضعیت کامل است؛ آماده تایید و انتقال.'
-          : validationErrors[0],
-        JSON.stringify(validationErrors),
-        JSON.stringify(dupCandidates),
-      ]
-    );
-    updatedDocCount++;
-  }
+  await writeSepidarAuditLog({
+    branchId,
+    actorUserId: actor.id,
+    actorUsername: actor.username || 'system',
+    action: 'matches_recomputed',
+    details: {
+      masterScanned: masterRes.rows.length,
+      updatedMasterCount,
+      resetInvalidItemLinksCount,
+      updatedDocCount,
+    },
+  });
 
   return { updatedMasterCount, updatedDocCount, resetInvalidItemLinksCount };
 }
@@ -8957,6 +8968,493 @@ export async function getSepidarAccountReview(params: {
       unassignedPaymentsRial,
     },
     rows,
+  };
+}
+
+/* ============================================================================
+ * 13. PRODUCT SALE PRICE UPDATE WORKSPACE & PERSISTENT PRICE HISTORY
+ * Reuses existing `sepidar_staging_records` (entity_type='item') <-> ERP Final Product
+ * links (zero duplicate matching system). Updates ONLY `Product.salePrice` from `POS.Item.SalePrice`.
+ * ============================================================================ */
+
+function mapPriceHistoryRow(row: any): SepidarPriceHistoryRecord {
+  return {
+    id: String(row.id),
+    branchId: String(row.branch_id),
+    periodId: String(row.period_id),
+    stagingRecordId: String(row.staging_record_id),
+    sourceItemId: String(row.source_item_id),
+    sourceItemCode: row.source_item_code ? String(row.source_item_code) : null,
+    sourceItemTitle: String(row.source_item_title || ''),
+    erpProductId: String(row.erp_product_id),
+    erpProductName: String(row.erp_product_name || ''),
+    erpAccountId: row.erp_account_id ? String(row.erp_account_id) : null,
+    previousSalePrice: Number(row.previous_sale_price || 0),
+    newSalePrice: Number(row.new_sale_price || 0),
+    priceDiff: Number(row.price_diff || 0),
+    priceDiffPercent:
+      row.price_diff_percent !== null && row.price_diff_percent !== undefined
+        ? Number(row.price_diff_percent)
+        : null,
+    approvedBy: String(row.approved_by || ''),
+    approvedAt: row.approved_at ? new Date(row.approved_at).toISOString() : new Date().toISOString(),
+    batchId: String(row.batch_id || ''),
+    notes: row.notes ? String(row.notes) : null,
+  };
+}
+
+export async function listSepidarPriceHistory(
+  branchId: string,
+  limit = 200
+): Promise<SepidarPriceHistoryRecord[]> {
+  const pool = await getBranchSepidarPool(branchId);
+  const safeLimit = Math.max(1, Math.min(500, Math.floor(Number(limit) || 200)));
+  const res = await pool.query(
+    `SELECT *
+     FROM sepidar_price_history
+     WHERE branch_id = $1
+     ORDER BY approved_at DESC
+     LIMIT $2`,
+    [branchId, safeLimit]
+  );
+  return res.rows.map(mapPriceHistoryRow);
+}
+
+export async function getSepidarProductPricingWorkspace(
+  actor: PgUserPublic,
+  branchId: string
+): Promise<SepidarProductPricingWorkspaceResponse> {
+  const pool = await getBranchSepidarPool(branchId);
+  const erp = await loadErpMasterSnapshot(actor, branchId);
+  const activePeriod = erp.periods.find((pr) => String(pr?.id || '') === erp.activePeriodId);
+  const activePeriodName = String(activePeriod?.name || erp.activePeriodId || 'دوره فعال');
+
+  const activeProducts = erp.products.filter(
+    (x) => String(x?.periodId || '') === erp.activePeriodId
+  );
+  const activeProductById = new Map<string, any>();
+  for (const prod of activeProducts) {
+    const pid = String(prod?.id || '').trim();
+    if (pid) activeProductById.set(pid, prod);
+  }
+
+  const [itemRes, historyRes] = await Promise.all([
+    pool.query(
+      `SELECT *
+       FROM sepidar_staging_records
+       WHERE branch_id = $1
+         AND entity_group = 'master'
+         AND entity_type = 'item'
+         AND match_status <> 'rejected'
+       ORDER BY source_id ASC`,
+      [branchId]
+    ),
+    pool.query(
+      `SELECT *
+       FROM sepidar_price_history
+       WHERE branch_id = $1
+       ORDER BY approved_at DESC
+       LIMIT 300`,
+      [branchId]
+    ),
+  ]);
+
+  const history = historyRes.rows.map(mapPriceHistoryRow);
+  const lastApprovedByStagingId = new Map<string, string>();
+  for (const h of history) {
+    if (!lastApprovedByStagingId.has(h.stagingRecordId)) {
+      lastApprovedByStagingId.set(h.stagingRecordId, h.approvedAt);
+    }
+  }
+
+  let confirmedLinkedCount = 0;
+  let suggestedLinkedCount = 0;
+  let unmatchedCount = 0;
+  let pendingPriceUpdateCount = 0;
+  let samePriceCount = 0;
+  let zeroSepidarPriceCount = 0;
+
+  const proposals: SepidarProductPricingProposal[] = [];
+
+  for (const row of itemRes.rows) {
+    const rec = mapStagingRow(row);
+    const p = rec.payload || {};
+    const info = analyzeSepidarItemPayload(p);
+    const sepidarSalePriceRial = Math.max(0, toRialInteger(p.SalePrice ?? 0));
+
+    let linkStatus: SepidarProductPriceLinkStatus = 'unmatched';
+    let linkedProd: any | null = null;
+    let matchReason: string | null = rec.matchReason || null;
+
+    // 1) Reuse confirmed ERP link from «تطبیق و نگاشت اطلاعات پایه»
+    if (rec.erpEntityType === 'product' && rec.erpRecordId && activeProductById.has(rec.erpRecordId)) {
+      linkedProd = activeProductById.get(rec.erpRecordId);
+      linkStatus = 'confirmed';
+    } else if (rec.suggestedErpId && activeProductById.has(rec.suggestedErpId)) {
+      // 2) Reuse suggested active-period product match
+      linkedProd = activeProductById.get(rec.suggestedErpId);
+      linkStatus = 'suggested';
+    } else {
+      // 3) Live fallback against active-period products (e.g. product recently created with matching accountId = Code)
+      const liveEval = evaluateMasterStagingMatch(rec, erp);
+      if (liveEval.suggestedErpId && activeProductById.has(liveEval.suggestedErpId)) {
+        linkedProd = activeProductById.get(liveEval.suggestedErpId);
+        linkStatus = 'suggested';
+        matchReason = liveEval.matchReason;
+      }
+    }
+
+    if (linkStatus === 'confirmed') confirmedLinkedCount++;
+    else if (linkStatus === 'suggested') suggestedLinkedCount++;
+    else unmatchedCount++;
+
+    if (sepidarSalePriceRial <= 0) zeroSepidarPriceCount++;
+
+    const erpSalePriceRial = linkedProd ? Math.max(0, toRialInteger(linkedProd.salePrice ?? 0)) : null;
+    const diffRial =
+      erpSalePriceRial !== null && sepidarSalePriceRial > 0
+        ? sepidarSalePriceRial - erpSalePriceRial
+        : null;
+    const diffPercent =
+      diffRial !== null && erpSalePriceRial !== null && erpSalePriceRial > 0
+        ? Number(((diffRial / erpSalePriceRial) * 100).toFixed(1))
+        : null;
+    const hasPriceChange = Boolean(
+      linkedProd && sepidarSalePriceRial > 0 && erpSalePriceRial !== sepidarSalePriceRial
+    );
+    const canApprove = hasPriceChange;
+
+    if (linkedProd && sepidarSalePriceRial > 0) {
+      if (hasPriceChange) pendingPriceUpdateCount++;
+      else samePriceCount++;
+    }
+
+    proposals.push({
+      stagingId: rec.id,
+      sourceItemId: rec.sourceId,
+      sourceItemCode: info.code || String(p.Code || '').trim() || null,
+      sourceItemTitle: info.cleanTitle || rec.displayTitle || `کالا #${rec.sourceId}`,
+      sourceBarcode: info.effectiveBarcode || null,
+      sourceIsActive: rec.isActiveInSource,
+      sepidarSalePriceRial,
+      linkStatus,
+      matchReason,
+      erpProductId: linkedProd ? String(linkedProd.id) : null,
+      erpProductName: linkedProd ? String(linkedProd.name || 'بدون نام') : null,
+      erpAccountId: linkedProd ? String(linkedProd.accountId || '').trim() || null : null,
+      erpSalePriceRial,
+      diffRial,
+      diffPercent,
+      hasPriceChange,
+      canApprove,
+      lastUpdatedAt: rec.updatedAt || null,
+      lastPriceApprovedAt: lastApprovedByStagingId.get(rec.id) || null,
+    });
+  }
+
+  const rankProposal = (x: SepidarProductPricingProposal): number => {
+    if (x.canApprove && x.linkStatus === 'confirmed') return 0;
+    if (x.canApprove && x.linkStatus === 'suggested') return 1;
+    if (x.linkStatus === 'unmatched' && x.sepidarSalePriceRial > 0) return 2;
+    if (x.sepidarSalePriceRial > 0 && !x.hasPriceChange) return 3;
+    return 4;
+  };
+  proposals.sort((a, b) => {
+    const rDiff = rankProposal(a) - rankProposal(b);
+    if (rDiff !== 0) return rDiff;
+    const codeA = String(a.sourceItemCode || '');
+    const codeB = String(b.sourceItemCode || '');
+    if (codeA && codeB) return codeA.localeCompare(codeB, 'en', { numeric: true });
+    return a.sourceItemTitle.localeCompare(b.sourceItemTitle, 'fa');
+  });
+
+  return {
+    branchId,
+    activePeriodId: erp.activePeriodId,
+    activePeriodName,
+    summary: {
+      totalItems: proposals.length,
+      confirmedLinkedCount,
+      suggestedLinkedCount,
+      unmatchedCount,
+      pendingPriceUpdateCount,
+      samePriceCount,
+      zeroSepidarPriceCount,
+    },
+    proposals,
+    history,
+  };
+}
+
+export async function approveSepidarProductPrices(params: {
+  branchId: string;
+  items: Array<{ stagingId: string; erpProductId: string }>;
+  notes?: string;
+  actor: PgUserPublic;
+  ipAddress?: string;
+}): Promise<{
+  batchId: string;
+  updatedCount: number;
+  skippedCount: number;
+  updatedProductIds: string[];
+}> {
+  const { branchId, items, actor, ipAddress } = params;
+  const cleanNotes = typeof params.notes === 'string' ? params.notes.trim().slice(0, 500) : '';
+  if (!Array.isArray(items) || items.length === 0) {
+    throw new Error('حداقل یک کالا برای به‌روزرسانی قیمت انتخاب کنید.');
+  }
+  if (items.length > 500) {
+    throw new Error('حداکثر ۵۰۰ کالا در هر نوبت قابل تأیید و به‌روزرسانی است.');
+  }
+
+  const uniqueRequests: Array<{ stagingId: string; erpProductId: string }> = [];
+  const seenStaging = new Set<string>();
+  const seenProduct = new Set<string>();
+  for (const it of items) {
+    const stagingId = String(it?.stagingId || '').trim();
+    const erpProductId = String(it?.erpProductId || '').trim();
+    if (!stagingId || !erpProductId) continue;
+    if (seenStaging.has(stagingId) || seenProduct.has(erpProductId)) continue;
+    seenStaging.add(stagingId);
+    seenProduct.add(erpProductId);
+    uniqueRequests.push({ stagingId, erpProductId });
+  }
+  if (uniqueRequests.length === 0) {
+    throw new Error('هیچ ردیف معتبری برای به‌روزرسانی قیمت ارسال نشده است.');
+  }
+
+  const pool = await getBranchSepidarPool(branchId);
+  const erp = await loadErpMasterSnapshot(actor, branchId);
+  const { collections, versions } = await loadCollectionsFromPg(actor, ['products'], branchId);
+  const currentProducts = Array.isArray(collections.products) ? [...(collections.products as any[])] : [];
+  const productIndexById = new Map<string, number>();
+  for (let i = 0; i < currentProducts.length; i++) {
+    const prod = currentProducts[i];
+    const pid = String(prod?.id || '').trim();
+    if (pid && String(prod?.periodId || '') === erp.activePeriodId) {
+      productIndexById.set(pid, i);
+    }
+  }
+
+  const stagingIds = uniqueRequests.map((x) => x.stagingId);
+  const stagingRes = await pool.query(
+    `SELECT *
+     FROM sepidar_staging_records
+     WHERE branch_id = $1
+       AND entity_group = 'master'
+       AND entity_type = 'item'
+       AND id = ANY($2::text[])`,
+    [branchId, stagingIds]
+  );
+  const stagingById = new Map<string, SepidarStagingRecord>();
+  for (const row of stagingRes.rows) {
+    const mapped = mapStagingRow(row);
+    stagingById.set(mapped.id, mapped);
+  }
+
+  const batchId = `sp-price-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+  const updatedProductIds: string[] = [];
+  const historyRowsToInsert: Array<{
+    id: string;
+    stagingRecordId: string;
+    sourceItemId: string;
+    sourceItemCode: string | null;
+    sourceItemTitle: string;
+    erpProductId: string;
+    erpProductName: string;
+    erpAccountId: string | null;
+    previousSalePrice: number;
+    newSalePrice: number;
+    priceDiff: number;
+    priceDiffPercent: number | null;
+  }> = [];
+  const stagingLinksToConfirm: Array<{ stagingId: string; erpProductId: string; label: string }> = [];
+  let skippedCount = 0;
+
+  const activePeriod = erp.periods.find((pr) => String(pr?.id || '') === erp.activePeriodId);
+  const activePeriodName = String(activePeriod?.name || erp.activePeriodId || '');
+
+  for (const req of uniqueRequests) {
+    const rec = stagingById.get(req.stagingId);
+    const prodIdx = productIndexById.get(req.erpProductId);
+    if (!rec || prodIdx === undefined) {
+      skippedCount++;
+      continue;
+    }
+
+    // Security & integrity: ALWAYS read authoritative POS.Item.SalePrice from PostgreSQL staging (never trust client price)
+    const p = rec.payload || {};
+    const info = analyzeSepidarItemPayload(p);
+    const newSalePrice = Math.max(0, toRialInteger(p.SalePrice ?? 0));
+    if (newSalePrice <= 0) {
+      skippedCount++;
+      continue;
+    }
+
+    const existingProd = currentProducts[prodIdx];
+    const previousSalePrice = Math.max(0, toRialInteger(existingProd.salePrice ?? 0));
+    if (previousSalePrice === newSalePrice) {
+      skippedCount++;
+      continue;
+    }
+
+    // Update ONLY `salePrice` on the active-period Final Product (never touch approvedPrice / consumerPrice / etc.)
+    currentProducts[prodIdx] = {
+      ...existingProd,
+      salePrice: newSalePrice,
+    };
+
+    const priceDiff = newSalePrice - previousSalePrice;
+    const priceDiffPercent =
+      previousSalePrice > 0 ? Number(((priceDiff / previousSalePrice) * 100).toFixed(2)) : null;
+
+    updatedProductIds.push(req.erpProductId);
+    historyRowsToInsert.push({
+      id: `sph-${crypto.randomUUID()}`,
+      stagingRecordId: rec.id,
+      sourceItemId: rec.sourceId,
+      sourceItemCode: info.code || String(p.Code || '').trim() || null,
+      sourceItemTitle: info.cleanTitle || rec.displayTitle || `کالا #${rec.sourceId}`,
+      erpProductId: String(existingProd.id),
+      erpProductName: String(existingProd.name || 'بدون نام'),
+      erpAccountId: String(existingProd.accountId || '').trim() || null,
+      previousSalePrice,
+      newSalePrice,
+      priceDiff,
+      priceDiffPercent,
+    });
+
+    if (rec.erpEntityType !== 'product' || rec.erpRecordId !== String(existingProd.id)) {
+      const freshLabel = `${existingProd.name || 'بدون نام'} (کد حسابداری: ${String(existingProd.accountId || '').trim() || 'ندارد'}${activePeriodName ? ` · ${activePeriodName}` : ''})`;
+      stagingLinksToConfirm.push({
+        stagingId: rec.id,
+        erpProductId: String(existingProd.id),
+        label: freshLabel,
+      });
+    }
+  }
+
+  if (historyRowsToInsert.length === 0) {
+    return {
+      batchId,
+      updatedCount: 0,
+      skippedCount,
+      updatedProductIds: [],
+    };
+  }
+
+  const syncRes = await syncCollectionsDeltaToPg(
+    actor,
+    { products: currentProducts },
+    { products: versions.products || 0 },
+    ipAddress,
+    undefined,
+    branchId
+  );
+  if (!syncRes.ok) {
+    throw new Error(syncRes.error || 'خطا در ذخیره قیمت فروش محصولات در پایگاه داده ERP');
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    for (const h of historyRowsToInsert) {
+      await client.query(
+        `INSERT INTO sepidar_price_history (
+           id, branch_id, period_id, staging_record_id, source_item_id, source_item_code,
+           source_item_title, erp_product_id, erp_product_name, erp_account_id,
+           previous_sale_price, new_sale_price, price_diff, price_diff_percent,
+           approved_by, approved_at, batch_id, notes
+         ) VALUES (
+           $1, $2, $3, $4, $5, $6,
+           $7, $8, $9, $10,
+           $11, $12, $13, $14,
+           $15, NOW(), $16, $17
+         )`,
+        [
+          h.id,
+          branchId,
+          erp.activePeriodId,
+          h.stagingRecordId,
+          h.sourceItemId,
+          h.sourceItemCode,
+          h.sourceItemTitle,
+          h.erpProductId,
+          h.erpProductName,
+          h.erpAccountId,
+          h.previousSalePrice,
+          h.newSalePrice,
+          h.priceDiff,
+          h.priceDiffPercent,
+          actor.username || 'system',
+          batchId,
+          cleanNotes || null,
+        ]
+      );
+    }
+
+    for (const lnk of stagingLinksToConfirm) {
+      await client.query(
+        `UPDATE sepidar_staging_records
+         SET match_status = 'transferred',
+             erp_entity_type = 'product',
+             erp_record_id = $2,
+             suggested_erp_id = $2,
+             suggested_erp_label = $3,
+             approved_at = COALESCE(approved_at, NOW()),
+             approved_by = COALESCE(approved_by, $4),
+             transferred_at = COALESCE(transferred_at, NOW()),
+             transferred_by = COALESCE(transferred_by, $4),
+             transfer_result = COALESCE(transfer_result, 'اتصال تاییدشده همزمان با به‌روزرسانی قیمت فروش'),
+             updated_at = NOW()
+         WHERE id = $1 AND branch_id = $5`,
+        [lnk.stagingId, lnk.erpProductId, lnk.label, actor.username || 'system', branchId]
+      );
+    }
+
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+
+  await writeSepidarAuditLog({
+    branchId,
+    actorUserId: actor.id,
+    actorUsername: actor.username || 'system',
+    action: 'product_prices_approved',
+    entityType: 'item',
+    targetId: batchId,
+    ipAddress: ipAddress || null,
+    details: {
+      batchId,
+      periodId: erp.activePeriodId,
+      updatedCount: historyRowsToInsert.length,
+      skippedCount,
+      notes: cleanNotes || undefined,
+      sampleProducts: historyRowsToInsert.slice(0, 10).map((x) => ({
+        erpProductId: x.erpProductId,
+        erpProductName: x.erpProductName,
+        previousSalePrice: x.previousSalePrice,
+        newSalePrice: x.newSalePrice,
+      })),
+    },
+  });
+
+  broadcastBranchUpdate(branchId, {
+    type: 'db_update',
+    keys: ['products'],
+    versions: syncRes.versions,
+    actorUsername: actor.username,
+  });
+
+  return {
+    batchId,
+    updatedCount: historyRowsToInsert.length,
+    skippedCount,
+    updatedProductIds,
   };
 }
 

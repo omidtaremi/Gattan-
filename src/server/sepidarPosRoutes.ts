@@ -33,6 +33,7 @@ import {
 } from '../shared/sepidarPos.ts';
 import {
   applyMasterDataDecision,
+  approveSepidarProductPrices,
   authenticateSepidarAgent,
   commitSepidarDocumentTransfer,
   confirmAgentBranchFromSetup,
@@ -43,11 +44,13 @@ import {
   getSepidarDailyDashboard,
   getSepidarMonthlyReconciliation,
   getSepidarOverview,
+  getSepidarProductPricingWorkspace,
   ingestSepidarStagingBatch,
   listErpLinkCandidates,
   listSepidarCustomers,
   listSepidarErrors,
   listSepidarOperationHistory,
+  listSepidarPriceHistory,
   listSepidarStagingRecords,
   listSepidarStatusMappings,
   listSepidarSyncRuns,
@@ -1598,6 +1601,71 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
         res.json({ ok: true, report });
       } catch (err: any) {
         res.status(500).json({ ok: false, error: err?.message || 'خطا در تهیه گزارش مرور حساب سپیدار' });
+      }
+    }
+  );
+
+  // Product Sale Price Update Workspace (reuses existing master item <-> ERP Final Product links)
+  app.get(
+    '/api/sepidar/pricing/workspace',
+    requirePostgresForSepidar,
+    requireAuth,
+    requireBranchAccess,
+    requireSepidarUiPermission('product_pricing'),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = req.branchId || extractBranchId(req) || DEFAULT_BRANCH_ID;
+        const workspace = await getSepidarProductPricingWorkspace(req.authUser!, branchId);
+        res.json({ ok: true, workspace });
+      } catch (err: any) {
+        res.status(500).json({ ok: false, error: err?.message || 'خطا در بارگذاری کارتابل به‌روزرسانی قیمت محصولات' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/sepidar/pricing/approve',
+    requirePostgresForSepidar,
+    requireAuth,
+    requireBranchAccess,
+    requireSepidarUiPermission('product_pricing'),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = req.branchId || extractBranchId(req) || DEFAULT_BRANCH_ID;
+        const body = req.body || {};
+        const rawItems = Array.isArray(body.items) ? body.items : [];
+        const notes = typeof body.notes === 'string' ? body.notes : undefined;
+        const result = await approveSepidarProductPrices({
+          branchId,
+          items: rawItems.map((x: any) => ({
+            stagingId: String(x?.stagingId || '').trim(),
+            erpProductId: String(x?.erpProductId || '').trim(),
+          })),
+          notes,
+          actor: req.authUser!,
+          ipAddress: req.ip,
+        });
+        res.json({ ok: true, ...result });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در تأیید و اعمال قیمت فروش محصولات' });
+      }
+    }
+  );
+
+  app.get(
+    '/api/sepidar/pricing/history',
+    requirePostgresForSepidar,
+    requireAuth,
+    requireBranchAccess,
+    requireSepidarUiPermission('product_pricing'),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = req.branchId || extractBranchId(req) || DEFAULT_BRANCH_ID;
+        const limit = typeof req.query.limit === 'string' ? Number(req.query.limit) : 200;
+        const history = await listSepidarPriceHistory(branchId, limit);
+        res.json({ ok: true, history });
+      } catch (err: any) {
+        res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت تاریخچه تغییرات قیمت محصولات' });
       }
     }
   );

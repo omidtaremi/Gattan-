@@ -27,6 +27,8 @@ import type {
   SepidarMappedStatusMeaning,
   SepidarMonthlyControlFigures,
   SepidarMonthlyReconciliationReport,
+  SepidarPriceHistoryRecord,
+  SepidarProductPricingWorkspaceResponse,
   SepidarStagingRecord,
   SepidarStatusCodeGroup,
   SepidarStatusMappingRecord,
@@ -719,6 +721,42 @@ export async function fetchSepidarAccountReviewApi(params: {
   const qs = q.toString();
   return sepidarFetch(`/api/sepidar/account-review${qs ? `?${qs}` : ''}`, {
     branchId: params.branchId,
+  });
+}
+
+export async function fetchSepidarPricingWorkspaceApi(
+  branchId?: string
+): Promise<{ ok: true; workspace: SepidarProductPricingWorkspaceResponse }> {
+  return sepidarFetch('/api/sepidar/pricing/workspace', { branchId });
+}
+
+export async function approveSepidarProductPricesApi(params: {
+  branchId?: string;
+  items: Array<{ stagingId: string; erpProductId: string }>;
+  notes?: string;
+}): Promise<{
+  ok: true;
+  batchId: string;
+  updatedCount: number;
+  skippedCount: number;
+  updatedProductIds: string[];
+}> {
+  return sepidarFetch('/api/sepidar/pricing/approve', {
+    method: 'POST',
+    body: {
+      items: params.items,
+      notes: params.notes,
+    },
+    branchId: params.branchId,
+  });
+}
+
+export async function fetchSepidarPriceHistoryApi(
+  branchId?: string,
+  limit = 200
+): Promise<{ ok: true; history: SepidarPriceHistoryRecord[] }> {
+  return sepidarFetch(`/api/sepidar/pricing/history?limit=${encodeURIComponent(String(limit))}`, {
+    branchId,
   });
 }
 
