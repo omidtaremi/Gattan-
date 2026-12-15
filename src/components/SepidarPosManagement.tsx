@@ -64,6 +64,7 @@ import {
   type SepidarImportedDocumentRecord,
   type SepidarMappedStatusMeaning,
   type SepidarMatchStatus,
+  type SepidarProductTitleSyncPreview,
   type SepidarStagingRecord,
   type SepidarStatusCodeGroup,
   type SepidarStatusMappingRecord,
@@ -74,6 +75,7 @@ import {
   SepidarApiError,
   applySepidarBatchMasterLinkApi,
   applySepidarMasterDecisionApi,
+  applySepidarProductTitleSyncApi,
   approveSepidarDocumentTransferApi,
   fetchSepidarErpCandidates,
   fetchSepidarErrors,
@@ -84,6 +86,7 @@ import {
   fetchSepidarSyncRuns,
   fetchSepidarTransferHistory,
   previewSepidarDocumentTransferApi,
+  previewSepidarProductTitleSyncApi,
   recomputeSepidarMatchesApi,
   rejectSepidarStagingRecordApi,
   resolveSepidarErrorApi,
@@ -173,6 +176,7 @@ const SEPIDAR_AUDIT_ACTION_LABELS_FA: Record<string, string> = {
   agent_branch_confirmed: 'تأیید اتصال شعبه عامل',
   master_decision_applied: 'تصمیم تطبیق اطلاعات پایه',
   master_batch_linked: 'تطبیق و اتصال دسته‌ای اطلاعات پایه',
+  master_titles_synced: 'یکسان‌سازی عنوان محصولات ERP از سپیدار',
   product_prices_approved: 'تأیید و به‌روزرسانی قیمت فروش محصولات',
   document_transfer_committed: 'تأیید و انتقال اسناد به ERP',
   staging_record_rejected: 'رد رکورد استیجینگ',
@@ -223,6 +227,14 @@ function formatSepidarOperationSummary(log: SepidarAuditLogItem): string {
     const modeLabel = d.mode === 'all_matched' ? 'همه منطبق‌های یکتا' : 'ردیف‌های انتخاب‌شده';
     return `اتصال دسته‌ای اطلاعات پایه (${modeLabel}): ${cnt.toLocaleString('fa-IR')} رکورد متصل شد${
       skipped > 0 ? ` (${skipped.toLocaleString('fa-IR')} مورد بدون تغییر)` : ''
+    }.`;
+  }
+  if (log.action === 'master_titles_synced') {
+    const cnt = Number(d.updatedCount || 0);
+    const skipped = Number(d.skippedCount || 0);
+    const modeLabel = d.mode === 'all_mismatched' ? 'همه مغایرت‌های عنوان' : 'انتخاب‌شده / تکی';
+    return `یکسان‌سازی عنوان محصولات ERP از سپیدار (${modeLabel}): عنوان ${cnt.toLocaleString('fa-IR')} محصول به‌روزرسانی شد${
+      skipped > 0 ? ` (${skipped.toLocaleString('fa-IR')} مورد محافظت‌شده/ردشده)` : ''
     }.`;
   }
   if (typeof d.message === 'string' && d.message.trim()) return d.message.trim();
@@ -452,8 +464,12 @@ const SEPIDAR_FIELD_LABELS_FA: Record<string, string> = {
   ChequeAmount: 'مبلغ چک',
   CashDiscount: 'تخفیف نقدی',
   SalePrice: 'قیمت فروش',
+  DefaultPrice: 'قیمت فروش پیش‌فرض (DefaultPrice)',
+  Price0: 'قیمت سطح ۰ (Price0)',
+  Price1: 'قیمت سطح ۱ (Price1)',
   PurchasePrice: 'قیمت خرید',
   ConsumerPrice: 'قیمت مصرف‌کننده',
+  PriceLastModificationDate: 'آخرین تغییر قیمت در سپیدار',
   PartyRef: 'کد مرجع طرف‌حساب',
   PartyRealName: 'نام طرف‌حساب / مشتری',
   OtherPartyName: 'نام طرف‌حساب متفرقه',
@@ -512,6 +528,9 @@ const SEPIDAR_MONEY_KEYS = new Set([
   'ChequeAmount',
   'CashDiscount',
   'SalePrice',
+  'DefaultPrice',
+  'Price0',
+  'Price1',
   'PurchasePrice',
   'ConsumerPrice',
   'Fee',
@@ -1075,9 +1094,23 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
     []
   );
 
-  // Master batch reconciliation selection + confirmation modal
-  const [selectedMasterIds, setSelectedMasterIds] = useState<string[]>([]);
+  // Master batch reconciliation & title sync selection + confirmation modals
+  const [selectedMasterMap, setSelectedMasterMap] = useState<
+    Record<string, { canLink: boolean; canTitleSync: boolean }>
+  >({});
+  const selectedLinkIds = useMemo(
+    () => Object.keys(selectedMasterMap).filter((id) => Boolean(selectedMasterMap[id]?.canLink)),
+    [selectedMasterMap]
+  );
+  const selectedTitleSyncIds = useMemo(
+    () => Object.keys(selectedMasterMap).filter((id) => Boolean(selectedMasterMap[id]?.canTitleSync)),
+    [selectedMasterMap]
+  );
   const [batchMasterConfirm, setBatchMasterConfirm] = useState<{ mode: 'selected' | 'all_matched' } | null>(null);
+  const [titleSyncPreview, setTitleSyncPreview] = useState<{
+    preview: SepidarProductTitleSyncPreview;
+    stagingIds?: string[];
+  } | null>(null);
 
   // Document batch transfer selection + preview modal
   const [selectedDocIds, setSelectedDocIds] = useState<string[]>([]);
@@ -1364,7 +1397,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
     setStagingTitleMismatchCount(0);
     setSearchText('');
     setSelectedDocIds([]);
-    setSelectedMasterIds([]);
+    setSelectedMasterMap({});
     setStagingPage(1);
     setSyncRunsPage(1);
     setErrorsPage(1);
@@ -1377,7 +1410,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
   useEffect(() => {
     setStagingPage(1);
     setSelectedDocIds([]);
-    setSelectedMasterIds([]);
+    setSelectedMasterMap({});
   }, [activeBranchId, entityFilter, statusFilter, titleMismatchFilter, searchText, activeDateFilter, stagingPageSize]);
 
   // Reset operations_logs pages when filters or search change
@@ -1517,10 +1550,30 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
     }
   };
 
+  const canSelectMasterForBatchLink = useCallback((rec: SepidarStagingRecord): boolean => {
+    return (
+      rec.matchStatus !== 'transferred' &&
+      rec.matchStatus !== 'rejected' &&
+      Boolean(rec.suggestedErpId)
+    );
+  }, []);
+
+  const canSyncProductTitleFromSepidar = useCallback((rec: SepidarStagingRecord): boolean => {
+    if (rec.entityType !== 'item' || rec.erpEntityType !== 'product' || !rec.erpRecordId) {
+      return false;
+    }
+    if (rec.matchStatus === 'rejected') return false;
+    const hasTitleDiff = (rec.diffSummary || []).some((d) => d.field === 'Title');
+    if (!hasTitleDiff) return false;
+    const info = analyzeSepidarItemPayload(rec.payload || {});
+    if (info.titleIsBarcode && !info.cleanTitle) return false;
+    return Boolean((info.cleanTitle || (!info.titleIsBarcode ? info.rawTitle : '')).trim());
+  }, []);
+
   const handleConfirmBatchMasterLink = async () => {
     if (!batchMasterConfirm) return;
     const mode = batchMasterConfirm.mode;
-    if (mode === 'selected' && selectedMasterIds.length === 0) {
+    if (mode === 'selected' && selectedLinkIds.length === 0) {
       setBatchMasterConfirm(null);
       return;
     }
@@ -1528,12 +1581,12 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
     try {
       const res = await applySepidarBatchMasterLinkApi({
         mode,
-        stagingIds: mode === 'selected' ? selectedMasterIds : undefined,
+        stagingIds: mode === 'selected' ? selectedLinkIds : undefined,
         entityType: (entityFilter || '') as SepidarEntityType | '',
         branchId: activeBranchId,
       });
       setBatchMasterConfirm(null);
-      setSelectedMasterIds([]);
+      setSelectedMasterMap({});
       if (res.linkedCount > 0) {
         const skippedPart =
           res.skippedCount > 0
@@ -1549,6 +1602,61 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
       if (res.linkedCount > 0 && onRefreshFromServer) await onRefreshFromServer();
     } catch (err: any) {
       notify(err?.message || 'خطا در تطبیق دسته‌ای اطلاعات پایه', 'error');
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleOpenTitleSyncPreview = async (
+    mode: 'selected' | 'all_mismatched',
+    stagingIds?: string[]
+  ) => {
+    if (mode === 'selected' && (!stagingIds || stagingIds.length === 0)) return;
+    setBusyAction(true);
+    try {
+      const res = await previewSepidarProductTitleSyncApi({
+        mode,
+        stagingIds,
+        branchId: activeBranchId,
+      });
+      if (res.preview.eligibleCount === 0 && res.preview.skippedCount === 0) {
+        notify('هیچ محصول متصل به ERP با مغایرت عنوان برای یکسان‌سازی یافت نشد.');
+        return;
+      }
+      setTitleSyncPreview({ preview: res.preview, stagingIds });
+    } catch (err: any) {
+      notify(err?.message || 'خطا در تهیه پیش‌نمایش یکسان‌سازی عنوان محصولات', 'error');
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleApplyTitleSync = async () => {
+    if (!titleSyncPreview || titleSyncPreview.preview.eligibleCount === 0) return;
+    setBusyAction(true);
+    try {
+      const res = await applySepidarProductTitleSyncApi({
+        mode: titleSyncPreview.preview.mode,
+        stagingIds: titleSyncPreview.stagingIds,
+        branchId: activeBranchId,
+      });
+      setTitleSyncPreview(null);
+      setSelectedMasterMap({});
+      if (res.updatedCount > 0) {
+        const skippedPart =
+          res.skippedCount > 0
+            ? ` (${res.skippedCount.toLocaleString('fa-IR')} مورد محافظت‌شده/ردشده)`
+            : '';
+        notify(
+          `عنوان ${res.updatedCount.toLocaleString('fa-IR')} محصول نهایی در ERP از صندوق سپیدار یکسان‌سازی شد${skippedPart}.`
+        );
+      } else {
+        notify('هیچ عنوان محصولی نیاز به تغییر نداشت.');
+      }
+      await Promise.all([loadOverview(), loadTabData()]);
+      if (res.updatedCount > 0 && onRefreshFromServer) await onRefreshFromServer();
+    } catch (err: any) {
+      notify(err?.message || 'خطا در یکسان‌سازی عنوان محصولات ERP', 'error');
     } finally {
       setBusyAction(false);
     }
@@ -2252,11 +2360,11 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                     <ErpButton
                       variant="primary"
                       size="sm"
-                      disabled={selectedMasterIds.length === 0 || busyAction}
+                      disabled={selectedLinkIds.length === 0 || busyAction}
                       icon={<Link2 className="w-4 h-4" />}
                       onClick={() => setBatchMasterConfirm({ mode: 'selected' })}
                     >
-                      اتصال دسته‌ای انتخاب‌شده ({selectedMasterIds.length.toLocaleString('fa-IR')})
+                      اتصال دسته‌ای انتخاب‌شده ({selectedLinkIds.length.toLocaleString('fa-IR')})
                     </ErpButton>
                     <ErpButton
                       variant="secondary"
@@ -2266,6 +2374,29 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                       onClick={() => setBatchMasterConfirm({ mode: 'all_matched' })}
                     >
                       تطبیق دسته‌ای همه منطبق‌ها
+                    </ErpButton>
+                    {selectedTitleSyncIds.length > 0 && (
+                      <ErpButton
+                        variant="primary"
+                        size="sm"
+                        disabled={busyAction}
+                        icon={<ArrowLeftRight className="w-4 h-4" />}
+                        onClick={() => handleOpenTitleSyncPreview('selected', selectedTitleSyncIds)}
+                      >
+                        یکسان‌سازی عنوان انتخاب‌شده ({selectedTitleSyncIds.length.toLocaleString('fa-IR')})
+                      </ErpButton>
+                    )}
+                    <ErpButton
+                      variant="secondary"
+                      size="sm"
+                      disabled={busyAction}
+                      icon={<ArrowLeftRight className="w-4 h-4" />}
+                      onClick={() => handleOpenTitleSyncPreview('all_mismatched')}
+                    >
+                      یکسان‌سازی دسته‌ای عنوان‌ها
+                      {stagingTitleMismatchCount > 0
+                        ? ` (${stagingTitleMismatchCount.toLocaleString('fa-IR')})`
+                        : ''}
                     </ErpButton>
                   </div>
                 )}
@@ -2346,36 +2477,46 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                     <thead className="bg-slate-50 dark:bg-slate-950/80 border-b border-slate-200 dark:border-slate-800 text-slate-500">
                       <tr>
                         {activeTab === 'master_reconcile' && (() => {
-                          const selectableIds = stagingRecords
-                            .filter(
-                              (r) =>
-                                r.matchStatus !== 'transferred' &&
-                                r.matchStatus !== 'rejected' &&
-                                Boolean(r.suggestedErpId)
-                            )
-                            .map((r) => r.id);
+                          const selectableEntries = stagingRecords
+                            .map((r) => ({
+                              id: r.id,
+                              canLink: canSelectMasterForBatchLink(r),
+                              canTitleSync: canSyncProductTitleFromSepidar(r),
+                            }))
+                            .filter((x) => x.canLink || x.canTitleSync);
                           const allSelectableChecked =
-                            selectableIds.length > 0 &&
-                            selectableIds.every((id) => selectedMasterIds.includes(id));
+                            selectableEntries.length > 0 &&
+                            selectableEntries.every((x) => Boolean(selectedMasterMap[x.id]));
                           return (
                             <th className="py-2.5 px-3 w-10">
                               <input
                                 type="checkbox"
-                                disabled={selectableIds.length === 0}
+                                disabled={selectableEntries.length === 0}
                                 title={
-                                  selectableIds.length === 0
-                                    ? 'هیچ رکورد دارای پیشنهاد تطبیق در این صفحه برای انتخاب دسته‌ای وجود ندارد'
-                                    : 'انتخاب همه رکوردهای دارای پیشنهاد تطبیق در این صفحه'
+                                  selectableEntries.length === 0
+                                    ? 'هیچ رکورد قابل انتخاب برای اتصال یا یکسان‌سازی عنوان در این صفحه وجود ندارد'
+                                    : 'انتخاب همه رکوردهای قابل اتصال یا یکسان‌سازی عنوان در این صفحه'
                                 }
                                 checked={allSelectableChecked}
                                 onChange={(e) => {
                                   if (e.target.checked) {
-                                    setSelectedMasterIds((prev) =>
-                                      Array.from(new Set([...prev, ...selectableIds]))
-                                    );
+                                    setSelectedMasterMap((prev) => {
+                                      const next = { ...prev };
+                                      for (const item of selectableEntries) {
+                                        next[item.id] = {
+                                          canLink: item.canLink,
+                                          canTitleSync: item.canTitleSync,
+                                        };
+                                      }
+                                      return next;
+                                    });
                                   } else {
-                                    const idSet = new Set(selectableIds);
-                                    setSelectedMasterIds((prev) => prev.filter((id) => !idSet.has(id)));
+                                    const idList: string[] = selectableEntries.map((x) => x.id);
+                                    setSelectedMasterMap((prev) => {
+                                      const next = { ...prev };
+                                      for (const id of idList) delete next[id];
+                                      return next;
+                                    });
                                   }
                                 }}
                               />
@@ -2441,10 +2582,9 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                             rec.entityType === 'receipt' ? extractReceiptChannelBreakdown(rec.payload) : null;
                           const canSelectForTransfer =
                             rec.matchStatus !== 'transferred' && rec.matchStatus !== 'rejected';
-                          const canSelectMasterForBatch =
-                            rec.matchStatus !== 'transferred' &&
-                            rec.matchStatus !== 'rejected' &&
-                            Boolean(rec.suggestedErpId);
+                          const canLinkMaster = canSelectMasterForBatchLink(rec);
+                          const canSyncTitle = canSyncProductTitleFromSepidar(rec);
+                          const canSelectMasterRow = canLinkMaster || canSyncTitle;
 
                           return (
                             <tr key={rec.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30 align-top">
@@ -2452,23 +2592,32 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                                 <td className="py-2.5 px-3">
                                   <input
                                     type="checkbox"
-                                    disabled={!canSelectMasterForBatch}
+                                    disabled={!canSelectMasterRow}
                                     title={
-                                      canSelectMasterForBatch
+                                      canLinkMaster
                                         ? 'انتخاب برای اتصال دسته‌ای به رکورد پیشنهادی ERP'
+                                        : canSyncTitle
+                                        ? 'انتخاب برای یکسان‌سازی عنوان محصول ERP از سپیدار'
                                         : rec.matchStatus === 'transferred'
-                                        ? 'قبلاً به ERP متصل شده است'
+                                        ? 'متصل به ERP و بدون مغایرت عنوان'
                                         : rec.matchStatus === 'rejected'
                                         ? 'رد شده است'
-                                        : 'فاقد رکورد پیشنهادی ERP برای اتصال خودکار'
+                                        : 'فاقد رکورد پیشنهادی ERP برای عملیات دسته‌ای'
                                     }
-                                    checked={selectedMasterIds.includes(rec.id)}
+                                    checked={Boolean(selectedMasterMap[rec.id])}
                                     onChange={(e) => {
-                                      setSelectedMasterIds((prev) =>
-                                        e.target.checked
-                                          ? Array.from(new Set([...prev, rec.id]))
-                                          : prev.filter((id) => id !== rec.id)
-                                      );
+                                      setSelectedMasterMap((prev) => {
+                                        const next = { ...prev };
+                                        if (e.target.checked) {
+                                          next[rec.id] = {
+                                            canLink: canLinkMaster,
+                                            canTitleSync: canSyncTitle,
+                                          };
+                                        } else {
+                                          delete next[rec.id];
+                                        }
+                                        return next;
+                                      });
                                     }}
                                   />
                                 </td>
@@ -2702,6 +2851,18 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                                   >
                                     جزئیات
                                   </ErpButton>
+
+                                  {activeTab === 'master_reconcile' && canSyncTitle && (
+                                    <ErpButton
+                                      size="sm"
+                                      variant="primary"
+                                      disabled={busyAction}
+                                      icon={<ArrowLeftRight className="w-3.5 h-3.5" />}
+                                      onClick={() => handleOpenTitleSyncPreview('selected', [rec.id])}
+                                    >
+                                      یکسان‌سازی عنوان
+                                    </ErpButton>
+                                  )}
 
                                   {activeTab === 'master_reconcile' &&
                                     rec.matchStatus !== 'transferred' &&
@@ -3772,11 +3933,11 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
             ? 'در حال اعمال اتصال دسته‌ای...'
             : batchMasterConfirm?.mode === 'all_matched'
             ? 'تأیید و اتصال همه منطبق‌ها'
-            : `تأیید و اتصال ${selectedMasterIds.length.toLocaleString('fa-IR')} رکورد`
+            : `تأیید و اتصال ${selectedLinkIds.length.toLocaleString('fa-IR')} رکورد`
         }
         saveDisabled={
           busyAction ||
-          (batchMasterConfirm?.mode === 'selected' && selectedMasterIds.length === 0)
+          (batchMasterConfirm?.mode === 'selected' && selectedLinkIds.length === 0)
         }
       >
         {batchMasterConfirm && (
@@ -3798,7 +3959,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                 <p>
                   تعداد{' '}
                   <strong className="font-black">
-                    {selectedMasterIds.length.toLocaleString('fa-IR')} رکورد انتخاب‌شده
+                    {selectedLinkIds.length.toLocaleString('fa-IR')} رکورد انتخاب‌شده
                   </strong>{' '}
                   به رکورد پیشنهادی و معتبر ERP متصل خواهند شد.
                 </p>
@@ -3809,6 +3970,101 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
               <li>این عملیات صرفاً نگاشت اتصال را ثبت می‌کند و هیچ تغییری در نام یا قیمت محصولات ERP ایجاد نمی‌کند.</li>
               <li>تمام موارد متصل‌شده در تاریخچه عملیات سپیدار ثبت و در صورت نیاز قابل بازگردانی به بررسی هستند.</li>
             </ul>
+          </div>
+        )}
+      </UnifiedModal>
+
+      {/* Product Title Sync Preview & Approval Modal (Single & Batch, Confirmed Links Only) */}
+      <UnifiedModal
+        open={Boolean(titleSyncPreview)}
+        onClose={() => setTitleSyncPreview(null)}
+        title="پیش‌نمایش و تأیید یکسان‌سازی عنوان محصولات ERP از صندوق سپیدار"
+        subtitle={
+          titleSyncPreview
+            ? `دوره مالی فعال: ${titleSyncPreview.preview.activePeriodName} · فقط محصولات متصل‌شده به ERP`
+            : undefined
+        }
+        icon={<ArrowLeftRight className="w-5 h-5" />}
+        maxWidthClass="max-w-3xl"
+        onSave={handleApplyTitleSync}
+        saveLabel={
+          busyAction
+            ? 'در حال یکسان‌سازی عنوان‌ها...'
+            : `تأیید و یکسان‌سازی عنوان ${(titleSyncPreview?.preview.eligibleCount || 0).toLocaleString('fa-IR')} محصول`
+        }
+        saveDisabled={busyAction || !titleSyncPreview || titleSyncPreview.preview.eligibleCount === 0}
+      >
+        {titleSyncPreview && (
+          <div className="space-y-4 text-xs">
+            <KpiStrip
+              items={[
+                {
+                  label: 'قابل یکسان‌سازی',
+                  value: titleSyncPreview.preview.eligibleCount.toLocaleString('fa-IR'),
+                  tone: titleSyncPreview.preview.eligibleCount > 0 ? 'success' : 'default',
+                },
+                {
+                  label: 'محافظت‌شده / ردشده',
+                  value: titleSyncPreview.preview.skippedCount.toLocaleString('fa-IR'),
+                  tone: titleSyncPreview.preview.skippedCount > 0 ? 'warning' : 'default',
+                },
+              ]}
+            />
+
+            <div className="p-3 rounded-xl bg-cyan-50 dark:bg-cyan-950/30 border border-cyan-200 dark:border-cyan-500/30 text-cyan-900 dark:text-cyan-200 leading-5">
+              در این عملیات <strong>فقط فیلد نام محصول (name)</strong> در دوره مالی فعال ERP با عنوان ثبت‌شده در صندوق سپیدار یکسان‌سازی می‌شود و هیچ تغییری در کد حسابداری، بارکد یا قیمت فروش ایجاد نخواهد شد.
+            </div>
+
+            {titleSyncPreview.preview.items.length > 0 ? (
+              <div className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden">
+                <div className="max-h-72 overflow-y-auto">
+                  <table className="w-full text-xs text-right">
+                    <thead className="bg-slate-50 dark:bg-slate-950/80 border-b border-slate-200 dark:border-slate-800 text-slate-500 sticky top-0">
+                      <tr>
+                        <th className="py-2 px-3 font-bold">کد حسابداری</th>
+                        <th className="py-2 px-3 font-bold">عنوان فعلی در ERP</th>
+                        <th className="py-2 px-3 font-bold">عنوان جدید (از سپیدار)</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {titleSyncPreview.preview.items.map((item) => (
+                        <tr key={item.stagingId} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30">
+                          <td className="py-2 px-3 font-mono text-[11px] text-slate-500" dir="ltr">
+                            {item.erpAccountId || item.sourceCode || item.sourceItemId}
+                          </td>
+                          <td className="py-2 px-3 text-slate-500 line-through decoration-rose-400/70">
+                            {item.currentErpTitle}
+                          </td>
+                          <td className="py-2 px-3 font-bold text-emerald-700 dark:text-emerald-400">
+                            {item.newSepidarTitle}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            ) : (
+              <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 text-center text-slate-500">
+                هیچ محصول واجد شرایطی برای تغییر عنوان وجود ندارد.
+              </div>
+            )}
+
+            {titleSyncPreview.preview.skipped.length > 0 && (
+              <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-500/30 space-y-1.5">
+                <div className="font-bold text-amber-800 dark:text-amber-300">
+                  موارد محافظت‌شده یا ردشده ({titleSyncPreview.preview.skipped.length.toLocaleString('fa-IR')} مورد — بدون تغییر باقی می‌مانند):
+                </div>
+                <ul className="list-disc pr-5 text-amber-800 dark:text-amber-200 max-h-32 overflow-y-auto space-y-0.5">
+                  {titleSyncPreview.preview.skipped.slice(0, 30).map((s) => (
+                    <li key={`${s.stagingId}-${s.sourceItemId}`}>
+                      <span className="font-mono font-bold">{s.sourceCode || s.sourceItemId}</span>
+                      {s.currentErpTitle ? ` (${s.currentErpTitle})` : ''}: {s.reason}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
           </div>
         )}
       </UnifiedModal>

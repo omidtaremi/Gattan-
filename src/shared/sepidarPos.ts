@@ -188,6 +188,9 @@ export const SEPIDAR_ALLOWED_FIELDS: Record<SepidarEntityType, readonly string[]
     'UnitRef',
     'SecondaryUnitRef',
     'SalePrice',
+    'DefaultPrice',
+    'Price0',
+    'Price1',
     'PurchasePrice',
     'TaxExempt',
     'IsActive',
@@ -195,6 +198,8 @@ export const SEPIDAR_ALLOWED_FIELDS: Record<SepidarEntityType, readonly string[]
     'DutyPercent',
     'Description',
     'LastModificationDate',
+    'PriceLastModificationDate',
+    'SalePrices', // sanitized array of POS.ItemSalePrice allowlisted fields
   ],
   party: [
     'PartyId',
@@ -384,6 +389,28 @@ export const SEPIDAR_ALLOWED_FIELDS: Record<SepidarEntityType, readonly string[]
 };
 
 export const SEPIDAR_CHILD_ALLOWED_FIELDS = {
+  item_sale_price: [
+    'ItemSalePriceID',
+    'ItemRef',
+    'PurchasePrice',
+    'DefaultPrice',
+    'Price0',
+    'Price1',
+    'Price2',
+    'Price3',
+    'Price4',
+    'Price5',
+    'Price6',
+    'Price7',
+    'Price8',
+    'Price9',
+    'Price10',
+    'ItemSubUnitRef',
+    'SalePriceMargin',
+    'DiscountMargin',
+    'CreationDate',
+    'LastModificationDate',
+  ] as const,
   party_phone: ['PartyPhoneId', 'PartyRef', 'Phone', 'Type', 'IsMain'] as const,
   sale_invoice_item: [
     'SaleInvoiceItemID',
@@ -1134,8 +1161,55 @@ export function sanitizeSepidarPayload(
       delete clean.Barcode;
       if (clean.TaxPercent !== undefined) clean.TaxPercent = toFiniteNumber(clean.TaxPercent, 0);
       if (clean.DutyPercent !== undefined) clean.DutyPercent = toFiniteNumber(clean.DutyPercent, 0);
-      if (clean.SalePrice !== undefined) clean.SalePrice = toRialInteger(clean.SalePrice);
-      if (clean.PurchasePrice !== undefined) clean.PurchasePrice = toRialInteger(clean.PurchasePrice);
+      if (clean.SalePrice !== undefined && clean.SalePrice !== null) {
+        clean.SalePrice = toRialInteger(clean.SalePrice);
+      }
+      if (clean.DefaultPrice !== undefined && clean.DefaultPrice !== null) {
+        clean.DefaultPrice = toRialInteger(clean.DefaultPrice);
+      }
+      if (clean.Price0 !== undefined && clean.Price0 !== null) {
+        clean.Price0 = toRialInteger(clean.Price0);
+      }
+      if (clean.Price1 !== undefined && clean.Price1 !== null) {
+        clean.Price1 = toRialInteger(clean.Price1);
+      }
+      if (clean.PurchasePrice !== undefined && clean.PurchasePrice !== null) {
+        clean.PurchasePrice = toRialInteger(clean.PurchasePrice);
+      }
+      if (Array.isArray(raw.SalePrices)) {
+        clean.SalePrices = raw.SalePrices.filter((sp) => sp && typeof sp === 'object')
+          .slice(0, 20)
+          .map((sp) => {
+            const picked = pickAllowed(
+              sp as Record<string, unknown>,
+              SEPIDAR_CHILD_ALLOWED_FIELDS.item_sale_price
+            );
+            for (const priceKey of [
+              'PurchasePrice',
+              'DefaultPrice',
+              'Price0',
+              'Price1',
+              'Price2',
+              'Price3',
+              'Price4',
+              'Price5',
+              'Price6',
+              'Price7',
+              'Price8',
+              'Price9',
+              'Price10',
+            ]) {
+              if (picked[priceKey] !== undefined && picked[priceKey] !== null) {
+                picked[priceKey] = toRialInteger(picked[priceKey]);
+              }
+            }
+            return picked;
+          });
+      }
+      const resolvedSalePrice = extractSepidarItemSalePriceRial(clean);
+      if (resolvedSalePrice > 0) {
+        clean.SalePrice = resolvedSalePrice;
+      }
       break;
     }
     case 'party': {
@@ -1668,6 +1742,53 @@ export function analyzeSepidarItemPayload(payload: Record<string, any> | null | 
   };
 }
 
+/**
+ * Extracts the authoritative primary sale price (in Rials) for a Sepidar POS.Item payload.
+ * Priority:
+ *  1) Explicit positive `SalePrice` / `DefaultPrice` / `Price0` on the item payload
+ *  2) Primary row from attached `POS.ItemSalePrice` (`SalePrices[]`), preferring main unit
+ *     (`ItemSubUnitRef == null`), most recent `LastModificationDate`, and highest `ItemSalePriceID`,
+ *     reading `DefaultPrice` -> `Price0` -> `Price1`.
+ */
+export function extractSepidarItemSalePriceRial(payload: Record<string, any> | null | undefined): number {
+  if (!payload || typeof payload !== 'object') return 0;
+
+  const directCandidates = [payload.SalePrice, payload.DefaultPrice, payload.Price0];
+  for (const cand of directCandidates) {
+    if (cand !== undefined && cand !== null && cand !== '') {
+      const val = toRialInteger(cand);
+      if (val > 0) return val;
+    }
+  }
+
+  const salePrices = Array.isArray(payload.SalePrices) ? payload.SalePrices : [];
+  if (salePrices.length === 0) return 0;
+
+  const validRows = salePrices.filter((r) => r && typeof r === 'object');
+  if (validRows.length === 0) return 0;
+
+  const mainUnitRows = validRows.filter(
+    (r) => r.ItemSubUnitRef === null || r.ItemSubUnitRef === undefined || r.ItemSubUnitRef === ''
+  );
+  const pool = mainUnitRows.length > 0 ? mainUnitRows : validRows;
+  const sorted = [...pool].sort((a, b) => {
+    const ma = a.LastModificationDate ? new Date(a.LastModificationDate).getTime() : 0;
+    const mb = b.LastModificationDate ? new Date(b.LastModificationDate).getTime() : 0;
+    if (Number.isFinite(mb) && Number.isFinite(ma) && mb !== ma) return mb - ma;
+    return Number(b.ItemSalePriceID || 0) - Number(a.ItemSalePriceID || 0);
+  });
+
+  for (const row of sorted) {
+    for (const key of ['DefaultPrice', 'Price0', 'Price1'] as const) {
+      if (row[key] !== undefined && row[key] !== null && row[key] !== '') {
+        const val = toRialInteger(row[key]);
+        if (val > 0) return val;
+      }
+    }
+  }
+  return 0;
+}
+
 /* ============================================================================
  * DAILY SALES & CASH DASHBOARD TYPES (PHASE 1 — STRICTLY READ-ONLY ON ERP)
  * ============================================================================ */
@@ -2115,6 +2236,34 @@ export interface SepidarProductPricingWorkspaceResponse {
   };
   proposals: SepidarProductPricingProposal[];
   history: SepidarPriceHistoryRecord[];
+}
+
+export interface SepidarProductTitleSyncItem {
+  stagingId: string;
+  sourceItemId: string;
+  sourceCode: string | null;
+  erpProductId: string;
+  erpAccountId: string | null;
+  currentErpTitle: string;
+  newSepidarTitle: string;
+}
+
+export interface SepidarProductTitleSyncSkippedItem {
+  stagingId: string;
+  sourceItemId: string;
+  sourceCode: string | null;
+  currentErpTitle: string | null;
+  reason: string;
+}
+
+export interface SepidarProductTitleSyncPreview {
+  mode: 'selected' | 'all_mismatched';
+  activePeriodId: string;
+  activePeriodName: string;
+  eligibleCount: number;
+  skippedCount: number;
+  items: SepidarProductTitleSyncItem[];
+  skipped: SepidarProductTitleSyncSkippedItem[];
 }
 
 

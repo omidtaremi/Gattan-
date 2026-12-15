@@ -29,6 +29,7 @@ import type {
   SepidarMonthlyReconciliationReport,
   SepidarPriceHistoryRecord,
   SepidarProductPricingWorkspaceResponse,
+  SepidarProductTitleSyncPreview,
   SepidarStagingRecord,
   SepidarStatusCodeGroup,
   SepidarStatusMappingRecord,
@@ -365,6 +366,36 @@ export async function applySepidarBatchMasterLinkApi(params: {
       mode: params.mode,
       stagingIds: params.stagingIds,
       entityType: params.entityType || undefined,
+    },
+    branchId: params.branchId,
+  });
+}
+
+export async function previewSepidarProductTitleSyncApi(params: {
+  mode: 'selected' | 'all_mismatched';
+  stagingIds?: string[];
+  branchId?: string;
+}): Promise<{ ok: true; preview: SepidarProductTitleSyncPreview }> {
+  return sepidarFetch('/api/sepidar/master/sync-titles/preview', {
+    method: 'POST',
+    body: {
+      mode: params.mode,
+      stagingIds: params.stagingIds,
+    },
+    branchId: params.branchId,
+  });
+}
+
+export async function applySepidarProductTitleSyncApi(params: {
+  mode: 'selected' | 'all_mismatched';
+  stagingIds?: string[];
+  branchId?: string;
+}): Promise<{ ok: true; updatedCount: number; skippedCount: number; updatedProductIds: string[] }> {
+  return sepidarFetch('/api/sepidar/master/sync-titles/apply', {
+    method: 'POST',
+    body: {
+      mode: params.mode,
+      stagingIds: params.stagingIds,
     },
     branchId: params.branchId,
   });

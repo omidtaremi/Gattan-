@@ -296,7 +296,7 @@ export const SepidarPricingPanel: React.FC<SepidarPricingPanelProps> = ({
         <div className="flex items-start gap-2.5 text-xs text-indigo-950 dark:text-indigo-200 leading-relaxed">
           <Tag className="h-4 w-4 text-indigo-600 dark:text-indigo-400 shrink-0 mt-0.5" />
           <div>
-            <span className="font-black">به‌روزرسانی کنترل‌شده قیمت فروش محصولات نهایی (منبع: POS.Item.SalePrice):</span>{' '}
+            <span className="font-black">به‌روزرسانی کنترل‌شده قیمت فروش محصولات نهایی (منبع: POS.ItemSalePrice / DefaultPrice):</span>{' '}
             تطبیق کالاها به‌صورت مشترک از تب «تطبیق و نگاشت اطلاعات پایه» خوانده می‌شود و با تأیید شما{' '}
             <span className="font-black underline decoration-indigo-400/70">فقط فیلد «قیمت فروش» (salePrice)</span>{' '}
             محصول نهایی دوره فعال ERP به‌روزرسانی و در تاریخچه ثبت می‌گردد.
@@ -311,6 +311,16 @@ export const SepidarPricingPanel: React.FC<SepidarPricingPanelProps> = ({
           تطبیق و نگاشت اطلاعات پایه
         </ErpButton>
       </div>
+
+      {summary && summary.totalItems > 0 && summary.zeroSepidarPriceCount === summary.totalItems && (
+        <div className="rounded-2xl border border-amber-400/40 bg-amber-50/80 dark:bg-amber-950/30 px-4 py-3 text-xs text-amber-900 dark:text-amber-200 leading-relaxed flex items-start gap-2.5">
+          <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+          <div>
+            <span className="font-black">قیمت‌های جدول POS.ItemSalePrice هنوز از سرویس ویندوزی دریافت نشده است:</span>{' '}
+            در تب «تنظیمات سرویس و خطاها ← اتصال و وضعیت سرویس ویندوزی»، عامل ویندوزی را به نسخه <span className="font-mono font-bold">v1.2.4</span> یا جدیدتر به‌روزرسانی کنید؛ پس از به‌روزرسانی، قیمت فروش تمام کالاها به‌صورت خودکار دریافت و اینجا نمایش داده می‌شود.
+          </div>
+        </div>
+      )}
 
       {/* Sub-view Switcher + Toolbar */}
       <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3.5 space-y-3">

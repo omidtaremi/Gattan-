@@ -34,7 +34,7 @@ const UPDATE_BACKUP_ROOT = path.join(__dirname, '.update-backup');
 const UPDATE_STATE_PATH = path.join(__dirname, '.update-state.json');
 const UPDATE_ROLLBACK_NOTICE_PATH = path.join(__dirname, '.update-rollback-notice.json');
 const UPDATE_RESTART_EXIT_CODE = 42;
-const AGENT_VERSION = '1.2.3';
+const AGENT_VERSION = '1.2.4';
 const DEFAULT_SQL_HOST = 'PC-5';
 const DEFAULT_DB_NAME = 'Sepidar01';
 
@@ -791,8 +791,15 @@ async function queryEntityRecords(pool, entityType, checkpoint, options = {}) {
     req.input('lastPk', sql.BigInt, Number(checkpoint.lastSourceId));
     if (meta.modCol && checkpoint?.lastModDate) {
       req.input('lastMod', sql.DateTime2, new Date(checkpoint.lastModDate));
+      let extraModCond = '';
+      if (entityType === 'item') {
+        const spMeta = await resolveAllowedSelectColumns(pool, 'item_sale_price');
+        if (spMeta.exists && spMeta.parentFk && spMeta.modCol) {
+          extraModCond = ` OR EXISTS (SELECT 1 FROM [${spMeta.schema}].[${spMeta.table}] sp WHERE sp.[${spMeta.parentFk}] = [${meta.schema}].[${meta.table}].[${meta.pkCol}] AND sp.[${spMeta.modCol}] IS NOT NULL AND sp.[${spMeta.modCol}] > @lastMod)`;
+        }
+      }
       whereClauses.push(
-        `([${meta.pkCol}] > @lastPk OR ([${meta.modCol}] IS NOT NULL AND [${meta.modCol}] > @lastMod))`
+        `([${meta.pkCol}] > @lastPk OR ([${meta.modCol}] IS NOT NULL AND [${meta.modCol}] > @lastMod)${extraModCond})`
       );
     } else {
       whereClauses.push(`[${meta.pkCol}] > @lastPk`);
@@ -868,7 +875,65 @@ async function queryEntityRecords(pool, entityType, checkpoint, options = {}) {
   const ids = rows.map((r) => r[meta.pkCol]).filter((x) => x !== undefined && x !== null);
 
   // Attach child rows cleanly per entity type
-  if (entityType === 'party') {
+  if (entityType === 'item') {
+    const pricesMap = await fetchChildRowsByParentIds(pool, 'item_sale_price', ids, 'item_sale_price').catch((err) => {
+      logLine('WARN', `[item] خواندن جدول POS.ItemSalePrice ناموفق بود؛ ارسال کالاها بدون قیمت ادامه می‌یابد: ${err?.message || err}`);
+      return new Map();
+    });
+    for (const r of rows) {
+      const priceRows = pricesMap.get(String(r[meta.pkCol])) || [];
+      r.SalePrices = priceRows;
+      if (priceRows.length > 0) {
+        const mainUnitRows = priceRows.filter((pr) => pr.ItemSubUnitRef === null || pr.ItemSubUnitRef === undefined);
+        const candidates = mainUnitRows.length > 0 ? mainUnitRows : priceRows;
+        candidates.sort((a, b) => {
+          const ma = a.LastModificationDate ? new Date(a.LastModificationDate).getTime() : 0;
+          const mb = b.LastModificationDate ? new Date(b.LastModificationDate).getTime() : 0;
+          if (mb !== ma) return mb - ma;
+          return Number(b.ItemSalePriceID || 0) - Number(a.ItemSalePriceID || 0);
+        });
+        const primary = candidates[0];
+        const primarySale =
+          Number(primary.DefaultPrice) > 0
+            ? Number(primary.DefaultPrice)
+            : Number(primary.Price0) > 0
+            ? Number(primary.Price0)
+            : Number(primary.Price1) > 0
+            ? Number(primary.Price1)
+            : Number(primary.DefaultPrice ?? primary.Price0 ?? 0);
+        if (Number.isFinite(primarySale) && primarySale > 0 && !(Number(r.SalePrice) > 0)) {
+          r.SalePrice = primarySale;
+        }
+        if (primary.DefaultPrice !== undefined && primary.DefaultPrice !== null) {
+          r.DefaultPrice = Number(primary.DefaultPrice);
+        }
+        if (primary.Price0 !== undefined && primary.Price0 !== null) {
+          r.Price0 = Number(primary.Price0);
+        }
+        if (primary.Price1 !== undefined && primary.Price1 !== null) {
+          r.Price1 = Number(primary.Price1);
+        }
+        if (
+          !(Number(r.PurchasePrice) > 0) &&
+          primary.PurchasePrice !== undefined &&
+          primary.PurchasePrice !== null &&
+          Number(primary.PurchasePrice) > 0
+        ) {
+          r.PurchasePrice = Number(primary.PurchasePrice);
+        }
+        let maxPriceModMs = 0;
+        for (const pr of priceRows) {
+          if (pr.LastModificationDate) {
+            const ms = new Date(pr.LastModificationDate).getTime();
+            if (Number.isFinite(ms) && ms > maxPriceModMs) maxPriceModMs = ms;
+          }
+        }
+        if (maxPriceModMs > 0) {
+          r.PriceLastModificationDate = new Date(maxPriceModMs).toISOString();
+        }
+      }
+    }
+  } else if (entityType === 'party') {
     const phonesMap = await fetchChildRowsByParentIds(pool, 'party_phone', ids, 'party_phone');
     for (const r of rows) {
       r.Phones = phonesMap.get(String(r[meta.pkCol])) || [];
@@ -1105,6 +1170,10 @@ async function runSyncCycle(cfg, secrets, options = {}) {
             if (meta.modCol && r[meta.modCol]) {
               const ms = new Date(r[meta.modCol]).getTime();
               if (Number.isFinite(ms) && ms > maxModMs) maxModMs = ms;
+            }
+            if (entityType === 'item' && r.PriceLastModificationDate) {
+              const pms = new Date(r.PriceLastModificationDate).getTime();
+              if (Number.isFinite(pms) && pms > maxModMs) maxModMs = pms;
             }
           }
           const lastPkNum = Number(lastRow[meta.pkCol]);

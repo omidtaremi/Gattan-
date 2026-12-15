@@ -34,6 +34,7 @@ import {
 import {
   applyBatchMasterLinkDecisions,
   applyMasterDataDecision,
+  applySepidarProductTitleSync,
   approveSepidarProductPrices,
   authenticateSepidarAgent,
   commitSepidarDocumentTransfer,
@@ -57,6 +58,7 @@ import {
   listSepidarSyncRuns,
   listSepidarTransferHistory,
   previewSepidarDocumentTransfer,
+  previewSepidarProductTitleSync,
   purgeAndResyncSepidarAgentData,
   recomputeMatchesForBranch,
   recordSepidarAgentHeartbeat,
@@ -976,6 +978,72 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
         res.json({ ok: true, ...result });
       } catch (err: any) {
         res.status(400).json({ ok: false, error: err?.message || 'خطا در تطبیق دسته‌ای اطلاعات پایه' });
+      }
+    }
+  );
+
+  // 8a-2) Preview & apply ERP Final Product title sync from Sepidar POS (confirmed links only)
+  app.post(
+    '/api/sepidar/master/sync-titles/preview',
+    requirePostgresForSepidar,
+    requireAuth,
+    requireBranchAccess,
+    requireSepidarUiPermission('master_reconcile'),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = req.branchId || extractBranchId(req) || DEFAULT_BRANCH_ID;
+        const body = req.body || {};
+        const mode =
+          body.mode === 'all_mismatched' ? 'all_mismatched' : body.mode === 'selected' ? 'selected' : null;
+        if (!mode) {
+          res.status(400).json({ ok: false, error: 'حالت پیش‌نمایش یکسان‌سازی عنوان نامعتبر است.' });
+          return;
+        }
+        const stagingIds = Array.isArray(body.stagingIds)
+          ? body.stagingIds.map((x: unknown) => String(x || '').trim()).filter(Boolean)
+          : undefined;
+        const preview = await previewSepidarProductTitleSync({
+          branchId,
+          mode,
+          stagingIds,
+          actor: req.authUser!,
+        });
+        res.json({ ok: true, preview });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در تهیه پیش‌نمایش یکسان‌سازی عنوان محصولات' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/sepidar/master/sync-titles/apply',
+    requirePostgresForSepidar,
+    requireAuth,
+    requireBranchAccess,
+    requireSepidarUiPermission('master_reconcile'),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = req.branchId || extractBranchId(req) || DEFAULT_BRANCH_ID;
+        const body = req.body || {};
+        const mode =
+          body.mode === 'all_mismatched' ? 'all_mismatched' : body.mode === 'selected' ? 'selected' : null;
+        if (!mode) {
+          res.status(400).json({ ok: false, error: 'حالت یکسان‌سازی عنوان نامعتبر است.' });
+          return;
+        }
+        const stagingIds = Array.isArray(body.stagingIds)
+          ? body.stagingIds.map((x: unknown) => String(x || '').trim()).filter(Boolean)
+          : undefined;
+        const result = await applySepidarProductTitleSync({
+          branchId,
+          mode,
+          stagingIds,
+          actor: req.authUser!,
+          ipAddress: getClientIp(req),
+        });
+        res.json({ ok: true, ...result });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در یکسان‌سازی عنوان محصولات' });
       }
     }
   );
