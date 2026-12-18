@@ -27,6 +27,7 @@ import {
   History,
   LayoutDashboard,
   Link2,
+  PackagePlus,
   Receipt,
   RefreshCw,
   RotateCcw,
@@ -53,16 +54,21 @@ import {
   SEPIDAR_STATUS_GROUP_LABELS_FA,
   analyzeSepidarItemPayload,
   extractReceiptChannelBreakdown,
+  extractSepidarItemGroupInfo,
+  extractSepidarItemSalePriceRial,
   formatSyncStartDateDualFa,
   gregorianToJalali,
   jalaliToGregorian,
   matchesSepidarSearchQuery,
+  resolveSepidarItemUnit,
   type SepidarAuditLogItem,
+  type SepidarBatchCreateProductsResponse,
   type SepidarDocumentTransferPreview,
   type SepidarEntityType,
   type SepidarErrorLogItem,
   type SepidarImportedDocumentRecord,
   type SepidarMappedStatusMeaning,
+  type SepidarMasterOverrideFields,
   type SepidarMatchStatus,
   type SepidarProductTitleSyncPreview,
   type SepidarStagingRecord,
@@ -77,6 +83,7 @@ import {
   applySepidarMasterDecisionApi,
   applySepidarProductTitleSyncApi,
   approveSepidarDocumentTransferApi,
+  batchCreateSepidarProductsApi,
   fetchSepidarErpCandidates,
   fetchSepidarErrors,
   fetchSepidarOperationHistory,
@@ -176,6 +183,7 @@ const SEPIDAR_AUDIT_ACTION_LABELS_FA: Record<string, string> = {
   agent_branch_confirmed: 'تأیید اتصال شعبه عامل',
   master_decision_applied: 'تصمیم تطبیق اطلاعات پایه',
   master_batch_linked: 'تطبیق و اتصال دسته‌ای اطلاعات پایه',
+  master_batch_created_products: 'ارسال دسته‌ای محصولات جدید به ERP',
   master_titles_synced: 'یکسان‌سازی عنوان محصولات ERP از سپیدار',
   product_prices_approved: 'تأیید و به‌روزرسانی قیمت فروش محصولات',
   document_transfer_committed: 'تأیید و انتقال اسناد به ERP',
@@ -228,6 +236,14 @@ function formatSepidarOperationSummary(log: SepidarAuditLogItem): string {
     return `اتصال دسته‌ای اطلاعات پایه (${modeLabel}): ${cnt.toLocaleString('fa-IR')} رکورد متصل شد${
       skipped > 0 ? ` (${skipped.toLocaleString('fa-IR')} مورد بدون تغییر)` : ''
     }.`;
+  }
+  if (log.action === 'master_batch_created_products') {
+    const cnt = Number(d.createdCount || 0);
+    const catCnt = Number(d.createdCategoryCount || 0);
+    const skipped = Number(d.skippedCount || 0);
+    return `ارسال دسته‌ای محصولات از سپیدار به ERP: ${cnt.toLocaleString('fa-IR')} محصول جدید ایجاد شد${
+      catCnt > 0 ? ` (${catCnt.toLocaleString('fa-IR')} دسته‌بندی جدید)` : ''
+    }${skipped > 0 ? ` · ${skipped.toLocaleString('fa-IR')} مورد ردشده` : ''}.`;
   }
   if (log.action === 'master_titles_synced') {
     const cnt = Number(d.updatedCount || 0);
@@ -1083,6 +1099,10 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
   const [overrideTitle, setOverrideTitle] = useState('');
   const [overrideAccCode, setOverrideAccCode] = useState('');
   const [overrideBarcode, setOverrideBarcode] = useState('');
+  const [overrideCategoryId, setOverrideCategoryId] = useState('');
+  const [overrideCreateSepidarCat, setOverrideCreateSepidarCat] = useState(false);
+  const [overrideUnit, setOverrideUnit] = useState<'عدد' | 'کیلو'>('عدد');
+  const [overrideSupplyType, setOverrideSupplyType] = useState<'produced' | 'resale' | 'repackaged'>('produced');
   const [rejectTarget, setRejectTarget] = useState<SepidarStagingRecord | null>(null);
   const [rejectReason, setRejectReason] = useState('');
   const [statementTargetCustomer, setStatementTargetCustomer] =
@@ -1097,9 +1117,11 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
     []
   );
 
-  // Master batch reconciliation & title sync selection + confirmation modals
+  // Master batch reconciliation, product creation & title sync selection + confirmation modals
+  const [focusedMissingSourceIds, setFocusedMissingSourceIds] = useState<string[]>([]);
+  const pendingMissingFocusRef = useRef<string[] | null>(null);
   const [selectedMasterMap, setSelectedMasterMap] = useState<
-    Record<string, { canLink: boolean; canTitleSync: boolean }>
+    Record<string, { canLink: boolean; canTitleSync: boolean; canCreateProduct: boolean }>
   >({});
   const selectedLinkIds = useMemo(
     () => Object.keys(selectedMasterMap).filter((id) => Boolean(selectedMasterMap[id]?.canLink)),
@@ -1107,6 +1129,10 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
   );
   const selectedTitleSyncIds = useMemo(
     () => Object.keys(selectedMasterMap).filter((id) => Boolean(selectedMasterMap[id]?.canTitleSync)),
+    [selectedMasterMap]
+  );
+  const selectedCreateProductIds = useMemo(
+    () => Object.keys(selectedMasterMap).filter((id) => Boolean(selectedMasterMap[id]?.canCreateProduct)),
     [selectedMasterMap]
   );
   const [batchMasterConfirm, setBatchMasterConfirm] = useState<{
@@ -1117,6 +1143,19 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
   const [titleSyncPreview, setTitleSyncPreview] = useState<{
     preview: SepidarProductTitleSyncPreview;
     stagingIds?: string[];
+  } | null>(null);
+  const [batchCreateModal, setBatchCreateModal] = useState<{
+    mode: 'selected' | 'all_unmatched';
+    stagingIds?: string[];
+    onlyActive: boolean;
+    onlySoldInInvoices: boolean;
+    defaultCategoryId: string;
+    autoCreateCategories: boolean;
+    defaultUnitFallback: 'عدد' | 'کیلو';
+    defaultSupplyType: 'produced' | 'resale' | 'repackaged';
+    perItemOverrides: Record<string, SepidarMasterOverrideFields>;
+    loading: boolean;
+    preview: SepidarBatchCreateProductsResponse | null;
   } | null>(null);
 
   // Document batch transfer selection + preview modal
@@ -1192,6 +1231,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
             branchId: activeBranchId,
             entityGroup: 'master',
             entityType: (entityFilter || undefined) as SepidarEntityType | undefined,
+            sourceIds: focusedMissingSourceIds.length > 0 ? focusedMissingSourceIds : undefined,
             matchStatus: statusFilter || undefined,
             titleMismatch: titleMismatchFilter || undefined,
             search: searchText || undefined,
@@ -1373,6 +1413,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
     entityFilter,
     errorsPage,
     errorsPageSize,
+    focusedMissingSourceIds,
     historyPage,
     historyPageSize,
     historySearchText,
@@ -1399,7 +1440,15 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
   }, [activeBranchId, serverMode, loadOverview]);
 
   useEffect(() => {
-    setEntityFilter('');
+    const pendingFocus = pendingMissingFocusRef.current;
+    if (activeTab === 'master_reconcile' && pendingFocus && pendingFocus.length > 0) {
+      pendingMissingFocusRef.current = null;
+      setEntityFilter('item');
+      setFocusedMissingSourceIds(pendingFocus);
+    } else {
+      setEntityFilter('');
+      setFocusedMissingSourceIds([]);
+    }
     setStatusFilter('');
     setTitleMismatchFilter('');
     setStagingTitleMismatchCount(0);
@@ -1420,7 +1469,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
     setStagingPage(1);
     setSelectedDocIds([]);
     setSelectedMasterMap({});
-  }, [activeBranchId, entityFilter, statusFilter, titleMismatchFilter, searchText, activeDateFilter, stagingPageSize]);
+  }, [activeBranchId, entityFilter, focusedMissingSourceIds, statusFilter, titleMismatchFilter, searchText, activeDateFilter, stagingPageSize]);
 
   // Reset operations_logs pages when filters or search change
   useEffect(() => {
@@ -1512,9 +1561,26 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
     const p = rec.payload || {};
     if (rec.entityType === 'item') {
       const info = analyzeSepidarItemPayload(p);
+      const unitInfo = resolveSepidarItemUnit(p, 'عدد');
+      const grpInfo = extractSepidarItemGroupInfo(p);
+      const cats = erpCandidates?.productCategories || [];
+      const normText = (s?: string | null) =>
+        String(s || '')
+          .trim()
+          .toLowerCase()
+          .replace(/ي/g, 'ی')
+          .replace(/ك/g, 'ک')
+          .replace(/\s+/g, ' ');
+      const matchedCat = grpInfo.groupTitle
+        ? cats.find((c) => normText(c.name) === normText(grpInfo.groupTitle))
+        : undefined;
       setOverrideTitle(info.cleanTitle || (info.titleIsBarcode ? '' : info.rawTitle));
       setOverrideAccCode(info.code || '');
       setOverrideBarcode(info.effectiveBarcode || '');
+      setOverrideUnit(unitInfo.unit);
+      setOverrideCategoryId(matchedCat?.id || cats[0]?.id || '');
+      setOverrideCreateSepidarCat(Boolean(action === 'approve_create' && grpInfo.groupTitle && !matchedCat));
+      setOverrideSupplyType(matchedCat?.defaultSupplyType || 'produced');
     } else if (rec.entityType === 'party') {
       const fullName = [p.Title, p.Name || p.FirstName, p.LastName]
         .map((x) => String(x || '').trim())
@@ -1523,10 +1589,14 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
       setOverrideTitle(fullName);
       setOverrideAccCode(String(p.Code || '').trim());
       setOverrideBarcode('');
+      setOverrideCategoryId('');
+      setOverrideCreateSepidarCat(false);
     } else {
       setOverrideTitle(String(p.Title || rec.displayTitle || '').trim());
       setOverrideAccCode(String(p.Code || '').trim());
       setOverrideBarcode('');
+      setOverrideCategoryId('');
+      setOverrideCreateSepidarCat(false);
     }
     setEditMasterModal({
       record: rec,
@@ -1544,7 +1614,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
     action: 'approve_create' | 'approve_update' | 'link_existing' | 'reset_to_review',
     erpRecordId?: string,
     erpEntityType?: string,
-    overrideFields?: { title?: string; accountingCode?: string; barcode?: string }
+    overrideFields?: SepidarMasterOverrideFields
   ) => {
     setBusyAction(true);
     try {
@@ -1576,6 +1646,17 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
     );
   }, []);
 
+  const canCreateProductFromSepidar = useCallback((rec: SepidarStagingRecord): boolean => {
+    return (
+      rec.entityType === 'item' &&
+      rec.matchStatus !== 'transferred' &&
+      rec.matchStatus !== 'approved' &&
+      rec.matchStatus !== 'rejected' &&
+      !rec.erpRecordId &&
+      !rec.suggestedErpId
+    );
+  }, []);
+
   const canSyncProductTitleFromSepidar = useCallback((rec: SepidarStagingRecord): boolean => {
     if (rec.entityType !== 'item' || rec.erpEntityType !== 'product' || !rec.erpRecordId) {
       return false;
@@ -1587,6 +1668,102 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
     if (info.titleIsBarcode && !info.cleanTitle) return false;
     return Boolean((info.cleanTitle || (!info.titleIsBarcode ? info.rawTitle : '')).trim());
   }, []);
+
+  const loadBatchCreatePreview = useCallback(
+    async (opts: {
+      mode: 'selected' | 'all_unmatched';
+      stagingIds?: string[];
+      onlyActive: boolean;
+      onlySoldInInvoices: boolean;
+      defaultCategoryId: string;
+      autoCreateCategories: boolean;
+      defaultUnitFallback: 'عدد' | 'کیلو';
+      defaultSupplyType: 'produced' | 'resale' | 'repackaged';
+      perItemOverrides: Record<string, SepidarMasterOverrideFields>;
+    }) => {
+      setBatchCreateModal((prev) => ({
+        ...opts,
+        loading: true,
+        preview: prev?.preview || null,
+      }));
+      try {
+        const res = await batchCreateSepidarProductsApi({
+          mode: opts.mode,
+          stagingIds: opts.mode === 'selected' ? opts.stagingIds : undefined,
+          dryRun: true,
+          onlyActive: opts.onlyActive,
+          onlySoldInInvoices: opts.onlySoldInInvoices,
+          defaultCategoryId: opts.defaultCategoryId || undefined,
+          autoCreateCategories: opts.autoCreateCategories,
+          defaultUnitFallback: opts.defaultUnitFallback,
+          defaultSupplyType: opts.defaultSupplyType,
+          perItemOverrides: opts.perItemOverrides,
+          branchId: activeBranchId,
+        });
+        setBatchCreateModal((prev) =>
+          prev
+            ? {
+                ...prev,
+                loading: false,
+                preview: res,
+              }
+            : null
+        );
+      } catch (err: any) {
+        setBatchCreateModal((prev) => (prev ? { ...prev, loading: false } : null));
+        notify(err?.message || 'خطا در تهیه پیش‌نمایش ارسال محصولات به ERP', 'error');
+      }
+    },
+    [activeBranchId, notify]
+  );
+
+  const handleOpenBatchCreateProductsModal = async (
+    mode: 'selected' | 'all_unmatched',
+    stagingIds?: string[]
+  ) => {
+    if (mode === 'selected' && (!stagingIds || stagingIds.length === 0)) return;
+    const defaultCategoryId = erpCandidates?.productCategories?.[0]?.id || '';
+    await loadBatchCreatePreview({
+      mode,
+      stagingIds,
+      onlyActive: mode === 'all_unmatched',
+      onlySoldInInvoices: false,
+      defaultCategoryId,
+      autoCreateCategories: true,
+      defaultUnitFallback: 'عدد',
+      defaultSupplyType: 'produced',
+      perItemOverrides: {},
+    });
+  };
+
+  const handleConfirmBatchCreateProducts = async () => {
+    if (!batchCreateModal || !batchCreateModal.preview || batchCreateModal.preview.eligibleCount === 0) return;
+    setBusyAction(true);
+    try {
+      const res = await batchCreateSepidarProductsApi({
+        mode: batchCreateModal.mode,
+        stagingIds: batchCreateModal.mode === 'selected' ? batchCreateModal.stagingIds : undefined,
+        dryRun: false,
+        onlyActive: batchCreateModal.onlyActive,
+        onlySoldInInvoices: batchCreateModal.onlySoldInInvoices,
+        defaultCategoryId: batchCreateModal.defaultCategoryId || undefined,
+        autoCreateCategories: batchCreateModal.autoCreateCategories,
+        defaultUnitFallback: batchCreateModal.defaultUnitFallback,
+        defaultSupplyType: batchCreateModal.defaultSupplyType,
+        perItemOverrides: batchCreateModal.perItemOverrides,
+        branchId: activeBranchId,
+      });
+      setBatchCreateModal(null);
+      setSelectedMasterMap({});
+      notify(res.message);
+      await Promise.all([loadOverview(), loadTabData()]);
+      if (res.createdCount > 0 && onRefreshFromServer) await onRefreshFromServer();
+    } catch (err: any) {
+      notify(err?.message || 'خطا در ارسال دسته‌ای محصولات به ERP', 'error');
+    } finally {
+      setBusyAction(false);
+    }
+  };
 
   const handleOpenBatchAllMatchedModal = async () => {
     setBatchMasterConfirm({ mode: 'all_matched', previewCount: null, loadingPreview: true });
@@ -2412,6 +2589,29 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
 
                 {activeTab === 'master_reconcile' && (
                   <div className="flex flex-wrap items-center gap-2">
+                    {selectedCreateProductIds.length > 0 && (
+                      <ErpButton
+                        variant="primary"
+                        size="sm"
+                        disabled={busyAction}
+                        icon={<PackagePlus className="w-4 h-4" />}
+                        className="bg-emerald-600 hover:bg-emerald-700 text-white border-emerald-600"
+                        onClick={() =>
+                          void handleOpenBatchCreateProductsModal('selected', selectedCreateProductIds)
+                        }
+                      >
+                        ارسال محصولات انتخاب‌شده به ERP ({selectedCreateProductIds.length.toLocaleString('fa-IR')})
+                      </ErpButton>
+                    )}
+                    <ErpButton
+                      variant="secondary"
+                      size="sm"
+                      disabled={busyAction}
+                      icon={<PackagePlus className="w-4 h-4" />}
+                      onClick={() => void handleOpenBatchCreateProductsModal('all_unmatched')}
+                    >
+                      ارسال دسته‌ای محصولات جدید به ERP
+                    </ErpButton>
                     <ErpButton
                       variant="primary"
                       size="sm"
@@ -2505,6 +2705,26 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                 </div>
               )}
 
+              {/* Focused Missing Items Filter Banner (from Document Transfer Shortcut) */}
+              {activeTab === 'master_reconcile' && focusedMissingSourceIds.length > 0 && (
+                <div className="p-3 rounded-2xl border border-indigo-200 dark:border-indigo-500/40 bg-indigo-50/80 dark:bg-indigo-950/35 text-xs text-indigo-900 dark:text-indigo-200 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 font-bold">
+                    <PackagePlus className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                    <span>
+                      در حال نمایش {focusedMissingSourceIds.length.toLocaleString('fa-IR')} کالای جاافتاده از اسناد مسدودشده — می‌توانید آن‌ها را انتخاب کرده و یکجا به ERP ارسال یا متصل کنید.
+                    </span>
+                  </div>
+                  <ErpButton
+                    size="sm"
+                    variant="secondary"
+                    icon={<X className="w-3.5 h-3.5" />}
+                    onClick={() => setFocusedMissingSourceIds([])}
+                  >
+                    حذف فیلتر کالاهای جاافتاده
+                  </ErpButton>
+                </div>
+              )}
+
               {/* Staging Records Table */}
               <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
                 <div className="px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
@@ -2545,8 +2765,9 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                               id: r.id,
                               canLink: canSelectMasterForBatchLink(r),
                               canTitleSync: canSyncProductTitleFromSepidar(r),
+                              canCreateProduct: canCreateProductFromSepidar(r),
                             }))
-                            .filter((x) => x.canLink || x.canTitleSync);
+                            .filter((x) => x.canLink || x.canTitleSync || x.canCreateProduct);
                           const allSelectableChecked =
                             selectableEntries.length > 0 &&
                             selectableEntries.every((x) => Boolean(selectedMasterMap[x.id]));
@@ -2557,8 +2778,8 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                                 disabled={selectableEntries.length === 0}
                                 title={
                                   selectableEntries.length === 0
-                                    ? 'هیچ رکورد قابل انتخاب برای اتصال یا یکسان‌سازی عنوان در این صفحه وجود ندارد'
-                                    : 'انتخاب همه رکوردهای قابل اتصال یا یکسان‌سازی عنوان در این صفحه'
+                                    ? 'هیچ رکورد قابل انتخابی در این صفحه وجود ندارد'
+                                    : 'انتخاب همه رکوردهای قابل ارسال، اتصال یا یکسان‌سازی عنوان در این صفحه'
                                 }
                                 checked={allSelectableChecked}
                                 onChange={(e) => {
@@ -2569,6 +2790,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                                         next[item.id] = {
                                           canLink: item.canLink,
                                           canTitleSync: item.canTitleSync,
+                                          canCreateProduct: item.canCreateProduct,
                                         };
                                       }
                                       return next;
@@ -2655,7 +2877,14 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                             rec.matchStatus !== 'transferred' && rec.matchStatus !== 'rejected';
                           const canLinkMaster = canSelectMasterForBatchLink(rec);
                           const canSyncTitle = canSyncProductTitleFromSepidar(rec);
-                          const canSelectMasterRow = canLinkMaster || canSyncTitle;
+                          const canCreateProd = canCreateProductFromSepidar(rec);
+                          const canSelectMasterRow = canLinkMaster || canSyncTitle || canCreateProd;
+                          const itemUnitMeta =
+                            rec.entityType === 'item' ? resolveSepidarItemUnit(rec.payload) : null;
+                          const itemGroupMeta =
+                            rec.entityType === 'item' ? extractSepidarItemGroupInfo(rec.payload) : null;
+                          const itemSalePriceRial =
+                            rec.entityType === 'item' ? extractSepidarItemSalePriceRial(rec.payload) : 0;
 
                           return (
                             <tr key={rec.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30 align-top">
@@ -2665,7 +2894,9 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                                     type="checkbox"
                                     disabled={!canSelectMasterRow}
                                     title={
-                                      canLinkMaster
+                                      canCreateProd
+                                        ? 'انتخاب برای ارسال و ایجاد دسته‌ای محصول جدید در ERP'
+                                        : canLinkMaster
                                         ? 'انتخاب برای اتصال دسته‌ای به رکورد پیشنهادی ERP'
                                         : canSyncTitle
                                         ? 'انتخاب برای یکسان‌سازی عنوان محصول ERP از سپیدار'
@@ -2673,7 +2904,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                                         ? 'متصل به ERP و بدون مغایرت عنوان'
                                         : rec.matchStatus === 'rejected'
                                         ? 'رد شده است'
-                                        : 'فاقد رکورد پیشنهادی ERP برای عملیات دسته‌ای'
+                                        : 'قابل انتخاب برای عملیات دسته‌ای نیست'
                                     }
                                     checked={Boolean(selectedMasterMap[rec.id])}
                                     onChange={(e) => {
@@ -2683,6 +2914,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                                           next[rec.id] = {
                                             canLink: canLinkMaster,
                                             canTitleSync: canSyncTitle,
+                                            canCreateProduct: canCreateProd,
                                           };
                                         } else {
                                           delete next[rec.id];
@@ -2724,6 +2956,32 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                                     </span>
                                   )}
                                 </div>
+                                {activeTab === 'master_reconcile' && rec.entityType === 'item' && (
+                                  <div className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                                    <span>
+                                      واحد:{' '}
+                                      <strong className="text-slate-700 dark:text-slate-200">
+                                        {itemUnitMeta?.sourceUnitTitle || itemUnitMeta?.unit || 'عدد'}
+                                      </strong>
+                                    </span>
+                                    {itemGroupMeta?.groupTitle && (
+                                      <span>
+                                        · گروه:{' '}
+                                        <strong className="text-slate-700 dark:text-slate-200">
+                                          {itemGroupMeta.groupTitle}
+                                        </strong>
+                                      </span>
+                                    )}
+                                    {itemSalePriceRial > 0 && (
+                                      <span>
+                                        · قیمت:{' '}
+                                        <strong className="font-mono text-emerald-700 dark:text-emerald-400">
+                                          {fmtRial(itemSalePriceRial)}
+                                        </strong>
+                                      </span>
+                                    )}
+                                  </div>
+                                )}
                                 {rec.titleIsBarcode && (
                                   <div className="mt-1 inline-flex items-start gap-1 text-[11px] font-bold text-amber-700 dark:text-amber-300">
                                     <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
@@ -3764,6 +4022,8 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
             notify('وارد کردن نام فارسی/متنی محصول نهایی الزامی است (بارکد در فیلد جداگانه ثبت می‌شود).', 'error');
             return;
           }
+          const isItem = editMasterModal.record.entityType === 'item';
+          const grpInfo = isItem ? extractSepidarItemGroupInfo(editMasterModal.record.payload || {}) : null;
           handleMasterDecision(
             editMasterModal.record,
             editMasterModal.action,
@@ -3773,66 +4033,188 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
               title: overrideTitle.trim() || undefined,
               accountingCode: overrideAccCode.trim() || undefined,
               barcode: overrideBarcode.trim() || undefined,
+              ...(isItem
+                ? {
+                    categoryId:
+                      !overrideCreateSepidarCat && overrideCategoryId ? overrideCategoryId : undefined,
+                    createCategoryName:
+                      overrideCreateSepidarCat && grpInfo?.groupTitle ? grpInfo.groupTitle : undefined,
+                    unit: overrideUnit,
+                    productSupplyType: overrideSupplyType,
+                  }
+                : {}),
             }
           );
         }}
         saveLabel={editMasterModal?.action === 'approve_create' ? 'تأیید و ایجاد در ERP' : 'تأیید و بروزرسانی در ERP'}
         saveDisabled={busyAction}
       >
-        {editMasterModal && (
-          <div className="space-y-3.5 text-xs">
-            {editMasterModal.record.titleIsBarcode && (
-              <div className="p-3 rounded-xl border border-amber-200 dark:border-amber-500/30 bg-amber-50/70 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200 flex items-start gap-2">
-                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
-                <span>
-                  {editMasterModal.record.titleBarcodeWarning ||
-                    'در سپیدار مقدار بارکد داخل فیلد عنوان (Title) ثبت شده است. بارکد به فیلد بارکد منتقل شد؛ لطفاً نام واقعی محصول نهایی را وارد کنید.'}
-                </span>
-              </div>
-            )}
+        {editMasterModal && (() => {
+          const isItem = editMasterModal.record.entityType === 'item';
+          const p = editMasterModal.record.payload || {};
+          const unitMeta = isItem ? resolveSepidarItemUnit(p, 'عدد') : null;
+          const grpMeta = isItem ? extractSepidarItemGroupInfo(p) : null;
+          const salePriceRial = isItem ? extractSepidarItemSalePriceRial(p) : 0;
+          const cats = erpCandidates?.productCategories || [];
+          const normCat = (s?: string | null) =>
+            String(s || '')
+              .trim()
+              .toLowerCase()
+              .replace(/ي/g, 'ی')
+              .replace(/ك/g, 'ک')
+              .replace(/\s+/g, ' ');
+          const hasMatchingErpCat = Boolean(
+            grpMeta?.groupTitle && cats.some((c) => normCat(c.name) === normCat(grpMeta.groupTitle))
+          );
 
-            <div className="space-y-1">
-              <label className="block font-bold text-slate-700 dark:text-slate-200">
-                {editMasterModal.record.entityType === 'item' ? 'نام محصول نهایی در بخش فروش' : 'عنوان / نام رکورد'}
-              </label>
-              <input
-                type="text"
-                value={overrideTitle}
-                onChange={(e) => setOverrideTitle(e.target.value)}
-                placeholder="مثال: شیرینی تر مخلوط ممتاز"
-                className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-bold text-slate-900 dark:text-slate-100"
-              />
-            </div>
+          return (
+            <div className="space-y-3.5 text-xs">
+              {editMasterModal.record.titleIsBarcode && (
+                <div className="p-3 rounded-xl border border-amber-200 dark:border-amber-500/30 bg-amber-50/70 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200 flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                  <span>
+                    {editMasterModal.record.titleBarcodeWarning ||
+                      'در سپیدار مقدار بارکد داخل فیلد عنوان (Title) ثبت شده است. بارکد به فیلد بارکد منتقل شد؛ لطفاً نام واقعی محصول نهایی را وارد کنید.'}
+                  </span>
+                </div>
+              )}
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {isItem && (
+                <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[11px] text-slate-600 dark:text-slate-300">
+                  <span>
+                    قیمت فروش سپیدار:{' '}
+                    <strong className="font-mono text-emerald-700 dark:text-emerald-400">
+                      {salePriceRial > 0 ? fmtRial(salePriceRial) : 'ثبت نشده (۰)'}
+                    </strong>
+                  </span>
+                  <span>
+                    واحد در سپیدار:{' '}
+                    <strong className="text-slate-900 dark:text-slate-100">
+                      {unitMeta?.sourceUnitTitle || (unitMeta?.readFromScale ? 'ترازویی (کیلو)' : 'همگام‌سازی نشده')}
+                    </strong>
+                  </span>
+                  <span>
+                    گروه در سپیدار:{' '}
+                    <strong className="text-slate-900 dark:text-slate-100">
+                      {grpMeta?.groupTitle || 'ثبت نشده'}
+                    </strong>
+                  </span>
+                </div>
+              )}
+
               <div className="space-y-1">
                 <label className="block font-bold text-slate-700 dark:text-slate-200">
-                  {editMasterModal.record.entityType === 'item' ? 'کد حسابداری محصول (accountId / Code)' : 'کد'}
+                  {isItem ? 'نام محصول نهایی در بخش فروش' : 'عنوان / نام رکورد'}
                 </label>
                 <input
                   type="text"
-                  dir="ltr"
-                  value={overrideAccCode}
-                  onChange={(e) => setOverrideAccCode(e.target.value)}
-                  className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-mono font-bold text-slate-900 dark:text-slate-100"
+                  value={overrideTitle}
+                  onChange={(e) => setOverrideTitle(e.target.value)}
+                  placeholder="مثال: شیرینی تر مخلوط ممتاز"
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-bold text-slate-900 dark:text-slate-100"
                 />
               </div>
 
-              {editMasterModal.record.entityType === 'item' && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div className="space-y-1">
-                  <label className="block font-bold text-slate-700 dark:text-slate-200">بارکد محصول</label>
+                  <label className="block font-bold text-slate-700 dark:text-slate-200">
+                    {isItem ? 'کد حسابداری محصول (accountId / Code)' : 'کد'}
+                  </label>
                   <input
                     type="text"
                     dir="ltr"
-                    value={overrideBarcode}
-                    onChange={(e) => setOverrideBarcode(e.target.value)}
+                    value={overrideAccCode}
+                    onChange={(e) => setOverrideAccCode(e.target.value)}
                     className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-mono font-bold text-slate-900 dark:text-slate-100"
                   />
                 </div>
+
+                {isItem && (
+                  <div className="space-y-1">
+                    <label className="block font-bold text-slate-700 dark:text-slate-200">بارکد محصول</label>
+                    <input
+                      type="text"
+                      dir="ltr"
+                      value={overrideBarcode}
+                      onChange={(e) => setOverrideBarcode(e.target.value)}
+                      className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-mono font-bold text-slate-900 dark:text-slate-100"
+                    />
+                  </div>
+                )}
+              </div>
+
+              {isItem && (
+                <>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="space-y-1">
+                      <label className="block font-bold text-slate-700 dark:text-slate-200">واحد سنجش در ERP</label>
+                      <select
+                        value={overrideUnit}
+                        onChange={(e) => setOverrideUnit(e.target.value === 'کیلو' ? 'کیلو' : 'عدد')}
+                        className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-bold text-slate-900 dark:text-slate-100"
+                      >
+                        <option value="عدد">عدد</option>
+                        <option value="کیلو">کیلو</option>
+                      </select>
+                    </div>
+
+                    <div className="space-y-1">
+                      <label className="block font-bold text-slate-700 dark:text-slate-200">نوع تأمین محصول</label>
+                      <select
+                        value={overrideSupplyType}
+                        onChange={(e) =>
+                          setOverrideSupplyType(
+                            e.target.value === 'resale' || e.target.value === 'repackaged'
+                              ? e.target.value
+                              : 'produced'
+                          )
+                        }
+                        className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-bold text-slate-900 dark:text-slate-100"
+                      >
+                        <option value="produced">تولیدی (دارای فرمول تولید)</option>
+                        <option value="resale">خریداری (بازرگانی مستقیم)</option>
+                        <option value="repackaged">خریداری با بسته‌بندی مجدد</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label className="block font-bold text-slate-700 dark:text-slate-200">دسته‌بندی محصول در ERP</label>
+                    <select
+                      value={overrideCategoryId}
+                      disabled={overrideCreateSepidarCat}
+                      onChange={(e) => setOverrideCategoryId(e.target.value)}
+                      className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-bold text-slate-900 dark:text-slate-100 disabled:opacity-50"
+                    >
+                      {cats.length === 0 ? (
+                        <option value="">دسته پیش‌فرض سیستم</option>
+                      ) : (
+                        cats.map((c) => (
+                          <option key={c.id} value={c.id}>
+                            {c.name}
+                          </option>
+                        ))
+                      )}
+                    </select>
+
+                    {grpMeta?.groupTitle && !hasMatchingErpCat && (
+                      <label className="flex items-center gap-2 pt-1 cursor-pointer font-bold text-emerald-700 dark:text-emerald-400">
+                        <input
+                          type="checkbox"
+                          checked={overrideCreateSepidarCat}
+                          onChange={(e) => setOverrideCreateSepidarCat(e.target.checked)}
+                        />
+                        <span>
+                          ایجاد خودکار دسته‌بندی هم‌نام «{grpMeta.groupTitle}» در ERP و تخصیص به این محصول
+                        </span>
+                      </label>
+                    )}
+                  </div>
+                </>
               )}
             </div>
-          </div>
-        )}
+          );
+        })()}
       </UnifiedModal>
 
       {/* Manual Link Existing ERP Record Modal */}
@@ -3960,6 +4342,80 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                     </li>
                   ))}
                 </ul>
+              </div>
+            )}
+
+            {docPreview.missingItems && docPreview.missingItems.length > 0 && (
+              <div className="p-3 rounded-xl bg-indigo-50/80 dark:bg-indigo-950/35 border border-indigo-200 dark:border-indigo-500/35 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="font-bold text-indigo-900 dark:text-indigo-200 flex items-center gap-1.5">
+                    <PackagePlus className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                    <span>
+                      کالاهای جاافتاده در اسناد مسدودشده ({docPreview.missingItems.length.toLocaleString('fa-IR')} کالا):
+                    </span>
+                  </div>
+                  <ErpButton
+                    size="sm"
+                    variant="primary"
+                    icon={<PackagePlus className="w-3.5 h-3.5" />}
+                    onClick={() => {
+                      const ids = (docPreview.missingItems || [])
+                        .map((m) => m.sourceId)
+                        .filter(Boolean);
+                      pendingMissingFocusRef.current = ids;
+                      setDocPreview(null);
+                      setActiveTab('master_reconcile');
+                    }}
+                  >
+                    مشاهده و ارسال این کالاها در اطلاعات پایه
+                  </ErpButton>
+                </div>
+                <div className="max-h-40 overflow-y-auto rounded-lg border border-indigo-200/70 dark:border-indigo-800/60 bg-white/80 dark:bg-slate-900/70">
+                  <table className="w-full text-[11px] text-right">
+                    <thead className="bg-indigo-100/60 dark:bg-indigo-950/60 text-indigo-900 dark:text-indigo-200">
+                      <tr>
+                        <th className="py-1.5 px-2.5">کد کالا</th>
+                        <th className="py-1.5 px-2.5">عنوان کالا</th>
+                        <th className="py-1.5 px-2.5">قیمت فروش</th>
+                        <th className="py-1.5 px-2.5">تعداد سند</th>
+                        <th className="py-1.5 px-2.5">وضعیت در اطلاعات پایه</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-indigo-100 dark:divide-indigo-900/50">
+                      {docPreview.missingItems.map((mi) => (
+                        <tr key={mi.sourceId}>
+                          <td className="py-1.5 px-2.5 font-mono font-bold" dir="ltr">
+                            {mi.code}
+                          </td>
+                          <td className="py-1.5 px-2.5 font-bold text-slate-800 dark:text-slate-100">
+                            {mi.title}
+                          </td>
+                          <td className="py-1.5 px-2.5 font-mono text-emerald-700 dark:text-emerald-400">
+                            {mi.salePriceRial > 0 ? fmtRial(mi.salePriceRial) : '—'}
+                          </td>
+                          <td className="py-1.5 px-2.5 font-mono">
+                            {mi.referencedDocCount.toLocaleString('fa-IR')}
+                          </td>
+                          <td className="py-1.5 px-2.5">
+                            {mi.suggestedErpId ? (
+                              <span className="font-bold text-emerald-700 dark:text-emerald-400">
+                                دارای معادل در ERP (آماده اتصال)
+                              </span>
+                            ) : mi.stagingId ? (
+                              <span className="font-bold text-amber-700 dark:text-amber-300">
+                                جدید (نیاز به ارسال به ERP)
+                              </span>
+                            ) : (
+                              <span className="font-bold text-rose-700 dark:text-rose-400">
+                                هنوز از سپیدار همگام‌سازی نشده
+                              </span>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
               </div>
             )}
 
@@ -4175,6 +4631,354 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
             )}
           </div>
         )}
+      </UnifiedModal>
+
+      {/* Batch Create New ERP Products from Sepidar POS Preview & Approval Modal */}
+      <UnifiedModal
+        open={Boolean(batchCreateModal)}
+        onClose={() => {
+          if (!busyAction) setBatchCreateModal(null);
+        }}
+        title={
+          batchCreateModal?.mode === 'selected'
+            ? 'پیش‌نمایش ارسال محصولات انتخاب‌شده از سپیدار به ERP'
+            : 'پیش‌نمایش ارسال دسته‌ای محصولات جدید از سپیدار به ERP'
+        }
+        subtitle="واحد سنجش (POS.Unit)، گروه کالا (POS.ItemGroup) و قیمت فروش (POS.ItemSalePrice) پیش از ثبت نهایی بررسی می‌شوند."
+        icon={<PackagePlus className="w-5 h-5" />}
+        maxWidthClass="max-w-5xl"
+        onSave={handleConfirmBatchCreateProducts}
+        saveLabel={
+          busyAction
+            ? 'در حال ارسال و ایجاد در ERP...'
+            : batchCreateModal?.loading
+            ? 'در حال محاسبه پیش‌نمایش...'
+            : `تأیید و ارسال ${(batchCreateModal?.preview?.eligibleCount || 0).toLocaleString('fa-IR')} محصول به ERP`
+        }
+        saveDisabled={
+          busyAction ||
+          !batchCreateModal ||
+          batchCreateModal.loading ||
+          !batchCreateModal.preview ||
+          batchCreateModal.preview.eligibleCount === 0
+        }
+      >
+        {batchCreateModal && (() => {
+          const cats = erpCandidates?.productCategories || [];
+          const prev = batchCreateModal.preview;
+          const updateSettingAndReload = (
+            patch: Partial<
+              Pick<
+                NonNullable<typeof batchCreateModal>,
+                | 'onlyActive'
+                | 'onlySoldInInvoices'
+                | 'defaultCategoryId'
+                | 'autoCreateCategories'
+                | 'defaultUnitFallback'
+                | 'defaultSupplyType'
+                | 'perItemOverrides'
+              >
+            >
+          ) => {
+            const nextOpts = {
+              mode: batchCreateModal.mode,
+              stagingIds: batchCreateModal.stagingIds,
+              onlyActive: patch.onlyActive ?? batchCreateModal.onlyActive,
+              onlySoldInInvoices: patch.onlySoldInInvoices ?? batchCreateModal.onlySoldInInvoices,
+              defaultCategoryId: patch.defaultCategoryId ?? batchCreateModal.defaultCategoryId,
+              autoCreateCategories: patch.autoCreateCategories ?? batchCreateModal.autoCreateCategories,
+              defaultUnitFallback: patch.defaultUnitFallback ?? batchCreateModal.defaultUnitFallback,
+              defaultSupplyType: patch.defaultSupplyType ?? batchCreateModal.defaultSupplyType,
+              perItemOverrides: patch.perItemOverrides ?? batchCreateModal.perItemOverrides,
+            };
+            void loadBatchCreatePreview(nextOpts);
+          };
+
+          return (
+            <div className="space-y-4 text-xs">
+              {/* Settings & Filters Bar */}
+              <div className="p-3.5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="space-y-1">
+                    <label className="block font-bold text-slate-700 dark:text-slate-200">
+                      دسته‌بندی پیش‌فرض ERP (برای کالاهای بدون گروه)
+                    </label>
+                    <select
+                      value={batchCreateModal.defaultCategoryId}
+                      disabled={batchCreateModal.loading || busyAction}
+                      onChange={(e) => updateSettingAndReload({ defaultCategoryId: e.target.value })}
+                      className="w-full h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-bold"
+                    >
+                      {cats.length === 0 ? (
+                        <option value="">دسته پیش‌فرض سیستم</option>
+                      ) : (
+                        cats.map((c) => (
+                          <option key={c.id} value={c.id}>
+                            {c.name}
+                          </option>
+                        ))
+                      )}
+                    </select>
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="block font-bold text-slate-700 dark:text-slate-200">نوع تأمین پیش‌فرض</label>
+                    <select
+                      value={batchCreateModal.defaultSupplyType}
+                      disabled={batchCreateModal.loading || busyAction}
+                      onChange={(e) =>
+                        updateSettingAndReload({
+                          defaultSupplyType:
+                            e.target.value === 'resale' || e.target.value === 'repackaged'
+                              ? e.target.value
+                              : 'produced',
+                        })
+                      }
+                      className="w-full h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-bold"
+                    >
+                      <option value="produced">تولیدی</option>
+                      <option value="resale">خریداری (بازرگانی مستقیم)</option>
+                      <option value="repackaged">خریداری با بسته‌بندی مجدد</option>
+                    </select>
+                  </div>
+
+                  <div className="space-y-1">
+                    <label className="block font-bold text-slate-700 dark:text-slate-200">
+                      واحد پیش‌فرض (در صورت نبود در سپیدار)
+                    </label>
+                    <select
+                      value={batchCreateModal.defaultUnitFallback}
+                      disabled={batchCreateModal.loading || busyAction}
+                      onChange={(e) =>
+                        updateSettingAndReload({
+                          defaultUnitFallback: e.target.value === 'کیلو' ? 'کیلو' : 'عدد',
+                        })
+                      }
+                      className="w-full h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-bold"
+                    >
+                      <option value="عدد">عدد</option>
+                      <option value="کیلو">کیلو</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-x-5 gap-y-2 pt-1 border-t border-slate-200 dark:border-slate-800">
+                  <label className="inline-flex items-center gap-2 cursor-pointer font-bold text-emerald-700 dark:text-emerald-400">
+                    <input
+                      type="checkbox"
+                      checked={batchCreateModal.autoCreateCategories}
+                      disabled={batchCreateModal.loading || busyAction}
+                      onChange={(e) => updateSettingAndReload({ autoCreateCategories: e.target.checked })}
+                    />
+                    <span>ساخت خودکار دسته‌بندی هم‌نام گروه سپیدار در ERP (در صورت نبودن)</span>
+                  </label>
+
+                  <label className="inline-flex items-center gap-2 cursor-pointer font-bold text-slate-700 dark:text-slate-300">
+                    <input
+                      type="checkbox"
+                      checked={batchCreateModal.onlyActive}
+                      disabled={batchCreateModal.loading || busyAction}
+                      onChange={(e) => updateSettingAndReload({ onlyActive: e.target.checked })}
+                    />
+                    <span>فقط کالاهای فعال در سپیدار</span>
+                  </label>
+
+                  <label className="inline-flex items-center gap-2 cursor-pointer font-bold text-slate-700 dark:text-slate-300">
+                    <input
+                      type="checkbox"
+                      checked={batchCreateModal.onlySoldInInvoices}
+                      disabled={batchCreateModal.loading || busyAction}
+                      onChange={(e) => updateSettingAndReload({ onlySoldInInvoices: e.target.checked })}
+                    />
+                    <span>فقط کالاهایی که در فاکتورهای فروش آمده‌اند</span>
+                  </label>
+                </div>
+              </div>
+
+              {batchCreateModal.loading && !prev ? (
+                <div className="p-8 text-center text-slate-500 font-bold">
+                  در حال بررسی کالاهای جدید، واحدها و گروه‌های سپیدار...
+                </div>
+              ) : prev ? (
+                <>
+                  <KpiStrip
+                    items={[
+                      {
+                        label: 'قابل ارسال به ERP',
+                        value: prev.eligibleCount.toLocaleString('fa-IR'),
+                        tone: prev.eligibleCount > 0 ? 'success' : 'warning',
+                      },
+                      {
+                        label: 'دسته‌بندی جدید (خودکار)',
+                        value: prev.plannedNewCategories.length.toLocaleString('fa-IR'),
+                        tone: prev.plannedNewCategories.length > 0 ? 'info' : 'default',
+                      },
+                      {
+                        label: 'ردشده / محافظت‌شده',
+                        value: prev.skippedCount.toLocaleString('fa-IR'),
+                        tone: prev.skippedCount > 0 ? 'warning' : 'default',
+                      },
+                      {
+                        label: 'مجموع بررسی‌شده',
+                        value: prev.totalScanned.toLocaleString('fa-IR'),
+                      },
+                    ]}
+                  />
+
+                  {prev.plannedNewCategories.length > 0 && (
+                    <div className="p-3 rounded-xl bg-emerald-50/80 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-500/35 text-emerald-900 dark:text-emerald-200 space-y-1">
+                      <div className="font-bold">
+                        دسته‌بندی‌های جدیدی که همزمان در ERP ایجاد می‌شوند ({prev.plannedNewCategories.length.toLocaleString('fa-IR')} مورد):
+                      </div>
+                      <div className="text-[11px] leading-5">
+                        {prev.plannedNewCategories.join(' · ')}
+                      </div>
+                    </div>
+                  )}
+
+                  {prev.eligibleItems.length > 0 ? (
+                    <div className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+                      <div className="max-h-72 overflow-y-auto">
+                        <table className="w-full text-xs text-right">
+                          <thead className="bg-slate-50 dark:bg-slate-950 text-slate-500 sticky top-0 z-10 border-b border-slate-200 dark:border-slate-800">
+                            <tr>
+                              <th className="py-2 px-3">کد حسابداری</th>
+                              <th className="py-2 px-3">نام محصول</th>
+                              <th className="py-2 px-3">واحد سنجش</th>
+                              <th className="py-2 px-3">دسته‌بندی ERP</th>
+                              <th className="py-2 px-3">قیمت فروش سپیدار</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                            {prev.eligibleItems.map((item) => {
+                              const rowOv = batchCreateModal.perItemOverrides[item.stagingId] || {};
+                              return (
+                                <tr key={item.stagingId} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/30">
+                                  <td className="py-2 px-3 font-mono text-[11px] text-slate-600 dark:text-slate-300" dir="ltr">
+                                    {item.code || item.sourceId}
+                                  </td>
+                                  <td className="py-2 px-3">
+                                    <div className="font-bold text-slate-900 dark:text-slate-100">{item.title}</div>
+                                    <div className="text-[10px] text-slate-400">
+                                      {item.soldInInvoices ? 'دارای سابقه فروش' : 'بدون فاکتور فروش'}
+                                      {item.barcode ? ` · بارکد: ${item.barcode}` : ''}
+                                    </div>
+                                  </td>
+                                  <td className="py-2 px-3">
+                                    <select
+                                      value={rowOv.unit || item.resolvedUnit}
+                                      disabled={batchCreateModal.loading || busyAction}
+                                      onChange={(e) => {
+                                        const nextUnit = e.target.value === 'کیلو' ? 'کیلو' : 'عدد';
+                                        const nextOv = {
+                                          ...batchCreateModal.perItemOverrides,
+                                          [item.stagingId]: { ...rowOv, unit: nextUnit },
+                                        };
+                                        updateSettingAndReload({ perItemOverrides: nextOv });
+                                      }}
+                                      className="h-7 px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px] font-bold"
+                                    >
+                                      <option value="عدد">عدد</option>
+                                      <option value="کیلو">کیلو</option>
+                                    </select>
+                                    {item.sepidarUnitTitle && (
+                                      <div className="text-[10px] text-slate-400 mt-0.5">
+                                        سپیدار: {item.sepidarUnitTitle}
+                                      </div>
+                                    )}
+                                  </td>
+                                  <td className="py-2 px-3">
+                                    {item.willCreateCategory && !rowOv.categoryId ? (
+                                      <div className="space-y-0.5">
+                                        <span className="inline-flex px-2 py-0.5 rounded-md bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 text-[10px] font-bold">
+                                          ایجاد دسته جدید: {item.resolvedCategoryName}
+                                        </span>
+                                        {cats.length > 0 && (
+                                          <div>
+                                            <button
+                                              type="button"
+                                              className="text-[10px] text-indigo-600 dark:text-indigo-400 underline"
+                                              onClick={() => {
+                                                const nextOv = {
+                                                  ...batchCreateModal.perItemOverrides,
+                                                  [item.stagingId]: {
+                                                    ...rowOv,
+                                                    categoryId: batchCreateModal.defaultCategoryId || cats[0].id,
+                                                    createCategoryName: undefined,
+                                                  },
+                                                };
+                                                updateSettingAndReload({ perItemOverrides: nextOv });
+                                              }}
+                                            >
+                                              انتخاب از دسته‌های موجود
+                                            </button>
+                                          </div>
+                                        )}
+                                      </div>
+                                    ) : (
+                                      <select
+                                        value={rowOv.categoryId || item.resolvedCategoryId || ''}
+                                        disabled={batchCreateModal.loading || busyAction}
+                                        onChange={(e) => {
+                                          const nextOv = {
+                                            ...batchCreateModal.perItemOverrides,
+                                            [item.stagingId]: {
+                                              ...rowOv,
+                                              categoryId: e.target.value || undefined,
+                                              createCategoryName: undefined,
+                                            },
+                                          };
+                                          updateSettingAndReload({ perItemOverrides: nextOv });
+                                        }}
+                                        className="h-7 px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[11px] font-bold max-w-[180px]"
+                                      >
+                                        {cats.length === 0 ? (
+                                          <option value="">{item.resolvedCategoryName}</option>
+                                        ) : (
+                                          cats.map((c) => (
+                                            <option key={c.id} value={c.id}>
+                                              {c.name}
+                                            </option>
+                                          ))
+                                        )}
+                                      </select>
+                                    )}
+                                  </td>
+                                  <td className="py-2 px-3 font-mono font-bold text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
+                                    {item.salePriceRial > 0 ? fmtRial(item.salePriceRial) : '—'}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="p-5 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 text-center text-slate-500 font-bold">
+                      هیچ محصول جدید واجد شرایطی با فیلترهای فعلی برای ارسال به ERP یافت نشد.
+                    </div>
+                  )}
+
+                  {prev.skippedItems.length > 0 && (
+                    <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-500/30 space-y-1.5">
+                      <div className="font-bold text-amber-800 dark:text-amber-300">
+                        موارد ردشده / محافظت‌شده ({prev.skippedItems.length.toLocaleString('fa-IR')} مورد — در ERP ساخته نمی‌شوند):
+                      </div>
+                      <ul className="list-disc pr-5 text-amber-800 dark:text-amber-200 max-h-32 overflow-y-auto space-y-0.5 text-[11px]">
+                        {prev.skippedItems.slice(0, 40).map((s) => (
+                          <li key={`${s.stagingId}-${s.sourceId}`}>
+                            <span className="font-mono font-bold">{s.code || s.sourceId}</span> ({s.title}): {s.reason}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                </>
+              ) : null}
+            </div>
+          );
+        })()}
       </UnifiedModal>
     </div>
   );

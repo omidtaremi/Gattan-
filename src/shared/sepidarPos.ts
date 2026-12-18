@@ -188,13 +188,21 @@ export const SEPIDAR_ALLOWED_FIELDS: Record<SepidarEntityType, readonly string[]
     'IranCode',
     'Type',
     'UnitRef',
+    'UnitTitle',
     'SecondaryUnitRef',
+    'ReadFromScale',
+    'CompoundBarcodeRef',
+    'ItemGroupRef',
+    'ItemGroupTitle',
+    'ItemGroupHierarchyTitle',
     'SalePrice',
     'DefaultPrice',
     'Price0',
     'Price1',
     'PurchasePrice',
     'TaxExempt',
+    'SaleTaxExempt',
+    'PurchaseTaxExempt',
     'IsActive',
     'TaxPercent',
     'DutyPercent',
@@ -202,6 +210,8 @@ export const SEPIDAR_ALLOWED_FIELDS: Record<SepidarEntityType, readonly string[]
     'LastModificationDate',
     'PriceLastModificationDate',
     'SalePrices', // sanitized array of POS.ItemSalePrice allowlisted fields
+    'SubUnits', // sanitized array of POS.ItemSubUnit allowlisted fields
+    'ItemGroups', // sanitized array of POS.ItemGroup allowlisted fields
   ],
   party: [
     'PartyId',
@@ -412,6 +422,22 @@ export const SEPIDAR_CHILD_ALLOWED_FIELDS = {
     'DiscountMargin',
     'CreationDate',
     'LastModificationDate',
+  ] as const,
+  item_sub_unit: [
+    'ItemSubUnitID',
+    'ItemRef',
+    'UnitRef',
+    'UnitTitle',
+    'UnitsRatio',
+    'IsUnitRatioConstant',
+    'BarCode',
+  ] as const,
+  item_group: [
+    'ItemGroupID',
+    'Title',
+    'HierarchyTitle',
+    'Code',
+    'HierarchyCode',
   ] as const,
   party_phone: ['PartyPhoneId', 'PartyRef', 'Phone', 'Type', 'IsMain'] as const,
   sale_invoice_item: [
@@ -743,6 +769,76 @@ export interface SepidarDocumentTransferPreview {
     docNumber?: string | null;
     candidates: SepidarDuplicateCandidate[];
   }>;
+  missingItems?: SepidarMissingDocumentItem[];
+}
+
+export interface SepidarMissingDocumentItem {
+  sourceId: string;
+  stagingId: string | null;
+  code: string;
+  title: string;
+  unitTitle: string | null;
+  itemGroupTitle: string | null;
+  salePriceRial: number;
+  matchStatus: SepidarMatchStatus | null;
+  suggestedErpId: string | null;
+  suggestedErpLabel: string | null;
+  referencedDocCount: number;
+}
+
+export interface SepidarMasterOverrideFields {
+  title?: string;
+  accountingCode?: string;
+  barcode?: string;
+  categoryId?: string;
+  createCategoryName?: string;
+  unit?: 'عدد' | 'کیلو';
+  productSupplyType?: 'produced' | 'resale' | 'repackaged';
+}
+
+export interface SepidarBatchCreateProductPreviewItem {
+  stagingId: string;
+  sourceId: string;
+  code: string;
+  title: string;
+  barcode: string;
+  salePriceRial: number;
+  isActiveInSource: boolean | null;
+  soldInInvoices: boolean;
+  sepidarUnitTitle: string | null;
+  readFromScale: boolean;
+  resolvedUnit: 'عدد' | 'کیلو';
+  unitDetectedBy: 'unit_title' | 'scale_flag' | 'fallback';
+  sepidarGroupTitle: string | null;
+  sepidarGroupHierarchyTitle: string | null;
+  resolvedCategoryId: string | null;
+  resolvedCategoryName: string;
+  willCreateCategory: boolean;
+  resolvedSupplyType: 'produced' | 'resale' | 'repackaged';
+}
+
+export interface SepidarBatchCreateProductSkippedItem {
+  stagingId: string;
+  sourceId: string;
+  code: string;
+  title: string;
+  reason: string;
+}
+
+export interface SepidarBatchCreateProductsResponse {
+  dryRun: boolean;
+  mode: 'selected' | 'all_unmatched';
+  totalScanned: number;
+  eligibleCount: number;
+  createdCount: number;
+  createdCategoryCount: number;
+  skippedCount: number;
+  plannedNewCategories: string[];
+  createdCategories: Array<{ id: string; name: string }>;
+  eligibleItems: SepidarBatchCreateProductPreviewItem[];
+  skippedItems: SepidarBatchCreateProductSkippedItem[];
+  transferBatchId?: string;
+  message: string;
 }
 
 export interface SepidarMonthlyControlFigures {
@@ -1207,6 +1303,33 @@ export function sanitizeSepidarPayload(
             }
             return picked;
           });
+      }
+      if (Array.isArray(raw.SubUnits)) {
+        clean.SubUnits = raw.SubUnits.filter((su) => su && typeof su === 'object')
+          .slice(0, 20)
+          .map((su) => {
+            const picked = pickAllowed(
+              su as Record<string, unknown>,
+              SEPIDAR_CHILD_ALLOWED_FIELDS.item_sub_unit
+            ) as Record<string, any>;
+            if (picked.UnitsRatio !== undefined && picked.UnitsRatio !== null) {
+              picked.UnitsRatio = toFiniteNumber(picked.UnitsRatio, 1);
+            }
+            if (picked.IsUnitRatioConstant !== undefined) {
+              picked.IsUnitRatioConstant = Boolean(picked.IsUnitRatioConstant);
+            }
+            return picked;
+          });
+      }
+      if (Array.isArray(raw.ItemGroups)) {
+        clean.ItemGroups = raw.ItemGroups.filter((g) => g && typeof g === 'object')
+          .slice(0, 20)
+          .map((g) =>
+            pickAllowed(g as Record<string, unknown>, SEPIDAR_CHILD_ALLOWED_FIELDS.item_group)
+          );
+      }
+      if (clean.ReadFromScale !== undefined && clean.ReadFromScale !== null) {
+        clean.ReadFromScale = Boolean(clean.ReadFromScale);
       }
       const resolvedSalePrice = extractSepidarItemSalePriceRial(clean);
       if (resolvedSalePrice > 0) {
@@ -1789,6 +1912,88 @@ export function extractSepidarItemSalePriceRial(payload: Record<string, any> | n
     }
   }
   return 0;
+}
+
+/**
+ * Resolves the ERP Sales product unit (`کیلو` or `عدد`) from a Sepidar `POS.Item` payload
+ * enriched with `POS.Unit` (`UnitTitle`) and `ReadFromScale`.
+ */
+export function resolveSepidarItemUnit(
+  payload: Record<string, any> | null | undefined,
+  fallback: 'عدد' | 'کیلو' = 'عدد'
+): {
+  unit: 'عدد' | 'کیلو';
+  sourceUnitTitle: string | null;
+  readFromScale: boolean;
+  detectedBy: 'unit_title' | 'scale_flag' | 'fallback';
+} {
+  const p = payload && typeof payload === 'object' ? payload : {};
+  const rawTitle = String(p.UnitTitle ?? '').trim();
+  const sourceUnitTitle = rawTitle || null;
+  const readFromScale = Boolean(p.ReadFromScale);
+
+  if (sourceUnitTitle) {
+    const norm = sourceUnitTitle
+      .toLowerCase()
+      .replace(/ي/g, 'ی')
+      .replace(/ك/g, 'ک')
+      .replace(/\s+/g, ' ');
+    if (
+      norm.includes('کیلو') ||
+      norm.includes('گرم') ||
+      norm.includes('وزن') ||
+      /\bkg\b/.test(norm) ||
+      /\bkilo/.test(norm) ||
+      /\bgr\b/.test(norm)
+    ) {
+      return { unit: 'کیلو', sourceUnitTitle, readFromScale, detectedBy: 'unit_title' };
+    }
+    if (
+      norm.includes('عدد') ||
+      norm.includes('دانه') ||
+      norm.includes('بسته') ||
+      norm.includes('جعبه') ||
+      norm.includes('کارتن') ||
+      norm.includes('بطری') ||
+      norm.includes('قوطی') ||
+      norm.includes('جفت') ||
+      norm.includes('پرس') ||
+      norm.includes('تکه') ||
+      norm.includes('شاخه') ||
+      norm.includes('رول') ||
+      norm.includes('پک') ||
+      /\bpcs?\b/.test(norm) ||
+      /\bunit\b/.test(norm)
+    ) {
+      return { unit: 'عدد', sourceUnitTitle, readFromScale, detectedBy: 'unit_title' };
+    }
+  }
+
+  if (readFromScale) {
+    return { unit: 'کیلو', sourceUnitTitle, readFromScale, detectedBy: 'scale_flag' };
+  }
+
+  return { unit: fallback, sourceUnitTitle, readFromScale, detectedBy: 'fallback' };
+}
+
+/**
+ * Extracts primary Sepidar `POS.ItemGroup` metadata attached to a `POS.Item` payload.
+ */
+export function extractSepidarItemGroupInfo(
+  payload: Record<string, any> | null | undefined
+): {
+  groupId: string | null;
+  groupTitle: string | null;
+  hierarchyTitle: string | null;
+} {
+  const p = payload && typeof payload === 'object' ? payload : {};
+  const groups = Array.isArray(p.ItemGroups) ? p.ItemGroups.filter((g) => g && typeof g === 'object') : [];
+  const first = groups[0] || null;
+  const rawId = p.ItemGroupRef ?? first?.ItemGroupID;
+  const groupId = rawId !== undefined && rawId !== null && String(rawId).trim() !== '' ? String(rawId).trim() : null;
+  const groupTitle = String(p.ItemGroupTitle ?? first?.Title ?? '').trim() || null;
+  const hierarchyTitle = String(p.ItemGroupHierarchyTitle ?? first?.HierarchyTitle ?? '').trim() || null;
+  return { groupId, groupTitle, hierarchyTitle };
 }
 
 /* ============================================================================

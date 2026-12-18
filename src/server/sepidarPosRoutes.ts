@@ -36,6 +36,7 @@ import {
   applyMasterDataDecision,
   applySepidarProductTitleSync,
   approveSepidarProductPrices,
+  batchCreateSepidarProductsToErp,
   authenticateSepidarAgent,
   commitSepidarDocumentTransfer,
   confirmAgentBranchFromSetup,
@@ -827,6 +828,14 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
               .map((s) => s.trim())
               .filter((s): s is SepidarEntityType => isSepidarEntityType(s))
           : undefined;
+        const sourceIdsRaw = String(req.query.sourceIds || '').trim();
+        const sourceIds: string[] | undefined = sourceIdsRaw
+          ? sourceIdsRaw
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean)
+              .slice(0, 500)
+          : undefined;
         const matchStatus = String(req.query.matchStatus || '').trim() || undefined;
         const titleMismatchRaw = String(req.query.titleMismatch || '').trim();
         const titleMismatch: 'mismatch' | 'matched' | undefined =
@@ -846,6 +855,7 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
           entityGroup,
           entityType,
           entityTypes: entityTypes && entityTypes.length > 0 ? entityTypes : undefined,
+          sourceIds: sourceIds && sourceIds.length > 0 ? sourceIds : undefined,
           matchStatus,
           titleMismatch,
           search,
@@ -934,6 +944,19 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
                 accountingCode:
                   typeof rawOverrides.accountingCode === 'string' ? rawOverrides.accountingCode.trim() : undefined,
                 barcode: typeof rawOverrides.barcode === 'string' ? rawOverrides.barcode.trim() : undefined,
+                categoryId: typeof rawOverrides.categoryId === 'string' ? rawOverrides.categoryId.trim() : undefined,
+                createCategoryName:
+                  typeof rawOverrides.createCategoryName === 'string'
+                    ? rawOverrides.createCategoryName.trim()
+                    : undefined,
+                unit:
+                  rawOverrides.unit === 'کیلو' || rawOverrides.unit === 'عدد' ? rawOverrides.unit : undefined,
+                productSupplyType:
+                  rawOverrides.productSupplyType === 'produced' ||
+                  rawOverrides.productSupplyType === 'resale' ||
+                  rawOverrides.productSupplyType === 'repackaged'
+                    ? rawOverrides.productSupplyType
+                    : undefined,
               }
             : undefined,
           actor: req.authUser!,
@@ -980,6 +1003,80 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
         res.json({ ok: true, ...result });
       } catch (err: any) {
         res.status(400).json({ ok: false, error: err?.message || 'خطا در تطبیق دسته‌ای اطلاعات پایه' });
+      }
+    }
+  );
+
+  // 8a-1) Batch create new ERP Final Products from unmatched Sepidar POS items (dryRun preview + commit)
+  app.post(
+    '/api/sepidar/master/batch-create-products',
+    requirePostgresForSepidar,
+    requireAuth,
+    requireBranchAccess,
+    requireSepidarUiPermission('master_reconcile'),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = req.branchId || extractBranchId(req) || DEFAULT_BRANCH_ID;
+        const body = req.body || {};
+        const mode =
+          body.mode === 'all_unmatched' ? 'all_unmatched' : body.mode === 'selected' ? 'selected' : null;
+        if (!mode) {
+          res.status(400).json({ ok: false, error: 'نوع عملیات ارسال دسته‌ای محصولات نامعتبر است.' });
+          return;
+        }
+        const stagingIds = Array.isArray(body.stagingIds)
+          ? body.stagingIds.map((x: unknown) => String(x || '').trim()).filter(Boolean).slice(0, 1500)
+          : undefined;
+        const rawPerItem =
+          body.perItemOverrides && typeof body.perItemOverrides === 'object' ? body.perItemOverrides : undefined;
+        const perItemOverrides: Record<string, any> | undefined = rawPerItem
+          ? Object.fromEntries(
+              Object.entries(rawPerItem)
+                .slice(0, 1500)
+                .map(([k, v]: [string, any]) => [
+                  String(k),
+                  v && typeof v === 'object'
+                    ? {
+                        title: typeof v.title === 'string' ? v.title.trim() : undefined,
+                        accountingCode: typeof v.accountingCode === 'string' ? v.accountingCode.trim() : undefined,
+                        barcode: typeof v.barcode === 'string' ? v.barcode.trim() : undefined,
+                        categoryId: typeof v.categoryId === 'string' ? v.categoryId.trim() : undefined,
+                        createCategoryName:
+                          typeof v.createCategoryName === 'string' ? v.createCategoryName.trim() : undefined,
+                        unit: v.unit === 'کیلو' || v.unit === 'عدد' ? v.unit : undefined,
+                        productSupplyType:
+                          v.productSupplyType === 'produced' ||
+                          v.productSupplyType === 'resale' ||
+                          v.productSupplyType === 'repackaged'
+                            ? v.productSupplyType
+                            : undefined,
+                      }
+                    : {},
+                ])
+            )
+          : undefined;
+
+        const result = await batchCreateSepidarProductsToErp({
+          branchId,
+          mode,
+          stagingIds,
+          dryRun: Boolean(body.dryRun),
+          onlyActive: typeof body.onlyActive === 'boolean' ? body.onlyActive : undefined,
+          onlySoldInInvoices: Boolean(body.onlySoldInInvoices),
+          defaultCategoryId: typeof body.defaultCategoryId === 'string' ? body.defaultCategoryId.trim() : undefined,
+          autoCreateCategories: body.autoCreateCategories !== false,
+          defaultUnitFallback: body.defaultUnitFallback === 'کیلو' ? 'کیلو' : 'عدد',
+          defaultSupplyType:
+            body.defaultSupplyType === 'resale' || body.defaultSupplyType === 'repackaged'
+              ? body.defaultSupplyType
+              : 'produced',
+          perItemOverrides,
+          actor: req.authUser!,
+          ipAddress: getClientIp(req),
+        });
+        res.json({ ok: true, ...result });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در ارسال دسته‌ای محصولات به ERP' });
       }
     }
   );

@@ -34,7 +34,7 @@ const UPDATE_BACKUP_ROOT = path.join(__dirname, '.update-backup');
 const UPDATE_STATE_PATH = path.join(__dirname, '.update-state.json');
 const UPDATE_ROLLBACK_NOTICE_PATH = path.join(__dirname, '.update-rollback-notice.json');
 const UPDATE_RESTART_EXIT_CODE = 42;
-const AGENT_VERSION = '1.2.4';
+const AGENT_VERSION = '1.2.5';
 const DEFAULT_SQL_HOST = 'PC-5';
 const DEFAULT_DB_NAME = 'Sepidar01';
 
@@ -876,12 +876,93 @@ async function queryEntityRecords(pool, entityType, checkpoint, options = {}) {
 
   // Attach child rows cleanly per entity type
   if (entityType === 'item') {
-    const pricesMap = await fetchChildRowsByParentIds(pool, 'item_sale_price', ids, 'item_sale_price').catch((err) => {
-      logLine('WARN', `[item] خواندن جدول POS.ItemSalePrice ناموفق بود؛ ارسال کالاها بدون قیمت ادامه می‌یابد: ${err?.message || err}`);
-      return new Map();
-    });
+    const [pricesMap, unitMap, subUnitsMap, groupLinksMap, groupMap] = await Promise.all([
+      fetchChildRowsByParentIds(pool, 'item_sale_price', ids, 'item_sale_price').catch((err) => {
+        logLine('WARN', `[item] خواندن جدول POS.ItemSalePrice ناموفق بود؛ ارسال کالاها بدون قیمت ادامه می‌یابد: ${err?.message || err}`);
+        return new Map();
+      }),
+      (async () => {
+        const uMap = new Map();
+        const uMeta = await resolveAllowedSelectColumns(pool, 'unit');
+        if (!uMeta.exists || uMeta.columns.length === 0 || !uMeta.pkCol) return uMap;
+        const uSelect = uMeta.columns.map((c) => `[${c}]`).join(', ');
+        const uRes = await pool.request().query(`SELECT ${uSelect} FROM [${uMeta.schema}].[${uMeta.table}]`);
+        for (const row of uRes.recordset || []) {
+          const uid = row[uMeta.pkCol];
+          if (uid !== undefined && uid !== null) {
+            uMap.set(String(uid), String(row.Title || '').trim());
+          }
+        }
+        return uMap;
+      })().catch((err) => {
+        logLine('WARN', `[item] خواندن جدول POS.Unit ناموفق بود: ${err?.message || err}`);
+        return new Map();
+      }),
+      fetchChildRowsByParentIds(pool, 'item_sub_unit', ids, 'item_sub_unit').catch((err) => {
+        logLine('WARN', `[item] خواندن جدول POS.ItemSubUnit ناموفق بود: ${err?.message || err}`);
+        return new Map();
+      }),
+      fetchChildRowsByParentIds(pool, 'item_group_item', ids, 'item_group_item').catch((err) => {
+        logLine('WARN', `[item] خواندن جدول POS.ItemGroupItem ناموفق بود: ${err?.message || err}`);
+        return new Map();
+      }),
+      (async () => {
+        const gMap = new Map();
+        const gMeta = await resolveAllowedSelectColumns(pool, 'item_group');
+        if (!gMeta.exists || gMeta.columns.length === 0 || !gMeta.pkCol) return gMap;
+        const gSelect = gMeta.columns.map((c) => `[${c}]`).join(', ');
+        const gRes = await pool.request().query(`SELECT ${gSelect} FROM [${gMeta.schema}].[${gMeta.table}]`);
+        for (const row of gRes.recordset || []) {
+          const gid = row[gMeta.pkCol];
+          if (gid !== undefined && gid !== null) {
+            gMap.set(String(gid), sanitizeRowForTransport('item_group', row));
+          }
+        }
+        return gMap;
+      })().catch((err) => {
+        logLine('WARN', `[item] خواندن جدول POS.ItemGroup ناموفق بود: ${err?.message || err}`);
+        return new Map();
+      }),
+    ]);
+
     for (const r of rows) {
-      const priceRows = pricesMap.get(String(r[meta.pkCol])) || [];
+      const pkKey = String(r[meta.pkCol]);
+      const unitRefKey = r.UnitRef !== undefined && r.UnitRef !== null ? String(r.UnitRef) : '';
+      r.UnitTitle = (unitRefKey && unitMap.get(unitRefKey)) || null;
+
+      const rawSubUnits = subUnitsMap.get(pkKey) || [];
+      r.SubUnits = rawSubUnits.map((su) => {
+        const suRef = su.UnitRef !== undefined && su.UnitRef !== null ? String(su.UnitRef) : '';
+        return {
+          ...su,
+          UnitTitle: (suRef && unitMap.get(suRef)) || null,
+        };
+      });
+
+      const rawGroupLinks = groupLinksMap.get(pkKey) || [];
+      const resolvedGroups = [];
+      const seenGroupIds = new Set();
+      for (const gl of rawGroupLinks) {
+        const gid = gl.ItemGroupRef !== undefined && gl.ItemGroupRef !== null ? String(gl.ItemGroupRef) : '';
+        if (!gid || seenGroupIds.has(gid)) continue;
+        seenGroupIds.add(gid);
+        const grp = groupMap.get(gid);
+        if (grp) {
+          resolvedGroups.push({
+            ItemGroupID: grp.ItemGroupID ?? Number(gid),
+            Title: grp.Title || null,
+            HierarchyTitle: grp.HierarchyTitle || null,
+            Code: grp.Code || null,
+            HierarchyCode: grp.HierarchyCode || null,
+          });
+        }
+      }
+      r.ItemGroups = resolvedGroups;
+      r.ItemGroupRef = resolvedGroups[0]?.ItemGroupID ?? null;
+      r.ItemGroupTitle = resolvedGroups[0]?.Title || null;
+      r.ItemGroupHierarchyTitle = resolvedGroups[0]?.HierarchyTitle || null;
+
+      const priceRows = pricesMap.get(pkKey) || [];
       r.SalePrices = priceRows;
       if (priceRows.length > 0) {
         const mainUnitRows = priceRows.filter((pr) => pr.ItemSubUnitRef === null || pr.ItemSubUnitRef === undefined);

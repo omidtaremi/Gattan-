@@ -14,6 +14,7 @@ import type {
   SepidarAgentSummary,
   SepidarAuditLogItem,
   SepidarBackfillRequest,
+  SepidarBatchCreateProductsResponse,
   SepidarCashBoxSettingRecord,
   SepidarCheckpointSummary,
   SepidarCustomerOption,
@@ -25,6 +26,7 @@ import type {
   SepidarErrorLogItem,
   SepidarImportedDocumentRecord,
   SepidarMappedStatusMeaning,
+  SepidarMasterOverrideFields,
   SepidarMonthlyControlFigures,
   SepidarMonthlyReconciliationReport,
   SepidarPriceHistoryRecord,
@@ -77,6 +79,11 @@ export interface SepidarErpCandidates {
     barcode?: string;
     periodId?: string;
     periodName?: string;
+  }>;
+  productCategories?: Array<{
+    id: string;
+    name: string;
+    defaultSupplyType?: 'produced' | 'resale' | 'repackaged';
   }>;
   items: Array<{ id: string; label: string; code?: string; barcode?: string }>;
   customers: Array<{ id: string; label: string; code?: string }>;
@@ -279,6 +286,7 @@ export async function fetchSepidarStagingRecords(params: {
   entityGroup?: SepidarEntityGroup;
   entityType?: SepidarEntityType;
   entityTypes?: SepidarEntityType[];
+  sourceIds?: string[];
   matchStatus?: string;
   titleMismatch?: 'mismatch' | 'matched';
   search?: string;
@@ -300,6 +308,9 @@ export async function fetchSepidarStagingRecords(params: {
   if (params.entityType) q.set('entityType', params.entityType);
   if (params.entityTypes && params.entityTypes.length > 0) {
     q.set('entityTypes', params.entityTypes.join(','));
+  }
+  if (params.sourceIds && params.sourceIds.length > 0) {
+    q.set('sourceIds', params.sourceIds.join(','));
   }
   if (params.matchStatus) q.set('matchStatus', params.matchStatus);
   if (params.titleMismatch) q.set('titleMismatch', params.titleMismatch);
@@ -339,11 +350,7 @@ export async function applySepidarMasterDecisionApi(params: {
   erpRecordId?: string;
   erpEntityType?: string;
   rejectReason?: string;
-  overrideFields?: {
-    title?: string;
-    accountingCode?: string;
-    barcode?: string;
-  };
+  overrideFields?: SepidarMasterOverrideFields;
   branchId?: string;
 }): Promise<{ ok: true; record: SepidarStagingRecord; erpRecordId?: string; message: string }> {
   return sepidarFetch('/api/sepidar/master/decision', {
@@ -374,6 +381,37 @@ export async function applySepidarBatchMasterLinkApi(params: {
       stagingIds: params.stagingIds,
       entityType: params.entityType || undefined,
       dryRun: params.dryRun || undefined,
+    },
+    branchId: params.branchId,
+  });
+}
+
+export async function batchCreateSepidarProductsApi(params: {
+  mode: 'selected' | 'all_unmatched';
+  stagingIds?: string[];
+  dryRun?: boolean;
+  onlyActive?: boolean;
+  onlySoldInInvoices?: boolean;
+  defaultCategoryId?: string;
+  autoCreateCategories?: boolean;
+  defaultUnitFallback?: 'عدد' | 'کیلو';
+  defaultSupplyType?: 'produced' | 'resale' | 'repackaged';
+  perItemOverrides?: Record<string, SepidarMasterOverrideFields>;
+  branchId?: string;
+}): Promise<{ ok: true } & SepidarBatchCreateProductsResponse> {
+  return sepidarFetch('/api/sepidar/master/batch-create-products', {
+    method: 'POST',
+    body: {
+      mode: params.mode,
+      stagingIds: params.stagingIds,
+      dryRun: params.dryRun || undefined,
+      onlyActive: params.onlyActive,
+      onlySoldInInvoices: params.onlySoldInInvoices,
+      defaultCategoryId: params.defaultCategoryId || undefined,
+      autoCreateCategories: params.autoCreateCategories,
+      defaultUnitFallback: params.defaultUnitFallback,
+      defaultSupplyType: params.defaultSupplyType,
+      perItemOverrides: params.perItemOverrides,
     },
     branchId: params.branchId,
   });
