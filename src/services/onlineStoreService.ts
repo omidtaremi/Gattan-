@@ -272,6 +272,8 @@ export async function submitPublicOnlineOrder(payload: {
   requestedSlot?: string;
   promoCode?: string;
   marketingSmsOptIn?: boolean;
+  useWalletCredit?: boolean;
+  walletCreditRial?: number;
   items: Array<{
     productId: string;
     quantity: number;

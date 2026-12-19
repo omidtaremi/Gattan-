@@ -96,6 +96,20 @@ import {
   upsertPromoCodeAdmin,
   validatePromoCodeForBranch,
 } from './storefrontEngagementRepo.ts';
+import {
+  consumeWalletAtPosDesk,
+  deleteCashbackCampaign,
+  getCashbackAdminOverview,
+  getCustomerWalletSummary,
+  listAdminWalletDirectory,
+  listCashbackCampaigns,
+  lookupCustomerWalletForPosDesk,
+  previewOrderCashbackAndWallet,
+  releasePosDeskReservation,
+  reserveWalletForPosDesk,
+  updateCashbackCampaignStatus,
+  upsertCashbackCampaign,
+} from './cashbackWalletRepo.ts';
 import type {
   CourierAvailability,
   OnlineOrderStatus,
@@ -559,6 +573,17 @@ export function mountOnlineStoreRoutes(
         return;
       }
 
+      const wantsWalletCredit =
+        Boolean(body.useWalletCredit) || Number(body.walletCreditRial || 0) > 0;
+      if (wantsWalletCredit && !authCustomer) {
+        res.status(401).json({
+          ok: false,
+          requiresAuth: true,
+          error: 'برای استفاده از اعتبار کیف پول، ابتدا باید با شماره موبایل خود وارد حساب کاربری شوید.',
+        });
+        return;
+      }
+
       const verifiedMobile = authCustomer ? authCustomer.mobile : body.customerMobile;
       const verifiedName =
         String(body.customerName || '').trim() || authCustomer?.fullName || '';
@@ -587,6 +612,11 @@ export function mountOnlineStoreRoutes(
             : null,
         requestedSlot: body.requestedSlot,
         promoCode: typeof body.promoCode === 'string' ? body.promoCode : undefined,
+        useWalletCredit: wantsWalletCredit,
+        walletCreditRial:
+          wantsWalletCredit && Number(body.walletCreditRial || 0) > 0
+            ? Number(body.walletCreditRial)
+            : undefined,
         marketingSmsOptIn:
           body.marketingSmsOptIn !== undefined
             ? Boolean(body.marketingSmsOptIn)
@@ -727,6 +757,11 @@ export function mountOnlineStoreRoutes(
       if (token) qs.set('token', token);
       qs.set('payment', result.ok ? 'success' : 'failed');
       if (result.refId) qs.set('ref', result.refId);
+      if (result.ok && result.cashbackRewardRial && result.cashbackRewardRial > 0) {
+        qs.set('cashback', String(result.cashbackRewardRial));
+        if (result.cashbackExpiresAt) qs.set('cashbackExp', result.cashbackExpiresAt);
+        if (result.cashbackCampaignName) qs.set('cashbackName', result.cashbackCampaignName);
+      }
       qs.set('msg', result.message);
 
       res.redirect(302, `/shop/track?${qs.toString()}`);
@@ -1790,6 +1825,299 @@ export function mountOnlineStoreRoutes(
       res.json({ ok: true });
     } catch (err: any) {
       res.status(400).json({ ok: false, error: err?.message || 'خطا در حذف دیدگاه' });
+    }
+  });
+
+  // ==========================================================================
+  // D. CUSTOMER WALLET & CASHBACK PREVIEW (/api/shop/customer/wallet, /api/shop/cashback/preview)
+  // ==========================================================================
+
+  app.get('/api/shop/customer/wallet', async (req: Request, res: Response) => {
+    try {
+      const { token } = extractCustomerToken(req);
+      const authCustomer = token ? await getAuthenticatedCustomerByToken(token) : null;
+      if (!authCustomer) {
+        res.status(401).json({ ok: false, error: 'برای مشاهده کیف پول ابتدا وارد حساب کاربری خود شوید.' });
+        return;
+      }
+      const branchRef = String(req.query.branch || authCustomer.defaultBranchId || DEFAULT_BRANCH_ID);
+      const resolvedBranchId = isPostgresModeActive()
+        ? (await resolveBranchRecord(branchRef)).id
+        : branchRef;
+
+      const wallet = await getCustomerWalletSummary(resolvedBranchId, authCustomer.mobile);
+      res.json({ ok: true, wallet: { ...wallet, customerName: authCustomer.fullName } });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت اطلاعات کیف پول' });
+    }
+  });
+
+  app.post('/api/shop/cashback/preview', publicOrderLimiter, async (req: Request, res: Response) => {
+    try {
+      const body = req.body || {};
+      const branchRef = String(body.branchId || body.branchSlug || DEFAULT_BRANCH_ID);
+      const resolvedBranchId = isPostgresModeActive()
+        ? (await resolveBranchRecord(branchRef)).id
+        : branchRef;
+
+      const { token, source } = extractCustomerToken(req);
+      if (source === 'cookie' && !isCsrfSafeForCookieMutation(req)) {
+        res.status(403).json({ ok: false, error: 'درخواست نامعتبر است.' });
+        return;
+      }
+      const authCustomer = token ? await getAuthenticatedCustomerByToken(token) : null;
+
+      const rawLines = Array.isArray(body.lines) ? body.lines : [];
+      const lines = rawLines
+        .filter((l: any) => l && l.productId)
+        .map((l: any) => ({
+          productId: String(l.productId),
+          netLineRial: Math.max(0, Math.floor(Number(l.netLineRial || 0))),
+        }));
+
+      const preview = await previewOrderCashbackAndWallet({
+        branchId: resolvedBranchId,
+        customerMobile: authCustomer?.mobile,
+        lines,
+        orderProductsSubtotalRial: Math.max(0, Math.floor(Number(body.orderProductsSubtotalRial || 0))),
+        promoDiscountRial: Math.max(0, Math.floor(Number(body.promoDiscountRial || 0))),
+        deliveryFeeRial: Math.max(0, Math.floor(Number(body.deliveryFeeRial || 0))),
+        packagingFeeRial: Math.max(0, Math.floor(Number(body.packagingFeeRial || 0))),
+        useWalletCredit: Boolean(authCustomer && body.useWalletCredit),
+        requestedWalletCreditRial:
+          authCustomer && Number(body.requestedWalletCreditRial || 0) > 0
+            ? Math.floor(Number(body.requestedWalletCreditRial))
+            : undefined,
+        channel: 'online',
+      });
+
+      res.json({ ok: true, preview });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در محاسبه پیش‌نمایش کش‌بک و کیف پول' });
+    }
+  });
+
+  // ==========================================================================
+  // E. ADMIN CASHBACK CAMPAIGNS, WALLET DIRECTORY & POS CASHIER DESK (/api/admin/cashback/*)
+  // ==========================================================================
+
+  const requireCashbackAdmin = requireStaffPermission(
+    (u) =>
+      canManageSmsAndCampaigns(u) ||
+      canAccessSubTabOrModule(u, 'customers', 'cashback') ||
+      canManageOnlineStoreSettings(u),
+    'شما مجوز مدیریت کمپین‌های کش‌بک و کیف پول را ندارید.'
+  );
+
+  const requirePosWalletDeskAccess = requireStaffPermission(
+    (u) =>
+      canAccessSubTabOrModule(u, 'customers', 'cashback') ||
+      canAccessTab(u, 'pos') ||
+      canConfirmOnlinePayment(u) ||
+      canManageSmsAndCampaigns(u),
+    'شما مجوز دسترسی به میز مصرف اعتبار صندوق را ندارید.'
+  );
+
+  app.get('/api/admin/cashback/overview', requireCashbackAdmin, async (req: AuthReq, res: Response) => {
+    try {
+      const overview = await getCashbackAdminOverview(req.branchId || DEFAULT_BRANCH_ID);
+      res.json({ ok: true, overview });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت آمار کش‌بک' });
+    }
+  });
+
+  app.get('/api/admin/cashback/campaigns', requireCashbackAdmin, async (req: AuthReq, res: Response) => {
+    try {
+      const status = typeof req.query.status === 'string' ? (req.query.status as any) : 'all';
+      const search = typeof req.query.search === 'string' ? req.query.search : undefined;
+      const campaigns = await listCashbackCampaigns(req.branchId || DEFAULT_BRANCH_ID, { status, search });
+      res.json({ ok: true, campaigns });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت لیست کمپین‌های کش‌بک' });
+    }
+  });
+
+  app.post('/api/admin/cashback/campaigns', requireCashbackAdmin, async (req: AuthReq, res: Response) => {
+    try {
+      const actor = req.authUser?.fullName || req.authUser?.username || 'admin';
+      const campaign = await upsertCashbackCampaign(
+        req.branchId || DEFAULT_BRANCH_ID,
+        req.body || {},
+        actor
+      );
+      await writeOnlineAuditLog(
+        req.branchId || DEFAULT_BRANCH_ID,
+        req.authUser || null,
+        'cashback_campaign_saved',
+        { campaignId: campaign.id, name: campaign.name, status: campaign.status },
+        getClientIp(req)
+      ).catch(() => {});
+      res.status(201).json({ ok: true, campaign });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در ثبت کمپین کش‌بک' });
+    }
+  });
+
+  app.put('/api/admin/cashback/campaigns/:id', requireCashbackAdmin, async (req: AuthReq, res: Response) => {
+    try {
+      const actor = req.authUser?.fullName || req.authUser?.username || 'admin';
+      const campaign = await upsertCashbackCampaign(
+        req.branchId || DEFAULT_BRANCH_ID,
+        { ...(req.body || {}), id: String(req.params.id || '') },
+        actor
+      );
+      await writeOnlineAuditLog(
+        req.branchId || DEFAULT_BRANCH_ID,
+        req.authUser || null,
+        'cashback_campaign_updated',
+        { campaignId: campaign.id, name: campaign.name, status: campaign.status },
+        getClientIp(req)
+      ).catch(() => {});
+      res.json({ ok: true, campaign });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در ویرایش کمپین کش‌بک' });
+    }
+  });
+
+  app.patch('/api/admin/cashback/campaigns/:id/status', requireCashbackAdmin, async (req: AuthReq, res: Response) => {
+    try {
+      const actor = req.authUser?.fullName || req.authUser?.username || 'admin';
+      const campaign = await updateCashbackCampaignStatus(
+        req.branchId || DEFAULT_BRANCH_ID,
+        String(req.params.id || ''),
+        req.body?.status,
+        actor
+      );
+      res.json({ ok: true, campaign });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در تغییر وضعیت کمپین' });
+    }
+  });
+
+  app.delete('/api/admin/cashback/campaigns/:id', requireCashbackAdmin, async (req: AuthReq, res: Response) => {
+    try {
+      await deleteCashbackCampaign(req.branchId || DEFAULT_BRANCH_ID, String(req.params.id || ''));
+      res.json({ ok: true });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در حذف کمپین کش‌بک' });
+    }
+  });
+
+  app.get('/api/admin/cashback/wallets', requireCashbackAdmin, async (req: AuthReq, res: Response) => {
+    try {
+      const search = typeof req.query.search === 'string' ? req.query.search : undefined;
+      const wallets = await listAdminWalletDirectory(req.branchId || DEFAULT_BRANCH_ID, search);
+      res.json({ ok: true, wallets });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت فهرست کیف پول مشتریان' });
+    }
+  });
+
+  app.get('/api/admin/cashback/wallets/:mobile', requirePosWalletDeskAccess, async (req: AuthReq, res: Response) => {
+    try {
+      const wallet = await getCustomerWalletSummary(
+        req.branchId || DEFAULT_BRANCH_ID,
+        String(req.params.mobile || '')
+      );
+      res.json({ ok: true, wallet });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در دریافت جزئیات کیف پول مشتری' });
+    }
+  });
+
+  // POS Cashier Wallet Desk (No OTP — instant cashier workflow with full audit log)
+  app.post('/api/admin/cashback/pos-desk/lookup', requirePosWalletDeskAccess, async (req: AuthReq, res: Response) => {
+    try {
+      const mobile = String(req.body?.mobile || '').trim();
+      const wallet = await lookupCustomerWalletForPosDesk(req.branchId || DEFAULT_BRANCH_ID, mobile);
+      res.json({ ok: true, wallet });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در استعلام کیف پول مشتری' });
+    }
+  });
+
+  app.post('/api/admin/cashback/pos-desk/reserve', requirePosWalletDeskAccess, async (req: AuthReq, res: Response) => {
+    try {
+      const actor = req.authUser?.fullName || req.authUser?.username || 'cashier';
+      const result = await reserveWalletForPosDesk(
+        req.branchId || DEFAULT_BRANCH_ID,
+        {
+          customerMobile: String(req.body?.customerMobile || ''),
+          invoiceAmountRial: Number(req.body?.invoiceAmountRial || 0),
+          requestedAmountRial:
+            req.body?.requestedAmountRial !== undefined ? Number(req.body.requestedAmountRial) : undefined,
+          posInvoiceNumber: typeof req.body?.posInvoiceNumber === 'string' ? req.body.posInvoiceNumber : undefined,
+          ttlMinutes: req.body?.ttlMinutes !== undefined ? Number(req.body.ttlMinutes) : 15,
+        },
+        actor
+      );
+      if (!result.ok) {
+        res.status(400).json(result);
+        return;
+      }
+      res.json(result);
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در رزرو اعتبار کیف پول' });
+    }
+  });
+
+  app.post('/api/admin/cashback/pos-desk/consume', requirePosWalletDeskAccess, async (req: AuthReq, res: Response) => {
+    try {
+      const actor = req.authUser?.fullName || req.authUser?.username || 'cashier';
+      const result = await consumeWalletAtPosDesk(
+        req.branchId || DEFAULT_BRANCH_ID,
+        {
+          reservationId: typeof req.body?.reservationId === 'string' ? req.body.reservationId : undefined,
+          orderId: typeof req.body?.orderId === 'string' ? req.body.orderId : undefined,
+          customerMobile: typeof req.body?.customerMobile === 'string' ? req.body.customerMobile : undefined,
+          invoiceAmountRial:
+            req.body?.invoiceAmountRial !== undefined ? Number(req.body.invoiceAmountRial) : undefined,
+          requestedAmountRial:
+            req.body?.requestedAmountRial !== undefined ? Number(req.body.requestedAmountRial) : undefined,
+          posInvoiceNumber: typeof req.body?.posInvoiceNumber === 'string' ? req.body.posInvoiceNumber : undefined,
+          note: typeof req.body?.note === 'string' ? req.body.note : undefined,
+        },
+        actor
+      );
+      if (!result.ok) {
+        res.status(400).json(result);
+        return;
+      }
+      await writeOnlineAuditLog(
+        req.branchId || DEFAULT_BRANCH_ID,
+        req.authUser || null,
+        'pos_desk_wallet_consumed',
+        {
+          consumedRial: result.consumedRial,
+          posReceiptCode: result.reservation?.posReceiptCode || null,
+          posInvoiceNumber: result.reservation?.posInvoiceNumber || null,
+          customerMobile: result.reservation?.customerMobile || null,
+        },
+        getClientIp(req)
+      ).catch(() => {});
+      res.json(result);
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در ثبت مصرف اعتبار در صندوق' });
+    }
+  });
+
+  app.post('/api/admin/cashback/pos-desk/release', requirePosWalletDeskAccess, async (req: AuthReq, res: Response) => {
+    try {
+      const actor = req.authUser?.fullName || req.authUser?.username || 'cashier';
+      const result = await releasePosDeskReservation(
+        req.branchId || DEFAULT_BRANCH_ID,
+        String(req.body?.reservationId || ''),
+        actor,
+        typeof req.body?.reason === 'string' ? req.body.reason : undefined
+      );
+      if (!result.ok) {
+        res.status(400).json(result);
+        return;
+      }
+      res.json(result);
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در آزادسازی رزرو صندوق' });
     }
   });
 }

@@ -28,6 +28,8 @@ import {
   Loader2,
   BookmarkPlus,
   Tag,
+  Wallet,
+  Gift,
   X,
 } from 'lucide-react';
 import {
@@ -80,6 +82,11 @@ import {
   updateShopCustomerProfileApi,
   validatePromoCodeApi,
 } from '../services/onlineStoreService';
+import { previewShopCashbackAndWalletApi } from '../services/cashbackWalletService';
+import {
+  formatIranJalaliDateTime,
+  type OrderWalletAndCashbackPreview,
+} from '../shared/cashbackWallet';
 import { DEFAULT_BRANCH_ID } from '../shared/branches';
 import {
   AnimatedRollingValue,
@@ -330,6 +337,10 @@ export default function PublicOnlineStore({
   const [checkoutIdempotencyKey, setCheckoutIdempotencyKey] = useState<string>(() =>
     generateIdempotencyKey()
   );
+  const [useWalletCredit, setUseWalletCredit] = useState(false);
+  const [cashbackWalletPreview, setCashbackWalletPreview] =
+    useState<OrderWalletAndCashbackPreview | null>(null);
+  const [walletPreviewLoading, setWalletPreviewLoading] = useState(false);
 
   // Post-Order Confirmation
   const [confirmedResult, setConfirmedResult] = useState<{
@@ -348,6 +359,9 @@ export default function PublicOnlineStore({
     status: 'success' | 'failed';
     message: string;
     ref?: string;
+    cashbackRewardRial?: number;
+    cashbackExpiresAt?: string;
+    cashbackCampaignName?: string;
   } | null>(null);
   const [trackedOrder, setTrackedOrder] = useState<
     (Omit<OnlineOrderRecord, 'staffNotes' | 'customerMobile'> & { customerMobileMasked: string }) | null
@@ -542,12 +556,18 @@ export default function PublicOnlineStore({
       const qPay = (qs.get('payment') || '').trim();
       const qMsg = (qs.get('msg') || '').trim();
       const qRef = (qs.get('ref') || '').trim();
+      const qCashback = Math.max(0, Math.round(Number(qs.get('cashback') || 0)));
+      const qCashbackExp = (qs.get('cashbackExp') || '').trim();
+      const qCashbackName = (qs.get('cashbackName') || '').trim();
 
       if (qPay === 'success') {
         setTrackPaymentBanner({
           status: 'success',
           message: 'پرداخت آنلاین شما با موفقیت تأیید شد و سفارش در صف آماده‌سازی قرار گرفت.',
           ref: qRef || undefined,
+          cashbackRewardRial: qCashback > 0 ? qCashback : undefined,
+          cashbackExpiresAt: qCashbackExp || undefined,
+          cashbackCampaignName: qCashbackName || undefined,
         });
       } else if (qPay === 'failed') {
         setTrackPaymentBanner({
@@ -1446,6 +1466,75 @@ export default function PublicOnlineStore({
     };
   }, [cartItemsStats, catalog, fulfillmentType, autoQuote, appliedPromo]);
 
+  // Fetch live wallet availability and estimated cashback preview while in checkout
+  useEffect(() => {
+    if (view !== 'checkout' || !catalog || cart.length === 0) {
+      setCashbackWalletPreview(null);
+      if (cart.length === 0) setUseWalletCredit(false);
+      return;
+    }
+    if (!customer) {
+      setUseWalletCredit(false);
+    }
+
+    let cancelled = false;
+    const lines = cart.map((c) => {
+      const optDelta = c.selectedOptionLabels.reduce((s, o) => s + o.priceDeltaRial, 0);
+      return {
+        productId: c.product.id,
+        netLineRial: Math.max(0, Math.round((c.saleTypeBasePriceRial + optDelta) * c.quantity)),
+      };
+    });
+
+    setWalletPreviewLoading(true);
+    const timer = window.setTimeout(() => {
+      previewShopCashbackAndWalletApi({
+        branchId: catalog.branchId,
+        lines,
+        orderProductsSubtotalRial: cartSummary.subtotalRial,
+        promoDiscountRial: cartSummary.discountRial,
+        deliveryFeeRial: cartSummary.deliveryFeeRial,
+        packagingFeeRial: cartSummary.packagingFeeRial,
+        useWalletCredit: Boolean(customer && useWalletCredit),
+      })
+        .then((preview) => {
+          if (!cancelled) {
+            setCashbackWalletPreview(preview);
+            if (preview.availableWalletRial <= 0 && useWalletCredit) {
+              setUseWalletCredit(false);
+            }
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setCashbackWalletPreview(null);
+        })
+        .finally(() => {
+          if (!cancelled) setWalletPreviewLoading(false);
+        });
+    }, 180);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    view,
+    catalog,
+    cart,
+    cartSummary.subtotalRial,
+    cartSummary.discountRial,
+    cartSummary.deliveryFeeRial,
+    cartSummary.packagingFeeRial,
+    customer,
+    useWalletCredit,
+  ]);
+
+  const checkoutWalletAppliedRial =
+    customer && useWalletCredit && cashbackWalletPreview
+      ? Math.min(cashbackWalletPreview.appliedWalletRial, cartSummary.totalRial)
+      : 0;
+  const checkoutFinalPayableRial = Math.max(0, cartSummary.totalRial - checkoutWalletAppliedRial);
+
   const handleCustomerAuthChange = (nextCustomer: ShopCustomerProfile | null) => {
     setCustomer(nextCustomer);
     if (nextCustomer) {
@@ -1575,6 +1664,11 @@ export default function PublicOnlineStore({
           catalog.settings.allowPromoCodes !== false && appliedPromo?.valid
             ? appliedPromo.code
             : undefined,
+        useWalletCredit: Boolean(customer && useWalletCredit && checkoutWalletAppliedRial > 0),
+        walletCreditRial:
+          customer && useWalletCredit && checkoutWalletAppliedRial > 0
+            ? checkoutWalletAppliedRial
+            : undefined,
         items: cart.map((c) => ({
           productId: c.product.id,
           quantity: c.quantity,
@@ -1622,6 +1716,8 @@ export default function PublicOnlineStore({
       setCart([]);
       setAppliedPromo(null);
       setPromoError(null);
+      setUseWalletCredit(false);
+      setCashbackWalletPreview(null);
       setCheckoutIdempotencyKey(generateIdempotencyKey());
 
       if (resp.paymentRedirectUrl) {
@@ -1965,6 +2061,26 @@ export default function PublicOnlineStore({
                             کد پیگیری بانکی: <strong dir="ltr">{trackPaymentBanner.ref}</strong>
                           </div>
                         )}
+                        {trackPaymentBanner.status === 'success' &&
+                          (trackPaymentBanner.cashbackRewardRial || 0) > 0 && (
+                            <div className="mt-2 rounded-xl bg-emerald-100/80 border border-emerald-300 px-3 py-2 text-emerald-950 flex items-start gap-2 text-xs">
+                              <Gift className="w-4 h-4 shrink-0 mt-0.5 text-emerald-700" />
+                              <div>
+                                <strong>
+                                  پاداش کش‌بک {formatMoneyFa(trackPaymentBanner.cashbackRewardRial || 0, currencyMode)}
+                                </strong>{' '}
+                                {trackPaymentBanner.cashbackCampaignName
+                                  ? `از کمپین «${trackPaymentBanner.cashbackCampaignName}» `
+                                  : ''}
+                                به کیف پول شما واریز شد و هم‌اکنون قابل استفاده است.
+                                {trackPaymentBanner.cashbackExpiresAt && (
+                                  <span className="block text-[11px] opacity-80 mt-0.5">
+                                    مهلت استفاده تا: {formatIranJalaliDateTime(trackPaymentBanner.cashbackExpiresAt)}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          )}
                       </div>
                     </motion.div>
                   )}
@@ -2141,12 +2257,46 @@ export default function PublicOnlineStore({
                               </span>
                             </div>
                           )}
+                          {(trackedOrder.discountRial || 0) > 0 && (
+                            <div className="flex justify-between text-emerald-700 font-semibold">
+                              <span>کد تخفیف</span>
+                              <span className="tabular-nums">
+                                − {formatMoneyFa(trackedOrder.discountRial, currencyMode)}
+                              </span>
+                            </div>
+                          )}
+                          {(trackedOrder.walletCreditUsedRial || 0) > 0 && (
+                            <div className="flex justify-between text-emerald-700 font-semibold">
+                              <span>کسر از اعتبار کیف پول</span>
+                              <span className="tabular-nums">
+                                − {formatMoneyFa(trackedOrder.walletCreditUsedRial || 0, currencyMode)}
+                              </span>
+                            </div>
+                          )}
                           <div className="flex justify-between text-sm font-bold pt-1">
-                            <span>جمع کل</span>
+                            <span>مبلغ قابل پرداخت نهایی</span>
                             <span className="tabular-nums">
                               {formatMoneyFa(trackedOrder.totalRial, currencyMode)}
                             </span>
                           </div>
+                          {(trackedOrder.cashbackRewardRial || 0) > 0 && (
+                            <div className="mt-2.5 rounded-xl bg-emerald-50 border border-emerald-200 px-3 py-2.5 text-emerald-950 flex items-start gap-2">
+                              <Gift className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600" />
+                              <div className="text-[11.5px] leading-relaxed">
+                                <strong>
+                                  کش‌بک تخصیص‌یافته: {formatMoneyFa(trackedOrder.cashbackRewardRial || 0, currencyMode)}
+                                </strong>
+                                {trackedOrder.cashbackCampaignName
+                                  ? ` (${trackedOrder.cashbackCampaignName})`
+                                  : ''}
+                                {trackedOrder.cashbackExpiresAt && (
+                                  <div className="text-[10.5px] text-emerald-800 mt-0.5">
+                                    تاریخ انقضا: {formatIranJalaliDateTime(trackedOrder.cashbackExpiresAt)}
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          )}
                         </div>
                       </div>
 
@@ -2317,18 +2467,39 @@ export default function PublicOnlineStore({
                           </span>
                         </div>
                       )}
+                      {(confirmedResult.order.discountRial || 0) > 0 && (
+                        <div className="flex justify-between text-emerald-700 font-semibold">
+                          <span>کد تخفیف:</span>
+                          <span className="tabular-nums">
+                            − {formatMoneyFa(confirmedResult.order.discountRial, currencyMode)}
+                          </span>
+                        </div>
+                      )}
+                      {(confirmedResult.order.walletCreditUsedRial || 0) > 0 && (
+                        <div className="flex justify-between text-emerald-700 font-semibold">
+                          <span>پرداخت از اعتبار کیف پول:</span>
+                          <span className="tabular-nums">
+                            − {formatMoneyFa(confirmedResult.order.walletCreditUsedRial || 0, currencyMode)}
+                          </span>
+                        </div>
+                      )}
                       <div
                         className="flex justify-between pt-2"
                         style={{ borderTop: `1px solid ${theme.hairline}` }}
                       >
-                        <span style={{ color: theme.inkMuted }}>مبلغ قابل پرداخت / کل:</span>
+                        <span style={{ color: theme.inkMuted }}>مبلغ قابل پرداخت نهایی:</span>
                         <strong className="tabular-nums">
                           {formatMoneyFa(confirmedResult.order.totalRial, currencyMode)}
                         </strong>
                       </div>
                       <div className="flex justify-between">
                         <span style={{ color: theme.inkMuted }}>روش پرداخت:</span>
-                        <span>{PAYMENT_METHOD_LABELS[confirmedResult.order.paymentMethod]}</span>
+                        <span>
+                          {confirmedResult.order.totalRial === 0 &&
+                          (confirmedResult.order.walletCreditUsedRial || 0) > 0
+                            ? 'تسویه کامل با اعتبار کیف پول'
+                            : PAYMENT_METHOD_LABELS[confirmedResult.order.paymentMethod]}
+                        </span>
                       </div>
                       <div className="flex justify-between">
                         <span style={{ color: theme.inkMuted }}>نحوه تحویل:</span>
@@ -2336,6 +2507,22 @@ export default function PublicOnlineStore({
                           {confirmedResult.order.fulfillmentType === 'delivery' ? 'ارسال با پیک' : 'تحویل حضوری'}
                         </span>
                       </div>
+                      {(confirmedResult.order.cashbackRewardRial || 0) > 0 && (
+                        <div className="mt-2 rounded-xl bg-emerald-50 border border-emerald-200 px-3 py-2.5 text-emerald-950 flex items-start gap-2">
+                          <Gift className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600" />
+                          <div className="text-[11.5px] leading-relaxed">
+                            <strong>
+                              پاداش کش‌بک {formatMoneyFa(confirmedResult.order.cashbackRewardRial || 0, currencyMode)}
+                            </strong>{' '}
+                            به کیف پول شما افزوده شد.
+                            {confirmedResult.order.cashbackExpiresAt && (
+                              <div className="text-[10.5px] text-emerald-800 mt-0.5">
+                                مهلت استفاده تا: {formatIranJalaliDateTime(confirmedResult.order.cashbackExpiresAt)}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      )}
                     </div>
 
                     <div className="flex flex-col sm:flex-row gap-3 pt-2">
@@ -3015,15 +3202,96 @@ export default function PublicOnlineStore({
                             </span>
                           </div>
                         )}
+
+                        {/* Customer Wallet Credit Redemption Card */}
+                        {customer && cashbackWalletPreview && cashbackWalletPreview.availableWalletRial > 0 && (
+                          <div className="pt-2">
+                            <label className="flex items-start gap-2.5 p-3 rounded-xl border border-[#C9B39B] bg-[#FBF6EE] cursor-pointer hover:border-[#9E6434] transition-colors">
+                              <input
+                                type="checkbox"
+                                checked={useWalletCredit}
+                                onChange={(e) => setUseWalletCredit(e.target.checked)}
+                                className="mt-0.5 accent-[#493126]"
+                              />
+                              <div className="flex-1 min-w-0 space-y-1">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="font-bold text-[#2B170D] flex items-center gap-1.5">
+                                    <Wallet className="w-3.5 h-3.5 text-[#9E6434]" />
+                                    استفاده از اعتبار کیف پول
+                                  </span>
+                                  <span className="text-[11px] font-bold text-emerald-700 tabular-nums">
+                                    موجودی: {formatMoneyFa(cashbackWalletPreview.availableWalletRial, currencyMode)}
+                                  </span>
+                                </div>
+                                <div className="text-[10.5px] text-[#7D6553] leading-relaxed">
+                                  {useWalletCredit ? (
+                                    <>
+                                      مبلغ{' '}
+                                      <strong className="text-[#2B170D]">
+                                        {formatMoneyFa(checkoutWalletAppliedRial, currencyMode)}
+                                      </strong>{' '}
+                                      از مبلغ قابل پرداخت کسر می‌شود (ابتدا اعتبارهای نزدیک‌تر به انقضا).
+                                      {cashbackWalletPreview.availableWalletRial > checkoutWalletAppliedRial && (
+                                        <span className="block text-emerald-800 mt-0.5">
+                                          باقیمانده اعتبار پس از سفارش:{' '}
+                                          {formatMoneyFa(
+                                            cashbackWalletPreview.availableWalletRial - checkoutWalletAppliedRial,
+                                            currencyMode
+                                          )}
+                                        </span>
+                                      )}
+                                    </>
+                                  ) : (
+                                    'می‌توانید تا سقف مبلغ این سفارش از اعتبار کش‌بک خود کسر کنید.'
+                                  )}
+                                </div>
+                              </div>
+                            </label>
+                          </div>
+                        )}
+
+                        {checkoutWalletAppliedRial > 0 && (
+                          <div className="flex justify-between font-semibold text-emerald-700">
+                            <span>کسر از اعتبار کیف پول</span>
+                            <span className="tabular-nums">
+                              − {formatMoneyFa(checkoutWalletAppliedRial, currencyMode)}
+                            </span>
+                          </div>
+                        )}
+
                         <div
                           className="flex justify-between text-sm font-bold pt-2.5"
                           style={{ borderTop: `1px solid ${theme.hairline}` }}
                         >
-                          <span>مبلغ نهایی</span>
-                          <AnimatedRollingValue valueKey={cartSummary.totalRial}>
-                            {formatMoneyFa(cartSummary.totalRial, currencyMode)}
+                          <span>
+                            {checkoutWalletAppliedRial > 0 ? 'مبلغ قابل پرداخت نهایی' : 'مبلغ نهایی'}
+                          </span>
+                          <AnimatedRollingValue valueKey={checkoutFinalPayableRial}>
+                            {formatMoneyFa(checkoutFinalPayableRial, currencyMode)}
                           </AnimatedRollingValue>
                         </div>
+
+                        {/* Estimated Cashback Preview Badge */}
+                        {cashbackWalletPreview?.cashback?.matched &&
+                          cashbackWalletPreview.cashback.finalRewardRial > 0 && (
+                            <div className="mt-2 rounded-xl bg-emerald-50/90 border border-emerald-200 px-3 py-2.5 text-emerald-950 flex items-start gap-2">
+                              <Gift className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600" />
+                              <div className="text-[11px] leading-relaxed">
+                                پس از پرداخت موفق این سفارش،{' '}
+                                <strong className="tabular-nums">
+                                  {formatMoneyFa(cashbackWalletPreview.cashback.finalRewardRial, currencyMode)}
+                                </strong>{' '}
+                                پاداش کش‌بک از کمپین «{cashbackWalletPreview.cashback.campaign?.name}» با اعتبار{' '}
+                                {toFaDigits(cashbackWalletPreview.cashback.validityDays)} روز به کیف پول شما افزوده می‌شود.
+                              </div>
+                            </div>
+                          )}
+                        {walletPreviewLoading && !cashbackWalletPreview && customer && (
+                          <div className="text-[10.5px] text-[#7D6553] flex items-center gap-1.5 pt-1">
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                            <span>در حال بررسی موجودی کیف پول و کمپین کش‌بک...</span>
+                          </div>
+                        )}
                       </div>
 
                       {checkoutError && (
@@ -3041,6 +3309,8 @@ export default function PublicOnlineStore({
                       >
                         {submitting
                           ? 'در حال ثبت سفارش...'
+                          : checkoutWalletAppliedRial > 0 && checkoutFinalPayableRial === 0
+                          ? 'تکمیل فوری سفارش با اعتبار کیف پول'
                           : paymentMethod === 'zarinpal' || paymentMethod === 'idpay'
                           ? 'ثبت سفارش و انتقال به درگاه بانکی'
                           : 'ثبت نهایی سفارش'}

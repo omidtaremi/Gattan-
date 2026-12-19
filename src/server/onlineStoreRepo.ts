@@ -28,6 +28,15 @@ import {
   validatePromoCodeForBranch,
 } from './storefrontEngagementRepo.ts';
 import {
+  awardOrderCashbackIfEligible,
+  commitWalletReservationForOrder,
+  ensureCashbackWalletSchema,
+  registerCashbackNotificationHandler,
+  releaseWalletReservationForOrder,
+  reserveWalletCreditForOrder,
+  type CashbackAwardNotificationPayload,
+} from './cashbackWalletRepo.ts';
+import {
   buildPublicDigitalMenuPayload,
   type DigitalMenuConfig,
   type ErpCategoryLike,
@@ -1157,6 +1166,12 @@ export async function releaseExpiredReservations(branchId: string): Promise<numb
         order.orderStatus = 'cancelled';
         order.paymentStatus = 'failed';
         order.updatedAt = new Date().toISOString();
+        await releaseWalletReservationForOrder({
+          branchId: safeBranch,
+          orderId: order.id,
+          actorName: 'system',
+          reason: 'انقضای مهلت پرداخت آنلاین و آزادسازی اعتبار رزروشده',
+        }).catch(() => {});
         released++;
       }
     }
@@ -1185,6 +1200,13 @@ export async function releaseExpiredReservations(branchId: string): Promise<numb
          WHERE id = $1`,
         [row.id]
       );
+      await releaseWalletReservationForOrder({
+        branchId: safeBranch,
+        orderId: String(row.id),
+        actorName: 'system',
+        reason: 'انقضای مهلت پرداخت آنلاین و آزادسازی اعتبار رزروشده',
+        pgClient: client,
+      }).catch(() => {});
       await insertOrderEventTx(
         client,
         row.id,
@@ -2963,6 +2985,8 @@ export interface CreateOnlineOrderInput {
   customerLng?: number | null;
   requestedSlot?: string;
   promoCode?: string;
+  useWalletCredit?: boolean;
+  walletCreditRial?: number;
   marketingSmsOptIn?: boolean;
   items: Array<{
     productId: string;
@@ -3230,11 +3254,21 @@ export async function createOnlineOrder(
     discountRial = toSafeIntegerRial(promoCheck.discountRial);
   }
 
-  const totalRial = Math.max(0, subtotalRial + deliveryFeeRial + packagingFeeRial - discountRial);
+  const grossTotalRial = Math.max(0, subtotalRial + deliveryFeeRial + packagingFeeRial - discountRial);
+  const wantsWalletCredit =
+    Boolean(input.useWalletCredit) || (Number(input.walletCreditRial || 0) > 0);
+  const requestedWalletRial = wantsWalletCredit
+    ? input.walletCreditRial && Number(input.walletCreditRial) > 0
+      ? Math.min(toSafeIntegerRial(input.walletCreditRial), grossTotalRial)
+      : grossTotalRial
+    : 0;
+
+  let walletCreditUsedRial = 0;
+  let totalRial = grossTotalRial;
 
   const isGatewayMethod = input.paymentMethod === 'zarinpal' || input.paymentMethod === 'idpay';
-  const initialOrderStatus: OnlineOrderStatus = isGatewayMethod ? 'pending_payment' : 'new';
-  const initialPaymentStatus: OnlinePaymentStatus = isGatewayMethod
+  let initialOrderStatus: OnlineOrderStatus = isGatewayMethod ? 'pending_payment' : 'new';
+  let initialPaymentStatus: OnlinePaymentStatus = isGatewayMethod
     ? 'pending_gateway'
     : input.paymentMethod === 'pos_on_delivery'
     ? 'pending_pos_on_delivery'
@@ -3249,7 +3283,7 @@ export async function createOnlineOrder(
       ? input.idempotencyKey.trim().slice(0, 120)
       : undefined;
 
-  const reservationExpiresAt = isGatewayMethod
+  let reservationExpiresAt = isGatewayMethod
     ? new Date(Date.now() + settings.reservationTimeoutMinutes * 60_000).toISOString()
     : undefined;
 
@@ -3312,6 +3346,44 @@ export async function createOnlineOrder(
       }
     }
 
+    if (requestedWalletRial > 0) {
+      const walletResv = await reserveWalletCreditForOrder({
+        branchId: safeBranch,
+        orderId,
+        orderCode: publicOrderCode,
+        customerMobile,
+        requestedAmountRial: requestedWalletRial,
+        maxPayableRial: grossTotalRial,
+        channel: 'online',
+        actorName: customerName,
+        expiresAt: reservationExpiresAt,
+      });
+      if (!walletResv.ok) {
+        // Restore reserved inventory before throwing
+        for (const [productId, reqInfo] of localBaseQtyByProduct.entries()) {
+          const inv = store.inventory.get(productId);
+          if (inv && inv.trackInventory) {
+            inv.availableQty = roundBaseQty(inv.availableQty + reqInfo.baseQty, 3);
+            inv.reservedQty = roundBaseQty(Math.max(0, inv.reservedQty - reqInfo.baseQty), 3);
+          }
+        }
+        throw new Error(walletResv.error || 'امکان رزرو اعتبار کیف پول وجود نداشت.');
+      }
+      walletCreditUsedRial = walletResv.reservedRial;
+      totalRial = Math.max(0, grossTotalRial - walletCreditUsedRial);
+      if (totalRial === 0 && walletCreditUsedRial > 0) {
+        initialOrderStatus = 'new';
+        initialPaymentStatus = 'paid';
+        reservationExpiresAt = undefined;
+        await commitWalletReservationForOrder({
+          branchId: safeBranch,
+          orderId,
+          actorName: customerName,
+          note: `تسویه کامل سفارش ${publicOrderCode} از اعتبار کیف پول`,
+        });
+      }
+    }
+
     const orderItems: OnlineOrderItemRecord[] = builtItems.map((bi, idx) => ({
       id: `onli-${orderId}-${idx + 1}`,
       orderId,
@@ -3346,6 +3418,8 @@ export async function createOnlineOrder(
       packagingFeeRial,
       discountRial,
       promoCode: appliedPromoCode || undefined,
+      grossTotalRial,
+      walletCreditUsedRial,
       totalRial,
       stockReserved: true,
       reservationExpiresAt,
@@ -3434,6 +3508,8 @@ export async function createOnlineOrder(
       updatedAt: nowIso,
     });
   } else {
+    // Ensure cashback/wallet columns exist before opening ACID transaction
+    await ensureCashbackWalletSchema(pool, safeBranch);
     // Full ACID PostgreSQL Transaction
     const client = await pool.connect();
     try {
@@ -3503,6 +3579,38 @@ export async function createOnlineOrder(
         }
       }
 
+      if (requestedWalletRial > 0) {
+        const walletResv = await reserveWalletCreditForOrder({
+          branchId: safeBranch,
+          orderId,
+          orderCode: publicOrderCode,
+          customerMobile,
+          requestedAmountRial: requestedWalletRial,
+          maxPayableRial: grossTotalRial,
+          channel: 'online',
+          actorName: customerName,
+          expiresAt: reservationExpiresAt,
+          pgClient: client,
+        });
+        if (!walletResv.ok) {
+          throw new Error(walletResv.error || 'امکان رزرو اعتبار کیف پول وجود نداشت.');
+        }
+        walletCreditUsedRial = walletResv.reservedRial;
+        totalRial = Math.max(0, grossTotalRial - walletCreditUsedRial);
+        if (totalRial === 0 && walletCreditUsedRial > 0) {
+          initialOrderStatus = 'new';
+          initialPaymentStatus = 'paid';
+          reservationExpiresAt = undefined;
+          await commitWalletReservationForOrder({
+            branchId: safeBranch,
+            orderId,
+            actorName: customerName,
+            note: `تسویه کامل سفارش ${publicOrderCode} از اعتبار کیف پول`,
+            pgClient: client,
+          });
+        }
+      }
+
       await client.query(
         `INSERT INTO online_orders (
            id, branch_id, public_order_code, tracking_token_hash, idempotency_key,
@@ -3512,10 +3620,11 @@ export async function createOnlineOrder(
            delivery_zone_id, delivery_zone_name, delivery_address, delivery_notes,
            customer_lat, customer_lng, delivery_distance_km, delivery_estimated_minutes,
            requested_slot,
-           subtotal_rial, delivery_fee_rial, packaging_fee_rial, discount_rial, promo_code, total_rial,
+           subtotal_rial, delivery_fee_rial, packaging_fee_rial, discount_rial, promo_code,
+           gross_total_rial, wallet_credit_used_rial, total_rial,
            stock_reserved, reservation_expires_at
          ) VALUES (
-           $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,TRUE,$31
+           $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,TRUE,$33
          )`,
         [
           orderId,
@@ -3547,6 +3656,8 @@ export async function createOnlineOrder(
           packagingFeeRial,
           discountRial,
           appliedPromoCode || null,
+          grossTotalRial,
+          walletCreditUsedRial,
           totalRial,
           reservationExpiresAt || null,
         ]
@@ -3719,7 +3830,7 @@ export async function createOnlineOrder(
   let paymentRedirectUrl: string | undefined;
   let paymentError: string | undefined;
 
-  if (isGatewayMethod) {
+  if (isGatewayMethod && createdOrder.totalRial > 0 && createdOrder.paymentStatus !== 'paid') {
     const provider = input.paymentMethod as PaymentGatewayProvider;
     const initRes = await initiateOrderGatewayPayment(safeBranch, createdOrder.id, provider, baseOrigin, trackingToken);
     if (initRes.ok && initRes.paymentUrl) {
@@ -3728,7 +3839,7 @@ export async function createOnlineOrder(
       paymentError = initRes.error || 'خطا در اتصال به درگاه پرداخت آنلاین';
     }
   } else {
-    // Trigger transactional SMS for non-gateway orders immediately (non-blocking)
+    // Trigger transactional SMS for non-gateway or 100%-wallet-paid orders immediately (non-blocking)
     triggerOrderTransactionalSms(safeBranch, createdOrder, 'order_created', trackingUrl).catch(() => {});
   }
 
@@ -3829,7 +3940,15 @@ export async function handleGatewayCallback(params: {
   txId: string;
   authority?: string;
   gatewayStatus?: string;
-}): Promise<{ ok: boolean; orderCode?: string; refId?: string; message: string }> {
+}): Promise<{
+  ok: boolean;
+  orderCode?: string;
+  refId?: string;
+  message: string;
+  cashbackRewardRial?: number;
+  cashbackExpiresAt?: string;
+  cashbackCampaignName?: string;
+}> {
   const { pool, branchId: safeBranch } = await getReadyPool(params.branchId);
 
   let txRow: OnlinePaymentTxRecord | null = null;
@@ -3990,6 +4109,47 @@ export async function handleGatewayCallback(params: {
     }
   }
 
+  // Finalize reserved wallet credit & award idempotent cashback after verified payment
+  await commitWalletReservationForOrder({
+    branchId: safeBranch,
+    orderId: order.id,
+    actorName: `gateway:${params.provider}`,
+  }).catch(() => {});
+
+  const cbAward = await awardOrderCashbackIfEligible({
+    branchId: safeBranch,
+    sourceOrderId: order.id,
+    sourceOrderCode: order.publicOrderCode,
+    sourceChannel: 'online',
+    customerMobile: order.customerMobile,
+    customerName: order.customerName,
+    paymentConfirmed: true,
+    lines: order.items.map((it) => ({
+      productId: it.productId,
+      netLineRial: toSafeIntegerRial(it.lineBaseTotalRial ?? (it.unitPriceRial + it.optionsDeltaRial) * it.quantity),
+    })),
+    orderProductsSubtotalRial: order.subtotalRial,
+    promoDiscountRial: order.discountRial,
+    grossOrderTotalRial:
+      order.grossTotalRial && order.grossTotalRial > 0
+        ? order.grossTotalRial
+        : order.totalRial + (order.walletCreditUsedRial || 0),
+    walletCreditUsedRial: order.walletCreditUsedRial || 0,
+    orderTimestamp: new Date(order.createdAt),
+    actorName: `gateway:${params.provider}`,
+  }).catch(() => null);
+
+  if (!pool && cbAward?.grant) {
+    const localOrder = getLocalStore(safeBranch).orders.get(order.id);
+    if (localOrder) {
+      localOrder.cashbackCampaignId = cbAward.grant.campaignId;
+      localOrder.cashbackCampaignName = cbAward.grant.campaignName;
+      localOrder.cashbackRewardRial = cbAward.grant.initialRial;
+      localOrder.cashbackExpiresAt = cbAward.grant.expiresAt;
+      localOrder.cashbackAwardedAt = cbAward.grant.grantedAt;
+    }
+  }
+
   const updatedOrder = (await getOnlineOrderDetail(safeBranch, order.id)) || order;
   triggerOrderTransactionalSms(safeBranch, updatedOrder, 'payment_verified', '').catch(() => {});
 
@@ -3998,6 +4158,9 @@ export async function handleGatewayCallback(params: {
     orderCode: order.publicOrderCode,
     refId: verifyRes.refId,
     message: 'پرداخت با موفقیت تأیید و سفارش شما ثبت شد.',
+    cashbackRewardRial: cbAward?.grant?.initialRial || updatedOrder.cashbackRewardRial || 0,
+    cashbackExpiresAt: cbAward?.grant?.expiresAt || updatedOrder.cashbackExpiresAt || undefined,
+    cashbackCampaignName: cbAward?.grant?.campaignName || updatedOrder.cashbackCampaignName || undefined,
   };
 }
 
@@ -4008,6 +4171,14 @@ async function markGatewayTxFailed(
   reason: string
 ): Promise<void> {
   const { pool, branchId: safeBranch } = await getReadyPool(branchId);
+  // Release any wallet credit reserved for this failed/cancelled payment immediately
+  await releaseWalletReservationForOrder({
+    branchId: safeBranch,
+    orderId,
+    actorName: 'gateway',
+    reason: reason || 'آزادسازی اعتبار رزروشده به دلیل ناموفق بودن پرداخت',
+  }).catch(() => {});
+
   if (!pool) {
     const store = getLocalStore(safeBranch);
     const tx = store.payments.get(txId);
@@ -4176,7 +4347,15 @@ function mapOrderRow(
     deliveryFeeRial: Number(r.delivery_fee_rial || 0),
     packagingFeeRial: Number(r.packaging_fee_rial || 0),
     discountRial: Number(r.discount_rial || 0),
+    promoCode: r.promo_code || undefined,
+    grossTotalRial: Number(r.gross_total_rial || 0) || Number(r.total_rial || 0) + Number(r.wallet_credit_used_rial || 0),
+    walletCreditUsedRial: Number(r.wallet_credit_used_rial || 0),
     totalRial: Number(r.total_rial || 0),
+    cashbackCampaignId: r.cashback_campaign_id || null,
+    cashbackCampaignName: r.cashback_campaign_name || null,
+    cashbackRewardRial: Number(r.cashback_reward_rial || 0),
+    cashbackExpiresAt: r.cashback_expires_at ? new Date(r.cashback_expires_at).toISOString() : null,
+    cashbackAwardedAt: r.cashback_awarded_at ? new Date(r.cashback_awarded_at).toISOString() : null,
     stockReserved: Boolean(r.stock_reserved),
     reservationExpiresAt: r.reservation_expires_at ? new Date(r.reservation_expires_at).toISOString() : undefined,
     linkedProductionOrderId: r.linked_production_order_id || undefined,
@@ -4566,6 +4745,15 @@ export async function updateOnlineOrderStatus(
     }
   }
 
+  if (nextStatus === 'cancelled' && existing.paymentStatus !== 'paid') {
+    await releaseWalletReservationForOrder({
+      branchId: safeBranch,
+      orderId,
+      actorName,
+      reason: `آزادسازی اعتبار رزروشده به دلیل لغو سفارش ${existing.publicOrderCode}`,
+    }).catch(() => {});
+  }
+
   const updated = (await getOnlineOrderDetail(safeBranch, orderId))!;
 
   // Trigger matching transactional SMS automatically (non-blocking)
@@ -4627,6 +4815,15 @@ export async function deleteOnlineOrder(
     const deliv = store.deliveries.get(safeOrderId);
     const assignedCourierId = deliv?.courierId;
 
+    if (existing.paymentStatus !== 'paid') {
+      await releaseWalletReservationForOrder({
+        branchId: safeBranch,
+        orderId: safeOrderId,
+        actorName: 'staff',
+        reason: `آزادسازی اعتبار رزروشده به دلیل حذف سفارش ${existing.publicOrderCode}`,
+      }).catch(() => {});
+    }
+
     store.orders.delete(safeOrderId);
     store.deliveries.delete(safeOrderId);
     for (const [txId, tx] of store.payments.entries()) {
@@ -4687,6 +4884,16 @@ export async function deleteOnlineOrder(
     if (row.stock_reserved) {
       await releaseOrderStockInTx(client, safeBranch, safeOrderId);
       restoredStock = true;
+    }
+
+    if (String(row.payment_status) !== 'paid') {
+      await releaseWalletReservationForOrder({
+        branchId: safeBranch,
+        orderId: safeOrderId,
+        actorName: 'staff',
+        reason: `آزادسازی اعتبار رزروشده به دلیل حذف سفارش ${row.public_order_code}`,
+        pgClient: client,
+      }).catch(() => {});
     }
 
     await client.query(
@@ -5071,6 +5278,47 @@ export async function confirmPosOrInPersonPayment(
       throw err;
     } finally {
       client.release();
+    }
+  }
+
+  // Finalize any wallet reservation & grant idempotent cashback after POS/in-person confirmation
+  await commitWalletReservationForOrder({
+    branchId: safeBranch,
+    orderId,
+    actorName,
+  }).catch(() => {});
+
+  const posCbAward = await awardOrderCashbackIfEligible({
+    branchId: safeBranch,
+    sourceOrderId: existing.id,
+    sourceOrderCode: existing.publicOrderCode,
+    sourceChannel: 'online',
+    customerMobile: existing.customerMobile,
+    customerName: existing.customerName,
+    paymentConfirmed: true,
+    lines: existing.items.map((it) => ({
+      productId: it.productId,
+      netLineRial: toSafeIntegerRial(it.lineBaseTotalRial ?? (it.unitPriceRial + it.optionsDeltaRial) * it.quantity),
+    })),
+    orderProductsSubtotalRial: existing.subtotalRial,
+    promoDiscountRial: existing.discountRial,
+    grossOrderTotalRial:
+      existing.grossTotalRial && existing.grossTotalRial > 0
+        ? existing.grossTotalRial
+        : existing.totalRial + (existing.walletCreditUsedRial || 0),
+    walletCreditUsedRial: existing.walletCreditUsedRial || 0,
+    orderTimestamp: new Date(existing.createdAt),
+    actorName,
+  }).catch(() => null);
+
+  if (!pool && posCbAward?.grant) {
+    const localOrder = getLocalStore(safeBranch).orders.get(orderId);
+    if (localOrder) {
+      localOrder.cashbackCampaignId = posCbAward.grant.campaignId;
+      localOrder.cashbackCampaignName = posCbAward.grant.campaignName;
+      localOrder.cashbackRewardRial = posCbAward.grant.initialRial;
+      localOrder.cashbackExpiresAt = posCbAward.grant.expiresAt;
+      localOrder.cashbackAwardedAt = posCbAward.grant.grantedAt;
     }
   }
 
@@ -6602,6 +6850,58 @@ export async function triggerOrderTransactionalSms(
     actorName: 'system',
   });
 }
+
+export async function triggerCashbackAwardedSms(
+  payload: CashbackAwardNotificationPayload
+): Promise<void> {
+  const templates = await listSmsTemplates(payload.branchId);
+  const tpl = templates.find((t) => t.eventKey === 'cashback_awarded');
+  if (!tpl || !tpl.enabled) return;
+
+  const creds = await resolveSmsCredentials(payload.branchId);
+  if (!creds.transactionalEnabled) return;
+
+  const cashbackTomanStr = rialToToman(payload.rewardRial).toLocaleString('en-US');
+  const cashbackRialStr = payload.rewardRial.toLocaleString('en-US');
+  const body = renderSmsTemplate(tpl.bodyTemplate, {
+    customerName: payload.customerName,
+    orderCode: payload.orderCode,
+    campaignName: payload.campaignName,
+    cashbackToman: cashbackTomanStr,
+    cashbackRial: cashbackRialStr,
+    expiresAtJalali: payload.expiresAtJalali,
+  });
+
+  const lookupTemplateName =
+    creds.provider === 'kavenegar' ? String(tpl.providerTemplateName || '').trim() : '';
+
+  const sendRes = lookupTemplateName
+    ? await sendKavenegarVerifyLookup(creds, payload.customerMobile, {
+        template: lookupTemplateName,
+        token: cashbackTomanStr,
+        token2: payload.expiresAtJalali,
+        token10: payload.customerName,
+      })
+    : await sendSmsViaProvider(creds, payload.customerMobile, body);
+
+  await appendSmsLog(payload.branchId, {
+    category: 'transactional',
+    provider: creds.provider,
+    recipientMobile: payload.customerMobile,
+    recipientName: payload.customerName,
+    orderId: payload.orderId,
+    campaignId: payload.campaignId || undefined,
+    messageBody: lookupTemplateName
+      ? `[الگوی اعتبارسنجی کاوه‌نگار: ${lookupTemplateName}] کش‌بک: ${cashbackTomanStr} تومان | انقضا: ${payload.expiresAtJalali}`
+      : body,
+    status: sendRes.status,
+    providerMessageId: sendRes.providerMessageId,
+    errorMessage: sendRes.error,
+    actorName: 'system',
+  });
+}
+
+registerCashbackNotificationHandler(triggerCashbackAwardedSms);
 
 export async function sendTestSmsMessage(
   branchId: string,

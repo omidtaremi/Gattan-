@@ -61,6 +61,7 @@ export const SYSTEM_TABS: SystemTabDefinition[] = [
       { id: 'list', label: 'مشتریان' },
       { id: 'categories', label: 'گروه‌های مشتریان' },
       { id: 'crm', label: 'CRM و گزارش مشتریان' },
+      { id: 'cashback', label: 'کمپین کش‌بک و کیف پول' },
       { id: 'sms', label: 'پنل مدیریت پیامک' },
     ],
   },

@@ -12,6 +12,8 @@ import { AnimatePresence, motion } from 'motion/react';
 import {
   Calendar,
   CheckCircle2,
+  Clock,
+  Gift,
   Loader2,
   LogOut,
   MapPin,
@@ -21,6 +23,7 @@ import {
   ShieldCheck,
   Trash2,
   User,
+  Wallet,
   X,
 } from 'lucide-react';
 import {
@@ -43,6 +46,13 @@ import {
   updateShopCustomerProfileApi,
   verifyCustomerOtpApi,
 } from '../services/onlineStoreService';
+import { fetchCustomerWalletApi } from '../services/cashbackWalletService';
+import {
+  WALLET_LEDGER_TYPE_LABELS_FA,
+  WALLET_SOURCE_CHANNEL_LABELS_FA,
+  formatIranJalaliDateTime,
+  type CustomerWalletSummaryPayload,
+} from '../shared/cashbackWallet';
 import { LocationMapPicker } from './LocationMapPicker';
 
 const JALALI_MONTHS = [
@@ -122,9 +132,12 @@ export const ShopCustomerAccountModal: React.FC<ShopCustomerAccountModalProps> =
   const [marketingOptIn, setMarketingOptIn] = useState(true);
 
   // Account tabs (when logged in and profile complete)
-  const [accountTab, setAccountTab] = useState<'profile' | 'addresses' | 'orders'>('profile');
+  const [accountTab, setAccountTab] = useState<'profile' | 'wallet' | 'addresses' | 'orders'>('profile');
   const [myOrders, setMyOrders] = useState<OnlineOrderRecord[]>([]);
   const [loadingOrders, setLoadingOrders] = useState(false);
+  const [walletSummary, setWalletSummary] = useState<CustomerWalletSummaryPayload | null>(null);
+  const [loadingWallet, setLoadingWallet] = useState(false);
+  const [walletError, setWalletError] = useState<string | null>(null);
 
   // Add new saved address form
   const [addingAddr, setAddingAddr] = useState(false);
@@ -182,6 +195,17 @@ export const ShopCustomerAccountModal: React.FC<ShopCustomerAccountModalProps> =
       .then((res) => setMyOrders(res.orders || []))
       .catch(() => setMyOrders([]))
       .finally(() => setLoadingOrders(false));
+  }, [open, customer, accountTab, branchId]);
+
+  // Load wallet summary when wallet tab is active (and refresh on modal open)
+  useEffect(() => {
+    if (!open || !customer || accountTab !== 'wallet') return;
+    setLoadingWallet(true);
+    setWalletError(null);
+    fetchCustomerWalletApi(branchId)
+      .then((w) => setWalletSummary(w))
+      .catch((err: any) => setWalletError(err?.message || 'خطا در دریافت اطلاعات کیف پول'))
+      .finally(() => setLoadingWallet(false));
   }, [open, customer, accountTab, branchId]);
 
   const isLoggedInComplete = Boolean(customer && customer.fullName.trim().length >= 2 && authStep !== 'complete_profile');
@@ -671,9 +695,10 @@ export const ShopCustomerAccountModal: React.FC<ShopCustomerAccountModalProps> =
           {/* ==================== LOGGED-IN ACCOUNT TABS ==================== */}
           {isLoggedInComplete && customer && (
             <div className="space-y-4">
-              <div className="grid grid-cols-3 gap-1.5 rounded-2xl bg-[#F2E7D8] p-1">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 rounded-2xl bg-[#F2E7D8] p-1">
                 {[
                   { id: 'profile', label: 'پروفایل من', icon: User },
+                  { id: 'wallet', label: 'کیف پول', icon: Wallet },
                   { id: 'addresses', label: `آدرس‌ها (${toFaDigits(customer.savedAddresses.length)})`, icon: MapPin },
                   { id: 'orders', label: 'سفارش‌ها', icon: Package },
                 ].map((t) => {
@@ -700,6 +725,148 @@ export const ShopCustomerAccountModal: React.FC<ShopCustomerAccountModalProps> =
                   );
                 })}
               </div>
+
+              {accountTab === 'wallet' && (
+                <div className="space-y-4">
+                  {loadingWallet ? (
+                    <div className="py-10 flex justify-center">
+                      <Loader2 className="w-5 h-5 animate-spin text-[#9E6434]" />
+                    </div>
+                  ) : walletError ? (
+                    <div className="rounded-2xl border border-rose-200 bg-rose-50 px-3.5 py-3 text-xs text-rose-800">
+                      {walletError}
+                    </div>
+                  ) : (
+                    <>
+                      <div className="rounded-2xl bg-gradient-to-br from-[#24160F] to-[#4A2E1E] text-[#FAF5EE] p-4 space-y-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] opacity-80 flex items-center gap-1.5">
+                            <Wallet className="w-4 h-4 text-[#E6B88A]" />
+                            اعتبار قابل استفاده کیف پول
+                          </span>
+                          <span className="text-[10px] rounded-full bg-white/15 px-2.5 py-0.5">
+                            آنلاین و حضوری
+                          </span>
+                        </div>
+                        <div className="text-2xl font-black tabular-nums">
+                          {formatMoneyFa(walletSummary?.availableRial || 0, currencyMode)}
+                        </div>
+                        <div className="grid grid-cols-3 gap-2 pt-2 border-t border-white/15 text-[11px]">
+                          <div>
+                            <div className="opacity-70">رزرو در پرداخت</div>
+                            <div className="font-bold tabular-nums mt-0.5">
+                              {formatMoneyFa(walletSummary?.reservedRial || 0, currencyMode)}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="opacity-70">کل پاداش‌ها</div>
+                            <div className="font-bold tabular-nums mt-0.5">
+                              {formatMoneyFa(walletSummary?.totalEarnedRial || 0, currencyMode)}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="opacity-70">کل مصرف‌شده</div>
+                            <div className="font-bold tabular-nums mt-0.5">
+                              {formatMoneyFa(walletSummary?.totalSpentRial || 0, currencyMode)}
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between text-xs font-bold text-[#3D2518]">
+                          <span className="flex items-center gap-1.5">
+                            <Gift className="w-3.5 h-3.5 text-[#9E6434]" />
+                            اعتبارهای فعال (به ترتیب نزدیک‌ترین انقضا)
+                          </span>
+                          <span className="text-[11px] font-normal text-[#7D6553]">
+                            {toFaDigits((walletSummary?.activeGrants || []).length)} مورد
+                          </span>
+                        </div>
+                        {!walletSummary?.activeGrants?.length ? (
+                          <div className="rounded-2xl border border-dashed border-[#DFCBB3] bg-white/60 p-4 text-center text-xs text-[#7D6553]">
+                            در حال حاضر اعتبار فعال بدون انقضا در کیف پول شما ثبت نشده است. با خرید محصولات مشمول کمپین کش‌بک، پاداش به کیف پول شما افزوده می‌شود.
+                          </div>
+                        ) : (
+                          <div className="space-y-2">
+                            {walletSummary.activeGrants.map((grant) => (
+                              <div
+                                key={grant.id}
+                                className="rounded-2xl border border-[#E6D7C4] bg-white p-3 text-xs space-y-1.5"
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="font-bold text-[#24160F] truncate">
+                                    {grant.campaignName}
+                                  </span>
+                                  <span className="font-black text-emerald-700 tabular-nums shrink-0">
+                                    {formatMoneyFa(grant.remainingRial, currencyMode)}
+                                  </span>
+                                </div>
+                                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#7D6553]">
+                                  <span className="flex items-center gap-1">
+                                    <Clock className="w-3 h-3 text-[#9E6434]" />
+                                    انقضا: {formatIranJalaliDateTime(grant.expiresAt)}
+                                  </span>
+                                  <span>
+                                    {WALLET_SOURCE_CHANNEL_LABELS_FA[grant.sourceChannel] || grant.sourceChannel}
+                                    {grant.sourceOrderCode ? ` · ${grant.sourceOrderCode}` : ''}
+                                  </span>
+                                </div>
+                                {grant.reservedRial > 0 && (
+                                  <div className="text-[10.5px] text-amber-700">
+                                    مبلغ رزروشده در پرداخت باز: {formatMoneyFa(grant.reservedRial, currencyMode)}
+                                  </div>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      {(walletSummary?.recentLedger?.length || 0) > 0 && (
+                        <div className="space-y-2">
+                          <div className="text-xs font-bold text-[#3D2518]">گردش حساب اخیر کیف پول</div>
+                          <div className="space-y-1.5 max-h-52 overflow-y-auto pl-1">
+                            {walletSummary!.recentLedger.slice(0, 12).map((entry) => {
+                              const isPositive = entry.signedDeltaRial > 0;
+                              return (
+                                <div
+                                  key={entry.id}
+                                  className="rounded-xl border border-[#EDE2D4] bg-white/80 px-3 py-2 flex items-center justify-between gap-2 text-[11px]"
+                                >
+                                  <div className="min-w-0">
+                                    <div className="font-bold text-[#24160F] truncate">
+                                      {WALLET_LEDGER_TYPE_LABELS_FA[entry.entryType] || entry.entryType}
+                                      {entry.orderCode ? ` · ${entry.orderCode}` : ''}
+                                    </div>
+                                    <div className="text-[10px] text-[#7D6553] truncate">
+                                      {formatIranJalaliDateTime(entry.createdAt)}
+                                      {entry.note ? ` — ${entry.note}` : ''}
+                                    </div>
+                                  </div>
+                                  <div
+                                    className={`font-bold tabular-nums shrink-0 ${
+                                      isPositive
+                                        ? 'text-emerald-700'
+                                        : entry.entryType === 'expire'
+                                        ? 'text-slate-500'
+                                        : 'text-rose-700'
+                                    }`}
+                                    dir="ltr"
+                                  >
+                                    {isPositive ? '+' : entry.signedDeltaRial < 0 ? '−' : ''}
+                                    {formatMoneyFa(Math.abs(entry.amountRial), currencyMode)}
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              )}
 
               {accountTab === 'profile' && (
                 <form onSubmit={(e) => void handleSaveProfile(e, false)} className="space-y-3.5">

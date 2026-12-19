@@ -28,6 +28,7 @@ import {
 } from './pgDb.ts';
 import { broadcastBranchUpdate } from './realtimeHub.ts';
 import { getSepidarAgentReleaseManifest } from './sepidarAgentRelease.ts';
+import { evaluateAndAwardSepidarSaleInvoiceCashback } from './cashbackWalletRepo.ts';
 import { DEFAULT_BRANCH_ID } from '../shared/branches.ts';
 import {
   SEPIDAR_ALL_ENTITY_TYPES,
@@ -2060,6 +2061,22 @@ export async function ingestSepidarStagingBatch(params: {
        WHERE agent_id = $1`,
       [params.agent.agentId, finalStatus]
     );
+
+    // Non-blocking automatic cashback evaluation for live confirmed+settled Sepidar POS sales (skip historical backfill)
+    if (params.entityType === 'sale_invoice' && mode !== 'backfill' && (insertedCount > 0 || updatedCount > 0)) {
+      const candidateSourceIds = params.records
+        .map((r: any) => String(r?.SaleInvoiceID ?? r?.saleInvoiceId ?? r?.id ?? '').trim())
+        .filter(Boolean);
+      if (candidateSourceIds.length > 0) {
+        triggerSepidarSalesCashbackBestEffort(
+          branchPool,
+          branchId,
+          candidateSourceIds,
+          'ingest',
+          `sepidar-agent:${params.agent.agentId}`
+        ).catch(() => {});
+      }
+    }
 
     return {
       ok: true,
@@ -4138,6 +4155,20 @@ export async function commitSepidarDocumentTransfer(params: {
     details: { transferredCount, skippedCount: preview.blockedCount, totalNetRial },
     ipAddress: params.ipAddress,
   });
+
+  // Non-blocking idempotent cashback evaluation for transferred Sepidar POS sale invoices
+  const transferredSaleSourceIds = eligibleDocs
+    .filter((d) => d.record.entityType === 'sale_invoice')
+    .map((d) => d.record.sourceId);
+  if (transferredSaleSourceIds.length > 0) {
+    triggerSepidarSalesCashbackBestEffort(
+      pool,
+      params.branchId,
+      transferredSaleSourceIds,
+      'transfer',
+      params.actor.username
+    ).catch(() => {});
+  }
 
   return {
     ok: true,
@@ -10931,6 +10962,137 @@ export async function batchCreateSepidarProductsToErp(params: {
     }.`,
   };
 }
+
+/**
+ * Evaluates confirmed & settled Sepidar POS sale invoices for automatic idempotent cashback grants.
+ * Runs best-effort so Sepidar sync/transfer is never blocked by campaign or SMS issues.
+ */
+async function triggerSepidarSalesCashbackBestEffort(
+  pool: Pool,
+  branchId: string,
+  saleSourceIds: string[],
+  triggerSource: 'ingest' | 'transfer',
+  actorName: string
+): Promise<void> {
+  const uniqueIds = Array.from(new Set(saleSourceIds.map((s) => String(s || '').trim()).filter(Boolean)));
+  if (uniqueIds.length === 0) return;
+
+  const [salesRes, statusRes, itemMapRes, partyMapRes] = await Promise.all([
+    pool.query(
+      `SELECT source_id, doc_number, doc_date, raw_state_code, is_return, payload_json
+       FROM sepidar_staging_records
+       WHERE branch_id = $1
+         AND entity_type = 'sale_invoice'
+         AND source_id = ANY($2::text[])`,
+      [branchId, uniqueIds]
+    ),
+    pool.query(
+      `SELECT raw_code, mapped_meaning
+       FROM sepidar_status_mappings
+       WHERE branch_id = $1 AND code_group = 'sale_state'`,
+      [branchId]
+    ),
+    pool.query(
+      `SELECT source_id, erp_record_id
+       FROM sepidar_staging_records
+       WHERE branch_id = $1
+         AND entity_type = 'item'
+         AND erp_record_id IS NOT NULL
+         AND TRIM(erp_record_id) <> ''`,
+      [branchId]
+    ),
+    pool.query(
+      `SELECT source_id, payload_json
+       FROM sepidar_staging_records
+       WHERE branch_id = $1 AND entity_type = 'party'`,
+      [branchId]
+    ),
+  ]);
+
+  if (salesRes.rows.length === 0) return;
+
+  const stateMeaningMap = new Map<string, string>();
+  for (const r of statusRes.rows) {
+    stateMeaningMap.set(String(r.raw_code ?? ''), String(r.mapped_meaning || 'unmapped'));
+  }
+
+  const itemToErpProduct = new Map<string, string>();
+  for (const r of itemMapRes.rows) {
+    itemToErpProduct.set(String(r.source_id), String(r.erp_record_id));
+  }
+
+  const partyInfoMap = new Map<string, { name: string; phone: string }>();
+  for (const r of partyMapRes.rows) {
+    const p = r.payload_json || {};
+    const phones = Array.isArray(p.Phones) ? p.Phones : [];
+    const mainPhone =
+      phones.find((ph: any) => ph?.IsMain && ph?.Phone)?.Phone ||
+      phones.find((ph: any) => ph?.Phone)?.Phone ||
+      '';
+    const name = String(p.Title || p.Name || `${p.FirstName || ''} ${p.LastName || ''}`).trim();
+    partyInfoMap.set(String(r.source_id), { name, phone: String(mainPhone || '').trim() });
+  }
+
+  for (const row of salesRes.rows) {
+    try {
+      const p = row.payload_json || {};
+      const rawState = row.raw_state_code !== null && row.raw_state_code !== undefined
+        ? String(row.raw_state_code)
+        : '';
+      const mappedStatus = stateMeaningMap.get(rawState) || 'unmapped';
+      const isReturn = Boolean(row.is_return) || Boolean(p.IsReturn);
+      const remainingPriceRial = toRialInteger(p.RemainingPrice);
+      const isSettled = Boolean(p.IsSettled) || remainingPriceRial <= 0;
+
+      const partyRef =
+        p.PartyRef !== undefined && p.PartyRef !== null && String(p.PartyRef).trim() !== ''
+          ? String(p.PartyRef).trim()
+          : '';
+      const partyMeta = partyRef ? partyInfoMap.get(partyRef) : undefined;
+      const customerMobile = String(p.PartyPhone || partyMeta?.phone || '').trim();
+      const customerName = String(p.PartyRealName || partyMeta?.name || 'مشتری گرامی').trim();
+
+      const rawItems = Array.isArray(p.Items) ? p.Items : [];
+      const lines: Array<{ productId: string; netLineRial: number }> = [];
+      for (const it of rawItems) {
+        if (!it || it.IsReturn) continue;
+        const itemRef = it.ItemRef !== undefined && it.ItemRef !== null ? String(it.ItemRef).trim() : '';
+        if (!itemRef) continue;
+        const erpProductId = itemToErpProduct.get(itemRef);
+        if (!erpProductId) continue;
+        // Net product line amount (excludes tax/duty when computing from Price - Discount - LoyaltyDiscount; falls back to NetPrice)
+        const grossLine = toRialInteger(it.Price);
+        const lineDisc = toRialInteger(it.Discount) + toRialInteger(it.LoyaltyDiscount);
+        const netLine =
+          grossLine > 0 ? Math.max(0, grossLine - lineDisc) : toRialInteger(it.NetPrice);
+        if (netLine > 0) {
+          lines.push({ productId: erpProductId, netLineRial: netLine });
+        }
+      }
+
+      if (lines.length === 0 || !customerMobile) continue;
+
+      await evaluateAndAwardSepidarSaleInvoiceCashback({
+        branchId,
+        saleInvoiceId: String(row.source_id),
+        docNumber: String(row.doc_number || ''),
+        docDate: row.doc_date ? new Date(row.doc_date).toISOString() : null,
+        isReturn,
+        mappedStatus,
+        isSettled,
+        remainingPriceRial,
+        customerMobile,
+        customerName,
+        lines,
+        triggerSource,
+        actorName,
+      });
+    } catch {
+      // Fault-isolated per invoice
+    }
+  }
+}
+
 
 
 

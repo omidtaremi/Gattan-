@@ -531,7 +531,14 @@ export interface OnlineOrderRecord {
   packagingFeeRial: number;
   discountRial: number;
   promoCode?: string;
+  grossTotalRial?: number;
+  walletCreditUsedRial?: number;
   totalRial: number;
+  cashbackCampaignId?: string | null;
+  cashbackCampaignName?: string | null;
+  cashbackRewardRial?: number;
+  cashbackExpiresAt?: string | null;
+  cashbackAwardedAt?: string | null;
   stockReserved: boolean;
   reservationExpiresAt?: string;
   linkedProductionOrderId?: string;
@@ -638,7 +645,8 @@ export interface SmsTemplateRecord {
     | 'order_ready_pickup'
     | 'order_out_for_delivery'
     | 'order_delivered'
-    | 'order_cancelled';
+    | 'order_cancelled'
+    | 'cashback_awarded';
   titleFa: string;
   bodyTemplate: string;
   providerTemplateName?: string;
@@ -897,6 +905,13 @@ export const DEFAULT_SMS_TEMPLATES: Array<Omit<SmsTemplateRecord, 'id' | 'branch
     eventKey: 'order_cancelled',
     titleFa: 'لغو سفارش',
     bodyTemplate: 'سفارش {{orderCode}} شما در گاتان لغو شد. در صورت نیاز با پشتیبانی شعبه تماس بگیرید.',
+    enabled: true,
+  },
+  {
+    eventKey: 'cashback_awarded',
+    titleFa: 'تخصیص پاداش کش‌بک به کیف پول',
+    bodyTemplate:
+      '{{customerName}} عزیز، مبلغ {{cashbackToman}} تومان کش‌بک ({{campaignName}}) به کیف پول شما اضافه شد و تا تاریخ {{expiresAtJalali}} قابل‌استفاده است.',
     enabled: true,
   },
 ];
