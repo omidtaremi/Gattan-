@@ -425,6 +425,14 @@ export function canAccessTab(user: AuthUserLike | null | undefined, tabId: Syste
   ) {
     return true;
   }
+  if (
+    tabId === 'digital_menu' &&
+    (perms.includes('online_store') ||
+      perms.includes('online_store:catalog') ||
+      perms.includes('online_store:cafe_settings'))
+  ) {
+    return true;
+  }
   const prefix = `${tabId}:`;
   return perms.some((p) => p.startsWith(prefix));
 }
@@ -797,6 +805,24 @@ export function canManageOnlineStoreSettings(user: AuthUserLike | null | undefin
     canAccessSubTabOrModule(user, 'online_store', 'delivery') ||
     canAccessSubTabOrModule(user, 'online_store', 'payments') ||
     canAccessSubTabOrModule(user, 'online_store', 'store_settings')
+  );
+}
+
+export function canManageDigitalMenuAndCatalog(user: AuthUserLike | null | undefined): boolean {
+  return (
+    isAdminUser(user) ||
+    canAccessSubTabOrModule(user, 'online_store', 'catalog') ||
+    canAccessSubTabOrModule(user, 'online_store', 'cafe_settings')
+  );
+}
+
+export function canUploadErpImages(user: AuthUserLike | null | undefined): boolean {
+  return (
+    isAdminUser(user) ||
+    canManageDigitalMenuAndCatalog(user) ||
+    canManageOnlineStoreSettings(user) ||
+    canAccessTab(user, 'cogs') ||
+    canAccessTab(user, 'items')
   );
 }
 

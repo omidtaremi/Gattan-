@@ -57,7 +57,12 @@ import {
   getUploadsRootDir,
   saveBase64ImageToDisk,
 } from './src/server/realtimeHub.ts';
-import { canAccessTab, isAdminUser } from './src/shared/rbac.ts';
+import {
+  canAccessTab,
+  canManageDigitalMenuAndCatalog,
+  canUploadErpImages,
+  isAdminUser,
+} from './src/shared/rbac.ts';
 import {
   DEFAULT_BRANCH_ID,
   canAccessBranch,
@@ -219,10 +224,25 @@ function requireDigitalMenuAccess(
   res: Response,
   next: NextFunction
 ): void {
-  if (!req.authUser || !canAccessTab(req.authUser, 'digital_menu')) {
+  if (!req.authUser || !canManageDigitalMenuAndCatalog(req.authUser)) {
     res.status(403).json({
       ok: false,
-      error: 'شما مجوز مدیریت منوی دیجیتال کافه را ندارید.',
+      error: 'شما مجوز مدیریت کاتالوگ و تنظیمات منوی آنلاین را ندارید.',
+    });
+    return;
+  }
+  next();
+}
+
+function requireImageUploadAccess(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+): void {
+  if (!req.authUser || !canUploadErpImages(req.authUser)) {
+    res.status(403).json({
+      ok: false,
+      error: 'شما مجوز آپلود تصویر در این بخش را ندارید.',
     });
     return;
   }
@@ -825,7 +845,7 @@ async function startServer() {
     res.on('close', cleanup);
   });
 
-  app.post('/api/uploads/image', requireAuth, requireBranchAccess, (req: AuthenticatedRequest, res: Response) => {
+  app.post('/api/uploads/image', requireAuth, requireBranchAccess, requireImageUploadAccess, (req: AuthenticatedRequest, res: Response) => {
     const dataUrl = typeof req.body?.dataUrl === 'string' ? req.body.dataUrl : '';
     const saved = saveBase64ImageToDisk(dataUrl, req.branchId);
     if (!saved.ok || 'error' in saved) {
