@@ -33,6 +33,7 @@ import {
   type AccSubsystemBridgeConfig,
 } from '../../shared/accounting';
 import { computeRealPayrollAccrualSummary } from '../../shared/erpOperations';
+import { formatReceiptMethodLabelFa, getReceiptChannelBreakdown } from '../../shared/treasuryReceipt';
 import {
   fetchBridgeConfigs,
   fetchSamanBridgePreview,
@@ -122,13 +123,31 @@ export const AccountingBridgesPanel: React.FC<Props> = ({
       if (key === 'treasury_receipt') {
         return (db.treasuryReceipts || [])
           .filter((r) => r.periodId === activePeriodId && r.status === 'confirmed' && roundRial(r.amount) > 0)
-          .map((r) => ({
-            id: r.id,
-            date: r.date || getTodayJalali(),
-            docNo: r.receiptNo || r.id,
-            title: `دریافت خزانه از ${r.payerName || 'مشتری'} (${r.paymentMethod})`,
-            amount: roundRial(r.amount),
-          }));
+          .map((r) => {
+            const breakdown = getReceiptChannelBreakdown(r);
+            const payer = r.counterpartyName || (r as any).payerName || 'مشتری';
+            const splitParts: string[] = [];
+            if (breakdown.cashRial > 0) splitParts.push(`نقد ${formatWithCommas(breakdown.cashRial)}`);
+            if (breakdown.posRial > 0) splitParts.push(`پوز ${formatWithCommas(breakdown.posRial)}`);
+            if (breakdown.bankTransferRial > 0) splitParts.push(`بانک ${formatWithCommas(breakdown.bankTransferRial)}`);
+            if (breakdown.chequeRial > 0) splitParts.push(`چک ${formatWithCommas(breakdown.chequeRial)}`);
+            const methodSummary =
+              splitParts.length > 1
+                ? `ترکیبی: ${splitParts.join(' + ')}`
+                : formatReceiptMethodLabelFa(r.paymentMethod);
+            return {
+              id: r.id,
+              date: r.date || getTodayJalali(),
+              docNo: r.receiptNo || r.id,
+              title: `دریافت خزانه از ${payer} (${methodSummary})${r.sourceSystem === 'sepidar' ? ' [سپیدار]' : ''}`,
+              amount: roundRial(r.amount),
+              cashPartRial: breakdown.cashRial,
+              posPartRial: breakdown.posRial,
+              bankPartRial: breakdown.bankTransferRial,
+              chequePartRial: breakdown.chequeRial,
+              sepidarSourceId: r.sepidarSourceId || null,
+            };
+          });
       }
       if (key === 'treasury_payment') {
         return (db.treasuryPayments || [])
@@ -137,22 +156,24 @@ export const AccountingBridgesPanel: React.FC<Props> = ({
             id: p.id,
             date: p.date || getTodayJalali(),
             docNo: p.paymentNo || p.id,
-            title: `پرداخت خزانه به ${p.beneficiaryName || 'ذینفع'} — ${p.description || ''}`,
+            title: `پرداخت خزانه به ${p.beneficiaryName || 'ذینفع'} — ${p.description || ''}${p.sourceSystem === 'sepidar' ? ' [سپیدار]' : ''}`,
             amount: roundRial(p.amount),
             linkedExpenseNo: String(p.paymentNo || '').startsWith('EXP-PAY-') ? p.linkedInvoiceNo || p.paymentNo : null,
             linkedPayrollNo: String(p.paymentNo || '').startsWith('PAYROLL-PAY-') ? p.linkedInvoiceNo || p.paymentNo : null,
+            sepidarSourceId: p.sepidarSourceId || null,
           }));
       }
       if (key === 'erp_sales') {
         return (db.salesTransactions || [])
-          .filter((s: any) => (!s.periodId || s.periodId === activePeriodId) && roundRial(s.totalAmount || s.netAmount || 0) > 0)
+          .filter((s: any) => (!s.periodId || s.periodId === activePeriodId) && roundRial(s.totalAmount || s.netAmount || s.salesAmount || 0) > 0)
           .slice(0, 200)
           .map((s: any) => ({
             id: s.id,
-            date: s.date || getTodayJalali(),
-            docNo: s.invoiceNo || s.id,
-            title: `فروش ERP — ${s.customerName || 'فروش عمومی'}`,
-            amount: roundRial(s.netAmount || s.totalAmount || 0),
+            date: s.date || s.dateStr || getTodayJalali(),
+            docNo: s.invoiceNo || s.invoiceNumber || s.id,
+            title: `فروش ERP — ${s.customerName || 'فروش عمومی'}${s.sourceSystem === 'sepidar' ? ' [سپیدار]' : ''}`,
+            amount: roundRial(s.netAmount || s.totalAmount || s.salesAmount || 0),
+            sepidarSourceId: s.sepidarSourceId || null,
           }));
       }
       if (key === 'erp_purchase') {
@@ -391,7 +412,7 @@ export const AccountingBridgesPanel: React.FC<Props> = ({
                       {c.creditAccountId ? accountTitleById.get(c.creditAccountId) || '—' : 'تعیین‌نشده'}
                     </td>
                     <td className="p-3 text-slate-400 text-[11px]">
-                      {[c.secondaryAccountId, c.tertiaryAccountId]
+                      {[c.secondaryAccountId, c.tertiaryAccountId, c.quaternaryAccountId]
                         .filter(Boolean)
                         .map((id) => accountTitleById.get(id!))
                         .join(' | ') || '—'}
@@ -821,6 +842,17 @@ export const AccountingBridgesPanel: React.FC<Props> = ({
                   value={editingCfg.tertiaryAccountId || ''}
                   onChange={(v) => setEditingCfg({ ...editingCfg, tertiaryAccountId: v || null })}
                   placeholder="اختیاری..."
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <label className="block text-[11px] font-bold text-slate-300 mb-1">
+                  حساب تکمیلی ۳ (چک دریافتنی / اسناد دریافتنی / بیمه کارفرما)
+                </label>
+                <SearchableSelect
+                  options={[{ value: '', label: 'بدون انتخاب' }, ...postableOptions]}
+                  value={editingCfg.quaternaryAccountId || ''}
+                  onChange={(v) => setEditingCfg({ ...editingCfg, quaternaryAccountId: v || null })}
+                  placeholder="اختیاری (برای تفکیک چک در سند دریافت ترکیبی)..."
                 />
               </div>
             </div>

@@ -14,6 +14,7 @@ import {
   toPersianDigits, formatWithCommas, parseNumber, printElement, matchPersianString 
 } from '../../utils/persianUtils';
 import { nextSimpleId, createSimpleIdGenerator, getPrefixForCollection } from '../../utils/simpleId';
+import { getReceiptCashDrawerInflow, isSepidarTaggedRecord } from '../../shared/treasuryReceipt';
 import {
   KpiStrip,
   UnifiedToolbar,
@@ -75,9 +76,7 @@ export default function CashDrawersTab({ db, onUpdateDb, activePeriodId, askConf
     drawers.forEach(d => {
       let balance = d.initialBalance || 0;
       periodReceipts.forEach(r => {
-        if (r.cashDrawerId === d.id && r.status === 'confirmed' && r.paymentMethod === 'cash') {
-          balance += (r.amount || 0);
-        }
+        balance += getReceiptCashDrawerInflow(r, d.id);
       });
       periodPayments.forEach(p => {
         if (p.cashDrawerId === d.id && p.status === 'confirmed' && p.paymentMethod === 'cash') {
@@ -543,9 +542,14 @@ export default function CashDrawersTab({ db, onUpdateDb, activePeriodId, askConf
                       <tr key={d.id} className="hover:bg-slate-900/50 transition-colors">
                         <td className="p-3.5 text-slate-500 font-mono">{toPersianDigits(index + 1)}</td>
                         <td className="p-3.5">
-                          <div className="font-bold text-white flex items-center gap-1.5">
+                          <div className="font-bold text-white flex items-center gap-1.5 flex-wrap">
                             <Vault className="w-3.5 h-3.5 text-amber-400" />
-                            {d.name}
+                            <span>{d.name}</span>
+                            {isSepidarTaggedRecord(d) && (
+                              <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold bg-cyan-500/15 border border-cyan-500/35 text-cyan-300">
+                                سپیدار
+                              </span>
+                            )}
                           </div>
                           <span className="font-mono text-[10px] text-amber-300/80 mt-0.5 block">
                             {d.code} {d.accountingCode ? `| کد معین: ${toPersianDigits(d.accountingCode)}` : ''}

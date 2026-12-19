@@ -1383,6 +1383,13 @@ export interface ErpBridgeInputRecord {
   linkedPayrollNo?: string | null;
   debitSubledgerId?: string | null;
   creditSubledgerId?: string | null;
+  // Multi-line composite treasury receipt channel breakdown (Rials)
+  cashPartRial?: number;
+  posPartRial?: number;
+  bankPartRial?: number;
+  chequePartRial?: number;
+  // Optional Sepidar source link to prevent double posting between Phase 4 (sepidar_*) and Phase 5 (ERP)
+  sepidarSourceId?: string | null;
 }
 
 export interface ErpBridgePreviewItem {
@@ -1416,16 +1423,32 @@ export async function previewErpSubsystemBridge(
   config: AccSubsystemBridgeConfig;
   items: ErpBridgePreviewItem[];
 }> {
-  const [configs, accounts, postLinks, taxSettings] = await Promise.all([
+  const [configs, accounts, postLinks, sepidarPostLinks, taxSettings] = await Promise.all([
     listSubsystemBridgeConfigs(branchId, periodId),
     listAccounts(branchId),
     listExternalPostLinks(branchId, periodId, 'erp_subsystem'),
+    listExternalPostLinks(branchId, periodId, 'sepidar'),
     getTaxSettings(branchId, periodId),
   ]);
 
   const config = configs.find((c) => c.bridgeKey === bridgeKey)!;
   const accById = new Map(accounts.map((a) => [a.id, a]));
   const linkBySourceKey = new Map(postLinks.map((l) => [l.sourceKey, l]));
+  const sepidarDocKindForErpBridge: string | null =
+    bridgeKey === 'treasury_receipt'
+      ? 'sepidar_receipts'
+      : bridgeKey === 'treasury_payment'
+        ? 'sepidar_payments'
+        : bridgeKey === 'erp_sales'
+          ? 'sepidar_sales'
+          : bridgeKey === 'erp_purchase'
+            ? 'sepidar_purchases'
+            : null;
+  const sepidarPostedByDocId = new Map(
+    sepidarPostLinks
+      .filter((l) => !sepidarDocKindForErpBridge || l.sourceDocType === sepidarDocKindForErpBridge)
+      .map((l) => [String(l.sourceDocId || ''), l])
+  );
 
   const debitAcc = config.debitAccountId ? accById.get(config.debitAccountId) : undefined;
   const creditAcc = config.creditAccountId ? accById.get(config.creditAccountId) : undefined;
@@ -1488,6 +1511,26 @@ export async function previewErpSubsystemBridge(
         status: 'already_posted',
         reason: `قبلاً با سند ${existing.journalVoucherNo} در دفترکل قطعی شده است.`,
         postedVoucherNo: existing.journalVoucherNo,
+        lines: [],
+      });
+      continue;
+    }
+
+    // Anti-double-counting with Phase 4 Sepidar Selective Bridge:
+    // If this ERP record was auto-synced from Sepidar AND already posted via Phase 4 (`sepidar_*`), skip it!
+    const sepSourceId = String(r.sepidarSourceId || '').trim();
+    const existingSepidarLink = sepSourceId ? sepidarPostedByDocId.get(sepSourceId) : undefined;
+    if (existingSepidarLink) {
+      items.push({
+        recordId: r.id,
+        docNo: r.docNo,
+        date: jalaliDate,
+        title: r.title,
+        amount,
+        sourceKey,
+        status: 'already_posted',
+        reason: `این سند منتقله از سپیدار قبلاً از طریق پل فاز ۴ با سند ${existingSepidarLink.journalVoucherNo} در دفترکل ثبت شده است (جلوگیری از ثبت تکراری).`,
+        postedVoucherNo: existingSepidarLink.journalVoucherNo,
         lines: [],
       });
       continue;
@@ -1682,6 +1725,91 @@ export async function previewErpSubsystemBridge(
           description: `سایر کسورات حقوقی (بیمه تکمیلی/کسورات) — ${r.title}`,
         });
       }
+    } else if (
+      bridgeKey === 'treasury_receipt' &&
+      (r.cashPartRial !== undefined ||
+        r.posPartRial !== undefined ||
+        r.bankPartRial !== undefined ||
+        r.chequePartRial !== undefined)
+    ) {
+      // Multi-line composite receipt posting: split debit lines per channel (Cash / POS / Bank / Cheque) -> single Credit AR
+      const cashPart = Math.max(0, roundRial(r.cashPartRial || 0));
+      const posPart = Math.max(0, roundRial(r.posPartRial || 0));
+      const bankPart = Math.max(0, roundRial(r.bankPartRial || 0));
+      const chequePart = Math.max(0, roundRial(r.chequePartRial || 0));
+      const splitSum = cashPart + posPart + bankPart + chequePart;
+
+      if (splitSum !== amount) {
+        items.push({
+          recordId: r.id,
+          docNo: r.docNo,
+          date: jalaliDate,
+          title: r.title,
+          amount,
+          sourceKey,
+          status: 'blocked',
+          reason: `مجموع اقلام تفکیکی دریافت (نقد ${cashPart} + کارتخوان ${posPart} + بانک ${bankPart} + چک ${chequePart} = ${splitSum}) با مبلغ کل سند (${amount}) برابر نیست.`,
+          lines: [],
+        });
+        continue;
+      }
+
+      if (cashPart > 0) {
+        lines.push({
+          accountId: debitAcc.id,
+          accountCode: debitAcc.code,
+          accountTitle: debitAcc.title,
+          subledgerId: r.debitSubledgerId || null,
+          debit: cashPart,
+          credit: 0,
+          description: `بخش نقدی — ${r.title}`,
+        });
+      }
+      if (posPart > 0) {
+        const posAcc = secAcc || debitAcc;
+        lines.push({
+          accountId: posAcc.id,
+          accountCode: posAcc.code,
+          accountTitle: posAcc.title,
+          subledgerId: r.debitSubledgerId || null,
+          debit: posPart,
+          credit: 0,
+          description: `بخش کارتخوان (POS) — ${r.title}`,
+        });
+      }
+      if (bankPart > 0) {
+        const bnkAcc = terAcc || debitAcc;
+        lines.push({
+          accountId: bnkAcc.id,
+          accountCode: bnkAcc.code,
+          accountTitle: bnkAcc.title,
+          subledgerId: r.debitSubledgerId || null,
+          debit: bankPart,
+          credit: 0,
+          description: `بخش حواله بانکی — ${r.title}`,
+        });
+      }
+      if (chequePart > 0) {
+        const chqAcc = quatAcc || debitAcc;
+        lines.push({
+          accountId: chqAcc.id,
+          accountCode: chqAcc.code,
+          accountTitle: chqAcc.title,
+          subledgerId: r.debitSubledgerId || null,
+          debit: chequePart,
+          credit: 0,
+          description: `بخش چک دریافتنی — ${r.title}`,
+        });
+      }
+      lines.push({
+        accountId: creditAcc.id,
+        accountCode: creditAcc.code,
+        accountTitle: creditAcc.title,
+        subledgerId: r.creditSubledgerId || null,
+        debit: 0,
+        credit: amount,
+        description: r.title,
+      });
     } else {
       lines.push({
         accountId: debitAcc.id,

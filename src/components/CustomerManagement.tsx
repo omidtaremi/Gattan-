@@ -29,6 +29,7 @@ import { ensureCounterpartySubledgerApi } from '../services/erpSuiteService';
 import { fetchSubledgers } from '../services/accountingService';
 import type { AccSubledger } from '../shared/accounting';
 import { checkCustomerCategoryUsage, checkCustomerUsage } from '../utils/entityUsageGuard';
+import { isSepidarTaggedRecord } from '../shared/treasuryReceipt';
 
 interface CustomerManagementProps {
   db: AppDatabase;
@@ -1489,6 +1490,14 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
                               {cust.type === 'سازمانی' && <Briefcase className="h-3.5 w-3.5 text-indigo-400 shrink-0" />}
                               {cust.type === 'حقیقی' && <Users className="h-3.5 w-3.5 text-emerald-400 shrink-0" />}
                               <span>{getCustomerDisplayName(cust)}</span>
+                              {isSepidarTaggedRecord(cust) && (
+                                <span
+                                  className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold bg-cyan-500/15 border border-cyan-500/35 text-cyan-300"
+                                  title={cust.sepidarSourceCode ? `کد در سپیدار: ${cust.sepidarSourceCode}` : 'همگام‌سازی‌شده از سپیدار'}
+                                >
+                                  سپیدار
+                                </span>
+                              )}
                               {cust.gender && (
                                 <span className="px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 text-[9.5px] font-bold text-slate-300">
                                   {cust.gender === 'مرد' ? 'آقا' : 'خانم'}

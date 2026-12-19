@@ -2473,5 +2473,82 @@ export interface SepidarProductTitleSyncPreview {
   skipped: SepidarProductTitleSyncSkippedItem[];
 }
 
+export interface SepidarAutoSyncConfig {
+  enabled: boolean;
+  syncProducts: boolean;
+  updateExistingProductPrices: boolean;
+  updateExistingProductTitles: boolean;
+  syncCustomers: boolean;
+  onlyActiveOrNonZeroBalanceCustomers: boolean;
+  syncTreasuryMasters: boolean;
+  syncSaleInvoices: boolean;
+  syncReceipts: boolean;
+  syncPayments: boolean;
+  syncPurchaseInvoices: boolean;
+  syncOffsettings: boolean;
+  autoSyncStartDate: string | null; // YYYY-MM-DD Gregorian (normalized from Jalali or Gregorian)
+  skipMonthsWithExistingNonSepidarSales: boolean;
+  updatedBy?: string | null;
+  updatedAt?: string | null;
+}
+
+export const DEFAULT_SEPIDAR_AUTO_SYNC_CONFIG: SepidarAutoSyncConfig = {
+  enabled: false,
+  syncProducts: true,
+  updateExistingProductPrices: true,
+  updateExistingProductTitles: false,
+  syncCustomers: true,
+  onlyActiveOrNonZeroBalanceCustomers: true,
+  syncTreasuryMasters: true,
+  syncSaleInvoices: true,
+  syncReceipts: true,
+  syncPayments: true,
+  syncPurchaseInvoices: true,
+  syncOffsettings: true,
+  autoSyncStartDate: null,
+  skipMonthsWithExistingNonSepidarSales: true,
+  updatedBy: null,
+  updatedAt: null,
+};
+
+export interface SepidarAutoSyncEntityStats {
+  created: number;
+  linked: number;
+  updated: number;
+  skipped: number;
+  needsReview: number;
+  cancelled: number;
+}
+
+export interface SepidarAutoSyncRunResult {
+  branchId: string;
+  activePeriodId: string;
+  activePeriodName: string;
+  mode: 'ingest_hook' | 'manual_full';
+  affectsInventory: false;
+  affectsAccounting: false;
+  startedAt: string;
+  finishedAt: string;
+  stats: Record<
+    | 'item'
+    | 'party'
+    | 'bank_account'
+    | 'pos'
+    | 'cash'
+    | 'sale_invoice'
+    | 'receipt'
+    | 'payment'
+    | 'purchase_invoice'
+    | 'offsetting',
+    SepidarAutoSyncEntityStats
+  >;
+  skippedInactivePartiesCount: number;
+  skippedExcelOverlapMonths: string[];
+  touchedCollections: string[];
+  warnings: string[];
+  message: string;
+}
+
+
 
 

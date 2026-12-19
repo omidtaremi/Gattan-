@@ -24,6 +24,7 @@ import SearchableSelect from './SearchableSelect';
 import ShamsiDatePicker from './ShamsiDatePicker';
 import { generateCode128SvgString, generateNextSystemBarcode } from '../utils/barcodeSvg';
 import { nextSimpleId, createSimpleIdGenerator } from '../utils/simpleId';
+import { isSepidarTaggedRecord } from '../shared/treasuryReceipt';
 import {
   checkItemCategoryUsage,
   checkItemUsage,
@@ -6807,7 +6808,16 @@ export default function ItemManagement({ db, onUpdateDb, activePeriodId, activeB
                       const totalSum = p.items.reduce((acc, curr) => acc + (curr.qty * curr.price), 0);
                       return (
                         <tr key={p.id} className="hover:bg-zinc-900/15 transition-all">
-                          <td className="px-4 py-4.5 font-black font-mono text-rose-500">{p.invoiceNumber}</td>
+                          <td className="px-4 py-4.5 font-black font-mono text-rose-500">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span>{p.invoiceNumber}</span>
+                              {isSepidarTaggedRecord(p) && (
+                                <span className="inline-flex items-center px-1.5 py-0.5 rounded font-sans text-[10px] font-bold bg-cyan-500/15 border border-cyan-500/35 text-cyan-300">
+                                  سپیدار
+                                </span>
+                              )}
+                            </div>
+                          </td>
                           <td className="px-4 py-3 text-zinc-400 font-mono text-xs">{p.date}</td>
                           <td className="px-4 py-3 font-bold text-zinc-200" style={{ color: '#fafafa' }}>{sup?.name || 'تولیدکننده متفرقه'}</td>
                           <td className="px-4 py-3 text-center font-mono text-zinc-400">{toPersianDigits(p.items.length)} ردیف ({toPersianDigits(itemsCount)} کالا)</td>

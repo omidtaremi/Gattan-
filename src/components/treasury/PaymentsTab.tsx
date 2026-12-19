@@ -30,6 +30,7 @@ import {
   readSpreadsheetRows,
   pickRowField,
 } from '../../utils/tableIoUtils';
+import { isSepidarTaggedRecord } from '../../shared/treasuryReceipt';
 
 interface PaymentsTabProps {
   db: AppDatabase;
@@ -1225,7 +1226,14 @@ export default function PaymentsTab({ db, onUpdateDb, activePeriodId, askConfirm
                       <tr key={p.id} className="hover:bg-slate-900/50 transition-colors">
                         <td className="p-3.5 text-slate-500 font-mono">{toPersianDigits(index + 1)}</td>
                         <td className="p-3.5">
-                          <div className="font-mono font-bold text-rose-400">{p.paymentNo}</div>
+                          <div className="font-mono font-bold text-rose-400 flex items-center gap-1.5 flex-wrap">
+                            <span>{p.paymentNo}</span>
+                            {isSepidarTaggedRecord(p) && (
+                              <span className="inline-flex items-center px-1.5 py-0.5 rounded font-sans text-[10px] font-bold bg-cyan-500/15 border border-cyan-500/35 text-cyan-300">
+                                سپیدار
+                              </span>
+                            )}
+                          </div>
                           <span className="font-mono text-[10px] text-slate-400 block mt-0.5">
                             {toPersianDigits(p.date)} {p.time ? `- ${toPersianDigits(p.time)}` : ''}
                           </span>

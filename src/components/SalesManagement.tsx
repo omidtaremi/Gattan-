@@ -33,6 +33,7 @@ import {
   getLatestConsumerPrice,
 } from '../shared/itemSpecs';
 import { generateCode128Svg } from '../utils/barcodeSvg';
+import { isSepidarTaggedRecord } from '../shared/treasuryReceipt';
 import { useErpFeedback } from './ui/ToastContext';
 import { checkProductCategoryUsage, checkProductUsage } from '../utils/entityUsageGuard';
 import { nextSimpleId, createSimpleIdGenerator, getPrefixForCollection } from '../utils/simpleId';
@@ -5091,7 +5092,17 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId, active
                       <td className="px-4 py-4 font-black font-mono text-rose-400">{p.code}</td>
                       <td className="px-4 py-4 font-mono text-slate-400">{p.accountId || '-'}</td>
                       <td className="px-4 py-4 font-bold text-slate-100">
-                        <div>{p.name}</div>
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span>{p.name}</span>
+                          {isSepidarTaggedRecord(p) && (
+                            <span
+                              className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold bg-cyan-500/15 border border-cyan-500/35 text-cyan-300"
+                              title={p.sepidarSourceCode ? `کد در سپیدار: ${p.sepidarSourceCode}` : 'همگام‌سازی‌شده از سپیدار'}
+                            >
+                              سپیدار
+                            </span>
+                          )}
+                        </div>
                         <div className="flex flex-wrap items-center gap-1.5 mt-1">
                           <span className={`text-[10px] border px-2 py-0.5 rounded font-normal inline-block ${
                             catMap[p.categoryId]

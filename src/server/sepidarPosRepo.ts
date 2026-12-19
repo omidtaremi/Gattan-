@@ -29,6 +29,12 @@ import {
 import { broadcastBranchUpdate } from './realtimeHub.ts';
 import { getSepidarAgentReleaseManifest } from './sepidarAgentRelease.ts';
 import { evaluateAndAwardSepidarSaleInvoiceCashback } from './cashbackWalletRepo.ts';
+import {
+  getSepidarAutoSyncConfig,
+  saveSepidarAutoSyncConfig,
+  runSepidarAutoSyncForBranch,
+} from './sepidarAutoSyncEngine.ts';
+export { getSepidarAutoSyncConfig, saveSepidarAutoSyncConfig, runSepidarAutoSyncForBranch };
 import { DEFAULT_BRANCH_ID } from '../shared/branches.ts';
 import {
   SEPIDAR_ALL_ENTITY_TYPES,
@@ -2078,6 +2084,15 @@ export async function ingestSepidarStagingBatch(params: {
       }
     }
 
+    // Non-blocking automatic operational ERP sync (only runs if enabled in branch auto-sync settings;
+    // strictly never creates stockMovements or accountingVouchers).
+    if (insertedCount > 0 || updatedCount > 0) {
+      runSepidarAutoSyncForBranch({
+        branchId,
+        mode: 'ingest_hook',
+      }).catch(() => {});
+    }
+
     return {
       ok: true,
       runId,
@@ -3153,9 +3168,13 @@ export async function applyMasterDataDecision(params: {
       resolvedErpType = 'sepidarPaymentType';
       transferResultNote = 'تایید و ثبت مرجع نوع پرداخت سپیدار در مخزن تطبیق (بدون تغییر روش‌های پرداخت ERP)';
     } else {
+      const keysToLoad = ['periods', 'productCategories', 'itemCategories', collectionKey];
+      if (collectionKey === 'products') {
+        keysToLoad.push('productFormulas');
+      }
       const { collections, versions } = await loadCollectionsFromPg(
         params.actor,
-        ['periods', 'productCategories', 'itemCategories', collectionKey],
+        keysToLoad,
         params.branchId
       );
       const periods = Array.isArray(collections.periods) ? (collections.periods as any[]) : [];
@@ -3233,16 +3252,80 @@ export async function applyMasterDataDecision(params: {
           return activeCats[0]?.id || allProductCategories[0]?.id || 'cat-1';
         };
 
+        const allProductFormulas =
+          collectionKey === 'products' && Array.isArray(collections.productFormulas)
+            ? [...(collections.productFormulas as any[])]
+            : [];
+        let formulasModified = false;
+
         if (params.action === 'approve_update' && existingIdx >= 0) {
           const cur = { ...arr[existingIdx] };
+          const sepidarCodeRaw = itemInfo?.code || String(p.Code || '').trim();
+          cur.sourceSystem = 'sepidar';
+          cur.sourceLabel = 'سپیدار';
+          cur.sepidarSourceId = rec.sourceId;
+          if (sepidarCodeRaw) cur.sepidarSourceCode = sepidarCodeRaw;
+
           if (collectionKey === 'products') {
+            const prevAccountId = String(cur.accountId || '').trim();
             const safeTitle = overrideTitle || (itemInfo && !itemInfo.titleIsBarcode ? itemInfo.cleanTitle : '');
             const safeAccCode = overrideAccCode || itemInfo?.code || String(p.Code || '').trim();
             const safeBarcode = overrideBarcode || itemInfo?.effectiveBarcode || '';
             if (safeTitle) cur.name = safeTitle;
             if (safeAccCode) {
-              cur.accountId = safeAccCode;
-              if (!cur.code) cur.code = safeAccCode;
+              // Protect productFormulas: never overwrite an equivalent leading-zero accountId unless explicitly overridden
+              const shouldKeepExistingAccountId =
+                !overrideAccCode &&
+                prevAccountId &&
+                codesEquivalentIgnoringLeadingZeros(prevAccountId, safeAccCode);
+              if (!shouldKeepExistingAccountId) {
+                cur.accountId = safeAccCode;
+                if (prevAccountId && prevAccountId !== safeAccCode && allProductFormulas.length > 0) {
+                  for (let fi = 0; fi < allProductFormulas.length; fi++) {
+                    const f = allProductFormulas[fi];
+                    if (!f || String(f.periodId || '') !== activePeriodId) continue;
+                    let changed = false;
+                    const nextF: any = { ...f };
+                    if (String(f.productId || '').trim() === prevAccountId) {
+                      nextF.productId = safeAccCode;
+                      changed = true;
+                    }
+                    if (Array.isArray(f.ingredients)) {
+                      let ingChanged = false;
+                      const nextIngs = f.ingredients.map((ing: any) => {
+                        if (String(ing?.rawMaterialId || '').trim() === prevAccountId) {
+                          ingChanged = true;
+                          return { ...ing, rawMaterialId: safeAccCode };
+                        }
+                        return ing;
+                      });
+                      if (ingChanged) {
+                        nextF.ingredients = nextIngs;
+                        changed = true;
+                      }
+                    }
+                    if (f.batchSpec && Array.isArray(f.batchSpec.ingredients)) {
+                      let bIngChanged = false;
+                      const nextBIngs = f.batchSpec.ingredients.map((ing: any) => {
+                        if (String(ing?.rawMaterialId || '').trim() === prevAccountId) {
+                          bIngChanged = true;
+                          return { ...ing, rawMaterialId: safeAccCode };
+                        }
+                        return ing;
+                      });
+                      if (bIngChanged) {
+                        nextF.batchSpec = { ...f.batchSpec, ingredients: nextBIngs };
+                        changed = true;
+                      }
+                    }
+                    if (changed) {
+                      allProductFormulas[fi] = nextF;
+                      formulasModified = true;
+                    }
+                  }
+                }
+              }
+              if (!cur.code) cur.code = cur.accountId || safeAccCode;
             }
             if (safeBarcode) cur.barcode = safeBarcode;
             if (overrideCreateCategoryName || overrideCategoryId) {
@@ -3455,6 +3538,12 @@ export async function applyMasterDataDecision(params: {
             resolvedErpLabel = newRecord.name;
           }
 
+          newRecord.sourceSystem = 'sepidar';
+          newRecord.sourceLabel = 'سپیدار';
+          newRecord.sepidarSourceId = rec.sourceId;
+          const rawSepCode = itemInfo?.code || String(p.Code || '').trim();
+          if (rawSepCode) newRecord.sepidarSourceCode = rawSepCode;
+
           arr.push(newRecord);
           resolvedErpId = newId;
           transferResultNote = `ایجاد محصول/رکورد جدید در ERP پس از تایید صریح (${resolvedErpLabel || `${collectionKey}:${resolvedErpId}`})`;
@@ -3467,6 +3556,11 @@ export async function applyMasterDataDecision(params: {
           deltaPayload.productCategories = allProductCategories;
           deltaVersions.productCategories = versions.productCategories || 0;
           broadcastKeys.push('productCategories');
+        }
+        if (formulasModified && collectionKey === 'products') {
+          deltaPayload.productFormulas = allProductFormulas;
+          deltaVersions.productFormulas = versions.productFormulas || 0;
+          broadcastKeys.push('productFormulas');
         }
         const syncRes = await syncCollectionsDeltaToPg(
           params.actor,

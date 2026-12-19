@@ -4,12 +4,12 @@
  */
 
 import React, { useState, useMemo } from 'react';
-import { AppDatabase, TreasuryReceipt, BankAccount, CashDrawer, PosTerminal, Cashier, Customer } from '../../types';
+import { AppDatabase, TreasuryReceipt, TreasuryReceiptPaymentLine } from '../../types';
 import { 
   ArrowDownLeft, Plus, Search, Edit2, Trash2, CheckCircle, XCircle, 
   CreditCard, Landmark, Vault, FileText, Hash, FileSpreadsheet, Printer, 
   Save, X, Calendar, Clock, User, Banknote, ShieldCheck, Eye, RefreshCw,
-  Building, CheckCircle2, ChevronDown
+  Building, CheckCircle2, ChevronDown, Layers
 } from 'lucide-react';
 import { 
   toPersianDigits, formatWithCommas, parseNumber, printElement, matchPersianString,
@@ -17,6 +17,15 @@ import {
 } from '../../utils/persianUtils';
 import TreasuryDateFilterBar, { DateFilterMode } from './TreasuryDateFilterBar';
 import { nextSimpleId, createSimpleIdGenerator, getPrefixForCollection } from '../../utils/simpleId';
+import {
+  derivePrimaryPaymentMethod,
+  formatReceiptMethodLabelFa,
+  getReceiptChannelBreakdown,
+  getReceiptPaymentLines,
+  isCompositeReceipt,
+  isSepidarTaggedRecord,
+  receiptMatchesMethodFilter,
+} from '../../shared/treasuryReceipt';
 import {
   KpiStrip,
   UnifiedToolbar,
@@ -68,14 +77,15 @@ export default function ReceiptsTab({ db, onUpdateDb, activePeriodId, askConfirm
   const [receiptNo, setReceiptNo] = useState('');
   const [date, setDate] = useState(getTodayJalali());
   const [time, setTime] = useState(new Date().toLocaleTimeString('fa-IR', { hour: '2-digit', minute: '2-digit' }));
-  const [counterpartyType, setCounterpartyType] = useState<'customer' | 'personnel' | 'shareholder' | 'other'>('customer');
+  const [counterpartyType, setCounterpartyType] = useState<'customer' | 'supplier' | 'personnel' | 'shareholder' | 'other'>('customer');
   const [counterpartyId, setCounterpartyId] = useState('');
   const [counterpartyName, setCounterpartyName] = useState('');
-  const [paymentMethod, setPaymentMethod] = useState<'cash' | 'pos' | 'bank_transfer' | 'cheque'>('pos');
+  const [paymentMethod, setPaymentMethod] = useState<'cash' | 'pos' | 'bank_transfer' | 'cheque' | 'composite'>('pos');
+  const [paymentLines, setPaymentLines] = useState<TreasuryReceiptPaymentLine[]>([]);
   const [amount, setAmount] = useState<number>(0);
   const [category, setCategory] = useState(RECEIPT_CATEGORIES[0]);
   const [description, setDescription] = useState('');
-  const [status, setStatus] = useState<'confirmed' | 'pending' | 'cancelled'>('confirmed');
+  const [status, setStatus] = useState<'confirmed' | 'draft' | 'pending' | 'cancelled'>('confirmed');
 
   // Account / Target Fields
   const [cashDrawerId, setCashDrawerId] = useState('');
@@ -106,12 +116,20 @@ export default function ReceiptsTab({ db, onUpdateDb, activePeriodId, askConfirm
 
   const stats = useMemo(() => {
     const totalCount = receipts.length;
-    const confirmedCount = receipts.filter(r => r.status === 'confirmed').length;
-    const totalAmount = receipts.filter(r => r.status === 'confirmed').reduce((sum, r) => sum + (r.amount || 0), 0);
-    const posAmount = receipts.filter(r => r.status === 'confirmed' && r.paymentMethod === 'pos').reduce((sum, r) => sum + (r.amount || 0), 0);
-    const bankAmount = receipts.filter(r => r.status === 'confirmed' && r.paymentMethod === 'bank_transfer').reduce((sum, r) => sum + (r.amount || 0), 0);
-    const cashAmount = receipts.filter(r => r.status === 'confirmed' && r.paymentMethod === 'cash').reduce((sum, r) => sum + (r.amount || 0), 0);
-    const chequeAmount = receipts.filter(r => r.status === 'confirmed' && r.paymentMethod === 'cheque').reduce((sum, r) => sum + (r.amount || 0), 0);
+    const confirmed = receipts.filter(r => r.status === 'confirmed');
+    const confirmedCount = confirmed.length;
+    const totalAmount = confirmed.reduce((sum, r) => sum + (r.amount || 0), 0);
+    let posAmount = 0;
+    let bankAmount = 0;
+    let cashAmount = 0;
+    let chequeAmount = 0;
+    confirmed.forEach(r => {
+      const br = getReceiptChannelBreakdown(r);
+      posAmount += br.posRial;
+      bankAmount += br.bankTransferRial;
+      cashAmount += br.cashRial;
+      chequeAmount += br.chequeRial;
+    });
     return { totalCount, confirmedCount, totalAmount, posAmount, bankAmount, cashAmount, chequeAmount };
   }, [receipts]);
 
@@ -138,16 +156,23 @@ export default function ReceiptsTab({ db, onUpdateDb, activePeriodId, askConfirm
       }
 
       if (searchQuery) {
+        const lineMatches = getReceiptPaymentLines(r).some(
+          ln =>
+            (ln.posTrackingNo && ln.posTrackingNo.includes(searchQuery)) ||
+            (ln.bankTransferRef && ln.bankTransferRef.includes(searchQuery)) ||
+            (ln.chequeDetails?.sayadNo && ln.chequeDetails.sayadNo.includes(searchQuery))
+        );
         const matches = 
           matchPersianString(r.counterpartyName, searchQuery) ||
           r.receiptNo.includes(searchQuery) ||
           matchPersianString(r.description || '', searchQuery) ||
           (r.posTrackingNo && r.posTrackingNo.includes(searchQuery)) ||
           (r.bankTransferRef && r.bankTransferRef.includes(searchQuery)) ||
-          (r.chequeDetails?.sayadNo && r.chequeDetails.sayadNo.includes(searchQuery));
+          (r.chequeDetails?.sayadNo && r.chequeDetails.sayadNo.includes(searchQuery)) ||
+          lineMatches;
         if (!matches) return false;
       }
-      if (methodFilter !== 'all' && r.paymentMethod !== methodFilter) return false;
+      if (!receiptMatchesMethodFilter(r, methodFilter)) return false;
       if (categoryFilter !== 'all' && r.category !== categoryFilter) return false;
       if (statusFilter !== 'all' && r.status !== statusFilter) return false;
       return true;
@@ -164,6 +189,7 @@ export default function ReceiptsTab({ db, onUpdateDb, activePeriodId, askConfirm
     setCounterpartyId(customers[0]?.id || '');
     setCounterpartyName(customers[0]?.name || '');
     setPaymentMethod('pos');
+    setPaymentLines([]);
     setAmount(0);
     setCategory(RECEIPT_CATEGORIES[0]);
     setDescription('');
@@ -195,7 +221,9 @@ export default function ReceiptsTab({ db, onUpdateDb, activePeriodId, askConfirm
     setCounterpartyType(r.counterpartyType);
     setCounterpartyId(r.counterpartyId || '');
     setCounterpartyName(r.counterpartyName);
-    setPaymentMethod(r.paymentMethod);
+    const composite = isCompositeReceipt(r);
+    setPaymentMethod(composite ? 'composite' : r.paymentMethod);
+    setPaymentLines(composite ? getReceiptPaymentLines(r) : []);
     setAmount(r.amount);
     setCategory(r.category || RECEIPT_CATEGORIES[0]);
     setDescription(r.description || '');
@@ -220,6 +248,70 @@ export default function ReceiptsTab({ db, onUpdateDb, activePeriodId, askConfirm
     setActiveSubView('form');
   };
 
+  const handlePaymentMethodChange = (nextMethod: 'cash' | 'pos' | 'bank_transfer' | 'cheque' | 'composite') => {
+    setPaymentMethod(nextMethod);
+    if (nextMethod === 'composite' && paymentLines.length === 0) {
+      setPaymentLines([
+        {
+          id: `ln-${Date.now()}-1`,
+          method: 'pos',
+          amount: amount > 0 ? amount : 0,
+          posTerminalId: posTerminals[0]?.id || undefined,
+          bankAccountId: posTerminals[0]?.bankAccountId || bankAccounts[0]?.id || undefined,
+        },
+        {
+          id: `ln-${Date.now()}-2`,
+          method: 'cash',
+          amount: 0,
+          cashDrawerId: cashDrawers[0]?.id || undefined,
+        },
+      ]);
+    }
+  };
+
+  const addCompositeLine = () => {
+    setPaymentLines(prev => [
+      ...prev,
+      {
+        id: `ln-${Date.now()}-${prev.length + 1}`,
+        method: 'cash',
+        amount: 0,
+        cashDrawerId: cashDrawers[0]?.id || undefined,
+      },
+    ]);
+  };
+
+  const updateCompositeLine = (lineId: string, patch: Partial<TreasuryReceiptPaymentLine>) => {
+    setPaymentLines(prev =>
+      prev.map(ln => {
+        if (ln.id !== lineId) return ln;
+        const merged = { ...ln, ...patch };
+        if (patch.method) {
+          if (patch.method === 'cash' && !merged.cashDrawerId) merged.cashDrawerId = cashDrawers[0]?.id;
+          if (patch.method === 'pos' && !merged.posTerminalId) {
+            merged.posTerminalId = posTerminals[0]?.id;
+            merged.bankAccountId = posTerminals[0]?.bankAccountId || bankAccounts[0]?.id;
+          }
+          if (patch.method === 'bank_transfer' && !merged.bankAccountId) merged.bankAccountId = bankAccounts[0]?.id;
+        }
+        if (patch.posTerminalId) {
+          const term = posTerminals.find(p => p.id === patch.posTerminalId);
+          if (term?.bankAccountId) merged.bankAccountId = term.bankAccountId;
+        }
+        return merged;
+      })
+    );
+  };
+
+  const removeCompositeLine = (lineId: string) => {
+    setPaymentLines(prev => prev.filter(ln => ln.id !== lineId));
+  };
+
+  const compositeTotalAmount = useMemo(
+    () => paymentLines.reduce((sum, ln) => sum + (Number(ln.amount) || 0), 0),
+    [paymentLines]
+  );
+
   const handleCustomerChange = (cId: string) => {
     setCounterpartyId(cId);
     const found = customers.find(c => c.id === cId);
@@ -231,8 +323,15 @@ export default function ReceiptsTab({ db, onUpdateDb, activePeriodId, askConfirm
 
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!counterpartyName.trim() || amount <= 0) {
-      alert('لطفاً نام طرف مقابل و مبلغ دریافتی معتبر را وارد نمایید.');
+    const isComp = paymentMethod === 'composite';
+    const validCompositeLines = isComp
+      ? paymentLines.filter(ln => (Number(ln.amount) || 0) > 0)
+      : [];
+    const effectiveAmount = isComp
+      ? validCompositeLines.reduce((sum, ln) => sum + Math.round(Number(ln.amount) || 0), 0)
+      : Math.round(Number(amount) || 0);
+
+    if (!counterpartyName.trim() || effectiveAmount <= 0) {
       return;
     }
 
@@ -253,7 +352,12 @@ export default function ReceiptsTab({ db, onUpdateDb, activePeriodId, askConfirm
       };
     }
 
+    const firstCashLine = validCompositeLines.find(l => l.method === 'cash');
+    const firstPosLine = validCompositeLines.find(l => l.method === 'pos');
+    const firstBankLine = validCompositeLines.find(l => l.method === 'bank_transfer' || l.method === 'pos');
+
     const receiptObj: TreasuryReceipt = {
+      ...(editingReceipt || {}),
       id: editingReceipt ? editingReceipt.id : nextSimpleId(currentList, getPrefixForCollection('treasuryReceipts')),
       periodId: activePeriodId,
       receiptNo: receiptNo.trim(),
@@ -262,18 +366,29 @@ export default function ReceiptsTab({ db, onUpdateDb, activePeriodId, askConfirm
       counterpartyType,
       counterpartyId: counterpartyId || undefined,
       counterpartyName: counterpartyName.trim(),
-      paymentMethod,
-      amount: Number(amount) || 0,
-      bankAccountId: (paymentMethod === 'bank_transfer' || paymentMethod === 'pos') ? bankAccountId : undefined,
-      posTerminalId: paymentMethod === 'pos' ? posTerminalId : undefined,
-      posTrackingNo: paymentMethod === 'pos' ? posTrackingNo.trim() : undefined,
-      cashDrawerId: paymentMethod === 'cash' ? cashDrawerId : undefined,
-      bankTransferRef: paymentMethod === 'bank_transfer' ? bankTransferRef.trim() : undefined,
+      paymentMethod: isComp ? derivePrimaryPaymentMethod(validCompositeLines) : paymentMethod,
+      paymentLines: isComp ? validCompositeLines : undefined,
+      amount: effectiveAmount,
+      bankAccountId: isComp
+        ? firstBankLine?.bankAccountId
+        : (paymentMethod === 'bank_transfer' || paymentMethod === 'pos') ? bankAccountId : undefined,
+      posTerminalId: isComp
+        ? firstPosLine?.posTerminalId
+        : paymentMethod === 'pos' ? posTerminalId : undefined,
+      posTrackingNo: isComp
+        ? firstPosLine?.posTrackingNo
+        : paymentMethod === 'pos' ? posTrackingNo.trim() : undefined,
+      cashDrawerId: isComp
+        ? firstCashLine?.cashDrawerId
+        : paymentMethod === 'cash' ? cashDrawerId : undefined,
+      bankTransferRef: isComp
+        ? firstBankLine?.bankTransferRef
+        : paymentMethod === 'bank_transfer' ? bankTransferRef.trim() : undefined,
       chequeDetails,
       category,
       description: description.trim(),
       cashierId: cashierId || undefined,
-      registeredBy: 'مدیر کل سامانه گاتان',
+      registeredBy: editingReceipt?.registeredBy || 'مدیر کل سامانه گاتان',
       status,
       createdAt: editingReceipt ? editingReceipt.createdAt : new Date().toLocaleDateString('fa-IR')
     };
@@ -308,17 +423,25 @@ export default function ReceiptsTab({ db, onUpdateDb, activePeriodId, askConfirm
   };
 
   const handleExportExcel = () => {
-    const rows = filteredReceipts.map(r => ({
-      'شماره سند': r.receiptNo,
-      'تاریخ': r.date,
-      'زمان': r.time || '',
-      'طرف مقابل': r.counterpartyName,
-      'روش دریافت': r.paymentMethod === 'pos' ? 'کارتخوان' : r.paymentMethod === 'bank_transfer' ? 'حواله بانکی' : r.paymentMethod === 'cash' ? 'نقدی' : 'چک',
-      'مبلغ (ریال)': r.amount,
-      'بابت / سرفصل': r.category || '',
-      'توضیحات': r.description || '',
-      'وضعیت': r.status === 'confirmed' ? 'تایید شده' : r.status === 'pending' ? 'در انتظار' : 'لغو شده',
-    }));
+    const rows = filteredReceipts.map(r => {
+      const br = getReceiptChannelBreakdown(r);
+      return {
+        'شماره سند': r.receiptNo,
+        'مبدأ': isSepidarTaggedRecord(r) ? 'سپیدار' : 'ERP',
+        'تاریخ': r.date,
+        'زمان': r.time || '',
+        'طرف مقابل': r.counterpartyName,
+        'روش دریافت': formatReceiptMethodLabelFa(r.paymentMethod),
+        'مبلغ کل (ریال)': r.amount,
+        'سهم نقدی (ریال)': br.cashRial,
+        'سهم کارتخوان (ریال)': br.posRial,
+        'سهم حواله بانکی (ریال)': br.bankTransferRial,
+        'سهم چک (ریال)': br.chequeRial,
+        'بابت / سرفصل': r.category || '',
+        'توضیحات': r.description || '',
+        'وضعیت': r.status === 'confirmed' ? 'تایید شده' : r.status === 'pending' ? 'در انتظار' : 'لغو شده',
+      };
+    });
     exportRowsToExcel(rows, 'اسناد دریافتی', 'گزارش_اسناد_دریافتی_خزانه');
   };
 
@@ -546,13 +669,14 @@ export default function ReceiptsTab({ db, onUpdateDb, activePeriodId, askConfirm
                 </label>
                 <select
                   value={paymentMethod}
-                  onChange={(e) => setPaymentMethod(e.target.value as any)}
+                  onChange={(e) => handlePaymentMethodChange(e.target.value as any)}
                   className="w-full bg-slate-950 border border-slate-800 rounded-xl p-3 text-emerald-400 font-bold focus:border-emerald-500 outline-none transition-colors"
                 >
                   <option value="pos">کارتخوان (POS)</option>
                   <option value="bank_transfer">حواله بانکی / پایا / ساتنا</option>
                   <option value="cash">نقدی به صندوق (Cash)</option>
                   <option value="cheque">چک صیادی بنفش</option>
+                  <option value="composite">ترکیبی چندکاناله (نقد + چند کارتخوان + حواله — مشابه سپیدار)</option>
                 </select>
               </div>
 
@@ -563,17 +687,20 @@ export default function ReceiptsTab({ db, onUpdateDb, activePeriodId, askConfirm
                     <Banknote className="w-3.5 h-3.5 text-emerald-400" />
                     مبلغ دریافتی (ریال) <span className="text-rose-400">*</span>
                   </span>
-                  {amount > 0 && (
+                  {(paymentMethod === 'composite' ? compositeTotalAmount : amount) > 0 && (
                     <span className="text-[10px] text-amber-400 font-normal truncate max-w-[200px]">
-                      {numberToWordsPersian(amount)} ریال
+                      {numberToWordsPersian(paymentMethod === 'composite' ? compositeTotalAmount : amount)} ریال
                     </span>
                   )}
                 </label>
                 <input
                   type="text"
-                  value={formatWithCommas(amount)}
-                  onChange={(e) => setAmount(parseNumber(e.target.value))}
-                  className="w-full bg-slate-950 border border-slate-800 rounded-xl p-3 text-emerald-400 font-black text-sm text-left focus:border-emerald-500 outline-none transition-colors font-mono"
+                  value={formatWithCommas(paymentMethod === 'composite' ? compositeTotalAmount : amount)}
+                  onChange={(e) => {
+                    if (paymentMethod !== 'composite') setAmount(parseNumber(e.target.value));
+                  }}
+                  readOnly={paymentMethod === 'composite'}
+                  className={`w-full bg-slate-950 border border-slate-800 rounded-xl p-3 text-emerald-400 font-black text-sm text-left focus:border-emerald-500 outline-none transition-colors font-mono ${paymentMethod === 'composite' ? 'opacity-80 cursor-not-allowed' : ''}`}
                   required
                 />
               </div>
@@ -686,6 +813,139 @@ export default function ReceiptsTab({ db, onUpdateDb, activePeriodId, askConfirm
                       <option key={d.id} value={d.id}>{d.name} ({d.code})</option>
                     ))}
                   </select>
+                </div>
+              )}
+
+              {paymentMethod === 'composite' && (
+                <div className="md:col-span-3 bg-slate-950/90 border border-cyan-500/30 rounded-2xl p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-3">
+                    <div className="flex items-center gap-2">
+                      <Layers className="w-4 h-4 text-cyan-400" />
+                      <div>
+                        <div className="text-xs font-black text-white">اقلام تفکیکی دریافت ترکیبی (مشابه ساختار سپیدار)</div>
+                        <div className="text-[11px] text-slate-400">
+                          می‌توانید چند روش دریافت (نقد، یک یا چند کارتخوان و حواله بانکی) را در یک سند واحد ثبت کنید؛ در سند حسابداری نیز به تفکیک هر کانال بدهکار می‌شود.
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={addCompositeLine}
+                      className="px-3 py-1.5 rounded-xl bg-cyan-600/20 border border-cyan-500/40 text-cyan-300 hover:bg-cyan-600/30 text-xs font-bold flex items-center gap-1 cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      افزودن ردیف کانال
+                    </button>
+                  </div>
+
+                  <div className="space-y-2.5">
+                    {paymentLines.map((ln, idx) => (
+                      <div key={ln.id} className="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-end bg-slate-900/80 border border-slate-800 rounded-xl p-3">
+                        <div className="md:col-span-2">
+                          <label className="block text-[10px] text-slate-400 mb-1">ردیف {toPersianDigits(idx + 1)} — روش</label>
+                          <select
+                            value={ln.method}
+                            onChange={(e) => updateCompositeLine(ln.id, { method: e.target.value as any })}
+                            className="w-full bg-slate-950 border border-slate-700 rounded-lg p-2 text-white text-xs"
+                          >
+                            <option value="pos">کارتخوان (POS)</option>
+                            <option value="cash">نقدی (صندوق)</option>
+                            <option value="bank_transfer">حواله بانکی</option>
+                            <option value="cheque">چک صیادی</option>
+                          </select>
+                        </div>
+
+                        <div className="md:col-span-3">
+                          <label className="block text-[10px] text-slate-400 mb-1">مبلغ ردیف (ریال)</label>
+                          <input
+                            type="text"
+                            value={formatWithCommas(ln.amount)}
+                            onChange={(e) => updateCompositeLine(ln.id, { amount: parseNumber(e.target.value) })}
+                            className="w-full bg-slate-950 border border-slate-700 rounded-lg p-2 text-emerald-300 font-mono font-bold text-left text-xs"
+                          />
+                        </div>
+
+                        <div className="md:col-span-4">
+                          <label className="block text-[10px] text-slate-400 mb-1">
+                            {ln.method === 'cash' ? 'صندوق مقصد' : ln.method === 'pos' ? 'دستگاه کارتخوان' : ln.method === 'bank_transfer' ? 'حساب بانکی مقصد' : 'شرح چک'}
+                          </label>
+                          {ln.method === 'cash' && (
+                            <select
+                              value={ln.cashDrawerId || ''}
+                              onChange={(e) => updateCompositeLine(ln.id, { cashDrawerId: e.target.value })}
+                              className="w-full bg-slate-950 border border-slate-700 rounded-lg p-2 text-white text-xs"
+                            >
+                              <option value="">-- انتخاب صندوق --</option>
+                              {cashDrawers.map(d => (
+                                <option key={d.id} value={d.id}>{d.name} ({d.code})</option>
+                              ))}
+                            </select>
+                          )}
+                          {ln.method === 'pos' && (
+                            <select
+                              value={ln.posTerminalId || ''}
+                              onChange={(e) => updateCompositeLine(ln.id, { posTerminalId: e.target.value })}
+                              className="w-full bg-slate-950 border border-slate-700 rounded-lg p-2 text-white text-xs"
+                            >
+                              <option value="">-- انتخاب کارتخوان --</option>
+                              {posTerminals.map(p => (
+                                <option key={p.id} value={p.id}>{p.pspName} - {p.terminalId}</option>
+                              ))}
+                            </select>
+                          )}
+                          {ln.method === 'bank_transfer' && (
+                            <select
+                              value={ln.bankAccountId || ''}
+                              onChange={(e) => updateCompositeLine(ln.id, { bankAccountId: e.target.value })}
+                              className="w-full bg-slate-950 border border-slate-700 rounded-lg p-2 text-white text-xs"
+                            >
+                              <option value="">-- انتخاب حساب بانکی --</option>
+                              {bankAccounts.map(b => (
+                                <option key={b.id} value={b.id}>{b.bankName} - {b.accountNo}</option>
+                              ))}
+                            </select>
+                          )}
+                          {ln.method === 'cheque' && (
+                            <input
+                              type="text"
+                              placeholder="شماره صیاد / توضیحات چک"
+                              value={ln.description || ''}
+                              onChange={(e) => updateCompositeLine(ln.id, { description: e.target.value })}
+                              className="w-full bg-slate-950 border border-slate-700 rounded-lg p-2 text-white text-xs"
+                            />
+                          )}
+                        </div>
+
+                        <div className="md:col-span-2">
+                          <label className="block text-[10px] text-slate-400 mb-1">کد پیگیری</label>
+                          <input
+                            type="text"
+                            placeholder="RRN / رهگیری"
+                            value={ln.method === 'pos' ? (ln.posTrackingNo || '') : (ln.bankTransferRef || '')}
+                            onChange={(e) =>
+                              updateCompositeLine(
+                                ln.id,
+                                ln.method === 'pos' ? { posTrackingNo: e.target.value } : { bankTransferRef: e.target.value }
+                              )
+                            }
+                            className="w-full bg-slate-950 border border-slate-700 rounded-lg p-2 text-white font-mono text-xs"
+                          />
+                        </div>
+
+                        <div className="md:col-span-1 flex justify-end">
+                          <button
+                            type="button"
+                            disabled={paymentLines.length <= 1}
+                            onClick={() => removeCompositeLine(ln.id)}
+                            className="p-2 rounded-lg bg-slate-800 hover:bg-rose-500/20 text-slate-400 hover:text-rose-400 disabled:opacity-40 cursor-pointer"
+                            title="حذف ردیف"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               )}
 
@@ -951,6 +1211,7 @@ export default function ReceiptsTab({ db, onUpdateDb, activePeriodId, askConfirm
                 <option value="bank_transfer">حواله بانکی</option>
                 <option value="cash">نقدی</option>
                 <option value="cheque">چک صیادی</option>
+                <option value="composite">ترکیبی چندکاناله</option>
               </select>
             </div>
             <div>
@@ -1005,11 +1266,21 @@ export default function ReceiptsTab({ db, onUpdateDb, activePeriodId, askConfirm
                   </tr>
                 ) : (
                   filteredReceipts.map((r, index) => {
+                    const comp = isCompositeReceipt(r);
+                    const lines = getReceiptPaymentLines(r);
+                    const fromSepidar = isSepidarTaggedRecord(r);
                     return (
                       <tr key={r.id} className="hover:bg-slate-900/50 transition-colors">
                         <td className="p-3.5 text-slate-500 font-mono">{toPersianDigits(index + 1)}</td>
                         <td className="p-3.5">
-                          <div className="font-mono font-bold text-emerald-400">{r.receiptNo}</div>
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="font-mono font-bold text-emerald-400">{r.receiptNo}</span>
+                            {fromSepidar && (
+                              <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 border border-cyan-500/35 text-cyan-300 text-[10px] font-bold">
+                                سپیدار
+                              </span>
+                            )}
+                          </div>
                           <span className="font-mono text-[10px] text-slate-400 block mt-0.5">
                             {toPersianDigits(r.date)} {r.time ? `- ${toPersianDigits(r.time)}` : ''}
                           </span>
@@ -1020,41 +1291,62 @@ export default function ReceiptsTab({ db, onUpdateDb, activePeriodId, askConfirm
                             {r.counterpartyName}
                           </div>
                           <span className="text-[10px] text-slate-500 block">
-                            {r.counterpartyType === 'customer' ? 'مشتری' : r.counterpartyType === 'personnel' ? 'پرسنل' : 'متفرقه'}
+                            {r.counterpartyType === 'customer' ? 'مشتری' : r.counterpartyType === 'supplier' ? 'تأمین‌کننده' : r.counterpartyType === 'personnel' ? 'پرسنل' : 'متفرقه'}
                           </span>
                         </td>
                         <td className="p-3.5">
-                          <div className="flex items-center gap-1.5 font-bold text-slate-200">
-                            {r.paymentMethod === 'pos' && <CreditCard className="w-3.5 h-3.5 text-cyan-400" />}
-                            {r.paymentMethod === 'bank_transfer' && <Landmark className="w-3.5 h-3.5 text-purple-400" />}
-                            {r.paymentMethod === 'cash' && <Vault className="w-3.5 h-3.5 text-amber-400" />}
-                            {r.paymentMethod === 'cheque' && <FileText className="w-3.5 h-3.5 text-emerald-400" />}
-                            {r.paymentMethod === 'pos' ? 'کارتخوان' : r.paymentMethod === 'bank_transfer' ? 'حواله بانکی' : r.paymentMethod === 'cash' ? 'نقدی' : 'چک صیادی دریافتی'}
-                          </div>
-                          {r.paymentMethod === 'pos' && (
-                            <span className="font-mono text-[10px] text-slate-400 block mt-0.5">
-                              {r.posTrackingNo ? `پیگیری: ${r.posTrackingNo}` : 'پوز فروشگاه'}
-                            </span>
-                          )}
-                          {r.paymentMethod === 'bank_transfer' && (
-                            <span className="font-mono text-[10px] text-slate-400 block mt-0.5">
-                              {r.bankTransferRef ? `رهگیری: ${r.bankTransferRef}` : 'حساب بانکی'}
-                            </span>
-                          )}
-                          {r.paymentMethod === 'cash' && (
-                            <span className="text-[10px] text-slate-400 block mt-0.5">
-                              صندوق نقدی
-                            </span>
-                          )}
-                          {r.paymentMethod === 'cheque' && r.chequeDetails && (
-                            <div className="mt-0.5 space-y-0.5 font-mono text-[10px]">
-                              <div className="text-emerald-400 flex items-center gap-1">
-                                <span>صیاد: {toPersianDigits(r.chequeDetails.sayadNo)}</span>
+                          {comp ? (
+                            <div className="space-y-1">
+                              <div className="flex items-center gap-1.5 font-bold text-cyan-300">
+                                <Layers className="w-3.5 h-3.5 text-cyan-400" />
+                                <span>ترکیبی ({toPersianDigits(lines.length)} قلم)</span>
                               </div>
-                              <div className="text-slate-400">
-                                {r.chequeDetails.bankName} - سررسید: {toPersianDigits(r.chequeDetails.dueDate)}
+                              <div className="flex flex-wrap gap-1">
+                                {lines.map((ln) => (
+                                  <span
+                                    key={ln.id}
+                                    className="px-1.5 py-0.5 rounded bg-slate-800/90 border border-slate-700 text-[10px] text-slate-200 font-mono"
+                                  >
+                                    {formatReceiptMethodLabelFa(ln.method).split(' ')[0]}: {toPersianDigits(formatWithCommas(ln.amount))}
+                                  </span>
+                                ))}
                               </div>
                             </div>
+                          ) : (
+                            <>
+                              <div className="flex items-center gap-1.5 font-bold text-slate-200">
+                                {r.paymentMethod === 'pos' && <CreditCard className="w-3.5 h-3.5 text-cyan-400" />}
+                                {r.paymentMethod === 'bank_transfer' && <Landmark className="w-3.5 h-3.5 text-purple-400" />}
+                                {r.paymentMethod === 'cash' && <Vault className="w-3.5 h-3.5 text-amber-400" />}
+                                {r.paymentMethod === 'cheque' && <FileText className="w-3.5 h-3.5 text-emerald-400" />}
+                                {formatReceiptMethodLabelFa(r.paymentMethod)}
+                              </div>
+                              {r.paymentMethod === 'pos' && (
+                                <span className="font-mono text-[10px] text-slate-400 block mt-0.5">
+                                  {r.posTrackingNo ? `پیگیری: ${r.posTrackingNo}` : 'پوز فروشگاه'}
+                                </span>
+                              )}
+                              {r.paymentMethod === 'bank_transfer' && (
+                                <span className="font-mono text-[10px] text-slate-400 block mt-0.5">
+                                  {r.bankTransferRef ? `رهگیری: ${r.bankTransferRef}` : 'حساب بانکی'}
+                                </span>
+                              )}
+                              {r.paymentMethod === 'cash' && (
+                                <span className="text-[10px] text-slate-400 block mt-0.5">
+                                  صندوق نقدی
+                                </span>
+                              )}
+                              {r.paymentMethod === 'cheque' && r.chequeDetails && (
+                                <div className="mt-0.5 space-y-0.5 font-mono text-[10px]">
+                                  <div className="text-emerald-400 flex items-center gap-1">
+                                    <span>صیاد: {toPersianDigits(r.chequeDetails.sayadNo)}</span>
+                                  </div>
+                                  <div className="text-slate-400">
+                                    {r.chequeDetails.bankName} - سررسید: {toPersianDigits(r.chequeDetails.dueDate)}
+                                  </div>
+                                </div>
+                              )}
+                            </>
                           )}
                         </td>
                         <td className="p-3.5 max-w-[200px]">

@@ -13,6 +13,8 @@ import type {
   SepidarAgentStockMapping,
   SepidarAgentSummary,
   SepidarAuditLogItem,
+  SepidarAutoSyncConfig,
+  SepidarAutoSyncRunResult,
   SepidarBackfillRequest,
   SepidarBatchCreateProductsResponse,
   SepidarCashBoxSettingRecord,
@@ -854,5 +856,29 @@ export async function fetchSepidarPriceHistoryApi(
   });
 }
 
+export async function getSepidarAutoSyncConfigApi(
+  branchId?: string
+): Promise<{ ok: true; config: SepidarAutoSyncConfig }> {
+  return sepidarFetch('/api/sepidar/auto-sync/config', { branchId });
+}
 
+export async function saveSepidarAutoSyncConfigApi(
+  patch: Partial<SepidarAutoSyncConfig>,
+  branchId?: string
+): Promise<{ ok: true; config: SepidarAutoSyncConfig }> {
+  return sepidarFetch('/api/sepidar/auto-sync/config', {
+    method: 'PUT',
+    body: patch,
+    branchId,
+  });
+}
 
+export async function runSepidarAutoSyncApi(
+  branchId?: string
+): Promise<{ ok: true; result: SepidarAutoSyncRunResult }> {
+  return sepidarFetch('/api/sepidar/auto-sync/run', {
+    method: 'POST',
+    body: {},
+    branchId,
+  });
+}

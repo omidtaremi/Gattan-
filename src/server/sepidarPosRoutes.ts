@@ -43,6 +43,7 @@ import {
   createSepidarAgent,
   deleteSepidarAgent,
   getSepidarAccountReview,
+  getSepidarAutoSyncConfig,
   getSepidarCustomerStatement,
   getSepidarDailyDashboard,
   getSepidarMonthlyReconciliation,
@@ -67,6 +68,8 @@ import {
   remapSepidarMergedProductLinks,
   resolveSepidarError,
   rotateSepidarAgentKey,
+  runSepidarAutoSyncForBranch,
+  saveSepidarAutoSyncConfig,
   saveSepidarCashBoxSetting,
   saveSepidarDailyCashEntry,
   saveSepidarDailyReconciliation,
@@ -74,6 +77,7 @@ import {
   setSepidarDailyReconciliationLock,
   updateSepidarAgentAdmin,
   upsertSepidarStatusMapping,
+  writeSepidarAuditLog,
   writeSepidarErrorLog,
 } from './sepidarPosRepo.ts';
 import {
@@ -1871,6 +1875,123 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
         res.json({ ok: true, history });
       } catch (err: any) {
         res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت تاریخچه تغییرات قیمت محصولات' });
+      }
+    }
+  );
+
+  // Automatic Formula-Safe Sepidar -> Operational ERP Synchronization Config & Trigger
+  app.get(
+    '/api/sepidar/auto-sync/config',
+    requirePostgresForSepidar,
+    requireAuth,
+    requireBranchAccess,
+    requireSepidarUiPermission('connection'),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = req.branchId || extractBranchId(req) || DEFAULT_BRANCH_ID;
+        const config = await getSepidarAutoSyncConfig(branchId);
+        res.json({ ok: true, config });
+      } catch (err: any) {
+        res.status(500).json({ ok: false, error: err?.message || 'خطا در دریافت تنظیمات همگام‌سازی خودکار سپیدار' });
+      }
+    }
+  );
+
+  app.put(
+    '/api/sepidar/auto-sync/config',
+    requirePostgresForSepidar,
+    requireAuth,
+    requireAdmin,
+    requireBranchAccess,
+    requireSepidarUiPermission('connection'),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = req.branchId || extractBranchId(req) || DEFAULT_BRANCH_ID;
+        const body = req.body && typeof req.body === 'object' ? req.body : {};
+        const patch: Record<string, unknown> = {};
+        const boolFields = [
+          'enabled',
+          'syncProducts',
+          'updateExistingProductPrices',
+          'updateExistingProductTitles',
+          'syncCustomers',
+          'onlyActiveOrNonZeroBalanceCustomers',
+          'syncTreasuryMasters',
+          'syncSaleInvoices',
+          'syncReceipts',
+          'syncPayments',
+          'syncPurchaseInvoices',
+          'syncOffsettings',
+          'skipMonthsWithExistingNonSepidarSales',
+        ];
+        for (const f of boolFields) {
+          if (typeof body[f] === 'boolean') {
+            patch[f] = body[f];
+          }
+        }
+        if (body.autoSyncStartDate === null || body.autoSyncStartDate === '') {
+          patch.autoSyncStartDate = null;
+        } else if (typeof body.autoSyncStartDate === 'string') {
+          patch.autoSyncStartDate = body.autoSyncStartDate.trim().slice(0, 32);
+        }
+
+        const config = await saveSepidarAutoSyncConfig({
+          branchId,
+          patch,
+          actor: req.authUser!,
+        });
+        await writeSepidarAuditLog({
+          branchId,
+          actorUserId: req.authUser?.id,
+          actorUsername: req.authUser?.username || 'admin',
+          action: 'update_auto_sync_config',
+          entityType: 'auto_sync',
+          targetId: branchId,
+          details: { ...config },
+          ipAddress: getClientIp(req),
+        });
+        res.json({ ok: true, config });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در ذخیره تنظیمات همگام‌سازی خودکار سپیدار' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/sepidar/auto-sync/run',
+    requirePostgresForSepidar,
+    requireAuth,
+    requireAdmin,
+    requireBranchAccess,
+    requireSepidarUiPermission('connection'),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = req.branchId || extractBranchId(req) || DEFAULT_BRANCH_ID;
+        const result = await runSepidarAutoSyncForBranch({
+          branchId,
+          actor: req.authUser!,
+          mode: 'manual_full',
+          ipAddress: getClientIp(req),
+        });
+        await writeSepidarAuditLog({
+          branchId,
+          actorUserId: req.authUser?.id,
+          actorUsername: req.authUser?.username || 'admin',
+          action: 'run_auto_sync_manual',
+          entityType: 'auto_sync',
+          targetId: branchId,
+          details: {
+            activePeriodId: result.activePeriodId,
+            skippedInactivePartiesCount: result.skippedInactivePartiesCount,
+            skippedExcelOverlapMonths: result.skippedExcelOverlapMonths,
+            touchedCollections: result.touchedCollections,
+            stats: result.stats,
+          },
+          ipAddress: getClientIp(req),
+        });
+        res.json({ ok: true, result });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در اجرای همگام‌سازی خودکار سپیدار' });
       }
     }
   );

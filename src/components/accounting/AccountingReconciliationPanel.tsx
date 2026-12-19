@@ -26,6 +26,7 @@ import {
 import type { AppDatabase } from '../../types';
 import { roundRial } from '../../shared/accounting';
 import { computeRealPayrollAccrualSummary, type ReconciliationReviewStatus } from '../../shared/erpOperations';
+import { getReceiptChannelBreakdown } from '../../shared/treasuryReceipt';
 import { fetchReconciliationDashboard } from '../../services/accountingService';
 import {
   fetchComprehensiveReconciliation,
@@ -82,11 +83,12 @@ export const AccountingReconciliationPanel: React.FC<Props> = ({
     const receipts = (db.treasuryReceipts || []).filter((r) => r.periodId === activePeriodId && r.status === 'confirmed');
     const payments = (db.treasuryPayments || []).filter((p) => p.periodId === activePeriodId && p.status === 'confirmed');
 
-    const cashIn = receipts.filter((r) => r.paymentMethod === 'cash').reduce((s, r) => s + roundRial(r.amount), 0);
+    const cashIn = receipts.reduce((s, r) => s + roundRial(getReceiptChannelBreakdown(r).cashRial), 0);
     const cashOut = payments.filter((p) => p.paymentMethod === 'cash').reduce((s, p) => s + roundRial(p.amount), 0);
-    const bankIn = receipts
-      .filter((r) => r.paymentMethod === 'bank_transfer' || r.paymentMethod === 'pos')
-      .reduce((s, r) => s + roundRial(r.amount), 0);
+    const bankIn = receipts.reduce((s, r) => {
+      const br = getReceiptChannelBreakdown(r);
+      return s + roundRial(br.bankTransferRial + br.posRial);
+    }, 0);
     const bankOut = payments
       .filter((p) => p.paymentMethod === 'bank_transfer' || p.paymentMethod === 'pos')
       .reduce((s, p) => s + roundRial(p.amount), 0);

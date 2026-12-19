@@ -17,6 +17,7 @@ import {
 } from '../../utils/persianUtils';
 import TreasuryDateFilterBar, { DateFilterMode } from './TreasuryDateFilterBar';
 import { nextSimpleId, getPrefixForCollection } from '../../utils/simpleId';
+import { getReceiptPaymentLines } from '../../shared/treasuryReceipt';
 import {
   KpiStrip,
   UnifiedToolbar,
@@ -82,33 +83,34 @@ export default function CashierShiftCloseoutTab({ db, onUpdateDb, activePeriodId
   const systemCalculations = useMemo(() => {
     const targetDate = normalizeJalaliDate(date);
     
-    // Matched cash receipts for this date & cashier/drawer
+    // Matched receipts for this date & cashier/drawer (supports both single and multi-line composite receipts)
     const matchedReceipts = treasuryReceipts.filter(r => {
       if (normalizeJalaliDate(r.date) !== targetDate) return false;
       if (r.status === 'cancelled') return false;
       if (cashierId && r.cashierId && r.cashierId !== cashierId) return false;
-      if (cashDrawerId && r.cashDrawerId && r.cashDrawerId !== cashDrawerId) return false;
       return true;
     });
 
-    const cashReceipts = matchedReceipts.filter(r => r.paymentMethod === 'cash');
-    
     let calculatedCashSales = 0;
     let calculatedOtherReceipts = 0;
+    let calculatedPosAmount = 0;
+    let calculatedPosCount = 0;
 
-    cashReceipts.forEach(r => {
+    matchedReceipts.forEach(r => {
       const isSales = r.category === 'فروش نقدی روزانه' || r.category === 'تسویه فاکتور فروش' || !r.category;
-      if (isSales) {
-        calculatedCashSales += (r.amount || 0);
-      } else {
-        calculatedOtherReceipts += (r.amount || 0);
-      }
+      const lines = getReceiptPaymentLines(r);
+      lines.forEach(ln => {
+        if (ln.method === 'cash') {
+          const lineDrawer = ln.cashDrawerId || r.cashDrawerId;
+          if (cashDrawerId && lineDrawer && lineDrawer !== cashDrawerId) return;
+          if (isSales) calculatedCashSales += (ln.amount || 0);
+          else calculatedOtherReceipts += (ln.amount || 0);
+        } else if (ln.method === 'pos') {
+          calculatedPosAmount += (ln.amount || 0);
+          calculatedPosCount += 1;
+        }
+      });
     });
-
-    // POS Receipts
-    const posReceipts = matchedReceipts.filter(r => r.paymentMethod === 'pos');
-    const calculatedPosAmount = posReceipts.reduce((sum, r) => sum + (r.amount || 0), 0);
-    const calculatedPosCount = posReceipts.length;
 
     // Matched cash payments
     const matchedPayments = treasuryPayments.filter(p => {
@@ -230,21 +232,22 @@ export default function CashierShiftCloseoutTab({ db, onUpdateDb, activePeriodId
     const mReceipts = treasuryReceipts.filter(r => normalizeJalaliDate(r.date) === targetDate && r.status !== 'cancelled');
     const mPayments = treasuryPayments.filter(p => normalizeJalaliDate(p.date) === targetDate && p.status !== 'cancelled' && p.paymentMethod === 'cash');
     
-    const cashRecs = mReceipts.filter(r => r.paymentMethod === 'cash');
     let cSales = 0;
     let cOther = 0;
-    cashRecs.forEach(r => {
+    let posAmt = 0;
+    let posCnt = 0;
+    mReceipts.forEach(r => {
       const isSales = r.category === 'فروش نقدی روزانه' || r.category === 'تسویه فاکتور فروش' || !r.category;
-      if (isSales) {
-        cSales += (r.amount || 0);
-      } else {
-        cOther += (r.amount || 0);
-      }
+      getReceiptPaymentLines(r).forEach(ln => {
+        if (ln.method === 'cash') {
+          if (isSales) cSales += (ln.amount || 0);
+          else cOther += (ln.amount || 0);
+        } else if (ln.method === 'pos') {
+          posAmt += (ln.amount || 0);
+          posCnt += 1;
+        }
+      });
     });
-
-    const posRecs = mReceipts.filter(r => r.paymentMethod === 'pos');
-    const posAmt = posRecs.reduce((sum, r) => sum + (r.amount || 0), 0);
-    const posCnt = posRecs.length;
     const payAmt = mPayments.reduce((sum, p) => sum + (p.amount || 0), 0);
 
     setTotalCashSales(cSales);

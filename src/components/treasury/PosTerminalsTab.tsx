@@ -15,6 +15,7 @@ import {
   toPersianDigits, formatWithCommas, printElement, matchPersianString 
 } from '../../utils/persianUtils';
 import { nextSimpleId, createSimpleIdGenerator, getPrefixForCollection } from '../../utils/simpleId';
+import { getReceiptPosTerminalStats, isSepidarTaggedRecord } from '../../shared/treasuryReceipt';
 import {
   KpiStrip,
   UnifiedToolbar,
@@ -120,10 +121,9 @@ export default function PosTerminalsTab({ db, onUpdateDb, activePeriodId, askCon
       let count = 0;
       let total = 0;
       periodReceipts.forEach(r => {
-        if (r.posTerminalId === t.id && r.status === 'confirmed' && r.paymentMethod === 'pos') {
-          count++;
-          total += (r.amount || 0);
-        }
+        const res = getReceiptPosTerminalStats(r, t.id);
+        count += res.count;
+        total += res.total;
       });
       map[t.id] = { count, total };
     });
@@ -752,7 +752,14 @@ export default function PosTerminalsTab({ db, onUpdateDb, activePeriodId, askCon
                       <tr key={t.id} className="hover:bg-slate-900/50 transition-colors">
                         <td className="p-3.5 text-slate-500 font-mono">{toPersianDigits(index + 1)}</td>
                         <td className="p-3.5">
-                          <div className="font-mono font-bold text-cyan-300 text-sm">{toPersianDigits(t.terminalId)}</div>
+                          <div className="font-mono font-bold text-cyan-300 text-sm flex items-center gap-1.5 flex-wrap">
+                            <span>{toPersianDigits(t.terminalId)}</span>
+                            {isSepidarTaggedRecord(t) && (
+                              <span className="inline-flex items-center px-1.5 py-0.5 rounded font-sans text-[10px] font-bold bg-cyan-500/15 border border-cyan-500/35 text-cyan-300">
+                                سپیدار
+                              </span>
+                            )}
+                          </div>
                           <span className="font-mono text-[10px] text-slate-500 block">
                             پذیرنده: {toPersianDigits(t.merchantId || '-')}
                           </span>

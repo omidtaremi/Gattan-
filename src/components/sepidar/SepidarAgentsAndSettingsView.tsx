@@ -54,6 +54,7 @@ import {
   type SepidarEntityCountStats,
 } from '../../services/sepidarPosService';
 import { ErpButton, StatusText, UnifiedModal } from '../ui/UnifiedErpUi';
+import { SepidarAutoSyncSettingsCard } from './SepidarAutoSyncSettingsCard';
 
 type UnifiedSyncMode = 'incremental' | 'resync_range' | 'backfill' | 'purge_resync';
 
@@ -66,6 +67,7 @@ interface Props {
   countsByEntity?: Record<string, SepidarEntityCountStats>;
   serverAgentRelease?: SepidarAgentReleaseInfo | null;
   onChanged: () => Promise<void>;
+  onRefreshErp?: () => Promise<void>;
   onNotify: (msg: string, tone?: 'success' | 'error') => void;
 }
 
@@ -93,6 +95,7 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
   countsByEntity = {},
   serverAgentRelease,
   onChanged,
+  onRefreshErp,
   onNotify,
 }) => {
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -620,6 +623,19 @@ export const SepidarAgentsAndSettingsView: React.FC<Props> = ({
           )}
         </div>
       </div>
+
+      {/* Automatic Formula-Safe Sepidar -> ERP Synchronization Settings */}
+      <SepidarAutoSyncSettingsCard
+        branchId={branchId}
+        isAdmin={isAdmin}
+        onSyncCompleted={async () => {
+          await onChanged();
+          if (onRefreshErp) {
+            await onRefreshErp();
+          }
+        }}
+        onNotify={onNotify}
+      />
 
       {/* Agents List */}
       {agents.length === 0 ? (

@@ -10,6 +10,7 @@ import {
   toPersianDigits, formatWithCommas, parseNumber, printElement, getTodayJalali, normalizePersianString, getFiscalYearFromPeriod, getDefaultYearMonthFromPeriod 
 } from '../utils/persianUtils';
 import { createSimpleIdGenerator, getPrefixForCollection } from '../utils/simpleId';
+import { isSepidarTaggedRecord } from '../shared/treasuryReceipt';
 import { 
   FileSpreadsheet, Upload, AlertCircle, AlertTriangle, Info, BarChart3, PieChart, 
   Clock, Calendar, Sparkles, TrendingUp, HelpCircle, Check, 
@@ -3496,7 +3497,14 @@ export default function SalesAnalysisDashboard({
                                     className="bg-slate-950 border border-slate-800 text-slate-100 text-[11px] px-2 py-1 rounded w-24"
                                   />
                                 ) : (
-                                  <span className="text-indigo-400 font-sans">{toPersianDigits(tx.invoiceNumber || 'ـ')}</span>
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <span className="text-indigo-400 font-sans">{toPersianDigits(tx.invoiceNumber || 'ـ')}</span>
+                                    {isSepidarTaggedRecord(tx) && (
+                                      <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold bg-cyan-500/15 border border-cyan-500/35 text-cyan-300">
+                                        سپیدار
+                                      </span>
+                                    )}
+                                  </div>
                                 )}
                               </td>
 

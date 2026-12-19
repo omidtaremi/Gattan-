@@ -14,6 +14,7 @@ import {
   toPersianDigits, formatWithCommas, parseNumber, printElement, matchPersianString 
 } from '../../utils/persianUtils';
 import { nextSimpleId, createSimpleIdGenerator, getPrefixForCollection } from '../../utils/simpleId';
+import { getReceiptBankAccountInflow, isSepidarTaggedRecord } from '../../shared/treasuryReceipt';
 import {
   KpiStrip,
   UnifiedToolbar,
@@ -81,9 +82,7 @@ export default function BankAccountsTab({ db, onUpdateDb, activePeriodId, askCon
     accounts.forEach(acc => {
       let balance = acc.initialBalance || 0;
       periodReceipts.forEach(r => {
-        if (r.bankAccountId === acc.id && r.status === 'confirmed') {
-          balance += (r.amount || 0);
-        }
+        balance += getReceiptBankAccountInflow(r, acc.id);
       });
       periodPayments.forEach(p => {
         if (p.bankAccountId === acc.id && p.status === 'confirmed') {
@@ -625,9 +624,14 @@ export default function BankAccountsTab({ db, onUpdateDb, activePeriodId, askCon
                       <tr key={acc.id} className="hover:bg-slate-900/50 transition-colors">
                         <td className="p-3.5 text-slate-500 font-mono">{toPersianDigits(index + 1)}</td>
                         <td className="p-3.5">
-                          <div className="font-bold text-white flex items-center gap-1.5">
+                          <div className="font-bold text-white flex items-center gap-1.5 flex-wrap">
                             <Building2 className="w-3.5 h-3.5 text-rose-400" />
-                            {acc.bankName}
+                            <span>{acc.bankName}</span>
+                            {isSepidarTaggedRecord(acc) && (
+                              <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold bg-cyan-500/15 border border-cyan-500/35 text-cyan-300">
+                                سپیدار
+                              </span>
+                            )}
                           </div>
                           <div className="text-[11px] text-slate-400 mt-0.5">
                             {acc.branchName || 'مرکزی'} {acc.branchCode ? `(کد: ${toPersianDigits(acc.branchCode)})` : ''}

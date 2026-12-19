@@ -130,13 +130,23 @@ export interface PurchaseInvoiceItem {
   packageCount: number;
 }
 
-export interface PurchaseInvoice {
+export interface SepidarSourceMeta {
+  sourceSystem?: 'sepidar' | string; // مبدأ همگام‌سازی (مثلاً 'sepidar')
+  sourceLabel?: string; // برچسب نمایشی مبدأ (مثلاً 'سپیدار')
+  sepidarSourceId?: string; // شناسه رکورد در پایگاه‌داده سپیدار
+  sepidarSourceCode?: string; // کد اصلی رکورد در سپیدار (حفظ‌شده با صفر ابتدایی بدون تغییر کد ERP)
+}
+
+export interface PurchaseInvoice extends SepidarSourceMeta {
   id: string;
   periodId: string;
   supplierId: string;
   date: string; // Jalali DATE, e.g. "1405/01/15"
   items: PurchaseInvoiceItem[];
   invoiceNumber: string;
+  supplierName?: string;
+  totalAmount?: number;
+  notes?: string;
 }
 
 export interface StockCountAudit {
@@ -187,7 +197,7 @@ export interface SupplierBankAccount {
   cardNo: string;
 }
 
-export interface Supplier {
+export interface Supplier extends SepidarSourceMeta {
   id: string;
   periodId: string;
   code?: string;
@@ -236,7 +246,7 @@ export interface CustomerAddress {
   isDefault?: boolean;
 }
 
-export interface Customer {
+export interface Customer extends SepidarSourceMeta {
   id: string;
   periodId: string;
   code: string; // کد مشتری مثلا C-101
@@ -322,7 +332,7 @@ export interface ProductConsumerPriceBatch {
   notes?: string;
 }
 
-export interface Product {
+export interface Product extends SepidarSourceMeta {
   id: string;
   periodId: string;
   code: string;
@@ -361,7 +371,7 @@ export interface SalesPeriod {
   endDate: string;
 }
 
-export interface ProductSale {
+export interface ProductSale extends SepidarSourceMeta {
   id: string;
   salesPeriodId: string;
   periodId: string;
@@ -732,7 +742,7 @@ export interface PeriodOverhead {
   transferredAccountingCogs?: number; // بهای تمام شده انتقالی از سیستم حسابداری (فیلد کنترل)
 }
 
-export interface SalesTransaction {
+export interface SalesTransaction extends SepidarSourceMeta {
   id: string;
   periodId: string; // Scoped period ID
   invoiceNumber?: string; // شماره فاکتور
@@ -754,6 +764,7 @@ export interface SalesTransaction {
   categoryId?: string; // ID دسته محصول متناظر
   month?: number; // ماه مالی ۱ تا ۱۲
   year?: number; // سال مالی
+  isReturn?: boolean; // آیا ردیف برگشت از فروش است
 }
 
 export interface UnitOfMeasurement {
@@ -1517,7 +1528,7 @@ export interface DibalWeighingTicket {
 // TREASURY, CASH & BANK MANAGEMENT (وجوه نقد و بانک)
 // ==========================================
 
-export interface BankAccount {
+export interface BankAccount extends SepidarSourceMeta {
   id: string;
   periodId?: string;
   bankName: string; // نام بانک (e.g. ملی, ملت, صادرات, سامان, پاسارگاد, تجارت, سپه, رسالت, کشاورزی)
@@ -1537,7 +1548,7 @@ export interface BankAccount {
   createdAt?: string;
 }
 
-export interface CashDrawer {
+export interface CashDrawer extends SepidarSourceMeta {
   id: string;
   periodId?: string;
   code: string; // e.g. CSH-01
@@ -1553,7 +1564,7 @@ export interface CashDrawer {
   createdAt?: string;
 }
 
-export interface PosTerminal {
+export interface PosTerminal extends SepidarSourceMeta {
   id: string;
   periodId?: string;
   terminalId: string; // کد پایانه (۸ رقمی)
@@ -1631,42 +1642,58 @@ export interface ChequeLeaf {
   createdAt?: string;
 }
 
-export interface TreasuryReceipt {
+export interface TreasuryReceiptChequeDetails {
+  chequeNo: string; // شماره سریال چک
+  sayadNo: string; // شماره صیادی ۱۶ رقمی
+  dueDate: string; // تاریخ سررسید
+  bankName: string; // نام بانک صادرکننده
+  drawerName: string; // نام صاحب حساب / صادرکننده چک
+  branchName?: string;
+  isGuaranteed?: boolean; // چک تضمینی / عادی
+  status: 'pending' | 'cleared' | 'bounced' | 'returned'; // وضعیت چک
+}
+
+export interface TreasuryReceiptPaymentLine {
+  id: string;
+  method: 'cash' | 'pos' | 'bank_transfer' | 'cheque';
+  amount: number; // مبلغ ردیف به ریال
+  cashDrawerId?: string; // صندوق در حالت نقدی
+  posTerminalId?: string; // کارتخوان در حالت POS
+  posTrackingNo?: string; // شماره پیگیری / RRN
+  bankAccountId?: string; // حساب بانکی در حالت حواله یا POS
+  bankTransferRef?: string; // شماره رهگیری حواله بانکی
+  chequeDetails?: TreasuryReceiptChequeDetails;
+  description?: string;
+}
+
+export interface TreasuryReceipt extends SepidarSourceMeta {
   id: string;
   periodId: string;
   receiptNo: string; // شماره سند دریافت e.g. REC-140501-001
   date: string; // Jalali Date e.g. "1405/01/15"
   time: string; // "14:30"
-  counterpartyType: 'customer' | 'supplier' | 'shareholder' | 'other'; // نوع طرف حساب
+  counterpartyType: 'customer' | 'supplier' | 'personnel' | 'shareholder' | 'other'; // نوع طرف حساب
   counterpartyId?: string; // شناسه مشتری یا شخص
   counterpartyName: string; // نام طرف حساب
-  paymentMethod: 'cash' | 'pos' | 'bank_transfer' | 'cheque'; // روش پرداخت
-  amount: number; // مبلغ دریافت به ریال
+  paymentMethod: 'cash' | 'pos' | 'bank_transfer' | 'cheque' | 'composite'; // روش پرداخت (یا ترکیبی چندکاناله مشابه سپیدار)
+  paymentLines?: TreasuryReceiptPaymentLine[]; // اقلام تفکیکی دریافت ترکیبی (نقد + چند کارتخوان + حواله + چک)
+  amount: number; // مبلغ کل دریافت به ریال (جمع اقلام در حالت ترکیبی)
   cashDrawerId?: string; // شناسه صندوق در صورت نقدی
   posTerminalId?: string; // شناسه کارتخوان
   posTrackingNo?: string; // شماره پیگیری / مرجع تراکنش RRN
   bankAccountId?: string; // شناسه حساب بانکی در صورت حواله/پوز
   bankTransferRef?: string; // شماره رهگیری فیش یا حواله
-  chequeDetails?: {
-    chequeNo: string; // شماره سریال چک
-    sayadNo: string; // شماره صیادی ۱۶ رقمی
-    dueDate: string; // تاریخ سررسید
-    bankName: string; // نام بانک صادرکننده
-    drawerName: string; // نام صاحب حساب / صادرکننده چک
-    branchName?: string;
-    isGuaranteed?: boolean; // چک تضمینی / عادی
-    status: 'pending' | 'cleared' | 'bounced' | 'returned'; // وضعیت چک
-  };
+  chequeDetails?: TreasuryReceiptChequeDetails;
   linkedInvoiceNo?: string; // شماره فاکتور فروش مرتبط (در صورت وجود)
   category?: string; // بابت (تسویه فاکتور, پیش‌دریافت, واریز متفرقه, افزایش سرمایه)
   description: string; // شرح سند
   cashierId?: string; // صندوق‌دار ثبت‌کننده
   registeredBy?: string; // کاربر ثبت‌کننده
-  status: 'confirmed' | 'draft' | 'cancelled'; // وضعیت سند
+  status: 'confirmed' | 'draft' | 'pending' | 'cancelled'; // وضعیت سند
   createdAt?: string;
 }
 
-export interface TreasuryPayment {
+export interface TreasuryPayment extends SepidarSourceMeta {
   id: string;
   periodId: string;
   paymentNo: string; // شماره سند پرداخت e.g. PAY-140501-001
@@ -1723,7 +1750,7 @@ export interface BarterTransaction {
   createdAt?: string;
 }
 
-export interface CounterpartySettlement {
+export interface CounterpartySettlement extends SepidarSourceMeta {
   id: string;
   periodId: string;
   settlementNo: string; // شماره سند تسویه e.g. SET-140501-001

@@ -2454,6 +2454,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
               countsByEntity={overview?.countsByEntity || {}}
               serverAgentRelease={overview?.serverAgentRelease || null}
               onChanged={loadOverview}
+              onRefreshErp={onRefreshFromServer}
               onNotify={notify}
             />
           )}
