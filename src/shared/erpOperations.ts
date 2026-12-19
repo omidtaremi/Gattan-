@@ -972,6 +972,8 @@ export interface PosPaymentEntry {
   note?: string;
 }
 
+export type PosInvoiceSourceSystem = 'erp_pos' | 'sepidar' | 'online_store';
+
 export interface PosInvoiceRecord {
   id: string;
   invoiceNo: string;
@@ -979,6 +981,15 @@ export interface PosInvoiceRecord {
   periodId: string;
   shiftId?: string | null;
   status: PosInvoiceStatus;
+  sourceSystem?: PosInvoiceSourceSystem;
+  sourceLabel?: string;
+  externalSourceId?: string | null;
+  externalSourceCode?: string | null;
+  linkedTreasuryReceiptId?: string | null;
+  linkedTreasuryReceiptNo?: string | null;
+  warehouseExitPosted?: boolean;
+  warehouseExitMovementIds?: string[];
+  isReturnDoc?: boolean;
   saleDate: string;
   saleTime: string;
   isWalkIn: boolean;

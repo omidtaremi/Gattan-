@@ -74,7 +74,6 @@ const SamanManagement = lazyWithRetry(
   'saman_mgmt'
 );
 const AccountingManagement = lazyWithRetry(() => import('./components/AccountingManagement'), 'accounting_mgmt');
-const PosManagement = lazyWithRetry(() => import('./components/PosManagement'), 'pos_mgmt');
 import { OfflineErpQueueBanner } from './components/erp/OfflineErpQueueBanner';
 import {
   canAccessTab,
@@ -2805,8 +2804,7 @@ function ErpApplication({
     { id: 'items', label: 'مدیریت کالا و انبارگردانی', shortLabel: 'کالا و انبارگردانی', icon: <Boxes className="h-4.5 w-4.5 shrink-0" /> },
     { id: 'suppliers', label: 'تامین کنندگان', shortLabel: 'تامین‌کنندگان', icon: <Users2 className="h-4.5 w-4.5 shrink-0" /> },
     { id: 'customers', label: 'مشتریان', shortLabel: 'مشتریان', icon: <Users className="h-4.5 w-4.5 text-emerald-400 shrink-0" /> },
-    { id: 'pos', label: 'صندوق فروش سریع (POS)', shortLabel: 'صندوق فروش', icon: <ShoppingBag className="h-4.5 w-4.5 text-emerald-400 shrink-0" /> },
-    { id: 'sales', label: 'فروش', shortLabel: 'فروش', icon: <LineChart className="h-4.5 w-4.5 shrink-0" /> },
+    { id: 'sales', label: 'فروش و صندوق (POS)', shortLabel: 'فروش و صندوق', icon: <ShoppingBag className="h-4.5 w-4.5 text-emerald-400 shrink-0" /> },
     { id: 'cogs', label: 'بهای قیمت تمام شده (COGS)', shortLabel: 'بهای تمام‌شده', icon: <Coins className="h-4.5 w-4.5 shrink-0" /> },
     { id: 'production_planning', label: 'برنامه‌ریزی تولید و سفارشات', shortLabel: 'برنامه‌ریزی تولید', icon: <Calendar className="h-4.5 w-4.5 text-emerald-400 shrink-0" /> },
     { id: 'daily_waste_surplus', label: 'مازاد و ضایعات روزانه', shortLabel: 'مازاد و ضایعات', icon: <Recycle className="h-4.5 w-4.5 text-amber-400 shrink-0" /> },
@@ -3507,13 +3505,15 @@ function ErpApplication({
             />
           )}
 
-          {/* Monthly Sales & Analytics View */}
-          {activeTab === 'sales' && (
+          {/* Unified Sales, Fast POS, Invoices & Reports View */}
+          {(activeTab === 'sales' || activeTab === 'pos') && (
             <SalesManagement 
               db={db} 
               onUpdateDb={handleUpdateDatabase} 
               activePeriodId={activePeriodId}
               activeBranchId={activeBranchId}
+              currentUser={currentUser}
+              initialTab={activeTab === 'pos' ? 'checkout' : undefined}
             />
           )}
 
@@ -3584,16 +3584,7 @@ function ErpApplication({
             />
           )}
 
-          {/* Fast Operational POS & Cash Shifts View */}
-          {activeTab === 'pos' && db && (
-            <PosManagement
-              db={db}
-              onUpdateDb={handleUpdateDatabase}
-              currentUser={currentUser}
-              activeBranchId={activeBranchId}
-              activePeriodId={activePeriodId}
-            />
-          )}
+          {/* Legacy `pos` tab is now unified directly inside `<SalesManagement />` above */}
 
           {/* Enterprise Double-Entry Accounting Core View */}
           {activeTab === 'accounting' && db && (

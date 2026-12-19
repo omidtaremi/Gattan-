@@ -789,9 +789,21 @@ export const savePosQuickItemsApi = (
 export const fetchPosInvoices = (
   periodId: string,
   branchId?: string,
-  filters?: { status?: string; shiftId?: string; saleDate?: string; fromDate?: string; toDate?: string; month?: string; search?: string }
+  filters?: {
+    status?: string;
+    sourceSystem?: string;
+    shiftId?: string;
+    saleDate?: string;
+    fromDate?: string;
+    toDate?: string;
+    month?: string;
+    search?: string;
+    page?: number;
+    pageSize?: number;
+    unlimited?: boolean;
+  }
 ) =>
-  opsFetch<{ ok: true; invoices: PosInvoiceRecord[] }>(
+  opsFetch<{ ok: true; invoices: PosInvoiceRecord[]; totalCount?: number; page?: number; pageSize?: number }>(
     `/api/erp-ops/pos/invoices${qs({ periodId, ...filters })}`,
     undefined,
     branchId
@@ -868,6 +880,57 @@ export const reversePosInvoiceApi = (
   opsFetch<{ ok: true; invoice: PosInvoiceRecord; childReturnInvoice?: PosInvoiceRecord }>(
     `/api/erp-ops/pos/invoices/${encodeURIComponent(invoiceId)}/reverse`,
     { method: 'POST', body: JSON.stringify({ periodId, ...payload }) },
+    branchId
+  );
+
+export const postInvoiceWarehouseCogsApi = (
+  periodId: string,
+  invoiceId: string,
+  payload: { warehouseId?: string; allowNegativeOverride?: boolean; postCogsGlVoucher?: boolean },
+  branchId?: string
+) =>
+  opsFetch<{ ok: true; invoice: PosInvoiceRecord; movementIds: string[]; cogsVoucherNo: string | null }>(
+    `/api/erp-ops/pos/invoices/${encodeURIComponent(invoiceId)}/post-warehouse-cogs`,
+    { method: 'POST', body: JSON.stringify({ periodId, ...payload }) },
+    branchId
+  );
+
+export const postInvoiceSaleVoucherApi = (
+  periodId: string,
+  invoiceId: string,
+  branchId?: string
+) =>
+  opsFetch<{ ok: true; invoice: PosInvoiceRecord; saleVoucherId: string; saleVoucherNo: string }>(
+    `/api/erp-ops/pos/invoices/${encodeURIComponent(invoiceId)}/post-sale-voucher`,
+    { method: 'POST', body: JSON.stringify({ periodId }) },
+    branchId
+  );
+
+export const linkInvoiceTreasuryReceiptApi = (
+  periodId: string,
+  invoiceId: string,
+  payload: { treasuryReceiptId: string | null; treasuryReceiptNo?: string | null },
+  branchId?: string
+) =>
+  opsFetch<{ ok: true; invoice: PosInvoiceRecord }>(
+    `/api/erp-ops/pos/invoices/${encodeURIComponent(invoiceId)}/link-receipt`,
+    { method: 'POST', body: JSON.stringify({ periodId, ...payload }) },
+    branchId
+  );
+
+export const rebuildUnifiedSalesProjectionsApi = (
+  periodId: string,
+  branchId?: string
+) =>
+  opsFetch<{
+    ok: true;
+    salesTransactionsCount: number;
+    productSalesCount: number;
+    invoiceCount: number;
+    syncedOnlineCount?: number;
+  }>(
+    `/api/erp-ops/pos/invoices/rebuild-projections`,
+    { method: 'POST', body: JSON.stringify({ periodId }) },
     branchId
   );
 

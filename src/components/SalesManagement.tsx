@@ -6,7 +6,7 @@
 import React, { Suspense, lazy, useState, useMemo, useEffect, useRef } from 'react';
 import { 
   AppDatabase, Product, ProductCategory, Department, SalesPeriod, ProductSale, SalesTransaction, PackagingType,
-  Item, ProductSupplyType, ProductConsumerPriceBatch
+  Item, ProductSupplyType, ProductConsumerPriceBatch, User
 } from '../types';
 import { 
   toPersianDigits, formatWithCommas, parseNumber, downloadCSV, printElement, matchPersianString, normalizePersianString, toEnglishDigits, getFiscalYearFromPeriod, getDefaultYearMonthFromPeriod, getTodayJalali,
@@ -16,8 +16,10 @@ import { decodeFileBuffer, parseCSVText } from '../utils/csvUtils';
 import { 
   Plus, Search, Edit2, Trash2, CheckCircle, AlertTriangle, FileSpreadsheet, 
   Printer, Save, TrendingUp, TrendingDown, Layers, BarChart3, PieChart, Info, DollarSign, Download,
-  Calendar, Sparkles, RefreshCw, Upload, Clock, Check, CheckSquare, X, Package, Box, Barcode as BarcodeIcon, Scale, Copy, ShoppingBag, Tag, ArrowRight, Link2, GitMerge
+  Calendar, Sparkles, RefreshCw, Upload, Clock, Check, CheckSquare, X, Package, Box, Barcode as BarcodeIcon, Scale, Copy, ShoppingBag, Tag, ArrowRight, Link2, GitMerge,
+  ShoppingCart, Receipt, CreditCard, Wallet, Calculator
 } from 'lucide-react';
+import { canAccessSubTab } from '../shared/rbac';
 import SearchableSelect from './SearchableSelect';
 import { BarcodeManagement } from './BarcodeManagement';
 import { ProductDuplicateAuditModal, type ProductDuplicateAuditMergeResult } from './ProductDuplicateAuditModal';
@@ -60,18 +62,77 @@ import {
 } from '../utils/tableIoUtils';
 
 const SalesAnalysisDashboard = lazy(() => import('./SalesAnalysisDashboard'));
+const PosManagement = lazy(() => import('./PosManagement'));
+const CogsManagement = lazy(() => import('./CogsManagement'));
 import { PurchasePriceHistorySection } from './saman/PurchasePriceHistorySection';
+
+export type SalesTabId =
+  | 'checkout'
+  | 'invoices'
+  | 'shifts'
+  | 'reports'
+  | 'products'
+  | 'categories'
+  | 'packaging'
+  | 'barcodes'
+  | 'shelf_tags';
+
+type SalesReportSubTab = 'sales_analysis' | 'pos_reports' | 'cogs_profit' | 'cogs_comparison';
 
 interface SalesManagementProps {
   db: AppDatabase;
   onUpdateDb: (updated: AppDatabase) => void;
   activePeriodId: string;
   activeBranchId?: string;
+  currentUser?: User | null;
+  initialTab?: SalesTabId;
 }
 
-export default function SalesManagement({ db, onUpdateDb, activePeriodId, activeBranchId }: SalesManagementProps) {
+export default function SalesManagement({
+  db,
+  onUpdateDb,
+  activePeriodId,
+  activeBranchId,
+  currentUser = null,
+  initialTab,
+}: SalesManagementProps) {
   const feedback = useErpFeedback();
-  const [activeTab, setActiveTab] = useState<'products' | 'categories' | 'packaging' | 'barcodes' | 'records' | 'analysis' | 'shelf_tags'>('products');
+
+  const canSeeTab = (tabId: SalesTabId): boolean => {
+    if (!currentUser) return true;
+    return canAccessSubTab(currentUser, 'sales', tabId);
+  };
+
+  const resolveInitialTab = (): SalesTabId => {
+    const ordered: SalesTabId[] = [
+      'checkout',
+      'invoices',
+      'shifts',
+      'reports',
+      'products',
+      'categories',
+      'packaging',
+      'barcodes',
+      'shelf_tags',
+    ];
+    if (initialTab && canSeeTab(initialTab)) return initialTab;
+    return ordered.find((t) => canSeeTab(t)) || 'checkout';
+  };
+
+  const [activeTab, setActiveTab] = useState<SalesTabId>(resolveInitialTab);
+  const [reportsSubTab, setReportsSubTab] = useState<SalesReportSubTab>('sales_analysis');
+
+  useEffect(() => {
+    if (initialTab && canSeeTab(initialTab)) {
+      setActiveTab(initialTab);
+    }
+  }, [initialTab]);
+
+  useEffect(() => {
+    if (!canSeeTab(activeTab)) {
+      setActiveTab(resolveInitialTab());
+    }
+  }, [currentUser?.id, currentUser?.role]);
 
   const [showCopyModal, setShowCopyModal] = useState(false);
   const [isDuplicateAuditOpen, setIsDuplicateAuditOpen] = useState(false);
@@ -120,8 +181,7 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId, active
       case 'categories': return 'productCategories';
       case 'packaging': return 'packagingTypes';
       case 'barcodes': return 'barcodeSettings';
-      case 'records': return 'salesPeriods';
-      case 'analysis': return 'salesTransactions';
+      case 'reports': return 'salesTransactions';
       default: return 'products';
     }
   }, [activeTab]);
@@ -4015,47 +4075,220 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId, active
 
   const currentMonthStats = monthlySalesStats[selectedSalesMonth] || { count: 0, totalAmount: 0, totalQty: 0 };
 
+  const isCatalogTab =
+    activeTab === 'products' ||
+    activeTab === 'categories' ||
+    activeTab === 'packaging' ||
+    activeTab === 'barcodes' ||
+    activeTab === 'shelf_tags';
+
+  const visiblePrimaryTabs = [
+    { id: 'checkout' as SalesTabId, label: 'صندوق فروش سریع', icon: <ShoppingCart className="h-4 w-4" /> },
+    { id: 'invoices' as SalesTabId, label: 'فاکتورها، مرجوعی و ابطال', icon: <Receipt className="h-4 w-4" /> },
+    { id: 'shifts' as SalesTabId, label: 'شیفت‌های صندوق', icon: <Wallet className="h-4 w-4" /> },
+    { id: 'reports' as SalesTabId, label: 'گزارشات فروش', icon: <BarChart3 className="h-4 w-4" /> },
+    { id: 'products' as SalesTabId, label: 'محصولات نهایی', count: products.length },
+    {
+      id: 'categories' as SalesTabId,
+      label: 'دسته‌بندی و دپارتمان‌ها',
+      count: categories.length,
+      badge: unassignedCategories.length > 0 ? `${toPersianDigits(unassignedCategories.length)} بدون دپارتمان` : undefined,
+    },
+    { id: 'packaging' as SalesTabId, label: 'نوع بسته‌بندی', count: packagingTypesList.length },
+    { id: 'barcodes' as SalesTabId, label: 'تنظیمات بارکد', icon: <BarcodeIcon className="h-4 w-4" /> },
+    { id: 'shelf_tags' as SalesTabId, label: 'تگ و برچسب قفسه', icon: <Tag className="h-4 w-4" /> },
+  ].filter((t) => canSeeTab(t.id));
+
   return (
     <div className="space-y-6 animate-fadeIn pb-12 text-right font-sans" dir="rtl">
       <div className="bg-white dark:bg-slate-900 p-4 sm:p-6 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm space-y-4">
         <ModuleHeader
           icon={<ShoppingBag className="w-5 h-5" />}
-          title="مدیریت فروش و محصولات نهایی"
-          subtitle="تعریف کاتالوگ محصولات، دسته‌بندی‌ها، بسته‌بندی، بارکد، ثبت فروش ماهانه و تحلیل عملکرد فروش (ایزوله در دوره فعال)"
+          title="فروش و صندوق (POS)"
+          subtitle="صندوق فروش سریع، دفتر یکپارچه فاکتورهای فروش (صندوق ERP، سپیدار و فروشگاه آنلاین)، گزارشات فروش و سودآوری و کاتالوگ محصولات نهایی"
           periodName={activePeriodObj?.name}
           recordCount={products.length}
           recordLabel="محصول"
           actions={
-            <ErpButton variant="secondary" size="sm" icon={<Copy className="w-3.5 h-3.5" />} onClick={() => setShowCopyModal(true)}>
-              {ERP_BUTTON_LABELS.copyFromPeriod}
-            </ErpButton>
+            isCatalogTab ? (
+              <ErpButton variant="secondary" size="sm" icon={<Copy className="w-3.5 h-3.5" />} onClick={() => setShowCopyModal(true)}>
+                {ERP_BUTTON_LABELS.copyFromPeriod}
+              </ErpButton>
+            ) : undefined
           }
         />
 
         <ModulePrimaryTabs
           activeTab={activeTab}
           onChange={(id) => {
-            setActiveTab(id as typeof activeTab);
+            setActiveTab(id as SalesTabId);
             setIsProductFormOpen(false);
           }}
-          tabs={[
-            { id: 'products', label: 'تعریف محصولات نهایی', count: products.length },
-            {
-              id: 'categories',
-              label: 'دسته‌بندی و دپارتمان‌ها',
-              count: categories.length,
-              badge: unassignedCategories.length > 0 ? `${toPersianDigits(unassignedCategories.length)} بدون دپارتمان` : undefined
-            },
-            { id: 'packaging', label: 'نوع بسته‌بندی', count: packagingTypesList.length },
-            { id: 'barcodes', label: 'تنظیمات بارکد', icon: <BarcodeIcon className="h-4 w-4" /> },
-            { id: 'records', label: 'ثبت فروش ماهانه', count: salesRecords.length },
-            { id: 'analysis', label: 'تحلیل فروش ماهانه' },
-            { id: 'shelf_tags', label: 'تگ و برچسب قفسه', icon: <Tag className="h-4 w-4" /> }
-          ]}
+          tabs={visiblePrimaryTabs}
         />
       </div>
 
-      {/* Main Content Card */}
+      {/* ================= UNIFIED POS & INVOICES TABS ================= */}
+      {(activeTab === 'checkout' || activeTab === 'invoices' || activeTab === 'shifts') && (
+        <Suspense
+          fallback={
+            <div className="flex items-center justify-center gap-3 py-16 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 text-sm font-medium" dir="rtl">
+              <span className="h-5 w-5 rounded-full border-2 border-indigo-500/30 border-t-indigo-500 animate-spin" />
+              <span>در حال بارگذاری صندوق و فاکتورهای یکپارچه...</span>
+            </div>
+          }
+        >
+          <PosManagement
+            db={db}
+            onUpdateDb={onUpdateDb}
+            currentUser={currentUser ?? null}
+            activeBranchId={activeBranchId || 'main'}
+            activePeriodId={activePeriodId}
+            embeddedMode
+            forcedTab={activeTab}
+            onRequestTabSwitch={(next) => setActiveTab(next)}
+          />
+        </Suspense>
+      )}
+
+      {/* ================= UNIFIED SALES & COGS REPORTS TAB ================= */}
+      {activeTab === 'reports' && (
+        <div className="space-y-5" dir="rtl">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 sm:p-5 shadow-sm space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm sm:text-base font-black text-slate-900 dark:text-white flex items-center gap-2">
+                  <BarChart3 className="w-5 h-5 text-indigo-600 dark:text-indigo-400" />
+                  <span>گزارشات فروش (یکپارچه فروش، صندوق و بهای تمام‌شده)</span>
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                  تمام گزارش‌های فروش، تحلیل ساعتی، عملکرد صندوق و تحلیل سود و زیان بهای تمام‌شده به‌صورت مستقیم از فاکتورهای یکپارچه تغذیه می‌شوند.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+              {(
+                [
+                  { id: 'sales_analysis', label: 'تحلیل فروش، ساعتی و مشتریان', icon: <TrendingUp className="w-4 h-4" /> },
+                  { id: 'pos_reports', label: 'گزارش صندوق، کارت‌خوان و پرداخت‌ها', icon: <CreditCard className="w-4 h-4" /> },
+                  { id: 'cogs_profit', label: 'تحلیل سود و زیان (بهای تمام‌شده)', icon: <PieChart className="w-4 h-4" /> },
+                  { id: 'cogs_comparison', label: 'مقایسه عملکرد و روند COGS', icon: <Calculator className="w-4 h-4" /> },
+                ] as const
+              ).map((sub) => {
+                const active = reportsSubTab === sub.id;
+                return (
+                  <button
+                    key={sub.id}
+                    type="button"
+                    onClick={() => setReportsSubTab(sub.id)}
+                    className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer border ${
+                      active
+                        ? 'bg-indigo-600 text-white border-indigo-600 shadow-sm'
+                        : 'bg-slate-50 dark:bg-slate-800/70 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    {sub.icon}
+                    <span>{sub.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {reportsSubTab === 'sales_analysis' && (
+            <div className="bg-slate-900 border border-slate-800 text-slate-100 rounded-2xl sm:rounded-3xl shadow-xl p-3.5 sm:p-6">
+              <Suspense
+                fallback={
+                  <div className="flex items-center justify-center gap-3 py-16 rounded-2xl bg-slate-900/60 border border-slate-800 text-slate-300 text-sm font-medium" dir="rtl">
+                    <span className="h-5 w-5 rounded-full border-2 border-indigo-400/30 border-t-indigo-400 animate-spin" />
+                    <span>در حال بارگذاری داشبورد تحلیل فروش...</span>
+                  </div>
+                }
+              >
+                <SalesAnalysisDashboard
+                  db={db}
+                  onUpdateDb={onUpdateDb}
+                  activePeriodId={activePeriodId}
+                  products={products}
+                  categories={categories}
+                  productMap={productMap}
+                  initialSelectedMonth={selectedSalesMonth}
+                  selectedMonth={selectedSalesMonth}
+                  onMonthChange={(m) => {
+                    if (m !== 'ALL') setSelectedSalesMonth(m);
+                  }}
+                  selectedYear={selectedSalesYear}
+                  onNavigateToCategories={() => setActiveTab('categories')}
+                />
+              </Suspense>
+            </div>
+          )}
+
+          {reportsSubTab === 'pos_reports' && (
+            <Suspense
+              fallback={
+                <div className="flex items-center justify-center gap-3 py-16 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 text-sm font-medium" dir="rtl">
+                  <span className="h-5 w-5 rounded-full border-2 border-indigo-500/30 border-t-indigo-500 animate-spin" />
+                  <span>در حال بارگذاری گزارش‌های صندوق و پرداخت‌ها...</span>
+                </div>
+              }
+            >
+              <PosManagement
+                db={db}
+                onUpdateDb={onUpdateDb}
+                currentUser={currentUser ?? null}
+                activeBranchId={activeBranchId || 'main'}
+                activePeriodId={activePeriodId}
+                embeddedMode
+                forcedTab="reports"
+                onRequestTabSwitch={(next) => setActiveTab(next)}
+              />
+            </Suspense>
+          )}
+
+          {reportsSubTab === 'cogs_profit' && (
+            <Suspense
+              fallback={
+                <div className="flex items-center justify-center gap-3 py-16 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 text-sm font-medium" dir="rtl">
+                  <span className="h-5 w-5 rounded-full border-2 border-indigo-500/30 border-t-indigo-500 animate-spin" />
+                  <span>در حال بارگذاری تحلیل سود و زیان بهای تمام‌شده...</span>
+                </div>
+              }
+            >
+              <CogsManagement
+                db={db}
+                onUpdateDb={onUpdateDb}
+                activePeriodId={activePeriodId}
+                activeBranchId={activeBranchId}
+                embeddedReportMode="analytics"
+              />
+            </Suspense>
+          )}
+
+          {reportsSubTab === 'cogs_comparison' && (
+            <Suspense
+              fallback={
+                <div className="flex items-center justify-center gap-3 py-16 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 text-sm font-medium" dir="rtl">
+                  <span className="h-5 w-5 rounded-full border-2 border-indigo-500/30 border-t-indigo-500 animate-spin" />
+                  <span>در حال بارگذاری گزارش مقایسه عملکرد COGS...</span>
+                </div>
+              }
+            >
+              <CogsManagement
+                db={db}
+                onUpdateDb={onUpdateDb}
+                activePeriodId={activePeriodId}
+                activeBranchId={activeBranchId}
+                embeddedReportMode="comparison"
+              />
+            </Suspense>
+          )}
+        </div>
+      )}
+
+      {/* Main Content Card (Catalog & Basic Settings Tabs) */}
+      {isCatalogTab && (
       <div className="bg-slate-900 border border-slate-800 text-slate-100 rounded-2xl sm:rounded-3xl shadow-xl p-3.5 sm:p-6 space-y-5 font-sans text-right" dir="rtl">
         {!(activeTab === 'products' && isProductFormOpen) && (
           <KpiStrip
@@ -5904,702 +6137,6 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId, active
         <BarcodeManagement db={db} onUpdateDb={onUpdateDb} activePeriodId={activePeriodId} />
       )}
 
-      {/* ================= TAB 5: MONTHLY REGISTRATION ================= */}
-      {activeTab === 'records' && (
-        <div className="space-y-6">
-          {/* Redesigned Active Invoices & Product Sales Registry */}
-          <div className="space-y-6">
-            <div className="space-y-5">
-              <div className="bg-slate-950 border border-slate-850 rounded-3xl p-6 shadow-xl space-y-5 text-slate-100">
-                <UnifiedToolbar
-                  searchValue={salesSearchText}
-                  onSearchChange={setSalesSearchText}
-                  searchPlaceholder="جستجو در فاکتورهای فروش (کد یا نام کالا)..."
-                  onDownloadTemplate={downloadSamplePeriodicSalesCSV}
-                  onImportExcel={importPeriodicSalesCSV}
-                  importAccept=".csv,.xlsx,.xls"
-                  onExportExcel={exportMonthlySalesExcel}
-                  onPrint={() => printElement('sales-records-printable', `فروش ماهانه ${PERSIAN_MONTHS[selectedSalesMonth - 1]} ${toPersianDigits(selectedSalesYear)}`)}
-                  extraSecondaryActions={
-                    <>
-                      <ErpButton
-                        variant={showAdvancedImport ? 'primary' : 'secondary'}
-                        size="sm"
-                        onClick={() => setShowAdvancedImport(!showAdvancedImport)}
-                        icon={<Sparkles className="h-3.5 w-3.5" />}
-                      >
-                        {showAdvancedImport ? 'پنهان‌سازی فرم پیشرفته' : 'اکسل پیشرفته دوگانه'}
-                      </ErpButton>
-                      <ErpButton
-                        variant="danger"
-                        size="sm"
-                        onClick={clearAllSales}
-                        icon={<Trash2 className="h-3.5 w-3.5" />}
-                      >
-                        پاکسازی کل فروش
-                      </ErpButton>
-                    </>
-                  }
-                />
-
-                {/* Advanced Dual-Excel Import Panel */}
-                {showAdvancedImport && (
-                  <div className="bg-slate-900/40 border border-slate-800 rounded-2xl p-5 space-y-4 animate-fadeIn">
-                    <div className="flex items-center gap-2 border-b border-slate-800 pb-3">
-                      <Sparkles className="h-5 w-5 text-indigo-400 animate-bounce" />
-                      <span className="text-sm font-black text-white">سامانه یکپارچه‌ساز پیشرفته تراکنش‌های فاکتوری (تطبیق فاکتور و زمان فروش)</span>
-                    </div>
-
-                    <p className="text-[11px] text-slate-400 leading-relaxed font-sans">
-                      این پنل به شما امکان می‌دهد اطلاعات ریز اقلام تراکنش‌های فروش خود را با زمان ثبت فاکتور تطبیق دهید. پس از آپلود هر دو فایل، سیستم شماره فاکتور فیلد به فیلد را مقایسه کرده، زمان فروش را استخراج می‌نماید و سرجمع فروش را با دیتابیس مالی دوره همگام می‌کند تا کلیه گزارشات داشبورد رفتار مصرف‌کننده زمان‌بندی و پایش فروش (EXECUTIVE SALES INTELLIGENCE) بر مبنای این ریز تراکنش‌های واقعی کار کند.
-                    </p>
-
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                      {/* Input 1 */}
-                      <div className="bg-slate-950 border border-slate-850 p-4 rounded-xl flex flex-col justify-between">
-                        <div>
-                          <span className="text-xs font-bold text-white block mb-1">فایل اول: ریز تراکنش‌های فروش کالا</span>
-                          <span className="text-[10px] text-indigo-400/85 block mb-3 leading-relaxed">شامل ستون‌های: شماره فاكتور، نام مشتري، كد كالا، تاريخ، نام كالا، گروه كالا، تعداد فروش، فی، تخفیف، مبلغ فروش</span>
-                        </div>
-                        <div className="relative border border-dashed border-slate-800 hover:border-indigo-600 rounded-lg p-4 text-center group cursor-pointer transition-colors bg-slate-900/20">
-                          <input
-                            type="file"
-                            accept=".csv,.xlsx,.xls"
-                            onChange={(e) => {
-                              if (e.target.files) setDetailFile(e.target.files[0]);
-                            }}
-                            className="absolute inset-0 opacity-0 cursor-pointer"
-                          />
-                          <div className="flex flex-col items-center justify-center space-y-2">
-                            <Upload className="h-6 w-6 text-slate-400 group-hover:text-indigo-400 transition-colors" />
-                            <span className="text-xs font-medium text-slate-300">
-                              {detailFile ? `${detailFile.name} (${(detailFile.size / 1024).toFixed(1)} KB)` : 'انتخاب یا رها کردن اکسل ریز تراکنش'}
-                            </span>
-                          </div>
-                        </div>
-                      </div>
-
-                      {/* Input 2 */}
-                      <div className="bg-slate-950 border border-slate-850 p-4 rounded-xl flex flex-col justify-between">
-                        <div>
-                          <span className="text-xs font-bold text-white block mb-1">فایل دوم: خلاصه فاکتورها و زمان فروش</span>
-                          <span className="text-[10px] text-indigo-400/85 block mb-3 leading-relaxed">شامل ستون‌های: شماره فاکتور، تاريخ، کد مشتری، نام مشتري، سرجمع فروش، زمان فروش</span>
-                        </div>
-                        <div className="relative border border-dashed border-slate-800 hover:border-indigo-600 rounded-lg p-4 text-center group cursor-pointer transition-colors bg-slate-900/20">
-                          <input
-                            type="file"
-                            accept=".csv,.xlsx,.xls"
-                            onChange={(e) => {
-                              if (e.target.files) setSummaryFile(e.target.files[0]);
-                            }}
-                            className="absolute inset-0 opacity-0 cursor-pointer"
-                          />
-                          <div className="flex flex-col items-center justify-center space-y-2">
-                            <Upload className="h-6 w-6 text-slate-400 group-hover:text-indigo-400 transition-colors" />
-                            <span className="text-xs font-medium text-slate-300">
-                              {summaryFile ? `${summaryFile.name} (${(summaryFile.size / 1024).toFixed(1)} KB)` : 'انتخاب یا رها کردن اکسل فاکتور و زمان'}
-                            </span>
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="flex items-center justify-between border-t border-slate-850 pt-2.5">
-                      <div className="text-[11px]">
-                        {advancedImportStatus.message && (
-                          <div className={`p-1.5 rounded-lg flex items-center gap-2 ${
-                            advancedImportStatus.type === 'success' ? 'text-emerald-450 bg-emerald-950/20' :
-                            advancedImportStatus.type === 'error' ? 'text-rose-400 bg-rose-950/20' : 'text-indigo-400 bg-indigo-950/20'
-                          }`}>
-                            <Info className="h-4 w-4" />
-                            <span>{advancedImportStatus.message}</span>
-                          </div>
-                        )}
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={handleProcessAdvancedFiles}
-                          disabled={!detailFile || !summaryFile}
-                          className="px-5 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:bg-slate-800 disabled:text-slate-600 text-white rounded-xl text-xs font-bold cursor-pointer transition-colors whitespace-nowrap lg:mr-2 font-sans"
-                        >
-                          تطبیق و محاسبه سرجمع تراکنش‌ها
-                        </button>
-                      </div>
-                    </div>
-
-                    {reconciliationResult && (
-                      <div className="space-y-4 mt-4">
-                        {unregisteredProductsToDefine && unregisteredProductsToDefine.length > 0 ? (
-                          <div className="bg-slate-900 border border-indigo-500/35 rounded-2xl p-5 space-y-4 animate-fadeIn shadow-lg shadow-indigo-950/20">
-                            <div className="flex items-center gap-2 border-b border-slate-800 pb-3">
-                              <Sparkles className="h-5 w-5 text-indigo-400 shrink-0" />
-                              <span className="text-sm font-black text-white">تعریف و ثبت وزن محصولات جدید شناسایی شده ({toPersianDigits(unregisteredProductsToDefine.length)} کالا)</span>
-                            </div>
-                            <p className="text-[11px] text-zinc-400 leading-relaxed font-sans">
-                              برخی از محصولات لیست فروش جزئی در فایل اکسل، قبلاً در کاتالوگ محصولات ثبت نشده‌اند. طبق قوانین سیستم، کد محصول دقیقاً به عنوان کد حسابداری کالا استفاده می‌شود. لطفاً دسته‌بندی و وزن محصول به گرم را برای هر کدام از کالاها وارد نمایید تا تعریف شده و همگام‌سازی تکمیل شود:
-                            </p>
-
-                            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                              {unregisteredProductsToDefine.map((item, idx) => (
-                                <div key={`${item.code}-${idx}`} className="bg-slate-950 border border-slate-850 rounded-xl p-4 space-y-3 relative overflow-hidden transition-all hover:border-slate-800">
-                                  <div className="flex justify-between items-start gap-2">
-                                    <div className="space-y-1 text-right w-full">
-                                      <label className="block text-[10px] text-zinc-400 font-bold mb-1">نام و عنوان محصول (قابل ویرایش):</label>
-                                      <input
-                                        type="text"
-                                        value={item.name}
-                                        onChange={(e) => {
-                                          const val = e.target.value;
-                                          setUnregisteredProductsToDefine(prev => {
-                                            if (!prev) return prev;
-                                            const copy = [...prev];
-                                            copy[idx] = { ...copy[idx], name: val };
-                                            return copy;
-                                          });
-                                        }}
-                                        className="w-full bg-slate-900 border border-slate-800 rounded-lg p-2 text-xs text-right font-sans text-white focus:border-indigo-500 font-bold mb-2 outline-none transition-all"
-                                      />
-                                      <span className="text-[10px] text-zinc-400 font-mono block">کد کالا (کد حسابداری): {toPersianDigits(item.code)}</span>
-                                      {item.categoryName && (
-                                        <span className="text-[9px] bg-slate-900 border border-slate-850 text-indigo-400 px-1.5 py-0.5 rounded inline-block font-sans mt-1">گروه اکسل: {item.categoryName}</span>
-                                      )}
-                                    </div>
-                                    <span className="text-[9px] font-bold text-indigo-400 font-sans tracking-tight bg-indigo-950/45 px-2 py-0.5 rounded-full border border-indigo-900/40 whitespace-nowrap shrink-0">ناموجود</span>
-                                  </div>
-
-                                  <div className="grid grid-cols-2 gap-3 pt-1">
-                                    <div className="text-right">
-                                      <label className="block text-[10px] text-zinc-400 font-bold mb-1">دسته‌بندی نهایی: <span className="text-rose-500">*</span></label>
-                                      <SearchableSelect
-                                        variant="dark"
-                                        value={item.categoryId}
-                                        onChange={(val) => {
-                                          setUnregisteredProductsToDefine(prev => {
-                                            if (!prev) return prev;
-                                            const copy = [...prev];
-                                            copy[idx] = { ...copy[idx], categoryId: val };
-                                            return copy;
-                                          });
-                                        }}
-                                        options={[
-                                          { value: '', label: '-- انتخاب دسته‌بندی --' },
-                                          ...(item.categoryName && item.categoryName.trim() && !matchProductCategoryInList(item.categoryName, categories)
-                                            ? [
-                                                {
-                                                  value: `__CREATE__:${item.categoryName.trim()}`,
-                                                  label: `✨ ایجاد و انتخاب گروه «${item.categoryName.trim()}» از اکسل`,
-                                                  searchText: item.categoryName.trim(),
-                                                },
-                                              ]
-                                            : []),
-                                          ...categories.map((c) => ({ value: c.id, label: c.name, searchText: c.name })),
-                                        ]}
-                                        placeholder="-- انتخاب دسته‌بندی --"
-                                        searchPlaceholder="جستجوی دسته‌بندی..."
-                                        emptyText="دسته‌بندی‌ای یافت نشد."
-                                        usePortal
-                                      />
-                                    </div>
-
-                                    <div className="text-right">
-                                      <label className="block text-[10px] text-zinc-400 font-bold mb-1">وزن محصول (به گرم): <span className="text-rose-500">*</span></label>
-                                      <input
-                                        type="number"
-                                        placeholder="مثال: ۲۰۰"
-                                        value={item.weight}
-                                        onChange={(e) => {
-                                          const val = e.target.value;
-                                          setUnregisteredProductsToDefine(prev => {
-                                            if (!prev) return prev;
-                                            const copy = [...prev];
-                                            copy[idx] = { ...copy[idx], weight: val };
-                                            return copy;
-                                          });
-                                        }}
-                                        className="w-full bg-slate-900 border border-slate-800 rounded-lg p-2 text-xs text-left font-mono font-bold text-white focus:border-indigo-500"
-                                      />
-                                    </div>
-                                  </div>
-                                </div>
-                              ))}
-                            </div>
-
-                            <div className="flex items-center justify-end gap-2 border-t border-slate-850 pt-3">
-                              <button
-                                type="button"
-                                onClick={() => setUnregisteredProductsToDefine(null)}
-                                className="px-4 py-2 bg-slate-800 hover:bg-slate-750 text-slate-300 rounded-xl text-xs font-bold transition-all cursor-pointer font-sans"
-                              >
-                                انصراف
-                              </button>
-                              <button
-                                type="button"
-                                onClick={handleFinalizeReconciliationWithNewProducts}
-                                className="px-5 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-black transition-all shadow-md shadow-indigo-900/30 cursor-pointer font-sans flex items-center gap-1.5"
-                              >
-                                🎯 ثبت محصولات جدید و همگام‌سازی فروش
-                              </button>
-                            </div>
-                          </div>
-                        ) : (
-                          <div className="flex flex-col sm:flex-row items-center justify-between gap-4 p-4 bg-emerald-950/20 border border-emerald-500/20 rounded-xl">
-                            <div className="flex items-start gap-2.5">
-                              <CheckCircle className="h-5 w-5 text-emerald-450 shrink-0 mt-0.5" />
-                              <div className="text-right">
-                                <span className="text-xs font-black text-emerald-400 block mb-1">نتایج بررسی و تطبیق تراکنش‌ها:</span>
-                                <span className="text-[11px] text-slate-300 leading-relaxed block font-sans">داده‌های جزئی به میزان <strong className="text-white font-mono">{toPersianDigits(reconciliationResult.totalImportedLines)} ردیف</strong> پردازش شدند. از مجموع فایل خلاصه، تعداد <strong className="text-indigo-400 font-mono">{toPersianDigits(reconciliationResult.matchedInvoicesCount)} فاکتور</strong> تطبیق موفق داشتند. می‌توانید با کلیک بر روی دکمه روبرو، کل این ریزتراکنش‌ها همگام‌سازی و بازنویسی نمایید تا اطلاعات و قیمت محصولات به‌روزرسانی شود.</span>
-                              </div>
-                            </div>
-                            <button
-                              type="button"
-                              onClick={handleApplyReconciliation}
-                              className="px-5 py-2 bg-emerald-600 hover:bg-emerald-500 font-extrabold text-[11px] text-white rounded-xl cursor-pointer transition-colors whitespace-nowrap self-stretch sm:self-auto text-center font-sans"
-                            >
-                              🔄 همگام‌سازی و بروزرسانی فروش ماهانه
-                            </button>
-                          </div>
-                        )}
-
-                        {reconciliationResult.newProductsDetected && reconciliationResult.newProductsDetected.length > 0 && (
-                          <div className="bg-slate-900/60 border border-indigo-500/25 p-4 rounded-xl space-y-3 text-slate-300 animate-fadeIn shadow-lg shadow-indigo-950/10">
-                            <div className="flex items-center gap-2 text-indigo-400 text-xs font-bold mb-1 col-span-full">
-                              <Sparkles className="h-4 w-4 text-indigo-450 shrink-0 animate-pulse" />
-                              <span>کالاهای جدید شناسایی‌شده در فايل اکسل ریزتراکنش ({toPersianDigits(reconciliationResult.newProductsDetected.length)} محصول جدید)</span>
-                            </div>
-                            
-                            <p className="text-[11.5px] text-zinc-350 leading-relaxed font-sans">
-                              سیستم با تحلیل کد و نام اقلام درون فایل اکسل ریزتراکنش، کالاهای جدید زیر را استخراج نموده است. این کالاها پیش‌تر در کاتالوگ فعال شما تعریف نشده‌اند و نام و کد حسابداری آن‌ها مستقیماً از اکسل دریافت شده است تا در صورت تایید و اعمال همگام‌سازی، به کاتالوگ و گزارش‌ها افزوده شوند:
-                            </p>
-
-                            <div className="overflow-x-auto border border-slate-850 rounded-xl bg-slate-950/40">
-                              <table className="min-w-full text-right text-[11px] font-sans">
-                                <thead className="bg-slate-900/80 text-zinc-400 border-b border-slate-800">
-                                  <tr>
-                                    <th className="px-3 py-2 font-bold select-none text-right">کد محصول (کد حسابداری)</th>
-                                    <th className="px-3 py-2 font-bold select-none text-right">نام استخراج‌شده از اکسل</th>
-                                    <th className="px-3 py-2 font-bold select-none text-right">دسته کالا متناظر</th>
-                                    <th className="px-3 py-2 font-bold select-none text-left">فی فروش فرضی (ریال)</th>
-                                  </tr>
-                                </thead>
-                                <tbody className="divide-y divide-slate-900/30 text-zinc-300">
-                                  {reconciliationResult.newProductsDetected.map((p, idx) => (
-                                    <tr key={idx} className="hover:bg-slate-900/40 transition-colors">
-                                      <td className="px-3 py-2.5 font-bold font-mono text-indigo-450">{toPersianDigits(p.code)}</td>
-                                      <td className="px-3 py-2.5 font-bold text-zinc-100">{p.name}</td>
-                                      <td className="px-3 py-2.5 text-zinc-400">{p.categoryName || 'عمومی'}</td>
-                                      <td className="px-3 py-2.5 text-left font-mono font-bold text-emerald-450">{formatWithCommas(p.salePrice)}</td>
-                                    </tr>
-                                  ))}
-                                </tbody>
-                              </table>
-                            </div>
-                          </div>
-                        )}
-
-                        {reconciliationResult.unmatchedDetailedInvoices.length > 0 && (
-                          <div className="bg-slate-900/60 border border-slate-805 p-4 rounded-xl space-y-4 text-slate-300">
-                            <div className="flex items-center gap-2 text-rose-400 text-xs font-bold mb-1 col-span-full">
-                              <AlertTriangle className="h-4 w-4 animate-pulse text-rose-450" />
-                              <span>جزئیات فاکتورها و کالاهای فاقد زمان فروش ({toPersianDigits(reconciliationResult.unmatchedDetailedInvoices.length)} فاکتور با عدم امکان تطبیق زمان)</span>
-                            </div>
-                            
-                            <p className="text-[11px] text-zinc-400 leading-relaxed font-sans">
-                              کالاهای درج‌شده در فاکتورهای زیر به دلیل عدم دسترسی به شماره فاکتور متناظر در فایل خلاصه فاکتورها، فاقد ثبت زمان دقیق خرد فروش (ساعت معین) می‌باشند:
-                            </p>
-
-                            <div className="bg-slate-950 border border-slate-850 p-3 rounded-lg text-[10px] text-slate-400">
-                              <span className="font-semibold text-white block mb-1.5 font-sans">لیست شماره فاکتورهای بدون اطلاعات خلاصه/زمان:</span>
-                              <div className="font-mono text-zinc-300 flex flex-wrap gap-1.5 max-h-20 overflow-y-auto">
-                                {reconciliationResult.unmatchedDetailedInvoices.map(f => (
-                                  <span key={f} className="bg-slate-900 px-2 py-0.5 rounded border border-slate-800 text-[10px]/tight">{toPersianDigits(f)}</span>
-                                ))}
-                              </div>
-                            </div>
-
-                            <div className="text-xs font-bold text-white pt-2 border-t border-slate-850 font-sans">
-                              اقلام و کالاهای متناظر فاقد زمان فروش:
-                            </div>
-
-                            <div className="overflow-x-auto border border-slate-850 rounded-xl bg-slate-950/40">
-                              <table className="min-w-full text-right text-[11px] font-sans">
-                                <thead className="bg-slate-900/80 text-zinc-400 border-b border-slate-800">
-                                  <tr>
-                                    <th className="px-3 py-2 font-bold select-none text-right">شماره فاکتور</th>
-                                    <th className="px-3 py-2 font-bold select-none text-right">تاریخ</th>
-                                    <th className="px-3 py-2 font-bold select-none text-right">مشتری</th>
-                                    <th className="px-3 py-2 font-bold select-none text-right">کد کالا</th>
-                                    <th className="px-3 py-2 font-bold select-none text-right">نام کالا / محصول</th>
-                                    <th className="px-3 py-2 font-bold select-none text-center">تعداد</th>
-                                    <th className="px-3 py-2 font-bold select-none text-left font-sans">مبلغ کل (ریال)</th>
-                                  </tr>
-                                </thead>
-                                <tbody className="divide-y divide-slate-900/50 text-zinc-350">
-                                  {reconciliationResult.detailedTransactions
-                                    .filter(tx => !tx.time)
-                                    .slice(0, 50)
-                                    .map((tx, idx) => (
-                                      <tr key={tx.id || idx} className="hover:bg-slate-900/40 transition-colors">
-                                        <td className="px-3 py-2.5 font-bold font-mono text-rose-450">{toPersianDigits(tx.invoiceNumber || '-')}</td>
-                                        <td className="px-3 py-2.5 font-mono text-[10px]">{toPersianDigits(tx.dateStr || '-')}</td>
-                                        <td className="px-3 py-2.5 text-zinc-400 truncate max-w-[120px]">{tx.customerName || '-'}</td>
-                                        <td className="px-3 py-2.5 font-mono text-zinc-400">{toPersianDigits(tx.productCode || '-')}</td>
-                                        <td className="px-3 py-2.5 font-bold text-zinc-100">{tx.productName || 'کالای ناشناس'}</td>
-                                        <td className="px-3 py-2.5 text-center font-mono font-bold text-amber-500">{toPersianDigits(tx.qtySold)}</td>
-                                        <td className="px-3 py-2.5 text-left font-mono font-bold text-emerald-450">{formatWithCommas(tx.salesAmount)}</td>
-                                      </tr>
-                                    ))}
-                                </tbody>
-                              </table>
-                              {reconciliationResult.detailedTransactions.filter(tx => !tx.time).length > 50 && (
-                                <div className="p-2.5 text-center text-slate-500 bg-slate-950/65 text-[10px]/tight font-bold border-t border-slate-850 font-sans">
-                                  تعداد {toPersianDigits(reconciliationResult.detailedTransactions.filter(tx => !tx.time).length - 50)} قلم کلمه دیگر به جهت حفظ سرعت سیستم مخفی است.
-                                </div>
-                              )}
-                            </div>
-                          </div>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                    {/* Barcode Scanner Bar for POS */}
-                    <div className="bg-indigo-950/20 border border-indigo-900/40 p-4 rounded-2xl space-y-3">
-                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                          <div className="p-2 bg-indigo-600/20 text-indigo-400 rounded-xl border border-indigo-500/30">
-                            <BarcodeIcon className="h-4 w-4 animate-pulse" />
-                          </div>
-                          <div>
-                            <span className="text-xs font-bold text-slate-200">اسکن سریع بارکد (بارکدخوان / ترازو دیبال)</span>
-                            <span className="text-[10px] text-indigo-300/70 block">تشخیص آنی وزن، تعداد و انتخاب خودکار محصول در فاکتور</span>
-                          </div>
-                        </div>
-                        <span className="text-[10px] text-zinc-500 font-mono bg-slate-900 px-2 py-0.5 rounded border border-slate-800 self-start sm:self-auto">
-                          EAN-13 (20 / 21 / 22)
-                        </span>
-                      </div>
-
-                      <div className="flex gap-2">
-                        <div className="relative flex-grow">
-                          <input
-                            type="text"
-                            placeholder="بارکد چاپ‌شده توسط ترازوی دیبال را اسکن نموده یا تایپ کنید (مثلاً 2000123015004)..."
-                            value={barcodeScanInput}
-                            onChange={(e) => setBarcodeScanInput(e.target.value)}
-                            onKeyDown={handleBarcodeScan}
-                            className="w-full pl-3 pr-4 py-2.5 bg-slate-950 border border-indigo-900/60 rounded-xl text-xs font-mono text-indigo-200 placeholder-slate-600 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 focus:border-indigo-500"
-                          />
-                        </div>
-                        <button
-                          type="button"
-                          onClick={handleBarcodeScan}
-                          className="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-bold transition-all shadow-md shadow-indigo-600/20 cursor-pointer shrink-0 flex items-center gap-1.5"
-                        >
-                          <BarcodeIcon className="h-4 w-4" />
-                          دیکود بارکد
-                        </button>
-                      </div>
-
-                      {barcodeScanFeedback && (
-                        <div className={`p-2.5 rounded-xl text-xs font-medium flex items-center justify-between gap-2 animate-fadeIn ${
-                          barcodeScanFeedback.status === 'success' 
-                            ? 'bg-emerald-950/40 border border-emerald-500/30 text-emerald-300' 
-                            : 'bg-rose-950/40 border border-rose-500/30 text-rose-300'
-                        }`}>
-                          <span>{barcodeScanFeedback.message}</span>
-                          <button 
-                            type="button" 
-                            onClick={() => setBarcodeScanFeedback(null)}
-                            className="text-zinc-400 hover:text-zinc-200 p-0.5 cursor-pointer"
-                          >
-                            <X className="h-3.5 w-3.5" />
-                          </button>
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Integrated Manual/Add Edit Action Panel */}
-                    {(() => {
-                      const computedManualGross = manualSaleQty * manualSaleUnitPrice;
-                      const computedManualNet = Math.max(0, computedManualGross - manualSaleDisc);
-
-                      return (
-                        <form onSubmit={handleAddManualSale} className={`grid grid-cols-1 sm:grid-cols-7 gap-4 items-end p-5 rounded-2xl transition-all ${editingSaleId ? 'bg-indigo-950/35 border border-indigo-500/40 shadow-[0_0_15px_rgba(99,102,241,0.15)] font-sans' : 'bg-slate-900 border border-slate-850 font-sans'}`}>
-                          <div className="sm:col-span-2">
-                            <label htmlFor="manual-sale-prod" className={`block text-[10.5px] font-bold mb-1.5 ${editingSaleId ? 'text-indigo-300 animate-pulse' : 'text-zinc-400'}`}>
-                              {editingSaleId ? '✏️ ویرایش کالای فاکتور انتخابی:' : 'نام محصول نهایی و کد مالی فروش:'}
-                            </label>
-                            <SearchableSelect
-                              id="manual-sale-prod"
-                              value={manualSaleProdId}
-                              onChange={(val) => {
-                                setManualSaleProdId(val);
-                                const selectedProd = productMap[val];
-                                if (selectedProd) {
-                                  setManualSaleUnitPrice(selectedProd.salePrice);
-                                } else {
-                                  setManualSaleUnitPrice(0);
-                                }
-                              }}
-                              options={products.map(p => ({
-                                value: p.id,
-                                label: `${p.code} | ${p.name} (فی جاری: ${formatWithCommas(p.salePrice)} ریال)`
-                              }))}
-                              placeholder="-- یک کالا / محصول را انتخاب نمایید --"
-                            />
-                          </div>
-
-                          <div>
-                            <label htmlFor="manual-sale-qty" className="block text-[10.5px] font-bold text-zinc-400 mb-1.5">تعداد فروش رفته کالا</label>
-                            <input
-                              id="manual-sale-qty"
-                              type="number"
-                              step="any"
-                              onFocus={handleFocus}
-                              className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs font-mono text-zinc-100 hover:border-slate-755 focus:border-rose-500 focus:outline-none transition-all"
-                              value={manualSaleQty}
-                              onChange={(e) => setManualSaleQty(parseNumber(e.target.value))}
-                              min={0.01}
-                            />
-                          </div>
-
-                          <div>
-                            <label htmlFor="manual-sale-unit-price" className="block text-[10.5px] font-bold text-zinc-400 mb-1.5">فی فروش واحد (ریال)</label>
-                            <input
-                              id="manual-sale-unit-price"
-                              type="text"
-                              onFocus={handleFocus}
-                              className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs font-mono text-zinc-100 hover:border-slate-755 focus:border-rose-500 focus:outline-none transition-all"
-                              value={formatWithCommas(manualSaleUnitPrice)}
-                              onChange={(e) => setManualSaleUnitPrice(parseNumber(e.target.value))}
-                            />
-                          </div>
-
-                          {/* Dynamic Gross Amount preview block */}
-                          <div>
-                            <label className="block text-[10.5px] font-black text-rose-400 mb-1.5">مبلغ ناخالص کل (ریال)</label>
-                            <div className="w-full px-3 py-2 bg-slate-950 border border-rose-950/40 rounded-xl text-xs font-mono text-rose-450 font-extrabold text-left truncate">
-                              {formatWithCommas(computedManualGross)}
-                            </div>
-                          </div>
-
-                          <div>
-                            <label htmlFor="manual-sale-disc" className="block text-[10.5px] font-bold text-zinc-400 mb-1.5">میزان تخفیف (ریال)</label>
-                            <input
-                              id="manual-sale-disc"
-                              type="text"
-                              onFocus={handleFocus}
-                              className="w-full px-3 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs font-mono text-zinc-100 hover:border-slate-755 focus:border-rose-500 focus:outline-none transition-all"
-                              value={formatWithCommas(manualSaleDisc)}
-                              onChange={(e) => setManualSaleDisc(parseNumber(e.target.value))}
-                            />
-                          </div>
-
-                          {/* Dynamic Final Net Sales preview block */}
-                          <div>
-                            <label className="block text-[10.5px] font-black text-emerald-400 mb-1.5">خالص نهایی فروش (ریال)</label>
-                            <div className="w-full px-3 py-2 bg-slate-950 border border-emerald-950/40 rounded-xl text-xs font-mono text-emerald-450 font-black text-left truncate">
-                              {formatWithCommas(computedManualNet)}
-                            </div>
-                          </div>
-
-                          <div className="sm:col-span-7 flex justify-end gap-2 text-xs pt-1">
-                            {editingSaleId ? (
-                              <>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setEditingSaleId(null);
-                                    setManualSaleProdId('');
-                                    setManualSaleQty(1);
-                                    setManualSaleDisc(0);
-                                    setManualSaleUnitPrice(0);
-                                  }}
-                                  className="px-4 py-2 bg-slate-800 text-zinc-300 hover:bg-slate-750 hover:text-white rounded-xl text-xs font-bold transition-all cursor-pointer border border-slate-700"
-                                >
-                                  انصراف
-                                </button>
-                                <button type="submit" className="px-5 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl text-xs font-bold shadow-lg shadow-indigo-650/10 transition-all cursor-pointer">
-                                  اعمال لایه ذخیره فاکتور
-                                </button>
-                              </>
-                            ) : (
-                              <button type="submit" className="px-5 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold shadow-md cursor-pointer transition-all">
-                                + ثبت نهایی فاکتور کالا
-                              </button>
-                            )}
-                          </div>
-                        </form>
-                      );
-                    })()}
-
-                    {/* Redesigned Search & Summary Area for Sales Records */}
-                    <div className="flex flex-col sm:flex-row items-center justify-between gap-3.5 bg-slate-900 border border-slate-850 p-4 rounded-2xl">
-                      <div className="relative w-full sm:w-72">
-                        <Search className="absolute right-3 top-2.5 h-3.5 w-3.5 text-zinc-500" />
-                        <input
-                          id="sales-search-field"
-                          type="text"
-                          className="w-full pl-3 pr-9 py-2 bg-slate-950 border border-slate-800 rounded-xl text-xs text-zinc-100 placeholder-zinc-500 focus:outline-none focus:border-rose-500 transition-colors font-sans"
-                          placeholder="مجرای جستجو در فاکتورها (کد یا نام کالا)..."
-                          value={salesSearchText}
-                          onChange={(e) => setSalesSearchText(e.target.value)}
-                        />
-                      </div>
-
-                      <div className="flex flex-wrap gap-4 text-[11px] text-zinc-400 font-medium">
-                        <div>
-                          تعداد اقلام ثبت‌شده فاکتور: <strong className="text-white text-xs">{toPersianDigits(filteredActiveSalesRecords.length)} ردیف</strong>
-                        </div>
-                        <div className="border-r border-slate-800 pr-4">
-                          مجموع خالص فاکتورهای دوره: <strong className="text-emerald-400 font-extrabold text-xs">{formatWithCommas(filteredActiveSalesRecords.reduce((acc, curr) => acc + curr.netSalesAmount, 0))} ریال</strong>
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* Sales Records Listing Table with Search, Edit, and Delete */}
-                    <div id="sales-records-printable" className="border border-slate-800 rounded-2xl overflow-hidden bg-slate-950/70 overflow-x-auto">
-                      <table className="min-w-full text-right text-xs">
-                        <thead className="bg-slate-900/90 border-b border-slate-800">
-                          <tr>
-                            <th className="px-4 py-3.5 font-bold text-zinc-400 w-[12%] text-center">کد محصول</th>
-                            <th className="px-4 py-3.5 font-bold text-zinc-400">نام محصول / حسابداری گاتان</th>
-                            <th className="px-4 py-3.5 font-bold text-zinc-400 text-center w-[12%]">تعداد فروش رفته</th>
-                            <th className="px-4 py-3.5 font-bold text-zinc-400 text-left">فی فروش واحد (ریال)</th>
-                            <th className="px-4 py-3.5 font-bold text-zinc-400 text-left">مبلغ ناخالص کل</th>
-                            <th className="px-4 py-3.5 font-bold text-zinc-400 text-left">مجموع تخفیف</th>
-                            <th className="px-4 py-3.5 font-bold text-zinc-400 text-left">خالص نهایی فروش</th>
-                            <th className="px-4 py-3.5 font-bold text-zinc-400 text-center w-[16%]">عملیات</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-850/60 font-sans text-xs">
-                          {filteredActiveSalesRecords.length === 0 ? (
-                            <tr>
-                              <td colSpan={8} className="px-4 py-9 text-center text-zinc-500 italic">
-                                هیچ فاکتور فروش فعالی مطابق با پارامترهای جستجو ثبت و یا یافت نگردید.
-                              </td>
-                            </tr>
-                          ) : (
-                            filteredActiveSalesRecords.map(rec => {
-                              const p = productMap[rec.productId];
-                              const isBeingEdited = rec.id === editingSaleId;
-                              return (
-                                <tr key={rec.id} className={`transition-colors ${isBeingEdited ? 'bg-indigo-950/25 border-l-2 border-indigo-500' : 'hover:bg-slate-900/60'}`}>
-                                  <td className="px-4 py-3 text-xs font-mono font-bold text-rose-400 text-center">
-                                    {p?.code || rec.productId}
-                                  </td>
-                                  <td className="px-4 py-3 font-sans">
-                                    <div className="font-bold text-white text-[12.5px]">{p?.name || 'کالا حذف شده سیستمی'}</div>
-                                    <span className="text-[10px] text-zinc-400 block font-mono mt-0.5">معین: {p?.accountId || '-'} | دسته‌بندی: {catMap[p?.categoryId || ''] || '-'}</span>
-                                  </td>
-                                  <td className="px-4 py-3 text-center">
-                                    <span className="inline-block font-mono font-extrabold text-emerald-400 bg-emerald-950/40 border border-emerald-500/20 px-2 py-1 rounded">
-                                      {toPersianDigits(Math.round(rec.qtySold * 100) / 100)} {p?.unit || 'عدد'}
-                                    </span>
-                                  </td>
-                                  <td className="px-4 py-3 text-left font-mono text-zinc-400">
-                                    {formatWithCommas(rec.qtySold > 0 ? Math.round(rec.netSalesAmount / rec.qtySold) : (p?.salePrice || 0))}
-                                  </td>
-                                  <td className="px-4 py-3 text-left font-mono text-zinc-300">
-                                    {formatWithCommas(rec.preDiscountAmount)}
-                                  </td>
-                                  <td className="px-4 py-3 text-left font-mono text-rose-450 font-medium">
-                                    {formatWithCommas(rec.discount)}
-                                  </td>
-                                  <td className="px-4 py-3 text-left font-mono font-extrabold text-emerald-400 bg-emerald-950/10">
-                                    {formatWithCommas(rec.netSalesAmount)}
-                                  </td>
-                                  <td className="px-4 py-3 text-center">
-                                    <div className="flex items-center justify-center gap-1.5">
-                                      <button 
-                                        type="button"
-                                        onClick={() => {
-                                          setEditingSaleId(rec.id);
-                                          setManualSaleProdId(rec.productId);
-                                          setManualSaleQty(rec.qtySold);
-                                          setManualSaleDisc(rec.discount);
-                                          setManualSaleUnitPrice(rec.qtySold > 0 ? Math.round(rec.netSalesAmount / rec.qtySold) : (p?.salePrice || 0));
-                                          const entryEl = document.getElementById('manual-sale-prod');
-                                          if (entryEl) {
-                                            entryEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                                          }
-                                        }} 
-                                        className="text-[11px] px-2.5 py-1 bg-indigo-600/15 hover:bg-indigo-600 text-indigo-300 hover:text-white border border-indigo-500/30 hover:border-indigo-500 rounded-lg font-bold transition-all cursor-pointer"
-                                      >
-                                        ویرایش
-                                      </button>
-                                      <button 
-                                        type="button"
-                                        onClick={() => deleteSaleRecord(rec.id)} 
-                                        className="text-[11px] px-2.5 py-1 bg-rose-600/10 hover:bg-rose-600 text-rose-400 hover:text-white border border-rose-500/25 hover:border-rose-500 rounded-lg font-bold transition-all cursor-pointer"
-                                      >
-                                        حذف
-                                      </button>
-                                    </div>
-                                  </td>
-                                </tr>
-                              );
-                            })
-                          )}
-                        </tbody>
-                        {filteredActiveSalesRecords.length > 0 && (
-                          <tfoot>
-                            <tr className="bg-slate-900/90 border-t border-slate-800 font-extrabold text-[12.5px] text-zinc-150">
-                              <td colSpan={2} className="px-4 py-3.5 text-right font-black text-rose-350">جمع کل ستون‌ها</td>
-                              <td className="px-4 py-3.5 text-center font-mono font-black text-emerald-400 bg-emerald-950/20">
-                                {toPersianDigits(Math.round(filteredActiveSalesRecords.reduce((acc, curr) => acc + curr.qtySold, 0) * 100) / 100)}
-                              </td>
-                              <td className="px-4 py-3.5 text-left text-zinc-500 font-bold">-</td>
-                              <td className="px-4 py-3.5 text-left font-mono text-zinc-300">
-                                {formatWithCommas(filteredActiveSalesRecords.reduce((acc, curr) => acc + curr.preDiscountAmount, 0))}
-                              </td>
-                              <td className="px-4 py-3.5 text-left font-mono text-rose-400 font-black">
-                                {formatWithCommas(filteredActiveSalesRecords.reduce((acc, curr) => acc + curr.discount, 0))}
-                              </td>
-                              <td className="px-4 py-3.5 text-left font-mono font-black text-emerald-450 bg-emerald-950/40">
-                                {formatWithCommas(filteredActiveSalesRecords.reduce((acc, curr) => acc + curr.netSalesAmount, 0))}
-                              </td>
-                              <td className="px-4 py-3.5 text-center font-bold text-zinc-500">-</td>
-                            </tr>
-                          </tfoot>
-                        )}
-                      </table>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            </div>
-          )}
-
-      {activeTab === 'analysis' && (
-        <Suspense
-          fallback={
-            <div className="flex items-center justify-center gap-3 py-16 rounded-2xl bg-slate-900/60 border border-slate-800 text-slate-300 text-sm font-medium" dir="rtl">
-              <span className="h-5 w-5 rounded-full border-2 border-indigo-400/30 border-t-indigo-400 animate-spin" />
-              <span>در حال بارگذاری داشبورد تحلیل فروش...</span>
-            </div>
-          }
-        >
-          <SalesAnalysisDashboard 
-            db={db}
-            onUpdateDb={onUpdateDb}
-            activePeriodId={activePeriodId}
-            products={products}
-            categories={categories}
-            productMap={productMap}
-            initialSelectedMonth={selectedSalesMonth}
-            selectedMonth={selectedSalesMonth}
-            onMonthChange={(m) => {
-              if (m !== 'ALL') setSelectedSalesMonth(m);
-            }}
-            selectedYear={selectedSalesYear}
-            onNavigateToCategories={() => setActiveTab('categories')}
-          />
-        </Suspense>
-      )}
-
       {activeTab === 'shelf_tags' && (
         <div className="bg-slate-900 border border-slate-800 rounded-2xl sm:rounded-3xl p-4 sm:p-6 shadow-xl space-y-6 text-right" dir="rtl">
           <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 border-b border-slate-800 pb-5">
@@ -7080,6 +6617,7 @@ export default function SalesManagement({ db, onUpdateDb, activePeriodId, active
         </div>
       )}
       </div>
+      )}
 
       {consumerPriceModalProduct && (() => {
         const allBatches: ProductConsumerPriceBatch[] = Array.isArray(consumerPriceModalProduct.consumerPriceBatches) && consumerPriceModalProduct.consumerPriceBatches.length > 0

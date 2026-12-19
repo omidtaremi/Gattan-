@@ -46,6 +46,11 @@ import {
 import { DEFAULT_BRANCH_ID } from '../shared/branches.ts';
 import { formatMoneyFa, rialToToman, toFaDigits, toSafeIntegerRial, type CurrencyDisplayMode } from '../shared/currency.ts';
 import { buildUnifiedReceiptFieldsFromLines } from '../shared/treasuryReceipt.ts';
+import type { PosInvoiceLine } from '../shared/erpOperations.ts';
+import {
+  rebuildSalesProjectionsFromPosInvoices,
+  upsertExternalPosInvoice,
+} from './erpOperationsRepo.ts';
 import {
   DEFAULT_DELIVERY_TIERS,
   DEFAULT_ONLINE_BRANCH_SETTINGS,
@@ -2976,6 +2981,215 @@ async function createLinkedTreasuryReceipt(
   }
 }
 
+function formatIranJalaliDateAndTimeFromIso(iso?: string): { jalaliDate: string; saleTime: string } {
+  const dt = iso ? new Date(iso) : new Date();
+  const safeDt = Number.isNaN(dt.getTime()) ? new Date() : dt;
+  const jalaliDate = new Intl.DateTimeFormat('fa-IR-u-ca-persian', {
+    timeZone: 'Asia/Tehran',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  })
+    .format(safeDt)
+    .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)));
+  const saleTime = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Tehran',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).format(safeDt);
+  return { jalaliDate, saleTime };
+}
+
+/**
+ * Syncs a paid (or cancelled) Online Store order directly into the unified `pos_invoices` ledger
+ * (`sourceSystem: 'online_store'`, `sourceLabel: 'فروشگاه آنلاین'`) and rebuilds unified sales projections.
+ */
+export async function syncOnlineOrderToUnifiedPosInvoice(
+  branchId: string,
+  order: OnlineOrderRecord,
+  options?: {
+    periodId?: string;
+    treasuryReceiptId?: string | null;
+    treasuryReceiptNo?: string | null;
+    forceVoid?: boolean;
+    skipProjectionRebuild?: boolean;
+    actor?: { id?: string; username?: string; fullName?: string; role?: string; permissions?: string[] };
+  }
+): Promise<boolean> {
+  try {
+    const isVoid = Boolean(options?.forceVoid) || order.orderStatus === 'cancelled';
+    if (!isVoid && order.paymentStatus !== 'paid') return false;
+
+    let targetPeriodId = options?.periodId || '';
+    let linkedReceiptId = options?.treasuryReceiptId || null;
+    let linkedReceiptNo = options?.treasuryReceiptNo || null;
+
+    const systemActor = {
+      id: options?.actor?.id || 'system-online-store',
+      username: options?.actor?.username || 'online_store',
+      fullName: options?.actor?.fullName || 'فروشگاه آنلاین',
+      role: 'مدیر ارشد',
+      permissions: ['*'],
+      allowedBranches: ['*'],
+      is2FA: false,
+      isActive: true,
+    };
+
+    if (!targetPeriodId || (!linkedReceiptId && !isVoid)) {
+      try {
+        const loaded = await loadCollectionsFromPg(systemActor, ['periods', 'treasuryReceipts'], branchId);
+        const periods = Array.isArray(loaded.collections.periods) ? (loaded.collections.periods as any[]) : [];
+        if (!targetPeriodId) {
+          targetPeriodId = resolveTargetPeriodId(periods, undefined, order.createdAt || undefined);
+        }
+        if (!linkedReceiptId) {
+          const receipts = Array.isArray(loaded.collections.treasuryReceipts)
+            ? (loaded.collections.treasuryReceipts as Array<{ id: string; receiptNo?: string; linkedInvoiceNo?: string }>)
+            : [];
+          const found = receipts.find(
+            (r) => r && (r.linkedInvoiceNo === order.publicOrderCode || r.receiptNo === `ONL-${order.publicOrderCode.replace(/^GTN-/, '')}`)
+          );
+          if (found) {
+            linkedReceiptId = found.id;
+            linkedReceiptNo = found.receiptNo || null;
+          }
+        }
+      } catch {
+        // Fallback below
+      }
+    }
+    if (!targetPeriodId) return false;
+    if (!linkedReceiptNo && linkedReceiptId) {
+      linkedReceiptNo = `ONL-${order.publicOrderCode.replace(/^GTN-/, '')}`;
+    }
+
+    const { jalaliDate, saleTime } = formatIranJalaliDateAndTimeFromIso(order.createdAt);
+    const items = Array.isArray(order.items) ? order.items : [];
+    const lines: PosInvoiceLine[] = items.map((it, idx) => {
+      const qty = Math.max(0, Number(it.quantity || 0));
+      const baseQty = Math.max(0, Number(it.baseEquivalentTotal ?? it.quantity ?? 0));
+      const unitPrice = Math.round(Number(it.unitPriceRial || 0));
+      const packagingCost = Math.round(Number(it.packagingTotalRial || 0));
+      const lineGross = Math.round(Number(it.lineTotalRial || qty * unitPrice));
+      const lineDiscount = 0;
+      const lineNet = Math.max(0, lineGross - lineDiscount);
+      const saleMode: PosInvoiceLine['saleMode'] =
+        it.saleTypeMode === 'weight' ? 'weight' : 'unit';
+      return {
+        lineId: it.id || `onl-ln-${idx + 1}`,
+        productId: it.productId,
+        productCode: it.productCode || it.productId,
+        productName: it.productName,
+        saleMode,
+        unit: it.saleUnitLabel || it.unit || 'عدد',
+        qty,
+        baseStockQty: baseQty || qty,
+        unitPrice,
+        packagingCost,
+        lineGross,
+        lineDiscount,
+        allocatedInvoiceDiscount: 0,
+        totalLineDiscount: lineDiscount,
+        vatStatus: 'exempt',
+        vatRatePercent: 0,
+        taxableBase: 0,
+        exemptBase: lineNet,
+        vatAmount: 0,
+        lineNet,
+        unitCogsRial: 0,
+        lineCogsRial: 0,
+      };
+    });
+
+    const invoiceNo = `ONL-${order.publicOrderCode.replace(/^GTN-/, '')}`;
+    const grossTotal = Math.round(Number(order.subtotalRial || lines.reduce((s, l) => s + l.lineGross, 0)));
+    const discountTotal = Math.round(Number(order.discountRial || 0));
+    const vatTotal = 0;
+    const netTotal = Math.round(Number(order.totalRial || Math.max(0, grossTotal - discountTotal)));
+
+    await upsertExternalPosInvoice(
+      branchId,
+      targetPeriodId,
+      {
+        sourceSystem: 'online_store',
+        sourceLabel: 'فروشگاه آنلاین',
+        externalSourceId: order.id,
+        externalSourceCode: order.publicOrderCode,
+        invoiceNo,
+        status: isVoid ? 'voided' : 'finalized',
+        isReturnDoc: false,
+        saleDate: jalaliDate,
+        saleTime,
+        customerId: order.customerId || null,
+        customerCode: null,
+        customerName: order.customerName || 'مشتری فروشگاه آنلاین',
+        customerPhone: order.customerMobile || null,
+        cashierName: 'فروشگاه آنلاین',
+        lines,
+        payments: [],
+        grossTotal,
+        discountTotal,
+        taxableTotal: vatTotal > 0 ? Math.max(0, netTotal - vatTotal) : 0,
+        exemptTotal: vatTotal > 0 ? 0 : netTotal,
+        vatTotal,
+        netTotal,
+        paidTotal: isVoid ? 0 : netTotal,
+        creditBalanceRial: 0,
+        notes: `سفارش فروشگاه آنلاین ${order.publicOrderCode} (${PAYMENT_METHOD_LABELS[order.paymentMethod] || order.paymentMethod})`,
+        linkedTreasuryReceiptId: linkedReceiptId,
+        linkedTreasuryReceiptNo: linkedReceiptNo,
+      },
+      systemActor
+    );
+
+    if (!options?.skipProjectionRebuild) {
+      await rebuildSalesProjectionsFromPosInvoices(branchId, targetPeriodId, systemActor).catch(() => undefined);
+    }
+    return true;
+  } catch (err: any) {
+    console.warn('[OnlineStore][unified_invoice] Non-fatal sync warning:', err?.message || err);
+    return false;
+  }
+}
+
+/**
+ * Backfills all existing paid online store orders for a branch into unified `pos_invoices`.
+ */
+export async function syncAllPaidOnlineOrdersToPosInvoices(
+  branchId: string,
+  periodId: string,
+  actor?: { id?: string; username?: string; fullName?: string; role?: string; permissions?: string[] }
+): Promise<{ syncedCount: number }> {
+  const { pool, branchId: safeBranch } = await getReadyPool(branchId);
+  let orderIds: string[] = [];
+  if (!pool) {
+    const store = getLocalStore(safeBranch);
+    orderIds = Array.from(store.orders.values())
+      .filter((o) => o.paymentStatus === 'paid' && o.orderStatus !== 'cancelled')
+      .map((o) => o.id);
+  } else {
+    const res = await pool.query(
+      `SELECT id FROM online_orders WHERE branch_id = $1 AND payment_status = 'paid' AND order_status <> 'cancelled'`,
+      [safeBranch]
+    );
+    orderIds = res.rows.map((r: any) => String(r.id));
+  }
+
+  let syncedCount = 0;
+  for (const oid of orderIds) {
+    const detail = await getOnlineOrderDetail(safeBranch, oid);
+    if (!detail) continue;
+    const ok = await syncOnlineOrderToUnifiedPosInvoice(safeBranch, detail, {
+      periodId,
+      skipProjectionRebuild: true,
+      actor,
+    });
+    if (ok) syncedCount++;
+  }
+  return { syncedCount };
+}
+
 // ---------------------------------------------------------------------------
 // 6. Create Online Order (Server-side Pricing + Atomic Stock Reservation)
 // ---------------------------------------------------------------------------
@@ -3852,6 +4066,9 @@ export async function createOnlineOrder(
   } else {
     // Trigger transactional SMS for non-gateway or 100%-wallet-paid orders immediately (non-blocking)
     triggerOrderTransactionalSms(safeBranch, createdOrder, 'order_created', trackingUrl).catch(() => {});
+    if (createdOrder.paymentStatus === 'paid') {
+      syncOnlineOrderToUnifiedPosInvoice(safeBranch, createdOrder).catch(() => {});
+    }
   }
 
   return {
@@ -4118,6 +4335,14 @@ export async function handleGatewayCallback(params: {
     } finally {
       client.release();
     }
+  }
+
+  // Sync verified online order directly into unified `pos_invoices` (source: online_store)
+  const verifiedOrderDetail = await getOnlineOrderDetail(safeBranch, order.id).catch(() => null);
+  if (verifiedOrderDetail) {
+    syncOnlineOrderToUnifiedPosInvoice(safeBranch, verifiedOrderDetail, {
+      treasuryReceiptId: treasuryReceiptId || null,
+    }).catch(() => {});
   }
 
   // Finalize reserved wallet credit & award idempotent cashback after verified payment
@@ -4766,6 +4991,9 @@ export async function updateOnlineOrderStatus(
   }
 
   const updated = (await getOnlineOrderDetail(safeBranch, orderId))!;
+  if (nextStatus === 'cancelled') {
+    syncOnlineOrderToUnifiedPosInvoice(safeBranch, updated, { forceVoid: true }).catch(() => {});
+  }
 
   // Trigger matching transactional SMS automatically (non-blocking)
   const eventMap: Partial<Record<OnlineOrderStatus, SmsTemplateRecord['eventKey']>> = {
@@ -5290,6 +5518,13 @@ export async function confirmPosOrInPersonPayment(
     } finally {
       client.release();
     }
+  }
+
+  const paidOrderDetail = await getOnlineOrderDetail(safeBranch, orderId).catch(() => null);
+  if (paidOrderDetail) {
+    syncOnlineOrderToUnifiedPosInvoice(safeBranch, paidOrderDetail, {
+      treasuryReceiptId: treasuryReceiptId || null,
+    }).catch(() => {});
   }
 
   // Finalize any wallet reservation & grant idempotent cashback after POS/in-person confirmation

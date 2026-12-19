@@ -765,6 +765,7 @@ export interface SalesTransaction extends SepidarSourceMeta {
   month?: number; // ماه مالی ۱ تا ۱۲
   year?: number; // سال مالی
   isReturn?: boolean; // آیا ردیف برگشت از فروش است
+  posInvoiceId?: string; // شناسه فاکتور مرجع یکپارچه در pos_invoices
 }
 
 export interface UnitOfMeasurement {

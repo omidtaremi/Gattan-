@@ -33,10 +33,12 @@ import {
   getInventorySettings,
   getPosReports,
   getProductionSalesWasteReconciliation,
+  linkPosInvoiceTreasuryReceipt,
   listInventoryMovements,
   listPayrollGlVouchers,
   listPayrollSettlementLinks,
   listPosInvoices,
+  listPosInvoicesPaged,
   listPosQuickItems,
   listPosShifts,
   listPurchaseVatSnapshots,
@@ -47,10 +49,13 @@ import {
   listWasteSurplusEntries,
   openPosShift,
   postDetailedPayrollGl,
+  postExternalInvoiceSaleVoucher,
+  postExternalInvoiceWarehouseAndCogs,
   postInventoryMovement,
   postStockCountAdjustment,
   postWarehouseTransfer,
   previewDetailedPayrollGl,
+  rebuildSalesProjectionsFromPosInvoices,
   recordPayrollSettlementLink,
   recordPurchaseVatSnapshot,
   recordShiftCashPayout,
@@ -636,18 +641,29 @@ export function mountErpOperationsRoutes(app: Express, deps: MountErpOperationsR
 
   app.get('/api/erp-ops/pos/invoices', deps.requireAuth, deps.requireBranchAccess, requirePosAccess, async (req: AuthenticatedRequest, res: Response) => {
     try {
-      const invoices = await listPosInvoices(branchOf(req), periodOf(req), {
+      const hasPagination = req.query.page !== undefined || req.query.pageSize !== undefined;
+      const result = await listPosInvoicesPaged(branchOf(req), periodOf(req), {
         status: req.query.status ? (String(req.query.status) as any) : undefined,
+        sourceSystem: req.query.sourceSystem ? (String(req.query.sourceSystem) as any) : undefined,
         shiftId: req.query.shiftId ? String(req.query.shiftId) : undefined,
         saleDate: req.query.saleDate ? String(req.query.saleDate) : undefined,
         fromDate: req.query.fromDate ? String(req.query.fromDate) : undefined,
         toDate: req.query.toDate ? String(req.query.toDate) : undefined,
         month: req.query.month ? String(req.query.month) : undefined,
         search: req.query.search ? String(req.query.search) : undefined,
+        page: req.query.page ? Number(req.query.page) : 1,
+        pageSize: req.query.pageSize ? Number(req.query.pageSize) : 100,
+        unlimited: !hasPagination && req.query.unlimited === 'true',
       });
-      res.json({ ok: true, invoices });
+      res.json({
+        ok: true,
+        invoices: result.invoices,
+        totalCount: result.totalCount,
+        page: result.page,
+        pageSize: result.pageSize,
+      });
     } catch (err: any) {
-      res.status(400).json({ ok: false, error: err?.message || 'خطا در دریافت فاکتورهای صندوق فروش' });
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در دریافت فاکتورهای فروش' });
     }
   });
 
@@ -681,6 +697,78 @@ export function mountErpOperationsRoutes(app: Express, deps: MountErpOperationsR
       res.json({ ok: true, ...result });
     } catch (err: any) {
       res.status(400).json({ ok: false, error: err?.message || 'خطا در ابطال/مرجوعی فاکتور' });
+    }
+  });
+
+  app.post('/api/erp-ops/pos/invoices/:id/post-warehouse-cogs', deps.requireAuth, deps.requireBranchAccess, requireApprover, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const result = await postExternalInvoiceWarehouseAndCogs(
+        branchOf(req),
+        periodOf(req),
+        String(req.params.id),
+        {
+          warehouseId: req.body?.warehouseId ? String(req.body.warehouseId) : undefined,
+          allowNegativeOverride: Boolean(req.body?.allowNegativeOverride),
+          postCogsGlVoucher: req.body?.postCogsGlVoucher !== false,
+        },
+        actorOf(req)
+      );
+      res.json({ ok: true, ...result });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در ثبت سند خروج انبار و بهای تمام‌شده' });
+    }
+  });
+
+  app.post('/api/erp-ops/pos/invoices/:id/post-sale-voucher', deps.requireAuth, deps.requireBranchAccess, requireApprover, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const result = await postExternalInvoiceSaleVoucher(
+        branchOf(req),
+        periodOf(req),
+        String(req.params.id),
+        actorOf(req)
+      );
+      res.json({ ok: true, ...result });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در ثبت سند حسابداری فروش' });
+    }
+  });
+
+  app.post('/api/erp-ops/pos/invoices/:id/link-receipt', deps.requireAuth, deps.requireBranchAccess, requirePosAccess, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const result = await linkPosInvoiceTreasuryReceipt(
+        branchOf(req),
+        periodOf(req),
+        String(req.params.id),
+        {
+          treasuryReceiptId: req.body?.treasuryReceiptId ? String(req.body.treasuryReceiptId) : null,
+          treasuryReceiptNo: req.body?.treasuryReceiptNo ? String(req.body.treasuryReceiptNo) : null,
+        },
+        actorOf(req)
+      );
+      res.json({ ok: true, ...result });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در اتصال دریافت خزانه‌داری به فاکتور' });
+    }
+  });
+
+  app.post('/api/erp-ops/pos/invoices/rebuild-projections', deps.requireAuth, deps.requireBranchAccess, requirePosAccess, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const bId = branchOf(req);
+      const pId = periodOf(req);
+      let syncedOnlineCount = 0;
+      try {
+        const { syncAllPaidOnlineOrdersToPosInvoices } = await import('./onlineStoreRepo.ts');
+        if (typeof syncAllPaidOnlineOrdersToPosInvoices === 'function') {
+          const onlineRes = await syncAllPaidOnlineOrdersToPosInvoices(bId, pId, actorOf(req));
+          syncedOnlineCount = onlineRes.syncedCount;
+        }
+      } catch {
+        // non-blocking if online store module has no orders
+      }
+      const stats = await rebuildSalesProjectionsFromPosInvoices(bId, pId, actorOf(req));
+      res.json({ ok: true, ...stats, syncedOnlineCount });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در بازسازی آمار یکپارچه فروش و بهای تمام‌شده' });
     }
   });
 

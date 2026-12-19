@@ -39,6 +39,13 @@ import {
   Star,
   Search,
   X,
+  Eye,
+  Link2,
+  PackageCheck,
+  FileCheck2,
+  Database,
+  ChevronRight,
+  ChevronLeft,
 } from 'lucide-react';
 import type { AppDatabase, EndOfDaySurplusRecord, Product, User } from '../types';
 import { nextSimpleId } from '../utils/simpleId';
@@ -50,6 +57,7 @@ import {
   type AccInventorySettings,
   type AccVatItemRule,
   type PosInvoiceRecord,
+  type PosInvoiceSourceSystem,
   type PosPaymentEntry,
   type PosPaymentMethod,
   type PosQuickItemConfig,
@@ -69,14 +77,18 @@ import {
   fetchPosShifts,
   fetchVatItemRules,
   finalizePosInvoiceApi,
+  linkInvoiceTreasuryReceiptApi,
   openPosShiftApi,
+  postInvoiceSaleVoucherApi,
+  postInvoiceWarehouseCogsApi,
+  rebuildUnifiedSalesProjectionsApi,
   recordShiftCashPayoutApi,
   reversePosInvoiceApi,
   savePosQuickItemsApi,
   suspendPosInvoiceApi,
 } from '../services/erpOperationsService';
 import { bulkPosInvoicesApi } from '../services/erpSuiteService';
-import { formatWithCommas, getRelativeJalaliDate, getTodayJalali, toPersianDigits } from '../utils/persianUtils';
+import { formatWithCommas, getRelativeJalaliDate, getTodayJalali, matchPersianString, toPersianDigits } from '../utils/persianUtils';
 import ShamsiDatePicker from './ShamsiDatePicker';
 import { ErpButton, KpiStrip, ModuleHeader, ModulePrimaryTabs, UnifiedModal } from './ui/UnifiedErpUi';
 import { useErpFeedback } from './ui/ToastContext';
@@ -87,6 +99,9 @@ interface Props {
   currentUser: User | null;
   activeBranchId: string;
   activePeriodId: string;
+  embeddedMode?: boolean;
+  forcedTab?: PosTab;
+  onRequestTabSwitch?: (nextTab: PosTab) => void;
 }
 
 interface CartLineDraft {
@@ -117,14 +132,47 @@ function normalizeJalaliCmp(dateStr: string): string {
   return `${parts[0].padStart(4, '0')}/${parts[1].padStart(2, '0')}/${parts[2].padStart(2, '0')}`;
 }
 
-export default function PosManagement({ db, onUpdateDb, currentUser, activeBranchId, activePeriodId }: Props) {
+export default function PosManagement({
+  db,
+  onUpdateDb,
+  currentUser,
+  activeBranchId,
+  activePeriodId,
+  embeddedMode = false,
+  forcedTab,
+  onRequestTabSwitch,
+}: Props) {
   const feedback = useErpFeedback();
-  const [tab, setTab] = useState<PosTab>('checkout');
+  const [internalTab, setInternalTab] = useState<PosTab>(forcedTab || 'checkout');
+  const tab: PosTab = forcedTab || internalTab;
+  const setTab = useCallback(
+    (next: PosTab) => {
+      setInternalTab(next);
+      onRequestTabSwitch?.(next);
+    },
+    [onRequestTabSwitch]
+  );
+  useEffect(() => {
+    if (forcedTab) setInternalTab(forcedTab);
+  }, [forcedTab]);
   const [loading, setLoading] = useState(false);
 
   // Server state
   const [shifts, setShifts] = useState<PosShiftRecord[]>([]);
   const [invoices, setInvoices] = useState<PosInvoiceRecord[]>([]);
+  const [invoiceTotalCount, setInvoiceTotalCount] = useState<number>(0);
+  const [invoicePage, setInvoicePage] = useState<number>(1);
+  const INVOICE_PAGE_SIZE = 50;
+  const [invoiceSourceFilter, setInvoiceSourceFilter] = useState<'all' | PosInvoiceSourceSystem>('all');
+  const [invoiceStatusFilter, setInvoiceStatusFilter] = useState<string>('all');
+  const [rebuildingProjections, setRebuildingProjections] = useState(false);
+  const [detailInvoice, setDetailInvoice] = useState<PosInvoiceRecord | null>(null);
+  const [detailWarehouseId, setDetailWarehouseId] = useState<string>('');
+  const [detailAllowNegative, setDetailAllowNegative] = useState<boolean>(false);
+  const [detailPostCogsGl, setDetailPostCogsGl] = useState<boolean>(true);
+  const [detailBusyAction, setDetailBusyAction] = useState<'warehouse' | 'sale' | 'receipt' | null>(null);
+  const [detailReceiptSearch, setDetailReceiptSearch] = useState<string>('');
+  const [selectedLinkReceiptId, setSelectedLinkReceiptId] = useState<string>('');
   const [quickItems, setQuickItems] = useState<PosQuickItemConfig[]>([]);
   const [vatRules, setVatRules] = useState<AccVatItemRule[]>([]);
   const [invSettings, setInvSettings] = useState<AccInventorySettings | null>(null);
@@ -290,7 +338,13 @@ export default function PosManagement({ db, onUpdateDb, currentUser, activeBranc
     try {
       const [shRes, invRes, qiRes, vrRes, setRes, repRes] = await Promise.all([
         fetchPosShifts(activePeriodId, activeBranchId),
-        fetchPosInvoices(activePeriodId, activeBranchId),
+        fetchPosInvoices(activePeriodId, activeBranchId, {
+          sourceSystem: invoiceSourceFilter !== 'all' ? invoiceSourceFilter : undefined,
+          status: invoiceStatusFilter !== 'all' ? invoiceStatusFilter : undefined,
+          search: invoiceSearchQuery.trim() || undefined,
+          page: invoicePage,
+          pageSize: INVOICE_PAGE_SIZE,
+        }),
         fetchPosQuickItems(activeBranchId),
         fetchVatItemRules(activePeriodId, activeBranchId),
         fetchInventorySettings(activePeriodId, activeBranchId),
@@ -302,6 +356,7 @@ export default function PosManagement({ db, onUpdateDb, currentUser, activeBranc
       ]);
       setShifts(shRes.shifts);
       setInvoices(invRes.invoices);
+      setInvoiceTotalCount(invRes.totalCount ?? invRes.invoices.length);
       setQuickItems(qiRes.items);
       setVatRules(vrRes.rules);
       setInvSettings(setRes.settings);
@@ -344,7 +399,18 @@ export default function PosManagement({ db, onUpdateDb, currentUser, activeBranc
     } finally {
       setLoading(false);
     }
-  }, [activeBranchId, activePeriodId, feedback, reportFromDate, reportMonth, reportToDate]);
+  }, [
+    activeBranchId,
+    activePeriodId,
+    feedback,
+    invoicePage,
+    invoiceSearchQuery,
+    invoiceSourceFilter,
+    invoiceStatusFilter,
+    reportFromDate,
+    reportMonth,
+    reportToDate,
+  ]);
 
   useEffect(() => {
     void loadAll();
@@ -453,16 +519,130 @@ export default function PosManagement({ db, onUpdateDb, currentUser, activeBranc
   }, [rankedProducts, mobileSearchQuery]);
 
   const filteredInvoicesList = useMemo(() => {
-    const q = invoiceSearchQuery.trim().toLowerCase();
-    if (!q) return invoices;
-    return invoices.filter(
+    let list = invoices;
+    if (invoiceSourceFilter !== 'all') {
+      list = list.filter((inv) => (inv.sourceSystem || 'erp_pos') === invoiceSourceFilter);
+    }
+    if (invoiceStatusFilter !== 'all') {
+      list = list.filter((inv) => inv.status === invoiceStatusFilter);
+    }
+    const q = invoiceSearchQuery.trim();
+    if (!q) return list;
+    return list.filter(
       (inv) =>
-        inv.invoiceNo.toLowerCase().includes(q) ||
-        inv.customerName.toLowerCase().includes(q) ||
-        (inv.customerPhone || '').toLowerCase().includes(q) ||
-        (inv.saleDate || '').includes(q)
+        matchPersianString(inv.invoiceNo, q) ||
+        matchPersianString(inv.externalSourceCode || '', q) ||
+        matchPersianString(inv.customerName, q) ||
+        (inv.customerPhone || '').includes(q) ||
+        (inv.saleDate || '').includes(q) ||
+        matchPersianString(inv.linkedTreasuryReceiptNo || '', q)
     );
-  }, [invoices, invoiceSearchQuery]);
+  }, [invoices, invoiceSearchQuery, invoiceSourceFilter, invoiceStatusFilter]);
+
+  const periodTreasuryReceipts = useMemo(() => {
+    return (db.treasuryReceipts || [])
+      .filter((r) => !r.periodId || r.periodId === activePeriodId)
+      .filter((r) => r.status !== 'cancelled')
+      .slice()
+      .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
+  }, [db.treasuryReceipts, activePeriodId]);
+
+  const openInvoiceDetailModal = useCallback(
+    (inv: PosInvoiceRecord) => {
+      setDetailInvoice(inv);
+      setDetailWarehouseId(inv.warehouseId || invSettings?.posWarehouseId || db.warehouses?.[0]?.id || 'MAIN');
+      setDetailAllowNegative(false);
+      setDetailPostCogsGl(true);
+      setDetailReceiptSearch('');
+      setSelectedLinkReceiptId(inv.linkedTreasuryReceiptId || '');
+    },
+    [db.warehouses, invSettings?.posWarehouseId]
+  );
+
+  const handleRebuildUnifiedProjections = async () => {
+    setRebuildingProjections(true);
+    try {
+      const res = await rebuildUnifiedSalesProjectionsApi(activePeriodId, activeBranchId);
+      feedback.success(
+        `یکپارچه‌سازی انجام شد: ${toPersianDigits(res.invoiceCount)} فاکتور → ${toPersianDigits(res.salesTransactionsCount)} ردیف فروش و ${toPersianDigits(res.productSalesCount)} جمع ماهانه COGS${res.syncedOnlineCount ? ` (${toPersianDigits(res.syncedOnlineCount)} سفارش آنلاین)` : ''}`
+      );
+      await loadAll();
+    } catch (err: any) {
+      feedback.error(err?.message || 'خطا در بازسازی آمار یکپارچه فروش و بهای تمام‌شده');
+    } finally {
+      setRebuildingProjections(false);
+    }
+  };
+
+  const handleDetailPostWarehouseCogs = async () => {
+    if (!detailInvoice) return;
+    setDetailBusyAction('warehouse');
+    try {
+      const res = await postInvoiceWarehouseCogsApi(
+        activePeriodId,
+        detailInvoice.id,
+        {
+          warehouseId: detailWarehouseId,
+          allowNegativeOverride: detailAllowNegative,
+          postCogsGlVoucher: detailPostCogsGl,
+        },
+        activeBranchId
+      );
+      setDetailInvoice(res.invoice);
+      feedback.success(
+        `سند خروج انبار ثبت شد${res.cogsVoucherNo ? ` و سند بهای تمام‌شده #${toPersianDigits(res.cogsVoucherNo)} صادر گردید.` : '.'}`
+      );
+      await loadAll();
+    } catch (err: any) {
+      feedback.error(err?.message || 'خطا در ثبت سند خروج انبار و بهای تمام‌شده');
+    } finally {
+      setDetailBusyAction(null);
+    }
+  };
+
+  const handleDetailPostSaleVoucher = async () => {
+    if (!detailInvoice) return;
+    setDetailBusyAction('sale');
+    try {
+      const res = await postInvoiceSaleVoucherApi(activePeriodId, detailInvoice.id, activeBranchId);
+      setDetailInvoice(res.invoice);
+      feedback.success(`سند حسابداری فروش به شماره #${toPersianDigits(res.saleVoucherNo)} با موفقیت صادر و قطعی شد.`);
+      await loadAll();
+    } catch (err: any) {
+      feedback.error(err?.message || 'خطا در ثبت سند حسابداری فروش');
+    } finally {
+      setDetailBusyAction(null);
+    }
+  };
+
+  const handleDetailSaveReceiptLink = async (nextReceiptId: string | null) => {
+    if (!detailInvoice) return;
+    setDetailBusyAction('receipt');
+    try {
+      const matched = nextReceiptId ? periodTreasuryReceipts.find((r) => r.id === nextReceiptId) : undefined;
+      const res = await linkInvoiceTreasuryReceiptApi(
+        activePeriodId,
+        detailInvoice.id,
+        {
+          treasuryReceiptId: nextReceiptId,
+          treasuryReceiptNo: matched?.receiptNo || null,
+        },
+        activeBranchId
+      );
+      setDetailInvoice(res.invoice);
+      setSelectedLinkReceiptId(res.invoice.linkedTreasuryReceiptId || '');
+      feedback.success(
+        nextReceiptId
+          ? `فاکتور به دریافت خزانه‌داری ${res.invoice.linkedTreasuryReceiptNo || ''} متصل شد.`
+          : 'اتصال دریافت خزانه‌داری از فاکتور قطع شد.'
+      );
+      await loadAll();
+    } catch (err: any) {
+      feedback.error(err?.message || 'خطا در بروزرسانی لینک دریافت خزانه‌داری');
+    } finally {
+      setDetailBusyAction(null);
+    }
+  };
 
   // Date-aware VAT rule resolver (matches server — defaults to exempt when no explicit rule exists)
   const getProductVatStatus = useCallback(
@@ -1113,6 +1293,7 @@ export default function PosManagement({ db, onUpdateDb, currentUser, activeBranc
   return (
     <div className="space-y-4 pb-10 text-right font-sans" dir="rtl">
       {/* Header + Shift Status Strip */}
+      {!embeddedMode ? (
       <div className="bg-white dark:bg-slate-900 p-4 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm">
         <ModuleHeader
           icon={<ShoppingCart className="w-5 h-5" />}
@@ -1196,6 +1377,63 @@ export default function PosManagement({ db, onUpdateDb, currentUser, activeBranc
           />
         </div>
       </div>
+      ) : (tab === 'checkout' || tab === 'shifts') && (
+        <div className="bg-white dark:bg-slate-900 p-3 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {openShift ? (
+              <div className="flex flex-wrap items-center gap-2 px-3 py-1.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-xs">
+                <Unlock className="w-3.5 h-3.5 text-emerald-500" />
+                <span className="font-bold text-emerald-700 dark:text-emerald-300">
+                  شیفت باز: {openShift.shiftNo} ({openShift.cashDrawerName})
+                </span>
+                <span className="font-mono text-slate-600 dark:text-slate-300">
+                  نقدی مورد انتظار: {formatWithCommas(openShift.expectedCashRial)}
+                </span>
+                <ErpButton
+                  variant="secondary"
+                  size="sm"
+                  icon={<Wallet className="w-3 h-3" />}
+                  onClick={() => setShowPayoutModal(true)}
+                >
+                  برداشت نقدی
+                </ErpButton>
+                <ErpButton
+                  variant="danger"
+                  size="sm"
+                  onClick={() => {
+                    setCountedCash(String(openShift.expectedCashRial));
+                    setHandedOverCash(String(openShift.expectedCashRial));
+                    setShowCloseShiftModal(true);
+                  }}
+                >
+                  بستن شیفت
+                </ErpButton>
+              </div>
+            ) : (
+              <ErpButton
+                variant="primary"
+                size="sm"
+                icon={<Lock className="w-3.5 h-3.5" />}
+                onClick={() => {
+                  setOpeningCash(String(carryForwardHintRial));
+                  setOpenShiftDate(getTodayJalali());
+                  setShowOpenShiftModal(true);
+                }}
+              >
+                باز کردن شیفت صندوق
+              </ErpButton>
+            )}
+          </div>
+          <ErpButton
+            variant="secondary"
+            size="sm"
+            icon={<RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />}
+            onClick={() => void loadAll()}
+          >
+            بروزرسانی
+          </ErpButton>
+        </div>
+      )}
 
       {/* TAB 1: FAST CHECKOUT WORKSPACE — RTL: Product Picker on RIGHT (desktop-only, 5 cols, default 2-col grid) + Spacious Invoice Cart on LEFT (7 cols, full width on mobile) */}
       {tab === 'checkout' && (
@@ -1887,20 +2125,87 @@ export default function PosManagement({ db, onUpdateDb, currentUser, activeBranc
               ))}
             </div>
           )}
-          <div className="p-3 pb-0 flex flex-wrap items-center justify-between gap-2">
-            <div className="relative flex-1 max-w-sm">
-              <Search className="w-3.5 h-3.5 text-slate-400 absolute right-3 top-2.5 pointer-events-none" />
-              <input
-                type="text"
-                value={invoiceSearchQuery}
-                onChange={(e) => setInvoiceSearchQuery(e.target.value)}
-                placeholder="جستجو با شماره فاکتور، نام مشتری یا شماره موبایل..."
-                className="w-full bg-slate-950 border border-slate-800 rounded-xl pr-8 pl-3 py-1.5 text-xs text-white outline-none focus:border-sky-500"
-              />
+          <div className="p-3 pb-0 space-y-2.5">
+            {/* Multi-Channel Filter Strip + Unified Rebuild Action */}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {([
+                  { id: 'all', label: 'همه کانال‌ها' },
+                  { id: 'erp_pos', label: 'صندوق ERP' },
+                  { id: 'sepidar', label: 'سپیدار' },
+                  { id: 'online_store', label: 'فروشگاه آنلاین' },
+                ] as const).map((ch) => (
+                  <button
+                    key={ch.id}
+                    type="button"
+                    onClick={() => {
+                      setInvoiceSourceFilter(ch.id);
+                      setInvoicePage(1);
+                    }}
+                    className={`px-3 py-1.5 rounded-xl text-[11px] font-bold border transition-all cursor-pointer ${
+                      invoiceSourceFilter === ch.id
+                        ? 'bg-sky-600 text-white border-sky-500 shadow-sm'
+                        : 'bg-slate-950/70 text-slate-300 border-slate-800 hover:border-slate-600'
+                    }`}
+                  >
+                    {ch.label}
+                  </button>
+                ))}
+                <select
+                  value={invoiceStatusFilter}
+                  onChange={(e) => {
+                    setInvoiceStatusFilter(e.target.value);
+                    setInvoicePage(1);
+                  }}
+                  className="bg-slate-950 border border-slate-800 rounded-xl px-2.5 py-1.5 text-[11px] font-bold text-slate-200 outline-none focus:border-sky-500"
+                >
+                  <option value="all">همه وضعیت‌ها</option>
+                  <option value="finalized">نهایی</option>
+                  <option value="partially_returned">مرجوعی جزئی</option>
+                  <option value="returned">مرجوع‌شده</option>
+                  <option value="voided">ابطال‌شده</option>
+                  <option value="suspended">معلق</option>
+                </select>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <ErpButton
+                  variant="secondary"
+                  size="sm"
+                  disabled={rebuildingProjections}
+                  icon={<Database className={`w-3.5 h-3.5 ${rebuildingProjections ? 'animate-spin' : ''}`} />}
+                  onClick={() => void handleRebuildUnifiedProjections()}
+                >
+                  {rebuildingProjections ? 'در حال یکپارچه‌سازی...' : 'بازسازی یکپارچه آمار فروش و COGS'}
+                </ErpButton>
+                <ErpButton
+                  variant="secondary"
+                  size="sm"
+                  icon={<RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />}
+                  onClick={() => void loadAll()}
+                >
+                  بروزرسانی
+                </ErpButton>
+              </div>
             </div>
-            <span className="text-[11px] text-slate-400">
-              {toPersianDigits(filteredInvoicesList.length)} فاکتور
-            </span>
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="relative flex-1 max-w-md">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute right-3 top-2.5 pointer-events-none" />
+                <input
+                  type="text"
+                  value={invoiceSearchQuery}
+                  onChange={(e) => {
+                    setInvoiceSearchQuery(e.target.value);
+                    setInvoicePage(1);
+                  }}
+                  placeholder="جستجو با شماره فاکتور، نام مشتری، موبایل یا شماره دریافت..."
+                  className="w-full bg-slate-950 border border-slate-800 rounded-xl pr-8 pl-3 py-1.5 text-xs text-white outline-none focus:border-sky-500"
+                />
+              </div>
+              <span className="text-[11px] text-slate-400">
+                نمایش {toPersianDigits(filteredInvoicesList.length)} از {toPersianDigits(invoiceTotalCount || filteredInvoicesList.length)} فاکتور (صفحه {toPersianDigits(invoicePage)})
+              </span>
+            </div>
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-xs text-right border-collapse tabular-nums">
@@ -1916,14 +2221,14 @@ export default function PosManagement({ db, onUpdateDb, currentUser, activeBranc
                       }}
                     />
                   </th>
-                  <th className="p-3">شماره فاکتور</th>
+                  <th className="p-3">شماره فاکتور / منبع</th>
                   <th className="p-3">تاریخ فروش / ساعت</th>
                   <th className="p-3">مشتری / موبایل</th>
                   <th className="p-3">مبلغ کل (ریال)</th>
                   <th className="p-3">مالیات</th>
                   <th className="p-3">نسیه باز</th>
                   <th className="p-3">اسناد رسمی (فروش / دریافت / COGS / خروج انبار)</th>
-                  <th className="p-3">وضعیت (غیرقابل حذف)</th>
+                  <th className="p-3">وضعیت</th>
                   <th className="p-3">عملیات</th>
                 </tr>
               </thead>
@@ -1931,11 +2236,21 @@ export default function PosManagement({ db, onUpdateDb, currentUser, activeBranc
                 {filteredInvoicesList.length === 0 ? (
                   <tr>
                     <td colSpan={10} className="p-8 text-center text-slate-500">
-                      هنوز فاکتور صندوقی مطابق فیلتر ثبت نشده است.
+                      هنوز فاکتور فروشی مطابق فیلتر ثبت یا همگام‌سازی نشده است.
                     </td>
                   </tr>
                 ) : (
-                  filteredInvoicesList.map((inv) => (
+                  filteredInvoicesList.map((inv) => {
+                    const src = inv.sourceSystem || 'erp_pos';
+                    const srcLabel = inv.sourceLabel || (src === 'sepidar' ? 'سپیدار' : src === 'online_store' ? 'فروشگاه آنلاین' : 'صندوق ERP');
+                    const srcBadgeCls =
+                      src === 'sepidar'
+                        ? 'bg-cyan-500/15 border-cyan-500/35 text-cyan-300'
+                        : src === 'online_store'
+                          ? 'bg-amber-500/15 border-amber-500/35 text-amber-300'
+                          : 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300';
+                    const whPosted = Boolean(inv.warehouseExitPosted);
+                    return (
                     <tr key={inv.id} className="hover:bg-slate-800/30">
                       <td className="p-3 text-center">
                         <input
@@ -1949,14 +2264,25 @@ export default function PosManagement({ db, onUpdateDb, currentUser, activeBranc
                           }}
                         />
                       </td>
-                      <td className="p-3 font-mono font-bold text-sky-300">
-                        <div>{inv.invoiceNo}</div>
-                        {inv.parentInvoiceId && (
-                          <div className="text-[10px] text-amber-300">سند مرجوعی جزئی</div>
-                        )}
+                      <td className="p-3">
+                        <div className="font-mono font-bold text-sky-300">{inv.invoiceNo}</div>
+                        <div className="flex flex-wrap items-center gap-1 mt-1">
+                          <span className={`px-1.5 py-0.5 rounded border text-[10px] font-bold ${srcBadgeCls}`}>
+                            {srcLabel}
+                          </span>
+                          {inv.isReturnDoc && (
+                            <span className="px-1.5 py-0.5 rounded border text-[10px] font-bold bg-rose-500/15 border-rose-500/35 text-rose-300">
+                              برگشت از فروش
+                            </span>
+                          )}
+                          {inv.parentInvoiceId && (
+                            <span className="text-[10px] text-amber-300 font-bold">مرجوعی جزئی</span>
+                          )}
+                        </div>
                       </td>
                       <td className="p-3">
-                        {toPersianDigits(inv.saleDate)} {inv.saleTime}
+                        <div className="font-mono">{toPersianDigits(inv.saleDate)}</div>
+                        <div className="text-[10.5px] font-mono text-slate-400">{toPersianDigits(inv.saleTime || '—')}</div>
                       </td>
                       <td className="p-3">
                         <div className="font-bold text-white">{inv.customerName}</div>
@@ -1966,7 +2292,9 @@ export default function PosManagement({ db, onUpdateDb, currentUser, activeBranc
                           </div>
                         )}
                       </td>
-                      <td className="p-3 font-mono font-bold text-emerald-300">{formatWithCommas(inv.netTotal)}</td>
+                      <td className={`p-3 font-mono font-bold ${inv.isReturnDoc ? 'text-rose-300' : 'text-emerald-300'}`}>
+                        {inv.isReturnDoc ? '-' : ''}{formatWithCommas(inv.netTotal)}
+                      </td>
                       <td className="p-3 font-mono text-amber-300">{formatWithCommas(inv.vatTotal)}</td>
                       <td className="p-3 font-mono text-rose-300">{formatWithCommas(inv.creditBalanceRial)}</td>
                       <td className="p-3">
@@ -1978,16 +2306,16 @@ export default function PosManagement({ db, onUpdateDb, currentUser, activeBranc
                                 : 'bg-slate-800 border-slate-700 text-slate-400'
                             }`}
                           >
-                            فروش: {inv.saleVoucherNo || '—'}
+                            فروش: {inv.saleVoucherNo || 'ثبت‌نشده'}
                           </span>
                           <span
                             className={`px-1.5 py-0.5 rounded border ${
-                              inv.receiptVoucherNo
+                              inv.linkedTreasuryReceiptNo || inv.receiptVoucherNo
                                 ? 'bg-sky-500/15 border-sky-500/30 text-sky-300'
                                 : 'bg-slate-800 border-slate-700 text-slate-400'
                             }`}
                           >
-                            دریافت: {inv.receiptVoucherNo || (inv.creditBalanceRial > 0 ? 'نسیه' : 'همراه فروش')}
+                            دریافت: {inv.linkedTreasuryReceiptNo || inv.receiptVoucherNo || (inv.creditBalanceRial > 0 ? 'نسیه' : '—')}
                           </span>
                           <span
                             className={`px-1.5 py-0.5 rounded border ${
@@ -1999,8 +2327,14 @@ export default function PosManagement({ db, onUpdateDb, currentUser, activeBranc
                             COGS: {inv.cogsVoucherNo || '—'}
                           </span>
                           {(inv.status === 'finalized' || inv.status === 'partially_returned') && (
-                            <span className="px-1.5 py-0.5 rounded border bg-indigo-500/15 border-indigo-500/30 text-indigo-300">
-                              خروج انبار: ثبت شد
+                            <span
+                              className={`px-1.5 py-0.5 rounded border ${
+                                whPosted
+                                  ? 'bg-indigo-500/15 border-indigo-500/30 text-indigo-300'
+                                  : 'bg-slate-800 border-slate-700 text-slate-400'
+                              }`}
+                            >
+                              خروج انبار: {whPosted ? 'ثبت شد' : 'ثبت‌نشده'}
                             </span>
                           )}
                         </div>
@@ -2009,7 +2343,9 @@ export default function PosManagement({ db, onUpdateDb, currentUser, activeBranc
                         {inv.status === 'finalized' ? (
                           <div>
                             <span className="text-emerald-400">نهایی</span>
-                            <div className="text-[9.5px] font-normal text-slate-400">فقط مرجوعی/ابطال مجاز است</div>
+                            <div className="text-[9.5px] font-normal text-slate-400">
+                              {src === 'sepidar' ? 'مرجع: سپیدار' : 'فقط مرجوعی/ابطال مجاز'}
+                            </div>
                           </div>
                         ) : inv.status === 'partially_returned' ? (
                           <span className="text-amber-300">مرجوعی جزئی</span>
@@ -2021,48 +2357,86 @@ export default function PosManagement({ db, onUpdateDb, currentUser, activeBranc
                           <span className="text-rose-300">مرجوع‌شده</span>
                         )}
                       </td>
-                      <td className="p-3 flex items-center gap-1.5">
-                        {inv.status === 'suspended' && (
+                      <td className="p-3">
+                        <div className="flex flex-wrap items-center gap-1.5">
                           <ErpButton
                             variant="secondary"
                             size="sm"
-                            onClick={() => {
-                              handleResumeSuspended(inv);
-                              setTab('checkout');
-                            }}
+                            icon={<Eye className="w-3.5 h-3.5" />}
+                            onClick={() => openInvoiceDetailModal(inv)}
                           >
-                            ادامه
+                            مشاهده و عملیات
                           </ErpButton>
-                        )}
-                        {(inv.status === 'finalized' || inv.status === 'partially_returned') && (
-                          <>
+                          {inv.status === 'suspended' && (
                             <ErpButton
                               variant="secondary"
                               size="sm"
-                              icon={<Printer className="w-3.5 h-3.5" />}
-                              onClick={() => setReceiptInvoice(inv)}
+                              onClick={() => {
+                                handleResumeSuspended(inv);
+                                setTab('checkout');
+                              }}
                             >
-                              رسید
+                              ادامه
                             </ErpButton>
-                            {canManagePos && !inv.parentInvoiceId && (
+                          )}
+                          {(inv.status === 'finalized' || inv.status === 'partially_returned') && (
+                            <>
                               <ErpButton
-                                variant="danger"
+                                variant="secondary"
                                 size="sm"
-                                icon={<RotateCcw className="w-3.5 h-3.5" />}
-                                onClick={() => openReverseModalFor(inv)}
+                                icon={<Printer className="w-3.5 h-3.5" />}
+                                onClick={() => setReceiptInvoice(inv)}
                               >
-                                مرجوع/ابطال
+                                رسید
                               </ErpButton>
-                            )}
-                          </>
-                        )}
+                              {canManagePos && !inv.parentInvoiceId && src !== 'sepidar' && (
+                                <ErpButton
+                                  variant="danger"
+                                  size="sm"
+                                  icon={<RotateCcw className="w-3.5 h-3.5" />}
+                                  onClick={() => openReverseModalFor(inv)}
+                                >
+                                  مرجوع/ابطال
+                                </ErpButton>
+                              )}
+                            </>
+                          )}
+                        </div>
                       </td>
                     </tr>
-                  ))
+                  );
+                  })
                 )}
               </tbody>
             </table>
           </div>
+          {invoiceTotalCount > INVOICE_PAGE_SIZE && (
+            <div className="p-3 border-t border-slate-800 flex items-center justify-between text-xs">
+              <span className="text-slate-400">
+                صفحه {toPersianDigits(invoicePage)} از {toPersianDigits(Math.max(1, Math.ceil(invoiceTotalCount / INVOICE_PAGE_SIZE)))} · مجموع {toPersianDigits(invoiceTotalCount)} فاکتور
+              </span>
+              <div className="flex items-center gap-1.5">
+                <ErpButton
+                  variant="secondary"
+                  size="sm"
+                  disabled={invoicePage <= 1 || loading}
+                  icon={<ChevronRight className="w-3.5 h-3.5" />}
+                  onClick={() => setInvoicePage((p) => Math.max(1, p - 1))}
+                >
+                  قبلی
+                </ErpButton>
+                <ErpButton
+                  variant="secondary"
+                  size="sm"
+                  disabled={invoicePage >= Math.ceil(invoiceTotalCount / INVOICE_PAGE_SIZE) || loading}
+                  icon={<ChevronLeft className="w-3.5 h-3.5" />}
+                  onClick={() => setInvoicePage((p) => p + 1)}
+                >
+                  بعدی
+                </ErpButton>
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -3169,6 +3543,292 @@ export default function PosManagement({ db, onUpdateDb, currentUser, activeBranc
                 onClick={handleSaveBestSellerLayout}
               >
                 {savingBestSellers ? 'در حال ذخیره...' : 'ذخیره چینش پرفروش‌ها'}
+              </ErpButton>
+            </div>
+          </div>
+        </UnifiedModal>
+      )}
+
+      {/* UNIFIED INVOICE DETAIL & OPERATIONS MODAL (VIEW, WAREHOUSE/COGS, SALE VOUCHER, TREASURY RECEIPT LINK) */}
+      {detailInvoice && (
+        <UnifiedModal
+          open={Boolean(detailInvoice)}
+          onClose={() => setDetailInvoice(null)}
+          title={`جزئیات و عملیات فاکتور ${detailInvoice.invoiceNo}`}
+          subtitle={`${detailInvoice.sourceLabel || 'صندوق ERP'} · تاریخ ${toPersianDigits(detailInvoice.saleDate)} ساعت ${toPersianDigits(detailInvoice.saleTime || '—')}`}
+          maxWidthClass="max-w-4xl"
+        >
+          <div className="space-y-4 text-right text-xs" dir="rtl">
+            {/* Summary Cards */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                <div className="text-[10.5px] text-slate-500 dark:text-slate-400">مشتری</div>
+                <div className="font-bold text-slate-900 dark:text-white mt-0.5">{detailInvoice.customerName}</div>
+                {detailInvoice.customerPhone && (
+                  <div className="text-[10px] font-mono text-emerald-600 dark:text-emerald-400" dir="ltr">
+                    {toPersianDigits(detailInvoice.customerPhone)}
+                  </div>
+                )}
+              </div>
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                <div className="text-[10.5px] text-slate-500 dark:text-slate-400">جمع خالص فاکتور</div>
+                <div className="font-mono font-black text-emerald-600 dark:text-emerald-300 text-sm mt-0.5">
+                  {formatWithCommas(detailInvoice.netTotal)} ریال
+                </div>
+                <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                  تخفیف: {formatWithCommas(detailInvoice.discountTotal)} · مالیات: {formatWithCommas(detailInvoice.vatTotal)}
+                </div>
+              </div>
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                <div className="text-[10.5px] text-slate-500 dark:text-slate-400">بهای تمام‌شده ثبت‌شده</div>
+                <div className="font-mono font-bold text-amber-600 dark:text-amber-300 text-sm mt-0.5">
+                  {formatWithCommas(detailInvoice.totalCogsRial || 0)} ریال
+                </div>
+                <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                  خروج انبار: {detailInvoice.warehouseExitPosted ? 'ثبت شده' : 'ثبت‌نشده'}
+                </div>
+              </div>
+              <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                <div className="text-[10.5px] text-slate-500 dark:text-slate-400">اسناد حسابداری</div>
+                <div className="space-y-0.5 mt-0.5 font-mono text-[10.5px]">
+                  <div className="text-slate-700 dark:text-slate-200">فروش: {detailInvoice.saleVoucherNo || 'ثبت‌نشده'}</div>
+                  <div className="text-slate-700 dark:text-slate-200">COGS: {detailInvoice.cogsVoucherNo || 'ثبت‌نشده'}</div>
+                </div>
+              </div>
+            </div>
+
+            {/* Line Items Table */}
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden">
+              <div className="px-3 py-2 bg-slate-100 dark:bg-slate-950 border-b border-slate-200 dark:border-slate-800 font-bold text-slate-800 dark:text-slate-200">
+                اقلام فاکتور ({toPersianDigits(detailInvoice.lines.length)} ردیف)
+              </div>
+              <div className="overflow-x-auto max-h-60">
+                <table className="w-full text-xs text-right border-collapse tabular-nums">
+                  <thead className="bg-slate-50 dark:bg-slate-900/80 text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800">
+                    <tr>
+                      <th className="p-2">کد</th>
+                      <th className="p-2">نام کالا</th>
+                      <th className="p-2 text-center">تعداد</th>
+                      <th className="p-2 text-left">فی (ریال)</th>
+                      <th className="p-2 text-left">تخفیف</th>
+                      <th className="p-2 text-left">مالیات</th>
+                      <th className="p-2 text-left">جمع خالص</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200 dark:divide-slate-800/70">
+                    {detailInvoice.lines.map((ln) => (
+                      <tr key={ln.lineId}>
+                        <td className="p-2 font-mono text-slate-500 dark:text-slate-400">{toPersianDigits(ln.productCode)}</td>
+                        <td className="p-2 font-bold text-slate-900 dark:text-slate-100">{ln.productName}</td>
+                        <td className="p-2 text-center font-mono">
+                          {toPersianDigits(ln.qty)} {ln.unit}
+                        </td>
+                        <td className="p-2 text-left font-mono">{formatWithCommas(ln.unitPrice)}</td>
+                        <td className="p-2 text-left font-mono text-rose-500 dark:text-rose-400">{formatWithCommas(ln.totalLineDiscount ?? ln.lineDiscount)}</td>
+                        <td className="p-2 text-left font-mono text-amber-600 dark:text-amber-300">{formatWithCommas(ln.vatAmount)}</td>
+                        <td className="p-2 text-left font-mono font-bold text-emerald-600 dark:text-emerald-300">{formatWithCommas(ln.lineNet)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            {/* Linked Treasury Receipt Panel */}
+            <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="font-bold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
+                  <Link2 className="w-4 h-4 text-sky-500" />
+                  <span>لینک به دریافت متناظر در خزانه‌داری</span>
+                </div>
+                {detailInvoice.linkedTreasuryReceiptId && (
+                  <span className="px-2 py-0.5 rounded-lg bg-sky-500/15 border border-sky-500/35 text-sky-700 dark:text-sky-300 font-mono text-[11px] font-bold">
+                    متصل به: {detailInvoice.linkedTreasuryReceiptNo || detailInvoice.linkedTreasuryReceiptId}
+                  </span>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
+                <div className="sm:col-span-4">
+                  <input
+                    type="text"
+                    value={detailReceiptSearch}
+                    onChange={(e) => setDetailReceiptSearch(e.target.value)}
+                    placeholder="فیلتر شماره دریافت یا مشتری..."
+                    className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-xl px-2.5 py-1.5 text-xs text-slate-900 dark:text-white outline-none focus:border-sky-500"
+                  />
+                </div>
+                <div className="sm:col-span-5">
+                  <select
+                    value={selectedLinkReceiptId}
+                    onChange={(e) => setSelectedLinkReceiptId(e.target.value)}
+                    className="w-full bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-xl px-2.5 py-1.5 text-xs text-slate-900 dark:text-white outline-none focus:border-sky-500"
+                  >
+                    <option value="">-- انتخاب رسید دریافت خزانه‌داری --</option>
+                    {periodTreasuryReceipts
+                      .filter(
+                        (r) =>
+                          !detailReceiptSearch.trim() ||
+                          matchPersianString(`${r.receiptNo} ${r.counterpartyName} ${r.date} ${r.linkedInvoiceNo || ''}`, detailReceiptSearch)
+                      )
+                      .slice(0, 80)
+                      .map((r) => (
+                        <option key={r.id} value={r.id}>
+                          {r.receiptNo} · {r.counterpartyName} · {toPersianDigits(r.date)} · {formatWithCommas(r.amount)} ریال
+                        </option>
+                      ))}
+                  </select>
+                </div>
+                <div className="sm:col-span-3 flex items-center gap-1.5">
+                  <ErpButton
+                    variant="primary"
+                    size="sm"
+                    disabled={!selectedLinkReceiptId || detailBusyAction === 'receipt'}
+                    onClick={() => void handleDetailSaveReceiptLink(selectedLinkReceiptId)}
+                  >
+                    اتصال
+                  </ErpButton>
+                  {detailInvoice.linkedTreasuryReceiptId && (
+                    <ErpButton
+                      variant="secondary"
+                      size="sm"
+                      disabled={detailBusyAction === 'receipt'}
+                      onClick={() => void handleDetailSaveReceiptLink(null)}
+                    >
+                      قطع لینک
+                    </ErpButton>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* On-Demand Warehouse Outflow + COGS + Sale Accounting Voucher Controls */}
+            {canManagePos && detailInvoice.status !== 'voided' && detailInvoice.status !== 'suspended' && (
+              <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-3">
+                <div className="font-bold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
+                  <PackageCheck className="w-4 h-4 text-emerald-500" />
+                  <span>عملیات اختیاری انبار، بهای تمام‌شده و اسناد حسابداری</span>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {/* Card 1: Warehouse Outflow & COGS */}
+                  <div className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="font-bold text-slate-800 dark:text-slate-100">۱. سند خروج انبار و بهای تمام‌شده</span>
+                      {detailInvoice.warehouseExitPosted && (
+                        <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-600 dark:text-emerald-300 text-[10px] font-bold">
+                          ثبت شده
+                        </span>
+                      )}
+                    </div>
+                    {!detailInvoice.warehouseExitPosted ? (
+                      <>
+                        <div className="space-y-1.5">
+                          <label className="block text-[10.5px] text-slate-500 dark:text-slate-400">انبار خروج کالا</label>
+                          <select
+                            value={detailWarehouseId}
+                            onChange={(e) => setDetailWarehouseId(e.target.value)}
+                            className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-2 py-1.5 text-xs text-slate-900 dark:text-white"
+                          >
+                            {(db.warehouses || []).length > 0 ? (
+                              (db.warehouses || []).map((w) => (
+                                <option key={w.id} value={w.id}>{w.name}</option>
+                              ))
+                            ) : (
+                              <option value="MAIN">انبار اصلی فروش</option>
+                            )}
+                          </select>
+                          <label className="flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-300 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={detailPostCogsGl}
+                              onChange={(e) => setDetailPostCogsGl(e.target.checked)}
+                            />
+                            صدور هم‌زمان سند حسابداری بهای تمام‌شده (COGS)
+                          </label>
+                          <label className="flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-300 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={detailAllowNegative}
+                              onChange={(e) => setDetailAllowNegative(e.target.checked)}
+                            />
+                            مجوز عبور از موجودی منفی انبار (مدیر/حسابدار)
+                          </label>
+                        </div>
+                        <ErpButton
+                          variant="primary"
+                          size="sm"
+                          disabled={detailBusyAction === 'warehouse'}
+                          icon={<PackageCheck className="w-3.5 h-3.5" />}
+                          onClick={() => void handleDetailPostWarehouseCogs()}
+                        >
+                          {detailBusyAction === 'warehouse' ? 'در حال ثبت...' : 'ثبت سند خروج انبار و بهای تمام‌شده'}
+                        </ErpButton>
+                      </>
+                    ) : (
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        خروج انبار ثبت شده است{detailInvoice.cogsVoucherNo ? ` · سند COGS #${toPersianDigits(detailInvoice.cogsVoucherNo)}` : ''}.
+                      </p>
+                    )}
+                  </div>
+
+                  {/* Card 2: Sales Accounting GL Voucher */}
+                  <div className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-2 flex flex-col justify-between">
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between">
+                        <span className="font-bold text-slate-800 dark:text-slate-100">۲. سند حسابداری فروش و مالیات</span>
+                        {detailInvoice.saleVoucherNo && (
+                          <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-600 dark:text-emerald-300 text-[10px] font-bold font-mono">
+                            سند #{toPersianDigits(detailInvoice.saleVoucherNo)}
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        {detailInvoice.saleVoucherId
+                          ? 'سند حسابداری فروش این فاکتور قبلاً در دفترکل ثبت و قطعی شده است.'
+                          : 'صدور سند حسابداری فروش (بدهکار مشتری / بستانکار درآمد فروش و مالیات ارزش افزوده) به‌صورت یکتا و بدون تکرار.'}
+                      </p>
+                    </div>
+                    {!detailInvoice.saleVoucherId && (
+                      <ErpButton
+                        variant="primary"
+                        size="sm"
+                        disabled={detailBusyAction === 'sale'}
+                        icon={<FileCheck2 className="w-3.5 h-3.5" />}
+                        onClick={() => void handleDetailPostSaleVoucher()}
+                      >
+                        {detailBusyAction === 'sale' ? 'در حال صدور سند...' : 'ثبت سند حسابداری فروش'}
+                      </ErpButton>
+                    )}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {detailInvoice.notes && (
+              <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-[11px] text-slate-600 dark:text-slate-300">
+                <strong className="text-slate-800 dark:text-slate-100">توضیحات: </strong>
+                {detailInvoice.notes}
+              </div>
+            )}
+
+            <div className="flex items-center justify-between pt-2 border-t border-slate-200 dark:border-slate-800">
+              <div className="flex items-center gap-2">
+                <ErpButton
+                  variant="secondary"
+                  size="sm"
+                  icon={<Printer className="w-3.5 h-3.5" />}
+                  onClick={() => {
+                    const target = detailInvoice;
+                    setDetailInvoice(null);
+                    setReceiptInvoice(target);
+                  }}
+                >
+                  چاپ رسید فاکتور
+                </ErpButton>
+              </div>
+              <ErpButton variant="secondary" size="sm" onClick={() => setDetailInvoice(null)}>
+                بستن
               </ErpButton>
             </div>
           </div>

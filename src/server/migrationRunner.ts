@@ -38,6 +38,7 @@ const ORDERED_BRANCH_MIGRATIONS: ReadonlyArray<{ version: string; filename: stri
   { version: '011', filename: '011_subitems_monthly_cogs_and_saman_drafts.sql' },
   { version: '012', filename: '012_coa_numbering_config.sql' },
   { version: '013', filename: '013_cashback_wallet.sql' },
+  { version: '014', filename: '014_unified_sales_invoices.sql' },
 ];
 
 const completedBranchRuns = new Set<string>();

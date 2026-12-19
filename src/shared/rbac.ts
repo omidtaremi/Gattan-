@@ -66,25 +66,17 @@ export const SYSTEM_TABS: SystemTabDefinition[] = [
     ],
   },
   {
-    id: 'pos',
-    label: 'صندوق فروش سریع (POS)',
-    subTabs: [
-      { id: 'checkout', label: 'ثبت فروش و پرداخت ترکیبی' },
-      { id: 'invoices', label: 'فاکتورها، مرجوعی و ابطال' },
-      { id: 'shifts', label: 'شیفت صندوق و تحویل نقدی' },
-      { id: 'reports', label: 'گزارش‌های تحلیلی صندوق' },
-    ],
-  },
-  {
     id: 'sales',
-    label: 'فروش',
+    label: 'فروش و صندوق (POS)',
     subTabs: [
+      { id: 'checkout', label: 'ثبت فروش سریع (صندوق POS)' },
+      { id: 'invoices', label: 'فاکتورها، مرجوعی و ابطال (یکپارچه)' },
+      { id: 'shifts', label: 'شیفت صندوق و تحویل نقدی' },
+      { id: 'reports', label: 'گزارشات فروش و بهای تمام‌شده' },
       { id: 'products', label: 'تعریف محصولات نهایی' },
       { id: 'categories', label: 'دسته‌بندی و دپارتمان‌ها' },
       { id: 'packaging', label: 'نوع بسته‌بندی' },
       { id: 'barcodes', label: 'تنظیمات بارکد' },
-      { id: 'records', label: 'ثبت فروش ماهانه' },
-      { id: 'analysis', label: 'تحلیل فروش ماهانه' },
       { id: 'shelf_tags', label: 'تگ و برچسب قفسه' },
     ],
   },
@@ -95,8 +87,6 @@ export const SYSTEM_TABS: SystemTabDefinition[] = [
       { id: 'formulas', label: 'فرمولاسیون و بهای تمام‌شده' },
       { id: 'timeline', label: 'تولید و تسهیم زمان‌محور' },
       { id: 'conversions', label: 'ضریب تبدیل واحدها' },
-      { id: 'analytics', label: 'تحلیل سود و زیان' },
-      { id: 'comparison', label: 'مقایسه عملکرد' },
       { id: 'pricing', label: 'شبیه‌ساز قیمت‌گذاری' },
       { id: 'wip', label: 'کالای در جریان ساخت (WIP)' },
     ],
@@ -418,6 +408,15 @@ export function canAccessTab(user: AuthUserLike | null | undefined, tabId: Syste
     return true;
   }
   if (
+    tabId === 'sales' &&
+    (perms.includes('pos') ||
+      perms.some((p) => p.startsWith('pos:')) ||
+      perms.includes('cogs:analytics') ||
+      perms.includes('cogs:comparison'))
+  ) {
+    return true;
+  }
+  if (
     tabId === 'daily_waste_surplus' &&
     (perms.includes('production_planning') ||
       perms.includes('production_planning:eod_surplus') ||
@@ -458,6 +457,24 @@ export function canAccessSubTab(
   const perms = normalizePermissions(user.permissions);
   if (perms.includes(tabId)) return true;
   if (perms.includes(`${tabId}:${subTabId}`)) return true;
+  // Backward compatibility: legacy `pos` / `pos:*` / `sales:analysis` / `cogs:analytics|comparison` permissions
+  if (tabId === 'sales') {
+    if (
+      (subTabId === 'checkout' || subTabId === 'invoices' || subTabId === 'shifts' || subTabId === 'reports') &&
+      (perms.includes('pos') || perms.includes(`pos:${subTabId}`))
+    ) {
+      return true;
+    }
+    if (
+      subTabId === 'reports' &&
+      (perms.includes('sales:analysis') ||
+        perms.includes('cogs:analytics') ||
+        perms.includes('cogs:comparison') ||
+        perms.includes('cogs'))
+    ) {
+      return true;
+    }
+  }
   if (tabId === 'sepidar_pos' && SEPIDAR_GROUP_SUBTABS[subTabId]) {
     return (
       SEPIDAR_GROUP_SUBTABS[subTabId].some((st) => perms.includes(`sepidar_pos:${st}`)) ||

@@ -46,6 +46,11 @@ import {
   type SepidarMappedStatusMeaning,
 } from '../shared/sepidarPos.ts';
 import { derivePrimaryPaymentMethod } from '../shared/treasuryReceipt.ts';
+import type { PosInvoiceLine } from '../shared/erpOperations.ts';
+import {
+  rebuildSalesProjectionsFromPosInvoices,
+  upsertExternalPosInvoice,
+} from './erpOperationsRepo.ts';
 import type {
   BankAccount,
   CashDrawer,
@@ -1794,32 +1799,34 @@ export async function runSepidarAutoSyncForBranch(params: {
         return { type: 'other', name: fallbackName };
       };
 
-      // ================================================================
-      // STEP B1: SALE INVOICES -> `salesTransactions` + `productSales`
-      // (STRICTLY NO stockMovements, NO accountingVouchers!)
-      // ================================================================
-      if (config.syncSaleInvoices) {
-        // Detect months with existing NON-Sepidar sales to prevent Excel double-counting
-        const nonSepidarMonths = new Set<string>();
-        if (config.skipMonthsWithExistingNonSepidarSales) {
-          for (const ps of productSales) {
-            if (String(ps.periodId || '') !== activePeriodId) continue;
-            if (ps.sourceSystem === 'sepidar' || String(ps.id || '').startsWith('sep-ps-')) continue;
-            if (ps.year && ps.month) {
-              nonSepidarMonths.add(`${ps.year}-${String(ps.month).padStart(2, '0')}`);
-            }
-          }
-          for (const tx of salesTransactions) {
-            if (String(tx.periodId || '') !== activePeriodId) continue;
-            if (tx.sourceSystem === 'sepidar' || String(tx.id || '').startsWith('sep-stx-')) continue;
-            if (tx.year && tx.month) {
-              nonSepidarMonths.add(`${tx.year}-${String(tx.month).padStart(2, '0')}`);
+      // Pre-index Sepidar receipts by SaleInvoiceRef so every Sepidar sale_invoice in `pos_invoices`
+      // is automatically linked to its corresponding TreasuryReceipt!
+      const sepidarReceiptBySaleInvoiceRef = new Map<string, { id: string; receiptNo: string }>();
+      for (const rRec of byType.get('receipt') || []) {
+        const rp = rRec.payload || {};
+        const rcptId = `sep-rcpt-${rRec.sourceId}`;
+        const rcptNo = rRec.docNumber ? `SEP-R-${rRec.docNumber}` : `SEP-R-${rRec.sourceId}`;
+        if (rp.SaleInvoiceRef) {
+          sepidarReceiptBySaleInvoiceRef.set(String(rp.SaleInvoiceRef).trim(), { id: rcptId, receiptNo: rcptNo });
+        }
+        if (Array.isArray(rp.Settlements)) {
+          for (const st of rp.Settlements) {
+            if (st?.SaleInvoiceRef) {
+              sepidarReceiptBySaleInvoiceRef.set(String(st.SaleInvoiceRef).trim(), { id: rcptId, receiptNo: rcptNo });
             }
           }
         }
+      }
 
+      let unifiedPosInvoicesTouched = false;
+
+      // ================================================================
+      // STEP B1: SALE INVOICES -> Unified `pos_invoices` (Source: `sepidar`)
+      // + Deterministic projection into `salesTransactions` & `productSales`
+      // ZERO auto-posting of accounting vouchers or warehouse exits!
+      // ================================================================
+      if (config.syncSaleInvoices) {
         const catNameById = new Map(productCategories.map((c) => [c.id, c.name]));
-        let salesTxChanged = false;
 
         for (const rec of byType.get('sale_invoice') || []) {
           if (
@@ -1836,27 +1843,61 @@ export async function runSepidarAutoSyncForBranch(params: {
           }
 
           const meaning = resolveDocumentStatusMeaning(rec, statusMap);
+          const jalali = rec.jalaliDate || extractJalaliDateInfo(rec.docDate).jalaliDate || '';
+          const p = rec.payload || {};
+          const itemsArr = Array.isArray(p.Items) ? p.Items : [];
+          const partyInfo = resolvePartyFromRef(
+            p.PartyRef,
+            String(p.PartyRealName || '').trim() || 'مشتری نقدی صندوق (سپیدار)',
+            false
+          );
+          const { time } = extractSepidarDocTimeAndHour({
+            docDate: rec.docDate || p.Date,
+            creationDate: p.CreationDate,
+            explicitTime: p.Time ?? p.CreationTime ?? p.InvoiceTime,
+            lastModDate: p.LastModificationDate || rec.sourceModDate,
+          });
+          const sepDocNo = rec.docNumber ? `SEP-${rec.docNumber}` : `SEP-${rec.sourceId}`;
+          const linkedRcpt = sepidarReceiptBySaleInvoiceRef.get(rec.sourceId) || null;
+
           if (meaning === 'cancelled') {
-            const beforeLen = salesTransactions.length;
-            for (let i = salesTransactions.length - 1; i >= 0; i--) {
-              if (
-                salesTransactions[i].periodId === activePeriodId &&
-                salesTransactions[i].sepidarSourceId === rec.sourceId
-              ) {
-                salesTransactions.splice(i, 1);
-              }
-            }
-            if (salesTransactions.length !== beforeLen) {
-              salesTxChanged = true;
-            }
+            await upsertExternalPosInvoice(branchId, activePeriodId, {
+              sourceSystem: 'sepidar',
+              sourceLabel: 'سپیدار',
+              externalSourceId: rec.sourceId,
+              externalSourceCode: rec.docNumber || rec.sourceId,
+              invoiceNo: sepDocNo,
+              status: 'voided',
+              isReturnDoc: Boolean(rec.isReturn),
+              saleDate: jalali || periodStartJalali || '1404/01/01',
+              saleTime: time,
+              customerId: partyInfo.id || null,
+              customerCode: partyInfo.code || null,
+              customerName: partyInfo.name,
+              cashierName: 'صندوق سپیدار',
+              lines: [],
+              payments: [],
+              grossTotal: 0,
+              discountTotal: 0,
+              taxableTotal: 0,
+              exemptTotal: 0,
+              vatTotal: 0,
+              netTotal: 0,
+              paidTotal: 0,
+              creditBalanceRial: 0,
+              notes: 'فاکتور ابطال‌شده در سپیدار',
+              linkedTreasuryReceiptId: linkedRcpt?.id || null,
+              linkedTreasuryReceiptNo: linkedRcpt?.receiptNo || null,
+            });
+            unifiedPosInvoicesTouched = true;
             stats.sale_invoice.cancelled++;
             stagingUpdates.push({
               id: rec.id,
               matchStatus: 'transferred',
-              erpEntityType: 'salesTransaction',
-              erpRecordId: `sep-stx-${rec.sourceId}`,
+              erpEntityType: 'posInvoice',
+              erpRecordId: `sep-posinv-${activePeriodId}-${rec.sourceId}`,
               suggestedErpLabel: `فاکتور ابطالی ${rec.docNumber || rec.sourceId}`,
-              transferResult: 'فاکتور فروش ابطالی در سپیدار — از آمار فروش ERP حذف شد.',
+              transferResult: 'فاکتور فروش ابطالی در سپیدار — در جدول فاکتورها با وضعیت ابطال‌شده ثبت شد.',
             });
             continue;
           }
@@ -1866,125 +1907,118 @@ export async function runSepidarAutoSyncForBranch(params: {
             continue;
           }
 
-          const jalali = rec.jalaliDate || extractJalaliDateInfo(rec.docDate).jalaliDate || '';
-          const ymd = parseJalaliYmd(jalali);
-          const ym = ymd ? `${ymd.year}-${String(ymd.month).padStart(2, '0')}` : null;
-
-          if (ym && nonSepidarMonths.has(ym)) {
-            skippedExcelOverlapMonthsSet.add(ym);
-            stats.sale_invoice.skipped++;
-            continue;
-          }
-
-          const p = rec.payload || {};
-          const itemsArr = Array.isArray(p.Items) ? p.Items : [];
           if (itemsArr.length === 0) {
             stats.sale_invoice.skipped++;
             continue;
           }
 
-          const partyInfo = resolvePartyFromRef(
-            p.PartyRef,
-            String(p.PartyRealName || '').trim() || 'مشتری نقدی صندوق (سپیدار)',
-            false
-          );
-          const { time, hour, weekday } = extractSepidarDocTimeAndHour({
-            docDate: rec.docDate || p.Date,
-            creationDate: p.CreationDate,
-            explicitTime: p.Time ?? p.CreationTime ?? p.InvoiceTime,
-            lastModDate: p.LastModificationDate || rec.sourceModDate,
-          });
-          const sign = rec.isReturn || meaning === 'returned' ? -1 : 1;
+          const isReturnDoc = Boolean(rec.isReturn || meaning === 'returned');
+          const posLines: PosInvoiceLine[] = [];
+          let grossTotal = 0;
+          let discountTotal = 0;
+          let vatTotal = 0;
+          let netTotal = 0;
 
-          // Replace previous lines for this invoice idempotently
-          const existingLines = salesTransactions.filter(
-            (tx) => tx.periodId === activePeriodId && tx.sepidarSourceId === rec.sourceId
-          );
-          for (let i = salesTransactions.length - 1; i >= 0; i--) {
-            if (
-              salesTransactions[i].periodId === activePeriodId &&
-              salesTransactions[i].sepidarSourceId === rec.sourceId
-            ) {
-              salesTransactions.splice(i, 1);
-            }
-          }
-
-          const builtLines: SalesTransaction[] = [];
           itemsArr.forEach((it: any, idx: number) => {
             const itemRef = String(it?.ItemRef ?? '').trim();
             const prod = itemRef ? productBySepidarId.get(itemRef) : undefined;
-            const rawQty = Number(it?.Quantity ?? it?.ScaleQuantity ?? 0);
-            const qty = Math.round(Math.abs(rawQty) * 10000) / 10000 * sign;
-            const lineSign = it?.IsReturn ? -1 : sign;
-            const effectiveQty = Math.round(Math.abs(rawQty) * 10000) / 10000 * lineSign;
+            const rawQty = Math.abs(Number(it?.Quantity ?? it?.ScaleQuantity ?? 0));
+            const qty = Math.round(rawQty * 10000) / 10000;
             const unitPrice = toRialInteger(it?.Fee || 0);
-            const discount = toRialInteger((Number(it?.Discount || 0) + Number(it?.LoyaltyDiscount || 0)) * lineSign);
-            const netAmt = toRialInteger((Number(it?.NetPrice ?? it?.Price ?? 0)) * lineSign);
-            if (effectiveQty === 0 && netAmt === 0) return;
+            const lineDiscount = toRialInteger(Math.abs(Number(it?.Discount || 0) + Number(it?.LoyaltyDiscount || 0)));
+            const lineVat = toRialInteger(Math.abs(Number(it?.Tax || 0) + Number(it?.Duty || 0)));
+            const lineNet = toRialInteger(Math.abs(Number(it?.NetPrice ?? it?.Price ?? 0)));
+            const lineGross = toRialInteger(Math.abs(Number(it?.Price ?? (qty * unitPrice))));
+            if (qty === 0 && lineNet === 0) return;
 
-            builtLines.push({
-              id: `sep-stx-${rec.sourceId}-${it?.SaleInvoiceItemID ?? idx + 1}`,
-              periodId: activePeriodId,
-              invoiceNumber: rec.docNumber || rec.sourceId,
-              customerName: partyInfo.name,
-              customerCode: partyInfo.code,
+            grossTotal += lineGross;
+            discountTotal += lineDiscount;
+            vatTotal += lineVat;
+            netTotal += lineNet;
+
+            posLines.push({
+              lineId: `sep-ln-${it?.SaleInvoiceItemID ?? idx + 1}`,
+              productId: prod?.id || `sep-item-${itemRef || idx + 1}`,
               productCode: prod?.accountId || prod?.code || itemRef || 'SEP',
-              dateStr: jalali,
               productName: prod?.name || `کالای سپیدار ${itemRef}`,
-              categoryName: prod?.categoryId ? catNameById.get(prod.categoryId) : undefined,
-              qtySold: qty !== effectiveQty ? effectiveQty : qty,
+              saleMode: 'unit',
+              unit: prod?.unit || 'عدد',
+              qty,
+              baseStockQty: qty,
               unitPrice,
-              discount,
-              salesAmount: netAmt,
-              time,
-              hour,
-              dayOfMonth: ymd?.day || 1,
-              weekday,
-              productId: prod?.id,
-              categoryId: prod?.categoryId,
-              month: ymd?.month,
-              year: ymd?.year,
-              isReturn: lineSign < 0,
-              ...SEPIDAR_TAG_BASE,
-              sepidarSourceId: rec.sourceId,
-              sepidarSourceCode: rec.docNumber || rec.sourceId,
+              packagingCost: 0,
+              lineGross,
+              lineDiscount,
+              allocatedInvoiceDiscount: 0,
+              totalLineDiscount: lineDiscount,
+              vatStatus: lineVat > 0 ? 'taxable' : 'exempt',
+              vatRatePercent: lineVat > 0 && lineNet > lineVat ? Math.round((lineVat / (lineNet - lineVat)) * 100) : 0,
+              taxableBase: lineVat > 0 ? Math.max(0, lineNet - lineVat) : 0,
+              exemptBase: lineVat > 0 ? 0 : lineNet,
+              vatAmount: lineVat,
+              lineNet,
+              unitCogsRial: 0,
+              lineCogsRial: 0,
             });
           });
 
-          if (builtLines.length > 0) {
-            salesTransactions.push(...builtLines);
-            if (JSON.stringify(existingLines) !== JSON.stringify(builtLines)) {
-              salesTxChanged = true;
-              if (existingLines.length > 0) stats.sale_invoice.updated++;
-              else stats.sale_invoice.created++;
-            } else {
-              stats.sale_invoice.skipped++;
-            }
+          if (posLines.length > 0) {
+            const taxableTotal = posLines.reduce((s, l) => s + l.taxableBase, 0);
+            const exemptTotal = posLines.reduce((s, l) => s + l.exemptBase, 0);
+            const upsertRes = await upsertExternalPosInvoice(branchId, activePeriodId, {
+              sourceSystem: 'sepidar',
+              sourceLabel: 'سپیدار',
+              externalSourceId: rec.sourceId,
+              externalSourceCode: rec.docNumber || rec.sourceId,
+              invoiceNo: sepDocNo,
+              status: 'finalized',
+              isReturnDoc,
+              saleDate: jalali || periodStartJalali || '1404/01/01',
+              saleTime: time,
+              customerId: partyInfo.id || null,
+              customerCode: partyInfo.code || null,
+              customerName: partyInfo.name,
+              cashierName: 'صندوق سپیدار',
+              lines: posLines,
+              payments: [],
+              grossTotal,
+              discountTotal,
+              taxableTotal,
+              exemptTotal,
+              vatTotal,
+              netTotal,
+              paidTotal: linkedRcpt ? netTotal : 0,
+              creditBalanceRial: linkedRcpt ? 0 : netTotal,
+              notes: String(p.Description || p.Descriptoin || '').trim() || `فاکتور همگام‌سازی‌شده از سپیدار (شماره ${rec.docNumber || rec.sourceId})`,
+              linkedTreasuryReceiptId: linkedRcpt?.id || null,
+              linkedTreasuryReceiptNo: linkedRcpt?.receiptNo || null,
+            });
+            unifiedPosInvoicesTouched = true;
+            if (upsertRes.created) stats.sale_invoice.created++;
+            else stats.sale_invoice.updated++;
+
             importedDocUpserts.push({
               rec,
               mappedStatus: meaning,
-              resolvedRefs: { erpCustomerId: partyInfo.id || null, lineCount: builtLines.length },
+              resolvedRefs: {
+                erpCustomerId: partyInfo.id || null,
+                posInvoiceId: upsertRes.invoice.id,
+                lineCount: posLines.length,
+                linkedTreasuryReceiptId: linkedRcpt?.id || null,
+              },
             });
             stagingUpdates.push({
               id: rec.id,
               matchStatus: 'transferred',
-              erpEntityType: 'salesTransaction',
-              erpRecordId: `sep-stx-${rec.sourceId}`,
+              erpEntityType: 'posInvoice',
+              erpRecordId: upsertRes.invoice.id,
               suggestedErpLabel: `فاکتور ${rec.docNumber || rec.sourceId}`,
-              transferResult: `انتقال خودکار به فروش ERP (${builtLines.length} ردیف — بدون سند و بدون انبار)`,
+              transferResult: `انتقال یکپارچه به فاکتورهای فروش ERP (${posLines.length} ردیف — بدون سند و بدون خروج انبار خودکار${linkedRcpt ? ` · متصل به دریافت ${linkedRcpt.receiptNo}` : ''})`,
             });
           }
         }
-
-        if (salesTxChanged) {
-          dirty.add('salesTransactions');
-          productSales = rebuildSepidarProductSales({
-            existingProductSales: productSales,
-            salesTransactions,
-            activePeriodId,
-          });
-          dirty.add('productSales');
-        }
+        // Keep catNameById referenced cleanly if needed in logs
+        void catNameById;
       }
 
       // ================================================================
@@ -2477,6 +2511,14 @@ export async function runSepidarAutoSyncForBranch(params: {
           versions: syncRes.versions,
           actorUsername: actor.username,
         });
+      }
+
+      if (unifiedPosInvoicesTouched) {
+        await rebuildSalesProjectionsFromPosInvoices(branchId, activePeriodId, actor).catch((err) => {
+          console.warn('[SepidarAutoSync] Non-fatal unified sales projection rebuild warning:', err?.message || err);
+        });
+        if (!touchedCollections.includes('salesTransactions')) touchedCollections.push('salesTransactions');
+        if (!touchedCollections.includes('productSales')) touchedCollections.push('productSales');
       }
 
       savedOk = true;

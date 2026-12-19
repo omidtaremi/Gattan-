@@ -55,6 +55,7 @@ interface CogsManagementProps {
   onUpdateDb: (updated: AppDatabase) => void;
   activePeriodId: string;
   activeBranchId?: string;
+  embeddedReportMode?: 'analytics' | 'comparison';
 }
 
 const PERSIAN_MONTHS = [
@@ -77,8 +78,15 @@ const getPayrollItemTotalCost = (pi: PayrollItem): number => {
   return computed > 0 ? computed : Number(pi.totalPayrollCost || 0);
 };
 
-export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeBranchId }: CogsManagementProps) {
-  const [activeTab, setActiveTab] = useState<'formulas' | 'conversions' | 'timeline' | 'analytics' | 'comparison' | 'pricing' | 'wip' | 'monthly_close'>('formulas');
+export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeBranchId, embeddedReportMode }: CogsManagementProps) {
+  const [activeTab, setActiveTab] = useState<'formulas' | 'conversions' | 'timeline' | 'analytics' | 'comparison' | 'pricing' | 'wip' | 'monthly_close'>(
+    embeddedReportMode || 'formulas'
+  );
+  React.useEffect(() => {
+    if (embeddedReportMode) {
+      setActiveTab(embeddedReportMode);
+    }
+  }, [embeddedReportMode]);
   const [showCopyModal, setShowCopyModal] = useState(false);
 
   const activeCopySection: CopySectionKey = useMemo(() => {
@@ -5242,11 +5250,12 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
 
   return (
     <div className="space-y-6 animate-fadeIn pb-12 text-right font-sans selection:bg-rose-500 selection:text-white" dir="rtl">
+      {!embeddedReportMode && (
       <div className="bg-white dark:bg-slate-900 p-4 sm:p-6 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm space-y-4">
         <ModuleHeader
           icon={<Calculator className="w-5 h-5" />}
           title={`کنترل و محاسبات بهای تمام شده کارگاهی (COGS) — ${PERSIAN_MONTHS[selectedCogsMonth - 1]} ${toPersianDigits(selectedCogsYear)}`}
-          subtitle="فرآوری آنلاین مواد مصرفی (BOM)، حقوق مستقیم دپارتمانی، سهم حقوق مشترک و سربار تولید بر مبنای دوره فعال"
+          subtitle="فرآوری آنلاین مواد مصرفی (BOM)، حقوق مستقیم دپارتمانی، سهم حقوق مشترک و سربار تولید بر مبنای دوره فعال (گزارش‌های سود و زیان و مقایسه عملکرد در بخش گزارشات فروش یکپارچه شده‌اند)"
           periodName={activePeriodObj?.name}
           recordCount={globalCOGSStats.formulatedCount}
           recordLabel="فرمول فعال"
@@ -5264,14 +5273,13 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
             { id: 'formulas', label: 'فرمولاسیون و بهای تمام‌شده', icon: <Calculator className="h-4 w-4" />, count: formulas.length },
             { id: 'timeline', label: 'تولید و تسهیم زمان‌محور', icon: <Clock className="h-4 w-4" />, count: periodSegments.length },
             { id: 'conversions', label: 'ضریب تبدیل واحدها', icon: <ArrowLeftRight className="h-4 w-4" />, count: conversions.length },
-            { id: 'analytics', label: 'تحلیل سود و زیان', icon: <DollarSign className="h-4 w-4" /> },
-            { id: 'comparison', label: 'مقایسه عملکرد', icon: <Activity className="h-4 w-4" /> },
             { id: 'pricing', label: 'شبیه‌ساز قیمت‌گذاری', icon: <TrendingUp className="h-4 w-4" /> },
             { id: 'wip', label: 'کالای در جریان ساخت (WIP)', icon: <Layers className="h-4 w-4" />, count: products.filter(p => p.isWip).length },
             { id: 'monthly_close', label: 'بهای برآوردی و بستن ماه', icon: <Scale className="h-4 w-4" /> }
           ]}
         />
       </div>
+      )}
 
       {/* Main Content Card */}
       {activeTab === 'monthly_close' ? (

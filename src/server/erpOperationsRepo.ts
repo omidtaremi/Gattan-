@@ -30,6 +30,11 @@ import {
   type AccAccount,
 } from '../shared/accounting.ts';
 import {
+  buildSalesProjectionsFromPosInvoices,
+  getSourceLabelForSystem,
+} from '../shared/unifiedSalesProjection.ts';
+import type { Product, ProductCategory, ProductSale, SalesTransaction } from '../types.ts';
+import {
   calculatePosInvoiceTotals,
   computeInvoiceLineVat,
   computeRealPayrollAccrualSummary,
@@ -48,6 +53,7 @@ import {
   type PayrollSettlementCategory,
   type PosInvoiceLine,
   type PosInvoiceRecord,
+  type PosInvoiceSourceSystem,
   type PosPaymentEntry,
   type PosQuickItemConfig,
   type PosShiftCashPayout,
@@ -4970,109 +4976,243 @@ export async function savePosQuickItems(
   return listPosQuickItems(branchId);
 }
 
-export async function listPosInvoices(
+function mapPosInvoiceRow(r: any): PosInvoiceRecord {
+  const sourceSystem: PosInvoiceSourceSystem =
+    r.source_system === 'sepidar' || r.source_system === 'online_store' ? r.source_system : 'erp_pos';
+  return {
+    id: r.id,
+    invoiceNo: r.invoice_no,
+    branchId: r.branch_id,
+    periodId: r.period_id,
+    shiftId: r.shift_id || null,
+    status: r.status,
+    sourceSystem,
+    sourceLabel: r.source_label || getSourceLabelForSystem(sourceSystem),
+    externalSourceId: r.external_source_id || null,
+    externalSourceCode: r.external_source_code || null,
+    linkedTreasuryReceiptId: r.linked_treasury_receipt_id || null,
+    linkedTreasuryReceiptNo: r.linked_treasury_receipt_no || null,
+    warehouseExitPosted: Boolean(
+      r.warehouse_exit_posted !== undefined && r.warehouse_exit_posted !== null
+        ? r.warehouse_exit_posted
+        : sourceSystem === 'erp_pos' && (r.status === 'finalized' || r.status === 'partially_returned')
+    ),
+    warehouseExitMovementIds: Array.isArray(r.warehouse_exit_movement_ids) ? r.warehouse_exit_movement_ids : [],
+    isReturnDoc: Boolean(r.is_return_doc),
+    saleDate: r.sale_date,
+    saleTime: r.sale_time || '',
+    isWalkIn: Boolean(r.is_walk_in),
+    customerId: r.customer_id || null,
+    customerCode: r.customer_code || null,
+    customerName: r.customer_name || 'مشتری عمومی',
+    customerPhone: r.customer_phone || null,
+    cashierId: r.cashier_id || null,
+    cashierName: r.cashier_name || '',
+    warehouseId: r.warehouse_id || '',
+    lines: Array.isArray(r.lines_json) ? r.lines_json : [],
+    payments: Array.isArray(r.payments_json) ? r.payments_json : [],
+    grossTotal: roundRial(r.gross_total),
+    discountTotal: roundRial(r.discount_total),
+    invoiceDiscountRial: roundRial(r.invoice_discount_rial || 0),
+    taxableTotal: roundRial(r.taxable_total),
+    exemptTotal: roundRial(r.exempt_total),
+    vatTotal: roundRial(r.vat_total),
+    netTotal: roundRial(r.net_total),
+    paidTotal: roundRial(r.paid_total),
+    cashReceivedRial: roundRial(r.cash_received_rial),
+    changeDueRial: roundRial(r.change_due_rial),
+    creditBalanceRial: roundRial(r.credit_balance_rial),
+    totalCogsRial: roundRial(r.total_cogs_rial),
+    vatRateSnapshot: r.vat_rate_snapshot !== null && r.vat_rate_snapshot !== undefined ? Number(r.vat_rate_snapshot) : null,
+    originalInvoiceId: r.original_invoice_id || null,
+    parentInvoiceId: r.original_invoice_id || null,
+    returnType: r.return_type || null,
+    returnedQtyMap: r.returned_qty_map && typeof r.returned_qty_map === 'object' ? r.returned_qty_map : {},
+    childReturnIds: Array.isArray(r.child_return_ids) ? r.child_return_ids : [],
+    reason: r.reason || null,
+    notes: r.notes || null,
+    saleVoucherId: r.sale_voucher_id || null,
+    saleVoucherNo: r.sale_voucher_no || null,
+    cogsVoucherId: r.cogs_voucher_id || null,
+    cogsVoucherNo: r.cogs_voucher_no || null,
+    receiptVoucherId: r.receipt_voucher_id || null,
+    receiptVoucherNo: r.receipt_voucher_no || null,
+    sourceKey: r.source_key,
+    idempotencyKey: r.idempotency_key || r.source_key || null,
+    history: Array.isArray(r.history_json) ? r.history_json : [],
+    createdBy: r.created_by,
+    updatedBy: r.updated_by,
+    createdAt: new Date(r.created_at).toISOString(),
+    updatedAt: new Date(r.updated_at).toISOString(),
+  };
+}
+
+export interface ListPosInvoicesFilters {
+  status?: PosInvoiceRecord['status'];
+  sourceSystem?: PosInvoiceSourceSystem | 'all';
+  shiftId?: string;
+  saleDate?: string;
+  fromDate?: string;
+  toDate?: string;
+  month?: string;
+  search?: string;
+  page?: number;
+  pageSize?: number;
+  unlimited?: boolean;
+}
+
+export async function listPosInvoicesPaged(
   branchId: string,
   periodId: string,
-  filters?: {
-    status?: PosInvoiceRecord['status'];
-    shiftId?: string;
-    saleDate?: string;
-    fromDate?: string;
-    toDate?: string;
-    month?: string;
-    search?: string;
-  },
+  filters?: ListPosInvoicesFilters,
   options?: { txClient?: PoolClient }
-): Promise<PosInvoiceRecord[]> {
+): Promise<{ invoices: PosInvoiceRecord[]; totalCount: number; page: number; pageSize: number }> {
   const { pg, pool } = await getOpsPool(branchId);
-  let rows: PosInvoiceRecord[];
+  const page = Math.max(1, Number(filters?.page || 1));
+  const pageSize = filters?.unlimited ? 100000 : Math.min(500, Math.max(10, Number(filters?.pageSize || 100)));
+
   if (!pg || !pool) {
-    rows = localOps.posInvoices.filter((i) => i.branchId === branchId && i.periodId === periodId);
-  } else {
-    const runner = options?.txClient || pool;
-    const res = await runner.query(
-      `SELECT * FROM pos_invoices WHERE branch_id = $1 AND period_id = $2 ORDER BY created_at DESC LIMIT 500`,
-      [branchId, periodId]
-    );
-    rows = res.rows.map((r: any) => ({
-      id: r.id,
-      invoiceNo: r.invoice_no,
-      branchId: r.branch_id,
-      periodId: r.period_id,
-      shiftId: r.shift_id || null,
-      status: r.status,
-      saleDate: r.sale_date,
-      saleTime: r.sale_time || '',
-      isWalkIn: Boolean(r.is_walk_in),
-      customerId: r.customer_id || null,
-      customerCode: r.customer_code || null,
-      customerName: r.customer_name || 'مشتری عمومی',
-      customerPhone: r.customer_phone || null,
-      cashierId: r.cashier_id || null,
-      cashierName: r.cashier_name || '',
-      warehouseId: r.warehouse_id || '',
-      lines: Array.isArray(r.lines_json) ? r.lines_json : [],
-      payments: Array.isArray(r.payments_json) ? r.payments_json : [],
-      grossTotal: roundRial(r.gross_total),
-      discountTotal: roundRial(r.discount_total),
-      invoiceDiscountRial: roundRial(r.invoice_discount_rial || 0),
-      taxableTotal: roundRial(r.taxable_total),
-      exemptTotal: roundRial(r.exempt_total),
-      vatTotal: roundRial(r.vat_total),
-      netTotal: roundRial(r.net_total),
-      paidTotal: roundRial(r.paid_total),
-      cashReceivedRial: roundRial(r.cash_received_rial),
-      changeDueRial: roundRial(r.change_due_rial),
-      creditBalanceRial: roundRial(r.credit_balance_rial),
-      totalCogsRial: roundRial(r.total_cogs_rial),
-      vatRateSnapshot: r.vat_rate_snapshot !== null ? Number(r.vat_rate_snapshot) : null,
-      originalInvoiceId: r.original_invoice_id || null,
-      returnType: r.return_type || null,
-      returnedQtyMap: r.returned_qty_map && typeof r.returned_qty_map === 'object' ? r.returned_qty_map : {},
-      childReturnIds: Array.isArray(r.child_return_ids) ? r.child_return_ids : [],
-      reason: r.reason || null,
-      notes: r.notes || null,
-      saleVoucherId: r.sale_voucher_id || null,
-      saleVoucherNo: r.sale_voucher_no || null,
-      cogsVoucherId: r.cogs_voucher_id || null,
-      cogsVoucherNo: r.cogs_voucher_no || null,
-      receiptVoucherId: r.receipt_voucher_id || null,
-      receiptVoucherNo: r.receipt_voucher_no || null,
-      sourceKey: r.source_key,
-      idempotencyKey: r.idempotency_key || r.source_key || null,
-      history: Array.isArray(r.history_json) ? r.history_json : [],
-      createdBy: r.created_by,
-      updatedBy: r.updated_by,
-      createdAt: new Date(r.created_at).toISOString(),
-      updatedAt: new Date(r.updated_at).toISOString(),
-    }));
+    let rows = localOps.posInvoices
+      .filter((i) => i.branchId === branchId && i.periodId === periodId)
+      .map((i) => ({
+        ...i,
+        sourceSystem: i.sourceSystem || 'erp_pos',
+        sourceLabel: i.sourceLabel || getSourceLabelForSystem(i.sourceSystem),
+        warehouseExitPosted:
+          i.warehouseExitPosted !== undefined
+            ? i.warehouseExitPosted
+            : (i.sourceSystem || 'erp_pos') === 'erp_pos' &&
+              (i.status === 'finalized' || i.status === 'partially_returned'),
+      }));
+    if (filters?.status) rows = rows.filter((i) => i.status === filters.status);
+    if (filters?.sourceSystem && filters.sourceSystem !== 'all') {
+      rows = rows.filter((i) => (i.sourceSystem || 'erp_pos') === filters.sourceSystem);
+    }
+    if (filters?.shiftId) rows = rows.filter((i) => i.shiftId === filters.shiftId);
+    if (filters?.saleDate) rows = rows.filter((i) => i.saleDate === normalizeAccountingJalaliDate(filters.saleDate!));
+    if (filters?.fromDate) {
+      const f = normalizeAccountingJalaliDate(filters.fromDate);
+      if (f) rows = rows.filter((i) => i.saleDate >= f);
+    }
+    if (filters?.toDate) {
+      const t = normalizeAccountingJalaliDate(filters.toDate);
+      if (t) rows = rows.filter((i) => i.saleDate <= t);
+    }
+    if (filters?.month !== undefined && filters?.month !== null && String(filters.month).trim()) {
+      rows = rows.filter((i) => matchesJalaliMonth(i.saleDate, filters.month));
+    }
+    if (filters?.search) {
+      const q = filters.search.trim().toLowerCase();
+      rows = rows.filter(
+        (i) =>
+          i.invoiceNo.toLowerCase().includes(q) ||
+          (i.externalSourceCode || '').toLowerCase().includes(q) ||
+          i.customerName.toLowerCase().includes(q) ||
+          (i.customerPhone || '').toLowerCase().includes(q) ||
+          i.cashierName.toLowerCase().includes(q) ||
+          (i.linkedTreasuryReceiptNo || '').toLowerCase().includes(q)
+      );
+    }
+    rows.sort((a, b) => (b.saleDate + ' ' + b.saleTime).localeCompare(a.saleDate + ' ' + a.saleTime));
+    const totalCount = rows.length;
+    const sliced = filters?.unlimited ? rows : rows.slice((page - 1) * pageSize, page * pageSize);
+    return { invoices: sliced, totalCount, page, pageSize };
   }
 
-  if (filters?.status) rows = rows.filter((i) => i.status === filters.status);
-  if (filters?.shiftId) rows = rows.filter((i) => i.shiftId === filters.shiftId);
-  if (filters?.saleDate) rows = rows.filter((i) => i.saleDate === normalizeAccountingJalaliDate(filters.saleDate!));
+  const runner = options?.txClient || pool;
+  const where: string[] = ['branch_id = $1', 'period_id = $2'];
+  const params: unknown[] = [branchId, periodId];
+
+  if (filters?.status) {
+    params.push(filters.status);
+    where.push(`status = $${params.length}`);
+  }
+  if (filters?.sourceSystem && filters.sourceSystem !== 'all') {
+    params.push(filters.sourceSystem);
+    where.push(`COALESCE(source_system, 'erp_pos') = $${params.length}`);
+  }
+  if (filters?.shiftId) {
+    params.push(filters.shiftId);
+    where.push(`shift_id = $${params.length}`);
+  }
+  if (filters?.saleDate) {
+    const d = normalizeAccountingJalaliDate(filters.saleDate);
+    if (d) {
+      params.push(d);
+      where.push(`sale_date = $${params.length}`);
+    }
+  }
   if (filters?.fromDate) {
     const f = normalizeAccountingJalaliDate(filters.fromDate);
-    if (f) rows = rows.filter((i) => i.saleDate >= f);
+    if (f) {
+      params.push(f);
+      where.push(`sale_date >= $${params.length}`);
+    }
   }
   if (filters?.toDate) {
     const t = normalizeAccountingJalaliDate(filters.toDate);
-    if (t) rows = rows.filter((i) => i.saleDate <= t);
+    if (t) {
+      params.push(t);
+      where.push(`sale_date <= $${params.length}`);
+    }
   }
   if (filters?.month !== undefined && filters?.month !== null && String(filters.month).trim()) {
-    rows = rows.filter((i) => matchesJalaliMonth(i.saleDate, filters.month));
+    const mStr = String(filters.month).trim();
+    if (mStr.includes('/')) {
+      params.push(`${mStr}%`);
+      where.push(`sale_date LIKE $${params.length}`);
+    } else {
+      const mNum = Number(mStr);
+      if (Number.isFinite(mNum) && mNum >= 1 && mNum <= 12) {
+        params.push(`%/${String(mNum).padStart(2, '0')}/%`);
+        where.push(`sale_date LIKE $${params.length}`);
+      }
+    }
   }
-  if (filters?.search) {
-    const q = filters.search.trim().toLowerCase();
-    rows = rows.filter(
-      (i) =>
-        i.invoiceNo.toLowerCase().includes(q) ||
-        i.customerName.toLowerCase().includes(q) ||
-        (i.customerPhone || '').toLowerCase().includes(q) ||
-        i.cashierName.toLowerCase().includes(q)
+  if (filters?.search && filters.search.trim()) {
+    params.push(`%${filters.search.trim()}%`);
+    const idx = params.length;
+    where.push(
+      `(invoice_no ILIKE $${idx} OR COALESCE(external_source_code,'') ILIKE $${idx} OR COALESCE(customer_name,'') ILIKE $${idx} OR COALESCE(customer_phone,'') ILIKE $${idx} OR COALESCE(cashier_name,'') ILIKE $${idx} OR COALESCE(linked_treasury_receipt_no,'') ILIKE $${idx})`
     );
   }
-  return rows;
+
+  const whereClause = where.join(' AND ');
+  const countRes = await runner.query(`SELECT COUNT(*)::int AS cnt FROM pos_invoices WHERE ${whereClause}`, params);
+  const totalCount = Number(countRes.rows[0]?.cnt || 0);
+
+  let sql = `SELECT * FROM pos_invoices WHERE ${whereClause} ORDER BY sale_date DESC, sale_time DESC, created_at DESC`;
+  const dataParams = [...params];
+  if (!filters?.unlimited) {
+    dataParams.push(pageSize);
+    const limIdx = dataParams.length;
+    dataParams.push((page - 1) * pageSize);
+    const offIdx = dataParams.length;
+    sql += ` LIMIT $${limIdx} OFFSET $${offIdx}`;
+  }
+
+  const res = await runner.query(sql, dataParams);
+  return {
+    invoices: res.rows.map(mapPosInvoiceRow),
+    totalCount,
+    page,
+    pageSize,
+  };
+}
+
+export async function listPosInvoices(
+  branchId: string,
+  periodId: string,
+  filters?: ListPosInvoicesFilters,
+  options?: { txClient?: PoolClient }
+): Promise<PosInvoiceRecord[]> {
+  const { invoices } = await listPosInvoicesPaged(
+    branchId,
+    periodId,
+    { ...filters, unlimited: filters?.unlimited ?? (!filters?.page && !filters?.pageSize) },
+    options
+  );
+  return invoices;
 }
 
 function matchesJalaliMonth(dateStr: string | null | undefined, monthFilter: string | number | null | undefined): boolean {
@@ -5885,7 +6025,8 @@ export async function finalizePosInvoice(
     } else {
       await txClient.query(
         `INSERT INTO pos_invoices (
-           id, invoice_no, branch_id, period_id, shift_id, status, sale_date, sale_time,
+           id, invoice_no, branch_id, period_id, shift_id, status, source_system, source_label, warehouse_exit_posted,
+           sale_date, sale_time,
            is_walk_in, customer_id, customer_code, customer_name, customer_phone, cashier_id, cashier_name,
            warehouse_id, lines_json, payments_json, gross_total, discount_total, invoice_discount_rial,
            taxable_total, exempt_total, vat_total, net_total, paid_total, cash_received_rial,
@@ -5893,10 +6034,11 @@ export async function finalizePosInvoice(
            sale_voucher_id, sale_voucher_no, cogs_voucher_id, cogs_voucher_no,
            receipt_voucher_id, receipt_voucher_no, source_key, idempotency_key, history_json,
            created_by, updated_by, created_at, updated_at
-         ) VALUES ($1,$2,$3,$4,$5,'finalized',$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::jsonb,$17::jsonb,
+         ) VALUES ($1,$2,$3,$4,$5,'finalized','erp_pos','صندوق ERP',TRUE,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::jsonb,$17::jsonb,
                    $18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39,$40::jsonb,$41,$41,NOW(),NOW())
          ON CONFLICT (id) DO UPDATE SET
            invoice_no = EXCLUDED.invoice_no, status = 'finalized',
+           source_system = 'erp_pos', source_label = 'صندوق ERP', warehouse_exit_posted = TRUE,
            sale_date = EXCLUDED.sale_date,
            customer_phone = EXCLUDED.customer_phone,
            warehouse_id = EXCLUDED.warehouse_id,
@@ -5986,7 +6128,18 @@ export async function finalizePosInvoice(
     await client.query('BEGIN');
     const inv = await runAtomicBody(client);
     await client.query('COMMIT');
-    await syncPosInvoiceToTreasuryReceipt(branchId, periodId, inv, actor);
+    const syncedReceipt = await syncPosInvoiceToTreasuryReceipt(branchId, periodId, inv, actor);
+    if (syncedReceipt) {
+      inv.linkedTreasuryReceiptId = syncedReceipt.id;
+      inv.linkedTreasuryReceiptNo = syncedReceipt.receiptNo;
+      await pool.query(
+        `UPDATE pos_invoices SET linked_treasury_receipt_id = $1, linked_treasury_receipt_no = $2 WHERE id = $3 AND branch_id = $4`,
+        [syncedReceipt.id, syncedReceipt.receiptNo, inv.id, branchId]
+      );
+    }
+    await rebuildSalesProjectionsFromPosInvoices(branchId, periodId, actor).catch((e) => {
+      console.warn('[ERP][pos_finalize] Non-fatal sales projection rebuild warning:', e?.message || e);
+    });
     await logAccountingAudit({
       branchId,
       periodId,
@@ -6098,8 +6251,8 @@ async function syncPosInvoiceToTreasuryReceipt(
   periodId: string,
   inv: PosInvoiceRecord,
   actor?: AuthUserLike
-): Promise<void> {
-  if (!isPostgresModeActive()) return;
+): Promise<{ id: string; receiptNo: string } | null> {
+  if (!isPostgresModeActive()) return null;
   try {
     const systemActor: AuthUserLike = {
       id: actor?.id || 'system-pos',
@@ -6116,7 +6269,7 @@ async function syncPosInvoiceToTreasuryReceipt(
       ? (loaded.collections.posTerminals as Array<{ id: string; bankAccountId?: string }>)
       : [];
     const receiptRecord = buildTreasuryReceiptFromPosInvoice(periodId, inv, posTerminals);
-    if (!receiptRecord) return;
+    if (!receiptRecord) return null;
 
     const syncRes = await syncCollectionsDeltaToPg(
       systemActor,
@@ -6139,8 +6292,10 @@ async function syncPosInvoiceToTreasuryReceipt(
         actorUsername: actor?.username,
       });
     }
+    return { id: receiptRecord.id, receiptNo: receiptRecord.receiptNo };
   } catch (err: any) {
     console.warn('[ERP][pos_finalize] Non-fatal treasury receipt mirror sync error:', err?.message || err);
+    return null;
   }
 }
 
@@ -6169,6 +6324,9 @@ export async function voidOrReturnPosInvoice(
   const all = await listPosInvoices(branchId, periodId);
   const inv = all.find((i) => i.id === invoiceId);
   if (!inv) throw new Error('فاکتور فروش یافت نشد.');
+  if (inv.sourceSystem === 'sepidar') {
+    throw new Error('فاکتورهای همگام‌سازی‌شده از سپیدار باید در خود نرم‌افزار سپیدار مرجوع یا ابطال شوند و پس از همگام‌سازی به‌روز می‌گردند.');
+  }
   if (inv.status !== 'finalized' && inv.status !== 'partially_returned') {
     throw new Error(`فقط فاکتورهای نهایی‌شده قابل ابطال/مرجوع هستند (وضعیت فعلی: ${inv.status}).`);
   }
@@ -6664,6 +6822,7 @@ export async function voidOrReturnPosInvoice(
     }
 
     if (inv.shiftId) await recalculateShiftTotals(branchId, periodId, inv.shiftId);
+    await rebuildSalesProjectionsFromPosInvoices(branchId, periodId, actor).catch(() => undefined);
 
     await logAccountingAudit({
       branchId,
@@ -6794,6 +6953,7 @@ export async function voidOrReturnPosInvoice(
   if (inv.shiftId) {
     await recalculateShiftTotals(branchId, periodId, inv.shiftId);
   }
+  await rebuildSalesProjectionsFromPosInvoices(branchId, periodId, actor).catch(() => undefined);
 
   await logAccountingAudit({
     branchId,
@@ -6817,6 +6977,952 @@ export async function voidOrReturnPosInvoice(
       updatedAt: nowIso,
     },
   };
+}
+
+// =========================================================================
+// UNIFIED MULTI-CHANNEL SALES ENGINE (ERP POS + SEPIDAR + ONLINE STORE)
+// =========================================================================
+
+export interface UpsertExternalPosInvoiceInput {
+  sourceSystem: 'sepidar' | 'online_store';
+  sourceLabel?: string;
+  externalSourceId: string;
+  externalSourceCode?: string | null;
+  invoiceNo: string;
+  status: PosInvoiceRecord['status'];
+  isReturnDoc?: boolean;
+  saleDate: string;
+  saleTime?: string;
+  customerId?: string | null;
+  customerCode?: string | null;
+  customerName: string;
+  customerPhone?: string | null;
+  cashierName?: string;
+  warehouseId?: string;
+  lines: PosInvoiceLine[];
+  payments?: PosPaymentEntry[];
+  grossTotal: number;
+  discountTotal: number;
+  taxableTotal: number;
+  exemptTotal: number;
+  vatTotal: number;
+  netTotal: number;
+  paidTotal: number;
+  creditBalanceRial: number;
+  notes?: string | null;
+  linkedTreasuryReceiptId?: string | null;
+  linkedTreasuryReceiptNo?: string | null;
+}
+
+/**
+ * Idempotently upserts an external sales invoice (Sepidar or Online Store) into `pos_invoices`.
+ * Does NOT auto-post warehouse outflow or accounting vouchers; preserves any already-posted
+ * vouchers, warehouse exits, and manual treasury receipt links on subsequent sync updates.
+ */
+export async function upsertExternalPosInvoice(
+  branchId: string,
+  periodId: string,
+  input: UpsertExternalPosInvoiceInput,
+  actor?: AuthUserLike
+): Promise<{ invoice: PosInvoiceRecord; created: boolean; updated: boolean }> {
+  const { pg, pool } = await getOpsPool(branchId);
+  const actorStr = actorName(actor);
+  const nowIso = new Date().toISOString();
+  const sourceLabel = input.sourceLabel || getSourceLabelForSystem(input.sourceSystem);
+  const normDate = normalizeAccountingJalaliDate(input.saleDate) || input.saleDate;
+  const normTime = clampStr(input.saleTime || '12:00', 16);
+  const sourceKey = `ext_inv:${input.sourceSystem}:${periodId}:${input.externalSourceId}`;
+  const deterministicId = `${input.sourceSystem === 'sepidar' ? 'sep-posinv' : 'onl-posinv'}-${periodId}-${input.externalSourceId}`.slice(0, 120);
+
+  if (!pg || !pool) {
+    const existingIdx = localOps.posInvoices.findIndex(
+      (i) =>
+        i.branchId === branchId &&
+        i.periodId === periodId &&
+        i.sourceSystem === input.sourceSystem &&
+        i.externalSourceId === input.externalSourceId
+    );
+    const existing = existingIdx >= 0 ? localOps.posInvoices[existingIdx] : undefined;
+    const record: PosInvoiceRecord = {
+      id: existing?.id || deterministicId,
+      invoiceNo: input.invoiceNo,
+      branchId,
+      periodId,
+      shiftId: null,
+      status: input.status,
+      sourceSystem: input.sourceSystem,
+      sourceLabel,
+      externalSourceId: input.externalSourceId,
+      externalSourceCode: input.externalSourceCode || input.invoiceNo,
+      linkedTreasuryReceiptId: existing?.linkedTreasuryReceiptId || input.linkedTreasuryReceiptId || null,
+      linkedTreasuryReceiptNo: existing?.linkedTreasuryReceiptNo || input.linkedTreasuryReceiptNo || null,
+      warehouseExitPosted: existing?.warehouseExitPosted ?? false,
+      warehouseExitMovementIds: existing?.warehouseExitMovementIds || [],
+      isReturnDoc: Boolean(input.isReturnDoc),
+      saleDate: normDate,
+      saleTime: normTime,
+      isWalkIn: !input.customerId,
+      customerId: input.customerId || null,
+      customerCode: input.customerCode || null,
+      customerName: input.customerName || 'مشتری عمومی',
+      customerPhone: input.customerPhone || null,
+      cashierId: null,
+      cashierName: input.cashierName || sourceLabel,
+      warehouseId: existing?.warehouseId || input.warehouseId || '',
+      lines: input.lines,
+      payments: input.payments || [],
+      grossTotal: roundRial(input.grossTotal),
+      discountTotal: roundRial(input.discountTotal),
+      invoiceDiscountRial: 0,
+      taxableTotal: roundRial(input.taxableTotal),
+      exemptTotal: roundRial(input.exemptTotal),
+      vatTotal: roundRial(input.vatTotal),
+      netTotal: roundRial(input.netTotal),
+      paidTotal: roundRial(input.paidTotal),
+      cashReceivedRial: 0,
+      changeDueRial: 0,
+      creditBalanceRial: roundRial(input.creditBalanceRial),
+      totalCogsRial: existing?.totalCogsRial || 0,
+      vatRateSnapshot: null,
+      originalInvoiceId: null,
+      returnType: input.isReturnDoc ? 'full' : null,
+      returnedQtyMap: existing?.returnedQtyMap || {},
+      childReturnIds: existing?.childReturnIds || [],
+      reason: existing?.reason || null,
+      notes: input.notes || null,
+      saleVoucherId: existing?.saleVoucherId || null,
+      saleVoucherNo: existing?.saleVoucherNo || null,
+      cogsVoucherId: existing?.cogsVoucherId || null,
+      cogsVoucherNo: existing?.cogsVoucherNo || null,
+      receiptVoucherId: existing?.receiptVoucherId || null,
+      receiptVoucherNo: existing?.receiptVoucherNo || null,
+      sourceKey,
+      idempotencyKey: sourceKey,
+      history: existing?.history || [{ action: `sync_${input.sourceSystem}`, actor: actorStr, at: nowIso }],
+      createdBy: existing?.createdBy || actorStr,
+      updatedBy: actorStr,
+      createdAt: existing?.createdAt || nowIso,
+      updatedAt: nowIso,
+    };
+    if (existingIdx >= 0) {
+      localOps.posInvoices[existingIdx] = record;
+      return { invoice: record, created: false, updated: true };
+    }
+    localOps.posInvoices.unshift(record);
+    return { invoice: record, created: true, updated: false };
+  }
+
+  const existingRes = await pool.query(
+    `SELECT * FROM pos_invoices
+     WHERE branch_id = $1 AND period_id = $2 AND source_system = $3 AND external_source_id = $4
+     LIMIT 1`,
+    [branchId, periodId, input.sourceSystem, input.externalSourceId]
+  );
+  const existing = existingRes.rows[0] ? mapPosInvoiceRow(existingRes.rows[0]) : undefined;
+
+  const linkedReceiptId = existing?.linkedTreasuryReceiptId || input.linkedTreasuryReceiptId || null;
+  const linkedReceiptNo = existing?.linkedTreasuryReceiptNo || input.linkedTreasuryReceiptNo || null;
+
+  if (existing) {
+    const res = await pool.query(
+      `UPDATE pos_invoices SET
+         invoice_no = $1,
+         status = $2,
+         source_label = $3,
+         external_source_code = $4,
+         linked_treasury_receipt_id = COALESCE(linked_treasury_receipt_id, $5),
+         linked_treasury_receipt_no = COALESCE(linked_treasury_receipt_no, $6),
+         is_return_doc = $7,
+         sale_date = $8,
+         sale_time = $9,
+         is_walk_in = $10,
+         customer_id = $11,
+         customer_code = $12,
+         customer_name = $13,
+         customer_phone = $14,
+         cashier_name = $15,
+         lines_json = $16::jsonb,
+         payments_json = $17::jsonb,
+         gross_total = $18,
+         discount_total = $19,
+         taxable_total = $20,
+         exempt_total = $21,
+         vat_total = $22,
+         net_total = $23,
+         paid_total = $24,
+         credit_balance_rial = $25,
+         notes = $26,
+         updated_by = $27,
+         updated_at = NOW()
+       WHERE id = $28 AND branch_id = $29
+       RETURNING *`,
+      [
+        input.invoiceNo,
+        input.status,
+        sourceLabel,
+        input.externalSourceCode || input.invoiceNo,
+        linkedReceiptId,
+        linkedReceiptNo,
+        Boolean(input.isReturnDoc),
+        normDate,
+        normTime,
+        !input.customerId,
+        input.customerId || null,
+        input.customerCode || null,
+        input.customerName || 'مشتری عمومی',
+        input.customerPhone || null,
+        input.cashierName || sourceLabel,
+        JSON.stringify(input.lines),
+        JSON.stringify(input.payments || []),
+        roundRial(input.grossTotal),
+        roundRial(input.discountTotal),
+        roundRial(input.taxableTotal),
+        roundRial(input.exemptTotal),
+        roundRial(input.vatTotal),
+        roundRial(input.netTotal),
+        roundRial(input.paidTotal),
+        roundRial(input.creditBalanceRial),
+        input.notes || null,
+        actorStr,
+        existing.id,
+        branchId,
+      ]
+    );
+    return { invoice: mapPosInvoiceRow(res.rows[0]), created: false, updated: true };
+  }
+
+  const history = [{ action: `sync_${input.sourceSystem}`, actor: actorStr, at: nowIso }];
+  const ins = await pool.query(
+    `INSERT INTO pos_invoices (
+       id, invoice_no, branch_id, period_id, shift_id, status,
+       source_system, source_label, external_source_id, external_source_code,
+       linked_treasury_receipt_id, linked_treasury_receipt_no,
+       warehouse_exit_posted, warehouse_exit_movement_ids, is_return_doc,
+       sale_date, sale_time, is_walk_in, customer_id, customer_code, customer_name, customer_phone,
+       cashier_id, cashier_name, warehouse_id, lines_json, payments_json,
+       gross_total, discount_total, invoice_discount_rial, taxable_total, exempt_total,
+       vat_total, net_total, paid_total, cash_received_rial, change_due_rial,
+       credit_balance_rial, total_cogs_rial, vat_rate_snapshot, notes,
+       source_key, idempotency_key, history_json, created_by, updated_by, created_at, updated_at
+     ) VALUES (
+       $1,$2,$3,$4,NULL,$5,
+       $6,$7,$8,$9,
+       $10,$11,
+       FALSE,'[]'::jsonb,$12,
+       $13,$14,$15,$16,$17,$18,$19,
+       NULL,$20,$21,$22::jsonb,$23::jsonb,
+       $24,$25,0,$26,$27,
+       $28,$29,$30,0,0,
+       $31,0,NULL,$32,
+       $33,$34,$35::jsonb,$36,$36,NOW(),NOW()
+     )
+     ON CONFLICT (branch_id, period_id, invoice_no) DO UPDATE SET
+       status = EXCLUDED.status,
+       external_source_id = EXCLUDED.external_source_id,
+       external_source_code = EXCLUDED.external_source_code,
+       linked_treasury_receipt_id = COALESCE(pos_invoices.linked_treasury_receipt_id, EXCLUDED.linked_treasury_receipt_id),
+       linked_treasury_receipt_no = COALESCE(pos_invoices.linked_treasury_receipt_no, EXCLUDED.linked_treasury_receipt_no),
+       sale_date = EXCLUDED.sale_date,
+       sale_time = EXCLUDED.sale_time,
+       lines_json = EXCLUDED.lines_json,
+       payments_json = EXCLUDED.payments_json,
+       gross_total = EXCLUDED.gross_total,
+       discount_total = EXCLUDED.discount_total,
+       net_total = EXCLUDED.net_total,
+       paid_total = EXCLUDED.paid_total,
+       credit_balance_rial = EXCLUDED.credit_balance_rial,
+       updated_by = EXCLUDED.updated_by,
+       updated_at = NOW()
+     RETURNING *`,
+    [
+      deterministicId,
+      input.invoiceNo,
+      branchId,
+      periodId,
+      input.status,
+      input.sourceSystem,
+      sourceLabel,
+      input.externalSourceId,
+      input.externalSourceCode || input.invoiceNo,
+      linkedReceiptId,
+      linkedReceiptNo,
+      Boolean(input.isReturnDoc),
+      normDate,
+      normTime,
+      !input.customerId,
+      input.customerId || null,
+      input.customerCode || null,
+      input.customerName || 'مشتری عمومی',
+      input.customerPhone || null,
+      input.cashierName || sourceLabel,
+      input.warehouseId || '',
+      JSON.stringify(input.lines),
+      JSON.stringify(input.payments || []),
+      roundRial(input.grossTotal),
+      roundRial(input.discountTotal),
+      roundRial(input.taxableTotal),
+      roundRial(input.exemptTotal),
+      roundRial(input.vatTotal),
+      roundRial(input.netTotal),
+      roundRial(input.paidTotal),
+      roundRial(input.creditBalanceRial),
+      input.notes || null,
+      sourceKey,
+      sourceKey,
+      JSON.stringify(history),
+      actorStr,
+    ]
+  );
+  return { invoice: mapPosInvoiceRow(ins.rows[0]), created: true, updated: false };
+}
+
+/**
+ * Deterministically rebuilds `salesTransactions` and `productSales` for a fiscal period
+ * strictly from the unified `pos_invoices` ledger (ERP POS + Sepidar + Online Store).
+ * Legacy manual/Excel rows for the period are cleanly replaced so every report in Sales,
+ * COGS, CRM, SMS, and Accounting Reconciliation reads from a single authoritative source.
+ */
+export async function rebuildSalesProjectionsFromPosInvoices(
+  branchId: string,
+  periodId: string,
+  actor?: AuthUserLike
+): Promise<{ salesTransactionsCount: number; productSalesCount: number; invoiceCount: number }> {
+  const allInvoices = await listPosInvoices(branchId, periodId, { unlimited: true });
+  if (!isPostgresModeActive()) {
+    const built = buildSalesProjectionsFromPosInvoices({
+      invoices: allInvoices,
+      products: [],
+      categories: [],
+      periodId,
+    });
+    return {
+      salesTransactionsCount: built.salesTransactions.length,
+      productSalesCount: built.productSales.length,
+      invoiceCount: allInvoices.length,
+    };
+  }
+
+  const systemActor: AuthUserLike = {
+    id: actor?.id || 'system-unified-sales',
+    username: actor?.username || 'system-unified-sales',
+    fullName: actor?.fullName || 'موتور یکپارچه فروش',
+    role: 'مدیر ارشد',
+    permissions: ['*'],
+    allowedBranches: ['*'],
+    is2FA: false,
+    isActive: true,
+  };
+
+  const loaded = await loadCollectionsFromPg(
+    systemActor,
+    ['products', 'productCategories', 'salesTransactions', 'productSales'],
+    branchId
+  );
+
+  const products = (Array.isArray(loaded.collections.products) ? loaded.collections.products : []) as Product[];
+  const categories = (
+    Array.isArray(loaded.collections.productCategories) ? loaded.collections.productCategories : []
+  ) as ProductCategory[];
+  const existingTxs = (
+    Array.isArray(loaded.collections.salesTransactions) ? loaded.collections.salesTransactions : []
+  ) as SalesTransaction[];
+  const existingProductSales = (
+    Array.isArray(loaded.collections.productSales) ? loaded.collections.productSales : []
+  ) as ProductSale[];
+
+  const periodProducts = products.filter((p) => !p.periodId || p.periodId === periodId);
+  const periodCategories = categories.filter((c) => !c.periodId || c.periodId === periodId);
+
+  const built = buildSalesProjectionsFromPosInvoices({
+    invoices: allInvoices,
+    products: periodProducts.length > 0 ? periodProducts : products,
+    categories: periodCategories.length > 0 ? periodCategories : categories,
+    periodId,
+  });
+
+  // Replace ONLY records belonging to `periodId` (preserving other fiscal periods untouched!)
+  const nextSalesTransactions: SalesTransaction[] = [
+    ...existingTxs.filter((tx) => tx.periodId !== periodId),
+    ...built.salesTransactions,
+  ];
+  const nextProductSales: ProductSale[] = [
+    ...existingProductSales.filter((ps) => ps.periodId !== periodId),
+    ...built.productSales,
+  ];
+
+  const syncRes = await syncCollectionsDeltaToPg(
+    systemActor,
+    {
+      salesTransactions: nextSalesTransactions,
+      productSales: nextProductSales,
+    },
+    loaded.versions,
+    undefined,
+    undefined,
+    branchId
+  );
+
+  if (syncRes.ok) {
+    broadcastBranchUpdate(branchId, {
+      type: 'db_update',
+      keys: ['salesTransactions', 'productSales'],
+      versions: syncRes.versions,
+      actorUsername: actor?.username,
+    });
+  }
+
+  return {
+    salesTransactionsCount: built.salesTransactions.length,
+    productSalesCount: built.productSales.length,
+    invoiceCount: allInvoices.length,
+  };
+}
+
+/**
+ * On-demand Warehouse Outflow + Provisional Daily COGS + optional COGS GL Voucher
+ * for external sales invoices (Sepidar or Online Store). Strictly idempotent.
+ */
+export async function postExternalInvoiceWarehouseAndCogs(
+  branchId: string,
+  periodId: string,
+  invoiceId: string,
+  payload: {
+    warehouseId?: string;
+    allowNegativeOverride?: boolean;
+    postCogsGlVoucher?: boolean;
+  },
+  actor: AuthUserLike
+): Promise<{ invoice: PosInvoiceRecord; movementIds: string[]; cogsVoucherNo: string | null }> {
+  const all = await listPosInvoices(branchId, periodId, { unlimited: true });
+  const inv = all.find((i) => i.id === invoiceId);
+  if (!inv) throw new Error('فاکتور فروش یافت نشد.');
+  if (inv.status === 'voided' || inv.status === 'suspended') {
+    throw new Error('برای فاکتور معلق یا ابطال‌شده امکان ثبت خروج انبار و بهای تمام‌شده وجود ندارد.');
+  }
+  if (inv.warehouseExitPosted) {
+    throw new Error(`سند خروج انبار برای فاکتور ${inv.invoiceNo} قبلاً ثبت شده است (جلوگیری از ثبت تکراری).`);
+  }
+
+  const invSettings = await getInventorySettings(branchId, periodId);
+  const warehouseId = clampStr(payload.warehouseId || inv.warehouseId || invSettings.posWarehouseId || 'MAIN', 80);
+  if (!warehouseId) throw new Error('انتخاب انبار فروش برای ثبت خروج انبار الزامی است.');
+
+  const accounts = await ensureAccountsForBranch(branchId, actor);
+  const cogsAcc = findAccountByCodeOrId(accounts, invSettings.cogsAccountId, ['6101']);
+  const invFinAcc = findAccountByCodeOrId(accounts, invSettings.inventoryFinishedAccountId, ['1303']);
+  const invBalances = await getInventoryBalances(branchId, periodId, { warehouseId, itemKind: 'product' });
+
+  const isReturn = Boolean(inv.isReturnDoc);
+  const movementIds: string[] = [];
+  let totalCogsRial = 0;
+  const updatedLines: PosInvoiceLine[] = [];
+
+  for (const ln of inv.lines) {
+    const qty = Math.abs(Number(ln.baseStockQty || ln.qty || 0));
+    if (qty <= 0) {
+      updatedLines.push(ln);
+      continue;
+    }
+    const bal = invBalances.rows.find((b) => b.itemId === ln.productId || b.itemCode === ln.productCode);
+    const unitCost = roundRial(ln.unitCogsRial || bal?.weightedAvgUnitCostRial || 0);
+    const mov = await postInventoryMovement(
+      branchId,
+      periodId,
+      {
+        movementType: isReturn ? 'sale_return' : 'sale_issue',
+        itemKind: 'product',
+        itemId: ln.productId || ln.productCode,
+        itemCode: ln.productCode,
+        itemName: ln.productName,
+        warehouseId,
+        qty,
+        unit: ln.unit || 'عدد',
+        unitCostRial: isReturn ? unitCost : undefined,
+        effectiveDate: inv.saleDate,
+        sourceType: `ext_${inv.sourceSystem || 'sepidar'}_invoice`,
+        sourceId: inv.id,
+        sourceKey: `ext_inv_wh:${inv.id}:${ln.lineId}`,
+        reason: `${isReturn ? 'ورود برگشت از فروش' : 'خروج انبار فروش'} فاکتور ${inv.invoiceNo} (${inv.sourceLabel || 'سپیدار'})`,
+        postToGl: false,
+        allowNegativeOverride: Boolean(payload.allowNegativeOverride),
+      },
+      actor
+    );
+    if (mov?.movement?.id) movementIds.push(mov.movement.id);
+    const lineCogs = roundRial(Math.abs(mov?.movement?.totalCostRial || qty * unitCost));
+    const effectiveUnitCogs = qty > 0 ? roundRial(lineCogs / qty) : unitCost;
+    totalCogsRial += lineCogs;
+    updatedLines.push({
+      ...ln,
+      unitCogsRial: effectiveUnitCogs,
+      lineCogsRial: lineCogs,
+    });
+  }
+
+  // Record operational daily COGS ledger entries
+  try {
+    const { recordDailyProvisionalCogsEntry } = await import('./monthlyCogsRepo.ts');
+    for (const ln of updatedLines) {
+      const qty = Math.abs(Number(ln.baseStockQty || ln.qty || 0));
+      if (qty <= 0) continue;
+      await recordDailyProvisionalCogsEntry(
+        branchId,
+        periodId,
+        {
+          effectiveDate: inv.saleDate,
+          sourceType: 'pos_sale',
+          sourceDocId: inv.id,
+          sourceDocNo: inv.invoiceNo,
+          itemKind: 'product',
+          itemId: ln.productId || ln.productCode,
+          itemCode: ln.productCode || '',
+          itemName: ln.productName,
+          unit: ln.unit || 'عدد',
+          qty: isReturn ? -qty : qty,
+          provisionalUnitCostRial: roundRial(ln.unitCogsRial || 0),
+          provisionalTotalCogsRial: roundRial((isReturn ? -1 : 1) * (ln.lineCogsRial || 0)),
+        },
+        actor
+      );
+    }
+  } catch {
+    // Non-blocking
+  }
+
+  // Optional immediate COGS GL voucher when explicitly requested and COGS > 0
+  let cogsVoucherId = inv.cogsVoucherId || null;
+  let cogsVoucherNo = inv.cogsVoucherNo || null;
+  const shouldPostCogsGl = payload.postCogsGlVoucher !== false && totalCogsRial > 0 && cogsAcc && invFinAcc && !cogsVoucherId;
+  if (shouldPostCogsGl && cogsAcc && invFinAcc) {
+    const glLines = isReturn
+      ? [
+          {
+            accountId: invFinAcc.id,
+            debit: totalCogsRial,
+            credit: 0,
+            description: `برگشت بهای تمام‌شده کالای فروش‌رفته فاکتور ${inv.invoiceNo}`,
+          },
+          {
+            accountId: cogsAcc.id,
+            debit: 0,
+            credit: totalCogsRial,
+            description: `کاهش بهای تمام‌شده برگشت از فروش ${inv.invoiceNo}`,
+          },
+        ]
+      : [
+          {
+            accountId: cogsAcc.id,
+            debit: totalCogsRial,
+            credit: 0,
+            description: `بهای تمام‌شده کالای فروش‌رفته فاکتور ${inv.invoiceNo} (${inv.sourceLabel || ''})`,
+          },
+          {
+            accountId: invFinAcc.id,
+            debit: 0,
+            credit: totalCogsRial,
+            description: `کاهش موجودی کالای ساخته شده بابت فاکتور ${inv.invoiceNo}`,
+          },
+        ];
+
+    const { voucher } = await createOrUpdateJournalVoucher(
+      branchId,
+      periodId,
+      {
+        voucherDate: inv.saleDate,
+        effectiveDate: inv.saleDate,
+        voucherType: 'normal',
+        description: `سند بهای تمام‌شده فروش فاکتور ${inv.invoiceNo} (${inv.sourceLabel || ''})`,
+        referenceNo: inv.invoiceNo,
+        sourceSystem: 'erp',
+        sourceType: 'pos_cogs',
+        sourceDocumentId: inv.id,
+        sourceKey: `ext_gl_cogs:${inv.id}`,
+        lines: glLines,
+      },
+      actor
+    );
+    const posted = await approveAndPostVoucher(branchId, periodId, voucher.id, actor, {
+      allowSameUserSystemPost: true,
+    });
+    cogsVoucherId = posted.id;
+    cogsVoucherNo = String(posted.voucherNo);
+  }
+
+  const nowIso = new Date().toISOString();
+  const actorStr = actorName(actor);
+  const nextHistory = [
+    ...inv.history,
+    {
+      action: 'post_warehouse_cogs',
+      actor: actorStr,
+      at: nowIso,
+      reason: `ثبت خروج انبار (${warehouseId})${cogsVoucherNo ? ` و سند بهای تمام‌شده #${cogsVoucherNo}` : ''}`,
+    },
+  ];
+
+  const { pg, pool } = await getOpsPool(branchId);
+  let updatedInvoice: PosInvoiceRecord;
+  if (!pg || !pool) {
+    const target = localOps.posInvoices.find((i) => i.id === inv.id)!;
+    target.warehouseId = warehouseId;
+    target.warehouseExitPosted = true;
+    target.warehouseExitMovementIds = movementIds;
+    target.lines = updatedLines;
+    target.totalCogsRial = totalCogsRial;
+    target.cogsVoucherId = cogsVoucherId;
+    target.cogsVoucherNo = cogsVoucherNo;
+    target.history = nextHistory;
+    target.updatedBy = actorStr;
+    target.updatedAt = nowIso;
+    updatedInvoice = target;
+  } else {
+    const res = await pool.query(
+      `UPDATE pos_invoices SET
+         warehouse_id = $1,
+         warehouse_exit_posted = TRUE,
+         warehouse_exit_movement_ids = $2::jsonb,
+         lines_json = $3::jsonb,
+         total_cogs_rial = $4,
+         cogs_voucher_id = $5,
+         cogs_voucher_no = $6,
+         history_json = $7::jsonb,
+         updated_by = $8,
+         updated_at = NOW()
+       WHERE id = $9 AND branch_id = $10
+       RETURNING *`,
+      [
+        warehouseId,
+        JSON.stringify(movementIds),
+        JSON.stringify(updatedLines),
+        totalCogsRial,
+        cogsVoucherId,
+        cogsVoucherNo,
+        JSON.stringify(nextHistory),
+        actorStr,
+        inv.id,
+        branchId,
+      ]
+    );
+    updatedInvoice = mapPosInvoiceRow(res.rows[0]);
+  }
+
+  await logAccountingAudit({
+    branchId,
+    periodId,
+    entityType: 'pos_invoice',
+    entityId: inv.id,
+    action: 'post_external_warehouse_cogs',
+    actor,
+    details: { invoiceNo: inv.invoiceNo, warehouseId, movementIds, totalCogsRial, cogsVoucherNo },
+  });
+
+  return { invoice: updatedInvoice, movementIds, cogsVoucherNo };
+}
+
+/**
+ * On-demand Sales + VAT Accounting GL Voucher posting for external invoices (Sepidar / Online Store).
+ * Strictly idempotent: blocks if `saleVoucherId` already exists.
+ */
+export async function postExternalInvoiceSaleVoucher(
+  branchId: string,
+  periodId: string,
+  invoiceId: string,
+  actor: AuthUserLike
+): Promise<{ invoice: PosInvoiceRecord; saleVoucherId: string; saleVoucherNo: string }> {
+  const all = await listPosInvoices(branchId, periodId, { unlimited: true });
+  const inv = all.find((i) => i.id === invoiceId);
+  if (!inv) throw new Error('فاکتور فروش یافت نشد.');
+  if (inv.status === 'voided' || inv.status === 'suspended') {
+    throw new Error('برای فاکتور معلق یا ابطال‌شده امکان ثبت سند حسابداری فروش وجود ندارد.');
+  }
+  if (inv.saleVoucherId) {
+    throw new Error(`سند حسابداری فروش برای فاکتور ${inv.invoiceNo} قبلاً ثبت شده است (سند #${inv.saleVoucherNo || inv.saleVoucherId}).`);
+  }
+
+  const netTotal = Math.abs(roundRial(inv.netTotal));
+  const vatTotal = Math.abs(roundRial(inv.vatTotal));
+  const netSalesExclVat = Math.max(0, netTotal - vatTotal);
+  if (netTotal <= 0) {
+    throw new Error('مبلغ خالص فاکتور صفر است و سند حسابداری فروش قابل صدور نیست.');
+  }
+
+  const accounts = await ensureAccountsForBranch(branchId, actor);
+  const taxSettings = await getTaxSettings(branchId, periodId);
+  const arAcc = findAccountByCodeOrId(accounts, null, ['1201']);
+  const revAcc = findAccountByCodeOrId(accounts, null, ['5101']);
+  const vatOutputAcc = findAccountByCodeOrId(accounts, taxSettings.vatOutputAccountId, ['3204', '3203']);
+  if (!arAcc || !revAcc) {
+    throw new Error('حساب‌های پایه دفترکل (حساب‌های دریافتنی ۱۲۰۱ و درآمد فروش ۵۱۰۱) تعریف نشده‌اند.');
+  }
+
+  const { ensureCounterpartySubledger } = await import('./erpSuiteRepo.ts');
+  let custSubId: string | null = null;
+  if (inv.customerId) {
+    const ensured = await ensureCounterpartySubledger(
+      branchId,
+      {
+        counterpartyType: 'customer',
+        counterpartyId: String(inv.customerId),
+        name: inv.customerName || `مشتری ${inv.customerId}`,
+      },
+      actor
+    );
+    custSubId = ensured.subledgerId;
+  }
+  if (!custSubId) {
+    custSubId = await ensureAutoSubledger(
+      branchId,
+      'customer',
+      inv.customerCode ? `CUST-${inv.customerCode}` : 'CUST-WALKIN',
+      inv.customerName || 'مشتری عمومی',
+      actor
+    );
+  }
+
+  const isReturn = Boolean(inv.isReturnDoc);
+  const saleLines: Array<{
+    accountId: string;
+    subledgerId?: string | null;
+    debit: number;
+    credit: number;
+    description: string;
+  }> = [];
+
+  if (isReturn) {
+    if (netSalesExclVat > 0) {
+      saleLines.push({
+        accountId: revAcc.id,
+        debit: netSalesExclVat,
+        credit: 0,
+        description: `برگشت از فروش فاکتور ${inv.invoiceNo} (${inv.sourceLabel || ''})`,
+      });
+    }
+    if (vatTotal > 0 && vatOutputAcc) {
+      saleLines.push({
+        accountId: vatOutputAcc.id,
+        debit: vatTotal,
+        credit: 0,
+        description: `برگشت مالیات ارزش افزوده فاکتور ${inv.invoiceNo}`,
+      });
+    }
+    saleLines.push({
+      accountId: arAcc.id,
+      subledgerId: custSubId,
+      debit: 0,
+      credit: netTotal,
+      description: `بستانکار مشتری بابت برگشت از فروش ${inv.invoiceNo} — ${inv.customerName}`,
+    });
+  } else {
+    saleLines.push({
+      accountId: arAcc.id,
+      subledgerId: custSubId,
+      debit: netTotal,
+      credit: 0,
+      description: `بدهکار فروش فاکتور ${inv.invoiceNo} (${inv.sourceLabel || ''}) — ${inv.customerName}`,
+    });
+    if (netSalesExclVat > 0) {
+      saleLines.push({
+        accountId: revAcc.id,
+        debit: 0,
+        credit: netSalesExclVat,
+        description: `درآمد فروش فاکتور ${inv.invoiceNo} (${inv.sourceLabel || ''})`,
+      });
+    }
+    if (vatTotal > 0 && vatOutputAcc) {
+      saleLines.push({
+        accountId: vatOutputAcc.id,
+        debit: 0,
+        credit: vatTotal,
+        description: `مالیات بر ارزش افزوده فروش ${inv.invoiceNo}`,
+      });
+    }
+  }
+
+  const { voucher } = await createOrUpdateJournalVoucher(
+    branchId,
+    periodId,
+    {
+      voucherDate: inv.saleDate,
+      effectiveDate: inv.saleDate,
+      voucherType: 'normal',
+      description: `سند حسابداری ${isReturn ? 'برگشت از فروش' : 'فروش'} فاکتور ${inv.invoiceNo} (${inv.sourceLabel || ''} — ${inv.customerName})`,
+      referenceNo: inv.invoiceNo,
+      sourceSystem: 'erp',
+      sourceType: 'pos_sale',
+      sourceDocumentId: inv.id,
+      sourceKey: `ext_gl_sale:${inv.id}`,
+      lines: saleLines,
+    },
+    actor
+  );
+  const posted = await approveAndPostVoucher(branchId, periodId, voucher.id, actor, {
+    allowSameUserSystemPost: true,
+  });
+
+  const saleVoucherId = posted.id;
+  const saleVoucherNo = String(posted.voucherNo);
+  const nowIso = new Date().toISOString();
+  const actorStr = actorName(actor);
+  const nextHistory = [
+    ...inv.history,
+    { action: 'post_sale_voucher', actor: actorStr, at: nowIso, reason: `صدور سند حسابداری فروش #${saleVoucherNo}` },
+  ];
+
+  const { pg, pool } = await getOpsPool(branchId);
+  let updatedInvoice: PosInvoiceRecord;
+  if (!pg || !pool) {
+    const target = localOps.posInvoices.find((i) => i.id === inv.id)!;
+    target.saleVoucherId = saleVoucherId;
+    target.saleVoucherNo = saleVoucherNo;
+    target.history = nextHistory;
+    target.updatedBy = actorStr;
+    target.updatedAt = nowIso;
+    updatedInvoice = target;
+  } else {
+    const res = await pool.query(
+      `UPDATE pos_invoices SET
+         sale_voucher_id = $1,
+         sale_voucher_no = $2,
+         history_json = $3::jsonb,
+         updated_by = $4,
+         updated_at = NOW()
+       WHERE id = $5 AND branch_id = $6
+       RETURNING *`,
+      [saleVoucherId, saleVoucherNo, JSON.stringify(nextHistory), actorStr, inv.id, branchId]
+    );
+    updatedInvoice = mapPosInvoiceRow(res.rows[0]);
+  }
+
+  await logAccountingAudit({
+    branchId,
+    periodId,
+    entityType: 'pos_invoice',
+    entityId: inv.id,
+    action: 'post_external_sale_voucher',
+    actor,
+    details: { invoiceNo: inv.invoiceNo, saleVoucherId, saleVoucherNo },
+  });
+
+  return { invoice: updatedInvoice, saleVoucherId, saleVoucherNo };
+}
+
+/**
+ * Links or unlinks a TreasuryReceipt (`db.treasuryReceipts`) to any unified `pos_invoice`.
+ * Also updates `linkedInvoiceNo` on the linked receipt in PostgreSQL for bidirectional navigation.
+ */
+export async function linkPosInvoiceTreasuryReceipt(
+  branchId: string,
+  periodId: string,
+  invoiceId: string,
+  payload: { treasuryReceiptId: string | null; treasuryReceiptNo?: string | null },
+  actor: AuthUserLike
+): Promise<{ invoice: PosInvoiceRecord }> {
+  const all = await listPosInvoices(branchId, periodId, { unlimited: true });
+  const inv = all.find((i) => i.id === invoiceId);
+  if (!inv) throw new Error('فاکتور فروش یافت نشد.');
+
+  const receiptId = payload.treasuryReceiptId ? clampStr(payload.treasuryReceiptId, 160) : null;
+  let receiptNo = payload.treasuryReceiptNo ? clampStr(payload.treasuryReceiptNo, 120) : null;
+
+  // Resolve receiptNo & update bidirectional `linkedInvoiceNo` on treasuryReceipts when in Postgres mode
+  if (receiptId && isPostgresModeActive()) {
+    try {
+      const systemActor: AuthUserLike = {
+        id: actor?.id || 'system-link-receipt',
+        username: actor?.username || 'system-link-receipt',
+        fullName: actor?.fullName || 'اتصال دریافت خزانه‌داری',
+        role: 'مدیر ارشد',
+        permissions: ['*'],
+        allowedBranches: ['*'],
+        is2FA: false,
+        isActive: true,
+      };
+      const loaded = await loadCollectionsFromPg(systemActor, ['treasuryReceipts'], branchId);
+      const receipts = (Array.isArray(loaded.collections.treasuryReceipts) ? loaded.collections.treasuryReceipts : []) as TreasuryReceipt[];
+      const matched = receipts.find((r) => r.id === receiptId);
+      if (matched) {
+        if (!receiptNo) receiptNo = matched.receiptNo;
+        if (matched.linkedInvoiceNo !== inv.invoiceNo) {
+          const updatedReceipt: TreasuryReceipt = {
+            ...matched,
+            linkedInvoiceNo: inv.invoiceNo,
+          };
+          const syncRes = await syncCollectionsDeltaToPg(
+            systemActor,
+            {},
+            loaded.versions,
+            undefined,
+            {
+              treasuryReceipts: {
+                upserts: [{ id: updatedReceipt.id, data: updatedReceipt as unknown as Record<string, unknown> }],
+                deletes: [],
+              },
+            },
+            branchId
+          );
+          if (syncRes.ok) {
+            broadcastBranchUpdate(branchId, {
+              type: 'db_update',
+              keys: ['treasuryReceipts'],
+              versions: syncRes.versions,
+              actorUsername: actor?.username,
+            });
+          }
+        }
+      }
+    } catch (err: any) {
+      console.warn('[ERP][link_receipt] Non-fatal treasuryReceipt sync warning:', err?.message || err);
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  const actorStr = actorName(actor);
+  const nextHistory = [
+    ...inv.history,
+    {
+      action: receiptId ? 'link_treasury_receipt' : 'unlink_treasury_receipt',
+      actor: actorStr,
+      at: nowIso,
+      reason: receiptId ? `اتصال به دریافت خزانه‌داری ${receiptNo || receiptId}` : 'قطع اتصال دریافت خزانه‌داری',
+    },
+  ];
+
+  const { pg, pool } = await getOpsPool(branchId);
+  let updatedInvoice: PosInvoiceRecord;
+  if (!pg || !pool) {
+    const target = localOps.posInvoices.find((i) => i.id === inv.id)!;
+    target.linkedTreasuryReceiptId = receiptId;
+    target.linkedTreasuryReceiptNo = receiptNo;
+    target.history = nextHistory;
+    target.updatedBy = actorStr;
+    target.updatedAt = nowIso;
+    updatedInvoice = target;
+  } else {
+    const res = await pool.query(
+      `UPDATE pos_invoices SET
+         linked_treasury_receipt_id = $1,
+         linked_treasury_receipt_no = $2,
+         history_json = $3::jsonb,
+         updated_by = $4,
+         updated_at = NOW()
+       WHERE id = $5 AND branch_id = $6
+       RETURNING *`,
+      [receiptId, receiptNo, JSON.stringify(nextHistory), actorStr, inv.id, branchId]
+    );
+    updatedInvoice = mapPosInvoiceRow(res.rows[0]);
+  }
+
+  await logAccountingAudit({
+    branchId,
+    periodId,
+    entityType: 'pos_invoice',
+    entityId: inv.id,
+    action: receiptId ? 'link_treasury_receipt' : 'unlink_treasury_receipt',
+    actor,
+    details: { invoiceNo: inv.invoiceNo, treasuryReceiptId: receiptId, treasuryReceiptNo: receiptNo },
+  });
+
+  return { invoice: updatedInvoice };
 }
 
 export async function getPosReports(
