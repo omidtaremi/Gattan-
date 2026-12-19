@@ -36,7 +36,8 @@ import {
   WALLET_SOURCE_CHANNEL_LABELS_FA,
   formatIranJalaliDateOnly,
   formatIranJalaliDateTime,
-  formatIsoToTehranInput,
+  formatIsoToIranJalaliDateAndTime,
+  parseJalaliDateTimeToIso,
   type AdminWalletDirectoryItem,
   type CashbackAdminOverview,
   type CashbackCampaignRecord,
@@ -58,6 +59,8 @@ import {
   saveCashbackCampaignAdminApi,
   updateCashbackCampaignStatusAdminApi,
 } from '../services/cashbackWalletService';
+import { matchPersianString, toEnglishDigits } from '../utils/persianUtils';
+import ShamsiDatePicker from './ShamsiDatePicker';
 import { RialInput } from './ui/RialInput';
 import { useErpFeedback } from './ui/ToastContext';
 
@@ -73,13 +76,58 @@ const STATUS_BADGE_CLASS: Record<CashbackCampaignStatus, string> = {
   ended: 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-800',
 };
 
-function defaultStartEndTehran(): { startsAt: string; endsAt: string } {
+function defaultStartEndJalali(): {
+  startDate: string;
+  startTime: string;
+  endDate: string;
+  endTime: string;
+} {
   const now = new Date();
   const nextMonth = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
+  const start = formatIsoToIranJalaliDateAndTime(now.toISOString());
+  const end = formatIsoToIranJalaliDateAndTime(nextMonth.toISOString());
   return {
-    startsAt: formatIsoToTehranInput(now.toISOString()),
-    endsAt: formatIsoToTehranInput(nextMonth.toISOString()),
+    startDate: start.jalaliDate,
+    startTime: '00:00',
+    endDate: end.jalaliDate,
+    endTime: '23:59',
   };
+}
+
+function sanitizeTimeTyping(raw: string): string {
+  const ascii = toEnglishDigits(raw).replace(/[^0-9:]/g, '');
+  const parts = ascii.split(':');
+  if (parts.length > 2) {
+    return `${parts[0].slice(0, 2)}:${parts.slice(1).join('').slice(0, 2)}`;
+  }
+  if (parts.length === 2) {
+    return `${parts[0].slice(0, 2)}:${parts[1].slice(0, 2)}`;
+  }
+  return ascii.slice(0, 5);
+}
+
+function normalizeTimeOnBlur(raw: string, fallback: string): string {
+  const ascii = toEnglishDigits(raw).trim();
+  if (!ascii) return fallback;
+  const m = ascii.match(/^(\d{1,2})(?::?(\d{1,2}))?$/);
+  if (!m) return fallback;
+  const hh = Math.min(23, Math.max(0, Number(m[1])));
+  const mi = m[2] !== undefined ? Math.min(59, Math.max(0, Number(m[2]))) : 0;
+  return `${String(hh).padStart(2, '0')}:${String(mi).padStart(2, '0')}`;
+}
+
+function sanitizeDecimalInput(raw: string): string {
+  const ascii = toEnglishDigits(raw).replace(/[٫/]/g, '.').replace(/[^0-9.]/g, '');
+  const dotIdx = ascii.indexOf('.');
+  if (dotIdx === -1) return ascii;
+  return `${ascii.slice(0, dotIdx + 1)}${ascii.slice(dotIdx + 1).replace(/\./g, '')}`;
+}
+
+function sanitizeIntegerInput(raw: string, allowNegative = false): string {
+  const ascii = toEnglishDigits(raw).trim();
+  const isNeg = allowNegative && ascii.startsWith('-');
+  const digits = ascii.replace(/[^0-9]/g, '');
+  return isNeg ? `-${digits}` : digits;
 }
 
 export default function CashbackCampaignAdminPanel({
@@ -103,8 +151,10 @@ export default function CashbackCampaignAdminPanel({
   const [formDesc, setFormDesc] = useState('');
   const [formProductIds, setFormProductIds] = useState<string[]>([]);
   const [productSearch, setProductSearch] = useState('');
-  const [formStartsAt, setFormStartsAt] = useState('');
-  const [formEndsAt, setFormEndsAt] = useState('');
+  const [formStartDate, setFormStartDate] = useState('');
+  const [formStartTime, setFormStartTime] = useState('00:00');
+  const [formEndDate, setFormEndDate] = useState('');
+  const [formEndTime, setFormEndTime] = useState('23:59');
   const [formPercent, setFormPercent] = useState('10');
   const [formMaxRewardRial, setFormMaxRewardRial] = useState<number>(2_000_000);
   const [formValidityDays, setFormValidityDays] = useState('30');
@@ -168,12 +218,15 @@ export default function CashbackCampaignAdminPanel({
   }, [db.customers]);
 
   const filteredProductsForPicker = useMemo(() => {
-    const q = productSearch.trim().toLowerCase();
+    const q = productSearch.trim();
     if (!q) return periodProducts;
     return periodProducts.filter(
       (p) =>
-        String(p.name || '').toLowerCase().includes(q) ||
-        String(p.code || '').toLowerCase().includes(q)
+        matchPersianString(p.name, q) ||
+        matchPersianString(p.code, q) ||
+        matchPersianString(p.accountId, q) ||
+        matchPersianString(p.barcode, q) ||
+        matchPersianString(p.sepidarSourceCode, q)
     );
   }, [periodProducts, productSearch]);
 
@@ -200,14 +253,16 @@ export default function CashbackCampaignAdminPanel({
   }, [loadAll]);
 
   const openCreateModal = () => {
-    const defDates = defaultStartEndTehran();
+    const defDates = defaultStartEndJalali();
     setEditingId(undefined);
     setFormName('');
     setFormDesc('');
     setFormProductIds([]);
     setProductSearch('');
-    setFormStartsAt(defDates.startsAt);
-    setFormEndsAt(defDates.endsAt);
+    setFormStartDate(defDates.startDate);
+    setFormStartTime(defDates.startTime);
+    setFormEndDate(defDates.endDate);
+    setFormEndTime(defDates.endTime);
     setFormPercent('10');
     setFormMaxRewardRial(2_000_000);
     setFormValidityDays('30');
@@ -219,13 +274,17 @@ export default function CashbackCampaignAdminPanel({
   };
 
   const openEditModal = (c: CashbackCampaignRecord) => {
+    const s = formatIsoToIranJalaliDateAndTime(c.startsAt);
+    const e = formatIsoToIranJalaliDateAndTime(c.endsAt);
     setEditingId(c.id);
     setFormName(c.name);
     setFormDesc(c.description);
     setFormProductIds([...c.productIds]);
     setProductSearch('');
-    setFormStartsAt(formatIsoToTehranInput(c.startsAt));
-    setFormEndsAt(formatIsoToTehranInput(c.endsAt));
+    setFormStartDate(s.jalaliDate);
+    setFormStartTime(s.time);
+    setFormEndDate(e.jalaliDate);
+    setFormEndTime(e.time);
     setFormPercent(String(c.cashbackPercent));
     setFormMaxRewardRial(c.maxRewardRial);
     setFormValidityDays(String(c.validityDays));
@@ -249,6 +308,15 @@ export default function CashbackCampaignAdminPanel({
 
   const handleSaveCampaign = async (e: React.FormEvent) => {
     e.preventDefault();
+    const cleanStartTime = normalizeTimeOnBlur(formStartTime, '00:00');
+    const cleanEndTime = normalizeTimeOnBlur(formEndTime, '23:59');
+    const startsAtIso = parseJalaliDateTimeToIso(formStartDate, cleanStartTime);
+    const endsAtIso = parseJalaliDateTimeToIso(formEndDate, cleanEndTime);
+    if (!startsAtIso || !endsAtIso) {
+      toast('تاریخ شمسی و ساعت شروع و پایان کمپین را به‌صورت معتبر وارد کنید.', 'error');
+      return;
+    }
+
     setSavingCampaign(true);
     try {
       const payload: UpsertCashbackCampaignInput = {
@@ -256,15 +324,15 @@ export default function CashbackCampaignAdminPanel({
         name: formName.trim(),
         description: formDesc.trim(),
         productIds: formProductIds,
-        startsAt: formStartsAt,
-        endsAt: formEndsAt,
-        cashbackPercent: Number(formPercent),
+        startsAt: startsAtIso,
+        endsAt: endsAtIso,
+        cashbackPercent: Number(sanitizeDecimalInput(formPercent)),
         maxRewardRial: formMaxRewardRial,
-        validityDays: Math.round(Number(formValidityDays)),
+        validityDays: Math.round(Number(sanitizeIntegerInput(formValidityDays))),
         status: formStatus,
         channelScope: formChannelScope,
         autoAwardOnSepidarIngest: formAutoSepidar,
-        priority: Math.round(Number(formPriority) || 0),
+        priority: Math.round(Number(sanitizeIntegerInput(formPriority, true)) || 0),
       };
       await saveCashbackCampaignAdminApi(payload);
       toast(editingId ? 'کمپین کش‌بک با موفقیت ویرایش شد.' : 'کمپین کش‌بک جدید با موفقیت ایجاد شد.', 'success');
@@ -673,13 +741,13 @@ export default function CashbackCampaignAdminPanel({
 
                     <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-[11px] bg-slate-50 dark:bg-slate-800/60 rounded-xl p-3">
                       <div>
-                        <span className="text-slate-400 block">شروع (تهران)</span>
+                        <span className="text-slate-400 block">تاریخ شروع</span>
                         <span className="font-bold text-slate-700 dark:text-slate-200">
                           {formatIranJalaliDateTime(c.startsAt)}
                         </span>
                       </div>
                       <div>
-                        <span className="text-slate-400 block">پایان (تهران)</span>
+                        <span className="text-slate-400 block">تاریخ پایان</span>
                         <span className="font-bold text-slate-700 dark:text-slate-200">
                           {formatIranJalaliDateTime(c.endsAt)}
                         </span>
@@ -891,9 +959,10 @@ export default function CashbackCampaignAdminPanel({
                       </label>
                       <RialInput
                         value={posInvoiceAmountRial}
-                        onChange={setPosInvoiceAmountRial}
-                        placeholder="مثلاً 5000000"
-                        className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm font-bold"
+                        onValueChange={setPosInvoiceAmountRial}
+                        hideZero
+                        placeholder="مثلاً 5,000,000"
+                        className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm font-bold font-mono text-slate-900 dark:text-white"
                       />
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -903,9 +972,10 @@ export default function CashbackCampaignAdminPanel({
                         </label>
                         <RialInput
                           value={posCustomCreditRial}
-                          onChange={setPosCustomCreditRial}
+                          onValueChange={setPosCustomCreditRial}
+                          hideZero
                           placeholder="حداکثر ممکن"
-                          className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm"
+                          className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm font-mono text-slate-900 dark:text-white"
                         />
                       </div>
                       <div>
@@ -1217,29 +1287,62 @@ export default function CashbackCampaignAdminPanel({
 
                 <div>
                   <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 mb-1">
-                    تاریخ و ساعت شروع (تهران) *
+                    تاریخ و ساعت شروع *
                   </label>
-                  <input
-                    type="datetime-local"
-                    required
-                    dir="ltr"
-                    value={formStartsAt}
-                    onChange={(e) => setFormStartsAt(e.target.value)}
-                    className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs"
-                  />
+                  <div className="flex items-center gap-2">
+                    <div className="flex-1 min-w-0">
+                      <ShamsiDatePicker
+                        value={formStartDate}
+                        onChange={setFormStartDate}
+                        placeholder="انتخاب تاریخ شروع"
+                        popoverAlign="right"
+                        buttonClassName="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-bold text-slate-900 dark:text-white flex items-center justify-between gap-2 hover:border-emerald-500 transition-colors"
+                      />
+                    </div>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      dir="ltr"
+                      maxLength={5}
+                      required
+                      value={formStartTime}
+                      onChange={(e) => setFormStartTime(sanitizeTimeTyping(e.target.value))}
+                      onBlur={() => setFormStartTime((prev) => normalizeTimeOnBlur(prev, '00:00'))}
+                      placeholder="00:00"
+                      title="ساعت شروع (مثلاً 00:00)"
+                      className="w-20 shrink-0 px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-mono font-bold text-center text-slate-900 dark:text-white"
+                    />
+                  </div>
                 </div>
                 <div>
                   <label className="block text-xs font-bold text-slate-700 dark:text-slate-200 mb-1">
-                    تاریخ و ساعت پایان (تهران) *
+                    تاریخ و ساعت پایان *
                   </label>
-                  <input
-                    type="datetime-local"
-                    required
-                    dir="ltr"
-                    value={formEndsAt}
-                    onChange={(e) => setFormEndsAt(e.target.value)}
-                    className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs"
-                  />
+                  <div className="flex items-center gap-2">
+                    <div className="flex-1 min-w-0">
+                      <ShamsiDatePicker
+                        value={formEndDate}
+                        onChange={setFormEndDate}
+                        placeholder="انتخاب تاریخ پایان"
+                        popoverAlign="left"
+                        minDate={formStartDate || undefined}
+                        buttonClassName="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-bold text-slate-900 dark:text-white flex items-center justify-between gap-2 hover:border-emerald-500 transition-colors"
+                      />
+                    </div>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      dir="ltr"
+                      maxLength={5}
+                      required
+                      value={formEndTime}
+                      onChange={(e) => setFormEndTime(sanitizeTimeTyping(e.target.value))}
+                      onBlur={() => setFormEndTime((prev) => normalizeTimeOnBlur(prev, '23:59'))}
+                      placeholder="23:59"
+                      title="ساعت پایان (مثلاً 23:59)"
+                      className="w-20 shrink-0 px-2.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-mono font-bold text-center text-slate-900 dark:text-white"
+                    />
+                  </div>
                 </div>
 
                 <div>
@@ -1247,15 +1350,14 @@ export default function CashbackCampaignAdminPanel({
                     درصد کش‌بک (۱ تا ۱۰۰) *
                   </label>
                   <input
-                    type="number"
-                    min="0.1"
-                    max="100"
-                    step="0.1"
+                    type="text"
+                    inputMode="decimal"
                     required
                     dir="ltr"
+                    placeholder="مثلاً 10"
                     value={formPercent}
-                    onChange={(e) => setFormPercent(e.target.value)}
-                    className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-bold"
+                    onChange={(e) => setFormPercent(sanitizeDecimalInput(e.target.value))}
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-mono font-bold text-slate-900 dark:text-white"
                   />
                 </div>
                 <div>
@@ -1264,10 +1366,11 @@ export default function CashbackCampaignAdminPanel({
                   </label>
                   <RialInput
                     value={formMaxRewardRial}
-                    onChange={setFormMaxRewardRial}
-                    className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-bold"
+                    onValueChange={setFormMaxRewardRial}
+                    placeholder="مثلاً 2,000,000"
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-mono font-bold text-slate-900 dark:text-white"
                   />
-                  <p className="text-[10px] text-slate-400 mt-0.5">
+                  <p className="text-[10px] text-slate-500 dark:text-slate-400 mt-0.5">
                     معادل {formatMoneyFa(formMaxRewardRial, 'toman')}
                   </p>
                 </div>
@@ -1277,14 +1380,14 @@ export default function CashbackCampaignAdminPanel({
                     مدت اعتبار پاداش پس از تخصیص (روز) *
                   </label>
                   <input
-                    type="number"
-                    min="1"
-                    max="3650"
+                    type="text"
+                    inputMode="numeric"
                     required
                     dir="ltr"
+                    placeholder="مثلاً 30"
                     value={formValidityDays}
-                    onChange={(e) => setFormValidityDays(e.target.value)}
-                    className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-bold"
+                    onChange={(e) => setFormValidityDays(sanitizeIntegerInput(e.target.value))}
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-mono font-bold text-slate-900 dark:text-white"
                   />
                 </div>
                 <div>
@@ -1294,7 +1397,7 @@ export default function CashbackCampaignAdminPanel({
                   <select
                     value={formStatus}
                     onChange={(e) => setFormStatus(e.target.value as CashbackCampaignStatus)}
-                    className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-bold"
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-bold text-slate-900 dark:text-white"
                   >
                     <option value="draft">پیش‌نویس</option>
                     <option value="active">فعال</option>
@@ -1310,7 +1413,7 @@ export default function CashbackCampaignAdminPanel({
                   <select
                     value={formChannelScope}
                     onChange={(e) => setFormChannelScope(e.target.value as CashbackChannelScope)}
-                    className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-bold"
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-bold text-slate-900 dark:text-white"
                   >
                     <option value="both">همه‌کاناله (فروشگاه آنلاین + صندوق سپیدار)</option>
                     <option value="online">فقط فروشگاه آنلاین</option>
@@ -1322,11 +1425,13 @@ export default function CashbackCampaignAdminPanel({
                     اولویت شکستن تساوی (عدد بزرگ‌تر)
                   </label>
                   <input
-                    type="number"
+                    type="text"
+                    inputMode="numeric"
                     dir="ltr"
+                    placeholder="0"
                     value={formPriority}
-                    onChange={(e) => setFormPriority(e.target.value)}
-                    className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs"
+                    onChange={(e) => setFormPriority(sanitizeIntegerInput(e.target.value, true))}
+                    className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-mono text-slate-900 dark:text-white"
                   />
                 </div>
               </div>
@@ -1374,31 +1479,42 @@ export default function CashbackCampaignAdminPanel({
                   type="text"
                   value={productSearch}
                   onChange={(e) => setProductSearch(e.target.value)}
-                  placeholder="جستجوی نام یا کد محصول..."
-                  className="w-full px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs"
+                  placeholder="جستجوی نام، کد یا بارکد محصول..."
+                  className="w-full px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs text-slate-900 dark:text-white"
                 />
                 <div className="max-h-48 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-1.5 pt-1">
-                  {filteredProductsForPicker.map((p) => {
-                    const checked = formProductIds.includes(p.id);
-                    return (
-                      <label
-                        key={p.id}
-                        className={`flex items-center gap-2 px-2.5 py-1.5 rounded-lg border text-xs cursor-pointer transition-colors ${
-                          checked
-                            ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-700 text-emerald-900 dark:text-emerald-100 font-bold'
-                            : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300'
-                        }`}
-                      >
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={() => toggleProductSelection(p.id)}
-                          className="rounded"
-                        />
-                        <span className="truncate">{p.name}</span>
-                      </label>
-                    );
-                  })}
+                  {filteredProductsForPicker.length === 0 ? (
+                    <div className="sm:col-span-2 py-4 text-center text-xs text-slate-400">
+                      هیچ کالایی با عبارت «{productSearch}» یافت نشد.
+                    </div>
+                  ) : (
+                    filteredProductsForPicker.map((p) => {
+                      const checked = formProductIds.includes(p.id);
+                      return (
+                        <label
+                          key={p.id}
+                          className={`flex items-center gap-2 px-2.5 py-1.5 rounded-lg border text-xs cursor-pointer transition-colors ${
+                            checked
+                              ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-700 text-emerald-900 dark:text-emerald-100 font-bold'
+                              : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => toggleProductSelection(p.id)}
+                            className="rounded"
+                          />
+                          <span className="truncate flex-1">{p.name}</span>
+                          {p.code && (
+                            <span className="text-[10px] font-mono text-slate-400 shrink-0">
+                              {toFaDigits(p.code)}
+                            </span>
+                          )}
+                        </label>
+                      );
+                    })
+                  )}
                 </div>
               </div>
 

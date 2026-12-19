@@ -21,9 +21,12 @@ import assert from 'node:assert/strict';
 
 import {
   calculateCashbackRewardRial,
+  formatIsoToIranJalaliDateAndTime,
+  parseJalaliDateTimeToIso,
   selectBestCashbackCampaignForOrder,
   type CashbackCampaignRecord,
 } from '../src/shared/cashbackWallet';
+import { matchPersianString } from '../src/utils/persianUtils';
 import {
   awardOrderCashbackIfEligible,
   commitWalletReservationForOrder,
@@ -773,3 +776,27 @@ test('10. Sepidar POS auto-cashback (confirmed + settled, idempotent) & Cashier 
   assert.equal(walletAfterPos.availableRial, 50_000);
   assert.equal(walletAfterPos.totalSpentRial, 150_000);
 });
+
+test('11. Jalali datetime round-trip conversion (+03:30) and Persian product search (ک، پ، ژ، چ, Arabic & presentation forms)', () => {
+  // 1405/01/01 00:00 Iran (+03:30) === 2026-03-21T00:00:00+03:30 === 2026-03-20T20:30:00.000Z
+  const isoStart = parseJalaliDateTimeToIso('۱۴۰۵/۰۱/۰۱', '۰۰:۰۰');
+  assert.equal(isoStart, '2026-03-20T20:30:00.000Z');
+  const backStart = formatIsoToIranJalaliDateAndTime(isoStart);
+  assert.equal(backStart.jalaliDate, '1405/01/01');
+  assert.equal(backStart.time, '00:00');
+
+  const isoEnd = parseJalaliDateTimeToIso('1405/01/31', '23:59');
+  const backEnd = formatIsoToIranJalaliDateAndTime(isoEnd);
+  assert.equal(backEnd.jalaliDate, '1405/01/31');
+  assert.equal(backEnd.time, '23:59');
+  assert.ok(new Date(isoEnd).getTime() > new Date(isoStart).getTime());
+
+  // Product search with ک، پ، ژ، چ + Arabic ك/ي + Unicode presentation forms + ZWNJ
+  assert.equal(matchPersianString('کیک پسته و ژله چاکلت', 'پسته'), true);
+  assert.equal(matchPersianString('کیک پسته و ژله چاکلت', 'ژله'), true);
+  assert.equal(matchPersianString('کیک پسته و ژله چاکلت', 'چاکلت'), true);
+  assert.equal(matchPersianString('كيك پسته', 'کیک پسته'), true);
+  assert.equal(matchPersianString('چیز\u200cکیک پسته\u200cای', 'چیزکیک پسته'), true);
+  assert.equal(matchPersianString('ﭖسته و ﭺاکلت و ﮊله و ﮎیک', 'پسته چاکلت ژله کیک'), true);
+});
+

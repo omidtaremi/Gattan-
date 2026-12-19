@@ -150,17 +150,111 @@ function parseJalaliYmd(jalaliDate: string | null | undefined): { year: number; 
   return { year, month, day };
 }
 
-function parseTimeAndHour(rawDate: unknown): { time: string; hour: number; weekday: string } {
-  const s = String(rawDate || '').trim();
-  const timeMatch = s.match(/[T ](\d{2}):(\d{2})/);
-  const hour = timeMatch ? Math.max(0, Math.min(23, Number(timeMatch[1]) || 12)) : 12;
-  const time = timeMatch ? `${timeMatch[1]}:${timeMatch[2]}` : '12:00';
-  let weekday = '';
-  const dt = new Date(s);
-  if (!Number.isNaN(dt.getTime())) {
-    weekday = WEEKDAYS_FA[dt.getDay()] || '';
+function normalizeAsciiTimeDigits(raw: unknown): string {
+  return String(raw ?? '')
+    .trim()
+    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660));
+}
+
+function parseClockComponents(
+  raw: unknown,
+  opts?: { allowStandaloneTime?: boolean }
+): { hour: number; minute: number; second: number; time: string; shortTime: string; isExactMidnight: boolean } | null {
+  const s = normalizeAsciiTimeDigits(raw);
+  if (!s) return null;
+
+  const pattern = opts?.allowStandaloneTime
+    ? /(?:^|[T ])(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?/
+    : /[T ](\d{1,2}):(\d{1,2})(?::(\d{1,2}))?/;
+  const m = s.match(pattern);
+  if (!m) return null;
+
+  const hour = Number(m[1]);
+  const minute = Number(m[2]);
+  const second = m[3] !== undefined ? Number(m[3]) : 0;
+  if (
+    !Number.isFinite(hour) ||
+    !Number.isFinite(minute) ||
+    !Number.isFinite(second) ||
+    hour < 0 ||
+    hour > 23 ||
+    minute < 0 ||
+    minute > 59 ||
+    second < 0 ||
+    second > 59
+  ) {
+    return null;
   }
-  return { time, hour, weekday };
+
+  const hh = String(hour).padStart(2, '0');
+  const mm = String(minute).padStart(2, '0');
+  const ss = String(second).padStart(2, '0');
+  return {
+    hour,
+    minute,
+    second,
+    time: `${hh}:${mm}:${ss}`,
+    shortTime: `${hh}:${mm}`,
+    isExactMidnight: hour === 0 && minute === 0 && second === 0,
+  };
+}
+
+/**
+ * Pure helper: Extracts exact local Iran time (`HH:MM:SS` and `HH:MM`), `hour` (0..23),
+ * and Persian `weekday` from a Sepidar document.
+ *
+ * Priority for clock time:
+ *   1. Explicit time column (`Time`, `CreationTime`, `InvoiceTime`) if non-midnight
+ *   2. `docDate` (`Date`) if it carries a non-midnight time component
+ *   3. `creationDate` (`CreationDate`) — primary invoice registration timestamp in Sepidar POS
+ *   4. `lastModDate` (`LastModificationDate` / `sourceModDate`) — fallback for older staged rows
+ *   5. Default `12:00:00` / `12` only when no time source is available
+ *
+ * Weekday is always computed from the business `docDate` (never from `lastModDate`).
+ */
+export function extractSepidarDocTimeAndHour(params: {
+  docDate?: unknown;
+  creationDate?: unknown;
+  explicitTime?: unknown;
+  lastModDate?: unknown;
+}): { time: string; shortTime: string; hour: number; weekday: string } {
+  const candidates = [
+    parseClockComponents(params.explicitTime, { allowStandaloneTime: true }),
+    parseClockComponents(params.docDate, { allowStandaloneTime: false }),
+    parseClockComponents(params.creationDate, { allowStandaloneTime: false }),
+    parseClockComponents(params.lastModDate, { allowStandaloneTime: false }),
+  ];
+
+  const picked = candidates.find((c) => c !== null && !c.isExactMidnight) || null;
+
+  let weekday = '';
+  const dateIso = extractIsoDateOnly(params.docDate);
+  if (dateIso) {
+    const dt = new Date(`${dateIso}T12:00:00Z`);
+    if (!Number.isNaN(dt.getTime())) {
+      weekday = WEEKDAYS_FA[dt.getUTCDay()] || '';
+    }
+  } else {
+    const rawDoc = String(params.docDate || '').trim();
+    if (rawDoc) {
+      const dt = new Date(rawDoc);
+      if (!Number.isNaN(dt.getTime())) {
+        weekday = WEEKDAYS_FA[dt.getUTCDay()] || '';
+      }
+    }
+  }
+
+  if (!picked) {
+    return { time: '12:00:00', shortTime: '12:00', hour: 12, weekday };
+  }
+
+  return {
+    time: picked.time,
+    shortTime: picked.shortTime,
+    hour: picked.hour,
+    weekday,
+  };
 }
 
 function extractIsoDateOnly(rawDate: unknown): string | null {
@@ -205,6 +299,7 @@ export interface StagingRowLite {
   sourceDbName?: string;
   agentId?: string;
   docDate: string | null;
+  sourceModDate?: string | null;
   jalaliDate: string | null;
   jalaliYearMonth: string | null;
   docNumber: string | null;
@@ -685,7 +780,12 @@ export function buildCompositeTreasuryReceiptFromSepidar(params: {
   const firstBank = lines.find((l) => l.method === 'bank_transfer' || l.method === 'pos');
 
   const jalali = rec.jalaliDate || extractJalaliDateInfo(rec.docDate).jalaliDate || '';
-  const { time } = parseTimeAndHour(rec.docDate);
+  const { shortTime: time } = extractSepidarDocTimeAndHour({
+    docDate: rec.docDate || p.Date,
+    creationDate: p.CreationDate,
+    explicitTime: p.Time ?? p.CreationTime,
+    lastModDate: p.LastModificationDate || rec.sourceModDate,
+  });
 
   return {
     ...(existing || {}),
@@ -698,7 +798,7 @@ export function buildCompositeTreasuryReceiptFromSepidar(params: {
     counterpartyId,
     counterpartyName,
     paymentMethod: primaryMethod,
-    paymentLines: lines.length > 1 ? lines : undefined,
+    paymentLines: lines,
     amount: totalAmount,
     cashDrawerId: firstCash?.cashDrawerId,
     posTerminalId: firstPos?.posTerminalId,
@@ -975,7 +1075,7 @@ export async function runSepidarAutoSyncForBranch(params: {
     // 1) Load all staging records & status mappings for this branch
     const [stagingRes, statusRes] = await Promise.all([
       pool.query(
-        `SELECT id, entity_type, source_id, source_db_name, agent_id, doc_date, jalali_date,
+        `SELECT id, entity_type, source_id, source_db_name, agent_id, doc_date, source_mod_date, jalali_date,
                 jalali_year_month, doc_number, raw_state_code, is_return, is_active_in_source,
                 total_amount_rial, net_amount_rial, payload_json, match_status, erp_entity_type, erp_record_id
          FROM sepidar_staging_records
@@ -998,13 +1098,21 @@ export async function runSepidarAutoSyncForBranch(params: {
       }
     }
 
+    const toIsoOrString = (val: unknown): string | null => {
+      if (val === null || val === undefined) return null;
+      if (val instanceof Date) return Number.isNaN(val.getTime()) ? null : val.toISOString();
+      const s = String(val).trim();
+      return s || null;
+    };
+
     const allStaging: StagingRowLite[] = stagingRes.rows.map((r: any) => ({
       id: String(r.id),
       entityType: r.entity_type as SepidarEntityType,
       sourceId: String(r.source_id),
       sourceDbName: r.source_db_name ? String(r.source_db_name) : 'Sepidar01',
       agentId: r.agent_id ? String(r.agent_id) : 'autosync',
-      docDate: r.doc_date ? String(r.doc_date) : null,
+      docDate: toIsoOrString(r.doc_date),
+      sourceModDate: toIsoOrString(r.source_mod_date),
       jalaliDate: r.jalali_date ? String(r.jalali_date) : null,
       jalaliYearMonth: r.jalali_year_month ? String(r.jalali_year_month) : null,
       docNumber: r.doc_number ? String(r.doc_number) : null,
@@ -1780,7 +1888,12 @@ export async function runSepidarAutoSyncForBranch(params: {
             String(p.PartyRealName || '').trim() || 'مشتری نقدی صندوق (سپیدار)',
             false
           );
-          const { time, hour, weekday } = parseTimeAndHour(rec.docDate);
+          const { time, hour, weekday } = extractSepidarDocTimeAndHour({
+            docDate: rec.docDate || p.Date,
+            creationDate: p.CreationDate,
+            explicitTime: p.Time ?? p.CreationTime ?? p.InvoiceTime,
+            lastModDate: p.LastModificationDate || rec.sourceModDate,
+          });
           const sign = rec.isReturn || meaning === 'returned' ? -1 : 1;
 
           // Replace previous lines for this invoice idempotently
@@ -2046,7 +2159,12 @@ export async function runSepidarAutoSyncForBranch(params: {
               : 'cash';
 
           const jalali = rec.jalaliDate || extractJalaliDateInfo(rec.docDate).jalaliDate || '';
-          const { time } = parseTimeAndHour(rec.docDate);
+          const { shortTime: time } = extractSepidarDocTimeAndHour({
+            docDate: rec.docDate || p.Date,
+            creationDate: p.CreationDate,
+            explicitTime: p.Time ?? p.CreationTime,
+            lastModDate: p.LastModificationDate || rec.sourceModDate,
+          });
           const existing = existingIdx >= 0 ? treasuryPayments[existingIdx] : undefined;
 
           const built: TreasuryPayment = {

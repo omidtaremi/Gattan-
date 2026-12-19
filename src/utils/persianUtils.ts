@@ -753,7 +753,11 @@ export function printStandardDocument(
  */
 export function normalizePersianString(str: any): string {
   if (str === undefined || str === null) return '';
-  let normalized = str.toString().toLowerCase();
+  let normalized = str.toString();
+  if (typeof normalized.normalize === 'function') {
+    normalized = normalized.normalize('NFKC');
+  }
+  normalized = normalized.toLowerCase();
 
   // Convert Persian & Arabic numbers to English numbers
   normalized = toEnglishDigits(normalized);
@@ -763,16 +767,17 @@ export function normalizePersianString(str: any): string {
     .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
     .replace(/[\u200B\u200D\u200E\u200F\u202A-\u202E\uFEFF]/g, '');
 
-  // Standardize Arabic/Persian letter variants
+  // Standardize Arabic/Persian/legacy letter variants (ک، ی، گ، پ، چ، ژ، ا، ه، و)
   normalized = normalized
-    .replace(/[\u064A\u0649\u0626\u06CD\u06CE]/g, '\u06CC') // ي، ى، ئ -> ی
-    .replace(/[\u0643\u06AB\u06AA]/g, '\u06A9')             // ك -> ک
-    .replace(/[\u0622\u0623\u0625\u0671]/g, '\u0627')       // آ، أ، إ، ٱ -> ا
-    .replace(/[\u0629\u06C0\u06D5]/g, '\u0647')             // ة، ۀ، ە -> ه
-    .replace(/\u0624/g, '\u0648')                           // ؤ -> و
-    .replace(/\u200C/g, ' ')                                // ZWNJ (نیم‌فاصله) -> space
-    .replace(/[\u060C,،؛;]+/g, ' ')                         // Persian/Arabic punctuation -> space
-    .replace(/\s+/g, ' ')                                   // Collapse multiple spaces
+    .replace(/[\u064A\u0649\u0626\u06CD\u06CE\u06D2\u06D3]/g, '\u06CC') // ي، ى، ئ، ے -> ی
+    .replace(/[\u0643\u06AA\u06AB\u06AC\u06AD\u06AE]/g, '\u06A9')       // ك و انواع ک -> ک
+    .replace(/[\u06B0\u06B1\u06B2\u06B3\u06B4]/g, '\u06AF')             // انواع گ -> گ
+    .replace(/[\u0622\u0623\u0625\u0671]/g, '\u0627')                   // آ، أ، إ، ٱ -> ا
+    .replace(/[\u0629\u06C0\u06C1\u06C2\u06D5]/g, '\u0647')             // ة، ۀ، ە -> ه
+    .replace(/\u0624/g, '\u0648')                                       // ؤ -> و
+    .replace(/\u200C/g, ' ')                                            // ZWNJ (نیم‌فاصله) -> space
+    .replace(/[\u060C,،؛;]+/g, ' ')                                     // Persian/Arabic punctuation -> space
+    .replace(/\s+/g, ' ')                                               // Collapse multiple spaces
     .trim();
 
   return normalized;

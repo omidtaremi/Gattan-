@@ -45,6 +45,7 @@ import {
 } from '../shared/digitalMenu.ts';
 import { DEFAULT_BRANCH_ID } from '../shared/branches.ts';
 import { formatMoneyFa, rialToToman, toFaDigits, toSafeIntegerRial, type CurrencyDisplayMode } from '../shared/currency.ts';
+import { buildUnifiedReceiptFieldsFromLines } from '../shared/treasuryReceipt.ts';
 import {
   DEFAULT_DELIVERY_TIERS,
   DEFAULT_ONLINE_BRANCH_SETTINGS,
@@ -2922,6 +2923,21 @@ async function createLinkedTreasuryReceipt(
     const receiptId = `trec-onl-${crypto.randomUUID().slice(0, 8)}`;
     const receiptNo = `ONL-${order.publicOrderCode.replace(/^GTN-/, '')}`;
 
+    const unifiedOnlineFields = buildUnifiedReceiptFieldsFromLines(
+      [
+        {
+          id: `${receiptId}-ln-1`,
+          method: params.paymentMethod,
+          amount: order.totalRial,
+          posTerminalId: matchedTerminal?.id || params.posTerminalId || undefined,
+          posTrackingNo: params.posTrackingNo || undefined,
+          bankAccountId: matchedTerminal?.bankAccountId || undefined,
+          bankTransferRef: params.bankTransferRef || undefined,
+        },
+      ],
+      { posTerminals }
+    );
+
     const receiptRecord = {
       id: receiptId,
       periodId: activePeriodId,
@@ -2931,12 +2947,7 @@ async function createLinkedTreasuryReceipt(
       counterpartyType: 'customer',
       counterpartyId: order.customerId || undefined,
       counterpartyName: order.customerName,
-      paymentMethod: params.paymentMethod,
-      amount: order.totalRial,
-      posTerminalId: matchedTerminal?.id || params.posTerminalId || undefined,
-      posTrackingNo: params.posTrackingNo || undefined,
-      bankAccountId: matchedTerminal?.bankAccountId || undefined,
-      bankTransferRef: params.bankTransferRef || undefined,
+      ...unifiedOnlineFields,
       linkedInvoiceNo: order.publicOrderCode,
       category: 'فروش آنلاین',
       description: `دریافت وجه سفارش آنلاین ${order.publicOrderCode} (${PAYMENT_METHOD_LABELS[order.paymentMethod]})`,

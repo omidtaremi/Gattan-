@@ -213,3 +213,171 @@ export function isSepidarTaggedRecord(
     Boolean(record.sepidarSourceId)
   );
 }
+
+export const DEFAULT_RECEIPT_CHANNEL_METHOD: TreasuryReceiptChannelMethod = 'pos';
+
+export interface UnifiedReceiptBuildDefaults {
+  posTerminals?: Array<{ id: string; bankAccountId?: string }>;
+  defaultCashDrawerId?: string;
+  defaultBankAccountId?: string;
+  defaultPosTerminalId?: string;
+  defaultDrawerName?: string;
+  defaultDueDate?: string;
+}
+
+export function createDefaultPaymentLine(
+  overrides: Partial<TreasuryReceiptPaymentLine> = {},
+  defaults: UnifiedReceiptBuildDefaults = {}
+): TreasuryReceiptPaymentLine {
+  const method: TreasuryReceiptChannelMethod = overrides.method || DEFAULT_RECEIPT_CHANNEL_METHOD;
+  const resolvedPosId =
+    method === 'pos' ? overrides.posTerminalId ?? defaults.defaultPosTerminalId : undefined;
+  const posObj = resolvedPosId
+    ? defaults.posTerminals?.find((t) => t.id === resolvedPosId)
+    : undefined;
+  const resolvedBankId =
+    method === 'pos'
+      ? overrides.bankAccountId ?? posObj?.bankAccountId ?? defaults.defaultBankAccountId
+      : method === 'bank_transfer'
+      ? overrides.bankAccountId ?? defaults.defaultBankAccountId
+      : undefined;
+
+  return {
+    id: overrides.id || `ln-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+    method,
+    amount: Math.max(0, roundRialInt(overrides.amount || 0)),
+    cashDrawerId: method === 'cash' ? overrides.cashDrawerId ?? defaults.defaultCashDrawerId : undefined,
+    posTerminalId: resolvedPosId,
+    posTrackingNo: method === 'pos' ? overrides.posTrackingNo : undefined,
+    bankAccountId: resolvedBankId,
+    bankTransferRef: method === 'bank_transfer' ? overrides.bankTransferRef : undefined,
+    chequeDetails:
+      method === 'cheque'
+        ? overrides.chequeDetails || {
+            chequeNo: '',
+            sayadNo: '',
+            dueDate: defaults.defaultDueDate || '',
+            bankName: 'بانک ملت',
+            drawerName: defaults.defaultDrawerName || '',
+            status: 'pending',
+          }
+        : undefined,
+    description: overrides.description,
+  };
+}
+
+/**
+ * Normalizes a list of payment lines into the canonical unified TreasuryReceipt fields:
+ * - Always stores `paymentLines` (Single Source of Truth, even for 1-line receipts).
+ * - Computes exact integer Rial `amount` as sum of lines.
+ * - Derives `paymentMethod` (`pos` | `cash` | `bank_transfer` | `cheque` | `composite`).
+ * - Populates top-level convenience mirrors from the first matching line.
+ */
+export function buildUnifiedReceiptFieldsFromLines(
+  rawLines: TreasuryReceiptPaymentLine[],
+  defaults: UnifiedReceiptBuildDefaults = {}
+): Pick<
+  TreasuryReceipt,
+  | 'paymentMethod'
+  | 'paymentLines'
+  | 'amount'
+  | 'cashDrawerId'
+  | 'posTerminalId'
+  | 'posTrackingNo'
+  | 'bankAccountId'
+  | 'bankTransferRef'
+  | 'chequeDetails'
+> {
+  const posList = defaults.posTerminals || [];
+  const normalizedLines: TreasuryReceiptPaymentLine[] = (rawLines || [])
+    .map((ln, idx) => {
+      const amt = Math.max(0, roundRialInt(ln?.amount));
+      const method: TreasuryReceiptChannelMethod =
+        ln?.method === 'cash' ||
+        ln?.method === 'pos' ||
+        ln?.method === 'bank_transfer' ||
+        ln?.method === 'cheque'
+          ? ln.method
+          : DEFAULT_RECEIPT_CHANNEL_METHOD;
+      const posId = method === 'pos' ? (ln.posTerminalId || defaults.defaultPosTerminalId || undefined) : undefined;
+      const matchedPos = posId ? posList.find((t) => t.id === posId) : undefined;
+      const bankId =
+        method === 'pos'
+          ? ln.bankAccountId || matchedPos?.bankAccountId || defaults.defaultBankAccountId || undefined
+          : method === 'bank_transfer'
+          ? ln.bankAccountId || defaults.defaultBankAccountId || undefined
+          : undefined;
+
+      return {
+        id: String(ln?.id || `ln-${idx + 1}`),
+        method,
+        amount: amt,
+        cashDrawerId: method === 'cash' ? (ln.cashDrawerId || defaults.defaultCashDrawerId || undefined) : undefined,
+        posTerminalId: posId,
+        posTrackingNo: method === 'pos' ? (ln.posTrackingNo?.trim() || undefined) : undefined,
+        bankAccountId: bankId,
+        bankTransferRef: method === 'bank_transfer' ? (ln.bankTransferRef?.trim() || undefined) : undefined,
+        chequeDetails:
+          method === 'cheque'
+            ? {
+                chequeNo: String(ln.chequeDetails?.chequeNo || '').trim(),
+                sayadNo: String(ln.chequeDetails?.sayadNo || '').trim(),
+                dueDate: String(ln.chequeDetails?.dueDate || defaults.defaultDueDate || '').trim(),
+                bankName: String(ln.chequeDetails?.bankName || 'بانک ملت').trim(),
+                drawerName: String(ln.chequeDetails?.drawerName || defaults.defaultDrawerName || '').trim(),
+                branchName: ln.chequeDetails?.branchName?.trim() || undefined,
+                isGuaranteed: Boolean(ln.chequeDetails?.isGuaranteed),
+                status: ln.chequeDetails?.status || 'pending',
+              }
+            : undefined,
+        description: ln.description?.trim() || undefined,
+      };
+    })
+    .filter((ln) => ln.amount > 0);
+
+  const amount = normalizedLines.reduce((sum, l) => sum + l.amount, 0);
+  const paymentMethod = derivePrimaryPaymentMethod(normalizedLines);
+  const firstCash = normalizedLines.find((l) => l.method === 'cash');
+  const firstPos = normalizedLines.find((l) => l.method === 'pos');
+  const firstBank = normalizedLines.find((l) => l.method === 'bank_transfer') || firstPos;
+  const firstCheque = normalizedLines.find((l) => l.method === 'cheque');
+
+  return {
+    paymentMethod,
+    paymentLines: normalizedLines,
+    amount,
+    cashDrawerId: firstCash?.cashDrawerId,
+    posTerminalId: firstPos?.posTerminalId,
+    posTrackingNo: firstPos?.posTrackingNo,
+    bankAccountId: firstBank?.bankAccountId,
+    bankTransferRef: firstBank?.bankTransferRef,
+    chequeDetails: firstCheque?.chequeDetails,
+  };
+}
+
+export function validateReceiptPaymentLines(
+  lines: TreasuryReceiptPaymentLine[],
+  options: { requireAtLeastOne?: boolean; requireChequeNoOrSayad?: boolean } = {}
+): { ok: boolean; totalAmount?: number; error?: string } {
+  const { requireAtLeastOne = true, requireChequeNoOrSayad = true } = options;
+  const positiveLines = (lines || []).filter((l) => roundRialInt(l.amount) > 0);
+  if (requireAtLeastOne && positiveLines.length === 0) {
+    return { ok: false, error: 'لطفاً حداقل یک ردیف دریافت وجه با مبلغ معتبر (بزرگ‌تر از صفر) وارد نمایید.' };
+  }
+  for (let i = 0; i < positiveLines.length; i++) {
+    const ln = positiveLines[i];
+    if (ln.method === 'cheque' && requireChequeNoOrSayad) {
+      const chequeNo = String(ln.chequeDetails?.chequeNo || '').trim();
+      const sayadNo = String(ln.chequeDetails?.sayadNo || '').trim();
+      if (!chequeNo && !sayadNo) {
+        return {
+          ok: false,
+          error: `در ردیف چک شماره ${i + 1}، وارد کردن شماره چک یا شناسه صیادی الزامی است.`,
+        };
+      }
+    }
+  }
+  const totalAmount = positiveLines.reduce((s, l) => s + roundRialInt(l.amount), 0);
+  return { ok: true, totalAmount };
+}
+

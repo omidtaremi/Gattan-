@@ -122,7 +122,14 @@ export const AccountingBridgesPanel: React.FC<Props> = ({
     (key: AccBridgeKey) => {
       if (key === 'treasury_receipt') {
         return (db.treasuryReceipts || [])
-          .filter((r) => r.periodId === activePeriodId && r.status === 'confirmed' && roundRial(r.amount) > 0)
+          .filter(
+            (r) =>
+              r.periodId === activePeriodId &&
+              r.status === 'confirmed' &&
+              roundRial(r.amount) > 0 &&
+              !r.linkedAccountingVoucherId &&
+              !String(r.id || '').startsWith('trec-pos-')
+          )
           .map((r) => {
             const breakdown = getReceiptChannelBreakdown(r);
             const payer = r.counterpartyName || (r as any).payerName || 'مشتری';

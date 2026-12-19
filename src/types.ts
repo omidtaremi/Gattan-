@@ -1123,8 +1123,9 @@ export interface CustomerProductionOrder {
   totalAmount: number; // مبلغ کل سفارش (شامل هزینه ارسال)
   prepaymentAmount: number; // مبلغ پیش‌پرداخت (بیعانه)
   remainingAmount: number; // مانده قابل پرداخت هنگام تحویل
-  prepaymentMethod?: 'cash' | 'pos' | 'bank_transfer' | 'cheque';
-  treasuryReceiptId?: string; // شناسه سند دریافت خزانه‌داری (در صورت ثبت اختیاری)
+  prepaymentMethod?: 'cash' | 'pos' | 'bank_transfer' | 'cheque' | 'composite';
+  prepaymentLines?: TreasuryReceiptPaymentLine[]; // ردیف‌های تفکیکی پیش‌دریافت (پوز، نقد، حواله، چک)
+  treasuryReceiptId?: string; // شناسه سند دریافت خزانه‌داری
   treasuryReceiptNo?: string; // شماره سند خزانه‌داری
   status: CustomerProductionOrderStatus; // وضعیت کلی سفارش
   notes?: string; // توضیحات کلی سفارش
@@ -1685,6 +1686,7 @@ export interface TreasuryReceipt extends SepidarSourceMeta {
   bankTransferRef?: string; // شماره رهگیری فیش یا حواله
   chequeDetails?: TreasuryReceiptChequeDetails;
   linkedInvoiceNo?: string; // شماره فاکتور فروش مرتبط (در صورت وجود)
+  linkedAccountingVoucherId?: string; // شناسه سند حسابداری صادرشده مستقیم (مانند صندوق فروش سریع — جلوگیری از دوباره‌ثبت در پل حسابداری)
   category?: string; // بابت (تسویه فاکتور, پیش‌دریافت, واریز متفرقه, افزایش سرمایه)
   description: string; // شرح سند
   cashierId?: string; // صندوق‌دار ثبت‌کننده

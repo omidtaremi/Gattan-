@@ -11,7 +11,8 @@ import {
   CustomerProductionOrderItem,
   CustomerProductionOrderStatus,
   Product,
-  TreasuryReceipt
+  TreasuryReceipt,
+  TreasuryReceiptPaymentLine
 } from '../types';
 import {
   toPersianDigits,
@@ -22,8 +23,16 @@ import {
   printThermalReceipt,
   buildThermalReceiptDocumentHtml,
   matchPersianString,
-  getTodayJalali
+  getTodayJalali,
+  getRelativeJalaliDate
 } from '../utils/persianUtils';
+import {
+  buildUnifiedReceiptFieldsFromLines,
+  createDefaultPaymentLine,
+  getReceiptPaymentLines,
+  validateReceiptPaymentLines,
+} from '../shared/treasuryReceipt';
+import UnifiedReceiptPaymentLinesEditor from './treasury/UnifiedReceiptPaymentLinesEditor';
 import {
   downloadTemplateExcel,
   exportRowsToExcel,
@@ -256,11 +265,12 @@ function escapeHtml(value?: string | null): string {
     .replace(/'/g, '&#39;');
 }
 
-const PAYMENT_METHOD_LABELS: Record<'cash' | 'pos' | 'bank_transfer' | 'cheque', string> = {
+const PAYMENT_METHOD_LABELS: Record<'cash' | 'pos' | 'bank_transfer' | 'cheque' | 'composite', string> = {
   pos: 'کارتخوان (POS)',
   bank_transfer: 'کارت‌به‌کارت / واریز بانکی',
   cash: 'نقدی',
-  cheque: 'چک'
+  cheque: 'چک صیادی',
+  composite: 'چندکاناله (ترکیبی)'
 };
 
 interface SearchableProductPickerProps {
@@ -711,14 +721,14 @@ export default function CustomerProductionOrders({
   ]);
   const [compressingLineId, setCompressingLineId] = useState<string | null>(null);
 
-  // Financial & Optional Treasury Receipt fields
-  const [prepaymentAmount, setPrepaymentAmount] = useState<number>(0);
-  const [prepaymentMethod, setPrepaymentMethod] = useState<'pos' | 'bank_transfer' | 'cash' | 'cheque'>('pos');
-  const [postToTreasury, setPostToTreasury] = useState<boolean>(false);
-  const [treasuryBankId, setTreasuryBankId] = useState<string>('');
-  const [treasuryPosId, setTreasuryPosId] = useState<string>('');
-  const [treasuryCashId, setTreasuryCashId] = useState<string>('');
-  const [treasuryTrackingRef, setTreasuryTrackingRef] = useState<string>('');
+  // Financial & Automatic Unified Treasury Receipt fields (POS default, all 4 channels)
+  const [prepaymentLines, setPrepaymentLines] = useState<TreasuryReceiptPaymentLine[]>(() => [
+    createDefaultPaymentLine({ method: 'pos', amount: 0 })
+  ]);
+  const prepaymentAmount = useMemo(
+    () => prepaymentLines.reduce((sum, ln) => sum + Math.round(Number(ln.amount) || 0), 0),
+    [prepaymentLines]
+  );
   const [existingTreasuryReceiptNo, setExistingTreasuryReceiptNo] = useState<string | undefined>(undefined);
   const [existingTreasuryReceiptId, setExistingTreasuryReceiptId] = useState<string | undefined>(undefined);
   const [orderNotes, setOrderNotes] = useState('');
@@ -751,13 +761,18 @@ export default function CustomerProductionOrders({
     setOrderPurpose('');
     setShowPurposeManager(false);
     setOrderItems([createEmptyOrderLine(defaultDepartment)]);
-    setPrepaymentAmount(0);
-    setPrepaymentMethod('pos');
-    setPostToTreasury(false);
-    setTreasuryBankId(bankAccounts[0]?.id || '');
-    setTreasuryPosId(posTerminals[0]?.id || '');
-    setTreasuryCashId(cashDrawers[0]?.id || '');
-    setTreasuryTrackingRef('');
+    setPrepaymentLines([
+      createDefaultPaymentLine(
+        { method: 'pos', amount: 0 },
+        {
+          posTerminals,
+          defaultPosTerminalId: posTerminals[0]?.id,
+          defaultCashDrawerId: cashDrawers[0]?.id,
+          defaultBankAccountId: bankAccounts[0]?.id,
+          defaultDueDate: getRelativeJalaliDate(30),
+        }
+      ),
+    ]);
     setExistingTreasuryReceiptNo(undefined);
     setExistingTreasuryReceiptId(undefined);
     setOrderNotes('');
@@ -811,13 +826,52 @@ export default function CustomerProductionOrders({
         ? order.items.map(it => ({ ...it, sampleImages: [...(it.sampleImages || [])] }))
         : [createEmptyOrderLine(defaultDepartment)]
     );
-    setPrepaymentAmount(order.prepaymentAmount || 0);
-    setPrepaymentMethod(order.prepaymentMethod || 'pos');
-    setPostToTreasury(false);
-    setTreasuryBankId(bankAccounts[0]?.id || '');
-    setTreasuryPosId(posTerminals[0]?.id || '');
-    setTreasuryCashId(cashDrawers[0]?.id || '');
-    setTreasuryTrackingRef('');
+    const linkedReceipt = order.treasuryReceiptId
+      ? (db.treasuryReceipts || []).find(r => r.id === order.treasuryReceiptId)
+      : undefined;
+    const restoredLines: TreasuryReceiptPaymentLine[] =
+      order.prepaymentLines && order.prepaymentLines.length > 0
+        ? order.prepaymentLines.map(ln => ({
+            ...ln,
+            chequeDetails: ln.chequeDetails ? { ...ln.chequeDetails } : undefined,
+          }))
+        : linkedReceipt
+        ? getReceiptPaymentLines(linkedReceipt)
+        : (order.prepaymentAmount || 0) > 0
+        ? [
+            createDefaultPaymentLine(
+              {
+                method:
+                  order.prepaymentMethod && order.prepaymentMethod !== 'composite'
+                    ? order.prepaymentMethod
+                    : 'pos',
+                amount: order.prepaymentAmount || 0,
+              },
+              {
+                posTerminals,
+                defaultPosTerminalId: posTerminals[0]?.id,
+                defaultCashDrawerId: cashDrawers[0]?.id,
+                defaultBankAccountId: bankAccounts[0]?.id,
+                defaultDrawerName: matchedExistingCustomer?.name || order.customerName,
+                defaultDueDate: getRelativeJalaliDate(30),
+              }
+            ),
+          ]
+        : [
+            createDefaultPaymentLine(
+              { method: 'pos', amount: 0 },
+              {
+                posTerminals,
+                defaultPosTerminalId: posTerminals[0]?.id,
+                defaultCashDrawerId: cashDrawers[0]?.id,
+                defaultBankAccountId: bankAccounts[0]?.id,
+                defaultDrawerName: matchedExistingCustomer?.name || order.customerName,
+                defaultDueDate: getRelativeJalaliDate(30),
+              }
+            ),
+          ];
+
+    setPrepaymentLines(restoredLines);
     setExistingTreasuryReceiptId(order.treasuryReceiptId);
     setExistingTreasuryReceiptNo(order.treasuryReceiptNo);
     setOrderNotes(order.notes || '');
@@ -1065,6 +1119,18 @@ export default function CustomerProductionOrders({
       return;
     }
 
+    // Validate prepayment payment lines (when prepayment > 0)
+    if (prepaymentAmount > 0) {
+      const prepayCheck = validateReceiptPaymentLines(prepaymentLines, {
+        requireAtLeastOne: true,
+        requireChequeNoOrSayad: true,
+      });
+      if (!prepayCheck.ok) {
+        showToast('warning', prepayCheck.error || 'اطلاعات ردیف‌های پیش‌پرداخت ناقص است.');
+        return;
+      }
+    }
+
     const nowIso = new Date().toISOString();
     const existingOrders = db.customerProductionOrders || [];
     const existingEditing = editingOrderId ? existingOrders.find(o => o.id === editingOrderId) : undefined;
@@ -1072,44 +1138,75 @@ export default function CustomerProductionOrders({
       existingEditing?.orderNumber ||
       `PO-${activePeriodId.replace(/[^0-9]/g, '').slice(-4) || '1405'}-${String(periodOrders.length + 1).padStart(3, '0')}`;
 
-    // Optional Treasury Receipt creation (only if checked, prepayment > 0, and not already linked)
+    // Automatic Unified Treasury Receipt creation/update whenever prepayment > 0
     let linkedReceiptId = existingTreasuryReceiptId;
     let linkedReceiptNo = existingTreasuryReceiptNo;
     let updatedReceipts = db.treasuryReceipts || [];
+    let createdNewReceipt = false;
+    let updatedExistingReceipt = false;
 
-    if (postToTreasury && prepaymentAmount > 0 && !linkedReceiptId) {
-      const receiptSeq = String(updatedReceipts.filter(r => r.periodId === activePeriodId).length + 1).padStart(3, '0');
-      const newReceiptNo = `REC-PO-${receiptSeq}`;
-      const nowTime = new Date().toTimeString().slice(0, 5);
-      const newReceipt: TreasuryReceipt = {
-        id: nextSimpleId(updatedReceipts, 'trec'),
-        periodId: activePeriodId,
-        receiptNo: newReceiptNo,
-        date: orderDate || todayJalali,
-        time: nowTime,
-        counterpartyType: 'customer',
-        counterpartyId: selectedCustomerId || undefined,
-        counterpartyName: customerName.trim(),
-        paymentMethod: prepaymentMethod,
-        amount: prepaymentAmount,
-        cashDrawerId: prepaymentMethod === 'cash' ? treasuryCashId || cashDrawers[0]?.id : undefined,
-        posTerminalId: prepaymentMethod === 'pos' ? treasuryPosId || posTerminals[0]?.id : undefined,
-        posTrackingNo: prepaymentMethod === 'pos' ? treasuryTrackingRef.trim() || undefined : undefined,
-        bankAccountId:
-          prepaymentMethod === 'bank_transfer' || prepaymentMethod === 'pos'
-            ? treasuryBankId || bankAccounts[0]?.id
-            : undefined,
-        bankTransferRef: prepaymentMethod === 'bank_transfer' ? treasuryTrackingRef.trim() || undefined : undefined,
-        linkedInvoiceNo: orderNumber,
-        category: 'پیش‌دریافت',
-        description: `پیش‌پرداخت سفارش تولید ${orderNumber} - ${customerName.trim()} (${sanitizedItems.map(i => i.productName).join('، ')})`,
-        registeredBy: currentUserName || undefined,
-        status: 'confirmed',
-        createdAt: nowIso
-      };
-      updatedReceipts = [...updatedReceipts, newReceipt];
-      linkedReceiptId = newReceipt.id;
-      linkedReceiptNo = newReceipt.receiptNo;
+    const unifiedPrepay =
+      prepaymentAmount > 0
+        ? buildUnifiedReceiptFieldsFromLines(prepaymentLines, {
+            posTerminals,
+            defaultPosTerminalId: posTerminals[0]?.id,
+            defaultCashDrawerId: cashDrawers[0]?.id,
+            defaultBankAccountId: bankAccounts[0]?.id,
+            defaultDrawerName: resolvedCustomerName,
+            defaultDueDate: getRelativeJalaliDate(30),
+          })
+        : null;
+
+    if (unifiedPrepay && unifiedPrepay.amount > 0) {
+      const existingRec = linkedReceiptId
+        ? updatedReceipts.find(r => r.id === linkedReceiptId)
+        : undefined;
+      const receiptDesc = `پیش‌پرداخت سفارش تولید ${orderNumber} - ${resolvedCustomerName} (${sanitizedItems.map(i => i.productName).join('، ')})`;
+
+      if (existingRec) {
+        updatedReceipts = updatedReceipts.map(r =>
+          r.id === existingRec.id
+            ? {
+                ...r,
+                date: orderDate || r.date || todayJalali,
+                counterpartyId: matchedSelectedCustomer.id,
+                counterpartyName: resolvedCustomerName,
+                linkedInvoiceNo: orderNumber,
+                description: receiptDesc,
+                ...unifiedPrepay,
+              }
+            : r
+        );
+        linkedReceiptNo = existingRec.receiptNo;
+        updatedExistingReceipt = true;
+      } else {
+        const receiptSeq = String(
+          updatedReceipts.filter(r => r.periodId === activePeriodId).length + 1
+        ).padStart(3, '0');
+        const newReceiptNo = `REC-PO-${receiptSeq}`;
+        const nowTime = new Date().toTimeString().slice(0, 5);
+        const newReceipt: TreasuryReceipt = {
+          id: nextSimpleId(updatedReceipts, 'trec'),
+          periodId: activePeriodId,
+          receiptNo: newReceiptNo,
+          date: orderDate || todayJalali,
+          time: nowTime,
+          counterpartyType: 'customer',
+          counterpartyId: matchedSelectedCustomer.id,
+          counterpartyName: resolvedCustomerName,
+          ...unifiedPrepay,
+          linkedInvoiceNo: orderNumber,
+          category: 'پیش‌دریافت سفارش مشتری',
+          description: receiptDesc,
+          registeredBy: currentUserName || undefined,
+          status: 'confirmed',
+          createdAt: nowIso
+        };
+        updatedReceipts = [newReceipt, ...updatedReceipts];
+        linkedReceiptId = newReceipt.id;
+        linkedReceiptNo = newReceipt.receiptNo;
+        createdNewReceipt = true;
+      }
     }
 
     const computedStatus = deriveOverallOrderStatus(sanitizedItems, existingEditing?.status);
@@ -1133,9 +1230,10 @@ export default function CustomerProductionOrders({
       orderPurpose: orderPurpose.trim() || undefined,
       items: sanitizedItems,
       totalAmount: grandTotalAmount,
-      prepaymentAmount: Number(prepaymentAmount) || 0,
+      prepaymentAmount: unifiedPrepay ? unifiedPrepay.amount : 0,
       remainingAmount: calculatedRemainingAmount,
-      prepaymentMethod: prepaymentAmount > 0 ? prepaymentMethod : undefined,
+      prepaymentMethod: unifiedPrepay ? unifiedPrepay.paymentMethod : undefined,
+      prepaymentLines: unifiedPrepay ? unifiedPrepay.paymentLines : undefined,
       treasuryReceiptId: linkedReceiptId,
       treasuryReceiptNo: linkedReceiptNo,
       status: computedStatus,
@@ -1157,8 +1255,10 @@ export default function CustomerProductionOrders({
 
     showToast(
       'success',
-      linkedReceiptNo && postToTreasury && !existingTreasuryReceiptId
-        ? `سفارش تولید ${orderNumber} ثبت شد و سند پیش‌دریافت ${linkedReceiptNo} در خزانه‌داری صادر گردید.`
+      createdNewReceipt && linkedReceiptNo
+        ? `سفارش تولید ${orderNumber} ثبت شد و سند پیش‌دریافت ${linkedReceiptNo} به‌صورت خودکار در خزانه‌داری صادر گردید.`
+        : updatedExistingReceipt && linkedReceiptNo
+        ? `تغییرات سفارش ${orderNumber} و سند خزانه‌داری ${linkedReceiptNo} با موفقیت به‌روزرسانی شد.`
         : editingOrderId
         ? `تغییرات سفارش تولید ${orderNumber} با موفقیت ذخیره شد.`
         : `سفارش تولید ${orderNumber} با ${toPersianDigits(sanitizedItems.length)} ردیف محصول با موفقیت ثبت شد.`
@@ -3266,123 +3366,40 @@ export default function CustomerProductionOrders({
             </h3>
 
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-              {/* Prepayment & Treasury Controls */}
+              {/* Unified Multi-Channel Prepayment & Automatic Treasury Sync */}
               <div className="lg:col-span-7 space-y-3.5">
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300 mb-1.5">
-                      مبلغ پیش‌پرداخت / بیعانه (ریال)
-                    </label>
-                    <input
-                      type="text"
-                      onFocus={handleFocusSelect}
-                      value={formatWithCommas(prepaymentAmount)}
-                      onChange={e => setPrepaymentAmount(Math.max(0, parseNumber(e.target.value)))}
-                      className="w-full px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono font-black text-left text-sm text-emerald-700 dark:text-emerald-400 focus:outline-none focus:border-emerald-500"
-                    />
-                  </div>
+                <UnifiedReceiptPaymentLinesEditor
+                  lines={prepaymentLines}
+                  onChange={setPrepaymentLines}
+                  allowedMethods={['pos', 'cash', 'bank_transfer', 'cheque']}
+                  defaultMethod="pos"
+                  posTerminals={posTerminals}
+                  bankAccounts={bankAccounts}
+                  cashDrawers={cashDrawers}
+                  defaultDrawerName={customerName}
+                  targetAmountRial={grandTotalAmount}
+                  allowZeroTotal
+                  compact
+                  title="پیش‌پرداخت / بیعانه سفارش (کارت‌خوان، نقدی، حواله، چک)"
+                  subtitle="پیش‌فرض روی کارت‌خوان است؛ می‌توانید نوع دریافت را تغییر دهید یا چند ردیف پرداخت هم‌زمان ثبت کنید."
+                />
 
-                  <div>
-                    <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300 mb-1.5">
-                      روش پرداخت پیش‌پرداخت
-                    </label>
-                    <select
-                      value={prepaymentMethod}
-                      onChange={e => setPrepaymentMethod(e.target.value as any)}
-                      className="w-full px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-bold text-slate-900 dark:text-white cursor-pointer"
-                    >
-                      <option value="pos">کارتخوان (POS)</option>
-                      <option value="bank_transfer">کارت‌به‌کارت / واریز بانکی</option>
-                      <option value="cash">نقدی (صندوق)</option>
-                      <option value="cheque">چک</option>
-                    </select>
-                  </div>
-                </div>
-
-                {/* Optional Treasury Link */}
-                <div className="p-3.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3">
+                {/* Automatic Treasury Receipt Status Banner */}
+                <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-200 dark:border-emerald-500/25 flex items-center gap-2 text-xs font-bold text-emerald-700 dark:text-emerald-300">
+                  <CheckCircle className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-500" />
                   {existingTreasuryReceiptNo ? (
-                    <div className="flex items-center gap-2 text-xs font-bold text-emerald-700 dark:text-emerald-400">
-                      <CheckCircle className="h-4 w-4 shrink-0" />
-                      <span>
-                        سند پیش‌دریافت در خزانه‌داری قبلاً با شماره <strong className="font-mono">{existingTreasuryReceiptNo}</strong> ثبت شده است.
-                      </span>
-                    </div>
+                    <span>
+                      متصل به سند دریافت خزانه‌داری <strong className="font-mono">{existingTreasuryReceiptNo}</strong> — تغییرات پیش‌پرداخت به‌صورت خودکار در خزانه‌داری به‌روزرسانی می‌شود.
+                    </span>
+                  ) : prepaymentAmount > 0 ? (
+                    <span>
+                      بلافاصله پس از ثبت سفارش، سند دریافت پیش‌پرداخت به مبلغ{' '}
+                      <strong className="font-mono">{toPersianDigits(formatWithCommas(prepaymentAmount))}</strong> ریال به‌صورت خودکار در خزانه‌داری ثبت می‌شود.
+                    </span>
                   ) : (
-                    <>
-                      <label className="flex items-center gap-2 cursor-pointer select-none">
-                        <input
-                          type="checkbox"
-                          disabled={prepaymentAmount <= 0}
-                          checked={postToTreasury && prepaymentAmount > 0}
-                          onChange={e => setPostToTreasury(e.target.checked)}
-                          className="h-4 w-4 rounded accent-emerald-600 cursor-pointer disabled:opacity-40"
-                        />
-                        <span className="text-xs font-bold text-slate-800 dark:text-slate-200">
-                          ثبت اختیاری سند دریافت این پیش‌پرداخت در بخش خزانه‌داری (پیش‌دریافت مشتری)
-                        </span>
-                      </label>
-
-                      {postToTreasury && prepaymentAmount > 0 && (
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
-                          {prepaymentMethod === 'cash' && (
-                            <select
-                              value={treasuryCashId}
-                              onChange={e => setTreasuryCashId(e.target.value)}
-                              className="px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs font-bold text-slate-900 dark:text-white"
-                            >
-                              {cashDrawers.length === 0 ? (
-                                <option value="">صندوق پیش‌فرض فروشگاه</option>
-                              ) : (
-                                cashDrawers.map(c => (
-                                  <option key={c.id} value={c.id}>{c.name}</option>
-                                ))
-                              )}
-                            </select>
-                          )}
-
-                          {prepaymentMethod === 'pos' && (
-                            <select
-                              value={treasuryPosId}
-                              onChange={e => setTreasuryPosId(e.target.value)}
-                              className="px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs font-bold text-slate-900 dark:text-white"
-                            >
-                              {posTerminals.length === 0 ? (
-                                <option value="">کارتخوان پیش‌فرض فروشگاه</option>
-                              ) : (
-                                posTerminals.map(p => (
-                                  <option key={p.id} value={p.id}>{p.title || p.terminalId}</option>
-                                ))
-                              )}
-                            </select>
-                          )}
-
-                          {(prepaymentMethod === 'bank_transfer' || prepaymentMethod === 'pos') && (
-                            <select
-                              value={treasuryBankId}
-                              onChange={e => setTreasuryBankId(e.target.value)}
-                              className="px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs font-bold text-slate-900 dark:text-white"
-                            >
-                              {bankAccounts.length === 0 ? (
-                                <option value="">حساب بانکی پیش‌فرض</option>
-                              ) : (
-                                bankAccounts.map(b => (
-                                  <option key={b.id} value={b.id}>{b.bankName} — {b.title}</option>
-                                ))
-                              )}
-                            </select>
-                          )}
-
-                          <input
-                            type="text"
-                            value={treasuryTrackingRef}
-                            onChange={e => setTreasuryTrackingRef(e.target.value)}
-                            placeholder="شماره پیگیری / مرجع تراکنش (اختیاری)"
-                            className="px-3 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs font-mono text-slate-900 dark:text-white"
-                          />
-                        </div>
-                      )}
-                    </>
+                    <span className="text-slate-600 dark:text-slate-400 font-medium">
+                      در صورت وارد کردن مبلغ پیش‌پرداخت (بیعانه)، سند دریافت آن پس از ثبت سفارش به‌صورت خودکار در خزانه‌داری ایجاد خواهد شد.
+                    </span>
                   )}
                 </div>
 

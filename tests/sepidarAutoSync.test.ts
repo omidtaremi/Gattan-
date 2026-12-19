@@ -13,6 +13,7 @@ import {
   syncSepidarItemFormulaSafe,
   buildCompositeTreasuryReceiptFromSepidar,
   rebuildSepidarProductSales,
+  extractSepidarDocTimeAndHour,
 } from '../src/server/sepidarAutoSyncEngine.ts';
 import {
   getReceiptChannelBreakdown,
@@ -23,7 +24,7 @@ import {
   isCompositeReceipt,
   isSepidarTaggedRecord,
 } from '../src/shared/treasuryReceipt.ts';
-import { DEFAULT_SEPIDAR_AUTO_SYNC_CONFIG } from '../src/shared/sepidarPos.ts';
+import { DEFAULT_SEPIDAR_AUTO_SYNC_CONFIG, SEPIDAR_ALLOWED_FIELDS } from '../src/shared/sepidarPos.ts';
 import type { Product, ProductCategory, ProductSale, SalesTransaction } from '../src/types';
 
 test('Leading-zero product matching preserves accountId, unit, cogsPrice, and formula link while stamping Sepidar metadata', () => {
@@ -403,3 +404,60 @@ test('rebuildSepidarProductSales preserves Excel/manual rows and deterministical
   assert.equal(sepRow.preDiscountAmount, 800000);
   assert.equal(sepRow.sourceLabel, 'سپیدار');
 });
+
+test('extractSepidarDocTimeAndHour extracts exact local time/hour from CreationDate when Date is midnight, preserves hour 0, and keeps business-date weekday', () => {
+  // 1. Standard Sepidar POS.SaleInvoice: Date is date-only midnight, CreationDate holds actual local registration time
+  const r1 = extractSepidarDocTimeAndHour({
+    docDate: '2026-04-05T00:00:00.000Z', // Sunday -> یکشنبه
+    creationDate: '2026-04-05T18:45:12.000Z',
+    lastModDate: '2026-04-06T09:10:00.000Z',
+  });
+  assert.equal(r1.time, '18:45:12');
+  assert.equal(r1.shortTime, '18:45');
+  assert.equal(r1.hour, 18);
+  assert.equal(r1.weekday, 'یکشنبه');
+
+  // 2. Real after-midnight sale (00:25:09) MUST preserve hour 0 (not corrupt to 12!)
+  const r2 = extractSepidarDocTimeAndHour({
+    docDate: '2026-04-05T00:00:00.000Z',
+    creationDate: '2026-04-05T00:25:09.000Z',
+  });
+  assert.equal(r2.time, '00:25:09');
+  assert.equal(r2.shortTime, '00:25');
+  assert.equal(r2.hour, 0);
+
+  // 3. Explicit Time column (including Persian digits) takes highest priority
+  const r3 = extractSepidarDocTimeAndHour({
+    docDate: '2026-04-05T00:00:00.000Z',
+    explicitTime: '۰۹:۱۵:۳۰',
+    creationDate: '2026-04-05T10:00:00.000Z',
+  });
+  assert.equal(r3.time, '09:15:30');
+  assert.equal(r3.shortTime, '09:15');
+  assert.equal(r3.hour, 9);
+
+  // 4. Older staging rows without CreationDate fall back to LastModificationDate while weekday stays on docDate
+  const r4 = extractSepidarDocTimeAndHour({
+    docDate: '2026-04-05T00:00:00.000Z', // Sunday -> یکشنبه
+    lastModDate: '2026-04-07T21:08:44.000Z', // Tuesday (must NOT overwrite weekday)
+  });
+  assert.equal(r4.time, '21:08:44');
+  assert.equal(r4.shortTime, '21:08');
+  assert.equal(r4.hour, 21);
+  assert.equal(r4.weekday, 'یکشنبه');
+
+  // 5. No non-midnight timestamp anywhere -> safe default 12:00:00 / 12
+  const r5 = extractSepidarDocTimeAndHour({
+    docDate: '2026-04-05T00:00:00.000Z',
+  });
+  assert.equal(r5.time, '12:00:00');
+  assert.equal(r5.shortTime, '12:00');
+  assert.equal(r5.hour, 12);
+
+  // 6. Server ingest allowlist keeps CreationDate and optional Time fields
+  assert.ok(SEPIDAR_ALLOWED_FIELDS.sale_invoice.includes('CreationDate'));
+  assert.ok(SEPIDAR_ALLOWED_FIELDS.sale_invoice.includes('Time'));
+  assert.ok(SEPIDAR_ALLOWED_FIELDS.receipt.includes('CreationDate'));
+  assert.ok(SEPIDAR_ALLOWED_FIELDS.payment.includes('CreationDate'));
+});
+

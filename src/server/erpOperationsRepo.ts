@@ -18,9 +18,12 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Pool, PoolClient } from 'pg';
-import { getPgPoolAsync, isPostgresModeActive, loadCollectionsFromPg } from './pgDb.ts';
+import { getPgPoolAsync, isPostgresModeActive, loadCollectionsFromPg, syncCollectionsDeltaToPg } from './pgDb.ts';
+import { broadcastBranchUpdate } from './realtimeHub.ts';
 import { runTrackedBranchMigrations } from './migrationRunner.ts';
 import type { AuthUserLike } from '../shared/rbac.ts';
+import type { TreasuryReceipt, TreasuryReceiptPaymentLine } from '../types.ts';
+import { buildUnifiedReceiptFieldsFromLines } from '../shared/treasuryReceipt.ts';
 import {
   normalizeAccountingJalaliDate,
   roundRial,
@@ -5983,6 +5986,7 @@ export async function finalizePosInvoice(
     await client.query('BEGIN');
     const inv = await runAtomicBody(client);
     await client.query('COMMIT');
+    await syncPosInvoiceToTreasuryReceipt(branchId, periodId, inv, actor);
     await logAccountingAudit({
       branchId,
       periodId,
@@ -6020,6 +6024,123 @@ export async function finalizePosInvoice(
     throw err;
   } finally {
     client.release();
+  }
+}
+
+/**
+ * Pure builder: converts a finalized Quick POS invoice's non-credit payment entries
+ * into a canonical unified multi-channel `TreasuryReceipt` (with `paymentLines` always populated
+ * and `linkedAccountingVoucherId` set so AccountingBridgesPanel never double-posts it).
+ */
+export function buildTreasuryReceiptFromPosInvoice(
+  periodId: string,
+  inv: PosInvoiceRecord,
+  posTerminals: Array<{ id: string; bankAccountId?: string }> = []
+): TreasuryReceipt | null {
+  const nonCredit = (inv.payments || []).filter(
+    (p) => p && p.method !== 'credit' && roundRial(p.amountRial) > 0
+  );
+  if (nonCredit.length === 0) return null;
+
+  const rawLines: TreasuryReceiptPaymentLine[] = nonCredit.map((p, idx) => ({
+    id: p.paymentId || `pos-ln-${idx + 1}`,
+    method: p.method as 'cash' | 'pos' | 'bank_transfer' | 'cheque',
+    amount: roundRial(p.amountRial),
+    cashDrawerId: p.method === 'cash' ? p.cashDrawerId || undefined : undefined,
+    posTerminalId: p.method === 'pos' ? p.posTerminalId || undefined : undefined,
+    posTrackingNo: p.method === 'pos' ? p.posTrackingNo || undefined : undefined,
+    bankAccountId: p.method === 'pos' || p.method === 'bank_transfer' ? p.bankAccountId || undefined : undefined,
+    bankTransferRef: p.method === 'bank_transfer' ? p.bankTransferRef || undefined : undefined,
+    chequeDetails:
+      p.method === 'cheque'
+        ? {
+            chequeNo: String(p.chequeNo || '').trim(),
+            sayadNo: String(p.chequeSayadNo || '').trim(),
+            dueDate: String(p.chequeDueDate || inv.saleDate || '').trim(),
+            bankName: String(p.chequeBankName || 'بانک ملت').trim(),
+            drawerName: String(p.chequeDrawerName || inv.customerName || 'مشتری عمومی').trim(),
+            status: 'pending',
+          }
+        : undefined,
+  }));
+
+  const unified = buildUnifiedReceiptFieldsFromLines(rawLines, {
+    posTerminals,
+    defaultDrawerName: inv.customerName || 'مشتری عمومی',
+    defaultDueDate: inv.saleDate,
+  });
+
+  if (unified.amount <= 0) return null;
+
+  return {
+    id: `trec-pos-${inv.id}`,
+    periodId,
+    receiptNo: `POS-${inv.invoiceNo}`,
+    date: inv.saleDate,
+    time: inv.saleTime || undefined,
+    counterpartyType: 'customer',
+    counterpartyId: inv.customerId || undefined,
+    counterpartyName: inv.customerName || 'مشتری عمومی',
+    ...unified,
+    linkedInvoiceNo: inv.invoiceNo,
+    linkedAccountingVoucherId: inv.receiptVoucherId || undefined,
+    category: 'فروش صندوقی (POS)',
+    description: `دریافت وجه فاکتور صندوق فروش سریع ${inv.invoiceNo}${inv.receiptVoucherNo ? ` (سند ${inv.receiptVoucherNo})` : ''}`,
+    cashierId: inv.cashierId || undefined,
+    registeredBy: inv.cashierName || inv.createdBy || 'صندوق فروش سریع',
+    status: 'confirmed',
+    createdAt: inv.createdAt || new Date().toISOString(),
+  };
+}
+
+async function syncPosInvoiceToTreasuryReceipt(
+  branchId: string,
+  periodId: string,
+  inv: PosInvoiceRecord,
+  actor?: AuthUserLike
+): Promise<void> {
+  if (!isPostgresModeActive()) return;
+  try {
+    const systemActor: AuthUserLike = {
+      id: actor?.id || 'system-pos',
+      username: actor?.username || 'system-pos',
+      fullName: actor?.fullName || inv.cashierName || 'صندوق فروش سریع',
+      role: 'مدیر ارشد',
+      permissions: ['*'],
+      allowedBranches: ['*'],
+      is2FA: false,
+      isActive: true,
+    };
+    const loaded = await loadCollectionsFromPg(systemActor, ['posTerminals', 'treasuryReceipts'], branchId);
+    const posTerminals = Array.isArray(loaded.collections.posTerminals)
+      ? (loaded.collections.posTerminals as Array<{ id: string; bankAccountId?: string }>)
+      : [];
+    const receiptRecord = buildTreasuryReceiptFromPosInvoice(periodId, inv, posTerminals);
+    if (!receiptRecord) return;
+
+    const syncRes = await syncCollectionsDeltaToPg(
+      systemActor,
+      {},
+      loaded.versions,
+      undefined,
+      {
+        treasuryReceipts: {
+          upserts: [{ id: receiptRecord.id, data: receiptRecord as unknown as Record<string, unknown> }],
+          deletes: [],
+        },
+      },
+      branchId
+    );
+    if (syncRes.ok) {
+      broadcastBranchUpdate(branchId, {
+        type: 'db_update',
+        keys: ['treasuryReceipts'],
+        versions: syncRes.versions,
+        actorUsername: actor?.username,
+      });
+    }
+  } catch (err: any) {
+    console.warn('[ERP][pos_finalize] Non-fatal treasury receipt mirror sync error:', err?.message || err);
   }
 }
 

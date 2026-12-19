@@ -76,7 +76,7 @@ import {
   suspendPosInvoiceApi,
 } from '../services/erpOperationsService';
 import { bulkPosInvoicesApi } from '../services/erpSuiteService';
-import { formatWithCommas, getTodayJalali, toPersianDigits } from '../utils/persianUtils';
+import { formatWithCommas, getRelativeJalaliDate, getTodayJalali, toPersianDigits } from '../utils/persianUtils';
 import ShamsiDatePicker from './ShamsiDatePicker';
 import { ErpButton, KpiStrip, ModuleHeader, ModulePrimaryTabs, UnifiedModal } from './ui/UnifiedErpUi';
 import { useErpFeedback } from './ui/ToastContext';
@@ -822,14 +822,15 @@ export default function PosManagement({ db, onUpdateDb, currentUser, activeBranc
     const defaultPos = db.posTerminals?.[0];
     setPayEntries([
       {
-        method: defaultPos ? 'pos' : 'cash',
+        method: 'pos',
         amountRial: computedCart.netTotal,
         posTerminalId: defaultPos?.id,
         posTerminalName: defaultPos ? `${defaultPos.pspName} (${defaultPos.terminalId})` : undefined,
+        bankAccountId: defaultPos?.bankAccountId || db.bankAccounts?.[0]?.id,
         cashDrawerId: openShift?.cashDrawerId || db.cashDrawers?.[0]?.id || 'main-drawer',
       },
     ]);
-    setCashTendered(defaultPos ? '' : String(computedCart.netTotal));
+    setCashTendered('');
     setShowPayModal(true);
   };
 
@@ -845,6 +846,16 @@ export default function PosManagement({ db, onUpdateDb, currentUser, activeBranc
   const handleFinalizeSale = async () => {
     if (payRemaining !== 0) {
       feedback.error('مجموع مبالغ روش‌های پرداخت باید دقیقاً برابر مبلغ قابل پرداخت باشد.');
+      return;
+    }
+    const missingPosTerminal = payEntries.find((p) => p.method === 'pos' && roundRial(p.amountRial) > 0 && !p.posTerminalId);
+    if (missingPosTerminal) {
+      feedback.error('برای ردیف کارت‌خوان، انتخاب دستگاه پوز الزامی است (یا روش پرداخت آن ردیف را تغییر دهید).');
+      return;
+    }
+    const missingChequeNo = payEntries.find((p) => p.method === 'cheque' && roundRial(p.amountRial) > 0 && !String(p.chequeNo || '').trim());
+    if (missingChequeNo) {
+      feedback.error('برای ردیف چک، وارد کردن شماره چک الزامی است.');
       return;
     }
     if (cashInsufficient) {
@@ -2227,151 +2238,371 @@ export default function PosManagement({ db, onUpdateDb, currentUser, activeBranc
         </div>
       )}
 
-      {/* MIXED PAYMENT SETTLEMENT MODAL */}
+      {/* UNIFIED MULTI-CHANNEL PAYMENT SETTLEMENT MODAL */}
       {showPayModal && (
-        <UnifiedModal isOpen={showPayModal} onClose={() => setShowPayModal(false)} title="تسویه فاکتور و پرداخت ترکیبی" maxWidthClass="max-w-2xl">
+        <UnifiedModal isOpen={showPayModal} onClose={() => setShowPayModal(false)} title="دریافت وجه و تسویه فاکتور (تک‌کاناله / چندکاناله)" maxWidthClass="max-w-3xl">
           <div className="space-y-4 text-right text-xs" dir="rtl">
-            <div className="bg-slate-900 border border-slate-800 rounded-xl p-3 flex flex-wrap items-center justify-between gap-2 tabular-nums">
+            <div className="bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3 flex flex-wrap items-center justify-between gap-2 tabular-nums">
               <div>
-                <div className="text-slate-300 font-bold">مبلغ قابل پرداخت فاکتور (تاریخ {toPersianDigits(saleDate)}):</div>
-                <div className="text-[11px] text-slate-400">
+                <div className="text-slate-800 dark:text-slate-300 font-bold">مبلغ قابل پرداخت فاکتور (تاریخ {toPersianDigits(saleDate)}):</div>
+                <div className="text-[11px] text-slate-600 dark:text-slate-400">
                   انبار: {activeWarehouseName} | مشتری: {isWalkIn ? 'مشتری عمومی' : selectedCustomer?.name}
                 </div>
               </div>
-              <span className="text-lg font-mono font-black text-emerald-400">{formatWithCommas(computedCart.netTotal)} ریال</span>
+              <span className="text-lg font-mono font-black text-emerald-700 dark:text-emerald-400">{formatWithCommas(computedCart.netTotal)} ریال</span>
             </div>
 
-            <div className="space-y-2">
+            <div className="space-y-2.5">
               {payEntries.map((p, idx) => (
-                <div key={idx} className="grid grid-cols-12 gap-2 items-end bg-slate-900/70 border border-slate-800 rounded-xl p-2.5">
-                  <div className="col-span-3">
-                    <label className="block text-[10px] text-slate-400 mb-1">روش پرداخت</label>
-                    <select
-                      value={p.method}
-                      onChange={(e) => {
-                        const m = e.target.value as PosPaymentMethod;
-                        setPayEntries((prev) =>
-                          prev.map((x, i) =>
-                            i === idx
-                              ? {
-                                  ...x,
-                                  method: m,
-                                  posTerminalId: m === 'pos' ? db.posTerminals?.[0]?.id : undefined,
-                                  posTerminalName:
-                                    m === 'pos' && db.posTerminals?.[0]
-                                      ? `${db.posTerminals[0].pspName} (${db.posTerminals[0].terminalId})`
-                                      : undefined,
-                                }
-                              : x
-                          )
-                        );
-                        if (m === 'cash' && !cashTendered) {
-                          setCashTendered(String(p.amountRial || computedCart.netTotal));
-                        }
-                      }}
-                      className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-white"
-                    >
-                      <option value="cash">نقدی</option>
-                      <option value="pos">کارتخوان (POS)</option>
-                      <option value="bank_transfer">کارت‌به‌کارت / واریز</option>
-                      <option value="cheque">چک</option>
-                      <option value="credit" disabled={isWalkIn}>
-                        نسیه (مشتری تعریف‌شده)
-                      </option>
-                    </select>
-                  </div>
-                  <div className="col-span-4">
-                    <label className="block text-[10px] text-slate-400 mb-1">سهم این روش (ریال)</label>
-                    <RialInput
-                      value={p.amountRial}
-                      onValueChange={(num) =>
-                        setPayEntries((prev) =>
-                          prev.map((x, i) => (i === idx ? { ...x, amountRial: roundRial(num) } : x))
-                        )
-                      }
-                      className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-white font-mono"
-                    />
-                  </div>
-                  <div className="col-span-4">
-                    {p.method === 'pos' && (
-                      <>
-                        <label className="block text-[10px] text-slate-400 mb-1">دستگاه کارتخوان</label>
-                        <select
-                          value={p.posTerminalId || ''}
-                          onChange={(e) => {
-                            const term = (db.posTerminals || []).find((t) => t.id === e.target.value);
-                            setPayEntries((prev) =>
-                              prev.map((x, i) =>
-                                i === idx
-                                  ? {
-                                      ...x,
-                                      posTerminalId: e.target.value,
-                                      posTerminalName: term ? `${term.pspName} (${term.terminalId})` : e.target.value,
-                                    }
-                                  : x
+                <div key={idx} className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3 space-y-2.5 shadow-xs dark:shadow-none">
+                  <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+                    <div className="sm:col-span-4">
+                      <label className="block text-[10px] font-bold text-slate-600 dark:text-slate-400 mb-1">روش پرداخت (ردیف {toPersianDigits(idx + 1)})</label>
+                      <select
+                        value={p.method}
+                        onChange={(e) => {
+                          const m = e.target.value as PosPaymentMethod;
+                          const firstPos = db.posTerminals?.[0];
+                          const firstBank = db.bankAccounts?.[0];
+                          const defaultDrawerId = openShift?.cashDrawerId || db.cashDrawers?.[0]?.id || 'main-drawer';
+                          setPayEntries((prev) =>
+                            prev.map((x, i) =>
+                              i === idx
+                                ? {
+                                    ...x,
+                                    method: m,
+                                    posTerminalId: m === 'pos' ? firstPos?.id : undefined,
+                                    posTerminalName:
+                                      m === 'pos' && firstPos
+                                        ? `${firstPos.pspName} (${firstPos.terminalId})`
+                                        : undefined,
+                                    bankAccountId:
+                                      m === 'pos'
+                                        ? firstPos?.bankAccountId || firstBank?.id
+                                        : m === 'bank_transfer'
+                                        ? firstBank?.id
+                                        : undefined,
+                                    cashDrawerId: m === 'cash' ? defaultDrawerId : undefined,
+                                    chequeDueDate: m === 'cheque' ? (x.chequeDueDate || getRelativeJalaliDate(30)) : undefined,
+                                    chequeBankName: m === 'cheque' ? (x.chequeBankName || 'بانک ملت') : undefined,
+                                    chequeDrawerName:
+                                      m === 'cheque'
+                                        ? (x.chequeDrawerName || (isWalkIn ? 'مشتری عمومی' : selectedCustomer?.name || ''))
+                                        : undefined,
+                                  }
+                                : x
+                            )
+                          );
+                          if (m === 'cash' && !cashTendered) {
+                            setCashTendered(String(p.amountRial || computedCart.netTotal));
+                          }
+                        }}
+                        className="w-full bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-2 py-2 text-slate-900 dark:text-white font-bold"
+                      >
+                        <option value="pos">کارت‌خوان (POS)</option>
+                        <option value="cash">نقدی (صندوق)</option>
+                        <option value="bank_transfer">کارت‌به‌کارت / حواله بانکی</option>
+                        <option value="cheque">چک صیادی</option>
+                        <option value="credit" disabled={isWalkIn}>
+                          نسیه (مشتری تعریف‌شده)
+                        </option>
+                      </select>
+                    </div>
+
+                    <div className="sm:col-span-4">
+                      <label className="text-[10px] font-bold text-slate-600 dark:text-slate-400 mb-1 flex items-center justify-between">
+                        <span>سهم این روش (ریال)</span>
+                        {payRemaining > 0 && roundRial(p.amountRial) === 0 && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPayEntries((prev) =>
+                                prev.map((x, i) => (i === idx ? { ...x, amountRial: payRemaining } : x))
                               )
-                            );
-                          }}
-                          className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-white"
+                            }
+                            className="text-[10px] text-cyan-700 dark:text-cyan-400 hover:underline cursor-pointer"
+                          >
+                            تکمیل مانده
+                          </button>
+                        )}
+                      </label>
+                      <RialInput
+                        value={p.amountRial}
+                        onValueChange={(num) =>
+                          setPayEntries((prev) =>
+                            prev.map((x, i) => (i === idx ? { ...x, amountRial: roundRial(num) } : x))
+                          )
+                        }
+                        className="w-full bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-2 text-emerald-700 dark:text-emerald-400 font-mono font-bold"
+                      />
+                    </div>
+
+                    <div className="sm:col-span-3">
+                      {p.method === 'pos' && (
+                        <>
+                          <label className="block text-[10px] font-bold text-slate-600 dark:text-slate-400 mb-1">دستگاه کارت‌خوان</label>
+                          <select
+                            value={p.posTerminalId || ''}
+                            onChange={(e) => {
+                              const term = (db.posTerminals || []).find((t) => t.id === e.target.value);
+                              setPayEntries((prev) =>
+                                prev.map((x, i) =>
+                                  i === idx
+                                    ? {
+                                        ...x,
+                                        posTerminalId: e.target.value || undefined,
+                                        posTerminalName: term ? `${term.pspName} (${term.terminalId})` : e.target.value,
+                                        bankAccountId: term?.bankAccountId || x.bankAccountId,
+                                      }
+                                    : x
+                                )
+                              );
+                            }}
+                            className="w-full bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-2 py-2 text-slate-900 dark:text-white"
+                          >
+                            <option value="">-- انتخاب پوز --</option>
+                            {(db.posTerminals || []).map((t) => (
+                              <option key={t.id} value={t.id}>
+                                {t.pspName} ({t.terminalId})
+                              </option>
+                            ))}
+                          </select>
+                        </>
+                      )}
+
+                      {p.method === 'cash' && (
+                        <>
+                          <label className="block text-[10px] font-bold text-slate-600 dark:text-slate-400 mb-1">صندوق نقدی</label>
+                          <select
+                            value={p.cashDrawerId || openShift?.cashDrawerId || db.cashDrawers?.[0]?.id || ''}
+                            onChange={(e) =>
+                              setPayEntries((prev) =>
+                                prev.map((x, i) => (i === idx ? { ...x, cashDrawerId: e.target.value || undefined } : x))
+                              )
+                            }
+                            className="w-full bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-2 py-2 text-slate-900 dark:text-white"
+                          >
+                            {(db.cashDrawers || []).length === 0 ? (
+                              <option value="main-drawer">صندوق اصلی فروشگاه</option>
+                            ) : (
+                              (db.cashDrawers || []).map((d) => (
+                                <option key={d.id} value={d.id}>
+                                  {d.name} ({d.code})
+                                </option>
+                              ))
+                            )}
+                          </select>
+                        </>
+                      )}
+
+                      {p.method === 'bank_transfer' && (
+                        <>
+                          <label className="block text-[10px] font-bold text-slate-600 dark:text-slate-400 mb-1">حساب بانکی مقصد</label>
+                          <select
+                            value={p.bankAccountId || ''}
+                            onChange={(e) =>
+                              setPayEntries((prev) =>
+                                prev.map((x, i) => (i === idx ? { ...x, bankAccountId: e.target.value || undefined } : x))
+                              )
+                            }
+                            className="w-full bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-2 py-2 text-slate-900 dark:text-white"
+                          >
+                            <option value="">-- انتخاب حساب بانکی --</option>
+                            {(db.bankAccounts || []).map((b) => (
+                              <option key={b.id} value={b.id}>
+                                {b.bankName} - {b.accountNo}
+                              </option>
+                            ))}
+                          </select>
+                        </>
+                      )}
+
+                      {p.method === 'cheque' && (
+                        <>
+                          <label className="block text-[10px] font-bold text-slate-600 dark:text-slate-400 mb-1">شماره چک</label>
+                          <input
+                            type="text"
+                            dir="ltr"
+                            placeholder="شماره برگه چک"
+                            value={p.chequeNo || ''}
+                            onChange={(e) =>
+                              setPayEntries((prev) => prev.map((x, i) => (i === idx ? { ...x, chequeNo: e.target.value } : x)))
+                            }
+                            className="w-full bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg px-2 py-2 text-slate-900 dark:text-white font-mono text-left"
+                          />
+                        </>
+                      )}
+
+                      {p.method === 'credit' && (
+                        <div className="px-2.5 py-2 rounded-lg bg-amber-50 dark:bg-amber-500/10 border border-amber-200 dark:border-amber-500/25 text-[10.5px] text-amber-700 dark:text-amber-300 font-bold">
+                          ثبت در مانده حساب مشتری
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="sm:col-span-1 flex justify-end">
+                      {payEntries.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={() => setPayEntries((prev) => prev.filter((_, i) => i !== idx))}
+                          className="text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/15 rounded-lg p-1.5 cursor-pointer"
+                          title="حذف ردیف"
                         >
-                          <option value="">-- انتخاب پوز --</option>
-                          {(db.posTerminals || []).map((t) => (
-                            <option key={t.id} value={t.id}>
-                              {t.pspName} ({t.terminalId})
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Secondary channel fields (RRN / Bank Ref / Cheque details) */}
+                  {p.method === 'pos' && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+                      <div>
+                        <label className="block text-[10px] text-slate-600 dark:text-slate-400 mb-1">شماره پیگیری پوز / RRN (اختیاری)</label>
+                        <input
+                          type="text"
+                          dir="ltr"
+                          placeholder="RRN"
+                          value={p.posTrackingNo || ''}
+                          onChange={(e) =>
+                            setPayEntries((prev) => prev.map((x, i) => (i === idx ? { ...x, posTrackingNo: e.target.value } : x)))
+                          }
+                          className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-2 py-1.5 text-[11px] text-slate-900 dark:text-white font-mono text-left"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] text-slate-600 dark:text-slate-400 mb-1">حساب بانکی واریز پوز</label>
+                        <select
+                          value={p.bankAccountId || ''}
+                          onChange={(e) =>
+                            setPayEntries((prev) => prev.map((x, i) => (i === idx ? { ...x, bankAccountId: e.target.value || undefined } : x)))
+                          }
+                          className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-2 py-1.5 text-[11px] text-slate-900 dark:text-white"
+                        >
+                          <option value="">(خودکار از تنظیمات دستگاه پوز)</option>
+                          {(db.bankAccounts || []).map((b) => (
+                            <option key={b.id} value={b.id}>
+                              {b.bankName} - {b.accountNo}
                             </option>
                           ))}
                         </select>
-                      </>
-                    )}
-                    {p.method === 'cheque' && (
-                      <>
-                        <label className="block text-[10px] text-slate-400 mb-1">شماره چک</label>
+                      </div>
+                    </div>
+                  )}
+
+                  {p.method === 'bank_transfer' && (
+                    <div className="pt-1">
+                      <label className="block text-[10px] text-slate-600 dark:text-slate-400 mb-1">شماره پیگیری کارت‌به‌کارت / فیش بانکی</label>
+                      <input
+                        type="text"
+                        dir="ltr"
+                        placeholder="شماره ارجاع واریز"
+                        value={p.bankTransferRef || ''}
+                        onChange={(e) =>
+                          setPayEntries((prev) => prev.map((x, i) => (i === idx ? { ...x, bankTransferRef: e.target.value } : x)))
+                        }
+                        className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-2 py-1.5 text-[11px] text-slate-900 dark:text-white font-mono text-left"
+                      />
+                    </div>
+                  )}
+
+                  {p.method === 'cheque' && (
+                    <div className="grid grid-cols-1 sm:grid-cols-4 gap-2 pt-1">
+                      <div>
+                        <label className="block text-[10px] text-slate-600 dark:text-slate-400 mb-1">شناسه صیادی</label>
                         <input
                           type="text"
-                          value={p.chequeNo || ''}
+                          dir="ltr"
+                          maxLength={16}
+                          placeholder="16 رقم"
+                          value={p.chequeSayadNo || ''}
                           onChange={(e) =>
-                            setPayEntries((prev) => prev.map((x, i) => (i === idx ? { ...x, chequeNo: e.target.value } : x)))
+                            setPayEntries((prev) => prev.map((x, i) => (i === idx ? { ...x, chequeSayadNo: e.target.value } : x)))
                           }
-                          className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-white font-mono"
+                          className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-2 py-1.5 text-[11px] text-slate-900 dark:text-white font-mono text-left"
                         />
-                      </>
-                    )}
-                    {p.method === 'bank_transfer' && (
-                      <>
-                        <label className="block text-[10px] text-slate-400 mb-1">شماره پیگیری واریز</label>
+                      </div>
+                      <div>
+                        <label className="block text-[10px] text-slate-600 dark:text-slate-400 mb-1">تاریخ سررسید</label>
                         <input
                           type="text"
-                          value={p.bankTransferRef || ''}
+                          dir="ltr"
+                          placeholder="1405/02/15"
+                          value={p.chequeDueDate || ''}
                           onChange={(e) =>
-                            setPayEntries((prev) => prev.map((x, i) => (i === idx ? { ...x, bankTransferRef: e.target.value } : x)))
+                            setPayEntries((prev) => prev.map((x, i) => (i === idx ? { ...x, chequeDueDate: e.target.value } : x)))
                           }
-                          className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-white font-mono"
+                          className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-2 py-1.5 text-[11px] text-slate-900 dark:text-white font-mono text-left"
                         />
-                      </>
-                    )}
-                  </div>
-                  <div className="col-span-1 flex justify-end">
-                    {payEntries.length > 1 && (
-                      <button
-                        type="button"
-                        onClick={() => setPayEntries((prev) => prev.filter((_, i) => i !== idx))}
-                        className="text-rose-400 p-1.5"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    )}
-                  </div>
+                      </div>
+                      <div>
+                        <label className="block text-[10px] text-slate-600 dark:text-slate-400 mb-1">بانک صادرکننده</label>
+                        <input
+                          type="text"
+                          placeholder="بانک ملت"
+                          value={p.chequeBankName || ''}
+                          onChange={(e) =>
+                            setPayEntries((prev) => prev.map((x, i) => (i === idx ? { ...x, chequeBankName: e.target.value } : x)))
+                          }
+                          className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-2 py-1.5 text-[11px] text-slate-900 dark:text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] text-slate-600 dark:text-slate-400 mb-1">صاحب حساب</label>
+                        <input
+                          type="text"
+                          placeholder="نام صادرکننده"
+                          value={p.chequeDrawerName || ''}
+                          onChange={(e) =>
+                            setPayEntries((prev) => prev.map((x, i) => (i === idx ? { ...x, chequeDrawerName: e.target.value } : x)))
+                          }
+                          className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg px-2 py-1.5 text-[11px] text-slate-900 dark:text-white"
+                        />
+                      </div>
+                    </div>
+                  )}
                 </div>
               ))}
+
               <ErpButton
                 variant="secondary"
                 size="sm"
                 icon={<Plus className="w-3.5 h-3.5" />}
-                onClick={() =>
-                  setPayEntries((prev) => [...prev, { method: 'cash', amountRial: Math.max(0, payRemaining) }])
-                }
+                onClick={() => {
+                  const used = new Set(payEntries.map((e) => e.method));
+                  const nextMethod: PosPaymentMethod =
+                    (['pos', 'cash', 'bank_transfer', 'cheque'] as PosPaymentMethod[]).find((m) => !used.has(m)) || 'pos';
+                  const firstPos = db.posTerminals?.[0];
+                  const firstBank = db.bankAccounts?.[0];
+                  const defaultDrawerId = openShift?.cashDrawerId || db.cashDrawers?.[0]?.id || 'main-drawer';
+                  const amt = Math.max(0, payRemaining);
+                  setPayEntries((prev) => [
+                    ...prev,
+                    {
+                      method: nextMethod,
+                      amountRial: amt,
+                      posTerminalId: nextMethod === 'pos' ? firstPos?.id : undefined,
+                      posTerminalName:
+                        nextMethod === 'pos' && firstPos ? `${firstPos.pspName} (${firstPos.terminalId})` : undefined,
+                      bankAccountId:
+                        nextMethod === 'pos'
+                          ? firstPos?.bankAccountId || firstBank?.id
+                          : nextMethod === 'bank_transfer'
+                          ? firstBank?.id
+                          : undefined,
+                      cashDrawerId: nextMethod === 'cash' ? defaultDrawerId : undefined,
+                      chequeDueDate: nextMethod === 'cheque' ? getRelativeJalaliDate(30) : undefined,
+                      chequeBankName: nextMethod === 'cheque' ? 'بانک ملت' : undefined,
+                      chequeDrawerName:
+                        nextMethod === 'cheque' ? (isWalkIn ? 'مشتری عمومی' : selectedCustomer?.name || '') : undefined,
+                    },
+                  ]);
+                  if (nextMethod === 'cash' && !cashTendered && amt > 0) {
+                    setCashTendered(String(amt));
+                  }
+                }}
               >
-                افزودن ردیف پرداخت ترکیبی
+                افزودن ردیف پرداخت
               </ErpButton>
             </div>
 

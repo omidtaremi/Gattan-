@@ -289,13 +289,171 @@ export function formatIranJalaliDateOnly(isoOrDate: string | Date): string {
   }
 }
 
+function normalizeAsciiDigitsLocal(raw: string): string {
+  return String(raw || '')
+    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660));
+}
+
 /**
- * Converts a local Tehran datetime string (`YYYY-MM-DDTHH:mm` without offset) into an ISO UTC string.
+ * Pure Jalali (YYYY, MM, DD) -> Gregorian (YYYY, MM, DD) calendar conversion.
+ */
+export function jalaliToGregorianYmd(jy: number, jm: number, jd: number): { gy: number; gm: number; gd: number } {
+  const jyOff = jy - 979;
+  const jmOff = jm - 1;
+  const jdOff = jd - 1;
+
+  let jDayNo =
+    365 * jyOff +
+    Math.floor(jyOff / 33) * 8 +
+    Math.floor(((jyOff % 33) + 3) / 4);
+  for (let i = 0; i < jmOff; ++i) {
+    jDayNo += i < 6 ? 31 : 30;
+  }
+  jDayNo += jdOff;
+
+  let gDayNo = jDayNo + 79;
+  let gy = 1600 + 400 * Math.floor(gDayNo / 146097);
+  gDayNo %= 146097;
+
+  let leap = true;
+  if (gDayNo >= 36525) {
+    gDayNo--;
+    gy += 100 * Math.floor(gDayNo / 36524);
+    gDayNo %= 36524;
+    if (gDayNo >= 365) {
+      gDayNo++;
+    } else {
+      leap = false;
+    }
+  }
+
+  gy += 4 * Math.floor(gDayNo / 1461);
+  gDayNo %= 1461;
+
+  if (gDayNo >= 366) {
+    leap = false;
+    gDayNo--;
+    gy += Math.floor(gDayNo / 365);
+    gDayNo %= 365;
+  }
+
+  let gd = gDayNo + 1;
+  const gMonthDays = [0, 31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  let gm = 1;
+  for (let i = 1; i <= 12; i++) {
+    if (gd <= gMonthDays[i]) {
+      gm = i;
+      break;
+    }
+    gd -= gMonthDays[i];
+  }
+  return { gy, gm, gd };
+}
+
+/**
+ * Pure Gregorian (YYYY, MM, DD) -> Jalali (YYYY, MM, DD) calendar conversion.
+ */
+export function gregorianToJalaliYmd(gy: number, gm: number, gd: number): { jy: number; jm: number; jd: number } {
+  const gDaysInMonth = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  const jDaysInMonth = [31, 31, 31, 31, 31, 31, 30, 30, 30, 30, 30, 29];
+
+  const gy2 = gy - 1600;
+  const gm2 = gm - 1;
+  const gd2 = gd - 1;
+
+  let gDayNo =
+    365 * gy2 +
+    Math.floor((gy2 + 3) / 4) -
+    Math.floor((gy2 + 99) / 100) +
+    Math.floor((gy2 + 399) / 400);
+
+  for (let i = 0; i < gm2; ++i) gDayNo += gDaysInMonth[i];
+  if (gm2 > 1 && ((gy % 4 === 0 && gy % 100 !== 0) || gy % 400 === 0)) gDayNo++;
+  gDayNo += gd2;
+
+  let jDayNo = gDayNo - 79;
+  const jNp = Math.floor(jDayNo / 12053);
+  jDayNo %= 12053;
+
+  let jy = 979 + 33 * jNp + 4 * Math.floor(jDayNo / 1461);
+  jDayNo %= 1461;
+
+  if (jDayNo >= 366) {
+    jy += Math.floor((jDayNo - 1) / 365);
+    jDayNo = (jDayNo - 1) % 365;
+  }
+
+  let jm = 1;
+  let jd = 1;
+  for (let i = 0; i < 11 && jDayNo >= jDaysInMonth[i]; ++i) {
+    jDayNo -= jDaysInMonth[i];
+    jm = i + 2;
+  }
+  jd = jDayNo + 1;
+  return { jy, jm, jd };
+}
+
+/**
+ * Converts a Jalali date (`YYYY/MM/DD`) and local Iran time (`HH:mm` or `HH:mm:ss`)
+ * into an ISO UTC timestamp (`+03:30` offset applied).
+ */
+export function parseJalaliDateTimeToIso(jalaliDate: string, timeHHmm = '00:00'): string {
+  const cleanDate = normalizeAsciiDigitsLocal(jalaliDate).trim().replace(/-/g, '/');
+  const dm = cleanDate.match(/^(1[34]\d{2})\/(\d{1,2})\/(\d{1,2})$/);
+  if (!dm) return '';
+  const jy = Number(dm[1]);
+  const jm = Number(dm[2]);
+  const jd = Number(dm[3]);
+  if (jm < 1 || jm > 12 || jd < 1 || jd > 31) return '';
+
+  const cleanTime = normalizeAsciiDigitsLocal(timeHHmm || '00:00').trim();
+  const tm = cleanTime.match(/^(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?$/);
+  if (!tm) return '';
+  const hh = Number(tm[1]);
+  const mi = Number(tm[2]);
+  const ss = tm[3] !== undefined ? Number(tm[3]) : 0;
+  if (hh < 0 || hh > 23 || mi < 0 || mi > 59 || ss < 0 || ss > 59) return '';
+
+  const { gy, gm, gd } = jalaliToGregorianYmd(jy, jm, jd);
+  const isoLocal = `${String(gy).padStart(4, '0')}-${String(gm).padStart(2, '0')}-${String(gd).padStart(2, '0')}T${String(hh).padStart(2, '0')}:${String(mi).padStart(2, '0')}:${String(ss).padStart(2, '0')}+03:30`;
+  const d = new Date(isoLocal);
+  return Number.isNaN(d.getTime()) ? '' : d.toISOString();
+}
+
+/**
+ * Formats an ISO UTC timestamp into Iran Standard Time (+03:30) Jalali date (`YYYY/MM/DD`)
+ * and `HH:mm` clock time for Shamsi date + time form controls.
+ */
+export function formatIsoToIranJalaliDateAndTime(iso: string): { jalaliDate: string; time: string } {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return { jalaliDate: '', time: '00:00' };
+  const shifted = new Date(d.getTime() + 210 * 60 * 1000);
+  const { jy, jm, jd } = gregorianToJalaliYmd(
+    shifted.getUTCFullYear(),
+    shifted.getUTCMonth() + 1,
+    shifted.getUTCDate()
+  );
+  const hh = String(shifted.getUTCHours()).padStart(2, '0');
+  const mi = String(shifted.getUTCMinutes()).padStart(2, '0');
+  return {
+    jalaliDate: `${String(jy).padStart(4, '0')}/${String(jm).padStart(2, '0')}/${String(jd).padStart(2, '0')}`,
+    time: `${hh}:${mi}`,
+  };
+}
+
+/**
+ * Converts a local Iran datetime string (`YYYY-MM-DDTHH:mm` or Jalali `1405/01/15 14:30`) into an ISO UTC string.
  * Iran abolished DST in 2022 and remains permanently UTC+03:30.
  */
 export function parseTehranDateTimeToIso(raw: string): string {
-  const clean = String(raw || '').trim();
+  const clean = normalizeAsciiDigitsLocal(String(raw || '')).trim();
   if (!clean) return '';
+  // Jalali input support: e.g. "1405/01/15 14:30" or "1405/01/15T14:30" or "1405/01/15"
+  const jMatch = clean.match(/^(1[34]\d{2}[/-]\d{1,2}[/-]\d{1,2})(?:[T ](\d{1,2}:\d{1,2}(?::\d{1,2})?))?$/);
+  if (jMatch) {
+    return parseJalaliDateTimeToIso(jMatch[1], jMatch[2] || '00:00');
+  }
   // Already has timezone offset or Z
   if (/(Z|[+-]\d{2}:\d{2})$/i.test(clean)) {
     const d = new Date(clean);
@@ -307,7 +465,7 @@ export function parseTehranDateTimeToIso(raw: string): string {
 }
 
 /**
- * Formats an ISO UTC timestamp as `YYYY-MM-DDTHH:mm` in Asia/Tehran for `<input type="datetime-local">`.
+ * Formats an ISO UTC timestamp as `YYYY-MM-DDTHH:mm` in Asia/Tehran for legacy datetime inputs.
  */
 export function formatIsoToTehranInput(iso: string): string {
   const d = new Date(iso);

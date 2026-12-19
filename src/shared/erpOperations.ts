@@ -967,6 +967,8 @@ export interface PosPaymentEntry {
   chequeNo?: string;
   chequeSayadNo?: string;
   chequeDueDate?: string;
+  chequeBankName?: string;
+  chequeDrawerName?: string;
   note?: string;
 }
 
