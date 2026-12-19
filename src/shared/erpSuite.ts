@@ -185,6 +185,392 @@ export function formatDocumentNumber(params: {
 }
 
 // ============================================================================
+// 1b. CHART OF ACCOUNTS (گروه / کل / معین / تفصیلی) NUMBERING ENGINE
+// ============================================================================
+
+export type CoaLevelNumberingMode = 'hierarchical' | 'independent';
+
+export interface CoaAccountLevelRule {
+  mode: CoaLevelNumberingMode;
+  prefix: string;
+  separator: string;
+  padLength: number;
+  startNumber: number;
+  step: number;
+}
+
+export interface CoaSubledgerTypeRule {
+  prefix: string;
+  separator: string;
+  padLength: number;
+  startNumber: number;
+  step: number;
+}
+
+export type CoaSubledgerKey =
+  | 'customer'
+  | 'supplier'
+  | 'bank'
+  | 'cash'
+  | 'pos'
+  | 'warehouse'
+  | 'personnel'
+  | 'cost_center'
+  | 'shareholder'
+  | 'item'
+  | 'other';
+
+export interface CoaSubledgerNumberingConfig {
+  strategy: 'unified' | 'per_type';
+  unified: CoaSubledgerTypeRule;
+  byType: Record<CoaSubledgerKey, CoaSubledgerTypeRule>;
+}
+
+export interface ErpCoaNumberingConfig {
+  branchId: string;
+  enforceAutoCode: boolean;
+  group: CoaAccountLevelRule;
+  kol: CoaAccountLevelRule;
+  moin: CoaAccountLevelRule;
+  tafsiliAccount: CoaAccountLevelRule;
+  subledger: CoaSubledgerNumberingConfig;
+  updatedBy: string;
+  updatedAt: string;
+}
+
+export type CoaResequenceTarget = 'kol' | 'moin' | 'tafsili_account' | 'subledger' | 'all_coa';
+
+export interface CoaResequenceSample {
+  id: string;
+  kind: 'account' | 'subledger';
+  levelLabel: string;
+  title: string;
+  oldCode: string;
+  newCode: string;
+}
+
+export interface CoaResequenceResult {
+  target: CoaResequenceTarget;
+  dryRun: boolean;
+  affectedCount: number;
+  skippedProtectedCount: number;
+  cascadedRefsCount: number;
+  cascadedTargets: string[];
+  previewSamples: CoaResequenceSample[];
+}
+
+export const COA_SUBLEDGER_KEYS: CoaSubledgerKey[] = [
+  'customer',
+  'supplier',
+  'bank',
+  'cash',
+  'pos',
+  'warehouse',
+  'personnel',
+  'cost_center',
+  'shareholder',
+  'item',
+  'other',
+];
+
+export const DEFAULT_COA_SUBLEDGER_BY_TYPE: Record<CoaSubledgerKey, CoaSubledgerTypeRule> = {
+  customer: { prefix: 'CUS', separator: '-', padLength: 4, startNumber: 1, step: 1 },
+  supplier: { prefix: 'SUP', separator: '-', padLength: 4, startNumber: 1, step: 1 },
+  bank: { prefix: 'BNK', separator: '-', padLength: 4, startNumber: 1, step: 1 },
+  cash: { prefix: 'CSH', separator: '-', padLength: 4, startNumber: 1, step: 1 },
+  pos: { prefix: 'POS', separator: '-', padLength: 4, startNumber: 1, step: 1 },
+  warehouse: { prefix: 'WH', separator: '-', padLength: 4, startNumber: 1, step: 1 },
+  personnel: { prefix: 'EMP', separator: '-', padLength: 4, startNumber: 1, step: 1 },
+  cost_center: { prefix: 'CC', separator: '-', padLength: 4, startNumber: 1, step: 1 },
+  shareholder: { prefix: 'SHR', separator: '-', padLength: 4, startNumber: 1, step: 1 },
+  item: { prefix: 'ITM', separator: '-', padLength: 4, startNumber: 1, step: 1 },
+  other: { prefix: 'TAF', separator: '-', padLength: 4, startNumber: 1, step: 1 },
+};
+
+export function createDefaultCoaNumberingConfig(branchId: string): ErpCoaNumberingConfig {
+  const byType = {} as Record<CoaSubledgerKey, CoaSubledgerTypeRule>;
+  for (const key of COA_SUBLEDGER_KEYS) {
+    byType[key] = { ...DEFAULT_COA_SUBLEDGER_BY_TYPE[key] };
+  }
+  return {
+    branchId,
+    enforceAutoCode: false,
+    group: { mode: 'independent', prefix: '', separator: '', padLength: 1, startNumber: 1, step: 1 },
+    kol: { mode: 'hierarchical', prefix: '', separator: '', padLength: 1, startNumber: 1, step: 1 },
+    moin: { mode: 'hierarchical', prefix: '', separator: '', padLength: 2, startNumber: 1, step: 1 },
+    tafsiliAccount: { mode: 'hierarchical', prefix: '', separator: '', padLength: 2, startNumber: 1, step: 1 },
+    subledger: {
+      strategy: 'per_type',
+      unified: { prefix: '', separator: '', padLength: 5, startNumber: 10001, step: 1 },
+      byType,
+    },
+    updatedBy: 'system',
+    updatedAt: new Date(0).toISOString(),
+  };
+}
+
+function sanitizeCoaPrefix(raw: unknown): string {
+  return String(raw ?? '')
+    .trim()
+    .slice(0, 16)
+    .replace(/[^A-Za-z0-9\u0600-\u06FF_-]/g, '');
+}
+
+function sanitizeCoaSeparator(raw: unknown): string {
+  const s = String(raw ?? '').slice(0, 2);
+  return s.replace(/[^\-/.:_]/g, '');
+}
+
+function sanitizeCoaRule(
+  raw: Partial<CoaAccountLevelRule> | undefined,
+  fallback: CoaAccountLevelRule,
+  allowHierarchical: boolean
+): CoaAccountLevelRule {
+  const mode: CoaLevelNumberingMode =
+    allowHierarchical && raw?.mode === 'hierarchical'
+      ? 'hierarchical'
+      : raw?.mode === 'independent'
+      ? 'independent'
+      : allowHierarchical
+      ? fallback.mode
+      : 'independent';
+  return {
+    mode,
+    prefix: raw?.prefix !== undefined ? sanitizeCoaPrefix(raw.prefix) : fallback.prefix,
+    separator: raw?.separator !== undefined ? sanitizeCoaSeparator(raw.separator) : fallback.separator,
+    padLength: Math.min(8, Math.max(1, Math.round(Number(raw?.padLength ?? fallback.padLength) || fallback.padLength))),
+    startNumber: Math.max(1, Math.floor(Number(raw?.startNumber ?? fallback.startNumber) || fallback.startNumber)),
+    step: Math.min(1000, Math.max(1, Math.floor(Number(raw?.step ?? fallback.step) || fallback.step))),
+  };
+}
+
+function sanitizeSubledgerRule(
+  raw: Partial<CoaSubledgerTypeRule> | undefined,
+  fallback: CoaSubledgerTypeRule
+): CoaSubledgerTypeRule {
+  return {
+    prefix: raw?.prefix !== undefined ? sanitizeCoaPrefix(raw.prefix) : fallback.prefix,
+    separator: raw?.separator !== undefined ? sanitizeCoaSeparator(raw.separator) : fallback.separator,
+    padLength: Math.min(10, Math.max(1, Math.round(Number(raw?.padLength ?? fallback.padLength) || fallback.padLength))),
+    startNumber: Math.max(1, Math.floor(Number(raw?.startNumber ?? fallback.startNumber) || fallback.startNumber)),
+    step: Math.min(1000, Math.max(1, Math.floor(Number(raw?.step ?? fallback.step) || fallback.step))),
+  };
+}
+
+export function normalizeCoaNumberingConfig(
+  raw: Partial<ErpCoaNumberingConfig> | null | undefined,
+  branchId: string
+): ErpCoaNumberingConfig {
+  const def = createDefaultCoaNumberingConfig(branchId);
+  if (!raw || typeof raw !== 'object') return def;
+
+  const byType = {} as Record<CoaSubledgerKey, CoaSubledgerTypeRule>;
+  const rawByType = (raw.subledger?.byType || {}) as Partial<Record<CoaSubledgerKey, Partial<CoaSubledgerTypeRule>>>;
+  for (const key of COA_SUBLEDGER_KEYS) {
+    byType[key] = sanitizeSubledgerRule(rawByType[key], def.subledger.byType[key]);
+  }
+
+  return {
+    branchId,
+    enforceAutoCode: Boolean(raw.enforceAutoCode),
+    group: sanitizeCoaRule(raw.group, def.group, false),
+    kol: sanitizeCoaRule(raw.kol, def.kol, true),
+    moin: sanitizeCoaRule(raw.moin, def.moin, true),
+    tafsiliAccount: sanitizeCoaRule(raw.tafsiliAccount, def.tafsiliAccount, true),
+    subledger: {
+      strategy: raw.subledger?.strategy === 'unified' ? 'unified' : 'per_type',
+      unified: sanitizeSubledgerRule(raw.subledger?.unified, def.subledger.unified),
+      byType,
+    },
+    updatedBy: typeof raw.updatedBy === 'string' && raw.updatedBy.trim() ? raw.updatedBy.trim() : def.updatedBy,
+    updatedAt: typeof raw.updatedAt === 'string' && raw.updatedAt.trim() ? raw.updatedAt.trim() : def.updatedAt,
+  };
+}
+
+function normalizeAsciiDigits(raw: string): string {
+  return String(raw || '')
+    .trim()
+    .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+    .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)));
+}
+
+export function getCoaRuleForLevel(
+  config: ErpCoaNumberingConfig,
+  level: 1 | 2 | 3 | 4
+): CoaAccountLevelRule {
+  if (level === 1) return config.group;
+  if (level === 2) return config.kol;
+  if (level === 3) return config.moin;
+  return config.tafsiliAccount;
+}
+
+export function formatCoaAccountCode(
+  rule: CoaAccountLevelRule,
+  sequenceNumber: number,
+  parentCode?: string | null
+): string {
+  const numStr = String(Math.max(1, Math.floor(sequenceNumber))).padStart(
+    Math.min(8, Math.max(1, Math.round(rule.padLength || 1))),
+    '0'
+  );
+  const sep = rule.separator || '';
+  const prefix = rule.prefix || '';
+  const cleanParent = normalizeAsciiDigits(parentCode || '');
+
+  if (rule.mode === 'hierarchical' && cleanParent) {
+    const parts: string[] = [cleanParent];
+    if (prefix) parts.push(prefix);
+    parts.push(numStr);
+    return parts.join(sep);
+  }
+  if (prefix) {
+    return `${prefix}${sep}${numStr}`;
+  }
+  return numStr;
+}
+
+export function suggestNextCoaAccountCode(
+  config: ErpCoaNumberingConfig,
+  level: 1 | 2 | 3 | 4,
+  existingAccounts: Array<{ id: string; code: string; level: number; parentId?: string | null }>,
+  parentAccount?: { id: string; code: string } | null
+): string {
+  const rule = getCoaRuleForLevel(config, level);
+  const allCodes = new Set(existingAccounts.map((a) => normalizeAsciiDigits(a.code)));
+  const parentCode = parentAccount ? normalizeAsciiDigits(parentAccount.code) : '';
+  const sep = rule.separator || '';
+  const prefix = rule.prefix || '';
+
+  const expectedLead =
+    rule.mode === 'hierarchical' && parentCode
+      ? prefix
+        ? `${parentCode}${sep}${prefix}${sep}`
+        : `${parentCode}${sep}`
+      : prefix
+      ? `${prefix}${sep}`
+      : '';
+
+  const siblings = existingAccounts.filter((a) => {
+    if (a.level !== level) return false;
+    if (rule.mode === 'hierarchical' && parentAccount) {
+      return a.parentId === parentAccount.id;
+    }
+    return true;
+  });
+
+  let maxNum = 0;
+  for (const s of siblings) {
+    const norm = normalizeAsciiDigits(s.code);
+    let tail = norm;
+    if (expectedLead) {
+      if (!norm.startsWith(expectedLead)) continue;
+      tail = norm.slice(expectedLead.length);
+    }
+    if (/^\d+$/.test(tail)) {
+      const parsed = Number.parseInt(tail, 10);
+      if (Number.isFinite(parsed) && parsed > maxNum) {
+        maxNum = parsed;
+      }
+    }
+  }
+
+  let candidateSeq = maxNum >= rule.startNumber ? maxNum + rule.step : rule.startNumber;
+  for (let guard = 0; guard < 10000; guard++) {
+    const candidate = formatCoaAccountCode(rule, candidateSeq, parentCode);
+    if (!allCodes.has(candidate)) {
+      return candidate;
+    }
+    candidateSeq += rule.step;
+  }
+  return formatCoaAccountCode(rule, candidateSeq, parentCode);
+}
+
+export function getEffectiveSubledgerRule(
+  config: ErpCoaNumberingConfig,
+  subledgerType: string
+): CoaSubledgerTypeRule {
+  if (config.subledger.strategy === 'unified') {
+    return config.subledger.unified;
+  }
+  const key = (COA_SUBLEDGER_KEYS.includes(subledgerType as CoaSubledgerKey)
+    ? subledgerType
+    : 'other') as CoaSubledgerKey;
+  return config.subledger.byType[key] || DEFAULT_COA_SUBLEDGER_BY_TYPE[key];
+}
+
+export function formatCoaSubledgerCode(
+  rule: CoaSubledgerTypeRule,
+  sequenceNumber: number
+): string {
+  const numStr = String(Math.max(1, Math.floor(sequenceNumber))).padStart(
+    Math.min(10, Math.max(1, Math.round(rule.padLength || 4))),
+    '0'
+  );
+  const prefix = rule.prefix || '';
+  const sep = prefix ? rule.separator || '' : '';
+  return prefix ? `${prefix}${sep}${numStr}` : numStr;
+}
+
+export function suggestNextCoaSubledgerCode(
+  config: ErpCoaNumberingConfig,
+  subledgerType: string,
+  existingSubledgers: Array<{ code: string; subledgerType?: string }>
+): string {
+  const rule = getEffectiveSubledgerRule(config, subledgerType);
+  const allCodes = new Set(existingSubledgers.map((s) => normalizeAsciiDigits(s.code)));
+  const prefix = rule.prefix || '';
+  const sep = prefix ? rule.separator || '' : '';
+  const expectedLead = prefix ? `${prefix}${sep}` : '';
+
+  const scoped =
+    config.subledger.strategy === 'unified'
+      ? existingSubledgers
+      : existingSubledgers.filter((s) => !s.subledgerType || s.subledgerType === subledgerType);
+
+  let maxNum = 0;
+  for (const s of scoped) {
+    const norm = normalizeAsciiDigits(s.code);
+    let tail = norm;
+    if (expectedLead) {
+      if (!norm.startsWith(expectedLead)) continue;
+      tail = norm.slice(expectedLead.length);
+    }
+    if (/^\d+$/.test(tail)) {
+      const parsed = Number.parseInt(tail, 10);
+      if (Number.isFinite(parsed) && parsed > maxNum) {
+        maxNum = parsed;
+      }
+    }
+  }
+
+  let candidateSeq = maxNum >= rule.startNumber ? maxNum + rule.step : rule.startNumber;
+  for (let guard = 0; guard < 20000; guard++) {
+    const candidate = formatCoaSubledgerCode(rule, candidateSeq);
+    if (!allCodes.has(candidate)) {
+      return candidate;
+    }
+    candidateSeq += rule.step;
+  }
+  return formatCoaSubledgerCode(rule, candidateSeq);
+}
+
+export function buildCoaSampleChain(config: ErpCoaNumberingConfig): {
+  group: string;
+  kol: string;
+  moin: string;
+  tafsiliAccount: string;
+  subledgerSample: string;
+} {
+  const group = formatCoaAccountCode(config.group, config.group.startNumber, null);
+  const kol = formatCoaAccountCode(config.kol, config.kol.startNumber, group);
+  const moin = formatCoaAccountCode(config.moin, config.moin.startNumber, kol);
+  const tafsiliAccount = formatCoaAccountCode(config.tafsiliAccount, config.tafsiliAccount.startNumber, moin);
+  const subRule = getEffectiveSubledgerRule(config, 'customer');
+  const subledgerSample = formatCoaSubledgerCode(subRule, subRule.startNumber);
+  return { group, kol, moin, tafsiliAccount, subledgerSample };
+}
+
+// ============================================================================
 // 2. PURCHASE INVOICES & PHYSICAL GOODS RECEIPTS (Phase 1)
 // ============================================================================
 

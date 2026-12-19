@@ -31,6 +31,7 @@ import {
   deleteDraftPurchaseInvoice,
   ensureCounterpartySubledger,
   generateSalesBasedProductionDrafts,
+  getCoaNumberingConfig,
   getCounterpartySubledgerAudit,
   getDailyWasteSurplusTreeReport,
   getInventoryGlReconciliation,
@@ -51,8 +52,10 @@ import {
   recordProductionConsumption,
   recordProductionReturn,
   recordPurchaseReceipt,
+  resequenceCoaCodes,
   resequenceServerDocuments,
   reversePurchaseInvoice,
+  saveCoaNumberingConfig,
   saveCounterpartyPolicy,
   saveDocSequenceConfig,
   syncClientDocSequenceLastValue,
@@ -208,6 +211,51 @@ export function mountErpSuiteRoutes(app: Express, deps: ErpSuiteRouteDeps): void
         res.json({ ok: true, config });
       } catch (err: any) {
         res.status(400).json({ ok: false, error: err?.message || 'خطا در همگام‌سازی شمارنده اسناد' });
+      }
+    }
+  );
+
+  // ==================== 1b. CHART OF ACCOUNTS (کل / معین / تفصیلی) NUMBERING ====================
+  app.get(
+    '/api/erp-suite/coa-numbering',
+    deps.requireAuth,
+    deps.requireBranchAccess,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const config = await getCoaNumberingConfig(branchOf(req));
+        res.json({ ok: true, config });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در دریافت تنظیمات شماره‌گذاری کدینگ حسابداری' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/erp-suite/coa-numbering',
+    deps.requireAuth,
+    deps.requireBranchAccess,
+    requireApproverOrAdmin,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const config = await saveCoaNumberingConfig(branchOf(req), req.body || {}, req.authUser!);
+        res.json({ ok: true, config });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در ذخیره تنظیمات شماره‌گذاری کدینگ حسابداری' });
+      }
+    }
+  );
+
+  app.post(
+    '/api/erp-suite/coa-numbering/resequence',
+    deps.requireAuth,
+    deps.requireBranchAccess,
+    requireApproverOrAdmin,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const result = await resequenceCoaCodes(branchOf(req), req.body || {}, req.authUser!);
+        res.json({ ok: true, result });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در مرتب‌سازی کدهای کدینگ حسابداری' });
       }
     }
   );

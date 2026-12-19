@@ -16,8 +16,11 @@ import {
   calculatePurchaseInvoiceLines,
   type AccInventoryFifoLayer,
   type BulkOperationReport,
+  type CoaResequenceResult,
+  type CoaResequenceTarget,
   type CounterpartySubledgerAuditReport,
   type DailyWasteSurplusTreeReport,
+  type ErpCoaNumberingConfig,
   type ErpCounterpartyAccountPolicy,
   type ErpDocSequenceConfig,
   type ErpDocumentType,
@@ -131,6 +134,46 @@ export async function syncClientDocSequenceLastValueApi(
   return suiteFetch<{ ok: boolean; config: ErpDocSequenceConfig }>(
     '/api/erp-suite/doc-sequences/sync-last-value',
     { method: 'POST', body: JSON.stringify({ ...payload, periodId }) },
+    branchId
+  );
+}
+
+// 1b. Chart of Accounts (گروه / کل / معین / تفصیلی) Numbering
+export async function fetchCoaNumberingConfigApi(branchId?: string) {
+  return suiteFetch<{ ok: boolean; config: ErpCoaNumberingConfig }>(
+    '/api/erp-suite/coa-numbering',
+    undefined,
+    branchId
+  );
+}
+
+export async function saveCoaNumberingConfigApi(
+  payload: Partial<ErpCoaNumberingConfig>,
+  branchId?: string
+) {
+  return suiteFetch<{ ok: boolean; config: ErpCoaNumberingConfig }>(
+    '/api/erp-suite/coa-numbering',
+    { method: 'POST', body: JSON.stringify(payload) },
+    branchId
+  );
+}
+
+export async function resequenceCoaCodesApi(
+  payload: {
+    target: CoaResequenceTarget;
+    dryRun?: boolean;
+    protectSystemAccounts?: boolean;
+    protectExternalSaman?: boolean;
+    configOverride?: Partial<ErpCoaNumberingConfig>;
+  },
+  branchId?: string
+) {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    throw new Error('در حالت آفلاین امکان مرتب‌سازی کدهای سرفصل‌های حسابداری وجود ندارد.');
+  }
+  return suiteFetch<{ ok: boolean; result: CoaResequenceResult }>(
+    '/api/erp-suite/coa-numbering/resequence',
+    { method: 'POST', body: JSON.stringify(payload) },
     branchId
   );
 }

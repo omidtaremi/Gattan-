@@ -12,6 +12,7 @@ import {
   AlertTriangle,
   ArrowUpDown,
   CheckCircle2,
+  FolderTree,
   Hash,
   RefreshCw,
   Save,
@@ -36,6 +37,7 @@ import {
 import { toPersianDigits } from '../../utils/persianUtils';
 import { ErpButton, UnifiedModal } from '../ui/UnifiedErpUi';
 import { useErpFeedback } from '../ui/ToastContext';
+import { CoaNumberingSettingsSection } from './CoaNumberingSettingsSection';
 
 interface Props {
   db?: AppDatabase;
@@ -43,6 +45,7 @@ interface Props {
   activeBranchId: string;
   activePeriodId: string;
   canApprove: boolean;
+  onCoaChanged?: () => Promise<void>;
 }
 
 type FilterMode = 'all' | 'server' | 'client';
@@ -453,8 +456,10 @@ export const DocumentNumberingSettingsPanel: React.FC<Props> = ({
   activeBranchId,
   activePeriodId,
   canApprove,
+  onCoaChanged,
 }) => {
   const feedback = useErpFeedback();
+  const [sectionTab, setSectionTab] = useState<'documents' | 'coa'>('documents');
   const [configs, setConfigs] = useState<ErpDocSequenceConfig[]>([]);
   const [drafts, setDrafts] = useState<Record<string, ErpDocSequenceConfig>>({});
   const [loading, setLoading] = useState(false);
@@ -652,6 +657,44 @@ export const DocumentNumberingSettingsPanel: React.FC<Props> = ({
 
   return (
     <div className="space-y-4">
+      {/* Top Section Switcher: Operational Documents vs Accounting CoA (Kol/Moin/Tafsili) */}
+      <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-2.5 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setSectionTab('documents')}
+            className={`px-3.5 py-2 rounded-xl text-xs font-black flex items-center gap-2 transition-colors cursor-pointer ${
+              sectionTab === 'documents'
+                ? 'bg-indigo-600 text-white shadow-sm'
+                : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+            }`}
+          >
+            <Hash className="w-4 h-4" />
+            <span>شماره‌گذاری اسناد و شناسه‌های عملیاتی ({toPersianDigits(configs.length)})</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setSectionTab('coa')}
+            className={`px-3.5 py-2 rounded-xl text-xs font-black flex items-center gap-2 transition-colors cursor-pointer ${
+              sectionTab === 'coa'
+                ? 'bg-emerald-600 text-white shadow-sm'
+                : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+            }`}
+          >
+            <FolderTree className="w-4 h-4" />
+            <span>شماره‌گذاری سرفصل‌های کدینگ (کل، معین و تفصیلی)</span>
+          </button>
+        </div>
+      </div>
+
+      {sectionTab === 'coa' ? (
+        <CoaNumberingSettingsSection
+          activeBranchId={activeBranchId}
+          canApprove={canApprove}
+          onCoaChanged={onCoaChanged}
+        />
+      ) : (
+        <>
       <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 p-4 flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-start gap-3">
           <div className="p-2.5 rounded-xl bg-indigo-50 dark:bg-indigo-500/15 text-indigo-600 dark:text-indigo-400">
@@ -662,7 +705,7 @@ export const DocumentNumberingSettingsPanel: React.FC<Props> = ({
               شماره‌گذاری یکپارچه، اتمیک و مرتب‌سازی هوشمند اسناد تمامی بخش‌های ERP
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-              شماره‌گذاری برای تمامی ۲۰ بخش سیستم (اسناد عملیاتی سرور و شناسه‌های پایه) قابل تنظیم است. با ابزار «مرتب‌سازی شماره‌ها» می‌توانید شماره‌های هر بخش را به ترتیب تاریخ و ثبت مجدداً منظم کنید؛ تمامی ارجاعات آن شماره در سایر بخش‌ها (اسناد حسابداری، رسیدها، مالیات خرید، لایه‌های FIFO و...) به صورت خودکار و یکپارچه اصلاح می‌شوند. از <code className="px-1 py-0.5 rounded bg-slate-100 dark:bg-slate-800 font-mono text-[11px]">{'{YEAR}'}</code> برای درج سال شمسی استفاده کنید.
+              شماره‌گذاری برای تمامی بخش‌های سیستم (اسناد عملیاتی سرور و شناسه‌های پایه) قابل تنظیم است. با ابزار «مرتب‌سازی شماره‌ها» می‌توانید شماره‌های هر بخش را به ترتیب تاریخ و ثبت مجدداً منظم کنید؛ تمامی ارجاعات آن شماره در سایر بخش‌ها (اسناد حسابداری، رسیدها، مالیات خرید، لایه‌های FIFO و...) به صورت خودکار و یکپارچه اصلاح می‌شوند. از <code className="px-1 py-0.5 rounded bg-slate-100 dark:bg-slate-800 font-mono text-[11px]">{'{YEAR}'}</code> برای درج سال شمسی استفاده کنید.
             </p>
           </div>
         </div>
@@ -975,6 +1018,8 @@ export const DocumentNumberingSettingsPanel: React.FC<Props> = ({
             </div>
           </div>
         </UnifiedModal>
+      )}
+        </>
       )}
     </div>
   );

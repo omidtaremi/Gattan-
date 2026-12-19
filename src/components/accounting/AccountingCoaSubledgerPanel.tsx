@@ -53,12 +53,18 @@ import {
   seedDefaultCoa,
   syncErpSubledgers,
 } from '../../services/accountingService';
-import type {
-  CounterpartySubledgerAuditReport,
-  ErpCounterpartyAccountPolicy,
+import {
+  createDefaultCoaNumberingConfig,
+  getCoaRuleForLevel,
+  suggestNextCoaAccountCode,
+  suggestNextCoaSubledgerCode,
+  type CounterpartySubledgerAuditReport,
+  type ErpCoaNumberingConfig,
+  type ErpCounterpartyAccountPolicy,
 } from '../../shared/erpSuite';
 import {
   ensureCounterpartySubledgerApi,
+  fetchCoaNumberingConfigApi,
   fetchCounterpartyPolicies,
   fetchCounterpartySubledgerAuditApi,
   saveCounterpartyPolicyApi,
@@ -103,12 +109,29 @@ export const AccountingCoaSubledgerPanel: React.FC<Props> = ({
   // Phase 6: Counterparty control-account policies & unmapped/duplicate audit
   const [policies, setPolicies] = useState<ErpCounterpartyAccountPolicy[]>([]);
   const [cpAudit, setCpAudit] = useState<CounterpartySubledgerAuditReport | null>(null);
+  const [coaNumberingConfig, setCoaNumberingConfig] = useState<ErpCoaNumberingConfig>(() =>
+    createDefaultCoaNumberingConfig(activeBranchId)
+  );
   const [polType, setPolType] = useState<'customer' | 'supplier'>('supplier');
   const [polGroupKey, setPolGroupKey] = useState('__default__');
   const [polGroupLabel, setPolGroupLabel] = useState('عمومی');
   const [polControlAccId, setPolControlAccId] = useState('');
   const [polAutoCreate, setPolAutoCreate] = useState(true);
   const [polPrefix, setPolPrefix] = useState('SUP');
+
+  useEffect(() => {
+    let active = true;
+    fetchCoaNumberingConfigApi(activeBranchId)
+      .then((res) => {
+        if (active && res?.config) setCoaNumberingConfig(res.config);
+      })
+      .catch(() => {
+        if (active) setCoaNumberingConfig(createDefaultCoaNumberingConfig(activeBranchId));
+      });
+    return () => {
+      active = false;
+    };
+  }, [activeBranchId]);
 
   // Selection for bulk delete
   const [selectedAccIds, setSelectedAccIds] = useState<Set<string>>(new Set());
@@ -182,8 +205,9 @@ export const AccountingCoaSubledgerPanel: React.FC<Props> = ({
 
   const openChildAccountModal = (parent: AccAccount) => {
     const nextLevel = Math.min(4, parent.level + 1) as AccountLevel;
+    const suggested = suggestNextCoaAccountCode(coaNumberingConfig, nextLevel, accounts, parent);
     setEditingAcc(null);
-    setAccCode(`${parent.code}`);
+    setAccCode(suggested);
     setAccTitle('');
     setAccLevel(nextLevel);
     setAccParentId(parent.id);
@@ -634,13 +658,21 @@ export const AccountingCoaSubledgerPanel: React.FC<Props> = ({
       setAccActive(acc.isActive);
       setAccDesc(acc.description || '');
     } else {
+      const defaultLevel: AccountLevel = 3;
+      const defaultParent = accounts.find((a) => a.level === 2) || null;
+      const suggested = suggestNextCoaAccountCode(
+        coaNumberingConfig,
+        defaultLevel,
+        accounts,
+        defaultParent
+      );
       setEditingAcc(null);
-      setAccCode('');
+      setAccCode(suggested);
       setAccTitle('');
-      setAccLevel(3);
-      setAccParentId('');
-      setAccCategory('expense');
-      setAccNature('debit');
+      setAccLevel(defaultLevel);
+      setAccParentId(defaultParent?.id || '');
+      setAccCategory(defaultParent?.category || 'expense');
+      setAccNature(defaultParent?.nature || 'debit');
       setAccPostable(true);
       setAccReqSub(false);
       setAccReqCc(false);
@@ -659,10 +691,12 @@ export const AccountingCoaSubledgerPanel: React.FC<Props> = ({
       setSubActive(sub.isActive);
       setSubNotes(sub.notes || '');
     } else {
+      const defaultType: AccSubledgerType = 'cost_center';
+      const suggested = suggestNextCoaSubledgerCode(coaNumberingConfig, defaultType, subledgers);
       setEditingSub(null);
-      setSubCode('');
+      setSubCode(suggested);
       setSubTitle('');
-      setSubType('cost_center');
+      setSubType(defaultType);
       setSubActive(true);
       setSubNotes('');
     }
@@ -805,6 +839,16 @@ export const AccountingCoaSubledgerPanel: React.FC<Props> = ({
   const handleSyncErpEntities = async () => {
     setBusy(true);
     try {
+      const virtualSubledgers: Array<{ code: string; subledgerType?: string }> = subledgers.map((s) => ({
+        code: s.code,
+        subledgerType: s.subledgerType,
+      }));
+      const allocCode = (type: AccSubledgerType): string => {
+        const nextCode = suggestNextCoaSubledgerCode(coaNumberingConfig, type, virtualSubledgers);
+        virtualSubledgers.push({ code: nextCode, subledgerType: type });
+        return nextCode;
+      };
+
       const entities: Array<{
         erpEntityType: 'customer' | 'supplier' | 'bank' | 'cash' | 'pos' | 'warehouse';
         erpEntityId: string;
@@ -817,7 +861,7 @@ export const AccountingCoaSubledgerPanel: React.FC<Props> = ({
           entities.push({
             erpEntityType: 'customer',
             erpEntityId: c.id,
-            suggestedCode: c.code ? `CUS-${c.code}` : `CUS-${c.id.slice(-6)}`,
+            suggestedCode: allocCode('customer'),
             title: c.name,
           })
         );
@@ -827,7 +871,7 @@ export const AccountingCoaSubledgerPanel: React.FC<Props> = ({
           entities.push({
             erpEntityType: 'supplier',
             erpEntityId: s.id,
-            suggestedCode: s.accountId ? `SUP-${s.accountId}` : `SUP-${s.id.slice(-6)}`,
+            suggestedCode: allocCode('supplier'),
             title: s.name,
           })
         );
@@ -837,7 +881,7 @@ export const AccountingCoaSubledgerPanel: React.FC<Props> = ({
           entities.push({
             erpEntityType: 'bank',
             erpEntityId: b.id,
-            suggestedCode: `BNK-${b.id.slice(-6)}`,
+            suggestedCode: allocCode('bank'),
             title: `${b.bankName}${b.accountTitle ? ` — ${b.accountTitle}` : ''}`,
           })
         );
@@ -847,7 +891,7 @@ export const AccountingCoaSubledgerPanel: React.FC<Props> = ({
           entities.push({
             erpEntityType: 'cash',
             erpEntityId: c.id,
-            suggestedCode: `CSH-${c.id.slice(-6)}`,
+            suggestedCode: allocCode('cash'),
             title: c.name,
           })
         );
@@ -857,7 +901,7 @@ export const AccountingCoaSubledgerPanel: React.FC<Props> = ({
           entities.push({
             erpEntityType: 'pos',
             erpEntityId: p.id,
-            suggestedCode: `POS-${p.id.slice(-6)}`,
+            suggestedCode: allocCode('pos'),
             title: p.title || p.terminalId || p.id,
           })
         );
@@ -867,7 +911,7 @@ export const AccountingCoaSubledgerPanel: React.FC<Props> = ({
           entities.push({
             erpEntityType: 'warehouse',
             erpEntityId: w.id,
-            suggestedCode: `WRH-${w.id.slice(-6)}`,
+            suggestedCode: allocCode('warehouse'),
             title: w.name,
           })
         );
@@ -2393,14 +2437,40 @@ export const AccountingCoaSubledgerPanel: React.FC<Props> = ({
         <form onSubmit={handleSaveAccount} className="space-y-3.5 text-xs">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
-              <label className="block font-bold mb-1">کد حساب *</label>
+              <div className="flex items-center justify-between mb-1">
+                <label className="font-bold">کد حساب *</label>
+                {!editingAcc && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const parent = accounts.find((a) => a.id === accParentId) || null;
+                      setAccCode(suggestNextCoaAccountCode(coaNumberingConfig, accLevel, accounts, parent));
+                    }}
+                    className="inline-flex items-center gap-1 text-[10.5px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                  >
+                    <Sparkles className="w-3 h-3" />
+                    تولید خودکار کد
+                  </button>
+                )}
+              </div>
               <input
                 required
+                readOnly={!editingAcc && coaNumberingConfig.enforceAutoCode}
                 value={accCode}
                 onChange={(e) => setAccCode(e.target.value)}
                 placeholder="مثلاً 7104"
-                className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono"
+                className={`w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 font-mono ${
+                  !editingAcc && coaNumberingConfig.enforceAutoCode
+                    ? 'bg-slate-100 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300 cursor-not-allowed'
+                    : 'bg-white dark:bg-slate-900'
+                }`}
               />
+              {!editingAcc && (
+                <div className="text-[10px] text-slate-500 mt-1">
+                  الگوی فعال ({getCoaRuleForLevel(coaNumberingConfig, accLevel).mode === 'hierarchical' ? 'سلسله‌مراتبی' : 'مستقل'}) از بخش «شماره‌گذاری یکتا اسناد»
+                  {coaNumberingConfig.enforceAutoCode ? ' — قفل‌شده روی کد خودکار' : ''}
+                </div>
+              )}
             </div>
             <div>
               <label className="block font-bold mb-1">عنوان حساب *</label>
@@ -2416,7 +2486,25 @@ export const AccountingCoaSubledgerPanel: React.FC<Props> = ({
               <label className="block font-bold mb-1">سطح حساب</label>
               <select
                 value={accLevel}
-                onChange={(e) => setAccLevel(Number(e.target.value) as AccountLevel)}
+                onChange={(e) => {
+                  const nextLevel = Number(e.target.value) as AccountLevel;
+                  setAccLevel(nextLevel);
+                  if (!editingAcc) {
+                    const nextParent =
+                      nextLevel === 1
+                        ? null
+                        : accounts.find((a) => a.id === accParentId && a.level < nextLevel) ||
+                          accounts.find((a) => a.level === nextLevel - 1) ||
+                          null;
+                    setAccParentId(nextParent?.id || '');
+                    if (nextParent) {
+                      setAccCategory(nextParent.category);
+                      setAccNature(nextParent.nature);
+                    }
+                    setAccPostable(nextLevel >= 3);
+                    setAccCode(suggestNextCoaAccountCode(coaNumberingConfig, nextLevel, accounts, nextParent));
+                  }
+                }}
                 className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
               >
                 <option value={1}>۱ - گروه</option>
@@ -2430,7 +2518,17 @@ export const AccountingCoaSubledgerPanel: React.FC<Props> = ({
                 <label className="block font-bold mb-1">حساب والد *</label>
                 <SearchableSelect
                   value={accParentId}
-                  onChange={setAccParentId}
+                  onChange={(val) => {
+                    setAccParentId(val);
+                    if (!editingAcc) {
+                      const parent = accounts.find((a) => a.id === val) || null;
+                      if (parent) {
+                        setAccCategory(parent.category);
+                        setAccNature(parent.nature);
+                      }
+                      setAccCode(suggestNextCoaAccountCode(coaNumberingConfig, accLevel, accounts, parent));
+                    }
+                  }}
                   options={parentOptions}
                   placeholder="-- انتخاب حساب والد --"
                 />
@@ -2512,20 +2610,49 @@ export const AccountingCoaSubledgerPanel: React.FC<Props> = ({
         <form onSubmit={handleSaveSubledger} className="space-y-3 text-xs">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
-              <label className="block font-bold mb-1">کد تفصیلی *</label>
+              <div className="flex items-center justify-between mb-1">
+                <label className="font-bold">کد تفصیلی *</label>
+                {!editingSub && (
+                  <button
+                    type="button"
+                    onClick={() => setSubCode(suggestNextCoaSubledgerCode(coaNumberingConfig, subType, subledgers))}
+                    className="inline-flex items-center gap-1 text-[10.5px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                  >
+                    <Sparkles className="w-3 h-3" />
+                    تولید خودکار کد
+                  </button>
+                )}
+              </div>
               <input
                 required
+                readOnly={!editingSub && coaNumberingConfig.enforceAutoCode}
                 value={subCode}
                 onChange={(e) => setSubCode(e.target.value)}
-                placeholder="مثلاً CC-PROD-01"
-                className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono"
+                placeholder="مثلاً CC-0001"
+                className={`w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 font-mono ${
+                  !editingSub && coaNumberingConfig.enforceAutoCode
+                    ? 'bg-slate-100 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300 cursor-not-allowed'
+                    : 'bg-white dark:bg-slate-900'
+                }`}
               />
+              {!editingSub && (
+                <div className="text-[10px] text-slate-500 mt-1">
+                  بر اساس الگوی «{coaNumberingConfig.subledger.strategy === 'unified' ? 'یکپارچه' : 'تفکیکی'}» شماره‌گذاری کدینگ
+                  {coaNumberingConfig.enforceAutoCode ? ' — قفل‌شده روی کد خودکار' : ''}
+                </div>
+              )}
             </div>
             <div>
               <label className="block font-bold mb-1">نوع تفصیلی</label>
               <select
                 value={subType}
-                onChange={(e) => setSubType(e.target.value as AccSubledgerType)}
+                onChange={(e) => {
+                  const nextType = e.target.value as AccSubledgerType;
+                  setSubType(nextType);
+                  if (!editingSub) {
+                    setSubCode(suggestNextCoaSubledgerCode(coaNumberingConfig, nextType, subledgers));
+                  }
+                }}
                 className="w-full px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
               >
                 {(Object.keys(SUBLEDGER_TYPE_LABELS_FA) as AccSubledgerType[]).map((t) => (

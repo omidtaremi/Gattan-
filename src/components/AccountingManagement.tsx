@@ -569,6 +569,7 @@ export default function AccountingManagement({
                 activeBranchId={activeBranchId}
                 activePeriodId={activePeriodId}
                 canApprove={canApprove}
+                onCoaChanged={loadAll}
               />
             )}
 

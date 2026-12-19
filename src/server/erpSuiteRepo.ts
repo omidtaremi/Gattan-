@@ -16,7 +16,13 @@ import crypto from 'node:crypto';
 import type { PoolClient } from 'pg';
 import type { AuthUserLike } from '../shared/rbac.ts';
 import { canApproveAccountingVouchers, isAdminUser } from '../shared/rbac.ts';
-import { normalizeAccountingJalaliDate, roundRial } from '../shared/accounting.ts';
+import {
+  ACCOUNT_LEVEL_LABELS_FA,
+  DEFAULT_IRANIAN_COA_SEED,
+  SUBLEDGER_TYPE_LABELS_FA,
+  normalizeAccountingJalaliDate,
+  roundRial,
+} from '../shared/accounting.ts';
 import type {
   AccInventoryMovement,
   AccWasteSurplusEntry,
@@ -28,13 +34,24 @@ import {
   calculatePurchaseInvoiceLines,
   computeDailyWasteSurplusTree,
   computeSalesBasedProductionSuggestions,
+  createDefaultCoaNumberingConfig,
+  formatCoaAccountCode,
+  formatCoaSubledgerCode,
   formatDocumentNumber,
+  getCoaRuleForLevel,
+  getEffectiveSubledgerRule,
+  normalizeCoaNumberingConfig,
   roundQtyPrecision,
+  suggestNextCoaSubledgerCode,
   type AccInventoryFifoLayer,
   type BulkOperationReport,
+  type CoaResequenceResult,
+  type CoaResequenceSample,
+  type CoaResequenceTarget,
   type CounterpartyAuditItem,
   type CounterpartySubledgerAuditReport,
   type DailyWasteSurplusTreeReport,
+  type ErpCoaNumberingConfig,
   type ErpCounterpartyAccountPolicy,
   type ErpDocSequenceConfig,
   type ErpDocumentType,
@@ -60,9 +77,11 @@ import {
   approveAndPostVoucher,
   createOrUpdateJournalVoucher,
   getTrialBalance,
+  listAccounts,
   listSubledgers,
   logAccountingAudit,
   reversePostedVoucher,
+  upsertAccount,
   upsertSubledger,
 } from './accountingRepo.ts';
 import { getTaxSettings } from './accountingStage2Repo.ts';
@@ -127,6 +146,7 @@ interface LocalSuiteStore {
     createdAt: string;
   }>;
   counterpartyPolicies: ErpCounterpartyAccountPolicy[];
+  coaNumberingConfigs: Map<string, ErpCoaNumberingConfig>;
 }
 
 const localSuite: LocalSuiteStore = {
@@ -137,6 +157,7 @@ const localSuite: LocalSuiteStore = {
   productionGlBatches: [],
   productionSuggestions: [],
   counterpartyPolicies: [],
+  coaNumberingConfigs: new Map(),
 };
 
 function genId(prefix: string): string {
@@ -3851,14 +3872,18 @@ export async function ensureCounterpartySubledger(
     ) ||
     policies.find((p) => p.counterpartyType === payload.counterpartyType && p.groupKey === '__default__');
 
-  const prefix = pol?.codePrefix || (payload.counterpartyType === 'customer' ? 'CUS' : 'SUP');
+  const defaultPrefix = payload.counterpartyType === 'customer' ? 'CUS' : 'SUP';
+  const customPolPrefix = pol?.codePrefix && pol.codePrefix.trim() && pol.codePrefix.trim() !== defaultPrefix
+    ? pol.codePrefix.trim()
+    : null;
   const safeKey = clampStr(payload.counterpartyId, 60).replace(/[^A-Za-z0-9_-]/g, '');
-  const code = `${prefix}-${safeKey || crypto.createHash('md5').update(payload.name).digest('hex').slice(0, 8)}`;
+  const legacyCode = `${pol?.codePrefix || defaultPrefix}-${safeKey || crypto.createHash('md5').update(payload.name).digest('hex').slice(0, 8)}`;
 
-  const existing = await listSubledgers(branchId, payload.counterpartyType);
+  const existingAll = await listSubledgers(branchId);
+  const existing = existingAll.filter((s) => s.subledgerType === payload.counterpartyType);
   const hitByCodeOrRef = existing.find(
     (s) =>
-      s.code === code ||
+      s.code === legacyCode ||
       (s.erpEntityId && s.erpEntityId === payload.counterpartyId) ||
       (payload.nationalId && s.externalRefId && s.externalRefId === payload.nationalId)
   );
@@ -3870,6 +3895,11 @@ export async function ensureCounterpartySubledger(
   if (!autoEnabled && !payload.forceCreate) {
     return { subledgerId: null, subledgerCode: null, created: false };
   }
+
+  const coaCfg = await getCoaNumberingConfig(branchId);
+  const code = customPolPrefix
+    ? legacyCode
+    : suggestNextCoaSubledgerCode(coaCfg, payload.counterpartyType, existingAll);
 
   const created = await upsertSubledger(
     branchId,
@@ -4665,3 +4695,505 @@ export async function resequenceServerDocuments(
     client.release();
   }
 }
+
+// ============================================================================
+// 11. CHART OF ACCOUNTS (گروه / کل / معین / تفصیلی) NUMBERING CONFIG & RESEQUENCING
+// ============================================================================
+
+const COA_NUMBERING_TABLE_DDL = `
+  CREATE TABLE IF NOT EXISTS erp_coa_numbering_configs (
+    branch_id TEXT PRIMARY KEY,
+    config_json JSONB NOT NULL,
+    updated_by TEXT NOT NULL DEFAULT 'system',
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )
+`;
+
+const ensuredCoaNumberingPools = new WeakSet<object>();
+
+async function ensureCoaNumberingTable(pool: any): Promise<void> {
+  if (!pool || ensuredCoaNumberingPools.has(pool)) return;
+  await pool.query(COA_NUMBERING_TABLE_DDL);
+  ensuredCoaNumberingPools.add(pool);
+}
+
+export async function getCoaNumberingConfig(branchId: string): Promise<ErpCoaNumberingConfig> {
+  const { pg, pool } = await getOpsPool(branchId);
+  if (!pg || !pool) {
+    const saved = localSuite.coaNumberingConfigs.get(branchId);
+    return saved ? normalizeCoaNumberingConfig(saved, branchId) : createDefaultCoaNumberingConfig(branchId);
+  }
+  await ensureCoaNumberingTable(pool);
+  const res = await pool.query(
+    `SELECT config_json, updated_by, updated_at FROM erp_coa_numbering_configs WHERE branch_id = $1`,
+    [branchId]
+  );
+  if (res.rows.length === 0) {
+    return createDefaultCoaNumberingConfig(branchId);
+  }
+  const row = res.rows[0];
+  const parsed =
+    row.config_json && typeof row.config_json === 'object'
+      ? row.config_json
+      : typeof row.config_json === 'string'
+      ? JSON.parse(row.config_json)
+      : {};
+  return normalizeCoaNumberingConfig(
+    {
+      ...parsed,
+      updatedBy: String(row.updated_by || 'system'),
+      updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : new Date().toISOString(),
+    },
+    branchId
+  );
+}
+
+export async function saveCoaNumberingConfig(
+  branchId: string,
+  payload: Partial<ErpCoaNumberingConfig>,
+  actor: AuthUserLike
+): Promise<ErpCoaNumberingConfig> {
+  if (!isAdminUser(actor) && !canApproveAccountingVouchers(actor)) {
+    throw new Error('تغییر تنظیمات شماره‌گذاری کدینگ حسابداری فقط برای مدیر سیستم یا تاییدکننده حسابداری مجاز است.');
+  }
+  const prev = await getCoaNumberingConfig(branchId);
+  const nowIso = new Date().toISOString();
+  const actorStr = actorName(actor);
+  const normalized = normalizeCoaNumberingConfig(
+    {
+      ...payload,
+      updatedBy: actorStr,
+      updatedAt: nowIso,
+    },
+    branchId
+  );
+
+  const { pg, pool } = await getOpsPool(branchId);
+  if (!pg || !pool) {
+    localSuite.coaNumberingConfigs.set(branchId, normalized);
+  } else {
+    await ensureCoaNumberingTable(pool);
+    await pool.query(
+      `INSERT INTO erp_coa_numbering_configs (branch_id, config_json, updated_by, updated_at)
+       VALUES ($1, $2::jsonb, $3, NOW())
+       ON CONFLICT (branch_id) DO UPDATE SET
+         config_json = EXCLUDED.config_json,
+         updated_by = EXCLUDED.updated_by,
+         updated_at = NOW()`,
+      [branchId, JSON.stringify(normalized), actorStr]
+    );
+  }
+
+  await logAccountingAudit({
+    branchId,
+    entityType: 'coa_numbering_config',
+    entityId: `${branchId}:coa_numbering`,
+    action: 'save_coa_numbering_config',
+    actor,
+    details: { before: prev, after: normalized },
+  });
+
+  return normalized;
+}
+
+const VALID_COA_RESEQ_TARGETS = new Set<CoaResequenceTarget>([
+  'kol',
+  'moin',
+  'tafsili_account',
+  'subledger',
+  'all_coa',
+]);
+
+const STANDARD_IRANIAN_COA_CODES = new Set(DEFAULT_IRANIAN_COA_SEED.map((s) => s.code));
+
+export async function resequenceCoaCodes(
+  branchId: string,
+  payload: {
+    target: CoaResequenceTarget;
+    dryRun?: boolean;
+    protectSystemAccounts?: boolean;
+    protectExternalSaman?: boolean;
+    configOverride?: Partial<ErpCoaNumberingConfig>;
+  },
+  actor: AuthUserLike
+): Promise<CoaResequenceResult> {
+  if (!isAdminUser(actor) && !canApproveAccountingVouchers(actor)) {
+    throw new Error('مرتب‌سازی کدهای سرفصل‌های حسابداری فقط برای مدیر سیستم یا تاییدکننده حسابداری مجاز است.');
+  }
+  if (!VALID_COA_RESEQ_TARGETS.has(payload.target)) {
+    throw new Error('محدوده انتخاب‌شده برای مرتب‌سازی کدینگ معتبر نیست.');
+  }
+
+  const dryRun = Boolean(payload.dryRun);
+  const protectSystem = payload.protectSystemAccounts !== false;
+  const protectSaman = payload.protectExternalSaman !== false;
+
+  const savedCfg = await getCoaNumberingConfig(branchId);
+  const effectiveCfg = payload.configOverride
+    ? normalizeCoaNumberingConfig({ ...savedCfg, ...payload.configOverride }, branchId)
+    : savedCfg;
+
+  const accounts = await listAccounts(branchId);
+  const subledgers = await listSubledgers(branchId);
+
+  const isSamanAccount = (desc?: string | null) =>
+    Boolean(desc && (desc.includes('سامان') || desc.includes('منتقل‌شده از')));
+  const isProtectedAccount = (acc: (typeof accounts)[number]) =>
+    (protectSystem && (acc.isSystem || STANDARD_IRANIAN_COA_CODES.has(acc.code))) ||
+    (protectSaman && isSamanAccount(acc.description));
+  const isProtectedSubledger = (sub: (typeof subledgers)[number]) =>
+    protectSaman && (sub.externalSource === 'saman' || sub.code.startsWith('SMN-'));
+
+  const targetLevels: Array<2 | 3 | 4> = [];
+  if (payload.target === 'kol' || payload.target === 'all_coa') targetLevels.push(2);
+  if (payload.target === 'moin' || payload.target === 'all_coa') targetLevels.push(3);
+  if (payload.target === 'tafsili_account' || payload.target === 'all_coa') targetLevels.push(4);
+  const includeSubledgers = payload.target === 'subledger' || payload.target === 'all_coa';
+
+  const accountChanges: Array<{
+    id: string;
+    level: number;
+    title: string;
+    oldCode: string;
+    newCode: string;
+  }> = [];
+  const subledgerChanges: Array<{
+    id: string;
+    subledgerType: string;
+    title: string;
+    oldCode: string;
+    newCode: string;
+  }> = [];
+  let skippedProtectedCount = 0;
+
+  // Plan account resequencing top-down (Kol -> Moin -> Level-4)
+  if (targetLevels.length > 0) {
+    const effectiveCodeById = new Map<string, string>(accounts.map((a) => [a.id, a.code]));
+    const targetLevelSet = new Set<number>(targetLevels);
+    const usedAccountCodes = new Set<string>();
+
+    for (const acc of accounts) {
+      if (!targetLevelSet.has(acc.level) || isProtectedAccount(acc)) {
+        usedAccountCodes.add(acc.code);
+      }
+    }
+
+    for (const lvl of targetLevels) {
+      const rule = getCoaRuleForLevel(effectiveCfg, lvl);
+      const levelAccounts = accounts
+        .filter((a) => a.level === lvl)
+        .sort((a, b) => a.code.localeCompare(b.code, 'en', { numeric: true }) || a.id.localeCompare(b.id));
+
+      const grouped = new Map<string, typeof levelAccounts>();
+      for (const acc of levelAccounts) {
+        if (isProtectedAccount(acc)) {
+          skippedProtectedCount++;
+          continue;
+        }
+        const gKey = rule.mode === 'hierarchical' ? acc.parentId || '__root__' : '__global__';
+        const bucket = grouped.get(gKey) || [];
+        bucket.push(acc);
+        grouped.set(gKey, bucket);
+      }
+
+      for (const [gKey, bucket] of grouped.entries()) {
+        const parentCode =
+          rule.mode === 'hierarchical' && gKey !== '__root__' ? effectiveCodeById.get(gKey) || '' : '';
+        let seq = rule.startNumber;
+        for (const acc of bucket) {
+          let nextCode = formatCoaAccountCode(rule, seq, parentCode);
+          let guard = 0;
+          while (usedAccountCodes.has(nextCode) && guard < 10000) {
+            seq += rule.step;
+            nextCode = formatCoaAccountCode(rule, seq, parentCode);
+            guard++;
+          }
+          usedAccountCodes.add(nextCode);
+          effectiveCodeById.set(acc.id, nextCode);
+          if (acc.code !== nextCode) {
+            accountChanges.push({
+              id: acc.id,
+              level: acc.level,
+              title: acc.title,
+              oldCode: acc.code,
+              newCode: nextCode,
+            });
+          }
+          seq += rule.step;
+        }
+      }
+    }
+  }
+
+  // Plan floating subledger resequencing
+  if (includeSubledgers) {
+    const usedSubCodes = new Set<string>();
+    const mutableSubs: typeof subledgers = [];
+    const sortedSubs = [...subledgers].sort(
+      (a, b) => a.code.localeCompare(b.code, 'en', { numeric: true }) || a.id.localeCompare(b.id)
+    );
+    for (const s of sortedSubs) {
+      if (isProtectedSubledger(s)) {
+        usedSubCodes.add(s.code);
+        skippedProtectedCount++;
+      } else {
+        mutableSubs.push(s);
+      }
+    }
+
+    const grouped = new Map<string, typeof mutableSubs>();
+    for (const s of mutableSubs) {
+      const gKey = effectiveCfg.subledger.strategy === 'unified' ? '__unified__' : s.subledgerType;
+      const bucket = grouped.get(gKey) || [];
+      bucket.push(s);
+      grouped.set(gKey, bucket);
+    }
+
+    for (const [gKey, bucket] of grouped.entries()) {
+      const rule = getEffectiveSubledgerRule(effectiveCfg, gKey === '__unified__' ? 'other' : gKey);
+      let seq = rule.startNumber;
+      for (const s of bucket) {
+        let nextCode = formatCoaSubledgerCode(rule, seq);
+        let guard = 0;
+        while (usedSubCodes.has(nextCode) && guard < 20000) {
+          seq += rule.step;
+          nextCode = formatCoaSubledgerCode(rule, seq);
+          guard++;
+        }
+        usedSubCodes.add(nextCode);
+        if (s.code !== nextCode) {
+          subledgerChanges.push({
+            id: s.id,
+            subledgerType: s.subledgerType,
+            title: s.title,
+            oldCode: s.code,
+            newCode: nextCode,
+          });
+        }
+        seq += rule.step;
+      }
+    }
+  }
+
+  const samples: CoaResequenceSample[] = [
+    ...accountChanges.map((c) => ({
+      id: c.id,
+      kind: 'account' as const,
+      levelLabel: ACCOUNT_LEVEL_LABELS_FA[c.level as 1 | 2 | 3 | 4] || `سطح ${c.level}`,
+      title: c.title,
+      oldCode: c.oldCode,
+      newCode: c.newCode,
+    })),
+    ...subledgerChanges.map((c) => ({
+      id: c.id,
+      kind: 'subledger' as const,
+      levelLabel: `تفصیلی (${SUBLEDGER_TYPE_LABELS_FA[c.subledgerType as keyof typeof SUBLEDGER_TYPE_LABELS_FA] || c.subledgerType})`,
+      title: c.title,
+      oldCode: c.oldCode,
+      newCode: c.newCode,
+    })),
+  ];
+
+  const totalAffected = accountChanges.length + subledgerChanges.length;
+
+  const { pg, pool } = await getOpsPool(branchId);
+
+  if (dryRun || totalAffected === 0) {
+    let estimatedCascade = 0;
+    const cascadeTargets: string[] = [];
+    if (pg && pool && accountChanges.length > 0) {
+      const accIds = accountChanges.map((c) => c.id);
+      try {
+        const polRes = await pool.query(
+          `SELECT COUNT(*)::int AS cnt FROM erp_counterparty_account_policies WHERE branch_id = $1 AND control_account_id = ANY($2::text[])`,
+          [branchId, accIds]
+        );
+        const cnt = Number(polRes.rows[0]?.cnt || 0);
+        if (cnt > 0) {
+          estimatedCascade += cnt;
+          cascadeTargets.push(`سیاست حساب‌های کنترلی طرف‌حساب (${cnt})`);
+        }
+      } catch {
+        // optional table
+      }
+    }
+    return {
+      target: payload.target,
+      dryRun,
+      affectedCount: totalAffected,
+      skippedProtectedCount,
+      cascadedRefsCount: estimatedCascade,
+      cascadedTargets: cascadeTargets,
+      previewSamples: samples.slice(0, 40),
+    };
+  }
+
+  // Local in-memory fallback
+  if (!pg || !pool) {
+    const stageToken = crypto.randomUUID().slice(0, 6);
+    const accById = new Map(accounts.map((a) => [a.id, a]));
+    const subById = new Map(subledgers.map((s) => [s.id, s]));
+
+    // Phase 1 temp codes
+    for (let i = 0; i < accountChanges.length; i++) {
+      const ch = accountChanges[i];
+      const orig = accById.get(ch.id);
+      if (orig) {
+        await upsertAccount(branchId, { ...orig, code: `__t_${stageToken}_${i}` }, actor, true);
+      }
+    }
+    for (const ch of accountChanges) {
+      const orig = accById.get(ch.id);
+      if (orig) {
+        await upsertAccount(branchId, { ...orig, code: ch.newCode }, actor, true);
+      }
+    }
+    for (let i = 0; i < subledgerChanges.length; i++) {
+      const ch = subledgerChanges[i];
+      const orig = subById.get(ch.id);
+      if (orig) {
+        await upsertSubledger(branchId, { ...orig, code: `__ts_${stageToken}_${i}` }, actor, true);
+      }
+    }
+    for (const ch of subledgerChanges) {
+      const orig = subById.get(ch.id);
+      if (orig) {
+        await upsertSubledger(branchId, { ...orig, code: ch.newCode }, actor, true);
+      }
+    }
+    let cascaded = 0;
+    const accCodeMap = new Map(accountChanges.map((c) => [c.id, c.newCode]));
+    for (const pol of localSuite.counterpartyPolicies) {
+      if (pol.branchId === branchId && accCodeMap.has(pol.controlAccountId)) {
+        pol.controlAccountCode = accCodeMap.get(pol.controlAccountId)!;
+        cascaded++;
+      }
+    }
+    await saveCoaNumberingConfig(branchId, effectiveCfg, actor);
+    return {
+      target: payload.target,
+      dryRun: false,
+      affectedCount: totalAffected,
+      skippedProtectedCount,
+      cascadedRefsCount: cascaded,
+      cascadedTargets: cascaded > 0 ? [`سیاست حساب‌های کنترلی طرف‌حساب (${cascaded})`] : [],
+      previewSamples: samples.slice(0, 40),
+    };
+  }
+
+  // PostgreSQL atomic two-phase collision-safe resequencing + cascade
+  await ensureCoaNumberingTable(pool);
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const stageToken = crypto.randomUUID().slice(0, 8);
+
+    // Phase 1: temp codes for accounts & subledgers
+    for (let i = 0; i < accountChanges.length; i++) {
+      await client.query(
+        `UPDATE acc_accounts SET code = $1, updated_at = NOW() WHERE branch_id = $2 AND id = $3`,
+        [`__reseq_${stageToken}_${i}`, branchId, accountChanges[i].id]
+      );
+    }
+    for (let i = 0; i < subledgerChanges.length; i++) {
+      await client.query(
+        `UPDATE acc_subledgers SET code = $1, updated_at = NOW() WHERE branch_id = $2 AND id = $3`,
+        [`__reseq_s_${stageToken}_${i}`, branchId, subledgerChanges[i].id]
+      );
+    }
+
+    // Phase 2: final codes
+    for (const ch of accountChanges) {
+      await client.query(
+        `UPDATE acc_accounts SET code = $1, updated_at = NOW() WHERE branch_id = $2 AND id = $3`,
+        [ch.newCode, branchId, ch.id]
+      );
+    }
+    for (const ch of subledgerChanges) {
+      await client.query(
+        `UPDATE acc_subledgers SET code = $1, updated_at = NOW() WHERE branch_id = $2 AND id = $3`,
+        [ch.newCode, branchId, ch.id]
+      );
+    }
+
+    // Phase 3: cascade denormalized account codes
+    let cascadedRefsCount = 0;
+    const cascadedTargets: string[] = [];
+    if (accountChanges.length > 0) {
+      const spPol = 'sp_coa_reseq_pol';
+      await client.query(`SAVEPOINT ${spPol}`);
+      try {
+        let polCount = 0;
+        for (const ch of accountChanges) {
+          const upd = await client.query(
+            `UPDATE erp_counterparty_account_policies
+             SET control_account_code = $1, updated_at = NOW()
+             WHERE branch_id = $2 AND control_account_id = $3 AND control_account_code IS DISTINCT FROM $1`,
+            [ch.newCode, branchId, ch.id]
+          );
+          polCount += Number(upd.rowCount || 0);
+        }
+        if (polCount > 0) {
+          cascadedRefsCount += polCount;
+          cascadedTargets.push(`سیاست حساب‌های کنترلی طرف‌حساب (${polCount})`);
+        }
+        await client.query(`RELEASE SAVEPOINT ${spPol}`);
+      } catch (err: any) {
+        await client.query(`ROLLBACK TO SAVEPOINT ${spPol}`);
+        await client.query(`RELEASE SAVEPOINT ${spPol}`);
+        if (err?.code !== '42P01' && err?.code !== '42703') throw err;
+      }
+    }
+
+    // Phase 4: persist config atomically
+    const actorStr = actorName(actor);
+    const persistedCfg = normalizeCoaNumberingConfig(
+      { ...effectiveCfg, updatedBy: actorStr, updatedAt: new Date().toISOString() },
+      branchId
+    );
+    await client.query(
+      `INSERT INTO erp_coa_numbering_configs (branch_id, config_json, updated_by, updated_at)
+       VALUES ($1, $2::jsonb, $3, NOW())
+       ON CONFLICT (branch_id) DO UPDATE SET
+         config_json = EXCLUDED.config_json,
+         updated_by = EXCLUDED.updated_by,
+         updated_at = NOW()`,
+      [branchId, JSON.stringify(persistedCfg), actorStr]
+    );
+
+    await client.query('COMMIT');
+
+    await logAccountingAudit({
+      branchId,
+      entityType: 'coa_numbering_resequence',
+      entityId: `${branchId}:${payload.target}`,
+      action: 'resequence_coa_codes',
+      actor,
+      details: {
+        target: payload.target,
+        protectSystem,
+        protectSaman,
+        affectedAccounts: accountChanges.length,
+        affectedSubledgers: subledgerChanges.length,
+        skippedProtectedCount,
+        cascadedRefsCount,
+      },
+    });
+
+    return {
+      target: payload.target,
+      dryRun: false,
+      affectedCount: totalAffected,
+      skippedProtectedCount,
+      cascadedRefsCount,
+      cascadedTargets,
+      previewSamples: samples.slice(0, 40),
+    };
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
