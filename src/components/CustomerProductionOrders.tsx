@@ -731,6 +731,7 @@ export default function CustomerProductionOrders({
   );
   const [existingTreasuryReceiptNo, setExistingTreasuryReceiptNo] = useState<string | undefined>(undefined);
   const [existingTreasuryReceiptId, setExistingTreasuryReceiptId] = useState<string | undefined>(undefined);
+  const [recordTreasuryReceipt, setRecordTreasuryReceipt] = useState<boolean>(false);
   const [orderNotes, setOrderNotes] = useState('');
 
   const handleFocusSelect = (e: React.FocusEvent<HTMLInputElement>) => {
@@ -775,6 +776,7 @@ export default function CustomerProductionOrders({
     ]);
     setExistingTreasuryReceiptNo(undefined);
     setExistingTreasuryReceiptId(undefined);
+    setRecordTreasuryReceipt(false);
     setOrderNotes('');
   }, [todayJalali, tomorrowJalali, defaultDepartment, customerCategories, bankAccounts, posTerminals, cashDrawers]);
 
@@ -874,6 +876,7 @@ export default function CustomerProductionOrders({
     setPrepaymentLines(restoredLines);
     setExistingTreasuryReceiptId(order.treasuryReceiptId);
     setExistingTreasuryReceiptNo(order.treasuryReceiptNo);
+    setRecordTreasuryReceipt(Boolean(order.treasuryReceiptId));
     setOrderNotes(order.notes || '');
     setViewMode('form');
   };
@@ -1119,8 +1122,8 @@ export default function CustomerProductionOrders({
       return;
     }
 
-    // Validate prepayment payment lines (when prepayment > 0)
-    if (prepaymentAmount > 0) {
+    // Validate prepayment payment lines strictly when creating/updating a treasury receipt
+    if (prepaymentAmount > 0 && recordTreasuryReceipt) {
       const prepayCheck = validateReceiptPaymentLines(prepaymentLines, {
         requireAtLeastOne: true,
         requireChequeNoOrSayad: true,
@@ -1138,12 +1141,14 @@ export default function CustomerProductionOrders({
       existingEditing?.orderNumber ||
       `PO-${activePeriodId.replace(/[^0-9]/g, '').slice(-4) || '1405'}-${String(periodOrders.length + 1).padStart(3, '0')}`;
 
-    // Automatic Unified Treasury Receipt creation/update whenever prepayment > 0
+    // Optional Unified Treasury Receipt creation/update/removal controlled by `recordTreasuryReceipt`
     let linkedReceiptId = existingTreasuryReceiptId;
     let linkedReceiptNo = existingTreasuryReceiptNo;
     let updatedReceipts = db.treasuryReceipts || [];
     let createdNewReceipt = false;
     let updatedExistingReceipt = false;
+    let removedExistingReceipt = false;
+    const removedReceiptNo = existingTreasuryReceiptNo;
 
     const unifiedPrepay =
       prepaymentAmount > 0
@@ -1157,7 +1162,7 @@ export default function CustomerProductionOrders({
           })
         : null;
 
-    if (unifiedPrepay && unifiedPrepay.amount > 0) {
+    if (recordTreasuryReceipt && unifiedPrepay && unifiedPrepay.amount > 0) {
       const existingRec = linkedReceiptId
         ? updatedReceipts.find(r => r.id === linkedReceiptId)
         : undefined;
@@ -1207,6 +1212,14 @@ export default function CustomerProductionOrders({
         linkedReceiptNo = newReceipt.receiptNo;
         createdNewReceipt = true;
       }
+    } else if (linkedReceiptId) {
+      const existedInList = updatedReceipts.some(r => r.id === linkedReceiptId);
+      if (existedInList) {
+        updatedReceipts = updatedReceipts.filter(r => r.id !== linkedReceiptId);
+        removedExistingReceipt = true;
+      }
+      linkedReceiptId = undefined;
+      linkedReceiptNo = undefined;
     }
 
     const computedStatus = deriveOverallOrderStatus(sanitizedItems, existingEditing?.status);
@@ -1256,9 +1269,11 @@ export default function CustomerProductionOrders({
     showToast(
       'success',
       createdNewReceipt && linkedReceiptNo
-        ? `سفارش تولید ${orderNumber} ثبت شد و سند پیش‌دریافت ${linkedReceiptNo} به‌صورت خودکار در خزانه‌داری صادر گردید.`
+        ? `سفارش تولید ${orderNumber} ثبت شد و سند پیش‌دریافت ${linkedReceiptNo} در خزانه‌داری صادر گردید.`
         : updatedExistingReceipt && linkedReceiptNo
         ? `تغییرات سفارش ${orderNumber} و سند خزانه‌داری ${linkedReceiptNo} با موفقیت به‌روزرسانی شد.`
+        : removedExistingReceipt
+        ? `تغییرات سفارش تولید ${orderNumber} ذخیره شد و سند خزانه‌داری قبلی${removedReceiptNo ? ` (${removedReceiptNo})` : ''} حذف گردید.`
         : editingOrderId
         ? `تغییرات سفارش تولید ${orderNumber} با موفقیت ذخیره شد.`
         : `سفارش تولید ${orderNumber} با ${toPersianDigits(sanitizedItems.length)} ردیف محصول با موفقیت ثبت شد.`
@@ -3384,24 +3399,57 @@ export default function CustomerProductionOrders({
                   subtitle="پیش‌فرض روی کارت‌خوان است؛ می‌توانید نوع دریافت را تغییر دهید یا چند ردیف پرداخت هم‌زمان ثبت کنید."
                 />
 
-                {/* Automatic Treasury Receipt Status Banner */}
-                <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-200 dark:border-emerald-500/25 flex items-center gap-2 text-xs font-bold text-emerald-700 dark:text-emerald-300">
-                  <CheckCircle className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-500" />
-                  {existingTreasuryReceiptNo ? (
-                    <span>
-                      متصل به سند دریافت خزانه‌داری <strong className="font-mono">{existingTreasuryReceiptNo}</strong> — تغییرات پیش‌پرداخت به‌صورت خودکار در خزانه‌داری به‌روزرسانی می‌شود.
-                    </span>
-                  ) : prepaymentAmount > 0 ? (
-                    <span>
-                      بلافاصله پس از ثبت سفارش، سند دریافت پیش‌پرداخت به مبلغ{' '}
-                      <strong className="font-mono">{toPersianDigits(formatWithCommas(prepaymentAmount))}</strong> ریال به‌صورت خودکار در خزانه‌داری ثبت می‌شود.
-                    </span>
-                  ) : (
-                    <span className="text-slate-600 dark:text-slate-400 font-medium">
-                      در صورت وارد کردن مبلغ پیش‌پرداخت (بیعانه)، سند دریافت آن پس از ثبت سفارش به‌صورت خودکار در خزانه‌داری ایجاد خواهد شد.
-                    </span>
-                  )}
-                </div>
+                {/* Optional Treasury Receipt Registration Toggle */}
+                <label
+                  className={`p-3 rounded-xl border flex items-start gap-2.5 cursor-pointer transition-colors ${
+                    recordTreasuryReceipt
+                      ? 'bg-emerald-50 dark:bg-emerald-500/10 border-emerald-300 dark:border-emerald-500/35'
+                      : existingTreasuryReceiptNo
+                      ? 'bg-amber-50 dark:bg-amber-500/10 border-amber-300 dark:border-amber-500/35'
+                      : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
+                  }`}
+                >
+                  <input
+                    type="checkbox"
+                    checked={recordTreasuryReceipt}
+                    onChange={e => setRecordTreasuryReceipt(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 rounded border-slate-300 dark:border-slate-600 text-emerald-600 focus:ring-emerald-500 cursor-pointer shrink-0"
+                  />
+                  <div className="space-y-1 text-xs">
+                    <div className="font-black text-slate-900 dark:text-white flex items-center gap-1.5">
+                      <span>ثبت سند دریافت پیش‌پرداخت در خزانه‌داری</span>
+                      {existingTreasuryReceiptNo && recordTreasuryReceipt && (
+                        <span className="font-mono text-[11px] font-bold px-1.5 py-0.5 rounded bg-emerald-100 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300">
+                          {existingTreasuryReceiptNo}
+                        </span>
+                      )}
+                    </div>
+                    {recordTreasuryReceipt ? (
+                      existingTreasuryReceiptNo && prepaymentAmount > 0 ? (
+                        <p className="text-[11px] font-bold text-emerald-700 dark:text-emerald-300">
+                          متصل به سند دریافت خزانه‌داری <strong className="font-mono">{existingTreasuryReceiptNo}</strong> — تغییرات پیش‌پرداخت در خزانه‌داری به‌روزرسانی می‌شود.
+                        </p>
+                      ) : prepaymentAmount > 0 ? (
+                        <p className="text-[11px] font-bold text-emerald-700 dark:text-emerald-300">
+                          پس از ثبت سفارش، سند دریافت پیش‌پرداخت به مبلغ{' '}
+                          <strong className="font-mono">{toPersianDigits(formatWithCommas(prepaymentAmount))}</strong> ریال در خزانه‌داری ثبت می‌شود.
+                        </p>
+                      ) : (
+                        <p className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                          برای صدور سند خزانه‌داری، مبلغ پیش‌پرداخت (بزرگ‌تر از صفر) وارد کنید.
+                        </p>
+                      )
+                    ) : existingTreasuryReceiptNo ? (
+                      <p className="text-[11px] font-bold text-amber-700 dark:text-amber-300">
+                        با برداشتن این تیک، سند خزانه‌داری قبلی (<strong className="font-mono">{existingTreasuryReceiptNo}</strong>) هنگام ذخیره حذف و اتصال آن قطع می‌شود.
+                      </p>
+                    ) : (
+                      <p className="text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                        به‌صورت پیش‌فرض سند خزانه‌داری ثبت نمی‌شود تا با اسناد ورودی صندوق سپیدار تکراری نشود؛ مبلغ پیش‌پرداخت فقط روی سفارش و رسید ثبت می‌گردد.
+                      </p>
+                    )}
+                  </div>
+                </label>
 
                 <div>
                   <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-300 mb-1.5">
