@@ -339,7 +339,7 @@ export function normalizeIranPhoneSafe(raw: unknown): string {
 }
 
 function parseJalaliYmd(jalaliDate: string | null | undefined): { year: number; month: number; day: number } | null {
-  const s = String(jalaliDate || '').trim();
+  const s = normalizeAsciiTimeDigits(jalaliDate);
   const m = s.match(/^(1[34]\d{2})[/-](\d{1,2})[/-](\d{1,2})/);
   if (!m) return null;
   const year = Number(m[1]);
@@ -457,7 +457,7 @@ export function extractSepidarDocTimeAndHour(params: {
 }
 
 function extractIsoDateOnly(rawDate: unknown): string | null {
-  const s = String(rawDate || '').trim();
+  const s = normalizeAsciiTimeDigits(rawDate);
   if (!s) return null;
   const m = s.match(/^(\d{4}-\d{2}-\d{2})/);
   if (m) return m[1];
@@ -1291,14 +1291,15 @@ function buildSystemAutoSyncActor(username = 'sepidar-autosync'): PgUserPublic {
 }
 
 /**
- * Main batched Sepidar Auto-Sync runner for a branch.
- * - Resolves the active fiscal period FIRST and computes SQL date bounds so historical
- *   years are NEVER loaded into Node.js memory (prevents OOM / HTTP 502).
- * - Fetches staging records in keyset-paginated SQL chunks with periodic `setImmediate`
- *   event-loop yields and O(1) Map lookups (prevents event-loop freezes / HTTP 504).
- * - In `ingest_hook` and `manual_incremental` modes, processes ONLY pending/updated rows
- *   (`match_status <> 'transferred'`). In `manual_full` mode, re-syncs the entire active
- *   fiscal period safely.
+ * Main streaming, memory-bounded Sepidar Auto-Sync runner for a branch.
+ * - Resolves the active fiscal period FIRST and computes SQL date bounds (including Persian-digit
+ *   period dates) so historical years are NEVER scanned into Node.js RAM.
+ * - Streams staging records per entity type in keyset-paginated 2,000-row batches with ZERO
+ *   spread-push calls (`arr.push(...large)`), O(1) Map lookups, and periodic `setImmediate` yields:
+ *   prevents `Maximum call stack size exceeded`, OOM HTTP 502, and event-loop HTTP 504 even on
+ *   hundreds of thousands of records.
+ * - Commits `pos_invoices`, staging status updates, and ERP collection deltas incrementally per
+ *   batch so progress is persisted and live-reported smoothly.
  * - STRICTLY NEVER writes `stockMovements` or `accountingVouchers`.
  */
 export async function runSepidarAutoSyncForBranch(params: {
@@ -1372,8 +1373,12 @@ export async function runSepidarAutoSyncForBranch(params: {
     const activePeriod = periods.find((p) => p?.isActive) || periods[0];
     const activePeriodId = String(activePeriod?.id || 'p-1');
     const activePeriodName = String(activePeriod?.name || activePeriodId);
-    const periodStartJalali: string | undefined = activePeriod?.startDate || undefined;
-    const periodEndJalali: string | undefined = activePeriod?.endDate || undefined;
+    const periodStartJalali: string | undefined = activePeriod?.startDate
+      ? normalizeJalaliYmdPadded(activePeriod.startDate) || String(activePeriod.startDate)
+      : undefined;
+    const periodEndJalali: string | undefined = activePeriod?.endDate
+      ? normalizeJalaliYmdPadded(activePeriod.endDate) || String(activePeriod.endDate)
+      : undefined;
     const sqlBounds = computeEffectiveSqlDateBounds({
       autoSyncStartDate: config.autoSyncStartDate,
       periodStartJalali,
@@ -1422,14 +1427,44 @@ export async function runSepidarAutoSyncForBranch(params: {
       erpRecordId: r.erp_record_id ? String(r.erp_record_id) : null,
     });
 
-    const PAGE_SIZE = 1000;
-    const fetchStagingPaginated = async (
+    const buildDocWhereClause = (entityType: SepidarEntityType): { whereSql: string; params: unknown[] } => {
+      const qParams: unknown[] = [branchId, entityType];
+      const conds: string[] = ['branch_id = $1', 'entity_type = $2'];
+      if (incrementalOnly) {
+        conds.push(`match_status <> 'transferred'`);
+      }
+      const jalaliBoundsConds: string[] = [`jalali_date IS NOT NULL`, `jalali_date <> ''`];
+      if (sqlBounds.minJalali) {
+        qParams.push(sqlBounds.minJalali);
+        jalaliBoundsConds.push(`jalali_date >= $${qParams.length}`);
+      }
+      if (sqlBounds.maxJalali) {
+        qParams.push(sqlBounds.maxJalali);
+        jalaliBoundsConds.push(`jalali_date <= $${qParams.length}`);
+      }
+      const isoFallbackConds: string[] = [`(jalali_date IS NULL OR jalali_date = '')`];
+      if (sqlBounds.minIso) {
+        qParams.push(sqlBounds.minIso);
+        isoFallbackConds.push(`LEFT(COALESCE(doc_date, ''), 10) >= $${qParams.length}`);
+      }
+      if (sqlBounds.maxIso) {
+        qParams.push(sqlBounds.maxIso);
+        isoFallbackConds.push(`LEFT(COALESCE(doc_date, ''), 10) <= $${qParams.length}`);
+      }
+      if (sqlBounds.minJalali || sqlBounds.maxJalali || sqlBounds.minIso || sqlBounds.maxIso) {
+        conds.push(`((${jalaliBoundsConds.join(' AND ')}) OR (${isoFallbackConds.join(' AND ')}))`);
+      }
+      return { whereSql: conds.join(' AND '), params: qParams };
+    };
+
+    const forEachStagingBatch = async (
       whereSql: string,
       baseParams: unknown[],
-      progressPrefix: string
-    ): Promise<StagingRowLite[]> => {
-      const results: StagingRowLite[] = [];
+      batchSize: number,
+      handler: (batch: StagingRowLite[]) => Promise<void>
+    ): Promise<number> => {
       let lastId = '';
+      let total = 0;
       while (true) {
         const nextIdx = baseParams.length + 1;
         const limitIdx = baseParams.length + 2;
@@ -1442,310 +1477,357 @@ export async function runSepidarAutoSyncForBranch(params: {
              AND id > $${nextIdx}
            ORDER BY id ASC
            LIMIT $${limitIdx}`,
-          [...baseParams, lastId, PAGE_SIZE]
+          [...baseParams, lastId, batchSize]
         );
         if (res.rows.length === 0) break;
-        for (const r of res.rows) {
-          results.push(mapStagingRow(r));
+        const batch: StagingRowLite[] = new Array(res.rows.length);
+        for (let i = 0; i < res.rows.length; i++) {
+          batch[i] = mapStagingRow(res.rows[i]);
         }
-        lastId = String(res.rows[res.rows.length - 1].id);
-        if (results.length >= PAGE_SIZE) {
-          params.onProgress?.(`${progressPrefix} (${results.length.toLocaleString('fa-IR')} رکورد)...`);
-        }
+        lastId = batch[batch.length - 1].id;
+        total += batch.length;
+        await handler(batch);
         await yieldToEventLoop();
-        if (res.rows.length < PAGE_SIZE) break;
+        if (res.rows.length < batchSize) break;
       }
-      return results;
+      return total;
     };
 
-    // 2) Fetch ONLY active-period enabled documents (and in incremental mode, ONLY pending/updated rows!)
-    const enabledDocTypes: SepidarEntityType[] = [];
-    if (config.syncSaleInvoices) enabledDocTypes.push('sale_invoice');
-    if (config.syncReceipts) enabledDocTypes.push('receipt');
-    if (config.syncPayments) enabledDocTypes.push('payment');
-    if (config.syncPurchaseInvoices) enabledDocTypes.push('purchase_invoice');
-    if (config.syncOffsettings) enabledDocTypes.push('offsetting');
+    // Quick existence pre-check in incremental mode so idle runs finish in ~15ms without loading ERP collections
+    if (incrementalOnly) {
+      const enabledAllTypes: SepidarEntityType[] = [];
+      if (config.syncTreasuryMasters) enabledAllTypes.push('bank_account', 'cash', 'pos');
+      if (config.syncProducts) enabledAllTypes.push('item');
+      if (config.syncCustomers) enabledAllTypes.push('party');
+      if (config.syncSaleInvoices) enabledAllTypes.push('sale_invoice');
+      if (config.syncReceipts) enabledAllTypes.push('receipt');
+      if (config.syncPayments) enabledAllTypes.push('payment');
+      if (config.syncPurchaseInvoices) enabledAllTypes.push('purchase_invoice');
+      if (config.syncOffsettings) enabledAllTypes.push('offsetting');
 
-    const loadedDocuments: StagingRowLite[] = [];
-    if (enabledDocTypes.length > 0) {
-      params.onProgress?.(
-        incrementalOnly
-          ? `بررسی اسناد جدید و تغییریافته دوره «${activePeriodName}»...`
-          : `خواندن اسناد دوره «${activePeriodName}» به صورت صفحه‌بندی‌شده...`
+      if (enabledAllTypes.length === 0) {
+        return {
+          branchId,
+          activePeriodId,
+          activePeriodName,
+          mode,
+          affectsInventory: false,
+          affectsAccounting: false,
+          startedAt,
+          finishedAt: new Date().toISOString(),
+          stats: emptyAllStats(),
+          skippedInactivePartiesCount: 0,
+          skippedExcelOverlapMonths: [],
+          touchedCollections: [],
+          warnings: [],
+          message: 'هیچ ماژولی برای همگام‌سازی خودکار فعال نشده است.',
+        };
+      }
+
+      const pendingCheck = await pool.query(
+        `SELECT 1 FROM sepidar_staging_records
+         WHERE branch_id = $1 AND entity_type = ANY($2::text[]) AND match_status <> 'transferred'
+         LIMIT 1`,
+        [branchId, enabledAllTypes]
       );
-      const docParams: unknown[] = [branchId, enabledDocTypes];
-      const docConds: string[] = ['branch_id = $1', 'entity_type = ANY($2::text[])'];
-      if (incrementalOnly) {
-        docConds.push(`match_status <> 'transferred'`);
-      }
-
-      // Indexed date-range filtering directly in PostgreSQL
-      const jalaliBoundsConds: string[] = [`jalali_date IS NOT NULL`, `jalali_date <> ''`];
-      if (sqlBounds.minJalali) {
-        docParams.push(sqlBounds.minJalali);
-        jalaliBoundsConds.push(`jalali_date >= $${docParams.length}`);
-      }
-      if (sqlBounds.maxJalali) {
-        docParams.push(sqlBounds.maxJalali);
-        jalaliBoundsConds.push(`jalali_date <= $${docParams.length}`);
-      }
-      const isoFallbackConds: string[] = [`(jalali_date IS NULL OR jalali_date = '')`];
-      if (sqlBounds.minIso) {
-        docParams.push(sqlBounds.minIso);
-        isoFallbackConds.push(`LEFT(COALESCE(doc_date, ''), 10) >= $${docParams.length}`);
-      }
-      if (sqlBounds.maxIso) {
-        docParams.push(sqlBounds.maxIso);
-        isoFallbackConds.push(`LEFT(COALESCE(doc_date, ''), 10) <= $${docParams.length}`);
-      }
-      if (sqlBounds.minJalali || sqlBounds.maxJalali || sqlBounds.minIso || sqlBounds.maxIso) {
-        docConds.push(`((${jalaliBoundsConds.join(' AND ')}) OR (${isoFallbackConds.join(' AND ')}))`);
-      }
-
-      const docs = await fetchStagingPaginated(
-        docConds.join(' AND '),
-        docParams,
-        'خواندن اسناد دوره فعال'
-      );
-      loadedDocuments.push(...docs);
-    }
-
-    // 3) Collect cross-doc party references (with lightweight SQL lookup for incremental receipts/payments
-    //    referencing already-transferred invoices, without loading Items JSON)
-    const salePartyMap = new Map<string, string>();
-    const purchasePartyMap = new Map<string, string>();
-    const missingSaleRefs = new Set<string>();
-    const missingPurchaseRefs = new Set<string>();
-
-    for (const d of loadedDocuments) {
-      if (d.entityType === 'sale_invoice' && d.payload?.PartyRef !== undefined && d.payload?.PartyRef !== null) {
-        const ref = String(d.payload.PartyRef).trim();
-        if (ref) salePartyMap.set(d.sourceId, ref);
-      } else if (
-        d.entityType === 'purchase_invoice' &&
-        d.payload?.PartyRef !== undefined &&
-        d.payload?.PartyRef !== null
-      ) {
-        const ref = String(d.payload.PartyRef).trim();
-        if (ref) purchasePartyMap.set(d.sourceId, ref);
+      if (pendingCheck.rows.length === 0) {
+        return {
+          branchId,
+          activePeriodId,
+          activePeriodName,
+          mode,
+          affectsInventory: false,
+          affectsAccounting: false,
+          startedAt,
+          finishedAt: new Date().toISOString(),
+          stats: emptyAllStats(),
+          skippedInactivePartiesCount: 0,
+          skippedExcelOverlapMonths: [],
+          touchedCollections: [],
+          warnings: [],
+          message: `همگام‌سازی خودکار سپیدار: هیچ رکورد جدید یا تغییریافته‌ای در دوره «${activePeriodName}» یافت نشد.`,
+        };
       }
     }
 
-    for (const d of loadedDocuments) {
-      const p = d.payload || {};
-      if (d.entityType === 'receipt') {
-        if (p.SaleInvoiceRef) {
-          const ref = String(p.SaleInvoiceRef).trim();
-          if (ref && !salePartyMap.has(ref)) missingSaleRefs.add(ref);
-        }
-        if (Array.isArray(p.Settlements)) {
-          for (const st of p.Settlements) {
-            if (st?.SaleInvoiceRef) {
-              const ref = String(st.SaleInvoiceRef).trim();
-              if (ref && !salePartyMap.has(ref)) missingSaleRefs.add(ref);
-            }
-          }
-        }
-      } else if (d.entityType === 'payment') {
-        if (p.PurchaseInvoiceRef) {
-          const ref = String(p.PurchaseInvoiceRef).trim();
-          if (ref && !purchasePartyMap.has(ref)) missingPurchaseRefs.add(ref);
-        }
-      }
+    // 2) Load ERP operational collections ONCE (NEVER salesTransactions/productSales!)
+    const collectionKeysToLoad: string[] = [];
+    if (config.syncTreasuryMasters || config.syncReceipts || config.syncPayments) {
+      collectionKeysToLoad.push('bankAccounts', 'cashDrawers', 'posTerminals');
     }
+    if (config.syncProducts || config.syncSaleInvoices || config.syncPurchaseInvoices) {
+      collectionKeysToLoad.push('productCategories', 'products');
+    }
+    if (
+      config.syncCustomers ||
+      config.syncSaleInvoices ||
+      config.syncReceipts ||
+      config.syncPayments ||
+      config.syncPurchaseInvoices ||
+      config.syncOffsettings
+    ) {
+      collectionKeysToLoad.push('customers', 'suppliers');
+    }
+    if (config.syncReceipts) collectionKeysToLoad.push('treasuryReceipts');
+    if (config.syncPayments) collectionKeysToLoad.push('treasuryPayments');
+    if (config.syncPurchaseInvoices) collectionKeysToLoad.push('purchaseInvoices');
+    if (config.syncOffsettings) collectionKeysToLoad.push('counterpartySettlements');
 
-    if (missingSaleRefs.size > 0) {
-      const refIds = Array.from(missingSaleRefs);
-      for (let i = 0; i < refIds.length; i += 500) {
-        const chunk = refIds.slice(i, i + 500);
-        const refRes = await pool.query(
-          `SELECT source_id, payload_json->>'PartyRef' AS party_ref
-           FROM sepidar_staging_records
-           WHERE branch_id = $1 AND entity_type = 'sale_invoice' AND source_id = ANY($2::text[])`,
-          [branchId, chunk]
-        );
-        for (const r of refRes.rows) {
-          if (r.party_ref) salePartyMap.set(String(r.source_id), String(r.party_ref).trim());
-        }
-      }
-    }
-    if (missingPurchaseRefs.size > 0) {
-      const refIds = Array.from(missingPurchaseRefs);
-      for (let i = 0; i < refIds.length; i += 500) {
-        const chunk = refIds.slice(i, i + 500);
-        const refRes = await pool.query(
-          `SELECT source_id, payload_json->>'PartyRef' AS party_ref
-           FROM sepidar_staging_records
-           WHERE branch_id = $1 AND entity_type = 'purchase_invoice' AND source_id = ANY($2::text[])`,
-          [branchId, chunk]
-        );
-        for (const r of refRes.rows) {
-          if (r.party_ref) purchasePartyMap.set(String(r.source_id), String(r.party_ref).trim());
-        }
-      }
-    }
+    params.onProgress?.(`بارگذاری جداول عملیاتی ERP برای دوره «${activePeriodName}»...`);
+    const loadedErp =
+      collectionKeysToLoad.length > 0
+        ? await loadCollectionsFromPg(actor, collectionKeysToLoad, branchId)
+        : { collections: {} as Record<string, unknown>, versions: {} as Record<string, number> };
 
-    // Extract referenced party source IDs from active-period loaded documents
-    const docReferencedPartyIds = new Set<string>();
-    const addDocPartyRef = (raw: unknown) => {
-      const s = String(raw ?? '').trim();
-      if (s && s !== '0' && s !== 'null' && s !== 'undefined') docReferencedPartyIds.add(s);
+    const versions: Record<string, number> = { ...(loadedErp.versions || {}) };
+    const productCategories: ProductCategory[] = Array.isArray(loadedErp.collections.productCategories)
+      ? (loadedErp.collections.productCategories as ProductCategory[]).slice()
+      : [];
+    const products: Product[] = Array.isArray(loadedErp.collections.products)
+      ? (loadedErp.collections.products as Product[]).slice()
+      : [];
+    const customers: Customer[] = Array.isArray(loadedErp.collections.customers)
+      ? (loadedErp.collections.customers as Customer[]).slice()
+      : [];
+    const suppliers: Supplier[] = Array.isArray(loadedErp.collections.suppliers)
+      ? (loadedErp.collections.suppliers as Supplier[]).slice()
+      : [];
+    const bankAccounts: BankAccount[] = Array.isArray(loadedErp.collections.bankAccounts)
+      ? (loadedErp.collections.bankAccounts as BankAccount[]).slice()
+      : [];
+    const cashDrawers: CashDrawer[] = Array.isArray(loadedErp.collections.cashDrawers)
+      ? (loadedErp.collections.cashDrawers as CashDrawer[]).slice()
+      : [];
+    const posTerminals: PosTerminal[] = Array.isArray(loadedErp.collections.posTerminals)
+      ? (loadedErp.collections.posTerminals as PosTerminal[]).slice()
+      : [];
+    const treasuryReceipts: TreasuryReceipt[] = Array.isArray(loadedErp.collections.treasuryReceipts)
+      ? (loadedErp.collections.treasuryReceipts as TreasuryReceipt[]).slice()
+      : [];
+    const treasuryPayments: TreasuryPayment[] = Array.isArray(loadedErp.collections.treasuryPayments)
+      ? (loadedErp.collections.treasuryPayments as TreasuryPayment[]).slice()
+      : [];
+    const purchaseInvoices: PurchaseInvoice[] = Array.isArray(loadedErp.collections.purchaseInvoices)
+      ? (loadedErp.collections.purchaseInvoices as PurchaseInvoice[]).slice()
+      : [];
+    const counterpartySettlements: CounterpartySettlement[] = Array.isArray(
+      loadedErp.collections.counterpartySettlements
+    )
+      ? (loadedErp.collections.counterpartySettlements as CounterpartySettlement[]).slice()
+      : [];
+
+    const collectionRefs: Record<string, unknown> = {
+      productCategories,
+      products,
+      customers,
+      suppliers,
+      bankAccounts,
+      cashDrawers,
+      posTerminals,
+      treasuryReceipts,
+      treasuryPayments,
+      purchaseInvoices,
+      counterpartySettlements,
     };
-    for (const d of loadedDocuments) {
-      const p = d.payload || {};
-      addDocPartyRef(p.PartyRef);
-      addDocPartyRef(p.DebitPartyRef);
-      addDocPartyRef(p.CreditPartyRef);
-      if (p.SaleInvoiceRef) addDocPartyRef(salePartyMap.get(String(p.SaleInvoiceRef).trim()));
-      if (p.PurchaseInvoiceRef) addDocPartyRef(purchasePartyMap.get(String(p.PurchaseInvoiceRef).trim()));
-      if (Array.isArray(p.Settlements)) {
-        for (const st of p.Settlements) {
-          addDocPartyRef(st?.PartyRef);
-          if (st?.SaleInvoiceRef) addDocPartyRef(salePartyMap.get(String(st.SaleInvoiceRef).trim()));
-          if (st?.PurchaseInvoiceRef) addDocPartyRef(purchasePartyMap.get(String(st.PurchaseInvoiceRef).trim()));
-        }
-      }
-    }
 
-    // 4) Fetch enabled master entities (paginated; in incremental mode, ONLY pending/updated masters
-    //    and ONLY relevant/non-zero parties so 30K idle parties are never re-scanned!)
-    const enabledNonPartyMasters: SepidarEntityType[] = [];
-    if (config.syncTreasuryMasters) {
-      enabledNonPartyMasters.push('bank_account', 'cash', 'pos');
-    }
-    if (config.syncProducts) {
-      enabledNonPartyMasters.push('item');
-    }
-
-    const loadedMasters: StagingRowLite[] = [];
-    if (enabledNonPartyMasters.length > 0) {
-      const mConds = ['branch_id = $1', 'entity_type = ANY($2::text[])'];
-      if (incrementalOnly) {
-        mConds.push(`match_status <> 'transferred'`);
-      }
-      const mRows = await fetchStagingPaginated(
-        mConds.join(' AND '),
-        [branchId, enabledNonPartyMasters],
-        'خواندن اطلاعات پایه سپیدار'
-      );
-      loadedMasters.push(...mRows);
-    }
-
-    const loadedParties: StagingRowLite[] = [];
-    if (config.syncCustomers) {
-      const pParams: unknown[] = [branchId];
-      const pConds: string[] = ['branch_id = $1', `entity_type = 'party'`];
-      if (incrementalOnly) {
-        pConds.push(`match_status <> 'transferred'`);
-        if (config.onlyActiveOrNonZeroBalanceCustomers) {
-          const refArr = Array.from(docReferencedPartyIds);
-          pParams.push(refArr);
-          pConds.push(`(
-            source_id = ANY($${pParams.length}::text[])
-            OR match_status = 'updated_after_transfer'
-            OR (payload_json->>'CustomerCredit' IS NOT NULL AND TRIM(payload_json->>'CustomerCredit') NOT IN ('', '0', '0.0', '0.00'))
-            OR (payload_json->>'Balance' IS NOT NULL AND TRIM(payload_json->>'Balance') NOT IN ('', '0', '0.0', '0.00'))
-            OR (payload_json->>'OpeningBalance' IS NOT NULL AND TRIM(payload_json->>'OpeningBalance') NOT IN ('', '0', '0.0', '0.00'))
-          )`);
-        }
-      }
-      const pRows = await fetchStagingPaginated(
-        pConds.join(' AND '),
-        pParams,
-        'خواندن طرف‌حساب‌های فعال سپیدار'
-      );
-      loadedParties.push(...pRows);
-    }
-
-    const allStaging: StagingRowLite[] = [...loadedMasters, ...loadedParties, ...loadedDocuments];
-
-    // Fast short-circuit when there is nothing pending to sync!
-    if (allStaging.length === 0) {
-      return {
-        branchId,
-        activePeriodId,
-        activePeriodName,
-        mode,
-        affectsInventory: false,
-        affectsAccounting: false,
-        startedAt,
-        finishedAt: new Date().toISOString(),
-        stats: emptyAllStats(),
-        skippedInactivePartiesCount: 0,
-        skippedExcelOverlapMonths: [],
-        touchedCollections: [],
-        warnings: [],
-        message: incrementalOnly
-          ? `همگام‌سازی خودکار سپیدار: هیچ رکورد جدید یا تغییریافته‌ای در دوره «${activePeriodName}» یافت نشد.`
-          : `بازهمگام‌سازی کامل دوره «${activePeriodName}»: هیچ رکوردی در بازه این دوره یافت نشد.`,
-      };
-    }
-
-    const byType = new Map<SepidarEntityType, StagingRowLite[]>();
-    for (const rec of allStaging) {
-      const list = byType.get(rec.entityType) || [];
-      list.push(rec);
-      byType.set(rec.entityType, list);
-    }
-
-    // Only load ERP collections actually needed for the entities present (NEVER load salesTransactions/productSales here!)
-    const collectionKeysSet = new Set<string>();
-    const hasTreasuryMasters =
-      (byType.get('bank_account')?.length || 0) > 0 ||
-      (byType.get('cash')?.length || 0) > 0 ||
-      (byType.get('pos')?.length || 0) > 0;
-    const hasItems = (byType.get('item')?.length || 0) > 0;
-    const hasParties = (byType.get('party')?.length || 0) > 0;
-    const hasSales = (byType.get('sale_invoice')?.length || 0) > 0;
-    const hasReceipts = (byType.get('receipt')?.length || 0) > 0;
-    const hasPayments = (byType.get('payment')?.length || 0) > 0;
-    const hasPurchases = (byType.get('purchase_invoice')?.length || 0) > 0;
-    const hasOffsettings = (byType.get('offsetting')?.length || 0) > 0;
-
-    if (hasTreasuryMasters || hasReceipts || hasPayments) {
-      collectionKeysSet.add('bankAccounts');
-      collectionKeysSet.add('cashDrawers');
-      collectionKeysSet.add('posTerminals');
-    }
-    if (hasItems || hasSales || hasPurchases) {
-      collectionKeysSet.add('productCategories');
-      collectionKeysSet.add('products');
-    }
-    if (hasParties || hasSales || hasReceipts || hasPayments || hasPurchases || hasOffsettings) {
-      collectionKeysSet.add('customers');
-      collectionKeysSet.add('suppliers');
-    }
-    if (hasReceipts) collectionKeysSet.add('treasuryReceipts');
-    if (hasPayments) collectionKeysSet.add('treasuryPayments');
-    if (hasPurchases) collectionKeysSet.add('purchaseInvoices');
-    if (hasOffsettings) collectionKeysSet.add('counterpartySettlements');
-
-    const collectionKeysToLoad = Array.from(collectionKeysSet);
     const stats = emptyAllStats();
-
     const warnings: string[] = [];
     const skippedExcelOverlapMonthsSet = new Set<string>();
     let skippedInactivePartiesCount = 0;
-    let touchedCollections: string[] = [];
+    const touchedCollectionsSet = new Set<string>();
+    const dirty = new Set<string>();
+    const transferBatchId = `auto-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`;
 
-    const stagingUpdates: Array<{
+    const flushDirtyCollections = async () => {
+      if (dirty.size === 0) return;
+      const keysToSave = Array.from(dirty);
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        const deltaPayload: Record<string, unknown> = {};
+        const deltaVersions: Record<string, number> = {};
+        for (const k of keysToSave) {
+          deltaPayload[k] = collectionRefs[k];
+          deltaVersions[k] = versions[k] || 0;
+        }
+        const syncRes = await syncCollectionsDeltaToPg(
+          actor,
+          deltaPayload,
+          deltaVersions,
+          params.ipAddress,
+          undefined,
+          branchId
+        );
+        if (syncRes.ok) {
+          if (syncRes.versions) {
+            for (const [k, v] of Object.entries(syncRes.versions)) {
+              versions[k] = Number(v || 0);
+            }
+          }
+          for (const k of keysToSave) touchedCollectionsSet.add(k);
+          dirty.clear();
+          broadcastBranchUpdate(branchId, {
+            type: 'db_update',
+            keys: keysToSave,
+            versions: syncRes.versions,
+            actorUsername: actor.username,
+          });
+          return;
+        }
+        if (syncRes.conflicts && syncRes.conflicts.length > 0 && attempt < 3) {
+          const fresh = await loadCollectionsFromPg(actor, keysToSave, branchId);
+          for (const k of keysToSave) {
+            if (fresh.versions && fresh.versions[k] !== undefined) {
+              versions[k] = Number(fresh.versions[k]);
+            }
+          }
+          continue;
+        }
+        throw new Error(syncRes.error || 'خطا در ذخیره دسته‌ای اطلاعات همگام‌سازی خودکار سپیدار در ERP');
+      }
+    };
+
+    type StagingUpdateItem = {
       id: string;
       matchStatus: string;
       erpEntityType: string | null;
       erpRecordId: string | null;
       suggestedErpLabel: string | null;
       transferResult: string;
-    }> = [];
+    };
+    type ImportedDocUpsertItem = {
+      rec: StagingRowLite;
+      mappedStatus: string;
+      resolvedRefs: Record<string, any>;
+    };
+
+    const flushStagingAndArchive = async (
+      updates: StagingUpdateItem[],
+      importedDocs: ImportedDocUpsertItem[]
+    ) => {
+      if (updates.length === 0 && importedDocs.length === 0) return;
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const chunkSize = 200;
+        for (let i = 0; i < updates.length; i += chunkSize) {
+          const chunk = updates.slice(i, i + chunkSize);
+          await client.query(
+            `UPDATE sepidar_staging_records AS s
+             SET match_status = v.match_status,
+                 erp_entity_type = COALESCE(v.erp_entity_type, s.erp_entity_type),
+                 erp_record_id = COALESCE(v.erp_record_id, s.erp_record_id),
+                 suggested_erp_id = COALESCE(v.erp_record_id, s.suggested_erp_id),
+                 suggested_erp_label = COALESCE(v.suggested_erp_label, s.suggested_erp_label),
+                 approved_at = CASE WHEN v.match_status = 'transferred' THEN COALESCE(s.approved_at, NOW()) ELSE s.approved_at END,
+                 approved_by = CASE WHEN v.match_status = 'transferred' THEN COALESCE(s.approved_by, $7) ELSE s.approved_by END,
+                 transferred_at = CASE WHEN v.match_status = 'transferred' THEN NOW() ELSE s.transferred_at END,
+                 transferred_by = CASE WHEN v.match_status = 'transferred' THEN $7 ELSE s.transferred_by END,
+                 transfer_result = v.transfer_result,
+                 updated_at = NOW()
+             FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[])
+               AS v(id, match_status, erp_entity_type, erp_record_id, suggested_erp_label, transfer_result)
+             WHERE s.id = v.id AND s.branch_id = $8`,
+            [
+              chunk.map((x) => x.id),
+              chunk.map((x) => x.matchStatus),
+              chunk.map((x) => x.erpEntityType),
+              chunk.map((x) => x.erpRecordId),
+              chunk.map((x) => x.suggestedErpLabel),
+              chunk.map((x) => x.transferResult),
+              actor.username,
+              branchId,
+            ]
+          );
+          await yieldToEventLoop();
+        }
+
+        const dedupedImportedDocs = new Map<string, ImportedDocUpsertItem>();
+        for (const item of importedDocs) {
+          dedupedImportedDocs.set(`${item.rec.entityType}:${item.rec.sourceId}`, item);
+        }
+        const uniqueImportedDocs = Array.from(dedupedImportedDocs.values());
+
+        for (let i = 0; i < uniqueImportedDocs.length; i += chunkSize) {
+          const chunk = uniqueImportedDocs.slice(i, i + chunkSize);
+          await client.query(
+            `INSERT INTO sepidar_imported_documents
+              (id, staging_record_id, branch_id, agent_id, source_system, source_db_name, doc_type,
+               source_id, doc_number, doc_date, jalali_date, jalali_year_month, is_return,
+               mapped_status, raw_state_code, total_amount_rial, net_amount_rial,
+               resolved_refs_json, document_snapshot_json, affects_inventory, affects_treasury,
+               approved_by, approved_at, transfer_batch_id)
+             SELECT
+               v.id, v.staging_record_id, $17, v.agent_id, 'sepidar', v.source_db_name, v.doc_type,
+               v.source_id, v.doc_number, v.doc_date, v.jalali_date, v.jalali_year_month, v.is_return,
+               v.mapped_status, v.raw_state_code, v.total_amount_rial, v.net_amount_rial,
+               v.resolved_refs_json::jsonb, v.document_snapshot_json::jsonb, FALSE, FALSE,
+               $18, NOW(), $19
+             FROM UNNEST(
+               $1::text[], $2::text[], $3::text[], $4::text[], $5::text[],
+               $6::text[], $7::text[], $8::text[], $9::text[], $10::text[],
+               $11::boolean[], $12::text[], $13::text[], $14::bigint[], $15::bigint[],
+               $16::text[], $20::text[]
+             ) AS v(
+               id, staging_record_id, agent_id, source_db_name, doc_type,
+               source_id, doc_number, doc_date, jalali_date, jalali_year_month,
+               is_return, mapped_status, raw_state_code, total_amount_rial, net_amount_rial,
+               resolved_refs_json, document_snapshot_json
+             )
+             ON CONFLICT (branch_id, doc_type, source_id)
+             DO UPDATE SET
+               doc_number = EXCLUDED.doc_number,
+               doc_date = EXCLUDED.doc_date,
+               jalali_date = EXCLUDED.jalali_date,
+               jalali_year_month = EXCLUDED.jalali_year_month,
+               is_return = EXCLUDED.is_return,
+               mapped_status = EXCLUDED.mapped_status,
+               raw_state_code = EXCLUDED.raw_state_code,
+               total_amount_rial = EXCLUDED.total_amount_rial,
+               net_amount_rial = EXCLUDED.net_amount_rial,
+               resolved_refs_json = EXCLUDED.resolved_refs_json,
+               document_snapshot_json = EXCLUDED.document_snapshot_json,
+               approved_by = EXCLUDED.approved_by,
+               approved_at = NOW(),
+               transfer_batch_id = EXCLUDED.transfer_batch_id`,
+            [
+              chunk.map((item) => `imp_${branchId}_${item.rec.entityType}_${item.rec.sourceId}`.slice(0, 180)),
+              chunk.map((item) => item.rec.id),
+              chunk.map((item) => item.rec.agentId || 'autosync'),
+              chunk.map((item) => item.rec.sourceDbName || 'Sepidar01'),
+              chunk.map((item) => item.rec.entityType),
+              chunk.map((item) => item.rec.sourceId),
+              chunk.map((item) => item.rec.docNumber),
+              chunk.map((item) => item.rec.docDate),
+              chunk.map((item) => item.rec.jalaliDate),
+              chunk.map((item) => item.rec.jalaliYearMonth),
+              chunk.map((item) => Boolean(item.rec.isReturn)),
+              chunk.map((item) => item.mappedStatus),
+              chunk.map((item) => item.rec.rawStateCode),
+              chunk.map((item) => Math.round(Number(item.rec.totalAmountRial || 0))),
+              chunk.map((item) => Math.round(Number(item.rec.netAmountRial || 0))),
+              chunk.map((item) => JSON.stringify(item.resolvedRefs || {})),
+              branchId,
+              actor.username,
+              transferBatchId,
+              chunk.map((item) => JSON.stringify(item.rec.payload || {})),
+            ]
+          );
+          await yieldToEventLoop();
+        }
+        await client.query('COMMIT');
+      } catch (dbErr) {
+        await client.query('ROLLBACK');
+        throw dbErr;
+      } finally {
+        client.release();
+      }
+      updates.length = 0;
+      importedDocs.length = 0;
+    };
 
     const queueStagingUpdate = (
+      target: StagingUpdateItem[],
       rec: StagingRowLite,
-      next: {
-        matchStatus: string;
-        erpEntityType: string | null;
-        erpRecordId: string | null;
-        suggestedErpLabel: string | null;
-        transferResult: string;
-      },
+      next: Omit<StagingUpdateItem, 'id'>,
       force = false
     ) => {
       if (
@@ -1754,505 +1836,700 @@ export async function runSepidarAutoSyncForBranch(params: {
         (rec.erpRecordId || null) !== (next.erpRecordId || null) ||
         (rec.erpEntityType || null) !== (next.erpEntityType || null)
       ) {
-        stagingUpdates.push({ id: rec.id, ...next });
+        target.push({ id: rec.id, ...next });
       }
     };
 
-    const importedDocUpserts: Array<{
-      rec: StagingRowLite;
-      mappedStatus: string;
-      resolvedRefs: Record<string, any>;
-    }> = [];
-
-    const transferBatchId = `auto-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`;
-
-    // Retry loop for optimistic concurrency on `syncCollectionsDeltaToPg`
-    let savedOk = false;
-    for (let attempt = 1; attempt <= 3; attempt++) {
-      // Reset per-attempt counters
-      Object.values(stats).forEach((s) => {
-        s.created = 0;
-        s.linked = 0;
-        s.updated = 0;
-        s.skipped = 0;
-        s.needsReview = 0;
-        s.cancelled = 0;
-      });
-      stagingUpdates.length = 0;
-      importedDocUpserts.length = 0;
-      skippedExcelOverlapMonthsSet.clear();
-      skippedInactivePartiesCount = 0;
-
-      params.onProgress?.(`بارگذاری اطلاعات عملیاتی ERP (${allStaging.length.toLocaleString('fa-IR')} رکورد در صف پردازش)...`);
-      const { collections, versions } =
-        collectionKeysToLoad.length > 0
-          ? await loadCollectionsFromPg(actor, collectionKeysToLoad, branchId)
-          : { collections: {} as Record<string, unknown>, versions: {} as Record<string, number> };
-
-      const productCategories: ProductCategory[] = Array.isArray(collections.productCategories)
-        ? [...(collections.productCategories as ProductCategory[])]
-        : [];
-      const products: Product[] = Array.isArray(collections.products)
-        ? [...(collections.products as Product[])]
-        : [];
-      const customers: Customer[] = Array.isArray(collections.customers)
-        ? [...(collections.customers as Customer[])]
-        : [];
-      const suppliers: Supplier[] = Array.isArray(collections.suppliers)
-        ? [...(collections.suppliers as Supplier[])]
-        : [];
-      const bankAccounts: BankAccount[] = Array.isArray(collections.bankAccounts)
-        ? [...(collections.bankAccounts as BankAccount[])]
-        : [];
-      const cashDrawers: CashDrawer[] = Array.isArray(collections.cashDrawers)
-        ? [...(collections.cashDrawers as CashDrawer[])]
-        : [];
-      const posTerminals: PosTerminal[] = Array.isArray(collections.posTerminals)
-        ? [...(collections.posTerminals as PosTerminal[])]
-        : [];
-      const treasuryReceipts: TreasuryReceipt[] = Array.isArray(collections.treasuryReceipts)
-        ? [...(collections.treasuryReceipts as TreasuryReceipt[])]
-        : [];
-      const treasuryPayments: TreasuryPayment[] = Array.isArray(collections.treasuryPayments)
-        ? [...(collections.treasuryPayments as TreasuryPayment[])]
-        : [];
-      const purchaseInvoices: PurchaseInvoice[] = Array.isArray(collections.purchaseInvoices)
-        ? [...(collections.purchaseInvoices as PurchaseInvoice[])]
-        : [];
-      const counterpartySettlements: CounterpartySettlement[] = Array.isArray(collections.counterpartySettlements)
-        ? [...(collections.counterpartySettlements as CounterpartySettlement[])]
-        : [];
-
-      const dirty = new Set<string>();
-
-      // ================================================================
-      // O(1) PRE-BUILT INDEX MAPS (eliminates all O(N^2) findIndex/filter loops!)
-      // ================================================================
-      const bankIdxById = new Map<string, number>();
-      const bankIdxBySepId = new Map<string, number>();
-      const bankIdxByNormAcc = new Map<string, number>();
-      const bankAccountIdBySepidarId = new Map<string, string>();
-      let firstPeriodBankId = '';
-      for (let i = 0; i < bankAccounts.length; i++) {
-        const b = bankAccounts[i];
-        if (String(b.periodId || '') !== activePeriodId) continue;
-        if (!firstPeriodBankId) firstPeriodBankId = b.id;
-        bankIdxById.set(b.id, i);
-        if (b.sepidarSourceId) {
-          bankIdxBySepId.set(b.sepidarSourceId, i);
-          bankAccountIdBySepidarId.set(b.sepidarSourceId, b.id);
-        }
-        const na = normalizeCodeSafe(b.accountNo);
-        if (na && !bankIdxByNormAcc.has(na)) bankIdxByNormAcc.set(na, i);
+    // ================================================================
+    // O(1) PRE-BUILT INDEX MAPS
+    // ================================================================
+    const bankIdxById = new Map<string, number>();
+    const bankIdxBySepId = new Map<string, number>();
+    const bankIdxByNormAcc = new Map<string, number>();
+    const bankAccountIdBySepidarId = new Map<string, string>();
+    let firstPeriodBankId = '';
+    for (let i = 0; i < bankAccounts.length; i++) {
+      const b = bankAccounts[i];
+      if (String(b.periodId || '') !== activePeriodId) continue;
+      if (!firstPeriodBankId) firstPeriodBankId = b.id;
+      bankIdxById.set(b.id, i);
+      if (b.sepidarSourceId) {
+        bankIdxBySepId.set(b.sepidarSourceId, i);
+        bankAccountIdBySepidarId.set(b.sepidarSourceId, b.id);
       }
+      const na = normalizeCodeSafe(b.accountNo);
+      if (na && !bankIdxByNormAcc.has(na)) bankIdxByNormAcc.set(na, i);
+    }
 
-      const cashIdxById = new Map<string, number>();
-      const cashIdxBySepId = new Map<string, number>();
-      const cashIdxsByNormTitle = new Map<string, number[]>();
-      const cashDrawerIdBySepidarId = new Map<string, string>();
-      let fallbackCashDrawerId: string | undefined = undefined;
-      for (let i = 0; i < cashDrawers.length; i++) {
-        const d = cashDrawers[i];
-        if (String(d.periodId || '') !== activePeriodId) continue;
-        if (!fallbackCashDrawerId) fallbackCashDrawerId = d.id;
-        cashIdxById.set(d.id, i);
-        if (d.sepidarSourceId) {
-          cashIdxBySepId.set(d.sepidarSourceId, i);
-          cashDrawerIdBySepidarId.set(d.sepidarSourceId, d.id);
-        }
-        const nt = normalizeTitleSafe(d.name);
-        if (nt) {
-          const arr = cashIdxsByNormTitle.get(nt) || [];
-          arr.push(i);
-          cashIdxsByNormTitle.set(nt, arr);
-        }
+    const cashIdxById = new Map<string, number>();
+    const cashIdxBySepId = new Map<string, number>();
+    const cashIdxsByNormTitle = new Map<string, number[]>();
+    const cashDrawerIdBySepidarId = new Map<string, string>();
+    let fallbackCashDrawerId: string | undefined = undefined;
+    for (let i = 0; i < cashDrawers.length; i++) {
+      const d = cashDrawers[i];
+      if (String(d.periodId || '') !== activePeriodId) continue;
+      if (!fallbackCashDrawerId) fallbackCashDrawerId = d.id;
+      cashIdxById.set(d.id, i);
+      if (d.sepidarSourceId) {
+        cashIdxBySepId.set(d.sepidarSourceId, i);
+        cashDrawerIdBySepidarId.set(d.sepidarSourceId, d.id);
       }
-
-      const posIdxById = new Map<string, number>();
-      const posIdxBySepId = new Map<string, number>();
-      const posIdxsByStrippedTerm = new Map<string, number[]>();
-      const posTerminalBySepidarId = new Map<string, { id: string; bankAccountId?: string }>();
-      for (let i = 0; i < posTerminals.length; i++) {
-        const t = posTerminals[i];
-        if (String(t.periodId || '') !== activePeriodId) continue;
-        posIdxById.set(t.id, i);
-        if (t.sepidarSourceId) {
-          posIdxBySepId.set(t.sepidarSourceId, i);
-          posTerminalBySepidarId.set(t.sepidarSourceId, { id: t.id, bankAccountId: t.bankAccountId });
-        }
-        const st = stripLeadingZerosSafe(normalizeCodeSafe(t.terminalId));
-        if (st) {
-          const arr = posIdxsByStrippedTerm.get(st) || [];
-          arr.push(i);
-          posIdxsByStrippedTerm.set(st, arr);
-        }
+      const nt = normalizeTitleSafe(d.name);
+      if (nt) {
+        const arr = cashIdxsByNormTitle.get(nt) || [];
+        arr.push(i);
+        cashIdxsByNormTitle.set(nt, arr);
       }
+    }
 
-      const productById = new Map<string, Product>();
-      const productBySepidarId = new Map<string, Product>();
-      for (const pr of products) {
-        productById.set(pr.id, pr);
-        if (pr.periodId === activePeriodId && pr.sepidarSourceId) {
-          productBySepidarId.set(pr.sepidarSourceId, pr);
+    const posIdxById = new Map<string, number>();
+    const posIdxBySepId = new Map<string, number>();
+    const posIdxsByStrippedTerm = new Map<string, number[]>();
+    const posTerminalBySepidarId = new Map<string, { id: string; bankAccountId?: string }>();
+    for (let i = 0; i < posTerminals.length; i++) {
+      const t = posTerminals[i];
+      if (String(t.periodId || '') !== activePeriodId) continue;
+      posIdxById.set(t.id, i);
+      if (t.sepidarSourceId) {
+        posIdxBySepId.set(t.sepidarSourceId, i);
+        posTerminalBySepidarId.set(t.sepidarSourceId, { id: t.id, bankAccountId: t.bankAccountId });
+      }
+      const st = stripLeadingZerosSafe(normalizeCodeSafe(t.terminalId));
+      if (st) {
+        const arr = posIdxsByStrippedTerm.get(st) || [];
+        arr.push(i);
+        posIdxsByStrippedTerm.set(st, arr);
+      }
+    }
+
+    const productById = new Map<string, Product>();
+    const productBySepidarId = new Map<string, Product>();
+    for (const pr of products) {
+      productById.set(pr.id, pr);
+      if (pr.periodId === activePeriodId && pr.sepidarSourceId) {
+        productBySepidarId.set(pr.sepidarSourceId, pr);
+      }
+    }
+
+    const supplierIdxById = new Map<string, number>();
+    const supplierIdxBySepId = new Map<string, number>();
+    const supplierIdxByStrippedCode = new Map<string, number>();
+    const supplierBySepidarId = new Map<string, Supplier>();
+    for (let i = 0; i < suppliers.length; i++) {
+      const su = suppliers[i];
+      if (String(su.periodId || '') !== activePeriodId) continue;
+      supplierIdxById.set(su.id, i);
+      if (su.sepidarSourceId) {
+        supplierIdxBySepId.set(su.sepidarSourceId, i);
+        supplierBySepidarId.set(su.sepidarSourceId, su);
+      }
+      const sc1 = stripLeadingZerosSafe(normalizeCodeSafe(su.code));
+      const sc2 = stripLeadingZerosSafe(normalizeCodeSafe(su.accountingCode));
+      if (sc1 && !supplierIdxByStrippedCode.has(sc1)) supplierIdxByStrippedCode.set(sc1, i);
+      if (sc2 && !supplierIdxByStrippedCode.has(sc2)) supplierIdxByStrippedCode.set(sc2, i);
+    }
+
+    const customerIdxById = new Map<string, number>();
+    const customerIdxBySepId = new Map<string, number>();
+    const customerIdxsByStrippedCode = new Map<string, number[]>();
+    const customerIdxsByPhone = new Map<string, number[]>();
+    const customerBySepidarId = new Map<string, Customer>();
+    const indexCustomerAt = (cu: Customer, idx: number) => {
+      customerIdxById.set(cu.id, idx);
+      if (cu.sepidarSourceId) {
+        customerIdxBySepId.set(cu.sepidarSourceId, idx);
+        customerBySepidarId.set(cu.sepidarSourceId, cu);
+      }
+      const sc1 = stripLeadingZerosSafe(normalizeCodeSafe(cu.code));
+      const sc2 = stripLeadingZerosSafe(normalizeCodeSafe(cu.accountingCode));
+      if (sc1) {
+        const arr = customerIdxsByStrippedCode.get(sc1) || [];
+        if (!arr.includes(idx)) arr.push(idx);
+        customerIdxsByStrippedCode.set(sc1, arr);
+      }
+      if (sc2 && sc2 !== sc1) {
+        const arr = customerIdxsByStrippedCode.get(sc2) || [];
+        if (!arr.includes(idx)) arr.push(idx);
+        customerIdxsByStrippedCode.set(sc2, arr);
+      }
+      const ph = normalizeIranPhoneSafe(cu.phone);
+      if (ph && ph.length >= 10) {
+        const arr = customerIdxsByPhone.get(ph) || [];
+        if (!arr.includes(idx)) arr.push(idx);
+        customerIdxsByPhone.set(ph, arr);
+      }
+    };
+    for (let i = 0; i < customers.length; i++) {
+      if (String(customers[i].periodId || '') !== activePeriodId) continue;
+      indexCustomerAt(customers[i], i);
+    }
+
+    const receiptIdxBySepId = new Map<string, number>();
+    const receiptIdxById = new Map<string, number>();
+    for (let i = 0; i < treasuryReceipts.length; i++) {
+      const r = treasuryReceipts[i];
+      if (r.periodId !== activePeriodId) continue;
+      receiptIdxById.set(r.id, i);
+      if (r.sepidarSourceId) receiptIdxBySepId.set(r.sepidarSourceId, i);
+    }
+
+    const paymentIdxBySepId = new Map<string, number>();
+    const paymentIdxById = new Map<string, number>();
+    for (let i = 0; i < treasuryPayments.length; i++) {
+      const x = treasuryPayments[i];
+      if (x.periodId !== activePeriodId) continue;
+      paymentIdxById.set(x.id, i);
+      if (x.sepidarSourceId) paymentIdxBySepId.set(x.sepidarSourceId, i);
+    }
+
+    const purchaseIdxBySepId = new Map<string, number>();
+    const purchaseIdxById = new Map<string, number>();
+    for (let i = 0; i < purchaseInvoices.length; i++) {
+      const x = purchaseInvoices[i];
+      if (x.periodId !== activePeriodId) continue;
+      purchaseIdxById.set(x.id, i);
+      if (x.sepidarSourceId) purchaseIdxBySepId.set(x.sepidarSourceId, i);
+    }
+
+    const settlementIdxBySepId = new Map<string, number>();
+    const settlementIdxById = new Map<string, number>();
+    for (let i = 0; i < counterpartySettlements.length; i++) {
+      const x = counterpartySettlements[i];
+      if (x.periodId !== activePeriodId) continue;
+      settlementIdxById.set(x.id, i);
+      if (x.sepidarSourceId) settlementIdxBySepId.set(x.sepidarSourceId, i);
+    }
+
+    const syncedPartySourceIdsInRun = new Set<string>();
+
+    const syncSinglePartyRow = (rec: StagingRowLite, batchUpdates: StagingUpdateItem[]) => {
+      if (syncedPartySourceIdsInRun.has(rec.sourceId)) return;
+      syncedPartySourceIdsInRun.add(rec.sourceId);
+
+      const p = rec.payload || {};
+      const fullName =
+        [p.Title, p.Name || p.FirstName, p.LastName]
+          .map((x) => String(x || '').trim())
+          .filter(Boolean)
+          .join(' ') || `طرف‌حساب سپیدار ${rec.sourceId}`;
+      const sepCode = String(p.Code || '').trim();
+      const strippedSepCode = stripLeadingZerosSafe(normalizeCodeSafe(sepCode));
+      const phones = Array.isArray(p.Phones) ? p.Phones : [];
+      const mainPhoneRaw = phones.find((ph: any) => ph?.IsMain)?.Phone || phones[0]?.Phone || '';
+      const normPhone = normalizeIranPhoneSafe(mainPhoneRaw);
+      const isVendorOnly = Boolean(p.IsVendor) && !Boolean(p.IsCustomer);
+
+      if (isVendorOnly) {
+        let idx: number | undefined =
+          (rec.erpRecordId ? supplierIdxById.get(rec.erpRecordId) : undefined) ??
+          supplierIdxBySepId.get(rec.sourceId);
+        if (idx === undefined && strippedSepCode) {
+          idx = supplierIdxByStrippedCode.get(strippedSepCode);
         }
-      }
 
-      const supplierIdxById = new Map<string, number>();
-      const supplierIdxBySepId = new Map<string, number>();
-      const supplierIdxByStrippedCode = new Map<string, number>();
-      const supplierBySepidarId = new Map<string, Supplier>();
-      for (let i = 0; i < suppliers.length; i++) {
-        const su = suppliers[i];
-        if (String(su.periodId || '') !== activePeriodId) continue;
-        supplierIdxById.set(su.id, i);
-        if (su.sepidarSourceId) {
-          supplierIdxBySepId.set(su.sepidarSourceId, i);
-          supplierBySepidarId.set(su.sepidarSourceId, su);
-        }
-        const sc1 = stripLeadingZerosSafe(normalizeCodeSafe(su.code));
-        const sc2 = stripLeadingZerosSafe(normalizeCodeSafe(su.accountingCode));
-        if (sc1 && !supplierIdxByStrippedCode.has(sc1)) supplierIdxByStrippedCode.set(sc1, i);
-        if (sc2 && !supplierIdxByStrippedCode.has(sc2)) supplierIdxByStrippedCode.set(sc2, i);
-      }
-
-      const customerIdxById = new Map<string, number>();
-      const customerIdxBySepId = new Map<string, number>();
-      const customerIdxsByStrippedCode = new Map<string, number[]>();
-      const customerIdxsByPhone = new Map<string, number[]>();
-      const customerBySepidarId = new Map<string, Customer>();
-      const indexCustomerAt = (cu: Customer, idx: number) => {
-        customerIdxById.set(cu.id, idx);
-        if (cu.sepidarSourceId) {
-          customerIdxBySepId.set(cu.sepidarSourceId, idx);
-          customerBySepidarId.set(cu.sepidarSourceId, cu);
-        }
-        const sc1 = stripLeadingZerosSafe(normalizeCodeSafe(cu.code));
-        const sc2 = stripLeadingZerosSafe(normalizeCodeSafe(cu.accountingCode));
-        if (sc1) {
-          const arr = customerIdxsByStrippedCode.get(sc1) || [];
-          if (!arr.includes(idx)) arr.push(idx);
-          customerIdxsByStrippedCode.set(sc1, arr);
-        }
-        if (sc2 && sc2 !== sc1) {
-          const arr = customerIdxsByStrippedCode.get(sc2) || [];
-          if (!arr.includes(idx)) arr.push(idx);
-          customerIdxsByStrippedCode.set(sc2, arr);
-        }
-        const ph = normalizeIranPhoneSafe(cu.phone);
-        if (ph && ph.length >= 10) {
-          const arr = customerIdxsByPhone.get(ph) || [];
-          if (!arr.includes(idx)) arr.push(idx);
-          customerIdxsByPhone.set(ph, arr);
-        }
-      };
-      for (let i = 0; i < customers.length; i++) {
-        if (String(customers[i].periodId || '') !== activePeriodId) continue;
-        indexCustomerAt(customers[i], i);
-      }
-
-      const receiptIdxBySepId = new Map<string, number>();
-      const receiptIdxById = new Map<string, number>();
-      for (let i = 0; i < treasuryReceipts.length; i++) {
-        const r = treasuryReceipts[i];
-        if (r.periodId !== activePeriodId) continue;
-        receiptIdxById.set(r.id, i);
-        if (r.sepidarSourceId) receiptIdxBySepId.set(r.sepidarSourceId, i);
-      }
-
-      const paymentIdxBySepId = new Map<string, number>();
-      const paymentIdxById = new Map<string, number>();
-      for (let i = 0; i < treasuryPayments.length; i++) {
-        const x = treasuryPayments[i];
-        if (x.periodId !== activePeriodId) continue;
-        paymentIdxById.set(x.id, i);
-        if (x.sepidarSourceId) paymentIdxBySepId.set(x.sepidarSourceId, i);
-      }
-
-      const purchaseIdxBySepId = new Map<string, number>();
-      const purchaseIdxById = new Map<string, number>();
-      for (let i = 0; i < purchaseInvoices.length; i++) {
-        const x = purchaseInvoices[i];
-        if (x.periodId !== activePeriodId) continue;
-        purchaseIdxById.set(x.id, i);
-        if (x.sepidarSourceId) purchaseIdxBySepId.set(x.sepidarSourceId, i);
-      }
-
-      const settlementIdxBySepId = new Map<string, number>();
-      const settlementIdxById = new Map<string, number>();
-      for (let i = 0; i < counterpartySettlements.length; i++) {
-        const x = counterpartySettlements[i];
-        if (x.periodId !== activePeriodId) continue;
-        settlementIdxById.set(x.id, i);
-        if (x.sepidarSourceId) settlementIdxBySepId.set(x.sepidarSourceId, i);
-      }
-
-      await yieldToEventLoop();
-
-      // ================================================================
-      // STEP A1: TREASURY MASTERS (bank_account -> cash -> pos)
-      // ================================================================
-      if (config.syncTreasuryMasters) {
-        for (const rec of byType.get('bank_account') || []) {
-          const p = rec.payload || {};
-          let idx: number | undefined =
-            (rec.erpRecordId ? bankIdxById.get(rec.erpRecordId) : undefined) ??
-            bankIdxBySepId.get(rec.sourceId);
-          if (idx === undefined && p.AccountNumberMasked) {
-            idx = bankIdxByNormAcc.get(normalizeCodeSafe(p.AccountNumberMasked));
-          }
-
-          if (idx !== undefined) {
-            const cur = bankAccounts[idx];
-            const next: BankAccount = {
-              ...cur,
-              branchName: p.BankBranchTitle ? String(p.BankBranchTitle).trim() : cur.branchName,
-              branchCode: p.BankBranchCode ? String(p.BankBranchCode).trim() : cur.branchCode,
-              accountHolder: p.Owner ? String(p.Owner).trim() : cur.accountHolder,
-              isActive: p.Active !== undefined ? Boolean(p.Active) : cur.isActive,
-              ...SEPIDAR_TAG_BASE,
-              sepidarSourceId: rec.sourceId,
-              sepidarSourceCode: p.AccountNumberMasked ? String(p.AccountNumberMasked) : rec.sourceId,
-            };
-            const changed = JSON.stringify(cur) !== JSON.stringify(next);
-            if (changed) {
-              bankAccounts[idx] = next;
-              dirty.add('bankAccounts');
-              stats.bank_account.updated++;
-            } else {
-              stats.bank_account.linked++;
-            }
-            bankAccountIdBySepidarId.set(rec.sourceId, next.id);
-            bankIdxBySepId.set(rec.sourceId, idx);
-            queueStagingUpdate(
-              rec,
-              {
-                matchStatus: 'transferred',
-                erpEntityType: 'bankAccount',
-                erpRecordId: next.id,
-                suggestedErpLabel: `${next.bankName} - ${next.accountNo}`,
-                transferResult: `همگام‌سازی خودکار حساب بانکی با برچسب سپیدار`,
-              },
-              changed
-            );
+        if (idx !== undefined) {
+          const cur = suppliers[idx];
+          const next: Supplier = {
+            ...cur,
+            name: fullName || cur.name,
+            phone: normPhone || cur.phone,
+            address: p.Address ? String(p.Address).trim() : cur.address,
+            isActive: p.IsActive !== undefined ? Boolean(p.IsActive) : cur.isActive,
+            ...SEPIDAR_TAG_BASE,
+            sepidarSourceId: rec.sourceId,
+            sepidarSourceCode: sepCode || rec.sourceId,
+          };
+          const changed = JSON.stringify(cur) !== JSON.stringify(next);
+          if (changed) {
+            suppliers[idx] = next;
+            dirty.add('suppliers');
+            stats.party.updated++;
           } else {
-            const newId = `sep-bank-${rec.sourceId}`;
-            const created: BankAccount = {
-              id: newId,
-              periodId: activePeriodId,
-              bankName: String(p.BankBranchTitle || p.Owner || 'بانک سپیدار').trim(),
-              branchName: String(p.BankBranchTitle || 'مرکزی').trim(),
-              branchCode: p.BankBranchCode ? String(p.BankBranchCode).trim() : undefined,
-              accountNo: String(p.AccountNumberMasked || `SEP-BNK-${rec.sourceId}`).trim(),
-              shaba: '',
-              accountType: 'جاری',
-              accountHolder: String(p.Owner || 'حساب متصل به سپیدار').trim(),
-              initialBalance: 0,
-              isActive: p.Active !== false,
-              notes: `منتقل‌شده خودکار از سپیدار (شناسه ${rec.sourceId})`,
-              createdAt: new Date().toISOString(),
-              ...SEPIDAR_TAG_BASE,
-              sepidarSourceId: rec.sourceId,
-              sepidarSourceCode: p.AccountNumberMasked ? String(p.AccountNumberMasked) : rec.sourceId,
-            };
-            const newIdx = bankAccounts.push(created) - 1;
-            if (!firstPeriodBankId) firstPeriodBankId = newId;
-            bankIdxById.set(newId, newIdx);
-            bankIdxBySepId.set(rec.sourceId, newIdx);
-            bankAccountIdBySepidarId.set(rec.sourceId, newId);
-            dirty.add('bankAccounts');
-            stats.bank_account.created++;
-            queueStagingUpdate(
-              rec,
-              {
-                matchStatus: 'transferred',
-                erpEntityType: 'bankAccount',
-                erpRecordId: newId,
-                suggestedErpLabel: `${created.bankName} - ${created.accountNo}`,
-                transferResult: `ایجاد خودکار حساب بانکی از سپیدار`,
-              },
-              true
-            );
+            stats.party.linked++;
           }
+          supplierBySepidarId.set(rec.sourceId, next);
+          supplierIdxBySepId.set(rec.sourceId, idx);
+          queueStagingUpdate(
+            batchUpdates,
+            rec,
+            {
+              matchStatus: 'transferred',
+              erpEntityType: 'supplier',
+              erpRecordId: next.id,
+              suggestedErpLabel: `${next.name} (تأمین‌کننده)`,
+              transferResult: `همگام‌سازی خودکار تأمین‌کننده با برچسب سپیدار`,
+            },
+            changed
+          );
+        } else {
+          const newId = `sep-sup-${rec.sourceId}`;
+          const created: Supplier = {
+            id: newId,
+            periodId: activePeriodId,
+            code: sepCode || `SEP-SUP-${rec.sourceId}`,
+            accountingCode: sepCode || undefined,
+            name: fullName,
+            phone: normPhone,
+            address: String(p.Address || '').trim(),
+            bankAccounts: [],
+            isActive: p.IsActive !== false,
+            suppliedItemIds: [],
+            ...SEPIDAR_TAG_BASE,
+            sepidarSourceId: rec.sourceId,
+            sepidarSourceCode: sepCode || rec.sourceId,
+          };
+          const newIdx = suppliers.push(created) - 1;
+          supplierIdxById.set(newId, newIdx);
+          supplierIdxBySepId.set(rec.sourceId, newIdx);
+          if (strippedSepCode && !supplierIdxByStrippedCode.has(strippedSepCode)) {
+            supplierIdxByStrippedCode.set(strippedSepCode, newIdx);
+          }
+          supplierBySepidarId.set(rec.sourceId, created);
+          dirty.add('suppliers');
+          stats.party.created++;
+          queueStagingUpdate(
+            batchUpdates,
+            rec,
+            {
+              matchStatus: 'transferred',
+              erpEntityType: 'supplier',
+              erpRecordId: newId,
+              suggestedErpLabel: `${created.name} (تأمین‌کننده)`,
+              transferResult: `ایجاد خودکار تأمین‌کننده فعال از سپیدار`,
+            },
+            true
+          );
+        }
+      } else {
+        let idx: number | undefined =
+          (rec.erpRecordId ? customerIdxById.get(rec.erpRecordId) : undefined) ??
+          customerIdxBySepId.get(rec.sourceId);
+        if (idx === undefined && strippedSepCode) {
+          const codeMatches = customerIdxsByStrippedCode.get(strippedSepCode);
+          if (codeMatches && codeMatches.length === 1) idx = codeMatches[0];
+        }
+        if (idx === undefined && normPhone && normPhone.length >= 10) {
+          const phoneMatches = customerIdxsByPhone.get(normPhone);
+          if (phoneMatches && phoneMatches.length === 1) idx = phoneMatches[0];
         }
 
-        for (const rec of byType.get('cash') || []) {
-          const p = rec.payload || {};
-          const title = String(p.Title || `صندوق سپیدار ${rec.sourceId}`).trim();
-          let idx: number | undefined =
-            (rec.erpRecordId ? cashIdxById.get(rec.erpRecordId) : undefined) ??
-            cashIdxBySepId.get(rec.sourceId);
-          if (idx === undefined) {
-            const nameMatches = cashIdxsByNormTitle.get(normalizeTitleSafe(title));
-            if (nameMatches && nameMatches.length === 1) idx = nameMatches[0];
-          }
-
-          if (idx !== undefined) {
-            const cur = cashDrawers[idx];
-            const next: CashDrawer = {
-              ...cur,
-              name: title || cur.name,
-              isActive: p.IsActive !== undefined ? Boolean(p.IsActive) : cur.isActive,
-              ...SEPIDAR_TAG_BASE,
-              sepidarSourceId: rec.sourceId,
-              sepidarSourceCode: rec.sourceId,
-            };
-            const changed = JSON.stringify(cur) !== JSON.stringify(next);
-            if (changed) {
-              cashDrawers[idx] = next;
-              dirty.add('cashDrawers');
-              stats.cash.updated++;
-            } else {
-              stats.cash.linked++;
-            }
-            cashDrawerIdBySepidarId.set(rec.sourceId, next.id);
-            cashIdxBySepId.set(rec.sourceId, idx);
-            queueStagingUpdate(
-              rec,
-              {
-                matchStatus: 'transferred',
-                erpEntityType: 'cashDrawer',
-                erpRecordId: next.id,
-                suggestedErpLabel: next.name,
-                transferResult: `همگام‌سازی خودکار صندوق نقدی با برچسب سپیدار`,
-              },
-              changed
-            );
+        if (idx !== undefined) {
+          const cur = customers[idx];
+          const candidateNoTs: Customer = {
+            ...cur,
+            name: fullName || cur.name,
+            phone: normPhone || cur.phone,
+            economicCode: p.EconomicCode ? String(p.EconomicCode).trim() : cur.economicCode,
+            nationalId:
+              p.NationalCode || p.IdentificationCode
+                ? String(p.NationalCode || p.IdentificationCode).trim()
+                : cur.nationalId,
+            email: p.Email ? String(p.Email).trim() : cur.email,
+            address: p.Address ? String(p.Address).trim() : cur.address,
+            isActive: p.IsActive !== undefined ? Boolean(p.IsActive) : cur.isActive,
+            ...SEPIDAR_TAG_BASE,
+            sepidarSourceId: rec.sourceId,
+            sepidarSourceCode: sepCode || rec.sourceId,
+          };
+          const changed = JSON.stringify(cur) !== JSON.stringify(candidateNoTs);
+          const next: Customer = changed ? { ...candidateNoTs, updatedAt: new Date().toISOString() } : cur;
+          if (changed) {
+            customers[idx] = next;
+            dirty.add('customers');
+            stats.party.updated++;
           } else {
-            const newId = `sep-cash-${rec.sourceId}`;
-            const created: CashDrawer = {
-              id: newId,
-              periodId: activePeriodId,
-              code: `SEP-CSH-${rec.sourceId}`,
-              name: title,
-              location: 'صندوق فروشگاه (سپیدار)',
-              initialBalance: 0,
-              isActive: p.IsActive !== false,
-              notes: `منتقل‌شده خودکار از سپیدار (شناسه ${rec.sourceId})`,
-              createdAt: new Date().toISOString(),
-              ...SEPIDAR_TAG_BASE,
-              sepidarSourceId: rec.sourceId,
-              sepidarSourceCode: rec.sourceId,
-            };
-            const newIdx = cashDrawers.push(created) - 1;
-            if (!fallbackCashDrawerId) fallbackCashDrawerId = newId;
-            cashIdxById.set(newId, newIdx);
-            cashIdxBySepId.set(rec.sourceId, newIdx);
-            cashDrawerIdBySepidarId.set(rec.sourceId, newId);
-            dirty.add('cashDrawers');
-            stats.cash.created++;
-            queueStagingUpdate(
-              rec,
-              {
-                matchStatus: 'transferred',
-                erpEntityType: 'cashDrawer',
-                erpRecordId: newId,
-                suggestedErpLabel: created.name,
-                transferResult: `ایجاد خودکار صندوق نقدی از سپیدار`,
-              },
-              true
-            );
+            stats.party.linked++;
           }
-        }
-
-        for (const rec of byType.get('pos') || []) {
-          const p = rec.payload || {};
-          const termNo = String(p.TerminalNumber || `SEP-POS-${rec.sourceId}`).trim();
-          const linkedBankId =
-            (p.BankAccountRef !== undefined && p.BankAccountRef !== null
-              ? bankAccountIdBySepidarId.get(String(p.BankAccountRef).trim())
-              : undefined) ||
-            firstPeriodBankId ||
-            '';
-          let idx: number | undefined =
-            (rec.erpRecordId ? posIdxById.get(rec.erpRecordId) : undefined) ??
-            posIdxBySepId.get(rec.sourceId);
-          if (idx === undefined && p.TerminalNumber) {
-            const termMatches = posIdxsByStrippedTerm.get(stripLeadingZerosSafe(normalizeCodeSafe(termNo)));
-            if (termMatches && termMatches.length === 1) idx = termMatches[0];
-          }
-
-          if (idx !== undefined) {
-            const cur = posTerminals[idx];
-            const next: PosTerminal = {
-              ...cur,
-              terminalId: termNo || cur.terminalId,
-              merchantId: p.AcceptorNumber ? String(p.AcceptorNumber).trim() : cur.merchantId,
-              serialNo: p.SerialNumber ? String(p.SerialNumber).trim() : cur.serialNo,
-              bankAccountId: linkedBankId || cur.bankAccountId,
-              isActive: p.Active !== undefined ? Boolean(p.Active) : cur.isActive,
-              ...SEPIDAR_TAG_BASE,
-              sepidarSourceId: rec.sourceId,
-              sepidarSourceCode: termNo,
-            };
-            const changed = JSON.stringify(cur) !== JSON.stringify(next);
-            if (changed) {
-              posTerminals[idx] = next;
-              dirty.add('posTerminals');
-              stats.pos.updated++;
-            } else {
-              stats.pos.linked++;
-            }
-            posTerminalBySepidarId.set(rec.sourceId, { id: next.id, bankAccountId: next.bankAccountId });
-            posIdxBySepId.set(rec.sourceId, idx);
-            queueStagingUpdate(
-              rec,
-              {
-                matchStatus: 'transferred',
-                erpEntityType: 'posTerminal',
-                erpRecordId: next.id,
-                suggestedErpLabel: `${next.pspName || 'POS'} - ${next.terminalId}`,
-                transferResult: `همگام‌سازی خودکار کارت‌خوان با برچسب سپیدار`,
-              },
-              changed
-            );
-          } else {
-            const newId = `sep-pos-${rec.sourceId}`;
-            const created: PosTerminal = {
-              id: newId,
-              periodId: activePeriodId,
-              terminalId: termNo,
-              merchantId: String(p.AcceptorNumber || '').trim(),
-              model: 'کارت‌خوان متصل به سپیدار',
-              pspName: 'پوز سپیدار',
-              bankAccountId: linkedBankId,
-              serialNo: p.SerialNumber ? String(p.SerialNumber).trim() : undefined,
-              connectionType: 'LAN',
-              isActive: p.Active !== false,
-              notes: `منتقل‌شده خودکار از سپیدار (POSId: ${rec.sourceId})`,
-              createdAt: new Date().toISOString(),
-              ...SEPIDAR_TAG_BASE,
-              sepidarSourceId: rec.sourceId,
-              sepidarSourceCode: termNo,
-            };
-            const newIdx = posTerminals.push(created) - 1;
-            posIdxById.set(newId, newIdx);
-            posIdxBySepId.set(rec.sourceId, newIdx);
-            posTerminalBySepidarId.set(rec.sourceId, { id: newId, bankAccountId: linkedBankId });
-            dirty.add('posTerminals');
-            stats.pos.created++;
-            queueStagingUpdate(
-              rec,
-              {
-                matchStatus: 'transferred',
-                erpEntityType: 'posTerminal',
-                erpRecordId: newId,
-                suggestedErpLabel: `${created.pspName} - ${created.terminalId}`,
-                transferResult: `ایجاد خودکار دستگاه کارت‌خوان از سپیدار`,
-              },
-              true
-            );
-          }
+          indexCustomerAt(next, idx);
+          queueStagingUpdate(
+            batchUpdates,
+            rec,
+            {
+              matchStatus: 'transferred',
+              erpEntityType: 'customer',
+              erpRecordId: next.id,
+              suggestedErpLabel: `${next.name} (${next.code})`,
+              transferResult: `همگام‌سازی خودکار مشتری با برچسب سپیدار`,
+            },
+            changed
+          );
+        } else {
+          const newId = `sep-cust-${rec.sourceId}`;
+          const created: Customer = {
+            id: newId,
+            periodId: activePeriodId,
+            code: sepCode || `SEP-C-${rec.sourceId}`,
+            accountingCode: sepCode || undefined,
+            name: fullName,
+            type: 'حقیقی',
+            customerSource: 'in_store',
+            phone: normPhone,
+            nationalId:
+              p.NationalCode || p.IdentificationCode
+                ? String(p.NationalCode || p.IdentificationCode).trim()
+                : undefined,
+            economicCode: p.EconomicCode ? String(p.EconomicCode).trim() : undefined,
+            email: p.Email ? String(p.Email).trim() : undefined,
+            address: String(p.Address || '').trim(),
+            creditLimit: toRialInteger(p.CustomerCredit || 0) || undefined,
+            isActive: p.IsActive !== false,
+            status: p.IsActive === false ? 'inactive' : 'active',
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+            ...SEPIDAR_TAG_BASE,
+            sepidarSourceId: rec.sourceId,
+            sepidarSourceCode: sepCode || rec.sourceId,
+          };
+          const newIdx = customers.push(created) - 1;
+          indexCustomerAt(created, newIdx);
+          dirty.add('customers');
+          stats.party.created++;
+          queueStagingUpdate(
+            batchUpdates,
+            rec,
+            {
+              matchStatus: 'transferred',
+              erpEntityType: 'customer',
+              erpRecordId: newId,
+              suggestedErpLabel: `${created.name} (${created.code})`,
+              transferResult: `ایجاد خودکار مشتری دارای گردش/مانده از سپیدار`,
+            },
+            true
+          );
         }
       }
+    };
 
-      // ================================================================
-      // STEP A2: PRODUCTS (`item` -> `products`, 100% Formula-Safe!)
-      // ================================================================
-      if (config.syncProducts) {
-        const itemRows = byType.get('item') || [];
-        for (let idxItem = 0; idxItem < itemRows.length; idxItem++) {
-          if (idxItem > 0 && idxItem % 150 === 0) await yieldToEventLoop();
-          const rec = itemRows[idxItem];
+    const ensureReferencedPartiesSynced = async (
+      partyRefs: Set<string>,
+      batchUpdates: StagingUpdateItem[]
+    ) => {
+      if (!config.syncCustomers || partyRefs.size === 0) return;
+      const toFetch: string[] = [];
+      for (const ref of partyRefs) {
+        if (!ref || syncedPartySourceIdsInRun.has(ref)) continue;
+        if (incrementalOnly && (customerBySepidarId.has(ref) || supplierBySepidarId.has(ref))) continue;
+        toFetch.push(ref);
+      }
+      if (toFetch.length === 0) return;
+      for (let i = 0; i < toFetch.length; i += 400) {
+        const chunk = toFetch.slice(i, i + 400);
+        const res = await pool.query(
+          `SELECT id, entity_type, source_id, source_db_name, agent_id, doc_date, source_mod_date, jalali_date,
+                  jalali_year_month, doc_number, raw_state_code, is_return, is_active_in_source,
+                  total_amount_rial, net_amount_rial, payload_json, match_status, erp_entity_type, erp_record_id
+           FROM sepidar_staging_records
+           WHERE branch_id = $1 AND entity_type = 'party' AND source_id = ANY($2::text[])`,
+          [branchId, chunk]
+        );
+        for (const r of res.rows) {
+          syncSinglePartyRow(mapStagingRow(r), batchUpdates);
+        }
+      }
+    };
+
+    const resolvePartyFromRef = (
+      partyRefRaw: unknown,
+      fallbackName: string,
+      preferSupplier = false
+    ): { type: 'customer' | 'supplier' | 'other'; id?: string; name: string; code?: string; phone?: string } => {
+      const ref = String(partyRefRaw ?? '').trim();
+      if (ref) {
+        if (preferSupplier) {
+          const sup = supplierBySepidarId.get(ref);
+          if (sup) return { type: 'supplier', id: sup.id, name: sup.name, code: sup.code, phone: sup.phone };
+          const cust = customerBySepidarId.get(ref);
+          if (cust) return { type: 'customer', id: cust.id, name: cust.name, code: cust.code, phone: cust.phone };
+        } else {
+          const cust = customerBySepidarId.get(ref);
+          if (cust) return { type: 'customer', id: cust.id, name: cust.name, code: cust.code, phone: cust.phone };
+          const sup = supplierBySepidarId.get(ref);
+          if (sup) return { type: 'supplier', id: sup.id, name: sup.name, code: sup.code, phone: sup.phone };
+        }
+      }
+      return { type: 'other', name: fallbackName };
+    };
+
+    // ================================================================
+    // PHASE A1: TREASURY MASTERS (bank_account -> cash -> pos)
+    // ================================================================
+    if (config.syncTreasuryMasters) {
+      params.onProgress?.('همگام‌سازی حساب‌های بانکی، صندوق‌ها و کارت‌خوان‌ها...');
+      const masterUpdates: StagingUpdateItem[] = [];
+      const treasuryTypes: SepidarEntityType[] = ['bank_account', 'cash', 'pos'];
+      for (const mType of treasuryTypes) {
+        const conds = ['branch_id = $1', 'entity_type = $2'];
+        if (incrementalOnly) conds.push(`match_status <> 'transferred'`);
+        await forEachStagingBatch(conds.join(' AND '), [branchId, mType], 1000, async (batch) => {
+          for (const rec of batch) {
+            const p = rec.payload || {};
+            if (mType === 'bank_account') {
+              let idx: number | undefined =
+                (rec.erpRecordId ? bankIdxById.get(rec.erpRecordId) : undefined) ??
+                bankIdxBySepId.get(rec.sourceId);
+              if (idx === undefined && p.AccountNumberMasked) {
+                idx = bankIdxByNormAcc.get(normalizeCodeSafe(p.AccountNumberMasked));
+              }
+              if (idx !== undefined) {
+                const cur = bankAccounts[idx];
+                const next: BankAccount = {
+                  ...cur,
+                  branchName: p.BankBranchTitle ? String(p.BankBranchTitle).trim() : cur.branchName,
+                  branchCode: p.BankBranchCode ? String(p.BankBranchCode).trim() : cur.branchCode,
+                  accountHolder: p.Owner ? String(p.Owner).trim() : cur.accountHolder,
+                  isActive: p.Active !== undefined ? Boolean(p.Active) : cur.isActive,
+                  ...SEPIDAR_TAG_BASE,
+                  sepidarSourceId: rec.sourceId,
+                  sepidarSourceCode: p.AccountNumberMasked ? String(p.AccountNumberMasked) : rec.sourceId,
+                };
+                const changed = JSON.stringify(cur) !== JSON.stringify(next);
+                if (changed) {
+                  bankAccounts[idx] = next;
+                  dirty.add('bankAccounts');
+                  stats.bank_account.updated++;
+                } else {
+                  stats.bank_account.linked++;
+                }
+                bankAccountIdBySepidarId.set(rec.sourceId, next.id);
+                bankIdxBySepId.set(rec.sourceId, idx);
+                queueStagingUpdate(
+                  masterUpdates,
+                  rec,
+                  {
+                    matchStatus: 'transferred',
+                    erpEntityType: 'bankAccount',
+                    erpRecordId: next.id,
+                    suggestedErpLabel: `${next.bankName} - ${next.accountNo}`,
+                    transferResult: `همگام‌سازی خودکار حساب بانکی با برچسب سپیدار`,
+                  },
+                  changed
+                );
+              } else {
+                const newId = `sep-bank-${rec.sourceId}`;
+                const created: BankAccount = {
+                  id: newId,
+                  periodId: activePeriodId,
+                  bankName: String(p.BankBranchTitle || p.Owner || 'بانک سپیدار').trim(),
+                  branchName: String(p.BankBranchTitle || 'مرکزی').trim(),
+                  branchCode: p.BankBranchCode ? String(p.BankBranchCode).trim() : undefined,
+                  accountNo: String(p.AccountNumberMasked || `SEP-BNK-${rec.sourceId}`).trim(),
+                  shaba: '',
+                  accountType: 'جاری',
+                  accountHolder: String(p.Owner || 'حساب متصل به سپیدار').trim(),
+                  initialBalance: 0,
+                  isActive: p.Active !== false,
+                  notes: `منتقل‌شده خودکار از سپیدار (شناسه ${rec.sourceId})`,
+                  createdAt: new Date().toISOString(),
+                  ...SEPIDAR_TAG_BASE,
+                  sepidarSourceId: rec.sourceId,
+                  sepidarSourceCode: p.AccountNumberMasked ? String(p.AccountNumberMasked) : rec.sourceId,
+                };
+                const newIdx = bankAccounts.push(created) - 1;
+                if (!firstPeriodBankId) firstPeriodBankId = newId;
+                bankIdxById.set(newId, newIdx);
+                bankIdxBySepId.set(rec.sourceId, newIdx);
+                bankAccountIdBySepidarId.set(rec.sourceId, newId);
+                dirty.add('bankAccounts');
+                stats.bank_account.created++;
+                queueStagingUpdate(
+                  masterUpdates,
+                  rec,
+                  {
+                    matchStatus: 'transferred',
+                    erpEntityType: 'bankAccount',
+                    erpRecordId: newId,
+                    suggestedErpLabel: `${created.bankName} - ${created.accountNo}`,
+                    transferResult: `ایجاد خودکار حساب بانکی از سپیدار`,
+                  },
+                  true
+                );
+              }
+            } else if (mType === 'cash') {
+              const title = String(p.Title || `صندوق سپیدار ${rec.sourceId}`).trim();
+              let idx: number | undefined =
+                (rec.erpRecordId ? cashIdxById.get(rec.erpRecordId) : undefined) ??
+                cashIdxBySepId.get(rec.sourceId);
+              if (idx === undefined) {
+                const nameMatches = cashIdxsByNormTitle.get(normalizeTitleSafe(title));
+                if (nameMatches && nameMatches.length === 1) idx = nameMatches[0];
+              }
+              if (idx !== undefined) {
+                const cur = cashDrawers[idx];
+                const next: CashDrawer = {
+                  ...cur,
+                  name: title || cur.name,
+                  isActive: p.IsActive !== undefined ? Boolean(p.IsActive) : cur.isActive,
+                  ...SEPIDAR_TAG_BASE,
+                  sepidarSourceId: rec.sourceId,
+                  sepidarSourceCode: rec.sourceId,
+                };
+                const changed = JSON.stringify(cur) !== JSON.stringify(next);
+                if (changed) {
+                  cashDrawers[idx] = next;
+                  dirty.add('cashDrawers');
+                  stats.cash.updated++;
+                } else {
+                  stats.cash.linked++;
+                }
+                cashDrawerIdBySepidarId.set(rec.sourceId, next.id);
+                cashIdxBySepId.set(rec.sourceId, idx);
+                queueStagingUpdate(
+                  masterUpdates,
+                  rec,
+                  {
+                    matchStatus: 'transferred',
+                    erpEntityType: 'cashDrawer',
+                    erpRecordId: next.id,
+                    suggestedErpLabel: next.name,
+                    transferResult: `همگام‌سازی خودکار صندوق نقدی با برچسب سپیدار`,
+                  },
+                  changed
+                );
+              } else {
+                const newId = `sep-cash-${rec.sourceId}`;
+                const created: CashDrawer = {
+                  id: newId,
+                  periodId: activePeriodId,
+                  code: `SEP-CSH-${rec.sourceId}`,
+                  name: title,
+                  location: 'صندوق فروشگاه (سپیدار)',
+                  initialBalance: 0,
+                  isActive: p.IsActive !== false,
+                  notes: `منتقل‌شده خودکار از سپیدار (شناسه ${rec.sourceId})`,
+                  createdAt: new Date().toISOString(),
+                  ...SEPIDAR_TAG_BASE,
+                  sepidarSourceId: rec.sourceId,
+                  sepidarSourceCode: rec.sourceId,
+                };
+                const newIdx = cashDrawers.push(created) - 1;
+                if (!fallbackCashDrawerId) fallbackCashDrawerId = newId;
+                cashIdxById.set(newId, newIdx);
+                cashIdxBySepId.set(rec.sourceId, newIdx);
+                cashDrawerIdBySepidarId.set(rec.sourceId, newId);
+                dirty.add('cashDrawers');
+                stats.cash.created++;
+                queueStagingUpdate(
+                  masterUpdates,
+                  rec,
+                  {
+                    matchStatus: 'transferred',
+                    erpEntityType: 'cashDrawer',
+                    erpRecordId: newId,
+                    suggestedErpLabel: created.name,
+                    transferResult: `ایجاد خودکار صندوق نقدی از سپیدار`,
+                  },
+                  true
+                );
+              }
+            } else {
+              const termNo = String(p.TerminalNumber || `SEP-POS-${rec.sourceId}`).trim();
+              const linkedBankId =
+                (p.BankAccountRef !== undefined && p.BankAccountRef !== null
+                  ? bankAccountIdBySepidarId.get(String(p.BankAccountRef).trim())
+                  : undefined) ||
+                firstPeriodBankId ||
+                '';
+              let idx: number | undefined =
+                (rec.erpRecordId ? posIdxById.get(rec.erpRecordId) : undefined) ??
+                posIdxBySepId.get(rec.sourceId);
+              if (idx === undefined && p.TerminalNumber) {
+                const termMatches = posIdxsByStrippedTerm.get(stripLeadingZerosSafe(normalizeCodeSafe(termNo)));
+                if (termMatches && termMatches.length === 1) idx = termMatches[0];
+              }
+              if (idx !== undefined) {
+                const cur = posTerminals[idx];
+                const next: PosTerminal = {
+                  ...cur,
+                  terminalId: termNo || cur.terminalId,
+                  merchantId: p.AcceptorNumber ? String(p.AcceptorNumber).trim() : cur.merchantId,
+                  serialNo: p.SerialNumber ? String(p.SerialNumber).trim() : cur.serialNo,
+                  bankAccountId: linkedBankId || cur.bankAccountId,
+                  isActive: p.Active !== undefined ? Boolean(p.Active) : cur.isActive,
+                  ...SEPIDAR_TAG_BASE,
+                  sepidarSourceId: rec.sourceId,
+                  sepidarSourceCode: termNo,
+                };
+                const changed = JSON.stringify(cur) !== JSON.stringify(next);
+                if (changed) {
+                  posTerminals[idx] = next;
+                  dirty.add('posTerminals');
+                  stats.pos.updated++;
+                } else {
+                  stats.pos.linked++;
+                }
+                posTerminalBySepidarId.set(rec.sourceId, { id: next.id, bankAccountId: next.bankAccountId });
+                posIdxBySepId.set(rec.sourceId, idx);
+                queueStagingUpdate(
+                  masterUpdates,
+                  rec,
+                  {
+                    matchStatus: 'transferred',
+                    erpEntityType: 'posTerminal',
+                    erpRecordId: next.id,
+                    suggestedErpLabel: `${next.pspName || 'POS'} - ${next.terminalId}`,
+                    transferResult: `همگام‌سازی خودکار کارت‌خوان با برچسب سپیدار`,
+                  },
+                  changed
+                );
+              } else {
+                const newId = `sep-pos-${rec.sourceId}`;
+                const created: PosTerminal = {
+                  id: newId,
+                  periodId: activePeriodId,
+                  terminalId: termNo,
+                  merchantId: String(p.AcceptorNumber || '').trim(),
+                  model: 'کارت‌خوان متصل به سپیدار',
+                  pspName: 'پوز سپیدار',
+                  bankAccountId: linkedBankId,
+                  serialNo: p.SerialNumber ? String(p.SerialNumber).trim() : undefined,
+                  connectionType: 'LAN',
+                  isActive: p.Active !== false,
+                  notes: `منتقل‌شده خودکار از سپیدار (POSId: ${rec.sourceId})`,
+                  createdAt: new Date().toISOString(),
+                  ...SEPIDAR_TAG_BASE,
+                  sepidarSourceId: rec.sourceId,
+                  sepidarSourceCode: termNo,
+                };
+                const newIdx = posTerminals.push(created) - 1;
+                posIdxById.set(newId, newIdx);
+                posIdxBySepId.set(rec.sourceId, newIdx);
+                posTerminalBySepidarId.set(rec.sourceId, { id: newId, bankAccountId: linkedBankId });
+                dirty.add('posTerminals');
+                stats.pos.created++;
+                queueStagingUpdate(
+                  masterUpdates,
+                  rec,
+                  {
+                    matchStatus: 'transferred',
+                    erpEntityType: 'posTerminal',
+                    erpRecordId: newId,
+                    suggestedErpLabel: `${created.pspName} - ${created.terminalId}`,
+                    transferResult: `ایجاد خودکار دستگاه کارت‌خوان از سپیدار`,
+                  },
+                  true
+                );
+              }
+            }
+          }
+          await flushStagingAndArchive(masterUpdates, []);
+        });
+      }
+      await flushDirtyCollections();
+    }
+
+    // ================================================================
+    // PHASE A2: PRODUCTS (`item` -> `products`, 100% Formula-Safe!)
+    // ================================================================
+    if (config.syncProducts) {
+      params.onProgress?.('همگام‌سازی کالاها و قیمت فروش سپیدار...');
+      const itemUpdates: StagingUpdateItem[] = [];
+      const itemConds = ['branch_id = $1', `entity_type = 'item'`];
+      if (incrementalOnly) itemConds.push(`match_status <> 'transferred'`);
+      await forEachStagingBatch(itemConds.join(' AND '), [branchId], 1000, async (batch) => {
+        for (let i = 0; i < batch.length; i++) {
+          if (i > 0 && i % 150 === 0) await yieldToEventLoop();
+          const rec = batch[i];
           const res = syncSepidarItemFormulaSafe({
             rec,
             products,
@@ -2272,16 +2549,17 @@ export async function runSepidarAutoSyncForBranch(params: {
           if (res.erpProductId) {
             let prod = productById.get(res.erpProductId);
             if (!prod) {
-              // Newly created product is at the end of `products`
-              prod = products[products.length - 1]?.id === res.erpProductId
-                ? products[products.length - 1]
-                : products.find((x) => x.id === res.erpProductId);
+              prod =
+                products[products.length - 1]?.id === res.erpProductId
+                  ? products[products.length - 1]
+                  : products.find((x) => x.id === res.erpProductId);
               if (prod) productById.set(prod.id, prod);
             }
             if (prod) productBySepidarId.set(rec.sourceId, prod);
           }
 
           queueStagingUpdate(
+            itemUpdates,
             rec,
             {
               matchStatus: res.outcome === 'needs_review' ? 'needs_review' : 'transferred',
@@ -2293,291 +2571,303 @@ export async function runSepidarAutoSyncForBranch(params: {
             res.mutatedProducts || res.outcome === 'needs_review'
           );
         }
-      }
-
-      // ================================================================
-      // STEP A3: CUSTOMERS & SUPPLIERS (`party` -> `customers`/`suppliers`)
-      // Only import parties with non-zero balance OR turnover in period when filter enabled!
-      // ================================================================
-      const activePartyIds = computeActiveSepidarPartyIds({
-        parties: byType.get('party') || [],
-        documents: loadedDocuments,
-        statusMap,
-        autoSyncStartDate: config.autoSyncStartDate,
-        periodStartJalali,
-        periodEndJalali,
+        await flushStagingAndArchive(itemUpdates, []);
       });
-      for (const ref of docReferencedPartyIds) {
-        activePartyIds.add(ref);
-      }
+      await flushDirtyCollections();
+    }
 
-      if (config.syncCustomers) {
-        const partyRows = byType.get('party') || [];
-        for (let idxParty = 0; idxParty < partyRows.length; idxParty++) {
-          if (idxParty > 0 && idxParty % 200 === 0) await yieldToEventLoop();
-          const rec = partyRows[idxParty];
-          const isActiveParty = activePartyIds.has(rec.sourceId);
+    // ================================================================
+    // PHASE A3: STANDALONE ACTIVE / UPDATED PARTIES (non-zero balance or updated)
+    // ================================================================
+    if (config.syncCustomers) {
+      params.onProgress?.('بررسی مشتریان و تأمین‌کنندگان دارای مانده یا ویرایش‌شده...');
+      const partyUpdates: StagingUpdateItem[] = [];
+      const pConds: string[] = ['branch_id = $1', `entity_type = 'party'`];
+      if (incrementalOnly) pConds.push(`match_status <> 'transferred'`);
+      if (config.onlyActiveOrNonZeroBalanceCustomers) {
+        pConds.push(`(
+          match_status = 'updated_after_transfer'
+          OR (match_status = 'transferred' AND erp_record_id IS NOT NULL)
+          OR (payload_json->>'CustomerCredit' IS NOT NULL AND TRIM(payload_json->>'CustomerCredit') NOT IN ('', '0', '0.0', '0.00'))
+          OR (payload_json->>'Balance' IS NOT NULL AND TRIM(payload_json->>'Balance') NOT IN ('', '0', '0.0', '0.00'))
+          OR (payload_json->>'OpeningBalance' IS NOT NULL AND TRIM(payload_json->>'OpeningBalance') NOT IN ('', '0', '0.0', '0.00'))
+        )`);
+      }
+      await forEachStagingBatch(pConds.join(' AND '), [branchId], 1000, async (batch) => {
+        for (let i = 0; i < batch.length; i++) {
+          if (i > 0 && i % 200 === 0) await yieldToEventLoop();
+          const rec = batch[i];
+          const p = rec.payload || {};
+          const credit = toRialInteger(p.CustomerCredit ?? p.Balance ?? p.OpeningBalance ?? 0);
           const alreadyTransferred = rec.matchStatus === 'transferred' && Boolean(rec.erpRecordId);
-          if (config.onlyActiveOrNonZeroBalanceCustomers && !isActiveParty && !alreadyTransferred) {
+          if (
+            config.onlyActiveOrNonZeroBalanceCustomers &&
+            credit === 0 &&
+            !alreadyTransferred &&
+            rec.matchStatus !== 'updated_after_transfer'
+          ) {
             skippedInactivePartiesCount++;
             stats.party.skipped++;
             continue;
           }
+          syncSinglePartyRow(rec, partyUpdates);
+        }
+        await flushStagingAndArchive(partyUpdates, []);
+      });
+      await flushDirtyCollections();
+    }
 
+    // Cross-document lightweight reference maps (strings only, ~50 bytes/entry)
+    const sepidarReceiptBySaleInvoiceRef = new Map<string, { id: string; receiptNo: string }>();
+    const purchasePartyMap = new Map<string, string>();
+    const DOC_BATCH_SIZE = 2000;
+    let totalPosInvoicesMutated = 0;
+    let totalDocsStreamed = 0;
+
+    // ================================================================
+    // PHASE B1: RECEIPTS FIRST -> Composite `treasuryReceipts` (streams 2,000/batch)
+    // Populates `sepidarReceiptBySaleInvoiceRef` for automatic sale_invoice linking!
+    // ================================================================
+    if (config.syncReceipts) {
+      let receiptProcessed = 0;
+      const rcptQuery = buildDocWhereClause('receipt');
+      await forEachStagingBatch(rcptQuery.whereSql, rcptQuery.params, DOC_BATCH_SIZE, async (batch) => {
+        const batchUpdates: StagingUpdateItem[] = [];
+        const batchImported: ImportedDocUpsertItem[] = [];
+
+        // Targeted lookup of SaleInvoiceRef -> PartyRef ONLY for receipts in this batch missing direct PartyRef
+        const missingSaleRefs = new Set<string>();
+        for (const rec of batch) {
           const p = rec.payload || {};
-          const fullName =
-            [p.Title, p.Name || p.FirstName, p.LastName]
-              .map((x) => String(x || '').trim())
-              .filter(Boolean)
-              .join(' ') || `طرف‌حساب سپیدار ${rec.sourceId}`;
-          const sepCode = String(p.Code || '').trim();
-          const strippedSepCode = stripLeadingZerosSafe(normalizeCodeSafe(sepCode));
-          const phones = Array.isArray(p.Phones) ? p.Phones : [];
-          const mainPhoneRaw = phones.find((ph: any) => ph?.IsMain)?.Phone || phones[0]?.Phone || '';
-          const normPhone = normalizeIranPhoneSafe(mainPhoneRaw);
-          const isVendorOnly = Boolean(p.IsVendor) && !Boolean(p.IsCustomer);
-
-          if (isVendorOnly) {
-            let idx: number | undefined =
-              (rec.erpRecordId ? supplierIdxById.get(rec.erpRecordId) : undefined) ??
-              supplierIdxBySepId.get(rec.sourceId);
-            if (idx === undefined && strippedSepCode) {
-              idx = supplierIdxByStrippedCode.get(strippedSepCode);
+          if (!p.PartyRef) {
+            if (p.SaleInvoiceRef) missingSaleRefs.add(String(p.SaleInvoiceRef).trim());
+            if (Array.isArray(p.Settlements)) {
+              for (const st of p.Settlements) {
+                if (!st?.PartyRef && st?.SaleInvoiceRef) missingSaleRefs.add(String(st.SaleInvoiceRef).trim());
+              }
             }
+          }
+        }
+        const batchSalePartyMap = new Map<string, string>();
+        if (missingSaleRefs.size > 0) {
+          const refArr = Array.from(missingSaleRefs);
+          for (let i = 0; i < refArr.length; i += 500) {
+            const chunk = refArr.slice(i, i + 500);
+            const refRes = await pool.query(
+              `SELECT source_id, payload_json->>'PartyRef' AS party_ref
+               FROM sepidar_staging_records
+               WHERE branch_id = $1 AND entity_type = 'sale_invoice' AND source_id = ANY($2::text[])`,
+              [branchId, chunk]
+            );
+            for (const r of refRes.rows) {
+              if (r.party_ref) batchSalePartyMap.set(String(r.source_id), String(r.party_ref).trim());
+            }
+          }
+        }
 
-            if (idx !== undefined) {
-              const cur = suppliers[idx];
-              const next: Supplier = {
-                ...cur,
-                name: fullName || cur.name,
-                phone: normPhone || cur.phone,
-                address: p.Address ? String(p.Address).trim() : cur.address,
-                isActive: p.IsActive !== undefined ? Boolean(p.IsActive) : cur.isActive,
-                ...SEPIDAR_TAG_BASE,
-                sepidarSourceId: rec.sourceId,
-                sepidarSourceCode: sepCode || rec.sourceId,
-              };
-              const changed = JSON.stringify(cur) !== JSON.stringify(next);
-              if (changed) {
-                suppliers[idx] = next;
-                dirty.add('suppliers');
-                stats.party.updated++;
-              } else {
-                stats.party.linked++;
+        // Sync any newly active parties referenced by this receipt batch
+        const batchPartyRefs = new Set<string>();
+        for (const rec of batch) {
+          const p = rec.payload || {};
+          if (p.PartyRef) batchPartyRefs.add(String(p.PartyRef).trim());
+          if (p.SaleInvoiceRef && batchSalePartyMap.has(String(p.SaleInvoiceRef).trim())) {
+            batchPartyRefs.add(batchSalePartyMap.get(String(p.SaleInvoiceRef).trim())!);
+          }
+          if (Array.isArray(p.Settlements)) {
+            for (const st of p.Settlements) {
+              if (st?.PartyRef) batchPartyRefs.add(String(st.PartyRef).trim());
+              if (st?.SaleInvoiceRef && batchSalePartyMap.has(String(st.SaleInvoiceRef).trim())) {
+                batchPartyRefs.add(batchSalePartyMap.get(String(st.SaleInvoiceRef).trim())!);
               }
-              supplierBySepidarId.set(rec.sourceId, next);
-              supplierIdxBySepId.set(rec.sourceId, idx);
-              queueStagingUpdate(
-                rec,
-                {
-                  matchStatus: 'transferred',
-                  erpEntityType: 'supplier',
-                  erpRecordId: next.id,
-                  suggestedErpLabel: `${next.name} (تأمین‌کننده)`,
-                  transferResult: `همگام‌سازی خودکار تأمین‌کننده با برچسب سپیدار`,
-                },
-                changed
-              );
+            }
+          }
+        }
+        await ensureReferencedPartiesSynced(batchPartyRefs, batchUpdates);
+
+        for (let idxR = 0; idxR < batch.length; idxR++) {
+          if (idxR > 0 && idxR % 200 === 0) await yieldToEventLoop();
+          const rec = batch[idxR];
+          const rp = rec.payload || {};
+          const deterministicRcptId = `sep-rcpt-${rec.sourceId}`;
+          const rcptNo = rec.docNumber ? `SEP-R-${rec.docNumber}` : `SEP-R-${rec.sourceId}`;
+
+          if (rp.SaleInvoiceRef) {
+            sepidarReceiptBySaleInvoiceRef.set(String(rp.SaleInvoiceRef).trim(), {
+              id: deterministicRcptId,
+              receiptNo: rcptNo,
+            });
+          }
+          if (Array.isArray(rp.Settlements)) {
+            for (const st of rp.Settlements) {
+              if (st?.SaleInvoiceRef) {
+                sepidarReceiptBySaleInvoiceRef.set(String(st.SaleInvoiceRef).trim(), {
+                  id: deterministicRcptId,
+                  receiptNo: rcptNo,
+                });
+              }
+            }
+          }
+
+          if (
+            !isDocWithinDateBounds(
+              rec.docDate,
+              rec.jalaliDate,
+              config.autoSyncStartDate,
+              periodStartJalali,
+              periodEndJalali
+            )
+          ) {
+            stats.receipt.skipped++;
+            continue;
+          }
+
+          const meaning = resolveDocumentStatusMeaning(rec, statusMap);
+          const existingIdx =
+            receiptIdxBySepId.get(rec.sourceId) ?? receiptIdxById.get(deterministicRcptId) ?? -1;
+
+          if (meaning === 'cancelled') {
+            let changed = false;
+            if (existingIdx >= 0 && treasuryReceipts[existingIdx].status !== 'cancelled') {
+              treasuryReceipts[existingIdx] = { ...treasuryReceipts[existingIdx], status: 'cancelled' };
+              dirty.add('treasuryReceipts');
+              changed = true;
+            }
+            stats.receipt.cancelled++;
+            queueStagingUpdate(
+              batchUpdates,
+              rec,
+              {
+                matchStatus: 'transferred',
+                erpEntityType: 'treasuryReceipt',
+                erpRecordId: deterministicRcptId,
+                suggestedErpLabel: `دریافت ابطالی ${rec.docNumber || rec.sourceId}`,
+                transferResult: 'سند دریافت در سپیدار ابطال شد — وضعیت در خزانه ERP به لغو‌شده تغییر یافت.',
+              },
+              changed
+            );
+            continue;
+          }
+
+          if (meaning !== 'confirmed') {
+            stats.receipt.skipped++;
+            continue;
+          }
+
+          let partyRef = rp.PartyRef ? String(rp.PartyRef).trim() : '';
+          if (!partyRef && rp.SaleInvoiceRef) {
+            partyRef = batchSalePartyMap.get(String(rp.SaleInvoiceRef).trim()) || '';
+          }
+          if (!partyRef && Array.isArray(rp.Settlements)) {
+            for (const st of rp.Settlements) {
+              if (st?.PartyRef) {
+                partyRef = String(st.PartyRef).trim();
+                break;
+              }
+              if (st?.SaleInvoiceRef && batchSalePartyMap.has(String(st.SaleInvoiceRef).trim())) {
+                partyRef = batchSalePartyMap.get(String(st.SaleInvoiceRef).trim()) || '';
+                break;
+              }
+            }
+          }
+
+          const partyInfo = resolvePartyFromRef(
+            partyRef,
+            String(rp.PartyRealName || rp.OtherPartyName || '').trim() || 'مشتری صندوق سپیدار',
+            false
+          );
+
+          const built = buildCompositeTreasuryReceiptFromSepidar({
+            rec,
+            activePeriodId,
+            counterpartyId: partyInfo.id,
+            counterpartyName: partyInfo.name,
+            counterpartyType: partyInfo.type,
+            cashDrawerIdBySepidarId,
+            posTerminalBySepidarId,
+            bankAccountIdBySepidarId,
+            fallbackCashDrawerId,
+            status: 'confirmed',
+            existing: existingIdx >= 0 ? treasuryReceipts[existingIdx] : undefined,
+          });
+
+          let mutated = false;
+          if (existingIdx >= 0) {
+            if (JSON.stringify(treasuryReceipts[existingIdx]) !== JSON.stringify(built)) {
+              treasuryReceipts[existingIdx] = built;
+              dirty.add('treasuryReceipts');
+              stats.receipt.updated++;
+              mutated = true;
             } else {
-              const newId = `sep-sup-${rec.sourceId}`;
-              const created: Supplier = {
-                id: newId,
-                periodId: activePeriodId,
-                code: sepCode || `SEP-SUP-${rec.sourceId}`,
-                accountingCode: sepCode || undefined,
-                name: fullName,
-                phone: normPhone,
-                address: String(p.Address || '').trim(),
-                bankAccounts: [],
-                isActive: p.IsActive !== false,
-                suppliedItemIds: [],
-                ...SEPIDAR_TAG_BASE,
-                sepidarSourceId: rec.sourceId,
-                sepidarSourceCode: sepCode || rec.sourceId,
-              };
-              const newIdx = suppliers.push(created) - 1;
-              supplierIdxById.set(newId, newIdx);
-              supplierIdxBySepId.set(rec.sourceId, newIdx);
-              if (strippedSepCode && !supplierIdxByStrippedCode.has(strippedSepCode)) {
-                supplierIdxByStrippedCode.set(strippedSepCode, newIdx);
-              }
-              supplierBySepidarId.set(rec.sourceId, created);
-              dirty.add('suppliers');
-              stats.party.created++;
-              queueStagingUpdate(
-                rec,
-                {
-                  matchStatus: 'transferred',
-                  erpEntityType: 'supplier',
-                  erpRecordId: newId,
-                  suggestedErpLabel: `${created.name} (تأمین‌کننده)`,
-                  transferResult: `ایجاد خودکار تأمین‌کننده فعال از سپیدار`,
-                },
-                true
-              );
+              stats.receipt.skipped++;
             }
           } else {
-            let idx: number | undefined =
-              (rec.erpRecordId ? customerIdxById.get(rec.erpRecordId) : undefined) ??
-              customerIdxBySepId.get(rec.sourceId);
-            if (idx === undefined && strippedSepCode) {
-              const codeMatches = customerIdxsByStrippedCode.get(strippedSepCode);
-              if (codeMatches && codeMatches.length === 1) idx = codeMatches[0];
-            }
-            if (idx === undefined && normPhone && normPhone.length >= 10) {
-              const phoneMatches = customerIdxsByPhone.get(normPhone);
-              if (phoneMatches && phoneMatches.length === 1) idx = phoneMatches[0];
-            }
-
-            if (idx !== undefined) {
-              const cur = customers[idx];
-              const candidateNoTs: Customer = {
-                ...cur,
-                name: fullName || cur.name,
-                phone: normPhone || cur.phone,
-                economicCode: p.EconomicCode ? String(p.EconomicCode).trim() : cur.economicCode,
-                nationalId:
-                  p.NationalCode || p.IdentificationCode
-                    ? String(p.NationalCode || p.IdentificationCode).trim()
-                    : cur.nationalId,
-                email: p.Email ? String(p.Email).trim() : cur.email,
-                address: p.Address ? String(p.Address).trim() : cur.address,
-                isActive: p.IsActive !== undefined ? Boolean(p.IsActive) : cur.isActive,
-                ...SEPIDAR_TAG_BASE,
-                sepidarSourceId: rec.sourceId,
-                sepidarSourceCode: sepCode || rec.sourceId,
-              };
-              const changed = JSON.stringify(cur) !== JSON.stringify(candidateNoTs);
-              const next: Customer = changed
-                ? { ...candidateNoTs, updatedAt: new Date().toISOString() }
-                : cur;
-              if (changed) {
-                customers[idx] = next;
-                dirty.add('customers');
-                stats.party.updated++;
-              } else {
-                stats.party.linked++;
-              }
-              indexCustomerAt(next, idx);
-              queueStagingUpdate(
-                rec,
-                {
-                  matchStatus: 'transferred',
-                  erpEntityType: 'customer',
-                  erpRecordId: next.id,
-                  suggestedErpLabel: `${next.name} (${next.code})`,
-                  transferResult: `همگام‌سازی خودکار مشتری با برچسب سپیدار`,
-                },
-                changed
-              );
-            } else {
-              const newId = `sep-cust-${rec.sourceId}`;
-              const created: Customer = {
-                id: newId,
-                periodId: activePeriodId,
-                code: sepCode || `SEP-C-${rec.sourceId}`,
-                accountingCode: sepCode || undefined,
-                name: fullName,
-                type: 'حقیقی',
-                customerSource: 'in_store',
-                phone: normPhone,
-                nationalId:
-                  p.NationalCode || p.IdentificationCode
-                    ? String(p.NationalCode || p.IdentificationCode).trim()
-                    : undefined,
-                economicCode: p.EconomicCode ? String(p.EconomicCode).trim() : undefined,
-                email: p.Email ? String(p.Email).trim() : undefined,
-                address: String(p.Address || '').trim(),
-                creditLimit: toRialInteger(p.CustomerCredit || 0) || undefined,
-                isActive: p.IsActive !== false,
-                status: p.IsActive === false ? 'inactive' : 'active',
-                createdAt: new Date().toISOString(),
-                updatedAt: new Date().toISOString(),
-                ...SEPIDAR_TAG_BASE,
-                sepidarSourceId: rec.sourceId,
-                sepidarSourceCode: sepCode || rec.sourceId,
-              };
-              const newIdx = customers.push(created) - 1;
-              indexCustomerAt(created, newIdx);
-              dirty.add('customers');
-              stats.party.created++;
-              queueStagingUpdate(
-                rec,
-                {
-                  matchStatus: 'transferred',
-                  erpEntityType: 'customer',
-                  erpRecordId: newId,
-                  suggestedErpLabel: `${created.name} (${created.code})`,
-                  transferResult: `ایجاد خودکار مشتری دارای گردش/مانده از سپیدار`,
-                },
-                true
-              );
-            }
+            const newIdx = treasuryReceipts.push(built) - 1;
+            receiptIdxById.set(built.id, newIdx);
+            receiptIdxBySepId.set(rec.sourceId, newIdx);
+            dirty.add('treasuryReceipts');
+            stats.receipt.created++;
+            mutated = true;
           }
-        }
-      }
 
-      const resolvePartyFromRef = (
-        partyRefRaw: unknown,
-        fallbackName: string,
-        preferSupplier = false
-      ): { type: 'customer' | 'supplier' | 'other'; id?: string; name: string; code?: string; phone?: string } => {
-        const ref = String(partyRefRaw ?? '').trim();
-        if (ref) {
-          if (preferSupplier) {
-            const sup = supplierBySepidarId.get(ref);
-            if (sup) return { type: 'supplier', id: sup.id, name: sup.name, code: sup.code, phone: sup.phone };
-            const cust = customerBySepidarId.get(ref);
-            if (cust) return { type: 'customer', id: cust.id, name: cust.name, code: cust.code, phone: cust.phone };
-          } else {
-            const cust = customerBySepidarId.get(ref);
-            if (cust) return { type: 'customer', id: cust.id, name: cust.name, code: cust.code, phone: cust.phone };
-            const sup = supplierBySepidarId.get(ref);
-            if (sup) return { type: 'supplier', id: sup.id, name: sup.name, code: sup.code, phone: sup.phone };
+          if (mutated || rec.matchStatus !== 'transferred') {
+            batchImported.push({
+              rec,
+              mappedStatus: meaning,
+              resolvedRefs: { erpReceiptId: built.id, paymentMethod: built.paymentMethod },
+            });
           }
+          queueStagingUpdate(
+            batchUpdates,
+            rec,
+            {
+              matchStatus: 'transferred',
+              erpEntityType: 'treasuryReceipt',
+              erpRecordId: built.id,
+              suggestedErpLabel: built.receiptNo,
+              transferResult: `انتقال خودکار سند دریافت به خزانه‌داری ERP (${built.paymentMethod === 'composite' ? 'ترکیبی چندکاناله' : built.paymentMethod})`,
+            },
+            mutated
+          );
         }
-        return { type: 'other', name: fallbackName };
-      };
 
-      // Pre-index Sepidar receipts by SaleInvoiceRef so every Sepidar sale_invoice in `pos_invoices`
-      // is automatically linked to its corresponding TreasuryReceipt!
-      const sepidarReceiptBySaleInvoiceRef = new Map<string, { id: string; receiptNo: string }>();
-      for (const rRec of byType.get('receipt') || []) {
-        const rp = rRec.payload || {};
-        const rcptId = `sep-rcpt-${rRec.sourceId}`;
-        const rcptNo = rRec.docNumber ? `SEP-R-${rRec.docNumber}` : `SEP-R-${rRec.sourceId}`;
-        if (rp.SaleInvoiceRef) {
-          sepidarReceiptBySaleInvoiceRef.set(String(rp.SaleInvoiceRef).trim(), { id: rcptId, receiptNo: rcptNo });
+        receiptProcessed += batch.length;
+        totalDocsStreamed += batch.length;
+        params.onProgress?.(`همگام‌سازی دریافت‌های صندوق: ${receiptProcessed.toLocaleString('fa-IR')} سند...`);
+        await flushDirtyCollections();
+        await flushStagingAndArchive(batchUpdates, batchImported);
+      });
+    }
+
+    // ================================================================
+    // PHASE B2: SALE INVOICES -> Unified `pos_invoices` (streams 2,000/batch)
+    // ZERO auto-posting of accounting vouchers or warehouse exits!
+    // ================================================================
+    if (config.syncSaleInvoices) {
+      let saleProcessed = 0;
+      const saleQuery = buildDocWhereClause('sale_invoice');
+      await forEachStagingBatch(saleQuery.whereSql, saleQuery.params, DOC_BATCH_SIZE, async (batch) => {
+        const batchUpdates: StagingUpdateItem[] = [];
+        const batchImported: ImportedDocUpsertItem[] = [];
+        const pendingPosInvoiceUpserts: UpsertExternalPosInvoiceInput[] = [];
+        const pendingSaleStagingMeta: Array<{
+          rec: StagingRowLite;
+          meaning: SepidarMappedStatusMeaning;
+          isCancelled: boolean;
+          partyId: string | null;
+          lineCount: number;
+          linkedReceiptId: string | null;
+          linkedReceiptNo: string | null;
+        }> = [];
+
+        const batchPartyRefs = new Set<string>();
+        for (const rec of batch) {
+          if (rec.payload?.PartyRef) batchPartyRefs.add(String(rec.payload.PartyRef).trim());
         }
-        if (Array.isArray(rp.Settlements)) {
-          for (const st of rp.Settlements) {
-            if (st?.SaleInvoiceRef) {
-              sepidarReceiptBySaleInvoiceRef.set(String(st.SaleInvoiceRef).trim(), { id: rcptId, receiptNo: rcptNo });
-            }
-          }
-        }
-      }
+        await ensureReferencedPartiesSynced(batchPartyRefs, batchUpdates);
 
-      const pendingPosInvoiceUpserts: UpsertExternalPosInvoiceInput[] = [];
-      const pendingSaleStagingMeta: Array<{
-        rec: StagingRowLite;
-        meaning: SepidarMappedStatusMeaning;
-        isCancelled: boolean;
-        partyId: string | null;
-        lineCount: number;
-        linkedReceiptId: string | null;
-        linkedReceiptNo: string | null;
-      }> = [];
-
-      // ================================================================
-      // STEP B1: SALE INVOICES -> Prepare batch for Unified `pos_invoices` (Source: `sepidar`)
-      // ZERO auto-posting of accounting vouchers or warehouse exits!
-      // ================================================================
-      if (config.syncSaleInvoices) {
-        const saleRows = byType.get('sale_invoice') || [];
-        for (let idxSale = 0; idxSale < saleRows.length; idxSale++) {
+        for (let idxSale = 0; idxSale < batch.length; idxSale++) {
           if (idxSale > 0 && idxSale % 200 === 0) await yieldToEventLoop();
-          const rec = saleRows[idxSale];
+          const rec = batch[idxSale];
           if (
             !isDocWithinDateBounds(
               rec.docDate,
@@ -2670,7 +2960,8 @@ export async function runSepidarAutoSyncForBranch(params: {
           let vatTotal = 0;
           let netTotal = 0;
 
-          itemsArr.forEach((it: any, idx: number) => {
+          for (let idx = 0; idx < itemsArr.length; idx++) {
+            const it = itemsArr[idx];
             const itemRef = String(it?.ItemRef ?? '').trim();
             const prod = itemRef ? productBySepidarId.get(itemRef) : undefined;
             const rawQty = Math.abs(Number(it?.Quantity ?? it?.ScaleQuantity ?? 0));
@@ -2680,7 +2971,7 @@ export async function runSepidarAutoSyncForBranch(params: {
             const lineVat = toRialInteger(Math.abs(Number(it?.Tax || 0) + Number(it?.Duty || 0)));
             const lineNet = toRialInteger(Math.abs(Number(it?.NetPrice ?? it?.Price ?? 0)));
             const lineGross = toRialInteger(Math.abs(Number(it?.Price ?? qty * unitPrice)));
-            if (qty === 0 && lineNet === 0) return;
+            if (qty === 0 && lineNet === 0) continue;
 
             grossTotal += lineGross;
             discountTotal += lineDiscount;
@@ -2711,7 +3002,7 @@ export async function runSepidarAutoSyncForBranch(params: {
               unitCogsRial: 0,
               lineCogsRial: 0,
             });
-          });
+          }
 
           if (posLines.length > 0) {
             const taxableTotal = posLines.reduce((s, l) => s + l.taxableBase, 0);
@@ -2758,16 +3049,96 @@ export async function runSepidarAutoSyncForBranch(params: {
             });
           }
         }
-      }
 
-      // ================================================================
-      // STEP B2: RECEIPTS -> Composite `treasuryReceipts` (1-to-1, O(1) lookup)
-      // ================================================================
-      if (config.syncReceipts) {
-        const receiptRows = byType.get('receipt') || [];
-        for (let idxR = 0; idxR < receiptRows.length; idxR++) {
-          if (idxR > 0 && idxR % 200 === 0) await yieldToEventLoop();
-          const rec = receiptRows[idxR];
+        if (pendingPosInvoiceUpserts.length > 0) {
+          const bulkRes = await upsertExternalPosInvoicesBulk(branchId, activePeriodId, pendingPosInvoiceUpserts, actor);
+          const nonCancelledCount = pendingSaleStagingMeta.filter((m) => !m.isCancelled).length;
+          const createdNonCancelled = Math.min(bulkRes.createdCount, nonCancelledCount);
+          stats.sale_invoice.created += createdNonCancelled;
+          stats.sale_invoice.updated += Math.max(0, nonCancelledCount - createdNonCancelled);
+          totalPosInvoicesMutated += bulkRes.createdCount + bulkRes.updatedCount;
+
+          for (let iMeta = 0; iMeta < pendingSaleStagingMeta.length; iMeta++) {
+            if (iMeta > 0 && iMeta % 300 === 0) await yieldToEventLoop();
+            const meta = pendingSaleStagingMeta[iMeta];
+            const resolvedId =
+              bulkRes.idByExternalSourceId.get(meta.rec.sourceId) ||
+              `sep-posinv-${activePeriodId}-${meta.rec.sourceId}`.slice(0, 120);
+            if (meta.isCancelled) {
+              queueStagingUpdate(
+                batchUpdates,
+                meta.rec,
+                {
+                  matchStatus: 'transferred',
+                  erpEntityType: 'posInvoice',
+                  erpRecordId: resolvedId,
+                  suggestedErpLabel: `فاکتور ابطالی ${meta.rec.docNumber || meta.rec.sourceId}`,
+                  transferResult: 'فاکتور فروش ابطالی در سپیدار — در جدول فاکتورها با وضعیت ابطال‌شده ثبت شد.',
+                },
+                true
+              );
+            } else {
+              if (meta.rec.matchStatus !== 'transferred' || !incrementalOnly) {
+                batchImported.push({
+                  rec: meta.rec,
+                  mappedStatus: meta.meaning,
+                  resolvedRefs: {
+                    erpCustomerId: meta.partyId,
+                    posInvoiceId: resolvedId,
+                    lineCount: meta.lineCount,
+                    linkedTreasuryReceiptId: meta.linkedReceiptId,
+                  },
+                });
+              }
+              queueStagingUpdate(
+                batchUpdates,
+                meta.rec,
+                {
+                  matchStatus: 'transferred',
+                  erpEntityType: 'posInvoice',
+                  erpRecordId: resolvedId,
+                  suggestedErpLabel: `فاکتور ${meta.rec.docNumber || meta.rec.sourceId}`,
+                  transferResult: `انتقال یکپارچه به فاکتورهای فروش ERP (${meta.lineCount} ردیف — بدون سند و بدون خروج انبار خودکار${meta.linkedReceiptNo ? ` · متصل به دریافت ${meta.linkedReceiptNo}` : ''})`,
+                },
+                meta.rec.matchStatus !== 'transferred'
+              );
+            }
+          }
+        }
+
+        saleProcessed += batch.length;
+        totalDocsStreamed += batch.length;
+        params.onProgress?.(`همگام‌سازی فاکتورهای فروش: ${saleProcessed.toLocaleString('fa-IR')} فاکتور...`);
+        await flushDirtyCollections();
+        await flushStagingAndArchive(batchUpdates, batchImported);
+      });
+    }
+
+    // ================================================================
+    // PHASE B3: PURCHASE INVOICES -> `purchaseInvoices` (NO stock movement!)
+    // ================================================================
+    if (config.syncPurchaseInvoices) {
+      let purProcessed = 0;
+      const purQuery = buildDocWhereClause('purchase_invoice');
+      await forEachStagingBatch(purQuery.whereSql, purQuery.params, DOC_BATCH_SIZE, async (batch) => {
+        const batchUpdates: StagingUpdateItem[] = [];
+        const batchImported: ImportedDocUpsertItem[] = [];
+        const batchPartyRefs = new Set<string>();
+        for (const rec of batch) {
+          if (rec.payload?.PartyRef) {
+            const ref = String(rec.payload.PartyRef).trim();
+            if (ref) {
+              purchasePartyMap.set(rec.sourceId, ref);
+              batchPartyRefs.add(ref);
+            }
+          }
+        }
+        await ensureReferencedPartiesSynced(batchPartyRefs, batchUpdates);
+
+        const cancelledPurchaseIndices = new Set<number>();
+        for (let idxPu = 0; idxPu < batch.length; idxPu++) {
+          if (idxPu > 0 && idxPu % 200 === 0) await yieldToEventLoop();
+          const rec = batch[idxPu];
           if (
             !isDocWithinDateBounds(
               rec.docDate,
@@ -2777,128 +3148,182 @@ export async function runSepidarAutoSyncForBranch(params: {
               periodEndJalali
             )
           ) {
-            stats.receipt.skipped++;
+            stats.purchase_invoice.skipped++;
             continue;
           }
 
           const meaning = resolveDocumentStatusMeaning(rec, statusMap);
-          const deterministicRcptId = `sep-rcpt-${rec.sourceId}`;
+          const deterministicPurId = `sep-pinv-${rec.sourceId}`;
           const existingIdx =
-            receiptIdxBySepId.get(rec.sourceId) ?? receiptIdxById.get(deterministicRcptId) ?? -1;
+            purchaseIdxBySepId.get(rec.sourceId) ?? purchaseIdxById.get(deterministicPurId) ?? -1;
 
           if (meaning === 'cancelled') {
-            let changed = false;
-            if (existingIdx >= 0 && treasuryReceipts[existingIdx].status !== 'cancelled') {
-              treasuryReceipts[existingIdx] = { ...treasuryReceipts[existingIdx], status: 'cancelled' };
-              dirty.add('treasuryReceipts');
-              changed = true;
+            if (existingIdx >= 0) {
+              cancelledPurchaseIndices.add(existingIdx);
+              dirty.add('purchaseInvoices');
             }
-            stats.receipt.cancelled++;
-            queueStagingUpdate(
-              rec,
-              {
-                matchStatus: 'transferred',
-                erpEntityType: 'treasuryReceipt',
-                erpRecordId: deterministicRcptId,
-                suggestedErpLabel: `دریافت ابطالی ${rec.docNumber || rec.sourceId}`,
-                transferResult: 'سند دریافت در سپیدار ابطال شد — وضعیت در خزانه ERP به لغو‌شده تغییر یافت.',
-              },
-              changed
-            );
+            stats.purchase_invoice.cancelled++;
+            queueStagingUpdate(batchUpdates, rec, {
+              matchStatus: 'transferred',
+              erpEntityType: 'purchaseInvoice',
+              erpRecordId: deterministicPurId,
+              suggestedErpLabel: `فاکتور خرید ابطالی ${rec.docNumber || rec.sourceId}`,
+              transferResult: 'فاکتور خرید در سپیدار ابطال شد.',
+            });
             continue;
           }
-
           if (meaning !== 'confirmed') {
-            stats.receipt.skipped++;
+            stats.purchase_invoice.skipped++;
             continue;
           }
 
           const p = rec.payload || {};
-          let partyRef = p.PartyRef ? String(p.PartyRef).trim() : '';
-          if (!partyRef && p.SaleInvoiceRef) {
-            partyRef = salePartyMap.get(String(p.SaleInvoiceRef).trim()) || '';
-          }
-          if (!partyRef && Array.isArray(p.Settlements)) {
-            for (const st of p.Settlements) {
-              if (st?.PartyRef) {
-                partyRef = String(st.PartyRef).trim();
-                break;
-              }
-              if (st?.SaleInvoiceRef && salePartyMap.has(String(st.SaleInvoiceRef).trim())) {
-                partyRef = salePartyMap.get(String(st.SaleInvoiceRef).trim()) || '';
-                break;
-              }
-            }
-          }
-
+          const itemsArr = Array.isArray(p.Items) ? p.Items : [];
           const partyInfo = resolvePartyFromRef(
-            partyRef,
-            String(p.PartyRealName || p.OtherPartyName || '').trim() || 'مشتری صندوق سپیدار',
-            false
+            p.PartyRef,
+            String(p.PartyRealName || '').trim() || 'تأمین‌کننده سپیدار',
+            true
           );
+          const jalali = rec.jalaliDate || extractJalaliDateInfo(rec.docDate).jalaliDate || '';
+          const existing = existingIdx >= 0 ? purchaseInvoices[existingIdx] : undefined;
 
-          const built = buildCompositeTreasuryReceiptFromSepidar({
-            rec,
-            activePeriodId,
-            counterpartyId: partyInfo.id,
-            counterpartyName: partyInfo.name,
-            counterpartyType: partyInfo.type,
-            cashDrawerIdBySepidarId,
-            posTerminalBySepidarId,
-            bankAccountIdBySepidarId,
-            fallbackCashDrawerId,
-            status: 'confirmed',
-            existing: existingIdx >= 0 ? treasuryReceipts[existingIdx] : undefined,
-          });
+          const built: PurchaseInvoice = {
+            ...(existing || {}),
+            id: existing?.id || deterministicPurId,
+            periodId: activePeriodId,
+            supplierId: partyInfo.id || `sep-sup-${String(p.PartyRef || 'unknown')}`,
+            supplierName: partyInfo.name,
+            date: jalali,
+            invoiceNumber: rec.docNumber ? `SEP-PUR-${rec.docNumber}` : `SEP-PUR-${rec.sourceId}`,
+            totalAmount: Math.max(0, toRialInteger(rec.netAmountRial || rec.totalAmountRial || 0)),
+            items: itemsArr.map((it: any) => {
+              const itemRef = String(it?.ItemRef ?? '').trim();
+              const prod = itemRef ? productBySepidarId.get(itemRef) : undefined;
+              return {
+                itemId: prod?.id || `sep-prod-${itemRef}`,
+                qty: Math.abs(Number(it?.Quantity || 0)),
+                price: toRialInteger(it?.Fee ?? it?.MainUnitFee ?? 0),
+                packageCount: 1,
+              };
+            }),
+            notes:
+              String(p.Description || '').trim() ||
+              `فاکتور خرید خودکار از سپیدار (بدون حرکت انبار و بدون سند حسابداری)`,
+            ...SEPIDAR_TAG_BASE,
+            sepidarSourceId: rec.sourceId,
+            sepidarSourceCode: rec.docNumber || rec.sourceId,
+          };
 
           let mutated = false;
           if (existingIdx >= 0) {
-            if (JSON.stringify(treasuryReceipts[existingIdx]) !== JSON.stringify(built)) {
-              treasuryReceipts[existingIdx] = built;
-              dirty.add('treasuryReceipts');
-              stats.receipt.updated++;
+            if (JSON.stringify(purchaseInvoices[existingIdx]) !== JSON.stringify(built)) {
+              purchaseInvoices[existingIdx] = built;
+              dirty.add('purchaseInvoices');
+              stats.purchase_invoice.updated++;
               mutated = true;
             } else {
-              stats.receipt.skipped++;
+              stats.purchase_invoice.skipped++;
             }
           } else {
-            const newIdx = treasuryReceipts.push(built) - 1;
-            receiptIdxById.set(built.id, newIdx);
-            receiptIdxBySepId.set(rec.sourceId, newIdx);
-            dirty.add('treasuryReceipts');
-            stats.receipt.created++;
+            const newIdx = purchaseInvoices.push(built) - 1;
+            purchaseIdxById.set(built.id, newIdx);
+            purchaseIdxBySepId.set(rec.sourceId, newIdx);
+            dirty.add('purchaseInvoices');
+            stats.purchase_invoice.created++;
             mutated = true;
           }
 
           if (mutated || rec.matchStatus !== 'transferred') {
-            importedDocUpserts.push({
+            batchImported.push({
               rec,
               mappedStatus: meaning,
-              resolvedRefs: { erpReceiptId: built.id, paymentMethod: built.paymentMethod },
+              resolvedRefs: { erpPurchaseInvoiceId: built.id },
             });
           }
           queueStagingUpdate(
+            batchUpdates,
             rec,
             {
               matchStatus: 'transferred',
-              erpEntityType: 'treasuryReceipt',
+              erpEntityType: 'purchaseInvoice',
               erpRecordId: built.id,
-              suggestedErpLabel: built.receiptNo,
-              transferResult: `انتقال خودکار سند دریافت به خزانه‌داری ERP (${built.paymentMethod === 'composite' ? 'ترکیبی چندکاناله' : built.paymentMethod})`,
+              suggestedErpLabel: built.invoiceNumber,
+              transferResult: 'انتقال خودکار فاکتور خرید به ERP با برچسب سپیدار (بدون انبار و بدون سند)',
             },
             mutated
           );
         }
-      }
 
-      // ================================================================
-      // STEP B3: PAYMENTS -> `treasuryPayments` (O(1) lookup)
-      // ================================================================
-      if (config.syncPayments) {
-        const paymentRows = byType.get('payment') || [];
-        for (let idxP = 0; idxP < paymentRows.length; idxP++) {
+        if (cancelledPurchaseIndices.size > 0) {
+          const kept = purchaseInvoices.filter((_, idx) => !cancelledPurchaseIndices.has(idx));
+          purchaseInvoices.length = 0;
+          purchaseIdxById.clear();
+          purchaseIdxBySepId.clear();
+          for (let k = 0; k < kept.length; k++) {
+            const item = kept[k];
+            purchaseInvoices.push(item);
+            if (item.periodId === activePeriodId) {
+              purchaseIdxById.set(item.id, k);
+              if (item.sepidarSourceId) purchaseIdxBySepId.set(item.sepidarSourceId, k);
+            }
+          }
+        }
+
+        purProcessed += batch.length;
+        totalDocsStreamed += batch.length;
+        params.onProgress?.(`همگام‌سازی فاکتورهای خرید: ${purProcessed.toLocaleString('fa-IR')} سند...`);
+        await flushDirtyCollections();
+        await flushStagingAndArchive(batchUpdates, batchImported);
+      });
+    }
+
+    // ================================================================
+    // PHASE B4: PAYMENTS -> `treasuryPayments`
+    // ================================================================
+    if (config.syncPayments) {
+      let payProcessed = 0;
+      const payQuery = buildDocWhereClause('payment');
+      await forEachStagingBatch(payQuery.whereSql, payQuery.params, DOC_BATCH_SIZE, async (batch) => {
+        const batchUpdates: StagingUpdateItem[] = [];
+        const batchImported: ImportedDocUpsertItem[] = [];
+
+        const missingPurchaseRefs = new Set<string>();
+        for (const rec of batch) {
+          const p = rec.payload || {};
+          if (!p.PartyRef && p.PurchaseInvoiceRef) {
+            const ref = String(p.PurchaseInvoiceRef).trim();
+            if (ref && !purchasePartyMap.has(ref)) missingPurchaseRefs.add(ref);
+          }
+        }
+        if (missingPurchaseRefs.size > 0) {
+          const refArr = Array.from(missingPurchaseRefs);
+          for (let i = 0; i < refArr.length; i += 500) {
+            const chunk = refArr.slice(i, i + 500);
+            const refRes = await pool.query(
+              `SELECT source_id, payload_json->>'PartyRef' AS party_ref
+               FROM sepidar_staging_records
+               WHERE branch_id = $1 AND entity_type = 'purchase_invoice' AND source_id = ANY($2::text[])`,
+              [branchId, chunk]
+            );
+            for (const r of refRes.rows) {
+              if (r.party_ref) purchasePartyMap.set(String(r.source_id), String(r.party_ref).trim());
+            }
+          }
+        }
+
+        const batchPartyRefs = new Set<string>();
+        for (const rec of batch) {
+          const p = rec.payload || {};
+          if (p.PartyRef) batchPartyRefs.add(String(p.PartyRef).trim());
+          if (p.PurchaseInvoiceRef && purchasePartyMap.has(String(p.PurchaseInvoiceRef).trim())) {
+            batchPartyRefs.add(purchasePartyMap.get(String(p.PurchaseInvoiceRef).trim())!);
+          }
+        }
+        await ensureReferencedPartiesSynced(batchPartyRefs, batchUpdates);
+
+        for (let idxP = 0; idxP < batch.length; idxP++) {
           if (idxP > 0 && idxP % 200 === 0) await yieldToEventLoop();
-          const rec = paymentRows[idxP];
+          const rec = batch[idxP];
           if (
             !isDocWithinDateBounds(
               rec.docDate,
@@ -2923,7 +3348,7 @@ export async function runSepidarAutoSyncForBranch(params: {
               dirty.add('treasuryPayments');
             }
             stats.payment.cancelled++;
-            queueStagingUpdate(rec, {
+            queueStagingUpdate(batchUpdates, rec, {
               matchStatus: 'transferred',
               erpEntityType: 'treasuryPayment',
               erpRecordId: deterministicPayId,
@@ -2974,7 +3399,8 @@ export async function runSepidarAutoSyncForBranch(params: {
             paymentNo: rec.docNumber ? `SEP-PAY-${rec.docNumber}` : `SEP-PAY-${rec.sourceId}`,
             date: jalali,
             time,
-            beneficiaryType: partyInfo.type === 'supplier' ? 'supplier' : partyInfo.type === 'customer' ? 'customer' : 'other',
+            beneficiaryType:
+              partyInfo.type === 'supplier' ? 'supplier' : partyInfo.type === 'customer' ? 'customer' : 'other',
             beneficiaryId: partyInfo.id,
             beneficiaryName: partyInfo.name,
             paymentMethod: method,
@@ -2990,7 +3416,8 @@ export async function runSepidarAutoSyncForBranch(params: {
                   : undefined
                 : undefined,
             category: 'پرداخت صندوق سپیدار',
-            description: String(p.Description || '').trim() || `پرداخت خودکار از سپیدار (شماره ${rec.docNumber || rec.sourceId})`,
+            description:
+              String(p.Description || '').trim() || `پرداخت خودکار از سپیدار (شماره ${rec.docNumber || rec.sourceId})`,
             registeredBy: 'همگام‌سازی خودکار سپیدار',
             status: 'confirmed',
             createdAt: existing?.createdAt || new Date().toISOString(),
@@ -3019,13 +3446,14 @@ export async function runSepidarAutoSyncForBranch(params: {
           }
 
           if (mutated || rec.matchStatus !== 'transferred') {
-            importedDocUpserts.push({
+            batchImported.push({
               rec,
               mappedStatus: meaning,
               resolvedRefs: { erpPaymentId: built.id },
             });
           }
           queueStagingUpdate(
+            batchUpdates,
             rec,
             {
               matchStatus: 'transferred',
@@ -3037,143 +3465,34 @@ export async function runSepidarAutoSyncForBranch(params: {
             mutated
           );
         }
-      }
 
-      // ================================================================
-      // STEP B4: PURCHASE INVOICES -> `purchaseInvoices` (NO stock movement! O(1) lookup)
-      // ================================================================
-      if (config.syncPurchaseInvoices) {
-        const purchaseRows = byType.get('purchase_invoice') || [];
-        const cancelledPurchaseIndices = new Set<number>();
-        for (let idxPu = 0; idxPu < purchaseRows.length; idxPu++) {
-          if (idxPu > 0 && idxPu % 200 === 0) await yieldToEventLoop();
-          const rec = purchaseRows[idxPu];
-          if (
-            !isDocWithinDateBounds(
-              rec.docDate,
-              rec.jalaliDate,
-              config.autoSyncStartDate,
-              periodStartJalali,
-              periodEndJalali
-            )
-          ) {
-            stats.purchase_invoice.skipped++;
-            continue;
-          }
+        payProcessed += batch.length;
+        totalDocsStreamed += batch.length;
+        params.onProgress?.(`همگام‌سازی پرداخت‌های خزانه: ${payProcessed.toLocaleString('fa-IR')} سند...`);
+        await flushDirtyCollections();
+        await flushStagingAndArchive(batchUpdates, batchImported);
+      });
+    }
 
-          const meaning = resolveDocumentStatusMeaning(rec, statusMap);
-          const deterministicPurId = `sep-pinv-${rec.sourceId}`;
-          const existingIdx =
-            purchaseIdxBySepId.get(rec.sourceId) ?? purchaseIdxById.get(deterministicPurId) ?? -1;
-
-          if (meaning === 'cancelled') {
-            if (existingIdx >= 0) {
-              cancelledPurchaseIndices.add(existingIdx);
-              dirty.add('purchaseInvoices');
-            }
-            stats.purchase_invoice.cancelled++;
-            queueStagingUpdate(rec, {
-              matchStatus: 'transferred',
-              erpEntityType: 'purchaseInvoice',
-              erpRecordId: deterministicPurId,
-              suggestedErpLabel: `فاکتور خرید ابطالی ${rec.docNumber || rec.sourceId}`,
-              transferResult: 'فاکتور خرید در سپیدار ابطال شد.',
-            });
-            continue;
-          }
-          if (meaning !== 'confirmed') {
-            stats.purchase_invoice.skipped++;
-            continue;
-          }
-
-          const p = rec.payload || {};
-          const itemsArr = Array.isArray(p.Items) ? p.Items : [];
-          const partyInfo = resolvePartyFromRef(
-            p.PartyRef,
-            String(p.PartyRealName || '').trim() || 'تأمین‌کننده سپیدار',
-            true
-          );
-          const jalali = rec.jalaliDate || extractJalaliDateInfo(rec.docDate).jalaliDate || '';
-          const existing = existingIdx >= 0 ? purchaseInvoices[existingIdx] : undefined;
-
-          const built: PurchaseInvoice = {
-            ...(existing || {}),
-            id: existing?.id || deterministicPurId,
-            periodId: activePeriodId,
-            supplierId: partyInfo.id || `sep-sup-${String(p.PartyRef || 'unknown')}`,
-            supplierName: partyInfo.name,
-            date: jalali,
-            invoiceNumber: rec.docNumber ? `SEP-PUR-${rec.docNumber}` : `SEP-PUR-${rec.sourceId}`,
-            totalAmount: Math.max(0, toRialInteger(rec.netAmountRial || rec.totalAmountRial || 0)),
-            items: itemsArr.map((it: any) => {
-              const itemRef = String(it?.ItemRef ?? '').trim();
-              const prod = itemRef ? productBySepidarId.get(itemRef) : undefined;
-              return {
-                itemId: prod?.id || `sep-prod-${itemRef}`,
-                qty: Math.abs(Number(it?.Quantity || 0)),
-                price: toRialInteger(it?.Fee ?? it?.MainUnitFee ?? 0),
-                packageCount: 1,
-              };
-            }),
-            notes: String(p.Description || '').trim() || `فاکتور خرید خودکار از سپیدار (بدون حرکت انبار و بدون سند حسابداری)`,
-            ...SEPIDAR_TAG_BASE,
-            sepidarSourceId: rec.sourceId,
-            sepidarSourceCode: rec.docNumber || rec.sourceId,
-          };
-
-          let mutated = false;
-          if (existingIdx >= 0) {
-            if (JSON.stringify(purchaseInvoices[existingIdx]) !== JSON.stringify(built)) {
-              purchaseInvoices[existingIdx] = built;
-              dirty.add('purchaseInvoices');
-              stats.purchase_invoice.updated++;
-              mutated = true;
-            } else {
-              stats.purchase_invoice.skipped++;
-            }
-          } else {
-            const newIdx = purchaseInvoices.push(built) - 1;
-            purchaseIdxById.set(built.id, newIdx);
-            purchaseIdxBySepId.set(rec.sourceId, newIdx);
-            dirty.add('purchaseInvoices');
-            stats.purchase_invoice.created++;
-            mutated = true;
-          }
-
-          if (mutated || rec.matchStatus !== 'transferred') {
-            importedDocUpserts.push({
-              rec,
-              mappedStatus: meaning,
-              resolvedRefs: { erpPurchaseInvoiceId: built.id },
-            });
-          }
-          queueStagingUpdate(
-            rec,
-            {
-              matchStatus: 'transferred',
-              erpEntityType: 'purchaseInvoice',
-              erpRecordId: built.id,
-              suggestedErpLabel: built.invoiceNumber,
-              transferResult: 'انتقال خودکار فاکتور خرید به ERP با برچسب سپیدار (بدون انبار و بدون سند)',
-            },
-            mutated
-          );
+    // ================================================================
+    // PHASE B5: OFFSETTINGS -> `counterpartySettlements`
+    // ================================================================
+    if (config.syncOffsettings) {
+      let offProcessed = 0;
+      const offQuery = buildDocWhereClause('offsetting');
+      await forEachStagingBatch(offQuery.whereSql, offQuery.params, DOC_BATCH_SIZE, async (batch) => {
+        const batchUpdates: StagingUpdateItem[] = [];
+        const batchImported: ImportedDocUpsertItem[] = [];
+        const batchPartyRefs = new Set<string>();
+        for (const rec of batch) {
+          if (rec.payload?.DebitPartyRef) batchPartyRefs.add(String(rec.payload.DebitPartyRef).trim());
+          if (rec.payload?.CreditPartyRef) batchPartyRefs.add(String(rec.payload.CreditPartyRef).trim());
         }
-        if (cancelledPurchaseIndices.size > 0) {
-          const kept = purchaseInvoices.filter((_, idx) => !cancelledPurchaseIndices.has(idx));
-          purchaseInvoices.length = 0;
-          purchaseInvoices.push(...kept);
-        }
-      }
+        await ensureReferencedPartiesSynced(batchPartyRefs, batchUpdates);
 
-      // ================================================================
-      // STEP B5: OFFSETTINGS -> `counterpartySettlements` (O(1) lookup)
-      // ================================================================
-      if (config.syncOffsettings) {
-        const offsetRows = byType.get('offsetting') || [];
-        for (let idxO = 0; idxO < offsetRows.length; idxO++) {
+        for (let idxO = 0; idxO < batch.length; idxO++) {
           if (idxO > 0 && idxO % 200 === 0) await yieldToEventLoop();
-          const rec = offsetRows[idxO];
+          const rec = batch[idxO];
           if (
             !isDocWithinDateBounds(
               rec.docDate,
@@ -3198,7 +3517,7 @@ export async function runSepidarAutoSyncForBranch(params: {
               dirty.add('counterpartySettlements');
             }
             stats.offsetting.cancelled++;
-            queueStagingUpdate(rec, {
+            queueStagingUpdate(batchUpdates, rec, {
               matchStatus: 'transferred',
               erpEntityType: 'counterpartySettlement',
               erpRecordId: deterministicSetId,
@@ -3264,13 +3583,14 @@ export async function runSepidarAutoSyncForBranch(params: {
           }
 
           if (mutated || rec.matchStatus !== 'transferred') {
-            importedDocUpserts.push({
+            batchImported.push({
               rec,
               mappedStatus: meaning,
               resolvedRefs: { erpSettlementId: built.id },
             });
           }
           queueStagingUpdate(
+            batchUpdates,
             rec,
             {
               matchStatus: 'transferred',
@@ -3282,256 +3602,27 @@ export async function runSepidarAutoSyncForBranch(params: {
             mutated
           );
         }
-      }
 
-      // ================================================================
-      // STEP C: SINGLE BATCHED SAVE TO PG + SSE BROADCAST
-      // ================================================================
-      touchedCollections = Array.from(dirty);
-      if (touchedCollections.length > 0) {
-        params.onProgress?.('ذخیره تغییرات در پایگاه داده ERP...');
-        const deltaPayload: Record<string, unknown> = {};
-        const deltaVersions: Record<string, number> = {};
-        const collectionRefs: Record<string, unknown> = {
-          productCategories,
-          products,
-          customers,
-          suppliers,
-          bankAccounts,
-          cashDrawers,
-          posTerminals,
-          treasuryReceipts,
-          treasuryPayments,
-          purchaseInvoices,
-          counterpartySettlements,
-        };
-        for (const k of touchedCollections) {
-          deltaPayload[k] = collectionRefs[k];
-          deltaVersions[k] = versions[k] || 0;
-        }
-
-        const syncRes = await syncCollectionsDeltaToPg(
-          actor,
-          deltaPayload,
-          deltaVersions,
-          params.ipAddress,
-          undefined,
-          branchId
-        );
-
-        if (!syncRes.ok) {
-          if (syncRes.conflicts && syncRes.conflicts.length > 0 && attempt < 3) {
-            continue; // reload & retry cleanly on optimistic version conflict
-          }
-          throw new Error(syncRes.error || 'خطا در ذخیره دسته‌ای اطلاعات همگام‌سازی خودکار سپیدار در ERP');
-        }
-
-        broadcastBranchUpdate(branchId, {
-          type: 'db_update',
-          keys: touchedCollections,
-          versions: syncRes.versions,
-          actorUsername: actor.username,
-        });
-      }
-
-      if (pendingPosInvoiceUpserts.length > 0) {
-        params.onProgress?.(`ثبت دسته‌ای ${pendingPosInvoiceUpserts.length.toLocaleString('fa-IR')} فاکتور فروش در دفتر یکپارچه...`);
-        const bulkRes = await upsertExternalPosInvoicesBulk(branchId, activePeriodId, pendingPosInvoiceUpserts, actor);
-        const nonCancelledCount = pendingSaleStagingMeta.filter((m) => !m.isCancelled).length;
-        const createdNonCancelled = Math.min(bulkRes.createdCount, nonCancelledCount);
-        stats.sale_invoice.created += createdNonCancelled;
-        stats.sale_invoice.updated += Math.max(0, nonCancelledCount - createdNonCancelled);
-
-        for (let iMeta = 0; iMeta < pendingSaleStagingMeta.length; iMeta++) {
-          if (iMeta > 0 && iMeta % 300 === 0) await yieldToEventLoop();
-          const meta = pendingSaleStagingMeta[iMeta];
-          const resolvedId =
-            bulkRes.idByExternalSourceId.get(meta.rec.sourceId) ||
-            `sep-posinv-${activePeriodId}-${meta.rec.sourceId}`.slice(0, 120);
-          if (meta.isCancelled) {
-            queueStagingUpdate(
-              meta.rec,
-              {
-                matchStatus: 'transferred',
-                erpEntityType: 'posInvoice',
-                erpRecordId: resolvedId,
-                suggestedErpLabel: `فاکتور ابطالی ${meta.rec.docNumber || meta.rec.sourceId}`,
-                transferResult: 'فاکتور فروش ابطالی در سپیدار — در جدول فاکتورها با وضعیت ابطال‌شده ثبت شد.',
-              },
-              true
-            );
-          } else {
-            if (meta.rec.matchStatus !== 'transferred' || !incrementalOnly) {
-              importedDocUpserts.push({
-                rec: meta.rec,
-                mappedStatus: meta.meaning,
-                resolvedRefs: {
-                  erpCustomerId: meta.partyId,
-                  posInvoiceId: resolvedId,
-                  lineCount: meta.lineCount,
-                  linkedTreasuryReceiptId: meta.linkedReceiptId,
-                },
-              });
-            }
-            queueStagingUpdate(
-              meta.rec,
-              {
-                matchStatus: 'transferred',
-                erpEntityType: 'posInvoice',
-                erpRecordId: resolvedId,
-                suggestedErpLabel: `فاکتور ${meta.rec.docNumber || meta.rec.sourceId}`,
-                transferResult: `انتقال یکپارچه به فاکتورهای فروش ERP (${meta.lineCount} ردیف — بدون سند و بدون خروج انبار خودکار${meta.linkedReceiptNo ? ` · متصل به دریافت ${meta.linkedReceiptNo}` : ''})`,
-              },
-              meta.rec.matchStatus !== 'transferred'
-            );
-          }
-        }
-
-        if (bulkRes.createdCount > 0 || bulkRes.updatedCount > 0) {
-          params.onProgress?.('بازسازی گزارش‌های یکپارچه فروش و بهای تمام‌شده...');
-          await rebuildSalesProjectionsFromPosInvoices(branchId, activePeriodId, actor).catch((err) => {
-            console.warn('[SepidarAutoSync] Non-fatal unified sales projection rebuild warning:', err?.message || err);
-          });
-          if (!touchedCollections.includes('salesTransactions')) touchedCollections.push('salesTransactions');
-          if (!touchedCollections.includes('productSales')) touchedCollections.push('productSales');
-        }
-      }
-
-      savedOk = true;
-      break;
+        offProcessed += batch.length;
+        totalDocsStreamed += batch.length;
+        params.onProgress?.(`همگام‌سازی تهاترها: ${offProcessed.toLocaleString('fa-IR')} سند...`);
+        await flushDirtyCollections();
+        await flushStagingAndArchive(batchUpdates, batchImported);
+      });
     }
 
-    if (!savedOk) {
-      throw new Error('تداخل هم‌زمانی هنگام ذخیره اطلاعات سپیدار در ERP؛ لطفاً مجدداً تلاش کنید.');
+    // Final flush & ONCE-ONLY sales projection rebuild
+    await flushDirtyCollections();
+    if (totalPosInvoicesMutated > 0) {
+      params.onProgress?.('بازسازی گزارش‌های یکپارچه فروش و بهای تمام‌شده...');
+      await rebuildSalesProjectionsFromPosInvoices(branchId, activePeriodId, actor).catch((err) => {
+        console.warn('[SepidarAutoSync] Non-fatal unified sales projection rebuild warning:', err?.message || err);
+      });
+      touchedCollectionsSet.add('salesTransactions');
+      touchedCollectionsSet.add('productSales');
     }
 
-    // ================================================================
-    // STEP D: UPDATE STAGING RECORDS & IMPORTED DOCUMENTS ARCHIVE (ALL BATCHED UNNEST + YIELD)
-    // ================================================================
-    if (stagingUpdates.length > 0 || importedDocUpserts.length > 0) {
-      params.onProgress?.(
-        `بروزرسانی وضعیت صف سپیدار (${stagingUpdates.length.toLocaleString('fa-IR')} رکورد)...`
-      );
-      const client = await pool.connect();
-      try {
-        await client.query('BEGIN');
-        const chunkSize = 200;
-        for (let i = 0; i < stagingUpdates.length; i += chunkSize) {
-          const chunk = stagingUpdates.slice(i, i + chunkSize);
-          await client.query(
-            `UPDATE sepidar_staging_records AS s
-             SET match_status = v.match_status,
-                 erp_entity_type = COALESCE(v.erp_entity_type, s.erp_entity_type),
-                 erp_record_id = COALESCE(v.erp_record_id, s.erp_record_id),
-                 suggested_erp_id = COALESCE(v.erp_record_id, s.suggested_erp_id),
-                 suggested_erp_label = COALESCE(v.suggested_erp_label, s.suggested_erp_label),
-                 approved_at = CASE WHEN v.match_status = 'transferred' THEN COALESCE(s.approved_at, NOW()) ELSE s.approved_at END,
-                 approved_by = CASE WHEN v.match_status = 'transferred' THEN COALESCE(s.approved_by, $7) ELSE s.approved_by END,
-                 transferred_at = CASE WHEN v.match_status = 'transferred' THEN NOW() ELSE s.transferred_at END,
-                 transferred_by = CASE WHEN v.match_status = 'transferred' THEN $7 ELSE s.transferred_by END,
-                 transfer_result = v.transfer_result,
-                 updated_at = NOW()
-             FROM UNNEST($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[])
-               AS v(id, match_status, erp_entity_type, erp_record_id, suggested_erp_label, transfer_result)
-             WHERE s.id = v.id AND s.branch_id = $8`,
-            [
-              chunk.map((x) => x.id),
-              chunk.map((x) => x.matchStatus),
-              chunk.map((x) => x.erpEntityType),
-              chunk.map((x) => x.erpRecordId),
-              chunk.map((x) => x.suggestedErpLabel),
-              chunk.map((x) => x.transferResult),
-              actor.username,
-              branchId,
-            ]
-          );
-          await yieldToEventLoop();
-        }
-
-        // Deduplicate by (entityType, sourceId) before bulk UNNEST insert to prevent intra-batch ON CONFLICT error
-        const dedupedImportedDocs = new Map<string, (typeof importedDocUpserts)[number]>();
-        for (const item of importedDocUpserts) {
-          dedupedImportedDocs.set(`${item.rec.entityType}:${item.rec.sourceId}`, item);
-        }
-        const uniqueImportedDocs = Array.from(dedupedImportedDocs.values());
-
-        for (let i = 0; i < uniqueImportedDocs.length; i += chunkSize) {
-          const chunk = uniqueImportedDocs.slice(i, i + chunkSize);
-          await client.query(
-            `INSERT INTO sepidar_imported_documents
-              (id, staging_record_id, branch_id, agent_id, source_system, source_db_name, doc_type,
-               source_id, doc_number, doc_date, jalali_date, jalali_year_month, is_return,
-               mapped_status, raw_state_code, total_amount_rial, net_amount_rial,
-               resolved_refs_json, document_snapshot_json, affects_inventory, affects_treasury,
-               approved_by, approved_at, transfer_batch_id)
-             SELECT
-               v.id, v.staging_record_id, $17, v.agent_id, 'sepidar', v.source_db_name, v.doc_type,
-               v.source_id, v.doc_number, v.doc_date, v.jalali_date, v.jalali_year_month, v.is_return,
-               v.mapped_status, v.raw_state_code, v.total_amount_rial, v.net_amount_rial,
-               v.resolved_refs_json::jsonb, v.document_snapshot_json::jsonb, FALSE, FALSE,
-               $18, NOW(), $19
-             FROM UNNEST(
-               $1::text[], $2::text[], $3::text[], $4::text[], $5::text[],
-               $6::text[], $7::text[], $8::text[], $9::text[], $10::text[],
-               $11::boolean[], $12::text[], $13::text[], $14::bigint[], $15::bigint[],
-               $16::text[], $20::text[]
-             ) AS v(
-               id, staging_record_id, agent_id, source_db_name, doc_type,
-               source_id, doc_number, doc_date, jalali_date, jalali_year_month,
-               is_return, mapped_status, raw_state_code, total_amount_rial, net_amount_rial,
-               resolved_refs_json, document_snapshot_json
-             )
-             ON CONFLICT (branch_id, doc_type, source_id)
-             DO UPDATE SET
-               doc_number = EXCLUDED.doc_number,
-               doc_date = EXCLUDED.doc_date,
-               jalali_date = EXCLUDED.jalali_date,
-               jalali_year_month = EXCLUDED.jalali_year_month,
-               is_return = EXCLUDED.is_return,
-               mapped_status = EXCLUDED.mapped_status,
-               raw_state_code = EXCLUDED.raw_state_code,
-               total_amount_rial = EXCLUDED.total_amount_rial,
-               net_amount_rial = EXCLUDED.net_amount_rial,
-               resolved_refs_json = EXCLUDED.resolved_refs_json,
-               document_snapshot_json = EXCLUDED.document_snapshot_json,
-               approved_by = EXCLUDED.approved_by,
-               approved_at = NOW(),
-               transfer_batch_id = EXCLUDED.transfer_batch_id`,
-            [
-              chunk.map((item) => `imp_${branchId}_${item.rec.entityType}_${item.rec.sourceId}`.slice(0, 180)),
-              chunk.map((item) => item.rec.id),
-              chunk.map((item) => item.rec.agentId || 'autosync'),
-              chunk.map((item) => item.rec.sourceDbName || 'Sepidar01'),
-              chunk.map((item) => item.rec.entityType),
-              chunk.map((item) => item.rec.sourceId),
-              chunk.map((item) => item.rec.docNumber),
-              chunk.map((item) => item.rec.docDate),
-              chunk.map((item) => item.rec.jalaliDate),
-              chunk.map((item) => item.rec.jalaliYearMonth),
-              chunk.map((item) => Boolean(item.rec.isReturn)),
-              chunk.map((item) => item.mappedStatus),
-              chunk.map((item) => item.rec.rawStateCode),
-              chunk.map((item) => Math.round(Number(item.rec.totalAmountRial || 0))),
-              chunk.map((item) => Math.round(Number(item.rec.netAmountRial || 0))),
-              chunk.map((item) => JSON.stringify(item.resolvedRefs || {})),
-              branchId,
-              actor.username,
-              transferBatchId,
-              chunk.map((item) => JSON.stringify(item.rec.payload || {})),
-            ]
-          );
-          await yieldToEventLoop();
-        }
-
-        await client.query('COMMIT');
-      } catch (dbErr) {
-        await client.query('ROLLBACK');
-        throw dbErr;
-      } finally {
-        client.release();
-      }
-    }
-
+    const touchedCollections = Array.from(touchedCollectionsSet);
     const skippedExcelOverlapMonths = Array.from(skippedExcelOverlapMonthsSet).sort();
     if (skippedExcelOverlapMonths.length > 0) {
       warnings.push(
@@ -3548,6 +3639,15 @@ export async function runSepidarAutoSyncForBranch(params: {
         ? `بازهمگام‌سازی کامل دوره «${activePeriodName}»`
         : `همگام‌سازی خودکار سپیدار (${activePeriodName})`;
 
+    const message =
+      totalCreated === 0 && totalUpdated === 0 && totalLinked === 0 && totalDocsStreamed === 0
+        ? incrementalOnly
+          ? `همگام‌سازی خودکار سپیدار: هیچ رکورد جدید یا تغییریافته‌ای در دوره «${activePeriodName}» یافت نشد.`
+          : `${modeTitleFa} تکمیل شد: هیچ تغییری در بازه این دوره ثبت نشد.`
+        : `${modeTitleFa} تکمیل شد: ${totalCreated} ایجاد جدید، ${totalUpdated} بروزرسانی، ${totalLinked} اتصال خودکار${
+            skippedInactivePartiesCount > 0 ? ` (${skippedInactivePartiesCount} مشتری بدون مانده و گردش رد شد)` : ''
+          }.`;
+
     return {
       branchId,
       activePeriodId,
@@ -3562,9 +3662,7 @@ export async function runSepidarAutoSyncForBranch(params: {
       skippedExcelOverlapMonths,
       touchedCollections,
       warnings,
-      message: `${modeTitleFa} تکمیل شد: ${totalCreated} ایجاد جدید، ${totalUpdated} بروزرسانی، ${totalLinked} اتصال خودکار${
-        skippedInactivePartiesCount > 0 ? ` (${skippedInactivePartiesCount} مشتری بدون مانده و گردش رد شد)` : ''
-      }.`,
+      message,
     };
   } finally {
     activeAutoSyncLocks.delete(branchId);

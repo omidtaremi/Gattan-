@@ -603,4 +603,16 @@ test('computeEffectiveSqlDateBounds intersects active fiscal period and autoSync
   });
   assert.equal(b3.minJalali, '1405/01/01');
   assert.equal(b3.minIso, '2026-03-21');
+
+  // Persian/Arabic digits in period dates are normalized into exact SQL bounds
+  const b4 = computeEffectiveSqlDateBounds({
+    periodStartJalali: '۱۴۰۵/۰۱/۰۱',
+    periodEndJalali: '۱۴۰۵/۱۲/۲۹',
+    autoSyncStartDate: '۲۰۲۶-۰۴-۲۱',
+  });
+  assert.equal(b4.minJalali, '1405/02/01');
+  assert.equal(b4.maxJalali, '1405/12/29');
+  assert.equal(b4.minIso, '2026-04-21');
+  assert.equal(b4.maxIso, '2027-03-20');
 });
+
