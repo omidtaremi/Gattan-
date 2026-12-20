@@ -15,6 +15,7 @@
  */
 
 import { getPgPoolAsync, isPostgresModeActive, loadCollectionsFromPg } from './pgDb.ts';
+import { runTrackedBranchMigrations } from './migrationRunner.ts';
 import type { AuthUserLike } from '../shared/rbac.ts';
 import {
   aggregateCustomerPhoneDirectory,
@@ -74,6 +75,7 @@ export async function getCustomerPhoneDirectory(
   if (!pool) {
     return aggregateCustomerPhoneDirectory({ periodId });
   }
+  await runTrackedBranchMigrations(pool, branchId);
 
   // 1) Load ERP collections (customers, customerProductionOrders, periods)
   const loaded = await loadCollectionsFromPg(
