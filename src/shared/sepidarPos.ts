@@ -2535,7 +2535,7 @@ export interface SepidarAutoSyncRunResult {
   branchId: string;
   activePeriodId: string;
   activePeriodName: string;
-  mode: 'ingest_hook' | 'manual_full';
+  mode: 'ingest_hook' | 'manual_incremental' | 'manual_full';
   affectsInventory: false;
   affectsAccounting: false;
   startedAt: string;

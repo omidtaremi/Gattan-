@@ -10,6 +10,7 @@ import assert from 'node:assert/strict';
 import {
   codesMatchIgnoringLeadingZeros,
   computeActiveSepidarPartyIds,
+  computeEffectiveSqlDateBounds,
   syncSepidarItemFormulaSafe,
   buildCompositeTreasuryReceiptFromSepidar,
   rebuildSepidarProductSales,
@@ -572,4 +573,34 @@ test('upsertExternalPosInvoicesBulk idempotently batches external invoices and p
   assert.equal(res2.idByExternalSourceId.get('inv-501'), res1.idByExternalSourceId.get('inv-501'));
 });
 
+test('computeEffectiveSqlDateBounds intersects active fiscal period and autoSyncStartDate accurately', () => {
+  // Period only: 1405/01/01 .. 1405/12/29
+  const b1 = computeEffectiveSqlDateBounds({
+    periodStartJalali: '1405/01/01',
+    periodEndJalali: '1405/12/29',
+    autoSyncStartDate: null,
+  });
+  assert.equal(b1.minJalali, '1405/01/01');
+  assert.equal(b1.maxJalali, '1405/12/29');
+  assert.equal(b1.minIso, '2026-03-21');
+  assert.equal(b1.maxIso, '2027-03-20');
 
+  // autoSyncStartDate later than period start narrows the lower bound
+  const b2 = computeEffectiveSqlDateBounds({
+    periodStartJalali: '1405/01/01',
+    periodEndJalali: '1405/12/29',
+    autoSyncStartDate: '2026-04-21', // 1405/02/01
+  });
+  assert.equal(b2.minJalali, '1405/02/01');
+  assert.equal(b2.maxJalali, '1405/12/29');
+  assert.equal(b2.minIso, '2026-04-21');
+
+  // autoSyncStartDate earlier than period start still keeps active period start
+  const b3 = computeEffectiveSqlDateBounds({
+    periodStartJalali: '1405/01/01',
+    periodEndJalali: '1405/12/29',
+    autoSyncStartDate: '2025-03-21', // 1404/01/01
+  });
+  assert.equal(b3.minJalali, '1405/01/01');
+  assert.equal(b3.minIso, '2026-03-21');
+});

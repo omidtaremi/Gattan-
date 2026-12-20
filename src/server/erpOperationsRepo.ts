@@ -7547,6 +7547,7 @@ export async function upsertExternalPosInvoicesBulk(
           branchId,
         ]
       );
+      await new Promise((resolve) => setImmediate(resolve));
     }
 
     // Bulk INSERT new external invoices
@@ -7658,6 +7659,7 @@ export async function upsertExternalPosInvoicesBulk(
           chunk.map((r) => r.historyJson),
         ]
       );
+      await new Promise((resolve) => setImmediate(resolve));
     }
 
     await client.query('COMMIT');

@@ -919,6 +919,14 @@ CREATE INDEX IF NOT EXISTS idx_sepidar_staging_branch_group_type
   ON sepidar_staging_records (branch_id, entity_group, entity_type, match_status);
 CREATE INDEX IF NOT EXISTS idx_sepidar_staging_branch_doc_month
   ON sepidar_staging_records (branch_id, entity_type, jalali_year_month);
+CREATE INDEX IF NOT EXISTS idx_sepidar_staging_branch_type_jalali
+  ON sepidar_staging_records (branch_id, entity_type, jalali_date, id);
+CREATE INDEX IF NOT EXISTS idx_sepidar_staging_branch_pending
+  ON sepidar_staging_records (branch_id, entity_type, jalali_date, id)
+  WHERE match_status <> 'transferred';
+CREATE INDEX IF NOT EXISTS idx_sepidar_staging_sale_party_phone
+  ON sepidar_staging_records (branch_id, jalali_date)
+  WHERE entity_type = 'sale_invoice' AND COALESCE(payload_json->>'PartyPhone', '') <> '';
 CREATE INDEX IF NOT EXISTS idx_sepidar_staging_updated
   ON sepidar_staging_records (branch_id, updated_at DESC);
 

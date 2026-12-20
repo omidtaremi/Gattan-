@@ -899,23 +899,36 @@ export async function pollSepidarAutoSyncJobApi(
   }
 ): Promise<{ ok: true; result: SepidarAutoSyncRunResult }> {
   const intervalMs = options?.pollIntervalMs ?? 1200;
-  const maxWaitMs = options?.maxWaitMs ?? 10 * 60 * 1000; // up to 10 minutes safely without proxy 502
+  const maxWaitMs = options?.maxWaitMs ?? 10 * 60 * 1000;
   const startedAt = Date.now();
+  let consecutiveTransientErrors = 0;
 
   while (Date.now() - startedAt < maxWaitMs) {
-    const statusRes = await getSepidarAutoSyncStatusApi(branchId);
-    const job = statusRes.job;
-    if (job.progressLabel && options?.onProgress) {
-      options.onProgress(job.progressLabel);
-    }
-    if (job.status === 'completed' && job.result) {
-      return { ok: true, result: job.result };
-    }
-    if (job.status === 'failed') {
-      throw new SepidarApiError(job.error || 'خطا در اجرای همگام‌سازی خودکار سپیدار', 400);
-    }
-    if (job.status === 'idle') {
-      throw new SepidarApiError('فرآیند همگام‌سازی خودکار متوقف شده است. لطفاً مجدداً تلاش کنید.', 400);
+    try {
+      const statusRes = await getSepidarAutoSyncStatusApi(branchId);
+      consecutiveTransientErrors = 0;
+      const job = statusRes.job;
+      if (job.progressLabel && options?.onProgress) {
+        options.onProgress(job.progressLabel);
+      }
+      if (job.status === 'completed' && job.result) {
+        return { ok: true, result: job.result };
+      }
+      if (job.status === 'failed') {
+        throw new SepidarApiError(job.error || 'خطا در اجرای همگام‌سازی خودکار سپیدار', 400);
+      }
+      if (job.status === 'idle') {
+        throw new SepidarApiError('فرآیند همگام‌سازی خودکار متوقف شده است. لطفاً مجدداً تلاش کنید.', 400);
+      }
+    } catch (err: any) {
+      const status = Number(err?.status || 0);
+      const isTransient = status === 0 || status === 502 || status === 503 || status === 504;
+      if (isTransient && consecutiveTransientErrors < 3) {
+        consecutiveTransientErrors++;
+        await new Promise((resolve) => setTimeout(resolve, intervalMs * 2));
+        continue;
+      }
+      throw err;
     }
     await new Promise((resolve) => setTimeout(resolve, intervalMs));
   }
@@ -925,7 +938,7 @@ export async function pollSepidarAutoSyncJobApi(
 
 export async function runSepidarAutoSyncApi(
   branchId?: string,
-  options?: { onProgress?: (label: string) => void }
+  options?: { onProgress?: (label: string) => void; fullResync?: boolean }
 ): Promise<{ ok: true; result: SepidarAutoSyncRunResult }> {
   const res = await sepidarFetch<{
     ok: true;
@@ -935,7 +948,7 @@ export async function runSepidarAutoSyncApi(
     result?: SepidarAutoSyncRunResult;
   }>('/api/sepidar/auto-sync/run', {
     method: 'POST',
-    body: { async: true },
+    body: { async: true, fullResync: Boolean(options?.fullResync) },
     branchId,
   });
 

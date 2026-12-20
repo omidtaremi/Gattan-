@@ -135,12 +135,17 @@ export const SepidarAutoSyncSettingsCard: React.FC<Props> = ({
     }
   };
 
-  const handleRunNow = async () => {
+  const handleRunNow = async (fullResync = false) => {
     if (!isAdmin) return;
     setRunning(true);
-    setProgressLabel('در حال شروع همگام‌سازی خودکار سپیدار...');
+    setProgressLabel(
+      fullResync
+        ? 'در حال شروع بازهمگام‌سازی کامل دوره فعال...'
+        : 'در حال شروع همگام‌سازی رکوردهای جدید و تغییریافته...'
+    );
     try {
       const res = await runSepidarAutoSyncApi(branchId, {
+        fullResync,
         onProgress: (label) => setProgressLabel(label),
       });
       setLastResult(res.result);
@@ -284,9 +289,18 @@ export const SepidarAutoSyncSettingsCard: React.FC<Props> = ({
               variant="secondary"
               disabled={loading || running}
               icon={running ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
-              onClick={handleRunNow}
+              onClick={() => handleRunNow(false)}
             >
-              اجرای همگام‌سازی خودکار روی صف فعلی
+              همگام‌سازی جدیدها و تغییرات
+            </ErpButton>
+            <ErpButton
+              size="sm"
+              variant="ghost"
+              disabled={loading || running}
+              icon={<RefreshCw className={`w-3.5 h-3.5 ${running ? 'animate-spin' : ''}`} />}
+              onClick={() => handleRunNow(true)}
+            >
+              بازهمگام‌سازی کامل دوره فعال
             </ErpButton>
           </div>
         )}

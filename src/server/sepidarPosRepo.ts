@@ -33,6 +33,7 @@ import {
   getSepidarAutoSyncConfig,
   saveSepidarAutoSyncConfig,
   runSepidarAutoSyncForBranch,
+  scheduleSepidarAutoSyncAfterIngest,
 } from './sepidarAutoSyncEngine.ts';
 export { getSepidarAutoSyncConfig, saveSepidarAutoSyncConfig, runSepidarAutoSyncForBranch };
 import { DEFAULT_BRANCH_ID } from '../shared/branches.ts';
@@ -2111,13 +2112,10 @@ export async function ingestSepidarStagingBatch(params: {
       }
     }
 
-    // Non-blocking automatic operational ERP sync (only runs if enabled in branch auto-sync settings;
-    // strictly never creates stockMovements or accountingVouchers).
-    if (insertedCount > 0 || updatedCount > 0) {
-      runSepidarAutoSyncForBranch({
-        branchId,
-        mode: 'ingest_hook',
-      }).catch(() => {});
+    // Non-blocking, debounced incremental operational ERP sync (only on live/incremental ingests,
+    // never during historical backfill storms; strictly never creates stockMovements or accountingVouchers).
+    if (mode !== 'backfill' && (insertedCount > 0 || updatedCount > 0)) {
+      scheduleSepidarAutoSyncAfterIngest(branchId);
     }
 
     return {

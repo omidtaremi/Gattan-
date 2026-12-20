@@ -1989,6 +1989,7 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
       try {
         const branchId = req.branchId || extractBranchId(req) || DEFAULT_BRANCH_ID;
         const syncModeExplicit = req.body && req.body.async === false;
+        const fullResync = Boolean(req.body && req.body.fullResync === true);
 
         if (!syncModeExplicit) {
           const clientIp = getClientIp(req);
@@ -1997,15 +1998,17 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
             branchId,
             actor: actorUser,
             ipAddress: clientIp,
+            fullResync,
             onComplete: async (result) => {
               await writeSepidarAuditLog({
                 branchId,
                 actorUserId: actorUser?.id,
                 actorUsername: actorUser?.username || 'admin',
-                action: 'run_auto_sync_manual',
+                action: fullResync ? 'run_auto_sync_manual_full' : 'run_auto_sync_manual_incremental',
                 entityType: 'auto_sync',
                 targetId: branchId,
                 details: {
+                  mode: result.mode,
                   activePeriodId: result.activePeriodId,
                   skippedInactivePartiesCount: result.skippedInactivePartiesCount,
                   skippedExcelOverlapMonths: result.skippedExcelOverlapMonths,
@@ -2023,7 +2026,7 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
         const result = await runSepidarAutoSyncForBranch({
           branchId,
           actor: req.authUser!,
-          mode: 'manual_full',
+          mode: fullResync ? 'manual_full' : 'manual_incremental',
           ipAddress: getClientIp(req),
         });
         await writeSepidarAuditLog({
