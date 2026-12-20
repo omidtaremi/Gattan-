@@ -18,6 +18,7 @@ import { toSafeIntegerRial } from '../shared/currency.ts';
 import {
   DEFAULT_SMS_TEMPLATES,
   calculateAutoDeliveryQuote,
+  getMissingCustomerProfileFields,
   isValidGeoCoord,
   isValidIranianMobile,
   isWithinStoreHours,
@@ -32,6 +33,7 @@ import {
   type CourierSettlementType,
   type CourierVehicleType,
   type CustomerGender,
+  type CustomerProfileMissingField,
   type OnlineCourierRecord,
   type OnlineDeliveryRecord,
   type OnlineOrderRecord,
@@ -346,6 +348,7 @@ export async function verifyCustomerOtp(params: {
   customer: ShopCustomerProfile;
   isExistingCustomer: boolean;
   needsProfileCompletion: boolean;
+  missingProfileFields: CustomerProfileMissingField[];
 }> {
   const mobile = normalizeIranianMobile(params.mobile);
   if (!isValidIranianMobile(mobile)) {
@@ -526,59 +529,90 @@ export async function verifyCustomerOtp(params: {
     );
   }
 
-  // 4) Keep CRM extension in sync ONLY when canonical customer exists (prevents phantom placeholder rows)
-  if (customerProfile.id) {
+  // 4) Keep CRM extension in sync & hydrate any previously stored gender/birthday before checking completion
+  if (customerProfile.id || mobile) {
     try {
-      invalidateCustomerReconcileCache(targetBranch);
       const { pool: bPool } = await getReadyPool(targetBranch);
       if (!bPool) {
         const localStore = getLocalStore(targetBranch);
         const prev = localStore.crmExtensions.get(mobile);
-        localStore.crmExtensions.set(mobile, {
-          branchId: targetBranch,
-          mobile,
-          customerId: customerProfile.id,
-          savedAddresses: prev?.savedAddresses || [],
-          tags: prev?.tags || [],
-          marketingSmsOptIn: customerProfile.marketingSmsOptIn,
-          acquisitionChannel: prev?.acquisitionChannel || 'online_shop',
-          birthdayJalali: customerProfile.birthdayJalali || prev?.birthdayJalali,
-          notes: prev?.notes,
-          updatedAt: nowIso,
-        });
-      } else {
-        await bPool.query(
-          `INSERT INTO crm_customer_extensions (
-             branch_id, mobile, customer_id, saved_addresses_json, tags_json,
-             marketing_sms_opt_in, marketing_consent_at, marketing_consent_source,
-             acquisition_channel, birthday_jalali, gender, updated_at
-           ) VALUES ($1,$2,$3,'[]'::jsonb,'[]'::jsonb,$4,NOW(),'otp_signup','online_shop',$5,$6,NOW())
-           ON CONFLICT (branch_id, mobile) DO UPDATE SET
-             customer_id = COALESCE(EXCLUDED.customer_id, crm_customer_extensions.customer_id),
-             birthday_jalali = COALESCE(NULLIF(EXCLUDED.birthday_jalali, ''), crm_customer_extensions.birthday_jalali),
-             gender = COALESCE(NULLIF(EXCLUDED.gender, ''), crm_customer_extensions.gender),
-             marketing_sms_opt_in = CASE WHEN EXCLUDED.marketing_sms_opt_in THEN TRUE ELSE crm_customer_extensions.marketing_sms_opt_in END,
-             updated_at = NOW()`,
-          [
-            targetBranch,
+        if (!customerProfile.birthdayJalali && prev?.birthdayJalali) {
+          customerProfile = { ...customerProfile, birthdayJalali: prev.birthdayJalali };
+        }
+        if (customerProfile.id) {
+          invalidateCustomerReconcileCache(targetBranch);
+          localStore.crmExtensions.set(mobile, {
+            branchId: targetBranch,
             mobile,
-            customerProfile.id || null,
-            Boolean(customerProfile.marketingSmsOptIn),
-            customerProfile.birthdayJalali || null,
-            customerProfile.gender || null,
-          ]
-        );
+            customerId: customerProfile.id,
+            savedAddresses: prev?.savedAddresses || [],
+            tags: prev?.tags || [],
+            marketingSmsOptIn: customerProfile.marketingSmsOptIn,
+            acquisitionChannel: prev?.acquisitionChannel || 'online_shop',
+            birthdayJalali: customerProfile.birthdayJalali || prev?.birthdayJalali,
+            notes: prev?.notes,
+            updatedAt: nowIso,
+          });
+        }
+      } else {
+        if (!customerProfile.gender || !customerProfile.birthdayJalali) {
+          const extRes = await bPool.query(
+            `SELECT gender, birthday_jalali
+             FROM crm_customer_extensions
+             WHERE mobile = $1 AND (NULLIF(gender, '') IS NOT NULL OR NULLIF(birthday_jalali, '') IS NOT NULL)
+             ORDER BY updated_at DESC
+             LIMIT 1`,
+            [mobile]
+          );
+          const extRow = extRes.rows[0];
+          if (extRow) {
+            const hydratedGender = customerProfile.gender || normalizeCustomerGender(extRow.gender);
+            const hydratedBirthday = customerProfile.birthdayJalali || normalizeJalaliBirthday(extRow.birthday_jalali);
+            customerProfile = {
+              ...customerProfile,
+              gender: hydratedGender,
+              birthdayJalali: hydratedBirthday,
+            };
+          }
+        }
+        if (customerProfile.id) {
+          invalidateCustomerReconcileCache(targetBranch);
+          await bPool.query(
+            `INSERT INTO crm_customer_extensions (
+               branch_id, mobile, customer_id, saved_addresses_json, tags_json,
+               marketing_sms_opt_in, marketing_consent_at, marketing_consent_source,
+               acquisition_channel, birthday_jalali, gender, updated_at
+             ) VALUES ($1,$2,$3,'[]'::jsonb,'[]'::jsonb,$4,NOW(),'otp_signup','online_shop',$5,$6,NOW())
+             ON CONFLICT (branch_id, mobile) DO UPDATE SET
+               customer_id = COALESCE(EXCLUDED.customer_id, crm_customer_extensions.customer_id),
+               birthday_jalali = COALESCE(NULLIF(EXCLUDED.birthday_jalali, ''), crm_customer_extensions.birthday_jalali),
+               gender = COALESCE(NULLIF(EXCLUDED.gender, ''), crm_customer_extensions.gender),
+               marketing_sms_opt_in = CASE WHEN EXCLUDED.marketing_sms_opt_in THEN TRUE ELSE crm_customer_extensions.marketing_sms_opt_in END,
+               updated_at = NOW()`,
+            [
+              targetBranch,
+              mobile,
+              customerProfile.id || null,
+              Boolean(customerProfile.marketingSmsOptIn),
+              customerProfile.birthdayJalali || null,
+              customerProfile.gender || null,
+            ]
+          );
+        }
       }
     } catch (err) {
       console.error('[OnlineStore] verifyCustomerOtp CRM sync failed:', err);
     }
   }
 
+  const missingProfileFields = getMissingCustomerProfileFields(customerProfile);
+
   return {
     token: rawToken,
     customer: customerProfile,
     isExistingCustomer,
-    needsProfileCompletion: customerProfile.fullName.trim().length < 2,
+    needsProfileCompletion: missingProfileFields.length > 0,
+    missingProfileFields,
   };
 }
 
@@ -625,7 +659,30 @@ export async function getAuthenticatedCustomerByToken(
       marketingSmsOptIn: true,
     };
   }
-  return mapErpCustomerToShopProfile(found.customer, found.branchId);
+  let profile = mapErpCustomerToShopProfile(found.customer, found.branchId);
+  if ((!profile.gender || !profile.birthdayJalali) && pool) {
+    try {
+      const extRes = await pool.query(
+        `SELECT gender, birthday_jalali
+         FROM crm_customer_extensions
+         WHERE mobile = $1 AND (NULLIF(gender, '') IS NOT NULL OR NULLIF(birthday_jalali, '') IS NOT NULL)
+         ORDER BY updated_at DESC
+         LIMIT 1`,
+        [profile.mobile]
+      );
+      const extRow = extRes.rows[0];
+      if (extRow) {
+        profile = {
+          ...profile,
+          gender: profile.gender || normalizeCustomerGender(extRow.gender),
+          birthdayJalali: profile.birthdayJalali || normalizeJalaliBirthday(extRow.birthday_jalali),
+        };
+      }
+    } catch {
+      // Non-fatal hydration fallback
+    }
+  }
+  return profile;
 }
 
 export async function revokeCustomerSession(rawToken: string): Promise<void> {

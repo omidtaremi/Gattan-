@@ -332,6 +332,27 @@ export interface ProductConsumerPriceBatch {
   notes?: string;
 }
 
+export type ProductSalePriceChangeSource =
+  | 'manual'
+  | 'excel_import'
+  | 'cogs_pricing'
+  | 'sepidar_sync'
+  | 'initial';
+
+export interface ProductSalePriceHistoryEntry {
+  id: string;
+  previousPrice: number | null; // قیمت فروش قبلی (ریال) - برای رکورد پایه null است
+  newPrice: number; // قیمت فروش جدید (ریال)
+  priceDiff: number; // اختلاف ریالی نسبت به قیمت قبلی
+  priceDiffPercent: number | null; // درصد تغییر نسبت به قیمت قبلی
+  changedAtIso: string; // زمان دقیق ثبت (ISO UTC)
+  changedAtJalali: string; // تاریخ و ساعت شمسی (مثلاً ۱۴۰۴/۰۵/۱۲ - ۱۴:۳۵)
+  source: ProductSalePriceChangeSource;
+  sourceLabel: string;
+  changedBy?: string;
+  note?: string;
+}
+
 export interface Product extends SepidarSourceMeta {
   id: string;
   periodId: string;
@@ -361,6 +382,7 @@ export interface Product extends SepidarSourceMeta {
   linkedItemId?: string; // شناسه شناسنامه کالا (Item.id) متصل به محصول بازرگانی مستقیم (رابطه ۱ به ۱)
   consumerPrice?: number; // آخرین قیمت مصرف‌کننده فعال (ریال)
   consumerPriceBatches?: ProductConsumerPriceBatch[]; // پارت‌های فعال و سوابق قیمت مصرف‌کننده
+  salePriceHistory?: ProductSalePriceHistoryEntry[]; // تاریخچه تغییرات قیمت فروش محصول نهایی
 }
 
 export interface SalesPeriod {

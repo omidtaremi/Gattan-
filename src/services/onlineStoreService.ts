@@ -138,6 +138,7 @@ export async function verifyCustomerOtpApi(payload: {
   customer: ShopCustomerProfile;
   isExistingCustomer?: boolean;
   needsProfileCompletion: boolean;
+  missingProfileFields?: Array<'fullName' | 'gender' | 'birthdayJalali'>;
 }> {
   const resp = await fetch('/api/shop/auth/verify-otp', {
     method: 'POST',
@@ -150,6 +151,7 @@ export async function verifyCustomerOtpApi(payload: {
     customer: ShopCustomerProfile;
     isExistingCustomer?: boolean;
     needsProfileCompletion: boolean;
+    missingProfileFields?: Array<'fullName' | 'gender' | 'birthdayJalali'>;
   }>(resp);
   if (data.token) setShopCustomerToken(data.token);
   return data;

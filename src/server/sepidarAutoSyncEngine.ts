@@ -29,6 +29,7 @@ import {
   type PgUserPublic,
 } from './pgDb.ts';
 import { broadcastBranchUpdate } from './realtimeHub.ts';
+import { appendProductSalePriceHistory } from '../shared/productSalePriceHistory.ts';
 import {
   DEFAULT_SEPIDAR_AUTO_SYNC_CONFIG,
   analyzeSepidarItemPayload,
@@ -558,6 +559,14 @@ export function syncSepidarItemFormulaSafe(params: {
 
     // Safe commercial updates only
     if (config.updateExistingProductPrices && sepSalePrice > 0 && next.salePrice !== sepSalePrice) {
+      next.salePriceHistory = appendProductSalePriceHistory({
+        existingHistory: next.salePriceHistory,
+        previousPrice: next.salePrice,
+        newPrice: sepSalePrice,
+        source: 'sepidar_sync',
+        changedBy: 'همگام‌سازی خودکار سپیدار',
+        note: `بروزرسانی خودکار قیمت از سپیدار (کد ${sepCode || rec.sourceId})`,
+      });
       next.salePrice = sepSalePrice;
       changed = true;
     }
@@ -639,6 +648,13 @@ export function syncSepidarItemFormulaSafe(params: {
     qtyPerPackage: 1,
     weightPerPackage: 1,
     salePrice: sepSalePrice,
+    salePriceHistory: appendProductSalePriceHistory({
+      newPrice: sepSalePrice,
+      source: 'sepidar_sync',
+      changedBy: 'همگام‌سازی خودکار سپیدار',
+      note: `ثبت اولیه قیمت از سپیدار (کد ${sepCode || rec.sourceId})`,
+      isInitialCreate: true,
+    }),
     cogsPrice: 0,
     productSupplyType: 'produced',
     isPurchased: false,

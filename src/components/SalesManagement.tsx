@@ -17,9 +17,11 @@ import {
   Plus, Search, Edit2, Trash2, CheckCircle, AlertTriangle, FileSpreadsheet, 
   Printer, Save, TrendingUp, TrendingDown, Layers, BarChart3, PieChart, Info, DollarSign, Download,
   Calendar, Sparkles, RefreshCw, Upload, Clock, Check, CheckSquare, X, Package, Box, Barcode as BarcodeIcon, Scale, Copy, ShoppingBag, Tag, ArrowRight, Link2, GitMerge,
-  ShoppingCart, Receipt, CreditCard, Wallet, Calculator
+  ShoppingCart, Receipt, CreditCard, Wallet, Calculator, History
 } from 'lucide-react';
 import { canAccessSubTab } from '../shared/rbac';
+import { appendProductSalePriceHistory } from '../shared/productSalePriceHistory';
+import { SalePriceHistorySection } from './SalePriceHistorySection';
 import SearchableSelect from './SearchableSelect';
 import { BarcodeManagement } from './BarcodeManagement';
 import { ProductDuplicateAuditModal, type ProductDuplicateAuditMergeResult } from './ProductDuplicateAuditModal';
@@ -1950,6 +1952,8 @@ export default function SalesManagement({
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
   const [isProductFormOpen, setIsProductFormOpen] = useState(false);
   const [consumerPriceModalProductId, setConsumerPriceModalProductId] = useState<string | null>(null);
+  const [salePriceHistoryModalProductId, setSalePriceHistoryModalProductId] = useState<string | null>(null);
+  const [salePriceChangeNote, setSalePriceChangeNote] = useState<string>('');
   const [newBatchPriceStr, setNewBatchPriceStr] = useState<string>('');
   const [newBatchNotes, setNewBatchNotes] = useState<string>('');
   const [deactivateOldOnAdd, setDeactivateOldOnAdd] = useState<boolean>(false);
@@ -1964,6 +1968,11 @@ export default function SalesManagement({
     if (!consumerPriceModalProductId) return null;
     return products.find(p => p.id === consumerPriceModalProductId) || null;
   }, [consumerPriceModalProductId, products]);
+
+  const salePriceHistoryModalProduct = useMemo(() => {
+    if (!salePriceHistoryModalProductId) return null;
+    return products.find(p => p.id === salePriceHistoryModalProductId) || null;
+  }, [salePriceHistoryModalProductId, products]);
 
   const handleAddConsumerPriceBatch = (e: React.FormEvent) => {
     e.preventDefault();
@@ -2447,10 +2456,19 @@ export default function SalesManagement({
       delete target.linkedItemId;
     }
 
+    const actorDisplayName = currentUser?.fullName || currentUser?.username || undefined;
     let updated = [...db.products];
     let updatedFormulas = db.productFormulas;
     if (isEdit) {
       const prevProd = db.products.find(p => p.id === editingProduct.id);
+      target.salePriceHistory = appendProductSalePriceHistory({
+        existingHistory: prevProd?.salePriceHistory ?? target.salePriceHistory,
+        previousPrice: prevProd?.salePrice ?? 0,
+        newPrice: target.salePrice,
+        source: 'manual',
+        changedBy: actorDisplayName,
+        note: salePriceChangeNote.trim() || undefined,
+      });
       updated = updated.map(p => p.id === editingProduct.id ? target : p);
       if (prevProd) {
         const oldKey = getProductFormulaKey(prevProd);
@@ -2466,6 +2484,13 @@ export default function SalesManagement({
       }
       setEditingProduct(null);
     } else {
+      target.salePriceHistory = appendProductSalePriceHistory({
+        newPrice: target.salePrice,
+        source: 'manual',
+        changedBy: actorDisplayName,
+        note: salePriceChangeNote.trim() || 'ثبت قیمت فروش اولیه در فرم محصول',
+        isInitialCreate: true,
+      });
       updated.push(target);
       setNewProduct({
         code: '',
@@ -2490,6 +2515,7 @@ export default function SalesManagement({
       });
     }
 
+    setSalePriceChangeNote('');
     onUpdateDb({ ...db, products: updated, productFormulas: updatedFormulas });
     setIsProductFormOpen(false);
   };
@@ -2938,6 +2964,14 @@ export default function SalesManagement({
           const existing = updated[dupIdx];
           const nextCogs = cogsPriceRaw !== '' ? parseNumber(cogsPriceRaw) || 0 : existing.cogsPrice;
           const nextSale = salePriceRaw !== '' ? parseNumber(salePriceRaw) || 0 : existing.salePrice;
+          const nextSaleHistory = appendProductSalePriceHistory({
+            existingHistory: existing.salePriceHistory,
+            previousPrice: existing.salePrice,
+            newPrice: nextSale,
+            source: 'excel_import',
+            changedBy: currentUser?.fullName || currentUser?.username || undefined,
+            note: 'بروزرسانی قیمت از فایل اکسل کاتالوگ',
+          });
           updated[dupIdx] = {
             ...existing,
             ...(codeVal ? { code: codeVal } : {}),
@@ -2953,6 +2987,7 @@ export default function SalesManagement({
             ...(qtyPerPkgRaw !== '' ? { qtyPerPackage: parseNumber(qtyPerPkgRaw) || 1 } : {}),
             ...(weightPerPkgRaw !== '' ? { weightPerPackage: parseNumber(weightPerPkgRaw) || 1 } : {}),
             salePrice: nextSale,
+            salePriceHistory: nextSaleHistory,
             cogsPrice: nextCogs,
             purchaseCost: nextCogs,
             ...(parsedIsPurchased !== undefined ? { isPurchased: parsedIsPurchased } : {}),
@@ -2978,6 +3013,13 @@ export default function SalesManagement({
             qtyPerPackage: qtyPerPkgRaw !== '' ? parseNumber(qtyPerPkgRaw) || 1 : 1,
             weightPerPackage: weightPerPkgRaw !== '' ? parseNumber(weightPerPkgRaw) || 1 : 1,
             salePrice: salePriceVal,
+            salePriceHistory: appendProductSalePriceHistory({
+              newPrice: salePriceVal,
+              source: 'excel_import',
+              changedBy: currentUser?.fullName || currentUser?.username || undefined,
+              note: 'ثبت اولیه قیمت از فایل اکسل کاتالوگ',
+              isInitialCreate: true,
+            }),
             cogsPrice: cogsPriceVal,
             purchaseCost: cogsPriceVal,
             ...(parsedIsPurchased !== undefined ? { isPurchased: parsedIsPurchased } : {}),
@@ -4293,148 +4335,39 @@ export default function SalesManagement({
         {!(activeTab === 'products' && isProductFormOpen) && (
           <KpiStrip
             items={[
-              { label: 'محصولات نهایی کاتالوگ', value: toPersianDigits(products.length), sublabel: `${toPersianDigits(categories.length)} دسته‌بندی فعال`, tone: 'default' },
-              { label: `اقلام فروش ${PERSIAN_MONTHS[selectedSalesMonth - 1]}`, value: toPersianDigits(currentMonthStats.count), sublabel: `${toPersianDigits(Math.round(currentMonthStats.totalQty * 100) / 100)} واحد فروخته‌شده`, tone: 'info' },
-              { label: `خالص فروش ${PERSIAN_MONTHS[selectedSalesMonth - 1]}`, value: formatWithCommas(currentMonthStats.totalAmount), sublabel: 'ریال', tone: 'success' },
-              { label: 'وضعیت تخصیص دپارتمان', value: unassignedCategories.length > 0 ? `${toPersianDigits(unassignedCategories.length)} نیازمند تخصیص` : 'تکمیل', sublabel: `${toPersianDigits(packagingTypesList.length)} نوع بسته‌بندی`, tone: unassignedCategories.length > 0 ? 'warning' : 'success' },
+              {
+                label: 'محصولات نهایی کاتالوگ',
+                value: toPersianDigits(products.length),
+                sublabel: `${toPersianDigits(categories.length)} دسته‌بندی فعال`,
+                tone: 'default',
+              },
+              {
+                label: 'محصولات قیمت‌گذاری‌شده',
+                value: toPersianDigits(products.filter((p) => (p.salePrice || 0) > 0).length),
+                sublabel: `از ${toPersianDigits(products.length)} محصول نهایی`,
+                tone: 'success',
+              },
+              {
+                label: 'انواع بسته‌بندی تعریف‌شده',
+                value: toPersianDigits(packagingTypesList.length),
+                sublabel: 'مشترک در کل دوره مالی',
+                tone: 'info',
+              },
+              {
+                label: 'وضعیت تخصیص دپارتمان',
+                value:
+                  unassignedCategories.length > 0
+                    ? `${toPersianDigits(unassignedCategories.length)} نیازمند تخصیص`
+                    : 'تکمیل',
+                sublabel:
+                  unassignedCategories.length > 0
+                    ? 'برای تکمیل به دسته‌بندی‌ها بروید'
+                    : 'همه دسته‌بندی‌ها متصل هستند',
+                tone: unassignedCategories.length > 0 ? 'warning' : 'success',
+              },
             ]}
           />
         )}
-
-      {/* Global Sales Module Header & 12-Month Selector */}
-      {!(activeTab === 'products' && isProductFormOpen) && (
-      <div className="bg-slate-950 border border-slate-850 rounded-2xl sm:rounded-3xl p-3.5 sm:p-5 shadow-xl space-y-3 sm:space-y-4" dir="rtl">
-        <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 border-b border-slate-850/80 pb-4">
-          <div className="flex items-center gap-3">
-            <div className="p-2.5 bg-rose-500/10 text-rose-500 rounded-2xl shrink-0">
-              <Calendar className="h-5 w-5" />
-            </div>
-            <div className="space-y-0.5 text-right">
-              <h4 className="text-sm font-black text-white flex items-center gap-2 flex-wrap">
-                <span>مدیریت و ثبت فروش ماهانه:</span>
-                <span className="text-rose-400 font-extrabold">{PERSIAN_MONTHS[selectedSalesMonth - 1]} {toPersianDigits(selectedSalesYear)}</span>
-                {unassignedCategories.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => setActiveTab('categories')}
-                    className="text-[10px] px-2.5 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/40 font-black hover:bg-amber-500/25 transition-colors cursor-pointer"
-                  >
-                    ⚠ {toPersianDigits(unassignedCategories.length)} دسته‌بندی بدون دپارتمان
-                  </button>
-                )}
-              </h4>
-              <p className="text-[10.5px] text-slate-400">
-                انتخاب ماه در این سربرگ به صورت هماهنگ روی ثبت فروش ماهانه، فاکتورها، سود و زیان و داشبورد تحلیل فروش اعمال می‌شود
-              </p>
-            </div>
-          </div>
-
-          {/* Fiscal Year badge (locked to fiscal period, determined automatically) */}
-          <div className="flex items-center gap-2 w-full sm:w-auto justify-end">
-            <div className="flex items-center gap-2 bg-slate-900 border border-slate-800 rounded-2xl px-3.5 py-1.5 shadow-inner" title="سال مالی بر اساس دوره فعال در مدیریت دوره‌های زمانی و مالی تعیین شده است">
-              <span className="text-[10.5px] text-slate-400 font-bold">سال مالی دوره:</span>
-              <span className="text-xs font-black text-rose-400 font-mono">
-                {toPersianDigits(selectedSalesYear)}
-              </span>
-              <span className="text-[9.5px] px-2 py-0.5 rounded-md bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 font-bold">
-                متصل به دوره
-              </span>
-            </div>
-          </div>
-        </div>
-
-        {/* 12 Months Selection Grid */}
-        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 xl:grid-cols-12 gap-2">
-          {PERSIAN_MONTHS.map((mName, idx) => {
-            const monthNum = idx + 1;
-            const isSelected = selectedSalesMonth === monthNum;
-            const stats = monthlySalesStats[monthNum] || { count: 0, totalAmount: 0, totalQty: 0 };
-            const hasSales = stats.count > 0;
-
-            return (
-              <button
-                key={`sales-global-month-${monthNum}`}
-                type="button"
-                onClick={() => setSelectedSalesMonth(monthNum)}
-                className={`p-2.5 rounded-2xl border transition-all text-right flex flex-col justify-between gap-1.5 cursor-pointer relative ${
-                  isSelected
-                    ? 'bg-rose-950/50 border-rose-500 shadow-md shadow-rose-950/30 ring-2 ring-rose-500/50'
-                    : hasSales
-                      ? 'bg-slate-900/80 border-emerald-500/30 hover:border-emerald-500/60 hover:bg-slate-900'
-                      : 'bg-slate-900/40 border-slate-850 hover:border-slate-750 hover:bg-slate-900'
-                }`}
-              >
-                <div className="flex items-center justify-between w-full">
-                  <span className={`text-[10px] font-mono font-bold ${isSelected ? 'text-rose-400' : 'text-slate-500'}`}>
-                    {toPersianDigits(monthNum)}
-                  </span>
-                  {hasSales ? (
-                    <span className="w-2 h-2 rounded-full bg-emerald-500 shadow-xs shadow-emerald-500/50" title="دارای فروش"></span>
-                  ) : (
-                    <span className="w-1.5 h-1.5 rounded-full bg-slate-700"></span>
-                  )}
-                </div>
-
-                <div className="space-y-0.5">
-                  <div className={`text-xs font-black truncate ${isSelected ? 'text-white' : 'text-slate-200'}`}>
-                    {mName}
-                  </div>
-
-                  {hasSales ? (
-                    <div className="text-[9.5px] text-emerald-400 font-bold truncate">
-                      ✓ {toPersianDigits(stats.count)} کالا
-                    </div>
-                  ) : (
-                    <div className="text-[9.5px] text-slate-500 font-medium">
-                      بدون ثبت
-                    </div>
-                  )}
-                </div>
-              </button>
-            );
-          })}
-        </div>
-
-        {/* Selected Month Status & Shared Catalog Indicator */}
-        <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-3.5">
-          <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
-            <div className="flex items-center gap-3">
-              <div className={`p-2 rounded-xl shrink-0 ${
-                monthlySalesStats[selectedSalesMonth]?.count > 0 ? 'bg-emerald-500/10 text-emerald-400' : 'bg-slate-800 text-slate-400'
-              }`}>
-                <Calendar className="h-4.5 w-4.5" />
-              </div>
-              <div className="space-y-1 text-right">
-                <div className="flex items-center gap-2 flex-wrap">
-                  <span className="text-xs font-black text-white">
-                    وضعیت فروش ماه {PERSIAN_MONTHS[selectedSalesMonth - 1]} {toPersianDigits(selectedSalesYear)}:
-                  </span>
-                  <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
-                    monthlySalesStats[selectedSalesMonth]?.count > 0
-                      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30 font-black'
-                      : 'bg-slate-800 text-slate-400 border-slate-700'
-                  }`}>
-                    {monthlySalesStats[selectedSalesMonth]?.count > 0 ? `✓ دارای ${toPersianDigits(monthlySalesStats[selectedSalesMonth].count)} قلم فروش` : 'فاقد رکورد فروش'}
-                  </span>
-                  {(activeTab === 'products' || activeTab === 'categories' || activeTab === 'packaging' || activeTab === 'barcodes') && (
-                    <span className="text-[10px] px-2.5 py-0.5 rounded-full bg-indigo-500/10 text-indigo-300 border border-indigo-500/25 font-bold">
-                      کاتالوگ، دپارتمان‌ها و تنظیمات پایه در کل دوره مشترک هستند
-                    </span>
-                  )}
-                </div>
-                {monthlySalesStats[selectedSalesMonth]?.count > 0 && (
-                  <div className="text-[11px] text-slate-300 flex items-center gap-x-4 gap-y-1 flex-wrap pt-0.5 font-sans">
-                    <span>تعداد اقلام: <strong className="text-white font-mono">{toPersianDigits(monthlySalesStats[selectedSalesMonth].count)} قلم</strong></span>
-                    <span>مجموع تعداد فروش: <strong className="text-amber-400 font-mono">{toPersianDigits(Math.round(monthlySalesStats[selectedSalesMonth].totalQty * 100) / 100)}</strong></span>
-                    <span>جمع کل درآمد خالص: <strong className="text-emerald-400 font-mono">{formatWithCommas(monthlySalesStats[selectedSalesMonth].totalAmount)} ریال</strong></span>
-                  </div>
-                )}
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-      )}
 
       {/* Active Tab Content */}
 
@@ -4758,6 +4691,20 @@ export default function SalesManagement({
                       else setNewProduct({...newProduct, salePrice: v});
                     }}
                   />
+                  {(() => {
+                    if (!editingProduct) return null;
+                    const savedProd = db.products.find(p => p.id === editingProduct.id);
+                    if (!savedProd || Math.round(savedProd.salePrice || 0) === Math.round(editingProduct.salePrice || 0)) return null;
+                    return (
+                      <input
+                        type="text"
+                        placeholder="یادداشت تغییر قیمت (اختیاری - در تاریخچه ثبت می‌شود)..."
+                        value={salePriceChangeNote}
+                        onChange={(e) => setSalePriceChangeNote(e.target.value)}
+                        className="mt-1.5 w-full px-3 py-1.5 bg-slate-950/90 border border-emerald-500/35 rounded-lg text-[11px] text-slate-200 placeholder-slate-500 focus:outline-none focus:border-emerald-400"
+                      />
+                    );
+                  })()}
                 </div>
 
                 <div>
@@ -5091,7 +5038,8 @@ export default function SalesManagement({
             </form>
 
             {editingProduct && (
-              <div className="pt-4 border-t border-slate-800/80">
+              <div className="pt-4 border-t border-slate-800/80 space-y-4">
+                <SalePriceHistorySection product={editingProduct} />
                 <PurchasePriceHistorySection
                   targetType="product"
                   targetId={editingProduct.id}
@@ -5414,6 +5362,22 @@ export default function SalesManagement({
                       <td className="px-4 py-4 text-center font-mono text-slate-300">{p.weight !== undefined ? toPersianDigits(p.weight) : '۰'}</td>
                       <td className="px-4 py-4 text-left font-mono">
                         <div className="font-black text-emerald-400">{formatWithCommas(p.salePrice)}</div>
+                        <div className="mt-1 flex justify-end font-sans">
+                          {(() => {
+                            const changeCount = (p.salePriceHistory || []).filter((h) => h.previousPrice !== null).length;
+                            return (
+                              <button
+                                type="button"
+                                onClick={() => setSalePriceHistoryModalProductId(p.id)}
+                                className="inline-flex items-center gap-1 text-[10px] font-bold text-slate-300 hover:text-emerald-300 bg-slate-800/90 hover:bg-slate-800 border border-slate-700 px-1.5 py-0.5 rounded-md cursor-pointer transition-colors"
+                                title="مشاهده تاریخچه تغییرات قیمت فروش"
+                              >
+                                <History className="w-3 h-3 text-emerald-400" />
+                                <span>تاریخچه{changeCount > 0 ? ` (${toPersianDigits(changeCount)})` : ''}</span>
+                              </button>
+                            );
+                          })()}
+                        </div>
                         {(() => {
                           const catObj = categories.find(c => c.id === p.categoryId);
                           const supplyType = resolveProductSupplyType(p, catObj, formulaProductIdsSet.has(p.id));
@@ -6794,6 +6758,40 @@ export default function SalesManagement({
           </div>
         );
       })()}
+
+      {salePriceHistoryModalProduct && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-sm p-4"
+          dir="rtl"
+          onClick={() => setSalePriceHistoryModalProductId(null)}
+        >
+          <div
+            className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 max-w-3xl w-full shadow-2xl text-right space-y-4 max-h-[90vh] overflow-y-auto"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 pb-3">
+              <div>
+                <h3 className="text-sm font-black text-slate-900 dark:text-white flex items-center gap-2">
+                  <History className="w-4 h-4 text-emerald-500" />
+                  <span>تاریخچه قیمت فروش — {salePriceHistoryModalProduct.name}</span>
+                </h3>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                  کد کالا: <span className="font-mono">{toPersianDigits(salePriceHistoryModalProduct.code || '-')}</span>
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSalePriceHistoryModalProductId(null)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-white cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <SalePriceHistorySection product={salePriceHistoryModalProduct} />
+          </div>
+        </div>
+      )}
 
       {confirmModal && (
         <div className="fixed inset-0 z-[150] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 animate-fadeIn animate-duration-200" dir="rtl">

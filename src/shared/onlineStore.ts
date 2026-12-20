@@ -227,6 +227,53 @@ export interface ShopCustomerProfile {
   updatedAt?: string;
 }
 
+export type CustomerProfileMissingField = 'fullName' | 'gender' | 'birthdayJalali';
+
+function isPlaceholderCustomerNameShared(nameRaw: string, mobileRaw?: string): boolean {
+  const clean = String(nameRaw || '').trim();
+  if (!clean || clean.length < 2) return true;
+  if (mobileRaw) {
+    const cleanDigits = clean.replace(/\D/g, '');
+    const mobileDigits = String(mobileRaw).replace(/\D/g, '');
+    if (cleanDigits && mobileDigits && cleanDigits === mobileDigits) return true;
+  }
+  if (clean === 'مشتری فروشگاه آنلاین' || clean.startsWith('مشتری آنلاین')) return true;
+  return false;
+}
+
+/**
+ * Returns the exact list of required customer profile fields that are still missing
+ * among `fullName`, `gender`, and `birthdayJalali`.
+ * Empty array means the customer's profile is complete and can sign straight in without prompts.
+ */
+export function getMissingCustomerProfileFields(
+  profile:
+    | {
+        fullName?: string | null;
+        mobile?: string | null;
+        gender?: CustomerGender | '' | string | null;
+        birthdayJalali?: string | null;
+      }
+    | null
+    | undefined
+): CustomerProfileMissingField[] {
+  if (!profile) return ['fullName', 'gender', 'birthdayJalali'];
+  const missing: CustomerProfileMissingField[] = [];
+  if (isPlaceholderCustomerNameShared(String(profile.fullName || ''), String(profile.mobile || ''))) {
+    missing.push('fullName');
+  }
+  if (!normalizeCustomerGender(profile.gender)) {
+    missing.push('gender');
+  }
+  const bday = String(profile.birthdayJalali || '')
+    .trim()
+    .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)));
+  if (!/^\d{4}\/\d{1,2}\/\d{1,2}$/.test(bday)) {
+    missing.push('birthdayJalali');
+  }
+  return missing;
+}
+
 export type CourierVehicleType = 'motor' | 'car' | 'bike' | 'agency';
 export type CourierEmploymentType = 'inhouse_salary' | 'inhouse_commission' | 'freelance' | 'agency';
 export type CourierPayModel = 'fixed_per_trip' | 'percent_of_fee' | 'base_plus_trip' | 'per_km';

@@ -36,6 +36,7 @@ import {
 } from './sepidarAutoSyncEngine.ts';
 export { getSepidarAutoSyncConfig, saveSepidarAutoSyncConfig, runSepidarAutoSyncForBranch };
 import { DEFAULT_BRANCH_ID } from '../shared/branches.ts';
+import { appendProductSalePriceHistory } from '../shared/productSalePriceHistory.ts';
 import {
   SEPIDAR_ALL_ENTITY_TYPES,
   SEPIDAR_DEFAULT_DB_NAME,
@@ -3412,6 +3413,7 @@ export async function applyMasterDataDecision(params: {
             const resolvedUnit = overrideUnit || resolveSepidarItemUnit(p, 'عدد').unit;
             const resolvedSupplyType = overrideSupplyType || 'produced';
             const resolvedCatId = resolveOrCreateProductCategory(resolvedSupplyType);
+            const extractedSalePrice = extractSepidarItemSalePriceRial(p);
             newRecord = {
               id: newId,
               periodId: activePeriodId,
@@ -3424,7 +3426,14 @@ export async function applyMasterDataDecision(params: {
               packageType: 'سلفون',
               qtyPerPackage: 1,
               weightPerPackage: 1,
-              salePrice: extractSepidarItemSalePriceRial(p),
+              salePrice: extractedSalePrice,
+              salePriceHistory: appendProductSalePriceHistory({
+                newPrice: extractedSalePrice,
+                source: 'sepidar_sync',
+                changedBy: params.actor?.fullName || params.actor?.username || 'انتقال سپیدار',
+                note: `انتقال محصول جدید از سپیدار (کد ${accCode || rec.sourceId})`,
+                isInitialCreate: true,
+              }),
               cogsPrice: 0,
               productSupplyType: resolvedSupplyType,
               isPurchased: resolvedSupplyType !== 'produced',
@@ -9757,10 +9766,18 @@ export async function approveSepidarProductPrices(params: {
       continue;
     }
 
-    // Update ONLY `salePrice` on the active-period Final Product (never touch approvedPrice / consumerPrice / etc.)
+    // Update ONLY `salePrice` (+ `salePriceHistory`) on the active-period Final Product
     currentProducts[prodIdx] = {
       ...existingProd,
       salePrice: newSalePrice,
+      salePriceHistory: appendProductSalePriceHistory({
+        existingHistory: existingProd.salePriceHistory,
+        previousPrice: previousSalePrice,
+        newPrice: newSalePrice,
+        source: 'sepidar_sync',
+        changedBy: params.actor?.fullName || params.actor?.username || 'همگام‌سازی قیمت سپیدار',
+        note: `تطبیق و بروزرسانی قیمت از سپیدار (${info.code || rec.sourceId})`,
+      }),
     };
 
     const priceDiff = newSalePrice - previousSalePrice;
@@ -10903,6 +10920,13 @@ export async function batchCreateSepidarProductsToErp(params: {
       qtyPerPackage: 1,
       weightPerPackage: 1,
       salePrice: item.salePriceRial,
+      salePriceHistory: appendProductSalePriceHistory({
+        newPrice: item.salePriceRial,
+        source: 'sepidar_sync',
+        changedBy: params.actor?.fullName || params.actor?.username || 'انتقال دسته‌ای سپیدار',
+        note: `انتقال دسته‌ای محصول از سپیدار (کد ${item.code || item.sourceId})`,
+        isInitialCreate: true,
+      }),
       cogsPrice: 0,
       productSupplyType: item.resolvedSupplyType,
       isPurchased: item.resolvedSupplyType !== 'produced',

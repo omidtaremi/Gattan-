@@ -48,6 +48,7 @@ import { fetchSamanMonthlyCogsPrices } from '../services/samanService';
 import type { SamanMonthlyCogsPriceEntry } from '../shared/samanAccounting';
 import { isSubItem } from '../shared/itemHierarchy';
 import { canApproveAccountingVouchers } from '../shared/rbac';
+import { appendProductSalePriceHistory } from '../shared/productSalePriceHistory';
 import MonthlyCogsCloseoutPanel from './erp/MonthlyCogsCloseoutPanel';
 
 interface CogsManagementProps {
@@ -3906,14 +3907,24 @@ export default function CogsManagement({ db, onUpdateDb, activePeriodId, activeB
   }, [previousPeriodInfo, db.productSales, db.products, periodProducts, approvedPrices, fullCalculatedCOGSMap]);
 
   const handleSavePricesToDb = () => {
+    const nowIso = new Date().toISOString();
     const updatedProducts = db.products.map(p => {
       if (p.periodId === activePeriodId) {
         const approvedVal = approvedPrices[p.id] !== undefined ? approvedPrices[p.id] : (p.approvedPrice || 0);
         if (approvedVal > 0) {
+          const nextHistory = appendProductSalePriceHistory({
+            existingHistory: p.salePriceHistory,
+            previousPrice: p.salePrice,
+            newPrice: approvedVal,
+            source: 'cogs_pricing',
+            note: 'اعمال قیمت فروش مصوب از بخش قیمت‌گذاری بهای تمام‌شده',
+            nowIso,
+          });
           return { 
             ...p, 
             salePrice: approvedVal,
-            approvedPrice: approvedVal
+            approvedPrice: approvedVal,
+            salePriceHistory: nextHistory,
           };
         }
       }

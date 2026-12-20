@@ -33,8 +33,10 @@ import {
 } from '../shared/currency';
 import {
   ORDER_STATUS_LABELS,
+  getMissingCustomerProfileFields,
   isValidIranianMobile,
   normalizeIranianMobile,
+  type CustomerProfileMissingField,
   type OnlineOrderRecord,
   type ShopCustomerAddress,
   type ShopCustomerProfile,
@@ -122,6 +124,7 @@ export const ShopCustomerAccountModal: React.FC<ShopCustomerAccountModalProps> =
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [isExistingMobile, setIsExistingMobile] = useState(false);
+  const [pendingMissingFields, setPendingMissingFields] = useState<CustomerProfileMissingField[]>([]);
 
   // Profile fields
   const [fullName, setFullName] = useState('');
@@ -169,12 +172,17 @@ export const ShopCustomerAccountModal: React.FC<ShopCustomerAccountModalProps> =
       setBMonth(parts.m);
       setBDay(parts.d);
       setMarketingOptIn(customer.marketingSmsOptIn);
-      if (customer.fullName.trim().length < 2) {
+      const missing = getMissingCustomerProfileFields(customer);
+      if (missing.length > 0) {
+        setPendingMissingFields(missing);
         setAuthStep('complete_profile');
+      } else {
+        setPendingMissingFields([]);
       }
     } else {
       setAuthStep('mobile');
       setIsExistingMobile(false);
+      setPendingMissingFields([]);
     }
   }, [customer, open]);
 
@@ -208,7 +216,14 @@ export const ShopCustomerAccountModal: React.FC<ShopCustomerAccountModalProps> =
       .finally(() => setLoadingWallet(false));
   }, [open, customer, accountTab, branchId]);
 
-  const isLoggedInComplete = Boolean(customer && customer.fullName.trim().length >= 2 && authStep !== 'complete_profile');
+  const activeMissingFields: CustomerProfileMissingField[] = useMemo(() => {
+    if (pendingMissingFields.length > 0) return pendingMissingFields;
+    return getMissingCustomerProfileFields(customer);
+  }, [pendingMissingFields, customer]);
+
+  const isLoggedInComplete = Boolean(
+    customer && getMissingCustomerProfileFields(customer).length === 0 && authStep !== 'complete_profile'
+  );
 
   const handleRequestOtp = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
@@ -256,16 +271,22 @@ export const ShopCustomerAccountModal: React.FC<ShopCustomerAccountModalProps> =
       });
       onAuthChange(res.customer);
       setDemoOtpCode(null);
-      // Existing registered customers sign straight into their account without re-registering
-      if (res.needsProfileCompletion) {
+      const missing =
+        Array.isArray(res.missingProfileFields) && res.missingProfileFields.length > 0
+          ? res.missingProfileFields
+          : getMissingCustomerProfileFields(res.customer);
+      // Customers with complete profile (name + gender + birthday) sign straight into the store without any extra form
+      if (res.needsProfileCompletion || missing.length > 0) {
         setFullName(res.customer.fullName || '');
         setGender(res.customer.gender === 'مرد' || res.customer.gender === 'زن' ? res.customer.gender : '');
         const parts = splitJalali(res.customer.birthdayJalali);
         setBYear(parts.y);
         setBMonth(parts.m);
         setBDay(parts.d);
+        setPendingMissingFields(missing);
         setAuthStep('complete_profile');
       } else {
+        setPendingMissingFields([]);
         onClose();
       }
     } catch (err: any) {
@@ -279,24 +300,32 @@ export const ShopCustomerAccountModal: React.FC<ShopCustomerAccountModalProps> =
     e.preventDefault();
     setError(null);
     setSuccessMsg(null);
-    if (fullName.trim().length < 2) {
+    const requiredFields: CustomerProfileMissingField[] = closeAfter
+      ? activeMissingFields
+      : ['fullName'];
+
+    const resolvedName = (fullName.trim() || customer?.fullName?.trim() || '');
+    const resolvedGender =
+      gender || (customer?.gender === 'مرد' || customer?.gender === 'زن' ? customer.gender : '');
+    const birthdayJalali = joinJalali(bYear, bMonth, bDay) || customer?.birthdayJalali || '';
+
+    if (requiredFields.includes('fullName') && resolvedName.length < 2) {
       setError('لطفاً نام و نام خانوادگی خود را وارد کنید.');
       return;
     }
-    if (closeAfter && !gender) {
+    if (requiredFields.includes('gender') && !resolvedGender) {
       setError('لطفاً جنسیت خود را انتخاب کنید.');
       return;
     }
-    const birthdayJalali = joinJalali(bYear, bMonth, bDay);
-    if (closeAfter && !birthdayJalali) {
+    if (requiredFields.includes('birthdayJalali') && !birthdayJalali) {
       setError('لطفاً تاریخ تولد خود را (روز، ماه و سال شمسی) انتخاب کنید.');
       return;
     }
     setBusy(true);
     try {
       const res = await updateShopCustomerProfileApi({
-        fullName: fullName.trim(),
-        gender,
+        ...(resolvedName.length >= 2 ? { fullName: resolvedName } : {}),
+        ...(resolvedGender ? { gender: resolvedGender } : {}),
         ...(birthdayJalali ? { birthdayJalali } : {}),
         defaultBranchId: branchId,
         marketingSmsOptIn: marketingOptIn,
@@ -304,6 +333,7 @@ export const ShopCustomerAccountModal: React.FC<ShopCustomerAccountModalProps> =
       });
       onAuthChange(res.customer);
       if (closeAfter) {
+        setPendingMissingFields([]);
         setAuthStep('mobile');
         onClose();
       } else {
@@ -582,104 +612,116 @@ export const ShopCustomerAccountModal: React.FC<ShopCustomerAccountModalProps> =
             <form onSubmit={(e) => void handleSaveProfile(e, true)} className="space-y-4">
               <div className="rounded-2xl bg-emerald-50 border border-emerald-200 px-4 py-2.5 text-xs text-emerald-900 flex items-center gap-2">
                 <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600" />
-                <span>شماره موبایل شما تأیید شد. برای تکمیل ثبت‌نام مشخصات زیر را وارد کنید:</span>
+                <span>
+                  {activeMissingFields.length < 3
+                    ? `${customer?.fullName ? `${customer.fullName} عزیز، ` : ''}شماره موبایل شما تأیید شد. برای تکمیل حساب کاربری فقط موارد باقی‌مانده زیر را وارد کنید:`
+                    : 'شماره موبایل شما تأیید شد. برای تکمیل ثبت‌نام مشخصات زیر را وارد کنید:'}
+                </span>
               </div>
 
-              <div>
-                <label className="block text-xs font-bold mb-1.5">نام و نام خانوادگی *</label>
-                <input
-                  type="text"
-                  required
-                  value={fullName}
-                  onChange={(e) => setFullName(e.target.value)}
-                  placeholder="مثلاً: سارا محمدی"
-                  className="w-full rounded-2xl border border-[#DFCBB3] bg-white px-4 py-3 text-sm focus:outline-none focus:border-[#9E6434]"
-                />
-              </div>
+              {activeMissingFields.includes('fullName') && (
+                <div>
+                  <label className="block text-xs font-bold mb-1.5">نام و نام خانوادگی *</label>
+                  <input
+                    type="text"
+                    required
+                    value={fullName}
+                    onChange={(e) => setFullName(e.target.value)}
+                    placeholder="مثلاً: سارا محمدی"
+                    className="w-full rounded-2xl border border-[#DFCBB3] bg-white px-4 py-3 text-sm focus:outline-none focus:border-[#9E6434]"
+                  />
+                </div>
+              )}
 
-              <div>
-                <label className="block text-xs font-bold mb-1.5">جنسیت *</label>
-                <div className="grid grid-cols-2 gap-2.5">
-                  {([
-                    { value: 'زن', label: 'خانم' },
-                    { value: 'مرد', label: 'آقا' },
-                  ] as const).map((opt) => (
-                    <button
-                      key={opt.value}
-                      type="button"
-                      onClick={() => setGender(opt.value)}
-                      className={`rounded-2xl border py-2.5 text-xs font-bold transition-all cursor-pointer ${
-                        gender === opt.value
-                          ? 'bg-[#24160F] text-[#FAF5EE] border-[#24160F]'
-                          : 'bg-white text-[#4C311E] border-[#DFCBB3] hover:border-[#9E6434]'
-                      }`}
+              {activeMissingFields.includes('gender') && (
+                <div>
+                  <label className="block text-xs font-bold mb-1.5">جنسیت *</label>
+                  <div className="grid grid-cols-2 gap-2.5">
+                    {([
+                      { value: 'زن', label: 'خانم' },
+                      { value: 'مرد', label: 'آقا' },
+                    ] as const).map((opt) => (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() => setGender(opt.value)}
+                        className={`rounded-2xl border py-2.5 text-xs font-bold transition-all cursor-pointer ${
+                          gender === opt.value
+                            ? 'bg-[#24160F] text-[#FAF5EE] border-[#24160F]'
+                            : 'bg-white text-[#4C311E] border-[#DFCBB3] hover:border-[#9E6434]'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {activeMissingFields.includes('birthdayJalali') && (
+                <div>
+                  <label className="block text-xs font-bold mb-1.5 flex items-center gap-1.5">
+                    <Calendar className="w-3.5 h-3.5 text-[#9E6434]" />
+                    <span>تاریخ تولد (شمسی) *</span>
+                  </label>
+                  <div className="grid grid-cols-3 gap-2">
+                    <select
+                      required
+                      value={bDay}
+                      onChange={(e) => setBDay(e.target.value)}
+                      className="rounded-xl border border-[#DFCBB3] bg-white px-2.5 py-2.5 text-xs focus:outline-none focus:border-[#9E6434]"
                     >
-                      {opt.label}
-                    </button>
-                  ))}
+                      <option value="">روز</option>
+                      {jalaliDays.map((d) => (
+                        <option key={d} value={d}>
+                          {toFaDigits(d)}
+                        </option>
+                      ))}
+                    </select>
+                    <select
+                      required
+                      value={bMonth}
+                      onChange={(e) => setBMonth(e.target.value)}
+                      className="rounded-xl border border-[#DFCBB3] bg-white px-2.5 py-2.5 text-xs focus:outline-none focus:border-[#9E6434]"
+                    >
+                      <option value="">ماه</option>
+                      {JALALI_MONTHS.map((m) => (
+                        <option key={m.value} value={m.value}>
+                          {m.label}
+                        </option>
+                      ))}
+                    </select>
+                    <select
+                      required
+                      value={bYear}
+                      onChange={(e) => setBYear(e.target.value)}
+                      className="rounded-xl border border-[#DFCBB3] bg-white px-2.5 py-2.5 text-xs focus:outline-none focus:border-[#9E6434]"
+                    >
+                      <option value="">سال</option>
+                      {jalaliYears.map((y) => (
+                        <option key={y} value={y}>
+                          {toFaDigits(y)}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <p className="text-[11px] text-[#7D6553] mt-1">
+                    برای هدیه تولد و امتیازهای ویژه باشگاه مشتریان گاتان ثبت می‌شود.
+                  </p>
                 </div>
-              </div>
+              )}
 
-              <div>
-                <label className="block text-xs font-bold mb-1.5 flex items-center gap-1.5">
-                  <Calendar className="w-3.5 h-3.5 text-[#9E6434]" />
-                  <span>تاریخ تولد (شمسی) *</span>
+              {activeMissingFields.length === 3 && (
+                <label className="flex items-start gap-2.5 text-xs text-[#5A4435] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={marketingOptIn}
+                    onChange={(e) => setMarketingOptIn(e.target.checked)}
+                    className="mt-0.5"
+                  />
+                  <span>اطلاع‌رسانی تخفیف‌ها، هدایای تولد و محصولات تازه گاتان از طریق پیامک</span>
                 </label>
-                <div className="grid grid-cols-3 gap-2">
-                  <select
-                    required
-                    value={bDay}
-                    onChange={(e) => setBDay(e.target.value)}
-                    className="rounded-xl border border-[#DFCBB3] bg-white px-2.5 py-2.5 text-xs focus:outline-none focus:border-[#9E6434]"
-                  >
-                    <option value="">روز</option>
-                    {jalaliDays.map((d) => (
-                      <option key={d} value={d}>
-                        {toFaDigits(d)}
-                      </option>
-                    ))}
-                  </select>
-                  <select
-                    required
-                    value={bMonth}
-                    onChange={(e) => setBMonth(e.target.value)}
-                    className="rounded-xl border border-[#DFCBB3] bg-white px-2.5 py-2.5 text-xs focus:outline-none focus:border-[#9E6434]"
-                  >
-                    <option value="">ماه</option>
-                    {JALALI_MONTHS.map((m) => (
-                      <option key={m.value} value={m.value}>
-                        {m.label}
-                      </option>
-                    ))}
-                  </select>
-                  <select
-                    required
-                    value={bYear}
-                    onChange={(e) => setBYear(e.target.value)}
-                    className="rounded-xl border border-[#DFCBB3] bg-white px-2.5 py-2.5 text-xs focus:outline-none focus:border-[#9E6434]"
-                  >
-                    <option value="">سال</option>
-                    {jalaliYears.map((y) => (
-                      <option key={y} value={y}>
-                        {toFaDigits(y)}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <p className="text-[11px] text-[#7D6553] mt-1">
-                  برای هدیه تولد و امتیازهای ویژه باشگاه مشتریان گاتان ثبت می‌شود.
-                </p>
-              </div>
-
-              <label className="flex items-start gap-2.5 text-xs text-[#5A4435] cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={marketingOptIn}
-                  onChange={(e) => setMarketingOptIn(e.target.checked)}
-                  className="mt-0.5"
-                />
-                <span>اطلاع‌رسانی تخفیف‌ها، هدایای تولد و محصولات تازه گاتان از طریق پیامک</span>
-              </label>
+              )}
 
               <button
                 type="submit"
@@ -687,7 +729,11 @@ export const ShopCustomerAccountModal: React.FC<ShopCustomerAccountModalProps> =
                 className="w-full rounded-2xl bg-[#24160F] hover:bg-[#3A2418] text-[#FAF5EE] py-3.5 text-sm font-bold flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-50"
               >
                 {busy && <Loader2 className="w-4 h-4 animate-spin" />}
-                <span>تکمیل ثبت‌نام و ورود به فروشگاه</span>
+                <span>
+                  {activeMissingFields.length < 3
+                    ? 'ذخیره اطلاعات و ورود به فروشگاه'
+                    : 'تکمیل ثبت‌نام و ورود به فروشگاه'}
+                </span>
               </button>
             </form>
           )}
