@@ -7339,36 +7339,66 @@ export async function upsertExternalPosInvoicesBulk(
 
     // Load all existing invoice identifiers for this branch + period in ONE indexed query
     const existingRes = await client.query(
-      `SELECT id, source_system, external_source_id, invoice_no
+      `SELECT id, source_system, external_source_id, invoice_no, source_key
        FROM pos_invoices
        WHERE branch_id = $1 AND period_id = $2`,
       [branchId, periodId]
     );
 
     const existingByExtKey = new Map<string, { id: string; invoiceNo: string }>();
+    const existingById = new Map<string, { id: string; invoiceNo: string }>();
+    const existingBySourceKey = new Map<string, { id: string; invoiceNo: string }>();
     const invoiceNoOwner = new Map<string, string>();
     for (const row of existingRes.rows) {
       const rowId = String(row.id);
       const rowInvNo = String(row.invoice_no || '');
+      const entry = { id: rowId, invoiceNo: rowInvNo };
+      existingById.set(rowId, entry);
       if (rowInvNo) invoiceNoOwner.set(rowInvNo, rowId);
+      if (row.source_key) existingBySourceKey.set(String(row.source_key), entry);
       if (row.external_source_id) {
-        existingByExtKey.set(`${String(row.source_system || 'erp_pos')}:${String(row.external_source_id)}`, {
-          id: rowId,
-          invoiceNo: rowInvNo,
-        });
+        existingByExtKey.set(`${String(row.source_system || 'erp_pos')}:${String(row.external_source_id)}`, entry);
       }
     }
 
-    const resolveSafeInvoiceNo = (desired: string, targetId: string, externalSourceId: string): string => {
+    const safeJsonForPg = (val: unknown): string => {
+      const raw = JSON.stringify(val === undefined ? null : val);
+      return raw ? raw.replace(/\\u0000/g, '') : 'null';
+    };
+
+    const safeBigIntRial = (val: unknown): number => {
+      const r = roundRial(Number(val));
+      if (!Number.isFinite(r)) return 0;
+      if (r > 9_000_000_000_000_000) return 9_000_000_000_000_000;
+      if (r < -9_000_000_000_000_000) return -9_000_000_000_000_000;
+      return r;
+    };
+
+    const resolveSafeInvoiceNo = (
+      desired: string,
+      targetId: string,
+      externalSourceId: string,
+      currentInvNo?: string
+    ): string => {
       const base = clampStr(desired || `EXT-${externalSourceId}`, 80);
       const owner = invoiceNoOwner.get(base);
       if (!owner || owner === targetId) {
+        if (currentInvNo && currentInvNo !== base && invoiceNoOwner.get(currentInvNo) === targetId) {
+          invoiceNoOwner.delete(currentInvNo);
+        }
         invoiceNoOwner.set(base, targetId);
         return base;
       }
-      const disambiguated = clampStr(`${base}-${externalSourceId}`, 80);
-      invoiceNoOwner.set(disambiguated, targetId);
-      return disambiguated;
+      if (currentInvNo && invoiceNoOwner.get(currentInvNo) === targetId) {
+        return currentInvNo;
+      }
+      let candidate = clampStr(`${base.slice(0, 56)}-${externalSourceId}`, 80);
+      let suffix = 2;
+      while (invoiceNoOwner.has(candidate) && invoiceNoOwner.get(candidate) !== targetId) {
+        candidate = clampStr(`${base.slice(0, 48)}-${externalSourceId}-${suffix++}`, 80);
+      }
+      invoiceNoOwner.set(candidate, targetId);
+      return candidate;
     };
 
     interface PreparedRow {
@@ -7406,23 +7436,31 @@ export async function upsertExternalPosInvoicesBulk(
       historyJson: string;
     }
 
-    const toUpdate: PreparedRow[] = [];
-    const toInsert: PreparedRow[] = [];
+    const toUpdateMap = new Map<string, PreparedRow>();
+    const toInsertMap = new Map<string, PreparedRow>();
 
+    const periodPrefix = clampStr(periodId, 40);
     for (const input of uniqueInputs) {
       const extKey = `${input.sourceSystem}:${input.externalSourceId}`;
-      const existing = existingByExtKey.get(extKey);
-      const deterministicId =
-        existing?.id ||
-        `${input.sourceSystem === 'sepidar' ? 'sep-posinv' : 'onl-posinv'}-${periodId}-${input.externalSourceId}`.slice(
-          0,
-          120
-        );
+      const sourceKey = `ext_inv:${input.sourceSystem}:${periodId}:${input.externalSourceId}`;
+      const defaultDeterministicId = `${input.sourceSystem === 'sepidar' ? 'sep-posinv' : 'onl-posinv'}-${periodPrefix}-${input.externalSourceId}`.slice(
+        0,
+        120
+      );
+      const existing =
+        existingByExtKey.get(extKey) ||
+        existingBySourceKey.get(sourceKey) ||
+        existingById.get(defaultDeterministicId);
+      const deterministicId = existing?.id || defaultDeterministicId;
       const sourceLabel = input.sourceLabel || getSourceLabelForSystem(input.sourceSystem);
       const normDate = normalizeAccountingJalaliDate(input.saleDate) || input.saleDate;
       const normTime = clampStr(input.saleTime || '12:00', 16);
-      const sourceKey = `ext_inv:${input.sourceSystem}:${periodId}:${input.externalSourceId}`;
-      const safeInvoiceNo = resolveSafeInvoiceNo(input.invoiceNo, deterministicId, input.externalSourceId);
+      const safeInvoiceNo = resolveSafeInvoiceNo(
+        input.invoiceNo,
+        deterministicId,
+        input.externalSourceId,
+        existing?.invoiceNo
+      );
 
       const prepared: PreparedRow = {
         id: deterministicId,
@@ -7444,25 +7482,28 @@ export async function upsertExternalPosInvoicesBulk(
         customerPhone: input.customerPhone || null,
         cashierName: input.cashierName || sourceLabel,
         warehouseId: input.warehouseId || '',
-        linesJson: JSON.stringify(input.lines || []),
-        paymentsJson: JSON.stringify(input.payments || []),
-        grossTotal: roundRial(input.grossTotal),
-        discountTotal: roundRial(input.discountTotal),
-        taxableTotal: roundRial(input.taxableTotal),
-        exemptTotal: roundRial(input.exemptTotal),
-        vatTotal: roundRial(input.vatTotal),
-        netTotal: roundRial(input.netTotal),
-        paidTotal: roundRial(input.paidTotal),
-        creditBalanceRial: roundRial(input.creditBalanceRial),
+        linesJson: safeJsonForPg(input.lines || []),
+        paymentsJson: safeJsonForPg(input.payments || []),
+        grossTotal: safeBigIntRial(input.grossTotal),
+        discountTotal: safeBigIntRial(input.discountTotal),
+        taxableTotal: safeBigIntRial(input.taxableTotal),
+        exemptTotal: safeBigIntRial(input.exemptTotal),
+        vatTotal: safeBigIntRial(input.vatTotal),
+        netTotal: safeBigIntRial(input.netTotal),
+        paidTotal: safeBigIntRial(input.paidTotal),
+        creditBalanceRial: safeBigIntRial(input.creditBalanceRial),
         notes: input.notes || null,
         sourceKey,
-        historyJson: JSON.stringify([{ action: `sync_${input.sourceSystem}`, actor: actorStr, at: nowIso }]),
+        historyJson: safeJsonForPg([{ action: `sync_${input.sourceSystem}`, actor: actorStr, at: nowIso }]),
       };
 
       idByExternalSourceId.set(input.externalSourceId, deterministicId);
-      if (existing) toUpdate.push(prepared);
-      else toInsert.push(prepared);
+      if (existing) toUpdateMap.set(deterministicId, prepared);
+      else toInsertMap.set(deterministicId, prepared);
     }
+
+    const toUpdate = Array.from(toUpdateMap.values());
+    const toInsert = Array.from(toInsertMap.values());
 
     const CHUNK_SIZE = 250;
 
@@ -7750,25 +7791,38 @@ export async function rebuildSalesProjectionsFromPosInvoices(
     ...built.productSales,
   ];
 
-  const syncRes = await syncCollectionsDeltaToPg(
-    systemActor,
-    {
-      salesTransactions: nextSalesTransactions,
-      productSales: nextProductSales,
-    },
-    loaded.versions,
-    undefined,
-    undefined,
-    branchId
-  );
-
-  if (syncRes.ok) {
-    broadcastBranchUpdate(branchId, {
-      type: 'db_update',
-      keys: ['salesTransactions', 'productSales'],
-      versions: syncRes.versions,
-      actorUsername: actor?.username,
-    });
+  const saveVersions: Record<string, number> = { ...(loaded.versions || {}) };
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const syncRes = await syncCollectionsDeltaToPg(
+      systemActor,
+      {
+        salesTransactions: nextSalesTransactions,
+        productSales: nextProductSales,
+      },
+      saveVersions,
+      undefined,
+      undefined,
+      branchId
+    );
+    if (syncRes.ok) {
+      broadcastBranchUpdate(branchId, {
+        type: 'db_update',
+        keys: ['salesTransactions', 'productSales'],
+        versions: syncRes.versions,
+        actorUsername: actor?.username,
+      });
+      break;
+    }
+    if (syncRes.conflicts && syncRes.conflicts.length > 0 && attempt < 3) {
+      const fresh = await loadCollectionsFromPg(systemActor, ['salesTransactions', 'productSales'], branchId);
+      if (fresh.versions) {
+        if (fresh.versions.salesTransactions !== undefined) saveVersions.salesTransactions = Number(fresh.versions.salesTransactions);
+        if (fresh.versions.productSales !== undefined) saveVersions.productSales = Number(fresh.versions.productSales);
+      }
+      continue;
+    }
+    console.warn('[UnifiedSalesProjection] Could not persist rebuilt projections:', syncRes.error || syncRes.conflicts);
+    break;
   }
 
   return {

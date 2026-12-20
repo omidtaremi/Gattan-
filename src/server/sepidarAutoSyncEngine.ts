@@ -1445,11 +1445,11 @@ export async function runSepidarAutoSyncForBranch(params: {
       const isoFallbackConds: string[] = [`(jalali_date IS NULL OR jalali_date = '')`];
       if (sqlBounds.minIso) {
         qParams.push(sqlBounds.minIso);
-        isoFallbackConds.push(`LEFT(COALESCE(doc_date, ''), 10) >= $${qParams.length}`);
+        isoFallbackConds.push(`LEFT(COALESCE(doc_date::text, ''), 10) >= $${qParams.length}`);
       }
       if (sqlBounds.maxIso) {
         qParams.push(sqlBounds.maxIso);
-        isoFallbackConds.push(`LEFT(COALESCE(doc_date, ''), 10) <= $${qParams.length}`);
+        isoFallbackConds.push(`LEFT(COALESCE(doc_date::text, ''), 10) <= $${qParams.length}`);
       }
       if (sqlBounds.minJalali || sqlBounds.maxJalali || sqlBounds.minIso || sqlBounds.maxIso) {
         conds.push(`((${jalaliBoundsConds.join(' AND ')}) OR (${isoFallbackConds.join(' AND ')}))`);
@@ -1635,25 +1635,94 @@ export async function runSepidarAutoSyncForBranch(params: {
     const skippedExcelOverlapMonthsSet = new Set<string>();
     let skippedInactivePartiesCount = 0;
     const touchedCollectionsSet = new Set<string>();
-    const dirty = new Set<string>();
+    const dirtyFullCollections = new Set<string>();
+    const pendingRecordUpserts = new Map<string, Map<string, Record<string, unknown>>>();
+    const pendingRecordDeletes = new Map<string, Set<string>>();
     const transferBatchId = `auto-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`;
 
+    const markRecordUpsert = (collectionKey: string, recObj: { id?: string } | null | undefined) => {
+      const recId = recObj && typeof recObj.id === 'string' ? recObj.id.trim() : '';
+      if (!recId) {
+        dirtyFullCollections.add(collectionKey);
+        return;
+      }
+      let map = pendingRecordUpserts.get(collectionKey);
+      if (!map) {
+        map = new Map<string, Record<string, unknown>>();
+        pendingRecordUpserts.set(collectionKey, map);
+      }
+      map.set(recId, recObj as Record<string, unknown>);
+      const delSet = pendingRecordDeletes.get(collectionKey);
+      if (delSet) delSet.delete(recId);
+    };
+
+    const markRecordDelete = (collectionKey: string, recordId: string) => {
+      const cleanId = String(recordId || '').trim();
+      if (!cleanId) return;
+      let delSet = pendingRecordDeletes.get(collectionKey);
+      if (!delSet) {
+        delSet = new Set<string>();
+        pendingRecordDeletes.set(collectionKey, delSet);
+      }
+      delSet.add(cleanId);
+      const upMap = pendingRecordUpserts.get(collectionKey);
+      if (upMap) upMap.delete(cleanId);
+    };
+
+    const safePgJson = (val: unknown): string => {
+      const raw = JSON.stringify(val === undefined ? null : val);
+      return raw ? raw.replace(/\\u0000/g, '') : 'null';
+    };
+
+    const toSafeBigIntNum = (val: unknown): number => {
+      const n = Number(val);
+      if (!Number.isFinite(n)) return 0;
+      const rounded = Math.round(n);
+      if (rounded > 9_000_000_000_000_000) return 9_000_000_000_000_000;
+      if (rounded < -9_000_000_000_000_000) return -9_000_000_000_000_000;
+      return rounded;
+    };
+
     const flushDirtyCollections = async () => {
-      if (dirty.size === 0) return;
-      const keysToSave = Array.from(dirty);
+      const patchKeySet = new Set<string>();
+      for (const [k, m] of pendingRecordUpserts.entries()) {
+        if (m.size > 0) patchKeySet.add(k);
+      }
+      for (const [k, s] of pendingRecordDeletes.entries()) {
+        if (s.size > 0) patchKeySet.add(k);
+      }
+      const fullKeys = Array.from(dirtyFullCollections).filter((k) => !patchKeySet.has(k));
+      const allKeys = Array.from(new Set([...fullKeys, ...patchKeySet]));
+      if (allKeys.length === 0) return;
+
       for (let attempt = 1; attempt <= 3; attempt++) {
         const deltaPayload: Record<string, unknown> = {};
         const deltaVersions: Record<string, number> = {};
-        for (const k of keysToSave) {
+        const recordPatches: Record<string, { upserts?: Array<{ id: string; data: Record<string, unknown> }>; deletes?: string[] }> = {};
+
+        for (const k of fullKeys) {
           deltaPayload[k] = collectionRefs[k];
           deltaVersions[k] = versions[k] || 0;
         }
+        for (const k of patchKeySet) {
+          const upMap = pendingRecordUpserts.get(k);
+          const delSet = pendingRecordDeletes.get(k);
+          const upserts = upMap && upMap.size > 0
+            ? Array.from(upMap.entries()).map(([id, data]) => ({ id, data }))
+            : undefined;
+          const deletes = delSet && delSet.size > 0 ? Array.from(delSet) : undefined;
+          if (upserts || deletes) {
+            recordPatches[k] = { upserts, deletes };
+            deltaVersions[k] = versions[k] || 0;
+          }
+        }
+
         const syncRes = await syncCollectionsDeltaToPg(
           actor,
           deltaPayload,
           deltaVersions,
           params.ipAddress,
-          undefined,
+          Object.keys(recordPatches).length > 0 ? recordPatches : undefined,
           branchId
         );
         if (syncRes.ok) {
@@ -1662,19 +1731,21 @@ export async function runSepidarAutoSyncForBranch(params: {
               versions[k] = Number(v || 0);
             }
           }
-          for (const k of keysToSave) touchedCollectionsSet.add(k);
-          dirty.clear();
+          for (const k of allKeys) touchedCollectionsSet.add(k);
+          dirtyFullCollections.clear();
+          pendingRecordUpserts.clear();
+          pendingRecordDeletes.clear();
           broadcastBranchUpdate(branchId, {
             type: 'db_update',
-            keys: keysToSave,
+            keys: allKeys,
             versions: syncRes.versions,
             actorUsername: actor.username,
           });
           return;
         }
         if (syncRes.conflicts && syncRes.conflicts.length > 0 && attempt < 3) {
-          const fresh = await loadCollectionsFromPg(actor, keysToSave, branchId);
-          for (const k of keysToSave) {
+          const fresh = await loadCollectionsFromPg(actor, syncRes.conflicts, branchId);
+          for (const k of syncRes.conflicts) {
             if (fresh.versions && fresh.versions[k] !== undefined) {
               versions[k] = Number(fresh.versions[k]);
             }
@@ -1704,12 +1775,29 @@ export async function runSepidarAutoSyncForBranch(params: {
       importedDocs: ImportedDocUpsertItem[]
     ) => {
       if (updates.length === 0 && importedDocs.length === 0) return;
+
+      // Deduplicate staging updates by id (preserving latest status per record)
+      const dedupedUpdatesMap = new Map<string, StagingUpdateItem>();
+      for (const u of updates) {
+        if (u.id) dedupedUpdatesMap.set(u.id, u);
+      }
+      const uniqueUpdates = Array.from(dedupedUpdatesMap.values());
+
+      // Deduplicate imported archive rows by the EXACT 5-column UNIQUE key:
+      // (branch_id, source_system='sepidar', source_db_name, doc_type, source_id)
+      const dedupedImportedDocs = new Map<string, ImportedDocUpsertItem>();
+      for (const item of importedDocs) {
+        const dbName = item.rec.sourceDbName || 'Sepidar01';
+        dedupedImportedDocs.set(`${dbName}:${item.rec.entityType}:${item.rec.sourceId}`, item);
+      }
+      const uniqueImportedDocs = Array.from(dedupedImportedDocs.values());
+
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
         const chunkSize = 200;
-        for (let i = 0; i < updates.length; i += chunkSize) {
-          const chunk = updates.slice(i, i + chunkSize);
+        for (let i = 0; i < uniqueUpdates.length; i += chunkSize) {
+          const chunk = uniqueUpdates.slice(i, i + chunkSize);
           await client.query(
             `UPDATE sepidar_staging_records AS s
              SET match_status = v.match_status,
@@ -1740,12 +1828,6 @@ export async function runSepidarAutoSyncForBranch(params: {
           await yieldToEventLoop();
         }
 
-        const dedupedImportedDocs = new Map<string, ImportedDocUpsertItem>();
-        for (const item of importedDocs) {
-          dedupedImportedDocs.set(`${item.rec.entityType}:${item.rec.sourceId}`, item);
-        }
-        const uniqueImportedDocs = Array.from(dedupedImportedDocs.values());
-
         for (let i = 0; i < uniqueImportedDocs.length; i += chunkSize) {
           const chunk = uniqueImportedDocs.slice(i, i + chunkSize);
           await client.query(
@@ -1772,8 +1854,9 @@ export async function runSepidarAutoSyncForBranch(params: {
                is_return, mapped_status, raw_state_code, total_amount_rial, net_amount_rial,
                resolved_refs_json, document_snapshot_json
              )
-             ON CONFLICT (branch_id, doc_type, source_id)
+             ON CONFLICT (branch_id, source_system, source_db_name, doc_type, source_id)
              DO UPDATE SET
+               staging_record_id = EXCLUDED.staging_record_id,
                doc_number = EXCLUDED.doc_number,
                doc_date = EXCLUDED.doc_date,
                jalali_date = EXCLUDED.jalali_date,
@@ -1789,7 +1872,11 @@ export async function runSepidarAutoSyncForBranch(params: {
                approved_at = NOW(),
                transfer_batch_id = EXCLUDED.transfer_batch_id`,
             [
-              chunk.map((item) => `imp_${branchId}_${item.rec.entityType}_${item.rec.sourceId}`.slice(0, 180)),
+              chunk.map((item) => {
+                const dbName = item.rec.sourceDbName || 'Sepidar01';
+                const dbPart = dbName === 'Sepidar01' ? '' : `_${dbName.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24)}`;
+                return `imp_${branchId}${dbPart}_${item.rec.entityType}_${item.rec.sourceId}`.slice(0, 180);
+              }),
               chunk.map((item) => item.rec.id),
               chunk.map((item) => item.rec.agentId || 'autosync'),
               chunk.map((item) => item.rec.sourceDbName || 'Sepidar01'),
@@ -1802,20 +1889,20 @@ export async function runSepidarAutoSyncForBranch(params: {
               chunk.map((item) => Boolean(item.rec.isReturn)),
               chunk.map((item) => item.mappedStatus),
               chunk.map((item) => item.rec.rawStateCode),
-              chunk.map((item) => Math.round(Number(item.rec.totalAmountRial || 0))),
-              chunk.map((item) => Math.round(Number(item.rec.netAmountRial || 0))),
-              chunk.map((item) => JSON.stringify(item.resolvedRefs || {})),
+              chunk.map((item) => toSafeBigIntNum(item.rec.totalAmountRial)),
+              chunk.map((item) => toSafeBigIntNum(item.rec.netAmountRial)),
+              chunk.map((item) => safePgJson(item.resolvedRefs || {})),
               branchId,
               actor.username,
               transferBatchId,
-              chunk.map((item) => JSON.stringify(item.rec.payload || {})),
+              chunk.map((item) => safePgJson(item.rec.payload || {})),
             ]
           );
           await yieldToEventLoop();
         }
         await client.query('COMMIT');
       } catch (dbErr) {
-        await client.query('ROLLBACK');
+        await client.query('ROLLBACK').catch(() => undefined);
         throw dbErr;
       } finally {
         client.release();
@@ -2043,7 +2130,7 @@ export async function runSepidarAutoSyncForBranch(params: {
           const changed = JSON.stringify(cur) !== JSON.stringify(next);
           if (changed) {
             suppliers[idx] = next;
-            dirty.add('suppliers');
+            markRecordUpsert('suppliers', next);
             stats.party.updated++;
           } else {
             stats.party.linked++;
@@ -2086,7 +2173,7 @@ export async function runSepidarAutoSyncForBranch(params: {
             supplierIdxByStrippedCode.set(strippedSepCode, newIdx);
           }
           supplierBySepidarId.set(rec.sourceId, created);
-          dirty.add('suppliers');
+          markRecordUpsert('suppliers', created);
           stats.party.created++;
           queueStagingUpdate(
             batchUpdates,
@@ -2136,7 +2223,7 @@ export async function runSepidarAutoSyncForBranch(params: {
           const next: Customer = changed ? { ...candidateNoTs, updatedAt: new Date().toISOString() } : cur;
           if (changed) {
             customers[idx] = next;
-            dirty.add('customers');
+            markRecordUpsert('customers', next);
             stats.party.updated++;
           } else {
             stats.party.linked++;
@@ -2183,7 +2270,7 @@ export async function runSepidarAutoSyncForBranch(params: {
           };
           const newIdx = customers.push(created) - 1;
           indexCustomerAt(created, newIdx);
-          dirty.add('customers');
+          markRecordUpsert('customers', created);
           stats.party.created++;
           queueStagingUpdate(
             batchUpdates,
@@ -2286,7 +2373,7 @@ export async function runSepidarAutoSyncForBranch(params: {
                 const changed = JSON.stringify(cur) !== JSON.stringify(next);
                 if (changed) {
                   bankAccounts[idx] = next;
-                  dirty.add('bankAccounts');
+                  markRecordUpsert('bankAccounts', next);
                   stats.bank_account.updated++;
                 } else {
                   stats.bank_account.linked++;
@@ -2330,7 +2417,7 @@ export async function runSepidarAutoSyncForBranch(params: {
                 bankIdxById.set(newId, newIdx);
                 bankIdxBySepId.set(rec.sourceId, newIdx);
                 bankAccountIdBySepidarId.set(rec.sourceId, newId);
-                dirty.add('bankAccounts');
+                markRecordUpsert('bankAccounts', created);
                 stats.bank_account.created++;
                 queueStagingUpdate(
                   masterUpdates,
@@ -2367,7 +2454,7 @@ export async function runSepidarAutoSyncForBranch(params: {
                 const changed = JSON.stringify(cur) !== JSON.stringify(next);
                 if (changed) {
                   cashDrawers[idx] = next;
-                  dirty.add('cashDrawers');
+                  markRecordUpsert('cashDrawers', next);
                   stats.cash.updated++;
                 } else {
                   stats.cash.linked++;
@@ -2407,7 +2494,7 @@ export async function runSepidarAutoSyncForBranch(params: {
                 cashIdxById.set(newId, newIdx);
                 cashIdxBySepId.set(rec.sourceId, newIdx);
                 cashDrawerIdBySepidarId.set(rec.sourceId, newId);
-                dirty.add('cashDrawers');
+                markRecordUpsert('cashDrawers', created);
                 stats.cash.created++;
                 queueStagingUpdate(
                   masterUpdates,
@@ -2453,7 +2540,7 @@ export async function runSepidarAutoSyncForBranch(params: {
                 const changed = JSON.stringify(cur) !== JSON.stringify(next);
                 if (changed) {
                   posTerminals[idx] = next;
-                  dirty.add('posTerminals');
+                  markRecordUpsert('posTerminals', next);
                   stats.pos.updated++;
                 } else {
                   stats.pos.linked++;
@@ -2495,7 +2582,7 @@ export async function runSepidarAutoSyncForBranch(params: {
                 posIdxById.set(newId, newIdx);
                 posIdxBySepId.set(rec.sourceId, newIdx);
                 posTerminalBySepidarId.set(rec.sourceId, { id: newId, bankAccountId: linkedBankId });
-                dirty.add('posTerminals');
+                markRecordUpsert('posTerminals', created);
                 stats.pos.created++;
                 queueStagingUpdate(
                   masterUpdates,
@@ -2537,8 +2624,7 @@ export async function runSepidarAutoSyncForBranch(params: {
             activePeriodId,
             config,
           });
-          if (res.mutatedProducts) dirty.add('products');
-          if (res.mutatedCategories) dirty.add('productCategories');
+          if (res.mutatedCategories) dirtyFullCollections.add('productCategories');
 
           if (res.outcome === 'created') stats.item.created++;
           else if (res.outcome === 'linked') stats.item.linked++;
@@ -2555,7 +2641,14 @@ export async function runSepidarAutoSyncForBranch(params: {
                   : products.find((x) => x.id === res.erpProductId);
               if (prod) productById.set(prod.id, prod);
             }
-            if (prod) productBySepidarId.set(rec.sourceId, prod);
+            if (prod) {
+              productBySepidarId.set(rec.sourceId, prod);
+              if (res.mutatedProducts) markRecordUpsert('products', prod);
+            } else if (res.mutatedProducts) {
+              dirtyFullCollections.add('products');
+            }
+          } else if (res.mutatedProducts) {
+            dirtyFullCollections.add('products');
           }
 
           queueStagingUpdate(
@@ -2729,7 +2822,7 @@ export async function runSepidarAutoSyncForBranch(params: {
             let changed = false;
             if (existingIdx >= 0 && treasuryReceipts[existingIdx].status !== 'cancelled') {
               treasuryReceipts[existingIdx] = { ...treasuryReceipts[existingIdx], status: 'cancelled' };
-              dirty.add('treasuryReceipts');
+              markRecordUpsert('treasuryReceipts', treasuryReceipts[existingIdx]);
               changed = true;
             }
             stats.receipt.cancelled++;
@@ -2794,7 +2887,7 @@ export async function runSepidarAutoSyncForBranch(params: {
           if (existingIdx >= 0) {
             if (JSON.stringify(treasuryReceipts[existingIdx]) !== JSON.stringify(built)) {
               treasuryReceipts[existingIdx] = built;
-              dirty.add('treasuryReceipts');
+              markRecordUpsert('treasuryReceipts', built);
               stats.receipt.updated++;
               mutated = true;
             } else {
@@ -2804,7 +2897,7 @@ export async function runSepidarAutoSyncForBranch(params: {
             const newIdx = treasuryReceipts.push(built) - 1;
             receiptIdxById.set(built.id, newIdx);
             receiptIdxBySepId.set(rec.sourceId, newIdx);
-            dirty.add('treasuryReceipts');
+            markRecordUpsert('treasuryReceipts', built);
             stats.receipt.created++;
             mutated = true;
           }
@@ -3160,7 +3253,7 @@ export async function runSepidarAutoSyncForBranch(params: {
           if (meaning === 'cancelled') {
             if (existingIdx >= 0) {
               cancelledPurchaseIndices.add(existingIdx);
-              dirty.add('purchaseInvoices');
+              markRecordDelete('purchaseInvoices', purchaseInvoices[existingIdx].id);
             }
             stats.purchase_invoice.cancelled++;
             queueStagingUpdate(batchUpdates, rec, {
@@ -3218,7 +3311,7 @@ export async function runSepidarAutoSyncForBranch(params: {
           if (existingIdx >= 0) {
             if (JSON.stringify(purchaseInvoices[existingIdx]) !== JSON.stringify(built)) {
               purchaseInvoices[existingIdx] = built;
-              dirty.add('purchaseInvoices');
+              markRecordUpsert('purchaseInvoices', built);
               stats.purchase_invoice.updated++;
               mutated = true;
             } else {
@@ -3228,7 +3321,7 @@ export async function runSepidarAutoSyncForBranch(params: {
             const newIdx = purchaseInvoices.push(built) - 1;
             purchaseIdxById.set(built.id, newIdx);
             purchaseIdxBySepId.set(rec.sourceId, newIdx);
-            dirty.add('purchaseInvoices');
+            markRecordUpsert('purchaseInvoices', built);
             stats.purchase_invoice.created++;
             mutated = true;
           }
@@ -3345,7 +3438,7 @@ export async function runSepidarAutoSyncForBranch(params: {
           if (meaning === 'cancelled') {
             if (existingIdx >= 0 && treasuryPayments[existingIdx].status !== 'cancelled') {
               treasuryPayments[existingIdx] = { ...treasuryPayments[existingIdx], status: 'cancelled' };
-              dirty.add('treasuryPayments');
+              markRecordUpsert('treasuryPayments', treasuryPayments[existingIdx]);
             }
             stats.payment.cancelled++;
             queueStagingUpdate(batchUpdates, rec, {
@@ -3430,7 +3523,7 @@ export async function runSepidarAutoSyncForBranch(params: {
           if (existingIdx >= 0) {
             if (JSON.stringify(treasuryPayments[existingIdx]) !== JSON.stringify(built)) {
               treasuryPayments[existingIdx] = built;
-              dirty.add('treasuryPayments');
+              markRecordUpsert('treasuryPayments', built);
               stats.payment.updated++;
               mutated = true;
             } else {
@@ -3440,7 +3533,7 @@ export async function runSepidarAutoSyncForBranch(params: {
             const newIdx = treasuryPayments.push(built) - 1;
             paymentIdxById.set(built.id, newIdx);
             paymentIdxBySepId.set(rec.sourceId, newIdx);
-            dirty.add('treasuryPayments');
+            markRecordUpsert('treasuryPayments', built);
             stats.payment.created++;
             mutated = true;
           }
@@ -3514,7 +3607,7 @@ export async function runSepidarAutoSyncForBranch(params: {
           if (meaning === 'cancelled') {
             if (existingIdx >= 0 && counterpartySettlements[existingIdx].status !== 'cancelled') {
               counterpartySettlements[existingIdx] = { ...counterpartySettlements[existingIdx], status: 'cancelled' };
-              dirty.add('counterpartySettlements');
+              markRecordUpsert('counterpartySettlements', counterpartySettlements[existingIdx]);
             }
             stats.offsetting.cancelled++;
             queueStagingUpdate(batchUpdates, rec, {
@@ -3567,7 +3660,7 @@ export async function runSepidarAutoSyncForBranch(params: {
           if (existingIdx >= 0) {
             if (JSON.stringify(counterpartySettlements[existingIdx]) !== JSON.stringify(built)) {
               counterpartySettlements[existingIdx] = built;
-              dirty.add('counterpartySettlements');
+              markRecordUpsert('counterpartySettlements', built);
               stats.offsetting.updated++;
               mutated = true;
             } else {
@@ -3577,7 +3670,7 @@ export async function runSepidarAutoSyncForBranch(params: {
             const newIdx = counterpartySettlements.push(built) - 1;
             settlementIdxById.set(built.id, newIdx);
             settlementIdxBySepId.set(rec.sourceId, newIdx);
-            dirty.add('counterpartySettlements');
+            markRecordUpsert('counterpartySettlements', built);
             stats.offsetting.created++;
             mutated = true;
           }

@@ -616,3 +616,34 @@ test('computeEffectiveSqlDateBounds intersects active fiscal period and autoSync
   assert.equal(b4.maxIso, '2027-03-20');
 });
 
+test('Sepidar auto-sync SQL ON CONFLICT targets strictly match PostgreSQL UNIQUE / PRIMARY KEY constraints', () => {
+  const engineSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/server/sepidarAutoSyncEngine.ts'),
+    'utf8'
+  );
+  const schemaSrc = fs.readFileSync(path.resolve(process.cwd(), 'db/schema.sql'), 'utf8');
+
+  // Verify zero spread-push hazards remain (prevents RangeError: Maximum call stack size exceeded)
+  const codeWithoutComments = engineSrc.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
+  assert.equal(/\.push\(\.\.\./.test(codeWithoutComments), false);
+
+  // Verify sepidar_imported_documents ON CONFLICT matches the exact 5-column UNIQUE constraint in schema.sql
+  assert.ok(
+    schemaSrc.includes('UNIQUE (branch_id, source_system, source_db_name, doc_type, source_id)'),
+    'db/schema.sql must declare the 5-column UNIQUE constraint on sepidar_imported_documents'
+  );
+  assert.ok(
+    engineSrc.includes('ON CONFLICT (branch_id, source_system, source_db_name, doc_type, source_id)'),
+    'sepidarAutoSyncEngine.ts must match the exact 5-column UNIQUE constraint on sepidar_imported_documents'
+  );
+  assert.equal(
+    engineSrc.includes('ON CONFLICT (branch_id, doc_type, source_id)'),
+    false,
+    'Invalid 3-column ON CONFLICT on sepidar_imported_documents must not exist'
+  );
+  // Verify sepidar_auto_sync_settings ON CONFLICT matches its PRIMARY KEY (branch_id)
+  assert.ok(engineSrc.includes('branch_id TEXT PRIMARY KEY'));
+  assert.ok(engineSrc.includes('ON CONFLICT (branch_id)'));
+});
+
+
