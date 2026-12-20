@@ -110,6 +110,7 @@ import {
   updateCashbackCampaignStatus,
   upsertCashbackCampaign,
 } from './cashbackWalletRepo.ts';
+import { getCustomerPhoneDirectory } from './customerPhoneDirectoryRepo.ts';
 import type {
   CourierAvailability,
   OnlineOrderStatus,
@@ -1514,6 +1515,19 @@ export function mountOnlineStoreRoutes(
     }
   });
 
+  app.get('/api/customers/phone-directory', requireCrmAccess, async (req: AuthReq, res: Response) => {
+    try {
+      const branchId = req.branchId || DEFAULT_BRANCH_ID;
+      const periodId = typeof req.query.periodId === 'string' && req.query.periodId.trim()
+        ? req.query.periodId.trim()
+        : 'all';
+      const data = await getCustomerPhoneDirectory(branchId, { periodId });
+      res.json({ ok: true, ...data });
+    } catch (err: any) {
+      res.status(400).json({ ok: false, error: err?.message || 'خطا در دریافت گزارش بانک شماره‌های مشتریان' });
+    }
+  });
+
   app.post('/api/sms/campaigns', requireSmsAccess, smsSendLimiter, async (req: AuthReq, res: Response) => {
     try {
       const campaign = await runPromotionalSmsCampaign(
@@ -1522,6 +1536,8 @@ export function mountOnlineStoreRoutes(
           title: String(req.body?.title || ''),
           segment: req.body?.segment || 'all_opted_in',
           messageBody: String(req.body?.messageBody || ''),
+          customRecipients: Array.isArray(req.body?.customRecipients) ? req.body.customRecipients : undefined,
+          excludeOptedOut: typeof req.body?.excludeOptedOut === 'boolean' ? req.body.excludeOptedOut : true,
         },
         req.authUser?.fullName || req.authUser?.username || 'کاربر',
         !isPostgresModeActive() && !isProductionEnv ? req.body?.fallbackErpData : undefined

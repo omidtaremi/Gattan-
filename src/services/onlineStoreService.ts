@@ -759,10 +759,22 @@ export async function sendTestSmsAdmin(
   return data;
 }
 
+export async function fetchCustomerPhoneDirectoryAdmin(
+  periodId: string = 'all'
+): Promise<import('../shared/customerPhoneDirectory').CustomerPhoneDirectoryResponse> {
+  const qs = `?periodId=${encodeURIComponent(periodId || 'all')}`;
+  const resp = await fetch(`/api/customers/phone-directory${qs}`, {
+    headers: buildStaffHeaders(),
+  });
+  return parseJsonResponse(resp);
+}
+
 export async function runSmsCampaignAdmin(payload: {
   title: string;
   segment: SmsCampaignRecord['segment'];
   messageBody: string;
+  customRecipients?: Array<{ mobile: string; name?: string }>;
+  excludeOptedOut?: boolean;
   fallbackErpData?: unknown;
 }): Promise<{ campaign: SmsCampaignRecord }> {
   const resp = await fetch('/api/sms/campaigns', {

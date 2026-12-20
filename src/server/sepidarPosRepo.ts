@@ -1660,6 +1660,32 @@ export async function recordSepidarAgentHeartbeat(params: {
     }
   }
 
+  // One-time automatic backfill for POS.SaleInvoice.PartyPhone (v1.2.6+):
+  // If staged `sale_invoice` rows exist from older agent versions without the `PartyPhone` key,
+  // clear ONLY the `sale_invoice` checkpoint once so walk-in customer phone numbers are backfilled cleanly.
+  const supportsSaleInvoicePartyPhone = versionAtLeast(1, 2, 6);
+  const saleInvCp = checkpoints.find((c) => c.entityType === 'sale_invoice');
+  if (supportsSaleInvoicePartyPhone && saleInvCp && saleInvCp.lastModDate) {
+    try {
+      const phoneCheckRes = await branchPool.query(
+        `SELECT
+           EXISTS(SELECT 1 FROM sepidar_staging_records WHERE branch_id = $1 AND entity_type = 'sale_invoice') AS has_invoices,
+           EXISTS(SELECT 1 FROM sepidar_staging_records WHERE branch_id = $1 AND entity_type = 'sale_invoice' AND payload_json ? 'PartyPhone') AS has_party_phone`,
+        [updated.branchId]
+      );
+      const pRow = phoneCheckRes.rows[0];
+      if (pRow?.has_invoices && !pRow?.has_party_phone) {
+        await branchPool.query(
+          `DELETE FROM sepidar_sync_checkpoints WHERE agent_id = $1 AND branch_id = $2 AND entity_type = 'sale_invoice'`,
+          [updated.agentId, updated.branchId]
+        );
+        checkpoints = checkpoints.filter((c) => c.entityType !== 'sale_invoice');
+      }
+    } catch {
+      // Non-fatal: keep existing checkpoints if check fails
+    }
+  }
+
   return {
     agentId: updated.agentId,
     branchId: updated.branchId,
@@ -5530,11 +5556,20 @@ function resolvePartyDisplay(
       : null;
   const master = ref ? partyLookup.get(ref) : undefined;
   const realName = String(payload?.PartyRealName || payload?.OtherPartyName || '').trim();
-  const realPhone = String(payload?.PartyPhone || '').trim() || null;
+  const rawInvoicePhone = String(payload?.PartyPhone ?? '')
+    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .trim();
+  const invoicePhoneDigits = rawInvoicePhone.replace(/[^0-9]/g, '');
+  const realPhone =
+    rawInvoicePhone && invoicePhoneDigits.length >= 4 && !/^0+$/.test(invoicePhoneDigits)
+      ? rawInvoicePhone
+      : null;
   return {
     partySourceId: ref,
     partyName: master?.name || realName || (ref ? `طرف‌حساب #${ref}` : 'مشتری حضوری / بدون طرف‌حساب'),
-    partyPhone: master?.phone || realPhone,
+    // Prefer invoice-level PartyPhone (entered directly on walk-in/miscellaneous customer invoices) over master phone
+    partyPhone: realPhone || master?.phone || null,
   };
 }
 

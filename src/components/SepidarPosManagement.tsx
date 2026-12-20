@@ -632,7 +632,8 @@ const SepidarReadablePayloadView: React.FC<{
     payload.PartyRealName ||
     payload.OtherPartyName ||
     (payload.PartyRef ? `کد طرف‌حساب ${payload.PartyRef}` : 'مشتری عمومی / متفرقه');
-  const partyPhone = record.resolvedPartyPhone || payload.PartyPhone || null;
+  const partyPhone =
+    String(payload.PartyPhone || '').trim() || record.resolvedPartyPhone || null;
 
   const filteredItems = useMemo(() => {
     if (!searchQuery.trim()) return itemsList;
@@ -703,7 +704,12 @@ const SepidarReadablePayloadView: React.FC<{
             <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-600 dark:text-slate-300 font-bold">
               <span>تاریخ: {docDateJalali}</span>
               <span>مشتری / طرف‌حساب: {partyLabel}</span>
-              {partyPhone && <span dir="ltr">{partyPhone}</span>}
+              {partyPhone && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-cyan-50 dark:bg-cyan-500/15 text-cyan-800 dark:text-cyan-300 border border-cyan-200/70 dark:border-cyan-500/30">
+                  <span>تلفن:</span>
+                  <span className="font-mono" dir="ltr">{partyPhone}</span>
+                </span>
+              )}
             </div>
           </div>
 
@@ -3064,7 +3070,8 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                                       (p.PartyRef !== undefined && p.PartyRef !== null && String(p.PartyRef).trim() !== ''
                                         ? String(p.PartyRef).trim()
                                         : null);
-                                    const partyPhone = rec.resolvedPartyPhone || p.PartyPhone || null;
+                                    const partyPhone =
+                                      String(p.PartyPhone || '').trim() || rec.resolvedPartyPhone || null;
                                     const canOpenStatement =
                                       Boolean(partyRef || p.PartyRealName || p.OtherPartyName) &&
                                       (rec.entityType === 'sale_invoice' ||
@@ -3087,7 +3094,7 @@ export const SepidarPosManagement: React.FC<SepidarPosManagementProps> = ({
                                           <div className="font-bold text-slate-700 dark:text-slate-200">{partyName}</div>
                                         )}
                                         {partyPhone && (
-                                          <div className="text-[10px] text-slate-400 font-mono" dir="ltr">
+                                          <div className="text-[11px] text-slate-600 dark:text-slate-300 font-mono" dir="ltr">
                                             {partyPhone}
                                           </div>
                                         )}

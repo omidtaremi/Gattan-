@@ -7209,6 +7209,8 @@ export async function runPromotionalSmsCampaign(
     title: string;
     segment: SmsCampaignRecord['segment'];
     messageBody: string;
+    customRecipients?: Array<{ mobile: string; name?: string }>;
+    excludeOptedOut?: boolean;
   },
   actorName: string,
   fallbackErpData?: { customers?: any[]; salesTransactions?: any[]; customerProductionOrders?: any[] }
@@ -7224,21 +7226,65 @@ export async function runPromotionalSmsCampaign(
     throw new Error('ارسال پیامک تبلیغاتی در تنظیمات پنل پیامک غیرفعال است.');
   }
 
-  const crm = await getUnifiedCrmData(branchId, fallbackErpData);
-  const optedIn = crm.profiles.filter(
-    (p) => p.extension.marketingSmsOptIn && isValidIranianMobile(p.mobile)
-  );
+  let batch: Array<{ mobile: string; name: string }> = [];
 
-  const filtered = optedIn.filter((p) => {
-    if (input.segment === 'all_opted_in') return true;
-    if (input.segment === 'vip') return p.rfmSegment === 'vip';
-    if (input.segment === 'loyal') return p.rfmSegment === 'loyal' || p.rfmSegment === 'vip';
-    if (input.segment === 'at_risk') return p.rfmSegment === 'at_risk';
-    if (input.segment === 'recent_online') return p.onlineOrdersCount > 0;
-    return true;
-  });
+  if (input.segment === 'custom_list') {
+    const rawList = Array.isArray(input.customRecipients) ? input.customRecipients : [];
+    const excludeOptedOut = input.excludeOptedOut !== false;
+    const optedOutSet = new Set<string>();
+    if (excludeOptedOut && isPostgresModeActive()) {
+      try {
+        const pool = await getPgPoolAsync(branchId);
+        if (pool) {
+          const optRes = await pool.query(
+            `SELECT mobile FROM crm_customer_extensions WHERE branch_id = $1 AND marketing_sms_opt_in = FALSE`,
+            [branchId]
+          );
+          for (const row of optRes.rows) {
+            const norm = normalizeIranianMobile(String(row.mobile || ''));
+            if (norm) optedOutSet.add(norm);
+          }
+        }
+      } catch {
+        // Non-fatal
+      }
+    }
 
-  const batch = filtered.slice(0, creds.maxBatchSize);
+    const dedup = new Map<string, string>();
+    for (const item of rawList) {
+      const mob = normalizeIranianMobile(String(item?.mobile || ''));
+      if (!mob || !isValidIranianMobile(mob)) continue;
+      if (excludeOptedOut && optedOutSet.has(mob)) continue;
+      if (!dedup.has(mob)) {
+        dedup.set(mob, String(item?.name || '').trim() || 'مشتری گرامی');
+      }
+    }
+    const maxCustom = Math.max(creds.maxBatchSize || 100, 5000);
+    batch = Array.from(dedup.entries())
+      .slice(0, maxCustom)
+      .map(([mobile, name]) => ({ mobile, name }));
+
+    if (batch.length === 0) {
+      throw new Error('هیچ شماره موبایل معتبری برای ارسال پیامک گروهی انتخاب نشده است.');
+    }
+  } else {
+    const crm = await getUnifiedCrmData(branchId, fallbackErpData);
+    const optedIn = crm.profiles.filter(
+      (p) => p.extension.marketingSmsOptIn && isValidIranianMobile(p.mobile)
+    );
+
+    const filtered = optedIn.filter((p) => {
+      if (input.segment === 'all_opted_in') return true;
+      if (input.segment === 'vip') return p.rfmSegment === 'vip';
+      if (input.segment === 'loyal') return p.rfmSegment === 'loyal' || p.rfmSegment === 'vip';
+      if (input.segment === 'at_risk') return p.rfmSegment === 'at_risk';
+      if (input.segment === 'recent_online') return p.onlineOrdersCount > 0;
+      return true;
+    });
+
+    batch = filtered.slice(0, creds.maxBatchSize).map((p) => ({ mobile: p.mobile, name: p.name }));
+  }
+
   const campaignId = `smscmp-${crypto.randomUUID()}`;
 
   let sentCount = 0;
@@ -7248,6 +7294,7 @@ export async function runPromotionalSmsCampaign(
   for (const recipient of batch) {
     const personalized = renderSmsTemplate(messageBody, {
       customerName: recipient.name,
+      name: recipient.name,
     });
     const res = await sendSmsViaProvider(creds, recipient.mobile, personalized);
     if (res.status === 'sent') sentCount++;

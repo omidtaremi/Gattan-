@@ -50,7 +50,8 @@ import { derivePrimaryPaymentMethod } from '../shared/treasuryReceipt.ts';
 import type { PosInvoiceLine } from '../shared/erpOperations.ts';
 import {
   rebuildSalesProjectionsFromPosInvoices,
-  upsertExternalPosInvoice,
+  upsertExternalPosInvoicesBulk,
+  type UpsertExternalPosInvoiceInput,
 } from './erpOperationsRepo.ts';
 import type {
   BankAccount,
@@ -80,6 +81,137 @@ CREATE TABLE IF NOT EXISTS sepidar_auto_sync_settings (
 
 const ensuredSettingsBranches = new Set<string>();
 const activeAutoSyncLocks = new Set<string>();
+
+export interface SepidarAutoSyncJobState {
+  jobId: string;
+  branchId: string;
+  status: 'idle' | 'running' | 'completed' | 'failed';
+  startedAt: string | null;
+  finishedAt: string | null;
+  progressLabel: string;
+  result: SepidarAutoSyncRunResult | null;
+  error: string | null;
+}
+
+const branchAutoSyncJobs = new Map<string, SepidarAutoSyncJobState>();
+
+export function getSepidarAutoSyncJobStatus(branchId: string): SepidarAutoSyncJobState {
+  const existing = branchAutoSyncJobs.get(branchId);
+  if (existing) return existing;
+  return {
+    jobId: '',
+    branchId,
+    status: activeAutoSyncLocks.has(branchId) ? 'running' : 'idle',
+    startedAt: null,
+    finishedAt: null,
+    progressLabel: activeAutoSyncLocks.has(branchId) ? 'همگام‌سازی خودکار در حال اجراست...' : '',
+    result: null,
+    error: null,
+  };
+}
+
+export function startSepidarAutoSyncJob(params: {
+  branchId: string;
+  actor: PgUserPublic;
+  ipAddress?: string;
+  onComplete?: (result: SepidarAutoSyncRunResult) => Promise<void> | void;
+}): { started: boolean; job: SepidarAutoSyncJobState } {
+  const { branchId, actor, ipAddress, onComplete } = params;
+  const current = branchAutoSyncJobs.get(branchId);
+  if ((current && current.status === 'running') || activeAutoSyncLocks.has(branchId)) {
+    return {
+      started: false,
+      job:
+        current && current.status === 'running'
+          ? current
+          : {
+              jobId: `sync_${Date.now()}`,
+              branchId,
+              status: 'running',
+              startedAt: new Date().toISOString(),
+              finishedAt: null,
+              progressLabel: 'همگام‌سازی خودکار هم‌اکنون در حال اجراست...',
+              result: null,
+              error: null,
+            },
+    };
+  }
+
+  const job: SepidarAutoSyncJobState = {
+    jobId: `sync_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+    branchId,
+    status: 'running',
+    startedAt: new Date().toISOString(),
+    finishedAt: null,
+    progressLabel: 'در حال آماده‌سازی و خواندن اطلاعات سپیدار...',
+    result: null,
+    error: null,
+  };
+  branchAutoSyncJobs.set(branchId, job);
+
+  void (async () => {
+    try {
+      const result = await runSepidarAutoSyncForBranch({
+        branchId,
+        actor,
+        mode: 'manual_full',
+        ipAddress,
+        onProgress: (label) => {
+          const j = branchAutoSyncJobs.get(branchId);
+          if (j && j.jobId === job.jobId && j.status === 'running') {
+            j.progressLabel = label;
+          }
+        },
+      });
+      const finishedJob: SepidarAutoSyncJobState = {
+        ...job,
+        status: 'completed',
+        finishedAt: new Date().toISOString(),
+        progressLabel: result.message || 'همگام‌سازی خودکار با موفقیت تکمیل شد.',
+        result,
+        error: null,
+      };
+      branchAutoSyncJobs.set(branchId, finishedJob);
+      if (onComplete) {
+        try {
+          await onComplete(result);
+        } catch (cbErr) {
+          console.warn('[SepidarAutoSync] Post-complete callback warning:', (cbErr as any)?.message || cbErr);
+        }
+      }
+    } catch (err: any) {
+      branchAutoSyncJobs.set(branchId, {
+        ...job,
+        status: 'failed',
+        finishedAt: new Date().toISOString(),
+        progressLabel: 'خطا در اجرای همگام‌سازی خودکار',
+        result: null,
+        error: err?.message || 'خطا در اجرای همگام‌سازی خودکار سپیدار',
+      });
+    }
+  })();
+
+  return { started: true, job };
+}
+
+export function extractSepidarPartyPhone(
+  payload: Record<string, any> | null | undefined,
+  fallbackPhone?: string | null
+): string | null {
+  const candidates = [payload?.PartyPhone, fallbackPhone];
+  for (const raw of candidates) {
+    if (raw === undefined || raw === null) continue;
+    const normalized = String(raw)
+      .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+      .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+      .trim();
+    if (!normalized) continue;
+    const digitsOnly = normalized.replace(/[^0-9]/g, '');
+    if (digitsOnly.length < 4 || /^0+$/.test(digitsOnly)) continue;
+    return normalized;
+  }
+  return null;
+}
 
 const SEPIDAR_TAG_BASE = {
   sourceSystem: 'sepidar' as const,
@@ -1047,6 +1179,7 @@ export async function runSepidarAutoSyncForBranch(params: {
   actor?: PgUserPublic;
   mode: 'ingest_hook' | 'manual_full';
   ipAddress?: string;
+  onProgress?: (label: string) => void;
 }): Promise<SepidarAutoSyncRunResult> {
   const { branchId, mode } = params;
   const startedAt = new Date().toISOString();
@@ -1094,6 +1227,7 @@ export async function runSepidarAutoSyncForBranch(params: {
     }
 
     // 1) Load all staging records & status mappings for this branch
+    params.onProgress?.('خواندن رکوردهای دریافت‌شده از سپیدار...');
     const [stagingRes, statusRes] = await Promise.all([
       pool.query(
         `SELECT id, entity_type, source_id, source_db_name, agent_id, doc_date, source_mod_date, jalali_date,
@@ -1797,19 +1931,19 @@ export async function runSepidarAutoSyncForBranch(params: {
         partyRefRaw: unknown,
         fallbackName: string,
         preferSupplier = false
-      ): { type: 'customer' | 'supplier' | 'other'; id?: string; name: string; code?: string } => {
+      ): { type: 'customer' | 'supplier' | 'other'; id?: string; name: string; code?: string; phone?: string } => {
         const ref = String(partyRefRaw ?? '').trim();
         if (ref) {
           if (preferSupplier) {
             const sup = supplierBySepidarId.get(ref);
-            if (sup) return { type: 'supplier', id: sup.id, name: sup.name, code: sup.code };
+            if (sup) return { type: 'supplier', id: sup.id, name: sup.name, code: sup.code, phone: sup.phone };
             const cust = customerBySepidarId.get(ref);
-            if (cust) return { type: 'customer', id: cust.id, name: cust.name, code: cust.code };
+            if (cust) return { type: 'customer', id: cust.id, name: cust.name, code: cust.code, phone: cust.phone };
           } else {
             const cust = customerBySepidarId.get(ref);
-            if (cust) return { type: 'customer', id: cust.id, name: cust.name, code: cust.code };
+            if (cust) return { type: 'customer', id: cust.id, name: cust.name, code: cust.code, phone: cust.phone };
             const sup = supplierBySepidarId.get(ref);
-            if (sup) return { type: 'supplier', id: sup.id, name: sup.name, code: sup.code };
+            if (sup) return { type: 'supplier', id: sup.id, name: sup.name, code: sup.code, phone: sup.phone };
           }
         }
         return { type: 'other', name: fallbackName };
@@ -1834,10 +1968,19 @@ export async function runSepidarAutoSyncForBranch(params: {
         }
       }
 
-      let unifiedPosInvoicesTouched = false;
+      const pendingPosInvoiceUpserts: UpsertExternalPosInvoiceInput[] = [];
+      const pendingSaleStagingMeta: Array<{
+        rec: StagingRowLite;
+        meaning: SepidarMappedStatusMeaning;
+        isCancelled: boolean;
+        partyId: string | null;
+        lineCount: number;
+        linkedReceiptId: string | null;
+        linkedReceiptNo: string | null;
+      }> = [];
 
       // ================================================================
-      // STEP B1: SALE INVOICES -> Unified `pos_invoices` (Source: `sepidar`)
+      // STEP B1: SALE INVOICES -> Prepare batch for Unified `pos_invoices` (Source: `sepidar`)
       // + Deterministic projection into `salesTransactions` & `productSales`
       // ZERO auto-posting of accounting vouchers or warehouse exits!
       // ================================================================
@@ -1864,9 +2007,10 @@ export async function runSepidarAutoSyncForBranch(params: {
           const itemsArr = Array.isArray(p.Items) ? p.Items : [];
           const partyInfo = resolvePartyFromRef(
             p.PartyRef,
-            String(p.PartyRealName || '').trim() || 'مشتری نقدی صندوق (سپیدار)',
+            String(p.PartyRealName || p.OtherPartyName || '').trim() || 'مشتری نقدی صندوق (سپیدار)',
             false
           );
+          const customerPhone = extractSepidarPartyPhone(p, partyInfo.phone);
           const { time } = extractSepidarDocTimeAndHour({
             docDate: rec.docDate || p.Date,
             creationDate: p.CreationDate,
@@ -1877,7 +2021,7 @@ export async function runSepidarAutoSyncForBranch(params: {
           const linkedRcpt = sepidarReceiptBySaleInvoiceRef.get(rec.sourceId) || null;
 
           if (meaning === 'cancelled') {
-            await upsertExternalPosInvoice(branchId, activePeriodId, {
+            pendingPosInvoiceUpserts.push({
               sourceSystem: 'sepidar',
               sourceLabel: 'سپیدار',
               externalSourceId: rec.sourceId,
@@ -1890,6 +2034,7 @@ export async function runSepidarAutoSyncForBranch(params: {
               customerId: partyInfo.id || null,
               customerCode: partyInfo.code || null,
               customerName: partyInfo.name,
+              customerPhone,
               cashierName: 'صندوق سپیدار',
               lines: [],
               payments: [],
@@ -1905,16 +2050,16 @@ export async function runSepidarAutoSyncForBranch(params: {
               linkedTreasuryReceiptId: linkedRcpt?.id || null,
               linkedTreasuryReceiptNo: linkedRcpt?.receiptNo || null,
             });
-            unifiedPosInvoicesTouched = true;
-            stats.sale_invoice.cancelled++;
-            stagingUpdates.push({
-              id: rec.id,
-              matchStatus: 'transferred',
-              erpEntityType: 'posInvoice',
-              erpRecordId: `sep-posinv-${activePeriodId}-${rec.sourceId}`,
-              suggestedErpLabel: `فاکتور ابطالی ${rec.docNumber || rec.sourceId}`,
-              transferResult: 'فاکتور فروش ابطالی در سپیدار — در جدول فاکتورها با وضعیت ابطال‌شده ثبت شد.',
+            pendingSaleStagingMeta.push({
+              rec,
+              meaning,
+              isCancelled: true,
+              partyId: partyInfo.id || null,
+              lineCount: 0,
+              linkedReceiptId: linkedRcpt?.id || null,
+              linkedReceiptNo: linkedRcpt?.receiptNo || null,
             });
+            stats.sale_invoice.cancelled++;
             continue;
           }
 
@@ -1981,7 +2126,7 @@ export async function runSepidarAutoSyncForBranch(params: {
           if (posLines.length > 0) {
             const taxableTotal = posLines.reduce((s, l) => s + l.taxableBase, 0);
             const exemptTotal = posLines.reduce((s, l) => s + l.exemptBase, 0);
-            const upsertRes = await upsertExternalPosInvoice(branchId, activePeriodId, {
+            pendingPosInvoiceUpserts.push({
               sourceSystem: 'sepidar',
               sourceLabel: 'سپیدار',
               externalSourceId: rec.sourceId,
@@ -1994,6 +2139,7 @@ export async function runSepidarAutoSyncForBranch(params: {
               customerId: partyInfo.id || null,
               customerCode: partyInfo.code || null,
               customerName: partyInfo.name,
+              customerPhone,
               cashierName: 'صندوق سپیدار',
               lines: posLines,
               payments: [],
@@ -2009,27 +2155,14 @@ export async function runSepidarAutoSyncForBranch(params: {
               linkedTreasuryReceiptId: linkedRcpt?.id || null,
               linkedTreasuryReceiptNo: linkedRcpt?.receiptNo || null,
             });
-            unifiedPosInvoicesTouched = true;
-            if (upsertRes.created) stats.sale_invoice.created++;
-            else stats.sale_invoice.updated++;
-
-            importedDocUpserts.push({
+            pendingSaleStagingMeta.push({
               rec,
-              mappedStatus: meaning,
-              resolvedRefs: {
-                erpCustomerId: partyInfo.id || null,
-                posInvoiceId: upsertRes.invoice.id,
-                lineCount: posLines.length,
-                linkedTreasuryReceiptId: linkedRcpt?.id || null,
-              },
-            });
-            stagingUpdates.push({
-              id: rec.id,
-              matchStatus: 'transferred',
-              erpEntityType: 'posInvoice',
-              erpRecordId: upsertRes.invoice.id,
-              suggestedErpLabel: `فاکتور ${rec.docNumber || rec.sourceId}`,
-              transferResult: `انتقال یکپارچه به فاکتورهای فروش ERP (${posLines.length} ردیف — بدون سند و بدون خروج انبار خودکار${linkedRcpt ? ` · متصل به دریافت ${linkedRcpt.receiptNo}` : ''})`,
+              meaning,
+              isCancelled: false,
+              partyId: partyInfo.id || null,
+              lineCount: posLines.length,
+              linkedReceiptId: linkedRcpt?.id || null,
+              linkedReceiptNo: linkedRcpt?.receiptNo || null,
             });
           }
         }
@@ -2529,7 +2662,51 @@ export async function runSepidarAutoSyncForBranch(params: {
         });
       }
 
-      if (unifiedPosInvoicesTouched) {
+      if (pendingPosInvoiceUpserts.length > 0) {
+        params.onProgress?.(`ثبت دسته‌ای ${pendingPosInvoiceUpserts.length.toLocaleString('fa-IR')} فاکتور فروش در دفتر یکپارچه...`);
+        const bulkRes = await upsertExternalPosInvoicesBulk(branchId, activePeriodId, pendingPosInvoiceUpserts, actor);
+        const nonCancelledCount = pendingSaleStagingMeta.filter((m) => !m.isCancelled).length;
+        // Attribute created/updated counts cleanly to non-cancelled invoices
+        const createdNonCancelled = Math.min(bulkRes.createdCount, nonCancelledCount);
+        stats.sale_invoice.created += createdNonCancelled;
+        stats.sale_invoice.updated += Math.max(0, nonCancelledCount - createdNonCancelled);
+
+        for (const meta of pendingSaleStagingMeta) {
+          const resolvedId =
+            bulkRes.idByExternalSourceId.get(meta.rec.sourceId) ||
+            `sep-posinv-${activePeriodId}-${meta.rec.sourceId}`.slice(0, 120);
+          if (meta.isCancelled) {
+            stagingUpdates.push({
+              id: meta.rec.id,
+              matchStatus: 'transferred',
+              erpEntityType: 'posInvoice',
+              erpRecordId: resolvedId,
+              suggestedErpLabel: `فاکتور ابطالی ${meta.rec.docNumber || meta.rec.sourceId}`,
+              transferResult: 'فاکتور فروش ابطالی در سپیدار — در جدول فاکتورها با وضعیت ابطال‌شده ثبت شد.',
+            });
+          } else {
+            importedDocUpserts.push({
+              rec: meta.rec,
+              mappedStatus: meta.meaning,
+              resolvedRefs: {
+                erpCustomerId: meta.partyId,
+                posInvoiceId: resolvedId,
+                lineCount: meta.lineCount,
+                linkedTreasuryReceiptId: meta.linkedReceiptId,
+              },
+            });
+            stagingUpdates.push({
+              id: meta.rec.id,
+              matchStatus: 'transferred',
+              erpEntityType: 'posInvoice',
+              erpRecordId: resolvedId,
+              suggestedErpLabel: `فاکتور ${meta.rec.docNumber || meta.rec.sourceId}`,
+              transferResult: `انتقال یکپارچه به فاکتورهای فروش ERP (${meta.lineCount} ردیف — بدون سند و بدون خروج انبار خودکار${meta.linkedReceiptNo ? ` · متصل به دریافت ${meta.linkedReceiptNo}` : ''})`,
+            });
+          }
+        }
+
+        params.onProgress?.('بازسازی گزارش‌های یکپارچه فروش و بهای تمام‌شده...');
         await rebuildSalesProjectionsFromPosInvoices(branchId, activePeriodId, actor).catch((err) => {
           console.warn('[SepidarAutoSync] Non-fatal unified sales projection rebuild warning:', err?.message || err);
         });
@@ -2546,9 +2723,10 @@ export async function runSepidarAutoSyncForBranch(params: {
     }
 
     // ================================================================
-    // STEP D: UPDATE STAGING RECORDS & IMPORTED DOCUMENTS ARCHIVE
+    // STEP D: UPDATE STAGING RECORDS & IMPORTED DOCUMENTS ARCHIVE (ALL BATCHED UNNEST)
     // ================================================================
     if (stagingUpdates.length > 0 || importedDocUpserts.length > 0) {
+      params.onProgress?.('بروزرسانی وضعیت صف سپیدار و آرشیو اسناد...');
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
@@ -2584,8 +2762,15 @@ export async function runSepidarAutoSyncForBranch(params: {
           );
         }
 
+        // Deduplicate by (entityType, sourceId) before bulk UNNEST insert to prevent intra-batch ON CONFLICT error
+        const dedupedImportedDocs = new Map<string, (typeof importedDocUpserts)[number]>();
         for (const item of importedDocUpserts) {
-          const r = item.rec;
+          dedupedImportedDocs.set(`${item.rec.entityType}:${item.rec.sourceId}`, item);
+        }
+        const uniqueImportedDocs = Array.from(dedupedImportedDocs.values());
+
+        for (let i = 0; i < uniqueImportedDocs.length; i += chunkSize) {
+          const chunk = uniqueImportedDocs.slice(i, i + chunkSize);
           await client.query(
             `INSERT INTO sepidar_imported_documents
               (id, staging_record_id, branch_id, agent_id, source_system, source_db_name, doc_type,
@@ -2593,7 +2778,23 @@ export async function runSepidarAutoSyncForBranch(params: {
                mapped_status, raw_state_code, total_amount_rial, net_amount_rial,
                resolved_refs_json, document_snapshot_json, affects_inventory, affects_treasury,
                approved_by, approved_at, transfer_batch_id)
-             VALUES ($1,$2,$3,$4,'sepidar',$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17::jsonb,$18::jsonb,FALSE,FALSE,$19,NOW(),$20)
+             SELECT
+               v.id, v.staging_record_id, $17, v.agent_id, 'sepidar', v.source_db_name, v.doc_type,
+               v.source_id, v.doc_number, v.doc_date, v.jalali_date, v.jalali_year_month, v.is_return,
+               v.mapped_status, v.raw_state_code, v.total_amount_rial, v.net_amount_rial,
+               v.resolved_refs_json::jsonb, v.document_snapshot_json::jsonb, FALSE, FALSE,
+               $18, NOW(), $19
+             FROM UNNEST(
+               $1::text[], $2::text[], $3::text[], $4::text[], $5::text[],
+               $6::text[], $7::text[], $8::text[], $9::text[], $10::text[],
+               $11::boolean[], $12::text[], $13::text[], $14::bigint[], $15::bigint[],
+               $16::text[], $20::text[]
+             ) AS v(
+               id, staging_record_id, agent_id, source_db_name, doc_type,
+               source_id, doc_number, doc_date, jalali_date, jalali_year_month,
+               is_return, mapped_status, raw_state_code, total_amount_rial, net_amount_rial,
+               resolved_refs_json, document_snapshot_json
+             )
              ON CONFLICT (branch_id, doc_type, source_id)
              DO UPDATE SET
                doc_number = EXCLUDED.doc_number,
@@ -2611,26 +2812,26 @@ export async function runSepidarAutoSyncForBranch(params: {
                approved_at = NOW(),
                transfer_batch_id = EXCLUDED.transfer_batch_id`,
             [
-              `imp_${branchId}_${r.entityType}_${r.sourceId}`.slice(0, 180),
-              r.id,
+              chunk.map((item) => `imp_${branchId}_${item.rec.entityType}_${item.rec.sourceId}`.slice(0, 180)),
+              chunk.map((item) => item.rec.id),
+              chunk.map((item) => item.rec.agentId || 'autosync'),
+              chunk.map((item) => item.rec.sourceDbName || 'Sepidar01'),
+              chunk.map((item) => item.rec.entityType),
+              chunk.map((item) => item.rec.sourceId),
+              chunk.map((item) => item.rec.docNumber),
+              chunk.map((item) => item.rec.docDate),
+              chunk.map((item) => item.rec.jalaliDate),
+              chunk.map((item) => item.rec.jalaliYearMonth),
+              chunk.map((item) => Boolean(item.rec.isReturn)),
+              chunk.map((item) => item.mappedStatus),
+              chunk.map((item) => item.rec.rawStateCode),
+              chunk.map((item) => Math.round(Number(item.rec.totalAmountRial || 0))),
+              chunk.map((item) => Math.round(Number(item.rec.netAmountRial || 0))),
+              chunk.map((item) => JSON.stringify(item.resolvedRefs || {})),
               branchId,
-              r.agentId || 'autosync',
-              r.sourceDbName || 'Sepidar01',
-              r.entityType,
-              r.sourceId,
-              r.docNumber,
-              r.docDate,
-              r.jalaliDate,
-              r.jalaliYearMonth,
-              r.isReturn,
-              item.mappedStatus,
-              r.rawStateCode,
-              r.totalAmountRial,
-              r.netAmountRial,
-              JSON.stringify(item.resolvedRefs),
-              JSON.stringify(r.payload || {}),
               actor.username,
               transferBatchId,
+              chunk.map((item) => JSON.stringify(item.rec.payload || {})),
             ]
           );
         }

@@ -20,6 +20,7 @@ import CustomerProductionOrders from './CustomerProductionOrders';
 import CrmAnalyticsPanel from './CrmAnalyticsPanel';
 import SmsManagementPanel from './SmsManagementPanel';
 import CashbackCampaignAdminPanel from './CashbackCampaignAdminPanel';
+import CustomerPhoneDirectoryPanel from './CustomerPhoneDirectoryPanel';
 import { nextSimpleId } from '../utils/simpleId';
 import { ModuleHeader, ModulePrimaryTabs, UnifiedToolbar, ErpButton, ERP_BUTTON_LABELS } from './ui/UnifiedErpUi';
 import CopyFromPeriodModal from './ui/CopyFromPeriodModal';
@@ -41,7 +42,7 @@ interface CustomerManagementProps {
 export default function CustomerManagement({ db, onUpdateDb, activePeriodId, currentUserName = '' }: CustomerManagementProps) {
   const { toast } = useErpFeedback();
   // Navigation Sub-tab — defaults directly to Customer Production Orders ('orders')
-  const [activeSubTab, setActiveSubTab] = useState<'orders' | 'list' | 'form' | 'categories' | 'crm' | 'cashback' | 'sms'>('orders');
+  const [activeSubTab, setActiveSubTab] = useState<'orders' | 'list' | 'form' | 'categories' | 'crm' | 'phone_directory' | 'cashback' | 'sms'>('orders');
   const [showSubledgerMapper, setShowSubledgerMapper] = useState(false);
   const [accCustomerSubledgers, setAccCustomerSubledgers] = useState<AccSubledger[]>([]);
   const [subledgerSyncBusy, setSubledgerSyncBusy] = useState(false);
@@ -1149,6 +1150,7 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
             { id: 'list', label: 'مشتریان', icon: <Users className="h-4 w-4" />, count: customers.length },
             { id: 'categories', label: 'گروه‌های مشتریان', icon: <Layers className="h-4 w-4" />, count: categories.length },
             { id: 'crm', label: 'CRM و گزارش مشتریان', icon: <TrendingUp className="h-4 w-4" /> },
+            { id: 'phone_directory', label: 'بانک شماره‌ها و ارسال گروهی', icon: <Phone className="h-4 w-4" /> },
             { id: 'cashback', label: 'کمپین کش‌بک و کیف پول', icon: <Gift className="h-4 w-4" /> },
             { id: 'sms', label: 'پنل مدیریت پیامک', icon: <MessageSquareText className="h-4 w-4" /> },
           ]}
@@ -1172,6 +1174,13 @@ export default function CustomerManagement({ db, onUpdateDb, activePeriodId, cur
       {/* ========================================================================= */}
       {activeSubTab === 'crm' && (
         <CrmAnalyticsPanel db={db} activePeriodId={activePeriodId} />
+      )}
+
+      {/* ========================================================================= */}
+      {/* 0b2. UNIFIED CUSTOMER MOBILE PHONE DIRECTORY & BULK SMS                   */}
+      {/* ========================================================================= */}
+      {activeSubTab === 'phone_directory' && (
+        <CustomerPhoneDirectoryPanel db={db} activePeriodId={activePeriodId} />
       )}
 
       {/* ========================================================================= */}

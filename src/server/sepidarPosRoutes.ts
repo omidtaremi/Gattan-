@@ -85,6 +85,10 @@ import {
   getSepidarAgentReleaseBundle,
   getSepidarAgentReleaseManifest,
 } from './sepidarAgentRelease.ts';
+import {
+  getSepidarAutoSyncJobStatus,
+  startSepidarAutoSyncJob,
+} from './sepidarAutoSyncEngine.ts';
 
 interface AuthenticatedRequest extends Request {
   authUser?: PgUserPublic;
@@ -1957,6 +1961,23 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
     }
   );
 
+  app.get(
+    '/api/sepidar/auto-sync/status',
+    requirePostgresForSepidar,
+    requireAuth,
+    requireBranchAccess,
+    requireSepidarUiPermission('connection'),
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const branchId = req.branchId || extractBranchId(req) || DEFAULT_BRANCH_ID;
+        const job = getSepidarAutoSyncJobStatus(branchId);
+        res.json({ ok: true, job });
+      } catch (err: any) {
+        res.status(400).json({ ok: false, error: err?.message || 'خطا در دریافت وضعیت همگام‌سازی خودکار سپیدار' });
+      }
+    }
+  );
+
   app.post(
     '/api/sepidar/auto-sync/run',
     requirePostgresForSepidar,
@@ -1967,6 +1988,38 @@ export function mountSepidarPosRoutes(app: Express, deps: MountSepidarPosRoutesD
     async (req: AuthenticatedRequest, res: Response) => {
       try {
         const branchId = req.branchId || extractBranchId(req) || DEFAULT_BRANCH_ID;
+        const syncModeExplicit = req.body && req.body.async === false;
+
+        if (!syncModeExplicit) {
+          const clientIp = getClientIp(req);
+          const actorUser = req.authUser!;
+          const { started, job } = startSepidarAutoSyncJob({
+            branchId,
+            actor: actorUser,
+            ipAddress: clientIp,
+            onComplete: async (result) => {
+              await writeSepidarAuditLog({
+                branchId,
+                actorUserId: actorUser?.id,
+                actorUsername: actorUser?.username || 'admin',
+                action: 'run_auto_sync_manual',
+                entityType: 'auto_sync',
+                targetId: branchId,
+                details: {
+                  activePeriodId: result.activePeriodId,
+                  skippedInactivePartiesCount: result.skippedInactivePartiesCount,
+                  skippedExcelOverlapMonths: result.skippedExcelOverlapMonths,
+                  touchedCollections: result.touchedCollections,
+                  stats: result.stats,
+                },
+                ipAddress: clientIp,
+              });
+            },
+          });
+          res.status(202).json({ ok: true, async: true, started, job });
+          return;
+        }
+
         const result = await runSepidarAutoSyncForBranch({
           branchId,
           actor: req.authUser!,

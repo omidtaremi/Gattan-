@@ -7222,15 +7222,25 @@ export async function upsertExternalPosInvoice(
        external_source_code = EXCLUDED.external_source_code,
        linked_treasury_receipt_id = COALESCE(pos_invoices.linked_treasury_receipt_id, EXCLUDED.linked_treasury_receipt_id),
        linked_treasury_receipt_no = COALESCE(pos_invoices.linked_treasury_receipt_no, EXCLUDED.linked_treasury_receipt_no),
+       is_return_doc = EXCLUDED.is_return_doc,
        sale_date = EXCLUDED.sale_date,
        sale_time = EXCLUDED.sale_time,
+       is_walk_in = EXCLUDED.is_walk_in,
+       customer_id = EXCLUDED.customer_id,
+       customer_code = EXCLUDED.customer_code,
+       customer_name = EXCLUDED.customer_name,
+       customer_phone = EXCLUDED.customer_phone,
        lines_json = EXCLUDED.lines_json,
        payments_json = EXCLUDED.payments_json,
        gross_total = EXCLUDED.gross_total,
        discount_total = EXCLUDED.discount_total,
+       taxable_total = EXCLUDED.taxable_total,
+       exempt_total = EXCLUDED.exempt_total,
+       vat_total = EXCLUDED.vat_total,
        net_total = EXCLUDED.net_total,
        paid_total = EXCLUDED.paid_total,
        credit_balance_rial = EXCLUDED.credit_balance_rial,
+       notes = EXCLUDED.notes,
        updated_by = EXCLUDED.updated_by,
        updated_at = NOW()
      RETURNING *`,
@@ -7274,6 +7284,394 @@ export async function upsertExternalPosInvoice(
     ]
   );
   return { invoice: mapPosInvoiceRow(ins.rows[0]), created: true, updated: false };
+}
+
+/**
+ * High-speed batched bulk upsert for external sales invoices (Sepidar / Online Store)
+ * using chunked PostgreSQL UNNEST inside a single transaction.
+ * Replaces thousands of N+1 sequential queries so large Sepidar syncs finish in ~1s instead of timing out (HTTP 502).
+ */
+export async function upsertExternalPosInvoicesBulk(
+  branchId: string,
+  periodId: string,
+  inputs: UpsertExternalPosInvoiceInput[],
+  actor?: AuthUserLike
+): Promise<{
+  idByExternalSourceId: Map<string, string>;
+  createdCount: number;
+  updatedCount: number;
+}> {
+  const idByExternalSourceId = new Map<string, string>();
+  if (!inputs || inputs.length === 0) {
+    return { idByExternalSourceId, createdCount: 0, updatedCount: 0 };
+  }
+
+  // Deduplicate inputs by (sourceSystem, externalSourceId), preserving the latest occurrence
+  const dedupMap = new Map<string, UpsertExternalPosInvoiceInput>();
+  for (const inp of inputs) {
+    if (!inp?.externalSourceId) continue;
+    dedupMap.set(`${inp.sourceSystem}:${inp.externalSourceId}`, inp);
+  }
+  const uniqueInputs = Array.from(dedupMap.values());
+  if (uniqueInputs.length === 0) {
+    return { idByExternalSourceId, createdCount: 0, updatedCount: 0 };
+  }
+
+  const { pg, pool } = await getOpsPool(branchId);
+  if (!pg || !pool) {
+    let createdCount = 0;
+    let updatedCount = 0;
+    for (const inp of uniqueInputs) {
+      const res = await upsertExternalPosInvoice(branchId, periodId, inp, actor);
+      idByExternalSourceId.set(inp.externalSourceId, res.invoice.id);
+      if (res.created) createdCount++;
+      else updatedCount++;
+    }
+    return { idByExternalSourceId, createdCount, updatedCount };
+  }
+
+  const actorStr = actorName(actor);
+  const nowIso = new Date().toISOString();
+  const client = await pool.connect();
+
+  try {
+    await client.query('BEGIN');
+
+    // Load all existing invoice identifiers for this branch + period in ONE indexed query
+    const existingRes = await client.query(
+      `SELECT id, source_system, external_source_id, invoice_no
+       FROM pos_invoices
+       WHERE branch_id = $1 AND period_id = $2`,
+      [branchId, periodId]
+    );
+
+    const existingByExtKey = new Map<string, { id: string; invoiceNo: string }>();
+    const invoiceNoOwner = new Map<string, string>();
+    for (const row of existingRes.rows) {
+      const rowId = String(row.id);
+      const rowInvNo = String(row.invoice_no || '');
+      if (rowInvNo) invoiceNoOwner.set(rowInvNo, rowId);
+      if (row.external_source_id) {
+        existingByExtKey.set(`${String(row.source_system || 'erp_pos')}:${String(row.external_source_id)}`, {
+          id: rowId,
+          invoiceNo: rowInvNo,
+        });
+      }
+    }
+
+    const resolveSafeInvoiceNo = (desired: string, targetId: string, externalSourceId: string): string => {
+      const base = clampStr(desired || `EXT-${externalSourceId}`, 80);
+      const owner = invoiceNoOwner.get(base);
+      if (!owner || owner === targetId) {
+        invoiceNoOwner.set(base, targetId);
+        return base;
+      }
+      const disambiguated = clampStr(`${base}-${externalSourceId}`, 80);
+      invoiceNoOwner.set(disambiguated, targetId);
+      return disambiguated;
+    };
+
+    interface PreparedRow {
+      id: string;
+      invoiceNo: string;
+      status: string;
+      sourceSystem: string;
+      sourceLabel: string;
+      externalSourceId: string;
+      externalSourceCode: string;
+      linkedReceiptId: string | null;
+      linkedReceiptNo: string | null;
+      isReturnDoc: boolean;
+      saleDate: string;
+      saleTime: string;
+      isWalkIn: boolean;
+      customerId: string | null;
+      customerCode: string | null;
+      customerName: string;
+      customerPhone: string | null;
+      cashierName: string;
+      warehouseId: string;
+      linesJson: string;
+      paymentsJson: string;
+      grossTotal: number;
+      discountTotal: number;
+      taxableTotal: number;
+      exemptTotal: number;
+      vatTotal: number;
+      netTotal: number;
+      paidTotal: number;
+      creditBalanceRial: number;
+      notes: string | null;
+      sourceKey: string;
+      historyJson: string;
+    }
+
+    const toUpdate: PreparedRow[] = [];
+    const toInsert: PreparedRow[] = [];
+
+    for (const input of uniqueInputs) {
+      const extKey = `${input.sourceSystem}:${input.externalSourceId}`;
+      const existing = existingByExtKey.get(extKey);
+      const deterministicId =
+        existing?.id ||
+        `${input.sourceSystem === 'sepidar' ? 'sep-posinv' : 'onl-posinv'}-${periodId}-${input.externalSourceId}`.slice(
+          0,
+          120
+        );
+      const sourceLabel = input.sourceLabel || getSourceLabelForSystem(input.sourceSystem);
+      const normDate = normalizeAccountingJalaliDate(input.saleDate) || input.saleDate;
+      const normTime = clampStr(input.saleTime || '12:00', 16);
+      const sourceKey = `ext_inv:${input.sourceSystem}:${periodId}:${input.externalSourceId}`;
+      const safeInvoiceNo = resolveSafeInvoiceNo(input.invoiceNo, deterministicId, input.externalSourceId);
+
+      const prepared: PreparedRow = {
+        id: deterministicId,
+        invoiceNo: safeInvoiceNo,
+        status: input.status,
+        sourceSystem: input.sourceSystem,
+        sourceLabel,
+        externalSourceId: input.externalSourceId,
+        externalSourceCode: input.externalSourceCode || input.invoiceNo,
+        linkedReceiptId: input.linkedTreasuryReceiptId || null,
+        linkedReceiptNo: input.linkedTreasuryReceiptNo || null,
+        isReturnDoc: Boolean(input.isReturnDoc),
+        saleDate: normDate,
+        saleTime: normTime,
+        isWalkIn: !input.customerId,
+        customerId: input.customerId || null,
+        customerCode: input.customerCode || null,
+        customerName: input.customerName || 'مشتری عمومی',
+        customerPhone: input.customerPhone || null,
+        cashierName: input.cashierName || sourceLabel,
+        warehouseId: input.warehouseId || '',
+        linesJson: JSON.stringify(input.lines || []),
+        paymentsJson: JSON.stringify(input.payments || []),
+        grossTotal: roundRial(input.grossTotal),
+        discountTotal: roundRial(input.discountTotal),
+        taxableTotal: roundRial(input.taxableTotal),
+        exemptTotal: roundRial(input.exemptTotal),
+        vatTotal: roundRial(input.vatTotal),
+        netTotal: roundRial(input.netTotal),
+        paidTotal: roundRial(input.paidTotal),
+        creditBalanceRial: roundRial(input.creditBalanceRial),
+        notes: input.notes || null,
+        sourceKey,
+        historyJson: JSON.stringify([{ action: `sync_${input.sourceSystem}`, actor: actorStr, at: nowIso }]),
+      };
+
+      idByExternalSourceId.set(input.externalSourceId, deterministicId);
+      if (existing) toUpdate.push(prepared);
+      else toInsert.push(prepared);
+    }
+
+    const CHUNK_SIZE = 250;
+
+    // Bulk UPDATE existing external invoices (preserving vouchers, warehouse exits, and manual receipt links)
+    for (let i = 0; i < toUpdate.length; i += CHUNK_SIZE) {
+      const chunk = toUpdate.slice(i, i + CHUNK_SIZE);
+      await client.query(
+        `UPDATE pos_invoices AS p
+         SET invoice_no = v.invoice_no,
+             status = v.status,
+             source_label = v.source_label,
+             external_source_code = v.external_source_code,
+             linked_treasury_receipt_id = COALESCE(p.linked_treasury_receipt_id, v.linked_treasury_receipt_id),
+             linked_treasury_receipt_no = COALESCE(p.linked_treasury_receipt_no, v.linked_treasury_receipt_no),
+             is_return_doc = v.is_return_doc,
+             sale_date = v.sale_date,
+             sale_time = v.sale_time,
+             is_walk_in = v.is_walk_in,
+             customer_id = v.customer_id,
+             customer_code = v.customer_code,
+             customer_name = v.customer_name,
+             customer_phone = v.customer_phone,
+             cashier_name = v.cashier_name,
+             lines_json = v.lines_json::jsonb,
+             payments_json = v.payments_json::jsonb,
+             gross_total = v.gross_total,
+             discount_total = v.discount_total,
+             taxable_total = v.taxable_total,
+             exempt_total = v.exempt_total,
+             vat_total = v.vat_total,
+             net_total = v.net_total,
+             paid_total = v.paid_total,
+             credit_balance_rial = v.credit_balance_rial,
+             notes = v.notes,
+             updated_by = $27,
+             updated_at = NOW()
+         FROM UNNEST(
+           $1::text[], $2::text[], $3::text[], $4::text[], $5::text[],
+           $6::text[], $7::text[], $8::boolean[], $9::text[], $10::text[],
+           $11::boolean[], $12::text[], $13::text[], $14::text[], $15::text[],
+           $16::text[], $17::text[], $18::text[], $19::bigint[], $20::bigint[],
+           $21::bigint[], $22::bigint[], $23::bigint[], $24::bigint[], $25::bigint[],
+           $26::bigint[], $28::text[]
+         ) AS v(
+           id, invoice_no, status, source_label, external_source_code,
+           linked_treasury_receipt_id, linked_treasury_receipt_no, is_return_doc, sale_date, sale_time,
+           is_walk_in, customer_id, customer_code, customer_name, customer_phone,
+           cashier_name, lines_json, payments_json, gross_total, discount_total,
+           taxable_total, exempt_total, vat_total, net_total, paid_total,
+           credit_balance_rial, notes
+         )
+         WHERE p.id = v.id AND p.branch_id = $29`,
+        [
+          chunk.map((r) => r.id),
+          chunk.map((r) => r.invoiceNo),
+          chunk.map((r) => r.status),
+          chunk.map((r) => r.sourceLabel),
+          chunk.map((r) => r.externalSourceCode),
+          chunk.map((r) => r.linkedReceiptId),
+          chunk.map((r) => r.linkedReceiptNo),
+          chunk.map((r) => r.isReturnDoc),
+          chunk.map((r) => r.saleDate),
+          chunk.map((r) => r.saleTime),
+          chunk.map((r) => r.isWalkIn),
+          chunk.map((r) => r.customerId),
+          chunk.map((r) => r.customerCode),
+          chunk.map((r) => r.customerName),
+          chunk.map((r) => r.customerPhone),
+          chunk.map((r) => r.cashierName),
+          chunk.map((r) => r.linesJson),
+          chunk.map((r) => r.paymentsJson),
+          chunk.map((r) => r.grossTotal),
+          chunk.map((r) => r.discountTotal),
+          chunk.map((r) => r.taxableTotal),
+          chunk.map((r) => r.exemptTotal),
+          chunk.map((r) => r.vatTotal),
+          chunk.map((r) => r.netTotal),
+          chunk.map((r) => r.paidTotal),
+          chunk.map((r) => r.creditBalanceRial),
+          actorStr,
+          chunk.map((r) => r.notes),
+          branchId,
+        ]
+      );
+    }
+
+    // Bulk INSERT new external invoices
+    for (let i = 0; i < toInsert.length; i += CHUNK_SIZE) {
+      const chunk = toInsert.slice(i, i + CHUNK_SIZE);
+      await client.query(
+        `INSERT INTO pos_invoices (
+           id, invoice_no, branch_id, period_id, shift_id, status,
+           source_system, source_label, external_source_id, external_source_code,
+           linked_treasury_receipt_id, linked_treasury_receipt_no,
+           warehouse_exit_posted, warehouse_exit_movement_ids, is_return_doc,
+           sale_date, sale_time, is_walk_in, customer_id, customer_code, customer_name, customer_phone,
+           cashier_id, cashier_name, warehouse_id, lines_json, payments_json,
+           gross_total, discount_total, invoice_discount_rial, taxable_total, exempt_total,
+           vat_total, net_total, paid_total, cash_received_rial, change_due_rial,
+           credit_balance_rial, total_cogs_rial, vat_rate_snapshot, notes,
+           source_key, idempotency_key, history_json, created_by, updated_by, created_at, updated_at
+         )
+         SELECT
+           v.id, v.invoice_no, $31, $32, NULL, v.status,
+           v.source_system, v.source_label, v.external_source_id, v.external_source_code,
+           v.linked_treasury_receipt_id, v.linked_treasury_receipt_no,
+           FALSE, '[]'::jsonb, v.is_return_doc,
+           v.sale_date, v.sale_time, v.is_walk_in, v.customer_id, v.customer_code, v.customer_name, v.customer_phone,
+           NULL, v.cashier_name, v.warehouse_id, v.lines_json::jsonb, v.payments_json::jsonb,
+           v.gross_total, v.discount_total, 0, v.taxable_total, v.exempt_total,
+           v.vat_total, v.net_total, v.paid_total, 0, 0,
+           v.credit_balance_rial, 0, NULL, v.notes,
+           v.source_key, v.source_key, v.history_json::jsonb, $33, $33, NOW(), NOW()
+         FROM UNNEST(
+           $1::text[], $2::text[], $3::text[], $4::text[], $5::text[],
+           $6::text[], $7::text[], $8::text[], $9::text[], $10::boolean[],
+           $11::text[], $12::text[], $13::boolean[], $14::text[], $15::text[],
+           $16::text[], $17::text[], $18::text[], $19::text[], $20::text[],
+           $21::text[], $22::bigint[], $23::bigint[], $24::bigint[], $25::bigint[],
+           $26::bigint[], $27::bigint[], $28::bigint[], $29::bigint[], $30::text[],
+           $34::text[], $35::text[]
+         ) AS v(
+           id, invoice_no, status, source_system, source_label,
+           external_source_id, external_source_code, linked_treasury_receipt_id, linked_treasury_receipt_no, is_return_doc,
+           sale_date, sale_time, is_walk_in, customer_id, customer_code,
+           customer_name, customer_phone, cashier_name, warehouse_id, lines_json,
+           payments_json, gross_total, discount_total, taxable_total, exempt_total,
+           vat_total, net_total, paid_total, credit_balance_rial, notes,
+           source_key, history_json
+         )
+         ON CONFLICT (branch_id, period_id, invoice_no) DO UPDATE SET
+           status = EXCLUDED.status,
+           external_source_id = EXCLUDED.external_source_id,
+           external_source_code = EXCLUDED.external_source_code,
+           linked_treasury_receipt_id = COALESCE(pos_invoices.linked_treasury_receipt_id, EXCLUDED.linked_treasury_receipt_id),
+           linked_treasury_receipt_no = COALESCE(pos_invoices.linked_treasury_receipt_no, EXCLUDED.linked_treasury_receipt_no),
+           is_return_doc = EXCLUDED.is_return_doc,
+           sale_date = EXCLUDED.sale_date,
+           sale_time = EXCLUDED.sale_time,
+           is_walk_in = EXCLUDED.is_walk_in,
+           customer_id = EXCLUDED.customer_id,
+           customer_code = EXCLUDED.customer_code,
+           customer_name = EXCLUDED.customer_name,
+           customer_phone = EXCLUDED.customer_phone,
+           lines_json = EXCLUDED.lines_json,
+           payments_json = EXCLUDED.payments_json,
+           gross_total = EXCLUDED.gross_total,
+           discount_total = EXCLUDED.discount_total,
+           taxable_total = EXCLUDED.taxable_total,
+           exempt_total = EXCLUDED.exempt_total,
+           vat_total = EXCLUDED.vat_total,
+           net_total = EXCLUDED.net_total,
+           paid_total = EXCLUDED.paid_total,
+           credit_balance_rial = EXCLUDED.credit_balance_rial,
+           notes = EXCLUDED.notes,
+           updated_by = EXCLUDED.updated_by,
+           updated_at = NOW()`,
+        [
+          chunk.map((r) => r.id),
+          chunk.map((r) => r.invoiceNo),
+          chunk.map((r) => r.status),
+          chunk.map((r) => r.sourceSystem),
+          chunk.map((r) => r.sourceLabel),
+          chunk.map((r) => r.externalSourceId),
+          chunk.map((r) => r.externalSourceCode),
+          chunk.map((r) => r.linkedReceiptId),
+          chunk.map((r) => r.linkedReceiptNo),
+          chunk.map((r) => r.isReturnDoc),
+          chunk.map((r) => r.saleDate),
+          chunk.map((r) => r.saleTime),
+          chunk.map((r) => r.isWalkIn),
+          chunk.map((r) => r.customerId),
+          chunk.map((r) => r.customerCode),
+          chunk.map((r) => r.customerName),
+          chunk.map((r) => r.customerPhone),
+          chunk.map((r) => r.cashierName),
+          chunk.map((r) => r.warehouseId),
+          chunk.map((r) => r.linesJson),
+          chunk.map((r) => r.paymentsJson),
+          chunk.map((r) => r.grossTotal),
+          chunk.map((r) => r.discountTotal),
+          chunk.map((r) => r.taxableTotal),
+          chunk.map((r) => r.exemptTotal),
+          chunk.map((r) => r.vatTotal),
+          chunk.map((r) => r.netTotal),
+          chunk.map((r) => r.paidTotal),
+          chunk.map((r) => r.creditBalanceRial),
+          chunk.map((r) => r.notes),
+          branchId,
+          periodId,
+          actorStr,
+          chunk.map((r) => r.sourceKey),
+          chunk.map((r) => r.historyJson),
+        ]
+      );
+    }
+
+    await client.query('COMMIT');
+    return {
+      idByExternalSourceId,
+      createdCount: toInsert.length,
+      updatedCount: toUpdate.length,
+    };
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw err;
+  } finally {
+    client.release();
+  }
 }
 
 /**

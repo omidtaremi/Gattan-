@@ -24,6 +24,8 @@ import {
 } from '../../shared/sepidarPos';
 import {
   getSepidarAutoSyncConfigApi,
+  getSepidarAutoSyncStatusApi,
+  pollSepidarAutoSyncJobApi,
   runSepidarAutoSyncApi,
   saveSepidarAutoSyncConfigApi,
 } from '../../services/sepidarPosService';
@@ -59,6 +61,7 @@ export const SepidarAutoSyncSettingsCard: React.FC<Props> = ({
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [running, setRunning] = useState(false);
+  const [progressLabel, setProgressLabel] = useState<string>('');
   const [lastResult, setLastResult] = useState<SepidarAutoSyncRunResult | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -66,10 +69,40 @@ export const SepidarAutoSyncSettingsCard: React.FC<Props> = ({
     let active = true;
     setLoading(true);
     setLoadError(null);
-    getSepidarAutoSyncConfigApi(branchId)
-      .then((res) => {
+    Promise.all([
+      getSepidarAutoSyncConfigApi(branchId),
+      getSepidarAutoSyncStatusApi(branchId).catch(() => null),
+    ])
+      .then(([cfgRes, statusRes]) => {
         if (!active) return;
-        setConfig({ ...DEFAULT_SEPIDAR_AUTO_SYNC_CONFIG, ...(res.config || {}) });
+        setConfig({ ...DEFAULT_SEPIDAR_AUTO_SYNC_CONFIG, ...(cfgRes.config || {}) });
+        const job = statusRes?.job;
+        if (job?.status === 'completed' && job.result) {
+          setLastResult(job.result);
+        } else if (job?.status === 'running') {
+          setRunning(true);
+          setProgressLabel(job.progressLabel || 'همگام‌سازی خودکار در حال اجراست...');
+          void pollSepidarAutoSyncJobApi(branchId, {
+            onProgress: (label) => {
+              if (active) setProgressLabel(label);
+            },
+          })
+            .then(async (pollRes) => {
+              if (!active) return;
+              setLastResult(pollRes.result);
+              onNotify(pollRes.result.message || 'همگام‌سازی خودکار سپیدار انجام شد.', 'success');
+              if (onSyncCompleted) await onSyncCompleted();
+            })
+            .catch((pollErr: any) => {
+              if (active) onNotify(pollErr?.message || 'خطا در اجرای همگام‌سازی خودکار سپیدار', 'error');
+            })
+            .finally(() => {
+              if (active) {
+                setRunning(false);
+                setProgressLabel('');
+              }
+            });
+        }
       })
       .catch((err: any) => {
         if (!active) return;
@@ -105,8 +138,11 @@ export const SepidarAutoSyncSettingsCard: React.FC<Props> = ({
   const handleRunNow = async () => {
     if (!isAdmin) return;
     setRunning(true);
+    setProgressLabel('در حال شروع همگام‌سازی خودکار سپیدار...');
     try {
-      const res = await runSepidarAutoSyncApi(branchId);
+      const res = await runSepidarAutoSyncApi(branchId, {
+        onProgress: (label) => setProgressLabel(label),
+      });
       setLastResult(res.result);
       onNotify(res.result.message || 'همگام‌سازی خودکار سپیدار انجام شد.', 'success');
       if (onSyncCompleted) {
@@ -116,6 +152,7 @@ export const SepidarAutoSyncSettingsCard: React.FC<Props> = ({
       onNotify(err?.message || 'خطا در اجرای همگام‌سازی خودکار سپیدار', 'error');
     } finally {
       setRunning(false);
+      setProgressLabel('');
     }
   };
 
@@ -267,6 +304,13 @@ export const SepidarAutoSyncSettingsCard: React.FC<Props> = ({
         <span>• درج برچسب «سپیدار» روی تمام رکوردها</span>
         <span>• عدم انتشار خودکار در فروشگاه آنلاین</span>
       </div>
+
+      {running && progressLabel && (
+        <div className="rounded-xl border border-cyan-200 dark:border-cyan-500/30 bg-cyan-50/70 dark:bg-cyan-950/30 p-3 text-xs text-cyan-800 dark:text-cyan-200 flex items-center gap-2 font-bold">
+          <RefreshCw className="w-4 h-4 shrink-0 animate-spin text-cyan-600 dark:text-cyan-400" />
+          <span>{progressLabel}</span>
+        </div>
+      )}
 
       {loadError && (
         <div className="rounded-xl border border-rose-200 dark:border-rose-500/30 bg-rose-50/70 dark:bg-rose-950/30 p-3 text-xs text-rose-700 dark:text-rose-300 flex items-center gap-2">

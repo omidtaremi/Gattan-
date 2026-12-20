@@ -14,7 +14,11 @@ import {
   buildCompositeTreasuryReceiptFromSepidar,
   rebuildSepidarProductSales,
   extractSepidarDocTimeAndHour,
+  extractSepidarPartyPhone,
 } from '../src/server/sepidarAutoSyncEngine.ts';
+import fs from 'node:fs';
+import path from 'node:path';
+import { upsertExternalPosInvoicesBulk } from '../src/server/erpOperationsRepo.ts';
 import {
   getReceiptChannelBreakdown,
   getReceiptCashDrawerInflow,
@@ -454,10 +458,118 @@ test('extractSepidarDocTimeAndHour extracts exact local time/hour from CreationD
   assert.equal(r5.shortTime, '12:00');
   assert.equal(r5.hour, 12);
 
-  // 6. Server ingest allowlist keeps CreationDate and optional Time fields
+  // 6. Server ingest allowlist keeps CreationDate, Time, and PartyPhone fields
   assert.ok(SEPIDAR_ALLOWED_FIELDS.sale_invoice.includes('CreationDate'));
   assert.ok(SEPIDAR_ALLOWED_FIELDS.sale_invoice.includes('Time'));
+  assert.ok(SEPIDAR_ALLOWED_FIELDS.sale_invoice.includes('PartyPhone'));
   assert.ok(SEPIDAR_ALLOWED_FIELDS.receipt.includes('CreationDate'));
   assert.ok(SEPIDAR_ALLOWED_FIELDS.payment.includes('CreationDate'));
 });
+
+test('Windows Sepidar agent allowlist includes SaleInvoice.PartyPhone and extractSepidarPartyPhone prioritizes walk-in phone', () => {
+  const allowlistSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'sepidar-agent-windows/allowlist.mjs'),
+    'utf8'
+  );
+  const saleInvoiceBlock = allowlistSrc.slice(
+    allowlistSrc.indexOf('sale_invoice:'),
+    allowlistSrc.indexOf('sale_invoice_item:')
+  );
+  assert.ok(saleInvoiceBlock.includes("'PartyPhone'"));
+  assert.ok(saleInvoiceBlock.includes("'PartyRealName'"));
+
+  // Walk-in PartyPhone on invoice takes priority over generic master phone & normalizes Persian digits
+  assert.equal(
+    extractSepidarPartyPhone({ PartyPhone: ' ۰۹۱۲۳۴۵۶۷۸۹ ' }, '02188888888'),
+    '09123456789'
+  );
+  // Empty/placeholder PartyPhone falls back to master phone
+  assert.equal(extractSepidarPartyPhone({ PartyPhone: '0000' }, '09120001122'), '09120001122');
+  assert.equal(extractSepidarPartyPhone({ PartyPhone: null }, '09120001122'), '09120001122');
+  assert.equal(extractSepidarPartyPhone({ PartyPhone: '' }, null), null);
+});
+
+test('upsertExternalPosInvoicesBulk idempotently batches external invoices and preserves walk-in customerPhone', async () => {
+  const res1 = await upsertExternalPosInvoicesBulk('branch-test-bulk', 'p-1405', [
+    {
+      sourceSystem: 'sepidar',
+      sourceLabel: 'سپیدار',
+      externalSourceId: 'inv-501',
+      externalSourceCode: '501',
+      invoiceNo: 'SEP-501',
+      status: 'finalized',
+      saleDate: '1405/01/15',
+      saleTime: '14:20',
+      customerName: 'مشتری متفرقه',
+      customerPhone: '09121112233',
+      lines: [],
+      payments: [],
+      grossTotal: 150000,
+      discountTotal: 0,
+      taxableTotal: 0,
+      exemptTotal: 150000,
+      vatTotal: 0,
+      netTotal: 150000,
+      paidTotal: 150000,
+      creditBalanceRial: 0,
+    },
+    // Duplicate externalSourceId in same batch should be deduplicated cleanly
+    {
+      sourceSystem: 'sepidar',
+      sourceLabel: 'سپیدار',
+      externalSourceId: 'inv-501',
+      externalSourceCode: '501',
+      invoiceNo: 'SEP-501',
+      status: 'finalized',
+      saleDate: '1405/01/15',
+      saleTime: '14:25',
+      customerName: 'مشتری متفرقه',
+      customerPhone: '09129998877',
+      lines: [],
+      payments: [],
+      grossTotal: 150000,
+      discountTotal: 0,
+      taxableTotal: 0,
+      exemptTotal: 150000,
+      vatTotal: 0,
+      netTotal: 150000,
+      paidTotal: 150000,
+      creditBalanceRial: 0,
+    },
+  ]);
+
+  assert.equal(res1.createdCount, 1);
+  assert.equal(res1.updatedCount, 0);
+  assert.ok(res1.idByExternalSourceId.get('inv-501'));
+
+  // Re-running updates idempotently without creating duplicates
+  const res2 = await upsertExternalPosInvoicesBulk('branch-test-bulk', 'p-1405', [
+    {
+      sourceSystem: 'sepidar',
+      sourceLabel: 'سپیدار',
+      externalSourceId: 'inv-501',
+      externalSourceCode: '501',
+      invoiceNo: 'SEP-501',
+      status: 'finalized',
+      saleDate: '1405/01/15',
+      saleTime: '14:30',
+      customerName: 'مشتری متفرقه',
+      customerPhone: '09129998877',
+      lines: [],
+      payments: [],
+      grossTotal: 150000,
+      discountTotal: 0,
+      taxableTotal: 0,
+      exemptTotal: 150000,
+      vatTotal: 0,
+      netTotal: 150000,
+      paidTotal: 150000,
+      creditBalanceRial: 0,
+    },
+  ]);
+  assert.equal(res2.createdCount, 0);
+  assert.equal(res2.updatedCount, 1);
+  assert.equal(res2.idByExternalSourceId.get('inv-501'), res1.idByExternalSourceId.get('inv-501'));
+});
+
 

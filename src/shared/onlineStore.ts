@@ -722,7 +722,7 @@ export interface SmsCampaignRecord {
   id: string;
   branchId: string;
   title: string;
-  segment: 'all_opted_in' | 'vip' | 'loyal' | 'at_risk' | 'recent_online';
+  segment: 'all_opted_in' | 'vip' | 'loyal' | 'at_risk' | 'recent_online' | 'custom_list';
   messageBody: string;
   targetCount: number;
   sentCount: number;
